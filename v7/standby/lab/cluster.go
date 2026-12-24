@@ -249,7 +249,7 @@ func bench(fs *flag.FlagSet, args []string) error {
 		must(sh("rm -rf %[1]s/d0 %[1]s/d1 %[1]s/d2 && mkdir -p %[1]s/d0/queue && cp --reflink=auto %[2]s %[1]s/d0/queue/queue.db && sync %[1]s/d0/queue/queue.db", *root, *db))
 		c.plain = mode == "plain"
 		nodes := c.addresses()
-		if c.plain {
+		if c.plain || mode == "alone" { // alone: a log without copies
 			c.m[0].power()
 			c.serving()
 			nodes = nodes[:1]
@@ -305,9 +305,14 @@ func bench(fs *flag.FlagSet, args []string) error {
 func cuts(fs *flag.FlagSet, args []string) error {
 	root, db, rounds := fs.String("root", "", ""), fs.String("db", "", "generated queue.db"), fs.Int("n", 60, "")
 	only := fs.String("only", "", "comma list of faults")
+	alone := fs.Bool("alone", false, "one member, whose log has no copies")
 	fs.Parse(args)
 	isolate()
-	c := newCluster(*root, 3, cmp.Or(os.Getenv("LAB_DELAY"), "0.2ms"))
+	size := 3
+	if *alone {
+		size = 1
+	}
+	c := newCluster(*root, size, cmp.Or(os.Getenv("LAB_DELAY"), "0.2ms"))
 	c.lossy, c.trailing = true, cmp.Or(os.Getenv("LAB_TRAILING"), "300")
 	must(sh("mkdir -p %[1]s/d0/queue && cp %[2]s %[1]s/d0/queue/queue.db", *root, *db))
 	c.start()
@@ -376,6 +381,13 @@ func cuts(fs *flag.FlagSet, args []string) error {
 			pause(6000, 9000)
 			lead.disk.Process.Signal(syscall.SIGUSR2)
 		}},
+		{"cut-leader-when-full", func(lead, _, _ *machine) {
+			lead.disk.Process.Signal(syscall.SIGUSR1)
+			pause(1, 4000)
+			lead.cut()
+			pause(500, 3000)
+			lead.power()
+		}},
 		{"move", func(lead, _, _ *machine) { get("http://" + lead.http() + "/lab/move") }},
 		{"cut-while-moving", func(lead, _, _ *machine) {
 			go get("http://" + lead.http() + "/lab/move")
@@ -388,12 +400,18 @@ func cuts(fs *flag.FlagSet, args []string) error {
 	if *only != "" {
 		faults = slices.DeleteFunc(faults, func(f fault) bool { return !slices.Contains(strings.Split(*only, ","), f.name) })
 	}
+	if *alone {
+		faults = slices.DeleteFunc(faults, func(f fault) bool {
+			return !strings.Contains(f.name, "-leader") || strings.HasPrefix(f.name, "split") || strings.Contains(f.name, "standby")
+		})
+	}
 	gaps := map[string][]time.Duration{}
 	pause(3000, 3001)
 	for i := range *rounds {
 		f := faults[i%len(faults)]
 		lead := c.leader()
 		others := slices.DeleteFunc(slices.Clone(c.m), func(m *machine) bool { return m == lead })
+		others = append(others, nil, nil)[:2]
 		rand.Shuffle(2, func(i, j int) { others[i], others[j] = others[j], others[i] })
 		l.reset()
 		f.do(lead, others[0], others[1])
@@ -430,8 +448,18 @@ func cuts(fs *flag.FlagSet, args []string) error {
 	close(l.stop)
 	l.wg.Wait()
 	l.stop = make(chan struct{})
-	same := compare(c, l)
-	c.stop()
+	var same string
+	if *alone {
+		c.stop()
+		same = "the plain queue holds it all"
+		if err := l.fold(c.m[0].behind()); err != nil {
+			l.say("without the log: %v", err)
+			same = "the plain queue is WRONG"
+		}
+	} else {
+		same = compare(c, l)
+		c.stop()
+	}
 	for _, f := range faults {
 		slices.Sort(gaps[f.name])
 		fmt.Printf("%-24s n=%d pauses %v\n", f.name, len(gaps[f.name]), gaps[f.name])
@@ -465,7 +493,7 @@ func compare(c *cluster, l *load) string {
 			m.mu.Unlock()
 		}
 		time.Sleep(200 * time.Millisecond)
-		if err := sh("cmp %s/queue/queue.db %s/queue/queue.db", others[0].behind(), others[1].behind()); err != nil {
+		if err := sh("cmp %s %s", copied(others[0].behind()), copied(others[1].behind())); err != nil {
 			l.say("standby files differ at entry %d: %v", a.Applied, err)
 			return "standby files DIFFER"
 		}

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -22,6 +23,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/standby"
+	"mycelium/v7/store"
 )
 
 // load is submitters and workers that remember every confirmation they got.
@@ -357,6 +359,27 @@ func (l *load) check() (jobs, results int) {
 	}
 	wg.Wait()
 	return len(ids), len(accepted)
+}
+
+// fold turns the log off and looks for everything confirmed in the database.
+func (l *load) fold(dir string) error {
+	q, _, err := openQueue(dir, nil)
+	if err != nil {
+		return err
+	}
+	for _, id := range l.jobs {
+		if _, failed := q.Queue.Job(context.Background(), id); failed != nil {
+			err = errors.Join(err, fmt.Errorf("confirmed job %s: %w", id, failed))
+		}
+	}
+	if err = errors.Join(err, q.Close()); err != nil {
+		return err
+	}
+	db, err := store.Open(database(dir), contract.SystemClock{})
+	if err != nil {
+		return err
+	}
+	return errors.Join(db.Verify(context.Background()), db.Close())
 }
 
 func (l *load) report() string {

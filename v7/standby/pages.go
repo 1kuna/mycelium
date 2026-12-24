@@ -31,6 +31,9 @@ const (
 
 func encode(p store.Pages) iter.Seq[[]byte] {
 	return func(yield func([]byte) bool) {
+		if len(p.No) == 0 {
+			return
+		}
 		each := max(entryBytes/int(p.PageSize), 1)
 		for at := 0; at < len(p.No); at += each {
 			end := min(at+each, len(p.No))
@@ -89,8 +92,13 @@ type pageFile struct {
 	partTerm uint64
 }
 
-func (p *pageFile) open() (err error) {
-	p.f, err = os.OpenFile(p.path, os.O_RDWR|os.O_CREATE, 0o600)
+// open creates the file only for a machine that still waits for its copy.
+func (p *pageFile) open(create bool) (err error) {
+	flags := os.O_RDWR
+	if create {
+		flags |= os.O_CREATE
+	}
+	p.f, err = os.OpenFile(p.path, flags, 0o600)
 	return err
 }
 
@@ -173,7 +181,7 @@ func (p *pageFile) Restore(in io.ReadCloser) error {
 	defer p.mu.Unlock()
 	p.f.Close()
 	p.part = nil
-	return p.open()
+	return p.open(false)
 }
 
 const baseName = "base.json"
@@ -181,18 +189,20 @@ const baseName = "base.json"
 // baseStore records from which entry on the log must be replayed. A copy sent
 // to a new or long absent machine is the live file. Pages in it may be newer
 // than the recorded entry, and the entries that follow bring the rest there.
-type baseStore struct{ db string }
+type baseStore struct{ dir string }
+
+func (b *baseStore) file() string { return filepath.Join(b.dir, "queue.db") }
 
 func (b *baseStore) save(m raft.SnapshotMeta) error {
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return err
 	}
-	return localfs.WriteDurable(filepath.Join(Dir(b.db), baseName), raw)
+	return localfs.WriteDurable(filepath.Join(b.dir, baseName), raw)
 }
 
 func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
-	raw, err := os.ReadFile(filepath.Join(Dir(b.db), baseName))
+	raw, err := os.ReadFile(filepath.Join(b.dir, baseName))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -211,7 +221,7 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 	if len(all) == 0 {
 		return nil, nil, os.ErrNotExist
 	}
-	f, err := os.Open(b.db)
+	f, err := os.Open(b.file())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -240,7 +250,7 @@ func (s *baseSink) ID() string { return s.m.ID }
 
 func (s *baseSink) Write(p []byte) (n int, err error) {
 	if s.f == nil {
-		if s.f, err = os.OpenFile(filepath.Join(Dir(s.b.db), "incoming"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err != nil {
+		if s.f, err = os.OpenFile(filepath.Join(s.b.dir, "incoming"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err != nil {
 			return 0, err
 		}
 	}
@@ -252,7 +262,7 @@ func (s *baseSink) Close() error {
 		if err := errors.Join(s.f.Sync(), s.f.Close()); err != nil {
 			return err
 		}
-		if err := localfs.RenameDurable(s.f.Name(), s.b.db); err != nil {
+		if err := localfs.RenameDurable(s.f.Name(), s.b.file()); err != nil {
 			return err
 		}
 	}

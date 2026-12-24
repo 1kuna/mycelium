@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -34,9 +33,16 @@ type queue struct {
 	db *store.DB
 }
 
+func take(t *testing.T, dir string) *store.Claim {
+	t.Helper()
+	q, err := store.Take(filepath.Join(dir, "queue.db"))
+	must(t, err)
+	return q
+}
+
 func seed(t *testing.T, c Config) {
 	t.Helper()
-	db, err := store.Open(c.DB, contract.SystemClock{})
+	db, err := c.Queue.Open(contract.SystemClock{}, nil)
 	must(t, err)
 	must(t, db.Close())
 	must(t, Seed(c))
@@ -48,7 +54,7 @@ func (q *queue) lead(t *testing.T) {
 	defer cancel()
 	s, err := q.Lead(ctx)
 	must(t, err)
-	q.db, err = store.OpenShipping(q.cfg.DB, contract.SystemClock{}, s)
+	q.db, err = q.cfg.Queue.Open(contract.SystemClock{}, s)
 	must(t, err)
 }
 
@@ -66,24 +72,19 @@ func get(t *testing.T, db *store.DB, key string) (v string) {
 
 // freeze copies a member's files as a power cut would leave them if every
 // write had landed.
-func freeze(t *testing.T, db string) string {
+func freeze(t *testing.T, q *store.Claim) string {
 	t.Helper()
-	to := filepath.Join(t.TempDir(), "queue.db")
-	must(t, os.MkdirAll(Dir(to), 0o700))
-	for _, name := range []string{"queue.db", "queue.db-wal", "standby/id", "standby/base.json", "standby/log.db", "standby/log.db-wal"} {
-		b, err := os.ReadFile(filepath.Join(filepath.Dir(db), name))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		must(t, err)
-		must(t, os.WriteFile(filepath.Join(filepath.Dir(to), name), b, 0o600))
-	}
+	to := t.TempDir()
+	must(t, os.CopyFS(filepath.Join(to, store.StandbyDir), os.DirFS(q.Dir())))
+	link, err := os.Readlink(filepath.Join(filepath.Dir(q.Dir()), "queue.db"))
+	must(t, err)
+	must(t, os.Symlink(link, filepath.Join(to, "queue.db")))
 	return to
 }
 
 func TestAloneAndBack(t *testing.T) {
 	t.Parallel()
-	c := Config{DB: filepath.Join(t.TempDir(), "queue.db"), Silence: 200 * time.Millisecond}
+	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
 	seed(t, c)
 	n, err := Start(c)
 	must(t, err)
@@ -96,12 +97,13 @@ func TestAloneAndBack(t *testing.T) {
 	put(t, q.db, "last", "kept")
 	must(t, q.Confirm())
 
-	if _, err := store.Open(freeze(t, c.DB), contract.SystemClock{}); err == nil {
-		t.Error("opened a copied queue as a plain one")
-	}
-	c.DB = freeze(t, c.DB)
+	dir := freeze(t, c.Queue)
 	must(t, q.db.Close())
 	must(t, q.Close())
+	c.Queue = take(t, dir)
+	if _, err := c.Queue.Open(contract.SystemClock{}, nil); err == nil {
+		t.Error("opened a copied queue as a plain one")
+	}
 
 	// The machine that lost power brings its database back from the log.
 	n, err = Start(c)
@@ -115,8 +117,14 @@ func TestAloneAndBack(t *testing.T) {
 	must(t, q.db.Close())
 	must(t, q.Close())
 
-	must(t, End(t.Context(), c.DB))
-	db, err := store.Open(c.DB, contract.SystemClock{})
+	db, err := store.Open(filepath.Join(dir, "queue.db"), contract.SystemClock{})
+	if err == nil {
+		t.Fatal("opened a copied queue as a plain one")
+	}
+	c.Queue = take(t, dir)
+	must(t, End(t.Context(), c.Queue))
+	must(t, c.Queue.Close())
+	db, err = store.Open(filepath.Join(dir, "queue.db"), contract.SystemClock{})
 	must(t, err)
 	defer db.Close()
 	if get(t, db, "last") != "later" || get(t, db, "big") != big {
@@ -136,7 +144,7 @@ func TestTakeover(t *testing.T) {
 	t.Parallel()
 	var members []*queue
 	for i := range 3 {
-		c := Config{ID: fmt.Sprint(i), Listen: address(t), DB: filepath.Join(t.TempDir(), "queue.db"), Joins: i != 0, Silence: 500 * time.Millisecond}
+		c := Config{ID: fmt.Sprint(i), Listen: address(t), Queue: take(t, t.TempDir()), Joins: i != 0, Silence: 500 * time.Millisecond}
 		if i == 0 {
 			seed(t, c)
 		}
@@ -212,7 +220,7 @@ func TestHalfCommit(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "queue.db")
 	f := &pageFile{path: path}
-	must(t, f.open())
+	must(t, f.open(true))
 	defer f.close()
 	p := store.Pages{Size: 3000, PageSize: 4096}
 	for i := range 3000 {
@@ -242,4 +250,45 @@ func TestHalfCommit(t *testing.T) {
 	if !bytes.Equal(got, p.Data) {
 		t.Fatal("the whole commit is not in the file")
 	}
+}
+
+// Whoever sees a decision and asks whether it is kept waits for it, even in
+// the moment between its commit and its way into the log.
+func TestConfirmCoversWhatAReaderSees(t *testing.T) {
+	t.Parallel()
+	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
+	seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	q := &queue{Node: n}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	s, err := n.Lead(ctx)
+	must(t, err)
+	begin := s.Begin
+	s.Begin = func() (func(store.Pages, error) error, error) {
+		ship, err := begin()
+		if q.db == nil {
+			return ship, err
+		}
+		return func(p store.Pages, failed error) error {
+			if get(t, q.db, "a") != "seen" {
+				t.Error("the reader does not see the commit yet")
+			}
+			confirmed := make(chan error, 1)
+			go func() { confirmed <- q.Confirm() }()
+			select {
+			case <-confirmed:
+				t.Error("confirmed a decision that is not in the log")
+			case <-time.After(300 * time.Millisecond):
+			}
+			return ship(p, failed)
+		}, err
+	}
+	q.db, err = c.Queue.Open(contract.SystemClock{}, s)
+	must(t, err)
+	put(t, q.db, "a", "seen")
+	must(t, q.Confirm())
+	must(t, q.db.Close())
+	must(t, q.Close())
 }

@@ -7,30 +7,16 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 )
-
-// StandbyDir is the folder beside a shipped queue's database that holds its
-// log. While it is there, the database file alone may lack the last decisions.
-const StandbyDir = "standby"
-
-var errShipped = errors.New("store: this queue is copied to other machines, and its last decisions are in the " + StandbyDir + " folder beside it; start the queue instead")
-
-// shippedAlready refuses to open such a database as an ordinary one.
-func shippedAlready(path string) error {
-	if there, err := exists(filepath.Join(filepath.Dir(path), StandbyDir, "base.json")); err != nil || !there {
-		return err
-	}
-	return errShipped
-}
 
 // Shipping copies each commit's changed pages to the machines that stand by
 // (#1176). The WAL then needs no sync of its own: a restart throws it away and
 // replays the shipped pages, which a majority has synced.
 type Shipping struct {
-	// Ship takes one commit's pages, in commit order, while the writer waits.
-	Ship func(Pages) error
-	// Settle returns a wait for everything shipped so far to reach a majority.
+	// Begin counts a commit before anyone can see it. The writer waits until it
+	// has called ship, once, with the pages or with why they can't be told.
+	Begin func() (ship func(Pages, error) error, err error)
+	// Settle returns a wait for every commit begun so far to reach a majority.
 	Settle func() (wait func() error)
 	// Based says the database file holds everything shipped, synced. The
 	// writer waits during the call.
@@ -132,22 +118,43 @@ func (w *walTail) next(path string) (p Pages, err error) {
 	return p, nil
 }
 
-// ship runs after every commit, under the writer lock.
-func (d *DB) ship() error {
-	if d.shipping == nil {
-		return nil
+// commit ends the transaction of decision next, or of a change without one if
+// that is 0, and ships it. The caller holds the writer.
+func (d *DB) commit(tx *sql.Tx, next uint64) error {
+	var ship func(Pages, error) error
+	if d.shipping != nil {
+		var err error
+		if ship, err = d.shipping.Begin(); err != nil {
+			return err // nothing happened
+		}
 	}
-	p, err := d.tail.next(d.path)
-	if err != nil {
-		return fmt.Errorf("%w: read the WAL: %w", errUnsettled, err)
+	err := tx.Commit()
+	if err != nil && next != 0 {
+		err = d.settle(next, err)
+	} else if err != nil {
+		d.renewWriter()
 	}
-	if len(p.No) == 0 {
-		return nil
+	if ship == nil {
+		return err
 	}
-	if err := d.shipping.Ship(p); err != nil {
-		return fmt.Errorf("%w: ship: %w", errUnsettled, err)
+	var p Pages
+	if !errors.Is(err, errUnsettled) {
+		var failed error
+		if p, failed = d.tail.next(d.path); failed == nil && len(p.No) == 0 && next != 0 && err == nil {
+			failed = errors.New("its pages are not there")
+		}
+		if failed != nil {
+			err = fmt.Errorf("%w: read the WAL: %w", errUnsettled, failed)
+		}
 	}
-	return nil
+	if errors.Is(err, errUnsettled) {
+		ship(p, err)
+		return err
+	}
+	if failed := ship(p, nil); failed != nil {
+		return fmt.Errorf("%w: ship: %w", errUnsettled, failed)
+	}
+	return err
 }
 
 // checkpointShipped is checkpoint for a shipped database. The file may only

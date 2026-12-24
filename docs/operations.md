@@ -1509,8 +1509,8 @@ untouched and `queue.db.rebuild-tried` beside it. Starts within the next hour
 serve at the old size. A later start after a clean stop tries again; remove
 that file to try sooner.
 
-If `queue.db` is a symlink, all these files are beside the database it points
-to. A link to a missing file refuses to start.
+If you made `queue.db` a symlink, all these files are beside the database it
+points to. A link to a missing file refuses to start.
 
 ### Schedule queue backups
 
@@ -1549,11 +1549,24 @@ exposing the queue to workers.
 default and doesn't add a second machine yet, so it protects nothing by itself.
 Use it on generated data until the other build steps are in.
 
-Each commit is then synced to a log in `standby/`, beside `queue.db`, before
-any reply leaves. While that folder exists, `queue.db` alone may miss recent
-decisions, so offline commands refuse it. Never delete the folder. To go back,
-remove the setting and restart the queue, which copies the log into `queue.db`
-and removes the folder. Restore a backup into an empty directory, as above.
+The database then moves into `standby/`, beside where it was. Each commit is
+synced to a log there before any reply leaves, so `standby/queue.db` alone may
+miss recent decisions. Never delete or edit anything in that folder.
+
+`queue.db` becomes a link that leads nowhere. Offline commands and releases that
+don't know the log refuse to open it, because a decision written without the log
+would be lost. To go back to such a release, first remove the setting and
+restart the queue. That copies the log into the database, puts it back as
+`queue.db` and removes the folder. Then install the older release.
+
+If the queue refuses to start because `standby/queue.db` holds a queue and
+`queue.db` doesn't lead there, someone put another file in its place or removed
+the link. Move away the one that isn't yours. To put the link back, run
+`ln -s standby/needs-a-newer-myce/queue.db queue.db` in the queue's folder.
+Restore a backup into an empty directory, as above.
+
+The setting needs a disk that can hold links, so it doesn't work on Windows
+without the right to make them.
 
 ### Open a queue from before the plain database
 

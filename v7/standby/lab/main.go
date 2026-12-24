@@ -26,6 +26,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/dev"
 	"mycelium/v7/standby"
+	"mycelium/v7/store"
 )
 
 const token = "lab-token-lab-token-lab-token-lab"
@@ -48,6 +49,9 @@ func must(err error) {
 }
 
 func database(dir string) string { return filepath.Join(dir, "queue", "queue.db") }
+
+// copied is a member's own copy of it.
+func copied(dir string) string { return filepath.Join(dir, "queue", store.StandbyDir, "queue.db") }
 
 func openQueue(dir string, member *standby.Config) (*dev.QueueNode, http.Handler, error) {
 	start := time.Now()

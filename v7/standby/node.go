@@ -30,7 +30,9 @@ import (
 // Config is one member.
 type Config struct {
 	ID string // empty for the one its first start chose
-	DB string // the queue database; the log is kept in Dir(DB)
+	// Queue is this machine's queue, claimed. Its log is kept beside it. A
+	// started member releases it when it has closed.
+	Queue *store.Claim
 	// Listen is this member's address for the others. A group of one has none.
 	Listen string
 	// Joins says that this machine gets its copy from a group that exists.
@@ -52,11 +54,8 @@ const (
 	defaultTrailing = 2048
 )
 
-// Dir is where a member keeps its log beside the queue database db.
-func Dir(db string) string { return filepath.Join(filepath.Dir(db), store.StandbyDir) }
-
-func logPath(db string) string { return filepath.Join(Dir(db), "log.db") }
-func idPath(db string) string  { return filepath.Join(Dir(db), "id") }
+func logPath(q *store.Claim) string { return filepath.Join(q.Dir(), "log.db") }
+func idPath(q *store.Claim) string  { return filepath.Join(q.Dir(), "id") }
 
 // Node is one machine's member.
 type Node struct {
@@ -66,10 +65,10 @@ type Node struct {
 	logs *raftLog
 	stop context.CancelFunc
 
-	queue chan store.Pages // shipped, not yet in the log
+	queue chan store.Pages // committed, not yet in the log
 	mu    sync.Mutex
 	moved sync.Cond
-	sent  uint64 // commits handed over
+	sent  uint64 // commits begun
 	kept  uint64 // of those, on a majority
 	hold  bool   // new commits wait: the queue is moving
 	err   error  // why the queue here must end
@@ -83,53 +82,33 @@ type Traffic struct{ Commits, Bytes, Packed uint64 }
 
 func (n *Node) Shipped() Traffic { n.mu.Lock(); defer n.mu.Unlock(); return n.traffic }
 
-// Seeded reports whether the queue at db already has a log.
-func Seeded(db string) bool {
-	_, err := os.Stat(filepath.Join(Dir(db), baseName))
-	return !errors.Is(err, os.ErrNotExist)
-}
-
 // Seed makes the queue database the first copy of a group of one. The caller
-// has opened and closed it, so it is whole and nobody has it open.
+// has cleared the folder (store.Claim.Plain) and opened and closed the
+// database, so it is whole.
 func Seed(c Config) error {
-	dir := Dir(c.DB)
-	if info, err := os.Stat(c.DB + "-wal"); err == nil && info.Size() != 0 {
-		return fmt.Errorf("standby: %s is open elsewhere", c.DB)
-	}
-	// Without a base, what is there comes from a seeding that was cut short.
-	if err := os.RemoveAll(dir); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	if err := syncFile(c.DB); err != nil {
+	dir := c.Queue.Dir()
+	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
 	}
 	if c.ID == "" {
 		c.ID = rand.Text()
 	}
-	if err := localfs.WriteDurable(idPath(c.DB), []byte(c.ID)); err != nil {
+	if err := localfs.WriteDurable(idPath(c.Queue), []byte(c.ID)); err != nil {
 		return err
 	}
-	logs, err := openLog(logPath(c.DB))
+	logs, err := openLog(logPath(c.Queue))
 	if err != nil {
 		return err
 	}
 	if err := errors.Join(logs.SetUint64([]byte("CurrentTerm"), 1), logs.Close()); err != nil {
 		return err
 	}
-	b := baseStore{db: c.DB}
-	return b.save(raft.SnapshotMeta{Version: raft.SnapshotVersionMax, ID: "1", Index: 1, Term: 1, ConfigurationIndex: 1,
-		Configuration: raft.Configuration{Servers: []raft.Server{{ID: raft.ServerID(c.ID), Address: raft.ServerAddress(c.Listen)}}}})
-}
-
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
+	b := baseStore{dir: dir}
+	if err := b.save(raft.SnapshotMeta{Version: raft.SnapshotVersionMax, ID: "1", Index: 1, Term: 1, ConfigurationIndex: 1,
+		Configuration: raft.Configuration{Servers: []raft.Server{{ID: raft.ServerID(c.ID), Address: raft.ServerAddress(c.Listen)}}}}); err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close())
+	return c.Queue.Ship()
 }
 
 // Start opens the member. What an earlier leader's WAL held is dropped: it is
@@ -144,28 +123,38 @@ func Start(c Config) (*Node, error) {
 	if c.Trailing == 0 {
 		c.Trailing = defaultTrailing
 	}
-	if err := os.MkdirAll(Dir(c.DB), 0o700); err != nil {
+	if c.Joins {
+		if err := c.Queue.Join(); err != nil {
+			return nil, err
+		}
+	} else if shipped, err := c.Queue.Shipped(); err != nil {
 		return nil, err
+	} else if !shipped {
+		return nil, errors.New("standby: this queue has no log")
 	}
 	if c.ID == "" {
-		id, err := os.ReadFile(idPath(c.DB))
+		id, err := os.ReadFile(idPath(c.Queue))
 		if err != nil {
 			return nil, err
 		}
 		c.ID = string(id)
 	}
 	for _, s := range []string{"-wal", "-shm"} {
-		if err := os.Remove(c.DB + s); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(c.Queue.Data() + s); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
 		}
 	}
-	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), file: &pageFile{path: c.DB}}
+	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), file: &pageFile{path: c.Queue.Data()}}
 	n.moved.L = &n.mu
-	if err := n.file.open(); err != nil {
+	base := &baseStore{dir: c.Queue.Dir()}
+	copies, err := base.List()
+	if err != nil {
 		return nil, err
 	}
-	var err error
-	if n.logs, err = openLog(logPath(c.DB)); err != nil {
+	if err := n.file.open(len(copies) == 0); err != nil {
+		return nil, err
+	}
+	if n.logs, err = openLog(logPath(c.Queue)); err != nil {
 		n.file.f.Close()
 		return nil, err
 	}
@@ -185,7 +174,7 @@ func Start(c Config) (*Node, error) {
 	} else if trans, err = raft.NewTCPTransport(c.Listen, nil, 3, 5*time.Second, log.Writer()); err != nil {
 		return nil, errors.Join(err, n.logs.Close(), n.file.f.Close())
 	}
-	if n.Raft, err = raft.NewRaft(rc, n.file, n.logs, n.logs, &baseStore{db: c.DB}, trans); err != nil {
+	if n.Raft, err = raft.NewRaft(rc, n.file, n.logs, n.logs, base, trans); err != nil {
 		if t, ok := trans.(io.Closer); ok {
 			t.Close()
 		}
@@ -242,30 +231,33 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	go n.append(pending)
 	go n.settle(pending)
 	go n.watchDisk()
-	return &store.Shipping{Ship: n.ship, Settle: n.Settle, Based: n.based}, nil
+	return &store.Shipping{Begin: n.begin, Settle: n.Settle, Based: n.based}, nil
 }
 
-// ship runs under the queue's lock, so it only hands the pages over. A
-// thousand commits may wait for the log before the queue does.
-func (n *Node) ship(p store.Pages) error {
+// begin runs under the queue's lock before each commit, which is then handed
+// over. A thousand may wait for the log before the queue does.
+func (n *Node) begin() (func(store.Pages, error) error, error) {
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	for n.hold && n.err == nil {
 		n.moved.Wait()
 	}
-	err := n.err
-	if err == nil {
-		n.sent++
+	if n.err != nil {
+		return nil, n.err
 	}
-	n.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	select {
-	case n.queue <- p:
-		return nil
-	case <-n.failed:
-		return n.Err()
-	}
+	n.sent++
+	return func(p store.Pages, err error) error {
+		if err != nil {
+			n.fail(err)
+			return err
+		}
+		select {
+		case n.queue <- p: // without pages too: it was counted
+			return nil
+		case <-n.failed:
+			return n.Err()
+		}
+	}, nil
 }
 
 // sentCommit is one commit in the log, as one or more entries.
@@ -279,12 +271,14 @@ func (n *Node) append(pending chan<- sentCommit) {
 		case p := <-n.queue:
 			var c sentCommit
 			packed := 0
-			for raw := range encode(p) {
+			for raw := range encode(p) { // none for a commit without pages
 				packed += len(raw)
 				c = append(c, n.Raft.Apply(raw, 0))
 			}
 			n.mu.Lock()
-			n.traffic.Commits++
+			if packed > 0 {
+				n.traffic.Commits++
+			}
 			n.traffic.Bytes += uint64(len(p.Data))
 			n.traffic.Packed += uint64(packed)
 			n.mu.Unlock()
@@ -317,7 +311,7 @@ func (n *Node) settle(pending <-chan sentCommit) {
 	}
 }
 
-// Settle returns a wait for everything shipped so far to be kept.
+// Settle returns a wait for every commit begun so far to be kept.
 func (n *Node) Settle() func() error {
 	n.mu.Lock()
 	want := n.sent
@@ -388,7 +382,7 @@ func (n *Node) alone() bool {
 // still be heard, so nobody else would take over. The process ends at once:
 // closing anything would wait for the same disk.
 func (n *Node) watchDisk() {
-	path := filepath.Join(Dir(n.cfg.DB), "probe")
+	path := filepath.Join(n.cfg.Queue.Dir(), "probe")
 	done := make(chan error, 1)
 	for {
 		go func() { done <- probe(path) }()
@@ -451,50 +445,62 @@ func (n *Node) Move() error {
 
 // Close ends the member. The queue on this machine has closed its database.
 func (n *Node) Close() error {
+	ended, err := n.end()
+	if ended {
+		err = errors.Join(err, n.cfg.Queue.Close())
+	}
+	return err
+}
+
+func (n *Node) end() (bool, error) {
 	n.stop()
 	n.fail(errors.New("closed"))
 	ended := make(chan error, 1)
 	go func() { ended <- n.Raft.Shutdown().Error() }()
 	select {
 	case err := <-ended:
-		return errors.Join(err, n.logs.Close(), n.file.close())
+		return true, errors.Join(err, n.logs.Close(), n.file.close())
 	case <-time.After(time.Second):
 		// Raft still waits for a machine it can't reach. The process ends now,
 		// as in a power cut, which the log and the file are made for.
-		return nil
+		return false, nil
 	}
 }
 
+var errCopies = errors.New("standby: other machines hold copies of this queue; remove them first")
+
 // End turns a group of one back into a plain queue: its file takes everything
-// the log holds, and the log goes.
-func End(ctx context.Context, db string) error {
-	if !Seeded(db) {
-		return os.RemoveAll(Dir(db)) // what a seeding or an ending left when it was cut short
-	}
-	b := baseStore{db: db}
-	all, err := b.List()
+// the log holds, and the log goes. The caller keeps the claim.
+func End(ctx context.Context, q *store.Claim) error {
+	shipped, err := q.Shipped()
 	if err != nil {
 		return err
 	}
-	if len(all[0].Configuration.Servers) != 1 {
-		return errors.New("standby: other machines hold copies of this queue; remove them first")
+	if !shipped {
+		return q.Plain()
 	}
-	n, err := Start(Config{DB: db, Silence: 200 * time.Millisecond})
+	all, err := (&baseStore{dir: q.Dir()}).List()
 	if err != nil {
 		return err
 	}
-	if !n.alone() {
-		return errors.Join(errors.New("standby: other machines hold copies of this queue; remove them first"), n.Close())
+	if len(all) != 1 || len(all[0].Configuration.Servers) != 1 {
+		return errCopies
 	}
-	_, err = n.Lead(ctx)
-	if err = errors.Join(err, n.Close()); err != nil {
+	n, err := Start(Config{Queue: q, Silence: 200 * time.Millisecond})
+	if err != nil {
 		return err
 	}
-	if err := syncFile(db); err != nil {
+	if n.alone() {
+		_, err = n.Lead(ctx)
+	} else {
+		err = errCopies
+	}
+	ended, failed := n.end()
+	if err = errors.Join(err, failed); err == nil && !ended {
+		err = errors.New("standby: the log did not close")
+	}
+	if err != nil {
 		return err
 	}
-	if err := localfs.RenameDurable(filepath.Join(Dir(db), baseName), filepath.Join(Dir(db), "ended")); err != nil {
-		return err
-	}
-	return os.RemoveAll(Dir(db))
+	return q.Plain()
 }

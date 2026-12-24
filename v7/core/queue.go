@@ -35,8 +35,9 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	Shipping    *store.Shipping // sends commits to standbys; nil without any
 	DB          string          // SQLite path
+	Claim       *store.Claim    // of DB, which the caller holds until after Close; nil to claim it here
+	Shipping    *store.Shipping // sends commits to standbys; nil without any
 	Clock       contract.Clock
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
@@ -258,7 +259,12 @@ func Open(cfg Config) (*Queue, error) {
 	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
 		return nil, err
 	}
-	db, err := store.OpenShipping(cfg.DB, cfg.Clock, cfg.Shipping)
+	var db *store.DB
+	if cfg.Claim != nil {
+		db, err = cfg.Claim.Open(cfg.Clock, cfg.Shipping)
+	} else {
+		db, err = store.Open(cfg.DB, cfg.Clock)
+	}
 	if err != nil {
 		return nil, err
 	}

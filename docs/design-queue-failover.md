@@ -69,6 +69,13 @@ first and then the vote.
    takes over. Without this, a leader with a stuck disk would still be heard,
    and nobody would replace it.
 
+8. A process claims the queue's folder before it changes any file there, so a
+   second one started by mistake is refused and does no harm.
+9. The database lives in `standby/` beside its log, and `queue.db` is a link
+   that leads nowhere. A release that doesn't know the log refuses to start. If
+   it opened the file, both it and the log could hold confirmed decisions the
+   other lacks, and no later start could keep both.
+
 Two things that leave the queue without passing the HTTP door must wait for the
 majority too. Build step 4 covers them:
 

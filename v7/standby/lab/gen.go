@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/standby"
 	"mycelium/v7/store"
 )
 
@@ -91,10 +90,7 @@ func gen(fs *flag.FlagSet, args []string) error {
 // sound opens a member's file as a queue and checks every page and row.
 func sound(dir string) error {
 	// The file has taken every entry, so it can be read as a plain queue.
-	if err := os.RemoveAll(standby.Dir(database(dir))); err != nil {
-		return err
-	}
-	db, err := store.Open(database(dir), contract.SystemClock{})
+	db, err := store.Open(copied(dir), contract.SystemClock{})
 	if err != nil {
 		return err
 	}
