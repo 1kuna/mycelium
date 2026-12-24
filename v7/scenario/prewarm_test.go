@@ -233,7 +233,7 @@ func TestBuildsBeginOnABusyMachine(t *testing.T) {
 		t.Fatal("the second build is no longer offered")
 	}
 	for _, key := range []string{first, second.Key} {
-		m.environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: "it stopped", NeedsRAM: gib, RetryRAM: &contract.BuildRAMWait{At: f.clock.Now()}}
+		m.environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: "it stopped", ShortRAM: gib, RetryRAM: &contract.BuildRAMWait{At: f.clock.Now(), Room: gib}}
 	}
 	f.step()
 	for range 5 {
@@ -242,7 +242,7 @@ func TestBuildsBeginOnABusyMachine(t *testing.T) {
 			t.Fatalf("the queue offers %+v while a more urgent build waits for its worker", r)
 		}
 	}
-	says(a.ID, "its environment is not being built: a more urgent build that ran short of RAM goes first")
+	says(a.ID, "its environment is next to be built")
 }
 
 func TestProductionPreparationTakesLowerClassPermit(t *testing.T) {

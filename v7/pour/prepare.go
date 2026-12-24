@@ -2,6 +2,7 @@ package pour
 
 import (
 	"cmp"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -19,6 +20,9 @@ type build struct {
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
 	var short []*route
+	building := slices.ContainsFunc(routes, func(r *route) bool {
+		return r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding
+	})
 	for _, r := range routes {
 		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
@@ -41,6 +45,9 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		if refused {
 			p.wantDisk(r)
 			continue
+		}
+		if r.missing != nil && building && r.m.v.Environments[r.missing.Key].RetryRAM != nil {
+			continue // another machine is at it, and this one ran short of RAM
 		}
 		if r.missing != nil && p.canBuild(j, r) && (best == nil || c != nil && c.r == r || c != nil && c.r != best && r.ready+r.run < best.ready+best.run) {
 			best = r
@@ -76,7 +83,9 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	}
 	state.Machine = v.ID
 	p.out.Environments[j.v.ID] = state
-	p.build(j, best, state)
+	if p.out.Build(v.ID, best.missing.Key) != nil || p.claimForBuild(j, best) {
+		p.build(j, best, state)
+	}
 }
 
 // build asks r's machine for the environment r lacks. One for a trial is
@@ -138,6 +147,7 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	}
 	state := v.Environments[r.missing.Key]
 	_, yields := p.out.Yields[v.ID]
+	short := state.ShortRAM > 0 && state.RetryRAM != nil // claimForBuild says when it can begin
 	switch {
 	case !v.Prewarm:
 		return "the worker can't prepare environments"
@@ -145,18 +155,15 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 		return cmp.Or(m.block.Detail, "the machine takes no work now")
 	case state.Cause.BuildRepairDetail() != "":
 		return state.Cause.BuildRepairDetail()
-	case state.WaitingToRetry(p.now, v.Sample):
+	case !short && state.WaitingToRetry(p.now, v.Sample):
 		return cmp.Or(state.Detail, "waiting to try the build again")
 	case state.State == contract.EnvironmentBuilding:
 		return ""
-	case yields:
-		return "a job is waiting for the disk another build holds"
-	case v.BuildRAM > 0:
-		return "a stopped build has yet to exit"
-	case m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
-		if state.RetryRAM != nil && state.Detail != "" {
-			return state.Detail
-		}
+	case yields || v.BuildRAM > 0:
+		return "another build has yet to give way"
+	case short && p.buildRoom(m, clamp(state.ShortRAM)) == 0:
+		return fmt.Sprintf("it ran short with %s of RAM, and this machine can't give it more beside the work that stays", gib(clamp(state.ShortRAM)))
+	case !short && (m.unclaimed() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))):
 		return "waiting for RAM"
 	case !m.buildsBeside(r.missing.Key) && p.replaces(j, r) == "":
 		return "the machine is setting up as much as it can"
@@ -164,43 +171,76 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	return ""
 }
 
-// keepForBuild gathers the RAM that the build of r's environment may still take,
-// if it once ran short, as for a job of j's rank: or work that ranks below it
-// could take that RAM each time some comes free. One that ran short with all
-// that this machine has gets none.
-func (p *pass) keepForBuild(j *job, r *route) {
-	m, state := r.m, r.m.v.Environments[r.missing.Key]
-	if state.NeedsRAM == 0 || j.v.Spare || len(m.claims) > 0 || state.RetryRAM != nil && clamp(state.RetryRAM.Room) >= m.empty {
-		return
+// buildRoom is how much RAM to try a build with next that ran short with short:
+// twice that, or what m can give it. It is zero if m can't give it more, so the
+// tries come to an end.
+func (p *pass) buildRoom(m *machine, short int64) int64 {
+	held := int64(0) // by builds, which end too
+	for _, e := range m.v.Environments {
+		held += clamp(e.HeldRAM)
 	}
-	b := *r
-	b.ram, b.opening, b.cores, b.width, b.cards, b.slot, b.host, b.guessed, b.squeezed = min(clamp(state.NeedsRAM), m.empty), 0, 0, 0, nil, false, false, false, false
-	if at, _, ok := p.opening(&b, false); ok {
-		p.claim(&claim{j: j, r: &b, at: at, due: at})
+	for _, g := range []gone{by(p.now.Add(p.typical.run)), ending} {
+		if room := m.free("ram", g) + held; room > short {
+			return min(2*short, room)
+		}
 	}
+	return 0
+}
+
+func ending(h *hold) bool { return !h.end.IsZero() }
+
+// claimForBuild claims the RAM for another try of a build that ran short of it, at
+// j's rank, and says whether it can begin. Less urgent builds stop for it.
+func (p *pass) claimForBuild(j *job, r *route) bool {
+	m, key := r.m, r.missing.Key
+	state := m.v.Environments[key]
+	building := state.State == contract.EnvironmentBuilding
+	need := p.buildRoom(m, clamp(state.ShortRAM)) - clamp(state.HeldRAM)
+	if state.ShortRAM == 0 || need <= 0 {
+		return true
+	}
+	if slices.ContainsFunc(m.claims, func(c *claim) bool { return c.r.build && c.r.missing.Key == key }) {
+		return building // for a more urgent job
+	}
+	free := m.unclaimed()
+	for other, e := range m.v.Environments {
+		if tier, ok := p.s.BuildTiers[other]; other != key && ok && tier <= j.tier {
+			free -= clamp(e.HeldRAM) // it may still grow to twice that
+		} else if other != key {
+			free += clamp(e.HeldRAM)
+		}
+	}
+	b := &route{j: j, m: m, vi: r.vi, v: r.v, missing: r.missing, build: true, ram: min(need, m.free("ram", ending))}
+	if at, _, ok := p.opening(b, false); ok && b.ram > 0 {
+		p.claim(&claim{j: j, r: b, at: at, due: at})
+	}
+	return building || need <= free
+}
+
+// unclaimed is the RAM there now beside what builds that ran short of it claim.
+func (m *machine) unclaimed() int64 {
+	n := m.free("ram", nil)
+	for _, c := range m.claims {
+		if c.r.build {
+			n -= c.r.ram
+		}
+	}
+	return n
 }
 
 // preparing says how far along r's environment is.
 func (p *pass) preparing(j *job, r *route) string {
 	state := p.out.Environments[j.v.ID]
-	on, next := "", false
+	on := ""
 	if state.Machine != "" && state.Machine != r.m.v.ID {
 		on = " on " + state.Machine
-	}
-	for _, b := range p.out.Builds[state.Machine] {
-		if next = slices.Contains(b.Jobs, j.v.ID); next {
-			break
-		}
-		if e := p.byID[state.Machine].v.Environments[b.Recipe.Key]; e.RetryRAM != nil && state.State != contract.EnvironmentBuilding {
-			return "its environment is not being built: a more urgent build that ran short of RAM goes first" + on
-		}
 	}
 	switch {
 	case state.State == contract.EnvironmentBuilding && state.RegistryWait && state.Detail != "":
 		return state.Detail
 	case state.State == contract.EnvironmentBuilding:
 		return "its environment is being built" + on
-	case next:
+	case slices.ContainsFunc(p.out.Builds[state.Machine], func(b *contract.Build) bool { return slices.Contains(b.Jobs, j.v.ID) }):
 		return "its environment is next to be built" + on
 	case len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false):
 		return "its environment is not being built: " + r.m.disk.short(r.writes)

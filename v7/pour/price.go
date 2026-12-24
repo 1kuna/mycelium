@@ -22,6 +22,7 @@ type route struct {
 	block   *contract.Reason            // why it cannot start now, other than room
 	missing *contract.EnvironmentRecipe // has to be built before a start
 	trial   bool                        // unproven: may only run beside the normal route
+	build   bool                        // only the RAM to build missing
 
 	ram       int64
 	opening   int64    // more than it had here when memory ran out; zero if it never did

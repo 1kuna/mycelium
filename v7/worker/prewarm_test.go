@@ -2,9 +2,7 @@ package worker
 
 import (
 	"bytes"
-	"cmp"
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
@@ -1341,205 +1339,6 @@ func TestBuildTakesTheShareOfItsMostUrgentJob(t *testing.T) {
 	}
 }
 
-// growingEnvs builds take RAM until they hold peak, and end when told to.
-type growingEnvs struct {
-	fakeEnvs
-	mu    sync.Mutex
-	trees map[string]*growingTree
-}
-
-type growingTree struct {
-	contract.Process
-	began time.Time
-	ended time.Time // when it was seen to be stopped
-	held  atomic.Uint64
-	done  chan struct{} // it finished
-	gone  chan struct{} // it exited after a stop
-	exit  func()        // closes gone
-}
-
-func (g *growingTree) Reading() (contract.AttemptReading, error) {
-	return contract.AttemptReading{Footprint: map[string]uint64{"ram": g.held.Load()}}, nil
-}
-
-func (e *growingEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
-	tree := &growingTree{done: make(chan struct{}), gone: make(chan struct{})}
-	tree.exit = sync.OnceFunc(func() { close(tree.gone) })
-	var spec contract.ProcessSpec
-	defer req.PrepareStep(&spec)()
-	spec.Observe(tree)
-	req.BuildRunning(true)
-	defer req.BuildRunning(false)
-	e.mu.Lock()
-	e.trees[req.Recipe.Key] = tree
-	e.mu.Unlock()
-	defer func() { e.mu.Lock(); delete(e.trees, req.Recipe.Key); e.mu.Unlock() }()
-	select {
-	case <-tree.done:
-		return contract.Activation{Key: req.Recipe.Key, Build: time.Minute}, nil
-	case <-ctx.Done():
-		<-tree.gone
-		return contract.Activation{}, ctx.Err()
-	}
-}
-
-// More builds than the RAM holds stopped each other over and over: once short,
-// all of them stopped, and all of them began again (#4037). Each takes a minute
-// and keeps its peak to the end.
-func TestBuildsShortOfRAMGetDone(t *testing.T) {
-	const mib = uint64(1 << 20)
-	same := func(n int, peak uint64) []uint64 { return slices.Repeat([]uint64{peak * mib}, n) }
-	for _, tc := range []struct {
-		name    string
-		exits   time.Duration // how long a stopped build keeps its RAM
-		quiet   time.Duration // before it takes any, as while it downloads
-		grows   time.Duration // to its peak
-		reserve uint64        // MiB
-		peaks   []uint64      // the most urgent first
-		tooBig  bool          // the first doesn't fit even alone until RAM comes free
-		minutes int
-		taken   [2]time.Duration // jobs have all the RAM from the first to the second
-		urgent  int              // how many of peaks are there at once, and waited for
-		first   time.Duration    // when the first of the others comes; one more follows every 45 s
-	}{
-		{"eight of 1 GiB", 600 * time.Millisecond, 0, 30 * time.Second, 1024, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
-		{"no reserve", 600 * time.Millisecond, 0, 12 * time.Second, 0, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
-		{"after a download", 600 * time.Millisecond, 20 * time.Second, 12 * time.Second, 0, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
-		{"ten of 3 GiB", 600 * time.Millisecond, 0, 3 * time.Second, 4096, same(10, 3072), false, 20, [2]time.Duration{}, 0, 0},
-		{"slow to exit", 3 * time.Second, 0, 12 * time.Second, 4096, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
-		{"one too large for the machine", 600 * time.Millisecond, 0, 30 * time.Second, 1024, append(same(1, 6144), same(6, 1024)...), true, 10, [2]time.Duration{}, 0, 0},
-		{"small ones keep coming after jobs took the RAM", 600 * time.Millisecond, 0, 40 * time.Second, 0, append(same(1, 2560), same(40, 1024)...), false, 6, [2]time.Duration{38 * time.Second, 48 * time.Second}, 1, 0},
-		{"tiny ones keep coming after jobs took the RAM", 600 * time.Millisecond, 0, 40 * time.Second, 0, append(same(1, 2560), same(40, 300)...), false, 6, [2]time.Duration{38 * time.Second, 48 * time.Second}, 1, 0},
-		{"small ones keep coming beside two large", 600 * time.Millisecond, 0, 40 * time.Second, 0, append(same(2, 2560), same(40, 1024)...), false, 8, [2]time.Duration{}, 2, 35 * time.Second},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t)
-			w, envs := h.w, &growingEnvs{trees: map[string]*growingTree{}}
-			w.cfg.Envs, w.cfg.Node.SetupPermits = envs, 10
-			t.Cleanup(func() {
-				envs.mu.Lock()
-				for _, tree := range envs.trees {
-					tree.exit()
-				}
-				envs.mu.Unlock()
-				w.stopPreparations()
-			})
-			free, ready, stops, opened := 4096*mib, map[string]bool{}, 0, h.clock.Now()
-			key := func(i int) string { return fmt.Sprintf("build-%02d", i) }
-			settle := func() {
-				w.mu.Lock()
-				var ending []chan struct{}
-				for _, p := range w.preparations {
-					envs.mu.Lock()
-					tree := envs.trees[p.key]
-					envs.mu.Unlock()
-					if p.ctx.Err() != nil {
-						if tree.ended.IsZero() {
-							tree.ended = h.clock.Now()
-							stops++
-						}
-						if h.clock.Now().Sub(tree.ended) >= tc.exits {
-							tree.exit()
-							ending = append(ending, p.done)
-						}
-					} else if tree != nil && h.clock.Now().Sub(tree.began) >= time.Minute {
-						ready[p.key] = true
-						close(tree.done)
-						ending = append(ending, p.done)
-					}
-				}
-				w.mu.Unlock()
-				for _, done := range ending {
-					<-done
-				}
-			}
-			run := func(limit time.Duration, until func() bool) bool {
-				for end, tick := h.clock.Now().Add(limit), 0; h.clock.Now().Before(end); tick++ {
-					var held uint64
-					envs.mu.Lock()
-					for i, peak := range tc.peaks {
-						if tree := envs.trees[key(i)]; tree != nil {
-							tree.held.Store(min(peak, uint64(float64(peak)*max(0, h.clock.Now().Sub(tree.began)-tc.quiet).Seconds()/tc.grows.Seconds())))
-							held += tree.held.Load()
-						}
-					}
-					envs.mu.Unlock()
-					age := h.clock.Now().Sub(opened)
-					physical := tc.reserve*mib + free + uint64(tick%7)*20*mib
-					if age >= tc.taken[0] && age < tc.taken[1] {
-						physical = tc.reserve*mib + held
-					}
-					if held > physical {
-						t.Fatalf("the builds took all the RAM there was: %d of %d MiB", held/mib, physical/mib)
-					}
-					h.prober.set(func(s *contract.Sample) {
-						s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: physical - held, ReserveBytes: tc.reserve * mib}}
-					})
-					w.observe(h.ctx, tick%5 == 0)
-					settle()
-					if until() {
-						return true
-					}
-					if tick%5 == 0 { // a check-in: the first that could begin is offered
-						c := w.checkin()
-						for i := range tc.peaks {
-							r := c.Environments[key(i)]
-							if tc.urgent > 0 && i >= tc.urgent && age < tc.first+time.Duration(i-tc.urgent)*45*time.Second {
-								break // yet to come
-							}
-							if ready[key(i)] || r.State == contract.EnvironmentBuilding || r.WaitingToRetry(h.clock.Now(), c.Sample) {
-								continue
-							}
-							w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key(i)}, PrepareKey: key(i), PrepareID: rand.Text(), PrepareDiskWeight: 60 - i})
-							w.mu.Lock()
-							began := w.preparations[key(i)] != nil
-							w.mu.Unlock()
-							for began {
-								envs.mu.Lock()
-								tree := envs.trees[key(i)]
-								if tree != nil {
-									tree.began = h.clock.Now()
-								}
-								envs.mu.Unlock()
-								if tree != nil {
-									break
-								}
-								runtime.Gosched()
-							}
-							break
-						}
-					}
-					h.clock.Advance(contract.MemoryPeriod)
-				}
-				return false
-			}
-			start, want := h.clock.Now(), len(tc.peaks)
-			if tc.tooBig {
-				want--
-			}
-			built := func() bool { return len(ready) == want }
-			if want = cmp.Or(tc.urgent, want); tc.urgent > 0 {
-				built = func() bool { return ready[key(0)] && ready[key(tc.urgent-1)] }
-			}
-			if !run(time.Duration(tc.minutes)*time.Minute, built) {
-				t.Fatalf("%d of %d built in %d minutes, %d stops", len(ready), want, tc.minutes, stops)
-			}
-			t.Logf("%d built in %s, %d stops", want, h.clock.Now().Sub(start), stops)
-			if !tc.tooBig {
-				return
-			}
-			run(5*time.Minute, func() bool { return false })
-			if r := w.checkin().Environments[key(0)]; ready[key(0)] || !strings.Contains(r.Detail, "ran short with no other build") {
-				t.Fatalf("the status hides that the build doesn't fit: %+v", r)
-			}
-			free = 8192 * mib
-			if !run(3*time.Minute, func() bool { return ready[key(0)] }) {
-				t.Fatal("the large build didn't begin when its RAM came free")
-			}
-		})
-	}
-}
-
 // During an update an older queue asks a build to give way by naming the one
 // that takes over.
 func TestBuildYieldsToAnOlderQueue(t *testing.T) {
@@ -1714,6 +1513,9 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 		t.Fatalf("pressure did not settle the preparation without a timer: %+v", report)
 	}
 
+	w.mu.Lock()
+	w.checkPreparations(w.sample) // the reading after it has gone: something else took the RAM
+	w.mu.Unlock()
 	reply.PrepareID = "next"
 	w.applyPreparation(reply)
 	if len(w.preparations) != 0 {

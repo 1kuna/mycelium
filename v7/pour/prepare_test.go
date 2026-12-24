@@ -108,22 +108,48 @@ func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
 }
 
 // A production build that had run short of RAM waited for good: each time some
-// came free, jobs that ranked below it took it, or a smaller build did.
-func TestStoppedBuildKeepsItsRAM(t *testing.T) {
+// came free, jobs that ranked below it took it, or a smaller build did. A
+// service that never ends or an earlier job's claim changes nothing about that.
+func TestStoppedBuildClaimsItsRAM(t *testing.T) {
+	waits := func(ran uint64) contract.EnvironmentPreparation {
+		return contract.EnvironmentPreparation{State: contract.EnvironmentFailed, ShortRAM: ran, RetryRAM: &contract.BuildRAMWait{Room: ran}}
+	}
+	const behind = "its environment is not being built: waiting for RAM"
 	for _, tc := range []struct {
-		name   string
-		state  contract.EnvironmentPreparation
-		starts int
+		name    string
+		ram     uint64
+		state   contract.EnvironmentPreparation
+		service uint64 // GiB
+		ahead   bool   // a production job waits for a GPU that is busy for hours
+		begins  bool
+		starts  int
+		says    string // of a build behind it
 	}{
-		{"waits", contract.EnvironmentPreparation{State: contract.EnvironmentFailed, NeedsRAM: 5 * gb, RetryRAM: &contract.BuildRAMWait{Room: 5 * gb / 2}}, 1},
-		{"under way again", contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, NeedsRAM: 5 * gb}, 1},
-		{"never fits", contract.EnvironmentPreparation{State: contract.EnvironmentFailed, NeedsRAM: 20 * gb, RetryRAM: &contract.BuildRAMWait{Room: 10 * gb}}, 4},
+		{"room for twice as much", 8, waits(5 * gb / 2), 0, false, true, 1, "its environment is next to be built"},
+		{"under way again", 8, contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, ShortRAM: 5 * gb / 2}, 0, false, true, 1, "its environment is next to be built"},
+		{"had all the machine has", 8, waits(8 * gb), 0, false, false, 4, "its environment is next to be built"},
+		{"beside a service", 8, waits(7 * gb / 2), 2, false, true, 0, behind},
+		{"had all but the service", 8, waits(6 * gb), 2, false, false, 3, "its environment is next to be built"},
+		{"behind a claim", 10, waits(5 * gb), 0, true, true, 0, behind},
 	} {
-		m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+		m := box("a", 16, tc.ram, "linux", gpu("cuda:0", "cuda", 24), gpu("cuda:1", "cuda", 24))
 		m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"large": tc.state}
 		w := newWorld(m)
+		if tc.service > 0 {
+			service := work("service", time.Hour, 1, tc.service, "linux")
+			service.v.Class, service.v.Replica = "production", true
+			service.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "service", Attempt: 1}, Class: "production", Machine: "a", StartedAt: t0, Cores: 1, Expected: map[string]uint64{"ram": tc.service * gb}}
+			w.submit(service)
+		}
+		if tc.ahead {
+			busy := onGPU(work("busy", 6*time.Hour, 1, 0, "linux"), "cuda", 24)
+			busy.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "busy", Attempt: 1}, Class: "production", Machine: "a", StartedAt: t0, Cores: 1, Devices: []string{"cuda:0"}, Whole: true, Expected: map[string]uint64{"cuda:0": 24 * gb}}
+			next := onGPU(work("next", time.Hour, 1, 0, "linux"), "cuda", 24)
+			next.v.Class, next.v.Priority, next.v.PinDevice, next.v.Variants[0].FirstRunHost, next.v.Variants[0].FirstRunDevice = "production", "urgent", "cuda:0", gb/4, 24*gb
+			w.submit(busy, next)
+		}
 		urgent := onGPU(work("urgent", time.Minute, 1, 1, "linux"), "cuda", 1)
-		urgent.v.Class, urgent.v.Variants[0].FirstRunHost = "production", gb
+		urgent.v.Class, urgent.v.PinDevice, urgent.v.Variants[0].FirstRunHost = "production", "cuda:1", gb
 		urgent.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "large", StagingEstimate: gb}
 		w.submit(urgent)
 		for i := range 4 {
@@ -132,15 +158,15 @@ func TestStoppedBuildKeepsItsRAM(t *testing.T) {
 			w.submit(low)
 		}
 		build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
-		build.v.Priority, build.v.Variants[0].FirstRunHost = "low", gb
+		build.v.Priority, build.v.PinDevice, build.v.Variants[0].FirstRunHost = "low", "cuda:1", gb
 		build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "small", StagingEstimate: gb}
 		w.submit(build)
 		p := New().Plan(w.snapshot())
-		if len(p.Starts) != tc.starts {
-			t.Errorf("%s: %d jobs of 2 GiB start on 8 GiB, want %d", tc.name, len(p.Starts), tc.starts)
+		if begins := p.Build("a", "large") != nil; begins != tc.begins || len(p.Starts) != tc.starts {
+			t.Errorf("%s: it begins %t, beside %d jobs of 2 GiB; want %t and %d (%+v)", tc.name, begins, len(p.Starts), tc.begins, tc.starts, p.Reasons["urgent"])
 		}
-		if says := p.Reasons["build"].Detail; tc.name == "waits" && says != "its environment is not being built: a more urgent build that ran short of RAM goes first" {
-			t.Errorf("%s: the status of a build behind it says %q", tc.name, says)
+		if says := p.Reasons["build"].Detail; says != tc.says {
+			t.Errorf("%s: the status of a build behind it says %q, want %q", tc.name, says, tc.says)
 		}
 	}
 }

@@ -456,6 +456,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	if ram == nil || m.free("ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
 		return nil, false
 	}
+	if r.build {
+		return nil, true
+	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
 	for _, h := range m.holds {
 		if g != nil && g(h) {

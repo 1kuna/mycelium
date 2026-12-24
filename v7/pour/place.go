@@ -478,7 +478,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 	}
 	leaves := p.grace(&contract.RunningAttempt{Machine: r.m.v.ID, Resumable: v.Resumable}, r.j)
 	for _, c := range r.m.claims {
-		if c.soon || leaves > p.bearable(c) || c.r.missing != nil { // a build can't call it back
+		if c.soon || leaves > p.bearable(c) || c.r.build { // a build can't call it back
 			return false
 		}
 		if c.at.After(p.now) || !r.m.noServer(c.r) {
@@ -1050,7 +1050,6 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	m := best.r.m
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
-		p.keepForBuild(j, best.r)
 		at := later(best.at, p.soon(m).Add(best.r.ready))
 		return p.reason(contract.ReasonPreparing, m.v.ID, &at, p.preparing(j, best.r)), best
 	}

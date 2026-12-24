@@ -597,7 +597,8 @@ type EnvironmentPreparation struct {
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
-	NeedsRAM       uint64         `json:"needs_ram,omitempty"` // that a build which once ran short of it may still take
+	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build ran short with: it needs more
+	HeldRAM        uint64         `json:"held_ram,omitempty"`  // by a build under way
 	Share          int            `json:"share,omitempty"`     // of a build under way
 }
 

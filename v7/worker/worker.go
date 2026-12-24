@@ -264,7 +264,7 @@ type worker struct {
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
-	buildStops   map[string]uint64 // the most RAM each build stopped for it held, by recipe, until it ends
+	buildLeft    *preparation // the last build to run short of RAM, until a reading shows what it left
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -2034,7 +2034,7 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: prep.shortRAM}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"
@@ -2044,7 +2044,6 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Environments[prep.key] = report
 	}
-	w.buildNeedsLocked(c.Environments)
 	c.Sample.DarwinJobsUnavailable = unavailable
 	if len(unavailable) > 0 {
 		c.Sample.DarwinRepair.RetryAt = w.darwinRepair.RetryAt
