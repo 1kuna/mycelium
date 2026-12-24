@@ -343,7 +343,7 @@ func (w *worker) startLocked(l contract.Launch) {
 		privateLaunch(&l)
 	}
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Pin: l.Pin, Granted: w.clock.Now(),
-		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true,
+		PrivateData:          l.WorkerData == contract.WorkerDataEphemeral,
 		PrivateInstallerLogs: true, ShieldsWheelCache: w.shieldsWheelCache}
 	name, ok := attemptName(l.Ref)
 	if ok {

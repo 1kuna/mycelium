@@ -357,10 +357,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
 	}
-	legacyReleases := make(map[contract.AttemptRef]string, len(c.LegacyReleases))
-	for _, r := range c.LegacyReleases {
-		legacyReleases[r.Ref] = r.Session
-	}
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 	if m == nil {
 		for _, a := range q.attempts {
@@ -389,11 +385,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		w.checkinEvidence = c.Sample
 		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
-		for _, proof := range c.LegacyReleases {
-			if q.attempts[store.AttemptID(proof.Ref)] == nil {
-				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
-			}
-		}
 		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 			old := q.attempts[id]
 			if old.Machine != c.Machine {
@@ -407,19 +398,12 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 				}
 			}
 			r, present := reported[id]
-			legacyRelease := old.Ledger == "" && old.Session != "" && legacyReleases[old.Ref] == old.Session &&
-				envMachine.Inventory.Kind.OS == "linux" && envMachine.Inventory.Containment == "cgroup-v2"
-			originalLedger := completeLedger(c, old)
-			if !present && old.EndedAt != nil && !old.Unsent && (originalLedger || c.LedgerComplete && c.Ledger != "" && legacyRelease) {
+			if !present && old.EndedAt != nil && !old.Unsent && completeLedger(c, old) {
 				// This is the complete original launch ledger. Settlement
 				// precludes another offer, and cleanup is the only way the
 				// worker can drop an entry it used to launch work.
 				a := w.attempt(id)
 				a.ReleaseSource = "custody_ledger"
-				if legacyRelease {
-					a.ReleaseSource = "verified_legacy_release"
-					reply.ReleaseAcks = append(reply.ReleaseAcks, old.Ref)
-				}
 				q.releaseAttempt(w, a, nil)
 				continue
 			}

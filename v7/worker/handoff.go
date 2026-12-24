@@ -189,11 +189,6 @@ func (w *worker) nextCheckin(ctx context.Context) (contract.Checkin, error) {
 		retry.Retry = true
 		return retry, nil
 	}
-	if c.LedgerComplete && len(w.legacyReleases) > 0 {
-		probe, cancel := context.WithTimeout(ctx, w.currentPeriod())
-		c.LegacyReleases = w.verifiedLegacyReleases(probe)
-		cancel()
-	}
 	if w.cfg.Cluster == "" {
 		return c, nil
 	}

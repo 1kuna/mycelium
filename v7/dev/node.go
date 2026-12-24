@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"mycelium/v7/api"
-	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
@@ -155,9 +154,8 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			return findings
 		},
 		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
-		LegacyFingerprint: author.LegacyFingerprint,
-		FileRetention:     cfg.Retention,
-		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
+		FileRetention: cfg.Retention,
+		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
 	if err := noMember(local); err != nil {
 		return nil, err

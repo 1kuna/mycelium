@@ -88,32 +88,6 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 	}
 }
 
-func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(t.Context(), "/bin/cat")
-	cmd.Dir = root
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	marker := func(int) (bool, bool) { return false, true }
-	pending := checkLegacyProcess(pid, root, marker)
-	stdin.Close()
-	if err := cmd.Wait(); err != nil {
-		t.Fatal(err)
-	}
-	if pending == nil || checkLegacyProcess(pid, root, marker) != nil {
-		t.Fatal("the old supervisor's working directory did not retain custody until exit")
-	}
-}
-
 func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	state := t.TempDir()
 	t.Chdir(state) // restore the working directory after the helper's fchdir
@@ -969,8 +943,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 			Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 				return []contract.Variant{{Target: target, CPUCores: 1}}, nil
 			},
-			Register:          func(e contract.Extension) (contract.Extension, error) { return e, nil },
-			LegacyFingerprint: func(contract.Spec) string { return "" },
+			Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
 		})
 		if err != nil {
 			t.Fatal(err)

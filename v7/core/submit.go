@@ -278,8 +278,7 @@ func (q *Queue) rowsCurrent(rows map[string]*store.Job) bool {
 }
 
 // replay finds the job a keyed submit whose key is already bound or
-// reserved answers with. spec is the folded spec as submitted. A binding
-// imported from r6.77 is matched by r6.77's own as-submitted fingerprint.
+// reserved answers with. spec is the folded spec as submitted.
 func (q *Queue) replay(a *admission) (*store.Job, error) {
 	spec, fp := a.submitted, a.fp
 	if a.keyErr != nil || a.foldErr != nil || spec.SubmissionKey == "" {
@@ -298,25 +297,14 @@ func (q *Queue) replay(a *admission) (*store.Job, error) {
 			return nil
 		})
 	default:
-		var legacy string
-		if sub.CancelledAt == nil && sub.Legacy != "" {
-			legacy = q.cfg.LegacyFingerprint(spec)
-		}
-		if err := checkRetry(sub, fp, legacy); err != nil {
-			return nil, err
+		if sub.CancelledAt == nil && sub.Fingerprint != fp {
+			return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
 		}
 		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
 			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
 		}
 	}
 	return j, err
-}
-
-func checkRetry(sub *store.Submission, fp, legacy string) error {
-	if sub.CancelledAt == nil && (sub.Legacy != "" && sub.Legacy != legacy || sub.Legacy == "" && sub.Fingerprint != fp) {
-		return apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
-	}
-	return nil
 }
 
 func bindCancelled(sub *store.Submission, id, fp string, now time.Time) *store.Job {
