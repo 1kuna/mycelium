@@ -22,7 +22,7 @@ var shim embed.FS
 
 // Rebuild names the rules by which package env rebuilds an environment for
 // another GPU. Change it with them: what they refused may work now.
-const Rebuild = "retarget-v1"
+const Rebuild = "retarget-v2"
 
 // Version identifies the translation, environment and program both. A proof
 // or a refusal belongs to it.
