@@ -1289,6 +1289,7 @@ type RunningAttempt struct {
 	CanMove  string            `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
 	StaysWhy string            `json:",omitempty"` // why CanMove is ""
 	StopTo   string            `json:",omitempty"` // machine a stop in progress is carrying it to
+	CutOff   bool              `json:",omitempty"` // it came here because its machine went silent
 }
 
 const (
@@ -1424,6 +1425,7 @@ type JobView struct {
 	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
+	CutOff  bool   `json:",omitempty"` // it ran until its machine went silent: its room elsewhere is due now
 }
 
 // Resumes reports whether v could go on from its save on machines of kind k.

@@ -77,10 +77,21 @@ func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {
 	}
 	e.clock.Advance(awayAfter)
 	e.tick()
+	if !e.q.jobs[id].CutOff {
+		t.Fatal("not marked as cut off")
+	}
 	e.tick()
 	d := next()
 	if d == nil || d.Ref.Attempt != 2 {
 		t.Fatalf("not begun elsewhere: %+v", d)
+	}
+	on := e.q.attempts[store.AttemptID(d.Ref)].Machine
+	e.checkin(on, "s1", running(d.Ref))
+	if e.q.jobs[id].CutOff {
+		t.Fatal("still marked once it runs again")
+	}
+	if !e.q.attempts[store.AttemptID(d.Ref)].CutOff {
+		t.Fatal("the machine no longer knows why it has the job")
 	}
 	if err := e.q.AppendLogs(e.ctx, line); code(err) != code(contract.ErrStale) {
 		t.Fatalf("late output: %v", err)
