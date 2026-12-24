@@ -2013,6 +2013,12 @@ type Previewer interface {
 	PreviewReplicas(s Snapshot, count int) []ReplicaQuote
 }
 
+// IdleReleaser is a planner that can say which idle engines should make way
+// for a waiting job, and names none once current is false.
+type IdleReleaser interface {
+	IdleRelease(s Snapshot, idle []IdleEngine, current func() bool) IdleRelease
+}
+
 // Delivery tests planned starts and builds, in grant order, against the
 // check-in that would deliver them, and charges those that still fit.
 type Delivery interface {

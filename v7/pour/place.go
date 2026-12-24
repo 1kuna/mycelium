@@ -33,7 +33,7 @@ type claim struct {
 // clearing some, else by gathering it.
 func (p *pass) place(j *job) {
 	v := j.v
-	j.placed = true
+	j.placed, j.hope = true, contract.Unknown
 	switch {
 	case v.Reason != nil:
 		p.out.Reasons[v.ID] = *v.Reason
@@ -62,14 +62,13 @@ func (p *pass) place(j *job) {
 	if s, ok := p.stuck[shape]; ok {
 		p.out.Reasons[v.ID], j.aim = s.why, s.j.aim
 		p.prepareToo(j, s.j)
-		if j.hope = contract.Unknown; s.r != nil {
+		if s.r != nil {
 			j.hope = s.opens.Sub(p.now) + s.r.m.queued[s.r.width > 0] + s.r.ready + s.r.run
 			s.r.queue()
 		}
 		return
 	}
 	routes := slices.DeleteFunc(p.roomy(j), worse)
-	j.hope = contract.Unknown
 	best := p.best(routes, nil)
 	// Work that outranks everything also asks what it would get by making
 	// room, and takes that when it is clearly sooner.
@@ -1015,7 +1014,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		best.due = best.at
 		p.claim(best)
 	}
-	return p.reason(contract.ReasonWaitingForRoom, m.v.ID, &at, p.lacks(best.r)), best
+	return p.reason(contract.ReasonWaitingForRoom, m.v.ID, &at, p.lacks(best.r)+p.frees(best, routes)), best
 }
 
 // gathers says whether j was gathering room for r's form there last time.

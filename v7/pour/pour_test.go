@@ -3086,3 +3086,110 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 		})
 	}
 }
+
+// One card is taken for hours by work nobody can time and the other by an idle
+// chat model that has it to itself, so a small job waits for nothing but the
+// model. The queue names it at the first ask, and only if the job would start
+// and gains more than loading the model again takes.
+func TestAnIdleModelMakesWay(t *testing.T) {
+	t.Parallel()
+	const reload = 1235 * 1000
+	for _, c := range []struct {
+		name    string
+		ram     uint64
+		offered bool
+		reload  int64
+		want    string
+	}{
+		{"it fits the model's card", 10, true, reload, "chat"},
+		{"the model is in use", 10, false, reload, ""},
+		{"loading it again takes longer than the wait", 10, true, 100 * 3600 * 1000, ""},
+		{"RAM would still be short", 60, true, reload, ""},
+	} {
+		w := newWorld(box("b", 16, 62, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32)))
+		long := onGPU(work("long", 40*time.Hour, 1, 4, "linux"), "xpu", 20)
+		w.submit(long)
+		w.step(t, 5*time.Second)
+		chat := onGPU(work("chat", 1000*time.Hour, 1, 7, "linux"), "xpu", 25)
+		chat.v.Class, chat.v.Preemptible, chat.v.Replica, chat.v.ReplicaDrain, chat.v.Group = "interactive", true, true, 30*time.Minute, "chats"
+		chat.v.Variants[0].Exclusive, chat.v.Variants[0].FirstRunHost, chat.v.Variants[0].FirstRunDevice = true, 7*gb, 29*gb
+		w.submit(chat)
+		w.step(t, 5*time.Second)
+		if long.on == nil || chat.on == nil || !chat.on.Whole {
+			t.Fatalf("%s: they don't hold the cards: %+v, %+v", c.name, long.on, chat.on)
+		}
+		w.now = w.now.Add(4 * time.Hour)
+		small := onGPU(work("small", 20*time.Minute, 2, c.ram, "linux"), "xpu", 12)
+		small.v.Variants[0].FirstRunHost, small.v.Variants[0].FirstRunDevice = c.ram*gb, 12*gb
+		w.submit(small)
+		why := w.step(t, 5*time.Second).Reasons["small"]
+		var idle []contract.IdleEngine
+		if c.offered {
+			idle = append(idle, contract.IdleEngine{AttemptRef: chat.on.Ref, ReloadMS: c.reload})
+		}
+		got := New().(contract.IdleReleaser).IdleRelease(w.snapshot(), idle, func() bool { return true })
+		if c.want == "" {
+			if got.Head != "" || len(got.Engines) > 0 {
+				t.Errorf("%s: %+v", c.name, got)
+			}
+			continue
+		}
+		if want := (contract.IdleRelease{Head: "small", Engines: []contract.AttemptRef{chat.on.Ref}, DeviceOnly: true}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %+v, want %+v; it waits because %+v", c.name, got, want, why)
+		}
+		if d := why.Detail; !strings.Contains(d, "xpu:0 is expected first, after long") || !strings.Contains(d, "xpu:1 sooner if the model chat is idle") {
+			t.Errorf("%s: the reason is %q", c.name, d)
+		}
+		chat.on, chat.ended = nil, true
+		if w.step(t, 5*time.Second); small.on == nil || !slices.Equal(small.on.Devices, []string{"xpu:1"}) {
+			t.Errorf("%s: the model left, and the job runs as %+v", c.name, small.on)
+		}
+	}
+}
+
+// Whatever else runs, an idle engine is named just when a job would start once
+// it had left, and would otherwise wait longer than loading it takes.
+func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
+	t.Parallel()
+	named, kept := 0, 0
+	for seed := range uint64(150) {
+		r := rand.New(rand.NewPCG(seed, 51))
+		w := randomWorld(r)
+		engine := randomJob(r, "engine")
+		engine.v.Class, engine.v.Preemptible, engine.v.Replica, engine.v.ReplicaDrain, engine.run = "interactive", true, true, time.Minute, []time.Duration{1000 * time.Hour}
+		engine.v.Variants, engine.v.WallTime = engine.v.Variants[:1], 0
+		w.submit(engine)
+		for step := range 30 {
+			if step%3 == 0 {
+				w.submit(randomJob(r, fmt.Sprintf("j%02d", step)))
+			}
+			if on := engine.on; on != nil && !on.Stopping {
+				s := w.snapshot()
+				with := New().Plan(s)
+				got := New().(contract.IdleReleaser).IdleRelease(s, []contract.IdleEngine{{AttemptRef: on.Ref, ReloadMS: 1000}}, func() bool { return true })
+				engine.on, engine.ended = nil, true
+				alone := New().Plan(w.snapshot())
+				engine.on, engine.ended = on, false
+				starts := func(pl contract.Plan, id string) bool {
+					return slices.ContainsFunc(pl.Starts, func(s contract.Start) bool { return s.Job == id })
+				}
+				if got.Head != "" {
+					if named++; !starts(alone, got.Head) || starts(with, got.Head) {
+						t.Fatalf("seed %d, step %d: %+v, but without the engine it starts: %t, with it: %t", seed, step, got, starts(alone, got.Head), starts(with, got.Head))
+					}
+				} else {
+					kept++
+					for _, st := range alone.Starts {
+						if why := with.Reasons[st.Job]; !starts(with, st.Job) && !w.jobs[st.Job].v.Spare && why.Code == contract.ReasonWaitingForRoom && why.By == nil {
+							t.Fatalf("seed %d, step %d: %s would start without the engine, which isn't named: %+v", seed, step, st.Job, why)
+						}
+					}
+				}
+			}
+			w.step(t, 30*time.Second)
+		}
+	}
+	if named < 50 || kept < 50 {
+		t.Fatalf("an engine was named %d times and kept %d times", named, kept)
+	}
+}
