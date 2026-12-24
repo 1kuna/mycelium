@@ -1,51 +1,11 @@
-# Mycelium v7: the rewrite blueprint
+# Mycelium v7: architecture and contracts
 
-**Agent blueprint, 2026-12-08. Not a ruling.** It turns the maintainer's
-direction of 2026-12-08 into pieces that 6 to 8 writers build from scratch in
-parallel, followed by one integration pass:
-
-> "say the functionality and have the agents write each piece from scratch,
-> then we do a final pass to get tests working and all the code pieces
-> fitting together rather than us undoing all the slop we currently have."
-
-> "the thing i care about most is that we don't have work get stuck and that
-> we take the most advantage of our system resources as intelligently as
-> possible ... can get better over time by learning what works best for our
-> specific mycelium network."
-
-[The design](../design-proposal.md) stays the product spec, and
-[DECISIONS](../DECISIONS.md) stays the rulings. This page says what v7 keeps
-from them, what it must not break, and how the pieces fit. The shared Go
-contract is [`v7/contract`](../../v7/contract): every piece compiles against
-it and nothing else from another piece.
-
-Writers: read this page, the contract, and the sources named in your piece.
-The [r6.77 source](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/internal/) is available in Git history.
-
-## 0. Rules for every writer
-
-- **Write the piece from scratch** in its own package under `v7/`. Facts are
-  stored; everything else is computed when asked. No shadow paths, no
-  fallbacks, no compatibility layers for r6.77 internals. When something
-  doesn't fit, the scenario was seen wrong: say so in your handoff rather
-  than adding an exception.
-- **Stay inside the budget.** A piece that passes its line budget by a
-  quarter stops and reports what forced it. Lines are production Go lines
-  counted by `wc -l` (comments included). Tests may be at most 70% of the
-  production budget, and are scenarios, table tests of pure functions,
-  security invariants or incident tests.
-- **Change the contract only through the integration owner.** If you need a
-  type, field or method that isn't there, finish everything else against the
-  contract as it is and list the change in your handoff, with the reason.
-  Small additive fields are accepted at integration; renames are not.
-- **Fake everything you don't own.** Every interface in the contract is small
-  enough to fake in a test file. Don't wait for another piece.
-- **Laptop first.** Every piece builds and tests on macOS and Linux with no
-  GPU (`go test ./v7/...`). Platform code sits behind build tags with a
-  laptop-testable core.
-- **Public repo.** No host names, addresses, project or consumer names,
-  private paths or secrets in code, tests, comments or commit messages.
-  Machines are named by role.
+An agent's design, 2026-12-08, not a ruling. The v7 rewrite was built from it.
+[The design](../design-proposal.md) is the product spec, and
+[DECISIONS](../DECISIONS.md) holds the rulings. This page says what v7 must not
+break and how its parts fit. The shared Go contract is
+[`v7/contract`](../../v7/contract). Sections 5 to 9 record how the rewrite was
+divided, tested and switched over.
 
 ## 1. Hard constraints
 
