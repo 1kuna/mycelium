@@ -34,7 +34,10 @@ const Command = "follow-run"
 
 // hello opens each of the two connections to a guest: one on which the guest
 // asks for files, and one for the job itself.
-type hello struct{ Files bool }
+type hello struct {
+	Files bool
+	Look  bool // it asks only what programs find the processor can do
+}
 
 type begin struct {
 	Child  body.Child
@@ -54,6 +57,8 @@ type begin struct {
 type order struct {
 	Signal int
 	Freeze bool
+	Copy   bool  // stand still with what you are on the disk
+	Go     bool  // and run on
 	Now    int64 // the time, after a pause
 }
 
@@ -63,12 +68,15 @@ type said struct {
 	Use    *use
 	Up     bool   // the job runs, or runs again
 	Stays  string // why it could not be put away
+	Held   bool   // it stands still, and its disk has a copy of it
+	NoCopy string // why there is none
 	End    *body.Ending
 	Notes  []byte // the progress file
 	Opened []string
 	OOM    bool
-	Free   []span // of the disk of a job that was put away
-	Limit  bool   // it was the job's own that it ran into
+	Free   []span   // of the disk of a job that was put away or copied
+	Limit  bool     // it was the job's own that it ran into
+	Can    []string // features, before the job runs
 }
 
 // files answers a guest from the shelf.
@@ -84,6 +92,22 @@ func (f *files) List(p string, l *body.Listing) error {
 		*l = *got
 	}
 	return err
+}
+
+// Again is List as it is now.
+func (f *files) Again(p string, l *body.Listing) error {
+	got, err := f.s.again(p)
+	if err == nil {
+		*l = *got
+	}
+	return err
+}
+
+// Listens reports whether a program on the donor listens on a port.
+func (f *files) Listens(port string, there *bool) error {
+	ctx, cancel := context.WithTimeout(f.s.ctx, 5*time.Second)
+	defer cancel()
+	return f.s.d.call(ctx, routeListens, port, there)
 }
 
 func (f *files) Place(q [2]string, name *string) (err error) {
@@ -165,9 +189,12 @@ type keeper struct {
 	last  use
 	send  func(order) // to the job, nil until it runs
 	early []order
-	asked *order           // the last stop passed on
-	pause func(bool) error // holds the job still
-	yield func(bool) error // lets the owner's programs go first
+	asked *order // the last stop passed on
+	// leaving is set once it is asked to end or to be put away.
+	leaving bool
+	pause   func(bool) error // holds the job still
+	yield   func(bool) error // lets the owner's programs go first
+	out     outputs
 }
 
 func (k *keeper) tell(change func(*use)) {
@@ -191,6 +218,11 @@ func (k *keeper) order(o order) {
 	}
 }
 
+// note says something of its own among what the job prints.
+func (k *keeper) note(what ...any) {
+	_ = k.out.write(noted, []byte("myce: "+fmt.Sprintln(what...)))
+}
+
 // Main runs one job in a guest of its own and ends as the job ended.
 func Main(args []string) int {
 	if len(args) != 2 {
@@ -208,9 +240,13 @@ func Main(args []string) int {
 	}
 	_ = os.Remove(args[0])
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
+	if k.out.sent = k.p.LogAt; k.p.Save != "" {
+		beside := filepath.Dir(k.p.Save)
+		k.out.log, k.out.own = filepath.Join(beside, contract.LogSentFile), filepath.Join(beside, contract.LogApartFile)
+	}
 	go k.hear(sig)
 	go k.pauses()
-	thaw := ""
+	var thaw []string
 	if k.p.Save != "" {
 		if thaw, _, err = savedProgram(k.p.Save); err != nil {
 			return k.fail(err)
@@ -218,15 +254,18 @@ func Main(args []string) int {
 	}
 	code, up, err := k.run(thaw)
 	// Anything else that kept it from waking may be over the next time.
-	if bad := new(badSave); thaw != "" && !up && errors.As(err, bad) {
+	if bad := new(badSave); thaw != nil && !up && errors.As(err, bad) {
 		k.mu.Lock()
 		asked := k.asked
 		k.mu.Unlock()
 		if asked != nil { // the guest that got it is gone
 			k.leave(*asked)
 		}
-		fmt.Fprintf(os.Stderr, "myce: its save can't be used (%v), so it starts again\n", err)
-		code, _, err = k.run("")
+		k.note("its save can't be used, so it starts again:", err)
+		if err := k.out.anew(); err != nil {
+			return k.fail(err)
+		}
+		code, _, err = k.run(nil)
 	}
 	if err != nil {
 		return k.fail(err)
@@ -241,7 +280,7 @@ func (k *keeper) fail(err error) int {
 		c = &known.Cause
 	}
 	k.tell(func(u *use) { u.Cause = c })
-	fmt.Fprintln(os.Stderr, "myce:", err)
+	k.note(err)
 	return 125
 }
 
@@ -257,6 +296,7 @@ func (k *keeper) hear(sig chan os.Signal) {
 		}
 		k.mu.Lock()
 		running := k.send != nil
+		k.leaving = true
 		k.mu.Unlock()
 		if running {
 			k.order(o)
@@ -271,7 +311,7 @@ func (k *keeper) hear(sig chan os.Signal) {
 func (k *keeper) leave(o order) {
 	_ = os.Remove(k.p.Disk)
 	if o.Freeze {
-		k.tell(func(u *use) { u.Over = true })
+		k.tell(func(u *use) { u.Over, u.Away = true, true })
 		os.Exit(Moved)
 	}
 	os.Exit(128 + o.Signal)
@@ -294,12 +334,12 @@ func (k *keeper) pauses() {
 		if _, err := os.Stat(k.use + yieldWanted); yield != nil && (err == nil) != low {
 			low = !low
 			if err := yield(low); err != nil {
-				fmt.Fprintln(os.Stderr, "myce: priority:", err)
+				k.note("priority:", err)
 			}
 		}
 		if want := err == nil; pause != nil && want != on {
 			if err := pause(want); err != nil {
-				fmt.Fprintln(os.Stderr, "myce: pause:", err)
+				k.note("pause:", err)
 				continue
 			}
 			if on = want; on {
@@ -314,14 +354,24 @@ func (k *keeper) pauses() {
 
 // wake makes the disk of a job that was put away, and has it see its folders
 // where they were.
-func wake(p *Plan, thaw string) error {
-	f, err := os.Open(thaw)
+func wake(p *Plan, thaw []string) error {
+	disk, err := os.OpenFile(p.Disk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	was, err := unpack(f, p.Disk)
-	switch {
+	defer disk.Close()
+	var was saved
+	for _, part := range thaw {
+		f, err := os.Open(part)
+		if err == nil {
+			was, err = unpack(f, disk)
+			f.Close()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	switch err := disk.Close(); {
 	case err != nil:
 		return err
 	case was.Donor != p.Donor.Machine:
@@ -338,11 +388,11 @@ func wake(p *Plan, thaw string) error {
 }
 
 // run is one life of the guest. up says whether the job got to run in it.
-func (k *keeper) run(thaw string) (code int, up bool, err error) {
+func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	p := k.p
 	_ = os.Remove(p.Disk)
 	defer os.Remove(p.Disk)
-	if thaw != "" {
+	if thaw != nil {
 		err = wake(&p, thaw)
 	} else {
 		err = clone(filepath.Join(p.Dir, blank), p.Disk)
@@ -367,7 +417,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	if p.Limit != 0 {
 		memory = min(p.Limit+1<<30, total*7/8) // the guest's own needs come on top
 	}
-	q := begin{Limit: p.Limit, Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes, Bare: runtime.GOOS == "linux", Save: p.Save != "", Thaw: thaw != "",
+	q := begin{Limit: p.Limit, Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes, Bare: runtime.GOOS == "linux", Save: p.Save != "", Thaw: thaw != nil,
 		Child: body.Child{Net: p.Network, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: p.About.Umask,
 			UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Host: p.About.Host}}
 	for name, v := range p.Env {
@@ -393,16 +443,37 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	if q.Bare {
 		shares = nil
 	}
-	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network})
-	if err != nil {
-		return 0, false, err
-	}
-	defer g.Close()
 	disk, err := os.Open(p.Disk)
 	if err != nil {
 		return 0, false, err
 	}
 	defer disk.Close()
+	about := saved{Donor: p.Donor.Machine, UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Host: p.About.Host, Notes: p.Notes}
+	for _, f := range p.Folders {
+		about.Seen = append(about.Seen, f.Seen)
+	}
+	cs := &copies{k: k, at: p.Disk + ".copy", about: about}
+	if thaw != nil && cs.since(disk) != nil {
+		cs.last = nil // the next save is a whole one
+	}
+	if p.Copies {
+		if err := k.out.hold(p.Disk + ".out"); err != nil {
+			return 0, false, err
+		}
+		defer func() { err = errors.Join(err, k.out.all()) }()
+	}
+	if thaw != nil {
+		if err := k.out.catchUp(p.Save); err != nil {
+			return 0, false, err
+		}
+	}
+	over := make(chan struct{})
+	defer close(over)
+	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network})
+	if err != nil {
+		return 0, false, err
+	}
+	defer g.Close()
 	defer giveBack(Open(p.Donor), p.Loans)
 	_ = os.Remove(p.Disk) // it is open where it is needed; its room is free again when that ends
 	k.mu.Lock()
@@ -426,6 +497,11 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		}
 	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
+	for _, r := range p.Roots { // without it the job would find another program or none
+		if l, err := shelf.list(r); err != nil || l.Err != 0 || l.Broken() != "" {
+			return 0, false, cause("donor_lost", "its environment isn't there")
+		}
+	}
 	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}, len(shares) - 1}); err != nil {
 		return 0, false, err
 	}
@@ -457,14 +533,15 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 			return 0, up, err
 		}
 		switch {
+		case m.Can != nil:
+			cs.about.Needs = append(m.Can, filesOf(p.Donor))
 		case m.Up:
 			up = true
-		case m.Out != nil:
-			w := os.Stdout
-			if m.Out.FD == 2 {
-				w = os.Stderr
+			if p.Copies {
+				go cs.ask(over)
 			}
-			if _, err := w.Write(m.Out.Data); err != nil {
+		case m.Out != nil:
+			if err := k.out.write(int(m.Out.FD), m.Out.Data); err != nil {
 				return 0, up, fmt.Errorf("its output: %w", err)
 			}
 		case m.Use != nil:
@@ -477,28 +554,30 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 			if err := os.WriteFile(filepath.Join(p.Save, contract.CheckpointRefused), []byte(m.Stays), 0o600); err != nil {
 				return 0, up, err
 			}
+		case m.Held || m.NoCopy != "":
+			cs.held(disk, m, func() { k.order(order{Go: true}) })
 		case m.End != nil && m.End.Closed:
 			return 0, up, cause(contract.CauseGuestUnsuited, m.End.Why)
 		case m.End != nil && m.End.Why != "":
 			err := errors.New(m.End.Why)
 			if cerr := context.Cause(ctx); cerr != nil {
 				err = cerr
-			} else if thaw != "" && !up {
+			} else if thaw != nil && !up {
 				err = badSave{err}
 			}
 			return 0, up, err
 		case m.End != nil && m.End.Frozen != nil:
-			asked := time.Now()
+			cs.wait()
+			cs.asked = time.Now()
 			g.Close()
 			g.Wait()
-			about := saved{Donor: p.Donor.Machine, UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Host: p.About.Host, Notes: p.Notes}
-			for _, f := range p.Folders {
-				about.Seen = append(about.Seen, f.Seen)
-			}
-			if err := keep(p.Save, disk, about, m.Free, asked); err != nil {
+			if err := disk.Sync(); err != nil {
 				return 0, up, err
 			}
-			k.tell(func(u *use) { u.Over = true })
+			if err := cs.write(disk, m.Free, k.out.at()); err != nil {
+				return 0, up, err
+			}
+			k.tell(func(u *use) { u.Over, u.Away = true, true })
 			return Moved, up, nil
 		case m.End != nil:
 			k.ended(shelf, d, m)

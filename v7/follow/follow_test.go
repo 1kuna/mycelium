@@ -22,6 +22,7 @@ import (
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 )
 
 func write(t *testing.T, p, s string) {
@@ -183,6 +184,35 @@ func TestASilentConnectionIsGivenUp(t *testing.T) {
 	}
 }
 
+// Project wheels are kept from jobs, but one that borrowed an environment made
+// of them sees that one, on the same way as on the machine itself.
+func TestABorrowedProjectEnvironmentIsSeen(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	all := env.ProjectWheelCache(root+"/tree") + "/envs-v2"
+	write(t, all+"/mine/venv/bin/python", "python")
+	write(t, all+"/theirs/venv/bin/python", "python")
+	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/tree"}, Tree: root + "/tree"})
+	for _, roots := range [][]string{nil, {all + "/mine"}} {
+		s := newShelf(t.Context(), d, Plan{Cache: t.TempDir(), Roots: roots})
+		at := root + "/tree"
+		for _, name := range strings.Split(strings.TrimPrefix(all+"/mine/venv/bin/python", at+"/"), "/") {
+			l, err := s.list(at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if there := l.Ents[name] != nil; there != (roots != nil) || l.Ents["theirs"] != nil || slices.Contains(l.Closed, "theirs") {
+				t.Fatalf("borrowed %v: %s has %v, closed %v, error %d", roots, at, l.Ents, l.Closed, l.Err)
+			} else if !there {
+				break
+			}
+			at += "/" + name
+		}
+	}
+}
+
 func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
@@ -220,9 +250,11 @@ func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 	if m := (&body.Meta{Mode: 0o100600}); (&donor{}).readable("/etc/closed", m) {
 		t.Error("a system file its owner closed was lent")
 	}
-	if err := d.call(ctx, routeList, root, &l); err != nil || !slices.Contains(l.Closed, "private") {
+	l = body.Listing{}
+	if err := d.call(ctx, routeList, root+"/private", &l); err != nil || l.Ents["key"] == nil || !l.Ents["key"].Kept || l.Still {
 		t.Errorf("nobody is told that something is kept back: %+v, %v", l, err)
 	}
+	l = body.Listing{}
 	if err := d.call(ctx, routeList, root+"/open/bin", &l); err != nil || !slices.Contains(l.Closed, "docker") {
 		t.Errorf("docker looks usable: %+v, %v", l, err)
 	}
@@ -240,7 +272,7 @@ func TestTranslate(t *testing.T) {
 	base := map[string]string{"PATH": "/usr/bin", "HOME": "/home/me", "LANG": "C.UTF-8"}
 	d := contract.AttemptDirs{Tmp: "/a/tmp"}
 	got := translate(map[string]string{"PATH": "/mac/bin", "HOME": "/Users/me", "MINE": "1"}, base, d)
-	if got["PATH"] != "/usr/bin" || got["HOME"] != "/a/tmp" || got["MINE"] != "1" || got["LANG"] != "C.UTF-8" {
+	if got["PATH"] != "/usr/bin" || got["HOME"] != "/home/me" || got["MINE"] != "1" || got["LANG"] != "C.UTF-8" {
 		t.Errorf("%v", got)
 	}
 	if got := translate(map[string]string{"PATH": "/env/bin:/usr/bin"}, base, d); got["PATH"] != "/env/bin:/usr/bin" {
@@ -542,5 +574,21 @@ func TestCleaningWithoutTheListRemovesNothing(t *testing.T) {
 	}
 	if es := Shelf(cache).Entries(); len(es) != 0 {
 		t.Errorf("a file that a running job has open may be removed: %+v", es)
+	}
+}
+
+// A program that was put away has its donor's files open, so another donor's
+// guests can't wake it, and the queue has to know that before it sends it there.
+func TestAPutAwayJobStaysWithItsDonor(t *testing.T) {
+	at := func(donor string) contract.ExecutionLane {
+		l := &Lane{donor: &Donor{Body: contract.Body{Machine: donor}}, can: []string{"aes"}}
+		return contract.ExecutionLane{Sandbox: []string{contract.SandboxMoves}, Features: l.features()}
+	}
+	needs := at("a").Features
+	if why := at("a").CantWake(needs); why != "" {
+		t.Error("with the same donor:", why)
+	}
+	if at("b").CantWake(needs) == "" {
+		t.Error("another donor's guest was offered it")
 	}
 }

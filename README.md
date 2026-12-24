@@ -172,3 +172,7 @@ lists supported scope and deferred work.
 ## License
 
 Mycelium is available under the [MIT License](LICENSE).
+Three build files are the exception: `deploy/guest-freezer-track.c`,
+`deploy/guest-freezer.sh` and `deploy/guest-kernel.patch` change CRIU and Linux and
+are under [GPL-2.0](deploy/GPL-2.0.txt). They aren't linked into Mycelium.
+See [their source and build steps](deploy/README.md#gpl-files).

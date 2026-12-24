@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"io"
@@ -36,6 +37,7 @@ type Lane struct {
 	State   string // what guests start from
 	Cache   string // the donor's files
 	Exe     string
+	Moves   bool // NodeConfig.MovesJobs
 	Call    func(ctx context.Context, method, path string, in, out any) error
 
 	mu      sync.Mutex
@@ -44,6 +46,8 @@ type Lane struct {
 	why     string          // why there is no donor
 	held    map[string]held // environments held for jobs here, by key
 	signals chan contract.HostSignal
+	can     []string // what programs in guests here find the processor can do
+	canOf   string   // the kernel and program that said so
 }
 
 // held is an environment that its machine keeps for jobs here. A return that
@@ -136,6 +140,9 @@ func (l *Lane) look(ctx context.Context) bool {
 		if a, err = d.about(ctx, env.ToolCheck{}); err == nil {
 			err = l.bring(d, a)
 		}
+		if err == nil {
+			err = l.measure(d, a)
+		}
 		if err != nil {
 			d = nil
 		}
@@ -179,6 +186,51 @@ func (l *Lane) bring(d *Donor, a about) error {
 	return nil
 }
 
+// measure asks a guest what this processor can do. Only a machine with all that
+// a program may have found where it ran can wake that program.
+func (l *Lane) measure(d *Donor, a about) error {
+	of := a.Kernel + a.Program
+	l.mu.Lock()
+	known := l.canOf == of
+	l.mu.Unlock()
+	if !l.Moves || a.Freezer == "" || known {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	done, err := turn(ctx, l.State)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if err := guestProgram(ctx, d, l.State, a.Program); err != nil {
+		return err
+	}
+	program, err := os.ReadFile(programPath(l.State, a.Program))
+	if err != nil {
+		return err
+	}
+	g, err := body.Boot(l.State, program, body.Machine{CPUs: 1, Memory: 1 << 29})
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	c, err := dial(g, hello{Look: true})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	defer context.AfterFunc(ctx, func() { c.Close() })()
+	var m said
+	if err := gob.NewDecoder(c).Decode(&m); err != nil || m.Can == nil {
+		return errors.Join(errors.New("a guest can't say what this processor can do"), err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.can, l.canOf = m.Can, of
+	return nil
+}
+
 // Own makes this machine its own donor, so that its jobs can run in guests
 // that see its files, and those of its jobs that left can come back.
 func (l *Lane) Own(ctx context.Context, b contract.Body) error {
@@ -188,6 +240,9 @@ func (l *Lane) Own(ctx context.Context, b contract.Body) error {
 	b.URL = net.JoinHostPort("127.0.0.1", strconv.Itoa(b.Port))
 	d := Open(b)
 	a, err := d.about(ctx, env.ToolCheck{})
+	if err == nil {
+		err = l.measure(d, a)
+	}
 	if err == nil {
 		l.mu.Lock()
 		l.donor, l.about = d, a
@@ -202,6 +257,20 @@ func (l *Lane) now() (*Donor, about) {
 	defer l.mu.Unlock()
 	return l.donor, l.about
 }
+
+// features is what programs in guests here find that others may lack.
+func (l *Lane) features() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.donor == nil {
+		return l.can
+	}
+	return append(slices.Clone(l.can), filesOf(l.donor.Body))
+}
+
+// filesOf names a donor's files among those features: a program that was put
+// away has them open, so it only goes on where they come from the same machine.
+func filesOf(donor contract.Body) string { return "the files of " + donor.Machine }
 
 // Lanes are the systems a machine offers beside its own.
 type Lanes []*Lane
@@ -226,7 +295,6 @@ const guestRAM = 512 << 20
 type Prober struct {
 	contract.Prober
 	Lanes  Lanes
-	Moves  bool // NodeConfig.MovesJobs
 	native env.ToolProbe
 	once   sync.Once
 	out    chan contract.HostSignal
@@ -272,6 +340,7 @@ func (p *Mover) Inventory(ctx context.Context) (contract.Inventory, error) {
 	inv, err := p.Prober.Inventory(ctx)
 	if d, _ := p.Lane.now(); err == nil && d != nil {
 		inv.Sandbox = append(slices.Clone(inv.Sandbox), contract.SandboxMoves)
+		inv.Features = p.Lane.features()
 	}
 	return inv, err
 }
@@ -285,10 +354,10 @@ func (p *Prober) Inventory(ctx context.Context) (contract.Inventory, error) {
 	for _, l := range p.Lanes {
 		if d, a := l.now(); d != nil {
 			sandbox := []string{contract.SandboxGuest}
-			if p.Moves && a.Freezer != "" {
+			if l.Moves && a.Freezer != "" {
 				sandbox = append(sandbox, contract.SandboxMoves)
 			}
-			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, GuestRAM: guestRAM, Sandbox: sandbox,
+			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, GuestRAM: guestRAM, Sandbox: sandbox, Features: l.features(),
 				Kind: contract.MachineKind{OS: "linux", Arch: l.Arch, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}})
 		}
 	}
@@ -334,6 +403,9 @@ type Environments struct {
 }
 
 func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if goruntime.GOOS == "linux" && !r.Lent {
+		return e.Cache.Prepare(ctx, r) // for a job that runs on this machine itself
+	}
 	l := e.Lanes.of(r.Target)
 	if l == nil && r.Recipe.Target != nil {
 		l = e.Lanes.of(*r.Recipe.Target)
@@ -404,7 +476,8 @@ func (e *Environments) Release(keys ...string) {
 // Runner runs the lane's jobs, each as one local process that keeps a guest.
 type Runner struct {
 	*runtime.Runner
-	Lanes Lanes
+	Lanes  Lanes
+	Copies bool // NodeConfig.CopiesJobs
 }
 
 // beside is a file of an attempt that its job can't see and that goes with it.
@@ -413,7 +486,7 @@ func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	native := goruntime.GOOS == "linux"
-	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices) != 0) {
+	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices)+len(s.ImageCopies) != 0 || s.EnvOverlay != nil) {
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
@@ -433,7 +506,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		p.Known = beside(s.Dirs, "known")
 	}
 	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
-		p.Save = s.Save
+		p.Save, p.Copies, p.LogAt = s.Save, r.Copies && s.Save != "", s.LogAt
 	}
 	l.holds(func(all map[string]held) {
 		for k, b := range all {
@@ -525,9 +598,6 @@ func (r *Runner) keep(ctx context.Context, s contract.ProcessSpec, p Plan, exe s
 	s.Command = []string{exe, Command, plan, beside(s.Dirs, "use")}
 	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
-	if goruntime.GOOS == "linux" {
-		s.Env["TMPDIR"] = "/tmp" // a socket's name has to be short
-	}
 	s.Workdir, s.ReadOnly, s.EnvOverlay, s.SidecarOverlays, s.ImageCopies = s.Dirs.Root, nil, nil, nil, nil
 	proc, err := r.Runner.Start(ctx, s)
 	if err != nil {
@@ -570,9 +640,6 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 			out[k] = v
 		}
 	}
-	if job["HOME"] == os.Getenv("HOME") {
-		out["HOME"] = d.Tmp
-	}
 	if job["TMPDIR"] != "" {
 		out["TMPDIR"] = job["TMPDIR"]
 	}
@@ -588,6 +655,7 @@ type use struct {
 	OOM   bool
 	Limit bool // what it ran out of was its own limit
 	Moves bool // it can be put away whole and carry on elsewhere
+	Away  bool // and that is how this ended
 	Late  late // what it had to wait for
 	Cause *contract.Cause
 	// Over says that the job ended as this process did and that everything it
@@ -624,6 +692,7 @@ func follow(p contract.Process, file string) contract.Process {
 			if !u.Over && e.Cause == nil {
 				e.Cause = &contract.Cause{Operation: "follow", Class: "host", Code: "guest_failed", Reason: "nothing says how its guest ended"}
 			}
+			e.PutAway = u.Over && u.Away
 			if u.OOM {
 				e.OOM, e.MemoryLimitHit, e.RAMPeak = true, u.Limit, max(e.RAMPeak, u.RAM)
 			}

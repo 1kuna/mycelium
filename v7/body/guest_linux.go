@@ -20,7 +20,7 @@ import (
 func Guests() bool { return true }
 
 type vm struct {
-	dir  string
+	at   *os.File // its folder
 	c    *exec.Cmd
 	over chan bool
 	stop sync.Once
@@ -30,11 +30,20 @@ func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, erro
 	if len(m.Shares) != 0 || m.Network {
 		return nil, errors.New("guest: this machine can't share folders or its network with one")
 	}
-	dir, err := os.MkdirTemp("", "g") // short: a socket's name has to be
+	// Its folder is beside its disk, so that it goes with the job's own even if
+	// this process is killed.
+	dir := filepath.Join(filepath.Dir(kernel), "look")
+	if m.Disk != "" {
+		dir = m.Disk + ".vm"
+	}
+	if err := errors.Join(os.RemoveAll(dir), os.Mkdir(dir, 0o700)); err != nil {
+		return nil, err
+	}
+	at, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	g := &vm{dir: dir, over: make(chan bool)}
+	g := &vm{at: at, over: make(chan bool)}
 	type obj = map[string]any
 	drives := []obj{}
 	if m.Disk != "" {
@@ -44,7 +53,7 @@ func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, erro
 		"boot-source":    obj{"kernel_image_path": kernel, "initrd_path": initrd, "boot_args": "reboot=k console=ttyS0 rdinit=/init quiet panic=1 " + options},
 		"drives":         drives,
 		"machine-config": obj{"vcpu_count": min(m.CPUs, 32), "mem_size_mib": m.Memory >> 21 << 1}, // it takes at most 32, and even numbers of MiB
-		"vsock":          obj{"guest_cid": 3, "uds_path": filepath.Join(dir, "v")},
+		"vsock":          obj{"guest_cid": 3, "uds_path": "v"},
 	})
 	if err == nil {
 		err = os.WriteFile(filepath.Join(dir, "vm.json"), b, 0o600)
@@ -52,16 +61,19 @@ func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, erro
 	if err == nil {
 		// A stop is for the job, not for the machine under it.
 		g.c = exec.Command("/bin/sh", "-c", `trap "" TERM INT HUP; exec "$0" --no-api --config-file "$1" --level Error`, filepath.Join(filepath.Dir(kernel), Firecracker), filepath.Join(dir, "vm.json"))
+		g.c.Dir = dir
 		g.c.Stdout, g.c.Stderr = console, console
 		g.c.SysProcAttr = &unix.SysProcAttr{Pdeathsig: unix.SIGKILL}
 		err = g.c.Start()
 	}
 	if err != nil {
+		at.Close()
 		os.RemoveAll(dir)
 		return nil, err
 	}
 	go func() {
 		_ = g.c.Wait()
+		at.Close()
 		os.RemoveAll(dir)
 		close(g.over)
 	}()
@@ -69,7 +81,7 @@ func startGuest(kernel, initrd string, m Machine, console *os.File) (guest, erro
 }
 
 func (g *vm) dial(port uint32) (*os.File, error) {
-	c, err := net.DialTimeout("unix", filepath.Join(g.dir, "v"), time.Second)
+	c, err := net.DialTimeout("unix", fmt.Sprintf("/proc/self/fd/%d/v", g.at.Fd()), time.Second) // a socket's name has to be short
 	if err != nil {
 		return nil, err
 	}

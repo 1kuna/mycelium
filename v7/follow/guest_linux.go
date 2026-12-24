@@ -57,6 +57,11 @@ func InGuest(c io.ReadWriteCloser) {
 	out := gob.NewEncoder(c)
 	var mu sync.Mutex
 	say := func(m said) { mu.Lock(); defer mu.Unlock(); _ = out.Encode(m) }
+	can, err := features()
+	say(said{Can: can})
+	if h.Look {
+		return
+	}
 	var q begin
 	if err := in.Decode(&q); err != nil {
 		say(said{End: &body.Ending{Why: "guest: " + err.Error()}})
@@ -86,10 +91,9 @@ func InGuest(c io.ReadWriteCloser) {
 	last := said{}
 	var end body.Ending
 	var opened []string
-	var err error
 	disk := &kernel{device: device}
 	go disk.follow(stop)
-	if q.Limit != 0 {
+	if err == nil {
 		q.Child.Group, err = body.Limit(q.Limit)
 	}
 	if err == nil {
@@ -252,12 +256,31 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 		c.Thaw = &k.Frozen
 	}
 	c.Stays = func(why string) { say(said{Stays: why}) }
-	for i, d := range []string{"/tmp", "/var/tmp", "/dev/shm", "/run"} {
-		at := fmt.Sprintf("%s/tmp%d", r.disk, i)
-		if err := errors.Join(os.MkdirAll(at, 0o777), os.Chmod(at, 0o777|os.ModeSticky)); err != nil {
-			return end, err
+	// Each job has its own of these on the machine itself too.
+	shm := r.disk + "/shm"
+	if err := errors.Join(os.MkdirAll(shm, 0o777), os.Chmod(shm, 0o777|os.ModeSticky)); err != nil {
+		return end, err
+	}
+	c.Bind = append(c.Bind, [2]string{shm, "/dev/shm"})
+	c.Own, c.Whole = slices.Clone(q.Own), true
+	c.Held = func(f body.Frozen, why string) {
+		if why != "" {
+			say(said{NoCopy: why})
+			return
 		}
-		c.Bind = append(c.Bind, [2]string{at, d})
+		k := k
+		k.Frozen, k.Dirs, k.OOM = f, v.Dirs(), last.OOM || oomKills() > 0
+		m := said{Held: true}
+		err := errors.Join(k.write(r.disk), still(r.disk, true))
+		if err == nil {
+			m.Free, err = freeSpans(r.disk)
+		}
+		if err != nil {
+			_ = still(r.disk, false)
+			say(said{NoCopy: "its disk: " + err.Error(), Held: true})
+			return
+		}
+		say(m)
 	}
 	over := make(chan struct{})
 	saved := make(chan error, 1)
@@ -287,6 +310,16 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 				if o.Freeze {
 					send(body.Freeze)
 				}
+				if o.Copy {
+					send(body.Copy)
+				}
+				if o.Go {
+					if err := still(r.disk, false); err != nil {
+						say(said{End: &body.Ending{Why: "guest: its disk: " + err.Error()}})
+						return
+					}
+					send(body.Go)
+				}
 				if o.Signal != 0 {
 					send(syscall.Signal(o.Signal))
 				}
@@ -297,6 +330,7 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 		if err := resolver(dir + "/m/etc/resolv.conf"); err != nil {
 			return end, err
 		}
+		c.Own = append(c.Own, "/etc/resolv.conf")
 	}
 	notes, at := dir+"/m", q.Notes
 	for i, o := range q.Own[1:] { // nothing in it: no need for a view
@@ -346,9 +380,7 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 	switch {
 	case end.Frozen != nil:
 		k.Frozen, k.Dirs, k.OOM = *end.Frozen, v.Dirs(), last.OOM || oomKills() > 0
-		if k.Features, err = features(); err == nil {
-			last.Free, err = r.putAway(v, dir, k)
-		}
+		last.Free, err = r.putAway(v, dir, k)
 		return end, err
 	case end.Why != "":
 	case q.Bare:
@@ -412,16 +444,41 @@ func (r room) sendBack(home *donorFiles, work string, names []string, uid int) e
 // putAway leaves everything the job was on the disk and lets go of it. It
 // answers with the parts of the disk that hold nothing.
 func (r room) putAway(v *body.View, dir string, k kept) ([]span, error) {
-	f, err := os.Create(r.disk + "/kept")
-	if err != nil {
-		return nil, err
-	}
-	if err := errors.Join(gob.NewEncoder(f).Encode(k), f.Close(), v.Leave(dir), os.RemoveAll(r.disk+"/store")); err != nil {
+	if err := errors.Join(k.write(r.disk), v.Leave(dir), os.RemoveAll(r.disk+"/store")); err != nil {
 		return nil, err
 	}
 	unix.Sync()
 	free, err := freeSpans(r.disk)
 	return free, errors.Join(err, unix.Unmount(r.disk, 0))
+}
+
+func (k kept) write(at string) (err error) {
+	if k.Features, err = features(); err != nil {
+		return err
+	}
+	f, err := os.Create(at + "/kept")
+	if err != nil {
+		return err
+	}
+	return errors.Join(gob.NewEncoder(f).Encode(k), f.Close())
+}
+
+// still has everything on a disk, and nothing more go there until it is let go.
+func still(at string, on bool) error {
+	const freeze, thaw = 0xC0045877, 0xC0045878 // FIFREEZE, FITHAW
+	f, err := os.Open(at)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	what := uintptr(thaw)
+	if on {
+		what = freeze
+	}
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), what, 0); e != 0 && (on || e != syscall.EINVAL) { // it wasn't still
+		return e
+	}
+	return nil
 }
 
 // freeSpans asks the file system what it doesn't use.
@@ -582,9 +639,14 @@ func clone(from, to string) error {
 	}
 	defer r.Close()
 	pr, pw := io.Pipe()
-	go func() { pw.CloseWithError(pack(r, saved{}, nil, pw)) }()
-	_, err = unpack(pr, to)
-	return err
+	go func() { pw.CloseWithError(pack(r, saved{}, nil, nil, pw)) }()
+	w, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		pr.Close()
+		return err
+	}
+	_, err = unpack(pr, w)
+	return errors.Join(err, w.Close())
 }
 
 // donorFiles asks the machine underneath, which has or fetches them.
@@ -604,6 +666,15 @@ type arrival struct {
 func (d *donorFiles) List(p string) (*body.Listing, error) {
 	l := &body.Listing{}
 	return l, d.c.Call("Files.List", p, l)
+}
+
+func (d *donorFiles) Again(p string) (*body.Listing, error) {
+	l := &body.Listing{}
+	return l, d.c.Call("Files.Again", p, l)
+}
+
+func (d *donorFiles) Listens(port string) (there bool, err error) {
+	return there, d.c.Call("Files.Listens", port, &there)
 }
 
 func (d *donorFiles) Place(p, sig string) (string, error) {

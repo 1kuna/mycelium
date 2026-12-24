@@ -43,13 +43,14 @@ func Guest(serve func(io.ReadWriteCloser)) {
 
 const groups = Room + "/groups"
 
-// Limit is a group whose processes together get no more memory than limit.
-// The guest's own share isn't in it, as a machine's own isn't in a job's.
+// Limit is the group a job runs in. Its processes together get no more memory
+// than limit, if that isn't 0. The guest's own share isn't in it, as a
+// machine's own isn't in a job's.
 func Limit(limit uint64) (string, error) {
 	const at = groups + "/job"
 	err := errors.Join(os.WriteFile(groups+"/cgroup.subtree_control", []byte("+memory"), 0), os.Mkdir(at, 0o700))
-	if err != nil {
-		return "", err
+	if err != nil || limit == 0 {
+		return at, err
 	}
 	return at, errors.Join(os.WriteFile(at+"/memory.oom.group", []byte("1"), 0), os.WriteFile(at+"/memory.max", fmt.Append(nil, limit), 0))
 }

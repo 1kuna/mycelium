@@ -1,9 +1,12 @@
 package files
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -217,4 +220,78 @@ func TestPublisherSendsAnAcceptedSaveOnceOnAFullDisk(t *testing.T) {
 	if _, err := os.Stat(dir + "/generation-1"); !os.IsNotExist(err) {
 		t.Fatal("the superseded generation stayed after the record was written")
 	}
+}
+
+// A save the queue has no more, or a queue that lost a file of the save before:
+// the next try sends every file again.
+func TestPublisherSendsAgainWhatTheQueueLost(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+	same := refOf([]byte("same"))
+	save := func(gen int) {
+		name := fmt.Sprintf("generation-%d/a", gen)
+		writeFile(t, dir+"/"+name, []byte("same"))
+		data, _ := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
+			"generation": gen, "files": map[string]contract.FileRef{name: same}}})
+		writeFile(t, dir+"/generation.json", data)
+	}
+	save(1)
+	if err := pub.publish(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(q.store.blobPath(same.SHA256)); err != nil {
+		t.Fatal(err)
+	}
+	save(2)
+	if err := pub.publish(t.Context(), false); err == nil {
+		t.Fatal("the queue took a save it lost a file of")
+	}
+	if err := pub.publish(t.Context(), false); err != nil || api.generation() != 2 {
+		t.Fatalf("queue at generation %d: %v", api.generation(), err)
+	}
+}
+
+// A job is given room for one copy of its save, so that is all a restore takes.
+func TestARestoreNeedsRoomForOneCopy(t *testing.T) {
+	q := newQueueSide(t)
+	save := bytes.Repeat([]byte("s"), 8<<20)
+	ref := refOf(save)
+	q.storeBytes(t, save)
+	cache := t.TempDir()
+	s := NewStager(cache, "", q.t, NewSweeper(12<<20))
+	l := contract.Launch{Resumable: true, Resume: &contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/a": ref}}}
+	var from contract.Transfer = q.t
+	restore := func() {
+		t.Helper()
+		dir := filepath.Join(cache, "attempts", rand.Text())
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		budget, err := RestoreDiskBytes(dir, l)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hold, err := s.sweep.Need(t.Context(), dir, budget)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hold.Release()
+		if err := NewPublisher(cachedTransfer{from, s}, nil, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 2}).Restore(t.Context(), l); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := os.ReadFile(dir + "/generation-1/a"); !bytes.Equal(got, save) {
+			t.Fatal("the save came back different")
+		}
+		_ = os.RemoveAll(dir)
+	}
+	restore()
+	if _, err := os.Stat(filepath.Join(cache, contract.FileKey(ref))); !os.IsNotExist(err) {
+		t.Fatalf("a second copy was kept: %v", err)
+	}
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), save) // fetched ahead
+	from = offlineTransfer{}
+	restore()
 }

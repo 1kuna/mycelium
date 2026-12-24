@@ -415,8 +415,8 @@ func TestAStorageMachineIsPreferred(t *testing.T) {
 	f.want(ref.SHA256, "queue-host", "vault")
 }
 
-// A file retention removes is dropped by every machine that kept it; a
-// machine with nothing lent is never asked to keep one.
+// A file retention removes is dropped by every machine that kept it, from its
+// cache too; a machine with nothing lent is never asked to keep one.
 func TestRetentionAndReservations(t *testing.T) {
 	f := newFleet(t)
 	f.join("a", lent, false)
@@ -429,6 +429,9 @@ func TestRetentionAndReservations(t *testing.T) {
 	}
 	f.settle(nil)
 	f.want(ref.SHA256)
+	if ok, _ := exists(filepath.Join(f.workers["a"].cache, "files", ref.SHA256)); ok {
+		t.Fatal("a file that is gone for good still fills the cache")
+	}
 }
 
 // A machine whose kept files crowd out a job's write hands them to another

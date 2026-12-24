@@ -485,8 +485,10 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "production needs its tools on the machine itself", ""
 	case lane.From != "" && j.NoGuest != "":
 		return "a guest can't run it: " + j.NoGuest, ""
-	case j.Frozen && (v.Form != nil || !slices.Contains(lane.Sandbox, contract.SandboxMoves)):
-		return "it was put away while it ran, and this machine can't wake such jobs", ""
+	case j.Frozen && v.Form != nil:
+		return "it was put away while it ran as written", ""
+	case j.Frozen && lane.CantWake(j.Needs) != "":
+		return lane.CantWake(j.Needs), ""
 	case v.Form != nil && v.Form.Check && j.Class == "production":
 		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
@@ -689,7 +691,7 @@ func (r *route) finish(devs []string, g gone) time.Duration {
 	if loss := r.est.Sharing.Loss(); loss > 0 && slices.ContainsFunc(r.cards, func(c *card) bool { return slices.Contains(devs, c.d.ID) && r.m.peers(c, g) > 0 }) {
 		run /= max(0.001, 1-loss)
 	}
-	idle := r.m.spare(g) + r.m.below(r.j.tier, g) // it goes first on the cores of what it outranks
+	idle := r.m.gets(r.j, r.m.spare(g)+r.m.below(r.j.tier, g), g) // it goes first on the cores of what it outranks
 	if want := min(r.cores, r.m.cores); want > idle && r.width == 0 {
 		run *= (r.m.cores - idle + want) / r.m.cores
 	}

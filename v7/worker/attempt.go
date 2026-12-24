@@ -35,6 +35,7 @@ type attempt struct {
 	pipelineFault *contract.Cause // protected by worker.mu
 	ref           contract.AttemptRef
 	launch        contract.Launch
+	priority      string // the job's, as its tree is served now
 	dirs          contract.AttemptDirs
 	xpu           bool // cooperative: never killed for a planned stop, never frozen
 
@@ -83,6 +84,7 @@ type attempt struct {
 	waitedBefore    time.Duration // for a processor, under earlier workers
 	waitedKept      time.Duration // and in all, as the next one will find it
 	cores           float64
+	coreLog         coreLog
 	coresAt, cpuAt  time.Time
 	cpu             float64
 	reading         contract.AttemptReading
@@ -106,6 +108,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 	a := &attempt{
 		ref:      l.Ref,
 		launch:   l,
+		priority: l.Priority,
 		dirs:     rec.Dirs,
 		xpu:      l.Variant.Target.Platform == "xpu",
 		exited:   make(chan struct{}),
@@ -128,6 +131,9 @@ func (a *attempt) report() contract.AttemptReport {
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	r.CanMove, r.StaysWhy = a.leaving()
+	if a.live() && a.stop == nil {
+		r.Priority = cmp.Or(a.priority, "normal")
+	}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -166,6 +172,11 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+// inGuest is whether a machine that may save jobs whole runs this one in a guest.
+func inGuest(l *contract.Launch, devices []contract.Device) bool {
+	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
 }
 
 // moves reports a job that runs whole in a guest, which can freeze it.
@@ -495,6 +506,10 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		req.AttemptOnly = true
 		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
+	if req.Lent && runtime.GOOS == "linux" { // the overlay other jobs here get is made in their own sandbox, which a guest doesn't have
+		req.PrivateRoot = ""
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
+	}
 	req.ViewFailed = func(reason string) { w.withdrawWheelViews(a.launchCtx, reason) }
 	req.RecordReusedImageView = func(key string) error {
 		w.lockRecord(a)
@@ -716,7 +731,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 		return w.refuseViewFallback(a, "the worker could not verify that the previous environment view is idle", err)
 	}
-	fmt.Fprintf(a.spool, "environment: %s; retrying launch preparation\n", reason)
+	fmt.Fprintf(ours{a.spool}, "environment: %s; retrying launch preparation\n", reason)
 	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason)
 	return result
 }
@@ -771,7 +786,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			Lent:           l.Resume != nil && !l.Resumable && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
+			Lent:           inGuest(l, devices), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
@@ -868,6 +883,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Background:      w.sharedHost(a),
 		Share:           contract.Share(l.Class, l.Priority),
 		Logs:            a.spool,
+		LogAt:           a.spool.length() - a.spool.base,
 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
@@ -1091,7 +1107,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			return nil, nil, err
 		}
 		if !reported {
-			fmt.Fprintln(a.spool, failure.Cause.Reason)
+			fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
 			reported = true
 		}
 		select {
@@ -1127,11 +1143,11 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	w.mu.Unlock()
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
-		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
+		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
 		return &res
 	}
-	fmt.Fprintln(a.spool, "extension check passed")
+	fmt.Fprintln(ours{a.spool}, "extension check passed")
 	res.Outcome, res.Success = contract.OutcomeAccepted, true
 	return &res
 }
@@ -1223,13 +1239,13 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if a.spool != nil && a.launch.Logs != "none" && len(refusalLog) == 0 {
 		if err != nil {
 			if _, tail := env.InstallerEvidence(err); tail != "" {
-				fmt.Fprintln(a.spool, tail)
+				fmt.Fprintln(ours{a.spool}, tail)
 			}
 			var typed *contract.CauseError
 			if cause.Operation == "environment" || pressure != nil || errors.As(err, &typed) {
-				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cmp.Or(cause.Reason, cause.Operation))
+				fmt.Fprintf(ours{a.spool}, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cmp.Or(cause.Reason, cause.Operation))
 			} else {
-				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
+				fmt.Fprintf(ours{a.spool}, "mycelium: launch refused (%s): %v\n", cause.Code, err)
 			}
 		}
 		if w.awaitBound(a.ctx) {
@@ -1584,6 +1600,9 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
 	w.mu.Lock()
+	if exit.PutAway && a.stop == nil { // the stop that asked for it was taken back before it was done
+		a.stop = &stopReq{cause: contract.StopLeave, save: true}
+	}
 	end := exit.At
 	if end.IsZero() {
 		end = w.clock.Now()
