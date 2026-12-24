@@ -32,69 +32,87 @@ var packages = map[string]string{
 	"cmake": "cmake", "ninja": "ninja", "just": "just", "python": "python",
 }
 
-// A tool named as a whole string, or where a shell looks for a command. Tests
-// often skip when a tool is missing, so what the code names counts, not only
-// what the command starts with.
-var toolMention = `(["'](` + toolNames + `|git|python3\.[0-9]+)["'])|((^|[;&|(]|&&|then|do|exec|command -v|which)[[:space:]]*(` + toolNames + `|git|python3\.[0-9]+)([[:space:]]|$))`
-var toolNames = strings.Join(slices.Sorted(maps.Keys(packages)), "|")
+// ToolPackage names the conda-forge package for a tool, or "".
+func ToolPackage(tool string) string { return packages[tool] }
 
-const pythonAsk = `--python[ =]+["']?(3\.[0-9]+(\.[0-9]+)?)`
+var toolNames = strings.Join(slices.Sorted(maps.Keys(packages)), "|") + `|python3\.[0-9]+`
 
-var scriptMention = regexp.MustCompile(`(?m)` + toolMention + `|` + pythonAsk)
-var pythonRequest = regexp.MustCompile(pythonAsk)
-var toolName = regexp.MustCompile(`\b(python3\.[0-9]+|` + toolNames + `|git)\b`)
+// Where a shell looks for a command, or a default for one: ${PY:-python3.12}.
+var shellTool = regexp.MustCompile(`(?m)(?:^|[;&|(]|\b(?:then|do|else|exec|command -v|which)[ \t]|:-)[ \t]*(?:\w+=\S*[ \t]+)*(` + toolNames + `)(?:[\s;)}"'|&]|$)`)
 
-var codeFiles = []string{"*.py", "*.sh", "*.bash", "*.js", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.go", "*.rs", "*.rb", "*.swift",
-	"package.json", "*Makefile", "*justfile", ":(exclude)*node_modules/*"}
+// Other languages look one up by name.
+var whichTool = regexp.MustCompile(`which\(\s*["'](` + toolNames + `)["']`)
+var pythonRequest = regexp.MustCompile(`--python[ =]+["']?(3\.[0-9]+(\.[0-9]+)?)`)
 
-// mentionedTools lists the tools the source calls by name.
-// scripts are files the job gets beside the tree.
-func mentionedTools(ctx context.Context, root, tree string, command, scripts []string) (map[string]bool, error) {
-	args := append([]string{"grep", "-I", "-h", "-o", "-E", "-e", toolMention, "-e", pythonAsk, tree, "--"}, codeFiles...)
-	for _, word := range command { // a script needs no extension
-		if name := path.Clean(filepath.ToSlash(word)); strings.Contains(name, "/") && inputName(name) {
-			args = append(args, ":(literal)"+name)
-		}
-	}
-	out, err := git(ctx, root, args...).Output()
-	var exit *exec.ExitError
-	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) { // 1 is no match
-		return nil, errors.New("cannot search the project for the tools it uses")
-	}
-	for _, script := range scripts {
-		text, err := os.ReadFile(script)
-		if err != nil {
-			return nil, err
-		}
-		for _, line := range scriptMention.FindAll(text, -1) {
-			out = append(append(out, line...), '\n')
-		}
-	}
+// namedTools lists the tools the command names, itself or in the scripts it
+// starts. The rest of the source says nothing about this command: a tool in
+// there may belong to another one. files are the job's own, scripts the ones
+// it gets beside them.
+func namedTools(root string, files, command, scripts []string) (map[string]bool, error) {
 	found := map[string]bool{}
-	for _, name := range toolName.FindAllString(string(out), -1) {
-		found[name] = true
-	}
-	for _, m := range pythonRequest.FindAllStringSubmatch(string(out), -1) {
-		found["python"+m[1]] = true
-	}
 	for _, word := range strings.Fields(strings.Join(command, " ")) {
 		if packages[word] != "" || python3Minor.MatchString(word) {
 			found[word] = true
 		}
 	}
+	asked := func(text string) {
+		for _, m := range pythonRequest.FindAllStringSubmatch(text, -1) {
+			found["python"+m[1]] = true
+		}
+	}
+	asked(strings.Join(command, " "))
+	read := slices.Clone(scripts)
+	name := func(word string) {
+		if word = path.Clean(filepath.ToSlash(word)); slices.Contains(files, word) && !slices.Contains(read, word) {
+			read = append(read, word)
+		}
+	}
+	for _, word := range command {
+		name(word)
+	}
+	for i := 0; i < len(read); i++ { // a shell script can start others
+		info, err := os.Stat(under(root, read[i]))
+		if err != nil || !info.Mode().IsRegular() || info.Size() > maxDocument {
+			continue
+		}
+		data, err := os.ReadFile(under(root, read[i]))
+		if err != nil {
+			return nil, err
+		}
+		text, tools := string(data), whichTool
+		if shellScript(read[i], text) {
+			tools = shellTool
+			for _, word := range shellWord.FindAllString(text, -1) {
+				name(word)
+				_, below, _ := strings.Cut(word, "/") // $root/scripts/setup.py
+				name(below)
+			}
+		}
+		for _, m := range tools.FindAllStringSubmatch(text, -1) {
+			found[m[1]] = true
+		}
+		asked(text)
+	}
 	return found, nil
+}
+
+func shellScript(name, text string) bool {
+	tool := path.Base(scriptTool([]byte(text)))
+	return slices.Contains([]string{"sh", "bash", "zsh", "dash", "ksh"}, tool) || tool == "." && slices.Contains([]string{".sh", ".bash", ".zsh"}, path.Ext(name))
+}
+
+// asksGit reports that something in the source calls Git, so the job needs a
+// repository. This can only add one.
+func asksGit(ctx context.Context, root, tree string) bool {
+	return git(ctx, root, "grep", "-I", "-q", "-E", `["']git["']|(^|[;&|(]|then|do|exec)[[:space:]]*git[[:space:]]`, tree, "--",
+		"*.py", "*.sh", "*.bash", "*.js", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.go", "*.rs", "*.rb", "*.swift", "package.json", "*Makefile", "*justfile").Run() == nil
 }
 
 // toolLock is the project's own declaration of its tools: pixi.lock in the
 // root, or else the only one below the directory of the script that runs.
-func toolLock(ctx context.Context, root, tree string, command []string) (string, error) {
-	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
-	if err != nil {
-		return "", err
-	}
-	files := strings.Split(string(out), "\x00")
+func toolLock(files, command []string) string {
 	if slices.Contains(files, "pixi.lock") {
-		return "pixi.lock", nil
+		return "pixi.lock"
 	}
 	dir := ""
 	for _, arg := range command {
@@ -110,14 +128,14 @@ func toolLock(ctx context.Context, root, tree string, command []string) (string,
 		}
 	}
 	if len(locks) == 1 {
-		return locks[0], nil
+		return locks[0]
 	}
-	return "", nil
+	return ""
 }
 
 var toolVersion = regexp.MustCompile(`\d+(\.\d+)*`)
 
-// generatedTools locks the mentioned tools at the release series this
+// generatedTools locks the named tools at the release series this
 // machine runs, for every kind of worker. A tool that is missing here too is
 // left out: the suite already runs without it on this machine.
 func generatedTools(ctx context.Context, root string, tools map[string]bool) (environment, []string, error) {
@@ -220,7 +238,7 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 		return lock, nil
 	}
 	if _, err := exec.LookPath("pixi"); err != nil {
-		return nil, errors.New("this project uses tools the workers may not have. Install pixi here so Mycelium can lock them, or commit a pixi.toml and pixi.lock that list them, or add --lock none before -- to use only the worker's own tools")
+		return nil, errors.New("pixi isn't installed here")
 	}
 	work, err := os.MkdirTemp("", "myce-tools-")
 	if err != nil {
@@ -233,7 +251,7 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "pixi", "lock", "--manifest-path", filepath.Join(work, "pixi.toml"))
 	cmd.Dir = work
 	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("cannot lock the project's tools, commit a pixi.toml and pixi.lock that list them: %s", strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("pixi lock: %s", strings.TrimSpace(string(out)))
 	}
 	lock, err := os.ReadFile(filepath.Join(work, "pixi.lock"))
 	if err != nil {
@@ -267,24 +285,29 @@ func lockTargets(manifest []byte) []target {
 }
 
 // suite is how a command gets its tools: the project's own lock, or one
-// generated from the tools its source names.
+// generated from the tools the command names.
 type suite struct {
 	command     []string
 	lock        string
 	environment environment
 	targets     []target
 	supplied    []string // generated tools, nil when the project declares its own
-	undeclared  []string // tools the source names that the project's own lock leaves out
+	note        string   // why the tools it names weren't supplied
 	git         bool
 }
 
 func suiteEnvironment(ctx context.Context, root, tree string, command, scripts []string, chosen, lock string) (suite, error) {
 	s := suite{command: command, lock: lock}
-	tools, err := mentionedTools(ctx, root, tree, command, scripts)
+	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return s, err
 	}
-	s.git = tools["git"]
+	files := strings.Split(string(out), "\x00")
+	tools, err := namedTools(root, files, command, scripts)
+	if err != nil {
+		return s, err
+	}
+	s.git = asksGit(ctx, root, tree)
 	if s.lock == "uv.lock" {
 		// A missing lock is refused with its remedy when the lock is read.
 		if data, err := os.ReadFile(filepath.Join(root, "uv.lock")); err == nil && uvOwns(command, data) {
@@ -296,12 +319,12 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 		}
 	}
 	if s.lock == "" && chosen != "none" {
-		if s.lock, err = toolLock(ctx, root, tree, command); err != nil {
-			return s, err
-		}
-		if s.lock == "" {
-			s.environment, s.supplied, err = generatedTools(ctx, root, tools)
-			return s, err
+		if s.lock = toolLock(files, command); s.lock == "" {
+			// The worker may have the tools, or the command may do without.
+			if s.environment, s.supplied, err = generatedTools(ctx, root, tools); err != nil {
+				s.note = fmt.Sprintf("%s can't be supplied, so the job uses the worker's own if it has them. To choose them yourself, commit a pixi.toml and pixi.lock. %s", strings.Join(slices.Sorted(maps.Keys(tools)), ", "), err)
+			}
+			return s, nil
 		}
 		s.environment = environment{Backend: "pixi", LockFile: s.lock}
 		if path.Dir(s.lock) != "." {
@@ -314,31 +337,6 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 			return s, err
 		}
 		s.targets = lockTargets(manifest)
-		var declared struct {
-			Dependencies map[string]any
-			Target       map[string]struct{ Dependencies map[string]any }
-			Feature      map[string]struct{ Dependencies map[string]any }
-		}
-		if err := toml.Unmarshal(manifest, &declared); err != nil {
-			return s, err
-		}
-		for _, group := range []map[string]struct{ Dependencies map[string]any }{declared.Target, declared.Feature} {
-			for _, g := range group {
-				for name := range g.Dependencies {
-					if declared.Dependencies == nil {
-						declared.Dependencies = map[string]any{}
-					}
-					declared.Dependencies[name] = true
-				}
-			}
-		}
-		for _, tool := range slices.Sorted(maps.Keys(tools)) {
-			pkg := packages[tool]
-			if _, err := exec.LookPath(tool); err != nil || pkg == "" || declared.Dependencies[pkg] != nil {
-				continue
-			}
-			s.undeclared = append(s.undeclared, tool+" (package "+pkg+")")
-		}
 	}
 	return s, nil
 }

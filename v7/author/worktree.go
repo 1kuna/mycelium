@@ -94,7 +94,7 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 		case name == "":
 		case strings.HasSuffix(name, "/"):
 			sent.Left = append(sent.Left, name+" (a separate Git repository)")
-		case credentialFile(name) || privateKey(filepath.Join(root, name)):
+		case holdsCredential(name, filepath.Join(root, name)) || privateKey(filepath.Join(root, name)):
 			credentials = append(credentials, name)
 		default:
 			add = append(add, name)
