@@ -28,7 +28,13 @@ derived variant is never first choice by default: it has to be shown.
    work of production, of a job that uses production's results, directly or
    through others, or of one with `worker_data: ephemeral`. Only a job
    run as written can be the known-good side. The first run of each GPU
-   operation is also redone on the CPU and compared.
+   operation is also redone on the CPU and compared with the exact (64-bit)
+   answer. It may be off by three times what right rounding does there: what
+   the CPU loses in the same number format, what one rounding step in the inputs
+   does, or what the GPU loses on ordinary operations, whichever is most. The
+   GPU measures that last one itself at the start of the trial, separately for
+   32-bit, float16 and bfloat16, so a new kind of GPU needs no setup. A wrong
+   operation can't widen its own allowance or the noise in step 3.
 3. The queue compares the trial's output files with the job's. Text and whole
    numbers must be equal. Other numbers that differ get another trial with
    rounding-sized noise, and must stay within three times the movement it causes.
