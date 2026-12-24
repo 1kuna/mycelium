@@ -333,7 +333,7 @@ func TestReturnFiles(t *testing.T) {
 		writeFiles(t, work, files)
 		writeFiles(t, work, map[string]string{"out/before.txt": "1", "cache/CACHEDIR.TAG": ""})
 		time.Sleep(20 * time.Millisecond) // a job's files are in place well before it starts
-		argv := returnFiles([]string{"sh", "-c", script}, []string{"out"}, []string{"empty dir"})
+		argv := returnFiles([]string{"sh", "-c", script}, []string{"it's", "new dir", "out"}, []string{"empty dir"})
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = work
 		if out, err := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 3 || len(out) > 0 {
@@ -341,7 +341,7 @@ func TestReturnFiles(t *testing.T) {
 		}
 		return filepath.Join(work, WrittenFiles)
 	}
-	write := "[ -d 'empty dir' ] || exit 9; echo new > edit.txt; echo new > mine.txt; echo r > out/r.txt; mkdir -p 'new dir' other __pycache__; echo n > 'new dir/-n.txt'; echo o > other/o; echo c > cache/c; echo p > __pycache__/p; "
+	write := "[ -d 'empty dir' ] || exit 9; echo new > edit.txt; echo new > mine.txt; echo r > out/r.txt; ln out/r.txt out/same.txt; mkdir -p 'new dir' other __pycache__; echo n > 'new dir/-n.txt'; echo o > other/o; echo c > cache/c; echo p > __pycache__/p; "
 	one := job(write + "echo $PWD > differs.txt; exit 3")
 	two := job(write + "echo $PWD > differs.txt; exit 3")
 	t.Chdir(dir)
@@ -356,7 +356,7 @@ func TestReturnFiles(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(l.Files, []string{"edit.txt", "new dir/-n.txt", "out/r.txt"}) || !slices.Equal(l.Aside, []string{"a/differs.txt", "b/differs.txt", "a/mine.txt", "b/mine.txt"}) || !slices.Equal(l.Left, []string{"other/"}) {
+		if !slices.Equal(l.Files, []string{"edit.txt", "new dir/-n.txt", "out/r.txt", "out/same.txt"}) || !slices.Equal(l.Aside, []string{"a/differs.txt", "b/differs.txt", "a/mine.txt", "b/mine.txt"}) || !slices.Equal(l.Left, []string{"other/"}) {
 			t.Fatalf("%+v", l)
 		}
 	}

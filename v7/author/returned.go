@@ -26,6 +26,7 @@ const WrittenFiles = ".mycelium-files.tar"
 
 const leftFile = ".myce-left"
 
+var notPlain = regexp.MustCompile(`[^A-Za-z0-9_./-]`)
 var plainGlob = regexp.MustCompile(`^[A-Za-z0-9_./*?\[\]-]+$`)
 
 // returnFiles wraps a command so the files it writes come back as if it had
@@ -40,7 +41,8 @@ func returnFiles(command, keep, makes []string) []string {
 	}
 	for _, name := range keep {
 		quote := "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
-		prune.WriteString(" -path ./" + quote + " -prune -o")
+		// This one sits inside a script that is quoted itself.
+		prune.WriteString(" -path ./" + strings.ReplaceAll(notPlain.ReplaceAllString(name, `\$0`), "'", `'\''`) + " -prune -o")
 		if plainGlob.MatchString(name) {
 			quote = name
 		}
@@ -55,10 +57,14 @@ func returnFiles(command, keep, makes []string) []string {
 
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
 
+// File times move in steps of a few milliseconds, so the command starts only
+// once a new file would look newer than the mark.
+//
 // A stop signals the whole process group, so the command gets it too and this
 // shell only has to outlive it.
 const returnScript = findGit + `mkdir -p .%s
 : > .myce-start
+until : > .myce-tick && [ -n "$(find .myce-tick -cnewer .myce-start)" ]; do :; done
 trap : TERM INT HUP
 "$@"
 code=$?
@@ -68,7 +74,7 @@ myce_collect() {
 	{
 		myce_list --exclude-standard | xargs -0 sh -c '[ $# = 0 ] && exit; for f; do set -- "$@" "./$f"; shift; done; find "$@" -prune -type f -cnewer .myce-start -print0' sh
 		%s
-	} > "$myce_repo/list" 2>/dev/null
+	} 2>/dev/null | LC_ALL=C sort -zu > "$myce_repo/list"
 	GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o -i --exclude-standard --directory | xargs -0 sh -c 'for f; do
 		case "/$f" in /.myce-*|*/__pycache__/|*/node_modules/|*.pyc|*/.DS_Store) continue ;; esac
 		[ -z "$(find "./${f%%/}"%s ` + returnCaches + ` -prune -o -type f -cnewer .myce-start -print | head -n 1)" ] || printf "%%s\n" "$f"
@@ -112,7 +118,18 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 			}
 			continue
 		}
-		if h.Typeflag != tar.TypeReg || !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
+		var data io.Reader = tr
+		if h.Typeflag == tar.TypeLink { // a second name for a file above
+			first, err := root.Open(path.Clean(h.Linkname))
+			if err != nil {
+				return names, left, err
+			}
+			defer first.Close()
+			data = first
+		} else if h.Typeflag != tar.TypeReg {
+			continue
+		}
+		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
 		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
@@ -122,7 +139,7 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 		if err != nil {
 			return names, left, err
 		}
-		_, err = io.Copy(out, tr)
+		_, err = io.Copy(out, data)
 		if err = errors.Join(err, out.Close()); err != nil {
 			return names, left, err
 		}
