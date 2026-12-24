@@ -1547,23 +1547,25 @@ func TestAProcessThatStaysMayStartOthers(t *testing.T) {
 
 // A job may put a process in the background itself (taskpolicy -b), and nobody
 // else can take that back: the worker once tried for ever, holding the lock
-// that stopping the job needs. A process the job has paused stays paused.
+// that stopping the job needs. A process the job has paused stays paused. That
+// one pauses itself: macOS drops a stop sent to a process that is just becoming
+// another program, as a child the shell has only now started is.
 func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
-	s := spec(t, `taskpolicy -b sleep 33.71 & sleep 33.72 & kill -STOP $!; wait`)
+	s := spec(t, `taskpolicy -b sleep 33.71 & sh -c 'kill -STOP $$' & wait`)
 	p := start(t, New(Config{}), s).(*process)
-	stopped := func() (n int) {
+	count := func(is func(bsdShortInfo) bool) (n int) {
 		pids, _ := p.g.members()
 		for _, pid := range pids {
-			if info, err := shortInfo(pid); err == nil && info.Status == 4 { // SSTOP
+			if info, err := shortInfo(pid); err == nil && is(info) {
 				n++
 			}
 		}
 		return n
 	}
-	for end := time.Now().Add(10 * time.Second); stopped() == 0 && time.Now().Before(end); {
-		time.Sleep(20 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond) // taskpolicy has to become the sleep
+	stopped := func() int { return count(func(i bsdShortInfo) bool { return i.Status == 4 }) } // SSTOP
+	waitFor(t, "a paused process and one in the background by its own choice", func() bool {
+		return stopped() == 1 && count(func(i bsdShortInfo) bool { return unix.ByteSliceToString(i.Comm[:]) == "sleep" }) == 1
+	})
 	for _, background := range []bool{true, false} {
 		done := make(chan error, 1)
 		go func() { done <- p.Background(background, 0) }()

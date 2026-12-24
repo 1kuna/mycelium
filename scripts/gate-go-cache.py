@@ -3,7 +3,6 @@
 import fcntl
 import os
 from pathlib import Path
-import pwd
 import re
 import signal
 import stat
@@ -133,10 +132,6 @@ def main(command):
             raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
         # v7 gives each attempt a private scratch tree, removed on release.
         os.environ.update(GOCACHE=str(scratch / "go-build"), GOTMPDIR=str(scratch))
-        # A dedicated sandbox account has no writable user cache. Keep
-        # nested gate and test processes on the same attempt-owned slots.
-        if sys.platform == "darwin" and pwd.getpwuid(os.getuid()).pw_dir == "/var/empty":
-            os.environ["GATE_DARWIN_SLOT_DIR"] = str(scratch / "test-slots")
         os.execvp(command[0], command)
 
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))

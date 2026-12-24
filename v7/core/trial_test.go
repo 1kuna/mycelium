@@ -89,7 +89,7 @@ func TestFormTrial(t *testing.T) {
 		}, nil
 	}
 	e.cfg.Variants = formVariants
-	e.cfg.Planner, e.cfg.Learn = trialPlanner{plan.New()}, learn.Build
+	e.cfg.Planner, e.cfg.Learn = trialPlanner{pour.New()}, learn.Build
 	must(t, e.q.Close())
 	r := &rig{env: e}
 	r.open(t)
@@ -438,7 +438,7 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 	} {
 		f := newFormRig(t, 1)
 		mac, zero := f.macs[0], 0
-		f.cfg.Planner = trialPlanner{plan.New()}
+		f.cfg.Planner = trialPlanner{pour.New()}
 		f.restart(t)
 		f.home.report(t)
 		seen := map[string]bool{}
@@ -490,7 +490,7 @@ func TestFormTrialStartsOverOnceItsFilesExpire(t *testing.T) {
 	t.Parallel()
 	f := newFormRig(t, 1)
 	mac, zero := f.macs[0], 0
-	f.cfg.Planner = trialPlanner{plan.New()}
+	f.cfg.Planner = trialPlanner{pour.New()}
 	f.restart(t)
 	f.home.report(t)
 	for i, kind := range []string{contract.TrialCheck, contract.TrialNoise, contract.TrialCheck} {
@@ -2097,7 +2097,7 @@ func TestATrialStartsOverUnderANewTranslation(t *testing.T) {
 	} {
 		f := newFormRig(t, 1)
 		mac := f.macs[0]
-		f.cfg.Planner = trialPlanner{plan.New()}
+		f.cfg.Planner = trialPlanner{pour.New()}
 		f.restart(t)
 		f.home.report(t)
 		run := func(version, out string) {

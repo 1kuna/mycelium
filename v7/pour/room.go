@@ -125,11 +125,16 @@ func (h *hold) serves() bool {
 
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
-func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, large: p.typical.large, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: float64(v.Inventory.LogicalCPUs)}
-	if v.Role == "interactive" && v.Inventory.SliceCores > 0 {
-		m.cores = min(m.cores, v.Inventory.SliceCores)
+func lentCores(m *contract.MachineView) float64 {
+	n := float64(m.Inventory.LogicalCPUs)
+	if m.Role == "interactive" && m.Inventory.SliceCores > 0 {
+		n = min(n, m.Inventory.SliceCores)
 	}
+	return n
+}
+
+func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
+	m := &machine{v: v, i: i, large: p.typical.large, pools: map[string]*pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: lentCores(v)}
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
