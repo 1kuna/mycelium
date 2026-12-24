@@ -1715,6 +1715,45 @@ func TestCoresNow(t *testing.T) {
 	}
 }
 
+// Idle cores are an average since the reading before. A job that has just ended
+// must not count there, or the one waiting for its room seems not to fit, other
+// work gets in, and that is stopped a moment later.
+func TestEndedJobLeavesItsCoresAtOnce(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	cpu := 0.0
+	read := func(free float64, on bool) {
+		h.clock.Advance(4 * time.Second)
+		h.prober.set(func(s *contract.Sample) {
+			s.FreeCPUs, s.Attempts = free, nil
+			if on {
+				cpu += 24 // 6 of the 8 cores
+				s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: cpu, Clean: true}}
+			}
+		})
+		h.w.observe(h.ctx, true)
+	}
+	free := func(want float64) {
+		t.Helper()
+		if s := h.w.checkin().Sample; math.Abs(s.FreeCPUs-want) > 1e-9 {
+			t.Fatalf("%.2f cores are free, want %.2f", s.FreeCPUs, want)
+		}
+	}
+	read(1, true)
+	read(1, true) // something else on the machine uses the other one
+	free(1)
+	h.clock.Advance(time.Second)
+	h.runner.proc(0).exit(contract.Exit{At: h.clock.Now()})
+	h.wait(h.phase(ref1, contract.PhaseExited), false, func() {})
+	free(7)
+	read(5.8, false) // it ran for one of these five seconds
+	free(7)
+	read(7, false)
+	free(7)
+}
+
 // The time a job waits for a processor is not its own, also across a restart:
 // the next worker has a limit to set before it has a reading, and a Mac's
 // counts start again. Nor does it know what priority the last one left.

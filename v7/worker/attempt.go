@@ -298,6 +298,7 @@ type besideUse struct {
 	at             time.Time
 	cpu            float64
 	own, host      uint64
+	used           float64 // cores the tree itself used between the last two readings
 	seconds, cores float64 // observed time, and busy core-seconds of the others
 	bytes          float64
 }
@@ -306,6 +307,7 @@ func (b *besideUse) observe(s contract.Sample, r contract.AttemptReading, cpus i
 	next := *b
 	next.at, next.cpu, next.own, next.host = s.At, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
 	if dt := s.At.Sub(b.at).Seconds(); !b.at.IsZero() && dt > 0 && next.host >= b.host {
+		next.used = max(0, next.cpu-b.cpu) / dt
 		next.seconds += dt
 		next.cores += max(0, (float64(cpus)-s.FreeCPUs+s.BuildCPUs)*dt-(next.cpu-b.cpu))
 		next.bytes += max(0, float64(next.host-b.host)-float64(next.own-min(next.own, b.own)))
@@ -1609,6 +1611,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
+	w.freeCoresLocked(a, end)
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()
