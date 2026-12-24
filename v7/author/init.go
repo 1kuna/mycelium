@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -31,6 +32,9 @@ func Init(dir string, o InitOptions) error {
 	}
 	if !nameRule.MatchString(o.Entry) {
 		return errors.New("init: entry names use lowercase letters, digits, '.', '_' and '-'")
+	}
+	if slices.ContainsFunc(o.Command, filepath.IsAbs) {
+		return errors.New("init: command arguments must be portable; use project-relative paths")
 	}
 	e, project, err := discoverCommand(dir, o)
 	if err != nil {
@@ -94,7 +98,7 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 		command = []string{"python", "-m", "pytest"}
 	}
 	for _, arg := range command {
-		if command[0] == "" || strings.ContainsRune(arg, 0) || filepath.IsAbs(arg) {
+		if command[0] == "" || strings.ContainsRune(arg, 0) {
 			return entry{}, "", errors.New("init: command arguments must be portable; use project-relative paths")
 		}
 	}

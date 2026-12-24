@@ -94,6 +94,20 @@ func setupSlice(slice string) (string, error) {
 	return slice, nil
 }
 
+// besideUnit is the other of the two cgroups that can hold an installed
+// worker's jobs: its own unit and the jobs unit beside it. A release may start
+// jobs in either, and the next one, older or newer, must still adopt them.
+func besideUnit(group string) string {
+	dir, unit := filepath.Split(group)
+	if !strings.HasSuffix(unit, ".service") {
+		return ""
+	}
+	if worker, ok := strings.CutSuffix(unit, contract.JobsUnit("")); ok {
+		return dir + worker + ".service"
+	}
+	return dir + contract.JobsUnit(unit)
+}
+
 // preferWorker keeps the worker answering whatever its jobs ask for.
 func preferWorker(slice, self string) {
 	if self == filepath.Join(slice, workerLeaf) {
