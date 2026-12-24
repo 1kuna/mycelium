@@ -109,7 +109,9 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 // A job that moved keeps every file it knew, whatever happened at home
 // meanwhile, and no two of its files are ever taken for one.
 func TestFilesStayThemselvesAfterAMove(t *testing.T) {
-	asRoot(t)
+	if !asRoot(t) {
+		return
+	}
 	home := t.TempDir()
 	for _, n := range []string{"a", "b", "c"} {
 		if err := os.WriteFile(home+"/"+n, []byte(n), 0o644); err != nil {
