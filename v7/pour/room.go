@@ -814,9 +814,9 @@ func (m *machine) bare() int64 {
 
 // ungrown is the RAM running work was granted beyond what it is counted for
 // here. The worker still sets it aside when it checks a launch.
-func (m *machine) ungrown() (n int64) {
+func (m *machine) ungrown(g gone) (n int64) {
 	for _, h := range m.holds {
-		if h.a != nil {
+		if h.a != nil && (g == nil || !g(h)) {
 			n += max(0, clamp(h.a.Expected["ram"])-h.need["ram"])
 		}
 	}
@@ -830,16 +830,17 @@ func (m *machine) uncached(r *route) bool {
 	if len(r.cards) > 0 && !slices.ContainsFunc(r.cards, func(c *card) bool { return m.peers(c, nil) > 0 }) {
 		room = m.free("ram", nil)
 	}
-	return r.ram+m.ungrown() <= room
+	return r.ram+m.ungrown(nil) <= room
 }
 
 // atOnce is the RAM that is free or that the worker can free before a launch.
+// It is counted as the worker will, or it would refuse what is started here.
 func (m *machine) atOnce(g gone) int64 {
 	ram := m.pools["ram"]
 	if ram == nil {
 		return 0
 	}
-	return m.free("ram", g) - ram.reclaim
+	return m.free("ram", g) - ram.reclaim - m.ungrown(g)
 }
 
 func (m *machine) peers(c *card, g gone) int {

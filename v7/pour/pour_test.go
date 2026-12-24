@@ -3224,16 +3224,18 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
 		reclaimable uint64
+		own         uint64 // of that, what the worker can free
 		shared      bool
+		refused     bool // for want of a drop that helped, a moment ago
 		starts      int
-	}{{25, true, 0}, {0, true, 1}, {90, false, 1}} {
+	}{{25, 0, true, true, 0}, {0, 0, true, true, 1}, {90, 0, false, true, 1}, {90, 60, true, false, 0}, {90, 75, true, false, 1}} {
 		reclaimable, starts := c.reclaimable, c.starts
 		card := gpu("cuda:0", "cuda", 121)
 		card.Unified = true
 		m := box("a", 20, 121, "linux", card)
 		m.Inventory.Kind.MemoryLayout = "unified"
 		ram := &m.Sample.Pools[0]
-		ram.ReserveBytes, ram.ReclaimableBytes = 4*gb, reclaimable*gb
+		ram.ReserveBytes, ram.ReclaimableBytes, ram.ReleasableBytes = 4*gb, reclaimable*gb, c.own*gb
 		w := newWorld(m)
 		w.every = 5 * time.Second
 		first := onGPU(work("first", time.Hour, 1, 10, "linux"), "cuda", 0)
@@ -3247,16 +3249,22 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 		}
 		until := t0.Add(32 * time.Minute)
 		key := contract.VariantKeyOn(next.v.Variants[0], m.Inventory.KindFor(next.v.Variants[0].Target))
-		next.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: {Session: "a", Fingerprint: "fp", Until: &until, Failures: 6, Cache: true}}}
+		if c.refused {
+			next.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: {Session: "a", Fingerprint: "fp", Until: &until, Failures: 6, Cache: true}}}
+		}
 		s := w.snapshot()
 		pl := New().Plan(s)
 		if len(pl.Starts) != starts {
-			t.Errorf("%d GiB in cache: %d starts, want %d: %+v", reclaimable, len(pl.Starts), starts, pl.Reasons["next"])
+			t.Errorf("%d GiB in cache, %d of it the worker's to free: %d starts, want %d: %+v", reclaimable, c.own, len(pl.Starts), starts, pl.Reasons["next"])
 			continue
 		}
 		if starts == 1 {
 			mv := s.Machines[0]
 			mv.Running = append(slices.Clone(mv.Running), contract.RunningAttempt{Ref: contract.AttemptRef{Job: "next", Attempt: 7}, Expected: pl.Starts[0].Expected, Devices: pl.Starts[0].Devices})
+			pool := &mv.Sample.Pools[0]
+			if short := plan.LaunchShortfall(&mv, pl.Starts[0].Devices); short > 0 && short <= pool.ReleasableBytes { // it has cache dropped then
+				pool.ReclaimableBytes -= pool.ReleasableBytes
+			}
 			if why := plan.ReservationBlocker(&mv, "", pl.Starts[0].Devices); why != "" {
 				t.Errorf("the worker refuses what was started: %s", why)
 			}

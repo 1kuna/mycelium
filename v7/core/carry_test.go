@@ -29,6 +29,27 @@ func movable() contract.Spec {
 	return s
 }
 
+// A grant names the reading it was planned on. A worker that has dropped file cache since
+// takes a launch without one to be served by that, so it would never drop any again.
+func TestAGrantNamesItsReading(t *testing.T) {
+	e := newEnv(t)
+	e.submit(movable())
+	in := contract.Checkin{Machine: "a", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
+		Sample: contract.Sample{Sequence: 7, At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}}
+	if _, err := e.q.Checkin(e.ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	in.Sample.Sequence, in.Sample.At = 8, e.clock.Now()
+	r, err := e.q.Checkin(e.ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := find(r, contract.ActStart); d == nil || d.Launch.PlannedOn != (contract.PlanSample{Session: "s1", Sequence: 7}) {
+		t.Fatalf("granted %+v", d)
+	}
+}
+
 // A move the worker finds impossible is taken back: the attempt runs on, nothing orders it
 // again, and the planner is told why it stays.
 func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
