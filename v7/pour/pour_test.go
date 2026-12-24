@@ -821,6 +821,48 @@ func TestRunningWorkMovesOnlyWhenItPays(t *testing.T) {
 	}
 }
 
+// Many jobs that can move at once each go where they are done sooner, and none
+// is sent back to a machine it left, although places open all the time.
+func TestMovableWorkIsNotShuffled(t *testing.T) {
+	t.Parallel()
+	for seed := range uint64(2) {
+		r := rand.New(rand.NewPCG(seed, 5))
+		w := newWorld(box("a", 8, 64, "linux"), box("b", 12, 64, "linux"), box("c", 10, 32, "linux"))
+		w.speed["b"], w.speed["c"] = 1.5, 3
+		for i := range 40 {
+			j := work(fmt.Sprintf("j%02d", i), time.Duration(5+r.IntN(115))*time.Minute, float64(1+r.IntN(4)), uint64(1+r.IntN(6)), "linux")
+			j.v.Resumable = true // stopped, it carries on where it was
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+			off := 0.7 + 0.6*r.Float64()
+			for _, m := range w.machines {
+				took := time.Duration(float64(j.run[0]) / w.fast(m.ID) * off)
+				w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: took, Spread: took / 10, Success: 1, Samples: 9, Cores: j.cores, SaveTime: contract.Unknown, FetchRate: 60e6}
+			}
+			w.submit(j)
+		}
+		left, moves := map[string][]string{}, 0
+		for w.busy() {
+			on := map[string]string{}
+			for id, j := range w.jobs {
+				if j.on != nil {
+					j.on.CanMove, on[id] = contract.MoveProgram, j.on.Machine
+				}
+			}
+			for _, x := range w.step(t, 10*time.Second).Stops {
+				if id := x.Ref.Job; x.Cause == contract.StopMove {
+					moves++
+					if left[id] = append(left[id], on[id]); slices.Contains(left[id], x.To) {
+						t.Errorf("seed %d: %s was on %v and goes to %s", seed, id, left[id], x.To)
+					}
+				}
+			}
+		}
+		if moves == 0 {
+			t.Errorf("seed %d: nothing moved", seed)
+		}
+	}
+}
+
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
