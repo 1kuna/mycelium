@@ -672,11 +672,7 @@ func (w *worker) recover(ctx context.Context) error {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
-			if weighted, ok := proc.(interface{ SetShare(int) error }); ok {
-				if err := weighted.SetShare(contract.Share(rec.Launch.Class, rec.Launch.Priority)); err != nil {
-					log.Printf("worker: %v: share after adopt: %v", rec.Ref, err)
-				}
-			}
+			a.rankLocked(a.priority)
 			w.resumePromise(a, false)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
 			a.unsure = true       // backgroundRule sets its priority again, without this lock

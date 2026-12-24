@@ -1415,6 +1415,10 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 	h.w.mu.Unlock()
 	h.until(func() bool { _, _, _, is := procs["d"].state(); return !is }, false) // it has to save
 
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: refs[2], Action: contract.ActRank, Priority: "urgent"}}})
+	h.cycle()
+	background("a", "c") // b ranks before them from now on
+
 	procs["render"].exit(contract.Exit{})
 	h.until(func() bool {
 		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, _, is := procs[id].state(); return is })
@@ -1655,6 +1659,33 @@ func upgradeTo(w *worker, t *contract.ReleaseTarget) {
 	if f := w.fetching; f != nil {
 		f.done <- <-f.done // settled, and still there to read
 		w.upgrade(context.Background(), reply, false)
+	}
+}
+
+// A running job is served by its new priority. The next worker starts from the
+// one it was launched with, and says so, so the queue can order the new one again.
+func TestRunningJobIsServedByItsNewPriority(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.adopt[ref1] = h.runner.proc(0)
+	share := fmt.Sprintf("share %d", contract.Share("experiment", "low"))
+	for i := range 2 {
+		for _, want := range []string{"normal", "low"} {
+			h.cycle()
+			if got := h.api.last().Attempts; len(got) != 1 || got[0].Priority != want {
+				t.Fatalf("worker %d reports %+v, want priority %s", i, got, want)
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRank, Priority: "low"}}})
+			h.cycle()
+			if got := h.ev.all(); got[len(got)-1] != share {
+				t.Fatalf("worker %d did not set its new share: %v", i, got)
+			}
+		}
+		if i == 0 {
+			h.restart()
+		}
 	}
 }
 
