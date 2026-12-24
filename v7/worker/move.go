@@ -284,19 +284,24 @@ func (w *worker) killTreeLocked(a *attempt) {
 // personal machine while they use it (MY-72), and on a Mac the jobs that
 // outrank it. Each goes back to normal once they are done. Caller holds w.mu.
 func (w *worker) backgroundRule() {
-	here, outranked := w.ownerHere, w.outrankedLocked()
+	outranked := w.outrankedLocked()
 	for _, a := range w.attempts {
-		want := here || outranked[a]
-		if !a.live() || a.changing || a.background == want && !a.unsure {
+		keep, want := outranked[a]
+		if w.ownerHere {
+			keep, want = 0, true
+		}
+		same := a.background == want && a.keeps == keep && !a.unsure
+		if !a.live() || a.changing || same && keep == 0 {
 			continue
 		}
-		// It takes a look at every process of the tree. Check-ins go on.
+		// It takes a look at every process of the tree, unless the same ones may
+		// stay. Check-ins go on.
 		a.changing = true
 		go func() {
-			err := a.proc.Background(want)
+			err := a.proc.Background(want, keep)
 			w.mu.Lock()
 			defer w.mu.Unlock()
-			a.changing, a.background = false, want
+			a.changing, a.background, a.keeps = false, want, keep
 			if err != nil { // the next reading tries again
 				if a.live() && !a.unsure {
 					log.Printf("worker: %v: priority: %v", a.ref, err)
@@ -304,8 +309,9 @@ func (w *worker) backgroundRule() {
 				a.unsure = true
 				return
 			}
-			a.unsure = false
-			w.backgroundRule() // it may be over by now
+			if a.unsure = false; !same {
+				w.backgroundRule() // it may be over by now
+			}
 		}()
 	}
 }
@@ -344,7 +350,11 @@ func (a *attempt) observeCores(at time.Time, cpu float64) {
 // what outranks it keeps whole cores busy, and also then if the fast cores
 // hold it beside the work ahead of it. Work on a GPU stays as it is, for the
 // background would slow the GPU too, and so does work that is asked to leave.
-func (w *worker) outrankedLocked() map[*attempt]bool {
+//
+// Four processes in the background get less done than one outside it. So each
+// job comes with the cores that the work ahead of it leaves, and processes that
+// fit those stay. One process can only move as a whole.
+func (w *worker) outrankedLocked() map[*attempt]float64 {
 	fast := w.cfg.FastCores
 	if fast == 0 {
 		return nil
@@ -361,7 +371,7 @@ func (w *worker) outrankedLocked() map[*attempt]bool {
 	slices.SortFunc(line, func(a, b *attempt) int {
 		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))
 	})
-	out := map[*attempt]bool{}
+	out := map[*attempt]float64{}
 	ahead, level, spoken := 0.0, 0.0, 0.0 // busy cores that outrank a, busy ones of its own rank, and those spoken for up to it
 	for i, a := range line {
 		if i > 0 && tier(line[i-1]) < tier(a) {
@@ -369,8 +379,11 @@ func (w *worker) outrankedLocked() map[*attempt]bool {
 			level, spoken = 0, ahead
 		}
 		level += a.busy()
+		left := max(0, math.Floor(fast-spoken))
 		spoken += cmp.Or(a.launch.Cores, 1)
-		out[a] = ahead > 0 && spoken > fast && len(a.launch.Devices) == 0 && a.stop == nil
+		if ahead > 0 && spoken > fast && len(a.launch.Devices) == 0 && a.stop == nil {
+			out[a] = left
+		}
 	}
 	return out
 }

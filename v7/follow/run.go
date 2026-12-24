@@ -140,7 +140,7 @@ func (b *back) put(d []byte) error {
 			}
 			if err == nil {
 				_, _ = io.Copy(io.Discard, r)
-				err = bring(at, at, b.p.Folders[0].Path, b.p.Collect)
+				err = bring(at, at, b.p.Folders[0].Path, b.p.Collect, os.Getuid())
 			}
 			r.CloseWithError(err)
 			b.done <- err

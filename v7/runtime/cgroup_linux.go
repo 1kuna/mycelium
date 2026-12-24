@@ -43,6 +43,8 @@ type cgroupGroup struct {
 	tasksAt float64          // the group's CPU seconds then
 	pressed time.Duration    // how long any of them had waited then
 	delayed float64          // seconds they waited for a processor, all together
+	cores   int              // that those which waited may use
+	due     time.Time        // when to look at them again
 }
 
 // taskTime is what a task ran, and waited for a processor, in nanoseconds.
@@ -577,7 +579,7 @@ func (g *cgroupGroup) thaw(bool) error {
 	return g.write("cgroup.freeze", "0")
 }
 
-func (g *cgroupGroup) background(bool) error { return nil }
+func (g *cgroupGroup) background(bool, float64) error { return nil }
 
 func (g *cgroupGroup) kill() error {
 	err := g.write("cgroup.kill", "1")
@@ -641,7 +643,7 @@ func (g *cgroupGroup) usage() (usage, error) {
 	u := usage{ram: st["anon"] + st["shmem"] + st["kernel"], cpu: float64(cpu["usage_usec"]) / 1e6, disk: groupDisk(g.path),
 		// The time in which every task that could run waited for a processor.
 		waited: groupPressure(g.path, "cpu", "full")}
-	u.runnable = u.cpu + g.delays(u.cpu)
+	g.delays(&u)
 	if _, ok := st["kernel"]; !ok {
 		return u, fmt.Errorf("runtime: memory.stat has no kernel counter")
 	}
@@ -651,14 +653,22 @@ func (g *cgroupGroup) usage() (usage, error) {
 // delays adds up how long the tasks of a group waited for a processor. The
 // kernel keeps that for each task and forgets it when the task ends, so those
 // that ended count like the ones still there. It looks at them only when any
-// has waited since the last time.
-func (g *cgroupGroup) delays(cpu float64) float64 {
+// has waited since the last time, and spends a hundredth of a core on it at
+// most: with thousands of threads it leaves u without an answer until the next
+// look is due.
+func (g *cgroupGroup) delays(u *usage) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	pressed := groupPressure(g.path, "cpu", "some")
 	if g.tasks != nil && pressed == g.pressed {
-		return g.delayed
+		u.runnable, u.pressed, u.cores = u.cpu+g.delayed, pressed, g.cores
+		return
 	}
+	began := time.Now()
+	if began.Before(g.due) {
+		return
+	}
+	var may unix.CPUSet
 	tids, _ := g.pids("cgroup.threads")
 	now, ran, waited := make(map[int]taskTime, len(tids)), int64(0), int64(0)
 	for _, tid := range tids {
@@ -671,17 +681,24 @@ func (g *cgroupGroup) delays(cpu float64) float64 {
 			last = taskTime{} // another task with its number
 		}
 		now[tid] = t
+		var on unix.CPUSet
+		if t.waited > last.waited && unix.SchedGetaffinity(tid, &on) == nil {
+			for i := range on {
+				may[i] |= on[i]
+			}
+		}
 		ran, waited = ran+t.ran-last.ran, waited+t.waited-last.waited
 	}
 	if g.tasks != nil {
 		all := float64(waited) / 1e9
 		if ran > 0 {
-			all = max(all, float64(waited)/float64(ran)*(cpu-g.tasksAt))
+			all = max(all, float64(waited)/float64(ran)*(u.cpu-g.tasksAt))
 		}
 		g.delayed += all
 	}
-	g.tasks, g.tasksAt, g.pressed = now, cpu, pressed
-	return g.delayed
+	g.tasks, g.tasksAt, g.pressed, g.cores = now, u.cpu, pressed, may.Count()
+	g.due = time.Now().Add(100 * time.Since(began))
+	u.runnable, u.pressed, u.cores = u.cpu+g.delayed, pressed, g.cores
 }
 
 // HostDiskBytes counts every byte moved on the host's physical disks.

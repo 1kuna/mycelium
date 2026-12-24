@@ -592,7 +592,10 @@ type Process interface {
 	Kill() error      // SIGKILL the whole tree, exact
 	Freeze() error    // owner return (MY-65)
 	Thaw(background bool) error
-	Background(bool) error            // changes the priority alone, and resumes nothing
+	// Background changes the priority alone, and resumes nothing. Processes that
+	// keep up to this many cores busy stay as they are, where they can be told
+	// apart.
+	Background(on bool, keep float64) error
 	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
 	Started() (time.Time, bool)       // when the main command itself began (after any sidecars were ready); false until it has
 }
@@ -621,6 +624,10 @@ type Exit struct {
 // tree is gone and Mycelium lost how it ended. The job is requeued without
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
+
+// CauseOutputUnreadable is the host-class cause of an attempt whose outputs
+// the machine could not read.
+const CauseOutputUnreadable = "output_unreadable"
 
 // CauseGPUServerLost is the host-class cause of an attempt whose GPU server
 // ended first. Its GPU work fails or never returns.

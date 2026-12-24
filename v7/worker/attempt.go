@@ -75,7 +75,9 @@ type attempt struct {
 	mayMove         bool          // NodeConfig.MovesJobs
 	stays           string        // why its last save failed for good: it can't leave this machine
 	killing         bool          // a stop has an outstanding drain
+	filesStay       bool          // see contract.AttemptReport
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
+	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
 	unsure          bool          // the last change failed, or an earlier worker made it
 	waitedBefore    time.Duration // for a processor, under earlier workers
@@ -138,7 +140,7 @@ func (a *attempt) report() contract.AttemptReport {
 	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
 		r.RefusedSequence = a.refusedSequence
 	}
-	r.PrivateData = a.rec.PrivateData
+	r.PrivateData, r.FilesStay = a.rec.PrivateData, a.filesStay
 	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
@@ -172,8 +174,8 @@ func (a *attempt) moves() bool {
 	return ok && p.Moves()
 }
 
-// keeps reports an attempt that may leave a save behind.
-func (a *attempt) keeps() bool { return a.launch.Resumable || a.launch.SavesWhole }
+// savesSomething reports an attempt that may leave a save behind.
+func (a *attempt) savesSomething() bool { return a.launch.Resumable || a.launch.SavesWhole }
 
 // leaving says how this attempt's work can leave this machine, and if it can't, why.
 func (a *attempt) leaving() (move, why string) {
@@ -656,7 +658,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	var staged uint64
 	var findings []error
-	if a.keeps() {
+	if a.savesSomething() {
 		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
@@ -730,7 +732,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	form, err := installForm(l, a.dirs)
 	if err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err), nil
+		cause := &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}
+		var changed *contract.CauseError
+		if errors.As(err, &changed) {
+			cause = &changed.Cause
+		}
+		return w.refuse(a, cause, err), nil
 	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
@@ -1164,6 +1171,13 @@ func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
 	reading.Need = files.RefusedNeed(err)
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
+	if !files.KeptRoom(err) { // the sample may be from before others wrote
+		for id := range reading.Need {
+			if room, ok := reading.Tried[id]; ok {
+				reading.Tried[id] = files.ReservationRoom(err, room)
+			}
+		}
+	}
 	return &reading
 }
 
@@ -1476,7 +1490,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 // beside it, and applies the job's own wall time. It returns false at
 // worker shutdown when the next worker will adopt the tree.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
-	if a.keeps() {
+	if a.savesSomething() {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
 			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		}

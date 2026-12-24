@@ -590,8 +590,8 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			return say(contract.ReasonLaunchFailure, nil, f.Detail)
 		}
 	}
-	if why := r.refuses(j); why != "" {
-		return say(contract.ReasonDiskHeadroom, nil, why)
+	if t, ok := j.DiskRetries[m.v.ID]; ok && (t.Early(m.v) || len(t.Need) == 0 && t.Waiting(m.v)) {
+		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
 	}
 	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
 		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)

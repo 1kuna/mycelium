@@ -24,7 +24,10 @@ import (
 // The disk underneath may take two names for one, by rules of its own. So
 // everything is put together in a new folder there first, where a name that is
 // taken without having been used is another one's.
-func bring(work, changed, back string, names []string) error {
+//
+// This may be root, which looks into anything. What the job's own user uid
+// can't look into stays shut, for the worker to find it as it would have.
+func bring(work, changed, back string, names []string, uid int) error {
 	from, err := os.OpenRoot(work)
 	if err != nil {
 		return err
@@ -39,9 +42,9 @@ func bring(work, changed, back string, names []string) error {
 		return err
 	}
 	defer to.RemoveAll(freshFolder)
-	b := &bringer{from, to, changed, map[string]bool{".": true}}
+	b := &bringer{from: from, to: to, changed: changed, uid: uid, made: map[string]bool{".": true}, shut: map[string]fs.FileMode{}}
 	for _, name := range names {
-		ps, err := matches(from, name)
+		ps, err := matches(from, name, uid)
 		if err != nil {
 			return err
 		}
@@ -52,7 +55,7 @@ func bring(work, changed, back string, names []string) error {
 		}
 	}
 	for _, name := range names { // what it took away
-		ps, err := matches(to, name)
+		ps, err := matches(to, name, uid)
 		if err != nil {
 			return err
 		}
@@ -79,18 +82,23 @@ func bring(work, changed, back string, names []string) error {
 			return err
 		}
 	}
+	for p, mode := range b.shut {
+		if err := to.Chmod(p, mode); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
 const freshFolder = ".myce-back"
 
 // matches finds what a declared name means, links themselves included.
-func matches(r *os.Root, name string) ([]string, error) {
+func matches(r *os.Root, name string, uid int) ([]string, error) {
 	name = strings.TrimSuffix(name, "/")
 	if !strings.ContainsAny(name, "*?[") {
 		return []string{name}, nil
 	}
-	found, err := localfs.Glob(r, name)
+	found, err := localfs.Glob(r, name, uid)
 	if errors.Is(err, path.ErrBadPattern) { // the worker complains of it
 		err = nil
 	}
@@ -102,7 +110,9 @@ var errNames = errors.New("it has files whose names this machine's disk can't te
 type bringer struct {
 	from, to *os.Root
 	changed  string
+	uid      int
 	made     map[string]bool
+	shut     map[string]fs.FileMode // folders that uid can't look into
 }
 
 // named passes on what came of making p, which wasn't made before.
@@ -138,6 +148,10 @@ func (b *bringer) bring(p string) error {
 	if st.IsDir() {
 		if err := b.folder(p); err != nil {
 			return err
+		}
+		if localfs.Shut(b.from.Lstat, p, b.uid) {
+			b.shut[p] = st.Mode().Perm()
+			return nil
 		}
 		es, err := fs.ReadDir(b.from.FS(), p)
 		if err != nil {

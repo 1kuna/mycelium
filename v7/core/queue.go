@@ -207,6 +207,7 @@ type machine struct {
 	lost     bool
 
 	unsized []contract.UnsizedRun // see contract.MachineView
+	written map[contract.AttemptRef]written
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts

@@ -529,3 +529,113 @@ func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
 		})
 	}
 }
+
+// A worker deletes a stopped job's files once its result is delivered, and
+// the next disk reading shows it. Until then the planner stopped another job
+// on almost every plan: up to six for production that needed one. And files
+// that couldn't be deleted counted as on their way for ever.
+func TestOneStopWhileFilesAreDeleted(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		stay, stops int // the files of how many can't be deleted
+		began       bool
+	}{{0, 1, true}, {1, 2, true}, {3, 2, false}} {
+		t.Run(fmt.Sprint(tc.stay), func(t *testing.T) {
+			stops, began := stopsForDisk(t, tc.stay)
+			if stops != tc.stops || began != tc.began {
+				t.Fatalf("%d stops, production began %t, want %d and %t", stops, began, tc.stops, tc.began)
+			}
+		})
+	}
+}
+
+func stopsForDisk(t *testing.T, stay int) (stops int, began bool) {
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
+	submit := func(name, class string, disk uint64) string {
+		s := spec("x", name)
+		s.Class, s.Preemptible, s.Needs.CPUCores, s.Needs.HostMemoryGB = class, class != "production", 1, 1
+		s.Disk = &contract.DiskNeeds{ScratchBytes: disk << 30}
+		return e.submit(s).ID
+	}
+	type run struct {
+		id     uint64
+		stays  bool
+		ref    contract.AttemptRef
+		disk   uint64
+		phase  contract.AttemptPhase
+		exited time.Time
+	}
+	var runs []*run
+	var reading contract.Sample
+	var next string
+	started := uint64(0)
+	inv := inventory
+	inv.LogicalCPUs, inv.RAMBytes = 32, 128<<30
+	step := func() {
+		e.clock.Advance(2 * time.Second)
+		now := e.clock.Now()
+		if now.Sub(reading.DiskAt) >= 10*time.Second {
+			room, rows := uint64(130), []contract.PendingWrite(nil)
+			for _, r := range runs {
+				room -= r.disk
+				if r.phase == contract.PhaseRunning {
+					rows = append(rows, contract.PendingWrite{ID: r.id, Owner: r.ref, Peak: r.disk << 30})
+				}
+			}
+			reading.DiskAt = now
+			reading.Disk = []contract.DiskVolume{{ID: "v", StateRoot: true, CacheRoot: true, FreeBytes: room << 30, TotalBytes: 400 << 30, RoomBytes: room << 30, LentBytes: 130 << 30, Writes: rows, Idle: &contract.IdleDisk{}}}
+		}
+		reading.At, reading.FreeCPUs = now, 24
+		reading.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 128 << 30, FreeBytes: 100 << 30}}
+		c := contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, SetupPermits: 8, Sample: reading}
+		for _, r := range runs {
+			if r.phase == contract.PhaseExited && now.Sub(r.exited) == 14*time.Second {
+				if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: r.ref, Machine: "m1", Session: "s1", Outcome: contract.OutcomePlanned}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: r.ref, Phase: r.phase, FilesStay: r.stays, Started: true, StartedAt: &t0})
+		}
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = slices.DeleteFunc(runs, func(r *run) bool { return r.phase == contract.PhaseReleased })
+		for _, d := range reply.Directives {
+			i := slices.IndexFunc(runs, func(r *run) bool { return r.ref == d.Ref })
+			switch {
+			case d.Action == contract.ActStart && i < 0:
+				began = began || d.Ref.Job == next
+				started++
+				runs = append(runs, &run{id: started, ref: d.Ref, disk: d.Launch.DiskBytes >> 30, phase: contract.PhaseRunning})
+			case d.Action == contract.ActStop && runs[i].phase == contract.PhaseRunning:
+				runs[i].phase, runs[i].exited = contract.PhaseExited, now
+				stops++
+			case d.Action == contract.ActRelease && i >= 0:
+				if !runs[i].stays && stay > 0 {
+					runs[i].stays, stay = true, stay-1
+				}
+				if !runs[i].stays {
+					runs[i].phase = contract.PhaseReleased
+				}
+			}
+		}
+		e.tick()
+	}
+	for i := range 3 {
+		submit(fmt.Sprint("low", i), "experiment", 40)
+	}
+	for range 60 {
+		step()
+	}
+	if len(runs) != 3 {
+		t.Fatalf("%d of 3 run", len(runs))
+	}
+	next = submit("next", "production", 45)
+	for range 60 {
+		step()
+	}
+	return stops, began
+}

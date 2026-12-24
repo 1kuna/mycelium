@@ -306,8 +306,8 @@ func (q decision) replay(a *admission) (*store.Job, error) {
 		if err := checkRetry(sub, fp, legacy); err != nil {
 			return nil, err
 		}
-		if form := j.MadeRebuilt(); spec.OnlyPlatform && form != "" {
-			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, form))
+		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
+			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
 		}
 	}
 	return j, err
@@ -718,15 +718,15 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 		}
 	}
 	if len(findings) == 0 && s.EffectiveClass() == "production" {
-		form, source := q.upstream(w, a).rebuilt, p.ID
+		made, source := q.upstream(w, a).rebuilt, p.ID
 		if p.Trial != nil || !p.State.Terminal() && a.Piece == "" {
-			form = p.RebuiltIn(a.Outputs, q.pieces[p.ID].forms) // some of it is known before it ends
+			made = p.RebuiltIn(a.Outputs, q.pieces[p.ID].rebuilt) // some of it is known before it ends
 		}
 		if p.Trial != nil {
 			source = p.Trial.Source
 		}
-		if form != "" {
-			return apiErr(409, contract.CodeResultRebuilt, rebuiltResult(source, form))
+		if len(made) > 0 {
+			return apiErr(409, contract.CodeResultRebuilt, rebuiltResult(source, made))
 		}
 	}
 	return contract.ValidationErrors(findings...)

@@ -337,7 +337,7 @@ func (q *Queue) pausePiece(w *txn, j *store.Job, id string) {
 // Resume resumes a directly paused job at its current pause revision, or
 // reopens a job that failed on infrastructure with a retained checkpoint.
 func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
-	q.mu.Lock()
+	q.lockForPlan() // it needs every verdict there is
 	return q.local().readJob(q.local().resumeJob(id, r))
 }
 
@@ -365,10 +365,15 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 			if out := q.pieces[j.Parent]; out.done[j.ID] {
 				w.pieces[j.Parent] = out.reopen(j)
 			}
-			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries = nil, "", "", 0, 0
+			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries, j.OutputLosses = nil, "", "", 0, 0, 0
 			j.PauseRevision++
-			if s := j.FormSave; s != nil && s.Version != q.machineForms(s.Machine) {
-				w.dropFormSave(j) // that version may have been refused since
+			// A refusal drops the saves of live jobs. This one was not.
+			if est := q.estimatesAt(w.now); est != nil {
+				for form, s := range j.FormSaves {
+					if slices.ContainsFunc(s.RebuiltBy, func(r contract.RebuiltBy) bool { return est.Refused(r) != "" }) {
+						w.dropFormSave(j, form)
+					}
+				}
 			}
 			q.requeue(w, j, "reopened")
 			return nil

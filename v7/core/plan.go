@@ -215,6 +215,8 @@ func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contra
 	return p.build().Estimate(input, variant, machine)
 }
 
+func (p *pendingEstimator) Refused(r contract.RebuiltBy) string { return p.build().Refused(r) }
+
 func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
 	return p.build().Met(input, variant, machine)
 }
@@ -463,6 +465,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		BuildCleanup:      m.buildCleanupHold(),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
+	v.DiskLeaving, v.FilesStay = q.diskLeaving(m)
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
 		v.Ready, v.Cached = nil, nil
@@ -512,8 +515,11 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
 	v.ResumeTargets = q.resumeTargets(j, j.Checkpoint, v.Variants)
-	if s := j.FormSave; s != nil {
-		v.FormSave = &contract.FormSave{Form: s.Form, Targets: q.resumeTargets(j, &s.Checkpoint, v.Variants)}
+	for form, s := range j.FormSaves {
+		if v.FormSaves == nil {
+			v.FormSaves = map[string][]contract.ExecutionTarget{}
+		}
+		v.FormSaves[form] = q.resumeTargets(j, &s.Checkpoint, v.Variants)
 	}
 	v.Frozen, v.NoGuest = j.Checkpoint.Whole(), j.NoGuest
 	if parent != nil && parent.Spec.FanOut != nil {
@@ -662,9 +668,12 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 			}
 			return n
 		}
-		restore := size(j.NewestSave())
+		var restore uint64 // of whichever the next run goes on from
 		if j.Checkpoint != nil {
-			restore = max(restore, size(j.Checkpoint)) // whichever the next run goes on from
+			restore = size(j.Checkpoint)
+		}
+		for _, s := range j.FormSaves {
+			restore = max(restore, size(&s.Checkpoint))
 		}
 		restore = contract.AddBytes(restore, j.PagedCheckpointBytes)
 		d.InputBytes = contract.AddBytes(d.InputBytes, restore)
@@ -849,6 +858,12 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, GrantedAt: w.now,
+	}
+	if !contract.WrittenKey(a.VariantKey) {
+		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}
+		if s, ok := wj.FormSaves[a.VariantKey]; ok {
+			a.RebuiltBy = contract.AddRebuilt(a.RebuiltBy, s.RebuiltBy...)
+		}
 	}
 	if _, refused := wj.DiskRetries[st.Machine]; refused {
 		a.DiskRoom = m.sample.FreeRoom()

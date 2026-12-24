@@ -273,6 +273,7 @@ type fakeProc struct {
 	killed         int
 	frozen         bool
 	background     bool
+	keep           float64
 	thaws          int
 	failBackground int // changes of priority that fail first
 	treeExit       time.Time
@@ -334,14 +335,14 @@ func (p *fakeProc) Thaw(background bool) error {
 	p.mu.Unlock()
 	return nil
 }
-func (p *fakeProc) Background(on bool) error {
+func (p *fakeProc) Background(on bool, keep float64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.failBackground > 0 {
 		p.failBackground--
 		return errors.New("process table busy")
 	}
-	p.background = on
+	p.background, p.keep = on, keep
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }

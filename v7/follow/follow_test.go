@@ -516,8 +516,8 @@ func TestADonorOutOfHandlesIsNoAnswer(t *testing.T) {
 	}
 	l := d.listing(root)
 	_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &was)
-	if l.Err != 0 {
-		t.Errorf("the job's program is told errno %d (%v) as if it were the folder's own", l.Err, syscall.Errno(l.Err))
+	if l.Err != 0 || l.Broken() == "" {
+		t.Errorf("the job's program is told %+v as if it were the folder's own", l)
 	}
 }
 
@@ -542,22 +542,5 @@ func TestCleaningWithoutTheListRemovesNothing(t *testing.T) {
 	}
 	if es := Shelf(cache).Entries(); len(es) != 0 {
 		t.Errorf("a file that a running job has open may be removed: %+v", es)
-	}
-}
-
-// A glob over a folder that can't be read says so, not that nothing matched.
-func TestAGlobOverABrokenFolder(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("root reads everything")
-	}
-	work := t.TempDir()
-	write(t, work+"/a/out", "a")
-	write(t, work+"/b/out", "b")
-	if err := os.Chmod(work+"/b", 0); err != nil {
-		t.Fatal(err)
-	}
-	defer os.Chmod(work+"/b", 0o755)
-	if err := bring(work, work, t.TempDir(), []string{"b/*"}); err == nil {
-		t.Error("the outputs in b were left out without an error")
 	}
 }

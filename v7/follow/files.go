@@ -101,7 +101,7 @@ func (p Plan) here(i int, seen string) string {
 
 // listing shows a folder of the job's here as the job's user would have it.
 func (p Plan) listing(i int, dir string) *body.Listing {
-	l := body.List(dir, p.Folders[i].shows)
+	l := body.List(dir, func(string) bool { return true }, p.Folders[i].shows)
 	for _, m := range l.Ents {
 		m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 		m.Ino ^= 1 << 62 // the donor may use the same number

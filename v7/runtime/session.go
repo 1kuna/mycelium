@@ -5,7 +5,10 @@ package runtime
 import (
 	"cmp"
 	"errors"
+	"maps"
+	"math"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -38,6 +41,7 @@ type sessionGroup struct {
 	marked func(pid int) (member, sure bool) // the kernel's per-attempt mark; nil where the platform has none
 	known  map[int]string                    // pid -> birth of members seen
 	used   usageLedger
+	split  split
 	unsure int         // processes the last scan couldn't place: unready, or their mark unreadable
 	reaper reaperState // Linux supervisor and its direct zombies in the last scan
 	done   bool        // observed empty after the leader exited: never scan again
@@ -218,23 +222,58 @@ func (g *sessionGroup) freeze() error {
 func (g *sessionGroup) thaw(background bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return setTreeBackground(background, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
+	g.split = split{}
+	return setTreeBackground(background, nil, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
 }
 
-func (g *sessionGroup) background(background bool) error {
+func (g *sessionGroup) background(on bool, keep float64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	return setTreeBackground(background, g.scan, func(int) error { return nil })
+	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
+		return setTreeBackground(on, stay, g.scan, func(int) error { return nil })
+	})
 }
 
-// setTreeBackground moves a tree into the background or out of it, and resumes
-// it. A process forked meanwhile starts with what its parent had before the
+// split is a tree in the background but for the processes that may stay on
+// the fast cores.
+type split struct {
+	stay, back map[int]bool
+}
+
+// change picks those processes and calls set with them, unless each busy one
+// is where it should be already.
+func (s *split) change(on bool, keep float64, used *usageLedger, set func(stay map[int]bool) error) error {
+	stay := map[int]bool{}
+	if on {
+		stay = used.stay(keep, s.stay)
+		if keep > 0 && s.back != nil && maps.Equal(stay, s.stay) && !slices.ContainsFunc(slices.Collect(maps.Keys(used.busy)), func(pid int) bool { return !stay[pid] && !s.back[pid] }) {
+			return nil
+		}
+	}
+	*s = split{}
+	if err := set(stay); err != nil || !on {
+		return err
+	}
+	s.stay, s.back = stay, map[int]bool{}
+	for pid := range used.live {
+		s.back[pid] = !stay[pid]
+	}
+	return nil
+}
+
+// setTreeBackground moves a tree into the background, but for those that stay,
+// or out of it, and resumes it. A process forked meanwhile starts with what its parent had before the
 // change, and one that is becoming another program can lose the change. It
 // would keep that for good, so this looks until two scans in a row find none;
 // a fork may be missing from the first. That takes a few scans. The caller
 // holds the tree's lock, so after twenty it gives up and has to try again.
-func setTreeBackground(background bool, scan func() ([]int, error), resume func(int) error) error {
+//
+// What a process that stays starts is outside the background too, and there may
+// always be another. So beside those that stay, only the processes of the first
+// scan have to be right. A newer one that turns out busy is moved later.
+func setTreeBackground(on bool, stay map[int]bool, scan func() ([]int, error), resume func(int) error) error {
 	var failed error
+	first := map[int]bool{}
 	for clean, scans := 0, 0; clean < 2; clean, scans = clean+1, scans+1 {
 		if scans == 20 {
 			return errors.Join(failed, errors.New("runtime: a process of the job does not keep the priority it is given"))
@@ -244,10 +283,11 @@ func setTreeBackground(background bool, scan func() ([]int, error), resume func(
 			return errors.Join(failed, err)
 		}
 		for _, pid := range pids {
-			err := resume(pid)
+			err, background := resume(pid), on && !stay[pid]
+			first[pid] = first[pid] || scans == 0
 			if is, look := inBackground(pid); look != nil || is != background {
 				change := setBackground(pid, background)
-				if err = cmp.Or(err, change); look == nil && change == nil {
+				if err = cmp.Or(err, change); look == nil && change == nil && (first[pid] || len(stay) == 0) {
 					clean = -1
 				}
 			}
@@ -374,6 +414,52 @@ func (g *sessionGroup) usage() (usage, error) {
 type usageLedger struct {
 	live map[int]usage
 	gone usage
+
+	busy map[int]float64 // the cores each could have used of late, from half a one up
+	from map[int]float64 // seconds each had been ready for at that time
+	at   time.Time
+}
+
+// pace follows how many cores each process could use, over a second at least.
+// It counts the time it was ready to run, so one that is held back counts too.
+func (l *usageLedger) pace(now map[int]usage, at time.Time) {
+	took := at.Sub(l.at).Seconds()
+	if took < 1 {
+		return
+	}
+	busy, from := map[int]float64{}, map[int]float64{}
+	for pid, u := range now {
+		from[pid] = u.runnable
+		if was, ok := l.from[pid]; ok {
+			n := (u.runnable - was) / took
+			if n = max(n, (n+l.busy[pid])/2); n >= 0.5 {
+				busy[pid] = n
+			}
+		}
+	}
+	l.busy, l.from, l.at = busy, from, at
+}
+
+// stay lists processes that keep up to this many cores busy: those that
+// stayed before, then the busiest.
+func (l *usageLedger) stay(keep float64, before map[int]bool) map[int]bool {
+	pids := slices.SortedFunc(maps.Keys(l.busy), func(a, b int) int {
+		if before[a] != before[b] {
+			if before[a] {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(l.busy[b], l.busy[a]), cmp.Compare(a, b))
+	})
+	stay := map[int]bool{}
+	for _, pid := range pids {
+		if n := math.Round(l.busy[pid]); n <= keep {
+			keep -= n
+			stay[pid] = true
+		}
+	}
+	return stay
 }
 
 func (l *usageLedger) total(now map[int]usage) usage {
@@ -390,6 +476,7 @@ func (l *usageLedger) total(now map[int]usage) usage {
 		}
 	}
 	l.live = now
+	l.pace(now, time.Now())
 	out.spend(l.gone)
 	return out
 }
