@@ -118,7 +118,7 @@ func (p *pass) place(j *job) {
 func (p *pass) roomy(j *job) []*route {
 	routes := p.routes(j)
 	hold := func(now bool) bool {
-		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && r.squeezed) })
+		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && (r.squeezed || r.short)) })
 	}
 	// Where only an owner's own programs stand in the way, nobody can say when
 	// they leave. The job waits for that as long as it would run, and no more;
