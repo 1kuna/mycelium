@@ -66,6 +66,10 @@ func TestARefusedLaunchWaitsForWhatItLacked(t *testing.T) {
 		if d == nil {
 			t.Fatal("not granted")
 		}
+		e.q.wg.Wait()
+		e.q.mu.Lock()
+		e.q.planning = true // or the plan this refusal asks for may grant it again before the test looks
+		e.q.mu.Unlock()
 		cause := contract.ErrLaunchRAM.Cause
 		e.checkin("a", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseRefused, Cause: &cause, RefusedSequence: 1,
 			RefusedRAM: &contract.RAMRetry{At: e.clock.Now(), Usable: 43 * gib, Short: tc.short}})
