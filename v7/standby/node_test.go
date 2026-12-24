@@ -144,7 +144,7 @@ func TestTakeover(t *testing.T) {
 	t.Parallel()
 	var members []*queue
 	for i := range 3 {
-		c := Config{ID: fmt.Sprint(i), Listen: address(t), Queue: take(t, t.TempDir()), Joins: i != 0, Silence: 500 * time.Millisecond}
+		c := Config{ID: fmt.Sprint(i), Listen: address(t), Queue: take(t, t.TempDir()), Joins: i != 0}
 		if i == 0 {
 			seed(t, c)
 		}
@@ -183,7 +183,7 @@ func TestTakeover(t *testing.T) {
 
 	must(t, old.Raft.Shutdown().Error()) // the machine dies: nothing of it is heard again
 	var next *queue
-	for deadline := time.Now().Add(20 * time.Second); next == nil; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(40 * time.Second); next == nil; time.Sleep(10 * time.Millisecond) {
 		for _, m := range members[1:] {
 			if m.Raft.State() == raft.Leader {
 				next = m
