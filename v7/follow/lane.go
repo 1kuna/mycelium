@@ -498,7 +498,7 @@ func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	native := goruntime.GOOS == "linux"
-	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices)+len(s.ImageCopies) != 0 || s.EnvOverlay != nil) {
+	if l == nil || native && (s.Save == "" || len(s.ImageCopies) != 0 || s.EnvOverlay != nil) {
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
@@ -517,7 +517,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if !native {
 		p.Known = beside(s.Dirs, "known")
 	}
-	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
+	if a.Freezer != "" {
 		p.Save, p.Copies, p.LogAt = s.Save, r.Copies && s.Save != "", s.LogAt
 	}
 	l.holds(func(all map[string]held) {

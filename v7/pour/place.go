@@ -830,7 +830,7 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
 		return l, true
 	}
-	restart := h.a.Resumable || h.a.CanMove != "" ||
+	restart := h.a.Resumable ||
 		h.j.v.Preemptible && (!j.v.Replica || j.v.ReplicaDrain > 0 || h.j.v.Priority == "low") // an engine that never drains costs others too much
 	switch {
 	case h.a.Class == "production" || j.tier > h.tier:
@@ -1014,10 +1014,10 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 
 func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	grace := p.grace(h.a, h.j)
-	if cause == contract.StopMemory && !h.a.Resumable && h.a.CanMove == "" {
+	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
 	}
-	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable || h.a.CanMove != "", Grace: grace}
+	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace}
 	if j != nil {
 		s.For = j.v.ID
 		s.Replacement = j.v.Class == "production" && (!j.v.ReplacementUntil.IsZero() || p.overdue(j))
@@ -1186,7 +1186,7 @@ func (p *pass) move() {
 		}
 		for _, h := range slices.Clone(m.holds) {
 			if h.a == nil || h.j == nil || h.r == nil || h.r.never != "" && !h.r.known || h.leaves || h.stuck || h.end.IsZero() || h.a.Launching || h.a.Trial ||
-				h.a.Class == "production" || h.a.Class == "interactive" || !(h.a.Resumable || h.a.CanMove != "" || h.j.v.Preemptible) {
+				h.a.Class == "production" || h.a.Class == "interactive" || !(h.a.Resumable || h.j.v.Preemptible) {
 				continue
 			}
 			// The worker froze it because memory ran short: anywhere is better.

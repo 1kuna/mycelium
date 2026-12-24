@@ -174,11 +174,6 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
-// inGuest is whether a machine that may save jobs whole runs this one in a guest.
-func inGuest(l *contract.Launch, devices []contract.Device) bool {
-	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
-}
-
 // moves reports a job that runs whole in a guest, which can freeze it.
 func (a *attempt) moves() bool {
 	p, ok := a.proc.(interface{ Moves() bool })
@@ -201,12 +196,8 @@ func (a *attempt) leaving() (move, why string) {
 		return contract.MoveSaves, ""
 	case a.launch.NoRetainedData:
 		return "", "this machine keeps nothing of its jobs"
-	case len(a.launch.Devices) != 0:
-		return "", "a program on a GPU can't be frozen whole, and it keeps no saves"
-	case a.launch.SavesWhole && a.launch.Variant.Network:
-		return "", "it uses the network, and would have another address where it carries on"
 	}
-	return "", "it runs directly on this machine and keeps no saves"
+	return "", cmp.Or(a.launch.StaysWhy, "it runs directly on this machine and keeps no saves")
 }
 
 // stuck reports a killed setup step that only the kernel still holds.
@@ -791,7 +782,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			Lent:           inGuest(l, devices), // a frozen job knows it by the name it had when lent
+			Lent:           l.SavesWhole, // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {

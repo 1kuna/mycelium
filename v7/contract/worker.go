@@ -917,7 +917,8 @@ type Launch struct {
 	Outputs          map[string]string        `json:"outputs,omitempty"`
 	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
 	Resumable        bool                     `json:"resumable"`
-	SavesWhole       bool                     `json:"saves_whole,omitempty"`       // the machine may save it whole (Spec.SavesWhole)
+	SavesWhole       bool                     `json:"saves_whole,omitempty"`       // the machine runs it in a guest and may save it whole
+	StaysWhy         string                   `json:"stays_why,omitempty"`         // why no machine may (Spec.Stays)
 	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
 	Resume           *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
 	SaveTime         time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet
