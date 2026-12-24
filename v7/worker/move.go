@@ -330,8 +330,8 @@ func (w *worker) backgroundRule() {
 		if w.ownerHere {
 			keep, want = 0, true
 		}
-		same := a.background == want && a.keeps == keep && !a.unsure
-		if !a.live() || a.changing || same && keep == 0 {
+		same := a.background == want && a.keeps == keep
+		if !a.live() || a.changing || same && !a.unsure && keep == 0 {
 			continue
 		}
 		// It takes a look at every process of the tree, unless the same ones may
@@ -351,6 +351,9 @@ func (w *worker) backgroundRule() {
 			}
 			if a.unsure = false; !same {
 				w.backgroundRule() // it may be over by now
+				// It can miss a process that was just starting, for as long as
+				// that takes on a busy machine. The next reading looks again.
+				a.unsure = true
 			}
 		}()
 	}
