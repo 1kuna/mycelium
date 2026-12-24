@@ -1977,8 +1977,8 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 }
 
 // Jobs that read their data first look idle, but all want their cores in a
-// moment. A machine must not take twice what it can run. What a job has left
-// unused for as long as another would run is that one's to use.
+// moment. A machine must not take twice what it can run. What a job still
+// leaves unused once work has usually begun is there for others.
 func TestCoresAreNotGivenTwice(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 16, 64, "linux"))
