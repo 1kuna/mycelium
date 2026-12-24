@@ -131,6 +131,8 @@ new `--key`.
   on submission (`--id-only` and `--summary` submissions omit the note).
   To choose for one command, add `--lock requirements.txt` or `--lock none`
   before `--`, for example `myce run --lock none --wait -- bash run.sh`.
+  With `none`, Myce still supplies `uv`, `uvx`, `node`, `npm` and `npx` when the
+  command names them, because workers don't carry them.
   Myce asks for this when a shell command could use either a Python or an
   npm lock. Repeat it with `--resolve`, `--qualify` and any retry.
   With `requirements.txt`, `pylock.toml` or `package-lock.json`, the worker
@@ -329,7 +331,8 @@ have grown.
 ## Environments
 
 Without an environment the command uses the worker's installed tools; list
-them in `needs.tools` so placement skips machines without them. For exact
+them in `needs.tools` so placement skips machines without them. Mycelium supplies
+`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them. For exact
 versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
 other lock with `--lock`, such as `myce init --lock requirements.txt -- COMMAND`.
 
