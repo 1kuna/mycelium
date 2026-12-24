@@ -2208,7 +2208,7 @@ func TestPortableLockSelection(t *testing.T) {
 		}
 		// Naming the detected lock is the same submission.
 		for range 2 {
-			for _, args := range [][]string{{"--portable"}, {"--lock", reqs}} {
+			for _, args := range [][]string{nil, {"--lock", reqs}} {
 				args = append(append([]string{"run", "--id-only"}, args...), "--", "python3", "run.py")
 				if out, diagnostic, code := runCLI(t, url, "", args...); code != 0 || len(f.jobs) != 2 {
 					t.Fatalf("explicit default: %d jobs, %d %s %s", len(f.jobs), code, diagnostic, out)
