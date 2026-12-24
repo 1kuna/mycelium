@@ -182,7 +182,7 @@ func TestMemoryBox(t *testing.T) {
 		{"a job of known size takes its room", grower{2, 200, contract.MemoryMedian, []any{"grow", 400, 1, 1, 720}}, "known", ""},
 		{"one of known size grows", grower{1, 200, contract.MemoryDeclared, []any{"grow", 200, 1, 1, 4096}}, "", ""},
 		{"files on disk", grower{1, 300, contract.MemoryDeclared, []any{"files", 0, 800, 8}}, "", "none"},
-		{"files in /dev/shm", grower{1, 200, contract.MemoryMedian, []any{"files", 1, 4000, 1}}, "", "known small"}, // they outlive their job, so the memory is gone
+		{"files in /dev/shm", grower{1, 200, contract.MemoryMedian, []any{"files", 1, 4000, 1}}, "", "model known small"}, // until #4001: they outlive their job, so the memory is gone
 	} {
 		t.Run(strings.ReplaceAll(c.name, "/", ""), func(t *testing.T) {
 			h := makeHarness(t)
@@ -234,7 +234,7 @@ func TestMemoryBox(t *testing.T) {
 			}
 			hold("model", "interactive", 850, contract.MemoryLearned, 800, 0)
 			hold("production", "production", 950, contract.MemoryLearned, 800, 100) // after the model, which has to make way
-			hold("known", "experiment", 600, contract.MemoryLearned, 500, 120) // over its size in the end
+			hold("known", "experiment", 600, contract.MemoryLearned, 500, 120)      // over its size in the end
 			hold("small", "experiment", 200, contract.MemoryMedian, 100, 0)
 			for i := range c.grows.n {
 				growers = append(growers, fmt.Sprint("grows", i+1))
