@@ -63,6 +63,7 @@ type Cache struct {
 	clock           contract.Clock
 	public          *Cache
 	project         *Cache
+	buildsIsolated  atomic.Bool // the last IsolatedBuildStatus passed
 	sharedWheels    *Cache
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	images          ImageShare    // publishes and fetches built images; nil keeps them local
@@ -221,10 +222,14 @@ func preparationHeadroom(err error) *contract.Cause {
 // IsolatedBuildStatus returns nil when the runtime and staging storage passed.
 // The worker runs this off the check-in path while the qualification is pending.
 func (c *Cache) IsolatedBuildStatus(ctx context.Context) *contract.Cause {
-	if failure := c.isolatedBuildPrerequisite(true); failure != nil {
-		return &failure.Cause
+	failure := c.isolatedBuildPrerequisite(true)
+	if failure == nil {
+		cause := probeFailure(ctx, c.probeBuildVolume(ctx))
+		c.buildsIsolated.Store(cause == nil)
+		return cause
 	}
-	return probeFailure(ctx, c.probeBuildVolume(ctx))
+	c.buildsIsolated.Store(false)
+	return &failure.Cause
 }
 
 func probeFailure(ctx context.Context, err error) *contract.Cause {
@@ -375,6 +380,13 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 	} else {
 		c.packages.RLock()
 		defer c.packages.RUnlock()
+	}
+	if r.Lent && c.buildsIsolated.Load() {
+		// The queue chose this recipe for the guest's machine. This one's own jobs
+		// get the isolated image, whose Python can differ.
+		kind := contract.MachineKind{OS: r.Target.OS, Arch: r.Target.Arch}
+		r.Recipe = *contract.Variant{Target: r.Target, Environment: &r.Recipe}.ForInventory(contract.Inventory{
+			Kind: kind, IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true}).Environment
 	}
 	image := r.Recipe.LockedWheels() || r.Recipe.IsolatedImage()
 	imageSidecar := slices.ContainsFunc(r.SidecarRecipes, isImageRecipe)
