@@ -62,15 +62,23 @@ func checkDarwinJobServices(uid uint32) error {
 		return errors.New("plain macOS job account still has processes")
 	}
 	for _, pid := range pids {
-		switch darwinProcessPath(pid) {
-		case "/usr/sbin/distnoted", "/usr/libexec/lsd", "/usr/libexec/secd", "/usr/libexec/containermanagerd",
-			"/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService",
-			"/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService":
-		default:
+		if !darwinHelper(darwinProcessPath(pid)) {
 			return errors.New("plain macOS job account still has processes")
 		}
 	}
 	return nil
+}
+
+// darwinHelper reports a program macOS itself starts for an account. Which ones
+// depends on the job: app containers, signatures and simulators each bring some.
+func darwinHelper(path string) bool {
+	switch path {
+	case "/usr/sbin/distnoted",
+		"/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService",
+		"/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService":
+		return true
+	}
+	return filepath.Dir(path) == "/usr/libexec"
 }
 
 func bootoutDarwinJob(ctx context.Context, uid uint32) error {
