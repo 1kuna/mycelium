@@ -292,7 +292,6 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 
 // The worker timestamps the free-space reading independently of memory.
 // A retransmission cannot supersede newer receipts in the same session.
-// Pre-timestamp workers keep their scalar checks until upgraded.
 func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 	s := &c.Sample
 	if m := q.machines[c.Machine]; m != nil && m.rec.Session == c.Session && s.DiskAt.Before(m.sample.DiskAt) {
@@ -300,12 +299,6 @@ func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 		return c
 	}
 	if !s.HasVolumeLedger() {
-		return c
-	}
-	if s.DiskAt.IsZero() {
-		stale := s.DiskStale
-		c.Sample = legacyDiskSample(*s)
-		c.Sample.DiskStale = stale
 		return c
 	}
 	var state, cache bool
@@ -324,19 +317,6 @@ func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 	}
 	s.DiskStale = s.DiskStale || !state || !cache
 	return c
-}
-
-func legacyDiskSample(sample contract.Sample) contract.Sample {
-	sample.DiskStale = false
-	if sample.HasVolumeLedger() {
-		sample.Disk = slices.Clone(sample.Disk)
-		for i := range sample.Disk {
-			v := &sample.Disk[i]
-			v.CacheRoot, v.StateRoot, v.WritesUnpaired = false, false, false
-			v.Writes = nil
-		}
-	}
-	return sample
 }
 
 // Reconciliation builds directives in private. Retained acknowledgements
