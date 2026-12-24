@@ -13,10 +13,12 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,13 +28,19 @@ import (
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // shelf is the donor's files on this machine's disk, named by what the donor
 // said each one was. All of the lane's jobs share it.
+//
+// Each file has one name, which stays as long as a running job has opened it.
+// macOS finds a guest's files again by the name it saw last, whoever used it,
+// so a second name that goes away gives another job read errors.
 type shelf struct {
 	d    *Donor
 	dir  string
+	uses *os.File // where the running job's process names what it has opened
 	ctx  context.Context
 	born time.Time
 	job  Plan
@@ -67,7 +75,10 @@ func (s *shelf) ask(route string, in, out any) error {
 	defer cancel()
 	err := s.d.patient(ctx, route, in, out)
 	if err != nil && s.lost != nil {
-		s.lost(cause("donor_lost", "the machine its files come from stopped answering: "+err.Error()))
+		if known := (*contract.CauseError)(nil); !errors.As(err, &known) {
+			err = cause("donor_lost", "the machine its files come from stopped answering: "+err.Error())
+		}
+		s.lost(err)
 	}
 	return err
 }
@@ -83,23 +94,12 @@ func (s *shelf) own(p string) int {
 	return best
 }
 
-// here is where a path in folder i really is.
 // listing shows a folder of the job's here as the job's user would have it.
 func (p Plan) listing(i int, dir string) *body.Listing {
-	l := &body.Listing{Ents: map[string]*body.Meta{}}
-	es, err := os.ReadDir(dir)
-	if err != nil {
-		l.Err = 5
-		return l
-	}
-	for _, e := range es {
-		if at := filepath.Join(dir, e.Name()); !p.Folders[i].shows(at) {
-			continue
-		} else if m := body.Lstat(at); m != nil {
-			m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
-			m.Ino ^= 1 << 62 // the donor may use the same number
-			l.Ents[e.Name()] = m
-		}
+	l := body.List(dir, func(string) bool { return true }, p.Folders[i].shows)
+	for _, m := range l.Ents {
+		m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
+		m.Ino ^= 1 << 62 // the donor may use the same number
 	}
 	return l
 }
@@ -118,6 +118,9 @@ func (p Plan) lead(dir string, l *body.Listing) {
 		}
 		rest := strings.TrimPrefix(strings.TrimPrefix(o, dir), "/")
 		name, _, _ := strings.Cut(rest, "/")
+		if l.Fault != "" {
+			return
+		}
 		if l.Err != 0 {
 			*l = body.Listing{}
 		}
@@ -175,37 +178,58 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 	return l, nil
 }
 
-// place makes sure a file is here and returns its name on the shelf.
+// place makes sure a file is here, and stays while the job runs, and returns
+// its name on the shelf.
 func (s *shelf) place(p, sig string) (string, error) {
 	n := s.name(p, sig)
-	at := filepath.Join(s.dir, n)
 	s.mu.Lock()
 	if f := s.flight[n]; f != nil {
 		s.mu.Unlock()
 		<-f.done
 		return n, f.err
 	}
-	if _, err := os.Stat(at); err == nil {
-		s.mu.Unlock()
-		now := time.Now()
-		_ = os.Chtimes(at, now, time.Unix(0, 0)) // when it was last wanted
-		return n, nil
-	}
-	f := &flight{done: make(chan struct{})}
+	f := &flight{done: make(chan struct{})} // it stays there: asked again, the answer is the same
 	s.flight[n] = f
 	s.mu.Unlock()
-	f.err = s.fetch(at, p, sig)
-	s.mu.Lock()
-	delete(s.flight, n)
-	s.mu.Unlock()
+	f.err = s.take(n, p, sig)
 	close(f.done)
 	return n, f.err
 }
 
+func (s *shelf) take(n, p, sig string) error {
+	at := filepath.Join(s.dir, n)
+	for range 10 { // room may be made between bringing and keeping it
+		there := false
+		if err := locked(s.dir, unix.LOCK_SH, func() error {
+			if there = whole(at, sig); !there {
+				return nil
+			}
+			if s.uses == nil {
+				return nil
+			}
+			_, err := s.uses.WriteString(n + "\n")
+			return err
+		}); err != nil {
+			return err
+		}
+		if there {
+			_ = os.Chtimes(at, time.Now(), time.Unix(0, 0)) // when it was last wanted
+			return nil
+		}
+		if err := s.fetch(at, p, sig); err != nil {
+			return err
+		}
+	}
+	return fmt.Errorf("does not stay on this machine's disk: %s", p)
+}
+
 func (s *shelf) fetch(at, p, sig string) error {
-	n, err := s.keep(at, p, sig, func(off int64) (b body.Blob, err error) {
+	a, n, err := s.keep(at, p, sig, func(off int64) (b body.Blob, err error) {
 		return b, s.ask(routeFetch, FetchAsk{p, off}, &b)
 	})
+	if err == nil {
+		err = s.settle([]arrived{a})
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.late.Files++
@@ -213,41 +237,86 @@ func (s *shelf) fetch(at, p, sig string) error {
 	return err
 }
 
-// keep puts a file on the shelf, a chunk at a time.
-func (s *shelf) keep(at, p, sig string, next func(off int64) (body.Blob, error)) (off int64, err error) {
+// whole reports whether at is all of the file that sig was made of.
+func whole(at, sig string) bool {
+	st, err := os.Lstat(at)
+	size, ok := body.SizeIn(sig)
+	return err == nil && ok && st.Mode().IsRegular() && st.Size() == size
+}
+
+// arrived is a file that is here and has no name on the shelf yet.
+type arrived struct {
+	w       *os.File
+	at, sig string
+}
+
+// settle gives files their names, once losing power can no longer leave a
+// name without its contents.
+func (s *shelf) settle(files []arrived) error {
+	if len(files) == 0 {
+		return nil
+	}
+	defer func() {
+		for _, a := range files {
+			a.w.Close()
+			_ = os.Remove(a.w.Name())
+		}
+	}()
+	open := make([]*os.File, len(files))
+	for i, a := range files {
+		open[i] = a.w
+	}
+	if err := onDisk(open); err != nil {
+		return err
+	}
+	return locked(s.dir, unix.LOCK_EX, func() error {
+		for _, a := range files {
+			if whole(a.at, a.sig) { // never replace one: another job's guest may be opening it
+				continue
+			}
+			if err := os.Rename(a.w.Name(), a.at); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// keep brings a file here, a chunk at a time.
+func (s *shelf) keep(at, p, sig string, next func(off int64) (body.Blob, error)) (a arrived, off int64, err error) {
 	w, err := os.CreateTemp(s.dir, ".new-*")
 	if err != nil {
-		return 0, err
+		return a, 0, err
 	}
-	defer os.Remove(w.Name())
-	defer w.Close()
+	defer func() {
+		if err != nil {
+			w.Close()
+			_ = os.Remove(w.Name())
+		}
+	}()
 	for {
 		b, err := next(off)
 		if err != nil {
-			return off, err
+			return a, off, err
 		}
 		if b.Err != "" {
-			return off, errors.New(b.Err)
+			return a, off, errors.New(b.Err)
 		}
 		if b.Sig != sig {
-			return off, fmt.Errorf("changed on the machine it comes from: %s", p)
+			return a, off, fmt.Errorf("changed on the machine it comes from: %s", p)
 		}
 		if _, err := w.Write(b.Data); err != nil {
-			return off, err
+			return a, off, err
 		}
 		off += int64(len(b.Data))
 		if len(b.Data) < body.Chunk {
 			break
 		}
 	}
-	if err := errors.Join(w.Chmod(0o444), w.Close()); err != nil {
-		return off, err
+	if size, ok := body.SizeIn(sig); !ok || off != size {
+		return a, off, fmt.Errorf("%d bytes came of %s, which has %d", off, p, size)
 	}
-	// Never replace one: another job's guest may be opening it.
-	if err := os.Link(w.Name(), at); err != nil && !errors.Is(err, os.ErrExist) {
-		return off, err
-	}
-	return off, nil
+	return arrived{w, at, sig}, off, w.Chmod(0o444)
 }
 
 // wanted is a file that isn't on the shelf yet.
@@ -281,7 +350,7 @@ func (s *shelf) gather(files []wanted) error {
 	return errors.Join(errs[:]...)
 }
 
-func (s *shelf) stream(files []wanted) error {
+func (s *shelf) stream(files []wanted) (err error) {
 	paths := make([]string, len(files))
 	for i, f := range files {
 		paths[i] = f.path
@@ -290,7 +359,7 @@ func (s *shelf) stream(files []wanted) error {
 	if err := gob.NewEncoder(&q).Encode(paths); err != nil {
 		return err
 	}
-	resp, err := s.d.post(s.ctx, routeMany, &q)
+	resp, err := s.d.post(s.ctx, routeMany, q.Bytes())
 	if err != nil {
 		return err
 	}
@@ -301,9 +370,18 @@ func (s *shelf) stream(files []wanted) error {
 	}
 	defer z.Close()
 	in := gob.NewDecoder(z)
+	var here []arrived
+	var size int64
+	defer func() { err = errors.Join(err, s.settle(here)) }() // what has arrived stays
 	for i, f := range files {
+		if len(here) == 64 || size > 64<<20 {
+			if err := s.settle(here); err != nil {
+				return err
+			}
+			here, size = nil, 0
+		}
 		var broken error
-		_, err := s.keep(filepath.Join(s.dir, s.name(f.path, f.sig)), f.path, f.sig, func(int64) (body.Blob, error) {
+		a, n, err := s.keep(filepath.Join(s.dir, s.name(f.path, f.sig)), f.path, f.sig, func(int64) (body.Blob, error) {
 			var m many
 			if broken = in.Decode(&m); broken == nil && m.I != i {
 				broken = errors.New("the files came in another order")
@@ -320,6 +398,7 @@ func (s *shelf) stream(files []wanted) error {
 		if err != nil { // the rest of it is still on its way
 			return s.gather(files[i+1:])
 		}
+		here, size = append(here, a), size+n
 	}
 	return nil
 }
@@ -354,6 +433,9 @@ func turn(ctx context.Context, what string) (done func(), err error) {
 // fetchAll brings the guest's program and everything the job is expected to
 // open, so that its own time goes to its work and the donor may leave.
 func fetchAll(ctx context.Context, d *Donor, p Plan) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go d.keep(ctx) // it may take longer than a loan lasts
 	done, err := turn(ctx, p.Dir+"\x00"+strings.Join(p.Roots, "\x00"))
 	if err != nil {
 		return err
@@ -384,7 +466,8 @@ func common(ctx context.Context, d *Donor, p Plan) error {
 	}
 	defer done()
 	at := programPath(p.Dir, p.About.Program)
-	if _, err := os.Stat(at); err != nil {
+	var have file
+	if have.read(at); p.About.Program != "" && have.sha != p.About.Program {
 		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
 		if err := d.bring(ctx, routeProgram, p.About.Program, at); err != nil {
 			return err
@@ -403,7 +486,7 @@ func (d *Donor) hot(ctx context.Context, q hotAsk, h *hot) error {
 	if err := gob.NewEncoder(&b).Encode(q); err != nil {
 		return err
 	}
-	resp, err := d.post(ctx, routeHot, &b)
+	resp, err := d.post(ctx, routeHot, b.Bytes())
 	if err != nil {
 		return err
 	}
@@ -423,6 +506,7 @@ func foresee(ctx context.Context, d *Donor, p Plan) error {
 	if err := d.hot(ctx, hotAsk{p.Kind, p.Roots}, &h); err != nil {
 		return err
 	}
+	maps.DeleteFunc(h.Dirs, func(_ string, l *body.Listing) bool { return l.Broken() != "" }) // the job may ask again
 	s := newShelf(ctx, d, p)
 	var missing []wanted
 	var size int64
@@ -433,7 +517,7 @@ func foresee(ctx context.Context, d *Donor, p Plan) error {
 		}
 		m := l.Ents[filepath.Base(f)]
 		at := filepath.Join(p.Cache, s.name(f, m.Sig()))
-		if _, err := os.Stat(at); err == nil {
+		if whole(at, m.Sig()) {
 			_ = os.Chtimes(at, time.Now(), time.Unix(0, 0)) // when it was last wanted
 			continue
 		}
@@ -492,7 +576,7 @@ const (
 
 // firstDisk keeps the empty disk that every guest starts from a copy of.
 func firstDisk(ctx context.Context, d *Donor, dir string) error {
-	if _, err := os.Stat(filepath.Join(dir, blank)); err == nil {
+	if st, err := os.Lstat(filepath.Join(dir, blank)); err == nil && st.Size() == diskSize {
 		return nil
 	}
 	var es []extent
@@ -513,45 +597,132 @@ func firstDisk(ctx context.Context, d *Donor, dir string) error {
 			return err
 		}
 	}
-	return errors.Join(w.Close(), os.Rename(w.Name(), filepath.Join(dir, blank)))
+	if err := errors.Join(w.Sync(), w.Close()); err != nil {
+		return err
+	}
+	return os.Rename(w.Name(), filepath.Join(dir, blank))
 }
 
 // shelved is the shelf as the machine's cleanup sees it: what was last wanted
-// in the same hour goes together, oldest first. Taking files from under a
-// running job is safe: what it opens next is brought again.
+// in the same hour goes together, oldest first, but what a running job has
+// opened stays. Only what is just arriving, or was brought for a job that is
+// about to start, has to stay.
 type shelved struct{ dir string }
 
 // Shelf lets the machine's cleanup take back what jobs elsewhere left in dir.
 func Shelf(dir string) contract.Evictable { return shelved{dir} }
 
-func (s shelved) each(f func(at string, hour int64, m *body.Meta)) {
-	es, _ := os.ReadDir(s.dir)
+// usesOf is where the processes of running jobs name what they have opened.
+func usesOf(cache string) string { return cache + "-uses" }
+
+// locked runs f while no other process here changes what is on the shelf, or
+// with LOCK_SH, while none removes anything.
+func locked(cache string, how int, f func() error) error {
+	if err := os.MkdirAll(usesOf(cache), 0o700); err != nil {
+		return err
+	}
+	l, err := os.OpenFile(filepath.Join(usesOf(cache), "lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer l.Close()
+	for {
+		if err := unix.Flock(int(l.Fd()), how); err == nil {
+			return f()
+		} else if err != unix.EINTR {
+			return err
+		}
+	}
+}
+
+// opens starts the list of what this process's job has opened.
+func opens(cache string) (*os.File, error) {
+	if err := os.MkdirAll(usesOf(cache), 0o700); err != nil {
+		return nil, err
+	}
+	return os.OpenFile(filepath.Join(usesOf(cache), strconv.Itoa(os.Getpid())), os.O_CREATE|os.O_TRUNC|os.O_WRONLY|os.O_APPEND, 0o600)
+}
+
+// inUse is everything that running jobs have opened. The lists of processes
+// that are gone go too.
+func inUse(cache string) (map[string]bool, error) {
+	out := map[string]bool{}
+	es, err := os.ReadDir(usesOf(cache))
+	if err != nil && !localfs.Gone(err) {
+		return nil, err
+	}
 	for _, e := range es {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		at := filepath.Join(usesOf(cache), e.Name())
+		if errors.Is(unix.Kill(pid, 0), unix.ESRCH) {
+			_ = os.Remove(at)
+			continue
+		}
+		b, err := os.ReadFile(at)
+		if err != nil && !localfs.Gone(err) {
+			return nil, err
+		}
+		for n := range strings.Lines(string(b)) {
+			out[strings.TrimSpace(n)] = true
+		}
+	}
+	return out, nil
+}
+
+func (s shelved) each(f func(at string, hour int64, m *body.Meta)) error {
+	used, err := inUse(s.dir)
+	if err != nil {
+		return err
+	}
+	es, err := os.ReadDir(s.dir)
+	for _, e := range es {
+		if used[e.Name()] {
+			continue
+		}
 		at := filepath.Join(s.dir, e.Name())
 		if m := body.Lstat(at); m.Regular() {
 			f(at, m.Ctime/int64(time.Hour), m)
 		}
 	}
+	if localfs.Gone(err) {
+		return nil
+	}
+	return err
+}
+
+func fresh(hour int64) bool {
+	return hour >= time.Now().Add(-10*time.Minute).UnixNano()/int64(time.Hour)
 }
 
 func shelfKey(hour int64) string { return fmt.Sprintf("linux-files-%d", hour) }
 
 func (s shelved) Entries() (out []contract.CacheEntry) {
 	all := map[int64]uint64{}
-	s.each(func(_ string, hour int64, m *body.Meta) { all[hour] += uint64(m.Size) })
+	if err := s.each(func(_ string, hour int64, m *body.Meta) { all[hour] += uint64(m.Size) }); err != nil {
+		log.Printf("follow: nothing on the shelf can be cleaned: %v", err)
+		return nil
+	}
 	for hour, size := range all {
-		out = append(out, contract.CacheEntry{Key: shelfKey(hour), Volume: s.dir, Bytes: size, LastUsed: time.Unix(0, hour*int64(time.Hour))})
+		out = append(out, contract.CacheEntry{Key: shelfKey(hour), Volume: s.dir, Bytes: size, LastUsed: time.Unix(0, hour*int64(time.Hour)), InUse: fresh(hour)})
 	}
 	return out
 }
 
 func (s shelved) Remove(ctx context.Context, key string) (err error) {
-	s.each(func(at string, hour int64, _ *body.Meta) {
-		if shelfKey(hour) == key && ctx.Err() == nil {
+	err = locked(s.dir, unix.LOCK_EX, func() error { return s.remove(ctx, key) })
+	return errors.Join(err, ctx.Err())
+}
+
+func (s shelved) remove(ctx context.Context, key string) (err error) {
+	looked := s.each(func(at string, hour int64, _ *body.Meta) {
+		if shelfKey(hour) == key && !fresh(hour) && ctx.Err() == nil {
 			if rerr := os.Remove(at); !errors.Is(rerr, fs.ErrNotExist) {
 				err = errors.Join(err, rerr)
 			}
 		}
 	})
-	return errors.Join(err, ctx.Err())
+	return errors.Join(err, looked)
 }

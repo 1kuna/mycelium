@@ -347,6 +347,14 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 		return nil
 	}
 	cp := *l.Resume
+	names, err := namesFor(l.Variant.Target, filepath.Dir(dir))
+	if err != nil {
+		return err
+	}
+	defer names.Close()
+	if err := names.manifest(cp.Files); err != nil {
+		return err
+	}
 	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(cp.Generation, 10) + "/"
 	var findings []error
 	for _, name := range slices.Sorted(maps.Keys(cp.Files)) {

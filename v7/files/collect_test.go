@@ -1,8 +1,10 @@
 package files
 
 import (
+	"net"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -64,6 +66,46 @@ func TestCollectOutputContract(t *testing.T) {
 			}
 			if !reflect.DeepEqual(got, c.want) {
 				t.Fatalf("got %v want %v", got, c.want)
+			}
+		})
+	}
+}
+
+// Ordinary jobs, on every machine: a glob passes over what is not a folder it
+// can look into. None of these is a fault of the machine.
+func TestAGlobPassesOverWhatIsNoFolder(t *testing.T) {
+	outside := t.TempDir()
+	for name, make := range map[string]func(w string) error{
+		"a link that leads out": func(w string) error { return os.Symlink(outside, w+"/data") },
+		"a link to itself":      func(w string) error { return os.Symlink("loop", w+"/loop") },
+		"a socket": func(w string) error {
+			wd, _ := os.Getwd()
+			defer os.Chdir(wd)
+			if err := os.Chdir(w); err != nil {
+				return err
+			}
+			l, err := net.Listen("unix", "s")
+			if err == nil {
+				l.(*net.UnixListener).SetUnlinkOnClose(false)
+				l.Close()
+			}
+			return err
+		},
+		"a closed folder": func(w string) error { return os.Mkdir(w+"/pgdata", 0) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			if name == "a closed folder" && os.Getuid() == 0 {
+				t.Skip("root")
+			}
+			work := t.TempDir()
+			writeFile(t, work+"/run1/metrics.json", []byte("{}"))
+			if err := make(work); err != nil {
+				t.Fatal(err)
+			}
+			got, err := Collect(work, contract.Launch{Outputs: map[string]string{"*/metrics.json": ""}})
+			c, _ := CauseOf(err)
+			if err != nil || !slices.Equal(got, []string{"run1/metrics.json"}) {
+				t.Errorf("%v, %v; class %q code %q", got, err, c.Class, c.Code)
 			}
 		})
 	}

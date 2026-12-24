@@ -88,16 +88,22 @@ func readSaveProgress(dir string, exited <-chan struct{}) (contract.SaveProgress
 		return p, err
 	}
 	defer root.Close()
+	var scan struct {
+		Generation int64  `json:"generation"`
+		Hashed     uint64 `json:"hashed"`
+		Written    uint64 `json:"written"` // by a job in a guest, where the save still is
+	}
+	if readSmallJSON(dir, ".myce-checkpoint-progress.json", &scan) == nil && scan.Generation == p.Generation+1 {
+		p.Written = scan.Written
+	}
 	generation := fmt.Sprintf("generation-%d", p.Generation+1)
 	info, err := root.Lstat(generation)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || err == nil && !info.IsDir() {
+		p.Hashed = min(scan.Hashed, p.Written)
 		return p, nil
 	}
 	if err != nil {
 		return p, err
-	}
-	if !info.IsDir() {
-		return p, nil
 	}
 	err = fs.WalkDir(root.FS(), generation, func(name string, entry fs.DirEntry, err error) error {
 		select {
@@ -125,11 +131,7 @@ func readSaveProgress(dir string, exited <-chan struct{}) (contract.SaveProgress
 		p.Written += uint64(info.Size())
 		return nil
 	})
-	var scan struct {
-		Generation int64  `json:"generation"`
-		Hashed     uint64 `json:"hashed"`
-	}
-	if readSmallJSON(dir, ".myce-checkpoint-progress.json", &scan) == nil && scan.Generation == p.Generation+1 {
+	if scan.Generation == p.Generation+1 {
 		p.Hashed = min(scan.Hashed, p.Written)
 	}
 	// A simultaneous marker publication is advancement. Keep a distinct

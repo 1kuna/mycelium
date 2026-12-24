@@ -13,7 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -24,9 +24,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
@@ -40,7 +42,10 @@ type Lend struct {
 	State   string   // where its identity and what it learned stay
 	Open    []string // besides the system: environments, and folders its owner opened to jobs
 	Hidden  []string
-	Envs    contract.Environments
+	Envs    interface {
+		contract.Environments
+		Hold(key string) bool // for a use that is already under way
+	}
 	Version string
 	Report  func(context.Context, contract.Body) error
 }
@@ -64,7 +69,7 @@ type lends struct {
 
 // unsaid is how long a loan lasts without a word. The queue has given up on a
 // machine by then, and its jobs have what they need of the environment.
-const unsaid = 75 * time.Second
+var unsaid = 75 * time.Second
 
 type file struct {
 	path, sha string
@@ -118,7 +123,7 @@ func Serve(ctx context.Context, l Lend) error {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		m.ServeHTTP(w, r)
+		m.ServeHTTP(&whileHeld{ResponseWriter: w, held: func() bool { return d.holds(r.Header.Get(loansHeader)) }}, r)
 	})}
 	ended := make(chan bool)
 	context.AfterFunc(ctx, func() { // whoever just got an answer should have all of it
@@ -155,6 +160,40 @@ func Serve(ctx context.Context, l Lend) error {
 	return nil
 }
 
+// whileHeld answers a job only as long as the environments it uses are held
+// for it. In one that is being cleaned away, every file it needs would look
+// like one that never was.
+type whileHeld struct {
+	http.ResponseWriter
+	held func() bool
+	told bool
+}
+
+func (w *whileHeld) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *whileHeld) Write(b []byte) (int, error) {
+	if !w.held() {
+		if !w.told {
+			w.told = true
+			w.WriteHeader(http.StatusGone)
+		}
+		return 0, errGone
+	}
+	w.told = true
+	return w.ResponseWriter.Write(b)
+}
+
+func (d *donor) holds(names string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for name := range strings.SplitSeq(names, ",") {
+		if _, ok := d.lends[name]; !ok && name != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func ask(w http.ResponseWriter, r *http.Request, v any) bool {
 	if err := gob.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<20)).Decode(v); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -180,8 +219,14 @@ func (d *donor) about(w http.ResponseWriter, r *http.Request) {
 	}
 	d.load()
 	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Program: d.program.sha, Kernel: d.kernel.sha}
-	a.Host, _ = os.Hostname()
-	a.Groups, _ = os.Getgroups()
+	var herr, gerr error
+	a.Host, herr = os.Hostname()
+	a.Groups, gerr = os.Getgroups()
+	if err := errors.Join(herr, gerr); err != nil {
+		log.Printf("follow: nothing is lent while this can't be told: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	a.Tools = d.tools.Versions(r.Context(), q)
 	for name := range a.Tools {
 		if p := d.where(name); p == "" || !d.open(p) || slices.Contains(served, name) {
@@ -274,10 +319,7 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		p.Loan = rand.Text()
 		d.mu.Lock()
-		if d.lends == nil {
-			d.lends = map[string]lends{}
-		}
-		d.lends[p.Loan] = lends{act.Key, time.Now()}
+		d.lend(p.Loan, act.Key)
 		d.mu.Unlock()
 	}
 	if err != nil {
@@ -298,8 +340,15 @@ func (d *donor) release(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// returned ends the loans that over picks. One from before this worker started
-// is not among them: another job may hold the same environment now.
+// lend notes a loan of what is held already.
+func (d *donor) lend(name, key string) {
+	if d.lends == nil {
+		d.lends = map[string]lends{}
+	}
+	d.lends[name] = lends{key, time.Now()}
+}
+
+// returned ends the loans that over picks.
 func (d *donor) returned(over func(name string, l lends) bool) {
 	var keys []string
 	d.mu.Lock()
@@ -315,20 +364,24 @@ func (d *donor) returned(over func(name string, l lends) bool) {
 	}
 }
 
+// renew goes on with loans, those this worker doesn't know included: it may
+// have started since. It answers whether all of them are still there to lend.
 func (d *donor) renew(w http.ResponseWriter, r *http.Request) {
-	var names []string
-	if !ask(w, r, &names) {
+	var loans []Loan
+	if !ask(w, r, &loans) {
 		return
 	}
+	all := true
 	d.mu.Lock()
-	for _, n := range names {
-		if l, ok := d.lends[n]; ok {
-			l.at = time.Now()
-			d.lends[n] = l
+	for _, l := range loans {
+		if _, ok := d.lends[l.Name]; ok || d.Envs.Hold(l.Key) {
+			d.lend(l.Name, l.Key)
+		} else {
+			all = false
 		}
 	}
 	d.mu.Unlock()
-	answer(w, true)
+	answer(w, all)
 }
 
 // open reports whether p may be read from elsewhere. Someone on their way to
@@ -364,40 +417,24 @@ func (d *donor) list(w http.ResponseWriter, r *http.Request) {
 
 func (d *donor) listing(p string) *body.Listing {
 	p = filepath.Clean(p)
-	l := &body.Listing{Ents: map[string]*body.Meta{}}
+	seen := func(q string) bool { return !d.hidden(q) }
 	if d.bare(p) {
-		es, _ := os.ReadDir(p)
-		for _, e := range es {
-			if !d.hidden(filepath.Join(p, e.Name())) {
-				l.Closed = append(l.Closed, e.Name())
-			}
-		}
-		return l
+		return body.Names(p, seen)
 	}
 	if !d.open(p) && !d.above(p) {
-		l.Err = 2
-		return l
+		return &body.Listing{Err: int(syscall.ENOENT)}
 	}
-	es, err := os.ReadDir(p)
-	if err != nil {
-		l.Err = errno(err)
-		return l
-	}
-	for _, e := range es {
-		q := filepath.Join(p, e.Name())
-		m := body.Lstat(q)
-		if m != nil && slices.Contains(served, e.Name()) && filepath.Base(p) == "bin" {
-			l.Closed = append(l.Closed, e.Name())
-			continue
+	l := body.List(p, func(p string) bool { return d.lent(p) || d.above(p) }, func(string) bool { return true })
+	for name, m := range l.Ents {
+		q := filepath.Join(p, name)
+		// A file this user may read and not everyone isn't lent. The job runs here if it wants that.
+		kept := m.Regular() && !d.readable(q, m) && unix.Access(q, unix.R_OK) == nil
+		if kept || slices.Contains(served, name) && filepath.Base(p) == "bin" || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+			delete(l.Ents, name)
+			l.Closed = append(l.Closed, name)
 		}
-		if m == nil || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
-			if m != nil && !d.hidden(q) {
-				l.Closed = append(l.Closed, e.Name())
-			}
-			continue
-		}
-		l.Ents[e.Name()] = m
 	}
+	l.Closed = slices.DeleteFunc(l.Closed, func(name string) bool { return d.hidden(filepath.Join(p, name)) })
 	return l
 }
 
@@ -433,8 +470,9 @@ func (d *donor) blob(p string, off int64) (b body.Blob) {
 	}
 	defer f.Close()
 	b.Data = make([]byte, min(body.Chunk, max(m.Size-off, 0)))
-	if _, err := f.ReadAt(b.Data, off); err != nil && err != io.EOF {
-		b.Err = err.Error()
+	if n, err := f.ReadAt(b.Data, off); n < len(b.Data) {
+		b.Data, b.Err = nil, fmt.Sprintf("reading %s at %d: %v", p, off+int64(n), err)
+		return
 	}
 	if b.Sig = m.Sig(); body.Lstat(p).Sig() != b.Sig {
 		b.Err = "changed while being read: " + p
@@ -547,6 +585,11 @@ func (d *donor) used(w http.ResponseWriter, r *http.Request) {
 	if !ask(w, r, &q) {
 		return
 	}
+	d.learn(q)
+	answer(w, true)
+}
+
+func (d *donor) learn(q usedAsk) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	p := d.memory(q.Kind)
@@ -563,5 +606,4 @@ func (d *donor) used(w http.ResponseWriter, r *http.Request) {
 			_ = os.Rename(tmp, p)
 		}
 	}
-	answer(w, true)
 }

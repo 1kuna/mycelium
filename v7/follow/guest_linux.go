@@ -22,7 +22,9 @@ import (
 	"mycelium/v7/body"
 )
 
-const shared = body.Room + "/shared"
+// room is where a guest has what its job needs: the folders that this machine
+// shares with it, by number, and a disk of its own.
+type room struct{ shared, disk string }
 
 var waiting struct {
 	sync.Mutex
@@ -59,7 +61,8 @@ func InGuest(c io.ReadWriteCloser) {
 	for waiting.files == nil {
 		waiting.ready.Wait()
 	}
-	home := &donorFiles{c: rpc.NewClient(waiting.files)}
+	r := room{body.Room + "/shared", body.Room + "/disk"}
+	home := &donorFiles{rpc.NewClient(waiting.files), r.shared}
 	waiting.Unlock()
 	ts := unix.NsecToTimeval(q.Now)
 	_ = unix.Settimeofday(&ts)
@@ -75,44 +78,155 @@ func InGuest(c io.ReadWriteCloser) {
 			}
 		}
 	}()
-	end, opened, err := run(home, q, in, say)
+	var end body.Ending
+	var opened []string
+	var err error
+	disk := &kernel{device: device}
+	go disk.follow(stop)
+	if q.Limit != 0 {
+		q.Child.Group, err = body.Limit(q.Limit)
+	}
+	if err == nil {
+		if err = r.mount(); err == nil {
+			end, opened, err = r.run(home, q, in, say)
+		}
+	}
+	if err == nil && end.Why == "" {
+		end.Why, err = disk.trouble()
+	}
 	if err != nil {
 		end = body.Ending{Why: "guest: " + err.Error()}
 	}
 	close(stop)
 	u := measure()
 	say(said{Use: &u})
-	unix.Sync()
-	say(said{End: &end, Opened: opened, OOM: oomKills() > 0})
+	say(said{End: &end, Opened: opened, OOM: oomKills() > 0, Limit: body.Limited(q.Child.Group)})
 }
 
-const disk = body.Room + "/disk"
+const device = "vda"
 
-func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.Ending, opened []string, err error) {
-	if err := errors.Join(os.MkdirAll(shared, 0o755), os.MkdirAll(disk, 0o755)); err != nil {
-		return end, nil, err
+func (r room) mount() error {
+	if err := errors.Join(os.MkdirAll(r.shared, 0o755), os.MkdirAll(r.disk, 0o755)); err != nil {
+		return err
 	}
-	if err := unix.Mount("myce", shared, "virtiofs", 0, ""); err != nil {
-		return end, nil, fmt.Errorf("shared folders: %w", err)
+	if err := unix.Mount("myce", r.shared, "virtiofs", 0, ""); err != nil {
+		return fmt.Errorf("shared folders: %w", err)
 	}
-	if err := unix.Mount("/dev/vda", disk, "ext4", unix.MS_NOATIME, "nobarrier,noinit_itable"); err != nil {
-		return end, nil, fmt.Errorf("its disk: %w", err)
+	if err := unix.Mount("/dev/"+device, r.disk, "ext4", unix.MS_NOATIME, "nobarrier,noinit_itable"); err != nil {
+		return fmt.Errorf("its disk: %w", err)
 	}
-	dir := disk + "/job"
+	return nil
+}
+
+// kernel reads what the kernel says from its first message on. It keeps only
+// so many, so someone has to read them while a job runs. Programs hear little
+// of a disk that fails: what they wrote is in memory by then, and gets lost
+// later.
+type kernel struct {
+	device string
+	mu     sync.Mutex
+	f      *os.File
+	next   uint64 // the number of the message to come
+	why    string // what it said of the disk
+	err    error  // why that isn't known
+}
+
+// follow reads on until over is closed.
+func (k *kernel) follow(over chan struct{}) {
+	for {
+		_, _ = k.read()
+		select {
+		case <-over:
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// diskTrouble is what the kernel has said of a disk that failed.
+func diskTrouble(device string) (string, error) { return (&kernel{device: device}).trouble() }
+
+func (k *kernel) trouble() (string, error) {
+	unix.Sync()
+	return k.read()
+}
+
+func (k *kernel) read() (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.f == nil {
+		f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|unix.O_NONBLOCK, 0)
+		if err != nil {
+			return "", err
+		}
+		k.f = f
+	}
+	for b := make([]byte, 8<<10); k.why == ""; { // one message each time
+		n, err := unix.Read(int(k.f.Fd()), b)
+		if err == unix.EAGAIN {
+			break
+		}
+		if err == unix.EPIPE || err == unix.EINTR { // the numbers show whether any were dropped
+			continue
+		}
+		if err != nil {
+			k.err = err
+			break
+		}
+		head, m, _ := strings.Cut(string(b[:n]), ";")
+		if f := strings.Split(head, ","); len(f) > 1 {
+			at, err := strconv.ParseUint(f[1], 10, 64)
+			if err != nil || at != k.next {
+				k.err = errors.New("the kernel said more than could be read, so nobody knows whether the disk failed")
+			}
+			k.next = at + 1
+		}
+		if strings.Contains(m, "error") && (strings.Contains(m, "dev "+k.device) || strings.Contains(m, "device "+k.device)) {
+			k.why, _, _ = strings.Cut(m, "\n")
+		}
+	}
+	if k.why != "" {
+		return k.why, nil
+	}
+	return "", k.err
+}
+
+// run is one job from its first look to what it left. Its result counts only
+// if nothing went wrong under it, which is known when all of that is over.
+func (r room) run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.Ending, opened []string, err error) {
+	dir := r.disk + "/job"
 	v, err := body.Mount(dir, home)
 	if err != nil {
 		return end, nil, err
 	}
+	end, err = r.within(v, dir, home, q, in, say)
+	opened, why := v.Seen()
+	if why != "" && end.Why == "" {
+		end.Why, end.Closed = why, v.Met()
+	}
+	return end, opened, err
+}
+
+func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.Ending, err error) {
 	c := q.Child
 	for i, d := range []string{"/tmp", "/var/tmp", "/dev/shm", "/run"} {
-		at := fmt.Sprintf("%s/tmp%d", disk, i)
+		at := fmt.Sprintf("%s/tmp%d", r.disk, i)
 		if err := errors.Join(os.MkdirAll(at, 0o777), os.Chmod(at, 0o777|os.ModeSticky)); err != nil {
-			return end, nil, err
+			return end, err
 		}
 		c.Bind = append(c.Bind, [2]string{at, d})
 	}
-	for _, b := range q.Binds {
-		c.Bind = append(c.Bind, [2]string{filepath.Join(shared, b[0]), b[1]})
+	over := make(chan struct{})
+	saved := make(chan error, 1)
+	saved <- nil
+	if q.Saves != "" {
+		s, err := newSaves(r.disk+"/saves", filepath.Join(r.shared, q.Theirs), c.UID, c.GID)
+		if err != nil {
+			return end, fmt.Errorf("its earlier save: %w", err)
+		}
+		c.Bind = append(c.Bind, [2]string{r.disk + "/saves", q.Saves})
+		<-saved
+		go func() { saved <- s.keep(over, v) }()
 	}
 	c.Emit = func(o body.Out) { o.Data = bytes.Clone(o.Data); say(said{Out: &o}) }
 	c.Started = func(send func(syscall.Signal)) {
@@ -134,24 +248,23 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.E
 	}
 	if c.Net {
 		if err := resolver(dir + "/m/etc/resolv.conf"); err != nil {
-			return end, nil, err
+			return end, err
 		}
 	}
 	notes, at := dir+"/m", q.Notes
 	for i, o := range q.Own[1:] { // nothing in it: no need for a view
-		if l, err := home.List(o); err != nil || l.Err != 0 || len(l.Ents) != 0 {
+		if l, err := home.List(o); err != nil || l.Err != 0 || l.Fault != "" || len(l.Ents)+len(l.Closed) != 0 {
 			continue
 		}
-		own := fmt.Sprintf("%s/own%d", disk, i)
+		own := fmt.Sprintf("%s/own%d", r.disk, i)
 		if err := errors.Join(os.Mkdir(own, 0o700), os.Chown(own, c.UID, c.GID)); err != nil {
-			return end, nil, err
+			return end, err
 		}
 		c.Bind = append(c.Bind, [2]string{own, o})
 		if body.Under(q.Notes, o) {
 			notes, at = own, strings.TrimPrefix(q.Notes, o)
 		}
 	}
-	over := make(chan struct{})
 	told := make(chan struct{})
 	go func() {
 		defer close(told)
@@ -171,17 +284,22 @@ func run(home *donorFiles, q begin, in *gob.Decoder, say func(said)) (end body.E
 	end = v.Run(dir, c)
 	close(over)
 	<-told
-	opened, _ = v.Seen()
+	switch err := <-saved; {
+	case errors.Is(err, errNames):
+		return body.Ending{Why: "its save: " + err.Error(), Closed: true}, nil
+	case err != nil && (end.Code != 0 || end.Signal != 0): // it may have ended for the sake of that save
+		return end, fmt.Errorf("its last save: %w", err)
+	}
 	if end.Why == "" {
-		err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], shared+"/0", q.Bring)
-		if errors.Is(err, errCase) {
-			return body.Ending{Why: err.Error(), Closed: true}, opened, nil
+		err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], r.shared+"/0", q.Bring, q.Child.UID)
+		if errors.Is(err, errNames) {
+			return body.Ending{Why: err.Error(), Closed: true}, nil
 		}
 		if err != nil {
-			return end, opened, fmt.Errorf("bringing its outputs back: %w", err)
+			return end, fmt.Errorf("bringing its outputs back: %w", err)
 		}
 	}
-	return end, opened, nil
+	return end, nil
 }
 
 // resolver makes names resolve as the network this guest is on says. The
@@ -273,7 +391,8 @@ func clone(string, string) error { return errors.New("this machine can't run a g
 
 // donorFiles asks the machine underneath, which has or fetches them.
 type donorFiles struct {
-	c *rpc.Client
+	c      *rpc.Client
+	shared string
 }
 
 func (d *donorFiles) List(p string) (*body.Listing, error) {
@@ -284,7 +403,7 @@ func (d *donorFiles) List(p string) (*body.Listing, error) {
 func (d *donorFiles) Place(p, sig string) (string, error) {
 	var n string
 	err := d.c.Call("Files.Place", [2]string{p, sig}, &n)
-	return filepath.Join(shared, n), err
+	return filepath.Join(d.shared, n), err
 }
 
 // measure is what the guest costs the machine underneath: memory it has

@@ -8,14 +8,25 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
+
+	"mycelium/v7/localfs"
 )
 
 // bring makes the names that will be collected look in the shared work
 // folder as they do here, whatever they are: the worker decides whether that
-// keeps the job's promise. What the job never changed is there already.
-func bring(work, changed, back string, names []string) error {
+// keeps the job's promise.
+//
+// The disk underneath may take two names for one, by rules of its own. So
+// everything is put together in a new folder there first, where a name that is
+// taken without having been used is another one's.
+//
+// This may be root, which looks into anything. What the job's own user uid
+// can't look into stays shut, for the worker to find it as it would have.
+func bring(work, changed, back string, names []string, uid int) error {
 	from, err := os.OpenRoot(work)
 	if err != nil {
 		return err
@@ -26,102 +37,194 @@ func bring(work, changed, back string, names []string) error {
 		return err
 	}
 	defer to.Close()
-	brought := map[string]string{}
+	if err := errors.Join(to.RemoveAll(freshFolder), to.Mkdir(freshFolder, 0o755)); err != nil {
+		return err
+	}
+	defer to.RemoveAll(freshFolder)
+	b := &bringer{from: from, to: to, changed: changed, uid: uid, made: map[string]bool{".": true}, shut: map[string]fs.FileMode{}}
 	for _, name := range names {
-		name = strings.TrimSuffix(name, "/")
-		here, there := matches(from, name), matches(to, name)
-		for _, p := range there {
-			if _, err := from.Lstat(p); errors.Is(err, fs.ErrNotExist) {
-				if err := to.RemoveAll(p); err != nil {
-					return err
-				}
-			}
+		ps, err := matches(from, name, uid)
+		if err != nil {
+			return err
 		}
-		for _, p := range here {
-			if err := bringOne(from, to, changed, p, brought); err != nil {
+		for _, p := range ps {
+			if err := b.bring(filepath.Clean(p)); err != nil {
 				return err
 			}
+		}
+	}
+	for _, name := range names { // what it took away
+		ps, err := matches(to, name, uid)
+		if err != nil {
+			return err
+		}
+		for _, p := range ps {
+			if _, err := from.Lstat(p); localfs.Gone(err) {
+				err = to.RemoveAll(p)
+				if err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			}
+		}
+	}
+	es, err := fs.ReadDir(to.FS(), freshFolder)
+	if err != nil {
+		return err
+	}
+	for _, e := range es {
+		if err := to.RemoveAll(e.Name()); err != nil {
+			return err
+		}
+		if err := to.Rename(filepath.Join(freshFolder, e.Name()), e.Name()); err != nil {
+			return err
+		}
+	}
+	for p, mode := range b.shut {
+		if err := to.Chmod(p, mode); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+const freshFolder = ".myce-back"
+
 // matches finds what a declared name means, links themselves included.
-func matches(r *os.Root, name string) []string {
+func matches(r *os.Root, name string, uid int) ([]string, error) {
+	name = strings.TrimSuffix(name, "/")
 	if !strings.ContainsAny(name, "*?[") {
-		return []string{name}
+		return []string{name}, nil
 	}
-	found, _ := fs.Glob(r.FS(), name) // the worker complains of a bad one
-	return found
+	found, err := localfs.Glob(r, name, uid)
+	if errors.Is(err, path.ErrBadPattern) { // the worker complains of it
+		err = nil
+	}
+	return found, err
 }
 
-var errCase = errors.New("it has files whose names differ only in case, which this machine can't keep")
+var errNames = errors.New("it has files whose names this machine's disk can't tell apart or keep")
 
-func bringOne(from, to *os.Root, changed, p string, brought map[string]string) error {
-	fold := strings.ToLower(p) // the disk underneath may not tell these apart
-	if o, ok := brought[fold]; ok && o != p {
-		return fmt.Errorf("%w: %s and %s", errCase, o, p)
+type bringer struct {
+	from, to *os.Root
+	changed  string
+	uid      int
+	made     map[string]bool
+	shut     map[string]fs.FileMode // folders that uid can't look into
+}
+
+// named passes on what came of making p, which wasn't made before.
+func named(p string, err error) error {
+	// A Mac says EPERM through a shared folder for bytes that aren't UTF-8.
+	for _, no := range []error{fs.ErrExist, syscall.EILSEQ, syscall.EINVAL, syscall.ENAMETOOLONG, syscall.EPERM} {
+		if errors.Is(err, no) {
+			return fmt.Errorf("%w: %s", errNames, p)
+		}
 	}
-	brought[fold] = p
-	if _, err := os.Lstat(filepath.Join(changed, p)); err != nil {
+	return err
+}
+
+func (b *bringer) folder(p string) error {
+	if b.made[p] {
 		return nil
 	}
-	st, err := from.Lstat(p)
+	if err := b.folder(filepath.Dir(p)); err != nil {
+		return err
+	}
+	b.made[p] = true
+	return named(p, b.to.Mkdir(filepath.Join(freshFolder, p), 0o755))
+}
+
+func (b *bringer) bring(p string) error {
+	st, err := b.from.Lstat(p)
+	if localfs.Gone(err) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if old, err := to.Lstat(p); err == nil && !(old.IsDir() && st.IsDir()) {
-		if err := to.RemoveAll(p); err != nil {
+	if st.IsDir() {
+		if err := b.folder(p); err != nil {
 			return err
 		}
-	}
-	if d := filepath.Dir(p); d != "." {
-		if err := to.MkdirAll(d, 0o755); err != nil {
-			return err
+		if localfs.Shut(b.from.Lstat, p, b.uid) {
+			b.shut[p] = st.Mode().Perm()
+			return nil
 		}
-	}
-	switch {
-	case st.IsDir():
-		if err := to.MkdirAll(p, 0o755); err != nil {
-			return err
-		}
-		here, err := fs.ReadDir(from.FS(), p)
+		es, err := fs.ReadDir(b.from.FS(), p)
 		if err != nil {
 			return err
 		}
-		there, _ := fs.ReadDir(to.FS(), p)
-		for _, e := range there {
-			if _, err := from.Lstat(filepath.Join(p, e.Name())); errors.Is(err, fs.ErrNotExist) {
-				if err := to.RemoveAll(filepath.Join(p, e.Name())); err != nil {
-					return err
-				}
-			}
-		}
-		for _, e := range here {
-			if err := bringOne(from, to, changed, filepath.Join(p, e.Name()), brought); err != nil {
+		for _, e := range es {
+			if err := b.bring(filepath.Join(p, e.Name())); err != nil {
 				return err
 			}
 		}
 		return nil
+	}
+	if b.made[p] {
+		return nil
+	}
+	if err := b.folder(filepath.Dir(p)); err != nil {
+		return err
+	}
+	b.made[p] = true
+	at := filepath.Join(freshFolder, p)
+	_, err = os.Lstat(filepath.Join(b.changed, p))
+	if err != nil && !localfs.Gone(err) {
+		return err
+	}
+	if err != nil && st.Mode().IsRegular() { // there already, as the job got it
+		if _, err := b.to.Lstat(at); err == nil {
+			return named(p, fs.ErrExist)
+		} else if !localfs.Gone(err) {
+			return err
+		}
+		return b.to.Rename(p, at)
+	}
+	return put(b.from, p, b.to, at, func(int64) {})
+}
+
+// put copies one thing that isn't a folder to a name that must be free. told
+// hears of every part that is written.
+func put(from *os.Root, p string, to *os.Root, at string, told func(int64)) error {
+	st, err := from.Lstat(p)
+	if err != nil {
+		return err
+	}
+	switch {
 	case st.Mode().IsRegular():
 		r, err := from.Open(p)
 		if err != nil {
 			return err
 		}
 		defer r.Close()
-		w, err := to.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600|st.Mode().Perm())
+		w, err := to.OpenFile(at, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600|st.Mode().Perm())
 		if err != nil {
-			return err
+			return named(p, err)
 		}
-		_, err = io.Copy(w, r)
+		var all int64
+		for err == nil {
+			var n int64
+			n, err = io.CopyN(w, r, 16<<20)
+			told(n)
+			all += n
+		}
+		if err == io.EOF {
+			err = nil
+		}
+		if err == nil && all != st.Size() {
+			err = fmt.Errorf("%d bytes came of %s, which has %d", all, p, st.Size())
+		}
 		return errors.Join(err, w.Close())
 	case st.Mode()&fs.ModeSymlink != 0:
 		l, err := from.Readlink(p)
 		if err != nil {
 			return err
 		}
-		return to.Symlink(l, p)
+		return named(p, to.Symlink(l, at))
 	default: // stands for something that isn't a file, which is all that matters
-		return to.Symlink("not a file", p)
+		return named(p, to.Symlink("not a file", at))
 	}
 }

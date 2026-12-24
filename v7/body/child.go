@@ -16,6 +16,7 @@ type Child struct {
 	Net       bool        // uses the guest's own network
 	Bind      [][2]string // folders of the guest, and where the child finds them
 	Root      string      // set by Run
+	Group     string      // the control group it runs in, if any
 
 	Emit    func(Out)                  `json:"-"` // its output as it comes
 	Started func(func(syscall.Signal)) `json:"-"` // gets a way to signal the job

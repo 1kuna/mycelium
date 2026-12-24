@@ -909,6 +909,27 @@ func (c *Cache) hold(key string) {
 	c.touch(key)
 }
 
+// Hold holds an environment that is ready here for someone who already uses
+// it, and reports whether there is one.
+func (c *Cache) Hold(key string) bool {
+	for _, c := range []*Cache{c, c.project, c.public} {
+		if c == nil {
+			continue
+		}
+		c.mu.Lock()
+		m, err := readMarker(c.envDir(key))
+		there := err == nil && m.Key == key
+		if there {
+			c.inUse[key]++
+		}
+		c.mu.Unlock()
+		if there {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Cache) touch(key string) {
 	now := c.clock.Now()
 	_ = os.Chtimes(filepath.Join(c.envDir(key), markerFile), now, now)

@@ -62,6 +62,7 @@ type Job struct {
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
 	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
+	OutputLosses    int                           `json:"output_losses,omitempty"` // attempts whose outputs could not be read
 	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
 	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
 

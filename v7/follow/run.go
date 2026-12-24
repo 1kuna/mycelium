@@ -5,7 +5,9 @@ package follow
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,12 +36,14 @@ const Command = "follow-run"
 type hello struct{ Files bool }
 
 type begin struct {
-	Child body.Child
-	Binds [][2]string // share number, path
-	Own   []string    // the folders it writes in: shown through the view, written on the disk
-	Bring []string    // what to put back in its work folder
-	Notes string
-	Now   int64
+	Child  body.Child
+	Saves  string // where it saves, if anywhere, and which share that is here
+	Theirs string
+	Own    []string // the folders it writes in: shown through the view, written on the disk
+	Bring  []string // what to put back in its work folder
+	Notes  string
+	Now    int64
+	Limit  uint64 // the job's own, 0 for none
 }
 
 // order is what the job's guest is told while it runs.
@@ -56,10 +60,14 @@ type said struct {
 	Notes  []byte // the progress file
 	Opened []string
 	OOM    bool
+	Limit  bool // it was the job's own that it ran into
 }
 
 // files answers a guest from the shelf.
-type files struct{ s *shelf }
+type files struct {
+	s     *shelf
+	shelf int // which of the guest's shares the shelf is
+}
 
 func (f *files) List(p string, l *body.Listing) error {
 	got, err := f.s.list(p)
@@ -75,7 +83,7 @@ func (f *files) Place(q [2]string, name *string) (err error) {
 		return nil
 	}
 	n, err := f.s.place(q[0], q[1])
-	*name = filepath.Join(strconv.Itoa(len(f.s.job.Folders)+len(f.s.job.Shares)), n)
+	*name = filepath.Join(strconv.Itoa(f.shelf), n)
 	return err
 }
 
@@ -205,6 +213,9 @@ func (k *keeper) run() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if sum := sha256.Sum256(program); hex.EncodeToString(sum[:]) != p.About.Program {
+		return 0, errors.New("the guest's program on this machine isn't the donor's")
+	}
 	free, total, err := probe.FreeRAM()
 	if err != nil {
 		return 0, err
@@ -213,9 +224,9 @@ func (k *keeper) run() (int, error) {
 	// really taken.
 	memory := max(min(free, total*3/4), 1<<30)
 	if p.Limit != 0 {
-		memory = min(max(p.Limit, 512<<20), total*3/4)
+		memory = min(p.Limit+1<<30, total*7/8) // the guest's own needs come on top
 	}
-	q := begin{Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes,
+	q := begin{Limit: p.Limit, Now: time.Now().UnixNano(), Bring: p.Collect, Notes: p.Notes,
 		Child: body.Child{Net: p.Network, Path: p.Command[0], Argv: p.Command, Cwd: p.Workdir, Umask: 0o022,
 			UID: p.About.UID, GID: p.About.GID, Groups: p.About.Groups, Host: p.About.Host}}
 	for name, v := range p.Env {
@@ -228,16 +239,22 @@ func (k *keeper) run() (int, error) {
 			q.Own = append(q.Own, f.Path)
 		}
 	}
-	for _, s := range p.Shares {
-		q.Binds = append(q.Binds, [2]string{strconv.Itoa(len(shares)), s.Path})
-		shares = append(shares, s)
+	if p.Saves != "" {
+		q.Saves, q.Theirs = p.Saves, strconv.Itoa(len(shares))
+		shares = append(shares, body.Share{Path: p.Saves})
 	}
+	uses, err := opens(p.Cache)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = os.Remove(uses.Name()); uses.Close() }()
 	shares = append(shares, body.Share{Path: p.Cache, ReadOnly: true})
 	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network})
 	if err != nil {
 		return 0, err
 	}
 	defer g.Close()
+	defer giveBack(Open(p.Donor), p.Loans)
 	_ = os.Remove(p.Disk) // it is open where it is needed; its room is free again when that ends
 	k.mu.Lock()
 	k.pause, k.yield = g.Pause, g.Yield
@@ -245,18 +262,20 @@ func (k *keeper) run() (int, error) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	go func() { g.Wait(); cancel(errors.New("the guest stopped")) }()
-	d := Open(p.Donor)
+	d := Open(p.Donor).of(p.Loans)
+	go d.keep(ctx)
 	fc, err := dial(g, hello{Files: true})
 	if err != nil {
 		return 0, err
 	}
 	srv := rpc.NewServer()
 	shelf := newShelf(ctx, d, p)
+	shelf.uses = uses
 	if err := shelf.remember(p.Known); err != nil {
 		return 0, err
 	}
 	shelf.lost = func(err error) { cancel(err); g.Close() }
-	if err := srv.RegisterName("Files", &files{shelf}); err != nil {
+	if err := srv.RegisterName("Files", &files{shelf, len(shares) - 1}); err != nil {
 		return 0, err
 	}
 	go srv.ServeConn(fc)
@@ -291,7 +310,9 @@ func (k *keeper) run() (int, error) {
 			if m.Out.FD == 2 {
 				w = os.Stderr
 			}
-			_, _ = w.Write(m.Out.Data)
+			if _, err := w.Write(m.Out.Data); err != nil {
+				return 0, fmt.Errorf("its output: %w", err)
+			}
 		case m.Use != nil:
 			k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, cmp.Or(g.Memory(), m.Use.RAM)), m.Use.CPU })
 		case m.Notes != nil:
@@ -314,11 +335,26 @@ func (k *keeper) ended(s *shelf, d *Donor, m said) {
 	s.mu.Lock()
 	late := s.late
 	s.mu.Unlock()
-	k.tell(func(u *use) { u.OOM, u.Limit, u.Late = m.OOM, k.p.Limit != 0, late })
+	k.tell(func(u *use) { u.OOM, u.Limit, u.Late, u.Over = m.OOM, m.Limit, late, true })
 	if m.End.Code == 0 {
 		short, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = d.call(short, routeUsed, s.missed(m.Opened), nil)
 		stop()
+	}
+}
+
+// keep says that a job's loans are in use until ctx ends, and gives them back.
+// When they are gone that matters only once the job asks for more.
+func (d *Donor) keep(ctx context.Context) {
+	for {
+		short, stop := context.WithTimeout(ctx, 10*time.Second)
+		_ = d.renew(short, d.loans)
+		stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(2 * contract.BodyPeriod):
+		}
 	}
 }
 
