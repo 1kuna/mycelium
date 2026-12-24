@@ -4,18 +4,10 @@ channels = ["conda-forge"]
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [dependencies]
-go = ">=1.26.7,<1.27"
+# go-cgo brings the C compiler Go is built to call. The race detector needs it.
+go-cgo = ">=1.26.7,<1.27"
 python = "3.11.*"
 uv = "*"
 git = "*"
 aiohttp = ">=3.11,<4"
 tomli-w = ">=1"
-
-# The gate runs Go's race detector; Linux's default go package disables CGO.
-# go-cgo also brings the C compiler/sysroot rather than relying on host installs.
-[target.linux.dependencies]
-go-cgo = ">=1.26.7,<1.27"
-
-# macOS needs the CGO build for the same reason; it uses the host's compiler.
-[target.osx-arm64.dependencies]
-go = { version = ">=1.26.7,<1.27", build = "cgo*" }
