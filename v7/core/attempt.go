@@ -351,7 +351,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.waitForRAM(j, a.Machine, cause, refusedRAM)
 			if peak := o.Peaks["ram"]; a.StartedAt != nil && !peak.Killed && !q.legacyPlacement {
 				retry := j.RAMRetries[a.Machine]
-				retry.Ran(peak.Bytes)
+				retry.Held = peak.Bytes
 				j.RAMRetries[a.Machine] = retry
 			}
 		}

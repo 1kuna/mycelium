@@ -1,8 +1,6 @@
 package worker
 
 import (
-	"fmt"
-	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -317,58 +315,5 @@ func TestShortRAMStopsFurthestOverFirst(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-// Whatever processes the jobs consist of, the kernel takes production only
-// where it would if every other job had the highest score, and a live model
-// only where it would beside others at the same score.
-func TestKernelOrderNeverCostsProductionOrAModel(t *testing.T) {
-	const ram = 1000 << 20 // so a MiB is a thousandth
-	r := rand.New(rand.NewPCG(1, 2))
-	for range 20000 {
-		w := &worker{inventory: contract.Inventory{RAMBytes: ram}, attempts: map[contract.AttemptRef]*attempt{}}
-		type proc struct {
-			a    *attempt
-			held int
-		}
-		var procs []proc
-		left := 1000
-		for i := range 2 + r.IntN(5) {
-			held := r.IntN(left + 1)
-			left -= held
-			class := []string{"production", "interactive", "batch", "experiment"}[r.IntN(4)]
-			grant := held + r.IntN(200)
-			if class != "production" && r.IntN(3) == 0 {
-				grant = r.IntN(held + 1) // it outgrew it, and the worker has yet to see that
-			}
-			ref := contract.AttemptRef{Job: fmt.Sprint(i), Attempt: 1}
-			a := &attempt{ref: ref, launch: contract.Launch{Ref: ref, Class: class, UnknownRAM: r.IntN(3) == 0, Expected: map[string]uint64{"ram": uint64(grant) << 20}}}
-			w.attempts[ref] = a
-			for n := 1 + r.IntN(40); n > 0; n-- {
-				part := held / n
-				held -= part
-				procs = append(procs, proc{a, part})
-			}
-		}
-		victim := func(score func(*attempt) int) string {
-			best, class := -1, ""
-			for _, p := range procs {
-				if s := score(p.a) + p.held; s > best {
-					best, class = s, p.a.launch.Class
-				}
-			}
-			return class
-		}
-		now := victim(w.oomScoreLocked)
-		flat := victim(func(a *attempt) int {
-			if a.launch.Class == "production" {
-				return 500
-			}
-			return 1000
-		})
-		if now != flat && (now == "production" || now == "interactive" && flat != "production") {
-			t.Fatalf("the kernel takes %s, where equal scores give %s", now, flat)
-		}
 	}
 }

@@ -1402,11 +1402,11 @@ func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 				must(t, err)
 				return r
 			}
-			fails := func(d *contract.Directive) {
+			fails := func(d *contract.Directive, read *contract.RAMRetry) {
 				say(20<<30-300<<20, running(d.Ref)) // what it holds comes back, and is no more room than it had
 				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Second,
 					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"},
-					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}}))
+					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}, RefusedRAM: read}))
 			}
 			next := func(free uint64) *contract.Directive {
 				e.clock.Advance(time.Second)
@@ -1418,7 +1418,7 @@ func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 			for range 200 {
 				if d := next(20 << 30); d != nil {
 					tries++
-					fails(d)
+					fails(d, nil)
 				}
 			}
 			if tries < 10 || tries > 15 {
@@ -1426,9 +1426,19 @@ func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 			}
 			for next(20<<30) == nil { // the last try, which fails too
 			}
-			fails(find(say(20<<30), contract.ActStart))
-			if next(21<<30) == nil {
+			fails(find(say(20<<30), contract.ActStart), nil)
+			d := next(21 << 30)
+			if d == nil {
 				t.Fatal("it waits although the machine has more room than when it failed")
+			}
+			fails(d, &contract.RAMRetry{At: e.clock.Now(), Usable: 22 << 30})
+			for range 60 {
+				if next(21<<30) != nil {
+					t.Fatal("it started again with less room than when it failed")
+				}
+			}
+			if next(23<<30) == nil {
+				t.Fatal("it waits although others gave back room")
 			}
 		})
 	}

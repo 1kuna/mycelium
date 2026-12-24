@@ -267,41 +267,6 @@ func (r *Runner) configureBuildIO(cmd *exec.Cmd, share int) (*os.File, error) {
 	return fd, nil
 }
 
-// SetOOMScore moves the job in the kernel's order for when memory runs out. A
-// process that chose a score of its own, so other than was, keeps it. With was
-// 0, for a tree that this worker did not start, every process gets it.
-func (p *process) SetOOMScore(was, score int) error {
-	if !p.g.contained() {
-		return nil
-	}
-	for range 5 { // until no process forked meanwhile has the old one
-		pids, err := p.g.members()
-		if err != nil {
-			return err
-		}
-		changed := false
-		for _, pid := range pids {
-			file := fmt.Sprintf("/proc/%d/oom_score_adj", pid)
-			data, err := os.ReadFile(file)
-			now, _ := strconv.Atoi(strings.TrimSpace(string(data)))
-			if err != nil || now == score || was != 0 && now != was {
-				continue
-			}
-			if err := os.WriteFile(file, []byte(strconv.Itoa(score)), 0); err != nil {
-				if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-					continue // it ended
-				}
-				return err
-			}
-			changed = true
-		}
-		if !changed {
-			return nil
-		}
-	}
-	return nil
-}
-
 // SetShare also covers adopted trees that an older worker started.
 func (p *process) SetShare(share int) error {
 	if g, ok := p.g.(*cgroupGroup); ok {

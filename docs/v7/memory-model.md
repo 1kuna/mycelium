@@ -157,25 +157,11 @@ The last two count as on their way until the stop is over. The next reading
 shows what really came back, and the next job goes only if memory is still
 short.
 
-On Linux the kernel can run out before the worker reads again. It takes the
-process with the highest score, and its whole job. The score is the share of
-the machine's RAM that the process holds, in thousandths, plus a number that
-the worker sets (`oom_score_adj`):
+On Linux the kernel can run out before the worker reads again. Then it takes the
+process that holds the most, and its whole job. Only production has a better
+score there (`oom_score_adj` 500, all other jobs 1000), so the kernel can take a
+live model or a job within its size before the one that grew (#4004). It kills
+with SIGKILL, Intel GPU jobs too, which nothing in the worker can prevent.
 
-| Job | Number |
-| --- | --- |
-| Production | 500 |
-| Live model | 501 plus the share of the largest production job here, at most 1000 |
-| Known size | 999 less its own share, at least the live model's number |
-| Unknown size | 1000 |
-
-The kernel compares processes, not jobs, and a job can consist of many small
-ones. That is why no job has less than 500 plus production's share: its
-smallest process still comes before production. Beside equal numbers for all but
-production, neither production nor a live model is ever worse off. The worker
-updates the numbers of running jobs when production starts, grows or ends.
-Intel GPU jobs have the same numbers as others, and the kernel kills with
-SIGKILL, which nothing in the worker can prevent.
-
-`systemd-oomd` ignores this order, so it must
+`systemd-oomd` follows neither order, so it must
 [leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

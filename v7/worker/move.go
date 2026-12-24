@@ -496,58 +496,6 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 	return stopped
 }
 
-// oomScoreLocked is a's part in the Linux kernel's choice when memory runs out
-// before the worker can act. The kernel takes the process with the most
-// thousandths of the RAM plus this score, and its whole job.
-//
-// Production has 500. No other job has less than 500 plus production's own
-// thousandths, so each of its processes, however small, comes before
-// production. Above that, a live model comes last, then jobs of known size,
-// the larger the later since they may hold more, and then those of unknown
-// size. Caller holds w.mu.
-func (w *worker) oomScoreLocked(a *attempt) int {
-	const production, most = 500, 1000
-	if a.launch.Class == "production" {
-		return production
-	}
-	if a.launch.UnknownRAM && a.launch.Class != "interactive" || w.inventory.RAMBytes == 0 {
-		return most
-	}
-	share := func(bytes uint64) int { return int(min(most, bytes*1000/w.inventory.RAMBytes)) }
-	least := production
-	for _, b := range w.attempts {
-		if b.launch.Class == "production" && b.phase != contract.PhaseExited && b.phase != contract.PhaseReleased && b.phase != contract.PhaseRefused {
-			least = max(least, min(most, production+1+share(max(b.launch.Expected["ram"], b.reading.HighWater["ram"]))))
-		}
-	}
-	if a.launch.Class == "interactive" {
-		return least
-	}
-	return max(least, most-1-share(a.launch.Expected["ram"]))
-}
-
-// scoreRule tells the kernel of a changed order: production came, grew or
-// went. Caller holds w.mu.
-func (w *worker) scoreRule() {
-	for _, a := range w.attempts {
-		proc, ok := a.proc.(interface{ SetOOMScore(was, score int) error })
-		score := w.oomScoreLocked(a)
-		if !ok || !a.live() || a.score == score || a.scoring {
-			continue
-		}
-		was := a.score
-		a.score, a.scoring = score, true
-		go func() {
-			err := proc.SetOOMScore(was, score)
-			w.mu.Lock()
-			defer w.mu.Unlock()
-			if a.scoring = false; err != nil && a.live() {
-				log.Printf("worker: %v: tell the kernel its place when memory runs out: %v", a.ref, err)
-			}
-		}()
-	}
-}
-
 func (w *worker) ramPoolName() string {
 	if slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool { return d.Unified }) {
 		return "unified memory"

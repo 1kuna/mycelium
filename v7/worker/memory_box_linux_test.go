@@ -1,7 +1,6 @@
 package worker
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -177,7 +176,7 @@ func TestMemoryBox(t *testing.T) {
 	}{
 		{"three grow at 200 MiB per s", grower{3, 200, contract.MemoryMedian, []any{"grow", 200, 1, 1, 4096}}, "", ""},
 		{"one of 8 processes", grower{1, 200, contract.MemoryMedian, []any{"grow", 0, 8, 1, 4096}}, "", ""},
-		{"three of 4 threads", grower{3, 200, contract.MemoryMedian, []any{"grow", 0, 1, 4, 4096}}, "", "small"}, // of unknown size too, and the kernel may take it with them
+		{"three of 4 threads", grower{3, 200, contract.MemoryMedian, []any{"grow", 0, 1, 4, 4096}}, "", "model small"}, // the kernel may be first, and to it all but production are alike (#4004)
 		{"production takes its room", grower{2, 200, contract.MemoryMedian, []any{"grow", 400, 1, 1, 720}}, "production", ""},
 		{"a job of known size takes its room", grower{2, 200, contract.MemoryMedian, []any{"grow", 400, 1, 1, 720}}, "known", ""},
 		{"one of known size grows", grower{1, 200, contract.MemoryDeclared, []any{"grow", 200, 1, 1, 4096}}, "", ""},
@@ -233,25 +232,13 @@ func TestMemoryBox(t *testing.T) {
 				}
 			}
 			hold("model", "interactive", 850, contract.MemoryLearned, 800, 0)
-			hold("production", "production", 950, contract.MemoryLearned, 800, 100) // after the model, which has to make way
-			hold("known", "experiment", 600, contract.MemoryLearned, 500, 120)      // over its size in the end
+			hold("production", "production", 950, contract.MemoryLearned, 800, 100)
+			hold("known", "experiment", 600, contract.MemoryLearned, 500, 120) // over its size in the end
 			hold("small", "experiment", 200, contract.MemoryMedian, 100, 0)
 			for i := range c.grows.n {
 				growers = append(growers, fmt.Sprint("grows", i+1))
 				add(growers[i], "experiment", c.grows.size, c.grows.source, c.grows.args...)
 			}
-			time.Sleep(time.Second)
-			scores := ""
-			w.mu.Lock()
-			for _, a := range w.attempts {
-				got, _ := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", a.proc.Custody().Leader))
-				scores += fmt.Sprintf(" %s %s", a.ref.Job, bytes.TrimSpace(got))
-				if a.live() && strings.TrimSpace(string(got)) != fmt.Sprint(a.score) {
-					t.Errorf("the kernel has %s for %s, not %d", got, a.ref.Job, a.score)
-				}
-			}
-			w.mu.Unlock()
-			t.Log("scores:" + scores)
 			lost := map[string]string{}
 			for done, late := 0, time.Now().Add(boxTime+10*time.Second); done < len(names) && time.Now().Before(late); time.Sleep(50 * time.Millisecond) {
 				h.api.mu.Lock()
