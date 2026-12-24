@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"iter"
+	"log"
 	"maps"
 	"reflect"
 	"slices"
@@ -591,6 +592,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		reply.Prefetch = q.plan.Prefetch[c.Machine]
 	}
 	m := q.machines[c.Machine]
+	q.checkinHints.heard(c.Machine, c.Session, now)
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	var offered string
@@ -1854,12 +1856,18 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
 	q.mu.Lock()
-	m, j := q.machines[r.Machine], q.jobs[r.Job]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || !q.prefetchable(j, r.Machine) {
+	id, standing := standbyJob(r.Job)
+	m, j := q.machines[r.Machine], q.jobs[id]
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !copied(j)) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
 	spec, dep := j.Spec, j.Dependency
+	if standing {
+		inputs := standbyInputs(j)
+		q.mu.Unlock()
+		return inputs, nil
+	}
 	q.mu.Unlock()
 	return launchInputs(spec, dep), nil
 }
@@ -1939,6 +1947,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if c := j.SaveFor(a.VariantKey); c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+		if c.Whole() {
+			l.Resume.Shown = q.shownSince(contract.AttemptRef{Job: j.ID, Attempt: c.Attempt}, a.Ref.Attempt)
+		}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
 	if m := q.machines[a.Machine]; m != nil {
@@ -1952,6 +1963,32 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.Interruption = q.interruption(m)
 	}
 	return l
+}
+
+// shownSince counts the output the queue has of a job's attempts from the one
+// that made its save up to before. Those after it have only shown more of
+// what that save says was printed. A read that fails shows some of it twice.
+func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
+	if q.db == nil {
+		return 0
+	}
+	err := q.db.Read(func(tx *store.Tx) error {
+		for ; from.Attempt < before; from.Attempt++ {
+			last, err := lastLog(tx, from)
+			if err != nil {
+				return err
+			}
+			if last != nil {
+				n += last.End
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("queue: %v: how much of its output is shown: %v", from, err)
+		return 0
+	}
+	return n
 }
 
 // interruption is the machine's measured mean time between interruptions:

@@ -27,6 +27,7 @@ type CopyHolder struct {
 	Releasing bool     // asked to drop: counts for nothing
 	Going     bool     // about to leave: counts for nothing, and can still be read from
 	Storage   bool     // the operator marked this machine as storage
+	StandsBy  bool     // the job this saves would go on here
 	WantsOut  bool     // a write on it was refused room that kept files occupy
 	Fixed     bool     // the queue's own store while its disk has room: clients read it without a hop
 	Room      uint64   // bytes it can still keep inside its reservation
@@ -68,10 +69,11 @@ func without(hs []CopyHolder, gone CopyHolder) []CopyHolder {
 	})
 }
 
-// better orders keepers: storage machines, then machines that already have
+// better orders keepers: the machine a saved job would go on at, storage machines, then machines that already have
 // the bytes, then the most room. Drops take the same order reversed.
 func better(a, b CopyHolder) int {
 	return cmp.Or(
+		-cmp.Compare(rank(a.StandsBy), rank(b.StandsBy)),
 		-cmp.Compare(rank(a.Storage), rank(b.Storage)),
 		-cmp.Compare(rank(a.Cached), rank(b.Cached)),
 		-cmp.Compare(a.Room, b.Room),
@@ -179,6 +181,7 @@ type copies struct {
 	dirty     map[string]struct{} // digests whose holders changed
 	fresh     map[string]uint64   // files the store just took, by the report count then
 	reports   uint64              // listings applied so far
+	standby   map[string]string   // files of running jobs' saves, and the machine each job would go on at
 	waiting   map[string]bool     // digests no free machine could take; true when under two copies
 	feeding   string              // the digest a machine is fetching from the store alone
 	ownOut    map[string]struct{} // the store's files to move off so its disk has room
@@ -663,7 +666,7 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 			continue
 		}
 		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Going: h.going, Cached: held, Keeping: keeping,
-			Storage: h.storage, Room: uint64(max(room, 0))}
+			Storage: h.storage, StandsBy: x.standby[sha] == name, Room: uint64(max(room, 0))}
 		if _, kept := h.kept[sha]; kept {
 			c.Kept, c.Cached = true, false
 		}
@@ -958,6 +961,14 @@ func (x *index) protection(now time.Time) contract.Copies {
 // again. Files the store takes or retention removes are followed as they
 // happen; the reading catches what changed any other way.
 const refsPeriod = time.Minute
+
+// StandBy says which machine each file of a running job's save is wanted at,
+// so that the second copy the file gets anyway is the one that helps.
+func (s *Store) StandBy(at map[string]string) {
+	s.index.mu.Lock()
+	defer s.index.mu.Unlock()
+	s.index.standby = at
+}
 
 // KeepCopies starts the two-copy rule for this store, the kept files of the
 // queue's own machine host: it reads the files the queue's index references

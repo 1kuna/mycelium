@@ -527,7 +527,7 @@ type CheckinReply struct {
 	Stale          []AttemptRef      `json:"stale,omitempty"`           // reported attempts the queue does not own: stop and clean
 	Needed         map[string]string `json:"needed,omitempty"`          // protected cache key -> highest class or extension
 	NeededVersion  string            `json:"needed_version,omitempty"`  // names Needed, which is left out when the worker already has it
-	Prefetch       string            `json:"prefetch,omitempty"`        // a waiting job expected here: stage its inputs now (#3378)
+	Prefetch       string            `json:"prefetch,omitempty"`        // a waiting job expected here, or a running one and the number of its copy: stage its inputs now (#3378)
 	DiskNeed       map[string]uint64 `json:"disk_need,omitempty"`       // volume ID -> room wanted in the storage reservation
 	ProductionDisk map[string]uint64 `json:"production_disk,omitempty"` // the same, for waiting production: it may take files that production reads
 	Tools          []string          `json:"tools,omitempty"`           // every needs.tools name of live jobs; the worker reports checked and found names in inventory

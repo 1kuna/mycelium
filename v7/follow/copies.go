@@ -4,7 +4,7 @@ package follow
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"os"
 	"path/filepath"
 	"time"
@@ -34,7 +34,6 @@ type copies struct {
 	asked time.Time
 	still time.Duration // how long the last one held the job up
 	fails int
-	out   outputs
 	mark  int64 // of what it had written at the newest copy
 }
 
@@ -68,8 +67,8 @@ func (c *copies) ask(over <-chan struct{}) {
 		if !c.sent() {
 			continue
 		}
-		if err := c.out.show(c.mark); err != nil {
-			fmt.Fprintln(os.Stderr, "myce: its output:", err)
+		if err := errors.Join(c.k.out.show(c.mark), c.k.out.tidy()); err != nil {
+			c.k.note("its output:", err)
 			return
 		}
 		c.mark = 0
@@ -92,8 +91,8 @@ func (c *copies) ask(over <-chan struct{}) {
 		}
 		began = time.Now()
 	}
-	if err := c.out.all(); err != nil {
-		fmt.Fprintln(os.Stderr, "myce: its output:", err)
+	if err := c.k.out.all(); err != nil {
+		c.k.note("its output:", err)
 	}
 }
 
@@ -113,10 +112,10 @@ func (c *copies) sent() bool {
 // held is called while the job stands still, and lets it run on.
 func (c *copies) held(disk *os.File, m said, goOn func()) {
 	c.saves = c.done
-	mark := c.out.at()
+	mark := c.k.out.at()
 	fail := func(why string) {
 		c.fails++
-		fmt.Fprintln(os.Stderr, "myce: it could not be copied:", why)
+		c.k.note("it could not be copied:", why)
 		c.finish()
 	}
 	if m.NoCopy != "" {
@@ -134,7 +133,7 @@ func (c *copies) held(disk *os.File, m said, goOn func()) {
 		return
 	}
 	go func() {
-		if err := c.write(now, m.Free); err != nil {
+		if err := c.write(now, m.Free, mark); err != nil {
 			fail(err.Error())
 			return
 		}
@@ -155,14 +154,14 @@ func (c *copies) wait() {
 }
 
 // write makes now the newest save, with only what the last one lacks where
-// that is known. It keeps now.
-func (c *copies) write(now *os.File, free []span) error {
+// that is known, and what the job printed until mark. It keeps now.
+func (c *copies) write(now *os.File, free []span, mark int64) error {
 	is, err := whereItLies(now)
 	var only []span
 	if err == nil && c.last != nil {
 		only = changed(c.was, is)
 	}
-	if err := keep(c.k.p.Save, now, c.about, free, only, c.asked); err != nil {
+	if err := keep(c.k.p.Save, now, c.about, free, only, c.k.out.upTo(mark), c.asked); err != nil {
 		now.Close()
 		return err
 	}

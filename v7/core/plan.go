@@ -161,6 +161,7 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		fillEstimates(&snap, q.estimator)
 	}
 	p := q.decide(snap)
+	at := q.standby(snap, &p)
 
 	publish, err := q.apply(p)
 	if err != nil {
@@ -178,6 +179,9 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	return func() {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
+		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
+			b.StandBy(at)
+		}
 		q.portAdvice = plan.ComparePorts(snap, q.cfg.Planner, p)
 		if q.cfg.Watch != nil {
 			q.cfg.Watch(snap, p)
@@ -679,6 +683,12 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 		d.InputBytes = contract.AddBytes(d.InputBytes, restore)
 		if setup != nil {
 			setup.RestoreBytes = restore
+			if c := j.Checkpoint; c != nil && restore == size(c) {
+				setup.Restore = map[string]uint64{}
+				for _, f := range c.Files {
+					setup.Restore[contract.FileKey(f)] = uint64(max(0, f.SizeBytes))
+				}
+			}
 			setup.Copies = contract.AddBytes(setup.Copies, restore)
 		}
 	}

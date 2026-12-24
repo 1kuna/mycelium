@@ -55,7 +55,7 @@ func TestCopiesAddUpToTheDisk(t *testing.T) {
 			}
 		}
 		c.asked = time.Now()
-		if err := c.write(now, nil); err != nil {
+		if err := c.write(now, nil, 0); err != nil {
 			t.Fatal(err)
 		}
 		parts, n, err := savedProgram(save)

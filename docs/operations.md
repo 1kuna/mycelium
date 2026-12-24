@@ -732,6 +732,32 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - The queue keeps only the newest save, and deletes it after the job ends.
 - If a save can't be used, the job starts from the beginning.
 
+### Carry on after a machine is lost
+
+A job that may move can also be copied while it runs, so that it carries on
+elsewhere when its machine loses power or its connection. Turn it on for a Mac
+that has `--moves-jobs` with `myce install --copies-jobs` (`"copies_jobs": true`).
+Linux machines take such jobs over, but make no copies themselves yet.
+
+- For a copy the job stands still while its guest saves the memory it wrote since
+  the copy before, about half a second for a program of 600 MB. It then runs on
+  while its Mac sends what changed. The next copy waits 50 times as long as that
+  pause was, so copies cost about 2% of a job's time, and a lost machine about
+  that much work.
+- Copies are saves like any other. The queue takes them from the machine that has
+  the job, keeps the newest, and keeps its files on two machines.
+- A worker always has a request waiting at the queue. When it doesn't come back
+  with the next one for three seconds, longer on a connection that is often late,
+  the queue gives the jobs that were copied within the last 75 seconds to other
+  machines. Other jobs wait those 75 seconds as before.
+- Such a guess may be wrong. If the machine is still there, some work was done
+  twice. Only the machine that has the job now can deliver its result, saves and
+  output.
+- What a copied job prints appears once the copy that holds it is safe, usually
+  within half a minute. So the machine that takes over never prints a line again.
+- When more than half of the machines go quiet at once, the queue's own connection
+  is the likelier fault, and nothing is given away early.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU

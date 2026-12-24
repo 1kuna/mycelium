@@ -1089,7 +1089,14 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 		d = &SetupDisk{} // only snapshots without a byte declaration
 	}
 	// The paged manifest contributes one download, not its writable copy.
-	input.MissingBytes = AddBytes(d.RestoreBytes, d.UnkeyedCache-d.modelBytes)
+	restore := d.RestoreBytes
+	for key, size := range d.Restore {
+		if !j.Ephemeral && cached[key] {
+			restore -= min(restore, size)
+			input.CachedBytes = AddBytes(input.CachedBytes, size)
+		}
+	}
+	input.MissingBytes = AddBytes(restore, d.UnkeyedCache-d.modelBytes)
 	var hit, miss bool
 	for _, key := range j.Inputs {
 		warm := !j.Ephemeral && cached[key]
@@ -1385,7 +1392,8 @@ func (j *JobView) PinnedOff(machine, slot string) bool {
 }
 
 type SetupDisk struct {
-	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
+	RestoreBytes uint64            `json:"-"` // checkpoint download, unless the cache has some of it
+	Restore      map[string]uint64 `json:"-"` // its files by cache key
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
 	modelBytes   uint64            // aggregate part of UnkeyedCache without per-snapshot sizes
 	UnkeyedCache uint64

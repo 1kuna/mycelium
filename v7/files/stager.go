@@ -841,6 +841,31 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 	return errors.Join(errs...)
 }
 
+// WithCache is the stager's transfer for saves: one a machine fetched ahead, or
+// for an earlier try, is not fetched again.
+func (s *Stager) WithCache() contract.Transfer { return cachedTransfer{s.t, s} }
+
+type cachedTransfer struct {
+	contract.Transfer
+	s *Stager
+}
+
+// place gives dest its own copy of ref by way of the cache.
+func (c cachedTransfer) place(ctx context.Context, ref contract.FileRef, dest string) error {
+	c.s.staging.RLock()
+	defer c.s.staging.RUnlock()
+	reader, err := os.MkdirTemp(filepath.Join(c.s.root, "tmp"), "restore-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(reader)
+	path, _, err := c.s.file(ctx, ref, reader, func(to string) error { return c.Get(ctx, ref, to) })
+	if err != nil {
+		return err
+	}
+	return placeCopy(path, dest, 0o600)
+}
+
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.

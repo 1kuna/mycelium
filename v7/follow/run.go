@@ -173,6 +173,7 @@ type keeper struct {
 	leaving bool
 	pause   func(bool) error // holds the job still
 	yield   func(bool) error // lets the owner's programs go first
+	out     outputs
 }
 
 func (k *keeper) tell(change func(*use)) {
@@ -195,6 +196,11 @@ func (k *keeper) order(o order) {
 	}
 }
 
+// note says something of its own among what the job prints.
+func (k *keeper) note(what ...any) {
+	_ = k.out.write(2, []byte("myce: "+fmt.Sprintln(what...)))
+}
+
 // Main runs one job in a guest of its own and ends as the job ended.
 func Main(args []string) int {
 	if len(args) != 2 {
@@ -212,6 +218,7 @@ func Main(args []string) int {
 	}
 	_ = os.Remove(args[0])
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
+	k.out.sent, k.out.log = k.p.LogAt, filepath.Join(filepath.Dir(k.p.Save), contract.LogSentFile)
 	go k.hear(sig)
 	go k.pauses()
 	var thaw []string
@@ -222,7 +229,7 @@ func Main(args []string) int {
 	}
 	code, up, err := k.run(thaw)
 	if err != nil && thaw != nil && !up {
-		fmt.Fprintf(os.Stderr, "myce: its save can't be used (%v), so it starts again\n", err)
+		k.note("its save can't be used, so it starts again:", err)
 		code, _, err = k.run(nil)
 	}
 	if err != nil {
@@ -238,7 +245,7 @@ func (k *keeper) fail(err error) int {
 		c = &known.Cause
 	}
 	k.tell(func(u *use) { u.Cause = c })
-	fmt.Fprintln(os.Stderr, "myce:", err)
+	k.note(err)
 	return 125
 }
 
@@ -282,12 +289,12 @@ func (k *keeper) pauses() {
 		if _, err := os.Stat(k.use + yieldWanted); yield != nil && (err == nil) != low {
 			low = !low
 			if err := yield(low); err != nil {
-				fmt.Fprintln(os.Stderr, "myce: priority:", err)
+				k.note("priority:", err)
 			}
 		}
 		if want := err == nil; pause != nil && want != on {
 			if err := pause(want); err != nil {
-				fmt.Fprintln(os.Stderr, "myce: pause:", err)
+				k.note("pause:", err)
 				continue
 			}
 			if on = want; on {
@@ -405,10 +412,15 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		cs.last = nil // the next save is a whole one
 	}
 	if p.Copies {
-		if err := cs.out.hold(p.Disk + ".out"); err != nil {
+		if err := k.out.hold(p.Disk + ".out"); err != nil {
 			return 0, false, err
 		}
-		defer func() { err = errors.Join(err, cs.out.all()) }()
+		defer func() { err = errors.Join(err, k.out.all()) }()
+	}
+	if thaw != nil {
+		if err := k.out.catchUp(p.Save); err != nil {
+			return 0, false, err
+		}
 	}
 	over := make(chan struct{})
 	defer close(over)
@@ -476,7 +488,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 				go cs.ask(over)
 			}
 		case m.Out != nil:
-			if err := cs.out.write(int(m.Out.FD), m.Out.Data); err != nil {
+			if err := k.out.write(int(m.Out.FD), m.Out.Data); err != nil {
 				return 0, up, fmt.Errorf("its output: %w", err)
 			}
 		case m.Use != nil:
@@ -503,7 +515,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 			if err := disk.Sync(); err != nil {
 				return 0, up, err
 			}
-			if err := cs.write(disk, m.Free); err != nil {
+			if err := cs.write(disk, m.Free, k.out.at()); err != nil {
 				return 0, up, err
 			}
 			k.tell(func(u *use) { u.Over = true })

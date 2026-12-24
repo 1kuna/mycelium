@@ -868,6 +868,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Background:      w.sharedHost(a),
 		Share:           contract.Share(l.Class, l.Priority),
 		Logs:            a.spool,
+		LogAt:           a.spool.length() - a.spool.base,
 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),

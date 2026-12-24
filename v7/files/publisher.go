@@ -71,6 +71,7 @@ type marker struct {
 	Body     struct {
 		Generation  int64                       `json:"generation"`
 		SaveSeconds float64                     `json:"save_seconds"`
+		Shown       int64                       `json:"shown,omitempty"`
 		Files       map[string]contract.FileRef `json:"files"`
 	} `json:"myce_checkpoint"`
 }
@@ -329,7 +330,7 @@ func RestoreDiskBytes(dir string, l contract.Launch) (uint64, error) {
 func restoreMarker(l contract.Launch) ([]byte, contract.FileRef) {
 	var m marker
 	m.Protocol = contract.CheckpointProtocolFiles
-	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds = l.Resume.Generation, l.Resume.Files, l.SaveTime.Seconds()
+	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds, m.Body.Shown = l.Resume.Generation, l.Resume.Files, l.SaveTime.Seconds(), l.Resume.Shown
 	data, _ := json.Marshal(m)
 	return data, contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
 }
@@ -380,7 +381,11 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 				continue
 			}
 		}
-		if err := p.t.Get(ctx, ref, dest); err != nil {
+		get := p.t.Get
+		if cached, ok := p.t.(cachedTransfer); ok && l.WorkerData != contract.WorkerDataEphemeral {
+			get = cached.place
+		}
+		if err := get(ctx, ref, dest); err != nil {
 			var api *contract.APIError
 			if errors.As(err, &api) && (api.Status == 404 || api.Status == 410) || errors.Is(err, ErrIntegrity) {
 				err = nameInput(subject, fail("checkpoint_restore", "not_found", "checkpoint_floor_missing", err))

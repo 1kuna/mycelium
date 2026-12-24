@@ -434,7 +434,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		p.Known = beside(s.Dirs, "known")
 	}
 	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
-		p.Save, p.Copies = s.Save, r.Copies && s.Save != ""
+		p.Save, p.Copies, p.LogAt = s.Save, r.Copies && s.Save != "", s.LogAt
 	}
 	l.holds(func(all map[string]held) {
 		for k, b := range all {

@@ -4,11 +4,17 @@ package follow
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"testing"
+
+	"mycelium/v7/contract"
 )
 
 // A save makes the same disk again, but for what its file system didn't use,
@@ -71,3 +77,93 @@ func TestASaveIsWholeOrRefused(t *testing.T) {
 		}
 	}
 }
+
+// What a job printed is shown once, wherever it was when its machine was lost:
+// before a copy, or after one of which the queue got only some of the output.
+func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
+	r := rand.New(rand.NewSource(2))
+	var want []byte
+	for i := range 3000 {
+		want = append(want, fmt.Sprintf("line %d\n", i)...)
+	}
+	real := os.Stdout
+	defer func() { os.Stdout = real }()
+	for range 40 {
+		var got []byte // what the queue has
+		from, shown, save := 0, int64(0), ""
+		for run := 0; from < len(want) || save != ""; run++ {
+			if run > 60 {
+				t.Fatal("it never ends")
+			}
+			seen, err := os.Create(filepath.Join(t.TempDir(), "stdout"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Stdout = seen
+			o, has := &outputs{log: filepath.Join(t.TempDir(), "sent")}, 0
+			if err := o.hold(filepath.Join(t.TempDir(), "held")); err != nil {
+				t.Fatal(err)
+			}
+			if save != "" {
+				m, err := savedFiles(save)
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.Shown = shown
+				b, _ := json.Marshal(marker{Myce: m})
+				if err := errors.Join(os.WriteFile(filepath.Join(save, contract.CheckpointMarker), b, 0o600), o.catchUp(save)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			at, new := from, save
+			for range r.Intn(4) { // copies the queue takes
+				for range r.Intn(20) {
+					n := min(1+r.Intn(400), len(want)-at)
+					if err := o.write(1+r.Intn(1), want[at:at+n]); err != nil {
+						t.Fatal(err)
+					}
+					at += n
+				}
+				dir := t.TempDir()
+				files := contract.FileManifest{contract.ProgramPart(1, 0): {}}
+				mark := o.at()
+				if give := o.upTo(mark); give != nil {
+					f, err := os.Create(filepath.Join(dir, "output"))
+					if err := errors.Join(err, os.Mkdir(filepath.Join(dir, "generation-1"), 0o700), give(f), f.Close(),
+						os.Rename(f.Name(), filepath.Join(dir, contract.ProgramOutput(1)))); err != nil {
+						t.Fatal(err)
+					}
+					files[contract.ProgramOutput(1)] = contract.FileRef{}
+				}
+				b, _ := json.Marshal(marker{Myce: save1(files)})
+				if err := os.WriteFile(filepath.Join(dir, contract.CheckpointMarker), b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				new, from, shown = dir, at, 0
+				b, _ = os.ReadFile(seen.Name())
+				has = max(has, r.Intn(len(b)+1)) // the queue is behind
+				if err := errors.Join(o.show(mark), os.WriteFile(o.log, []byte(strconv.Itoa(has)), 0o600), o.tidy()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if from == len(want) && r.Intn(2) == 0 {
+				if err := o.all(); err != nil {
+					t.Fatal(err)
+				}
+				b, _ := os.ReadFile(seen.Name())
+				got = append(got, b...)
+				break
+			}
+			b, _ := os.ReadFile(seen.Name())
+			seen.Close()
+			had := has + r.Intn(len(b)-has+1) // the machine is lost with some of it not sent
+			got = append(got, b[:had]...)
+			shown, save = shown+int64(had), new
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("shown %d bytes of %d", len(got), len(want))
+		}
+	}
+}
+
+func save1(files contract.FileManifest) save { return save{Generation: 1, Files: files} }

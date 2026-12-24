@@ -233,7 +233,9 @@ func newQueue(cfg Config) (*Queue, error) {
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
 	}
-	return queueImage(cfg), nil
+	q := queueImage(cfg)
+	q.checkinHints.now = cfg.Clock.Now
+	return q, nil
 }
 
 func queueImage(cfg Config) *Queue {
@@ -247,7 +249,6 @@ func queueImage(cfg Config) *Queue {
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
-		checkinHints: checkinHints{now: cfg.Clock.Now},
 	}
 }
 
