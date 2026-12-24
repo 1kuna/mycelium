@@ -121,3 +121,17 @@ func TestEstimateT(t *testing.T) {
 		t.Fatal("unknown duration must give unknown T")
 	}
 }
+
+// What a Mac builds for its own jobs is no use to one in a Linux guest, whose
+// environment another machine lends.
+func TestAGuestsEnvironmentIsNotBuiltByItsHost(t *testing.T) {
+	mac := MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu"}}
+	linux := MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu"}}
+	inv := Inventory{Kind: mac, IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, Lanes: []ExecutionLane{{Kind: mac}, {Kind: linux, From: "lender"}}}
+	for os, want := range map[string]string{"darwin": "image", "linux": "plain"} {
+		v := Variant{Target: ExecutionTarget{OS: os, Arch: "arm64", Platform: "cpu"}, Environment: &EnvironmentRecipe{Key: "plain", ImageKey: "image"}}
+		if got := v.ForInventory(inv).Environment.Key; got != want {
+			t.Errorf("%s: %s environment, want the %s one", os, got, want)
+		}
+	}
+}
