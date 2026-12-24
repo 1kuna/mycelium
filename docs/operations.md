@@ -672,6 +672,8 @@ any others.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned
   the environment away, the attempt ends with `donor_lost` and runs again.
+- A guest that hangs is ended after two minutes without a sign of life, with
+  `guest_failed`. The job then runs again, from its last copy if it has one.
 - The job's folders are on a scratch disk that disappears with the guest. Only
   declared outputs, `keep_on_failure` files and checkpoints come back.
 - `memory_limit_gb` limits the job alone. The guest's own system comes on top,
