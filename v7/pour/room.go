@@ -153,7 +153,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	}
 	slices.SortFunc(m.cards, func(a, b *card) int { return strings.Compare(a.d.ID, b.d.ID) })
 	m.disk = newDisk(v)
-	m.slots = max(0, v.Inventory.DarwinJobSlots-len(v.Sample.DarwinJobsUnavailable))
+	m.slots = max(0, v.Inventory.DarwinJobSlots-len(v.Sample.DarwinJobsUnavailable)-v.Sample.DarwinJobsTaken)
 	m.setups = contract.SetupLimit(v.SetupPermits)
 	m.build.active = v.ActiveBuilds()
 	if v.BuildRAM > 0 {
