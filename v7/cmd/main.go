@@ -266,6 +266,9 @@ func queueRole(args []string) error {
 			go srv.Serve(l)
 		}
 	}
+	if n.Unknown != "" {
+		fmt.Fprintf(os.Stderr, "queue: config.json has a setting this release doesn't know, %s, so no job is rebuilt for another GPU until that is corrected or removed\n", n.Unknown)
+	}
 	root := filepath.Dir(n.DB)
 	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, RebuildFor: n.RebuildFor, RebuildOnly: n.RebuildOnly, Shadow: n.Shadow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}

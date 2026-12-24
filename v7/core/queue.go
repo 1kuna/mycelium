@@ -45,7 +45,7 @@ type Config struct {
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
 	RebuildFor  []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
-	RebuildOnly []string // the only projects whose jobs may be rebuilt; empty for all
+	RebuildOnly []string // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Portability contract.JobPortabilityFunc
 	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as

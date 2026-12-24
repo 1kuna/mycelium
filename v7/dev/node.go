@@ -51,7 +51,7 @@ type QueueConfig struct {
 	Hook        string        // health hook executable
 	Planner     string        // "pour" for the new planner
 	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
-	RebuildOnly []string      // the only projects whose jobs may be rebuilt; empty for all
+	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options

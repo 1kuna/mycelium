@@ -844,13 +844,13 @@ func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 // neither run rebuilt nor checked.
 func TestRebuiltFormsForSomeProjects(t *testing.T) {
 	t.Parallel()
-	for _, known := range []bool{true, false} {
+	for i, known := range []bool{true, false} {
 		for _, listed := range []bool{true, false} {
 			f := newFormRig(t, 1)
 			if known {
 				f.know(t, metalForm, contract.FormResult{Shown: true})
 			}
-			f.q.cfg.RebuildOnly = []string{"someone-else"}
+			f.q.cfg.RebuildOnly = [][]string{{}, {"someone-else"}}[i] // [] is no project at all
 			if listed {
 				f.q.cfg.RebuildOnly = append(f.q.cfg.RebuildOnly, spec("python", "a.py").Project)
 			}

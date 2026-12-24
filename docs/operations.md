@@ -1628,7 +1628,9 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
 `["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
 written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
-any other project's run as written and are never checked. What already runs in a
+any other project's run as written and are never checked, and `[]` means none.
+While the file has a setting this release doesn't know, such as a misspelled one,
+nothing is rebuilt and the queue's log names it. What already runs in a
 rebuilt form finishes, and proofs are kept. Only `pour` uses rebuilt forms:
 under the default planner jobs have none, proven or not, whatever these say.
 
@@ -1636,7 +1638,8 @@ A release from before rebuilt forms counts a rebuilt program's crash against
 the job itself, which also fails production waiting for it. Before going back
 to one after `pour` has been in charge:
 
-1. Set `"rebuild_for": []` and restart the queue role. That also drops every
+1. Set `"rebuild_for": []` and restart the queue role. Older releases don't know
+   `rebuild_projects`, so removing projects there is not enough. That also drops every
    checkpoint a rebuilt run saved, so those jobs go on from their last save as
    written, or start over.
 2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,

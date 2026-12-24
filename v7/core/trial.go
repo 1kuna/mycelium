@@ -313,7 +313,7 @@ func (q *Queue) rebuildFor() []string {
 
 // rebuilds reports whether a project's jobs may run in rebuilt forms at all.
 func (q *Queue) rebuilds(project string) bool {
-	return len(q.cfg.RebuildOnly) == 0 || slices.Contains(q.cfg.RebuildOnly, project)
+	return q.cfg.RebuildOnly == nil || slices.Contains(q.cfg.RebuildOnly, project)
 }
 
 // runsRebuilt reports a job started in a rebuilt form before they were turned

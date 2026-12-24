@@ -46,9 +46,10 @@ type NodeConfig struct {
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts
 	Planner       string        `json:"planner,omitempty"`               // queue role: "pour" for the new planner
 	RebuildFor    []string      `json:"rebuild_for,omitzero"`            // queue role: the GPU platforms jobs written for another maker may run on, rebuilt; default cuda and metal, [] for none
-	RebuildOnly   []string      `json:"rebuild_projects,omitempty"`      // queue role: the only projects whose jobs are rebuilt; default all
+	RebuildOnly   []string      `json:"rebuild_projects,omitzero"`       // queue role: the only projects whose jobs are rebuilt; default all, [] for none
 	Shadow        string        `json:"shadow,omitempty"`                // queue role: a planner that also decides, acting on nothing, into shadow.jsonl beside the database
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`          // queue role: hosts, addresses and CIDRs completion receivers may use besides public HTTPS
+	Unknown       string        `json:"-"`                               // a setting in the file that this release doesn't know
 }
 
 // StateFormat is the content of .myce-format in a v7 state root. A non-empty

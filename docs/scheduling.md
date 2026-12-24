@@ -27,14 +27,10 @@ derived variant is never first choice by default: it has to be shown.
 2. It then repeats a job's work there as a separate internal trial, never the
    work of production, of a job that uses production's results, directly or
    through others, or of one with `worker_data: ephemeral`. Only a job
-   run as written can be the known-good side. The first run of each GPU
-   operation is also redone on the CPU and compared with the exact (64-bit)
-   answer. It may be off by three times what right rounding does there: what
-   the CPU loses in the same number format, what one rounding step in the inputs
-   does, or what the GPU loses on ordinary operations, whichever is most. The
-   GPU measures that last one itself at the start of the trial, separately for
-   32-bit, float16 and bfloat16, so a new kind of GPU needs no setup. A wrong
-   operation can't widen its own allowance or the noise in step 3.
+   run as written can be the known-good side. Each kind of GPU operation is
+   also redone on the CPU the first time it runs, and compared with the exact
+   (64-bit) answer. [What that finds and what it can't](#what-the-check-of-each-gpu-operation-promises)
+   is below.
 3. The queue compares the trial's output files with the job's. Text and whole
    numbers must be equal. Other numbers that differ get another trial with
    rounding-sized noise, and must stay within three times the movement it causes.
@@ -82,6 +78,35 @@ When a form is refused after jobs have finished in it, those results are marked.
 say how to run the job again as written. Jobs that took such a result are listed too.
 Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
 expire, and the marks go with them.
+
+#### What the check of each GPU operation promises
+
+Every number of an answer is judged by itself. It may be off by three times what
+right rounding does to that number: rounding the number itself, rounding what it
+was made from, or what the CPU loses on it in the same number format. How much
+its own inputs matter is measured by moving them a tiny bit, so a huge number
+beside it, or an operation that jumps to the next whole number, gives it no
+extra room. Infinity, minus infinity and NaN are three different answers.
+Positions, as from `argmax` or `sort`, are judged by the values found there. The
+GPU measures its own rounding at the start of the trial, for each number format,
+so a new kind of GPU needs no setup.
+
+@@LIMITS@@
+
+What it doesn't promise:
+
+- **Small differences can grow in long training.** A trial's length counts for
+  the program it ran, and plain numbers such as a step count don't make a new
+  kind of work. A short trial therefore also lets a much longer run through.
+- **A GPU's own random numbers aren't tested.** During a trial they are drawn on
+  the CPU.
+- **Only the first call of each kind is checked:** the same operation, formats,
+  number of dimensions, rough sizes and options such as `dim`. If its answer is
+  all one value, such as zeros, up to eight more are checked.
+- **Some operations have no answer to compare with:** decompositions with
+  several right answers, such as SVD, and what the CPU doesn't have. The trial's
+  report lists them as skipped, and as `blank` those that only ever gave one value.
+  Inputs and outputs over 1 GB are skipped too.
 
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the

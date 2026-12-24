@@ -225,47 +225,53 @@ func TestInstallAndReport(t *testing.T) {
 	}
 }
 
-// Right operations pass the check and wrong ones don't, in 16-bit numbers as in
-// 32, on the GPU of the machine this runs on. It needs one, and a Python with
-// PyTorch: ANYGPU_PYTHON=.../bin/python go test -run Operations ./v7/anygpu
+// The layer calls an ordinary operation right on this machine's GPU, and a
+// wrong one wrong, in each number format and in every way one once passed. It
+// needs a GPU and a Python with PyTorch:
+// ANYGPU_PYTHON=.../bin/python go test -run Operations ./v7/anygpu
 func TestOperations(t *testing.T) {
 	python := os.Getenv("ANYGPU_PYTHON")
 	if python == "" {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
-	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01", "softmax=0.0001"} {
-		t.Run(fault, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			env, err := Install(dir, "cuda", Check, "one")
-			if err != nil {
-				t.Fatal(err)
-			}
-			c := exec.Command(python, "testdata/operations.py")
-			c.Env = append(os.Environ(), "ANYGPU_FAULT="+fault)
-			for k, v := range env {
-				c.Env = append(c.Env, k+"="+v)
-			}
-			if out, err := c.CombinedOutput(); err != nil {
-				t.Fatalf("%v: %s", err, out)
-			}
+	type finding struct{ Op, What, Inputs any }
+	run := func(t *testing.T, fault string, args ...string) (checked int, found []finding) {
+		t.Parallel()
+		env, err := Install(t.TempDir(), "cuda", Check, "one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command(python, args...)
+		c.Env = append(os.Environ(), "ANYGPU_FAULT="+fault)
+		for k, v := range env {
+			c.Env = append(c.Env, k+"="+v)
+		}
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		names, _ := filepath.Glob(filepath.Join(env["ANYGPU_LOG"], "*.json"))
+		for _, name := range names {
 			var report struct {
 				Checked  int
-				Mismatch []struct{ Op, What, Inputs any }
+				Mismatch []finding
 			}
-			names, _ := filepath.Glob(filepath.Join(env["ANYGPU_LOG"], "*.json"))
-			for _, name := range names {
-				b, err := os.ReadFile(name)
-				if err := errors.Join(err, json.Unmarshal(b, &report)); err != nil {
-					t.Fatal(err)
-				}
+			b, err := os.ReadFile(name)
+			if err := errors.Join(err, json.Unmarshal(b, &report)); err != nil {
+				t.Fatal(err)
 			}
-			if report.Checked < 100 {
-				t.Fatalf("only %d operations were checked", report.Checked)
+			checked, found = checked+report.Checked, append(found, report.Mismatch...)
+		}
+		return checked, found
+	}
+	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01", "softmax=0.0001"} {
+		t.Run(fault, func(t *testing.T) {
+			checked, found := run(t, fault, "testdata/operations.py")
+			if checked < 100 {
+				t.Fatalf("only %d operations were checked", checked)
 			}
 			if fault == "" {
-				if len(report.Mismatch) != 0 {
-					t.Errorf("right operations were called wrong: %v", report.Mismatch)
+				if len(found) != 0 {
+					t.Errorf("right operations were called wrong: %v", found)
 				}
 				return
 			}
@@ -275,12 +281,22 @@ func TestOperations(t *testing.T) {
 				inputs = []string{"32000), 'torch.float32"}
 			}
 			for _, form := range inputs {
-				caught := slices.ContainsFunc(report.Mismatch, func(m struct{ Op, What, Inputs any }) bool {
+				if !slices.ContainsFunc(found, func(m finding) bool {
 					return strings.Contains(fmt.Sprint(m.Op), name) && strings.Contains(fmt.Sprint(m.Inputs), form)
-				})
-				if !caught {
+				}) {
 					t.Errorf("a wrong %s in %s passed", name, form)
 				}
+			}
+		})
+	}
+	names, err := exec.Command(python, "testdata/wrong.py").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range strings.Lines(string(names)) {
+		t.Run(name, func(t *testing.T) {
+			if _, found := run(t, "", "testdata/wrong.py", strings.TrimSpace(name)); len(found) == 0 {
+				t.Error("it passed")
 			}
 		})
 	}

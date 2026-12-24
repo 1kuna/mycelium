@@ -3,7 +3,7 @@ import torch, torch.nn.functional as F
 torch.manual_seed(0)
 r = lambda *s, k=1.0, o=0.0: k * torch.randn(*s) + o
 OPS = [
-    (torch.matmul, r(24, 333), r(333, 24)), (F.linear, r(8, 77), r(55, 77), r(55)), (F.conv2d, r(2, 64, 20, 20), r(32, 64, 3, 3)), (F.conv1d, r(2, 40, 300), r(64, 40, 3)),
+    (torch.matmul, r(24, 333), r(333, 24)), (lambda a, b: torch.lerp(a, b, .9), r(32, 5000), r(32, 5000)), (F.linear, r(8, 77), r(55, 77), r(55)), (F.conv2d, r(2, 64, 20, 20), r(32, 64, 3, 3)), (F.conv1d, r(2, 40, 300), r(64, 40, 3)),
     (F.scaled_dot_product_attention, r(2, 4, 40, 32), r(2, 4, 40, 32), r(2, 4, 40, 32)),
     (lambda q, k, v: F.scaled_dot_product_attention(q, k, v, is_causal=True), r(2, 4, 30, 32, k=5), r(2, 4, 30, 32, k=5), r(2, 4, 30, 32)),
     (lambda x: x.softmax(-1), r(64, 2)), (lambda x: x.softmax(-1), r(24, 500, k=30)), (lambda x: x.softmax(-1), r(4, 32000, k=3)), (lambda x: x.log_softmax(-1).logsumexp(-1), r(24, 500, k=5)),
