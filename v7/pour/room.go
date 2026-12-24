@@ -21,7 +21,6 @@ type machine struct {
 	cards   []*card
 	cores   float64 // most it lends
 	left    float64 // of cores, what the programs outside Mycelium leave
-	stalled float64 // cores kept for work that waits for the disk
 	passing float64 // of idle, what they leave only for a moment
 	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
 	lent    float64 // of idle, what work there uses beyond its charge
@@ -65,6 +64,7 @@ type hold struct {
 	r      *route                   // nil when its variant is unknown
 	need   map[string]int64
 	cores  float64
+	waits  float64 // of cores, those kept for it while it waits for the disk
 	devs   []string
 	whole  bool // its cards
 	host   bool // the whole machine
@@ -227,9 +227,8 @@ func (p *pass) account(m *machine) {
 		if settled && !a.Paused {
 			// While it waits for the disk its cores look idle. More work beside it
 			// would only make that wait longer, and it takes them again after.
-			waits := max(0, min(a.Cores-h.cores, rd.OnDisk*a.Cores))
-			h.cores += waits
-			m.stalled += waits
+			h.waits = max(0, min(a.Cores-h.cores, rd.OnDisk*a.Cores))
+			h.cores += h.waits
 		}
 		used += h.cores
 		m.holds = append(m.holds, h)
@@ -251,7 +250,7 @@ func (p *pass) account(m *machine) {
 	for _, c := range m.cards {
 		c.pool = m.pools[c.d.ID]
 	}
-	free := v.Sample.FreeCPUs - unread - m.stalled
+	free := v.Sample.FreeCPUs - unread - m.stalled(nil)
 	m.idle = min(m.cores-used, free+lent)
 	m.lent = m.idle - min(m.cores-used, free)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
@@ -428,6 +427,17 @@ func (m *machine) holdsRAM(r *route) bool {
 	ram := *m.pools["ram"]
 	ram.Free -= r.ram
 	return ram.Holds(r.ram, r.ram)
+}
+
+// stalled is how many cores are kept for work that waits for the disk, once the
+// work g marks has left.
+func (m *machine) stalled(g gone) (n float64) {
+	for _, h := range m.holds {
+		if g == nil || !g(h) {
+			n += h.waits
+		}
+	}
+	return n
 }
 
 // rests is how many cores j may take for idle: those that other programs
@@ -726,7 +736,7 @@ func (m *machine) below(tier int, g gone) float64 {
 // Work that someone waits on starts all the same.
 func (m *machine) gets(j *job, n float64, g gone) float64 {
 	if urgent(j) {
-		return n + m.stalled
+		return n + m.stalled(g)
 	}
 	left := m.left
 	for _, h := range m.holds {

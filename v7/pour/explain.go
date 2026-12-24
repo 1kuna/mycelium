@@ -122,8 +122,8 @@ func (p *pass) lacks(r *route) string {
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
 		why := fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.rests(r.j)))
-		if m.stalled >= 1 {
-			why += fmt.Sprintf(", besides %.0f of work that waits for the disk", m.stalled)
+		if n := m.stalled(nil); n >= 1 {
+			why += fmt.Sprintf(", besides %.0f of work that waits for the disk", n)
 		}
 		return why
 	case p.keptFor(r) != "":
