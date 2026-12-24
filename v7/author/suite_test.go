@@ -2,6 +2,7 @@ package author
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"os"
 	"os/exec"
@@ -199,11 +200,16 @@ func TestGitCheckout(t *testing.T) {
 // Naming a file sends it, whether Git ignores it or it lies elsewhere.
 func TestNameFiles(t *testing.T) {
 	ctx := context.Background()
-	dir, _ := checkout(t, map[string]string{".gitignore": "local-only/\nout/\n*.npz\n.env*\n", "lib.py": "1", "data/readme": "1"})
+	dir, _ := checkout(t, map[string]string{".gitignore": "local-only/\nout\n*.npz\n.env*\n", "lib.py": "1", "data/readme": "1"})
 	other := t.TempDir()
-	writeFiles(t, dir, map[string]string{"local-only/try.py": "import lib\nopen('out/log')\nopen('data/b.npz')\n", "local-only/broken.py": "from helper import x\n",
+	writeFiles(t, dir, map[string]string{"data/c.npz": "3", "local-only/try.py": "import lib\nopen('out/log')\nopen('data/c.npz')\n", "local-only/broken.py": "from helper import x\n",
 		"local-only/helper.py": "x = 1\n", "data/a.npz": "1", "data/b.npz": "2", ".env.local": "A=1"})
-	writeFiles(t, other, map[string]string{"scene.json": "{}", "set/one.txt": "1", "set/deep/two.txt": "2", "tool.sh": "#!/usr/bin/env bash\n", "lib.py": "3"})
+	writeFiles(t, other, map[string]string{"scene.json": "{}", "set/one.txt": "1", "set/deep/two.txt": "2", "tool.sh": "#!/usr/bin/env bash\n", "lib.py": "3", "runs/other.json": "1",
+		"home/.ssh/config": "1", "home/api_token.txt": "1", "home/prod.env": "1"})
+	other, err := filepath.EvalSymlinks(other)
+	if err != nil {
+		t.Fatal(err)
+	}
 	name := func(production bool, inputs map[string]string, bare []string, command ...string) (*named, []string, error) {
 		t.Helper()
 		tree, _, err := worktree(ctx, dir, source{}, false)
@@ -222,13 +228,13 @@ func TestNameFiles(t *testing.T) {
 	if want := []string{"python", "local-only/try.py", "--scene=scene.json", "set/one.txt", "data/a.npz", "-c", "cat scene.json > out/r.json", "--out", "data/b.npz", "/dev/null"}; !slices.Equal(command, want) {
 		t.Fatalf("command %q", command)
 	}
-	if got := slices.Sorted(maps.Keys(n.inputs)); !slices.Equal(got, []string{"data/a.npz", "local-only/try.py", "scene.json", "set/deep/two.txt", "set/one.txt"}) {
+	if got := slices.Sorted(maps.Keys(n.inputs)); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "local-only/try.py", "scene.json", "set/deep/two.txt", "set/one.txt"}) {
 		t.Fatalf("inputs %q", got)
 	}
-	if got := n.places([]string{"report/"}); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "local-only", "out", "report"}) {
+	if got := n.places([]string{"report/"}); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "data/c.npz", "local-only", "out", "scene.json", "set", "report"}) {
 		t.Fatalf("places %q", got)
 	}
-	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/b.npz") {
+	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/c.npz") {
 		t.Fatalf("notes %q", n.notes)
 	}
 	if _, command, err = name(false, nil, nil, other+"/tool.sh", "x"); err != nil || !slices.Equal(command, []string{"bash", "tool.sh", "x"}) {
@@ -248,16 +254,49 @@ func TestNameFiles(t *testing.T) {
 	}{
 		{command: []string{"python", "local-only/broken.py"}, want: "Add --input local-only/helper.py"},
 		{command: []string{"python", other + "/set"}, want: "add --input " + other + "/set"},
-		{command: []string{"python", "lib.py", other + "/result.json"}, want: "such as result.json"},
 		{command: []string{"cat", ".env.local"}, want: "looks like a credential"},
 		{bare: []string{".env.local"}, command: []string{"true"}, want: "looks like a credential"},
-		{command: []string{"cat", other + "/lib.py"}, want: "--input NAME="},
+		{bare: []string{other + "/lib.py"}, command: []string{"true"}, want: "--input NAME="},
+		{bare: []string{other + "/home"}, command: []string{"true"}, want: "/home/api_token.txt, "},
+		{command: []string{"cat", other + "/home/prod.env"}, want: "--input prod.env="},
 		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
 		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},
 	} {
 		if _, _, err := name(tc.production, tc.inputs, tc.bare, tc.command...); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%q: %v", tc.command, err)
 		}
+	}
+	// A result outside the project has one stand-in, whether or not an earlier
+	// one is there, and the file goes back to the path named.
+	for range 2 {
+		n, command, err = name(false, nil, nil, "python", "lib.py", "--out", other+"/runs/r.json", "log="+other+"/runs/new/log", "in="+other+"/lib.py", "/dev/null")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"python", "lib.py", "--out", "outside-runs/r.json", "log=outside-runs/new/log", "in=2-lib.py", "/dev/null"}; !slices.Equal(command, want) {
+			t.Fatalf("outside result %q", command)
+		}
+		if homes := n.homes(); homes["outside-runs"] != other+"/runs" || homes["2-lib.py"] != other+"/lib.py" {
+			t.Fatalf("homes %v", homes)
+		}
+		writeFiles(t, other, map[string]string{"runs/r.json": "old"})
+	}
+	// A folder says what it sends, and what in it is really elsewhere.
+	if err := errors.Join(os.Symlink(other+"/scene.json", other+"/set/link.json"), os.Symlink(other+"/set/deep", other+"/set/again"), os.Symlink(other+"/set", other+"/set/loop")); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err = name(false, nil, []string{other + "/set"}, "true"); err != nil || len(n.inputs) != 4 || !slices.Equal(n.sent, []string{other + "/set (4 files, 1 KB)"}) ||
+		len(n.notes) != 1 || !strings.Contains(n.notes[0], "link.json -> "+other+"/scene.json") {
+		t.Fatalf("folder %v %q %q %v", n, n.sent, n.notes, err)
+	}
+	if _, _, err = name(false, map[string]string{"prod.env": other + "/home/prod.env"}, nil, "cat", other+"/home/prod.env"); err != nil {
+		t.Fatalf("a file sent on purpose: %v", err)
+	}
+	if err := os.Symlink(other+"/set", filepath.Join(dir, "out")); err != nil {
+		t.Fatal(err)
+	}
+	if n, command, err = name(false, nil, nil, "true", "--out", "out/r.json"); err != nil || command[2] != "out/r.json" || !slices.Contains(n.places(nil), "out") || !n.makes["out"] {
+		t.Fatalf("ignored link: %q %v", command, err)
 	}
 	if n, _, err = name(true, map[string]string{"scene.json": other + "/scene.json"}, nil, "cat", other+"/scene.json"); err != nil || len(n.inputs) != 1 {
 		t.Fatalf("production data: %v", err)
@@ -294,7 +333,7 @@ func TestReturnFiles(t *testing.T) {
 		writeFiles(t, work, files)
 		writeFiles(t, work, map[string]string{"out/before.txt": "1", "cache/CACHEDIR.TAG": ""})
 		time.Sleep(20 * time.Millisecond) // a job's files are in place well before it starts
-		argv := returnFiles([]string{"sh", "-c", script}, []string{"out"})
+		argv := returnFiles([]string{"sh", "-c", script}, []string{"out"}, []string{"empty dir"})
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = work
 		if out, err := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 3 || len(out) > 0 {
@@ -302,7 +341,7 @@ func TestReturnFiles(t *testing.T) {
 		}
 		return filepath.Join(work, WrittenFiles)
 	}
-	write := "echo new > edit.txt; echo new > mine.txt; echo r > out/r.txt; mkdir -p 'new dir' other __pycache__; echo n > 'new dir/-n.txt'; echo o > other/o; echo c > cache/c; echo p > __pycache__/p; "
+	write := "[ -d 'empty dir' ] || exit 9; echo new > edit.txt; echo new > mine.txt; echo r > out/r.txt; mkdir -p 'new dir' other __pycache__; echo n > 'new dir/-n.txt'; echo o > other/o; echo c > cache/c; echo p > __pycache__/p; "
 	one := job(write + "echo $PWD > differs.txt; exit 3")
 	two := job(write + "echo $PWD > differs.txt; exit 3")
 	t.Chdir(dir)
@@ -328,5 +367,56 @@ func TestReturnFiles(t *testing.T) {
 	}
 	if out, err := exec.Command("git", "status", "--porcelain").Output(); err != nil || strings.Contains(string(out), ".mycelium") {
 		t.Fatalf("%s %v", out, err)
+	}
+}
+
+// A rerun replaces what an earlier run left, here or outside the project. An
+// older run collected late doesn't, and an edit always stays.
+func TestLandAgain(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := checkout(t, map[string]string{".gitignore": "out/\n"})
+	other := t.TempDir()
+	t.Chdir(dir)
+	_, sent, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent.Homes = map[string]string{"outside-x": other}
+	work := t.TempDir()
+	run := func(id, text string) Landed {
+		t.Helper()
+		receipts := filepath.Join(".mycelium", "receipts", id)
+		if _, err := os.Stat(receipts); err != nil {
+			if err := errors.Join(os.MkdirAll(receipts, 0700), writeJSON(filepath.Join(receipts, "receipt.json"), receipt{JobID: id, Source: sent})); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		writeFiles(t, work, map[string]string{"out/a.txt": text, "outside-x/r.json": text, leftFile: ""})
+		archive := filepath.Join(work, "w.tar")
+		if out, err := exec.Command("tar", "-C", work, "-cf", archive, leftFile, "out", "outside-x").CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		l, err := Land(ctx, id, map[string]string{"": archive})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	read := func() string {
+		a, _ := os.ReadFile("out/a.txt")
+		b, _ := os.ReadFile(filepath.Join(other, "r.json"))
+		return string(a) + " " + string(b)
+	}
+	run("one", "partial")
+	if l := run("two", "good"); read() != "good good" || !slices.Equal(l.Files, []string{"out/a.txt", filepath.Join(other, "r.json")}) {
+		t.Fatalf("rerun: %q %+v", read(), l)
+	}
+	if l := run("one", "partial"); read() != "good good" || len(l.Aside) != 2 {
+		t.Fatalf("older run: %q %+v", read(), l)
+	}
+	writeFiles(t, dir, map[string]string{"out/a.txt": "mine"})
+	if l := run("three", "better"); read() != "mine better" || !slices.Equal(l.Aside, []string{"out/a.txt"}) {
+		t.Fatalf("edit: %q %+v", read(), l)
 	}
 }

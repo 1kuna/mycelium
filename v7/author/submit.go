@@ -141,7 +141,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
 	}
 	if p.discovery != nil && p.discovery.returns {
-		pl.intent = digest(append([]string{pl.intent, returnScript}, p.discovery.keep...))
+		pl.intent = digest(append([]string{pl.intent, returnScript}, append(slices.Clone(p.discovery.keep), p.discovery.makes...)...))
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
 	lockErr := attachLock(&p.Environment, root)
@@ -528,6 +528,7 @@ func freezeExtension(x extension, archive string) (*contract.Extension, error) {
 // receipt is .mycelium/receipts/DIGEST/receipt.json, the r6.77 form: a
 // repeat finds it by (project, key) and resumes without refreezing.
 type receipt struct {
+	asked             time.Time         // when this checkout last sent the command
 	PathDiagnostic    json.RawMessage   `json:"path_diagnostic,omitempty"`
 	ImportFailure     json.RawMessage   `json:"input_import_failure,omitempty"`
 	SubmitUnconfirmed string            `json:"submission_unconfirmed,omitempty"`

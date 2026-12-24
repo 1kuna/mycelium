@@ -15,6 +15,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
+
+	"mycelium/v7/localfs"
 )
 
 // WrittenFiles is the output that holds every file a project command wrote,
@@ -28,8 +31,13 @@ var plainGlob = regexp.MustCompile(`^[A-Za-z0-9_./*?\[\]-]+$`)
 // returnFiles wraps a command so the files it writes come back as if it had
 // run here: those Git doesn't ignore, and the ignored places in keep. The
 // job's own repository may hold the caller's sources, so this one is separate.
-func returnFiles(command, keep []string) []string {
-	var places, prune strings.Builder
+//
+// makes are folders that are empty for the job, as Git leaves them out.
+func returnFiles(command, keep, makes []string) []string {
+	var places, prune, folders strings.Builder
+	for _, name := range makes {
+		folders.WriteString(" ./'" + strings.ReplaceAll(name, "'", `'\''`) + "'")
+	}
 	for _, name := range keep {
 		quote := "'" + strings.ReplaceAll(name, "'", `'\''`) + "'"
 		prune.WriteString(" -path ./" + quote + " -prune -o")
@@ -42,14 +50,15 @@ func returnFiles(command, keep []string) []string {
 	if places.Len() > 0 {
 		collect = "find" + places.String() + " " + returnCaches + " -prune -o -type f -cnewer .myce-start -print0"
 	}
-	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, collect, prune.String()), "myce-files"}, command...)
+	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), collect, prune.String()), "myce-files"}, command...)
 }
 
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
 
 // A stop signals the whole process group, so the command gets it too and this
 // shell only has to outlive it.
-const returnScript = findGit + `: > .myce-start
+const returnScript = findGit + `mkdir -p .%s
+: > .myce-start
 trap : TERM INT HUP
 "$@"
 code=$?
@@ -123,18 +132,25 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 
 // Landed says where a job's files went.
 type Landed struct {
-	Files []string // in the project, where the command wrote them
-	Aside []string // under Dir, because the project's own copy had changed or trials disagree
+	Files []string // where the command wrote them
+	Aside []string // under Dir, because the copy here is someone's edit or trials disagree
 	Dir   string
 	Left  []string // ignored files that stayed on the worker
 }
 
-// Land puts the files a job wrote into this checkout, as if the command had
-// run here. archives are keyed by trial, or by "" for a single command. A
-// file edited here since it was sent is never replaced.
-func Land(ctx context.Context, id string, archives map[string]string) (Landed, error) {
+// landing is the last file put in one place. A later run may replace it, as
+// it would when run here. asked is when that run was requested.
+type landing struct {
+	SHA256 string    `json:"sha256"`
+	Asked  time.Time `json:"asked"`
+}
+
+// Land puts the files a job wrote where the command would have written them
+// here. archives are keyed by trial, or by "" for a single command. It never
+// replaces an edit, or the result of a run requested later.
+func Land(ctx context.Context, id string, archives map[string]string) (l Landed, err error) {
 	results := filepath.Join(".mycelium", "results")
-	l := Landed{Dir: filepath.Join(results, id)}
+	l.Dir = filepath.Join(results, id)
 	r := jobReceipt(id)
 	if r == nil {
 		return l, errors.New("this checkout didn't submit " + id)
@@ -142,6 +158,17 @@ func Land(ctx context.Context, id string, archives map[string]string) (Landed, e
 	if err := ownFolder(results); err != nil {
 		return l, err
 	}
+	unlock, err := lockCheckout(ctx, filepath.Join(results, "land.lock"), nil, "", id)
+	if err != nil {
+		return l, err
+	}
+	defer unlock()
+	record := filepath.Join(results, "landed.json")
+	landed := map[string]landing{}
+	if err := readJSON(record, &landed); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return l, err
+	}
+	defer func() { err = errors.Join(err, writeJSON(record, landed)) }()
 	writers := map[string][]string{} // name -> trials
 	for _, key := range slices.Sorted(maps.Keys(archives)) {
 		names, left, err := Unpack(archives[key], filepath.Join(l.Dir, key))
@@ -172,45 +199,105 @@ func Land(ctx context.Context, id string, archives map[string]string) (Landed, e
 			}
 			agree = agree && other == ref
 		}
-		info, err := os.Lstat(name)
-		if !agree || err == nil && !(info.Mode().IsRegular() && r.unchanged(ctx, name, ref)) {
+		home := r.Source.home(name)
+		target := home
+		if real, err := filepath.EvalSymlinks(home); err == nil {
+			target = real // write through a link, as the command would
+		}
+		if agree {
+			if agree, err = r.replaces(ctx, name, home, target, ref, landed[home]); err != nil {
+				return l, err
+			}
+		}
+		if !agree {
 			for _, key := range keys {
 				l.Aside = append(l.Aside, path.Join(key, name))
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(name), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
 			return l, err
 		}
-		if err := os.Rename(first, name); err != nil {
+		if err := move(first, target); err != nil {
 			return l, err
 		}
+		landed[home] = landing{ref.SHA256, r.asked}
 		for _, key := range keys[1:] {
 			if err := os.Remove(filepath.Join(l.Dir, key, name)); err != nil {
 				return l, err
 			}
 		}
-		l.Files = append(l.Files, name)
+		l.Files = append(l.Files, home)
 	}
 	return l, removeEmpty(l.Dir)
 }
 
-// unchanged reports that a local file holds what the job got, or already what
-// the job wrote.
-func (r *receipt) unchanged(ctx context.Context, name string, written fileRef) bool {
-	local, err := identifyFile(ctx, name)
-	if err != nil || local == written {
-		return err == nil
+// home is where a file in the job belongs on this machine.
+func (s *Sent) home(name string) string {
+	for at := name; at != "."; at = path.Dir(at) {
+		if home := s.Homes[at]; home != "" {
+			return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(name[len(at):], "/")))
+		}
 	}
-	if sent, ok := r.Spec.Files[filepath.ToSlash(name)]; ok {
-		return sent.SHA256 == local.SHA256
+	return filepath.FromSlash(name)
+}
+
+// replaces reports that the copy here may give way: it is missing, already
+// the same, what the job started from, or an earlier run's result.
+func (r *receipt) replaces(ctx context.Context, name, home, target string, written fileRef, last landing) (bool, error) {
+	info, err := os.Lstat(target)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
 	}
-	blob, err := git(ctx, ".", "rev-parse", "--verify", "-q", r.Source.Tree+":"+filepath.ToSlash(name)).Output()
 	if err != nil {
-		return false
+		return false, err
 	}
-	now, err := git(ctx, ".", "hash-object", "--", name).Output()
-	return err == nil && string(now) == string(blob)
+	if !info.Mode().IsRegular() {
+		return false, nil
+	}
+	local, err := identifyFile(ctx, target)
+	if err != nil || local == written {
+		return err == nil, err
+	}
+	if last.SHA256 == local.SHA256 {
+		return !r.asked.Before(last.Asked), nil
+	}
+	if sent, ok := r.Spec.Files[name]; ok {
+		return sent.SHA256 == local.SHA256, nil
+	}
+	if home != filepath.FromSlash(name) {
+		return false, nil
+	}
+	blob, err := git(ctx, ".", "rev-parse", "--verify", "-q", r.Source.Tree+":"+name).Output()
+	if err != nil {
+		return false, nil // the job never had it
+	}
+	now, err := git(ctx, ".", "hash-object", "--", home).Output()
+	return string(now) == string(blob), err
+}
+
+// move also crosses to another disk.
+func move(from, to string) error {
+	if os.Rename(from, to) == nil {
+		return nil
+	}
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	err = localfs.PublishTemp(to, ".myce-", func(f *os.File) error {
+		_, err := io.Copy(f, in)
+		return errors.Join(err, f.Chmod(info.Mode().Perm()))
+	}, os.Rename)
+	if err != nil {
+		return err
+	}
+	return os.Remove(from)
 }
 
 // ownFolder makes a folder in the project that Git ignores without the

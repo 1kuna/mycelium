@@ -74,9 +74,9 @@ type Discovery struct {
 	suite            suite
 	trial            []string // the first trial's arguments, inspected with the shared command
 	returns          bool
-	keep             []string
-	Named            []string `json:"named_files,omitempty"` // sent because the command names them
-	Notes            []string `json:"notes,omitempty"`
+	keep, makes      []string
+	Named            []string `json:"-"` // sent because the command names them
+	Notes            []string `json:"-"`
 	Observed         struct {
 		Sent
 		SourceFiles int      `json:"source_files"`
@@ -994,7 +994,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		s.Run.Command = slices.Clone(s.Run.Command[:shared])
 	}
 	if d.returns {
-		s.Run.Command = returnFiles(s.Run.Command, d.keep)
+		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes)
 	}
 	if d.suite.git {
 		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))

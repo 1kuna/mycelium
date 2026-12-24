@@ -16,12 +16,13 @@ import (
 // Sent describes how a job's files differ from the last commit, in names
 // only. Left names files the job doesn't get, with the reason.
 type Sent struct {
-	Tree    string   `json:"tree,omitempty"`
-	Base    string   `json:"base_commit,omitempty"` // empty before the first commit
-	Changed []string `json:"changed,omitempty"`
-	Added   []string `json:"added,omitempty"`
-	Deleted []string `json:"deleted,omitempty"`
-	Left    []string `json:"left_out,omitempty"`
+	Homes   map[string]string `json:"homes,omitempty"` // file or folder in the job -> where it belongs here, if elsewhere
+	Tree    string            `json:"tree,omitempty"`
+	Base    string            `json:"base_commit,omitempty"` // empty before the first commit
+	Changed []string          `json:"changed,omitempty"`
+	Added   []string          `json:"added,omitempty"`
+	Deleted []string          `json:"deleted,omitempty"`
+	Left    []string          `json:"left_out,omitempty"`
 }
 
 // Uncommitted reports that the job's files aren't those of the base commit.
@@ -155,11 +156,23 @@ func JobReturns(id string) bool {
 	return r != nil && r.Spec.Outputs[WrittenFiles] != ""
 }
 
+// ReceiptSource is what a submission about to be uploaded sends.
+func ReceiptSource(receiptPath string) *Sent {
+	var r receipt
+	if receiptPath == "" || readJSON(receiptPath, &r) != nil {
+		return nil
+	}
+	return r.Source
+}
+
 func jobReceipt(id string) *receipt {
 	names, _ := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
 	for _, name := range names {
 		var r receipt
 		if readJSON(name, &r) == nil && r.JobID == id && r.Source != nil {
+			if info, err := os.Stat(name); err == nil {
+				r.asked = info.ModTime()
+			}
 			return &r
 		}
 	}

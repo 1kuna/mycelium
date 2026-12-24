@@ -93,9 +93,9 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 		parts = append(parts, "Wrote "+shortList(l.Files))
 	}
 	if len(l.Aside) > 0 {
-		why := "this checkout has its own newer copy"
+		why := "the copies here have edits of their own, or come from a later run"
 		if len(jobs) > 1 {
-			why = "trials wrote different files under one name, or this checkout has its own newer copy"
+			why = "trials wrote different files under one name, or the copies here have edits of their own or come from a later run"
 		}
 		parts = append(parts, fmt.Sprintf("Kept %s under %s, because %s", shortList(l.Aside), l.Dir, why))
 	}

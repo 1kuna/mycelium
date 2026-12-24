@@ -20,8 +20,9 @@ It waits, then prints the command's output, or a test suite's totals, on
 stdout. The exit code, time and machine go to stderr. A failure adds what
 failed and `myce logs JOB_ID` for the rest. Use `--wait` to stream the log
 instead, or `--detach` for only the job ID. If the wait is interrupted, repeat
-the command to rejoin the same job. To run identical work again, add a new
-`--key`.
+the command to rejoin the same job. Repeating a finished command with the same
+files returns its saved result. To run it again, for example to time it, add a
+new `--key`.
 
 - **Files.** Every tracked file goes with its edits, and so does every new file
   Git doesn't ignore. A file the command names goes too when Git ignores it or
@@ -30,15 +31,18 @@ the command to rejoin the same job. To run identical work again, add a new
   names, add `--input PATH`, or `--input DEST=PATH` to choose its place.
   Mycelium reads the script first. It stops if an import would be missing and
   notes other files that stay here, with the flags to add. No other ignored
-  file goes, and files that look like credentials never do. Production jobs
+  file goes. A file that looks like a credential stops the submission. If a
+  match such as `token.txt` is harmless, send it with `--input DEST=PATH`. Production jobs
   take code only from commits. The job sees a fresh Git repository with one commit, so
   commands that need the project's history can't run this way yet.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. That includes ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
-  back. If you edited a file after sending it, or two trials wrote different
-  content under one name, the returned copy goes to `.mycelium/results/JOB_ID`
-  instead. Use `--out DIR` to collect everything in one folder. After
+  back. A path outside the project works too, such as `--out /tmp/r.json`. A
+  rerun replaces the result of an earlier run. Your own edits stay: if you
+  edited a file after sending it, or two trials wrote different content under
+  one name, the returned copy goes to `.mycelium/results/JOB_ID` instead.
+  Files the command deletes and links it creates aren't changed here. Use `--out DIR` to collect everything in one folder. After
   `--detach`, `myce wait JOB_ID` puts the files in place.
 - **Trials.** Each value after `:::` is one run. `{}` marks where it goes,
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold

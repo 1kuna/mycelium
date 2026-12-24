@@ -401,6 +401,14 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
+	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
+		if note := sourceNote(sent); note != "" {
+			fmt.Fprintln(s.err, "Sending "+note)
+		}
+		if len(sent.Left) > 0 {
+			fmt.Fprintln(s.err, "Left out "+shortList(sent.Left))
+		}
+	}
 	uploads := opts.uploads
 	if uploads == nil {
 		uploads, err = upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source)
@@ -417,7 +425,7 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	}
 	sub.Spec.JobPriority = job.Spec.JobPriority
 	if job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
-		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its result. To run it again, add --key NAME")
+		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its saved result. To run it again, for example to time it, add --key NAME")
 	}
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
@@ -425,14 +433,6 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		err = author.RecordJob(sub.Receipt, job)
 	}
 	unlock()
-	if sent := author.JobSource(job.ID); sent != nil {
-		if note := sourceNote(sent); note != "" {
-			fmt.Fprintln(s.err, "Sending "+note)
-		}
-		if len(sent.Left) > 0 {
-			fmt.Fprintln(s.err, "Left out "+shortList(sent.Left))
-		}
-	}
 	if opts.idOnly {
 		// Return the accepted ID even if updating the local receipt failed.
 		_, outputErr := fmt.Fprintln(s.out, job.ID)
@@ -515,9 +515,15 @@ func writeJSON(path string, v any) error {
 func follow(ctx context.Context, s stdio, c *client.Client, id, project, key string, strict, summary bool, out string) error {
 	var cursor int64
 	var last contract.WaitState
+	began, told := time.Now(), false
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if summary {
+			// A run that starts promptly needs no word about the queue.
+			if !told && w.State == contract.StateQueued && time.Since(began) > 10*time.Second {
+				told = true
+				fmt.Fprintln(s.err, waitLine(w))
+			}
 			return nil
 		}
 		if changed && !w.State.Terminal() {
@@ -697,6 +703,9 @@ func commandExit(j contract.Job) int {
 func detached(id, project, key string) error {
 	if id == "" {
 		id = "ID unknown (submission reply interrupted)"
+	}
+	if author.JobReturns(id) {
+		return fail(exitDetached, "detached; job %s continues. Repeat the same command or run myce wait %s to rejoin it. To stop it: myce cancel %s", id, id, id)
 	}
 	return fail(exitDetached, "detached; job %s continues; re-attach: rerun the same command with the same --key %q (project %q); cancel explicitly: myce cancel --project %q --key %q", id, key, project, project, key)
 }

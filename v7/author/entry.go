@@ -213,12 +213,14 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
+	sent.Homes = names.homes()
 	cmd.Discovery.Named, cmd.Discovery.Notes = names.sent, names.notes
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
 	if cmd.Return {
 		cmd.Discovery.returns, cmd.Discovery.keep = true, names.places(cmd.Outputs)
+		cmd.Discovery.makes = slices.Sorted(maps.Keys(names.makes))
 		if e.Outputs == nil {
 			e.Outputs = map[string]string{}
 		}
