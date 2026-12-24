@@ -17,6 +17,7 @@ import (
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
 	"mycelium/v7/pour"
@@ -41,482 +42,12 @@ func (b contentBlobs) keep(s string) contract.FileManifest {
 	return contract.FileManifest{"out.json": r}
 }
 
-// trialPlanner adds to the ordinary plan what the scheduler does with room
-// nothing else wants: one check of each form that has no verdict.
-type trialPlanner struct{ contract.Planner }
-
-func (trialPlanner) Rebuilds() {}
-
-func (p trialPlanner) Plan(s contract.Snapshot) contract.Plan {
-	out := p.Planner.Plan(s)
-	for _, m := range s.Machines {
-		if len(m.Running) > 0 {
-			continue
-		}
-		for _, j := range s.Jobs {
-			for vi, v := range j.Variants {
-				e := j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}]
-				lane, ok := m.Inventory.Lane(v.Target)
-				if v.Form != nil && ok && lane.Kind.OS == v.Target.OS && e.FormLeft == 0 && e.Refused == "" {
-					out.Trials = append(out.Trials, contract.Start{Job: j.ID, Machine: m.ID, Variant: vi, Devices: []string{m.Inventory.Devices[0].ID}, Cores: 1,
-						Expected: map[string]uint64{"ram": 1 << 30}, Why: "check"})
-					return out
-				}
-			}
-		}
-	}
-	return out
-}
-
 func gpuStation(r *rig, name, os, arch, platform string) *station {
 	s := r.station(name)
 	s.Inventory.Kind = contract.MachineKind{OS: os, Arch: arch, Platforms: []string{"cpu", platform}, MemoryLayout: "unified"}
 	s.Inventory.Devices = []contract.Device{{ID: name + "-0", Platform: platform, Fingerprint: "f", MemoryBytes: 32 << 30, Unified: true, Selector: "0"}}
 	s.Inventory.Forms = []string{contract.FormGPU}
 	return s
-}
-
-func TestFormTrial(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	blobs := contentBlobs{e.blobs, map[string][]byte{}}
-	e.cfg.Blobs = blobs
-	formVariants := func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
-		return []contract.Variant{
-			{Target: contract.ExecutionTarget{OS: "linux", Platform: "xpu"}, Cards: 1, CPUCores: 1},
-			{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1,
-				Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}},
-		}, nil
-	}
-	e.cfg.Variants = formVariants
-	e.cfg.Planner, e.cfg.Learn = trialPlanner{plan.New()}, learn.Build
-	must(t, e.q.Close())
-	r := &rig{env: e}
-	r.open(t)
-	home, mac := gpuStation(r, "home", "linux", "amd64", "xpu"), gpuStation(r, "mac", "darwin", "arm64", "metal")
-	home.report(t)
-	mac.report(t)
-
-	job := func(name string) contract.Job {
-		s := spec("python", name)
-		s.Outputs = map[string]string{"out.json": "results"}
-		return r.queue(t, s)
-	}
-	begin := func(s *station) *contract.Directive {
-		t.Helper()
-		r.plan(t)
-		d := find(s.report(t), contract.ActStart)
-		if d == nil {
-			t.Fatalf("nothing started on %s", s.Machine)
-		}
-		s.report(t, running(d.Ref))
-		return d
-	}
-	done := func(s *station, ref contract.AttemptRef, out string, form *contract.FormReport) {
-		t.Helper()
-		zero := 0
-		s.finish(t, contract.AttemptResult{Ref: ref, Success: true, ExitCode: &zero, Outputs: blobs.keep(out), Released: true, Form: form})
-		s.report(t)
-	}
-	verdict := func(work string) contract.FormResult {
-		t.Helper()
-		must(t, r.q.judgeTrials(t.Context()))
-		est := learn.BuildCommitted(r.q.learned, r.q.obs)
-		s := spec("python", work)
-		s.Outputs = map[string]string{"out.json": "results"}
-		vs, _ := formVariants(s, nil)
-		got := est.Estimate(contract.EstimateInput{Work: s.SiblingRecipe(), Program: s.ProgramRecipe()}, vs[1], contract.MachineView{ID: "mac", Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"metal"}}}})
-
-		return contract.FormResult{Shown: got.FormLeft > 0, Refused: got.Refused}
-	}
-	report := &contract.FormReport{Version: anygpu.Version(), Checked: 3}
-
-	first := job("a.py")
-	normal := begin(home)
-	check := find(mac.report(t), contract.ActStart)
-	if check == nil {
-		check = begin(mac)
-	}
-	if check.Ref.Job == first.ID || check.Launch.Trial != contract.TrialCheck || check.Launch.Variant.Form == nil ||
-		check.Launch.Class != "" {
-		t.Fatalf("the check must be its own ordinary-class run: %+v", check)
-	}
-	mac.report(t, running(check.Ref))
-	done(mac, check.Ref, `{"p": [0.51012, 0.7323]}`, report)
-	if v := verdict("a.py"); v != (contract.FormResult{}) {
-		t.Fatalf("verdict before the known-good result exists: %+v", v)
-	}
-	done(home, normal.Ref, `{"p": [0.51000, 0.7323]}`, nil)
-	if got := r.read(t, first.ID); got.State != contract.StateSucceeded || e.stored(first.ID).Outputs["out.json"] != blobs.keep(`{"p": [0.51000, 0.7323]}`)["out.json"] {
-		t.Fatalf("the check reached the job it checked: %+v", got)
-	}
-	if v := verdict("a.py"); v != (contract.FormResult{}) || len(r.q.trials) != 1 || !r.q.trials[0].NeedsNoise {
-		t.Fatalf("close is not equal without a noise run: %+v, %+v", v, r.q.trials)
-	}
-
-	// The next jobs of the kind ask for the noise runs, across a restart.
-	r.restart(t)
-	home.Inventory, mac.Inventory = gpuStation(r, "home", "linux", "amd64", "xpu").Inventory, gpuStation(r, "mac", "darwin", "arm64", "metal").Inventory
-	home.report(t)
-	mac.report(t)
-	for i, out := range []string{`{"p": [0.51021, 0.7323]}`, `{"p": [0.51012, 0.7324]}`, `{"p": [0.51003, 0.7323]}`} {
-		if v := verdict("a.py"); v != (contract.FormResult{}) {
-			t.Fatalf("verdict after %d noise runs: %+v", i, v)
-		}
-		next := job("a.py")
-		normal = begin(home)
-		noise := find(mac.report(t), contract.ActStart)
-		if noise == nil || noise.Launch.Trial != contract.TrialNoise || r.q.trials[1].Source != first.ID {
-			t.Fatalf("noise run = %+v, trials %+v", noise, r.q.trials)
-		}
-		mac.report(t, running(noise.Ref))
-		done(mac, noise.Ref, out, report)
-		done(home, normal.Ref, `{"p": [0.51000, 0.7323]}`, nil)
-		if got := r.read(t, next.ID); got.State != contract.StateSucceeded {
-			t.Fatal(got.State)
-		}
-	}
-	if v := verdict("a.py"); !v.Shown || len(r.q.trials) != 0 {
-		t.Fatalf("an answer within its own movement = %+v, %+v", v, r.q.trials)
-	}
-
-	// Shown: the same work now runs there like anywhere else.
-	home.report(t)
-	r.plan(t)
-	blocker := job("b.py")
-	held := begin(home)
-	if held.Ref.Job != blocker.ID {
-		t.Fatal("setup")
-	}
-	if trial := find(mac.report(t), contract.ActStart); trial != nil { // b.py's own check; let it be refused
-		mac.report(t, running(trial.Ref))
-		code := 1
-		mac.finish(t, contract.AttemptResult{Ref: trial.Ref, ExitCode: &code, Outcome: contract.OutcomeJobFault, Released: true,
-			Cause: &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "compiled NVIDIA kernels"}, Form: report})
-		mac.report(t)
-	} else {
-		t.Fatal("no check of new work")
-	}
-	third := job("a.py")
-	moved := begin(mac)
-	if moved.Ref.Job != third.ID || moved.Launch.Trial != "" {
-		t.Fatalf("shown work did not run there: %+v", moved)
-	}
-
-	// A failure there is not the job's: it runs again as written.
-	code := 1
-	mac.finish(t, contract.AttemptResult{Ref: moved.Ref, ExitCode: &code, Outcome: contract.OutcomeJobFault, Released: true,
-		Cause: &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}, Form: report})
-	mac.report(t)
-	if got := r.read(t, third.ID); got.State != contract.StateQueued {
-		t.Fatalf("after failing in its form the job is %s", got.State)
-	}
-	done(home, held.Ref, `{"p": [1.0]}`, nil)
-	if v := verdict("b.py"); v.Shown || v.Refused != "compiled NVIDIA kernels" {
-		t.Fatalf("refused form = %+v", v)
-	}
-	again := begin(home)
-	if again.Ref.Job != third.ID {
-		t.Fatalf("started %+v", again.Ref)
-	}
-	done(home, again.Ref, `{"p": [0.51234]}`, nil)
-	if v := verdict("a.py"); v.Shown || !strings.Contains(v.Refused, "failed") {
-		t.Fatalf("a form that failed where the original worked = %+v", v)
-	}
-}
-
-// The pouring planner tries a form once its work recurs, on a machine nothing
-// waiting can use, and gives it real work only after an equal answer.
-func TestPourProvesThenUsesAForm(t *testing.T) {
-	t.Parallel()
-	e := newEnv(t)
-	blobs := contentBlobs{e.blobs, map[string][]byte{}}
-	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn = blobs, pour.New(), learn.Build
-	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
-		return []contract.Variant{
-			{Target: contract.ExecutionTarget{OS: "linux", Platform: "xpu"}, Cards: 1, CPUCores: 1, Exclusive: true},
-			{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1, Exclusive: true,
-				Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}},
-		}, nil
-	}
-	must(t, e.q.Close())
-	r := &rig{env: e}
-	r.open(t)
-	home, mac := gpuStation(r, "home", "linux", "amd64", "xpu"), gpuStation(r, "mac", "darwin", "arm64", "metal")
-	home.report(t)
-	mac.report(t)
-	report := &contract.FormReport{Version: anygpu.Version(), Checked: 3}
-	live := map[*station]*contract.Directive{}
-	round := func() {
-		t.Helper()
-		r.plan(t)
-		for _, s := range []*station{home, mac} {
-			var on []contract.AttemptReport
-			if d := live[s]; d != nil {
-				on = append(on, running(d.Ref))
-			}
-			if d := find(s.report(t, on...), contract.ActStart); d != nil {
-				live[s] = d
-				s.report(t, running(d.Ref))
-			}
-		}
-	}
-	finish := func(s *station, form *contract.FormReport) {
-		t.Helper()
-		zero := 0
-		s.finish(t, contract.AttemptResult{Ref: live[s].Ref, Success: true, ExitCode: &zero, Outcome: contract.OutcomeAccepted,
-			Outputs: blobs.keep(`{"p": [0.51234]}`), Released: true, Run: 60e9, Form: form})
-		delete(live, s)
-		s.report(t)
-	}
-	seed := 0
-	job := func() string {
-		seed++ // every job is new work of the same kind
-		s := spec("python", "a.py", "--seed", strconv.Itoa(seed))
-		s.Outputs = map[string]string{"out.json": "results"}
-		return r.queue(t, s).ID
-	}
-	first := job()
-	round()
-	if live[home] == nil || live[mac] != nil {
-		t.Fatalf("work seen once: home %+v, mac %+v", live[home], live[mac])
-	}
-	second := job()
-	round()
-	if live[mac] == nil || live[mac].Launch.Trial != contract.TrialCheck {
-		view, _ := r.View(t.Context())
-		t.Fatalf("recurring work got no check: %+v; %+v", live[mac], view.Plan.Reasons)
-	}
-	finish(mac, report)
-	finish(home, nil)
-	round()
-	finish(home, nil) // the known-good result: the second job as written
-	must(t, r.q.judgeTrials(t.Context()))
-	third, fourth := job(), job()
-	round()
-	if live[home] == nil || live[mac] == nil || live[mac].Launch.Trial != "" || live[mac].Launch.Variant.Form == nil {
-		t.Fatalf("a shown form took no real work: home %+v, mac %+v", live[home], live[mac])
-	}
-	finish(home, nil)
-	finish(mac, report)
-	for _, id := range []string{first, second, third, fourth} {
-		if got := r.read(t, id); got.State != contract.StateSucceeded {
-			t.Errorf("%s ended as %s", id, got.State)
-		}
-	}
-
-	// One matched check carries two results. Then the form is checked again.
-	job()
-	job()
-	round()
-	if live[mac] == nil || live[mac].Launch.Trial != "" {
-		t.Fatalf("second result: %+v", live[mac])
-	}
-	finish(mac, report)
-	finish(home, nil)
-	job()
-	job()
-	round()
-	if live[mac] == nil || live[mac].Launch.Trial != contract.TrialCheck {
-		t.Fatalf("no second check: %+v", live[mac])
-	}
-	finish(mac, report)
-	for len(r.q.trials) > 0 {
-		finish(home, nil)
-		must(t, r.q.judgeTrials(t.Context()))
-		round()
-	}
-
-	// A job fails in the form and works as written. The kind stops using the
-	// form, and the job still running in it goes back to run as written.
-	failed := live[mac]
-	if failed == nil {
-		job()
-		job()
-		round()
-		failed = live[mac]
-	}
-	if failed == nil || failed.Launch.Trial != "" {
-		t.Fatalf("checked again, but no real work: %+v", failed)
-	}
-	code := 1
-	mac.finish(t, contract.AttemptResult{Ref: failed.Ref, ExitCode: &code, Outcome: contract.OutcomeJobFault, Released: true,
-		Cause: &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}, Form: report})
-	delete(live, mac)
-	mac.report(t)
-	if live[home] != nil {
-		finish(home, nil)
-	}
-	job()
-	round()
-	other := live[mac]
-	if other == nil || other.Launch.Trial != "" || live[home] == nil || live[home].Ref.Job != failed.Ref.Job {
-		t.Fatalf("home %+v, mac %+v", live[home], other)
-	}
-	finish(home, nil)
-	if find(mac.report(t, running(other.Ref)), contract.ActStop) == nil {
-		t.Fatal("work goes on in a form that has been shown wrong")
-	}
-	delete(live, mac)
-	mac.finish(t, contract.AttemptResult{Ref: other.Ref, Outcome: contract.OutcomePlanned, StopKind: contract.StopForm, Released: true})
-	mac.report(t)
-	round()
-	if live[mac] != nil || live[home] == nil {
-		t.Fatalf("after the form was shown wrong: home %+v, mac %+v", live[home], live[mac])
-	}
-}
-
-func TestTrialVerdicts(t *testing.T) {
-	t.Parallel()
-	t.Run("an extension's own check", func(t *testing.T) {
-		// Outputs may name the run, so the check that passed first decides.
-		e := newEnv(t)
-		blobs := contentBlobs{e.blobs, map[string][]byte{}}
-		e.q.cfg.Blobs = blobs
-		_, err := e.q.db.Write(func(tx *store.Tx) error {
-			for _, id := range []string{"source", "run"} {
-				j := &store.Job{ID: id, State: contract.StateSucceeded, Outputs: blobs.keep(`{"job":"` + id + `"}`)}
-				j.Spec.Extension = "speech"
-				if err := tx.PutJob(j); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		must(t, err)
-		got, _, err := e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Report: &contract.FormReport{}})
-		if err != nil || !got.Shown {
-			t.Errorf("passed there = %+v, %v", got, err)
-		}
-		got, _, err = e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Failed: "the extension's own check does not pass there"})
-		if err != nil || got.Shown || !strings.Contains(got.Refused, "own check") {
-			t.Errorf("failed there = %+v, %v", got, err)
-		}
-	})
-	for _, tc := range []struct {
-		name, ref, got string
-		trial          store.Trial
-		want           string
-	}{
-		{"wrong step", `{"p":0.5}`, `{"p":0.5}`, store.Trial{Report: &contract.FormReport{Mismatch: "aten.pad: error 1"}}, "a step gave a wrong answer"},
-		{"failed", `{"p":0.5}`, `{}`, store.Trial{Failed: "the command exited with code 1"}, "exited with code 1"},
-		{"random", `{"p":0.5}`, `{"p":0.9}`, store.Trial{Kind: contract.TrialNoise, Report: &contract.FormReport{Random: true, Checked: 1}}, "draws random numbers"},
-		{"different", `{"p":0.5}`, `{"p":0.9}`, store.Trial{Kind: contract.TrialNoise, Report: &contract.FormReport{Checked: 1}}, "a different answer"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t)
-			blobs := contentBlobs{e.blobs, map[string][]byte{}}
-			e.q.cfg.Blobs = blobs
-			_, err := e.q.db.Write(func(tx *store.Tx) error {
-				for id, out := range map[string]string{"source": tc.ref, "run": tc.got} {
-					if err := tx.PutJob(&store.Job{ID: id, State: contract.StateSucceeded, Outputs: blobs.keep(out)}); err != nil {
-						return err
-					}
-				}
-				return nil
-			})
-			must(t, err)
-			tc.trial.Job, tc.trial.Source, tc.trial.Check = "run", "source", "run"
-			got, noise, err := e.q.judge(t.Context(), tc.trial)
-			if err != nil || noise || got.Shown || !strings.Contains(got.Refused, tc.want) {
-				t.Errorf("verdict = %+v, %v, %v; want %q", got, noise, err, tc.want)
-			}
-		})
-	}
-}
-
-// A noise run that says too little is followed by another, across restarts,
-// until together they settle it.
-func TestFormTrialAsksForMoreNoise(t *testing.T) {
-	t.Parallel()
-	for name, tc := range map[string]struct {
-		noise []string
-		shown bool
-	}{
-		"right": {[]string{`{"p": [0.51012001, 0.7323]}`, `{"p": [0.5101201, 0.7323]}`, `{"p": [0.5104, 0.7323]}`}, true},
-		"wrong": {[]string{`{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012002, 0.7323]}`, `{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012003, 0.7323]}`, `{"p": [0.51012001, 0.7323]}`}, false},
-	} {
-		f := newFormRig(t, 1)
-		mac, zero := f.macs[0], 0
-		f.cfg.Planner = trialPlanner{plan.New()}
-		f.restart(t)
-		f.home.report(t)
-		seen := map[string]bool{}
-		for i, out := range append([]string{`{"p": [0.51012, 0.7323]}`}, tc.noise...) {
-			s := spec("python", "a.py", "--seed", "0")
-			s.Outputs = map[string]string{"out.json": "results"}
-			f.queue(t, s)
-			for range 8 {
-				if f.live[mac] == nil {
-					f.round(t)
-				}
-			}
-			kind := contract.TrialNoise
-			if i == 0 {
-				kind = contract.TrialCheck
-			}
-			d := f.live[mac]
-			if d == nil || d.Launch.Trial != kind || seen[d.Ref.Job] {
-				t.Fatalf("%s: run %d = %+v, trials %+v", name, i, d, f.q.trials)
-			}
-			seen[d.Ref.Job] = true
-			f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(out)})
-			for f.live[f.home] != nil {
-				f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
-			}
-			must(t, f.q.judgeTrials(t.Context()))
-			if left := len(tc.noise) - i; left > 0 && (len(f.q.trials) != 1 || !f.q.trials[0].NeedsNoise || len(f.q.trials[0].Noise) != i) {
-				t.Fatalf("%s: after run %d: %+v", name, i, f.q.trials)
-			}
-			f.restart(t)
-			f.home.report(t)
-			mac.report(t)
-		}
-		shown, refused := false, ""
-		for _, o := range f.q.obs {
-			if o.Form != nil {
-				shown, refused = shown || o.Form.Shown, refused+o.Form.Refused
-			}
-		}
-		if len(f.q.trials) != 0 || shown != tc.shown || (refused != "") == tc.shown {
-			t.Errorf("%s: shown %t, refused %q, pending %+v", name, shown, refused, f.q.trials)
-		}
-	}
-}
-
-// A check whose files expired before its next noise run ends without a word,
-// and the next job of the kind starts it over.
-func TestFormTrialStartsOverOnceItsFilesExpire(t *testing.T) {
-	t.Parallel()
-	f := newFormRig(t, 1)
-	mac, zero := f.macs[0], 0
-	f.cfg.Planner = trialPlanner{plan.New()}
-	f.restart(t)
-	f.home.report(t)
-	for i, kind := range []string{contract.TrialCheck, contract.TrialNoise, contract.TrialCheck} {
-		f.job(t)
-		for range 8 {
-			if f.live[mac] == nil {
-				f.round(t)
-			}
-		}
-		if d := f.live[mac]; d == nil || d.Launch.Trial != kind {
-			t.Fatalf("run %d = %+v, trials %+v", i, d, f.q.trials)
-		}
-		if i == 1 { // the check's files go while its noise run is under way
-			f.clock.Advance(DefaultFileRetention + time.Hour)
-			mac.report(t, running(f.live[mac].Ref))
-			f.home.report(t, running(f.live[f.home].Ref))
-		}
-		f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51012, 0.7323]}`)})
-		f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
-		must(t, f.q.judgeTrials(t.Context()))
-		for _, o := range f.q.obs {
-			if o.Form != nil {
-				t.Fatalf("after run %d a verdict: %+v", i, *o.Form)
-			}
-		}
-	}
 }
 
 // A check runs a job once more on another machine. Production's data, and data
@@ -567,21 +98,27 @@ func TestPrivateWorkIsNeverChecked(t *testing.T) {
 			if shown {
 				f.know(t, metalForm, contract.FormResult{Shown: true})
 			}
-			want := false
+			ordinary, last := false, ""
 			for range 3 {
 				f.seed++
 				s := spec("python", "a.py", "--seed", strconv.Itoa(f.seed))
 				s.Outputs = map[string]string{"out.json": "results"}
-				want = !private(f, &s)
-				f.queue(t, s)
+				ordinary = !private(f, &s)
+				last = f.queue(t, s).ID
+			}
+			if !shown {
+				if _, err := f.q.Check(t.Context(), last, contract.CheckRequest{}); (err == nil) != ordinary {
+					t.Errorf("%s: asked for a check: %v", name, err)
+				}
+				continue
 			}
 			started := false
 			for range 6 {
 				f.round(t)
 				started = started || f.live[f.macs[0]] != nil
 			}
-			if started != want {
-				t.Errorf("%s, form shown %t: ran on the other GPU %t, want %t", name, shown, started, want)
+			if started != ordinary {
+				t.Errorf("%s: ran on the other GPU %t, want %t", name, started, ordinary)
 			}
 		}
 	}
@@ -608,8 +145,8 @@ func newFormRig(t *testing.T, macs int, others ...contract.Variant) *formRig {
 		if s.Class == "production" {
 			return out, nil
 		}
-		return append(append(out, contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1, Exclusive: true,
-			Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}}), others...), nil
+		return environment.Checked(s, append(append(out, contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1, Exclusive: true,
+			Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}}), others...))
 	}
 	must(t, e.q.Close())
 	f.open(t)
@@ -676,48 +213,10 @@ func (f *formRig) know(t *testing.T, variant string, r contract.FormResult) {
 	r.Program = s.ProgramRecipe()
 	f.q.mu.Lock()
 	defer f.q.mu.Unlock()
-	must(t, f.q.tx(func(w *txn) error { w.formVerdict("earlier", "mac0", s.SiblingRecipe(), variant, r); return nil }))
+	must(t, f.q.tx(func(w *txn) error { w.formVerdict("earlier", "mac0", variant, r); return nil }))
 }
 
 const metalForm = "darwin/arm64/metal/1/gpu-from-xpu"
-
-// One match lets two results through, however many jobs could start at once.
-func TestOneMatchCarriesTwoRunningJobs(t *testing.T) {
-	t.Parallel()
-	f := newFormRig(t, 4)
-	f.know(t, metalForm, contract.FormResult{Shown: true})
-	for range 6 {
-		f.job(t)
-	}
-	for round := range 3 {
-		f.round(t)
-		for _, st := range f.q.plan.Starts {
-			if round > 0 && f.q.variants[st.Job][st.Variant].Form != nil {
-				t.Fatalf("planned a third job on one match: %+v", st)
-			}
-		}
-		n := 0
-		for _, s := range f.macs {
-			if d := f.live[s]; d != nil && d.Launch.Trial == "" {
-				n++
-			}
-		}
-		if n != 2 {
-			t.Fatalf("%d rebuilt jobs run on one match, want 2", n)
-		}
-	}
-	for _, s := range f.macs {
-		if f.live[s] != nil {
-			f.succeed(t, s)
-		}
-	}
-	f.round(t)
-	for _, s := range f.macs {
-		if d := f.live[s]; d != nil && d.Launch.Trial == "" {
-			t.Fatal("a third result on one match")
-		}
-	}
-}
 
 // However a job fails in a rebuilt form, it runs again as written: not failed,
 // and not in the next form. Too little time or memory is no verdict on the form.
@@ -747,7 +246,7 @@ func TestAFailedFormIsTheLast(t *testing.T) {
 			for range 8 {
 				f.round(t)
 				for _, s := range f.macs {
-					if d := f.live[s]; d != nil && d.Launch.Trial == "" && d.Ref.Job == id {
+					if d := f.live[s]; d != nil && d.Ref.Job == id {
 						failed++
 						all := uint64(1) << 50 // more than any machine here has
 						f.end(t, s, contract.AttemptResult{Outcome: contract.OutcomeJobFault, Cause: &tc.cause,
@@ -760,10 +259,6 @@ func TestAFailedFormIsTheLast(t *testing.T) {
 			}
 			if j := f.q.jobs[id]; (j.FormWhy == "") != tc.room {
 				t.Fatalf("held against the form: %q", j.FormWhy)
-			}
-			rests := slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil && o.Form.Unsettled != "" })
-			if rests != tc.room {
-				t.Fatalf("the form rests: %t", rests)
 			}
 		})
 	}
@@ -791,7 +286,7 @@ func TestWorkForProductionRunsAsWritten(t *testing.T) {
 	first := f.job(t)
 	f.round(t)
 	mac := f.macs[0]
-	if d := f.live[mac]; d == nil || d.Ref.Job != first || d.Launch.Trial != "" {
+	if d := f.live[mac]; d == nil || d.Ref.Job != first {
 		t.Fatalf("setup: %+v", d)
 	}
 	between := spec("python", "between.py")
@@ -809,7 +304,7 @@ func TestWorkForProductionRunsAsWritten(t *testing.T) {
 	f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopForm})
 	for range 3 {
 		f.round(t)
-		if d := f.live[mac]; d != nil && d.Launch.Trial == "" {
+		if d := f.live[mac]; d != nil {
 			t.Fatalf("started rebuilt again: %+v", d.Ref)
 		}
 	}
@@ -840,12 +335,6 @@ func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 	}
 }
 
-type brokenBlobs struct{ contentBlobs }
-
-func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
-	return nil, errors.New("the file is gone")
-}
-
 // Intel waits for its own proof that rebuilt programs work there, and a
 // planner that can't use rebuilt forms is given none.
 func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
@@ -867,140 +356,8 @@ func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
 	}
 }
 
-// droppingBlobs drops the trial while its results are being read.
-type droppingBlobs struct {
-	contentBlobs
-	q *Queue
-}
-
-func (b droppingBlobs) Open(ctx context.Context, r contract.FileRef) (io.ReadCloser, error) {
-	b.q.mu.Lock()
-	err := b.q.tx(func(w *txn) error { w.trials = []store.Trial{}; return nil })
-	b.q.mu.Unlock()
-	if err != nil {
-		return nil, err
-	}
-	return b.contentBlobs.Open(ctx, r)
-}
-
-// A trial counts once, and only if it still stands when its verdict is in.
-func TestADroppedTrialGetsNoVerdict(t *testing.T) {
-	t.Parallel()
-	f := newFormRig(t, 1)
-	f.job(t)
-	f.job(t)
-	f.round(t)
-	f.succeed(t, f.macs[0])
-	f.succeed(t, f.home)
-	if len(f.q.trials) != 1 {
-		t.Fatalf("setup: %+v", f.q.trials)
-	}
-	f.q.cfg.Blobs = droppingBlobs{f.blobs, f.q}
-	must(t, f.q.judgeTrials(t.Context()))
-	if slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil }) {
-		t.Fatal("a dropped trial was counted")
-	}
-}
-
-// A check that can't be finished is dropped and begun again, and costs the
-// project none of its share.
-func TestAStuckCheckStartsOver(t *testing.T) {
-	t.Parallel()
-	f := newFormRig(t, 1)
-	first := f.job(t)
-	f.job(t)
-	program := f.q.program(f.q.jobs[first])
-	f.q.mu.Lock()
-	must(t, f.q.tx(func(w *txn) error {
-		w.trials = []store.Trial{{Job: "expired", Source: "gone", Program: program, Variant: metalForm, Machine: "mac0", Kind: contract.TrialCheck, NeedsNoise: true, Report: &contract.FormReport{Version: anygpu.Version()}}}
-		return nil
-	}))
-	f.q.mu.Unlock()
-	f.round(t)
-	f.round(t)
-	d := f.live[f.macs[0]]
-	if d == nil || d.Launch.Trial != contract.TrialCheck || len(f.q.trials) != 1 || f.q.trials[0].Job != d.Ref.Job {
-		t.Fatalf("no new check: %+v, pending %+v", d, f.q.trials)
-	}
-	before := f.q.usage
-	f.succeed(t, f.macs[0])
-	if len(f.q.usage) != len(before) || f.q.usage[f.q.jobs[first].Spec.Project].Seconds != 0 {
-		t.Fatalf("a check used the project's share: %+v", f.q.usage)
-	}
-	f.succeed(t, f.home)
-	f.replaceWorker(t, f.macs[0], "two") // which had no part in it
-	f.q.cfg.Blobs = brokenBlobs{f.blobs}
-	if err := f.q.judgeTrials(t.Context()); err == nil {
-		t.Fatal("an unreadable result went unreported")
-	}
-	if last := f.q.obs[len(f.q.obs)-1]; len(f.q.trials) != 0 || last.Form == nil || last.Form.Unsettled == "" || last.Form.Version != anygpu.Version() {
-		t.Fatalf("still pending: %+v, last %+v", f.q.trials, last)
-	}
-}
-
-// A result made in a rebuilt form never becomes the known-good one.
-func TestARebuiltResultProvesNothing(t *testing.T) {
-	t.Parallel()
-	f := newFormRig(t, 1)
-	f.know(t, metalForm, contract.FormResult{Shown: true})
-	busy := spec("python", "other.py")
-	busy.Class = "production"
-	f.queue(t, busy)
-	f.round(t)
-	id := f.job(t)
-	f.round(t)
-	d := f.live[f.macs[0]]
-	if d == nil || d.Ref.Job != id || d.Launch.Trial != "" {
-		t.Fatalf("setup: %+v", d)
-	}
-	// A check against it was already pending when it was sent there.
-	f.q.mu.Lock()
-	must(t, f.q.tx(func(w *txn) error {
-		w.trials = []store.Trial{{Job: "check", Source: id, Program: f.q.program(f.q.jobs[id]), Variant: metalForm, Machine: "mac0", Kind: contract.TrialCheck}}
-		return nil
-	}))
-	f.q.mu.Unlock()
-	f.succeed(t, f.macs[0])
-	if len(f.q.trials) != 0 {
-		t.Fatalf("still to be judged against a rebuilt result: %+v", f.q.trials)
-	}
-}
-
-// Verdicts go to the version of the translation that ran, and an answer that
-// says nothing, or a GPU that did nothing, settles nothing.
-func TestJudgeCreditsWhatRan(t *testing.T) {
-	t.Parallel()
-	for name, tc := range map[string]struct {
-		out     string
-		checked int
-		shown   bool
-	}{
-		"an answer":             {`{"p": 0.51234}`, 3, true},
-		"nothing said":          {`{"done": true}`, 3, false},
-		"nothing ran on a GPU":  {`{"p": 0.51234}`, 0, false},
-		"an empty set of words": {`{"text": ""}`, 3, false},
-	} {
-		e := newEnv(t)
-		blobs := contentBlobs{e.blobs, map[string][]byte{}}
-		e.q.cfg.Blobs = blobs
-		_, err := e.q.db.Write(func(tx *store.Tx) error {
-			for _, id := range []string{"source", "run"} {
-				if err := tx.PutJob(&store.Job{ID: id, State: contract.StateSucceeded, Outputs: blobs.keep(tc.out)}); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		must(t, err)
-		got, _, err := e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Report: &contract.FormReport{Version: "older", Checked: tc.checked}})
-		if err != nil || got.Version != "older" || got.Shown != tc.shown || got.Refused != "" || (got.Unsettled == "") != tc.shown {
-			t.Errorf("%s: %+v, %v", name, got, err)
-		}
-	}
-}
-
-// The environment a trial needs is rebuilt in idle time. A failure there
-// costs the job nothing: it says the form can't be, or waits to be tried again.
+// An environment that can't be rebuilt costs its jobs nothing: they run as
+// written, and the form is refused where no later build could end otherwise.
 func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -1011,7 +368,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 		"no such package":         {contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "its packages have no build for Apple"}, true, false},
 		"told by the next worker": {contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "its packages have no build for Apple"}, false, true},
 		"no network":              {contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticSetup, Reason: "download failed"}, false, false},
-		"an odd lock":             {contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid", Reason: "bad lock"}, false, false},
+		"an odd lock":             {contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid", Reason: "bad lock"}, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFormRig(t, 0)
@@ -1033,13 +390,15 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 				s.Sample.Disk = []contract.DiskVolume{{ID: "data", StateRoot: true, CacheRoot: true, TotalBytes: 1 << 40, FreeBytes: 1 << 39, RoomBytes: 1 << 39, LentBytes: 1 << 39}}
 				s.report(t)
 			}
+			f.know(t, metalForm, contract.FormResult{Shown: true})
+			_, err := f.q.SetHostOff(t.Context(), contract.HostOff{Machine: "home", Off: true, Reason: "test"})
+			must(t, err)
 			first := f.job(t)
 			second := f.job(t)
-			f.plan(t)
-			f.home.report(t)
+			f.round(t)
 			reply := mac.report(t)
 			if reply.Recipe == nil || reply.Recipe.Key != "env1" {
-				t.Fatalf("no rebuild was asked for: %+v", reply)
+				t.Fatalf("no rebuild was asked for: %+v; %+v", f.q.plan.Builds, f.q.plan.Reasons[second])
 			}
 			mac.Environments = map[string]contract.EnvironmentPreparation{"env1": {State: contract.EnvironmentBuilding, PrepareID: reply.PrepareID}}
 			if r := mac.report(t); r.ReleasePreparations["env1"] != "" {
@@ -1051,7 +410,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 				f.replaceWorker(t, mac, "two")
 				mac.report(t)
 				f.plan(t)
-				if slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil }) {
+				if slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil && o.Form.Refused != "" }) {
 					t.Fatalf("a verdict from a build of the worker before: %+v", f.q.obs)
 				}
 				return
@@ -1070,8 +429,8 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			vs, _ := f.cfg.Variants(spec("python", "a.py"), nil)
 			est := learn.BuildCommitted(f.q.learned, f.q.obs).Estimate(contract.EstimateInput{Program: f.q.program(f.q.jobs[second])}, vs[1],
 				contract.MachineView{ID: "mac0", Inventory: f.q.machines["mac0"].rec.Inventory})
-			if (est.Refused != "") != tc.refused || est.TryAfter.IsZero() != tc.refused {
-				t.Fatalf("refused %q, next try %v", est.Refused, est.TryAfter)
+			if (est.Refused != "") != tc.refused {
+				t.Fatalf("refused %q", est.Refused)
 			}
 		})
 	}
@@ -1168,7 +527,7 @@ func (f *formRig) rebuiltRun(t *testing.T) string {
 	f.occupyHome(t)
 	id := f.job(t)
 	f.round(t)
-	if d := f.live[f.macs[0]]; d == nil || d.Ref.Job != id || d.Launch.Trial != "" {
+	if d := f.live[f.macs[0]]; d == nil || d.Ref.Job != id {
 		t.Fatalf("setup: %+v", d)
 	}
 	return id
@@ -1203,7 +562,7 @@ func TestARebuiltResultOutlivesItsOriginsRecord(t *testing.T) {
 	}
 	id, mac := next(), f.macs[0]
 	f.round(t)
-	if d := f.live[mac]; d == nil || d.Ref.Job != id || d.Launch.Trial != "" {
+	if d := f.live[mac]; d == nil || d.Ref.Job != id {
 		t.Fatalf("setup: %+v", d)
 	}
 	_, err = f.q.db.Write(func(tx *store.Tx) error { return tx.Delete(store.Jobs, "first") })
@@ -1232,7 +591,7 @@ func forProductionAfter(job, piece string) contract.Spec {
 	return s
 }
 
-// Production never takes a finished rebuilt or trial result, directly or
+// Production never takes a finished rebuilt or checked result, directly or
 // through other work, and is told how to get one it can take.
 func TestProductionRefusesRebuiltResults(t *testing.T) {
 	t.Parallel()
@@ -1257,22 +616,12 @@ func TestProductionRefusesRebuiltResults(t *testing.T) {
 		next := f.queue(t, between).ID
 		refused(t, f, forProductionAfter(next, ""), next)
 	})
-	t.Run("trial", func(t *testing.T) {
+	t.Run("a check", func(t *testing.T) {
 		f := newFormRig(t, 1)
-		first := f.job(t)
-		second := f.job(t)
-		f.round(t)
-		d := f.live[f.macs[0]]
-		if d == nil || d.Launch.Trial == "" {
-			t.Fatal("setup: no trial")
-		}
-		source := f.q.jobs[d.Ref.Job].Trial.Source
-		if source != first && source != second {
-			t.Fatal("setup: whose trial is it?")
-		}
-		refused(t, f, forProductionAfter(d.Ref.Job, ""), source)
-		f.succeed(t, f.macs[0])
-		refused(t, f, forProductionAfter(d.Ref.Job, ""), source)
+		check := f.check(t, f.job(t))
+		f.runCheck(t, check, right)
+		refused(t, f, forProductionAfter(check, "metal"), check)
+		f.queue(t, forProductionAfter(check, "written"))
 	})
 	t.Run("pieces", func(t *testing.T) {
 		f := newFormRig(t, 1)
@@ -1284,7 +633,7 @@ func TestProductionRefusesRebuiltResults(t *testing.T) {
 		id := f.queue(t, s).ID
 		f.round(t)
 		d := f.live[f.macs[0]]
-		if d == nil || d.Launch.Trial != "" {
+		if d == nil {
 			t.Fatalf("setup: %+v", d)
 		}
 		piece := f.q.jobs[d.Ref.Job].Piece
@@ -1309,27 +658,6 @@ func TestProductionRefusesRebuiltResults(t *testing.T) {
 		f.queue(t, whole)
 		f.queue(t, forProductionAfter(id, written))
 	})
-}
-
-// A trial that fills its machine's disk or memory waits before it tries again.
-func TestATrialShortOfRoomWaits(t *testing.T) {
-	t.Parallel()
-	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
-		f := newFormRig(t, 1)
-		f.job(t)
-		f.job(t)
-		tries := 0
-		for range 12 {
-			f.round(t)
-			if d := f.live[f.macs[0]]; d != nil && d.Launch.Trial != "" {
-				tries++
-				f.end(t, f.macs[0], contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}})
-			}
-		}
-		if tries != 1 {
-			t.Errorf("%s: %d tries in %d seconds", code, tries, 12)
-		}
-	}
 }
 
 // Resending a keyed command from an updated client finds the same job.
@@ -1362,7 +690,7 @@ func (f *formRig) resumableRun(t *testing.T) string {
 func (f *formRig) runsOn(t *testing.T, s *station, id string) *contract.Directive {
 	t.Helper()
 	for range 6 {
-		if d := f.live[s]; d != nil && d.Ref.Job == id && d.Launch.Trial == "" {
+		if d := f.live[s]; d != nil && d.Ref.Job == id {
 			return d
 		}
 		f.round(t)
@@ -2039,130 +1367,6 @@ func TestAGrantRunsUnderItsOwnTranslation(t *testing.T) {
 	}
 }
 
-// A trial proves, or refuses, the translation it ran under, whatever its
-// worker was updated to before it ended.
-func TestATrialProvesTheTranslationThatRan(t *testing.T) {
-	t.Parallel()
-	for _, right := range []bool{true, false} {
-		f := newFormRig(t, 1)
-		mac := f.macs[0]
-		f.replaceWorker(t, mac, "one")
-		f.job(t)
-		f.job(t)
-		for i := 0; i < 6 && (f.live[mac] == nil || f.live[f.home] == nil); i++ {
-			f.round(t)
-		}
-		if f.live[mac] == nil || f.live[mac].Launch.Trial == "" {
-			t.Fatal("setup: no trial")
-		}
-		f.replaceWorker(t, mac, "two")
-		zero := 0
-		fine := contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51234, 0.7323, 0.1177, 0.9021]}`), Form: &contract.FormReport{Version: "two", Checked: 3}}
-		if right {
-			f.end(t, mac, fine)
-		} else {
-			f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Form: &contract.FormReport{Version: "two", Refused: "compiled kernels"},
-				Cause: &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "compiled kernels"}})
-		}
-		for i := 0; i < 4 && len(f.q.trials) > 0; i++ {
-			if f.live[f.home] != nil {
-				f.end(t, f.home, fine)
-			}
-			must(t, f.q.judgeTrials(t.Context()))
-		}
-		var got []contract.FormResult
-		for _, o := range f.q.obs {
-			if o.Form != nil && (o.Form.Shown || o.Form.Refused != "") {
-				got = append(got, *o.Form)
-			}
-		}
-		if len(got) != 1 || got[0].Version != "one" || got[0].Shown != right {
-			t.Errorf("right answer %t: verdicts %+v; still pending %+v", right, got, f.q.trials)
-		}
-	}
-}
-
-// A check that is only close asks for a second run, to see how far noise moves
-// the answer. After an update that run would be another translation's, so the
-// new one is checked from the start and judged by its own runs alone.
-func TestATrialStartsOverUnderANewTranslation(t *testing.T) {
-	t.Parallel()
-	const written, near, far = `{"p": [0.51000, 0.7323]}`, `{"p": [0.51012, 0.7323]}`, `{"p": [0.9, 0.1]}`
-	for name, c := range map[string]struct {
-		one, two string
-		shown    bool
-	}{
-		"one was close, two is right": {near, written, true},
-		"one was close, two is close": {near, `{"p": [0.51021, 0.7323]}`, false}, // its own second run is next
-	} {
-		f := newFormRig(t, 1)
-		mac := f.macs[0]
-		f.cfg.Planner = trialPlanner{plan.New()}
-		f.restart(t)
-		f.home.report(t)
-		run := func(version, out string) {
-			f.replaceWorker(t, mac, version)
-			s := spec("python", "a.py", "--seed", "0")
-			s.Outputs = map[string]string{"out.json": "results"}
-			f.queue(t, s)
-			for i := 0; i < 8 && f.live[mac] == nil; i++ {
-				f.round(t)
-			}
-			if d := f.live[mac]; d == nil || d.Launch.Trial != contract.TrialCheck || d.Launch.FormVersion != version {
-				t.Fatalf("%s: no first check under %s: %+v, trials %+v", name, version, d, f.q.trials)
-			}
-			zero := 0
-			f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(out)})
-			if f.live[f.home] != nil {
-				f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(written)})
-			}
-			must(t, f.q.judgeTrials(t.Context()))
-		}
-		run("one", c.one)
-		if len(f.q.trials) != 1 || !f.q.trials[0].NeedsNoise {
-			t.Fatalf("%s: setup: %+v", name, f.q.trials)
-		}
-		run("two", c.two)
-		shown := false
-		for _, o := range f.q.obs {
-			if o.Form == nil {
-				continue
-			}
-			if o.Form.Refused != "" || o.Form.Shown && o.Form.Version != "two" {
-				t.Errorf("%s: verdict %+v", name, *o.Form)
-			}
-			shown = shown || o.Form.Shown
-		}
-		if shown != c.shown {
-			t.Errorf("%s: shown %t; pending %+v", name, shown, f.q.trials)
-		}
-	}
-
-	// However two such runs came together, they are never compared.
-	for _, second := range []string{"one", "two"} {
-		e := newEnv(t)
-		blobs := contentBlobs{e.blobs, map[string][]byte{}}
-		e.q.cfg.Blobs = blobs
-		by := func(version string) []contract.RebuiltBy {
-			return []contract.RebuiltBy{{Form: metalForm, Program: "p", Version: version}}
-		}
-		_, err := e.q.db.Write(func(tx *store.Tx) error {
-			for _, j := range []*store.Job{{ID: "source", Outputs: blobs.keep(written)}, {ID: "first", Outputs: blobs.keep(near), RebuiltBy: by("one")}, {ID: "second", Outputs: blobs.keep(far), RebuiltBy: by(second)}} {
-				j.State = contract.StateSucceeded
-				if err := tx.PutJob(j); err != nil {
-					return err
-				}
-			}
-			return nil
-		})
-		must(t, err)
-		got, noise, err := e.q.judge(t.Context(), store.Trial{Job: "second", Source: "source", Check: "first", Kind: contract.TrialNoise, Report: &contract.FormReport{Version: second, Checked: 3}})
-		if err != nil || got != (contract.FormResult{}) || noise != (second == "one") {
-			t.Errorf("first run under one, second under %s: %+v, noise %t, %v", second, got, noise, err)
-		}
-	}
-}
-
 // Rebuilding nothing for a GPU drops what was saved there.
 func TestTurningRebuildsOffDropsTheirSaves(t *testing.T) {
 	t.Parallel()
@@ -2184,7 +1388,7 @@ func TestTurningRebuildsOffDropsTheirSaves(t *testing.T) {
 
 // A form that ran out of memory gets more next time, whichever job of its
 // kind tries it and however little that one uses as written.
-func TestATrialLearnsFromTheLastOne(t *testing.T) {
+func TestAFormLearnsFromItsLastRun(t *testing.T) {
 	t.Parallel()
 	const gib = uint64(1) << 30
 	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
@@ -2208,12 +1412,13 @@ func TestATrialLearnsFromTheLastOne(t *testing.T) {
 	small := contract.PoolPeak{Bytes: gib / 2, Expected: gib, Clean: true}
 	for _, again := range []bool{true, false} { // the same jobs still wait, or each day brings new ones
 		seen := []contract.Observation{ran("long", home, "linux/amd64/cuda/1", 50*time.Minute, contract.OutcomeAccepted, small),
-			ran("short", home, "linux/amd64/cuda/1", 5*time.Minute, contract.OutcomeAccepted, small)}
+			ran("short", home, "linux/amd64/cuda/1", 5*time.Minute, contract.OutcomeAccepted, small),
+			{At: at, Machine: "mac", Variant: "darwin/arm64/metal/1/gpu-from-cuda", Outcome: contract.OutcomePlanned, Form: &contract.FormResult{Program: "prog", Version: anygpu.Version(), Shown: true}}}
 		var given []uint64
 		for try := range 5 {
 			at = at.Add(25 * time.Hour)
 			home.Sample.At, mac.Sample.At = at, at
-			s := contract.Snapshot{Now: at, Usage: map[string]float64{}, RebuildFor: []string{"metal"}, Machines: []contract.MachineView{home, mac}}
+			s := contract.Snapshot{Now: at, Usage: map[string]float64{}, RebuildFor: []string{"metal"}, Machines: []contract.MachineView{mac}}
 			for _, name := range []string{"long", "short"} {
 				w := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cuda"}, Cards: 1, CPUCores: 1}
 				b := w
@@ -2227,20 +1432,20 @@ func TestATrialLearnsFromTheLastOne(t *testing.T) {
 			}
 			fillEstimates(&s, learn.Build(nil, seen, at))
 			pl := pour.New().Plan(s)
-			if len(pl.Trials) != 1 {
-				t.Fatalf("try %d: %+v, %+v", try, pl.Trials, pl.Reasons)
+			if len(pl.Starts) == 0 {
+				t.Fatalf("try %d: %+v, %+v", try, pl.Starts, pl.Reasons)
 			}
-			got := pl.Trials[0].Expected["ram"]
+			got := pl.Starts[0].Expected["ram"]
 			if given = append(given, got>>30); got >= 6*gib {
 				break
 			}
-			i := slices.IndexFunc(s.Jobs, func(j contract.JobView) bool { return j.ID == pl.Trials[0].Job })
-			o := ran("trial", mac, "darwin/arm64/metal/1/gpu-from-cuda", time.Minute, contract.OutcomeJobFault, contract.PoolPeak{Bytes: got, Expected: got, OverE: true})
+			i := slices.IndexFunc(s.Jobs, func(j contract.JobView) bool { return j.ID == pl.Starts[0].Job })
+			o := ran("before", mac, "darwin/arm64/metal/1/gpu-from-cuda", time.Minute, contract.OutcomeJobFault, contract.PoolPeak{Bytes: got, Expected: got, OverE: true})
 			o.Work, o.MemoryWork = s.Jobs[i].Work, s.Jobs[i].MemoryWork
 			seen = append(seen, o)
 		}
-		if !slices.Equal(given, []uint64{1, 2, 4, 8}) {
-			t.Errorf("the same jobs %t: GiB given, one trial after another: %v", again, given)
+		if !slices.Equal(given, []uint64{2, 5, 10}) {
+			t.Errorf("the same jobs %t: GiB given, one try after another: %v", again, given)
 		}
 	}
 }
@@ -2260,7 +1465,7 @@ func TestAnUnprovenFormKeepsAJobsOwnHistory(t *testing.T) {
 		s.Jobs = append(s.Jobs, contract.JobView{ID: name, State: contract.StateQueued, Ready: true, Program: "prog", Work: contract.WorkKey("work " + name),
 			MemoryWork: contract.WorkKey("recipe " + name), Variants: []contract.Variant{form}})
 	}
-	est := learn.Build(nil, []contract.Observation{{Job: "trial", Work: "work b", MemoryWork: "recipe b", Program: "prog", Variant: contract.VariantKeyOn(form, kind), Machine: "mac",
+	est := learn.Build(nil, []contract.Observation{{Job: "before", Work: "work b", MemoryWork: "recipe b", Program: "prog", Variant: contract.VariantKeyOn(form, kind), Machine: "mac",
 		Platform: kind, At: at, Outcome: contract.OutcomeAccepted, Run: time.Hour, CPUCores: 3, Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 9 << 30, Expected: 10 << 30, Clean: true}}}}, at)
 	fillEstimates(&s, est)
 	for i := range s.Jobs {
@@ -2268,6 +1473,217 @@ func TestAnUnprovenFormKeepsAJobsOwnHistory(t *testing.T) {
 		got, want := j.Estimates[contract.RouteKey{Machine: "mac"}], est.Estimate(j.EstimateInput(nil), form, mac)
 		if got.PeakHost != want.PeakHost || got.Duration != want.Duration || got.Cores != want.Cores {
 			t.Errorf("%s: %+v, want %+v", j.ID, got, want)
+		}
+	}
+}
+
+// check asks for a check of a job's program on Apple GPUs.
+func (f *formRig) check(t *testing.T, job string) string {
+	t.Helper()
+	j, err := f.q.Check(t.Context(), job, contract.CheckRequest{On: []string{"metal"}})
+	must(t, err)
+	return j.ID
+}
+
+const (
+	asWrittenAnswer = `{"p": [0.51000, 0.7323]}`
+	nearAnswer      = `{"p": [0.51012, 0.7323]}`
+)
+
+// right answers as the written program does, and moves with noise as it may.
+func right(mode contract.FormMode, n int) contract.AttemptResult {
+	return contract.AttemptResult{Success: true}
+}
+
+// runCheck runs whatever is ready until check ends. Its pieces end as say has
+// them, by default with the written program's answer.
+func (f *formRig) runCheck(t *testing.T, check string, say func(contract.FormMode, int) contract.AttemptResult) contract.Job {
+	t.Helper()
+	runs := map[contract.FormMode]int{}
+	for range 40 {
+		f.round(t)
+		for _, s := range append([]*station{f.home}, f.macs...) {
+			d := f.live[s]
+			if d == nil {
+				continue
+			}
+			r, zero := contract.AttemptResult{Success: true}, 0
+			if j := f.q.jobs[d.Ref.Job]; j.Parent == check {
+				mode := j.Spec.Form.Mode
+				if on := d.Launch.Variant.Target.Platform; on != j.Spec.Form.On || (d.Launch.Variant.Form == nil) != (mode == contract.FormWritten) {
+					t.Fatalf("%s runs on %s: %+v", j.Piece, on, d.Launch.Variant)
+				}
+				runs[mode]++
+				r = say(mode, runs[mode])
+			}
+			if r.Success {
+				if r.ExitCode = &zero; r.Outputs == nil {
+					r.Outputs = f.blobs.keep(asWrittenAnswer)
+				}
+			}
+			f.end(t, s, r)
+		}
+		f.q.startJudging(t.Context())
+		for f.q.judging.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		if j := f.read(t, check); j.State.Terminal() {
+			return j
+		}
+	}
+	t.Fatalf("the check never ends: %+v", f.read(t, check))
+	return contract.Job{}
+}
+
+// usesMac reports whether new work of the kind job() makes runs on the Mac
+// while its own GPU is busy.
+func (f *formRig) usesMac(t *testing.T) bool {
+	t.Helper()
+	f.occupyHome(t)
+	id := f.job(t)
+	for range 3 {
+		f.round(t)
+	}
+	d := f.live[f.macs[0]]
+	return d != nil && d.Ref.Job == id
+}
+
+// A check runs the program as written, rebuilt and with noise as ordinary jobs
+// and compares them. A match lets the kind use that GPU, across a restart,
+// until it is withdrawn; anything else leaves the kind as written and says why.
+func TestACheckDecidesAForm(t *testing.T) {
+	t.Parallel()
+	code := 1
+	give := func(out string, r contract.FormReport) contract.AttemptResult {
+		return contract.AttemptResult{Success: true, Form: &r, Outputs: contract.FileManifest{"out.json": {SHA256: out}}}
+	}
+	fine := contract.FormReport{Version: anygpu.Version(), Checked: 3}
+	noise := func(outs ...string) func(contract.FormMode, int) contract.AttemptResult {
+		return func(mode contract.FormMode, n int) contract.AttemptResult {
+			switch mode {
+			case contract.FormChecked:
+				return give(nearAnswer, fine)
+			case contract.FormNoise:
+				return give(outs[min(n, len(outs))-1], fine)
+			}
+			return contract.AttemptResult{Success: true}
+		}
+	}
+	checked := func(r contract.AttemptResult) func(contract.FormMode, int) contract.AttemptResult {
+		return func(mode contract.FormMode, _ int) contract.AttemptResult {
+			if mode == contract.FormWritten {
+				return contract.AttemptResult{Success: true}
+			}
+			return r
+		}
+	}
+	for name, tc := range map[string]struct {
+		say   func(contract.FormMode, int) contract.AttemptResult
+		shown bool
+		why   string
+	}{
+		"equal":                         {right, true, "matches on metal"},
+		"close, and noise moves it":     {noise(`{"p": [0.51021, 0.7323]}`, `{"p": [0.51012, 0.7324]}`, `{"p": [0.51003, 0.7323]}`), true, "matches on metal"},
+		"close, but noise does not":     {noise(`{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012002, 0.7323]}`), false, "stays off metal"},
+		"different":                     {checked(give(`{"p": [0.9, 0.1]}`, fine)), false, "a different answer"},
+		"a wrong step, the same answer": {checked(give(asWrittenAnswer, contract.FormReport{Mismatch: "aten.pad: error 1"})), false, "a step gave a wrong answer"},
+		"random numbers":                {checked(give(`{"p": [0.9, 0.1]}`, contract.FormReport{Random: true, Checked: 1})), false, "draws random numbers"},
+		"nothing on the GPU":            {checked(give(asWrittenAnswer, contract.FormReport{})), false, "none of its work"},
+		"compiled kernels": {checked(contract.AttemptResult{Outcome: contract.OutcomeHostFault, Form: &contract.FormReport{Refused: "compiled kernels"},
+			Cause: &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "compiled kernels"}}), false, "compiled kernels"},
+		"the program failed there": {checked(contract.AttemptResult{ExitCode: &code, Outcome: contract.OutcomeJobFault,
+			Cause: &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &code}}), false, "failed there"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFormRig(t, 1)
+			say := func(mode contract.FormMode, n int) contract.AttemptResult {
+				r := tc.say(mode, n)
+				if ref, ok := r.Outputs["out.json"]; ok {
+					r.Outputs = f.blobs.keep(ref.SHA256)
+				}
+				return r
+			}
+			src := f.job(t)
+			got := f.runCheck(t, f.check(t, src), say)
+			if (got.State == contract.StateSucceeded) != tc.shown || !strings.Contains(got.Reason, tc.why) {
+				t.Fatalf("%s: %s, want %q", got.State, got.Reason, tc.why)
+			}
+			if j := f.read(t, src); j.State != contract.StateSucceeded || len(j.RebuiltBy) != 0 {
+				t.Fatalf("the job itself is %s, %+v", j.State, j.RebuiltBy)
+			}
+			f.restart(t)
+			f.home.report(t)
+			f.macs[0].report(t)
+			if used := f.usesMac(t); used != tc.shown {
+				t.Fatalf("its kind uses the Mac: %t", used)
+			}
+			if !tc.shown {
+				return
+			}
+			_, err := f.q.Check(t.Context(), src, contract.CheckRequest{Withdraw: true})
+			must(t, err)
+			f.end(t, f.macs[0], contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopForm})
+			for range 3 {
+				if f.round(t); f.live[f.macs[0]] != nil {
+					t.Fatal("still used after it was withdrawn")
+				}
+			}
+		})
+	}
+}
+
+// Asking twice is one check, and one of its pieces waits for its GPU like any
+// low-priority job: real work goes first and nothing else is held up.
+func TestACheckIsAnOrdinaryJob(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	src := f.job(t)
+	check := f.check(t, src)
+	if again := f.check(t, src); again != check {
+		t.Fatalf("asked twice: %s and %s", check, again)
+	}
+	j := f.read(t, check)
+	if j.Spec.JobPriority != "low" || !j.Spec.Preemptible || len(f.q.jobs[check].Children) != 2+noiseRuns {
+		t.Fatalf("it is %s, preemptible %t, with %d pieces", j.Spec.JobPriority, j.Spec.Preemptible, len(f.q.jobs[check].Children))
+	}
+	f.round(t)
+	if d := f.live[f.home]; d == nil || d.Ref.Job != src {
+		t.Fatalf("a check went first: %+v", d)
+	}
+	_, err := f.q.Cancel(t.Context(), check)
+	must(t, err)
+	for _, s := range f.macs {
+		if f.live[s] != nil {
+			f.end(t, s, contract.AttemptResult{Outcome: contract.OutcomeCancelled, StopKind: contract.StopCancel})
+		}
+	}
+	f.round(t)
+	if j := f.read(t, check); j.State != contract.StateCancelled {
+		t.Fatalf("cancelled, it is %s", j.State)
+	}
+	if slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil }) {
+		t.Fatal("a cancelled check left a verdict")
+	}
+}
+
+// Runs of two translations say nothing of either: a check's noise counts only
+// under the translation its plain run had.
+func TestNoiseOfAnotherTranslationIsNoEvidence(t *testing.T) {
+	t.Parallel()
+	for _, later := range []string{"one", "two"} {
+		f := newFormRig(t, 1)
+		pieces := map[string]*store.Job{}
+		put := func(key, out, version string) {
+			pieces[key] = &store.Job{ID: key, State: contract.StateSucceeded, Outputs: f.blobs.keep(out), FormReport: &contract.FormReport{Version: version, Checked: 3}}
+		}
+		put("written", asWrittenAnswer, "")
+		put("metal", nearAnswer, "one")
+		for n := range noiseRuns {
+			put(fmt.Sprintf("metal-noise-%d", n+1), fmt.Sprintf(`{"p": [%.5f, 0.7323]}`, 0.50992+0.0001*float64(n)), later)
+		}
+		got, err := f.q.judge(t.Context(), pieces, "metal")
+		if err != nil || got.Shown != (later == "one") || got.Refused != "" {
+			t.Errorf("noise under %s: %+v, %v", later, got, err)
 		}
 	}
 }

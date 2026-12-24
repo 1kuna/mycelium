@@ -127,11 +127,11 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return checked(s, append(out, gpuForms(s, nil, out)...))
+	return Checked(s, append(out, gpuForms(s, nil, out)...))
 }
 
-// checked leaves a piece of a FormCheck the one way it is there to run.
-func checked(s contract.Spec, all []contract.Variant) ([]contract.Variant, error) {
+// Checked leaves a piece of a FormCheck the one way it is there to run.
+func Checked(s contract.Spec, all []contract.Variant) ([]contract.Variant, error) {
 	if s.Form == nil {
 		return all, nil
 	}

@@ -152,6 +152,9 @@ func (p *pass) makeDo(tier []*job) {
 		c := p.best(slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse && !r.squeezed || r.squeezed && !long }), nil)
 		if c.r == nil {
 			tried[j.shape()] = true
+			if e, ok := p.out.Environments[j.v.ID]; !ok || e.State == contract.EnvironmentReady { // where it waits
+				p.prepare(j, slices.DeleteFunc(p.routes(j), func(r *route) bool { return !r.worse || r.missing == nil || r.ready+r.run >= j.hope }), nil)
+			}
 			continue
 		}
 		if c.finish >= j.hope {

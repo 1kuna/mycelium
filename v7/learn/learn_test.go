@@ -119,7 +119,7 @@ func TestFormVerdict(t *testing.T) {
 	now, other := t0.Add(time.Hour), workInput("")
 	other.Work = "w2"
 	shown := Build(at(anygpu.Version(), true, ""), nil, now)
-	if e := shown.Estimate(workInput(""), v, machine("b", "fp2")); e.FormLeft == 0 {
+	if e := shown.Estimate(workInput(""), v, machine("b", "fp2")); !e.Shown {
 		t.Error("shown on one machine, not on another of its kind")
 	}
 	for name, e := range map[string]contract.Estimate{
@@ -128,8 +128,8 @@ func TestFormVerdict(t *testing.T) {
 		"another version": Build(at("old", true, ""), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
 		"refused":         Build(at(anygpu.Version(), false, "no"), nil, now).Estimate(workInput(""), v, machine("a", "fp1")),
 	} {
-		if e.FormLeft > 0 || (e.Refused != "") != (name == "refused") {
-			t.Errorf("%s: shown %v, refused %q", name, e.FormLeft > 0, e.Refused)
+		if e.Shown || (e.Refused != "") != (name == "refused") {
+			t.Errorf("%s: shown %v, refused %q", name, e.Shown, e.Refused)
 		}
 	}
 }
@@ -152,14 +152,14 @@ func TestFormVersionsStayApart(t *testing.T) {
 		m.Inventory.FormVersion = version
 		return est.Estimate(workInput(""), v, m)
 	}
-	if e := on("new"); e.FormLeft != 2 || e.Refused != "" {
-		t.Errorf("new = %d left, refused %q", e.FormLeft, e.Refused)
+	if e := on("new"); !e.Shown || e.Refused != "" {
+		t.Errorf("new = shown %t, refused %q", e.Shown, e.Refused)
 	}
-	if e := on("old"); e.FormLeft != 0 || e.Refused != "wrong" {
-		t.Errorf("old = %d left, refused %q", e.FormLeft, e.Refused)
+	if e := on("old"); e.Shown || e.Refused != "wrong" {
+		t.Errorf("old = shown %t, refused %q", e.Shown, e.Refused)
 	}
-	if e := on("slow"); e.Refused != "" || !e.TryAfter.After(t0) {
-		t.Errorf("a failed download = refused %q, next try %v", e.Refused, e.TryAfter)
+	if e := on("slow"); e.Refused != "" || e.Shown {
+		t.Errorf("a failed download = refused %q, shown %t", e.Refused, e.Shown)
 	}
 }
 

@@ -87,6 +87,9 @@ func TestCommandAuthority(t *testing.T) {
 			"HostState", "Policy", "Parity", "Setting", "EventSequence", "Events", "IndexedFile", "OldestFiles", "LiveCheckpoints", "ReclaimPending":
 			continue
 		}
+		if name == "Check" {
+			continue // it submits an ordinary job, and only a single-writer queue takes it
+		}
 		op, ok := writes[name]
 		if !ok {
 			t.Fatalf("missing command for %s", name)

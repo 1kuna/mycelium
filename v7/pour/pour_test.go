@@ -437,7 +437,7 @@ func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 				t.Fatalf("production %v stopped for %s", x.Ref, x.Cause)
 			}
 			forProduction := x.For != "" && jobs[x.For].Class == "production"
-			if !a.Resumable && a.CanMove == "" && !j.Preemptible && !a.Trial && !forProduction {
+			if !a.Resumable && a.CanMove == "" && !j.Preemptible && !forProduction {
 				t.Fatalf("%v cannot be restarted and was stopped for %s", x.Ref, x.Cause)
 			}
 		}
@@ -904,7 +904,7 @@ func TestSlowFormsTakeOnlyWhatIsLeft(t *testing.T) {
 		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 32, "darwin", gpu("metal:0", "metal", 32)))
 		w.machines[1].Inventory.Forms = []string{contract.FormGPU}
 		seen := func(j *truth, vi int, on string, took time.Duration) {
-			w.seen[w.key(j, vi, on)] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 5, Cores: 2, SaveTime: contract.Unknown, FormLeft: 9}
+			w.seen[w.key(j, vi, on)] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 5, Cores: 2, SaveTime: contract.Unknown, Shown: true}
 		}
 		busy := onGPU(work("busy", 10*time.Hour, 2, 4, "linux"), "cuda", 14)
 		seen(busy, 0, "gpu", 10*time.Hour)
@@ -997,42 +997,74 @@ func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 	}
 }
 
-// An unproven form never carries a job's result. Work that comes back has it
-// tried on room nothing else wants, once, and real work takes that room at once.
-func TestUnprovenFormsAreOnlyTried(t *testing.T) {
+// An unchecked form never runs a job. While another maker's GPU stands idle
+// that the check would open, the job that waits names the command, and once it
+// matched the job takes that GPU, whose environment is made ready for it.
+func TestAnUncheckedFormIsOnlyAdvised(t *testing.T) {
 	t.Parallel()
-	w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 32, "darwin", gpu("metal:0", "metal", 16)))
-	w.machines[1].Inventory.Forms = []string{contract.FormGPU}
-	j := onGPU(work("train", time.Hour, 2, 4, "linux"), "cuda", 8)
-	rebuilt := j.v.Variants[0]
-	rebuilt.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
-	rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
-	j.v.Variants, j.run = append(j.v.Variants, rebuilt), append(j.run, 2*time.Hour)
-	w.submit(j)
-	if pl := New().Plan(w.snapshot()); len(pl.Trials) != 0 {
-		t.Fatalf("tried a form for work seen once: %+v", pl.Trials)
-	}
-	w.seen[w.key(j, 0, "gpu")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 3, Cores: 2, SaveTime: contract.Unknown}
-	s := w.snapshot()
-	pl := New().Plan(s)
-	if len(pl.Starts) != 1 || pl.Starts[0].Machine != "gpu" || len(pl.Trials) != 1 || pl.Trials[0].Machine != "mac" {
-		t.Fatalf("starts %+v, trials %+v", pl.Starts, pl.Trials)
-	}
-	// The trial runs. A real job that fills that machine takes its place.
-	trial := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "train", Attempt: 9}, Variant: 1, Machine: "mac", Devices: []string{"metal:0"}, Cores: 2,
-		Expected: pl.Trials[0].Expected, StartedAt: t0.Add(-time.Hour), Trial: true, Class: "experiment"}
-	s.Machines[1].Running = []contract.RunningAttempt{trial}
-	real := work("real", time.Hour, 8, 30, "darwin")
-	real.v.Variants[0].FirstRunHost = 30 * gb
-	s.Jobs = append(s.Jobs, real.v)
-	pl = New().Plan(s)
-	if len(pl.Stops) != 1 || pl.Stops[0].Ref != trial.Ref || len(pl.Trials) != 0 {
-		t.Fatalf("stops %+v, trials %+v", pl.Stops, pl.Trials)
-	}
-	// It does so too once its own job has finished and gone, and however soon it would end.
-	s.Jobs, s.Machines[1].Running[0].StartedAt = s.Jobs[len(s.Jobs)-1:], s.Now
-	if pl = New().Plan(s); len(pl.Stops) != 1 || pl.Stops[0].Ref != trial.Ref {
-		t.Fatalf("a trial nobody waits for keeps its room: %+v", pl.Reasons["real"])
+	for _, c := range []struct {
+		name          string
+		shown         bool
+		refused       string
+		macBusy       bool
+		ready         bool
+		advised       bool
+		starts, build string
+	}{
+		{name: "unchecked", ready: true, advised: true},
+		{name: "unchecked, not built there yet", advised: true},
+		{name: "unchecked, no idle GPU", ready: true, macBusy: true},
+		{name: "refused", ready: true, refused: "it gives a different answer there"},
+		{name: "matched", ready: true, shown: true, starts: "mac"},
+		{name: "matched, not built there yet", shown: true, build: "mac"},
+	} {
+		w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac", 8, 32, "darwin", gpu("metal:0", "metal", 16)))
+		for i := range w.machines {
+			w.machines[i].Inventory.Forms, w.machines[i].Prewarm = []string{contract.FormGPU}, true
+		}
+		busy := onGPU(work("busy", 10*time.Hour, 2, 4, "linux"), "cuda", 14)
+		busy.v.Class = "production"
+		w.seen[w.key(busy, 0, "gpu")] = contract.Estimate{Duration: 10 * time.Hour, Spread: time.Minute, Success: 1, Samples: 5, Cores: 2, SaveTime: contract.Unknown}
+		w.submit(busy)
+		if c.macBusy {
+			other := onGPU(work("other", 10*time.Hour, 2, 14, "darwin"), "metal", 14)
+			w.submit(other)
+		}
+		w.step(t, time.Minute)
+		j := onGPU(work("train", time.Hour, 2, 4, "linux"), "cuda", 8)
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "written"}
+		rebuilt := j.v.Variants[0]
+		rebuilt.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
+		rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+		rebuilt.Environment = &contract.EnvironmentRecipe{Key: "rebuilt", Retarget: true}
+		j.v.Variants, j.run = append(j.v.Variants, rebuilt), append(j.run, 2*time.Hour)
+		w.machines[0].Ready = []string{"written"}
+		if c.ready {
+			w.machines[1].Ready = []string{"rebuilt"}
+		}
+		w.submit(j)
+		s := w.snapshot()
+		for i := range s.Jobs {
+			for k, e := range s.Jobs[i].Estimates {
+				if s.Jobs[i].ID == "train" && k.Variant == 1 {
+					e.Shown, e.Refused = c.shown, c.refused
+					s.Jobs[i].Estimates[k] = e
+				}
+			}
+		}
+		pl, on, built := New().Plan(s), "", ""
+		for _, x := range pl.Starts {
+			if x.Job == "train" {
+				on = x.Machine
+			}
+		}
+		if pl.Build("mac", "rebuilt") != nil {
+			built = "mac"
+		}
+		next := pl.Reasons["train"].Next
+		if advised := strings.Contains(next, "myce check train --on metal"); on != c.starts || built != c.build || advised != c.advised {
+			t.Errorf("%s: starts on %q, builds on %q, says %q", c.name, on, built, next)
+		}
 	}
 }
 
@@ -1065,84 +1097,6 @@ func TestProductionIsSizedByItself(t *testing.T) {
 	}
 }
 
-// A trial needs its environment first. It is rebuilt where nothing waits,
-// charged to no job, on one machine, and gives way to work that comes.
-func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
-	t.Parallel()
-	w := newWorld(box("gpu", 8, 32, "linux", gpu("cuda:0", "cuda", 16)), box("mac1", 8, 32, "darwin", gpu("metal:0", "metal", 16)), box("mac2", 8, 32, "darwin", gpu("metal:0", "metal", 16)))
-	for i := range w.machines {
-		w.machines[i].Inventory.Forms, w.machines[i].Prewarm = []string{contract.FormGPU}, true
-	}
-	j := onGPU(work("train", time.Hour, 2, 4, "linux"), "cuda", 8)
-	j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "written"}
-	w.machines[0].Ready = []string{"written"}
-	rebuilt := j.v.Variants[0]
-	rebuilt.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
-	rebuilt.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
-	rebuilt.Environment = &contract.EnvironmentRecipe{Key: "rebuilt", Retarget: true}
-	j.v.Variants, j.run = append(j.v.Variants, rebuilt), append(j.run, 2*time.Hour)
-	w.submit(j)
-	w.seen[w.key(j, 0, "gpu")] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 3, Cores: 2, SaveTime: contract.Unknown}
-	s := w.snapshot()
-	pl := New().Plan(s)
-	b := pl.Build("mac1", "rebuilt")
-	if len(pl.Starts) != 1 || len(pl.Trials) != 0 || b == nil || len(pl.Builds["mac2"]) != 0 ||
-		b.Form == nil || b.Form.Variant != contract.VariantKey(rebuilt) || len(b.Jobs) != 0 || b.Lead == "" {
-		t.Fatalf("starts %+v, trials %+v, build %+v of %v", pl.Starts, pl.Trials, b, pl.Builds)
-	}
-	// While it is being built, no other machine starts on it and it may finish.
-	s.Machines[1].Environments = map[string]contract.EnvironmentPreparation{"rebuilt": {State: contract.EnvironmentBuilding}}
-	if pl = New().Plan(s); pl.Build("mac1", "rebuilt") == nil || len(pl.Builds["mac2"]) != 0 || !slices.Contains(pl.Quiet, "mac1") {
-		t.Fatalf("builds %+v, quiet %v", pl.Builds, pl.Quiet)
-	}
-	// While its trial runs, it holds the memory it was given.
-	running := w.snapshot()
-	running.Machines[1].Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "train", Attempt: 1}, Variant: 1, Trial: true, Guessed: true,
-		Devices: []string{"metal:0"}, Expected: map[string]uint64{"ram": 8 * gb}, StartedAt: running.Now.Add(-time.Minute)}}
-	if h := newPass(&running).machines[1].holds; len(h) != 1 || h[0].need["ram"] != int64(8*gb) || h[0].r.width != 1 {
-		t.Fatalf("a running trial is charged %+v", h)
-	}
-	// A job that could use that machine, and waits, ends it.
-	real := work("real", time.Hour, 8, 40, "darwin")
-	real.v.Variants[0].MinHostBytes = 20 * gb
-	busy := s
-	busy.Jobs = append(slices.Clone(s.Jobs), real.v)
-	for i := range busy.Machines {
-		busy.Machines[i].Sample.Pools = slices.Clone(busy.Machines[i].Sample.Pools)
-		busy.Machines[i].Sample.Pools[0].FreeBytes = gb / 4
-	}
-	if pl = New().Plan(busy); slices.Contains(pl.Quiet, "mac1") || pl.Build("mac1", "rebuilt") != nil {
-		t.Fatalf("the rebuild goes on while %q waits: starts %+v, builds %+v, quiet %v", "real", pl.Starts, pl.Builds, pl.Quiet)
-	}
-	// Once built, it is tried. A rebuild that just failed is not repeated yet.
-	s = w.snapshot()
-	s.Machines[2].Ready = []string{"rebuilt"}
-	if pl = New().Plan(s); len(pl.Trials) != 1 || pl.Trials[0].Machine != "mac2" {
-		t.Fatalf("trials %+v, builds %+v", pl.Trials, pl.Builds)
-	}
-	for name, serve := range map[string]func(*contract.JobView){
-		"replica": func(j *contract.JobView) { j.Replica = true }, "resident": func(j *contract.JobView) { j.ResidentStage = true },
-		"interactive": func(j *contract.JobView) { j.Class, j.WallTime = "interactive", 0 },
-	} {
-		s = w.snapshot()
-		s.Machines[2].Ready = []string{"rebuilt"}
-		for i := range s.Jobs {
-			serve(&s.Jobs[i])
-		}
-		if pl = New().Plan(s); len(pl.Trials) != 0 || len(pl.Builds) != 0 {
-			t.Fatalf("%s: a check that never ends: %+v, builds %+v", name, pl.Trials, pl.Builds)
-		}
-	}
-	s = w.snapshot()
-	for k, e := range s.Jobs[0].Estimates {
-		e.TryAfter = s.Now.Add(time.Minute)
-		s.Jobs[0].Estimates[k] = e
-	}
-	if pl = New().Plan(s); len(pl.Builds) != 0 || len(pl.Trials) != 0 {
-		t.Fatalf("tried again at once: builds %+v, trials %+v", pl.Builds, pl.Trials)
-	}
-}
-
 func BenchmarkPlan(b *testing.B) {
 	for _, n := range []int{500, 5000} {
 		b.Run(fmt.Sprint(n), func(b *testing.B) {
@@ -1168,7 +1122,7 @@ func BenchmarkPlan(b *testing.B) {
 }
 
 // A job nobody has measured takes what others of its kind have needed. A
-// program rebuilt for another GPU is not tried where that does not fit, and
+// program rebuilt for another GPU does not start where that does not fit, and
 // production never runs in one, shown or not.
 func TestAKindSizesItsNextJob(t *testing.T) {
 	t.Parallel()
@@ -1181,12 +1135,11 @@ func TestAKindSizesItsNextJob(t *testing.T) {
 		wants  string
 		past   uint64 // the rebuilt form ran out of memory at this much
 	}{
-		{"fits", 64, 0, "experiment", false, "trial", 0},
-		{"more than the machine has", 16, 0, "experiment", false, "", 0},
-		{"ran out at less than the machine has", 48, 0, "experiment", false, "trial", 30},
-		{"ran out at all the machine has", 32, 0, "experiment", false, "", 32},
-		{"more than was stated", 16, 4, "experiment", false, "", 0},
-		{"shown, more than the machine has", 16, 4, "experiment", true, "", 0},
+		{"unproven", 64, 0, "experiment", false, "", 0},
+		{"more than the machine has", 16, 0, "experiment", true, "", 0},
+		{"ran out at less than the machine has", 48, 0, "experiment", true, "start", 30},
+		{"ran out at all the machine has", 32, 0, "experiment", true, "", 32},
+		{"more than was stated", 16, 4, "experiment", true, "", 0},
 		{"shown", 64, 4, "experiment", true, "start", 0},
 		{"production, unproven", 64, 4, "production", false, "", 0},
 		{"production, shown", 64, 4, "production", true, "", 0},
@@ -1211,7 +1164,7 @@ func TestAKindSizesItsNextJob(t *testing.T) {
 				e.KindHost, e.KindCard = 6*gb, 18*gb
 			}
 			if c.shown && k.Variant == 1 {
-				e.FormLeft = 1
+				e.Shown = true
 			}
 			if k.Variant == 1 && c.past > 0 {
 				e.KindPast, e.KindHost = c.past*gb, 2*c.past*gb
@@ -1219,16 +1172,14 @@ func TestAKindSizesItsNextJob(t *testing.T) {
 			s.Jobs[1].Estimates[k] = e
 		}
 		pl, got := New().Plan(s), ""
-		if len(pl.Trials) > 0 {
-			got = "trial"
-		} else if len(pl.Starts) > 0 {
+		if len(pl.Starts) > 0 {
 			got = "start"
 		}
 		if got != c.wants {
-			t.Errorf("%s: got %q, want %q: starts %+v, trials %+v, %+v", c.name, got, c.wants, pl.Starts, pl.Trials, pl.Reasons["next"])
+			t.Errorf("%s: got %q, want %q: starts %+v, %+v", c.name, got, c.wants, pl.Starts, pl.Reasons["next"])
 		}
-		if got != "" && slices.Concat(pl.Starts, pl.Trials)[0].Expected["ram"] < 24*gb {
-			t.Errorf("%s: takes %v, and its kind needs 24 GiB", c.name, slices.Concat(pl.Starts, pl.Trials)[0].Expected)
+		if got != "" && pl.Starts[0].Expected["ram"] < 24*gb {
+			t.Errorf("%s: takes %v, and its kind needs 24 GiB", c.name, pl.Starts[0].Expected)
 		}
 	}
 }

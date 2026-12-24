@@ -60,11 +60,11 @@ type card struct {
 	full bool // its worker measured that more work adds nothing
 }
 
-// hold is work that takes room: running, started by this pass, or on its way.
 // goneTier is behind every job: work that has left, and is only still in the
 // machine's reading.
 var goneTier = contract.BuildTier(true, "", "") + 1
 
+// hold is work that takes room: running, started by this pass, or on its way.
 type hold struct {
 	j      *job                     // nil when its job is not in the snapshot
 	a      *contract.RunningAttempt // nil for this pass's starts

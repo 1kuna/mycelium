@@ -1,9 +1,6 @@
 package contract
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 func TestProgramRecipe(t *testing.T) {
 	job := func(command ...string) Spec { return Spec{Project: "p", Run: RunSpec{Command: command}} }
@@ -54,30 +51,29 @@ func TestProgramRecipe(t *testing.T) {
 	}
 }
 
-// Each check that matches carries twice as many results as the one before, and
-// the first refusal of a version stands.
-func TestFormsAreCheckedForGood(t *testing.T) {
-	use, ok, no := FormResult{Version: "1"}, FormResult{Version: "1", Shown: true}, FormResult{Version: "1", Refused: "differs"}
-	var f FormResult
-	at := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)
-	if f = f.Then(use, at); f.Left() > 0 {
-		t.Fatal("holds without a check")
-	}
-	for _, want := range []int{2, 4, 4, 4} {
-		f = f.Then(ok, at)
-		got := 0
-		for ; f.Left() > 0; got++ {
-			f = f.Then(use, at)
+// A refusal stands, however a later check ends, until it is withdrawn or the
+// translation changes. A check that shows nothing takes back no match.
+func TestAVerdictStands(t *testing.T) {
+	ok, no, dunno := FormResult{Shown: true}, FormResult{Refused: "differs"}, FormResult{Unsettled: "no answer"}
+	for _, tc := range []struct {
+		name   string
+		said   []FormResult
+		wanted FormResult
+	}{
+		{"a match", []FormResult{dunno, ok}, ok},
+		{"nothing after a match", []FormResult{ok, dunno}, ok},
+		{"a refusal after a match", []FormResult{ok, no}, no},
+		{"a match after a refusal", []FormResult{no, ok}, no},
+		{"withdrawn, then a match", []FormResult{no, {Withdrawn: true}, ok}, ok},
+		{"withdrawn", []FormResult{ok, {Withdrawn: true}}, FormResult{}},
+	} {
+		var f FormResult
+		for _, next := range tc.said {
+			f = f.Then(next)
 		}
-		if got != want {
-			t.Fatalf("%d results before the next check, want %d", got, want)
+		if f != tc.wanted {
+			t.Errorf("%s: %+v, want %+v", tc.name, f, tc.wanted)
 		}
-	}
-	if f = f.Then(no, at).Then(ok, at); f.Left() > 0 || f.Refused == "" {
-		t.Fatalf("a later match took back a refusal: %+v", f)
-	}
-	if f = f.Then(FormResult{Version: "2", Shown: true}, at); f.Left() == 0 || f.Checks != 1 {
-		t.Fatalf("a new version starts over: %+v", f)
 	}
 }
 

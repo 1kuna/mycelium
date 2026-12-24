@@ -24,9 +24,8 @@ func TestFormReportDecides(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := &attempt{dirs: contract.AttemptDirs{Tmp: t.TempDir(), Scratch: t.TempDir()}}
-			a.launch.Trial = contract.TrialCheck
 			if !tc.plain {
-				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
+				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true, Mode: contract.FormChecked}
 			}
 			install, err := installForm(&a.launch, a.dirs)
 			if err != nil {

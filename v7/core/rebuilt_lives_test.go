@@ -118,9 +118,6 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 			return
 		}
 		m := made{formOf[st], version[st]}
-		if d.Launch.Trial != "" {
-			return
-		}
 		if st != f.home && d.Ref.Job == id && (refused[m] || !known[m]) {
 			bad("started in a form not shown there", "%v in %v: refused %t, shown %t", d.Ref, m, refused[m], known[m])
 		}
@@ -287,7 +284,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 		zero := 0
 		note("%v succeeds on %s", d.Ref, st.Machine)
 		end(st, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51234]}`)})
-		if j := f.q.storedJob(d.Ref.Job); j.State == contract.StateSucceeded && j.Trial == nil && runs[store.AttemptID(d.Ref)] != nil {
+		if j := f.q.storedJob(d.Ref.Job); j.State == contract.StateSucceeded && runs[store.AttemptID(d.Ref)] != nil {
 			truth[j.ID] = runs[store.AttemptID(d.Ref)]
 			if j.ID == id && hit(truth[id]) {
 				bad("a refused result was accepted", "%v", truth[id])
@@ -331,7 +328,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 		pick := func() *station { return on[r.IntN(len(on))] }
 		switch op := r.IntN(18); {
 		case op < 5 && len(on) > 0:
-			if st := pick(); f.live[st].Ref.Job == id && f.live[st].Launch.Trial == "" {
+			if st := pick(); f.live[st].Ref.Job == id {
 				save(st)
 			}
 		case op == 5 && len(on) > 0:
