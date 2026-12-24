@@ -949,6 +949,7 @@ func TestPassCountsForEveryProjectsImage(t *testing.T) {
 		recipe := contract.EnvironmentRecipe{Platform: "fake", LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{
 			"requirements.txt": []byte("docopt @ git+https://github.com/docopt/docopt@" + strings.Repeat("a", 40) + "\n")}}
 		selectIsolatedRecipe(&recipe, project)
+		recipe = recipe.SelectImage()
 		if !recipe.IsolatedImage() {
 			t.Fatal("the recipe has no image")
 		}
