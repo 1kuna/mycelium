@@ -276,6 +276,7 @@ type AttemptReport struct {
 	Stopping        bool               `json:"stopping,omitempty"`          // the worker already initiated a stop
 	CanMove         string             `json:"can_move,omitempty"`          // MoveProgram, MoveSaves, or "" when stopping it loses its work
 	StaysWhy        string             `json:"stays_why,omitempty"`         // why CanMove is ""
+	Priority        string             `json:"priority,omitempty"`          // what the running tree is ranked by; "" when that can't change
 	RunBeforeReport time.Duration      `json:"run_before_report,omitempty"` // elapsed on the worker clock at check-in
 	Started         bool               `json:"started"`                     // the command itself began; the queue reads StartedAt
 	StartedAt       *time.Time         `json:"started_at,omitempty"`        // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
@@ -819,6 +820,7 @@ const (
 	ActStop    DirectiveAction = "stop"    // save and exit when Save, else terminate with Grace
 	ActKill    DirectiveAction = "kill"    // now, any tier (memory R4 or cancel after grace)
 	ActRelease DirectiveAction = "release" // queue accepted the result; clean up and forget
+	ActRank    DirectiveAction = "rank"    // its job's priority changed: give it that share of the processors and disk
 )
 
 type Directive struct {
@@ -831,6 +833,7 @@ type Directive struct {
 	Save            bool            `json:"save,omitempty"`
 	Grace           time.Duration   `json:"grace,omitempty"`
 	Cause           StopCause       `json:"cause,omitempty"`
+	Priority        string          `json:"priority,omitempty"` // what to rank it by
 }
 
 // PlanSample identifies the worker reading used to grant a reservation.

@@ -1746,6 +1746,9 @@ func (w *worker) applyLocked(s contract.Sample) {
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
 				a.observeCores(s.At, r.CPUSeconds)
+				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
+					r.Cores, r.Wants = now.cores, &now.wants
+				}
 			}
 			a.reading = r
 			if incomplete {
@@ -2236,6 +2239,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				continue
 			}
 			w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+		case contract.ActRank:
+			if a != nil && a.live() && a.stop == nil { // one asked to leave already comes first
+				a.rankLocked(d.Priority)
+			}
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned

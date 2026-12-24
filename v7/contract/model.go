@@ -555,7 +555,8 @@ type AttemptReading struct {
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
-	Cores   float64            `json:"cores,omitempty"`   // cores used over the last interval
+	Cores   float64            `json:"cores,omitempty"`   // cores it uses now, where a pause of seconds is not yet a change; 0 says so only beside Wants
+	Wants   *float64           `json:"wants,omitempty"`   // cores it would use now if it never waited for one; nil until the worker can tell
 	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
 	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
 	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure
