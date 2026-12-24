@@ -332,3 +332,59 @@ func TestAPutAwayJobOutlivesTheSwitch(t *testing.T) {
 		t.Fatalf("with moving off it was given %+v", d)
 	}
 }
+
+// The machine that takes a copied job over is lost too, before the job woke there.
+func TestATakeoverIsTakenOver(t *testing.T) {
+	e := newEnv(t)
+	e.q.checkinHints.now = e.clock.Now
+	inv := inventory
+	inv.Sandbox = append([]string{contract.SandboxMoves}, inv.Sandbox...)
+	lost := map[string]bool{}
+	in := func(m string, reports ...contract.AttemptReport) *contract.Directive {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: m, Session: "s1", Inventory: &inv, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(r, contract.ActStart)
+	}
+	lose := func(m string) (at string, d *contract.Directive) {
+		t.Helper()
+		_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: m, Session: "s1"})
+		gone()
+		lost[m] = true
+		e.clock.Advance(awayAfter + time.Second)
+		for range 2 {
+			for _, m := range []string{"b", "c", "d", "e"} {
+				if !lost[m] {
+					if d := in(m); d != nil {
+						return m, d
+					}
+				}
+			}
+			e.tick()
+		}
+		t.Fatalf("%s was lost, and nobody goes on", m)
+		return
+	}
+	e.submit(spec("sh", "-c", "work"))
+	in("a")
+	e.tick()
+	at := in("a").Ref
+	r := running(at)
+	r.CanMove = contract.MoveProgram
+	in("a", r)
+	e.blobs.add(ref(1), ref(2))
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(2),
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"b", "c", "d", "e"} {
+		in(m)
+	}
+	next, _ := lose("a")
+	if _, d := lose(next); d.Ref.Attempt != 3 || d.Launch.Resume == nil {
+		t.Fatalf("it goes on with %+v", d)
+	}
+}
