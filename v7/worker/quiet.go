@@ -79,7 +79,7 @@ func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Du
 // which its wall time leaves out. Without it that limit comes sooner.
 func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {
 	if waited > 0 {
-		_ = os.WriteFile(filepath.Join(dirs.Root, "waited"), []byte(waited.String()), 0o600)
+		_ = writeAtomic(filepath.Join(dirs.Root, "waited"), []byte(waited.String()))
 	}
 }
 
