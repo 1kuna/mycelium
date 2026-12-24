@@ -1815,6 +1815,44 @@ func TestLentRoomComesBackInTime(t *testing.T) {
 	}
 }
 
+// Work that borrowed the room of a gathering owes it to that job. When the job
+// goes away, its room is free, and another of the same rank waits its turn.
+func TestALoanIsOwedToItsLender(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "linux"))
+	known := func(id string, run time.Duration, ram uint64) *truth {
+		j := work(id, run, 1, ram, "linux")
+		j.v.Resumable = true
+		w.submit(j)
+		w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: run / 12, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: 4 * time.Second} // all take far longer
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		return j
+	}
+	known("first", 2*time.Hour, 40).v.Resumable = false
+	w.step(t, time.Minute)
+	big := known("big", time.Hour, 60)
+	w.step(t, time.Minute)
+	for i := range 12 {
+		known(fmt.Sprint("small", i), 3*time.Hour, 4)
+	}
+	w.step(t, 10*time.Minute)
+	lent := 0
+	for _, j := range w.jobs {
+		if j.on != nil && j.on.Backfill {
+			lent++
+		}
+	}
+	if big.v.Opening == nil || lent == 0 {
+		t.Fatalf("gathering %+v, %d on loan: want some beside a gathering", big.v.Opening, lent)
+	}
+	big.v.Ready = false
+	for range 30 {
+		if pl := w.step(t, time.Minute); len(pl.Stops) != 0 {
+			t.Fatalf("stopped %+v for work of the same rank", pl.Stops)
+		}
+	}
+}
+
 // A command lent the cores nobody wanted gives them back to new work without
 // being stopped for them.
 func TestLentCoresGoToNewWork(t *testing.T) {
