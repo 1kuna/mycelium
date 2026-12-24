@@ -144,6 +144,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 type worker struct {
 	stopLogs          context.CancelFunc // ends sendLogs
+	dropping          sync.Mutex         // held while file cache is dropped for a launch
 	stopBuildProbe    func()             // cancels and joins the isolated volume probe
 	cfg               Config
 	clock             contract.Clock

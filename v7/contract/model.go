@@ -136,6 +136,9 @@ func OOMDAdvice(unit string) string {
 		"To turn that off: sudo systemctl set-property " + unit + " ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto"
 }
 
+// CacheNeedsPermission lets a Linux worker have file cache dropped.
+const CacheNeedsPermission = `let the worker drop file cache when a job needs the room: run sudo "$(command -v myce)" allow-cache there once`
+
 const NoRetainedData = "no-retained-data"
 
 const (
@@ -289,9 +292,11 @@ type Pool struct {
 	// Available RAM requiring reclaim on a unified CUDA host. Older
 	// samples omit this and retain their original admission behavior.
 	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
-	// The part of ReclaimableBytes that is the worker's own file cache. The
-	// worker frees what a shared CUDA launch needs of it before the launch.
+	// The part of ReclaimableBytes that is file cache the worker can have
+	// dropped, all at once, for a shared CUDA launch that needs it.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
+	// CacheAdvice is what a person can do so that it can.
+	CacheAdvice string `json:"cache_advice,omitempty"`
 	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
 	// server for the next job that needs one (UsesGPUServer). It keeps trying.
 	NoGPUServer bool `json:"no_gpu_server,omitempty"`
