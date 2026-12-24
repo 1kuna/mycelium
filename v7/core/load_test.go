@@ -7,14 +7,22 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
+
+	"modernc.org/sqlite"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/command"
@@ -209,80 +217,163 @@ func TestLoadCheckinLatency(t *testing.T) {
 }
 
 // After downtime the retention backlog is large: expired file-index rows,
-// finished jobs' logs and change-log entries. Condemning and pruning it is
-// disk work done beside the queue lock, in short transactions, so machines'
-// check-ins never wait for the whole backlog.
+// finished jobs' logs and change-log entries. Finding and deleting it is disk
+// work done beside the queue lock, in short transactions. A check-in that
+// writes nothing never waits for it, and one that does waits for one batch.
+// SQLite stops at the rows themselves here, so no result depends on speed.
 func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
-	e := newEnv(t)
-	e.q.Close()
-	seed(t, e.cfg.DB, 2000, 0)
-	db, err := store.Open(e.cfg.DB, e.clock)
-	if err != nil {
-		t.Fatal(err)
-	}
+	path := filepath.Join(t.TempDir(), "queue.db")
+	seed(t, path, 60, 0)
+	db, err := store.Open(path, contract.NewFakeClock(t0))
+	must(t, err)
+	const expired = 10 * pruneBatch
 	_, err = db.Write(func(tx *store.Tx) error {
-		for i := range 50000 {
+		for i := range expired {
 			f := store.File{FileRef: ref(10000 + i), Seen: t0}
 			if err := tx.Put(store.Files, f.SHA256, f, t0.UnixNano()); err != nil {
 				return err
 			}
-			id := fmt.Sprintf("job%06d", i%2000)
+			id := fmt.Sprintf("job%06d", i%60)
 			if _, err := tx.Append(store.Logs, store.LogRow{Job: id, Attempt: 1, At: t0, Text: "line\n"}, id, t0.UnixNano()); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-	db.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.open()
-	e.clock.Advance(100 * time.Hour)
-	checkinsDuring(e, "condemn", func() error {
-		got, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
-		if err == nil && len(got) < 50000 {
-			err = fmt.Errorf("condemned %d", len(got))
+	must(t, errors.Join(err, db.Close()))
+	var row atomic.Pointer[func(deleted bool)] // called at each row retention reads or deletes
+	var finished chan struct{}
+	var checkpoint atomic.Bool
+	name := "retention_row_" + newID()
+	sqlite.MustRegisterScalarFunction(name, 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if fn := row.Load(); fn != nil {
+			(*fn)(args[0] == int64(1))
 		}
-		if err != nil {
-			return err
-		}
-		return e.q.FinishFileSweep(e.ctx, got)
+		return int64(1), nil
 	})
-	checkinsDuring(e, "prune", func() error { return e.q.PruneRecords(e.ctx) })
-}
+	sqlite.RegisterConnectionHook(func(conn sqlite.ExecQuerierContext, dsn string) error {
+		if !strings.Contains(dsn, filepath.ToSlash(path)+"?") {
+			return nil
+		}
+		if strings.Contains(dsn, "?mode=rw&") {
+			// The WAL's copy to the database locks a mutex that a stopped
+			// transaction holds, and synctest never settles on a mutex.
+			checkpoint.Store(true)
+			<-finished
+			return nil
+		}
+		hook := "PRAGMA query_only=OFF; CREATE TEMP VIEW files AS SELECT rowid AS rowid,* FROM main.files WHERE " + name + "(0); PRAGMA query_only=ON"
+		if !strings.Contains(dsn, "mode=ro") {
+			hook = ""
+			for _, table := range []string{"files", "logs", "jobs", "changes"} {
+				hook += "CREATE TEMP TRIGGER gone_" + table + " BEFORE DELETE ON main." + table + " BEGIN SELECT " + name + "(1); END;"
+			}
+		}
+		_, err := conn.ExecContext(context.Background(), hook, nil)
+		return err
+	})
+	synctest.Test(t, func(t *testing.T) {
+		finished = make(chan struct{})
+		defer close(finished)
+		e := envFromDB(t, path)
+		q := e.q
+		q.mu.Lock()
+		q.planning = true // no plan of its own beside the check-ins
+		q.mu.Unlock()
+		e.clock.Advance(100 * time.Hour)
+		e.checkin("m0", "s")
+		synctest.Wait()
 
-// checkinsDuring checks machines in while work runs, by turns with an idle
-// queue in the same process. A busy machine delays both. It fails when work
-// alone made a check-in wait 100 ms longer for the queue lock.
-func checkinsDuring(e *env, what string, work func() error) {
-	e.t.Helper()
-	idle := newEnv(e.t)
-	done := make(chan error, 1)
-	go func() { done <- work() }()
-	var slowest, control time.Duration
-	for n := 0; ; n++ {
-		select {
-		case err := <-done:
+		// Retention stops at every hundredth row it reads, and at a deleted row
+		// each time one more than a batch has gone, until resume.
+		var read, left atomic.Int64
+		var deleting atomic.Bool
+		left.Store(1)
+		resume := make(chan struct{})
+		at := func(deleted bool) {
+			if deleted && left.Add(-1) == 0 || !deleted && read.Add(1)%100 == 0 {
+				deleting.Store(deleted)
+				<-resume
+			}
+		}
+		row.Store(&at)
+		defer row.Store(nil)
+		beat := func() (answered bool) {
+			t.Helper()
+			go func() {
+				if r, err := q.Checkin(e.ctx, contract.Checkin{Machine: "m0", Session: "s"}); err != nil || r.Period == 0 {
+					t.Errorf("check-in %+v: %v", r, err)
+				}
+				answered = true
+			}()
+			synctest.Wait()
+			return answered
+		}
+		// during runs work and, at each row where it stops, joins a machine,
+		// which takes a commit. The machine has its answer by the next stop.
+		during := func(what string, work func() error) {
+			t.Helper()
+			var done bool
+			var failed error
+			fail := func(problem string) {
+				t.Helper()
+				close(resume)
+				t.Fatalf("%s: %s", what, problem)
+			}
+			left.Store(1)
+			go func() { failed = work(); done = true }()
+			stops, joined := 0, true
+			for synctest.Wait(); !done; synctest.Wait() {
+				if !joined {
+					fail("a joining machine waits for more than one batch")
+				}
+				free := q.mu.state.TryLock()
+				if free {
+					q.mu.state.Unlock()
+				}
+				if !free || !beat() {
+					fail("a check-in that writes nothing waits for retention")
+				}
+				stops++
+				joined = false
+				go func() {
+					_, err := q.Checkin(e.ctx, contract.Checkin{Machine: fmt.Sprintf("%s-%d", what, stops), Session: "s", Inventory: &inventory})
+					if err != nil {
+						t.Error(err)
+					}
+					joined = true
+				}()
+				synctest.Wait()
+				if !joined && !deleting.Load() {
+					fail("a joining machine waits for retention's read")
+				}
+				if deleting.Load() {
+					left.Store(pruneBatch + 1)
+				}
+				resume <- struct{}{}
+			}
+			must(t, failed)
+			if !joined || stops < 10 {
+				t.Errorf("%s: joined %v after %d stops", what, joined, stops)
+			}
+			t.Logf("%s: stopped at %d rows", what, stops)
+		}
+		if !checkpoint.Load() {
+			t.Fatal("the WAL's checkpoint is not held back: this test would hang")
+		}
+		during("condemn", func() error {
+			got, err := q.CondemnFiles(e.ctx, e.clock.Now().Add(-72*time.Hour))
+			if err == nil && len(got) < expired {
+				err = fmt.Errorf("condemned %d", len(got))
+			}
 			if err != nil {
-				e.t.Fatalf("%s: %v", what, err)
+				return err
 			}
-			if testing.Verbose() {
-				e.t.Logf("%s: slowest check-in %s, on an idle queue %s", what, slowest, control)
-			}
-			if slowest-control > 100*time.Millisecond {
-				e.t.Fatalf("%s: a check-in waited %s, and %s on an idle queue", what, slowest, control)
-			}
-			return
-		default:
-		}
-		for q, wait := range map[*env]*time.Duration{e: &slowest, idle: &control} {
-			start := time.Now()
-			q.checkin(fmt.Sprintf("m%d", n%4), "s")
-			*wait = max(*wait, time.Since(start))
-			q.clock.Advance(time.Millisecond)
-		}
-	}
+			return q.FinishFileSweep(e.ctx, got)
+		})
+		e.clock.Advance(RecordRetention) // the jobs expire too
+		during("prune", func() error { return q.PruneRecords(e.ctx) })
+	})
 }
 
 // Status and delivery project every live fan-out, and every piece's finish

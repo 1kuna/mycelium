@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1111,4 +1112,38 @@ func TestReadBackupExcludesWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	open(t, dir)
+}
+
+// Retention's file cleanup may be inside a read when the queue stops. Close
+// used to refuse at once and leave the database open.
+func TestCloseWaitsForARunningRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, err := Open(t.TempDir(), cluster, limits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		update(t, s, func(*Batch) error { return nil })
+		read := func() (end chan struct{}) {
+			end = make(chan struct{})
+			go s.ReadControl(t.Context(), func(*View) error { <-end; return nil })
+			synctest.Wait()
+			return end
+		}
+		end := read()
+		if err := s.Close(); !errors.Is(err, ErrBusy) {
+			t.Fatalf("closed under a read that never ends: %v", err)
+		}
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close() }()
+		synctest.Wait()
+		select {
+		case err := <-closed:
+			t.Fatalf("did not wait for the read: %v", err)
+		default:
+		}
+		close(end)
+		if err := <-closed; err != nil {
+			t.Fatal(err)
+		}
+	})
 }

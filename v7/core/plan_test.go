@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -974,7 +975,7 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 						disk.FreeBytes, disk.RoomBytes = disk.FreeBytes-tc.written, disk.RoomBytes-tc.written
 					}
 					r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
-						ParallelBuilds: true, SetupPermits: 6, Environments: building, LedgerComplete: true,
+						ParallelBuilds: true, SetupPermits: 6, Environments: maps.Clone(building), LedgerComplete: true,
 						Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8, Disk: []contract.DiskVolume{disk},
 							Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}, {Name: "cuda:0", CapacityBytes: 8 * gib, FreeBytes: 8 * gib}}}})
 					must(t, err)
@@ -1037,7 +1038,7 @@ func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
 	building := map[string]contract.EnvironmentPreparation{}
 	round := func() contract.CheckinReply {
 		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
-			ParallelBuilds: true, SetupPermits: 2, Environments: building, LedgerComplete: true,
+			ParallelBuilds: true, SetupPermits: 2, Environments: maps.Clone(building), LedgerComplete: true,
 			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
 				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}, {Name: "cuda:0", CapacityBytes: 8 * gib, FreeBytes: 8 * gib}}}})
 		must(t, err)
