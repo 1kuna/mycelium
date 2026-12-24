@@ -13,9 +13,9 @@ Each attempt gets four sibling folders on its worker:
 - `checkpoint/`: `MYCE_CHECKPOINT_DIR`.
 - `scratch/`: `MYCE_SCRATCH_DIR`, for caches and intermediates nobody collects.
 
-On Linux an attempt also has its own `/dev/shm`, as large as the machine's. Its
-command and sidecars share it, it counts towards the job's memory, and it is
-gone when they end. Pass files to another job as outputs and inputs instead.
+On Linux an attempt also has its own `/dev/shm`, except on a few computers with
+an old bubblewrap or none. Its command and sidecars share it, it counts towards
+the job's memory, and it is gone when they end. Pass files to another job as outputs and inputs instead.
 
 Read these paths from the environment. A path built from the working
 directory, such as `./.scratch`, writes into `work/` instead.

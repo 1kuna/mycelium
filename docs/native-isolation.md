@@ -70,15 +70,21 @@ or namespace policy change.
 ### Shared memory
 
 Files in `/dev/shm` are RAM. On Linux each job has its own, which its command
-and sidecars share. It counts towards the job's memory, is as large as the
-machine's, and ends with the job's last process. So a job finds nothing there
+and sidecars share. It counts towards the job's memory and ends with the job's
+last process. A plain job's is as large as the machine's, and a sandboxed job's
+is half the RAM. So a job finds nothing there
 from an earlier one, and can't share files there with another job or with
 programs on the machine. Pass files between jobs as outputs and inputs, and
 keep what a resumed job needs in its checkpoint.
 
-A worker without bubblewrap can't do this, for Landlock has no private folders.
-Its plain jobs use the machine's `/dev/shm`, and what they leave there holds
-memory until someone deletes it. `myce attach` says so.
+Plain jobs use the machine's `/dev/shm` instead where they can't have their own.
+What they leave there holds memory until someone deletes it. That is so
+
+- without bubblewrap, for Landlock has no private folders (`myce attach` says so)
+- where `/dev/shm` is larger than half the RAM and bubblewrap is older than 0.7
+- where the worker keeps its own folders under `/dev/shm`
+
+The worker finds out at each launch. It never costs a machine its sandbox.
 
 ### Platform details
 

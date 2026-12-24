@@ -581,9 +581,9 @@ func TestProjectWheelOverlayMasksCacheBeforeBindingSelectedImage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		hide := slices.Index(args, canonical(cache)) - 1
+		hide := slices.IndexFunc(args, func(arg string) bool { return arg == "--tmpfs" })
 		bind := slices.IndexFunc(args, func(arg string) bool { return arg == "--ro-bind" })
-		if hide < 0 || args[hide] != "--tmpfs" ||
+		if hide < 0 || hide+1 >= len(args) || args[hide+1] != canonical(cache) ||
 			bind <= hide || bind+2 >= len(args) || args[bind+1] != canonical(image) || args[bind+2] != canonical(image) {
 			t.Fatalf("%s exposed the wrong cache directories: %v", isolation, args)
 		}
