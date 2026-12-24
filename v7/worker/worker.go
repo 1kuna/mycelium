@@ -284,6 +284,7 @@ func newWorker(cfg Config) (*worker, error) {
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
 		ramFalling:  make(chan struct{}, 1),
+		memoryWait:  contract.MemoryPeriod,
 		diskWake:    make(chan struct{}, 1),
 		repairWake:  make(chan struct{}, 1),
 		logWake:     make(chan struct{}, 1),
@@ -648,7 +649,7 @@ func (w *worker) nextMemory() (time.Duration, bool) {
 	defer w.mu.Unlock()
 	for _, a := range w.attempts {
 		if a.live() {
-			return min(contract.MemoryPeriod, w.memoryWait), true
+			return w.memoryWait, true
 		}
 	}
 	return 0, false
@@ -664,9 +665,8 @@ func (w *worker) watchFreeRAM(s contract.Sample) {
 		return
 	}
 	free, took := s.Pools[i].FreeBytes, s.At.Sub(w.ramAt)
-	w.memoryWait = contract.MemoryPeriod
 	if free < w.ramFree && took > 0 {
-		w.memoryWait = min(w.memoryWait, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
+		w.memoryWait = min(contract.MemoryPeriod, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
 	}
 	w.ramFree, w.ramAt = free, s.At
 	if w.memoryWait < contract.MemoryPeriod {
@@ -1538,6 +1538,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	recoverBuilds := !w.saved && w.prevSession != ""
 	probeGeneration, paired := w.probeGeneration, w.unpaired == 0
 	w.memoryProbes++
+	w.memoryWait = contract.MemoryPeriod // sooner only if this reading says so, not if it fails
 	if full {
 		w.hostProbes++
 	}

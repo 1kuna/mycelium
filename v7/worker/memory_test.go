@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -197,6 +199,12 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 	}
 }
 
+type failedMemory struct{ contract.Prober }
+
+func (failedMemory) Memory(context.Context, []contract.Process) (contract.Sample, error) {
+	return contract.Sample{}, errors.New("no reading")
+}
+
 // One core fills several GiB between two readings a period apart, and then the
 // kernel picks who goes.
 func TestMemoryReadSoonerWhileRAMGoesFast(t *testing.T) {
@@ -222,6 +230,14 @@ func TestMemoryReadSoonerWhileRAMGoesFast(t *testing.T) {
 		if wait, watching := h.w.nextMemory(); !watching || wait != c.want {
 			t.Fatalf("%d GiB free: next reading in %s, want %s (watching %t)", c.free, wait, c.want, watching)
 		}
+	}
+	h.w.mu.Lock()
+	h.w.memoryWait = 0
+	h.w.mu.Unlock()
+	h.w.cfg.Prober = failedMemory{h.prober}
+	h.w.observe(h.ctx, false)
+	if wait, _ := h.w.nextMemory(); wait != contract.MemoryPeriod {
+		t.Fatalf("after a failed reading the next comes in %s", wait)
 	}
 }
 
