@@ -750,8 +750,8 @@ Linux machines take such jobs over, but make no copies themselves yet.
   so little is left to fetch when it takes over.
 - Guests hide what only some processors have. Each machine also measures what its
   guests can do, and a copy goes only where the processor has all that its
-  program may have found. When no machine here has it, the job starts over and
-  its log says why.
+  program may have found, and where the files come from the same donor. When no
+  machine here has that, the job starts over and its log says why.
 - Copies are saves like any other. The queue takes them from the machine that has
   the job, keeps the newest, and keeps its files on two machines.
 - A worker always has a request waiting at the queue. When it doesn't come back
