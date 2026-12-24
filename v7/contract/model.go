@@ -539,6 +539,8 @@ type DiskUse struct {
 	Reads        uint64  `json:"reads,omitempty"`  // operations, where the kernel counts them
 	Writes       uint64  `json:"writes,omitempty"` // operations, where the kernel counts them
 	StallSeconds float64 `json:"stall_seconds,omitempty"`
+	// StoppedSeconds is the part of that in which nothing else of it ran.
+	StoppedSeconds float64 `json:"stopped_seconds,omitempty"`
 }
 
 func (d *DiskUse) Bytes() uint64 {
@@ -577,6 +579,7 @@ type AttemptReading struct {
 
 	Cores   float64            `json:"cores,omitempty"`   // cores it uses now, where a pause of seconds is not yet a change; 0 says so only beside Wants
 	Wants   *float64           `json:"wants,omitempty"`   // cores it would use now if it never waited for one; nil until the worker can tell
+	OnDisk  float64            `json:"on_disk,omitempty"` // share of its time now in which it does nothing but wait for a disk
 	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
 	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
 	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure

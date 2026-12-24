@@ -853,6 +853,7 @@ func groupDisk(path string) *contract.DiskUse {
 		return err == nil
 	})
 	use.StallSeconds = groupPressure(path, "io", "some").Seconds()
+	use.StoppedSeconds = groupPressure(path, "io", "full").Seconds()
 	return use
 }
 

@@ -208,7 +208,7 @@ type worker struct {
 	hostAt            time.Time // when the last host reading was taken
 	diskBytes         uint64    // moved by then
 	outside           outsideLog
-	back              backLog
+	back              recent
 	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
@@ -1725,7 +1725,11 @@ func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
-	w.back.rate(&s)
+	for i := range s.Pools {
+		if ram := &s.Pools[i]; ram.Name == "ram" {
+			ram.BackRate = w.back.rate(s.At, float64(ram.BackBytes))
+		}
+	}
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
@@ -1765,6 +1769,9 @@ func (w *worker) applyLocked(s contract.Sample) {
 				a.observeCores(s.At, r.CPUSeconds)
 				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
 					r.Cores, r.Wants = now.cores, &now.wants
+				}
+				if r.Disk != nil {
+					r.OnDisk = min(1, a.onDisk.rate(s.At, r.Disk.StoppedSeconds))
 				}
 			}
 			a.reading = r

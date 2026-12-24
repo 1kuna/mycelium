@@ -114,69 +114,51 @@ func (g coreSpan) during(from, to time.Time) float64 {
 	return g.cores * float64(end.Sub(start)) / float64(to.Sub(from))
 }
 
-// outsideUse is one reading of the core-seconds that went to neither a job, a
-// build nor the worker itself.
-type outsideUse struct {
-	from, to time.Time
-	spent    float64
+// recent tells how fast something that adds up grows now: over as long as a
+// job's own use of the cores is judged by. A shorter stretch is chance.
+type recent []recentMark
+
+type recentMark struct {
+	at  time.Time
+	sum float64
 }
 
-// outsideLog averages how many cores other programs keep busy, over as long as
-// a job's own use is judged by. A machine full of short commands has a few
-// cores idle for a moment again and again. Those are not there for a job.
+func (l *recent) rate(at time.Time, sum float64) float64 {
+	const span = contract.SilentPeriods * contract.IdlePeriod
+	if n := len(*l); n > 0 && at.Sub((*l)[n-1].at) >= span {
+		*l = nil // nothing was read for that long
+	}
+	if n := len(*l); n == 0 || at.After((*l)[n-1].at) {
+		*l = append(*l, recentMark{at, sum})
+	}
+	for len(*l) > 2 && at.Sub((*l)[1].at) >= span {
+		*l = (*l)[1:]
+	}
+	first, last := (*l)[0], (*l)[len(*l)-1]
+	if first == last {
+		return 0
+	}
+	return (last.sum - first.sum) / last.at.Sub(first.at).Seconds()
+}
+
+// outsideLog tells how many cores other programs keep busy. A machine full of
+// short commands has a few cores idle for a moment again and again. Those are
+// not there for a job.
 type outsideLog struct {
-	uses []outsideUse
-	own  float64 // what the worker itself had used at the last reading
+	recent
+	spent, own float64 // core-seconds of theirs, and of the worker itself, by to
+	to         time.Time
 }
 
 // now adds s, in whose stretch jobs used that many cores.
 func (l *outsideLog) now(s contract.Sample, cpus int, jobs float64) float64 {
-	if n := len(l.uses); !s.CPUFrom.IsZero() && (n == 0 || s.CPUTo.After(l.uses[n-1].to)) {
-		busy := float64(cpus) - s.FreeCPUs - jobs
-		spent := busy * s.CPUTo.Sub(s.CPUFrom).Seconds()
-		if n > 0 {
-			spent -= s.OwnCPUSeconds - l.own
+	if s.CPUTo.After(l.to) {
+		if !l.to.IsZero() {
+			l.spent += (float64(cpus)-s.FreeCPUs-jobs)*s.CPUTo.Sub(l.to).Seconds() - (s.OwnCPUSeconds - l.own)
 		}
-		l.uses, l.own = append(l.uses, outsideUse{s.CPUFrom, s.CPUTo, spent}), s.OwnCPUSeconds
+		l.to, l.own = s.CPUTo, s.OwnCPUSeconds
 	}
-	l.uses = slices.DeleteFunc(l.uses, func(u outsideUse) bool {
-		return s.At.Sub(u.to) >= contract.SilentPeriods*contract.IdlePeriod
-	})
-	spent, took := 0.0, 0.0
-	for _, u := range l.uses {
-		spent, took = spent+u.spent, took+u.to.Sub(u.from).Seconds()
-	}
-	if took == 0 {
-		return 0
-	}
-	return max(0, spent/took) // one reading can credit a job with what it used just before
-}
-
-type backMark struct {
-	at    time.Time
-	bytes uint64
-}
-
-// backLog tells how fast programs take back memory they had compressed or
-// swapped out, over as long.
-type backLog []backMark
-
-func (l *backLog) rate(s *contract.Sample) {
-	i := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
-	if i < 0 {
-		return
-	}
-	ram := &s.Pools[i]
-	if n := len(*l); n > 0 && ((*l)[n-1].bytes > ram.BackBytes || s.At.Sub((*l)[n-1].at) >= contract.SilentPeriods*contract.IdlePeriod) {
-		*l = nil // a restart, or nothing was read for that long
-	}
-	*l = append(*l, backMark{s.At, ram.BackBytes})
-	for len(*l) > 2 && s.At.Sub((*l)[1].at) >= contract.SilentPeriods*contract.IdlePeriod {
-		*l = (*l)[1:]
-	}
-	if took := s.At.Sub((*l)[0].at).Seconds(); took > 0 {
-		ram.BackRate = float64(ram.BackBytes-(*l)[0].bytes) / took
-	}
+	return max(0, l.rate(l.to, l.spent)) // one reading can credit a job with what it used just before
 }
 
 // jobCoresLocked is how many cores the jobs' commands used in s's stretch.

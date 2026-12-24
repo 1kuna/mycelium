@@ -307,7 +307,9 @@ on every machine.
 12. **Cores are used by whoever can use them, and come back at once.** A job
     counts for the cores it uses (MY-61), so quiet work makes room for more.
     So do the programs that are no job here, for what they used over the last
-    fifteen seconds, which is as long as a job's own use takes to settle. The
+    fifteen seconds, which is as long as a job's own use takes to settle. A job
+    that does nothing but wait for a disk keeps the cores it was given for that
+    time: they look idle, but more work would only make the disk slower. The
     jobs on a machine may then ask for more cores than it has. By rank, and
     within a rank GPU work first, then jobs that state their cores, then by age,
     each gets cores of its own while there are any. A job that states its cores

@@ -2372,6 +2372,37 @@ func TestOtherProgramsReduceWhatAComputerOffers(t *testing.T) {
 	}
 }
 
+// Work that waits for a slow disk leaves its cores idle, and more of it beside
+// that would only wait longer. Work someone waits on starts all the same.
+func TestWorkThatWaitsForTheDiskKeepsItsCores(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		onDisk float64
+		class  string
+		starts int
+	}{{0, "test", 1}, {0.8, "test", 0}, {0.8, "production", 1}} {
+		w := newWorld(box("a", 16, 64, "linux"))
+		for i := range 16 {
+			j := work(fmt.Sprintf("there%d", i), time.Hour, 1, 1, "linux")
+			j.v.Class, j.cores, j.n = "test", 0.2, 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "test", Cores: 1, Threads: 1,
+				Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+			w.submit(j)
+		}
+		next := work("next", time.Hour, 1, 1, "linux")
+		next.v.Class, next.v.Variants[0].FirstRunHost = c.class, gb
+		w.submit(next)
+		s := w.snapshot()
+		s.Machines[0].Sample.FreeCPUs = 12.8
+		for i := range s.Machines[0].Sample.Attempts {
+			s.Machines[0].Sample.Attempts[i].OnDisk = c.onDisk
+		}
+		if pl := New().Plan(s); len(pl.Starts) != c.starts {
+			t.Errorf("%s beside work that waits %.0f%% of its time for the disk: %d started, want %d: %+v", c.class, 100*c.onDisk, len(pl.Starts), c.starts, pl.Reasons["next"])
+		}
+	}
+}
+
 // A job whose machine went silent goes on beside work that uses every core,
 // ahead of what waits there, but not where work that outranks it uses them all.
 func TestACutOffJobSharesTheCores(t *testing.T) {

@@ -121,7 +121,11 @@ func (p *pass) lacks(r *route) string {
 	case r.slot && m.slots < 1:
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
-		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.rests(r.j)))
+		why := fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.rests(r.j)))
+		if m.stalled >= 1 {
+			why += fmt.Sprintf(", besides %.0f of work that waits for the disk", m.stalled)
+		}
+		return why
 	case p.keptFor(r) != "":
 		return "the room is kept for " + p.keptFor(r) + ", which needs more of it"
 	case r.whole:

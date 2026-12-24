@@ -21,6 +21,7 @@ type machine struct {
 	cards   []*card
 	cores   float64 // most it lends
 	left    float64 // of cores, what the programs outside Mycelium leave
+	stalled float64 // cores kept for work that waits for the disk
 	passing float64 // of idle, what they leave only for a moment
 	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
 	lent    float64 // of idle, what work there uses beyond its charge
@@ -223,6 +224,13 @@ func (p *pass) account(m *machine) {
 				h.wants = &wants
 			}
 		}
+		if settled && !a.Paused {
+			// While it waits for the disk its cores look idle. More work beside it
+			// would only make that wait longer, and it takes them again after.
+			waits := max(0, min(a.Cores-h.cores, rd.OnDisk*a.Cores))
+			h.cores += waits
+			m.stalled += waits
+		}
 		used += h.cores
 		m.holds = append(m.holds, h)
 		p.describe(m, h)
@@ -243,8 +251,9 @@ func (p *pass) account(m *machine) {
 	for _, c := range m.cards {
 		c.pool = m.pools[c.d.ID]
 	}
-	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
-	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
+	free := v.Sample.FreeCPUs - unread - m.stalled
+	m.idle = min(m.cores-used, free+lent)
+	m.lent = m.idle - min(m.cores-used, free)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
@@ -717,7 +726,7 @@ func (m *machine) below(tier int, g gone) float64 {
 // Work that someone waits on starts all the same.
 func (m *machine) gets(j *job, n float64, g gone) float64 {
 	if urgent(j) {
-		return n
+		return n + m.stalled
 	}
 	left := m.left
 	for _, h := range m.holds {
@@ -758,7 +767,7 @@ func (h *hold) claim() room.Claim {
 func (h *hold) asks() float64 {
 	switch {
 	case h.wants != nil:
-		return *h.wants
+		return max(*h.wants, h.cores)
 	case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
 		return max(h.cores, h.a.Cores)
 	}

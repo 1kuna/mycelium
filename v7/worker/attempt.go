@@ -87,6 +87,7 @@ type attempt struct {
 	waitedKept      time.Duration // and in all, as the next one will find it
 	cores           float64
 	coreLog         coreLog
+	onDisk          recent
 	coresAt, cpuAt  time.Time
 	cpu             float64
 	reading         contract.AttemptReading
