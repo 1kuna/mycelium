@@ -54,6 +54,7 @@ type HoldingsReply struct {
 	Period time.Duration `json:"period"`
 	Keep   []FileRef     `json:"keep,omitempty"`
 	Drop   []string      `json:"drop,omitempty"`
+	Gone   []string      `json:"gone,omitempty"`  // those of Drop that the queue deleted: nothing here will read them again
 	Check  []FileRef     `json:"check,omitempty"` // files a fetcher could not verify from this machine: hash them again
 }
 
