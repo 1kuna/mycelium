@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -162,7 +163,16 @@ func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, projec
 	}
 	counts := map[string]int{}
 	var problems []outcome
-	for _, j := range append(view.Jobs, view.Paused...) {
+	jobs := append(view.Jobs, view.Paused...)
+	reports := map[string]bool{} // a fan-out that names its refused pieces itself
+	for _, j := range jobs {
+		reports[j.ID] = j.State == contract.StateSucceeded || j.State == contract.StateFailed
+	}
+	for _, j := range jobs {
+		refused := j.State == contract.StateSucceeded && slices.ContainsFunc(j.RebuiltBy, func(r contract.RebuiltBy) bool { return r.Refused != "" })
+		if refused && (j.Parent == "" || !reports[j.Parent]) {
+			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "must not be used:", oneLine(j.Reason)), oneLine(j.Next))})
+		}
 		if j.Parent != "" {
 			continue // its fan-out reports it
 		}
@@ -363,6 +373,27 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome = fmt.Sprintf("%d succeeded. Verified %d %s.", len(succeeded), files, plural(files, "file"))
 		} else {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
+		}
+	}
+	for _, id := range f.Args() {
+		if note := sourceNote(author.JobSource(id)); note != "" {
+			fmt.Fprintln(s.err, id+" ran "+note)
+		}
+		if *outDir != "" || !author.JobReturns(id) {
+			continue
+		}
+		var note string
+		j, err := c.Job(ctx, id, "")
+		if err == nil {
+			var jobs []ran
+			if jobs, err = runs(ctx, c, j); err == nil {
+				note, err = bringBack(ctx, c, id, jobs, "", false)
+			}
+		}
+		if err != nil {
+			downloadErrors = append(downloadErrors, fmt.Sprintf("%s: its files are not here: %s", id, err))
+		} else if note != "" {
+			fmt.Fprintln(s.err, note)
 		}
 	}
 	switch {
@@ -614,6 +645,18 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			if info, err := os.Lstat(p); err == nil && !info.IsDir() {
 				return verified, failed("result_invalid", errors.New("result parent must be a directory"))
 			}
+		}
+		if path.Base(name) == author.WrittenFiles {
+			archive := dest + ".part"
+			if err := c.Get(ctx, files[name], archive); err != nil {
+				return verified, failed("", err)
+			}
+			names, _, err := author.Unpack(archive, filepath.Dir(dest))
+			if err = errors.Join(err, os.Remove(archive)); err != nil {
+				return verified, failed("", err)
+			}
+			verified += len(names)
+			continue
 		}
 		if err := c.Get(ctx, files[name], dest); err != nil {
 			return verified, failed("", err)

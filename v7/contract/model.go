@@ -105,6 +105,7 @@ type Inventory struct {
 	ToolsAsked   []string          `json:"tools_asked,omitempty"`   // names this worker has checked on PATH
 	ToolVersions map[string]string `json:"tool_versions,omitempty"` // opaque identities of the executables found
 	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
+	Features     []string          `json:"features,omitempty"`      // ExecutionLane.Features of its own lane
 	Containment  string            `json:"containment"`             // cgroup-v2 | none
 	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
 	StorageRole  string            `json:"storage_role,omitempty"`
@@ -120,9 +121,24 @@ type Inventory struct {
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
+	OOMD                string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
 
-	Forms []string `json:"forms,omitempty"` // derived forms this worker can run (Form.Kind)
+	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
+	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
 }
+
+// OOMDAdvice says what it means that systemd-oomd watches unit, and how an
+// administrator turns that off there, at once and for good.
+func OOMDAdvice(unit string) string {
+	if unit == "" {
+		return ""
+	}
+	return "systemd-oomd watches " + unit + ", so when memory runs short it can kill any job here, production too, before the worker acts. " +
+		"To turn that off: sudo systemctl set-property " + unit + " ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto"
+}
+
+// CacheNeedsPermission lets a Linux worker have file cache dropped.
+const CacheNeedsPermission = `let the worker drop file cache when a job needs the room: run sudo "$(command -v myce)" allow-cache there once`
 
 const NoRetainedData = "no-retained-data"
 
@@ -188,13 +204,32 @@ type ExecutionLane struct {
 	PlainCommands   bool              `json:"plain_commands,omitempty"`
 	// From is the machine whose tools and environments follow the job here.
 	From string `json:"from,omitempty"`
+	// Features are what programs in its guests find: what the processor can do,
+	// and whose files.
+	Features []string `json:"features,omitempty"`
+	// GuestRAM is what the system each job gets of its own takes beside the job.
+	GuestRAM uint64 `json:"guest_ram,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {
 	if len(i.Lanes) != 0 {
 		return i.Lanes
 	}
-	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox}}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox, Features: i.Features}}
+}
+
+// CantWake says why a job that was put away whole can't go on here, "" if it can.
+// needs is what the program may have found where it ran.
+func (l ExecutionLane) CantWake(needs []string) string {
+	if !slices.Contains(l.Sandbox, SandboxMoves) {
+		return "it was put away while it ran, and this machine can't wake such jobs"
+	}
+	for _, f := range needs {
+		if !slices.Contains(l.Features, f) {
+			return "it ran with " + f + ", which this machine lacks"
+		}
+	}
+	return ""
 }
 
 func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {
@@ -226,9 +261,19 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 		v.Environment == nil && v.Extension == "" && !v.Sidecars
 }
 
+// SandboxGuest marks a lane that runs each job in a guest of its own.
+const SandboxGuest = "guest"
+
+// SandboxMoves marks a lane whose guests can put a running job away whole, and
+// wake one that was put away elsewhere (NodeConfig.MovesJobs).
+const SandboxMoves = "moves"
+
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
 func (l ExecutionLane) SupportsReadOnlyCache() bool {
+	if l.From != "" {
+		return true // what a guest writes over its donor's files stays in the guest
+	}
 	switch l.Kind.OS {
 	case "darwin":
 		return slices.Contains(l.Sandbox, "seatbelt")
@@ -240,6 +285,9 @@ func (l ExecutionLane) SupportsReadOnlyCache() bool {
 }
 
 func (l ExecutionLane) Allows(v Variant) bool {
+	if l.From != "" && (v.Sidecars || v.Extension != "" || v.Isolation == "unsandboxed") {
+		return false // its guest has one command and is always a sandbox
+	}
 	return !l.PlainCommands || v.Extension == "" && v.Environment == nil && !v.Sidecars && v.Isolation != "unsandboxed"
 }
 
@@ -262,9 +310,16 @@ type Pool struct {
 	// Available RAM requiring reclaim on a unified CUDA host. Older
 	// samples omit this and retain their original admission behavior.
 	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
-	// The part of ReclaimableBytes that is the worker's own file cache. The
-	// worker frees what a shared CUDA launch needs of it before the launch.
+	// The part of ReclaimableBytes that is file cache the worker can have
+	// dropped, all at once, for a shared CUDA launch that needs it.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
+	// CacheAdvice is what a person can do so that it can.
+	CacheAdvice string `json:"cache_advice,omitempty"`
+	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
+	// server for the next job that needs one (UsesGPUServer). It keeps trying.
+	NoGPUServer bool `json:"no_gpu_server,omitempty"`
+	// NoGPUServerSince is when its tries began to fail.
+	NoGPUServerSince time.Time `json:"no_gpu_server_since,omitzero"`
 
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
@@ -349,13 +404,6 @@ func (p Pool) BlocksStart() bool {
 	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
 }
 
-// Stalled reports a memory stall on a machine that also measured how much RAM
-// is wholly free. The kernel stalls to free cache or join pages too, so the
-// stall alone is no shortage. Where nothing measured that, BlocksStart decides.
-func (p Pool) Stalled() bool {
-	return p.Name == "ram" && p.Pressure && p.ReclaimableBytes > 0 && !p.AtAdmissionReserve()
-}
-
 // Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.
 func (p Pool) Ceiling() uint64 {
 	most := p.CapacityBytes - min(p.CapacityBytes, p.AdmissionReserve())
@@ -435,6 +483,29 @@ type DiskVolume struct {
 	// free. LentBytes is the most it may ever hold here (#3372).
 	RoomBytes uint64 `json:"room_bytes"`
 	LentBytes uint64 `json:"lent_bytes"`
+	// OverBytes is what has to go before RoomBytes rises above zero.
+	OverBytes uint64 `json:"over_bytes,omitempty"`
+	// Idle is what evicting unused files would add to RoomBytes, as of the
+	// worker's last count. It is nil before the first.
+	Idle *IdleDisk `json:"idle,omitempty"`
+}
+
+// IdleDisk is larger for production, which may also take the files that other
+// waiting production reads.
+type IdleDisk struct {
+	ForProduction uint64 `json:"for_production"`
+	ForOthers     uint64 `json:"for_others"`
+}
+
+// Reach is the most room the volume can give work now, evictions included.
+func (v DiskVolume) Reach(production bool) uint64 {
+	switch {
+	case v.Idle == nil:
+		return math.MaxUint64
+	case production:
+		return AddBytes(v.RoomBytes, v.Idle.ForProduction)
+	}
+	return AddBytes(v.RoomBytes, v.Idle.ForOthers)
 }
 
 func (s Sample) HasVolumeLedger() bool {
@@ -489,9 +560,10 @@ type AttemptReading struct {
 	Footprint  map[string]uint64 `json:"footprint"`  // pool name -> bytes
 	HighWater  map[string]uint64 `json:"high_water"` // pool name -> bytes
 	CPUSeconds float64           `json:"cpu_seconds"`
-	Disk       *DiskUse          `json:"disk,omitempty"` // nil where the host has no per-tree counter
-	Incomplete bool              `json:"-"`              // the current reading failed; local to the sampler
-	Clean      bool              `json:"clean"`          // every counter read for the whole run so far
+	Disk       *DiskUse          `json:"disk,omitempty"`   // nil where the host has no per-tree counter
+	Waited     time.Duration     `json:"waited,omitempty"` // it stood still, ready to run, because other work had the processors
+	Incomplete bool              `json:"-"`                // the current reading failed; local to the sampler
+	Clean      bool              `json:"clean"`            // every counter read for the whole run so far
 
 	// Quiet is how long the running command has shown no sign of work: no
 	// disk or device activity, output, progress report or save, and under a
@@ -501,7 +573,8 @@ type AttemptReading struct {
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
-	Cores   float64            `json:"cores,omitempty"`   // cores used over the last interval
+	Cores   float64            `json:"cores,omitempty"`   // cores it uses now, where a pause of seconds is not yet a change; 0 says so only beside Wants
+	Wants   *float64           `json:"wants,omitempty"`   // cores it would use now if it never waited for one; nil until the worker can tell
 	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
 	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
 	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure
@@ -551,9 +624,10 @@ type Variant struct {
 // Observation records one ended attempt or one completed background build.
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {
-	BuildRecipe      string     `json:"build_recipe,omitempty"`
-	Comparison       Comparison `json:"comparison,omitzero"`
-	ReadyEnvironment bool       `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
+	BuildRecipe      string      `json:"build_recipe,omitempty"`
+	Form             *FormResult `json:"form,omitempty"` // a verdict on the variant's form
+	Comparison       Comparison  `json:"comparison,omitzero"`
+	ReadyEnvironment bool        `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -561,6 +635,7 @@ type Observation struct {
 	Job         string              `json:"job"` // a job's own attempts outrank its kind's
 	Work        WorkKey             `json:"work"`
 	MemoryWork  WorkKey             `json:"memory_work,omitempty"` // frozen execution and input recipe
+	Program     WorkKey             `json:"program,omitempty"`     // the kind of work, Spec.ProgramRecipe
 	Variant     string              `json:"variant"`               // VariantKey
 	Machine     string              `json:"machine"`
 	Platform    MachineKind         `json:"platform"`
@@ -569,6 +644,8 @@ type Observation struct {
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
 	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
+	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of GuestVersion couldn't run Program
+	Guest       int                 `json:"guest,omitempty"`
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
@@ -654,7 +731,7 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 	// Eviction alone only changes the cost of preparing it again.
 	if r := v.Environment; r != nil && r.ImageKey != "" {
 		key := r.Key
-		if i.IsolatedEnvironmentBuilds == "ready" {
+		if i.IsolatedEnvironmentBuilds == "ready" && !i.lent(v) {
 			key = r.ImageKey
 		} else if r.IsolatedImage() {
 			return "" // capability disappeared after delivery
@@ -810,8 +887,15 @@ func (v Variant) ForInventory(inv Inventory) Variant {
 	return v.forInventory(inv, false)
 }
 
+// lent reports that inv's machine runs v in a guest. Its environment then
+// comes from another machine, so what this one can build doesn't count.
+func (inv Inventory) lent(v Variant) bool {
+	l, ok := inv.Lane(v.Target)
+	return ok && l.From != ""
+}
+
 func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" {
+	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv, legacy)
@@ -823,7 +907,7 @@ func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 // ForPrewarmStage persists the estimate for this worker while leaving
 // recipe selection to delivery's fresh inventory check.
 func (v Variant) ForPrewarmStage(inv Inventory) Variant {
-	if !inv.SupportsTargetedStaging() {
+	if !inv.SupportsTargetedStaging() || inv.lent(v) {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv, false)
@@ -895,6 +979,9 @@ func (v Variant) PreparesBeforeGrant(ephemeral bool, m *MachineView) bool {
 	if !m.Inventory.RetainsData(0) {
 		return false
 	}
+	if lane, ok := m.Inventory.Lane(v.Target); ok && lane.From != "" {
+		return false // its donor prepares it, and this machine's own ready keys say nothing about it
+	}
 	return v.UsesIsolatedImages() || v.UsesWheelImages() ||
 		v.SharedGPUEnvironment() && (!ephemeral || v.RetainsPublicEnvironment(m))
 }
@@ -948,28 +1035,33 @@ type Estimate struct {
 	Comparisons Comparisons `json:"comparisons,omitempty"`
 	// Resolve uses the displaced trial to key a repeat. A fresh PATH
 	// answer during a first trial must not create a second submission.
-	Superseded   Comparisons   `json:"-"`
-	DeviceTiming DeviceTiming  `json:"device_timing,omitzero"`
-	Sharing      Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
-	MissingBytes uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
-	Duration     time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
-	Spread       time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
-	Setup        time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
-	Success      float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
-	Samples      float64       `json:"samples"`                 // effective sample count
-	PeakHost     uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
-	HostSource   MemorySource  `json:"-"`
-	CardSource   MemorySource  `json:"-"`
-	HostPast     uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
-	CardPast     uint64        `json:"-"`         // the same for its GPU
-	DeclaredHost bool          `json:"-"`         // changing the declared size would change PeakHost
-	PeakCard     uint64        `json:"peak_card"` // total balanced device need on discrete cards
-	Cores        float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
-	SaveTime     time.Duration `json:"save_time"` // measured save; Unknown with none
-	FetchRate    float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
+	Superseded         Comparisons   `json:"-"`
+	DeviceTiming       DeviceTiming  `json:"device_timing,omitzero"`
+	Sharing            Sharing       `json:"sharing,omitzero"`        // this kind of GPU, whatever ran on it
+	MissingBytes       uint64        `json:"missing_bytes,omitempty"` // known input transfer, used to break a timing tie
+	Duration           time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
+	Spread             time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
+	Setup              time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
+	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
+	Samples            float64       `json:"samples"`                 // effective sample count
+	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
+	HostSource         MemorySource  `json:"-"`
+	CardSource         MemorySource  `json:"-"`
+	KindHost, KindCard uint64        `json:"-"`         // the most its kind of work has needed in this form; 0 = not seen
+	HostPast           uint64        `json:"-"`         // with MemoryDoubled: it ran out of memory at this much, so it needs more
+	KindPast           uint64        `json:"-"`         // one of its kind ran out of memory here at this much, and KindHost is double it
+	CardPast           uint64        `json:"-"`         // the same for its GPU
+	DeclaredHost       bool          `json:"-"`         // changing the declared size would change PeakHost
+	PeakCard           uint64        `json:"peak_card"` // total balanced device need on discrete cards
+	Cores              float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
+	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
+	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	Shown   bool   `json:"shown,omitempty"`   // a Form.Check form matched a known-good result for this work
-	Refused string `json:"refused,omitempty"` // why this form can never run this work here
+	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
+	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
+	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
+	Checking bool      `json:"-"`                   // a try of this form has yet to be judged
+	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1000,6 +1092,7 @@ func (e Estimate) T(wait time.Duration) time.Duration {
 type EstimateInput struct {
 	Job                       string
 	Work, MemoryWork          WorkKey
+	Program                   WorkKey // the kind of work; empty: Work
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
 	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
@@ -1024,7 +1117,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -1033,7 +1126,14 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 		d = &SetupDisk{} // only snapshots without a byte declaration
 	}
 	// The paged manifest contributes one download, not its writable copy.
-	input.MissingBytes = AddBytes(d.RestoreBytes, d.UnkeyedCache-d.modelBytes)
+	restore := d.RestoreBytes
+	for key, size := range d.Restore {
+		if !j.Ephemeral && cached[key] {
+			restore -= min(restore, size)
+			input.CachedBytes = AddBytes(input.CachedBytes, size)
+		}
+	}
+	input.MissingBytes = AddBytes(restore, d.UnkeyedCache-d.modelBytes)
 	var hit, miss bool
 	for _, key := range j.Inputs {
 		warm := !j.Ephemeral && cached[key]
@@ -1066,6 +1166,14 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 // The job's own attempts outrank its work's.
 type Estimator interface {
 	Estimate(input EstimateInput, variant Variant, machine MachineView) Estimate
+	// Met reports whether this job, or one whose work or recipe is the same,
+	// ever ran in this form. The rest of its kind are estimated alike.
+	Met(input EstimateInput, variant Variant, machine MachineView) bool
+	// Refused is why a rebuilt form was found wrong, "" if it was not.
+	Refused(RebuiltBy) string
+	// Unsuited is why a guest couldn't run this program, "" if none has tried
+	// or it could.
+	Unsuited(program WorkKey) string
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -1076,7 +1184,7 @@ type Opening struct {
 	GroupLimit int `json:",omitempty"` // immutable fan-out limit on the selected piece
 	PeakCard   uint64
 	CardSource MemorySource
-	Since      time.Time
+	Since      time.Time // when it began on this machine
 	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
 	Generation uint64
 	Machine    string
@@ -1091,6 +1199,8 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
+	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1123,9 +1233,12 @@ type MachineView struct {
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
-	Reserve      uint64       // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM  bool         // an immediate stop needs a newer memory reading
-	Unsized      []UnsizedRun `json:"-"` // the last jobs of unknown size that ended here
+	DiskLeaving  uint64               `json:",omitempty"` // what attempts whose processes are gone still have on disk, and will give back
+	FilesStay    int                  `json:",omitempty"` // how many of them have files that their worker can't delete
+	Reserve      uint64               // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM  bool                 // an immediate stop needs a newer memory reading
+	Unsized      []UnsizedRun         `json:"-"` // the last jobs of unknown size that ended here
+	SetUp        map[string]time.Time `json:"-"` // environment recipe -> when a command last began in one set up here for it
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
@@ -1160,6 +1273,7 @@ type RunningAttempt struct {
 	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only
 	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
 	Launching          bool              // the worker has not reported a command start
+	Prepare            bool              `json:",omitempty"` // its environment was not ready when it was granted
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
 	ExitedAt           time.Time         `json:",omitzero"`  // when it reported that; its result is accepted a moment later
 	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
@@ -1205,6 +1319,8 @@ type LaunchFailure struct {
 	Unsupported bool `json:"unsupported,omitempty"`
 	// Cache marks a launch that lacked RAM only because file cache held it.
 	Cache bool `json:"cache,omitempty"`
+	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
+	Setup bool `json:"setup,omitempty"`
 }
 
 // Holds reports whether a machine still shows the evidence the launch failed against.
@@ -1221,9 +1337,25 @@ func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
 		last.Failures = 0
 	}
 	f.Failures = last.Failures + 1
-	until := now.Add(min(EnvironmentRetryDelay<<min(f.Failures-1, 10), maxLaunchRetryDelay))
+	until := now.Add(f.pause())
 	f.Until = &until
 }
+
+func (f LaunchFailure) pause() time.Duration {
+	return min(EnvironmentRetryDelay<<min(max(f.Failures-1, 0), 10), maxLaunchRetryDelay)
+}
+
+// FailedAt is when the launch failed.
+func (f LaunchFailure) FailedAt() time.Time {
+	if f.Until == nil {
+		return time.Time{}
+	}
+	return f.Until.Add(-f.pause())
+}
+
+// SetupDisproves is how long a command that began can still speak against an
+// earlier failure: none before it is Recent after that.
+const SetupDisproves = 2 * maxLaunchRetryDelay
 
 // Recent reports whether another failure would follow this one in a row.
 func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {
@@ -1233,6 +1365,7 @@ func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Tim
 type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
+	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
 	ResidentStage bool
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
@@ -1253,7 +1386,8 @@ type JobView struct {
 	Priority      string
 	Work          WorkKey
 	MemoryWork    WorkKey
-	RAMLimit      uint64 `json:"-"` // the opted-in cap, usable only on an enforcing route
+	Program       WorkKey // Spec.ProgramRecipe
+	RAMLimit      uint64  `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
 	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
@@ -1271,9 +1405,13 @@ type JobView struct {
 	CheckIdentity string
 	Resumable     bool
 	Preemptible   bool
-	WallTime      time.Duration     // declared execution upper bound; 0 = unbounded
-	ResumeTargets []ExecutionTarget // where its newest save may resume (resume_compatibility); nil: anywhere
-	YieldTo       string            `json:"-"` // job this attempt yielded to, until the next grant
+	WallTime      time.Duration                // declared execution upper bound; 0 = unbounded
+	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere
+	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
+	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
+	Needs         []string                     `json:",omitempty"` // and only where a lane has these Features
+	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
+	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator
 	Reason        *Reason               // set by core for paused / needs_you; planner keeps it
@@ -1292,7 +1430,20 @@ type JobView struct {
 
 	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 
+	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
+
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
+}
+
+// Resumes reports whether v could go on from its save on machines of kind k.
+func (j *JobView) Resumes(v *Variant, k MachineKind) bool {
+	targets := j.ResumeTargets
+	if len(j.FormSaves) > 0 && v.Form != nil {
+		if own, ok := j.FormSaves[VariantKeyOn(*v, k)]; ok {
+			targets = own
+		}
+	}
+	return targets == nil || slices.ContainsFunc(targets, func(t ExecutionTarget) bool { return t.On(k) == v.Target.On(k) })
 }
 
 // PinnedOff reports a placement field that keeps the job off this slot.
@@ -1302,7 +1453,8 @@ func (j *JobView) PinnedOff(machine, slot string) bool {
 }
 
 type SetupDisk struct {
-	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
+	RestoreBytes uint64            `json:"-"` // checkpoint download, unless the cache has some of it
+	Restore      map[string]uint64 `json:"-"` // its files by cache key
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
 	modelBytes   uint64            // aggregate part of UnkeyedCache without per-snapshot sizes
 	UnkeyedCache uint64
@@ -1421,6 +1573,12 @@ func (r *EnvironmentRecipe) BuildDisk(staging map[string]uint64) uint64 {
 	return r.StagingEstimate
 }
 
+// Writes is what an attempt's own command may put on disk beside its inputs and
+// environment. Its worker holds that much until the command ends.
+func (d DiskNeeds) Writes(v Variant) uint64 {
+	return AddBytes(max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes), AddBytes(d.OutputBytes, d.CheckpointBytes))
+}
+
 // DiskDemand includes the cold build and staging peak on hosts that own
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
@@ -1432,10 +1590,8 @@ func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool)
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
-	need := max(v.MinScratch, d.MinScratchBytes, d.ScratchBytes)
+	need := d.Writes(v)
 	add := func(n uint64) { need += min(n, math.MaxUint64-need) }
-	add(d.OutputBytes)
-	add(d.CheckpointBytes)
 	if launching {
 		add(d.InputBytes)
 		target := v.isolatedBuildTarget(m.Inventory, legacy)
@@ -1658,9 +1814,13 @@ type Plan struct {
 	Ranked     []string                     // job IDs in rank order (status and tests read it)
 	VolumeNeed map[string]map[string]uint64 `json:",omitempty"` // worker -> volume -> headroom needed
 	DiskNeed   map[string]uint64            // worker -> scratch room wanted in the storage reservation
-	Tools      []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
-	Prefetch   map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
-	Yields     map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
+
+	// ProductionNeed is the same for waiting production, which alone may take
+	// the files that production reads. It leaves out the writes already held there.
+	ProductionNeed map[string]map[string]uint64 `json:",omitempty"`
+	Tools          []string                     `json:",omitempty"` // every needs.tools name of live jobs; each check-in asks the worker about them
+	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
+	Yields         map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
 	PrewarmTargets map[string]ExecutionTarget `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build        `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
@@ -1673,6 +1833,9 @@ type Plan struct {
 	// Trials run an unproven form on capacity nothing else wants. Each is
 	// checked against the job's normal result and never delivered.
 	Trials []Start `json:",omitempty"`
+	// Quiet are the machines no waiting job could use. A rebuild that began
+	// for a trial may finish there after its job has ended.
+	Quiet []string `json:",omitempty"`
 
 	// Failed is a crash of the planner. The queue sets it on the last plan
 	// that worked, with nothing in it left to do, and keeps going.
@@ -1701,13 +1864,14 @@ func NoRecordedBuilds() RecordedBuilds {
 // does not grow with their number.
 type Build struct {
 	Recipe *EnvironmentRecipe
-	Jobs   []string `json:",omitempty"` // in rank order
+	Jobs   []string   `json:",omitempty"` // in rank order
+	Form   *FormBuild `json:",omitempty"` // it is rebuilt for this form, and its failure is charged to no job
 
 	Lead       string   // highest-ranked waiting job; openings ranked ahead of it constrain the builder
 	Replaces   string   `json:",omitempty"` // lower-priority build this one needs the room of
 	Logs       bool     `json:",omitempty"` // a waiting job keeps logs
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
-	DiskWeight int      `json:",omitempty"` // the lead job's Linux I/O share
+	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
 }
 
@@ -1740,7 +1904,7 @@ func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Var
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)
 			}
 		}
-		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: DiskWeight(j.Class, j.Priority), Stage: stage}
+		b = &Build{Recipe: r, Lead: j.ID, DiskWeight: Share(j.Class, j.Priority), Stage: stage}
 		if j.Spare {
 			b.DiskWeight = 1
 		}
@@ -1820,6 +1984,7 @@ const (
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
 	StopPause    StopCause = "pause" // myce pause --yield
+	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
 	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 
@@ -1862,6 +2027,12 @@ type Planner interface {
 	Plan(s Snapshot) Plan
 }
 
+// Rebuilder is a planner that tries programs rebuilt for another GPU. Under
+// any other, a job has only the variants its author wrote.
+type Rebuilder interface {
+	Rebuilds()
+}
+
 // Deliverer is a planner that also rechecks its own grants.
 type Deliverer interface {
 	Delivery(now time.Time, policy Policy, m MachineView, jobs []JobView) Delivery
@@ -1871,6 +2042,12 @@ type Deliverer interface {
 // would meet, without placing them.
 type Previewer interface {
 	PreviewReplicas(s Snapshot, count int) []ReplicaQuote
+}
+
+// IdleReleaser is a planner that can say which idle engines should make way
+// for a waiting job, and names none once current is false.
+type IdleReleaser interface {
+	IdleRelease(s Snapshot, idle []IdleEngine, current func() bool) IdleRelease
 }
 
 // Delivery tests planned starts and builds, in grant order, against the
@@ -1904,4 +2081,45 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// WantDisk asks a worker to make room on a volume for waiting work. A request
+// that nothing there can meet now never hides one that can be met. When none
+// can, the smallest keeps the worker's count of its idle files current.
+func (p *Plan) WantDisk(machine string, v DiskVolume, need uint64, production bool) {
+	p.DiskNeed[machine] = max(p.DiskNeed[machine], need)
+	to, reach := &p.VolumeNeed, v.Reach(production)
+	if production {
+		to = &p.ProductionNeed
+		for _, write := range v.Writes {
+			need -= min(need, write.Remaining)
+			reach -= min(reach, write.Remaining)
+		}
+	}
+	if *to == nil {
+		*to = map[string]map[string]uint64{}
+	}
+	if (*to)[machine] == nil {
+		(*to)[machine] = map[string]uint64{}
+	}
+	asked := (*to)[machine]
+	if last, ok := asked[v.ID]; ok {
+		if need > reach || last > reach {
+			need = min(need, last)
+		} else {
+			need = max(need, last)
+		}
+	}
+	asked[v.ID] = need
+}
+
+// Short says why work that adds bytes can't start on v even once every
+// idle file there is gone, or "" when it can.
+func (v DiskVolume) Short(bytes uint64, production bool) string {
+	reach := v.Reach(production)
+	if bytes <= reach {
+		return ""
+	}
+	gib := func(n uint64) float64 { return float64(n) / (1 << 30) }
+	return fmt.Sprintf("needs %.1f GiB of disk, but this machine can free only %.1f GiB now", gib(bytes), gib(reach))
 }

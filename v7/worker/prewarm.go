@@ -22,7 +22,7 @@ type preparation struct {
 	key          string
 	id           string
 	logs         bool
-	diskWeight   int
+	share        int
 	started      time.Time
 	ramAt        time.Time // evidence paired with the installer memory limit
 	admittedRAM  uint64
@@ -193,7 +193,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
-	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, diskWeight: reply.PrepareDiskWeight,
+	p := &preparation{key: r.Key, id: reply.PrepareID, logs: reply.PrepareLogs, share: reply.PrepareDiskWeight,
 		phase: "setup", started: w.clock.Now(), ramAt: w.sample.At, admittedRAM: ram, disk: w.sample.BuildDiskReading(), boundedDisk: r.IsolatedImage(),
 		ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	// A repeated offer can hit the cache before the next disk sample.
@@ -219,7 +219,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 		return ""
 	}
 	act, err := w.cfg.Envs.Prepare(ctx, contract.EnvRequest{Recipe: recipe, BackgroundRAM: ram, OOMScoreAdj: 1000,
-		DiskWeight: p.diskWeight, BuildReceipt: receipt,
+		Share: p.share, BuildReceipt: receipt,
 		PrepareStep: func(spec *contract.ProcessSpec) func() {
 			spec.Observe = func(tree contract.Process) {
 				w.mu.Lock()
@@ -314,6 +314,8 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			w.requestSample()
 		case failure.LaunchFaultCode() != "":
 			report.Cause, report.RetryAt = failure, nil
+		case !buildFailed && files.KeptRoom(err):
+			report.Detail = "the disk's room is kept for waiting production work"
 		case !buildFailed && headroom != nil && headroom.Code == contract.CauseDiskHeadroom:
 			reading := p.disk
 			reading.Room = files.ReservationRoom(err, reading.Room)
@@ -562,7 +564,7 @@ func (w *worker) buildsGiveWay(s contract.Sample) bool {
 func (w *worker) firstToYield(match func(*preparation) bool) *preparation {
 	var first *preparation
 	for _, p := range w.preparations {
-		if p.ctx.Err() == nil && match(p) && (first == nil || cmp.Or(cmp.Compare(first.diskWeight, p.diskWeight), p.started.Compare(first.started), cmp.Compare(p.key, first.key)) > 0) {
+		if p.ctx.Err() == nil && match(p) && (first == nil || cmp.Or(cmp.Compare(first.share, p.share), p.started.Compare(first.started), cmp.Compare(p.key, first.key)) > 0) {
 			first = p
 		}
 	}

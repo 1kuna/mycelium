@@ -16,12 +16,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/follow"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/runtime"
 )
@@ -780,77 +782,178 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	}
 }
 
-// cacheRunner gives back file cache as the kernel does: up to yields bytes,
-// with an error once there is no more.
-type cacheRunner struct {
-	*fakeRunner
-	prober *fakeProber
-	yields uint64
-	asked  []uint64
+// dropProber drops file cache as the machine does: all it can at once, which
+// may be less than it offered.
+type dropProber struct {
+	*fakeProber
+	keeps uint64
+	err   error
+	drops atomic.Int32
 }
 
-func (r *cacheRunner) FreeCache(_ context.Context, n uint64) error {
-	r.asked = append(r.asked, n)
-	got := min(n, r.yields)
-	r.yields -= got
-	r.prober.set(func(s *contract.Sample) {
-		s.Pools = slices.Clone(s.Pools)
-		s.Pools[0].ReclaimableBytes -= got
-		s.Pools[0].ReleasableBytes -= got
-		s.Pools[0].Pressure = true // a stall while freeing must not hold the launch it is for
-	})
-	if got < n {
-		return errors.New("resource temporarily unavailable")
+func (p *dropProber) DropCache(context.Context) error {
+	p.drops.Add(1)
+	if p.err != nil {
+		return p.err
 	}
-	return nil
+	p.set(func(s *contract.Sample) {
+		s.Pools = slices.Clone(s.Pools)
+		s.Pools[0].ReclaimableBytes -= s.Pools[0].ReleasableBytes - p.keeps
+		s.Pools[0].ReleasableBytes = 0
+	})
+	return p.err
 }
 
-func TestSharedCUDALaunchFreesOwnCache(t *testing.T) {
+func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 	const gib = uint64(1) << 30
 	for _, tt := range []struct {
-		name               string
-		own, yields, asked uint64
-		detail             string // of the refusal; "" starts
-		offered            uint64 // own cache still offered afterwards
+		name         string
+		cache, keeps uint64
+		waiting      []uint64 // launches, by the RAM they need
+		drops        int32
+		detail       string // of each refusal; "" starts
+		err          error  // of the drop
+		says         string // the refusal
 	}{
-		{"enough", 40, 40, 37, "", 3},
-		{"the kernel keeps some", 40, 10, 37, contract.DetailCacheNotFreed, 30},
-		{"too little to matter", 30, 30, 0, contract.ErrLaunchRAM.Cause.DetailCode, 30},
+		{"fits only after a drop", 40, 0, []uint64{46}, 1, "", nil, ""},
+		{"fits already", 40, 0, []uint64{9}, 0, "", nil, ""},
+		{"would not fit anyway", 30, 0, []uint64{46}, 0, contract.ErrLaunchRAM.Cause.DetailCode, nil, ""},
+		{"three wait", 40, 0, []uint64{16, 15, 15}, 1, "", nil, ""},
+		{"the drop gives less", 40, 30, []uint64{46}, 1, contract.DetailCacheNotFreed, nil, "after the worker dropped file cache"},
+		{"the drop fails", 40, 0, []uint64{46}, 1, contract.DetailCacheNotFreed, errors.New("no helper"), "the worker could not drop file cache"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			runner := &cacheRunner{fakeRunner: h.runner, prober: h.prober, yields: tt.yields * gib}
-			h.w.cfg.Runner = runner
+			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib, err: tt.err}
+			h.w.cfg.Prober = &follow.Mover{Prober: prober} // as on a machine whose jobs can move
 			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
-			h.prober.set(func(s *contract.Sample) {
-				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * gib, FreeBytes: 72 * gib, ReserveBytes: 4 * gib,
-					ReclaimableBytes: 59 * gib, ReleasableBytes: tt.own * gib}}
-			})
-			h.w.observe(h.ctx, false)
-			add := func(ref contract.AttemptRef, gb uint64) *attempt {
+			fill := func() {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * gib, FreeBytes: 72 * gib, ReserveBytes: 4 * gib,
+						ReclaimableBytes: 59 * gib, ReleasableBytes: tt.cache * gib}}
+				})
+				h.w.observe(h.ctx, false)
+			}
+			fill()
+			add := func(job string, gb uint64) *attempt {
+				ref := contract.AttemptRef{Job: job, Attempt: 1}
 				d := start(ref)
 				d.Launch.Expected["ram"], d.Launch.Devices = gb*gib, []string{"cuda:0"}
 				a := &attempt{ref: ref, launch: *d.Launch, launchCtx: h.ctx}
 				h.w.attempts[ref] = a
+				t.Cleanup(func() { delete(h.w.attempts, ref) })
 				return a
 			}
-			a := add(ref1, 46)
-			h.w.freeRoom(h.ctx, a)
-			if len(runner.asked) != 0 {
-				t.Fatal("freed cache for a launch that shares its card with nobody")
+			var waiting []*attempt
+			for i, gb := range tt.waiting {
+				waiting = append(waiting, add(fmt.Sprint("waits", i), gb))
 			}
-			peer := add(contract.AttemptRef{Job: "peer", Attempt: 1}, 0)
-			defer func() { delete(h.w.attempts, a.ref); delete(h.w.attempts, peer.ref) }()
-			h.w.freeRoom(h.ctx, a)
-			if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail {
-				t.Fatalf("launch: %v, want refusal %q", err, tt.detail)
+			if len(waiting) == 1 {
+				h.w.freeRoom(h.ctx, waiting[0])
+				if prober.drops.Load() != 0 {
+					t.Fatal("dropped cache for a launch that shares its card with nobody")
+				}
 			}
-			if tt.asked == 0 && len(runner.asked) != 0 || tt.asked != 0 && !slices.Equal(runner.asked, []uint64{tt.asked * gib}) {
-				t.Fatalf("asked for %v, want %d GiB once", runner.asked, tt.asked)
+			add("peer", 0)
+			var launches sync.WaitGroup
+			for _, a := range waiting {
+				launches.Go(func() { h.w.freeRoom(h.ctx, a) })
 			}
-			h.w.observe(h.ctx, false)
-			if got := h.w.sample.Pools[0].ReleasableBytes; got != tt.offered*gib {
-				t.Fatalf("offers %d GiB afterwards, want %d", got/gib, tt.offered)
+			launches.Wait()
+			for _, a := range waiting {
+				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
+					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
+				}
+			}
+			if n := prober.drops.Load(); n != tt.drops {
+				t.Errorf("%d drops, want %d", n, tt.drops)
+			}
+			if tt.drops == 0 {
+				return
+			}
+			// Another program reads its files again and fills that room.
+			for _, a := range waiting {
+				delete(h.w.attempts, a.ref)
+			}
+			prober.keeps, prober.err = 0, nil
+			fill()
+			next := add("next", 46)
+			h.w.freeRoom(h.ctx, next)
+			if n := prober.drops.Load(); n != tt.drops {
+				t.Error("a launch planned before the last drop caused another")
+			}
+			next.launch.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+			more := int32(1)
+			if tt.detail != "" { // drops don't help now, and the planner is told
+				more = 0
+				if n := h.w.sample.Pools[0].ReleasableBytes; n != 0 {
+					t.Errorf("the planner is still offered %d bytes of cache", n)
+				}
+			}
+			h.w.freeRoom(h.ctx, next)
+			if n := prober.drops.Load(); n != tt.drops+more {
+				t.Errorf("%d drops once a new plan came, want %d", n, tt.drops+more)
+			}
+			if more == 0 {
+				h.w.noDropsUntil = h.w.clock.Now()
+				fill()
+				if h.w.freeRoom(h.ctx, next); prober.drops.Load() != tt.drops+1 {
+					t.Error("no drop once the wait was over")
+				}
+			}
+		})
+	}
+}
+
+// serverRunner keeps no GPU server ready.
+type serverRunner struct{ *fakeRunner }
+
+func (serverRunner) KeepGPUServer(context.Context, func()) {}
+
+func (serverRunner) GPUServerMissing() time.Time { return time.Unix(1, 0) }
+
+func (r serverRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.GPUServer {
+		return nil, contract.ErrNoGPUServer
+	}
+	return r.fakeRunner.Start(ctx, s)
+}
+
+// Only small GPU work needs a server. Without one it goes back to the queue
+// untried, with a reading that says why.
+func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		devices     []string
+		whole       bool
+		starts      bool
+	}{
+		{"small GPU job", "batch", []string{"cuda:0"}, false, false},
+		{"whole GPU", "batch", []string{"cuda:0"}, true, true},
+		{"model server", "interactive", []string{"cuda:0"}, false, true},
+		{"no GPU", "batch", nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makeHarness(t)
+			inv, _ := h.prober.Inventory(t.Context())
+			inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			h.prober.inv = &inv
+			cfg := h.config()
+			cfg.Runner = serverRunner{h.runner}
+			h.bootWith(cfg)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Class, l.Devices, l.WholeDevices = tc.class, tc.devices, tc.whole
+			})}})
+			h.cycle()
+			if tc.starts {
+				h.until(h.phase(ref1, contract.PhaseRunning), true)
+				return
+			}
+			h.until(h.phase(ref1, contract.PhaseRefused), true)
+			h.cycle()
+			report, _ := h.report(ref1)
+			if !report.Cause.ReservationSuperseded() || report.Cause.Reason != contract.NoGPUServerDetail || !h.w.sample.Pools[0].NoGPUServer {
+				t.Fatalf("handed back as %+v, with pools %+v", report.Cause, h.w.sample.Pools)
 			}
 		})
 	}

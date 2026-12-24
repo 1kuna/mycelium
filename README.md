@@ -81,7 +81,7 @@ with one computer that stays on, in the folder where you built `myce`:
 ./myce install queue
 ./myce install worker
 ./myce status
-./myce run -- echo hello
+./myce run --portable=false -- echo hello
 ```
 
 The first two commands install the queue and a worker as background services
@@ -168,3 +168,11 @@ lists supported scope and deferred work.
 
 [`examples/`](examples) has callers, scenarios and a starter extension, and
 [`env/`](env) has environment recipes.
+
+## License
+
+Mycelium is available under the [MIT License](LICENSE).
+Three build files are the exception: `deploy/guest-freezer-track.c`,
+`deploy/guest-freezer.sh` and `deploy/guest-kernel.patch` change CRIU and Linux and
+are under [GPL-2.0](deploy/GPL-2.0.txt). They aren't linked into Mycelium.
+See [their source and build steps](deploy/README.md#gpl-files).

@@ -128,11 +128,15 @@ func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(stage, stepFile), b, 0600)
-	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1)}
+	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1), stuck: true}
 	reopened := newCacheWithClock(cache.root, nil, run, contract.SystemClock{})
 	if reopened.RecoverBuilds(t.Context()); reopened.public.buildStage(req.Recipe.Key) == stage {
 		t.Fatal("a new build would use a folder that is still being cleared")
 	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("the folder went before its installer exited: %v", err)
+	}
+	run.orphan.end(contract.Exit{Code: 137, Signaled: true})
 	for deadline := time.Now().Add(10 * time.Second); reopened.public.buildStage(req.Recipe.Key) != stage && time.Now().Before(deadline); {
 		time.Sleep(time.Millisecond)
 	}
@@ -737,6 +741,51 @@ type overlayViewRunner struct {
 func (r overlayViewRunner) PrepareOverlay(_ context.Context, view *contract.EnvironmentOverlay, _, isolation string) error {
 	return r.probe(*view, isolation)
 }
+
+// A guest's Python has to be the one the lending machine's own jobs get.
+func TestALentEnvironmentIsTheOneTheMachineUses(t *testing.T) {
+	req := uvRecipe(t)
+	req.Isolation, req.Lent = "sandboxed", true
+	cache := newCacheWithClock(t.TempDir(), nil, overlayViewRunner{}, contract.SystemClock{})
+	key := publicRecipeKey(req.Recipe)
+	image := cache.public.envDir(key)
+	stamp, err := json.Marshal(marker{Key: key, Public: true, WheelRecordsChecked: true, Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
+	act, err := cache.Prepare(t.Context(), req)
+	if err != nil || act.Dir != image || act.Key != key {
+		t.Fatalf("lent %+v, %v; the machine's own jobs use %s", act, err, image)
+	}
+	cache.Release(act.Key)
+
+	// Where the machine builds its images apart, its jobs use that one instead.
+	req.Recipe = sourceLockFixture(t, "registry")
+	req.Recipe.Key, req.Recipe.ImageKey, req.CacheOnly = RecipeKey(req.Recipe), isolatedImageKey(req.Recipe, "fixture"), true
+	cache.run = apartRunner{}
+	cache.project = newCacheAt(ProjectWheelCache(cache.root), nil, cache.run, cache.clock)
+	cache.buildsIsolated.Store(true)
+	home, err := cache.isolatedImageCache(req.Recipe.SelectImage())
+	if err != nil {
+		t.Fatal(err)
+	}
+	key = req.Recipe.ImageKey
+	image = home.envDir(key)
+	stamp, err = json.Marshal(marker{Key: key, IsolatedBuild: true, WheelRecordsChecked: true, Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
+	if act, err = cache.Prepare(t.Context(), req); err != nil || act.Dir != image || act.Key != key {
+		t.Fatalf("lent %+v, %v; the machine's own jobs use %s", act, err, image)
+	}
+	cache.Release(act.Key)
+}
+
+type apartRunner struct{ overlayViewRunner }
+
+func (apartRunner) IsolatesBuilds() bool { return true }
 
 func TestWarmPublicViewSelection(t *testing.T) {
 	mountErr := errors.New("mount environment overlay: invalid argument")

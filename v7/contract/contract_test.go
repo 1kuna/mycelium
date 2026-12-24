@@ -9,23 +9,23 @@ import (
 	"time"
 )
 
-func TestDiskWeightFollowsClassAndPriority(t *testing.T) {
+func TestShareFollowsClassAndPriority(t *testing.T) {
 	for _, class := range JobClasses() {
-		low := DiskWeight(class, "low")
-		normal := DiskWeight(class, "normal")
-		urgent := DiskWeight(class, "urgent")
-		if low < 1 || low >= normal || normal >= urgent || urgent >= 1000 || DiskWeight(class, "") != normal {
-			t.Errorf("%s disk weights (low, normal, urgent) = %d, %d, %d", class, low, normal, urgent)
+		low := Share(class, "low")
+		normal := Share(class, "normal")
+		urgent := Share(class, "urgent")
+		if low < 1 || low >= normal || normal >= urgent || urgent >= 1000 || Share(class, "") != normal {
+			t.Errorf("%s shares (low, normal, urgent) = %d, %d, %d", class, low, normal, urgent)
 		}
 		switch class {
 		case "production":
-			if low < 100 || low <= DiskWeight("interactive", "urgent") {
-				t.Errorf("low production weight %d lost its disk share", low)
+			if low < 100 || low <= Share("interactive", "urgent") {
+				t.Errorf("low production's share is %d", low)
 			}
 		case "interactive":
 		default:
-			if urgent >= DiskWeight("interactive", "low") {
-				t.Errorf("urgent %s weight %d overtook interactive", class, urgent)
+			if urgent >= Share("interactive", "low") {
+				t.Errorf("urgent %s, at %d, overtook interactive", class, urgent)
 			}
 		}
 	}
@@ -119,5 +119,19 @@ func TestEstimateT(t *testing.T) {
 	}
 	if (Estimate{Duration: Unknown, Success: 1}).T(0) != Unknown {
 		t.Fatal("unknown duration must give unknown T")
+	}
+}
+
+// What a Mac builds for its own jobs is no use to one in a Linux guest, whose
+// environment another machine lends.
+func TestAGuestsEnvironmentIsNotBuiltByItsHost(t *testing.T) {
+	mac := MachineKind{OS: "darwin", Arch: "arm64", Platforms: []string{"cpu"}}
+	linux := MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu"}}
+	inv := Inventory{Kind: mac, IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, Lanes: []ExecutionLane{{Kind: mac}, {Kind: linux, From: "lender"}}}
+	for os, want := range map[string]string{"darwin": "image", "linux": "plain"} {
+		v := Variant{Target: ExecutionTarget{OS: os, Arch: "arm64", Platform: "cpu"}, Environment: &EnvironmentRecipe{Key: "plain", ImageKey: "image"}}
+		if got := v.ForInventory(inv).Environment.Key; got != want {
+			t.Errorf("%s: %s environment, want the %s one", os, got, want)
+		}
 	}
 }

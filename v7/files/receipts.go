@@ -73,7 +73,14 @@ func SampleWrites(sweep contract.Sweeper, volumes []contract.DiskVolume) []contr
 				continue
 			}
 			v.FreeBytes, v.TotalBytes = free, total
-			v.RoomBytes, v.LentBytes, _ = s.roomLocked(dev, free, total)
+			v.RoomBytes, v.LentBytes, v.OverBytes = s.roomLocked(dev, free, total)
+			if s.counted {
+				idle := func(files idleFiles) uint64 {
+					reach := s.reachLocked(dev, free, total, files)
+					return reach - min(reach, v.RoomBytes)
+				}
+				v.Idle = &contract.IdleDisk{ForProduction: idle(s.idle), ForOthers: idle(s.spare)}
+			}
 			v.WritesUnpaired = false
 			for hold := range s.reserved[dev] {
 				v.Writes = append(v.Writes, hold.receipt)

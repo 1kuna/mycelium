@@ -81,6 +81,8 @@ type server struct {
 	dest  destinations
 	prog  progress
 
+	bodies bodies
+
 	probes sync.Map // waiting resolve calls: chan struct{} -> machine -> unchecked tools
 }
 

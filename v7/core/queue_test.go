@@ -886,6 +886,38 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 	}
 }
 
+// A running job is served by its new priority at the worker's next check-in,
+// and again if that worker restarts and falls back to what it was started with.
+func TestRunningJobGetsItsNewPriority(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := spec("train")
+	s.Preemptible = true
+	j := e.submit(s)
+	r := e.start("m1", "s1")
+	ordered := func(ranked, want string) {
+		t.Helper()
+		report := running(r)
+		report.Priority = ranked
+		got := ""
+		if d := find(e.checkin("m1", "s1", report), contract.ActRank); d != nil {
+			got = d.Priority
+		}
+		if got != want {
+			t.Fatalf("a job ranked as %q was ordered to rank as %q, want %q", ranked, got, want)
+		}
+	}
+	ordered("normal", "")
+	if _, err := e.q.Reprioritize(e.ctx, j.ID, contract.PriorityRequest{Project: s.Project, Priority: "low"}); err != nil {
+		t.Fatal(err)
+	}
+	ordered("normal", "low")
+	ordered("low", "")
+	ordered("", "") // a worker that can't change it
+	e.reopen()
+	ordered("normal", "low")
+}
+
 func TestYieldPausesAfterExactRelease(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -2772,7 +2804,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 				if r.PrepareKey != "locked-recipe" || reports[host].State == contract.EnvironmentFailed || !r.PrepareLogs {
 					t.Fatalf("unexpected preparation on %s: %+v", host, r)
 				}
-				if want := contract.DiskWeight("production", "normal"); r.PrepareDiskWeight != want {
+				if want := contract.Share("production", "normal"); r.PrepareDiskWeight != want {
 					t.Fatalf("preparing production on %s at disk weight %d, want %d", host, r.PrepareDiskWeight, want)
 				}
 				return host, r.PrepareID

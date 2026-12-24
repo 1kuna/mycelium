@@ -33,6 +33,8 @@ import (
 	"mycelium/v7/internal/testhost"
 )
 
+var serviceRole func() // a Linux worker under systemd
+
 // The test binary doubles as the attempt supervisor and launcher (RunChild),
 // as a sidecar HTTP server, and as a worker process that starts an attempt
 // and exits (the restart test).
@@ -65,6 +67,8 @@ func TestMain(m *testing.M) {
 			os.Exit(3)
 		}
 		http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	case "service":
+		serviceRole()
 	case "worker":
 		var s contract.ProcessSpec
 		json.Unmarshal([]byte(os.Getenv("RUNTIME_TEST_SPEC")), &s)
@@ -451,21 +455,51 @@ exit 4`)
 
 type thawProbe struct {
 	group
-	background bool
+	gaveWay bool
 }
 
 func (p *thawProbe) thaw(background bool) error {
-	p.background = background
+	p.gaveWay = background
 	return nil
 }
 
+func (p *thawProbe) background(on bool, _ float64) error { return p.thaw(on) }
+
 // Adopted processes also use the launch plan saved by the first worker.
+// A job in the background was credited all the time it ran, and one that keeps
+// starting short commands far more than the kernel saw anything of it wait. So
+// a job that hangs never reached its time limit.
+func TestOnlyTimeWithoutAProcessorIsCredited(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		use  usage
+		want time.Duration
+	}{
+		{"it runs most of the time", usage{cpu: 3.72, runnable: 4.01}, 290 * time.Millisecond},
+		{"four threads that take turns with others", usage{cpu: 8, runnable: 16}, 2 * time.Second},
+		{"estimated from commands that ended", usage{cpu: 1, runnable: 3.5, pressed: 450 * time.Millisecond}, 450 * time.Millisecond},
+		{"four that share the one core they may use", usage{cpu: 4, runnable: 16, cores: 1}, 0},
+	} {
+		p, now := &process{}, time.Now()
+		p.wait(usage{}, now)
+		if p.wait(tc.use, now.Add(4*time.Second)); (p.waited - tc.want).Abs() > 20*time.Millisecond {
+			t.Errorf("%s: credited %v, want %v", tc.name, p.waited, tc.want)
+		}
+	}
+}
+
 func TestSharedHostThawPolicy(t *testing.T) {
 	for _, initial := range []bool{true, false} {
-		g := &thawProbe{background: !initial}
+		g := &thawProbe{gaveWay: !initial}
 		p := &process{g: g, plan: &plan{Background: initial}}
-		if err := p.Thaw(false); err != nil || g.background != initial {
-			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.background, err)
+		if err := p.Thaw(false); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(true, 0); err != nil || !g.gaveWay {
+			t.Fatalf("initial background=%v, gave way=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(false, 0); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, back to %v: %v", initial, g.gaveWay, err)
 		}
 	}
 }
@@ -1263,7 +1297,28 @@ func TestSidecarSlowReadinessResponse(t *testing.T) {
 	}))
 	defer server.Close()
 	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
+	if _, cause := awaitReady(m, noWait, nil, nil, nil); cause != "" {
+		t.Fatal(cause)
+	}
+}
+
+func noWait() time.Duration { return 0 }
+
+// A sidecar that outranked work kept from a processor gets its time all the
+// same; one that had the processors does not.
+func TestSidecarReadinessLeavesOutWaitingForAProcessor(t *testing.T) {
+	began := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if time.Since(began) < 400*time.Millisecond {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 100 * time.Millisecond}
+	if detail, _ := awaitReady(m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
+		t.Fatalf("not ready in time, but got %q", detail)
+	}
+	if _, cause := awaitReady(m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
 		t.Fatal(cause)
 	}
 }
@@ -1279,7 +1334,7 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
 		result <- cause
 	}()
 	<-started

@@ -45,10 +45,19 @@ read (Metal, and CUDA through WSL). `quiet_seconds` in job status still says
 how long a measured command has been silent. A hung job that keeps printing or
 computing isn't detected; put a time limit in the command if you know one.
 
+Jobs that outrank others get the processors first. Time in which other work
+kept a job from a processor isn't silence and doesn't count toward its
+`wall_time`. Job status gives it as `waited_seconds`. Once it exceeds the same
+bound as silence does, the job is reported like a stalled one, but there is
+nothing wrong with it: it goes on as the others finish.
+
 ### Find the outcome later
 
 `myce status --project PROJECT [--since DURATION]` prints one line of counts
 for the project's retained jobs, then what failed or stalled and what to do.
+It also lists finished jobs that `must not be used`: they ran rebuilt for another
+GPU maker, and a later check found that form wrong. Run them again as it says,
+then whatever used their results. In JSON, `rebuilt_by[].refused` says why.
 
 If a guest lane fails to answer a PATH check, the worker retries automatically.
 Check the guest service from the worker account if the failure persists.
@@ -94,7 +103,7 @@ observed by the planner.
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
 | `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
-| `disk_headroom` | operator | A worker could not allocate disk space. The worker retries when a fresh reading shows more room. |
+| `disk_headroom` | operator | A worker could not allocate disk space, or the job needs more than it can free now; the detail gives both sizes. The job starts when a fresh reading shows room. |
 | `retrying` | mycelium | Requeued after an attempt ended, or a machine could not start the job, including a failed package build. Mycelium tries that machine again after a minute, then waits twice as long each time in a row it fails, up to 32 minutes. A launch that works or a restarted worker clears the delay. Other eligible machines can take the job sooner. |
 | `launch_failure` | operator | This machine can't install the job's packages, or its environment build needs repair. `hold.next` names the fix. An eligible peer can take the job. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
@@ -167,7 +176,8 @@ what happened in words.
 Production comes first, then interactive services, then all other classes.
 Within each group, `urgent` precedes `normal` and `low` across projects.
 Use `myce priority JOB_ID --project PROJECT --priority LEVEL` for a live job.
-Its pieces inherit the change. Submission retries recover the original job.
+Its pieces inherit the change, and a running one gets its new share of the
+processors within seconds. Submission retries recover the original job.
 
 Free capacity is used first. Low work must support tested saves (`resumable`)
 or permit restarting from scratch (`--preemptible`). It yields immediately
@@ -263,7 +273,8 @@ the loss in its history. A command failure still ends the job.
     `cause`, and `readings` (the pool sample behind the stop).
 
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
-in `advanced.disk`.
+in `advanced.disk`. The machine keeps the declared disk for the job until its
+command ends.
 
 ## Failed jobs
 

@@ -429,8 +429,16 @@ func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
 			return err
 		}
 	}
+	save := paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}
+	if save.Owner != 0 && j.Checkpoint.Whole() {
+		if err := dropFile(s.tx, j.Checkpoint.Marker, s.f.Clock); err != nil {
+			return err
+		}
+		s.DropSave, s.Dropped = save.Owner, 0
+		save.Owner = 0
+	}
 	for _, key := range [...]paged.Key{
-		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
+		save,
 		{Space: paged.Output, Owner: j.outputOwner()},
 		{Space: paged.Dependency, Owner: j.DependencyRef},
 	} {
@@ -448,6 +456,21 @@ func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
 	s.KeptAfter = key
 	s.ResumePhase, s.Phase = s.Phase, jobRenew
 	return nil
+}
+
+// dropSaved lets go of one file of a finished job's save.
+func (s *jobStep) dropSaved() error {
+	files, err := readFileRange(s.v, paged.Key{Space: paged.Checkpoint, Owner: s.DropSave})
+	if err != nil {
+		return err
+	}
+	all := refs(files)
+	if s.Dropped == uint64(len(all)) {
+		s.DropSave = 0
+		return nil
+	}
+	s.Dropped++
+	return dropFile(s.tx, all[s.Dropped-1], s.f.Clock)
 }
 
 func (s *jobStep) renewKept() error {

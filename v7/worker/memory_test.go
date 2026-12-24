@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -193,6 +195,48 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
 			}
 		})
+	}
+}
+
+type failedMemory struct{ contract.Prober }
+
+func (failedMemory) Memory(context.Context, []contract.Process) (contract.Sample, error) {
+	return contract.Sample{}, errors.New("no reading")
+}
+
+// One core fills several GiB between two readings a period apart, and then the
+// kernel picks who goes.
+func TestMemoryReadSoonerWhileRAMGoesFast(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	for _, c := range []struct {
+		free uint64 // GiB, a period after the last
+		want time.Duration
+	}{
+		{40, contract.MemoryPeriod},
+		{36, contract.MemoryPeriod}, // enough for nine more such readings
+		{12, contract.MemoryPeriod / 4},
+		{12, contract.MemoryPeriod},
+		{20, contract.MemoryPeriod},
+	} {
+		h.clock.Advance(contract.MemoryPeriod)
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: c.free * memoryGiB}}
+		})
+		h.w.observe(h.ctx, false)
+		if wait, watching := h.w.nextMemory(); !watching || wait != c.want {
+			t.Fatalf("%d GiB free: next reading in %s, want %s (watching %t)", c.free, wait, c.want, watching)
+		}
+	}
+	h.w.mu.Lock()
+	h.w.memoryWait = 0
+	h.w.mu.Unlock()
+	h.w.cfg.Prober = failedMemory{h.prober}
+	h.w.observe(h.ctx, false)
+	if wait, _ := h.w.nextMemory(); wait != contract.MemoryPeriod {
+		t.Fatalf("after a failed reading the next comes in %s", wait)
 	}
 }
 

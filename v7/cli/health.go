@@ -205,6 +205,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 				}
 				fmt.Fprintln(&text)
 			}
+			if m.OOMD != "" {
+				fmt.Fprintf(&text, "  %s\n  This line goes when the worker next starts.\n", contract.OOMDAdvice(m.OOMD))
+			}
 			for rows := m.IdleBy; len(rows) > 0; {
 				slot, hours, n := rows[0].Slot, 0.0, 0
 				var why []string

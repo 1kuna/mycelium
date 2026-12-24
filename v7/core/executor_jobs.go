@@ -103,6 +103,7 @@ type jobProgress struct {
 	Renewals           uint64
 	RenewJob           int64
 	Flushed            uint64
+	DropSave, Dropped  uint64 // a save nobody wants again, and how many of its files are let go
 }
 
 type jobStep struct {
@@ -188,6 +189,9 @@ func (s *jobStep) reply(result any) error {
 }
 
 func (s *jobStep) advance() error {
+	if s.DropSave != 0 {
+		return s.dropSaved()
+	}
 	switch s.Phase {
 	case jobStart:
 		return s.start()

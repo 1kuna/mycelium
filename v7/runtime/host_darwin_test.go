@@ -1428,3 +1428,128 @@ func TestSharedHostThaw(t *testing.T) {
 		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
 	}
 }
+
+// A process forked while its job was in the background keeps that for good if
+// the change back misses it. This job forks all the time.
+func TestNoProcessStaysInTheBackground(t *testing.T) {
+	s := spec(t, `while :; do for i in 1 2 3 4; do (sleep 0.02; sleep 0.02) & done; wait; done`)
+	p := start(t, New(Config{}), s).(*process)
+	for i := range 20 {
+		background := i%2 == 0
+		if err := p.Thaw(background); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(10 * time.Millisecond)
+		pids, err := p.g.members()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range pids {
+			if is, err := inBackground(pid); err == nil && is != background {
+				t.Fatalf("change %d: process %d in the background: %t, want %t", i, pid, is, background)
+			}
+		}
+	}
+}
+
+// Four processes in the background got less done than one outside it while
+// three fast cores had nothing to do. Those that fit stay there, the same ones
+// from one time to the next.
+func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
+	s := spec(t, `for i in 1 2 3 4; do (while :; do :; done) & done; wait`)
+	p := start(t, New(Config{}), s).(*process)
+	outside := func(on bool, keep float64) (busy []int) {
+		t.Helper()
+		if err := p.Background(on, keep); err != nil {
+			t.Fatal(err)
+		}
+		pids, err := p.g.members()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range pids {
+			is, err := inBackground(pid)
+			if u, _ := procUsage(pid); err == nil && !is && u.cpu > 0.2 {
+				busy = append(busy, pid)
+			}
+		}
+		slices.Sort(busy)
+		return busy
+	}
+	for range 2 {
+		if _, err := p.Reading(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	p.Reading()
+	first := outside(true, 3)
+	time.Sleep(1100 * time.Millisecond)
+	p.Reading()
+	if again := outside(true, 3); len(first) != 3 || !slices.Equal(first, again) {
+		t.Fatalf("outside the background: %v, then %v, want the same three", first, again)
+	}
+	if n := outside(true, 0); len(n) != 0 {
+		t.Fatalf("still outside: %v", n)
+	}
+	if n := outside(false, 0); len(n) != 4 {
+		t.Fatalf("back: %v, want all four", n)
+	}
+}
+
+// A process that stayed and kept starting others made every change fail: there
+// was always a new one outside the background. The worker tried again at each
+// reading, and held the job's lock for a third of the time.
+func TestAProcessThatStaysMayStartOthers(t *testing.T) {
+	s := spec(t, `while :; do n=0; while [ $n -lt 300 ]; do n=$((n+1)); done; sleep 0.02 & done`)
+	p := start(t, New(Config{}), s).(*process)
+	for range 3 {
+		if _, err := p.Reading(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	p.Reading()
+	if err := p.Background(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	if stay := p.g.(*sessionGroup).split.stay; len(stay) != 1 {
+		t.Fatalf("%d processes stay, want the one that starts the others", len(stay))
+	}
+}
+
+// A job may put a process in the background itself (taskpolicy -b), and nobody
+// else can take that back: the worker once tried for ever, holding the lock
+// that stopping the job needs. A process the job has paused stays paused.
+func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
+	s := spec(t, `taskpolicy -b sleep 33.71 & sleep 33.72 & kill -STOP $!; wait`)
+	p := start(t, New(Config{}), s).(*process)
+	stopped := func() (n int) {
+		pids, _ := p.g.members()
+		for _, pid := range pids {
+			if info, err := shortInfo(pid); err == nil && info.Status == 4 { // SSTOP
+				n++
+			}
+		}
+		return n
+	}
+	for end := time.Now().Add(10 * time.Second); stopped() == 0 && time.Now().Before(end); {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(300 * time.Millisecond) // taskpolicy has to become the sleep
+	for _, background := range []bool{true, false} {
+		done := make(chan error, 1)
+		go func() { done <- p.Background(background, 0) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("background %v: still at it after 10 s", background)
+		}
+		if n := stopped(); n != 1 {
+			t.Fatalf("background %v: %d processes paused, want the job's own one", background, n)
+		}
+	}
+}

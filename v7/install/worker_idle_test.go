@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"mycelium/v7/runtime"
@@ -21,6 +22,8 @@ func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 	}{
 		{name: "live worker", services: "myce-worker.service loaded active running Mycelium worker", busy: true},
 		{name: "remaining delegated tree", group: "app.slice/myce-worker.service", populated: "1", busy: true},
+		{name: "job in the jobs unit", group: "app.slice/myce-worker-jobs.service/attempt-a-1", populated: "1", busy: true},
+		{name: "jobs unit with only its holder", group: "app.slice/myce-worker-jobs.service/holder", populated: "1"},
 		{name: "remaining legacy tree", group: "myce.slice/myce-jobs.slice/myce-attempt-test.scope", populated: "1", busy: true},
 		{name: "previous custom cgroup", group: "old-cgroup", priorSlice: "/user-manager/old-cgroup", populated: "1", busy: true},
 		{name: "manual worker", manual: true, busy: true},
@@ -152,4 +155,18 @@ func sharedBinaryPS(l Layout, supervisor bool, args []string) []byte {
 		out += "102 " + l.Binary() + "\n"
 	}
 	return []byte(out)
+}
+
+func TestUncoveredLimits(t *testing.T) {
+	const unset = "MemoryMax=infinity\nTasksMax=4000\n"
+	for _, tc := range []struct{ name, worker, jobs, want string }{
+		{"both units covered by service.d", "MemoryMax=8\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have their own", "MemoryMax=1\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have something else", "MemoryMax=1\nTasksMax=4000\n", unset + "Nice=1\n", "MemoryMax"},
+		{"one of two devices", unset + "IOReadBandwidthMax=/dev/a 10\nIOReadBandwidthMax=/dev/b infinity\n", unset, "IOReadBandwidthMax"},
+	} {
+		if got := strings.Join(uncoveredLimits(tc.worker+"\n"+tc.jobs+"\n"+unset), ","); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }

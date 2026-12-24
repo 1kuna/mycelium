@@ -334,10 +334,9 @@ Every engine has the same idle window, two hours by default. Set it with
 finishes. At expiry the gateway rechecks demand and starts releasing an
 unused engine. The worker still needs time to unload it. An open turn
 keeps the whole engine resident through prefill and the end of streaming.
-Higher-ranked work that can run nowhere
-else can reclaim an idle engine sooner, but only once its last turn is at
-least ten minutes old, or its measured reload time if longer: an agent
-between turns is still using it. The next ordinary chat can reload it.
+A waiting job can get an idle engine's room sooner, but only once its last
+turn is at least ten minutes old, or its measured reload time if longer: an
+agent between turns is still using it. The next ordinary chat can reload it.
 
 ### Configure a caller once
 
@@ -473,8 +472,10 @@ For voluntary reclaim, send `only_if_idle: true` on the drain. HTTP 409
 `capacity_changing` means another load or drain needs to settle first.
 
 You don't need to drain an engine to make room for a job. Submit the job
-and let the queue decide. When a waiting job needs an idle engine's memory,
-the gateway releases that engine and other engines keep serving. The
+and let the queue decide. The gateway releases an idle engine when a waiting
+job would start without it and would otherwise wait longer than the engine
+takes to load again. Other engines keep serving. The job's reason names the
+card it expects first, and an engine that would make room sooner. The
 qualified gateway also pauses new loads on that card, or on that host if the
 job needs host memory too, until the job starts or leaves the queue.
 

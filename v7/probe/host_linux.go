@@ -56,8 +56,14 @@ func hostMemory() (contract.Pool, error) {
 	}
 	// MemAvailable includes cache the CUDA allocator may not be able
 	// to reclaim. Keep both readings from the same /proc snapshot.
-	return contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
-		ReclaimableBytes: avail - min(avail, m["MemFree"])}, nil
+	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
+		ReclaimableBytes: avail - min(avail, m["MemFree"])}
+	if mayDrop() {
+		pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(cleanCache(m), time.Now()))
+	} else {
+		pool.CacheAdvice = contract.CacheNeedsPermission
+	}
+	return pool, nil
 }
 
 func readCPU() (uint64, uint64, error) {
@@ -121,6 +127,24 @@ func containment(slice string) string {
 		return "cgroup-v2"
 	}
 	return "none"
+}
+
+// OOMD names the systemd unit around this user's services that systemd-oomd
+// watches, or "". Under memory pressure it kills whichever group below that
+// unit reclaims most, whatever the worker and the kernel's scores say. Some
+// distributions turn it on for every user.
+func OOMD(ctx context.Context) string {
+	if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "systemd-oomd").Run() != nil {
+		return ""
+	}
+	uid := strconv.Itoa(os.Getuid())
+	for _, unit := range []string{"user@" + uid + ".service", "user-" + uid + ".slice", "user.slice", "-.slice"} {
+		out, _ := exec.CommandContext(ctx, "systemctl", "show", "--value", "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMSwap", "--", unit).Output()
+		if slices.Contains(strings.Fields(string(out)), "kill") {
+			return unit
+		}
+	}
+	return ""
 }
 
 // allowSleep: Linux gives no sleep announcement to hold.

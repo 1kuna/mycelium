@@ -41,7 +41,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate", "attach", "detach":
+	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate", "attach", "detach", "allow-cache":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -60,13 +60,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release|allow-cache")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "detach": detachCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "detach": detachCmd, "allow-cache": allowCacheCmd,
 	}
 	commands["attach"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return attachCmd(ctx, args, stdin, out, errOut)
@@ -212,6 +212,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			f.Float64Var(&n.SliceCores, "slice-cores", n.SliceCores, "interactive host: the CPU cores it lends")
 			f.StringVar(&n.Slice, "cgroup-slice", n.Slice, "Linux: the worker's delegated cgroup v2 slice")
 			f.BoolVar(&n.Personal, "personal", n.Personal, "the owner's own machine (detected from a laptop chassis)")
+			f.BoolVar(&n.LinuxGuests, "linux-guests", n.LinuxGuests, "Mac: run ARM Linux jobs in guests; ARM Linux: lend this machine's tools and environments to them")
+			f.BoolVar(&n.MovesJobs, "moves-jobs", n.MovesJobs, "ARM Linux or Mac: start ordinary jobs so that they can move to another machine while they run, and carry on ones that did")
+			f.BoolVar(&n.CopiesJobs, "copies-jobs", n.CopiesJobs, "Mac that moves jobs: also save copies of them while they run, so that losing this machine costs little")
 			list(&n.ReadRoots, "native-read-root", "folder native jobs may read (repeat)")
 			list(&n.ExecRoots, "native-exec-root", "folder native jobs may read and execute (repeat)")
 		}
@@ -335,6 +338,10 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	if l.Root == "" {
 		stayOn(ctx, stderr)
+		if role == "worker" {
+			adviseOOMD(ctx, stderr)
+			adviseCache(ctx, stderr)
+		}
 	}
 	_, err = fmt.Fprint(stdout, s.Describe())
 	return err
@@ -713,6 +720,9 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := l.end(ctx); err != nil {
 		return err
 	}
+	if *role == "worker" && *root == "" {
+		forgetCache(ctx, stderr)
+	}
 	if cfg.Attached {
 		// The worker has stopped, so its credential has no more use.
 		if err := l.takeBack(ctx); err != nil {
@@ -749,6 +759,10 @@ func (l Layout) end(ctx context.Context) error {
 	for started := time.Now(); ; {
 		err := s.checkWorkerIdle(ctx)
 		if !errors.Is(err, errWorkerBusy) {
+			if err == nil && l.OS == "linux" && l.Root == "" {
+				// It isn't loaded when this worker never ran.
+				_ = Service(ctx, "systemctl", "--user", "stop", contract.JobsUnit(filepath.Base(l.Unit())))
+			}
 			return err
 		}
 		if time.Since(started) > 4*goodbye { // twice what the worker allows itself to say goodbye and end its jobs

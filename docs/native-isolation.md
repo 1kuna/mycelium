@@ -67,6 +67,25 @@ or remove the worker account's access to the runtime socket. The worker caches
 the namespace probe for its service lifetime, so restart it after a launcher
 or namespace policy change.
 
+### Shared memory
+
+Files in `/dev/shm` are RAM. On Linux each job has its own, which its command
+and sidecars share. It counts towards the job's memory and ends with the job's
+last process. A plain job's is as large as the machine's, and a sandboxed job's
+is half the RAM. So a job finds nothing there
+from an earlier one, and can't share files there with another job or with
+programs on the machine. Pass files between jobs as outputs and inputs, and
+keep what a resumed job needs in its checkpoint.
+
+Plain jobs use the machine's `/dev/shm` instead where they can't have their own.
+What they leave there holds memory until someone deletes it. That is so
+
+- without bubblewrap, for Landlock has no private folders (`myce attach` says so)
+- where `/dev/shm` is larger than half the RAM and bubblewrap is older than 0.7
+- where the worker keeps its own folders under `/dev/shm`
+
+The worker finds out at each launch. It never costs a machine its sandbox.
+
 ### Platform details
 
 - **Linux namespaces:** private user, mount, PID, IPC and network namespaces
@@ -113,6 +132,32 @@ or namespace policy change.
 
 `myce host clear-isolation HOST` clears a host's isolation hold after you
 repair the job-specific path or grant it named.
+
+### Jobs in a guest
+
+A Mac runs Linux jobs in a small guest, and so does any machine that
+[moves jobs](operations.md#move-jobs-while-they-run). The isolation mode stays as
+the job set it. What the job needs beyond its guest is noticed, and the job
+starts over on a real machine ([how](operations.md#run-linux-jobs-on-macs)).
+These things aren't noticed, so a result could differ:
+
+- Facts that differ between any two machines. Example: a job prints the memory
+  size, the kernel version, a network card's name or a reading below `/sys`.
+  Another is the processor: number libraries pick their code by it, so the last
+  digits of a calculation can differ, as between any two kinds of machine. A
+  simulation that builds on those digits can then end differently.
+- A user that a system service made up for itself while it runs (systemd's
+  `DynamicUser`). Example: `id earlyoom` says there is no such user.
+- One process looked up by its number. Example: `cat /proc/1234/status` for
+  another program's number says there is no such file. Listing all programs, or
+  signalling one, is noticed.
+- A file made and removed again outside the job's folders. Example: a job makes
+  `/tmp/lock` for a moment to keep another job out. The other job doesn't see it.
+- A change to the machine's own files after the job read them, when that machine
+  is gone by the time the job ends. While it is there, Mycelium checks.
+
+A job that listens on `127.0.0.1` for another job on the same machine waits in
+vain, since that job is in a guest of its own. Give the two one job, or use files.
 
 ## Launch failures
 

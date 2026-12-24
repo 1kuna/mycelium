@@ -772,7 +772,7 @@ else:
                 self.assertNotIn(directory, json.dumps(outcome.job["spec"]))
                 again = client.run_command(args, mode="qualify", key="example", wait=False, **options)
                 self.assertEqual(again["job_id"], outcome.job["id"])
-                cli_run = subprocess.run([str(cli), "run", "--verified", "--key", "example",
+                cli_run = subprocess.run([str(cli), "run", "--portable", "--verified", "--key", "example",
                                           "--priority", "low", "--preemptible",
                                           "--needs", "{platform: cpu, cpu_cores: 1}", "--input", "number=../number",
                                           "--reference", "result=../expected", "--", *args],

@@ -30,6 +30,8 @@ type FileManifest map[string]FileRef
 type FileCheckpoint struct {
 	Generation int64        `json:"generation"`
 	Files      FileManifest `json:"files"`
+	Needs      []string     `json:"needs,omitempty"` // of a whole program: ExecutionLane.CantWake
+	Shown      int64        `json:"shown,omitempty"` // bytes of output the queue has from the attempt that saved it, and any since
 }
 
 // JobState values are the r6.77 states. Terminal: succeeded, failed, cancelled.
@@ -117,6 +119,7 @@ type Job struct {
 	Beside          *Load            `json:"beside,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
+	RebuiltBy       []RebuiltBy      `json:"rebuilt_by,omitempty"` // the rebuilt forms its result came through; none for one made only by programs run as written
 	FilesExpired    bool             `json:"files_expired,omitempty"`
 	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
 	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
@@ -147,13 +150,18 @@ type Job struct {
 	// QuietSeconds is how long the running command has shown no sign of
 	// work. Alone it proves nothing: Stall is the judgment.
 	QuietSeconds float64 `json:"quiet_seconds,omitempty"`
+	// WaitedSeconds is how much of its run the command was ready to go on
+	// while other work had the processors. Its wall_time leaves this out.
+	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
 }
 
 // Stall is evidence that a running job has stopped working: it has been
-// silent for far longer than finished runs of the same job took in full. The
-// job keeps running, and the evidence clears if it works again.
+// silent for far longer than finished runs of the same job took in full, or
+// other work has kept it from the processors for that long. The job keeps
+// running, and the evidence clears if it works again.
 type Stall struct {
 	QuietSeconds      float64 `json:"quiet_seconds"`
+	WaitedSeconds     float64 `json:"waited_seconds,omitempty"` // set when it is not silent, but kept waiting for a processor
 	LongestRunSeconds float64 `json:"longest_run_seconds"`
 	Runs              int     `json:"runs"` // finished runs compared
 	Machine           string  `json:"machine"`
@@ -164,7 +172,11 @@ type Stall struct {
 
 func (s Stall) String() string {
 	span := func(seconds float64) string { return (time.Duration(seconds) * time.Second).String() }
-	text := fmt.Sprintf("no CPU, disk, GPU or output for %s on %s; %d finished runs took at most %s", span(s.QuietSeconds), s.Machine, s.Runs, span(s.LongestRunSeconds))
+	what := "no CPU, disk, GPU or output for " + span(s.QuietSeconds)
+	if s.WaitedSeconds > 0 {
+		what = "other work had the processors for " + span(s.WaitedSeconds) + " of its run"
+	}
+	text := fmt.Sprintf("%s on %s; %d finished runs took at most %s", what, s.Machine, s.Runs, span(s.LongestRunSeconds))
 	switch {
 	case s.Upstream != "":
 		return "waits for stalled job " + s.Upstream + ": " + text
@@ -178,6 +190,9 @@ func (s Stall) String() string {
 // whether its work is worth keeping.
 func (s Stall) Action(id string) string {
 	id = cmp.Or(s.Upstream, s.Piece, id)
+	if s.WaitedSeconds > 0 {
+		return fmt.Sprintf("myce wait --verbose %s to keep waiting: it goes on as others finish", id)
+	}
 	return fmt.Sprintf("read myce logs %s, then myce cancel %s and resubmit, or myce wait --verbose %s to keep waiting", id, id, id)
 }
 
@@ -329,6 +344,7 @@ type DependencyState struct {
 	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
+	RebuiltBy []RebuiltBy  `json:"rebuilt_by,omitempty"` // the rebuilt forms these files came through, directly or further up
 }
 
 // FanOutState is a fan-out parent's pieces. Next counts the pieces
@@ -622,6 +638,7 @@ type CompactJob struct {
 	Next          string      `json:"next,omitempty"`
 	VariantAdvice []string    `json:"variant_advice,omitempty"`
 	Stall         *Stall      `json:"stall,omitempty"`
+	RebuiltBy     []RebuiltBy `json:"rebuilt_by,omitempty"`
 }
 
 type CompactMachine struct {
@@ -747,6 +764,7 @@ const (
 	CodeNoQualifiedTarget  = "no_qualified_target"
 	CodePolicyRevision     = "policy_revision_conflict"
 	CodeResultExpired      = "result_expired" // HTTP 410
+	CodeResultRebuilt      = "result_rebuilt" // HTTP 409: production asked for a result made in a rebuilt form
 	CodeArtifactUnknown    = "artifact_unknown"
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: retention removed or is removing a named file; upload it again

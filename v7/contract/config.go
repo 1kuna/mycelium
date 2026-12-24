@@ -20,8 +20,11 @@ type NodeConfig struct {
 	Role          string        `json:"role,omitempty"`         // node | services | interactive
 	StorageRole   string        `json:"storage_role,omitempty"` // storage eligibility and worker file lifetime
 	Personal      bool          `json:"personal,omitempty"`
-	Here          bool          `json:"here,omitempty"`     // lent only while `myce attach --here` runs
-	Attached      bool          `json:"attached,omitempty"` // joined with a key of its own, which ends when it leaves
+	Here          bool          `json:"here,omitempty"`         // lent only while `myce attach --here` runs
+	Attached      bool          `json:"attached,omitempty"`     // joined with a key of its own, which ends when it leaves
+	LinuxGuests   bool          `json:"linux_guests,omitempty"` // a Mac runs ARM Linux jobs; an ARM Linux machine lends them its tools and environments
+	MovesJobs     bool          `json:"moves_jobs,omitempty"`   // starts jobs that may move to another machine while they run, and carries on ones that did
+	CopiesJobs    bool          `json:"copies_jobs,omitempty"`  // a Mac with MovesJobs also saves copies of such jobs while they run
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
 	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve (MY-48)
@@ -42,6 +45,7 @@ type NodeConfig struct {
 	UnitEnv       string        `json:"unit_environment_file,omitempty"` // Linux: non-secret variables the unit loads, such as GPU library paths
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts
 	Planner       string        `json:"planner,omitempty"`               // queue role: "pour" for the new planner
+	RebuildFor    []string      `json:"rebuild_for,omitzero"`            // queue role: the GPU platforms jobs written for another maker may run on, rebuilt; default cuda and metal, [] for none
 	Shadow        string        `json:"shadow,omitempty"`                // queue role: a planner that also decides, acting on nothing, into shadow.jsonl beside the database
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`          // queue role: hosts, addresses and CIDRs completion receivers may use besides public HTTPS
 }

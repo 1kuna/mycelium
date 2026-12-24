@@ -2,6 +2,7 @@ package env
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -123,7 +124,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, contract.DiskWeight("experiment", "normal"))
+	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, contract.Share("experiment", "normal"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,6 +182,16 @@ func TestBuildVolumeAbortFreesAStalledCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer syscall.Kill(helper, syscall.SIGKILL)
+	// It can still answer until the kernel has stopped each of its threads.
+	for stopped := false; !stopped; time.Sleep(time.Millisecond) {
+		stopped = true
+		tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", helper))
+		for _, task := range tasks {
+			raw, _ := os.ReadFile(task)
+			_, state, _ := strings.Cut(string(raw), ") ")
+			stopped = stopped && strings.HasPrefix(state, "T")
+		}
+	}
 	stalled := make(chan error, 1)
 	go func() { stalled <- os.WriteFile(filepath.Join(volume.work, "file"), []byte("x"), 0o600) }()
 	select {

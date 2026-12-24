@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,6 +63,7 @@ type fakeAPI struct {
 	// core does: a new session takes over only when it names this one as
 	// its previous session. Reports under any other session are stale.
 	session           string
+	logsApart         int64         // LogSpan.Apart of the newest span
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	logEntered        chan struct{}
 	logsOffline       bool // only log uploads fail; check-ins keep working
@@ -196,7 +198,7 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 			if c.Text != "" || span.Count != int64(len(span.Data)) || span.Stream != "combined" {
 				return errors.New("invalid combined log span")
 			}
-			f.logs = append(f.logs, string(span.Data))
+			f.logs, f.logsApart = append(f.logs, string(span.Data)), span.Apart
 			f.logBytes[c.Ref] += span.Count
 			if f.loseLogReply {
 				f.loseLogReply = false
@@ -267,16 +269,18 @@ type fakeProc struct {
 	done chan contract.Exit
 	once sync.Once
 
-	mu         sync.Mutex
-	terminated int
-	killed     int
-	frozen     bool
-	background bool
-	thaws      int
-	treeExit   time.Time
-	started    time.Time
-	killHold   <-chan struct{} // test can withhold exact exit after a kill
-	verified   bool            // runtime has checked the live process identity
+	mu             sync.Mutex
+	terminated     int
+	killed         int
+	frozen         bool
+	background     bool
+	keep           float64
+	thaws          int
+	failBackground int // changes of priority that fail first
+	treeExit       time.Time
+	started        time.Time
+	killHold       <-chan struct{} // test can withhold exact exit after a kill
+	verified       bool            // runtime has checked the live process identity
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -298,8 +302,8 @@ func (p *fakeProc) Custody() contract.Custody {
 	return contract.Custody{Ref: p.ref, Leader: 4242, Birth: "birth", Group: "4242", Dirs: p.dirs}
 }
 func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
-func (p *fakeProc) SetDiskWeight(weight int) error {
-	p.ev.add(fmt.Sprintf("disk weight %d", weight))
+func (p *fakeProc) SetShare(share int) error {
+	p.ev.add(fmt.Sprintf("share %d", share))
 	return nil
 }
 func (p *fakeProc) Terminate() error {
@@ -330,6 +334,16 @@ func (p *fakeProc) Thaw(background bool) error {
 	p.frozen, p.background = false, background
 	p.thaws++
 	p.mu.Unlock()
+	return nil
+}
+func (p *fakeProc) Background(on bool, keep float64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failBackground > 0 {
+		p.failBackground--
+		return errors.New("process table busy")
+	}
+	p.background, p.keep = on, keep
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
@@ -502,6 +516,13 @@ func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	defer p.mu.Unlock()
 	s := p.sample
 	s.At = p.clock.Now()
+	// Each real reading has maps of its own, which the worker changes and then
+	// hands on to results that are written without its lock.
+	s.Attempts = slices.Clone(s.Attempts)
+	for i := range s.Attempts {
+		r := &s.Attempts[i]
+		r.Footprint, r.HighWater = maps.Clone(r.Footprint), maps.Clone(r.HighWater)
+	}
 	return s, nil
 }
 
@@ -514,6 +535,7 @@ func (p *fakeProber) Memory(ctx context.Context, _ []contract.Process) (contract
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
 func (p *fakeProber) AllowSleep()                         {}
+func (p *fakeProber) DropCache(context.Context) error     { return nil }
 
 func (p *fakeProber) set(f func(*contract.Sample)) {
 	p.mu.Lock()
@@ -693,6 +715,7 @@ func (p fakePublisher) Final(context.Context) error {
 
 // harness is one worker over fakes, driven a check-in at a time.
 type harness struct {
+	moves   bool // this machine may put its jobs away whole
 	t       *testing.T
 	ctx     context.Context
 	stop    context.CancelFunc
@@ -752,7 +775,7 @@ func (h *harness) bootWith(cfg Config) {
 // config is the worker config over the harness's fakes.
 func (h *harness) config() Config {
 	cfg := Config{
-		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root},
+		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root, MovesJobs: h.moves},
 		API:      h.api,
 		Runner:   h.runner,
 		Prober:   h.prober,

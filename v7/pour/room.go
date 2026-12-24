@@ -19,7 +19,8 @@ type machine struct {
 	pools   map[string]*pool
 	cards   []*card
 	cores   float64 // most it lends
-	idle    float64 // cores nothing uses; negative once more is asked than it has
+	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
+	lent    float64 // of idle, what work there uses beyond its charge
 	slots   int     // plain macOS job accounts left
 	setups  int     // launches its worker will still prepare at once
 	disk    disk
@@ -29,11 +30,13 @@ type machine struct {
 	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
 	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
+	broken  *broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
 	short   bool                  // memory is at the reserve
 	under   bool                  // and below it
-	stalled bool                  // its memory stalls, though it is not at the reserve
+	noSpare bool                  // it has no GPU server ready for the next job
+	failing time.Time             // since when its worker finds none
 	asOf    time.Time             // when a forecast looks at it, if later than now
 	tight   bool                  // too short of something for any start until work leaves
 	coming  int64                 // RAM kept for work on its way here
@@ -46,8 +49,9 @@ type machine struct {
 
 type pool struct {
 	free, cap int64
-	cache     int64 // part of free that is any file cache (unified CUDA)
-	reclaim   int64 // part of free that is file cache its worker can't free (unified CUDA)
+	cache     int64  // part of free that is any file cache (unified CUDA)
+	reclaim   int64  // part of free that is file cache its worker can't free (unified CUDA)
+	advice    string // what lets its worker free that
 }
 
 type card struct {
@@ -73,15 +77,19 @@ type hold struct {
 	begins time.Time         // the same, but still what was forecast once that has passed
 	end    time.Time         // best guess; zero for work that never ends by itself
 	sure   time.Time         // when a hard limit ends it; zero without one
+	likely time.Time         // when it is done going by its past runs, for one that is only tried
+	brief  bool              // it is done before the room gathered here is ready
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	wants  *float64          // cores it would use now if it never waited for one; nil when nobody knows
 	read   bool              // it is measured, and how fast it grows
 	rate   float64           // bytes of RAM it takes each second
 	grows  int64             // RAM it is still expected to take
 	known  map[string]uint64 // the size its guess has turned out to have
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
+	disk   uint64            // what it gives back there once it has gone
 }
 
 func (h *hold) id() string {
@@ -125,10 +133,12 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
-			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
+			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), advice: pl.CacheAdvice}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
-		m.stalled = m.stalled || pl.Stalled()
-		m.tight = m.tight || pl.BlocksStart() && !pl.Stalled()
+		if pl.NoGPUServer {
+			m.noSpare, m.failing = true, pl.NoGPUServerSince
+		}
+		m.tight = m.tight || pl.BlocksStart()
 	}
 	for i := range v.Inventory.Devices {
 		d := &v.Inventory.Devices[i]
@@ -153,6 +163,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block = p.blockOf(m)
+	m.broken = p.brokenSetups(m)
 	m.tally()
 	return m
 }
@@ -176,7 +187,15 @@ func (p *pass) account(m *machine) {
 		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
 			continue // its processes are gone; only its result is still being settled
 		}
-		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy}
+		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy, disk: m.disk.private[a.Ref]}
+		if a.Exited {
+			h.disk = 0 // on its way: see MachineView.DiskLeaving
+		}
+		if h.j != nil && h.j.v.SetupDisk != nil && !a.Exited {
+			for key, size := range h.j.v.SetupDisk.Cache { // in use, so none of what eviction frees
+				m.disk.coming[key] = max(size, m.disk.coming[key])
+			}
+		}
 		ran := p.now.Sub(a.StartedAt)
 		h.known = a.Known
 		if h.known == nil && a.Guessed && !a.Whole && h.j != nil && a.Variant >= 0 && a.Variant < len(h.j.v.Variants) {
@@ -227,20 +246,23 @@ func (p *pass) account(m *machine) {
 		switch {
 		case a.Paused:
 			h.cores = 0
-		case settled && rd.Cores > 0:
+		case settled && (rd.Cores > 0 || rd.Wants != nil):
 			h.cores = rd.Cores
 		case settled && rd.CPUSeconds > 0:
 			h.cores = rd.CPUSeconds / ran.Seconds()
 		case rd == nil && !a.Exited:
 			unread += a.Cores
-		case rd != nil && rd.Cores > 0: // still getting going: part of it is not in the reading yet
-			unread += max(0, a.Cores-rd.Cores)
 		}
 		if settled && !a.Paused {
 			// Cores a command was lent beyond its charge go to new work.
-			spare := max(0, min(h.cores, float64(a.Threads))-a.Cores)
+			beyond := func(n float64) float64 { return max(0, min(n, float64(a.Threads))-a.Cores) }
+			spare := beyond(h.cores)
 			h.cores -= spare
 			lent += spare
+			if rd.Wants != nil {
+				wants := *rd.Wants - beyond(*rd.Wants)
+				h.wants = &wants
+			}
 		}
 		used += h.cores
 		m.holds = append(m.holds, h)
@@ -251,7 +273,7 @@ func (p *pass) account(m *machine) {
 	for _, ref := range slices.SortedFunc(maps.Keys(readings), func(a, b contract.AttemptRef) int {
 		return cmp.Or(strings.Compare(a.Job, b.Job), cmp.Compare(a.Attempt, b.Attempt))
 	}) {
-		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: trialTier, leaves: true, end: p.soon(m)}
+		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: contract.TrialTier, leaves: true, end: p.soon(m)}
 		for name, n := range readings[ref].Footprint {
 			h.need[name] = clamp(n)
 		}
@@ -271,6 +293,7 @@ func (p *pass) account(m *machine) {
 		pl.reclaim, pl.cache = max(0, pl.free-now), max(0, pl.free-bare)
 	}
 	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
+	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
@@ -344,12 +367,13 @@ func (p *pass) describe(m *machine, h *hold) {
 			h.r = p.price(h.j, a.Variant, m)
 			h.host = h.r.host
 			if !a.Exited {
-				m.disk = m.disk.spend(writesOf(h.j.v, h.r.v, m.v, a, m.disk.private[a.Ref]))
+				w := writesOf(h.j.v, h.r.v, m.v, a, m.disk.private[a.Ref])
+				m.disk, h.disk = m.disk.spend(w), contract.AddBytes(h.disk, w.state)
 			}
 		}
 	}
 	if a.Trial {
-		h.tier = trialTier
+		h.tier = contract.TrialTier
 	}
 	h.slot = !a.Exited && (h.r == nil || h.r.slot) && m.v.Inventory.DarwinJobSlots > 0 && !slices.Contains(m.v.Sample.DarwinJobsUnavailable, a.Ref)
 	if h.slot {
@@ -376,6 +400,11 @@ func (p *pass) describe(m *machine, h *hold) {
 	}
 }
 
+// serves reports work that runs until it is told to stop.
+func serves(v *contract.JobView) bool {
+	return v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0
+}
+
 // endOf guesses when work ends. With no history, or once it has outlasted
 // its history, the best guess is that it runs as long again as it has.
 func (p *pass) endOf(h *hold) time.Time {
@@ -383,8 +412,8 @@ func (p *pass) endOf(h *hold) time.Time {
 	left := max(ran, p.typical.run-ran)
 	if h.j != nil {
 		v := h.j.v
-		if v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0 {
-			return time.Time{} // it serves until told to stop
+		if serves(v) {
+			return time.Time{}
 		}
 		if h.r != nil && h.r.known && h.r.run > ran {
 			left = h.r.run - ran
@@ -456,7 +485,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 }
 
 // bears says whether what someone is waiting on keeps its room even if every
-// job of unknown size beside it turns out large, as one like it may have.
+// job of unknown size beside it turns out large, as one like it may have. More
+// such work starts whatever others may take: should memory run short, what it
+// outranks goes back, and stopping that beforehand would cost it for nothing.
 func (m *machine) bears(r *route, g gone) bool {
 	left, room := m.free("ram", g)-r.ram, m.lends(g)
 	serves, guess := false, r.guessed
@@ -473,7 +504,7 @@ func (m *machine) bears(r *route, g gone) bool {
 			left -= max(0, max(m.reach(h.j, room), m.like(h.j).usual)-h.need["ram"])
 		}
 	}
-	return !serves || !guess || !r.guessed && urgent(r.j) || left >= 0
+	return !serves || !guess || urgent(r.j) || left >= 0
 }
 
 // widens says whether one more job of unknown size may start. What others have
@@ -648,7 +679,7 @@ func (h *hold) guesses() bool {
 // slow work that outranks it. A GPU job is worth its cores: its GPU would
 // otherwise sit still.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
@@ -660,11 +691,13 @@ func (m *machine) gains(r *route, g gone) bool {
 	if outranked {
 		return false
 	}
-	if r.width > 0 || want <= idle+m.below(r.j.tier, g)+1e-9 {
+	below := m.below(r.j.tier, g)
+	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
+	if r.width > 0 || want <= room+1e-9 {
 		return true
 	}
-	busy := m.cores - idle
-	return idle > 0 && !sated && idle >= busy*(want-idle)/(busy+want)
+	busy := m.cores - room
+	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)
 }
 
 // below is how many cores work ranked under tier uses, once the work g marks
@@ -677,6 +710,28 @@ func (m *machine) below(tier int, g gone) float64 {
 		}
 	}
 	return n
+}
+
+// gets is how many of n cores j would get if it started once the work g marks
+// is gone. Work there that ranks as high takes the cores it waits for first,
+// so there are no more than if nothing it outranks were there, and cores that
+// are lent go to work only once. Nothing waits for a core that nobody uses now.
+// Work that someone waits on starts all the same.
+func (m *machine) gets(j *job, n float64, g gone) float64 {
+	if urgent(j) {
+		return n
+	}
+	left := m.cores
+	for _, h := range m.holds {
+		switch {
+		case h.tier > j.tier || g != nil && g(h):
+		case h.wants != nil:
+			left -= *h.wants
+		default:
+			left -= h.cores
+		}
+	}
+	return min(n, max(m.idle-m.lent, left))
 }
 
 // spare is how many cores are unused once the work g marks is gone.
@@ -732,21 +787,14 @@ func (m *machine) crowdsLaunch(r *route, g gone) bool {
 	return false
 }
 
-// stalls says whether a memory stall there holds r now. It holds what would
-// add to it: work that doesn't fit in RAM that is wholly free, and all work
-// for a unified CUDA card, whose driver has failed to allocate during stalls
-// whatever was free (#3812). A job of unknown size counts at its guess here;
-// bears still keeps what serves someone safe from it turning out large.
-func (m *machine) stalls(r *route) bool {
-	return m.stalled && (r.ram > m.bare() || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() }))
+// noServer says whether r would find no GPU server to start on.
+func (m *machine) noServer(r *route) bool {
+	return m.noSpare && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.whole) && slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() })
 }
 
-// forBuilds is the RAM a new build may use.
-func (m *machine) forBuilds() int64 {
-	if m.stalled {
-		return m.bare()
-	}
-	return m.free("ram", nil)
+// fails says whether that has lasted.
+func (m *machine) fails(now time.Time, r *route) bool {
+	return m.noSpare && now.Sub(m.failing) >= serverTries && m.noServer(r)
 }
 
 // bare is the RAM that is free without freeing any cache.

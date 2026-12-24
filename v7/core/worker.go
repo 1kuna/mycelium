@@ -3,6 +3,8 @@ package core
 import (
 	"cmp"
 	"context"
+	"iter"
+	"log"
 	"maps"
 	"reflect"
 	"slices"
@@ -16,12 +18,18 @@ import (
 
 // Only an outstanding wait holds memory. Missing a hint costs at most
 // the usual check-in interval. A late disconnect cannot remove a new wait.
-type checkinHints struct{ waits sync.Map }
+type checkinHints struct {
+	waits   sync.Map
+	mu      sync.Mutex
+	present map[string]*presence // by machine
+	now     func() time.Time     // the system's when nil
+}
 
 func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
 	c := make(chan struct{}, 1)
 	h.waits.Store(id, c)
-	return c, func() { h.waits.CompareAndDelete(id, c) }
+	h.came(id)
+	return c, func() { h.waits.CompareAndDelete(id, c); h.went(id) }
 }
 
 func (h *checkinHints) WakeCheckin(id contract.WorkerSession) {
@@ -78,6 +86,81 @@ func (m *machine) allowance() time.Duration {
 		a = max(a, 2*g)
 	}
 	return max(a, contract.SilentPeriods*busyPeriod)
+}
+
+// written is what an attempt had on disk under reservations its worker has
+// ended. The files stay until its result is delivered.
+type written struct {
+	bytes uint64
+	gone  time.Time // the disk reading that came with the first report without it
+	stays bool      // the worker can't delete them
+}
+
+// noteWritten follows what attempts still have on disk from m's last sample to
+// c's. It goes with the first reading taken after they were reported gone.
+func (m *machine) noteWritten(c contract.Checkin) {
+	held := map[uint64]bool{}
+	for w := range privateWrites(c.Sample) {
+		held[w.ID] = true
+	}
+	for w := range privateWrites(m.sample) {
+		if !held[w.ID] {
+			if m.written == nil {
+				m.written = map[contract.AttemptRef]written{}
+			}
+			on := m.written[w.Owner]
+			on.bytes = contract.AddBytes(on.bytes, w.Peak-min(w.Peak, w.Remaining))
+			m.written[w.Owner] = on
+		}
+	}
+	for ref, on := range m.written {
+		i := slices.IndexFunc(c.Attempts, func(r contract.AttemptReport) bool { return r.Ref == ref && r.Phase != contract.PhaseReleased })
+		switch {
+		case i >= 0:
+			on.gone, on.stays = time.Time{}, c.Attempts[i].FilesStay
+		case on.gone.IsZero():
+			on.gone = c.Sample.DiskAt
+		case c.Sample.DiskAt.After(on.gone):
+			delete(m.written, ref)
+			continue
+		}
+		m.written[ref] = on
+	}
+}
+
+// diskLeaving is what attempts whose processes are gone will give back on m,
+// and how many of them can't.
+func (q *Queue) diskLeaving(m *machine) (n uint64, stay int) {
+	leaves := func(ref contract.AttemptRef) bool {
+		a := q.attempts[store.AttemptID(ref)]
+		return a == nil || a.Phase == contract.PhaseExited
+	}
+	for w := range privateWrites(m.sample) {
+		if leaves(w.Owner) && !m.written[w.Owner].stays {
+			n = contract.AddBytes(n, w.Peak)
+		}
+	}
+	for ref, on := range m.written {
+		if on.stays {
+			stay++
+		} else if leaves(ref) {
+			n = contract.AddBytes(n, on.bytes)
+		}
+	}
+	return n, stay
+}
+
+// privateWrites are the reservations for files that go with their attempt.
+func privateWrites(s contract.Sample) iter.Seq[contract.PendingWrite] {
+	return func(yield func(contract.PendingWrite) bool) {
+		for _, v := range s.Disk {
+			for _, w := range v.Writes {
+				if v.StateRoot && w.Content == "" && w.Owner.Job != "" && !yield(w) {
+					return
+				}
+			}
+		}
+	}
 }
 
 type machineContact struct {
@@ -465,6 +548,9 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
+	if m := q.machines[c.Machine]; m != nil {
+		q.keepRebuilds(m, c, reply)
+	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
 		reply.Needed = demand.needed
@@ -506,6 +592,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		reply.Prefetch = q.plan.Prefetch[c.Machine]
 	}
 	m := q.machines[c.Machine]
+	q.checkinHints.heard(c.Machine, c.Session, now)
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	var offered string
@@ -537,6 +624,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	if !q.legacyPlacement {
 		c.Sample = withGrowth(m.sample, c.Sample)
 	}
+	m.noteWritten(c)
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
@@ -569,8 +657,15 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		for _, row := range vol.Writes {
 			pending = contract.AddBytes(pending, row.Remaining)
 		}
-		if volumes := q.plan.VolumeNeed[c.Machine]; volumes != nil {
+		volumes, production := q.plan.VolumeNeed[c.Machine], q.plan.ProductionNeed[c.Machine]
+		if volumes != nil || production != nil {
 			want, wanted = volumes[vol.ID]
+		}
+		if need, ok := production[vol.ID]; ok {
+			if reply.ProductionDisk == nil {
+				reply.ProductionDisk = map[string]uint64{}
+			}
+			reply.ProductionDisk[vol.ID] = need
 		}
 		if c.Machine == q.cfg.StoreHost && q.cfg.StoreVolume != nil && vol.ID == q.cfg.StoreVolume() && q.cfg.StoreDemand != nil {
 			if demand := q.cfg.StoreDemand(); demand > 0 {
@@ -756,6 +851,14 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(a)
 		return &d, false
 	}
+	if a.CanMove != r.CanMove || a.StaysWhy != r.StaysWhy {
+		a = w.attempt(id)
+		a.CanMove, a.StaysWhy = r.CanMove, r.StaysWhy
+	}
+	if r.StaysWhy != "" && !r.Stopping && alive && (a.Stop != nil && a.Stop.Save && !mustEnd(a.Stop.Cause) || a.Stop == nil && !a.WorkerStopAt.IsZero()) {
+		a = w.attempt(id)
+		w.withdrawStop(a)
+	}
 	localStop := r.Stopping && a.Stop == nil && a.WorkerStopAt.IsZero()
 	if r.Stopping && (localStop || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
 		wa := w.attempt(id)
@@ -763,8 +866,10 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.WorkerStopAt = w.now
 			if r.Phase == contract.PhaseSaving && r.StopKind != contract.StopMemory {
 				wa.WorkerStopGrace = q.window(wa.Machine)
-				if j := w.jobOr(a.Ref.Job); j != nil && j.Checkpoint != nil && j.Checkpoint.SaveSeconds > 0 {
-					wa.WorkerStopGrace += time.Duration(j.Checkpoint.SaveSeconds * float64(time.Second))
+				if j := w.jobOr(a.Ref.Job); j != nil {
+					if c := j.SaveFor(a.VariantKey); c != nil && c.SaveSeconds > 0 {
+						wa.WorkerStopGrace += time.Duration(c.SaveSeconds * float64(time.Second))
+					}
 				}
 			}
 			wa.ReleaseBy = w.now.Add(wa.WorkerStopGrace + q.window(wa.Machine))
@@ -809,7 +914,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	// that placement after started clears the previous attempt's holds.
 	if r.Stopping && r.RefusedDisk != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
 		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.DiskRetries[a.Machine].At.Before(r.RefusedDisk.At) {
-			w.waitForDisk(w.job(j.ID), a.Machine, r.Cause, r.RefusedDisk)
+			w.waitForDisk(w.job(j.ID), a, r.Cause, r.RefusedDisk)
 		}
 	}
 	switch r.Phase {
@@ -861,6 +966,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(wa)
 		return &d, false
 	}
+	if j := w.jobOr(a.Ref.Job); a.Stop == nil && r.Priority != "" && j != nil && contract.JobTier(a.Class, r.Priority) != contract.JobTier(a.Class, j.Priority) {
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActRank, Priority: cmp.Or(j.Priority, "normal")}, false
+	}
 	return stopDirective(a), false
 }
 
@@ -889,6 +997,25 @@ func stopDirective(a *store.Attempt) *contract.Directive {
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
 	}
 	return nil
+}
+
+// mustEnd: these stops end an attempt whether or not its work can be saved.
+func mustEnd(c contract.StopCause) bool {
+	return c == contract.StopCancel || c == contract.StopMemory || c == contract.StopSplit
+}
+
+// withdrawStop takes back a stop that found the work can't be saved. The attempt runs on
+// where it is, and its view says why it stays.
+func (w *txn) withdrawStop(a *store.Attempt) {
+	a.Stop, a.ReleaseBy, a.Replacement, a.MemoryAtStop = nil, time.Time{}, nil, nil
+	a.WorkerStop, a.WorkerStopAt, a.WorkerStopGrace, a.WorkerSaveProgress = "", time.Time{}, 0, contract.SaveProgress{}
+	if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
+		j = w.job(j.ID)
+		if j.State == contract.StateStopping {
+			j.State = contract.StateRunning
+		}
+		w.note(j.ID, "stays on "+a.Machine+": "+a.StaysWhy)
+	}
 }
 
 // releaseAttempt records exact release before settlement so cancellation
@@ -973,7 +1100,7 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 	}
 	for i := range a.Pools {
 		x, y := a.Pools[i], b.Pools[i]
-		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.AtReserve() != y.AtReserve() {
+		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.NoGPUServer != y.NoGPUServer || x.AtReserve() != y.AtReserve() {
 			return true
 		}
 	}
@@ -985,8 +1112,10 @@ func roomChanged(a, b contract.Sample, scratch uint64) bool {
 		fits := func(v contract.DiskVolume) bool {
 			return v.RoomBytes >= scratch
 		}
+		reach := func(v contract.DiskVolume, production bool) uint64 { return v.Reach(production) >> 30 }
 		if !slices.Equal(x.Writes, y.Writes) || x.WritesUnpaired != y.WritesUnpaired || x.StateRoot != y.StateRoot || x.CacheRoot != y.CacheRoot || x.ID != y.ID || x.LentBytes != y.LentBytes || x.TotalBytes != y.TotalBytes || (x.RoomBytes == 0) != (y.RoomBytes == 0) ||
-			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) {
+			x.FreeBytes>>30 != y.FreeBytes>>30 || scratch > 0 && x.FreeBytes != y.FreeBytes || fits(x) != fits(y) ||
+			reach(x, true) != reach(y, true) || reach(x, false) != reach(y, false) {
 			return true
 		}
 	}
@@ -1201,6 +1330,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker off or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
+		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):
+			withdrawn = "worker's GPU translation changed since placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
 			withdrawn = "worker cannot enforce the interactive reserve"
 		case mv.CustodyIncomplete:
@@ -1406,9 +1537,14 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 			r.Success, r.ExitCode = false, nil
 			r.Cause = &contract.Cause{Class: "job", Operation: "outputs", Code: "reference_mismatch",
 				Reason: "result differs from the project reference, check the command, inputs and expected output"}
+		case r.Success && q.formWithdrawn(j, a):
+			outcome = contract.OutcomePlanned // it finished before its stop arrived, so it runs again as written
+			r.Success, r.Outputs = false, nil
 		case r.Success:
 			outcome = contract.OutcomeAccepted
-		case a.Stop != nil && outcome != contract.OutcomeJobFault:
+		case a.Stop != nil && (outcome != contract.OutcomeJobFault || r.Cause != nil && r.Cause.Class == "command_exit"):
+			// A command that ends once it was told to stop did as it was told,
+			// even if a worker that started since took that for its own end.
 			outcome = q.stopOutcome(a)
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault
@@ -1522,7 +1658,11 @@ func checkpointFiles(p contract.CheckpointPublication) contract.FileManifest {
 
 func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract.CheckpointAck, bool) {
 	var accepted int64
-	if c := q.jobs[p.Ref.Job].Checkpoint; c != nil {
+	j, a := q.jobs[p.Ref.Job], q.attempts[store.AttemptID(p.Ref)]
+	if q.formWithdrawn(j, a) {
+		return contract.CheckpointAck{Generation: p.Checkpoint.Generation}, false // nothing will go on from it
+	}
+	if c := j.SaveFor(a.VariantKey); c != nil {
 		accepted = c.Generation
 	}
 	if p.Checkpoint.Generation <= accepted {
@@ -1532,12 +1672,36 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 }
 
 func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
+	s := q.jobs[p.Ref.Job].Spec
+	// A job that keeps its own saves may call its files what it likes.
+	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
+	if program && !s.SavesWhole() {
+		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
+	}
 	err := q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
 		a.LastSave = w.now
 		j := w.job(p.Ref.Job)
-		j.Checkpoint = &store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
+		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
+			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
+		if j.Checkpoint.Whole() {
+			w.dropSave(j.Checkpoint, refs(files)...)
+		}
+		if !contract.WrittenKey(a.VariantKey) {
+			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
+			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
+				j.FormSaves = map[string]store.FormSave{}
+			}
+			j.FormSaves[a.VariantKey] = s
+		} else {
+			j.Checkpoint = &c
+			for form, s := range j.FormSaves {
+				if s.Generation <= c.Generation {
+					w.dropFormSave(j, form)
+				}
+			}
+		}
 		w.see = append(w.see, refs(files)...)
 		return nil
 	})
@@ -1555,7 +1719,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	defer q.mu.Unlock()
 	for _, c := range b.Chunks {
 		a := q.attempts[store.AttemptID(c.Ref)]
-		if a == nil || a.Machine != b.Machine || a.Session != b.Session {
+		if a == nil || a.Machine != b.Machine || a.Session != b.Session || a.ExpiredAt != nil && a.EndedAt != nil { // another took over, and writes that again
 			return contract.ErrStale
 		}
 		if c.Span != nil && (c.Text != "" || !c.Span.Valid()) {
@@ -1596,6 +1760,7 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			}
 		}
 		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
+		row.Apart = c.Span.Apart
 		if !utf8.ValidString(row.Text) {
 			row.Text, row.Raw = "", c.Span.Data
 		}
@@ -1699,12 +1864,18 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
 	q.mu.Lock()
-	m, j := q.machines[r.Machine], q.jobs[r.Job]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || !q.prefetchable(j, r.Machine) {
+	id, standing := standbyJob(r.Job)
+	m, j := q.machines[r.Machine], q.jobs[id]
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !copied(j)) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
 	spec, dep := j.Spec, j.Dependency
+	if standing {
+		inputs := standbyInputs(j)
+		q.mu.Unlock()
+		return inputs, nil
+	}
 	q.mu.Unlock()
 	return launchInputs(spec, dep), nil
 }
@@ -1744,8 +1915,12 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
-		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		OOMScoreAdj: 1000,
+		Extension: q.extensionFor(s), Args: s.Args, Variant: v, FormVersion: formVersion(a),
+		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
+		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
+	}
+	if j.Trial != nil {
+		l.Trial = j.Trial.Kind
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
@@ -1778,18 +1953,53 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if d, err := time.ParseDuration(s.WallTime); err == nil {
 		l.WallTime = d
 	}
-	if c := j.Checkpoint; c != nil {
+	if c := j.SaveFor(a.VariantKey); c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+		if c.Whole() {
+			l.Resume.Shown = q.shownSince(contract.AttemptRef{Job: j.ID, Attempt: c.Attempt}, a.Ref.Attempt)
+		}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
+		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxMoves) {
+			l.SavesWhole = s.SavesWhole() && v.Isolation != "unsandboxed" && !ephemeral && j.NoGuest == "" && v.Form == nil
+		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target
 		}
 		l.Interruption = q.interruption(m)
 	}
 	return l
+}
+
+// shownSince counts the output the queue has of a job's attempts from the one
+// that made its save up to before. Those after it have only shown more of
+// what that save says was printed. A read that fails shows some of it twice.
+func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
+	if q.db == nil {
+		return 0
+	}
+	err := q.db.Read(func(tx *store.Tx) error {
+		for at := from; at.Attempt < before; at.Attempt++ {
+			last, err := lastLog(tx, at)
+			if err != nil {
+				return err
+			}
+			if last != nil {
+				n += last.End
+				if at != from {
+					n -= last.Apart
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("queue: %v: how much of its output is shown: %v", from, err)
+		return 0
+	}
+	return n
 }
 
 // interruption is the machine's measured mean time between interruptions:
@@ -1800,7 +2010,7 @@ func (q *Queue) interruption(m *machine) time.Duration {
 		n += q.learned.Interruptions[m.rec.ID]
 	}
 	for _, o := range q.obs {
-		if o.Machine == m.rec.ID && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
+		if o.Machine == m.rec.ID && o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
 			n++
 		}
 	}

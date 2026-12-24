@@ -111,7 +111,8 @@ and prints the installation plan. The worker measures its hardware, chassis and
 mounted NAS by itself. Afterwards,
 `myce status` lists anything wrong with this machine's services as `health:`
 lines. On Linux, install keeps the services running when that user is logged
-out. Where that needs an administrator, it prints the command.
+out. Where that needs an administrator, it prints the command. It does the same
+if [systemd-oomd could kill jobs](#keep-systemd-oomd-off-the-workers-jobs).
 
 Install takes only what it can't measure:
 
@@ -251,7 +252,7 @@ a machine off, `myce host on HOST` turns it back on. See [status fields](status.
 ### 6. Run a first job
 
 ```sh
-./myce run -- echo hello
+./myce run --portable=false -- echo hello
 ./myce run --gpu cuda -- nvidia-smi
 ```
 
@@ -638,6 +639,144 @@ environment. Keep credential files owner-only and free of ACLs that expose them
 when a job can traverse their parent directories. Set the existing worker's
 `service.log` to mode `0600` before enabling plain jobs.
 
+### Run Linux jobs on Macs
+
+A Mac worker can run ARM Linux CPU jobs in a small Linux guest, one per job,
+with the tools, prepared environments and system files of an ARM Linux worker
+(the donor). It is off until a machine is told to take part. Turn it on for the
+donor and for each Mac with `myce install --linux-guests` (`"linux_guests": true`
+in its configuration), and off again with `--linux-guests=false`.
+
+Give the donor the guest kernel once, then restart its worker. Build it from
+Linux 6.12.123 with [this patch](../deploy/guest-kernel.patch),
+[this configuration](../deploy/guest-kernel.config) and `make Image`:
+
+```sh
+install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
+```
+
+The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
+donor and find a new donor by themselves. `myce status` shows these jobs like
+any others.
+
+- Before a job starts, its whole environment is on the Mac, and so is whatever
+  jobs of its kind used elsewhere. A first job of a new kind may still fetch a
+  few system files while it runs.
+- Not run this way: production, GPU jobs, sidecars, extensions and unsandboxed
+  jobs. An approval for ARM Linux doesn't change that for production.
+- A job sees the donor's files as its account there would. Only system folders,
+  environments and the folders the donor's policy opens to jobs are lent; the
+  contents of anything else, and of files their owner closed, stay there.
+- A guest never gives a result the donor itself wouldn't. When a job reaches for
+  more than its guest has, its attempt isn't accepted. It starts over on a real
+  machine, without counting a failure, and later jobs that run the same program
+  go straight to one. `myce status` says why. A guest notices when a job:
+  - opens a file that isn't lent, or a socket, pipe or device;
+  - leaves a change outside its own folders (Python's `__pycache__` and Go's
+    usage counters aside, which change no result), or was told something about the
+    donor's files that changed before it ended;
+  - sends anything beyond its own machine, looks up a name, or is refused by a
+    port of its own where a program listens on the donor;
+  - takes a port of its own choice, or listens, where other computers can reach
+    it, locks a file that isn't its own, lists or
+    signals the donor's processes, or uses shared memory or message queues
+    others may have made;
+  - has files whose names the Mac's disk would merge or can't keep. That disk
+    folds case, accents, `ß` and more, so Mycelium makes each name there and
+    looks, for inputs, outputs and saves.
+  [What a guest doesn't notice](native-isolation.md#jobs-in-a-guest) is short.
+- Guests give way to every other program on the Mac and use what is left.
+- A job that still needs a file waits while its donor restarts. When the donor
+  stays away longer than the job has run (at least a minute), or has cleaned
+  the environment away, the attempt ends with `donor_lost` and runs again.
+- The job's folders are on a scratch disk that disappears with the guest. Only
+  declared outputs, `keep_on_failure` files and checkpoints come back.
+- `memory_limit_gb` limits the job alone. The guest's own system comes on top,
+  and the planner counts 0.5 GB for it.
+- A guest takes memory only as its job touches it, and gives it all back at the
+  end. It keeps few file contents itself, since macOS caches its disk and can
+  drop that cache when the Mac's owner needs the memory. Files fetched from the
+  donor count as the worker's cache and are removed with it, oldest first,
+  except those a running job has opened.
+
+Build the Linux `myce` with `CGO_ENABLED=0`: it is the whole system of a guest
+that has just started. The worker logs it and lends nothing if it was built
+otherwise. Sign a Mac build with `deploy/guest.entitlements`, as the deploy
+script does, or that Mac runs no Linux jobs.
+
+### Move jobs while they run
+
+An ordinary ARM Linux CPU job can leave its machine without starting over. The
+queue has the whole program put away, with its memory and files, and it carries
+on where it was on another machine. The program needs no change. It happens when
+a machine is told to stop lending with `myce leave --now`, or when the planner
+needs its room for work that ranks higher.
+
+It is off until a machine is told to take part, with `myce install --moves-jobs`
+(`"moves_jobs": true`) beside `--linux-guests`. Such a machine runs these jobs in
+a guest from the start, on Linux too.
+
+Give the donor two more files and restart its worker. Macs fetch the first from
+it. Build `criu.cpio` with [this script](../deploy/guest-freezer.sh), and take
+`firecracker` 1.19 for ARM Linux from its
+[releases](https://github.com/firecracker-microvm/firecracker/releases). The
+donor's worker account needs access to `/dev/kvm`.
+
+```sh
+install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
+install -m 755 firecracker STATE_ROOT/follow/firecracker
+```
+
+- A job stays where it is when it needs more than a guest has (see above), uses
+  `io_uring` or a GPU, runs `unsandboxed`, or leaves processes running in the
+  background. When putting it away fails, it
+  runs on, and `myce status` says why it stays.
+- A program only wakes on a processor that has every feature the first one
+  showed it. Guests hide the features that only some machines have.
+- A save holds the program's memory, its environment variables and the files it
+  opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are
+  never saved this way. Mark private work with one of those.
+- A machine with an owner's memory reserve (`myce host profile`) keeps nothing
+  of its jobs, so they stay there.
+- A save that takes more than half as long to send as the job ran there is
+  dropped, since starting from the save before is quicker. So a job of a few
+  seconds starts over rather than moves.
+- The queue keeps only the newest save, and deletes it after the job ends.
+- If a save can't be used, the job starts from the beginning. If the machine only
+  failed to wake it this time, the save stays and is tried again.
+
+### Carry on after a machine is lost
+
+A job that may move can also be copied while it runs, so that it carries on
+elsewhere when its machine loses power or its connection. Turn it on for a Mac
+that has `--moves-jobs` with `myce install --copies-jobs` (`"copies_jobs": true`).
+Linux machines take such jobs over, but make no copies themselves yet.
+
+- For a copy the job stands still while its guest saves the memory it wrote since
+  the copy before, about half a second for a program of 600 MB. It then runs on
+  while its Mac sends what changed. The next copy waits 50 times as long as that
+  pause was, so copies cost about 2% of a job's time, and a lost machine about
+  that much work.
+- One machine with room for the job stands by: it fetches each copy as it is made,
+  so little is left to fetch when it takes over.
+- Guests hide what only some processors have. Each machine also measures what its
+  guests can do, and a copy goes only where the processor has all that its
+  program may have found, and where the files come from the same donor. When no
+  machine here has that, the job starts over and its log says why.
+- Copies are saves like any other. The queue takes them from the machine that has
+  the job, keeps the newest, and keeps its files on two machines.
+- A worker always has a request waiting at the queue. When it doesn't come back
+  with the next one for five seconds, longer on a connection that is often late,
+  the queue gives the jobs that were copied within the last 75 seconds to other
+  machines. Other jobs wait those 75 seconds as before.
+- Such a guess may be wrong. If the machine is still there, some work was done
+  twice. Only the machine that has the job now can deliver its result, saves and
+  output.
+- What a copied job prints appears once the copy that holds it is safe, usually
+  within half a minute. So the machine that takes over never prints a line again.
+- When more than half of the machines go quiet at once, the queue's own connection
+  is the likelier fault, and nothing is given away early.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU
@@ -652,7 +791,7 @@ If a grant returns with `reservation_superseded`, check the refusal reason
 in the attempt or worker log. It distinguishes a missing memory reading,
 the RAM reserve, and reservations that no longer fit, and the worker log
 records the reading and the room calculated from it. Shared CUDA launches also need enough immediately free RAM.
-`cache_not_freed` means the worker gave back its own file cache for one and still lacked room.
+`cache_not_freed` means the worker had file cache dropped for one and still lacked room.
 An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 
@@ -664,15 +803,22 @@ override. Drain before reducing a fixed limit and restart to apply it.
 
 <a id="share-a-queue-hosts-disk-with-a-worker"></a>
 
-### Share a host's disk with more important work
+### Share a host's disk and processors with more important work
 
-On Linux, the installed queue and the worker's own control cgroup have a
-weight of 1000. Attempts and environment builds get their own weights before
+On Linux, the installed queue and the worker's own unit have a disk weight of
+1000. Jobs are in a unit beside the worker's, `myce-worker-jobs.service`, which
+the worker starts and nothing restarts, so a worker that crashes, restarts or
+upgrades leaves them their limits. Attempts and environment builds get their own shares before
 their processes start. A build uses the priority of the job that requested it.
 The formatter and FUSE server for a bounded build volume also use the
 build's weight, since the server writes the backing image.
-The worker unit delegates `io` (`Delegate=memory cpu io`).
-Other platforms do not set Linux disk weights.
+Both of the worker's units delegate `io` (`Delegate=memory cpu io`).
+
+The same share, times the cores a job uses, sets its `cpu.weight`, except that
+production and interactive work all count as 100 there. Production on every core
+of the host gets the kernel's highest weight, 10000, and the rest in proportion. The worker's unit has
+the same `cpu.weight` as the unit with all its jobs. A job asked to stop gets the
+share of urgent production, since someone waits for its room.
 
 | Work | Urgent | Normal | Low |
 | --- | ---: | ---: | ---: |
@@ -680,15 +826,20 @@ Other platforms do not set Linux disk weights.
 | Interactive | 60 | 40 | 20 |
 | Ordinary | 3 | 2 | 1 |
 
-A weight divides the disk only while others want it, so yielding work
-can still use the full bandwidth when the disk is idle.
+A share divides the disk or processors only while others want them, so
+yielding work can still use all of an idle machine.
+
+macOS has no such shares. There, while jobs that outrank others keep whole
+cores busy, the others that the fast cores can't hold beside them run in the
+background, and return to normal once the cores are free. Jobs that use the
+GPU stay as they are. The disk is not divided.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
 throttled writeback. On ext4 every journal commit waits for that data, so
 each queue fsync waited about a second on Dec 14, every check-in timed out
 and the fleet fell silent.
 
-The weights above use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
+The disk weights use cgroup v2 `io.weight`. On Linux, `io.cost` enforces
 that interface per device. Check both the service cgroups' `io.weight` and
 the device row in `/sys/fs/cgroup/io.cost.qos`. A weight can be present
 even when the device's controller is disabled. Installed Linux workers log
@@ -712,14 +863,24 @@ Persist a validated profile only for the tested device. To roll back
 a live profile, write `MAJ:MIN enable=0` to `io.cost.qos`, restore the
 previous model and QoS, and restore or disable its boot rule.
 
-Remove a bandwidth cap left on a worker unit, then lift any rate the worker
-wrote into its own leaf:
+Remove a bandwidth cap left on a worker unit:
 
 ```sh
 systemctl --user set-property myce-worker.service IOReadBandwidthMax= IOWriteBandwidthMax=
-# For each device row in the leaf's io.max:
-echo "$devno rbps=max wbps=max" > "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value myce-worker.service)/worker/io.max"
 ```
+
+A limit set on `myce-worker.service` holds for the worker alone, and `myce
+status` says so. One for all of its jobs together goes in a file, since
+`systemctl set-property` on `myce-worker-jobs.service` is lost when the worker
+makes that unit again:
+
+```sh
+mkdir -p ~/.config/systemd/user/myce-worker-jobs.service.d
+printf '[Service]\nMemoryMax=48G\n' > ~/.config/systemd/user/myce-worker-jobs.service.d/limits.conf
+systemctl --user daemon-reload
+```
+
+`myce status` stops saying so once the worker has restarted.
 
 To accept a layout, measure under representative concurrent load: at least
 ten minutes and 300 production SQLite syncs, with every sync at or below
@@ -727,6 +888,54 @@ ten minutes and 300 production SQLite syncs, with every sync at or below
 time 20 synced 4 KiB writes on the queue's volume
 (`dd if=/dev/zero of=FILE bs=4k count=20 oflag=dsync`). Healthy is
 milliseconds in total.
+
+### Keep systemd-oomd off the worker's jobs
+
+Some Linux distributions let `systemd-oomd` watch every user's services. When
+their memory is under pressure for some seconds, it kills whichever group of
+processes reclaims most. That can be a production job, or an Intel GPU job in
+the middle of its work, although another job caused the shortage. The worker
+already makes room by stopping the jobs that outgrew their size.
+
+Installing or attaching a Linux worker prints the command that turns it off,
+and `myce health` shows it under each machine whose worker found it on:
+
+```sh
+sudo systemctl set-property user@UID.service ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto
+```
+
+It takes effect at once, survives a reboot and restarts nothing. The other
+services of that user lose the protection too. To go back, set
+`ManagedOOMMemoryPressure=kill` the same way. The worker looks once as it
+starts, so the line stays until its next start.
+
+### Let the worker drop file cache
+
+Copies, builds and downloads leave their files in RAM. On a Linux machine whose
+Nvidia GPU shares that RAM, a second GPU job can start only in RAM that is
+wholly free, so that cache can keep it waiting. Dropping it takes an
+administrator. Installing or attaching a worker on such a machine prints the
+command that lets the worker do it, and a job that waits only for this names it:
+
+```sh
+sudo "$(command -v myce)" allow-cache
+```
+
+Run it once as the worker's user. It takes effect at once, survives a reboot and
+restarts nothing. The worker then has the cache dropped when a waiting job fits
+that way and no other. No program loses memory, and a file that a program has
+mapped stays. Programs that read files the ordinary way read them from disk
+again, so they can be slower for a moment.
+
+The command adds a socket that only that user can open,
+`myce-drop-cache-UID.socket`, and a root helper that a connection starts. The
+helper runs `echo 1 > /proc/sys/vm/drop_caches` and reads nothing it is sent.
+Take both away with `sudo "$(command -v myce)" allow-cache --undo`.
+
+Launches planned together share one drop. The worker log compares what each drop
+promised with what it gained. What a drop could not free doesn't count as room
+for the next ten minutes. If a drop fails, or its job still can't start, the
+worker drops nothing for ten minutes.
 
 ### Qualify a fleet storage layout
 
@@ -1208,6 +1417,23 @@ When custody cannot transfer, the worker upgrades after its obligations clear.
 If an urgent repair requires stopping work, use the existing authorized host
 maintenance controls.
 
+A GPU host with shared RAM hands a GPU job back while it has no GPU server for
+it ([spec](v7/spec.md)). A queue from before that change keeps sending the job
+again, so the queue must run the new release before any worker does. The deploy
+command keeps this order. If you ship a release without GPU servers later, the
+queue also goes first, so these repeats last until that host's worker follows.
+
+A worker without GPU servers doesn't clear one that its predecessor left. After
+such a release, look for one on the host as the worker's user:
+
+```sh
+find /sys/fs/cgroup -type d -name 'gpu-server-*'
+```
+
+Each folder listed holds a spare server that no job uses. End it with
+`echo 1 > FOLDER/cgroup.kill`, then `rmdir FOLDER`. Leave other
+`nvidia-cuda-mps` processes alone: they belong to running jobs.
+
 Read `machines[].inventory.binary_sha256` and `worker_service` in
 `myce status --sections machines`. Check `fresh` and `silent` before treating
 a report as current. Older workers have unknown service status until they
@@ -1281,7 +1507,9 @@ Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
 `--now` stops it and restarts it elsewhere. `--now` also deletes files that only
 this machine holds without waiting for copies. Then uninstall stops the service and
-deletes the binary, configuration, credential copy, log and worker state.
+deletes the binary, configuration, credential copy, log and worker state. The
+[file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
+prints the command that removes it where that needs a password.
 External data directories and NAS data stay in place. Keep the queue reachable
 until it finishes. If it stops partway through, run it again.
 
@@ -1396,7 +1624,27 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 - `"planner": "pour"` puts it in charge. Remove the line to go back; running
   work and history are the same for both.
 
-Restart the queue role after either change. An unknown name stops it from
+`"rebuild_for"` names the GPU platforms that jobs written for another maker may
+run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
+`["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
+written. What already runs in a rebuilt form finishes, and proofs are kept. Only
+`pour` uses rebuilt forms: under the default planner jobs have none, proven or
+not, whatever `rebuild_for` says.
+
+A release from before rebuilt forms counts a rebuilt program's crash against
+the job itself, which also fails production waiting for it. Before going back
+to one after `pour` has been in charge:
+
+1. Set `"rebuild_for": []` and restart the queue role. That also drops every
+   checkpoint a rebuilt run saved, so those jobs go on from their last save as
+   written, or start over.
+2. Wait until nothing runs in a rebuilt form. In `myce status --sections jobs`,
+   such a job's `execution_target` names a GPU platform its spec doesn't ask for.
+3. Install the older release. It also lets production take a result that was
+   made in a rebuilt form earlier, so run such a job again first if production
+   needs it.
+
+Restart the queue role after any of these changes. An unknown name stops it from
 starting. `myce health`, advice on what else a job could run on, and the model
 gateway's preview all come from the planner in charge.
 
@@ -1946,8 +2194,8 @@ The queue prefers ordinary hosts that can start the work. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
 installers, extension setup and checks, sidecars and the main command. Build
 volume helpers, macOS cache and job permission tools, and Linux overlay
-helpers also run in the background. Linux and WSL use minimum cgroup
-CPU weight or nice 19. CPU lending follows the
+helpers also run in the background. Linux and WSL keep each
+job's share, or use nice 19 without cgroups. CPU lending follows the
 OS scheduler and any installed slice.
 
 Admission keeps the larger of the installed and interactive reserves free.

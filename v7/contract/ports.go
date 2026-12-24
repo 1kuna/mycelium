@@ -198,11 +198,13 @@ func (r Receiver) MatchesSubmission(class string) bool {
 // control leaf. It exceeds every attempt and environment-build share.
 const ControlDiskWeight = 1000
 
-// DiskWeight uses JobTier order and preserves the default disk share of
-// 100 or more for production.
-func DiskWeight(class, priority string) int {
-	weights := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
-	return weights[JobTier(class, priority)]
+// Share is what a job gets of a processor or disk that several jobs want at
+// once, by JobTier. Work nobody else wants to do gets all it can use whatever
+// its share. So a job keeps its share for as long as it has its priority, and
+// what outranks it takes first only while both are running.
+func Share(class, priority string) int {
+	shares := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
+	return shares[JobTier(class, priority)]
 }
 
 // JobClasses returns the classes accepted on a job spec or subscription.
@@ -465,6 +467,7 @@ type ProcessSpec struct {
 	Env             map[string]string // final job env; Runner removes MYCE_TOKEN again as a last guard
 	Sidecars        []Sidecar
 	Devices         []Device
+	GPUServer       bool // give it the GPU server its host keeps ready, if that host keeps one
 	Cores           float64
 	Threads         int // the most it was told to run, for a host that caps cores rather than weighing them
 	OOMScoreAdj     int
@@ -481,12 +484,15 @@ type ProcessSpec struct {
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
 	ReadOnly        []string // forbid writing these paths even without a full sandbox
 	Background      bool     // shared host: background priority (MY-62)
-	DiskWeight      int      // Linux I/O share; zero uses the minimum weight
+	Share           int      // of the processors and disk, see Share; zero is the least
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
+	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
+	Save         string      // folder where the whole job may be saved, and may be waiting; "" if that isn't allowed
+	LogAt        int64       // what Logs held already
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
@@ -587,6 +593,10 @@ type Process interface {
 	Kill() error      // SIGKILL the whole tree, exact
 	Freeze() error    // owner return (MY-65)
 	Thaw(background bool) error
+	// Background changes the priority alone, and resumes nothing. Processes that
+	// keep up to this many cores busy stay as they are, where they can be told
+	// apart.
+	Background(on bool, keep float64) error
 	Reading() (AttemptReading, error) // memory v2 counting rule, this platform
 	Started() (time.Time, bool)       // when the main command itself began (after any sidecars were ready); false until it has
 }
@@ -607,6 +617,7 @@ type Exit struct {
 	MemoryLimitHit bool   // the attempt's own cap caused the kill
 	DiskFull       bool   // supervisor setup could not allocate disk space
 	RAMPeak        uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	PutAway        bool   // the command didn't end: its worker asked for it to be saved whole, and it is
 	Cause          *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
 	At             time.Time
 }
@@ -615,6 +626,14 @@ type Exit struct {
 // tree is gone and Mycelium lost how it ended. The job is requeued without
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
+
+// CauseOutputUnreadable is the host-class cause of an attempt whose outputs
+// the machine could not read.
+const CauseOutputUnreadable = "output_unreadable"
+
+// CauseGPUServerLost is the host-class cause of an attempt whose GPU server
+// ended first. Its GPU work fails or never returns.
+const CauseGPUServerLost = "gpu_server_lost"
 
 // MemoryPeriod is memory v2's detection period on a pool the kernel doesn't
 // contain: how often the worker reads memory for the immediate stop (R4)
@@ -640,6 +659,9 @@ type Prober interface {
 	// AllowSleep lets an announced sleep proceed once the worker has sent
 	// its notice (macOS holds sleep up to 30 s for it).
 	AllowSleep()
+	// DropCache drops the clean file cache that a sample's ReleasableBytes
+	// counts. It is part of the port so that a wrapper can't lose it.
+	DropCache(ctx context.Context) error
 }
 
 type HostSignal string
@@ -668,8 +690,9 @@ type Environments interface {
 }
 
 type EnvRequest struct {
+	Lent                    bool                   // read in place by a guest elsewhere, which keeps its own writes
 	SharedHost              bool                   // also lower the priority of staging and view helpers
-	DiskWeight              int                    // Linux I/O share of the work this build serves
+	Share                   int                    // that of the work this build serves
 	ExtensionCache          string                 // private runtime setup cache when using attempt-owned views
 	SidecarRecipes          []EnvironmentRecipe    // keys selected by placement for the named sidecar environments
 	Isolation               string                 // confinement used for the optional environment view
@@ -691,10 +714,12 @@ type EnvRequest struct {
 	PrivateRoot             string                 // attempt-owned environments, downloads, extension setup and checks
 	Recipe                  EnvironmentRecipe
 	Target                  ExecutionTarget
+	Form                    *Form // Extension's variant for Form.From, rebuilt for Target
 	Extension               *Extension
 	Check                   bool                      // run the variant's check (qualification) after building
 	Recheck                 bool                      // run the check even when a passed one is recorded (an extension check job)
 	CheckTimeout            time.Duration             // bounds the check command itself; 0 = none
+	NoGPUServer             bool                      // run the check without a GPU server, as its job would
 	QualificationRoot       string                    // attempt-owned work and custody for a supervised check
 	PrepareStep             func(*ProcessSpec) func() // install release checks and return cleanup for this step
 	OOMScoreAdj             int
@@ -709,10 +734,10 @@ type EnvRequest struct {
 	JobEnv func(Activation) map[string]string
 }
 
-// Spare says whether r prepares an environment that no production job and no
-// started job waits for.
+// Spare says whether r prepares an environment that no production job waits
+// for, ahead of its job or at its launch.
 func (r EnvRequest) Spare() bool {
-	return r.BackgroundRAM > 0 && r.DiskWeight < DiskWeight("production", "low")
+	return r.Share < Share("production", "low")
 }
 
 type Activation struct {
@@ -727,6 +752,7 @@ type Activation struct {
 	Key             string
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
+	Lent            bool          // Dir is on the machine the lane borrows from
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.

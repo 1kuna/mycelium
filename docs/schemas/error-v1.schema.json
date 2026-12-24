@@ -39,6 +39,7 @@
         "request_method_invalid",
         "artifact_unknown",
         "result_expired",
+        "result_rebuilt",
         "extension_version_conflict",
         "extension_invalid",
         "extension_unknown",

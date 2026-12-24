@@ -398,10 +398,15 @@ maintenance:
   changeable later (#3372). Everything the worker stores lives inside it,
   and no machine goes below about 40 GiB free (MY-58). Without a
   reservation the hourly pass keeps MY-58's headroom instead. Only entries
-  a live attempt holds and reserved writes are pinned. One sweep per machine
+  a live attempt holds and reserved writes are pinned. A job's declared disk
+  is reserved until its command ends, less what the command has on disk.
+  Builds and prefetches also leave the room a waiting production job needs,
+  once there is that much (#3966). One sweep per machine
   evicts on demand: unneeded entries, then retained failure files, then
   entries only queued work reads, each lowest learned value first (reuse
   decayed per attempt times seconds to produce again, per byte; #3373).
+  A write that wouldn't fit even then evicts nothing, and only production
+  work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
@@ -413,8 +418,8 @@ maintenance:
 - One instruction file, `.mycelium/adapter.yaml`, strict YAML with named
   entries (command, needs, targets, environment, source, inputs, outputs,
   checks, pieces). Profiles and extensions are the same kind of file (MY-17,
-  MY-22). `myce run --entry NAME --wait --out DIR` freezes the committed
-  source, submits, waits and downloads verified outputs; a repeat with the
+  MY-22). `myce run --entry NAME --wait --out DIR` freezes the
+  files on disk (committed source for production), submits, waits and downloads verified outputs; a repeat with the
   same code and arguments returns the same job.
 - Project environments from uv, Pixi or npm locks travel with the file; each
   worker builds and verifies its own copy from the exact locked recipe
@@ -526,7 +531,7 @@ less on stderr, never different stdout.
 
 | Command | Flags and forms | Exit codes |
 |---|---|---|
-| `myce run [flags] -- CMD...` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default `default`), `--class`, `--deadline RFC3339`, `--name`, `--detach`, `--wait`, `--out DIR` (requires `--output`), `--output NAME` (repeat; keep for `result` or `--out`), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
+| `myce run [flags] -- CMD...` runs the checkout as it is on disk, or an empty directory outside one or with `--portable=false` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default `default`), `--class`, `--deadline RFC3339`, `--name`, `--os macos\|linux`, `--detach`, `--wait`, `--out DIR` (requires `--output` outside a checkout), `--output NAME` (repeat; keep for `result` or `--out`), `--input PATH\|DEST=PATH` (repeat; also send a local file or folder), `::: VALUE...` after `CMD` (one run per value), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
 | `myce run --entry NAME [--adapter PATH] [--platform P] [--input DEST=PATH]... [--wait\|--out DIR] [-- ARGS]` | adapter entry; `--gpu --cpu --project --name --detach --output` refused with an entry | as above; 75 `submission_busy` after 30 minutes behind a concurrent run from the same checkout |
 | `myce submit [--files-from DIR] job.yaml` | prints the job ID | 0/1 |
 | `myce init [--entry NAME] [--resumable] [--lock FILE] [--python VER] [-- CMD]` | writes an adapter entry | 0/1 |
@@ -899,7 +904,9 @@ launch without a separate round trip.
    take the same job. A sidecar that isn't ready within its timeout, or exits
    before it is, follows this rule and counts as a loss. The third such
    attempt in a row fails the job with `sidecar_failed`. A sidecar that can't
-   be executed fails it at once, like the command.
+   be executed fails it at once, like the command. An attempt whose GPU
+   server ended first is ended and counts as a loss. After two of them the
+   job starts without a GPU server, so a broken server never fails it.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across
@@ -1212,7 +1219,8 @@ blocks (a driver busy with a large allocation) never silences the machine.
 Memory is applied as soon as it is read, one reading at a time, because a
 reading consumes the kernel's stall event. The slower inventory, disk and
 cache readings follow beside it and never replace newer memory evidence.
-While any attempt runs, it also reads memory alone every 200 ms for the
+While any attempt runs, it also reads memory alone every 200 ms, or sooner
+while RAM is going so fast that half of what is free would be gone by then, for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
@@ -1282,9 +1290,9 @@ order. Security: the job env never contains `MYCE_TOKEN`, `MYCE_QUEUE`,
 process tree with the attempt's directories, filtered environment, device
 binding (CUDA ordinals in the job's view, XPU and Metal selectors), CPU
 weight and opt-in memory cap. Linux: a cgroup v2 per attempt under the worker
-slice (memory, CPU, freeze), bubblewrap namespaces for sandboxed stages with
-the Landlock-and-seccomp path where namespaces are refused, offline by
-default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
+slice (memory, CPU, freeze), a `/dev/shm` per attempt, bubblewrap namespaces for
+sandboxed stages with the Landlock-and-seccomp path where namespaces are
+refused, offline by default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
 background priority. Exact kill of the whole tree with PID-reuse guards
 (birth identity); custody records and `Adopt` after a worker restart;
 per-attempt readings by memory v2's counting rule (cgroup
@@ -1353,8 +1361,8 @@ required/preferred/any, `targets`, `allow_cpu_fallback`,
 advice functions for `/api/resolve` and `/api/portability` with r6.77's JSON
 shapes. `author`: the adapter file (strict YAML; entries, pieces, inputs,
 outputs, environments, checks, extensions as entries with variants), batch
-YAML, folding `advanced` into the wire form, frozen source bundles from the
-committed Git tree (`prepare_source`), receipts under `.mycelium/receipts/`,
+YAML, folding `advanced` into the wire form, frozen source bundles from a Git
+tree of the files on disk (`prepare_source`), receipts under `.mycelium/receipts/`,
 content-derived submission keys identical to r6.77's for identical entries,
 `myce init` templates (including `--resumable`), and `spec check --smoke`
 (stage source and inputs in a temporary directory, run one command offline,
@@ -1430,8 +1438,9 @@ writes anything that marks the role as v7, so a rerun after a failed install
 carries it again; the queue only loads it and refuses to start without one,
 never minting a certificate of its own. v7's state
 root is the role's `v7` folder, beside r6.77's untouched `state`. A Linux
-worker unit delegates its cgroup, runs the worker in its `worker` subgroup
-and attempts beside it, with `KillMode=process`, so a restart or upgrade
+worker starts a second delegated unit beside its own and keeps attempts there,
+because systemd 258 and later can't restart a unit that holds them without
+taking their limits. Both have `KillMode=process`, so a restart or upgrade
 keeps running attempts. Release: `myce release
 approve` (signed manifest, Ed25519 publisher key), the fleet target as a
 setting; workers fetch and verify their artifact on check-in, replace the

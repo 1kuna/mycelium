@@ -20,6 +20,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/files"
 )
 
 type blockedBuildProbe struct {
@@ -229,6 +230,9 @@ func TestPreparationFailureCheckin(t *testing.T) {
 }
 
 func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
+	sweep, root := files.NewSweeper(4<<20), t.TempDir()
+	files.Keep(sweep, map[string]uint64{root: 4 << 20})
+	_, kept := sweep.Need(files.WithSpare(t.Context()), root, 1<<20)
 	for _, tc := range []struct {
 		name, diagnostic string
 		cancel, err      error
@@ -241,6 +245,7 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 		{name: "worker canceled for measured pressure", cancel: errPreparationPressure, err: context.Canceled},
 		{name: "preparation returned the pressure cause", cancel: errPreparationPressure, err: errPreparationPressure},
 		{name: "filesystem refused allocation", err: syscall.ENOSPC},
+		{name: "room kept for production", err: kept},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newHarness(t).w
@@ -260,7 +265,12 @@ func TestPreparationHeadroomRequiresResourceRefusal(t *testing.T) {
 				t.Fatalf("preparation did not settle its receipt: %+v", report)
 			}
 			if tc.diagnostic == "" {
-				if errors.Is(tc.err, syscall.ENOSPC) {
+				if errors.Is(tc.err, files.ErrNoRoom) {
+					// The next sample shows the kept room as free.
+					if report.Cause != nil || report.RetryDisk != nil || report.RetryAt == nil {
+						t.Fatalf("a build offered again at once would be refused again: %+v", report)
+					}
+				} else if errors.Is(tc.err, syscall.ENOSPC) {
 					if report.Cause != nil || report.RetryDisk == nil || report.RetryAt != nil {
 						t.Fatalf("disk allocation refusal did not wait for evidence: %+v", report)
 					}
@@ -1121,7 +1131,7 @@ func TestPreparationsRunBesideEachOther(t *testing.T) {
 		})
 		h.cycle()
 		offer := func(key, class string) {
-			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "for " + key, PrepareDiskWeight: contract.DiskWeight(class, "normal")})
+			w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: "for " + key, PrepareDiskWeight: contract.Share(class, "normal")})
 			h.clock.Advance(time.Millisecond)
 		}
 		offer("older", tc.older)

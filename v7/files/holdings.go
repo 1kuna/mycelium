@@ -115,6 +115,11 @@ func (x *index) report(r contract.Holdings, host string) contract.HoldingsReply 
 	}
 	if reply.Known = !h.unlisted; reply.Known {
 		reply.Keep, reply.Drop = x.instruct(r.Machine, h, r)
+		for _, sha := range reply.Drop {
+			if _, gone := x.condemned[sha]; gone {
+				reply.Gone = append(reply.Gone, sha)
+			}
+		}
 		reply.Check = h.checks()
 	}
 	return reply

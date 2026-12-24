@@ -40,6 +40,7 @@ type record struct {
 	Setup                 time.Duration             `json:"setup"`
 	Staging               time.Duration             `json:"staging"`
 	Staged                uint64                    `json:"staged_bytes"`
+	DiskBase              uint64                    `json:"disk_base,omitempty"`   // in the attempt's folders when its command started
 	Released              bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
 	Preserved             bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release
 	DeleteTree            bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
@@ -643,6 +644,7 @@ func (w *worker) recover(ctx context.Context) error {
 			a := w.newAttempt(rec.Launch, rec)
 			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
+			w.resumePromise(a, !rec.Launch.NoRetainedData) // its tree may still be writing
 			w.wg.Go(func() { w.releaseRecoveredAttempt(a) })
 			continue
 		}
@@ -670,19 +672,14 @@ func (w *worker) recover(ctx context.Context) error {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
-			if weighted, ok := proc.(interface{ SetDiskWeight(int) error }); ok {
-				if err := weighted.SetDiskWeight(contract.DiskWeight(rec.Launch.Class, rec.Launch.Priority)); err != nil {
-					log.Printf("worker: %v: disk weight after adopt: %v", rec.Ref, err)
-				}
-			}
+			a.rankLocked(a.priority)
+			w.resumePromise(a, false)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
-			// A tree frozen for an owner who has since left would stay stopped:
-			// thaw it, and the next sample freezes it again if they are here.
-			if err := proc.Thaw(false); err != nil {
-				log.Printf("worker: %v: thaw after adopt: %v", rec.Ref, err)
-			}
+			a.unsure = true       // backgroundRule sets its priority again, without this lock
+			a.waitedBefore = waitedBefore(rec.Dirs)
+			a.reading.Waited, a.waitedKept = a.waitedBefore, a.waitedBefore
 			if rec.Launch.WallTime > 0 {
-				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
+				a.wall = w.clock.After(rec.Launch.WallTime + a.waitedBefore - w.clock.Now().Sub(rec.StartedAt))
 			}
 		}
 		// The record on disk already names this attempt; rewriting it only
@@ -696,6 +693,9 @@ func (w *worker) recover(ctx context.Context) error {
 		w.attempts[rec.Ref] = a
 		if a.proc != nil {
 			w.beginDeviceUse(a, false)
+			if r, ok := stopBefore(a.dirs); ok {
+				w.haltLocked(a, r)
+			}
 		}
 		w.wg.Add(1)
 		go func() {
@@ -743,6 +743,7 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 		return
 	case <-a.exited:
 	}
+	a.endPromise()
 	if a.launch.NoRetainedData {
 		// Exact exit is known, but the supervisor lost the exit status.
 		// Use the normal lost-exit result and wait for queue settlement.

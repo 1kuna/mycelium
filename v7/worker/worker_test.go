@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -31,6 +34,7 @@ import (
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 )
 
@@ -99,7 +103,7 @@ func TestNPMExternalLockUsesStagedWorkdir(t *testing.T) {
 	if err := os.Mkdir(modules, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache); err != nil {
+	if err := linkNPMModules(work, "project", filepath.Join(external, "package-lock.json"), cache, false); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := os.Readlink(filepath.Join(work, "project", "node_modules")); err != nil || got != modules {
@@ -601,7 +605,7 @@ func TestDiskRefusalKeepsReadingAcrossRecovery(t *testing.T) {
 func TestRefusedLaunchReportsCause(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Stager = fakeStager{err: errors.New("disk full")}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRefused), false)
 	if h.freeSetups() != 2 {
@@ -617,6 +621,8 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	}
 	if logs := strings.Join(h.api.logs, ""); !strings.Contains(logs, "launch refused (staging_failed): disk full") {
 		t.Fatalf("the owner's logs do not say why the launch was refused: %q", logs)
+	} else if h.api.logsApart != int64(len(logs)) {
+		t.Fatalf("%d of its %d bytes are told apart from what the job prints", h.api.logsApart, len(logs))
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()
@@ -1313,12 +1319,442 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	p := h.runner.proc(0)
 	for _, here := range []bool{true, false} {
+		p.mu.Lock()
+		p.failBackground = 2 // one failed change once left a job there for good
+		p.mu.Unlock()
 		h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = here })
 		h.cycle()
-		if stopped, _, _, background := p.state(); stopped != 0 || background != here {
-			t.Fatalf("owner here %v: stopped %d, background %v", here, stopped, background)
+		h.until(func() bool { _, _, _, background := p.state(); return background == here }, false)
+		if stopped, _, _, _ := p.state(); stopped != 0 {
+			t.Fatalf("owner here %v: stopped %d", here, stopped)
 		}
 	}
+}
+
+// A production render beside ten busy jobs took twice as long as alone. On a
+// Mac those that its fast cores can't hold go to the background while it keeps
+// cores busy, and none of them stays there.
+func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.FastCores = 4
+	cpu := map[string]float64{} // cores each uses
+	h.prober.set(func(s *contract.Sample) { s.Attempts = nil })
+	refs, procs := []contract.AttemptRef{}, map[string]*fakeProc{}
+	run := func(id, class string, cores float64) {
+		ref := contract.AttemptRef{Job: id, Attempt: 1}
+		h.clock.Advance(time.Second)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
+			l.Class, l.Cores = class, cores
+		})}})
+		h.cycle()
+		h.until(h.phase(ref, contract.PhaseRunning), false)
+		refs, procs[id], cpu[id] = append(refs, ref), h.runner.proc(len(refs)), cores
+	}
+	used := map[string]float64{}
+	background := func(want ...string) {
+		t.Helper()
+		for range 4 { // the use it follows is measured from one reading to the next
+			h.clock.Advance(2 * time.Second)
+			h.prober.set(func(s *contract.Sample) {
+				s.Attempts = nil
+				for _, ref := range refs {
+					used[ref.Job] += 2 * cpu[ref.Job]
+					s.Attempts = append(s.Attempts, contract.AttemptReading{Ref: ref, CPUSeconds: used[ref.Job], Clean: true})
+				}
+			})
+			h.cycle()
+		}
+		h.until(func() bool {
+			for id, p := range procs {
+				if _, _, _, is := p.state(); is != slices.Contains(want, id) {
+					return false
+				}
+			}
+			return true
+		}, false)
+	}
+	run("card", "experiment", 1)
+	h.w.mu.Lock()
+	h.w.attempts[refs[0]].launch.Devices = []string{"metal:0"}
+	h.w.mu.Unlock()
+	for _, id := range []string{"a", "b", "c", "d"} {
+		run(id, "experiment", 1)
+	}
+	background()
+	run("render", "production", 2)
+	background("b", "c", "d") // the render, the GPU job and a fill four cores
+	cpu["render"], cpu["a"] = 1, 3
+	h.w.mu.Lock()
+	h.w.attempts[refs[1]].launch.Cores = 3
+	h.w.mu.Unlock()
+	background("a", "b", "c", "d")
+	kept := func() []float64 {
+		var out []float64
+		for _, id := range []string{"a", "b", "c", "d"} {
+			procs[id].mu.Lock()
+			out = append(out, procs[id].keep)
+			procs[id].mu.Unlock()
+		}
+		return out
+	}
+	h.until(func() bool { return slices.Equal(kept(), []float64{2, 0, 0, 0}) }, false) // two of its processes may stay
+	cpu["render"], cpu["a"] = 2, 1
+	h.w.mu.Lock()
+	h.w.attempts[refs[1]].launch.Cores = 1
+	h.w.mu.Unlock()
+	background("b", "c", "d")
+	h.w.mu.Lock()
+	h.w.cfg.FastCores = 7 // an idle fast core helps nobody
+	h.w.mu.Unlock()
+	background()
+	h.w.mu.Lock()
+	h.w.cfg.FastCores = 4
+	h.w.mu.Unlock()
+	cpu["render"] = 0.1
+	background() // it waits for something: the others may have the cores
+	cpu["render"] = 2
+	background("b", "c", "d")
+
+	h.w.mu.Lock()
+	h.w.haltLocked(h.w.attempts[contract.AttemptRef{Job: "d", Attempt: 1}], stopReq{cause: contract.StopYield, save: true})
+	h.w.mu.Unlock()
+	h.until(func() bool { _, _, _, is := procs["d"].state(); return !is }, false) // it has to save
+
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: refs[2], Action: contract.ActRank, Priority: "urgent"}}})
+	h.cycle()
+	background("a", "c") // b ranks before them from now on
+
+	procs["render"].exit(contract.Exit{})
+	h.until(func() bool {
+		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, _, is := procs[id].state(); return is })
+	}, false)
+}
+
+// Two wide jobs fill 20 cores and one of four waits. What its workers report
+// has to show the planner that the wide ones have turned to narrower work, and
+// not take a few seconds of reading a file for that.
+func TestAJobStartsOnceWiderOnesTurnNarrow(t *testing.T) {
+	every := func(at, period, last time.Duration) bool { return at%period >= period-last } // the last of each period
+	for name, c := range map[string]struct {
+		width func(i int, at time.Duration) float64
+		asks  time.Duration // when the job of four arrives
+		by    time.Duration // it has started; zero is never
+	}{
+		"a minute in every twenty": {by: 19*time.Minute + 25*time.Second, width: func(_ int, at time.Duration) float64 {
+			if every(at, 20*time.Minute, time.Minute) {
+				return 1
+			}
+			return 10
+		}},
+		"half a minute in every ten": {by: 9*time.Minute + 55*time.Second, width: func(_ int, at time.Duration) float64 {
+			if every(at, 10*time.Minute, 30*time.Second) {
+				return 1
+			}
+			return 10
+		}},
+		"a minute each, by turns": {by: 9*time.Minute + 25*time.Second, width: func(i int, at time.Duration) float64 {
+			if every(at+time.Duration(i)*10*time.Minute, 20*time.Minute, time.Minute) {
+				return 1
+			}
+			return 10
+		}},
+		"a minute with a busy second in every ten": {by: 19*time.Minute + 30*time.Second, width: func(_ int, at time.Duration) float64 {
+			if every(at, 20*time.Minute, time.Minute) && !every(at, 10*time.Second, time.Second) {
+				return 1
+			}
+			return 10
+		}},
+		"for good": {by: 10*time.Minute + 25*time.Second, width: func(_ int, at time.Duration) float64 {
+			if at >= 10*time.Minute {
+				return 1
+			}
+			return 10
+		}},
+		"to nothing": {by: 10*time.Minute + 25*time.Second, width: func(_ int, at time.Duration) float64 {
+			if at >= 10*time.Minute {
+				return 0
+			}
+			return 10
+		}},
+		"never": {width: func(int, time.Duration) float64 { return 10 }},
+		"wide once set up": {asks: 11 * time.Minute, width: func(_ int, at time.Duration) float64 {
+			if at < 10*time.Minute {
+				return 1
+			}
+			return 10
+		}},
+		"wide once set up, and reading a file now and then": {asks: 14 * time.Minute, width: func(_ int, at time.Duration) float64 {
+			switch {
+			case at < 10*time.Minute:
+				return 1
+			case every(at, 2*time.Minute, 5*time.Second):
+				return 0
+			}
+			return 10
+		}},
+		"both read a file for five seconds a minute": {width: func(_ int, at time.Duration) float64 {
+			if every(at, time.Minute, 5*time.Second) {
+				return 0
+			}
+			return 10
+		}},
+		"both wait eight seconds for the network": {width: func(_ int, at time.Duration) float64 {
+			if every(at, 2*time.Minute, 8*time.Second) {
+				return 0.1
+			}
+			return 10
+		}},
+	} {
+		for k := range 8 {
+			class, lows, beat := []string{"production", "experiment"}[k&1], 18*(k>>1&1), []time.Duration{time.Second, 5 * time.Second}[k>>2]
+			t.Run(fmt.Sprintf("%s, %s beside %d low ones, a reading every %s", name, class, lows, beat), func(t *testing.T) {
+				t.Parallel()
+				started := time.Duration(0)
+				w := wideWorld{class: class, charge: 10, lows: lows, beat: beat, asks: c.asks, last: 21 * time.Minute, width: c.width}
+				w.run(class, 1, 4, func(at time.Duration, starts int) bool {
+					if starts > 0 {
+						started = at
+					}
+					return starts == 0
+				})
+				if (started > 0) != (c.by > 0) || started > c.by || started > 0 && started < c.by-20*time.Second {
+					t.Errorf("started after %v, not by %v", started, c.by)
+				}
+			})
+		}
+	}
+}
+
+// Cores are lent once: those a wide job has beyond its charge go to new work,
+// and not again to the next while that waits for them.
+func TestBusyCoresAreLentOnce(t *testing.T) {
+	for name, c := range map[string]struct {
+		asks  time.Duration
+		width func(i int, at time.Duration) float64
+	}{
+		"wide once set up": {10*time.Minute + 30*time.Second, func(_ int, at time.Duration) float64 {
+			if at < 10*time.Minute {
+				return 1
+			}
+			return 10
+		}},
+		"a minute's pause in every ten": {0, func(_ int, at time.Duration) float64 {
+			if at%(10*time.Minute) >= 9*time.Minute {
+				return 0
+			}
+			return 10
+		}},
+	} {
+		for k := range 6 {
+			class, charge := []string{"production", "experiment"}[k&1], []float64{1, 9, 10}[k>>1]
+			t.Run(fmt.Sprintf("%s, %s charged %v", name, class, charge), func(t *testing.T) {
+				t.Parallel()
+				all := 2
+				w := wideWorld{class: class, charge: charge, beat: 5 * time.Second, asks: c.asks, last: 21 * time.Minute, width: c.width}
+				w.run("experiment", 60, 1, func(_ time.Duration, starts int) bool {
+					all += starts
+					return true
+				})
+				if all > wideCores+2 {
+					t.Errorf("%d jobs on %d cores", all, wideCores)
+				}
+			})
+		}
+	}
+}
+
+const wideCores = 20
+
+// wideWorld is a machine of 20 cores with two jobs as wide as width says and
+// some low ones of one core. Its planner sees what a worker reports of them.
+type wideWorld struct {
+	class            string  // of the wide ones
+	charge           float64 // and the cores each was granted
+	lows             int
+	beat, asks, last time.Duration // between readings, until others arrive, and until the end
+	width            func(i int, at time.Duration) float64
+}
+
+// run has n jobs of so many cores arrive, starts what the planner says, and
+// tells planned how many until that returns false.
+func (w wideWorld) run(class string, n, cores int, planned func(at time.Duration, starts int) bool) {
+	const gb = uint64(1) << 30
+	start := time.Unix(1e9, 0)
+	job := func(id, class string, cores int) contract.JobView {
+		return contract.JobView{ID: id, Project: "p", Class: class, State: contract.StateQueued, Ready: true, Preemptible: true, Queued: start, Work: contract.WorkKey(id), MemoryWork: contract.WorkKey(id),
+			Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}, CPUCores: cores, FirstRunHost: gb}},
+			Estimates: map[contract.RouteKey]contract.Estimate{{Machine: "a"}: {Duration: 20 * time.Minute, Spread: time.Minute, Success: 1, Samples: 9, Cores: float64(cores), SaveTime: contract.Unknown,
+				PeakHost: gb, HostSource: contract.MemoryLearned}}}
+	}
+	m := contract.MachineView{ID: "a", Session: "a", Role: "node", Fresh: true, Lending: true, Allowance: 3 * w.beat, SetupPermits: 64,
+		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
+			LogicalCPUs: wideCores, RAMBytes: 200 * gb, Chassis: "server", Fingerprint: "fp"},
+		Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 200 * gb, FreeBytes: 100 * gb}},
+			Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 900 * gb, FreeBytes: 900 * gb, RoomBytes: 900 * gb, LentBytes: 900 * gb}}}}
+	var jobs []contract.JobView
+	var logs []coreLog
+	var used []contract.AttemptReading
+	var wants []float64
+	var tiers []int
+	begin := func(j *contract.JobView, cores float64, threads int, at time.Duration) {
+		a := contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: 1}, Machine: "a", Class: j.Class, Cores: cores, Threads: threads, Expected: map[string]uint64{"ram": gb}, StartedAt: start.Add(at)}
+		j.Running, j.State = &a, contract.StateRunning
+		m.Running, logs, wants = append(m.Running, a), append(logs, coreLog{}), append(wants, float64(threads))
+		tiers = append(tiers, contract.JobTier(j.Class, j.Priority))
+		used = append(used, contract.AttemptReading{Ref: a.Ref, Footprint: map[string]uint64{"ram": gb}, HighWater: map[string]uint64{"ram": gb}, Clean: true})
+	}
+	for i := range 2 + w.lows {
+		if i < 2 {
+			jobs = append(jobs, job(fmt.Sprint("wide", i), w.class, 10))
+			begin(&jobs[i], w.charge, 10, 0)
+			continue
+		}
+		jobs = append(jobs, job(fmt.Sprint("low", i), "experiment", 1))
+		jobs[i].Priority = "low"
+		begin(&jobs[i], 1, 1, 0)
+	}
+	for i := range n {
+		jobs = append(jobs, job(fmt.Sprintf("new%02d", i), class, cores))
+	}
+	planner := pour.New()
+	for at := time.Second; at <= w.last; at += time.Second {
+		wants[0], wants[1] = w.width(0, at-time.Second), w.width(1, at-time.Second)
+		left := float64(wideCores)
+		for tier := range contract.JobTier("experiment", "low") + 1 { // each rank shares what those above it leave
+			asked := 0.0
+			for i := range used {
+				if tiers[i] == tier {
+					asked += wants[i]
+				}
+			}
+			share := min(1, left/max(1e-9, asked))
+			for i := range used {
+				if tiers[i] == tier && wants[i] > 0 {
+					used[i].CPUSeconds += wants[i] * share
+					used[i].Waited += time.Duration((1 - share) * float64(time.Second))
+				}
+			}
+			left = max(0, left-asked)
+		}
+		if at%w.beat != 0 {
+			continue
+		}
+		now := start.Add(at)
+		m.Sample.At, m.Sample.FreeCPUs, m.Sample.Attempts = now, left, slices.Clone(used)
+		for i := range logs {
+			if use := logs[i].now(m.Running[i].StartedAt, now, used[i]); use != nil {
+				m.Sample.Attempts[i].Cores, m.Sample.Attempts[i].Wants = use.cores, &use.wants
+			}
+		}
+		if at < w.asks {
+			continue
+		}
+		pl := planner.Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: jobs})
+		for _, s := range pl.Starts {
+			begin(&jobs[slices.IndexFunc(jobs, func(j contract.JobView) bool { return j.ID == s.Job })], s.Cores, int(s.Cores), at)
+		}
+		for i := range jobs {
+			jobs[i].Opening = pl.Openings[jobs[i].ID]
+		}
+		if !planned(at, len(pl.Starts)) {
+			return
+		}
+	}
+}
+
+// What a job reports is its average until its use has changed for good, in
+// either direction and under any worker, and what it would use without waiting
+// is not what it got.
+func TestCoresNow(t *testing.T) {
+	noise := rand.New(rand.NewPCG(1, 2))
+	const restart = 4000 // seconds in, another worker takes over
+	for name, c := range map[string]struct {
+		width       func(sec int) float64
+		share       float64 // of the time it has a processor
+		from        int     // seconds until what it reports has to be right
+		least, most float64
+	}{
+		"steady":                         {func(int) float64 { return 10 }, 1, 1, 10, 10},
+		"crowded":                        {func(int) float64 { return 10 }, 0.25, 1, 10, 10},
+		"narrow since a minute":          {func(s int) float64 { return []float64{10, 1}[min(1, s/3600)] }, 0.5, 3660, 1, 1},
+		"wide since a minute":            {func(s int) float64 { return []float64{1, 10}[min(1, s/3600)] }, 0.5, 3660, 10, 10},
+		"uneven, and pauses a minute in": {func(s int) float64 { return (9 + 2*noise.Float64()) * float64(min(1, s%60/5)) }, 1, 600, 8.5, 11},
+		"wide once set up, with pauses": {func(s int) float64 {
+			switch {
+			case s < 3600:
+				return 1
+			case s%60 < 5:
+				return 0
+			}
+			return 10
+		}, 1, 3900, 8.5, 10},
+		"half the time since a burst": {func(s int) float64 {
+			switch {
+			case s < 3600:
+				return 1
+			case s < 3630 || s/5%2 == 0:
+				return 10
+			}
+			return 0
+		}, 1, 4200, 4.5, 6},
+	} {
+		start, r, l := time.Unix(1e9, 0), contract.AttemptReading{}, coreLog{}
+		for s := range 4800 {
+			r.CPUSeconds += c.width(s) * c.share
+			r.Waited += time.Duration((1 - c.share) * float64(time.Second))
+			if s == restart {
+				l = coreLog{}
+			}
+			use := l.now(start, start.Add(time.Duration(s+1)*time.Second), r)
+			if s < c.from || s >= restart && s < restart+120 || use == nil { // a new worker needs a while
+				continue
+			}
+			if got := use.wants; got < c.least-0.01 || got > c.most+0.01 || math.Abs(use.cores-got*c.share) > 0.01 {
+				t.Errorf("%s: after %d s it uses %.2f cores and wants %.2f", name, s, use.cores, got)
+				break
+			}
+		}
+	}
+}
+
+// The time a job waits for a processor is not its own, also across a restart:
+// the next worker has a limit to set before it has a reading, and a Mac's
+// counts start again. Nor does it know what priority the last one left.
+func TestRestartKeepsWaitingOutOfTheTimeLimit(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.WallTime = time.Hour })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	waited := func(d time.Duration) {
+		h.prober.set(func(s *contract.Sample) {
+			s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: 60, Waited: d, Clean: true}}
+		})
+		h.cycle()
+	}
+	live := h.runner.proc(0)
+	ended := func() bool { term, killed, _, _ := live.state(); return term+killed > 0 }
+	waited(50 * time.Minute)
+	h.clock.Advance(70 * time.Minute) // 20 of them its own
+	waited(50 * time.Minute)
+	if ended() {
+		t.Fatal("stopped before the restart")
+	}
+	live.mu.Lock()
+	live.background = true
+	live.mu.Unlock()
+	h.runner.adopt[ref1] = live
+	h.restart()
+	h.cycle()
+	h.until(func() bool { _, _, _, background := live.state(); return !background }, false)
+	for range 3 {
+		waited(0)
+	}
+	if ended() {
+		t.Fatal("the restart ended a job 20 minutes into its hour")
+	}
+	h.clock.Advance(41 * time.Minute)
+	waited(0)
+	h.until(ended, false)
 }
 
 // Off is the owner's, not the queue's: a laptop away from the fleet still
@@ -1518,6 +1954,33 @@ func upgradeTo(w *worker, t *contract.ReleaseTarget) {
 	}
 }
 
+// A running job is served by its new priority. The next worker starts from the
+// one it was launched with, and says so, so the queue can order the new one again.
+func TestRunningJobIsServedByItsNewPriority(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.runner.adopt[ref1] = h.runner.proc(0)
+	share := fmt.Sprintf("share %d", contract.Share("experiment", "low"))
+	for i := range 2 {
+		for _, want := range []string{"normal", "low"} {
+			h.cycle()
+			if got := h.api.last().Attempts; len(got) != 1 || got[0].Priority != want {
+				t.Fatalf("worker %d reports %+v, want priority %s", i, got, want)
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRank, Priority: "low"}}})
+			h.cycle()
+			if got := h.ev.all(); got[len(got)-1] != share {
+				t.Fatalf("worker %d did not set its new share: %v", i, got)
+			}
+		}
+		if i == 0 {
+			h.restart()
+		}
+	}
+}
+
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	h := newHarness(t)
 	h.api.custodyProofs = true
@@ -1551,8 +2014,8 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 		t.Fatal("busy binary did not hand off")
 	}
 	h.restart()
-	if got := h.ev.all(); !slices.Contains(got, "disk weight 120") {
-		t.Fatalf("adopted attempt did not regain its launch's disk weight: %v", got)
+	if got := h.ev.all(); !slices.Contains(got, fmt.Sprintf("share %d", contract.Share("production", "urgent"))) {
+		t.Fatalf("adopted attempt did not regain its launch's share: %v", got)
 	}
 	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
 	live.mu.Lock()
@@ -1766,7 +2229,10 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 				t.Fatalf("the restarted worker dropped the %s attempt", c.phase)
 			}
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
-			if h.freeSetups() != 2 {
+			h.w.mu.Lock()
+			used := h.w.setupUsedLocked()
+			h.w.mu.Unlock()
+			if used != 0 {
 				t.Fatal("attempt retained a setup permit")
 			}
 			if n := h.runner.count(); n != 1 {
@@ -1776,6 +2242,30 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 				t.Fatalf("custody after the relaunch: %+v %v", recs, err)
 			}
 		})
+	}
+}
+
+// A worker updated while it stages a rebuilt job starts the launch over. Its
+// translation is not the one the job was granted under, so it hands it back.
+func TestARebuiltJobRunsUnderItsGrantedTranslation(t *testing.T) {
+	for version, runs := range map[string]bool{anygpu.Version(): true, "earlier": false} {
+		h := newHarness(t)
+		h.cycle()
+		l := *start(ref1).Launch
+		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}, version
+		rec := record{Ref: ref1, Session: h.w.session, Launch: l, Granted: h.clock.Now(), Dirs: attemptDirs(h.root, "job-1-1")}
+		if err := writeRecord(h.root, rec); err != nil {
+			t.Fatal(err)
+		}
+		h.restart()
+		h.until(func() bool { return h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() }, false)
+		h.cycle()
+		if (h.runner.count() == 1) != runs {
+			t.Errorf("granted under %s: started %d times", version, h.runner.count())
+		}
+		if r, ok := h.report(ref1); !runs && (!ok || r.Cause == nil || r.Cause.Code != contract.CauseImplementationChanged) {
+			t.Errorf("handed back with %+v", r)
+		}
 	}
 }
 
@@ -3240,8 +3730,12 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 			t.Fatalf("unconfirmed custody was not escalated: %s, %v", note, err)
 		}
 	}
+	// An empty guest disk left by a machine that died is long but takes no room.
+	if f, err := os.Create(filepath.Join(spec.Dirs.Root, "follow.disk")); err != nil || runtime.GOOS != "windows" && f.Truncate(1<<40) != nil || f.Close() != nil {
+		t.Fatal(err)
+	}
 	entries := preservedAttempts{h.root}.Entries()
-	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 {
+	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 || entries[0].Bytes > 1<<30 {
 		t.Fatalf("retained files were not charged as pinned storage: %+v", entries)
 	}
 	sweep := files.NewSweeper(3)
@@ -3327,6 +3821,31 @@ func TestWallTime(t *testing.T) {
 	h.clock.Advance(time.Hour)
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" {
+		t.Fatalf("result: %+v", res)
+	}
+}
+
+// The limit is for the job's own run. Time in which work that outranks it had
+// the processors doesn't count.
+func TestWallTimeLeavesOutWaitingForAProcessor(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.WallTime = time.Hour })}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.prober.set(func(s *contract.Sample) {
+		s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: 60, Waited: 20 * time.Minute, Clean: true}}
+	})
+	h.cycle()
+	h.clock.Advance(time.Hour)
+	for range 5 {
+		h.cycle()
+	}
+	if _, done := h.api.result(); done || !h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("stopped for the time it waited for a processor")
+	}
+	h.clock.Advance(20 * time.Minute)
+	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+	if res, _ := h.api.result(); res.Cause == nil || res.Cause.Code != "wall_time_exceeded" {
 		t.Fatalf("result: %+v", res)
 	}
 }
@@ -3747,12 +4266,13 @@ func (p laneToolResults) LaneTools(context.Context, env.ToolCheck) map[string]ma
 func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 	h := newHarness(t)
 	h.w.inventory.Lanes = []contract.ExecutionLane{
-		{Kind: contract.MachineKind{OS: "windows"}},
-		{Kind: contract.MachineKind{OS: "linux"}},
+		{Kind: contract.MachineKind{OS: "windows", Arch: "amd64"}},
+		{Kind: contract.MachineKind{OS: "linux", Arch: "amd64"}},
+		{Kind: contract.MachineKind{OS: "linux", Arch: "arm64"}},
 	}
 	h.w.sentInv = true
 	asked := []string{"tar"}
-	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil}, env.ToolCheck{Names: asked})
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows/amd64": nil}, env.ToolCheck{Names: asked})
 	lanes := h.w.inventory.Lanes
 	if h.w.sentInv || !slices.Equal(lanes[0].ToolsAsked, asked) || len(lanes[0].Tools) != 0 || len(lanes[1].ToolsAsked) != 0 {
 		t.Fatalf("one lane answered: %+v", lanes)
@@ -3761,10 +4281,10 @@ func TestLaneToolChecksRequireAnAnswerFromTheLane(t *testing.T) {
 		t.Fatalf("failed probe must identify only the unanswered lane: %+v", lanes)
 	}
 	h.w.sentInv = true
-	h.w.answerLaneTools(h.ctx, laneToolResults{"windows": nil, "linux": {"tar": "guest"}}, env.ToolCheck{Names: asked})
+	h.w.answerLaneTools(h.ctx, laneToolResults{"windows/amd64": nil, "linux/amd64": {"tar": "guest"}}, env.ToolCheck{Names: asked})
 	lanes = h.w.inventory.Lanes
-	if h.w.sentInv || lanes[1].ToolProbeFailed || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
-		t.Fatalf("both lanes answered: %+v", lanes)
+	if h.w.sentInv || lanes[1].ToolProbeFailed || !lanes[2].ToolProbeFailed || len(lanes[2].Tools) != 0 || !slices.Equal(lanes[1].ToolsAsked, asked) || !slices.Equal(lanes[1].Tools, asked) {
+		t.Fatalf("two lanes of three answered: %+v", lanes)
 	}
 }
 
@@ -4070,6 +4590,14 @@ func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 
 	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
 	h.cycle()
+	awaitSweep(0) // the floor first
+	awaitSweep(3 << 30)
+
+	// Files in use at that sweep can be idle a minute later.
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{DiskNeed: map[string]uint64{"root": 3 << 30}})
+	h.cycle()
+	awaitSweep(0)
 	awaitSweep(3 << 30)
 }
 
@@ -4169,12 +4697,18 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("worker did not ask the helper to remove the tree")
 	}
+	h.wait(func() bool { // it has failed again
+		restarted.mu.Lock()
+		defer restarted.mu.Unlock()
+		a := restarted.attempts[ref1]
+		return a != nil && a.filesStay
+	}, true, func() {})
 	h.api.custodyProofs = true
 	restarted.cycle(ctx)
 	checkin := h.api.last()
 	if !checkin.LedgerComplete || len(checkin.Attempts) != 1 ||
 		checkin.Attempts[0].Ref != ref1 || checkin.Attempts[0].Phase != contract.PhaseExited ||
-		checkin.Attempts[0].Deletion != nil {
+		checkin.Attempts[0].Deletion != nil || !checkin.Attempts[0].FilesStay {
 		t.Fatalf("check-in while removal is blocked: %+v", checkin)
 	}
 	if _, err := os.Stat(recordPath(cfg.Node.StateRoot, ref1)); err != nil {
@@ -5768,5 +6302,139 @@ func TestUnchangedDemandStaysProtected(t *testing.T) {
 		if !maps.Equal(sweep.keys, step.want) {
 			t.Fatalf("after %+v the worker protects %v, want %v", step.reply, sweep.keys, step.want)
 		}
+	}
+}
+
+// A frozen program can be far larger than the work in it. Its save is dropped
+// once sending it costs more than the work, but never because the queue is away.
+func TestASaveWorthLessThanSendingItIsDropped(t *testing.T) {
+	h := makeHarness(t)
+	h.moves = true
+	h.publish = func(_ contract.AttemptRef, dir, _ string) Publisher {
+		return slowPublisher{fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}}
+	}
+	h.boot()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false)
+	proc.exit(contract.Exit{})
+	h.until(func() bool { return slices.Contains(h.ev.all(), "sending") }, false)
+	results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+	h.api.mu.Lock()
+	h.api.offline = true
+	h.api.mu.Unlock()
+	h.cycle()
+	h.clock.Advance(2 * time.Minute)
+	time.Sleep(20 * time.Millisecond)
+	if results() != 0 {
+		t.Fatal("it gave up while the queue was away")
+	}
+	h.api.mu.Lock()
+	h.api.offline = false
+	h.api.mu.Unlock()
+	h.until(func() bool { return results() == 1 }, true)
+	if r := h.api.results[0]; r.Outcome != contract.OutcomePlanned || r.StopKind != contract.StopLeave {
+		t.Fatalf("result: %+v", r)
+	}
+}
+
+type slowPublisher struct{ fakePublisher }
+
+func (p slowPublisher) Final(ctx context.Context) error {
+	p.ev.add("sending")
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The worker restarts while a job is being put away. The save finishes meanwhile
+// and the process around the guest ends with follow.Moved (75).
+func TestAJobPutAwayWhileItsWorkerRestartsIsNoFailure(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		h := makeHarness(t)
+		h.moves = true
+		h.boot()
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+		h.until(func() bool { return h.runner.count() == 1 }, false)
+		proc := h.runner.proc(0)
+		h.clock.Advance(time.Minute)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+		h.until(func() bool { n, _, _, _ := proc.state(); return n > 0 }, false)
+		results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+		if restart {
+			h.runner.mu.Lock()
+			h.runner.adopt[ref1] = proc
+			h.runner.mu.Unlock()
+			h.stop()
+			h.w.wg.Wait()
+			proc.exit(contract.Exit{Code: 75, PutAway: true})
+			h.boot()
+		} else {
+			proc.exit(contract.Exit{Code: 75, PutAway: true})
+		}
+		h.until(func() bool { return results() == 1 }, true)
+		r := h.api.results[0]
+		if r.Outcome != contract.OutcomePlanned {
+			t.Errorf("restart=%v: a job that was put away was reported as %s (%+v)", restart, r.Outcome, r.Cause)
+		}
+	}
+}
+
+// It asks again after the restart. The guest refuses the first time, so the stop
+// is taken back, and then the second request, which was already waiting, works.
+func TestAFreezeAfterARefusalIsNoFailure(t *testing.T) {
+	h := makeHarness(t)
+	h.moves = true
+	h.boot()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { n, _, _, _ := proc.state(); return n == 1 }, false)
+	h.runner.mu.Lock()
+	h.runner.adopt[ref1] = proc
+	h.runner.mu.Unlock()
+	h.restart()
+	h.until(func() bool { n, _, _, _ := proc.state(); return n == 2 }, false)
+	if err := os.WriteFile(filepath.Join(proc.dirs.Checkpoint, contract.CheckpointRefused), []byte("it left a background process running (x)"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.until(func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		return h.w.attempts[ref1].stop == nil
+	}, true)
+	proc.exit(contract.Exit{Code: 75, PutAway: true})
+	results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+	h.until(func() bool { return results() == 1 }, true)
+	if r := h.api.results[0]; r.Outcome != contract.OutcomePlanned {
+		t.Errorf("reported as %s (%+v)", r.Outcome, r.Cause)
+	}
+}
+
+// Only the process around a guest says that a job can't be put away. A job that
+// makes its own saves may have a file of that name.
+func TestAJobsOwnFileIsNoRefusal(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Resumable = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { n, _, _, _ := proc.state(); return n == 1 }, false)
+	if err := os.WriteFile(filepath.Join(proc.dirs.Checkpoint, contract.CheckpointRefused), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		h.cycle()
+		h.clock.Advance(time.Second)
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	if h.w.attempts[ref1].stop == nil {
+		t.Error("the stop was dropped")
 	}
 }

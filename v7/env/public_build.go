@@ -165,8 +165,9 @@ func (c *Cache) preparePublic(ctx context.Context, req contract.EnvRequest) (_ c
 	key := m.Key
 	dir := c.envDir(key)
 
-	// A private image already lives at its final, attempt-owned path.
-	if req.AttemptOnly {
+	// A private image already lives at its final, attempt-owned path, and a
+	// guest that borrows a shared one can't write to it.
+	if req.AttemptOnly || req.Lent {
 		return activation(dir, m), nil
 	}
 	// A published image does not expose the shared activation path.
@@ -585,7 +586,7 @@ func (c *Cache) installPublic(ctx context.Context, req contract.EnvRequest, logs
 	if resolved.document != nil {
 		m.Key = "" // uv has not selected the image's wheels yet
 	}
-	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, 0, plan)
+	wheelLock, server, err := c.serveWheels(ctx, stage, m.Key, r.WheelProject, nil, plan, nil)
 	if err != nil {
 		return marker{}, err
 	}

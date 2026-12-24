@@ -306,6 +306,9 @@ func (q decision) replay(a *admission) (*store.Job, error) {
 		if err := checkRetry(sub, fp, legacy); err != nil {
 			return nil, err
 		}
+		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
+			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
+		}
 	}
 	return j, err
 }
@@ -502,9 +505,9 @@ func shareInputs(jobs []*store.Job) (store.SharedInputs, error) {
 }
 
 func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) string) []*store.Job {
-	sib := spec.SiblingRecipe()
+	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
-	j.WorkRecipe, j.MemoryRecipe = sib, spec.MemoryRecipe()
+	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
 	common := store.SharedInputs{Files: &contract.SharedFiles{Files: files}}
@@ -512,6 +515,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
 		child.TakeInputs(common, own[child.Piece])
 		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
+		child.Program = child.Spec.PieceProgram(program, pieceArgs(child.Spec, spec), child.OwnInputs)
 		jobs = append(jobs, child)
 	}
 	return jobs
@@ -633,6 +637,20 @@ func pieceSpec(spec contract.Spec, p contract.FanOutPiece) contract.Spec {
 	return c
 }
 
+// pieceArgs is what a piece adds to its parent's command or arguments.
+func pieceArgs(piece, parent contract.Spec) []string {
+	args := func(s contract.Spec) []string {
+		switch {
+		case s.ExtensionDigest != "":
+			return s.Args
+		case s.Execution != nil:
+			return s.Execution.Main.Command
+		}
+		return s.Run.Command
+	}
+	return args(piece)[min(len(args(parent)), len(args(piece))):]
+}
+
 // splitFiles separates the files every piece gets from those named for one.
 func splitFiles(files contract.FileManifest) (common contract.FileManifest, own map[string]contract.FileManifest) {
 	common, own = contract.FileManifest{}, map[string]contract.FileManifest{}
@@ -697,6 +715,18 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 		source := a.Outputs[dest]
 		if _, ok := p.Spec.Outputs[declaredOutput(p, a, source)]; !ok {
 			findings = append(findings, undeclaredOutput(source))
+		}
+	}
+	if len(findings) == 0 && s.EffectiveClass() == "production" {
+		made, source := q.upstream(w, a).rebuilt, p.ID
+		if p.Trial != nil || !p.State.Terminal() && a.Piece == "" {
+			made = p.RebuiltIn(a.Outputs, q.pieces[p.ID].rebuilt) // some of it is known before it ends
+		}
+		if p.Trial != nil {
+			source = p.Trial.Source
+		}
+		if len(made) > 0 {
+			return apiErr(409, contract.CodeResultRebuilt, rebuiltResult(source, made))
 		}
 	}
 	return contract.ValidationErrors(findings...)

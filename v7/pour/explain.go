@@ -70,9 +70,29 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	case r.trial:
 		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, "this form has not matched a known-good result yet")
 	}
-	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
+	if why := r.diskShort(); why != "" {
+		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
+	}
+	x := p.waitsForRoom(r, &at)
 	x.By = nil // it doesn't fit even once all that will end by itself has ended
-	x.Next = "wait, or free that room: Mycelium is not clearing any for it now"
+	if x.Next == says[x.Code][1] {
+		x.Next = "wait, or free that room: Mycelium is not clearing any for it now"
+	}
+	return x
+}
+
+// shortAtOnce says whether r waits for RAM that is wholly free.
+func (m *machine) shortAtOnce(r *route) bool {
+	return m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(nil) < r.ram
+}
+
+// waitsForRoom is the reason r waits, with what a person can do about it where
+// file cache its worker can't free is all that is in the way.
+func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
+	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
+	if ram := r.m.pools["ram"]; ram != nil && ram.advice != "" && r.m.free("ram", nil) >= r.ram && r.m.shortAtOnce(r) {
+		x.Next = ram.advice
+	}
 	return x
 }
 
@@ -82,14 +102,14 @@ func (p *pass) lacks(r *route) string {
 	switch {
 	case m.tight:
 		return "RAM is short"
-	case m.stalls(r):
-		return fmt.Sprintf("programs there are stalling on memory, and none is free in a piece large enough for new GPU work: until that changes, only work without that GPU that fits in the %s nothing uses may start", gib(max(0, m.bare())))
+	case m.noServer(r):
+		return contract.NoGPUServerDetail
 	case m.free("ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case m.free("ram", nil) < min(r.opening, m.empty):
 		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
-		return "needs more disk: the sweep evicts cache nobody is using"
+		return m.disk.waits(r)
 	case m.setups <= 0:
 		return "the machine is preparing as many launches as it can"
 	case r.slot && m.slots < 1:
@@ -102,7 +122,7 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
 	case r.width > 0 && slices.ContainsFunc(m.holds, func(h *hold) bool { return h.whole && len(h.devs) > 0 }):
 		return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
-	case m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(nil) < r.ram:
+	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
 			gib(r.ram), gib(max(0, m.atOnce(nil))), gib(m.pools["ram"].reclaim), m.holders("ram"))
 	case !m.bears(r, nil):
@@ -115,6 +135,37 @@ func (p *pass) lacks(r *route) string {
 		return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
 	}
 	return "needs the machine to itself"
+}
+
+// frees names the cards c waits for and what has to end there, and a model
+// that would make room if it left: its gateway unloads it once it is idle.
+func (p *pass) frees(c *claim, routes []*route) string {
+	s := ""
+	if len(c.devs) > 0 {
+		var ids []string
+		for _, h := range c.r.m.holds {
+			if h.id() != "" && by(c.at)(h) && slices.ContainsFunc(h.devs, func(d string) bool { return slices.Contains(c.devs, d) }) {
+				ids = append(ids, h.id())
+			}
+		}
+		if s = ": " + strings.Join(c.devs, " and ") + " is expected first"; len(ids) > 0 {
+			s += ", after " + strings.Join(ids, ", ")
+		}
+	}
+	for _, r := range routes {
+		if !r.open() {
+			continue
+		}
+		for _, h := range r.m.holds {
+			if h.a == nil || p.engine(h.a.Ref) == nil {
+				continue
+			}
+			if devs, ok := r.m.fit(r, func(o *hold) bool { return o == h }); ok {
+				return s + ", or " + cmp.Or(strings.Join(devs, " and "), "room on "+r.m.v.ID) + " sooner if the model " + h.id() + " is idle and leaves"
+			}
+		}
+	}
+	return s
 }
 
 // holders names the jobs that take the most of a pool, largest first.
@@ -261,6 +312,9 @@ func (p *pass) copyOn(j *job, m *machine, c *card) string {
 	why := "no compatible variant"
 	for vi := range j.v.Variants {
 		on := *p.route(j, vi, m)
+		if on.never == "" && on.trial {
+			on = *p.price(j, vi, m)
+		}
 		on.cards = slices.DeleteFunc(slices.Clone(on.cards), func(k *card) bool { return on.width == 1 && k != c })
 		switch {
 		case on.never != "":

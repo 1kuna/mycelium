@@ -8,6 +8,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -43,6 +44,7 @@ type Config struct {
 	Show        func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
+	RebuildFor  []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
 	Portability contract.JobPortabilityFunc
 	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
@@ -86,21 +88,25 @@ type Queue struct {
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
 	obs          []contract.Observation // retained observations, oldest first
-	learned      *learn.State           // observations folded when their records expired
-	estimator    contract.Estimator
-	estAt        int // len(obs) the estimator was built from
-	plan         contract.Plan
-	portAdvice   plan.PortAdvice
-	fleet        contract.FleetRelease
-	moved        *contract.QueueMove // the replicated queue this one continues; set only while opening
-	following    map[string]follower // machines still sending that queue's numbered rounds
-	openedAt     time.Time
-	condemned    map[string]bool   // files condemned by the last CondemnFiles call
-	fence        map[string]uint64 // file -> epoch of its last condemnation change
-	epoch        uint64            // rises with every CondemnFiles call
-	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep        sync.Mutex        // serializes changes to the active file sweep
-	sweepBefore  time.Time         // index cutoff of the active sweep
+	trials       []store.Trial          // form checks without a verdict yet
+	judging      atomic.Bool            // one comparison at a time, outside mu
+	// What private said of jobs others come from, in this pass and the one before.
+	privateJobs, privateBefore map[string]bool
+	learned                    *learn.State // observations folded when their records expired
+	estimator                  contract.Estimator
+	estAt                      int // len(obs) the estimator was built from
+	plan                       contract.Plan
+	portAdvice                 plan.PortAdvice
+	fleet                      contract.FleetRelease
+	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following                  map[string]follower // machines still sending that queue's numbered rounds
+	openedAt                   time.Time
+	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
+	fence                      map[string]uint64 // file -> epoch of its last condemnation change
+	epoch                      uint64            // rises with every CondemnFiles call
+	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep                      sync.Mutex        // serializes changes to the active file sweep
+	sweepBefore                time.Time         // index cutoff of the active sweep
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -201,8 +207,11 @@ type machine struct {
 	delivery uint64 // its number, on the plain queue
 	reported int    // attempts listed by the last check-in
 	lost     bool
+	away     bool // see markAway
 
 	unsized []contract.UnsizedRun // see contract.MachineView
+	setUp   map[string]time.Time  // the same
+	written map[contract.AttemptRef]written
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
@@ -227,7 +236,9 @@ func newQueue(cfg Config) (*Queue, error) {
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
 	}
-	return queueImage(cfg), nil
+	q := queueImage(cfg)
+	q.checkinHints.now = cfg.Clock.Now
+	return q, nil
 }
 
 func queueImage(cfg Config) *Queue {
@@ -378,10 +389,11 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	parents := map[string]*store.Job{}
+	programs := map[string]contract.WorkKey{}
 	for _, j := range q.jobs {
 		// Released attempts leave the live ledger. Restore a pending
 		// handoff once, while loading the queue, from the last grant.
-		if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+		if (j.PlannedStops > 0 || j.Checkpoint != nil) && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
 			var a store.Attempt
 			id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
@@ -406,6 +418,20 @@ func (q *Queue) load(tx *store.Tx) error {
 			}
 		}
 		j.WorkRecipe = workRecipe(j, parent)
+		if j.Trial != nil {
+			continue
+		}
+		root := cmp.Or(j.Parent, j.ID)
+		if _, ok := programs[root]; !ok {
+			spec := j.Spec
+			if parent != nil {
+				spec = parent.Spec
+			}
+			programs[root] = spec.ProgramRecipe()
+		}
+		if j.Program = programs[root]; parent != nil {
+			j.Program = j.Spec.PieceProgram(programs[root], pieceArgs(j.Spec, parent.Spec), j.OwnInputs)
+		}
 	}
 	for id, j := range q.jobs {
 		if len(j.Children) == 0 {
@@ -472,6 +498,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
 		return err
 	}
+	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
+		return err
+	}
 	if err := q.loadObservations(tx); err != nil {
 		return err
 	}
@@ -511,6 +540,9 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.compileVariants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
+	}
+	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
+		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)
@@ -594,12 +626,14 @@ type txn struct {
 	before          map[string]jobVersion
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
-	order           []string // job IDs in first-touch order
+	trials          []store.Trial // replaces q.trials when set
+	order           []string      // job IDs in first-touch order
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
 	see             []contract.FileRef
+	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
@@ -765,7 +799,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 && w.trials == nil && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -886,6 +920,14 @@ func (w *txn) persist(tx *store.Tx) error {
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
+	if err := tx.DropFiles(w.drop...); err != nil {
+		return err
+	}
+	if w.trials != nil {
+		if err := tx.Put(store.Settings, trialsSetting, w.trials); err != nil {
+			return err
+		}
+	}
 	for _, fn := range w.extra {
 		if err := fn(tx); err != nil {
 			return err
@@ -961,6 +1003,9 @@ func (w *txn) install() {
 	for project, usage := range w.usage {
 		q.usage[project] = usage
 	}
+	if w.trials != nil {
+		q.trials = w.trials
+	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
 		q.kickLocked()
@@ -986,6 +1031,23 @@ func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKe
 	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)
 	// A new slice each time: a plan may still read the old one.
 	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
+}
+
+// noteSetUp remembers that a command began in the environment of v, set up here
+// for it. That shows this machine can set it up, and a short job ends before any
+// plan sees it. An environment that was ready already would show nothing.
+func (m *machine) noteSetUp(v *contract.Variant, now time.Time) {
+	if v.Environment == nil {
+		return
+	}
+	// A new map each time: a plan may still read the old one.
+	kept := map[string]time.Time{v.Environment.Key: now}
+	for key, at := range m.setUp {
+		if key != v.Environment.Key && now.Sub(at) < contract.SetupDisproves {
+			kept[key] = at
+		}
+	}
+	m.setUp = kept
 }
 
 // guessed says whether nobody knew how much memory a would take.

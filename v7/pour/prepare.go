@@ -20,13 +20,14 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
 	var short []*route
 	for _, r := range routes {
-		if r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
+		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
 			state.Machine = r.m.v.ID
 			p.out.Environments[j.v.ID] = state
 			return
 		}
-		if r.never != "" || r.trial || r.block != nil && r.block.Code != contract.ReasonWaitingForRoom {
+		refused := r.block != nil && r.block.Code == contract.ReasonDiskHeadroom
+		if r.never != "" || r.trial || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
 			continue
 		}
 		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
@@ -35,6 +36,10 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			if full == nil && r.missing != nil {
 				full = r
 			}
+			continue
+		}
+		if refused {
+			p.wantDisk(r)
 			continue
 		}
 		if r.missing != nil && p.canBuild(j, r) && (best == nil || c != nil && c.r == r || c != nil && c.r != best && r.ready+r.run < best.ready+best.run) {
@@ -64,16 +69,25 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 		return
 	}
-	m, v := best.m, best.m.v
+	v := best.m.v
 	state, ok := v.Environments[best.missing.Key]
 	if !ok {
 		state.State = contract.EnvironmentPending
 	}
 	state.Machine = v.ID
 	p.out.Environments[j.v.ID] = state
+	p.build(j, best, state)
+}
+
+// build asks r's machine for the environment r lacks. One for a trial is
+// charged to no job, and goes behind every start.
+func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation) {
+	m, v, trial := best.m, best.m.v, j.tier == contract.TrialTier
 	replaces := p.replaces(j, best)
 	if p.out.Build(v.ID, best.missing.Key) == nil {
-		m.build.key = best.missing.Key
+		if !trial {
+			m.build.key = best.missing.Key
+		}
 		if state.State != contract.EnvironmentBuilding {
 			if replaces == "" {
 				m.idle--
@@ -86,6 +100,14 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	}
 	b := p.out.AddBuild(v, best.missing, j.v, best.v)
 	b.Replaces = cmp.Or(b.Replaces, replaces)
+	if rebuilt(best.v) {
+		b.Form = &contract.FormBuild{Job: j.v.ID, Work: j.v.Work, Program: kind(j), Variant: contract.VariantKeyOn(*best.v, v.Inventory.KindFor(best.v.Target))}
+	}
+	if trial {
+		if b.Jobs = b.Jobs[:len(b.Jobs)-1]; len(b.Jobs) == 0 {
+			b.DiskWeight = 1
+		}
+	}
 }
 
 // prepareToo adds j to what is being prepared for a job of the same shape.
@@ -119,7 +141,7 @@ func (p *pass) canBuild(j *job, r *route) bool {
 		return false
 	case state.State == contract.EnvironmentBuilding:
 		return true
-	case yields || v.BuildRAM > 0 || m.forBuilds() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.forBuilds())):
+	case yields || v.BuildRAM > 0 || m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
 		return false
 	}
 	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
@@ -142,22 +164,40 @@ func (p *pass) replaces(j *job, r *route) string {
 	return contract.ReplaceableBuild(j.tier, p.s.BuildTiers, contract.ActiveBuilds(r.m.v.Environments))
 }
 
+// keep leaves bytes on a volume to waiting production for the rest of the pass.
+func (m *machine) keep(on contract.DiskVolume, bytes uint64) {
+	reach := on.RoomBytes
+	if on.Idle != nil {
+		reach = on.Reach(true)
+	}
+	all := maps.Clone(m.disk.kept)
+	if all == nil {
+		all = map[string]kept{}
+	}
+	all[on.ID] = kept{bytes, reach}
+	m.disk.kept, m.base.kept = all, all
+}
+
 // wantDisk tells the machine's sweep how much room a waiting job needs.
 func (p *pass) wantDisk(r *route) {
 	id := r.m.v.ID
-	for name, v := range r.m.disk.vols {
-		need := contract.AddBytes(v.spent, r.m.disk.added(r.writes, name))
-		if need <= v.free && !v.unsettled {
+	retry := r.j.v.DiskRetries[id]
+	production := r.j.v.Class == "production" && retry.Presses(p.now)
+	delayed := production && retry.OnlyDelayed(r.m.v)
+	for _, on := range r.m.v.Sample.Disk {
+		v := r.m.disk.vols[on.ID]
+		added := r.m.disk.added(r.writes, on.ID)
+		need := contract.AddBytes(v.spent, added)
+		if !r.m.disk.lacks(on.ID, added, !production) && !(delayed && added > 0) {
 			continue
 		}
-		if p.out.VolumeNeed == nil {
-			p.out.VolumeNeed = map[string]map[string]uint64{}
+		if production {
+			need -= v.landing // the worker would keep that room from the work it was granted to
 		}
-		if p.out.VolumeNeed[id] == nil {
-			p.out.VolumeNeed[id] = map[string]uint64{}
+		p.out.WantDisk(id, on, need, production)
+		if production {
+			r.m.keep(on, p.out.ProductionNeed[id][on.ID])
 		}
-		p.out.VolumeNeed[id][name] = max(p.out.VolumeNeed[id][name], need)
-		p.out.DiskNeed[id] = max(p.out.DiskNeed[id], need)
 	}
 }
 
@@ -165,7 +205,7 @@ func (p *pass) wantDisk(r *route) {
 // is all j lacks there.
 func (p *pass) yieldDisk(j *job, r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || m.tight || m.stalls(r) || len(m.claims) > 0 {
+	if _, taken := p.out.Yields[id]; taken || !j.v.DiskRetries[id].Presses(p.now) || m.tight || m.noServer(r) || len(m.claims) > 0 {
 		return false
 	}
 	if _, fits := m.fit(r, nil); !fits {

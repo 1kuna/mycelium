@@ -2,8 +2,11 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -11,6 +14,9 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
+	"mycelium/v7/learn"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 )
@@ -269,7 +275,7 @@ func TestCacheNotFreedWaits(t *testing.T) {
 		return find(checkin(), contract.ActStart)
 	}
 	cause := contract.ErrLaunchRAM.Cause
-	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker freed its own file cache"
+	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker dropped file cache"
 	for _, wait := range []time.Duration{time.Minute, 2 * time.Minute} {
 		first := offer()
 		if first == nil {
@@ -572,9 +578,9 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
+	recipe := contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
-		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
-			CPUCores: 1, Environment: &contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}}}, nil
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, Environment: &recipe}}, nil
 	}
 	e.reopen()
 	inv := inventory
@@ -618,6 +624,59 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	retry := find(check(), contract.ActStart)
 	if retry == nil || retry.Ref.Job != j.ID {
 		t.Fatalf("fresh proof should make the route eligible without waiting: %+v", retry)
+	}
+	// The first word of a start is that it has ended. The planner still learns
+	// that this machine can set such jobs up, if this one had to be.
+	ran := func(start *contract.Directive) map[string]time.Time {
+		at := e.clock.Now()
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: start.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: new(int),
+			Outcome: contract.OutcomeAccepted, StartedAt: &at, Released: true, Run: time.Second}))
+		return e.q.snapshot().Machines[0].SetUp
+	}
+	if up := ran(retry); len(up) != 0 {
+		t.Fatalf("its environment was ready, yet it counts as set up: %v", up)
+	}
+	recipe = contract.EnvironmentRecipe{Key: "packages", Backend: "npm", LockFile: "package-lock.json"}
+	e.submit(spec("y"))
+	e.tick()
+	fresh := find(check(), contract.ActStart)
+	if fresh == nil {
+		t.Fatal("a job that needs a new environment did not start")
+	}
+	if up := ran(fresh); !up["packages"].Equal(e.clock.Now()) {
+		t.Fatalf("a job that ran there left no trace of its setup: %v", up)
+	}
+}
+
+// Another machine's environment is built after the grant. When that fails, the
+// retry is paced instead of being offered again at every check-in.
+func TestFailedBorrowedEnvironmentWaits(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	borrowed := inventory
+	borrowed.Lanes = []contract.ExecutionLane{{Kind: inventory.Kind, Sandbox: inventory.Sandbox, Tools: inventory.Tools, From: "donor"}}
+	in := func(r ...contract.AttemptReport) contract.CheckinReply {
+		return e.checkinInventory(e.clock.Now(), "m1", "s1", borrowed, r...)
+	}
+	e.submit(spec("x"))
+	in()
+	e.tick()
+	first := find(in(), contract.ActStart)
+	if first == nil {
+		t.Fatal("missing first offer")
+	}
+	in(contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "environment", Class: "host",
+		Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticSetup}})
+	e.tick()
+	if again := find(in(), contract.ActStart); again != nil {
+		t.Fatalf("offered again at once: %+v", again.Ref)
+	}
+	e.clock.Advance(contract.EnvironmentRetryDelay)
+	in()
+	e.tick()
+	if find(in(), contract.ActStart) == nil {
+		t.Fatal("not tried again after the delay")
 	}
 }
 
@@ -691,6 +750,41 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 
 // A sidecar that isn't ready in time is a launch that failed: the command
 // never started, so the job tries again, elsewhere first.
+// A lost GPU server is the machine's fault, until a job loses one every time.
+// A lost GPU server is the machine's fault however often it happens. A job that
+// lost two starts without one.
+func TestLostGPUServerTriesAgain(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Planner = plan.New()
+	e.reopen()
+	j := e.submit(spec("x"))
+	for i, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown, contract.CauseGPUServerLost, contract.CauseExitUnknown} {
+		if got := e.job(j.ID); got.State.Terminal() {
+			t.Fatalf("before try %d: %s %s", i, got.State, got.Reason)
+		}
+		e.clock.Advance(time.Hour)
+		e.checkin("m1", "s1")
+		e.tick()
+		d := find(e.checkin("m1", "s1"), contract.ActStart)
+		if d == nil || d.Launch.NoGPUServer != (i == 3) {
+			t.Fatalf("try %d: %+v", i, d)
+		}
+		ref := d.Ref
+		if i == 0 { // lost by the extension check before the job
+			e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused,
+				Cause: &contract.Cause{Operation: "qualification", Class: "host", Code: code}})
+			continue
+		}
+		e.checkin("m1", "s1", running(ref))
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
+			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}))
+	}
+	if got := e.job(j.ID); got.State.Terminal() {
+		t.Fatalf("after its last try: %s %s", got.State, got.Reason)
+	}
+}
+
 func TestSidecarNotReadyTriesAgain(t *testing.T) {
 	t.Parallel()
 	for _, detail := range []string{"sidecar_readiness_timeout", "sidecar_exited_before_ready"} {
@@ -755,5 +849,647 @@ func TestSidecarNotReadyTriesAgain(t *testing.T) {
 		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "sidecar", Class: "job", Code: "sidecar_failed", DetailCode: "sidecar_start_failed"}}))
 	if got := e.job(j.ID); got.State != contract.StateFailed {
 		t.Fatalf("a sidecar that can't be executed: %s", got.State)
+	}
+}
+
+type storeEntries struct{ entries []contract.CacheEntry }
+
+func (s *storeEntries) Entries() []contract.CacheEntry { return slices.Clone(s.entries) }
+
+func (s *storeEntries) Remove(_ context.Context, key string) error {
+	s.entries = slices.DeleteFunc(s.entries, func(e contract.CacheEntry) bool { return e.Key == key })
+	return nil
+}
+
+// A launch refused for disk asks its worker for the room the write needed, not
+// only what its plan expected (#3972). It starts once other files can go, and
+// is not tried again while they can't.
+func TestRefusedLaunchAsksForRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, start := ledgerQueue(t, planner)
+			store := &storeEntries{}
+			sweep.Register(store)
+			reserve := func() error { return files.CheckHeadroom(e.ctx, sweep, root, 3*gib) }
+			start()
+			s := spec("x")
+			s.Disk = &contract.DiskNeeds{MinScratchBytes: 2 * gib}
+			e.submit(s)
+			e.tick()
+			first := start()
+			if first == nil {
+				t.Fatal("no first launch")
+			}
+			for i := range 6 { // leaves the 2 GiB the plan expects
+				store.entries = append(store.entries, contract.CacheEntry{Key: fmt.Sprint("input/", i), Volume: root, Bytes: gib, InUse: true})
+			}
+			must(t, sweep.Trim(e.ctx, root, false))
+			refusal := reserve()
+			if !errors.Is(refusal, files.ErrNoRoom) {
+				t.Fatal(refusal)
+			}
+			retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+			reports := []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+				Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
+			for minute := range 60 {
+				if start(reports...) != nil {
+					t.Fatalf("tried again after %d minutes with the files still in use", minute)
+				}
+				reports = nil
+			}
+			for i := range store.entries {
+				store.entries[i].InUse = false
+			}
+			for range 5 {
+				if start() != nil {
+					must(t, reserve())
+					return
+				}
+			}
+			t.Fatal("still waiting for room its worker could free")
+		})
+	}
+}
+
+// ledgerQueue is a queue whose one worker, m1, lends 8 GiB from a real disk
+// ledger. checkin reports a minute later and does what the reply asks of it.
+func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract.Sweeper, root string, checkin func(...contract.AttemptReport) *contract.Directive) {
+	const gib = 1 << 30
+	e = newEnv(t)
+	e.cfg.Planner = planner
+	e.reopen()
+	root = t.TempDir()
+	id, err := localfs.Volume(root)
+	must(t, err)
+	sweep = files.NewSweeper(8 * gib)
+	must(t, sweep.Trim(e.ctx, root, false))
+	return e, sweep, root, func(reports ...contract.AttemptReport) *contract.Directive {
+		t.Helper()
+		e.clock.Advance(time.Minute)
+		now, inv := e.clock.Now(), inventory
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Attempts: reports, Cached: e.cached, Sample: contract.Sample{
+			At: now, DiskAt: now, FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 * gib}},
+			Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}})
+		must(t, err)
+		// The worker's maintenance pass.
+		_ = files.CheckHeadroom(e.ctx, sweep, root, r.ProductionDisk[id])
+		_ = files.CheckHeadroom(files.WithSpare(e.ctx), sweep, root, r.DiskNeed[id])
+		files.Keep(sweep, map[string]uint64{root: r.ProductionDisk[id]})
+		e.tick()
+		return find(r, contract.ActStart)
+	}
+}
+
+// A job too large for what the machine can free says so and costs no idle
+// file, while a smaller one behind it still gets its room.
+func TestDiskThatCantBeFreed(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			store := &storeEntries{entries: []contract.CacheEntry{
+				{Key: "running", Volume: root, Bytes: 4 * gib, InUse: true},
+				{Key: "model", Volume: root, Bytes: 3 * gib},
+			}}
+			sweep.Register(store)
+			submit := func(size uint64) contract.Job {
+				s := spec("x")
+				s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: size}
+				defer e.tick()
+				return e.submit(s)
+			}
+			checkin()
+			large := submit(6 * gib)
+			for range 30 {
+				if checkin() != nil {
+					t.Fatal("started without its disk")
+				}
+			}
+			if len(store.entries) != 2 {
+				t.Error("evicted an idle file for a request it could not meet")
+			}
+			if h := e.job(large.ID).Hold; h == nil || !strings.Contains(h.Detail, "can free only 4.0 GiB") {
+				t.Errorf("the job waits without saying why: %+v", h)
+			}
+			submit(3 * gib)
+			for range 5 {
+				if checkin() != nil {
+					return
+				}
+			}
+			t.Error("the larger job hides the smaller one's need")
+		})
+	}
+}
+
+// A running job's hold and its declaration are the same disk.
+func TestHeldDiskCountsOnce(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			checkin()
+			submit := func(size uint64) {
+				s := spec("x")
+				s.Disk = &contract.DiskNeeds{MinScratchBytes: size}
+				e.submit(s)
+				e.tick()
+			}
+			submit(5 * gib)
+			first := checkin()
+			if first == nil {
+				t.Fatal("no first launch")
+			}
+			hold, err := sweep.Need(files.WithWriteOwner(e.ctx, first.Ref), root, first.Launch.DiskBytes)
+			must(t, err)
+			defer hold.Release()
+			at := e.clock.Now()
+			running := contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &at}
+			checkin(running)
+			submit(3 * gib)
+			for range 3 {
+				if checkin(running) != nil {
+					return
+				}
+			}
+			t.Fatal("the first job's disk counts twice against the second")
+		})
+	}
+}
+
+// A job's disk goes to the production job that waits for it, not to a build
+// that is growing there (#3966).
+func TestFreedDiskGoesToWaitingProduction(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			running, err := sweep.Need(e.ctx, root, 5*gib)
+			must(t, err)
+			path := filepath.Join(root, "build")
+			build, err := sweep.Reserve(files.WithSpare(e.ctx), contract.DiskWrite{Path: path, Bytes: gib})
+			must(t, err)
+			grow := func(bytes uint64) error {
+				return files.Grow(files.WithSpare(e.ctx), build, map[string]uint64{path: bytes})
+			}
+			checkin()
+			s := spec("x")
+			s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: 6 * gib}
+			e.submit(s)
+			e.tick()
+			for range 2 {
+				if checkin() != nil {
+					t.Fatal("started without its disk")
+				}
+			}
+			running.Release()
+			for range 5 {
+				if err := grow(2 * gib); !errors.Is(err, files.ErrNoRoom) {
+					t.Fatalf("the build took production's disk: %v", err)
+				}
+				if start := checkin(); start != nil {
+					if start.Launch.DiskBytes != 6*gib {
+						t.Fatalf("launch holds %d bytes", start.Launch.DiskBytes)
+					}
+					hold, err := sweep.Need(e.ctx, root, start.Launch.DiskBytes)
+					must(t, err)
+					hold.Release()
+					must(t, grow(2*gib)) // nobody waits any more
+					return
+				}
+			}
+			t.Fatal("production never started")
+		})
+	}
+}
+
+// A launch whose setup is refused beside its own hold needs room for both. One
+// that is refused again and again, whatever the reading says, is tried less often.
+func TestRepeatedRefusalsSlowDown(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]func() contract.Planner{"default": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
+		for need, most := range map[string]int{"both": 1, "unknown": 8} {
+			t.Run(name+"/"+need, func(t *testing.T) {
+				e, sweep, root, checkin := ledgerQueue(t, planner())
+				checkin()
+				s := spec("x")
+				s.Disk = &contract.DiskNeeds{MinScratchBytes: 5 * gib}
+				e.submit(s)
+				e.tick()
+				launches, reports := 0, []contract.AttemptReport(nil)
+				for range 60 {
+					got := checkin(reports...)
+					reports = nil
+					if got == nil {
+						continue
+					}
+					launches++
+					ctx := files.WithWriteOwner(e.ctx, got.Ref)
+					hold, err := sweep.Need(ctx, root, got.Launch.DiskBytes)
+					must(t, err)
+					refusal := files.CheckHeadroom(ctx, sweep, root, 4*gib)
+					hold.Release()
+					if !errors.Is(refusal, files.ErrNoRoom) {
+						t.Fatal(refusal)
+					}
+					retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+					if need == "unknown" {
+						for id := range retry.Need {
+							retry.Need[id] = 1
+						}
+					}
+					reports = []contract.AttemptReport{{Ref: got.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+						Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
+				}
+				if launches == 0 || launches > most {
+					t.Errorf("launched %d times in an hour into the same refusal, want at most %d", launches, most)
+				}
+			})
+		}
+	}
+}
+
+func refusedDisk(ref contract.AttemptRef, retry contract.DiskRetry) contract.AttemptReport {
+	return contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+		Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}
+}
+
+// While repeated refusals delay production, its room is kept from other work,
+// and clearly more room ends the delay.
+func TestDelayedProductionKeepsItsRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			checkin()
+			path := filepath.Join(root, "build")
+			build, err := sweep.Reserve(files.WithSpare(e.ctx), contract.DiskWrite{Path: path, Bytes: 2 * gib})
+			must(t, err)
+			s := spec("x")
+			s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: 5 * gib}
+			e.submit(s)
+			e.tick()
+			var reports []contract.AttemptReport
+			for refusals := 0; refusals < 3; {
+				got := checkin(reports...)
+				reports = nil
+				if got == nil {
+					continue
+				}
+				refusals++
+				need := map[string]uint64{}
+				for _, v := range files.SampleWrites(sweep, nil) {
+					need[v.ID] = 5 * gib
+				}
+				reports = append(reports, refusedDisk(got.Ref, contract.DiskRetry{At: e.clock.Now(), Need: need}))
+			}
+			checkin(reports...)
+			checkin() // the reply that follows the plan
+			if err := files.Grow(files.WithSpare(e.ctx), build, map[string]uint64{path: 3 * gib}); !errors.Is(err, files.ErrNoRoom) {
+				t.Fatalf("a build took delayed production's room: %v", err)
+			}
+			if checkin() != nil {
+				t.Fatal("started during its delay with no more room than before")
+			}
+			for range 2 {
+				if checkin() != nil {
+					return
+				}
+			}
+			t.Error("not started once its short delay was over")
+		})
+	}
+}
+
+// While repeated refusals delay production, other work starts only beside the
+// room kept for it, never into a refusal, and production isn't kept waiting.
+func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e, sweep, root, checkin := ledgerQueue(t, planner)
+			checkin()
+			submit := func(class string, size uint64) string {
+				s := spec(class)
+				s.Class, s.Disk = class, &contract.DiskNeeds{MinScratchBytes: size}
+				defer e.tick()
+				return e.submit(s).ID
+			}
+			production := submit("production", 5*gib)
+			var reports []contract.AttemptReport
+			for refusals := 0; refusals < 3; {
+				got := checkin(reports...)
+				reports = nil
+				if got == nil {
+					continue
+				}
+				refusals++
+				need := map[string]uint64{}
+				for _, v := range files.SampleWrites(sweep, nil) {
+					need[v.ID] = 5 * gib
+				}
+				reports = append(reports, refusedDisk(got.Ref, contract.DiskRetry{At: e.clock.Now(), Need: need}))
+			}
+			large, small := submit("experiment", 4*gib), submit("experiment", 3*gib)
+			sizes := map[string]uint64{production: 5 * gib, large: 4 * gib, small: 3 * gib}
+			started, running := map[string]int{}, []contract.AttemptRef{}
+			for minute := 1; minute <= 6; minute++ {
+				for _, ref := range running {
+					at := e.clock.Now()
+					reports = append(reports, contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &at})
+				}
+				got := checkin(reports...)
+				reports = nil
+				if got == nil {
+					continue
+				}
+				ctx := files.WithWriteOwner(e.ctx, got.Ref)
+				if got.Ref.Job != production {
+					ctx = files.WithSpare(ctx)
+				}
+				if _, err := sweep.Need(ctx, root, sizes[got.Ref.Job]); err != nil {
+					t.Fatalf("minute %d: launched into room it can't have: %v", minute, err)
+				}
+				started[got.Ref.Job], running = minute, append(running, got.Ref)
+			}
+			if at := started[small]; at == 0 || at > 2 {
+				t.Errorf("work that fits beside the kept room started in minute %d", at)
+			}
+			if started[production] == 0 || started[large] != 0 {
+				t.Errorf("started in minute: production %d, the large experiment %d", started[production], started[large])
+			}
+		})
+	}
+}
+
+// Production that a machine refuses every time costs other work there little:
+// after a few tries nothing is stopped for it and no disk is kept for it.
+func TestRefusalsCostOtherWorkLittle(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]func() contract.Planner{"default": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
+		for _, c := range []struct {
+			name             string
+			cores            int
+			production, disk uint64
+			lasts            time.Duration
+			finish, stops    int
+		}{
+			{"cores full", 2, gib, gib / 4, time.Hour, 20, 12},
+			{"disk short", 1, 5 * gib, 4 * gib, 5 * time.Minute, 90, 0},
+		} {
+			t.Run(name+"/"+c.name, func(t *testing.T) {
+				e, sweep, root, _ := ledgerQueue(t, planner())
+				id, err := localfs.Volume(root)
+				must(t, err)
+				submit := func(class string, disk uint64) string {
+					s := spec(class)
+					s.Class, s.Needs.CPUCores, s.Disk = class, c.cores, &contract.DiskNeeds{MinScratchBytes: disk}
+					return e.submit(s).ID
+				}
+				production := submit("production", c.production)
+				for range 100 {
+					submit("experiment", c.disk)
+				}
+				type run struct {
+					ref   contract.AttemptRef
+					began time.Time
+					hold  contract.DiskReservation
+				}
+				var live []run
+				var reports []contract.AttemptReport
+				finished, stops := 0, 0
+				end := func(r run, outcome contract.Outcome) {
+					r.hold.Release()
+					must(t, e.complete("m1", "s1", r.ref, outcome == "", outcome, nil))
+				}
+				for range 600 {
+					e.clock.Advance(time.Minute)
+					now, inv := e.clock.Now(), inventory
+					inv.LogicalCPUs = 8
+					live = slices.DeleteFunc(live, func(r run) bool {
+						if now.Sub(r.began) < c.lasts {
+							reports = append(reports, contract.AttemptReport{Ref: r.ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &r.began})
+							return false
+						}
+						end(r, "")
+						finished++
+						return true
+					})
+					sample := contract.Sample{At: now, DiskAt: now, FreeCPUs: float64(8 - c.cores*len(live)), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}},
+						Disk: files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}, StateRoot: true, CacheRoot: true}})}
+					r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, SupportsSharedHost: true, Attempts: reports, Sample: sample})
+					must(t, err)
+					reports = nil
+					files.Keep(sweep, map[string]uint64{root: r.ProductionDisk[id]})
+					for _, d := range r.Directives {
+						if d.Action == contract.ActStop {
+							live = slices.DeleteFunc(live, func(r run) bool {
+								if r.ref != d.Ref {
+									return false
+								}
+								end(r, contract.OutcomePlanned)
+								stops++
+								return true
+							})
+						}
+						if d.Action != contract.ActStart {
+							continue
+						}
+						retry := sample.DiskRetry("")
+						if d.Ref.Job == production {
+							retry.Need = map[string]uint64{id: c.production}
+							reports = append(reports, refusedDisk(d.Ref, retry))
+							continue
+						}
+						hold, err := sweep.Need(files.WithSpare(files.WithWriteOwner(e.ctx, d.Ref)), root, c.disk)
+						if err != nil {
+							retry.Need = files.RefusedNeed(err)
+							reports = append(reports, refusedDisk(d.Ref, retry))
+							continue
+						}
+						live = append(live, run{d.Ref, now, hold})
+					}
+					e.tick()
+				}
+				if finished < c.finish || stops > c.stops {
+					t.Errorf("in ten hours %d finished and %d were stopped, want at least %d and at most %d", finished, stops, c.finish, c.stops)
+				}
+			})
+		}
+	}
+}
+
+// A shared input that another job brought in is no longer part of the room a
+// refused job needs, and is not evicted to make that room.
+func TestRefusedInputArrives(t *testing.T) {
+	t.Parallel()
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+		for _, inUse := range []bool{true, false} {
+			t.Run(fmt.Sprint(name, "/in use ", inUse), func(t *testing.T) {
+				e, sweep, root, checkin := ledgerQueue(t, planner)
+				store := &storeEntries{}
+				sweep.Register(store)
+				checkin()
+				s := spec("x")
+				s.Class, s.Disk = "production", &contract.DiskNeeds{MinScratchBytes: gib}
+				e.submit(s)
+				e.tick()
+				got := checkin()
+				if got == nil {
+					t.Fatal("no launch")
+				}
+				hold, err := sweep.Need(e.ctx, root, 5*gib)
+				must(t, err)
+				refusal := files.CheckHeadroom(files.WithWriteContent(e.ctx, "files/shared"), sweep, root, 6*gib)
+				hold.Release()
+				retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+				retry.Content, retry.ContentBytes = files.RefusedContent(refusal)
+				store.entries = []contract.CacheEntry{{Key: "files/shared", Volume: root, Bytes: 6 * gib, InUse: inUse}}
+				e.cached = []string{"files/shared"}
+				must(t, sweep.Trim(e.ctx, root, false))
+				reports := []contract.AttemptReport{refusedDisk(got.Ref, retry)}
+				for range 3 {
+					if checkin(reports...) != nil {
+						if len(store.entries) != 1 {
+							t.Error("evicted the input the job reads")
+						}
+						return
+					}
+					reports = nil
+				}
+				t.Errorf("still waits for room it no longer needs: %+v", e.job(got.Ref.Job).Hold)
+			})
+		}
+	}
+}
+
+// What a guest can't run goes to a real machine, from the start and as no
+// failure of the job's, and never to a guest again.
+func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
+	for _, started := range []bool{true, false} {
+		e := newEnv(t)
+		e.q.cfg.Learn = learn.Build
+		id := e.submit(spec("sh", "-c", "work")).ID
+		why := &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "it looks for /mnt/data"}
+		if started {
+			ref := e.start("a", "s1")
+			if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "a", Session: "s1", Released: true, Run: time.Minute,
+				Outcome: contract.OutcomeHostFault, Cause: why}); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			e.checkin("a", "s1")
+			e.tick()
+			d := find(e.checkin("a", "s1"), contract.ActStart)
+			if d == nil {
+				t.Fatal("not granted")
+			}
+			r := running(d.Ref)
+			r.Phase, r.Cause = contract.PhaseRefused, why
+			e.checkin("a", "s1", r)
+		}
+		j := e.stored(id)
+		if j.State.Terminal() || j.Losses != 0 || j.NoGuest != why.Reason || len(j.LaunchFailures) != 0 || len(j.Refused) != 0 {
+			t.Errorf("started %t: %s, %d losses, %q, %v", started, j.State, j.Losses, j.NoGuest, j.LaunchFailures)
+		}
+		// Nor does the next one with the same program try a guest.
+		if _, err := e.q.Cancel(e.ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		next := e.submit(spec("sh", "-c", "work")).ID
+		if ref := e.start("a", "s1"); ref.Job != next || e.stored(next).NoGuest != why.Reason {
+			t.Errorf("started %t: %s starts, and %s knows %q", started, ref.Job, next, e.stored(next).NoGuest)
+		}
+	}
+}
+
+// What a job leaves may be unreadable on every machine. It is not run for ever.
+func TestOutputsThatStayUnreadableEndTheJob(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(spec("sh", "-c", "work")).ID
+	for n := range 10 {
+		ref := e.start("a", "s1")
+		if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "a", Session: "s1", Released: true, Run: time.Minute,
+			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "outputs", Class: "host", Code: contract.CauseOutputUnreadable}}); err != nil {
+			t.Fatal(err)
+		}
+		if j := e.stored(id); j.State.Terminal() { // else it is queued, or already granted again
+			if j.State != contract.StateFailed || n != maxOutputLosses {
+				t.Errorf("%s after %d", j.State, n+1)
+			}
+			return
+		}
+	}
+	t.Errorf("run 10 times, and queued again: %d losses", e.stored(id).Losses)
+}
+
+// A job that starts, then fails for memory without being killed for it, has
+// nothing to learn a size from. It must not start again every second, nor wait
+// long once the machine has room.
+func TestStartedJobWithoutMemoryWaits(t *testing.T) {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner, e.cfg.Learn = planner, learn.Build
+			e.reopen()
+			s := spec("x")
+			s.Class = "production"
+			e.submit(s)
+			say := func(free uint64, reports ...contract.AttemptReport) contract.CheckinReply {
+				inv := inventory
+				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+					Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free}}, FreeCPUs: 8}})
+				must(t, err)
+				return r
+			}
+			fails := func(d *contract.Directive, read *contract.RAMRetry) {
+				say(20<<30-300<<20, running(d.Ref)) // what it holds comes back, and is no more room than it had
+				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Second,
+					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"},
+					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}, RefusedRAM: read}))
+			}
+			next := func(free uint64) *contract.Directive {
+				e.clock.Advance(time.Second)
+				say(free)
+				e.tick()
+				return find(say(free), contract.ActStart)
+			}
+			tries := 0
+			for range 200 {
+				if d := next(20 << 30); d != nil {
+					tries++
+					fails(d, nil)
+				}
+			}
+			if tries < 10 || tries > 15 {
+				t.Fatalf("started %d times in 200 s", tries)
+			}
+			for next(20<<30) == nil { // the last try, which fails too
+			}
+			fails(find(say(20<<30), contract.ActStart), nil)
+			d := next(21 << 30)
+			if d == nil {
+				t.Fatal("it waits although the machine has more room than when it failed")
+			}
+			fails(d, &contract.RAMRetry{At: e.clock.Now(), Usable: 22 << 30})
+			for range 60 {
+				if next(21<<30) != nil {
+					t.Fatal("it started again with less room than when it failed")
+				}
+			}
+			if next(23<<30) == nil {
+				t.Fatal("it waits although others gave back room")
+			}
+		})
 	}
 }

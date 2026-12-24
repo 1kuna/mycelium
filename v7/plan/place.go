@@ -420,6 +420,8 @@ func short(r *route) string {
 		return "qualified host sharing limit"
 	case m.crowdsCUDALaunch(r, nil):
 		return fmt.Sprintf("pending shared CUDA launch: needs %s, %s immediately free after reservations", gib(r.host), gib(max(0, m.cudaSlack(nil))))
+	case r.width > 0 && slices.ContainsFunc(r.cands, func(d *device) bool { return m.noServer(d, r) }):
+		return contract.NoGPUServerDetail
 	case r.width > 0:
 		if !r.wholeDev && m.pools["ram"] != nil && m.cudaSlack(nil) < r.host {
 			for _, d := range r.cands {
@@ -726,7 +728,7 @@ func permitsRestart(waiter, batch *contract.JobView) bool {
 // A strict tier advantage reclaims room immediately from non-production
 // attempts. Equal-tier jobs can only swap routes for a scarce machine.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil ||
+	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil || !j.v.DiskRetries[h.a.Machine].Presses(p.now) ||
 		p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
 		return "", false
 	}
