@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -560,6 +561,27 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 	return g
 }
 
+// The kernel takes whole numbers only, yet work keeps its rank down to a
+// hundredth of the host. Production on every core gets the most there is.
+func TestEveryRankGetsItsOwnShareOfTheProcessors(t *testing.T) {
+	all := float64(goruntime.NumCPU())
+	if got := cpuWeight(contract.Share("production", "low"), all); got != mostWeight {
+		t.Errorf("production on every core has weight %d, not %d", got, mostWeight)
+	}
+	for _, cores := range []float64{all / 100, all / 30, all / 4, all} {
+		last := mostWeight + 1
+		for _, class := range []string{"production", "experiment"} {
+			for _, priority := range []string{"urgent", "normal", "low"} {
+				if got := cpuWeight(contract.Share(class, priority), cores); class == "experiment" && got >= last {
+					t.Errorf("%s %s work on %v cores has weight %d, what it ranks under %d", class, priority, cores, got, last)
+				} else {
+					last = got
+				}
+			}
+		}
+	}
+}
+
 func TestSharesStayOnTheirCgroup(t *testing.T) {
 	slice := t.TempDir()
 	queue := filepath.Join(slice, "myce-queue.service")
@@ -613,7 +635,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		}
 	}
 	for group, want := range map[string]int{
-		slice: 100, queue: 100, worker: mostWeight, installed: 100, filepath.Join(installed, workerLeaf): 100, filepath.Join(mixed, workerLeaf): mostWeight, jobs: 100, production: 200, leaf: 100, install: 2,
+		slice: 100, queue: 100, worker: mostWeight, installed: 100, filepath.Join(installed, workerLeaf): 100, filepath.Join(mixed, workerLeaf): mostWeight, jobs: 100, production: cpuWeight(100, 2), leaf: 100, install: cpuWeight(2, 1),
 	} {
 		got, _ := os.ReadFile(filepath.Join(group, "cpu.weight"))
 		if n, _ := strconv.Atoi(string(got)); n != want {

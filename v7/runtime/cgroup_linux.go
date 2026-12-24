@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -630,12 +631,16 @@ const mostWeight = 10000 // the kernel's limit
 
 // cpuWeight is the share, for each core the work uses: one core where nothing
 // says. All work that someone waits on counts the same here: a model that
-// answers a person needs little, but at once.
+// answers a person needs little, but at once. Production on every core of the
+// host gets the most there is. The kernel takes whole numbers only, and at a
+// smaller scale two ranks of work that uses part of a core would get the same.
 func cpuWeight(share int, cores float64) int {
+	top := contract.Share("production", "low")
 	if share >= contract.Share("interactive", "low") {
-		share = contract.Share("production", "low")
+		share = top
 	}
-	return max(1, min(mostWeight, int(float64(max(1, share))*cmp.Or(cores, 1)+0.5)))
+	part := float64(max(1, share)) / float64(top) * cmp.Or(cores, 1) / float64(goruntime.NumCPU())
+	return max(1, min(mostWeight, int(part*mostWeight+0.5)))
 }
 
 func (g *cgroupGroup) write(file, value string) error {

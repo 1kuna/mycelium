@@ -771,8 +771,9 @@ The formatter and FUSE server for a bounded build volume also use the
 build's weight, since the server writes the backing image.
 Both of the worker's units delegate `io` (`Delegate=memory cpu io`).
 
-The same share, times the cores a job uses, is its `cpu.weight`, except that
-production and interactive work all count as 100 there. The worker's unit has
+The same share, times the cores a job uses, sets its `cpu.weight`, except that
+production and interactive work all count as 100 there. Production on every core
+of the host gets the kernel's highest weight, 10000, and the rest in proportion. The worker's unit has
 the same `cpu.weight` as the unit with all its jobs. A job asked to stop gets the
 share of urgent production, since someone waits for its room.
 
