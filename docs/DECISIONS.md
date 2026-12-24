@@ -16,7 +16,8 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
   that the worker is running its installer. Waiting for the build slot,
   disk headroom or a retry consumes the window. Production preparation can
   take the slot from a lower class once its own disk, RAM and retry checks
-  pass. Admitting the replacement also requires spare CPU. A build keeps
+  pass. A build needs no idle CPU core, because it shares the processors at
+  the priority of the job it is for (#4037, 2026-12-24). A build keeps
   its receipt while the installer runs, and earns pause credit while the
   queue has fresh evidence from that receipt. Busy capacity pauses the
   relative window under the existing placement rules. An absolute

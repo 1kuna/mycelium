@@ -30,7 +30,7 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 		cap, firstRun int
 	}{
 		{name: "configured", cap: 2, firstRun: 2},
-		{name: "automatic", firstRun: 4},
+		{name: "automatic", firstRun: 8},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := makeHarness(t)
@@ -39,7 +39,7 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 16 << 30, FreeBytes: 12 << 30, ReserveBytes: 1 << 30}}
 				s.Disk = []contract.DiskVolume{{ID: "local", StateRoot: true, CacheRoot: true, RoomBytes: 20 << 30}}
 			})
-			stager := gatedSetup{entered: make(chan contract.AttemptRef, 5), release: make(chan struct{})}
+			stager := gatedSetup{entered: make(chan contract.AttemptRef, 9), release: make(chan struct{})}
 			cfg := h.config()
 			cfg.Node.SetupPermits, cfg.Stager = tc.cap, stager
 			h.bootWith(cfg)
@@ -58,8 +58,8 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 				t.Fatal("the commands started before the staging gate opened")
 			}
 
-			// Withdraw spare capacity while these attempts still own setup.
-			h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 1 })
+			// Withdraw disk room while these attempts still own setup.
+			h.prober.set(func(s *contract.Sample) { s.Disk[0].RoomBytes = 0 })
 			h.cycle()
 			pressured := h.api.last().SetupPermits
 			extra := start(contract.AttemptRef{Job: "late-offer", Attempt: 1})
@@ -81,7 +81,7 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 				t.Fatalf("want %d concurrent launches and automatic backoff", tc.firstRun)
 			}
 
-			h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 4 })
+			h.prober.set(func(s *contract.Sample) { s.Disk[0].RoomBytes = 20 << 30 })
 			h.cycle()
 			if got := h.api.last().SetupPermits; got != tc.firstRun {
 				t.Fatalf("healthy capacity did not recover: %d", got)
@@ -97,6 +97,7 @@ func TestAdaptiveSetupResourcePressure(t *testing.T) {
 		want   int
 	}{
 		{"healthy", func(*worker) {}, 8},
+		{"busy processors", func(w *worker) { w.sample.FreeCPUs = 0 }, 8}, // they limit what starts, not what is set up
 		{"CPU slice", func(w *worker) { w.cfg.Node.Role, w.cfg.Node.SliceCores = "interactive", 3.5 }, 3},
 		{"physical reserve", func(w *worker) { w.sample.Pools[0].FreeBytes = w.sample.Pools[0].ReserveBytes }, 1},
 		{"OS memory pressure", func(w *worker) { w.sample.Pools[0].Pressure = true }, 1},

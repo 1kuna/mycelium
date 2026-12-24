@@ -272,8 +272,9 @@ elsewhere from its last accepted save straight away.
 
 ## Machines joining, leaving and loss
 
-**Joining.** `myce invite` on any fleet machine prints one line; pasting it on a
-new machine installs a verified worker and waits until the fleet sees it (MY-08).
+**Joining.** `myce attach` on any fleet machine prints one line. Pasting it on a
+new machine installs the worker, and someone on the fleet approves that computer
+(MY-08). Scripts and the personal apps use a one-time ticket from `myce invite`.
 A battery or laptop chassis makes it a personal machine automatically, and a
 personal machine joins without a NAS, using the queue's verified file transport. See
 [onboarding](operations.md#4-add-each-other-machine).
