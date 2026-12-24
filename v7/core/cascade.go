@@ -7,16 +7,15 @@ import (
 	"mycelium/v7/store"
 )
 
-// Both stores execute this depth-first program. A frame enumerates one
-// child or reverse edge, or applies one transition. Enumerate in reverse
+// A cascade is a depth-first program. A frame enumerates one child or
+// reverse edge, or applies one transition. Enumerate in reverse
 // onto the stack: every consumer is selected against the same snapshot
 // before the first one runs. A parent may have finished since the last
 // time we walked its producer's edges.
 type cascadeOp uint8
 
 const (
-	controlRoot cascadeOp = iota
-	stopGrants
+	stopGrants cascadeOp = iota
 	stopGrant
 	cancelPiece
 	cancelDependent
@@ -35,70 +34,50 @@ const (
 
 type jobTask struct {
 	ID                  string
-	Resident            string `json:",omitempty"`
 	Attempt             int
 	Op                  cascadeOp
 	Children, Consumers bool
-	Last                bool
 	Offset              uint64
 }
 
-type cascadeGraph interface {
-	jobView(string) (*store.Job, error)
-	// Candidates in descending ID order, including every registered
-	// piece. The walk decides whether the piece still shares a live edge.
-	nextCandidate(*jobTask, *store.Job) (*store.Job, error)
-	nextAttempt(*jobTask) (int, error)
-	transition(jobTask) error
-	push(jobTask) error
-}
-
-func (t jobTask) advance(g cascadeGraph) error {
+func (t jobTask) advance(g *memoryGraph) {
 	if t.Op == stopGrants {
-		n, err := g.nextAttempt(&t)
-		if err != nil || n == 0 {
-			return err
+		if n := g.nextAttempt(&t); n != 0 {
+			g.push(t)
+			g.push(jobTask{ID: t.ID, Op: stopGrant, Attempt: n})
 		}
-		if err := g.push(t); err != nil {
-			return err
-		}
-		return g.push(jobTask{ID: t.ID, Op: stopGrant, Attempt: n})
+		return
 	}
 	if !t.Children && !t.Consumers {
-		return g.transition(t)
+		g.visit(t)
+		return
 	}
-	j, err := g.jobView(t.ID)
-	if err != nil || j == nil {
-		return err
+	j := g.view(t.ID)
+	if j == nil {
+		return
 	}
 	var id string
 	if t.Children {
 		if t.Offset >= uint64(len(j.Children)) {
-			return nil
+			return
 		}
 		t.Offset++
 		id = j.Children[len(j.Children)-int(t.Offset)]
 	} else {
-		if t.Last || t.Op == cancelDependent && j.Parent != "" && !pipelineTask(j) {
+		if t.Op == cancelDependent && j.Parent != "" && !pipelineTask(j) {
 			// A dependency always names a root. Piece selection is a
 			// separate field, decided when the piece finishes.
-			return nil
+			return
 		}
-		c, err := g.nextCandidate(&t, j)
-		if err != nil || c == nil {
-			return err
+		c := g.nextCandidate(&t, j)
+		if c == nil {
+			return
 		}
 		a := c.Spec.After
 		switch t.Op {
 		case cancelDependent:
-			if a.Job == j.ID {
-				parent, err := g.jobView(c.Parent)
-				if err != nil {
-					return err
-				}
-				if !sharesEdge(parent) {
-					id = c.ID
-				}
+			if a.Job == j.ID && !sharesEdge(g.view(c.Parent)) {
+				id = c.ID
 			}
 		case resolveDependency:
 			if !c.State.Terminal() && (a.Job == j.ID || j.Parent != "" && a.Job == j.Parent && a.Piece == j.Piece) {
@@ -107,15 +86,12 @@ func (t jobTask) advance(g cascadeGraph) error {
 		}
 	}
 	if id != "" {
-		if err := g.push(jobTask{ID: id, Op: t.Op}); err != nil {
-			return err
-		}
+		g.push(jobTask{ID: id, Op: t.Op})
 	}
-	return g.push(t)
+	g.push(t)
 }
 
-// A detached step records the same continuation a standalone transaction
-// drains immediately. Neither traversal recurses through the graph.
+// walk runs tasks to the end without recursing through the graph.
 func (w *txn) walk(tasks ...jobTask) {
 	outer := w.frontier == nil
 	if outer {
@@ -133,8 +109,7 @@ func (w *txn) walk(tasks ...jobTask) {
 		n := len(*w.frontier) - 1
 		t := (*w.frontier)[n]
 		*w.frontier = (*w.frontier)[:n]
-		if err := t.advance(&g); err != nil {
-			w.lookupErr = err
+		if t.advance(&g); w.lookupErr != nil {
 			return
 		}
 	}
@@ -195,21 +170,9 @@ type memoryGraph struct {
 	grants     map[string][]string
 }
 
-func (g *memoryGraph) push(t jobTask) error {
-	*g.frontier = append(*g.frontier, t)
-	return nil
-}
+func (g *memoryGraph) push(t jobTask) { *g.frontier = append(*g.frontier, t) }
 
-func (g *memoryGraph) jobView(id string) (*store.Job, error) {
-	return g.view(id), nil
-}
-
-func (g *memoryGraph) transition(t jobTask) error {
-	g.visit(t)
-	return g.lookupErr
-}
-
-func (g *memoryGraph) nextAttempt(t *jobTask) (int, error) {
+func (g *memoryGraph) nextAttempt(t *jobTask) int {
 	if g.grants == nil {
 		g.grants = make(map[string][]string)
 		for id, a := range g.q.attempts {
@@ -221,13 +184,13 @@ func (g *memoryGraph) nextAttempt(t *jobTask) (int, error) {
 		slices.Sort(ids)
 	}
 	if t.Offset == uint64(len(ids)) {
-		return 0, nil
+		return 0
 	}
 	t.Offset++
-	return g.q.attempts[ids[t.Offset-1]].Ref.Attempt, nil
+	return g.q.attempts[ids[t.Offset-1]].Ref.Attempt
 }
 
-func (g *memoryGraph) nextCandidate(t *jobTask, j *store.Job) (*store.Job, error) {
+func (g *memoryGraph) nextCandidate(t *jobTask, j *store.Job) *store.Job {
 	if t.Offset == 0 {
 		g.candidates = g.candidates[:0]
 		add := func(id string, c *store.Job) {
@@ -248,10 +211,10 @@ func (g *memoryGraph) nextCandidate(t *jobTask, j *store.Job) (*store.Job, error
 		slices.Sort(g.candidates)
 	}
 	if t.Offset == uint64(len(g.candidates)) {
-		return nil, nil
+		return nil
 	}
 	t.Offset++
-	return g.view(g.candidates[len(g.candidates)-int(t.Offset)]), nil
+	return g.view(g.candidates[len(g.candidates)-int(t.Offset)])
 }
 
 func sharesEdge(p *store.Job) bool {

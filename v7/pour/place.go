@@ -118,7 +118,7 @@ func (p *pass) place(j *job) {
 func (p *pass) roomy(j *job) []*route {
 	routes := p.routes(j)
 	hold := func(now bool) bool {
-		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && r.squeezed) })
+		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && (r.squeezed || r.short)) })
 	}
 	// Where only an owner's own programs stand in the way, nobody can say when
 	// they leave. The job waits for that as long as it would run, and no more;
@@ -250,7 +250,7 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -285,8 +285,9 @@ func (h *hold) owes(j *job) bool {
 
 // atOnce says whether h's work gives way to j whatever it loses. Urgent work
 // starts as soon as it can, and low work whose progress can be kept makes way
-// for anything. Low work that would start over is weighed like any other:
-// near its end, waiting for it costs less than doing it again.
+// for anything, as does low work submitted for idle time only. Other low work
+// that would start over is weighed like any other: near its end, waiting for
+// it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
 	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
@@ -294,7 +295,7 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
 	}
-	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && p.keeps(h)
+	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.j.v.Spare || p.keeps(h))
 }
 
 func (p *pass) limit(v *contract.JobView) string {
@@ -469,7 +470,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
-		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.width > 0
+		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.unsized[1]
 	}
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)

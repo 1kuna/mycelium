@@ -15,7 +15,7 @@ import (
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
 	q.markAway(q.clock.Now())
-	lost, err := q.local().stageTick()
+	lost, err := q.stageTick()
 	if err == nil {
 		q.publishLosses(lost)
 	}
@@ -28,9 +28,9 @@ func (q *Queue) Tick(ctx context.Context) error {
 	return q.planPass()
 }
 
-func (q decision) stageTick() ([]machineLoss, error) {
+func (q *Queue) stageTick() ([]machineLoss, error) {
 	var lost []machineLoss
-	err := q.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		lost = q.tickMachines(w)
 		q.tickPipelineItems(w)
 		return nil
@@ -112,20 +112,14 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			delete(deadlines, id)
 		}
 	}
-	q.tickTimers(w, deadlines)
-	return lost
-}
-
-// A replicated loss is its own fenced command. In that case only the
-// remaining timers run here, with no local transport observations.
-func (q *Queue) tickTimers(w *txn, losses map[string]machineLoss) {
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
-		_, silent := losses[a.Machine]
+		_, silent := deadlines[a.Machine]
 		q.tickGrant(w, a, silent || q.goesOnElsewhere(w, a))
 	}
 	q.tickStops(w)
 	q.tickJobs(w)
+	return lost
 }
 
 func (q *Queue) tickGrant(w *txn, a *store.Attempt, silent bool) {

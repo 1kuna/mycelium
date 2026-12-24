@@ -240,7 +240,7 @@ func (p *pass) routeNow(j *job, vi int, m *machine) *route {
 // Both minimums constrain the same pool on a unified host, including
 // after measured peaks replace the first-run declaration.
 func (r *route) minimumRAM() uint64 {
-	if r.m.unified && r.v.Cards > 0 && !r.j.v.LegacyPlan {
+	if r.m.unified && r.v.Cards > 0 {
 		return max(r.v.MinHostBytes, r.v.MinDeviceBytes)
 	}
 	return r.v.MinHostBytes
@@ -249,7 +249,7 @@ func (r *route) minimumRAM() uint64 {
 func (r *route) sizeHost() {
 	v := r.v
 	minimum := r.minimumRAM()
-	if minimum > r.est.PeakHost && !r.j.v.LegacyPlan {
+	if minimum > r.est.PeakHost {
 		r.est.HostSource = contract.MemoryMinimum
 	}
 	lane, _ := r.m.v.Inventory.Lane(v.Target)
@@ -407,15 +407,15 @@ func (p *pass) jobNeedsPerson(j *job) bool {
 // routeTemplate resolves worker-specific needs and eligibility.
 func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	if v.HasEnvironment() {
-		selected := j.v.VariantForInventory(*v, m.v.Inventory)
+		selected := v.ForInventory(m.v.Inventory)
 		v = &selected
 	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v),
-		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
+		prepare: !v.Prepared(j.v.Ephemeral, m.v)}
 	var pending string
-	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
+	r.ruled, pending = requirements(j.v, v, m, true)
 	if r.ruled == "" {
-		r.ruled = v.FormBlocker(m.v.Inventory, e)
+		r.ruled = v.FormBlocker(e)
 	}
 	if r.ruled == "" && v.Cards == 0 {
 		r.ruled = e.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
@@ -498,7 +498,7 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 				return j.v.FailedDevice(*v, m.v.Ready, d.d.ID)
 			})
 			if len(r.cands) == 0 {
-				r.ruled = failedCheck(j.v, v)
+				r.ruled = j.v.FailedCheck(v)
 				return r
 			}
 		}
@@ -506,7 +506,7 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		if !r.hasCardSet(r.cands) {
 			checked := *v
 			checked.Cards = r.width
-			r.ruled = failedCheck(j.v, &checked)
+			r.ruled = j.v.FailedCheck(&checked)
 			return r
 		}
 		var held string
@@ -538,16 +538,13 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			r.block = &b
 			// A new resource sample cannot restore a disabled card.
 			// Keep this veto visible when deciding whether to wait for a stop.
-			if !j.v.LegacyPlan {
-				return r
-			}
-		} else {
-			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
-			if !r.hasCardSet(r.cands) {
-				by := p.soon(m)
-				b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
-				r.block = &b
-			}
+			return r
+		}
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
+		if !r.hasCardSet(r.cands) {
+			by := p.soon(m)
+			b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
+			r.block = &b
 		}
 	}
 	if pending != "" && r.block == nil {
@@ -637,7 +634,7 @@ func (p *pass) priceDevice(r *route, g gone, start time.Time) {
 	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
 		return
 	}
-	if r.j.v.LegacyPlan || r.est.DeviceTiming.Solo <= 0 {
+	if r.est.DeviceTiming.Solo <= 0 {
 		r.peers = r.m.devicePeers(r.devices[0], g)
 		r.est = deviceEstimate(r.est, r.peers)
 		return
@@ -712,7 +709,7 @@ func (p *pass) custodyBlock(r *route, other gone) *contract.Reason {
 // Collective receipts use the actual shard count, which is learned only
 // after sizing. A failed pair says nothing about either member in isolation.
 func (r *route) loadFailedSets() {
-	if r.width < 2 || r.v.Extension == "" || r.j.v.Recheck || r.j.v.LegacyPlan {
+	if r.width < 2 || r.v.Extension == "" || r.j.v.Recheck {
 		return
 	}
 	v := *r.v
@@ -795,7 +792,7 @@ func (r *route) sizeDevices() string {
 		if !lane.DeviceFor(*v, *d.d, r.j.v.PinDevice) {
 			continue
 		}
-		if r.j.v.ResidentStage && !r.j.v.LegacyPlan && (d.d.Identity == "" || d.d.Fingerprint == "") {
+		if r.j.v.ResidentStage && (d.d.Identity == "" || d.d.Fingerprint == "") {
 			unidentified = true
 			continue
 		}
@@ -1000,150 +997,11 @@ func ruleOut(jv *contract.JobView, v *contract.Variant, m *machine) string {
 // The planner can wait for a PATH probe. A grant still requires positive
 // evidence for every tool on the selected execution lane.
 func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPending bool) (ruled, pending string) {
-	lane, _ := m.v.Inventory.Lane(v.Target)
-	if why := hardwareRule(jv, v, m.v); why != "" {
-		return why, ""
+	ruled, pending = jv.Never(v, m.v, false)
+	if pending != "" && !allowPending {
+		return "missing tool " + pending, ""
 	}
-	if !jv.Resumes(v, lane.Kind) {
-		return "its checkpoint can't resume on this target", ""
-	}
-	for _, t := range v.Tools {
-		if slices.Contains(lane.Tools, t) {
-			continue
-		}
-		if !allowPending || slices.Contains(lane.ToolsAsked, t) {
-			return "missing tool " + t, ""
-		}
-		if pending == "" {
-			pending = t
-		}
-	}
-	if pending == "" {
-		if why := m.v.Inventory.ToolBlocker(*v); why != "" {
-			return why, ""
-		}
-	}
-	if !jv.Recheck && v.Extension != "" && slices.Contains(m.v.Ready, contract.FailedKey(*v)) {
-		return failedCheck(jv, v), ""
-	}
-	return "", pending
-}
-
-func failedCheck(j *contract.JobView, v *contract.Variant) string {
-	return "the qualification check of extension " + cmp.Or(j.Extension, v.Extension) + " failed on " + contract.VariantKey(*v) +
-		": fix the extension or the machine, then run myce extension check"
-}
-
-func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.MachineView) string {
-	inv := &m.Inventory
-	if jv.PlacementCost.HostLimit() > 0 {
-		row := jv.PlacementCost.Rows[0]
-		if len(jv.Variants) != 1 || !v.Exclusive || v.Cards != 1 || jv.PinDevice != row.Device ||
-			m.ID != row.Machine || inv.Fingerprint != row.Inventory ||
-			!slices.ContainsFunc(inv.Devices, func(d contract.Device) bool {
-				return d.ID == row.Device && d.Fingerprint == row.Fingerprint
-			}) {
-			return "qualified placement changed: refresh the measured machine and exclusive device"
-		}
-	}
-	lane, ok := inv.Lane(v.Target)
-	switch {
-	case jv.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
-		return "worker does not support resident stages on this target"
-	case !ok:
-		t := []string{v.Target.OS, v.Target.Arch, v.Target.Platform}
-		t = slices.DeleteFunc(t, func(part string) bool { return part == "" })
-		return inv.Kind.OS + "/" + inv.Kind.Arch + " can't run " + strings.Join(t, "/")
-	case lane.From != "" && jv.Class == "production":
-		// Approval for this kind of machine was earned on a real one.
-		return "production needs its tools on the machine itself"
-	case lane.From != "" && jv.NoGuest != "":
-		return "a guest can't run it: " + jv.NoGuest
-	case !jv.LegacyPlan && v.PlatformConflict:
-		if v.Cards == 0 {
-			return "CPU cannot satisfy the platform or device requirement"
-		}
-		return "needs.platform excludes " + v.Target.Platform
-	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
-		return "the locked Pixi Node layer does not cover this OS and architecture"
-	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
-		return "worker has no verified wheel image support"
-	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
-		return "the execution target cannot protect a read-only npm cache"
-	case !lane.Allows(*v):
-		return "execution target supports plain confined commands only"
-	case jv.PinHost != "" && jv.PinHost != m.ID:
-		return "pinned to another host"
-	case jv.Allowed != nil && !slices.Contains(jv.Allowed, m.ID):
-		return "not on the allow-list"
-	case slices.Contains(jv.Excluded, m.ID):
-		return "excluded"
-	case v.MinHostBytes > inv.RAMBytes:
-		return "too little memory"
-	case v.MinCPUCores > inv.LogicalCPUs:
-		return "too few cores"
-	case jv.Frozen && v.Form != nil:
-		return "it was put away while it ran as written"
-	case jv.Frozen && lane.CantWake(jv.Needs) != "":
-		return lane.CantWake(jv.Needs)
-	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
-		return "no sandbox"
-	}
-	return ""
-}
-
-// StaticFit checks the same hardware and device width rules as placement
-// against registered capacity. It excludes mutable health, workloads and
-// qualification, and returns the RAM ceiling for memory-stop diagnosis.
-func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineView) (uint64, string) {
-	if v.Form != nil && v.Form.Check {
-		return 0, "it was not written for this GPU" // rebuilt for it, it may run there, but nobody can count on that
-	}
-	if why := hardwareRule(j, v, mv); why != "" {
-		return 0, why
-	}
-	lane, _ := mv.Inventory.Lane(v.Target)
-	unified := lane.Kind.MemoryLayout == "unified"
-	host, deviceMemory := v.DeclaredMemory(lane.Kind.MemoryLayout)
-	ram := mv.Inventory.RAMBytes
-	for _, pool := range mv.Sample.Pools {
-		if pool.CapacityBytes != 0 && (pool.Name == "ram" || pool.Name == lane.RAMPool) {
-			ram = min(ram, pool.Ceiling())
-		}
-	}
-	var findings []string
-	if host > ram {
-		scope := "RAM"
-		if unified && v.Cards > 0 {
-			scope = "combined RAM because one " + v.Target.Platform + " card uses unified RAM"
-		}
-		findings = append(findings, fmt.Sprintf("needs %s %s, exceeds %s after reserve; add a larger target",
-			gib(clampBytes(host)), scope, gib(clampBytes(ram))))
-	}
-	if float64(max(v.MinCPUCores, v.CPUCores)) > cpuCapacity(mv) {
-		findings = append(findings, "too few cores")
-	}
-	room := newDiskRoom(mv)
-	diskVariant := *v
-	if !j.LegacyPlan && room.space != nil {
-		diskVariant = j.VariantForInventory(diskVariant, mv.Inventory)
-	}
-	if room.space != nil && !room.fits(setupDemand(j, diskVariant, mv, nil, 0), true) || room.space == nil && slices.ContainsFunc(mv.Sample.Disk, func(vol contract.DiskVolume) bool {
-		return j.DiskDemand(*v, mv, true) > vol.LentBytes
-	}) {
-		findings = append(findings, "storage reservation too small")
-	}
-	if v.Cards > 0 {
-		m := &machine{v: mv, unified: unified}
-		for i := range mv.Inventory.Devices {
-			m.devices = append(m.devices, &device{d: &mv.Inventory.Devices[i]})
-		}
-		r := route{j: &job{v: j}, v: v, m: m, est: contract.Estimate{PeakCard: deviceMemory}}
-		if why := r.sizeDevices(); why != "" {
-			findings = append(findings, why)
-		}
-	}
-	return ram, strings.Join(findings, ". ")
+	return ruled, pending
 }
 
 // estimate is core's estimate for the route, or the no-history estimate
@@ -1164,7 +1022,7 @@ func limitEstimate(j *contract.JobView, v contract.Variant, m *machine, e contra
 }
 
 func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.Estimate {
-	if !j.LegacyPlan && v.HasEnvironment() {
+	if v.HasEnvironment() {
 		v = v.ForInventory(m.v.Inventory)
 	}
 	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
@@ -1181,7 +1039,7 @@ func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.
 	if e.DeclaredHost {
 		e.HostSource = contract.MemoryDeclared
 	}
-	if !v.Prepared(j.PrivateSetup(), m.v) {
+	if !v.Prepared(j.Ephemeral, m.v) {
 		e.Setup = contract.Unknown
 	}
 	return e
@@ -1398,7 +1256,7 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"
 	}
-	verified := a.j.v.VerifiedOnly && !a.j.v.LegacyPlan && a.startable()
+	verified := a.j.v.VerifiedOnly && a.startable()
 	// Apply contention in the same order across all verified choices.
 	// A host-local comparison followed by a global price can form a cycle.
 	if verified || a.m == b.m && a.vi == b.vi {

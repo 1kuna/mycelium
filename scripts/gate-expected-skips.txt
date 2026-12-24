@@ -1,6 +1,4 @@
 # Tests CI may skip: system, test, what it needs. Anything else that skips fails.
-any TestPlannerReplay a private copy of a queue projection
-any TestIndexedCheckinLoad a deliberate load measurement
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing

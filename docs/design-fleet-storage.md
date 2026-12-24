@@ -1,12 +1,14 @@
 # Fleet storage that survives a machine going offline
 
 This proposal for [#3244](https://github.com/1kuna/mycelium/issues/3244)
-extends the [shared queue's file contract](design-queue-consensus.md#files-stay-outside-raft)
+extends the [queue's failover design](design-queue-failover.md)
 and supersedes the NAS-primary step in [#3001](https://github.com/1kuna/mycelium/issues/3001).
 
 The 2026-12-14 plan replaced this proposal's replication, repair, cold-tier
 and mirror parts with [two kept copies](files.md#two-kept-copies-with-or-without-a-nas),
 designed on the issue. The disk layout and capacity sections still apply.
+Where it relies on a queue with replicated files and three voters, read the
+failover design instead.
 
 **Keep two verified copies on independent bases.** Prefer a healthy
 NAS and a disk near consumers, or two fleet disks. One machine can
@@ -35,7 +37,7 @@ An evictable cache contributes zero durable copies.
   retained generation and acknowledged upload prefix, three voters
   and two ordinary trusted members able to serve surviving storage.
   Losing quorum pauses decisions while commands spool locally.
-  [MY-40](design-queue-consensus.md#membership-and-access)
+  [MY-40](design-queue-failover.md#how-many-machines)
 - **Independence.** Remove each host, pool, appliance and gateway in turn
   from the route map. Require a surviving path to the bytes and key.
   In standalone assess payload independence separately from authority.
@@ -128,7 +130,7 @@ Fence conflicting allocations, drain their writers naturally and verify
 replacement copies before releasing old names. Rehearse catch-up under
 load, then recheck role, custody and placement revisions and coverage at
 admission. A failed preflight leaves the old role serving. Monitor real
-catch-up and repeat the [voter checks](design-queue-consensus.md#membership-and-access)
+catch-up and repeat the [member checks](design-queue-failover.md#how-many-machines)
 before promotion. If a live control path degrades, pause competing I/O,
 repair elsewhere and move the role through normal membership changes
 before reuse.
@@ -185,7 +187,7 @@ Use the same transitions in standalone and replicated queues. Deduplicate
 by `(scope, SHA-256, length)`. Give each generation, replica and attempted
 extent a fresh opaque ID. The queue owns ordered extent references, key
 wrappers, locations, claims, pins, expiry and receipts. Bases hold bytes.
-Page large reference sets under the [queue's work bounds](design-queue-consensus.md#bound-each-decision-by-its-request).
+Page large reference sets so that each decision's work is bounded by its request.
 
 1. **Reserve.** Authorize before revealing presence. Pin a healthy
    generation or join its import or repair. For new content commit
@@ -224,7 +226,7 @@ Page large reference sets under the [queue's work bounds](design-queue-consensus
    file fences and replica coverage in the transaction publishing a
    result or advancing a checkpoint. Apply the same rule to moves and
    reclamation. Network, bulk hashes, scans and payload I/O always run
-   outside `q.mu` and the writer. [Current fence](../v7/core/executor_sweep.go)
+   outside `q.mu` and the writer.
 
 A 32 GiB upload normally takes 512 extent commits plus setup, with at most
 one uncommitted extent in flight. Stream in 1 MiB records. This bounds
@@ -254,7 +256,7 @@ Respect explicit caller deadlines.
 | Data | Path and lifetime |
 | --- | --- |
 | Queue facts, votes and receipts | Local durable control storage with FULL sync. Workers own their custody journals. |
-| Uploads, source, project wheels, results and kept diagnostics | Required replicas. `myce result` verifies accepted references. Store bulk logs as immutable batches and commit ordered references with the [byte cursor](design-queue-consensus.md#make-v7-writes-replayable), preserving replay, pruning and installer exclusions. |
+| Uploads, source, project wheels, results and kept diagnostics | Required replicas. `myce result` verifies accepted references. Store bulk logs as immutable batches and commit ordered references with a byte cursor, preserving replay, pruning and installer exclusions. |
 | NAS inputs and dependencies | Import declared files and manifest members once via an authorized reader. Verify and replicate before accepting, leaving owner originals alone. Reuse upstream output references directly. |
 | Staged inputs, scratch, unpacked trees and pending outputs | Worker data disk only. [Stager](../v7/files/stager.go) coalesces misses by scoped key, verifies before rename, tracks readers and creates private copies or safe clones. Stage every input locally before launch (MY-36). |
 | Environments | Build locally by locked recipe, target and isolation. Reuse [verified views](environments.md) within their trust boundary. Share permitted immutable packages. Keep installations and writable views local. |
@@ -474,7 +476,7 @@ together at each workflow change.
 ## Online migration
 
 Two reads of 1 TiB at 100 MiB/s take 5.8 hours. Do those reads while
-the fleet serves. Apply the [queue seal](design-queue-consensus.md#what-the-seal-covers)
+the fleet serves. Apply the queue's sealed cutover
 to a continuously verified inventory. At the final sequence prove the
 identity and coverage of every pinned generation by its manifest root.
 This refines the file verification step in [#1176](https://github.com/1kuna/mycelium/issues/1176).
@@ -595,7 +597,7 @@ migration. Require independent review of the final head under [MY-77](DECISIONS.
    tombstone, slow tail and near-full spool. Refuse unsafe activation
    and prove the original authority still serves within the abort budget.
    Crash across the switch and rehearse sealed return after new writes.
-   Pass the [queue load gates](design-queue-consensus.md#proof-required-before-deployment)
+   Pass the queue load gates,
    including laptop check-in p99 below 50 ms at 10 workers and 500 queued
    jobs, busy check-ins within one second under healthy load and a new
    decision within 75 s of a stalled leader for every surviving pair.
@@ -614,4 +616,4 @@ May already-awake dedicated machines serve, verify and repair fleet files betwee
 
 I recommend yes. It costs idle I/O but lets the fleet accept inputs
 before jobs start. Continuous voter availability under MY-45 remains
-a separate [queue decision](design-queue-consensus.md#membership-and-access).
+a separate [queue decision](design-queue-failover.md#how-many-machines).

@@ -229,6 +229,9 @@ func installHelper(ctx context.Context, stdin io.Reader) error {
 		return err
 	}
 	record, _ := json.Marshal(m.Record)
+	if err := saveSound(ctx); err != nil {
+		return err
+	}
 	if err := publish(recordPath, record, 0o644); err != nil {
 		return err
 	}
@@ -375,6 +378,7 @@ func (m *mac) items(ctx context.Context) []Item {
 			_, err := run(ctx, "/usr/bin/mdutil", "-a", "-i", "off")
 			return err
 		}},
+		{Name: "silence", Check: checkSound, Repair: repairSound},
 		{Name: "worker's Full Disk Access", Check: m.checkWorkerAccess, Person: addAccess + "myce", Pane: privacy},
 		{Name: "worker service", Check: func(ctx context.Context) error {
 			_, err := run(ctx, "/bin/launchctl", "print", "gui/"+m.uid+"/local.mycelium.worker")
@@ -889,6 +893,8 @@ func (m *mac) release(ctx context.Context, stdout io.Writer) error {
 			errs = append(errs, err)
 		}
 	}
+	// Last: without the record, the worker leaves the sound alone.
+	errs = append(errs, restoreSound(ctx))
 	fmt.Fprintln(stdout, "This Mac asks for its password again. Remote Login, Screen Sharing and the locked job accounts are still there. Restart it to restore the local network prompt. It takes no new work until you run: myce host on "+m.Host)
 	return errors.Join(errs...)
 }

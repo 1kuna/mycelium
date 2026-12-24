@@ -1,12 +1,14 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -4593,12 +4595,19 @@ func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
 	h.w.repairDarwinAccounts()
 	h.restart()
 	h.w.cfg.Runner = runner
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
 	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
 		t.Fatal("reported stale evidence before startup repair")
 	}
 	h.w.repairDarwinAccounts()
 	if got := h.w.checkin().Sample.DarwinRepair; !got.Repeated || got.Operation != "delete" {
 		t.Fatalf("lost repeated deletion evidence: %+v", got)
+	}
+	h.w.repairDarwinAccounts()
+	if n := strings.Count(logged.String(), "private helper output"); n != 1 {
+		t.Fatalf("logged one lasting fault %d times", n)
 	}
 	runner.err = nil
 	h.w.repairDarwinAccounts()

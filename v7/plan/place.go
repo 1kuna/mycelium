@@ -439,9 +439,6 @@ func short(r *route) string {
 		if r.width == 1 {
 			cards = "card"
 		}
-		if r.j.v.LegacyPlan {
-			return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
-		}
 		if pin := r.j.v.PinDevice; pin != "" {
 			return "needs capacity on pinned device " + pin
 		}
@@ -506,7 +503,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	// A worker can send a stale reading while stopping this head's
 	// chosen holder. A fresh sample is required to start, but its brief
 	// absence must not displace a second host. Idle starts ran above.
-	if !admitting && !j.v.LegacyPlan && len(wait) > 0 {
+	if !admitting && len(wait) > 0 {
 		for _, r := range routes {
 			if reason := p.resamplingRelease(r); reason != nil {
 				p.out.Reasons[j.v.ID] = *reason
@@ -538,19 +535,17 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 			continue
 		}
 		o := &option{r: r, victims: victims}
-		if !j.v.LegacyPlan {
-			o.tier = top(victims)
-		}
+		o.tier = top(victims)
 		for _, h := range victims {
 			cause := causes[slices.Index(cands, h)]
 			o.causes = append(o.causes, cause)
 			o.cost += p.moveCost(h.job.v, h.a.Machine)
 			// Break equal move costs by how much command time a restart
 			// would discard. A grant in setup hasn't run the command.
-			if !j.v.LegacyPlan && !h.a.Resumable && !h.a.Launching && !h.a.StartedAt.IsZero() {
+			if !h.a.Resumable && !h.a.Launching && !h.a.StartedAt.IsZero() {
 				o.discarded += min(math.MaxInt64-o.discarded, max(0, p.now.Sub(h.a.StartedAt)))
 			}
-			if cause == contract.StopYield && !j.v.LegacyPlan && !h.a.Resumable {
+			if cause == contract.StopYield && !h.a.Resumable {
 				wait, _ := p.elsewhere(h)
 				o.loss += min(contract.Unknown-o.loss, wait)
 			}

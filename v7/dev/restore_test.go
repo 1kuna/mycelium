@@ -3,9 +3,8 @@
 package dev
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
+	"encoding/json"
 	"io"
 	"math/rand/v2"
 	"net/http/httptest"
@@ -22,9 +21,6 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/files"
-	"mycelium/v7/internal/launch"
-	"mycelium/v7/internal/paged"
-	"mycelium/v7/store"
 )
 
 // laterClock is the system clock, moved ahead to reach retention.
@@ -55,22 +51,7 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	const generation = "restore-fixture"
-	fill := make([]byte, paged.PageSize)
-	base, recovery := returnedMember(t, generation, func(w *store.PagedStandalone) {
-		for owner, rows := uint64(1), 8*mibs; rows > 0; rows -= 512 {
-			require(w.Write(ctx, time.Now().UnixNano(), func(tx *store.PagedTx) error {
-				for range min(rows, 512) {
-					binary.LittleEndian.PutUint64(fill, rand.Uint64())
-					if err := tx.Batch().Put(paged.Key{Space: paged.Fact, Owner: owner}, 0, int64(len(fill)), bytes.NewReader(fill)); err != nil {
-						return err
-					}
-					owner++
-				}
-				return nil
-			}))
-		}
-	})
+	base, recovery := t.TempDir(), t.TempDir()
 	share, scratch := t.TempDir(), t.TempDir()
 	clock := &laterClock{}
 	open := func(dir string) (*QueueNode, *client.Client, func()) {
@@ -127,7 +108,16 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	}
 
 	n, c, stop := open(base)
-	w := &restoreWorker{t: t, clock: clock, session: "before", generation: generation}
+	// The database grows with the files.
+	for i := range 4 * mibs {
+		noise := make([]byte, 6<<10)
+		_, err := rand.NewChaCha8([32]byte{byte(i), byte(i >> 8)}).Read(noise)
+		require(err)
+		value, err := json.Marshal(noise)
+		require(err)
+		require(n.Queue.SetSetting(ctx, "fill"+strconv.Itoa(i), value))
+	}
+	w := &restoreWorker{t: t, clock: clock, session: "before"}
 	input := put(c, "input", mibs<<18)
 	job, err := c.Submit(ctx, contract.Spec{Name: "train", Project: "p", Run: contract.RunSpec{Command: []string{"train"}},
 		Files: contract.FileManifest{"in": input}, Resumable: true, CheckpointPolicy: "local_files",
@@ -170,7 +160,7 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	require(os.RemoveAll(base))
 
 	at = time.Now()
-	require(RestoreQueueBackup(ctx, filepath.Join(share, backupName), filepath.Join(recovery, "member"), io.Discard))
+	require(RestoreQueueBackup(ctx, filepath.Join(share, backupName), recovery, io.Discard))
 	n, c, stop = open(recovery)
 	defer func() { stop() }()
 	w.previous, w.session = w.session, "after"
@@ -209,38 +199,24 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 
 // restoreWorker checks in as one machine and takes what it is granted.
 type restoreWorker struct {
-	t          *testing.T
-	clock      contract.Clock
-	session    string
-	previous   string
-	generation string
-	round      uint64
-	staged     []contract.LaunchVersion
+	t        *testing.T
+	clock    contract.Clock
+	session  string
+	previous string
+	sent     bool // its inventory, this session
 }
 
 func (w *restoreWorker) start(c *client.Client, job string) contract.Launch {
 	w.t.Helper()
-	launches := map[string]*contract.Launch{}
-	w.round, w.staged = 0, nil
+	w.sent = false
 	for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
-		reply := w.checkin(c)
-		for _, d := range reply.Directives {
+		for _, d := range w.checkin(c).Directives {
 			if d.Ref.Job != job || d.Action != contract.ActStart {
 				continue
 			}
-			if d.Permit == nil || launches[d.Permit.Digest] == nil {
-				w.t.Fatalf("start without the launch it names: %+v", d)
-			}
 			began := w.clock.Now()
-			w.staged = nil
 			w.checkin(c, contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &began})
-			return *launches[d.Permit.Digest]
-		}
-		w.staged = reply.Offers
-		for _, offer := range w.staged {
-			if launches[offer.Digest] == nil {
-				launches[offer.Digest] = w.fetch(c, offer)
-			}
+			return *d.Launch
 		}
 	}
 	j, err := c.Job(w.t.Context(), job, "")
@@ -250,13 +226,12 @@ func (w *restoreWorker) start(c *client.Client, job string) contract.Launch {
 
 func (w *restoreWorker) checkin(c *client.Client, held ...contract.AttemptReport) contract.CheckinReply {
 	w.t.Helper()
-	w.round++
-	in := contract.Checkin{Machine: "worker", Session: w.session, PreviousSession: w.previous, Ledger: "ledger", LedgerComplete: true,
-		TerminalGeneration: w.generation, Round: w.round, ControlBytes: contract.ControlBytes, Staged: w.staged, Attempts: append([]contract.AttemptReport{}, held...),
+	in := contract.Checkin{Machine: "worker", Session: w.session, PreviousSession: w.previous, Ledger: "ledger", LedgerComplete: true, Attempts: held,
 		Sample: contract.Sample{At: w.clock.Now(), FreeCPUs: 16, Owner: contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true},
 			Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, RoomBytes: 1 << 40, LentBytes: 1 << 41}},
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 60 << 30}}}}
-	if w.round == 1 {
+	if !w.sent {
+		w.sent = true
 		in.Inventory = &contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 16, RAMBytes: 64 << 30, Fingerprint: "restore", Chassis: "server", Containment: "none", Role: "node"}
 	}
@@ -265,22 +240,4 @@ func (w *restoreWorker) checkin(c *client.Client, held ...contract.AttemptReport
 		w.t.Fatal(err)
 	}
 	return reply
-}
-
-// fetch downloads an offered launch as a worker does, with its checkpoint.
-func (w *restoreWorker) fetch(c *client.Client, offer contract.LaunchVersion) *contract.Launch {
-	w.t.Helper()
-	f, err := os.CreateTemp(w.t.TempDir(), "launch")
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	defer f.Close()
-	if err := c.FetchLaunch(w.t.Context(), contract.LaunchRequest{Machine: "worker", Session: w.session, Ledger: "ledger", Version: offer}, f); err != nil {
-		w.t.Fatal(err)
-	}
-	h, err := launch.Read(f, offer, nil)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	return &h.Launch
 }
