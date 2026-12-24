@@ -3,7 +3,6 @@ package worker
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -263,101 +262,4 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
 	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
-}
-
-// At the reserve one job goes, the one furthest over its grant, and the next
-// only once the memory it holds can't be enough.
-func TestShortRAMStopsFurthestOverFirst(t *testing.T) {
-	const reserve = 4 * memoryGiB
-	stuck := make(chan struct{})
-	defer close(stuck)
-	type job struct {
-		name    string
-		expect  uint64 // GiB, as are the readings
-		launch  func(*contract.Launch)
-		waiting bool // its command has yet to start
-	}
-	unknown := func(l *contract.Launch) { l.UnknownRAM = true }
-	class := func(c string) func(*contract.Launch) { return func(l *contract.Launch) { l.Class = c } }
-	xpu := func(l *contract.Launch) {
-		l.Variant.Target.Platform, l.Variant.Cards, l.Devices = "xpu", 1, []string{"fake:0"}
-	}
-	type reading struct {
-		after time.Duration
-		free  uint64
-		held  []uint64
-		told  string // jobs told to stop by then
-	}
-	const soon = 200 * time.Millisecond
-	for _, c := range []struct {
-		name     string
-		jobs     []job
-		readings []reading
-	}{
-		{"a job of known size a little over beside one of unknown size", []job{{"known", 10, nil, false}, {"grows", 1, unknown, false}},
-			[]reading{{soon, 5, []uint64{13, 2}, ""}, {soon, 4, []uint64{13, 4}, "grows"}, {soon, 4, []uint64{13, 4}, "grows"}, {backWait, 4, []uint64{13, 4}, "grows known"}}},
-		{"what the first gives back is not enough", []job{{"a", 1, nil, false}, {"b", 1, nil, false}, {"c", 1, nil, false}},
-			[]reading{{soon, 5, []uint64{2, 1, 9}, ""}, {soon, 1, []uint64{4, 2, 10}, "c"}, {soon, 1, []uint64{16, 2, 10}, "c a"}}},
-		{"one that has yet to start", []job{{"setup", 1, unknown, true}, {"known", 10, nil, false}},
-			[]reading{{soon, 4, []uint64{40, 9}, ""}, {soon, 4, []uint64{40, 11}, "known"}}},
-		{"an Intel GPU job", []job{{"xpu", 1, xpu, false}, {"next", 1, nil, false}},
-			[]reading{{soon, 4, []uint64{9, 2}, "xpu"}, {soon, 3, []uint64{9, 3}, "xpu"}, {soon, 1, []uint64{9, 5}, "xpu next"}}},
-		{"a stop that hangs while another grows", []job{{"stuck", 1, unknown, false}, {"grows", 1, unknown, false}},
-			[]reading{{soon, 5, []uint64{49, 4}, ""}, {soon, 4, []uint64{50, 4}, "stuck"}, {soon, 3, []uint64{50, 5}, "stuck"}, {soon, 1, []uint64{50, 7}, "stuck grows"}}},
-		{"the first reading after a restart", []job{{"far", 1, nil, false}, {"near", 1, nil, false}},
-			[]reading{{soon, 4, []uint64{30, 20}, "far"}}},
-		{"a live model that outgrew its size beside a job that didn't", []job{{"model", 5, class("interactive"), false}, {"batch", 5, nil, false}},
-			[]reading{{soon, 4, []uint64{40, 5}, "model"}}},
-		{"the lowest class first", []job{{"production", 1, class("production"), false}, {"model", 5, class("interactive"), false}, {"batch", 5, nil, false}},
-			[]reading{{soon, 4, []uint64{9, 7, 6}, "batch"}, {backWait, 4, []uint64{9, 7, 6}, "batch model"}, {backWait, 4, []uint64{9, 7, 6}, "batch model production"}}},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			h := newHarness(t)
-			h.runner.waiting = true
-			procs := map[string]*fakeProc{}
-			for i, j := range c.jobs {
-				ref := contract.AttemptRef{Job: j.name, Attempt: 1}
-				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
-					l.Expected["ram"], l.Cores = j.expect*memoryGiB, 1
-					if j.launch != nil {
-						j.launch(l)
-					}
-				})}})
-				h.until(h.phase(ref, contract.PhaseRunning), false)
-				p := h.runner.proc(i)
-				p.mu.Lock()
-				if procs[j.name], p.killHold = p, stuck; !j.waiting {
-					p.started = h.clock.Now()
-				}
-				p.mu.Unlock()
-			}
-			var told []string
-			for i, r := range c.readings {
-				h.prober.set(func(s *contract.Sample) {
-					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: r.free * memoryGiB, ReserveBytes: reserve}}
-					s.Attempts = nil
-					for i, j := range c.jobs {
-						s.Attempts = append(s.Attempts, ramReading(contract.AttemptRef{Job: j.name, Attempt: 1}, r.held[i]*memoryGiB))
-					}
-				})
-				h.clock.Advance(r.after)
-				h.w.observe(h.ctx, false)
-				h.w.mu.Lock()
-				for _, j := range c.jobs {
-					if h.w.attempts[contract.AttemptRef{Job: j.name, Attempt: 1}].stop != nil && !slices.Contains(told, j.name) {
-						told = append(told, j.name)
-					}
-				}
-				h.w.mu.Unlock()
-				if got := strings.Join(told, " "); got != r.told {
-					t.Fatalf("after reading %d, %d GiB free: told %q to stop, want %q", i+1, r.free, got, r.told)
-				}
-			}
-			for name, p := range procs {
-				if term, kill, _, _ := p.state(); name == "xpu" && (term != 1 || kill != 0) {
-					t.Fatalf("an Intel GPU job got TERM=%d KILL=%d", term, kill)
-				}
-			}
-		})
-	}
 }

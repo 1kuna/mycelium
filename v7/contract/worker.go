@@ -883,10 +883,9 @@ type Launch struct {
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
 	NoGPUServer      bool                     `json:"no_gpu_server,omitempty"` // start it without a GPU server: it lost too many
 	Cores            float64                  `json:"cores"`
-	Threads          int                      `json:"threads,omitempty"`     // what its command is told to run; 0: its cores
-	Expected         map[string]uint64        `json:"expected"`              // pool -> E; the worker's own stop rule uses it
-	UnknownRAM       bool                     `json:"unknown_ram,omitempty"` // nobody stated or measured its RAM: Expected is a guess
-	DiskBytes        uint64                   `json:"disk_bytes,omitempty"`  // held for what its command writes, until that ends
+	Threads          int                      `json:"threads,omitempty"`    // what its command is told to run; 0: its cores
+	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
+	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
@@ -911,20 +910,6 @@ type Launch struct {
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
 	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
-}
-
-// OverRAM is how much of held, what the job holds, counts against it when
-// memory runs out: what is past its grant, or everything if that is a guess
-// it outgrew. A job of known size a little over so never goes before it.
-func (l *Launch) OverRAM(held uint64) uint64 {
-	e, ok := l.Expected["ram"]
-	if !ok || held <= e {
-		return 0
-	}
-	if l.UnknownRAM {
-		return held
-	}
-	return held - e
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

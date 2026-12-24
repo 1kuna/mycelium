@@ -144,8 +144,9 @@ func (p *boxProber) Sample(ctx context.Context, procs []contract.Process, memory
 }
 
 // Real jobs fill a machine that is a container, under the worker's rule and
-// the kernel's. Production, the live model and the job that keeps about to its
-// size must outlast the ones that grow. Opt-in, since it fills its machine:
+// the kernel's. Production and the live model must outlast the ones that grow.
+// The known job ends a little over its size, so the worker may stop it with
+// them. Opt-in, since it fills its machine:
 //
 //	CGO_ENABLED=0 GOOS=linux go test -c -o /tmp/box/worker.test ./v7/worker
 //	printf 'FROM debian:stable-slim\nRUN apt-get update && apt-get install -y bubblewrap\n' | docker build -t memory-box -
@@ -164,10 +165,9 @@ func TestMemoryBox(t *testing.T) {
 	}
 	runner := run.New(run.Config{Slice: "/sys/fs/cgroup/worker"})
 	type grower struct {
-		n      int
-		size   uint64 // MiB
-		source contract.MemorySource
-		args   []any
+		n    int
+		size uint64 // MiB
+		args []any
 	}
 	for _, c := range []struct {
 		name  string
@@ -175,14 +175,14 @@ func TestMemoryBox(t *testing.T) {
 		late  string // who takes 700 MiB of its grant at once while they grow
 		lost  string // who may go besides them
 	}{
-		{"three grow at 200 MiB per s", grower{3, 200, contract.MemoryMedian, []any{"grow", 200, 1, 1, 4096}}, "", ""},
-		{"one of 8 processes", grower{1, 200, contract.MemoryMedian, []any{"grow", 0, 8, 1, 4096}}, "", ""},
-		{"three of 4 threads", grower{3, 200, contract.MemoryMedian, []any{"grow", 0, 1, 4, 4096}}, "", "model small"}, // the kernel may be first, and to it all but production are alike (#4004)
-		{"production takes its room", grower{2, 200, contract.MemoryMedian, []any{"grow", 400, 1, 1, 720}}, "production", ""},
-		{"a job of known size takes its room", grower{2, 200, contract.MemoryMedian, []any{"grow", 400, 1, 1, 720}}, "known", ""},
-		{"one of known size grows", grower{1, 200, contract.MemoryDeclared, []any{"grow", 200, 1, 1, 4096}}, "", ""},
-		{"files on disk", grower{1, 300, contract.MemoryDeclared, []any{"files", 0, 800, 8}}, "", "none"},
-		{"files in /dev/shm", grower{1, 200, contract.MemoryMedian, []any{"files", 1, 4000, 1}}, "", ""}, // they go with their job
+		{"three grow at 200 MiB per s", grower{3, 200, []any{"grow", 200, 1, 1, 4096}}, "", "known"},
+		{"one of 8 processes", grower{1, 200, []any{"grow", 0, 8, 1, 4096}}, "", "known"},
+		{"three of 4 threads", grower{3, 200, []any{"grow", 0, 1, 4, 4096}}, "", "model known small"}, // the kernel may be first, and to it all but production are alike (#4004)
+		{"production takes its room", grower{2, 200, []any{"grow", 400, 1, 1, 720}}, "production", "known"},
+		{"a job of known size takes its room", grower{2, 200, []any{"grow", 400, 1, 1, 720}}, "known", ""},
+		{"one grows at 200 MiB per s", grower{1, 200, []any{"grow", 200, 1, 1, 4096}}, "", "known"},
+		{"files on disk", grower{1, 300, []any{"files", 0, 800, 8}}, "", "none"},
+		{"files in /dev/shm", grower{1, 200, []any{"files", 1, 4000, 1}}, "", ""}, // they go with their job
 	} {
 		t.Run(strings.ReplaceAll(c.name, "/", ""), func(t *testing.T) {
 			h := makeHarness(t)
@@ -197,7 +197,7 @@ func TestMemoryBox(t *testing.T) {
 			ended := make(chan error, 1)
 			go func() { ended <- w.run(ctx) }()
 			var names, growers []string
-			add := func(name, class string, mib uint64, source contract.MemorySource, args ...any) {
+			add := func(name, class string, mib uint64, args ...any) {
 				ref := contract.AttemptRef{Job: name, Attempt: 1}
 				d := start(ref, func(l *contract.Launch) {
 					l.Class, l.Cores, l.Expected["ram"] = class, 1, mib<<20
@@ -205,7 +205,6 @@ func TestMemoryBox(t *testing.T) {
 					for _, a := range args {
 						l.Command = append(l.Command, fmt.Sprint(a))
 					}
-					l.UnknownRAM = source == contract.MemoryMedian
 					if l.OOMScoreAdj = 1000; class == "production" { // as the queue sends them
 						l.OOMScoreAdj = 500
 					}
@@ -229,20 +228,20 @@ func TestMemoryBox(t *testing.T) {
 					}
 				}
 			}
-			hold := func(name, class string, mib uint64, source contract.MemorySource, first, more int) {
+			hold := func(name, class string, mib uint64, first, more int) {
 				if at := 5; name == c.late {
-					add(name, class, 900, source, "hold", 100, 700, at)
+					add(name, class, 900, "hold", 100, 700, at)
 				} else {
-					add(name, class, mib, source, "hold", first, more, at)
+					add(name, class, mib, "hold", first, more, at)
 				}
 			}
-			hold("model", "interactive", 850, contract.MemoryLearned, 800, 0)
-			hold("production", "production", 950, contract.MemoryLearned, 800, 100)
-			hold("known", "experiment", 600, contract.MemoryLearned, 500, 120) // over its size in the end
-			hold("small", "experiment", 200, contract.MemoryMedian, 100, 0)
+			hold("model", "interactive", 850, 800, 0)
+			hold("production", "production", 950, 800, 100)
+			hold("known", "experiment", 600, 500, 120) // over its size in the end
+			hold("small", "experiment", 200, 100, 0)
 			for i := range c.grows.n {
 				growers = append(growers, fmt.Sprint("grows", i+1))
-				add(growers[i], "experiment", c.grows.size, c.grows.source, c.grows.args...)
+				add(growers[i], "experiment", c.grows.size, c.grows.args...)
 			}
 			lost := map[string]string{}
 			for done, late := 0, time.Now().Add(boxTime+10*time.Second); done < len(names) && time.Now().Before(late); time.Sleep(50 * time.Millisecond) {

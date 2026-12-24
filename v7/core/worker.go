@@ -1907,10 +1907,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		}
 		l.Interruption = q.interruption(m)
 	}
-	switch a.MemorySources["ram"] {
-	case contract.MemoryMedian, contract.MemoryCapacity, contract.MemoryGuess:
-		l.UnknownRAM = !q.legacyPlacement
-	}
 	return l
 }
 

@@ -794,7 +794,7 @@ Some Linux distributions let `systemd-oomd` watch every user's services. When
 their memory is under pressure for some seconds, it kills whichever group of
 processes reclaims most. That can be a production job, or an Intel GPU job in
 the middle of its work, although another job caused the shortage. The worker
-already stops jobs in [a set order](v7/memory-model.md#who-goes-first).
+already makes room by stopping the jobs that outgrew their size.
 
 Installing or attaching a Linux worker prints the command that turns it off,
 and `myce health` shows it under each machine whose worker found it on:
