@@ -21,6 +21,8 @@ func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 	}{
 		{name: "live worker", services: "myce-worker.service loaded active running Mycelium worker", busy: true},
 		{name: "remaining delegated tree", group: "app.slice/myce-worker.service", populated: "1", busy: true},
+		{name: "job in the jobs unit", group: "app.slice/myce-worker-jobs.service/attempt-a-1", populated: "1", busy: true},
+		{name: "jobs unit with only its holder", group: "app.slice/myce-worker-jobs.service/holder", populated: "1"},
 		{name: "remaining legacy tree", group: "myce.slice/myce-jobs.slice/myce-attempt-test.scope", populated: "1", busy: true},
 		{name: "previous custom cgroup", group: "old-cgroup", priorSlice: "/user-manager/old-cgroup", populated: "1", busy: true},
 		{name: "manual worker", manual: true, busy: true},
