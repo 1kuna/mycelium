@@ -2004,6 +2004,24 @@ func TestCoresAreNotGivenTwice(t *testing.T) {
 		t.Errorf("%d one-core jobs on 16 cores", n)
 	}
 
+	// Nor because most jobs are short, when nobody has timed these.
+	w = newWorld(box("a", 16, 64, "linux"))
+	for i := range 20 {
+		pinned := known(fmt.Sprintf("short%02d", i), 5*time.Second, 1)
+		pinned.v.Allowed = []string{"elsewhere"}
+	}
+	for i := range 40 {
+		j := work(fmt.Sprintf("j%02d", i), 20*time.Minute, 1, 1, "linux")
+		j.reads = 2 * time.Minute
+		w.submit(j)
+	}
+	for range 30 {
+		w.step(t, 5*time.Second)
+	}
+	if n := running(); n != 16 {
+		t.Errorf("%d one-core jobs nobody has timed on 16 cores", n)
+	}
+
 	w = newWorld(box("a", 16, 64, "linux"))
 	known("wide", 3*time.Hour, 12).cores = 2
 	w.step(t, time.Minute)

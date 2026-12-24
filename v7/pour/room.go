@@ -583,8 +583,8 @@ func (m *machine) widens(r *route, g gone) bool {
 func (m *machine) word() time.Duration    { return max(m.v.Allowance, time.Second) }
 func (m *machine) news(h *hold) time.Time { return h.begins.Add(m.word()) }
 
-// alike says whether x tells how large j may get: it is the same work, or
-// ran since j began to wait.
+// alike says whether x tells how large j may get, or how long it takes: it is
+// the same work, or ran since j began to wait.
 func alike(j *job, x *contract.UnsizedRun) bool {
 	return !x.Start.Before(j.v.Queued) || x.Work == j.v.Work
 }

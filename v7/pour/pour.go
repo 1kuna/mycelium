@@ -69,8 +69,9 @@ type pass struct {
 	running  map[string]int
 	group    map[string]int
 	typical  typical
-	ended    map[string]bool  // jobs whose processes have just gone, with the result about to be accepted
-	stuck    map[string]stuck // shape -> why its last job found no room, until room appears
+	live     []contract.UnsizedRun // what runs now and ends by itself
+	ended    map[string]bool       // jobs whose processes have just gone, with the result about to be accepted
+	stuck    map[string]stuck      // shape -> why its last job found no room, until room appears
 	starts   []*hold
 	out      contract.Plan
 }
@@ -84,6 +85,7 @@ type job struct {
 	pos    int
 	routes []*route
 	usual  time.Duration // what this job takes wherever it has been measured
+	stays  time.Duration // nearly any job like it would be done by then; see lasting
 	on     *hold         // its running attempt
 	start  *hold
 	placed bool          // this pass has dealt with it
@@ -256,6 +258,7 @@ func (p *pass) learnTypical() {
 			runs = append(runs, best)
 		} else if a := v.Running; a != nil && !a.Launching && !v.Replica && !v.ResidentStage { // those run until told to stop
 			ages = append(ages, p.now.Sub(a.StartedAt))
+			p.live = append(p.live, contract.UnsizedRun{Work: v.Work, Start: a.StartedAt})
 		}
 		if ram > 0 {
 			rams = append(rams, ram)
@@ -321,6 +324,22 @@ func nearlyAll[T ~int64](xs []T) T {
 	}
 	slices.Sort(xs)
 	return xs[ninth(len(xs))]
+}
+
+// lasting is by when a job nobody has timed is nearly sure to be done: when
+// nearly every job is, but no less than what those like it that run now say.
+// Going by their age, those take as long again.
+func (p *pass) lasting(j *job) time.Duration {
+	if j.stays == 0 {
+		var likes []time.Duration
+		for i := range p.live {
+			if alike(j, &p.live[i]) {
+				likes = append(likes, 2*p.now.Sub(p.live[i].Start))
+			}
+		}
+		j.stays = max(p.typical.stays, nearlyAll(likes))
+	}
+	return j.stays
 }
 
 func ninth(n int) int { return (n*9 - 1) / 10 }
