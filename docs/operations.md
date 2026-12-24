@@ -2212,7 +2212,11 @@ environment build offer. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
 
-The queue prefers ordinary hosts that can start the work. On shared hosts
+A shared host is the last choice, because jobs there slow down whoever works on
+it. A job goes there only when no other host can start it about as soon: within
+a few seconds, or a tenth of the job's own run if that is longer, counted from
+when it was queued. Production and interactive work still go where they are done
+first, and work that fits nowhere else runs there as before. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
 installers, extension setup and checks, sidecars and the main command. Build
 volume helpers, macOS cache and job permission tools, and Linux overlay

@@ -863,6 +863,58 @@ func TestMovableWorkIsNotShuffled(t *testing.T) {
 	}
 }
 
+// A machine that someone works on gets a job only when no other can start it
+// about as soon. That makes a job wait once, for a tenth of its run at most,
+// and never production.
+func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		class  string
+		ram    uint64
+		left   time.Duration // the other machine is busy this long
+		queued time.Duration // and the job has waited so long
+		starts string
+	}{
+		"a slower machine is free":        {starts: "node"},
+		"one is free in a moment":         {left: 5 * time.Minute},
+		"but it waited for that already":  {left: 5 * time.Minute, queued: 6 * time.Minute, starts: "mine"},
+		"none is for a while":             {left: 20 * time.Minute, starts: "mine"},
+		"it fits nowhere else":            {ram: 40, starts: "mine"},
+		"production is done sooner there": {class: "production", starts: "mine"},
+		"and never waits":                 {class: "production", left: time.Second, starts: "mine"},
+	} {
+		w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
+		w.machines[0].Role, w.speed["mine"] = "interactive", 2
+		add := func(j *truth) {
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+			for _, m := range w.machines {
+				took := time.Duration(float64(j.run[0]) / w.fast(m.ID))
+				w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 9, Cores: j.cores, SaveTime: contract.Unknown}
+			}
+			w.submit(j)
+		}
+		if c.left > 0 {
+			busy := work("busy", 10*time.Hour, 8, 12, "linux")
+			busy.v.Class, busy.v.PinHost = "production", "node"
+			add(busy)
+			w.step(t, 10*time.Hour-c.left)
+		}
+		j := work("job", 2*time.Hour, 4, max(c.ram, 4), "linux")
+		j.v.Class = cmp.Or(c.class, j.v.Class)
+		add(j)
+		j.v.Queued = w.now.Add(-c.queued)
+		s := w.snapshot()
+		pl, got := New().Plan(s), ""
+		mustHold(t, s, pl)
+		for _, st := range pl.Starts {
+			got = st.Machine
+		}
+		if got != c.starts {
+			t.Errorf("%s: started on %q, want %q: %+v", name, got, c.starts, pl.Reasons["job"])
+		}
+	}
+}
+
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
