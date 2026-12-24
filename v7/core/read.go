@@ -83,15 +83,21 @@ func (q *Queue) lookup(id string) *store.Job {
 
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
-	q.mu.Lock()
-	return q.readJob(q.find(id))
+	q.mu.RLock()
+	j, err := q.find(id)
+	return q.replyJob(j, err, q.mu.RUnlock)
 }
 
-// readJob snapshots the detailed reply and releases q.mu before doing
-// eligibility checks or reading retained attempts and pieces.
+// readJob is replyJob for a decision, which holds q.mu.
 func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
+	return q.replyJob(j, err, q.mu.Unlock)
+}
+
+// replyJob snapshots the detailed reply and unlocks q.mu before doing
+// eligibility checks or reading retained attempts and pieces.
+func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, error) {
 	if err != nil {
-		q.mu.Unlock()
+		unlock()
 		return contract.Job{}, err
 	}
 	out, est := q.project(j), q.estimatesAt(q.clock.Now())
@@ -115,7 +121,7 @@ func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
 		}
 		variants, ext = q.variants[j.ID], q.extensionFor(j.Spec)
 	}
-	q.mu.Unlock()
+	unlock()
 	markRefused(&out, est)
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
@@ -915,9 +921,9 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 
 // Logs returns a job's log chunks after seq.
 func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
-	q.mu.Lock()
+	q.mu.RLock()
 	j, err := q.find(id)
-	q.mu.Unlock()
+	q.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}

@@ -60,7 +60,9 @@ func (c *Client) PutPath(ctx context.Context, path string) (contract.FileRef, er
 // Put uploads the open file using the same progress watch and verified
 // offset recovery as worker transfers.
 func (c *Client) Put(ctx context.Context, f *os.File) (contract.FileRef, error) {
-	return files.Upload(ctx, c.base.String(), c.token, c.hc, f)
+	return files.Upload(ctx, c.base.String(), c.token, c.hc, f, func() {
+		c.say("myce: the queue hasn't answered about an upload yet, still trying")
+	})
 }
 
 // Has reports whether the queue holds exactly these bytes.

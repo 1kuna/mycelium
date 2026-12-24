@@ -6,9 +6,9 @@ import (
 	"mycelium/v7/contract"
 )
 
-// setupLimitLocked sizes concurrent staging from the last resource reading.
-// It only controls how many starts can be in setup together. The planner and
-// launch path still reserve each attempt's actual CPU, RAM and disk demand.
+// setupLimitLocked is how many starts and builds can be in setup together: one
+// for each core, busy or not. The planner and launch path still reserve each
+// attempt's actual CPU, RAM and disk demand. A build takes no core from it.
 func (w *worker) setupLimitLocked() int {
 	if cap := w.cfg.Node.SetupPermits; cap > 0 {
 		return cap
@@ -31,5 +31,5 @@ func (w *worker) setupLimitLocked() int {
 	if w.cfg.Node.Role == "interactive" && w.cfg.Node.SliceCores > 0 {
 		cores = min(cores, w.cfg.Node.SliceCores)
 	}
-	return max(1, int(min(cores, s.FreeCPUs)))
+	return max(1, int(cores))
 }

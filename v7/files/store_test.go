@@ -430,27 +430,20 @@ func TestFullDownloadReplacesFailedPartialBeforePublishing(t *testing.T) {
 	}
 }
 
-type downloadFailure struct {
-	op          string
-	err         error
-	class, code string
-}
-
 func TestInputDownloadReleasesStagingAfterPersistentLocalFailure(t *testing.T) {
-	checkDownloadFailures(t, []downloadFailure{
+	q := newQueueSide(t)
+	data := pattern(4096)
+	ref := q.storeBytes(t, data)
+	for _, tc := range []struct {
+		op          string
+		err         error
+		class, code string
+	}{
 		{"sync", syscall.EIO, "io_error", ""},
 		{"sync", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
 		{"write", syscall.EIO, "io_error", ""},
 		{"write", syscall.ENOSPC, "host", contract.CauseDiskHeadroom},
-	})
-}
-
-func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
-	t.Helper()
-	q := newQueueSide(t)
-	data := pattern(4096)
-	ref := q.storeBytes(t, data)
-	for _, tc := range cases {
+	} {
 		t.Run(tc.op+"/"+tc.class, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -476,19 +469,6 @@ func checkDownloadFailures(t *testing.T, cases []downloadFailure) {
 						t.Fatal(err)
 					}
 					return n, tc.err
-				}
-			case "dev-full":
-				full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
-				if errors.Is(err, os.ErrNotExist) {
-					t.Skip("requires /dev/full")
-				}
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer full.Close()
-				tr.writePart = func(_ *os.File, b []byte) (int, error) {
-					attempt()
-					return full.Write(b)
 				}
 			}
 			sweep := NewSweeper(0).(*sweeper)

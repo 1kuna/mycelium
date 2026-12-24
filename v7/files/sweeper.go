@@ -59,6 +59,12 @@ func NewSweeper(lent uint64) contract.Sweeper {
 	return &sweeper{lent: lent, disk: usage, reserved: make(map[uint64]map[*diskReservation]struct{})}
 }
 
+// SetDisk has sweep read free and total bytes from disk, for a test whose
+// result must not depend on how full its machine is.
+func SetDisk(sweep contract.Sweeper, disk func(string) (free, total uint64, err error)) {
+	sweep.(*sweeper).disk = disk
+}
+
 // SetDemandBytes accounts for the worker's private indexes across cache
 // recounts. The downloader holds any growth until this charge takes over.
 func SetDemandBytes(sweep contract.Sweeper, size uint64) {

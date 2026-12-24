@@ -109,9 +109,8 @@ type oneByte struct{ c net.Conn }
 
 func (o oneByte) Read(b []byte) (int, error) { return o.c.Read(b[:min(len(b), 1)]) }
 
-// A guest here is in the job's own process tree and pauses with it.
-func (g *vm) pause(bool) error { return nil }
-func (g *vm) memory() uint64   { return 0 } // it counts as the job's own
+// A guest here is in the job's own process tree.
+func (g *vm) memory() uint64 { return 0 } // it counts as the job's own
 
 func (g *vm) yield(bool) error { return nil } // it is one of the job's own processes, whose priority the worker changes
 func (g *vm) wait()            { <-g.over }

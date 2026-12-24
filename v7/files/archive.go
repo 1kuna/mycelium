@@ -47,6 +47,9 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 		if err != nil {
 			return err
 		}
+		if h.Typeflag == tar.TypeXGlobalHeader { // a note about the archive, not a file
+			continue
+		}
 		name := strings.TrimSuffix(strings.TrimPrefix(path.Clean(h.Name), "./"), "/")
 		if name == "." || name == "" {
 			continue

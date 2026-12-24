@@ -409,31 +409,6 @@ func TestProductionEntriesAreEvictedLast(t *testing.T) {
 	}
 }
 
-func TestWriteTakesWaitingWorksEntriesOnlyAfterIdleOnes(t *testing.T) {
-	vol := t.TempDir()
-	var freed uint64
-	gb := uint64(gib)
-	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
-		{Key: "queued-input", Volume: vol, Bytes: 8 * gb},
-		{Key: "running-input", Volume: vol, Bytes: 8 * gb, InUse: true},
-		{Key: "idle-input", Volume: vol, Bytes: 3 * gb},
-		{Key: "idle-environment", Volume: vol, Bytes: 2 * gb},
-	}}
-	s := NewSweeper(0).(*sweeper)
-	s.Register(cache)
-	s.SetNeeded(map[string]string{"queued-input": "experiment"})
-	s.disk = func(string) (uint64, uint64, error) { return 36*gb + freed, 1000 * gb, nil }
-	if err := CheckHeadroom(context.Background(), s, vol, gb); err != nil || freed != 5*gb {
-		t.Fatalf("could not stage after reclaiming idle entries: %v, removed %v", err, cache.removed)
-	}
-	if err := CheckHeadroom(context.Background(), s, vol, 2*gb); err != nil || freed != 13*gb {
-		t.Fatalf("the write waited on an entry only queued work reads: %v, removed %v", err, cache.removed)
-	}
-	if err := CheckHeadroom(context.Background(), s, vol, 10*gb); !errors.Is(err, ErrNoRoom) || len(cache.entries) != 1 {
-		t.Fatalf("evicted a running attempt's input: %v, removed %v", err, cache.removed)
-	}
-}
-
 func TestTrimKeepsTheStoreInsideItsReservation(t *testing.T) {
 	vol := t.TempDir()
 	gb := uint64(gib)

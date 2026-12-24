@@ -211,7 +211,7 @@ func TestReopenWhileProcessesStart(t *testing.T) {
 					return
 				default:
 					cmd := exec.Command(os.Args[0], "-test.run=^$")
-					cmd.Env = append(os.Environ(), "CI=true") // or it waits for a test lane, perhaps this test's own
+					testhost.InheritSlot(cmd)
 					cmd.Run()
 				}
 			}

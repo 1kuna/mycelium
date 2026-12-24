@@ -131,6 +131,8 @@ new `--key`.
   on submission (`--id-only` and `--summary` submissions omit the note).
   To choose for one command, add `--lock requirements.txt` or `--lock none`
   before `--`, for example `myce run --lock none --wait -- bash run.sh`.
+  With `none`, Myce still supplies `uv`, `uvx`, `node`, `npm` and `npx` when the
+  command names them, because workers don't carry them.
   Myce asks for this when a shell command could use either a Python or an
   npm lock. Repeat it with `--resolve`, `--qualify` and any retry.
   With `requirements.txt`, `pylock.toml` or `package-lock.json`, the worker
@@ -329,7 +331,8 @@ have grown.
 ## Environments
 
 Without an environment the command uses the worker's installed tools; list
-them in `needs.tools` so placement skips machines without them. For exact
+them in `needs.tools` so placement skips machines without them. Mycelium supplies
+`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them. For exact
 versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
 other lock with `--lock`, such as `myce init --lock requirements.txt -- COMMAND`.
 
@@ -511,3 +514,12 @@ transfer savings against waiting for the producer’s machine. See
 
 After comparing outputs on a new machine kind (OS, architecture, platform),
 [record its production approval](../SKILL.md#make-the-job-portable) (MY-51).
+
+## Several jobs, recovery and shared model loads
+
+- **One job.** Use `myce run --summary --out DIR --entry NAME` for one outcome with verified outputs. Omit `--out` when you only need the exit code. Use `--wait` in place of `--summary` when you need live logs. For inline files, add `--output NAME` for each file. `--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`.
+- **Several accepted jobs.** Submit with `myce run --id-only --entry NAME` or `myce run --id-only --key KEY -- COMMAND ARGS`. Check each exit and save each printed ID. Run one `myce wait --out DIR ID1 ID2 ...` in your local background command runner and request one report on exit. It waits through ordinary queue changes and reconnects, fetches verified outputs for succeeded jobs, and gives the next action for failures. It returns early for a hold you need to fix, or when only stalled jobs remain. If you lost the wait or the IDs, run `myce status --project PROJECT --since 24h` once for the counts and what failed or stalled. [Batch waits and optional webhooks](../t3-binding.md)
+- **Add a completion wake.** For an accepted job without a receiver, run `myce notify attach JOB_ID TARGET` using a registered name in its project. Repeating it returns the same delivery ID. [Completion wakes](../t3-binding.md)
+- **Fetch separately if needed.** Run `myce result JOB_ID --out DIR` within 72 hours by default. Mycelium checks each file's size and SHA-256. Check the content for the task. [Results and retention](results.md)
+- **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](#source-and-keys)
+- **Many items with a shared model load.** Upload immutable model and item files, then use `myce submit PIPELINE.yaml` with mailbox-aware stage commands. Use `myce wait --out DIR ID` once for the batch. Keep waiting on that ID if maintenance drains a resident between batches. On failure, read the grouped task/stage causes and inspect the indicated resident logs. Find individual IDs for results or cancellation in `pipeline_tasks` under `myce status ID --json`. [Pipeline YAML and resident protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)

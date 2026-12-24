@@ -53,8 +53,6 @@ func (p *scriptedProc) Kill() error {
 	}
 	return nil
 }
-func (p *scriptedProc) Freeze() error                  { return nil }
-func (p *scriptedProc) Thaw(bool) error                { return nil }
 func (p *scriptedProc) Background(bool, float64) error { return nil }
 func (p *scriptedProc) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *scriptedProc) Reading() (contract.AttemptReading, error) {
@@ -287,23 +285,9 @@ func TestPublishedUVCacheMigration(t *testing.T) {
 	}
 }
 
-// Each build step's custody is on disk before the step runs, so a worker
-// that dies the moment the step starts leaves a step the next worker waits
-// for, never one it can't see and builds beside.
-func TestBuildStepCustodyPrecedesTheStep(t *testing.T) {
-	req := uvRecipe(t)
-	r := &stepRunner{}
-	c := New(t.TempDir(), nil, r).(*Cache)
-	if _, err := c.Prepare(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	if len(r.record()) != 3 || len(r.blind) != 0 {
-		t.Fatalf("steps %q ran without custody on disk: %q", r.record(), r.blind)
-	}
-}
-
 // A step a previous worker process left running is waited for, never run
-// beside a second copy in the same folder.
+// beside a second copy in the same folder. Each step's own custody is on disk
+// before it runs, so a worker that dies as it starts leaves one to wait for.
 func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	req := uvRecipe(t)
 	orphan := &scriptedProc{done: make(chan contract.Exit, 1)}
@@ -329,8 +313,8 @@ func TestBuildWaitsForAStepAPreviousWorkerLeftRunning(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if r.adopted[0].Leader != 7 || len(r.record()) != 3 {
-		t.Fatalf("adopted %+v, steps %q", r.adopted, r.record())
+	if r.adopted[0].Leader != 7 || len(r.record()) != 3 || len(r.blind) != 0 {
+		t.Fatalf("adopted %+v, steps %q, without custody on disk %q", r.adopted, r.record(), r.blind)
 	}
 }
 

@@ -346,9 +346,7 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 			if !r.isWait() {
 				notice = "myce: queue appears to be restarting; retrying"
 			}
-			c.retryMu.Lock()
-			fmt.Fprintln(c.retryOutput, notice)
-			c.retryMu.Unlock()
+			c.say(notice)
 		}
 		pause := max(delay, retryAfter)
 		if rateLimited {
@@ -362,6 +360,12 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		case <-time.After(pause):
 		}
 	}
+}
+
+func (c *Client) say(notice string) {
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	fmt.Fprintln(c.retryOutput, notice)
 }
 
 func (r request) queueUnavailable(err error) bool {
@@ -489,10 +493,13 @@ func (e *StalledError) api(r request) error {
 // for four of its own measured request periods (never under four transport
 // recovery periods). A check-in instead uses the measured reply allowance
 // from the start of the exchange. A long-poll is watched only after its hold.
+// While the queue answers others but not this call, it says so, less and less
+// often: the call may be far back in a long line, or its reply lost.
 func (c *Client) watch(ctx context.Context, r request) error {
 	started := time.Now()
 	progressAt, window, wait := started, 4*c.period, c.period+r.hold
 	checkin := r.method+" "+r.path == contract.RouteCheckin
+	var said time.Duration
 	var last *contract.QueueProgress
 	for {
 		select {
@@ -522,6 +529,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 				progressAt = now
 			}
 			last = &p
+		}
+		if waited := now.Sub(started) - r.hold; progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
+			said = waited
+			c.say(fmt.Sprintf("myce: no answer after %s, still waiting. The queue itself is working", waited.Round(time.Second)))
 		}
 		quiet := now.Sub(progressAt)
 		if quiet >= window {
