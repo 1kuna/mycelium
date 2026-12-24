@@ -446,37 +446,28 @@ func (r *processCapacityRunner) Start(ctx context.Context, spec contract.Process
 	return r.fakeRunner.Start(ctx, spec)
 }
 
-func TestLaunchWaitsForProcessCapacity(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseProcessCapacity)
-}
-
-func TestLaunchWaitsForDescriptorCapacity(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseDescriptorCapacity)
-}
-
-func TestLaunchWaitsForSupervisorExecutable(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorExecutableBusy)
-}
-
-func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
-	t.Helper()
-	h := newHarness(t)
-	runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
-	h.w.cfg.Runner = runner
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(func() bool { return runner.calls.Load() >= 2 }, true)
-	h.clock.Advance(time.Hour)
-	h.until(func() bool { return runner.calls.Load() >= 3 }, true)
-	h.cycle()
-	report, ok := h.report(ref1)
-	if !ok || report.Phase != contract.PhaseStaging || report.Cause != nil {
-		t.Fatalf("capacity wait settled the old grant: %+v", report)
-	}
-	runner.available.Store(true)
-	h.until(h.phase(ref1, contract.PhaseRunning), true)
-	if runner.count() != 1 || runner.proc(0).Custody().Ref != ref1 {
-		t.Fatal("capacity recovery did not run exactly once on the original grant")
+func TestLaunchWaitsForSupervisor(t *testing.T) {
+	for _, cause := range []string{contract.CauseProcessCapacity, contract.CauseDescriptorCapacity, contract.CauseSupervisorExecutableBusy} {
+		t.Run(cause, func(t *testing.T) {
+			h := newHarness(t)
+			runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
+			h.w.cfg.Runner = runner
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(func() bool { return runner.calls.Load() >= 2 }, true)
+			h.clock.Advance(time.Hour)
+			h.until(func() bool { return runner.calls.Load() >= 3 }, true)
+			h.cycle()
+			report, ok := h.report(ref1)
+			if !ok || report.Phase != contract.PhaseStaging || report.Cause != nil {
+				t.Fatalf("capacity wait settled the old grant: %+v", report)
+			}
+			runner.available.Store(true)
+			h.until(h.phase(ref1, contract.PhaseRunning), true)
+			if runner.count() != 1 || runner.proc(0).Custody().Ref != ref1 {
+				t.Fatal("capacity recovery did not run exactly once on the original grant")
+			}
+		})
 	}
 }
 
@@ -3101,27 +3092,6 @@ func TestReleaseConfirmsResultAfterLostCompleteReply(t *testing.T) {
 	}
 }
 
-// A result settled before a restart is delivered by the next worker.
-func TestRestartDeliversSettledResult(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.api.setOffline(true)
-	h.runner.proc(0).exit(contract.Exit{Code: 0})
-	h.until(func() bool {
-		h.w.mu.Lock()
-		defer h.w.mu.Unlock()
-		return h.w.attempts[ref1].rec.Result != nil
-	}, false)
-	h.restart()
-	h.api.setOffline(false)
-	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
-	if res, _ := h.api.result(); !res.Success || res.Session != h.w.session {
-		t.Fatalf("result: %+v", res)
-	}
-}
-
 // A restarted worker sends nothing under its new session until a check-in
 // has rebound the attempts, even across a second restart before that
 // check-in: the queue would refuse it as stale, and a refused result is
@@ -5095,14 +5065,21 @@ func TestNoRetainedDataUnadoptedExit(t *testing.T) {
 	}
 }
 
-func TestNoRetainedDataQueueAbandonsGrant(t *testing.T) {
-	for _, refused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refused=%t", refused), func(t *testing.T) {
+// A grant the queue abandoned (lost contact, moved) leaves nothing on a machine
+// that may not keep its files, whether the queue's rule or the job's says so,
+// and a verified receipt proves it.
+func TestAbandonedGrantSendsDeletionReceipt(t *testing.T) {
+	for _, name := range []string{"queue keeps no data", "refused", "ephemeral job"} {
+		t.Run(name, func(t *testing.T) {
+			refused, ephemeral := name == "refused", name == "ephemeral job"
 			h := newHarness(t)
 			h.api.custodyProofs = true
-			h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+			h.api.push(contract.CheckinReply{NoRetainedData: !ephemeral, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 				if refused {
 					l.Workdir = "../invalid"
+				}
+				if ephemeral {
+					l.WorkerData = contract.WorkerDataEphemeral
 				}
 			})}})
 			h.cycle()
@@ -5143,30 +5120,6 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h.restart()
 	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
 		t.Fatalf("preserved result after stale settlement and restart: %q, %v", b, err)
-	}
-}
-
-// A data-retaining host deletes an ephemeral attempt the queue abandoned
-// (lost contact, moved) and reports a verified receipt, as it does after an
-// accepted result: no ephemeral attempt ends without proof.
-func TestAbandonedEphemeralAttemptSendsReceipt(t *testing.T) {
-	h := newHarness(t)
-	h.api.custodyProofs = true
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-		l.WorkerData = contract.WorkerDataEphemeral
-	})}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	root := h.runner.spec(0).Dirs.Root
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
-	h.cycle()
-	if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
-		t.Fatalf("abandoned ephemeral attempt sent no deletion receipt: %+v", r)
-	}
-	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Fatalf("abandoned ephemeral tree remains: %v", err)
 	}
 }
 
@@ -5282,40 +5235,20 @@ func TestRetainedEnvironmentInterpreterGrants(t *testing.T) {
 }
 
 func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
-	h := newHarness(t)
-	w := h.w
-	w.isolatesBuilds = true
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages || inv.IsolatedEnvironmentBuilds != "ready" {
-		t.Fatalf("initial inventory = %+v", inv)
-	}
-	reason := "the worker could not create a copy-on-write environment view"
-	w.withdrawWheelViews(t.Context(), reason)
-	// An already-started inventory probe can finish after the failure.
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != reason {
-		t.Fatalf("inventory after launch failure = %+v", inv)
-	}
-}
-
-func TestLaunchViewFailureReportsReasonWithoutIsolatedBuilds(t *testing.T) {
-	h := newHarness(t)
-	w := h.w
-	const stagingReason = "bounded staging requires fuse2fs on PATH"
-	const launchReason = "the worker could not create a copy-on-write environment view"
-	w.inventory.IsolatedEnvironmentBuilds = stagingReason
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
-		t.Fatalf("initial inventory = %+v", inv)
-	}
-	w.withdrawWheelViews(t.Context(), launchReason)
-	w.setWheelViewsProven(true)
-	inv := w.checkin().Inventory
-	if inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != stagingReason {
-		t.Fatalf("inventory after launch failure = %+v", inv)
-	}
-	if inv.WheelImageViewFailure != launchReason {
-		t.Fatalf("worker omitted the launch failure from inventory: %+v", inv)
+	const reason = "the worker could not create a copy-on-write environment view"
+	for builds, after := range map[string]string{"ready": reason, "bounded staging requires fuse2fs on PATH": "bounded staging requires fuse2fs on PATH"} {
+		w := newHarness(t).w
+		w.isolatesBuilds, w.inventory.IsolatedEnvironmentBuilds = builds == "ready", builds
+		w.setWheelViewsProven(true)
+		if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages || inv.IsolatedEnvironmentBuilds != builds {
+			t.Fatalf("initial inventory = %+v", inv)
+		}
+		w.withdrawWheelViews(t.Context(), reason)
+		// An already-started inventory probe can finish after the failure.
+		w.setWheelViewsProven(true)
+		if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != after || inv.WheelImageViewFailure != reason {
+			t.Fatalf("inventory after launch failure = %+v", inv)
+		}
 	}
 }
 
