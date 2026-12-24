@@ -214,12 +214,16 @@ func TestMemoryBox(t *testing.T) {
 					w.mu.Lock()
 					a := w.attempts[ref]
 					on := a != nil && a.phase == contract.PhaseRunning
-					offer := a == nil || a.phase == contract.PhaseRefused || a.phase == contract.PhaseReleased
+					refused := a != nil && (a.phase == contract.PhaseRefused || a.phase == contract.PhaseReleased)
 					w.mu.Unlock()
 					if on {
 						return
 					}
-					if offer {
+					if refused { // the queue grants it again as a new attempt
+						ref.Attempt++
+						d.Ref, d.Launch.Ref = ref, ref
+					}
+					if a == nil || refused {
 						h.api.push(contract.CheckinReply{Period: time.Second, Directives: []contract.Directive{d}})
 						w.poke()
 					}

@@ -123,6 +123,9 @@ stop path. [MY-59 and MY-60](../DECISIONS.md#my-59)
 
 ### Who goes first
 
+The worker reads memory every 200 ms while jobs run. When RAM goes faster than
+that allows, the next reading comes once half of what is free would be gone.
+
 Nothing is stopped while there is memory. At the reserve the worker stops one
 job that is over its size, whole. It takes the next only if what is free, plus
 what the stopped ones still hold, won't cover the reserve and what the rest
@@ -137,7 +140,7 @@ took since the last reading.
    A job whose size nobody stated or measured counts with all it holds once it
    outgrows the guess. So a job of known size that is a little over never goes
    before one of unknown size.
-3. **A stop can hang.** From the next reading on, 200 ms later, the memory of a
+3. **A stop can hang.** From the next reading on, the memory of a
    stopped job counts as on its way only while the others can't use up what is
    free before the reading after that, and for five seconds at most.
 4. **An Intel GPU job** gets SIGTERM once and is never killed by the worker. It
@@ -158,7 +161,8 @@ Shared memory and files in another tmpfs count as on their way until the stop
 is over. The next reading shows what really came back, and the next job goes
 only if memory is still short.
 
-On Linux the kernel can run out before the worker reads again. Then it takes the
+On Linux the kernel can still run out before the worker has read and stopped a
+job, for one, when many threads take memory at once. Then it takes the
 process that holds the most, and its whole job. Only production has a better
 score there (`oom_score_adj` 500, all other jobs 1000), so the kernel can take a
 live model or a job within its size before the one that grew (#4004). It kills

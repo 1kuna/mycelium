@@ -1219,7 +1219,8 @@ blocks (a driver busy with a large allocation) never silences the machine.
 Memory is applied as soon as it is read, one reading at a time, because a
 reading consumes the kernel's stall event. The slower inventory, disk and
 cache readings follow beside it and never replace newer memory evidence.
-While any attempt runs, it also reads memory alone every 200 ms for the
+While any attempt runs, it also reads memory alone every 200 ms, or sooner
+while RAM is going so fast that half of what is free would be gone by then, for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the

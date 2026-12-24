@@ -197,6 +197,34 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 	}
 }
 
+// One core fills several GiB between two readings a period apart, and then the
+// kernel picks who goes.
+func TestMemoryReadSoonerWhileRAMGoesFast(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	for _, c := range []struct {
+		free uint64 // GiB, a period after the last
+		want time.Duration
+	}{
+		{40, contract.MemoryPeriod},
+		{36, contract.MemoryPeriod}, // enough for nine more such readings
+		{12, contract.MemoryPeriod / 4},
+		{12, contract.MemoryPeriod},
+		{20, contract.MemoryPeriod},
+	} {
+		h.clock.Advance(contract.MemoryPeriod)
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: c.free * memoryGiB}}
+		})
+		h.w.observe(h.ctx, false)
+		if wait, watching := h.w.nextMemory(); !watching || wait != c.want {
+			t.Fatalf("%d GiB free: next reading in %s, want %s (watching %t)", c.free, wait, c.want, watching)
+		}
+	}
+}
+
 func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h := newHarness(t)
 	h.runner.waiting = true
