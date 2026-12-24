@@ -203,7 +203,7 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 		switch {
 		case name == "ram" || name == r.guest:
 			source = r.est.HostSource
-			if r.guessed {
+			if r.unsized[0] {
 				source = contract.MemoryGuess
 			}
 		case r.whole:
@@ -212,7 +212,7 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 				s.WholePeaks = map[string]uint64{}
 			}
 			s.WholePeaks[name] = uint64(max(1, r.card))
-		case r.guessed:
+		case r.unsized[1]:
 			source = contract.MemoryGuess
 		}
 		if source != "" {

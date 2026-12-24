@@ -42,8 +42,8 @@ type Count struct {
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
 // Of is what a counts for at now. A reading replaces a promise: a job counts
-// for what it was granted or has used, whichever is more, and one whose size
-// was only a guess for what it uses plus as much growth again as its rate
+// for what it was granted or has used, whichever is more, and in a pool where
+// that was only a guess for what it uses plus as much growth again as its rate
 // predicts, or for the size it has turned out to have.
 func Of(a *contract.RunningAttempt, rd *contract.AttemptReading, now time.Time) Count {
 	c := Count{Need: map[string]int64{}, held: map[string]int64{}}
@@ -59,8 +59,8 @@ func Of(a *contract.RunningAttempt, rd *contract.AttemptReading, now time.Time) 
 		if rd != nil {
 			peak := clamp(rd.HighWater[name])
 			foot = clamp(rd.Footprint[name])
-			if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
-				if !answered {
+			if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching && !slices.Contains(a.Stated, name) {
+				if !answered && foot > 0 { // one that has taken nothing yet says nothing
 					// As much again as it has is the most its past can promise.
 					need = foot + min(foot, int64(max(0, g)*now.Sub(a.StartedAt).Seconds()))
 					if need-foot > foot/2 { // still climbing: it may well take what it was given
