@@ -62,6 +62,32 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	}
 }
 
+// The planner is told when a frozen program should be gone, which is long before the worker
+// would end it, and later again while its save still grows.
+func TestAFrozenProgramIsExpectedSoon(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(movable()).ID
+	ref := e.start("a", "s1")
+	r := running(ref)
+	r.CanMove = contract.MoveProgram
+	e.checkin("a", "s1", r)
+	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"}}
+	e.tick()
+	d := find(e.checkin("a", "s1", r), contract.ActStop)
+	if d == nil || d.Grace != contract.FirstSaveGrace {
+		t.Fatalf("stop %+v", d)
+	}
+	if by := e.viewOf(id).Running.ReleaseBy.Sub(e.clock.Now()); by < contract.FreezeTime(0) || by > time.Minute {
+		t.Fatalf("expected gone in %v", by)
+	}
+	e.clock.Advance(2 * time.Minute)
+	r.Phase, r.Stopping, r.SaveProgress = contract.PhaseSaving, true, contract.SaveProgress{Generation: 0, Written: 1 << 30}
+	e.checkin("a", "s1", r)
+	if by := e.viewOf(id).Running.ReleaseBy; !by.After(e.clock.Now()) {
+		t.Fatalf("late by %v though it still saves", e.clock.Now().Sub(by))
+	}
+}
+
 // A destination that has no room when the grant reaches it has not been reached: the program
 // is still on its way there, so nothing sends it back only to order it away again.
 func TestAGrantTakenBackKeepsWhereTheProgramWasGoing(t *testing.T) {

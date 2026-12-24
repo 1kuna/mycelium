@@ -1386,8 +1386,30 @@ func (w *txn) orderStop(a *store.Attempt, stop store.StopOrder) {
 	stop.At = w.now
 	a.Stop = &stop
 	if a.ReleaseBy.IsZero() {
-		a.ReleaseBy = w.now.Add(stop.Grace + w.q.window(a.Machine))
+		a.ReleaseBy = w.now.Add(w.q.leaves(a, stop) + w.q.window(a.Machine))
 	}
+}
+
+// leaves is how soon a stopped attempt should be gone. Later than that it is
+// late, and what waits for its room looks elsewhere. For a program that is
+// frozen that is long before its grace ends.
+func (q *Queue) leaves(a *store.Attempt, stop store.StopOrder) time.Duration {
+	if !stop.Save || a.CanMove != contract.MoveProgram {
+		return stop.Grace
+	}
+	return min(stop.Grace, q.freezing(a))
+}
+
+func (q *Queue) freezing(a *store.Attempt) time.Duration {
+	ram := a.Expected["ram"]
+	if m := q.machines[a.Machine]; m != nil {
+		for _, r := range m.sample.Attempts {
+			if r.Ref == a.Ref {
+				ram = max(ram, r.Footprint["ram"], r.HighWater["ram"])
+			}
+		}
+	}
+	return contract.FreezeTime(ram)
 }
 
 // window is one control window for a machine: its measured check-in
