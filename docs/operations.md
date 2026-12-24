@@ -748,7 +748,7 @@ If a grant returns with `reservation_superseded`, check the refusal reason
 in the attempt or worker log. It distinguishes a missing memory reading,
 the RAM reserve, and reservations that no longer fit, and the worker log
 records the reading and the room calculated from it. Shared CUDA launches also need enough immediately free RAM.
-`cache_not_freed` means the worker gave back its own file cache for one and still lacked room.
+`cache_not_freed` means the worker had file cache dropped for one and still lacked room.
 An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 
@@ -852,6 +852,34 @@ It takes effect at once, survives a reboot and restarts nothing. The other
 services of that user lose the protection too. To go back, set
 `ManagedOOMMemoryPressure=kill` the same way. The worker looks once as it
 starts, so the line stays until its next start.
+
+### Let the worker drop file cache
+
+Copies, builds and downloads leave their files in RAM. On a Linux machine whose
+Nvidia GPU shares that RAM, a second GPU job can start only in RAM that is
+wholly free, so that cache can keep it waiting. Dropping it takes an
+administrator. Installing or attaching a worker on such a machine prints the
+command that lets the worker do it, and a job that waits only for this names it:
+
+```sh
+sudo "$(command -v myce)" allow-cache
+```
+
+Run it once as the worker's user. It takes effect at once, survives a reboot and
+restarts nothing. The worker then has the cache dropped when a waiting job fits
+that way and no other. No program loses memory, and a file that a program has
+mapped stays. Programs that read files the ordinary way read them from disk
+again, so they can be slower for a moment.
+
+The command adds a socket that only that user can open,
+`myce-drop-cache-UID.socket`, and a root helper that a connection starts. The
+helper runs `echo 1 > /proc/sys/vm/drop_caches` and reads nothing it is sent.
+Take both away with `sudo "$(command -v myce)" allow-cache --undo`.
+
+Launches planned together share one drop. The worker log compares what each drop
+promised with what it gained. What a drop could not free doesn't count as room
+for the next ten minutes. If a drop fails, or its job still can't start, the
+worker drops nothing for ten minutes.
 
 ### Qualify a fleet storage layout
 
@@ -1423,7 +1451,9 @@ Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
 `--now` stops it and restarts it elsewhere. `--now` also deletes files that only
 this machine holds without waiting for copies. Then uninstall stops the service and
-deletes the binary, configuration, credential copy, log and worker state.
+deletes the binary, configuration, credential copy, log and worker state. The
+[file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
+prints the command that removes it where that needs a password.
 External data directories and NAS data stay in place. Keep the queue reachable
 until it finishes. If it stops partway through, run it again.
 
