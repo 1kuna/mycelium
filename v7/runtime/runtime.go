@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -503,6 +504,11 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 			if _, err := session.members(); err != nil {
 				return nil, custodyError(err)
 			}
+		}
+	}
+	if g, ok := g.(interface{ restore(uint64) error }); ok {
+		if err := g.restore(p.MemoryLimit); err != nil {
+			log.Printf("worker: %v: its limits may be missing: %v", c.Ref, err)
 		}
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
