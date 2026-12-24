@@ -19,7 +19,8 @@ type machine struct {
 	pools   map[string]*pool
 	cards   []*card
 	cores   float64 // most it lends
-	idle    float64 // cores nothing uses; negative once more is asked than it has
+	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
+	lent    float64 // of idle, what work there uses beyond its charge
 	slots   int     // plain macOS job accounts left
 	setups  int     // launches its worker will still prepare at once
 	disk    disk
@@ -245,14 +246,12 @@ func (p *pass) account(m *machine) {
 		switch {
 		case a.Paused:
 			h.cores = 0
-		case settled && rd.Cores > 0:
+		case settled && (rd.Cores > 0 || rd.Wants != nil):
 			h.cores = rd.Cores
 		case settled && rd.CPUSeconds > 0:
 			h.cores = rd.CPUSeconds / ran.Seconds()
 		case rd == nil && !a.Exited:
 			unread += a.Cores
-		case rd != nil && rd.Cores > 0: // still getting going: part of it is not in the reading yet
-			unread += max(0, a.Cores-rd.Cores)
 		}
 		if settled && !a.Paused {
 			// Cores a command was lent beyond its charge go to new work.
@@ -294,6 +293,7 @@ func (p *pass) account(m *machine) {
 		pl.reclaim, pl.cache = max(0, pl.free-now), max(0, pl.free-bare)
 	}
 	m.idle = min(m.cores-used, v.Sample.FreeCPUs+lent-unread)
+	m.lent = m.idle - min(m.cores-used, v.Sample.FreeCPUs-unread)
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
@@ -714,8 +714,9 @@ func (m *machine) below(tier int, g gone) float64 {
 
 // gets is how many of n cores j would get if it started once the work g marks
 // is gone. Work there that ranks as high takes the cores it waits for first,
-// so there are no more than if nothing it outranks were there. Nothing waits
-// for a core that is idle now. Work that someone waits on starts all the same.
+// so there are no more than if nothing it outranks were there, and cores that
+// are lent go to work only once. Nothing waits for a core that nobody uses now.
+// Work that someone waits on starts all the same.
 func (m *machine) gets(j *job, n float64, g gone) float64 {
 	if urgent(j) {
 		return n
@@ -730,7 +731,7 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 			left -= h.cores
 		}
 	}
-	return min(n, max(m.idle, left))
+	return min(n, max(m.idle-m.lent, left))
 }
 
 // spare is how many cores are unused once the work g marks is gone.
