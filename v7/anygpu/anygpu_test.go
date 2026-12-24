@@ -47,6 +47,7 @@ func TestCompare(t *testing.T) {
 		// A small value is judged by its own field, not hidden by a large one.
 		{"small field beside a large one", "r.json", []byte(`{"big":[90000.5],"small":[0.01]}`), []byte(`{"big":[90000.5],"small":[0.02]}`), []byte(`{"big":[90001.5],"small":[0.02]}`), Differs, "small is off", NeedsNoise},
 		{"small number listed beside a large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.5,0.011]}`), []byte(`{"p":[1000.6,0.011]}`), Differs, "near 1e-2", NeedsNoise},
+		{"small number far past its own movement", "r.json", []byte(`{"p":[0.9123,0.0100]}`), []byte(`{"p":[0.9123,0.0130]}`), []byte(`{"p":[0.9134,0.01306]}`), Differs, "near 1e-2", NeedsNoise},
 		{"small number that moves with the large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.6,0.010001]}`), []byte(`{"p":[1000.7,0.010002]}`), Same, "", NeedsNoise},
 		{"another word", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"for"}`), Differs, "words", NeedsNoise},
 		{"a choice that noise flips too", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"fore"}`), Unproven, "rounding noise alone", NeedsNoise},
@@ -91,8 +92,8 @@ func TestCompareAsksForMoreNoise(t *testing.T) {
 		runs int
 		want Verdict
 	}{
-		"right, after a run that hardly moved":   {0.501, 1, NeedsNoise},
-		"right, once a run moved as they do":     {0.501, 2, Same},
+		"right, once three runs moved it enough": {0.501, 3, Same},
+		"right, before that":                     {0.501, 2, NeedsNoise},
 		"wrong, while noise could still show it": {0.509, 4, NeedsNoise},
 		"wrong, whatever noise did":              {0.509, 5, Differs},
 		"wrong by more than any noise explains":  {0.52, 1, Differs},
@@ -106,6 +107,22 @@ func TestCompareAsksForMoreNoise(t *testing.T) {
 		}
 		if got, why, err := Compare(number(0.5), number(tc.got), runs...); err != nil || got != tc.want {
 			t.Errorf("%s = %v, %q, %v; want %v", name, got, why, err, tc.want)
+		}
+	}
+}
+
+// Which noise run came first must not decide: one that moves the answer by far
+// too much is judged with the others.
+func TestCompareIgnoresTheOrderOfNoise(t *testing.T) {
+	number := func(v float64) Files { return files("r.json", fmt.Appendf(nil, `{"loss":%v}`, v)) }
+	noise := []Files{number(0.5085), number(0.5003), number(0.5002), number(0.5001)}
+	for i := range noise {
+		runs := append(slices.Clone(noise[i:]), noise[:i]...)
+		if got, why, err := Compare(number(0.5), number(0.5004), runs...); err != nil || got != Same {
+			t.Errorf("starting with run %d = %v, %q, %v", i, got, why, err)
+		}
+		if got, _, _ := Compare(number(0.5), number(0.5004), runs[:1]...); got != NeedsNoise {
+			t.Errorf("after run %d alone = %v", i, got)
 		}
 	}
 }

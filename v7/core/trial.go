@@ -9,6 +9,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
@@ -502,10 +503,7 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		check := q.storedJob(t.Check)
 		for _, id := range append(slices.Clone(t.Noise), t.Job) {
 			n := q.storedJob(id)
-			if n == nil {
-				continue // its records have expired
-			}
-			if check == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
+			if check == nil || n == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
 				return contract.FormResult{}, false, nil // runs of two translations say nothing of either
 			}
 			moved = append(moved, q.outputs(ctx, n))
@@ -529,6 +527,75 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		return refuse("its answer can't be checked: " + why)
 	}
 	return refuse("it gives a different answer there: " + why)
+}
+
+// trialJobs are the jobs whose records and files the pending checks still
+// need: a check may wait days for the next job of its kind.
+func trialJobs(trials []store.Trial) map[string]bool {
+	named := map[string]bool{}
+	for _, t := range trials {
+		for _, id := range append([]string{t.Job, t.Source, t.Check}, t.Noise...) {
+			named[id] = true
+		}
+	}
+	return named
+}
+
+// trialFiles are the files of those jobs: the results to compare, and what
+// the next noise run starts from. Reads records, so not under q.mu.
+func (q *Queue) trialFiles(trials []store.Trial) (map[string]bool, error) {
+	held := map[string]bool{}
+	err := q.db.Read(func(tx *store.Tx) error {
+		for id := range trialJobs(trials) {
+			j, err := tx.Job(id)
+			if err != nil {
+				return err
+			}
+			if j == nil {
+				continue
+			}
+			files := []contract.FileManifest{j.Outputs, j.OwnInputs, stored(j.Spec)}
+			if j.Dependency != nil {
+				files = append(files, j.Dependency.Files)
+			}
+			for _, m := range files {
+				for _, f := range m {
+					held[f.SHA256] = true
+				}
+			}
+		}
+		return nil
+	})
+	return held, err
+}
+
+// dropStaleTrials ends the checks none of whose runs finished after cutoff:
+// work that has not come back for as long as records are kept. What they held
+// can then go.
+func (q *Queue) dropStaleTrials(cutoff time.Time) error {
+	q.mu.Lock()
+	pending := slices.Clone(q.trials)
+	q.mu.Unlock()
+	stale := map[string]bool{}
+	for _, t := range pending {
+		if !t.NeedsNoise || slices.ContainsFunc(pending, func(n store.Trial) bool { return n.Check == t.Job }) {
+			continue
+		}
+		last := q.storedJob(append([]string{t.Job}, t.Noise...)[len(t.Noise)])
+		stale[t.Job] = last == nil || pastJobRetention(last, cutoff)
+	}
+	if !slices.Contains(slices.Collect(maps.Values(stale)), true) {
+		return nil
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error {
+		w.setTrials(func(t store.Trial) (store.Trial, bool) {
+			next := slices.ContainsFunc(w.pendingTrials(), func(n store.Trial) bool { return n.Check == t.Job })
+			return t, !stale[t.Job] || next
+		})
+		return nil
+	})
 }
 
 func (q *Queue) outputs(ctx context.Context, j *store.Job) anygpu.Files {

@@ -36,10 +36,14 @@ const (
 // and by more than 3n in well under one in a hundred.
 const NoiseFactor = 3
 
-// NoiseRuns is the most noise runs an answer gets. One run moves a single
-// number by next to nothing often enough to refuse half of the right answers;
-// what five move it by, taken together, is steady.
-const NoiseRuns = 5
+// An answer whose numbers differ gets at least leastNoise noise runs and at
+// most NoiseRuns, judged by what they move it by together. One run moves a
+// single number by next to nothing, or by far too much, often enough to refuse
+// a right answer or pass a wrong one by chance.
+const (
+	leastNoise = 3
+	NoiseRuns  = 5
+)
 
 // chaotic is a relative movement too large for agreement to mean anything: a
 // program that moves this much by itself could hide an error of a few percent.
@@ -103,6 +107,9 @@ type series struct {
 }
 
 func (s *series) judge(runs int) (Verdict, string) {
+	if runs < leastNoise && s.off.share() <= NoiseFactor*chaotic {
+		return NeedsNoise, "the masks differ"
+	}
 	if own := s.own.share(); own >= chaotic {
 		return Unproven, fmt.Sprintf("%.2g of the masks flips from rounding noise alone", own)
 	}
@@ -284,8 +291,11 @@ func compareFile(name string, reference, candidate opener, noise []opener, masks
 		if d.zero() {
 			continue
 		}
-		if len(moved) == 0 {
-			return NeedsNoise, "the numbers differ", nil
+		if len(moved) == 0 || len(moved) < leastNoise && max(d.rms, d.most) <= NoiseFactor*chaotic {
+			if verdict == Same {
+				verdict, why = NeedsNoise, "the numbers differ"
+			}
+			continue
 		}
 		var own gap // over the runs, as the root of the mean square
 		var runs [][]float64
@@ -349,18 +359,7 @@ func smallOnes(want, got []float64, moved [][]float64, share float64) string {
 	step := printed(want, got)
 	for _, at := range slices.Sorted(maps.Keys(sizes)) {
 		s := sizes[at]
-		// One noise run of a few values can move them by next to nothing by
-		// chance, so few values need a wider margin for the same certainty.
-		factor := float64(NoiseFactor)
-		switch {
-		case s.n == 1:
-			factor = 64
-		case s.n < 4:
-			factor = 10
-		case s.n < 8:
-			factor = 4
-		}
-		allowed := max(factor*math.Sqrt(s.own), NoiseFactor*share*math.Sqrt(s.size))
+		allowed := NoiseFactor * max(math.Sqrt(s.own), share*math.Sqrt(s.size))
 		allowed = max(allowed, min(step*math.Sqrt(float64(s.n)), chaotic*math.Sqrt(s.size)))
 		if off := math.Sqrt(s.off); off > allowed {
 			return fmt.Sprintf("is off by %.2g of its size in values near 1e%d; %.2g is what noise explains", off/math.Sqrt(s.size), at, allowed/math.Sqrt(s.size))
