@@ -64,6 +64,7 @@ const DefaultFileRetention = 72 * time.Hour
 // Queue is the queue authority.
 type Queue struct {
 	checkinHints
+	wakes time.Duration // how long jobs have taken to go on from a copy, at worst, less a tenth for each since
 	retentionHealth
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
 	legacyResume    bool           // only unversioned replicated grants and delivery

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -134,6 +135,9 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	save(1)
 	if b, c := in("b", nil).Prefetch, in("c", nil).Prefetch; b != id+"@1" || c != "" {
 		t.Fatalf("b fetches %q, c %q", b, c)
+	}
+	if c := e.viewOf(id).Copy; c == nil || !maps.Equal(c.Missing, map[string]int64{"b": 1, "c": 1}) || c.Takeover == 0 {
+		t.Fatalf("the planner sees %+v", c)
 	}
 	got, err := e.q.FetchPrefetch(e.ctx, contract.PrefetchRequest{Machine: "b", Session: "s1", Ledger: "l", Job: id + "@1"})
 	if err != nil || got.Inputs[standbyMark+contract.ProgramPart(1, 0)] != ref(1) {

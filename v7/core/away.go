@@ -71,7 +71,19 @@ func (h *checkinHints) away(machine, session string, now time.Time) bool {
 	if p == nil || p.session != session || p.waiting > 0 {
 		return false
 	}
-	return now.Sub(p.left) > max(awayAfter, 2*p.late)
+	return now.Sub(p.left) > p.allowance()
+}
+
+func (p *presence) allowance() time.Duration { return max(awayAfter, 2*p.late) }
+
+// notices is how long the loss of a machine takes to show.
+func (h *checkinHints) notices(machine string) time.Duration {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p := h.present[machine]; p != nil {
+		return p.allowance()
+	}
+	return machineLossGrace
 }
 
 // markAway notes which machines are away. When most are, the trouble is
