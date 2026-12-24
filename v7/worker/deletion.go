@@ -252,8 +252,11 @@ func appendUnique(dst, src []string) []string {
 // A temporary local filesystem error leaves the journal in place. Try at
 // the normal contact period and preserve it if this process shuts down.
 func (w *worker) retryCustody(a *attempt, op func() error) bool {
-	for {
+	for failed := false; ; failed = true {
 		err := op()
+		w.mu.Lock()
+		a.filesStay = err != nil && failed // once can be a file still in use
+		w.mu.Unlock()
 		if err == nil {
 			return true
 		}

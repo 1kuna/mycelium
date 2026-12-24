@@ -4367,12 +4367,18 @@ func TestRestartChecksInWhileReleasedTreeCannotBeRemoved(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("worker did not ask the helper to remove the tree")
 	}
+	h.wait(func() bool { // it has failed again
+		restarted.mu.Lock()
+		defer restarted.mu.Unlock()
+		a := restarted.attempts[ref1]
+		return a != nil && a.filesStay
+	}, true, func() {})
 	h.api.custodyProofs = true
 	restarted.cycle(ctx)
 	checkin := h.api.last()
 	if !checkin.LedgerComplete || len(checkin.Attempts) != 1 ||
 		checkin.Attempts[0].Ref != ref1 || checkin.Attempts[0].Phase != contract.PhaseExited ||
-		checkin.Attempts[0].Deletion != nil {
+		checkin.Attempts[0].Deletion != nil || !checkin.Attempts[0].FilesStay {
 		t.Fatalf("check-in while removal is blocked: %+v", checkin)
 	}
 	if _, err := os.Stat(recordPath(cfg.Node.StateRoot, ref1)); err != nil {

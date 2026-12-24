@@ -206,6 +206,12 @@ func (r DiskRetry) Waiting(m *MachineView) bool { return r.short(m) || r.delayed
 // keeping until the delay ends.
 func (r DiskRetry) OnlyDelayed(m *MachineView) bool { return !r.short(m) && r.delayed(m) }
 
+// Early says whether more room on m would change nothing yet: its reading is
+// from before the refusal, or refusals there repeat.
+func (r DiskRetry) Early(m *MachineView) bool {
+	return m.Sample.DiskStale || !m.Sample.diskAt().After(r.At) || r.delayed(m)
+}
+
 func (r DiskRetry) delayed(m *MachineView) bool {
 	if r.After == 0 || r.arrived(m) || m.Sample.diskAt().After(r.At.Add(r.After)) {
 		return false
