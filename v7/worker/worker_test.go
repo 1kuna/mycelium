@@ -4526,6 +4526,25 @@ func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
 	}
 }
 
+type leasingRunner struct {
+	*fakeRunner
+	refs []contract.AttemptRef
+}
+
+func (r leasingRunner) DarwinJobLeases() []contract.AttemptRef { return r.refs }
+
+// The queue knows which accounts this worker's own attempts use.
+func TestCheckinTellsAccountsOthersTook(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.Runner = leasingRunner{h.runner, []contract.AttemptRef{ref1, {Job: "another worker's", Attempt: 1}}}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if got := h.w.checkin().Sample.DarwinJobsTaken; got != 1 {
+		t.Fatalf("%d accounts taken by others, want 1", got)
+	}
+}
+
 func TestDarwinAccountRepairReportsSafeFaultUntilRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newHarness(t)

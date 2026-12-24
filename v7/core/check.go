@@ -57,6 +57,8 @@ func (q *Queue) checkOf(id string, src *store.Job, r contract.CheckRequest) (con
 		return refuse("no job " + id)
 	case len(q.rebuildFor()) == 0:
 		return refuse("this queue runs every job as written: its rebuild_for is empty, or its planner is not pour")
+	case !q.rebuilds(src.Spec.Project):
+		return refuse("this queue rebuilds the jobs of some projects only (rebuild_projects), and " + src.Spec.Project + " is not one")
 	case src.Spec.Check != nil:
 		return refuse("that job is a check itself; name the job whose program it checks, " + src.Spec.Check.Job)
 	case q.private(src):
@@ -312,6 +314,11 @@ func (q *Queue) rebuildFor() []string {
 	return []string{"cuda", "metal"}
 }
 
+// rebuilds reports whether a project's jobs may run in rebuilt forms at all.
+func (q *Queue) rebuilds(project string) bool {
+	return len(q.cfg.RebuildOnly) == 0 || slices.Contains(q.cfg.RebuildOnly, project)
+}
+
 // runsRebuilt reports a job started in a rebuilt form before they were turned
 // off. It keeps that form until it ends, since its attempt names it by index.
 func (q *Queue) runsRebuilt(id string) bool {
@@ -327,6 +334,9 @@ func (q *Queue) runsRebuilt(id string) bool {
 func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
 	if why := takenBack(j, fed); why != "" {
 		return why
+	}
+	if !q.rebuilds(j.Spec.Project) {
+		return "its project is not in this queue's rebuild_projects, so it runs as written"
 	}
 	if q.private(j) {
 		return "it is production's, uses its results or keeps no data on workers, so it runs as written"

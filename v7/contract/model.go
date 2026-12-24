@@ -439,6 +439,7 @@ type Sample struct {
 	// zero ref is a withheld account with no known attempt.
 	DarwinRepair          DarwinRepair `json:"darwin_repair,omitzero"`
 	DarwinJobsUnavailable []AttemptRef `json:"darwin_jobs_unavailable,omitempty"`
+	DarwinJobsTaken       int          `json:"darwin_jobs_taken,omitempty"` // accounts in use by none of this worker's attempts, such as another worker's
 
 	Disk          []DiskVolume     `json:"disk"`
 	RetiredCaches []RetiredCache   `json:"retired_caches,omitempty"`

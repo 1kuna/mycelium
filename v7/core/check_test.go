@@ -335,6 +335,36 @@ func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+// A queue may rebuild the jobs of some projects only. Another project's are
+// neither run rebuilt nor checked.
+func TestRebuiltFormsForSomeProjects(t *testing.T) {
+	t.Parallel()
+	for _, listed := range []bool{true, false} {
+		f := newFormRig(t, 1)
+		f.know(t, metalForm, contract.FormResult{Shown: true})
+		f.q.cfg.RebuildOnly = []string{"someone-else"}
+		if listed {
+			f.q.cfg.RebuildOnly = append(f.q.cfg.RebuildOnly, spec("python", "a.py").Project)
+		}
+		started := false
+		for range 6 {
+			f.job(t)
+			f.round(t)
+			started = started || f.live[f.macs[0]] != nil
+		}
+		if started != listed {
+			t.Errorf("project listed %t: used the other GPU %t", listed, started)
+		}
+		if f.live[f.home] == nil {
+			t.Error("nothing runs as written")
+		}
+		_, err := f.q.Check(t.Context(), f.job(t), contract.CheckRequest{})
+		if err == nil || strings.Contains(err.Error(), "rebuild_projects") == listed {
+			t.Errorf("project listed %t: check says %v", listed, err)
+		}
+	}
+}
+
 // Intel waits for its own proof that rebuilt programs work there, and a
 // planner that can't use rebuilt forms is given none.
 func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {

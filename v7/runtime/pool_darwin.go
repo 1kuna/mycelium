@@ -122,6 +122,29 @@ func (pool *darwinJobPool) unavailable() []contract.AttemptRef {
 	return unavailable
 }
 
+// DarwinJobLeases names what has the accounts in use. Every worker on a Mac
+// takes them from the same pool, a release being proven there among them.
+func (r *Runner) DarwinJobLeases() []contract.AttemptRef {
+	if !r.cfg.Installed {
+		return nil
+	}
+	pool, err := darwinPool()
+	if err != nil || pool == nil {
+		return nil
+	}
+	return pool.leased()
+}
+
+func (pool *darwinJobPool) leased() (refs []contract.AttemptRef) {
+	for _, uid := range pool.uids {
+		path := pool.leasePath(uid)
+		if lease, err := readDarwinJobLease(path); err == nil && lease.Key != "" && !darwinJobUnavailable(path) {
+			refs = append(refs, lease.Ref)
+		}
+	}
+	return refs
+}
+
 func (r *Runner) RepairDarwinJobSlots() error {
 	if !r.cfg.Installed {
 		return nil
@@ -297,6 +320,9 @@ func retireDarwinJobLease(path string, uid uint32, lease darwinJobLease, resetAc
 // even when a process census currently sees no job members.
 func (lease darwinJobLease) canReclaim() (bool, error) {
 	if lease.Leader == 0 {
+		if _, err := os.Lstat(lease.Root); errors.Is(err, os.ErrNotExist) {
+			return true, nil // its launch was given up: a supervisor reads its plan there
+		}
 		live, err := sameProcess(lease.Worker, lease.WorkerBorn)
 		return !live, err
 	}

@@ -45,6 +45,9 @@ var (
 	ErrMissing = errors.New("paged: missing fact")
 )
 
+// errReading is Close's refusal while a read is still running.
+var errReading = busy("a read is still running")
+
 // busy names the limit that refused. Callers match ErrBusy with errors.Is.
 func busy(limit string) error { return fmt.Errorf("%w: %s", ErrBusy, limit) }
 
@@ -366,7 +369,32 @@ func (s *Store) load(cluster [16]byte, pages int64, compact bool) error {
 	return nil
 }
 
-func (s *Store) Close() error { return s.close(false) }
+// closeWait bounds how long Close waits for reads. One that streams to a hung
+// mount may never end, and must not hold the process up.
+const closeWait = 10 * time.Second
+
+// Close waits for the reads that were let in before it. Their callers may have
+// been told to stop, but a read ends only at its next statement.
+func (s *Store) Close() error {
+	late := time.After(closeWait)
+	for {
+		s.mu.Lock()
+		if s.freed == nil {
+			s.freed = make(chan struct{})
+		}
+		freed := s.freed
+		s.mu.Unlock()
+		err := s.close(false)
+		if !errors.Is(err, errReading) {
+			return err
+		}
+		select {
+		case <-freed:
+		case <-late:
+			return err
+		}
+	}
+}
 
 // A staged exchange closes SQLite before moving either directory. Keep
 // both process locks until the exchange has finished.
@@ -378,7 +406,7 @@ func (s *Store) close(keepLock bool) error {
 	s.mu.Lock()
 	if s.stats.Current != [pools]int64{} {
 		s.mu.Unlock()
-		return busy("writer busy")
+		return errReading
 	}
 	if s.closed {
 		s.mu.Unlock()
