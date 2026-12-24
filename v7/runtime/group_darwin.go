@@ -411,8 +411,15 @@ func darwinJobProcesses(action, rawUID string, keep []string) error {
 	case "freeze":
 		sig = syscall.SIGSTOP
 	case "thaw", "thaw-background", "background", "foreground":
-		back := strings.HasSuffix(action, "background")
-		return setTreeBackground(func(pid int) bool { return back && !slices.Contains(keep, strconv.Itoa(pid)) }, func() ([]int, error) {
+		stay := map[int]bool{}
+		for _, k := range keep {
+			pid, err := strconv.Atoi(k)
+			if err != nil {
+				return err
+			}
+			stay[pid] = true
+		}
+		return setTreeBackground(strings.HasSuffix(action, "background"), stay, func() ([]int, error) {
 			pids, _, err := darwinJobMembers(uid)
 			return slices.DeleteFunc(pids, func(pid int) bool { return pid == os.Getpid() }), err
 		}, func(pid int) error {

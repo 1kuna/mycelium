@@ -223,14 +223,14 @@ func (g *sessionGroup) thaw(background bool) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.split = split{}
-	return setTreeBackground(func(int) bool { return background }, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
+	return setTreeBackground(background, nil, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
 }
 
 func (g *sessionGroup) background(on bool, keep float64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
-		return setTreeBackground(func(pid int) bool { return on && !stay[pid] }, g.scan, func(int) error { return nil })
+		return setTreeBackground(on, stay, g.scan, func(int) error { return nil })
 	})
 }
 
@@ -261,14 +261,19 @@ func (s *split) change(on bool, keep float64, used *usageLedger, set func(stay m
 	return nil
 }
 
-// setTreeBackground moves a tree into the background or out of it, and resumes
-// it. A process forked meanwhile starts with what its parent had before the
+// setTreeBackground moves a tree into the background, but for those that stay,
+// or out of it, and resumes it. A process forked meanwhile starts with what its parent had before the
 // change, and one that is becoming another program can lose the change. It
 // would keep that for good, so this looks until two scans in a row find none;
 // a fork may be missing from the first. That takes a few scans. The caller
 // holds the tree's lock, so after twenty it gives up and has to try again.
-func setTreeBackground(back func(pid int) bool, scan func() ([]int, error), resume func(int) error) error {
+//
+// What a process that stays starts is outside the background too, and there may
+// always be another. So beside those that stay, only the processes of the first
+// scan have to be right. A newer one that turns out busy is moved later.
+func setTreeBackground(on bool, stay map[int]bool, scan func() ([]int, error), resume func(int) error) error {
 	var failed error
+	first := map[int]bool{}
 	for clean, scans := 0, 0; clean < 2; clean, scans = clean+1, scans+1 {
 		if scans == 20 {
 			return errors.Join(failed, errors.New("runtime: a process of the job does not keep the priority it is given"))
@@ -278,10 +283,11 @@ func setTreeBackground(back func(pid int) bool, scan func() ([]int, error), resu
 			return errors.Join(failed, err)
 		}
 		for _, pid := range pids {
-			err, background := resume(pid), back(pid)
+			err, background := resume(pid), on && !stay[pid]
+			first[pid] = first[pid] || scans == 0
 			if is, look := inBackground(pid); look != nil || is != background {
 				change := setBackground(pid, background)
-				if err = cmp.Or(err, change); look == nil && change == nil {
+				if err = cmp.Or(err, change); look == nil && change == nil && (first[pid] || len(stay) == 0) {
 					clean = -1
 				}
 			}
