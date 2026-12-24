@@ -47,6 +47,7 @@ type spec struct {
 	After               *pieceDependency         `json:"after,omitempty" yaml:"after,omitempty"`
 	Targets             []target                 `json:"targets,omitempty" yaml:"targets,omitempty"`
 	RequireTarget       bool                     `json:"require_target,omitempty" yaml:"require_target,omitempty"`
+	OnlyPlatform        bool                     `json:"only_platform,omitempty" yaml:"-"`
 	FanOut              *fanOut                  `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
 	Workload            *workload                `json:"workload,omitempty" yaml:"workload,omitempty"`
 	SubmissionKey       string                   `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
@@ -483,7 +484,6 @@ type piece struct {
 type source struct {
 	AdapterFile string   `json:"-" yaml:"-"`
 	Paths       []string `json:"paths,omitempty" yaml:"paths,omitempty"`
-	AllowDirty  bool     `json:"allow_dirty,omitempty" yaml:"allow_dirty,omitempty"`
 	Git         string   `json:"git,omitempty" yaml:"git,omitempty"`
 	Directory   string   `json:"directory,omitempty" yaml:"directory,omitempty"`
 	Snapshot    string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`

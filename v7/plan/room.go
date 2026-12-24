@@ -20,6 +20,7 @@ type machine struct {
 	live         map[contract.AttemptRef]*holder
 	v            *contract.MachineView
 	pools        map[string]*pool
+	index        int
 	diskCeil     int64 // smallest reservation over its volumes
 	devices      []*device
 	borrower     holder // scratch room charged while checking a fence
@@ -32,6 +33,7 @@ type machine struct {
 	startHeld    bool
 	atReserve    bool
 	released     bool // sample still includes RAM from a released attempt
+	due          bool // withheld only until that reading: room is due at its next report
 	overdueStops bool
 }
 
@@ -44,14 +46,14 @@ type machineRoom struct {
 	disk            int64     // smallest room in the storage reservation over its volumes
 	holders         []*holder // known ends first, earliest first; unknown ends last
 	setupFree       int
-	preparationHeld bool
-	preparationKey  string
-	preparationDisk int64
+	builds          []string         // recipes that hold a setup permit: under way, offered or chosen by this pass
+	preparationKey  string           // the last recipe this pass chose
+	preparationDisk map[string]int64 // charged by this pass where volumes report no ledger, by recipe
 }
 
 type pool struct {
 	ceil, slack int64
-	reclaimable int64 // part of slack that requires RAM reclaim
+	reclaimable int64 // part of slack that is file cache the worker can't free
 	reach       int64 // usable bytes after releasing all holders in the snapshot
 }
 
@@ -95,20 +97,16 @@ type holder struct {
 // ReservationBlocker returns an empty string if the held grants, including
 // the one about to launch, still fit. An exited peer's bytes still count
 // against measured free until the allocator returns them. The planner's
-// extra wait for a post-release reading applies only to new placements.
+// extra wait for a post-release reading and any OS hold (Pool.Pressure)
+// apply only to new placements.
 func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []string) string {
 	m := accountMemory(mv)
 	ram := m.pools["ram"]
 	switch {
 	case ram == nil:
 		return "the worker has no host RAM reading"
-	case m.startHeld:
-		for _, p := range mv.Sample.Pools {
-			if p.BlocksStart() && p.FreeBytes <= p.AdmissionReserve() {
-				return "available RAM is at or below the launch reserve"
-			}
-		}
-		return "the operating system reports RAM pressure"
+	case slices.ContainsFunc(mv.Sample.Pools, contract.Pool.AtAdmissionReserve):
+		return "available RAM is at or below the launch reserve"
 	case ram.slack < 0:
 		return "host RAM reservations no longer fit above the launch reserve"
 	case !m.heldCUDAFits(devices):
@@ -120,6 +118,40 @@ func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []str
 	return ""
 }
 
+// LaunchShortfall is how much more RAM has to be free at once before a
+// launch already held on devices may share a unified CUDA device.
+func LaunchShortfall(mv *contract.MachineView, devices []string) uint64 {
+	m := accountMemory(mv)
+	if m.pools["ram"] == nil || m.heldCUDAFits(devices) {
+		return 0
+	}
+	return uint64(-m.cudaSlack(nil))
+}
+
+// Shortfall is how much more RAM the held grants need for a launch on
+// devices, and whether that has to be free at once.
+func Shortfall(mv *contract.MachineView, devices []string) (short uint64, atOnce bool) {
+	m := accountMemory(mv)
+	if m.pools["ram"] == nil {
+		return 0, false
+	}
+	for _, d := range mv.Inventory.Devices {
+		if d.UnifiedCUDA() && slices.Contains(devices, d.ID) && m.devicePeers(d.ID, nil) > 1 {
+			return uint64(max(0, -m.cudaSlack(nil))), true
+		}
+	}
+	return uint64(max(0, -m.pools["ram"].slack)), false
+}
+
+// Room is the host RAM left for one more reservation once every held grant
+// has its full commitment. Placement, launches and builds share its sums.
+func Room(mv *contract.MachineView) uint64 {
+	if ram := accountMemory(mv).pools["ram"]; ram != nil {
+		return uint64(max(0, ram.slack))
+	}
+	return 0
+}
+
 // accountMemory charges a single paired reading for placement and release.
 func accountMemory(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}}
@@ -127,7 +159,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		m.pools[pl.Name] = &pool{
 			ceil:        clampBytes(pl.Ceiling()),
 			slack:       clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve()),
-			reclaimable: clampBytes(min(pl.ReclaimableBytes, pl.FreeBytes)),
+			reclaimable: clampBytes(pl.OthersCache()),
 		}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
@@ -138,7 +170,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 	}
 	// Release removes the commitment. Only a new pool reading can establish
 	// how many bytes the allocator recovered.
-	charged, unlisted := 0.0, 0.0
+	charged, unlisted, lent := 0.0, 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
 		a := &mv.Running[i]
@@ -146,7 +178,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		// An exited tree with no remaining footprint in the worker's
 		// reading holds no compute. Its bound attempt still owns the
 		// result and any project or fan-out slot until settlement.
-		if a.Exited && !a.HoldExitedCompute && !a.Inactive && reading == nil {
+		if a.Exited && !a.Inactive && reading == nil {
 			continue
 		}
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
@@ -178,6 +210,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 		charged += a.Cores
 		if reading == nil {
 			unlisted += a.Cores
+		} else {
+			// Cores a command was lent beyond its charge go to new work.
+			if ran := mv.Sample.At.Sub(a.StartedAt).Seconds(); a.Threads > 0 && !a.Launching && ran > 0 {
+				lent += max(0, min(reading.CPUSeconds/ran, float64(a.Threads))-a.Cores)
+			}
 		}
 		m.holders = append(m.holders, h)
 	}
@@ -195,20 +232,25 @@ func accountMemory(mv *contract.MachineView) *machine {
 		pl.reclaimable = max(0, pl.slack-immediate)
 		pl.reach = max(0, pl.slack+commits[name])
 	}
-	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
+	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs+lent-unlisted)
+	if charged == 0 && mv.Inventory.LogicalCPUs == 1 && mv.Sample.FreeCPUs > 0 {
+		// CPU is shared, not used up, and a one-core machine is never
+		// measured wholly free: without this it would never get any work.
+		m.cpu = 1
+	}
 	return m
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.volumes = newDiskRoom(mv)
+	m.builds = mv.ActiveBuilds()
 	m.setupFree = contract.SetupLimit(mv.SetupPermits)
-	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
-	if m.preparationHeld {
-		m.setupFree--
+	if mv.BuildRAM > 0 {
+		m.setupFree-- // a canceled installer keeps its permit until it exits
 	}
 	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
-	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
+	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable)-mv.Sample.DarwinJobsTaken)
 	m.disk, m.diskCeil = math.MaxInt64, math.MaxInt64
 	for i := range mv.Inventory.Devices {
 		d := &mv.Inventory.Devices[i]
@@ -246,7 +288,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
 			if m.volumes.space != nil && !a.Exited {
-				demand := setupDemand(h.job.v, h.job.v.VariantForInventory(*variant, mv.Inventory), mv, a, m.volumes.private[a.Ref])
+				demand := setupDemand(h.job.v, variant.ForInventory(mv.Inventory), mv, a, m.volumes.private[a.Ref])
 				m.volumes = m.volumes.charge(demand)
 			} else if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
 				need := h.job.v.DiskDemand(*variant, mv, a.Launching)
@@ -289,15 +331,17 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m).OnDevices(h.devices)
 	start := h.a.StartedAt
-	if !h.a.Launching && !h.job.v.LegacyPlan {
+	if !h.a.Launching {
 		start = start.Add(-h.a.RunBeforeReport)
 	}
 	// A grant's timestamp includes no execution. Cache reports during
 	// staging can change the next job's setup estimate, not this grant's.
-	if h.a.Launching && !h.job.v.LegacyPlan {
+	if h.a.Launching {
 		start = h.a.ForecastStart
-		if !start.After(p.now) {
-			return // absent or overdue: wait for evidence of a start
+		// A job with nothing to fetch is due to start at once. Its start is
+		// overdue only when the worker could have reported it and has not.
+		if start.IsZero() || p.now.After(start.Add(m.v.Allowance)) {
+			return
 		}
 	} else if start.IsZero() {
 		if e.Setup == contract.Unknown {
@@ -307,11 +351,7 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	h.start = start
 	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
-		if h.job.v.LegacyPlan {
-			e = h.progress(e, m.sampleThrough(p.now), m.devicePeers(h.devices[0], nil) > 1)
-		} else {
-			h.timed = true
-		}
+		h.timed = true
 	}
 	h.forecastEnd(e, p.now)
 }
@@ -488,6 +528,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a RAM reading to confirm available memory")
 		r.Clears, r.Next = "a new RAM reading arrives", "wait for the next memory reading"
 	case m.released:
+		m.due = true
 		by := p.soon(m)
 		r = p.reason(contract.ReasonWaitingForRoom, mv.ID, &by, "awaiting a memory reading after release")
 		r.Clears, r.Next = "a new memory reading arrives", "wait for the next memory reading"
@@ -541,7 +582,7 @@ func every(*holder) bool { return true }
 func (m *machine) ramCapacity() int64 {
 	for _, p := range m.v.Sample.Pools {
 		if p.Name == "ram" {
-			return clampBytes(p.AdmissionCapacity())
+			return clampBytes(p.Ceiling())
 		}
 	}
 	return clampBytes(m.v.Inventory.RAMBytes)
@@ -560,7 +601,7 @@ func (m *machine) slack(name string, g gone) int64 {
 			}
 		}
 	}
-	// The worker sizes its builder from residual RAM. Preserve its strict
+	// The worker sizes its builders from residual RAM. Preserve its strict
 	// positive-slack condition for later placements. Explicit BuildRAM
 	// was already charged in accountMemory.
 	if name == "ram" && m.preparationKey != "" && m.v.BuildRAM == 0 && s > 0 {
@@ -591,6 +632,11 @@ func (m *machine) cores(g gone) float64 {
 }
 
 func (m *machine) usesDarwinJobSlot(j *job, v *contract.Variant) bool {
+	if v != nil {
+		if lane, _ := m.v.Inventory.Lane(v.Target); lane.From != "" {
+			return false // it runs in a guest, not as one of this Mac's job users
+		}
+	}
 	return m.v.Inventory.DarwinJobSlots > 0 && (j == nil || j.v.Extension == "") &&
 		(v == nil || v.Isolation == "" || v.Isolation == "unsandboxed")
 }
@@ -788,7 +834,7 @@ func (m *machine) cudaSlack(g gone) int64 {
 // Once both commands have started they can use ordinary host accounting.
 func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 	ram := m.pools["ram"]
-	if ram == nil || ram.reclaimable == 0 || len(m.holders) < 2 || r.j.v.LegacyPlan || m.cudaSlack(g) >= r.host {
+	if ram == nil || ram.reclaimable == 0 || len(m.holders) < 2 || m.cudaSlack(g) >= r.host {
 		return false
 	}
 	for _, d := range m.v.Inventory.Devices {
@@ -803,6 +849,12 @@ func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 		}
 	}
 	return false
+}
+
+// noServer says whether r would find no GPU server to start on at d.
+func (m *machine) noServer(d *device, r *route) bool {
+	return d.d.UnifiedCUDA() && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.wholeDev) &&
+		slices.ContainsFunc(m.v.Sample.Pools, func(p contract.Pool) bool { return p.NoGPUServer })
 }
 
 // A resend or local launch is already in holders and charged to slack.
@@ -822,6 +874,9 @@ func (m *machine) heldCUDAFits(devices []string) bool {
 }
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
+	if m.noServer(d, r) {
+		return false
+	}
 	for _, h := range m.holders {
 		if (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID) {
 			if !contract.SharesDevice(h.wholeDev, r.wholeDev) || d.d.UnifiedCUDA() && m.cudaSlack(g) < r.host {
@@ -871,7 +926,7 @@ func (r *route) usesCandidateDevice(h *holder) bool {
 
 func (p *pass) interactiveResidents(r *route) []string {
 	var ids []string
-	deviceOnly := !r.j.v.LegacyPlan && r.m.fitsHost(r, p.releasable(r))
+	deviceOnly := r.m.fitsHost(r, p.releasable(r))
 	for _, h := range r.m.holders {
 		if deviceOnly && !r.usesCandidateDevice(h) {
 			continue
@@ -935,32 +990,15 @@ func (p *pass) trackStart(r *route, h *holder) {
 	if r.est.Setup != contract.Unknown {
 		h.start = p.now.Add(r.est.Setup)
 		h.forecastEnd(r.est, p.now)
-		h.timed = !r.j.v.LegacyPlan && len(h.devices) == 1 && !h.wholeDev &&
+		h.timed = len(h.devices) == 1 && !h.wholeDev &&
 			r.est.DeviceTiming.Solo > 0 && r.est.DeviceTiming.Shared > 0
 	}
 	r.devices = h.devices
 	r.j.started = r
 	for _, id := range h.devices {
-		if !r.j.v.LegacyPlan {
-			p.forecastSharing(m, id)
-		} else if !h.start.IsZero() && m.devicePeers(id, nil) == 2 {
-			p.legacySharing(m, id, h)
-		}
+		p.forecastSharing(m, id)
 	}
 	m.sortHolders()
-}
-
-// Replay the original transition when the second holder was admitted.
-func (p *pass) legacySharing(m *machine, id string, added *holder) {
-	for _, h := range m.holders {
-		if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(maxTime(p.now, added.start)) {
-			continue
-		}
-		e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
-		if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
-			h.forecastEnd(h.progress(e, added.start, true), p.now)
-		}
-	}
 }
 
 type placement struct {

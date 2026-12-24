@@ -122,7 +122,7 @@ func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 			"future_queue_field":{"enabled":true},
 			"directives":[
 				{"ref":{"id":"job-1","attempt":1},"action":"stop","grace":10000000000,"future_stop_timing":1},
-				{"ref":{"id":"job-2","attempt":1},"action":"future_action","fallback_action":"stop"}
+				{"ref":{"id":"job-2","attempt":1},"action":"future_action"}
 			]
 		}`)
 	})
@@ -138,8 +138,8 @@ func TestWorkerCheckinReplyWithAdditiveFields(t *testing.T) {
 	if d.Ref != (contract.AttemptRef{Job: "job-1", Attempt: 1}) || d.Action != contract.ActStop || d.Grace != 10*time.Second {
 		t.Fatalf("directive: %+v", d)
 	}
-	if d := reply.Directives[1]; d.Action != "future_action" || d.FallbackAction != contract.ActStop {
-		t.Fatalf("directive with fallback: %+v", d)
+	if d := reply.Directives[1]; d.Action != "future_action" {
+		t.Fatalf("unknown directive: %+v", d)
 	}
 }
 
@@ -334,7 +334,7 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 			case 1:
 				return nil, io.ErrUnexpectedEOF
 			case 2:
-				if time.Since(start) < contract.IdlePeriod {
+				if time.Since(start) < time.Second {
 					t.Fatal("retried a lost hint without backoff")
 				}
 				<-time.After(contract.CheckinHintWait)
@@ -345,14 +345,20 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"20"}},
 					Body: io.NopCloser(strings.NewReader("{}"))}, nil
 			case 5:
-				if time.Since(start) < 2*contract.CheckinHintWait+contract.IdlePeriod+20*time.Second {
+				if time.Since(start) < 2*contract.CheckinHintWait+21*time.Second {
 					t.Fatal("ignored request backoff")
 				}
 				body = "true"
 			case 6:
-				status, body = http.StatusNotFound, "{}" // older queue
+				status, body = http.StatusNotFound, "{}" // a proxy, or an older queue
+			case 7:
+				status, body = http.StatusInternalServerError, "{}"
+			case 8:
+				body = "<html>"
+			case 9:
+				status, body = http.StatusUnauthorized, "{}"
 			default:
-				t.Fatal("kept trying after a downgrade")
+				t.Fatal("kept trying after its login was refused")
 			}
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
@@ -361,7 +367,7 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.WatchCheckins(t.Context(), id, func() { wakes++ })
-		if calls != 6 || wakes != 1 {
+		if calls != 9 || wakes != 1 {
 			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
 		}
 	})

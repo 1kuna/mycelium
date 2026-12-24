@@ -1,6 +1,7 @@
 package author
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -169,7 +170,7 @@ entries:
 	}
 	view := contract.View{Machines: []contract.MachineView{{Ready: []string{key}, Fresh: true,
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
-			LogicalCPUs: 4, ProjectNPM: true, Sandbox: []string{"bwrap"}}}}}
+			LogicalCPUs: 4, Tools: []string{"node", "npm"}, Sandbox: []string{"bwrap"}}}}}
 	out, err := env.Portability(t.Context(), body, view)
 	if err != nil {
 		t.Fatal(err)
@@ -328,10 +329,33 @@ func TestReceipts(t *testing.T) {
 	if _, err := os.Stat(retry.Source); !os.IsNotExist(err) {
 		t.Fatal("acknowledged replay left staged source after release")
 	}
-	// A dirty checkout refuses a HEAD source.
+	// A saved entry runs the files on disk too. Its frozen copy doesn't
+	// follow later edits, and only different content makes a different job.
+	args := contract.Overrides{Args: []string{"new"}}
+	clean, finishClean := freezeEntry(t, "", "", args)
+	finishClean()
 	os.WriteFile("untracked.txt", []byte("x"), 0644)
-	if _, _, err := LockEntry(t.Context(), "", "", contract.Overrides{Args: []string{"new"}}); err == nil || !strings.Contains(err.Error(), "dirty") {
-		t.Fatalf("dirty source: %v", err)
+	edited, finishEdited := freezeEntry(t, "", "", args)
+	defer finishEdited()
+	before, err := os.ReadFile(edited.Source)
+	if err != nil || edited.Spec.SubmissionKey == clean.Spec.SubmissionKey || !bytes.Contains(before, []byte("untracked.txt")) {
+		t.Fatalf("uncommitted file not sent: %v", err)
+	}
+	if err := RecordJob(edited.Receipt, contract.Job{ID: "j-2", State: contract.StateQueued}); err != nil {
+		t.Fatal(err)
+	}
+	if sent := JobSource("j-2"); !sent.Uncommitted() || len(sent.Base) != 40 || JobSource("j-1").Uncommitted() {
+		t.Fatalf("recorded source: %+v", sent)
+	}
+	os.WriteFile("untracked.txt", []byte("y"), 0644)
+	other, finishOther := freezeEntry(t, "", "", args)
+	finishOther()
+	os.WriteFile("untracked.txt", []byte("x"), 0644)
+	same, finishSame := freezeEntry(t, "", "", args)
+	finishSame()
+	after, err := os.ReadFile(edited.Source)
+	if err != nil || !bytes.Equal(before, after) || other.Spec.SubmissionKey == edited.Spec.SubmissionKey || same.Spec.SubmissionKey != edited.Spec.SubmissionKey {
+		t.Fatalf("source identity: %v", err)
 	}
 }
 

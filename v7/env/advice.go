@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/contract"
 	planner "mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // The read-only advice behind `myce spec check --resolve` and
@@ -257,11 +258,6 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 // No worker runs the pipeline parent. A different worker may be needed for
 // each stage, and one missing stage blocks the whole pipeline.
 func (report *ResolveReport) stages(parent *contract.Spec, view contract.View) {
-	if view.PipelineRestriction != "" {
-		report.Findings = append(report.Findings, ResolveFinding{Field: "pipeline", Side: "queue",
-			Problem: view.PipelineRestriction, Fix: "use a single-writer queue for resident stages or submit ordinary jobs"})
-		return
-	}
 	pipeline, _, err := parent.PreparePipeline()
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
@@ -490,7 +486,7 @@ func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) con
 	j.RAMLimit = s.ColdRAMLimit()
 	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	j.SetupDisk = &contract.SetupDisk{}
-	j.PrivateDisk = s.StagingDisk(0, nil, j.SetupDisk)
+	j.PrivateDisk = s.StagingDisk(nil, nil, j.SetupDisk)
 	return j
 }
 
@@ -522,12 +518,10 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 	if v.Cards > 0 && slices.ContainsFunc(m.Inventory.Devices, unavailable) {
 		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
-	if _, why := planner.StaticFit(&j, &v, &m); why != "" {
+	if _, why := pour.StaticFit(&j, &v, &m); why != "" {
 		return false, why
 	}
 	switch {
-	case v.UsesLockedNPM() && !m.Inventory.ProjectNPM:
-		return false, "waiting for a worker that supports the locked npm cache"
 	case m.Off != "":
 		return false, "machine is off: " + m.Off
 	case m.Silent:
@@ -826,7 +820,12 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		report.Notes = append(report.Notes, "source not verified locally; the frozen source is checked at submission")
 	}
 	job := previewJob(s, x, &v)
+	var rebuilt []string
 	for _, vt := range variants {
+		if vt.Form != nil {
+			rebuilt = append(rebuilt, vt.Target.Platform)
+			continue // not something the author declares, checks or approves
+		}
 		pt := PortabilityTarget{Target: vt.Target, Declared: vt.Target.OS != "" || len(s.Targets) > 0, Runtime: "native", Environments: []PortabilityEnvironment{}, Hosts: []PortabilityHost{}, Actions: []string{}}
 		if x != nil && x.ProductionParityRequired {
 			pt.Parity = "production needs approval for this machine kind (myce parity add)"
@@ -925,6 +924,9 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 			pt.Actions = append(pt.Actions, "every machine of this kind refuses it now; read hosts[].admission")
 		}
 		report.Targets = append(report.Targets, pt)
+	}
+	if len(rebuilt) > 0 {
+		report.Notes = append(report.Notes, "may also run rebuilt for "+strings.Join(rebuilt, " and ")+", once a trial there shows the same result")
 	}
 	if x != nil && v.ApprovedKinds != nil && (req.Coverage || x.ProductionParityRequired) {
 		work := "extension:" + x.Name

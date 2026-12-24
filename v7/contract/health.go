@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"slices"
@@ -26,6 +27,37 @@ type DeviceFit struct {
 	Job       string           `json:"feasible_job,omitempty"`
 	Obstacles []DeviceObstacle `json:"obstacles,omitempty"`
 	Change    *CapacityAction  `json:"single_change,omitempty"`
+	Reason    string           `json:"reason,omitempty"` // the reason nearest to being solved among ready jobs
+}
+
+// Why an idle slot took none of the ready jobs. A slot can wait for several
+// reasons at once. It is charged to the first in this order that applies to
+// any job, from the ones Mycelium can solve to the ones the job must.
+const (
+	IdleSeemedToFit = "seemed_to_fit"
+	IdleCores       = "cores"
+	IdleDevice      = "device_memory_or_exclusive_use"
+	IdleRequirement = "job_requirement"
+	IdleOtherGPU    = "needs_another_gpu_type"
+)
+
+var idleOrder = []string{IdleSeemedToFit, ReasonReleasing, ReasonRetrying, ReasonFasterElsewhere, ReasonBehindHigher, ReasonPreparing,
+	CapacityDarwinCleanup, ReasonMemoryReading, "", CapacityDisk, CapacityMemory, IdleCores, IdleDevice, ReasonProjectLimit,
+	IdleRequirement, CapacityPin, CapacityVariant, IdleOtherGPU}
+
+// NearerIdleReason keeps the reason nearest to being solved. A block with no
+// place in the order ranks as the empty reason does.
+func NearerIdleReason(a, b string) string {
+	rank := func(r string) int {
+		if i := slices.Index(idleOrder, r); i >= 0 {
+			return i
+		}
+		return slices.Index(idleOrder, "")
+	}
+	if a == "" || b != "" && rank(b) < rank(a) {
+		return b
+	}
+	return a
 }
 
 type DeviceObstacle struct {
@@ -35,7 +67,12 @@ type DeviceObstacle struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-const CapacityWindow = 24 * time.Hour
+// Capacity records are kept for CapacityWindow. Health covers the last
+// HealthWindow of them unless asked for another period.
+const (
+	CapacityWindow = 7 * 24 * time.Hour
+	HealthWindow   = 24 * time.Hour
+)
 
 const (
 	CapacityDarwinCleanup = ReasonDarwinJobCleanup
@@ -107,8 +144,10 @@ func CapacityGiB(bytes uint64) string {
 	return fmt.Sprintf("%.2f GiB", math.Ceil(float64(bytes)*100/(1<<30))/100)
 }
 
-// CapacityMiss records a block observation, a refusal, or a closed project
-// idle spell (when Slot is set). A spell ends at At and begins at Since.
+// CapacityMiss records a block observation, a refusal, or a closed idle
+// spell (when Slot is set). A spell ends at At and begins at Since. It is
+// either one project's opportunity or, with no project, the whole slot's
+// idle time for one cause.
 type CapacityMiss struct {
 	At      time.Time `json:"at"`
 	Machine string    `json:"machine"`
@@ -122,76 +161,142 @@ type CapacityMiss struct {
 	Since   time.Time `json:"since,omitzero"`
 }
 
-// OpportunityHours unions observed project opportunities on each physical
-// slot. An empty project counts a shared slot once across the whole fleet.
-// A gap between observations contributes no time.
-func (v *View) OpportunityHours(project string, from time.Time) map[string]float64 {
-	type slot struct{ machine, id string }
+// OpportunityHours unions a project's observed opportunities on each
+// physical slot. A gap between observations contributes no time.
+func (v *View) OpportunityHours(project string, from, through time.Time) map[string]float64 {
+	hours := map[string]float64{}
+	for k, h := range v.spellHours(from, through, func(e CapacityMiss) bool { return e.Project == project }) {
+		hours[k.machine] += h
+	}
+	return hours
+}
+
+// IdleBy adds up each machine's idle slot hours beside ready work by reason,
+// longest first.
+func (v *View) IdleBy(from, through time.Time) map[string][]IdleReason {
+	out := map[string][]IdleReason{}
+	for k, h := range v.spellHours(from, through, func(e CapacityMiss) bool { return e.Project == "" && e.Cause != "" }) {
+		out[k.machine] = append(out[k.machine], IdleReason{Slot: k.slot, Reason: k.cause, Hours: h})
+	}
+	for _, rows := range out {
+		slices.SortFunc(rows, func(a, b IdleReason) int {
+			return cmp.Or(cmp.Compare(a.Slot, b.Slot), cmp.Compare(b.Hours, a.Hours), cmp.Compare(a.Reason, b.Reason))
+		})
+	}
+	return out
+}
+
+type spellKey struct{ machine, slot, cause string }
+
+func (v *View) spellHours(from, through time.Time, counts func(CapacityMiss) bool) map[spellKey]float64 {
 	type span struct{ start, end time.Time }
-	spans := map[slot][]span{}
+	spans := map[spellKey][]span{}
 	for _, evidence := range [][]CapacityMiss{v.CapacityHistory, v.CapacitySpells} {
 		for _, e := range evidence {
-			if (project != "" && e.Project != project) || e.Slot == "" || e.Since.IsZero() {
+			if e.Slot == "" || e.Since.IsZero() || !counts(e) {
 				continue
 			}
 			start, end := e.Since, e.At
 			if start.Before(from) {
 				start = from
 			}
-			if end.After(v.At) {
-				end = v.At
+			if end.After(through) {
+				end = through
 			}
 			if end.After(start) {
-				key := slot{e.Machine, e.Slot}
+				key := spellKey{e.Machine, e.Slot, e.Cause}
 				spans[key] = append(spans[key], span{start, end})
 			}
 		}
 	}
-	hours := map[string]float64{}
+	hours := map[spellKey]float64{}
 	for key, intervals := range spans {
 		slices.SortFunc(intervals, func(a, b span) int { return a.start.Compare(b.start) })
-		var through time.Time
+		var covered time.Time
 		for _, interval := range intervals {
 			start := interval.start
-			if through.After(start) {
-				start = through
+			if covered.After(start) {
+				start = covered
 			}
 			if interval.end.After(start) {
-				hours[key.machine] += interval.end.Sub(start).Hours()
-				through = interval.end
+				hours[key] += interval.end.Sub(start).Hours()
+				covered = interval.end
 			}
 		}
 	}
 	return hours
 }
 
+// Reliability counts the jobs Mycelium itself delayed or broke, out of the
+// jobs that had an attempt end in the period.
+type Reliability struct {
+	Ran         int            `json:"jobs_ran"`
+	Affected    int            `json:"jobs_affected"`
+	Interrupted int            `json:"jobs_interrupted"` // affected jobs whose command was already running
+	Faults      []AttemptTally `json:"faults,omitempty"`
+	// Yields are stops that gave a scarce machine to a job that needs it.
+	// They follow policy, so they are not faults.
+	Yields *AttemptTally `json:"scarce_yields,omitempty"`
+}
+
+// AttemptTally adds up attempts that ended for one cause. Hours run from
+// grant to end.
+type AttemptTally struct {
+	Cause    string  `json:"cause"`
+	Jobs     int     `json:"jobs"`
+	Attempts int     `json:"attempts"`
+	Hours    float64 `json:"hours"`
+}
+
 type HealthReport struct {
-	Pipelines        []PipelineStageStatus  `json:"pipelines,omitempty"`
-	OldestReady      *ReadyWait             `json:"oldest_ready,omitempty"`
-	Openings         []OpeningProgress      `json:"openings,omitempty"`
-	Waiting          []WaitState            `json:"waiting,omitempty"`
-	From             time.Time              `json:"from"`
-	Now              time.Time              `json:"now"`
-	Project          string                 `json:"project,omitempty"`
-	Machines         []MachineHealth        `json:"machines"`
-	IdleHoursScope   string                 `json:"idle_slot_hours_scope,omitempty"`
-	Webhooks         *WebhookFailures       `json:"webhooks,omitempty"`
-	RecordRetention  *RecordRetentionHealth `json:"record_retention,omitempty"`
-	QueueBackup      *QueueBackupHealth     `json:"queue_backup,omitempty"`
-	CheckpointMirror []Alert                `json:"checkpoint_mirror,omitempty"`
+	Pipelines       []PipelineStageStatus  `json:"pipelines,omitempty"`
+	OldestReady     *ReadyWait             `json:"oldest_ready,omitempty"`
+	Openings        []OpeningProgress      `json:"openings,omitempty"`
+	Waiting         []WaitState            `json:"waiting,omitempty"`
+	From            time.Time              `json:"from"` // From and Through bound the recorded evidence
+	Through         time.Time              `json:"through"`
+	Now             time.Time              `json:"now"`
+	Project         string                 `json:"project,omitempty"`
+	Machines        []MachineHealth        `json:"machines"`
+	Webhooks        *WebhookFailures       `json:"webhooks,omitempty"`
+	RecordRetention *RecordRetentionHealth `json:"record_retention,omitempty"`
+	QueueBackup     *QueueBackupHealth     `json:"queue_backup,omitempty"`
+	FileCopies      *FileCopiesHealth      `json:"file_copies,omitempty"`
+	Reliability     *Reliability           `json:"reliability,omitempty"` // absent from project health
 }
 
 // RecordRetentionHealth describes the current or most recent retention pass.
 type RecordRetentionHealth struct {
-	State                string    `json:"state"`
-	Cutoff               time.Time `json:"cutoff,omitzero"`
-	LastPass             time.Time `json:"last_pass,omitzero"`
-	JobsExamined         int       `json:"jobs_examined"`
-	UnscannedJobs        int       `json:"unscanned_jobs"`
-	JobsDetached         int       `json:"jobs_detached"`
-	FamiliesDetached     int       `json:"families_detached"`
-	FamiliesDeferred     int       `json:"families_deferred"`
-	ConversionUnverified bool      `json:"conversion_unverified,omitempty"`
+	State            string    `json:"state"`
+	Cutoff           time.Time `json:"cutoff,omitzero"`
+	LastPass         time.Time `json:"last_pass,omitzero"`
+	JobsExamined     int       `json:"jobs_examined"`
+	JobsDetached     int       `json:"jobs_detached"`
+	FamiliesDetached int       `json:"families_detached"`
+	FamiliesDeferred int       `json:"families_deferred"`
+}
+
+// FileCopiesHealth says how far the queue's files are from two durable
+// copies, on its own disk and the NAS. Counts is absent until the first
+// comparison of both finishes.
+type FileCopiesHealth struct {
+	State      string          `json:"state"` // starting, copying, indexing, checking, ready, waiting or paused
+	Reason     string          `json:"reason,omitempty"`
+	LastCopied time.Time       `json:"last_copied,omitzero"`
+	Counts     *FileCopyCounts `json:"counts,omitempty"`
+}
+
+type FileCopyCounts struct {
+	Files              int   `json:"files"`
+	OneCopy            int   `json:"one_copy"`
+	QueueDiskOnly      int   `json:"queue_disk_only"`
+	QueueDiskOnlyBytes int64 `json:"queue_disk_only_bytes"`
+	NASOnly            int   `json:"nas_only"` // the queue's disk needed the room
+	WorkerOnly         int   `json:"worker_only,omitempty"`
+	Unchecked          int   `json:"unchecked,omitempty"`  // found on the NAS and not read back yet
+	NoCopy             int   `json:"no_copy,omitempty"`    // indexed, and found nowhere
+	Unreadable         int   `json:"unreadable,omitempty"` // the queue's disk could not read its copy
+	Unindexed          int   `json:"unindexed,omitempty"`  // on the NAS without an index row, to be given one
 }
 
 type QueueBackupHealth struct {
@@ -280,8 +385,8 @@ type WebhookFailures struct {
 
 type MachineHealth struct {
 	ID             string              `json:"id"`
-	Idle           IdleHours           `json:"idle_slot_hours"`
-	IdleObserved   []IdleObservation   `json:"idle_opportunities_observed,omitempty"`
+	Opportunity    float64             `json:"project_opportunity_hours,omitempty"` // project health only
+	IdleBy         []IdleReason        `json:"idle_hours_by_reason,omitempty"`
 	Missed         map[string]int      `json:"missed_jobs"`
 	Refusals       map[string]int      `json:"storage_refusals"`
 	LaunchRefusals map[string]int      `json:"launch_refusals,omitempty"`
@@ -291,23 +396,19 @@ type MachineHealth struct {
 	BlockedJobs    map[string][]string `json:"blocked_jobs,omitempty"` // for project health, by cause
 
 	Environments map[string]int `json:"waiting_job_environments,omitempty"`
+
+	Down     bool              `json:"down,omitempty"` // it should be working and has stopped checking in
+	LastSeen time.Time         `json:"last_seen,omitzero"`
+	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
+	OOMD     string            `json:"oomd,omitempty"`     // see Inventory
 }
 
-const IdleHoursCurrentPlan = "current_plan"
-
-type IdleHours struct {
-	Defect      float64 `json:"defect"`
-	Opportunity float64 `json:"opportunity"`
-	Legitimate  float64 `json:"legitimate"`
-}
-
-// IdleObservation identifies a slot on which the planner recorded room for
-// a job with a variant or placement gap. The two observations can be the
-// same instant. Coverage between observations is unknown.
-type IdleObservation struct {
-	Slot  string    `json:"slot"`
-	First time.Time `json:"first_observed"`
-	Last  time.Time `json:"last_observed"`
+// IdleReason is how long a CPU pool with a whole core free, or an unused
+// device, sat beside ready work for one reason.
+type IdleReason struct {
+	Slot   string  `json:"slot"`
+	Reason string  `json:"reason"`
+	Hours  float64 `json:"hours"`
 }
 
 type HealthAction struct {

@@ -3,9 +3,18 @@
 **Turn the computers you already own into one big computer.** Hand Mycelium a
 job and it runs on whichever of your machines is free and has the right hardware.
 
+- **What it is:** one program, `myce`, that runs on your own Linux computers and
+  Apple Silicon Macs. One of them is the hub and keeps the list of jobs. There is
+  no account and no cloud service.
+- **Adding a computer:** run `myce attach` on one you have, paste the line it
+  prints on the new one, and say yes. It then takes jobs by itself.
+- **What it isn't:** it doesn't make one program use several computers at once
+  unless you split the work into jobs. Jobs run as your user, so run only code
+  you trust.
+
 ## Quick start
 
-Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.25.6+ on macOS or
+Try it on one laptop with Git and [Go](https://go.dev/dl/) 1.26.7+ on macOS or
 Linux. No GPU needed: the GPUs are pretend, but the jobs really run.
 
 ```sh
@@ -51,7 +60,7 @@ everything down. The last line is the downloaded result.
   <img alt="Your machines (a desktop, a mini PC, a laptop and a server) join one Mycelium. Each job you send goes to a free machine with the right hardware." src="docs/assets/how-it-works.svg">
 </picture>
 
-One machine that stays on runs the queue: one Go binary and one SQLite file.
+One machine that stays on is the hub. It runs the queue: one Go binary and one SQLite file.
 Each participating machine runs a worker that reports its CPU, memory and GPUs
 and pulls the most important job it can run. The queue host can run a worker too. Jobs say what they need, not where to
 run. If the queue restarts, queued and running batch jobs survive and workers
@@ -61,25 +70,82 @@ Every feature has to work on a laptop with no GPU. `myce dev`, used in the
 quick start, runs the real queue and command runner with pretend GPUs, and the
 test suite uses it the same way.
 
-## Set it up on your computers
+<a id="set-it-up-on-your-computers"></a>
 
-Mycelium is built to be installed by your coding agent. Open Claude Code, Codex
-or another coding agent on the computer that should be the hub (one that stays
-on), and paste this:
+## Install it
+
+You need Linux or an Apple Silicon Mac, with working drivers for any GPU. Start
+with one computer that stays on, in the folder where you built `myce`:
+
+```sh
+./myce install queue
+./myce install worker
+./myce status
+./myce run --portable=false -- echo hello
+```
+
+The first two commands install the queue and a worker as background services
+that start by themselves. Once the worker has checked in, usually within
+seconds, `status` says `1 of 1 hyphae available` (a hypha is a machine that
+runs jobs), and the job prints `hello`. On Linux they keep running after you log
+out; if this computer doesn't allow that, install prints the one command that
+does. To remove everything, run `./myce uninstall`, then
+`./myce uninstall --role queue`, which also deletes the queue's jobs.
+
+### Add a computer
+
+On the hub, or any computer that is already in, run:
+
+```sh
+./myce attach
+```
+
+It prints one line. Paste it into a terminal on the new computer, on the same
+network:
+
+```text
+Paste this line into a terminal on the new computer:
+
+  curl -fsSk --pinnedpubkey 'sha256//…' https://192.0.2.10:7332/attach | sh -s 42318907
+
+Waiting for it. Ctrl-C stops.
+
+kestrel (linux/arm64, 8 CPUs, 16 GB)
+Attach it? [Y/n]
+```
+
+Say yes, and the new computer starts taking work. If a Mac asks to let `myce` find
+devices on your local network, click Allow. The line gets `myce` from your
+hub, not from the internet, and works only with your hub's key. The new computer
+needs `curl`, which Macs and most Linux systems have, and nothing else.
+
+Your hub hands out the program it runs itself, so this works between computers of
+the same kind (two Macs, or two Linux computers with the same type of processor).
+For another kind, the line prints how to build it there. A hub that runs a
+[signed release](docs/operations.md#deploy-a-v7-hotfix) hands out every kind in
+that release.
+
+To take a computer out, run `~/.local/bin/myce uninstall` on it, or
+`./myce detach NAME` on the hub if it is gone.
+
+Run `./myce watch` to see it live in a browser: every computer as one body, the
+work moving through it, and what happens when a computer joins or goes.
+
+### Or let your coding agent do it
+
+Open Claude Code, Codex or another coding agent on the computer that should be
+the hub, and paste this:
 
 ```text
 Set up Mycelium on my computers. Clone https://github.com/1kuna/mycelium,
 then read docs/operations.md and follow its setup steps. Ask me which
-computer is the hub, which others to add, and where my shared network drive
-is mounted on each. Show me every install plan before running it, and never
-print or commit the secret token.
+computer is the hub and which others to add. Show me every install plan
+before running it, and never print or commit the secret token.
 ```
 
-The agent installs the hub, adds each machine with one command, checks that
-each one shows up, and runs a test job. You need Linux or Apple Silicon Mac
-computers on one local network and working GPU drivers where there's a GPU.
-The installed hub uses a shared network drive. A worker can join without
-mounting it.
+The agent installs the hub, adds each machine, checks that each one shows up,
+and runs a test job. The computers need to share a local network. A shared
+network drive is optional.
 
 <a id="how-ready-it-is"></a>
 
@@ -102,3 +168,11 @@ lists supported scope and deferred work.
 
 [`examples/`](examples) has callers, scenarios and a starter extension, and
 [`env/`](env) has environment recipes.
+
+## License
+
+Mycelium is available under the [MIT License](LICENSE).
+Three build files are the exception: `deploy/guest-freezer-track.c`,
+`deploy/guest-freezer.sh` and `deploy/guest-kernel.patch` change CRIU and Linux and
+are under [GPL-2.0](deploy/GPL-2.0.txt). They aren't linked into Mycelium.
+See [their source and build steps](deploy/README.md#gpl-files).

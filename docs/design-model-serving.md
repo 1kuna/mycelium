@@ -293,7 +293,7 @@ model logic and host preferences out of the table.
    before loading and recheck before publishing.
 
 Apply [rank and scarcity](design-proposal.md#how-the-queue-decides),
-[memory v2](design-memory-v2.md) and disk claims first. Set the
+[memory admission](v7/memory-model.md) and disk claims first. Set the
 [job minimums](jobs.md) from the validated whole-replica envelope,
 including launcher and relay. Require room for the larger of that
 envelope and current learned demand. Charge unified memory once as a
@@ -408,9 +408,7 @@ holdout. These are proposed release thresholds.
   A targeted drain closes admission atomically and waits for both counts
   to reach zero before requesting release. A conditional drain checks
   idleness and closes admission in the same operation. If busy, refuse
-  without changing admission. Journal the scheduler’s hold ID and deadline
-  with the fence. Block new loads until handoff or expiry, including
-  across a gateway restart. Fence just the expired child, retain
+  without changing admission. Fence just the expired child, retain
   the model identity and ceiling across restart, and retry uncertain
   cancellations before reuse. Fresh demand can reload the last copy.
 - Only the planner’s existing priority and placement rules can reclaim
@@ -459,11 +457,11 @@ incarnation after asynchronous work. Ignore frames from prior connections.
 On uncertain authority pause new dispatch and return 503. An existing
 turn may finish within worker custody and stop grace.
 
-**Shared queue.** Use the same [current reads](design-queue-consensus.md#current-reads),
+**Queue.** Use the queue's current reads,
 keyed submission, cancellation and [attempt fences](v7/custody-model.md)
-under standalone and [#1176](https://github.com/1kuna/mycelium/issues/1176).
-Batch concurrent checks by dispatch round. After an election reconcile
-with the current leader before reuse. Keep preview read-only. Include
+with and without [failover](design-queue-failover.md).
+Batch concurrent checks by dispatch round. After a takeover reconcile
+with the new queue before reuse. Keep preview read-only. Include
 the validated cost table and spare-capacity condition in the existing
 submission fingerprint and replay input, within the queue's byte limits.
 Derive costs from the same committed facts on every member. No per-turn

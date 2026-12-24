@@ -5,10 +5,9 @@ with `myce run --entry NAME`.
 
 | Need | Use |
 | --- | --- |
-| One installed command | `myce run --wait -- CMD` |
+| A command in this project, such as its test suite | `myce run -- CMD` |
 | Reusable project work | `myce init`, then `myce run --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
-| A retired profile | [Move it to an entry](#move-profiles-to-entries) |
 | Native implementations per backend, qualified against a recorded baseline | An [extension](#write-an-extension) |
 
 ## Project instruction file
@@ -245,33 +244,23 @@ placement-blocked alerts. Switch those projects to a registered receiver.
 Receiver URLs are credentials. They live in the queue database's
 `receivers` table. Every SQLite file the queue opens for
 queue state (the database, its `-wal`, `-shm` and `-journal` files,
-shared-queue replicas, and cutover and rollback staging) is owner-only; the
+and cutover and rollback staging) is owner-only; the
 queue sets their mode to `0600` on open. At startup it sets the configured and
 resolved database parent directories and the default `.uploads`, `.files` and
 `.joining` roots to mode `0700`. It removes ACLs from these paths, including
 Linux default ACLs that new state would inherit. If the queue cannot tighten
 a path, the startup error identifies the path and its owner when known.
 Backups and copies carry the same secrets
-([backups](operations.md#queue-backup-restore-and-relocation)). In the
-[shared queue](design-queue-consensus.md), protect every replica, Raft
-log, migration journal and snapshot as a credential. Keep URLs out of
-diagnostics and logs.
-
-Before activation, verify that every member can apply receiver registrations
-and both submission and completion delivery records. Compare registrations,
-outstanding deliveries and retry state at the seal. Require the same formats
-on join and rejoin. Route registration to the leader. Only the ready leader
-dispatches committed obligations. A retry after handover uses the same
-`delivery_id`.
+([backups](operations.md#queue-backup-restore-and-relocation)). Keep URLs out
+of diagnostics and logs.
 
 ## Queue health notification
 
-`myce queue --health-notify EXECUTABLE` (or `MYCE_HEALTH_NOTIFY`) sends host
+`myce install queue --health-hook EXECUTABLE` sends host
 problems to an operator receiver with the same `--check` and stdin contract. The
 queue refuses to start if the check fails. Each opening has a `delivery_id`;
 its closing appends `/closed`; failures retry the same ID, so deduplicate.
-`--health-storage-delay 5m` sets how long storage must be unavailable before
-an alert. Status `health_alerts` lists open and recent problems. The hook gets
+Status `health_alerts` lists open and recent problems. The hook gets
 no fleet token.
 
 ## Write an extension
@@ -370,24 +359,6 @@ outputs: {output.json: results}
 
 Mycelium picks a qualified implementation and records its exact name, version and digest
 on every attempt. Production widening needs output parity on each target.
-
-## Move profiles to entries
-
-Use an adapter entry under `entries:` in `.mycelium/adapter.yaml`
-([MY-22](DECISIONS.md#my-22)). Move the profile's job fields into the entry,
-put `project` at the top level, and put result checks under `checks.result`.
-Use `myce run --entry ENTRY`, or `myce run --adapter FILE --entry ENTRY`
-for generated entries. Run from the same working directory so relative paths
-resolve as before.
-
-Reconcile any uncertain submission with its original CLI and key first.
-A converted entry has a new default key, and its intent will conflict with a
-receipt for the original profile if you reuse its explicit key. Retain job
-names and projects to carry the learned memory and history across.
-
-`myce adapter convert --extension DIR --project PROJECT` turns an extension
-folder into an entry. Conversion never overwrites a file, switches callers or
-changes saved jobs.
 
 ## Debug a failed job
 

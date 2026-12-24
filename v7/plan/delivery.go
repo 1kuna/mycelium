@@ -46,7 +46,7 @@ func (d *Delivery) ReservePeer(st contract.Start) {
 }
 
 func grantRoute(m *machine, j *job, st *contract.Start) *route {
-	v := j.v.VariantForInventory(j.v.Variants[st.Variant], m.v.Inventory)
+	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
 	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
 		jobSlot: m.usesDarwinJobSlot(j, &v), grant: st, devices: st.Devices}
 	r.sizeHost()
@@ -61,19 +61,19 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	if m.Sample.DiskStale {
 		return false
 	}
-	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {
+	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m) {
 		return false
 	}
 	if retry, ok := j.RAMRetries[m.ID]; ok && retry.Waiting(m.Sample) {
 		return false
 	}
 	for _, variant := range j.Variants {
-		v := j.VariantForInventory(variant, m.Inventory)
-		if launchFailure(&j, m, v, d.p.now) != "" {
+		v := variant.ForInventory(m.Inventory)
+		if launchFailure(&j, m, v, d.p.now).Detail != "" {
 			continue
 		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
-			d.m.volumes.fits(setupDemand(&j, v, m, nil, 0), false) {
+			d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.DiskRetries[m.ID].Missing(m)), false) {
 			return true
 		}
 	}
@@ -82,10 +82,10 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 
 // AdmitPreparation tests the same eligible openings on the worker report
 // used for the builder offer, including starts admitted in this round.
-func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
+func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64, replaces string) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	return d.p.admitPreparation(d.m, key, disk, true) == ""
+	return d.p.admitPreparation(d.m, key, disk, replaces, true) == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
@@ -96,7 +96,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
-	if detail := launchFailure(j.v, m.v, v, d.p.now); detail != "" {
+	if launchFailure(j.v, m.v, v, d.p.now).Detail != "" {
 		return contract.ReasonLaunchFailure, false
 	}
 	if why := ruleOut(j.v, &v, m); why != "" {
@@ -105,24 +105,16 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	// A first offer can outlive a queue upgrade. Replan if its saved
 	// reservation falls short, even when the hardware itself is big enough.
 	var cardMinimum uint64
-	if !j.v.LegacyPlan {
-		if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < r.minimumRAM() {
-			return "grant below CPU or RAM minimum", false
-		}
-		if v.MinDeviceBytes > 0 && r.width > 0 {
-			cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
-		}
+	if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < r.minimumRAM() {
+		return "grant below CPU or RAM minimum", false
 	}
-	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		if j.v.LegacyPlan {
-			return retry.Reason, true
-		}
+	if v.MinDeviceBytes > 0 && r.width > 0 {
+		cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
+	}
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v) {
 		return contract.CauseDiskHeadroom, true
 	}
 	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		if j.v.LegacyPlan {
-			return retry.Reason, false
-		}
 		return contract.CauseMemoryHeadroom, false
 	}
 	// Grants written before separate peaks were recorded still have
@@ -205,7 +197,7 @@ func (d *Delivery) restoreOpenings(ids []string) {
 			continue
 		}
 		estimate := contract.Estimate{PeakHost: o.Expected["ram"], Cores: o.Cores, PeakCard: o.PeakCard, CardSource: o.CardSource}
-		r := d.p.eligibleRoute(j, o.Variant, m, &j.v.Variants[o.Variant], estimate)
+		r := d.p.admit(*d.p.routeTemplate(j, o.Variant, m, &j.v.Variants[o.Variant], estimate))
 		if !r.open() || r.prepare || r.missing != nil || r.width != len(o.Devices) || r.wholeDev != o.Whole ||
 			r.cores != o.Cores || uint64(r.scratch) != o.Scratch || !maps.Equal(o.Expected, openingDemand(r, o.Devices)) {
 			continue

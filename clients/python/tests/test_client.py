@@ -149,67 +149,6 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
-    def test_retire_shared_wait_registrations(self):
-        guide = (ROOT / "docs/operations.md").read_text()
-        section = guide.partition("\n### Retire shared-wait registrations\n")[2]
-        command = re.search(r"^```sh\npython3 - <<'PY'\n(.*?)^PY\n```$", section, re.M | re.S)
-        self.assertIsNotNone(command, "legacy registrations have no documented cleanup command")
-        launcher = "import sys\nsys.platform = sys.argv[1]\nexec(sys.stdin.read())"
-
-        with tempfile.TemporaryDirectory() as directory:
-            home = Path(directory)
-            receipt = home / "receipt.json"
-            receipt.write_text('{"job_id":"fixture-job"}')
-            marker = "synthetic-secret-marker"
-            xdg_cache = home / "xdg-cache"
-            cases = (
-                ("darwin", home / "Library/Caches", {"HOME": home, "XDG_CACHE_HOME": xdg_cache}),
-                ("linux", home / ".cache", {"HOME": home}),
-                ("linux", xdg_cache, {"XDG_CACHE_HOME": xdg_cache}),
-            )
-            for platform, cache, env in cases:
-                with self.subTest(platform=platform, cache=cache.name):
-                    def run_cleanup(environment):
-                        return subprocess.run([sys.executable, "-c", launcher, platform], cwd=home,
-                                              env=environment, input=command[1], capture_output=True, text=True)
-
-                    observers = cache / "myce" / "observers"
-                    absent = run_cleanup(env)
-                    self.assertEqual(absent.returncode, 0, absent.stderr)
-                    self.assertFalse(observers.exists())
-                    observers.mkdir(parents=True, mode=0o700)
-                    registration = observers / ("a" * 64 + ".json")
-                    interrupted = observers / ".receipt-123"
-                    for path in (registration, interrupted):
-                        path.write_text(json.dumps({"notify_env": [f"FIXTURE_TOKEN={marker}"]}))
-                        path.chmod(0o600)
-                    link = observers / ("b" * 64 + ".json")
-                    link.symlink_to(receipt)
-                    status = observers / "observer.status"
-                    status.touch()
-
-                    if cache == xdg_cache:
-                        relative = run_cleanup({"HOME": home, "XDG_CACHE_HOME": xdg_cache.name})
-                        self.assertEqual(relative.returncode, 1)
-                        self.assertTrue(registration.is_file())
-                    for lock in ("startup.lock", "observer.lock"):
-                        with (observers / lock).open("w") as owner:
-                            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                            active = run_cleanup(env)
-                            self.assertEqual(active.returncode, 1)
-                            self.assertEqual(active.stderr, "The old shared-wait observer or CLI is still active.\n")
-                            self.assertFalse(active.stdout)
-                            self.assertTrue(registration.is_file())
-                    for _ in range(2):
-                        result = run_cleanup(env)
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                        self.assertFalse(result.stdout or result.stderr, "cleanup printed output")
-                        self.assertFalse(registration.exists(), "legacy registration survived cleanup")
-                        self.assertFalse(interrupted.exists(), "interrupted registration write survived cleanup")
-                        self.assertTrue(link.is_symlink())
-                        self.assertTrue(status.is_file())
-                        self.assertEqual(json.loads(receipt.read_text()), {"job_id": "fixture-job"})
-
     def test_job_reply_invalid(self):
         client = Client(token="test-only")
         for body in (b'{"jobs":[{"id":"fixture","state":"succeeded"}]}',
@@ -504,17 +443,17 @@ class CheckpointTests(unittest.TestCase):
 
     def test_cifs_mount_selection_and_unknown_mounts_keep_sync(self):
         from mycelium.checkpoint import _is_linux_cifs
-        mounts = "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:1 / /mnt/verso\\040nas rw - cifs //nas/share rw\n3 2 8:2 / /mnt/verso\\040nas/local rw - ext4 /dev/local rw\n"
+        mounts = "1 0 8:1 / / rw - ext4 /dev/root rw\n2 1 0:1 / /mnt/team\\040nas rw - cifs //nas/share rw\n3 2 8:2 / /mnt/team\\040nas/local rw - ext4 /dev/local rw\n"
         with patch("mycelium.checkpoint.sys.platform", "linux"):
             with patch("mycelium.checkpoint.Path.read_text", return_value=mounts):
-                self.assertTrue(_is_linux_cifs(Path("/mnt/verso nas/checkpoints")))
-                self.assertFalse(_is_linux_cifs(Path("/mnt/verso nas/local/checkpoints")))
-                self.assertFalse(_is_linux_cifs(Path("/mnt/verso nas-other/checkpoints")))
+                self.assertTrue(_is_linux_cifs(Path("/mnt/team nas/checkpoints")))
+                self.assertFalse(_is_linux_cifs(Path("/mnt/team nas/local/checkpoints")))
+                self.assertFalse(_is_linux_cifs(Path("/mnt/team nas-other/checkpoints")))
             ambiguous = "1 0 0:1 / /mnt rw - cifs //nas/share rw\n2 1 8:1 / /mnt rw - ext4 /dev/root rw\n"
             with patch("mycelium.checkpoint.Path.read_text", return_value=ambiguous):
                 self.assertFalse(_is_linux_cifs(Path("/mnt/checkpoints")))
             with patch("mycelium.checkpoint.Path.read_text", side_effect=OSError("unavailable")):
-                self.assertFalse(_is_linux_cifs(Path("/mnt/verso nas/checkpoints")))
+                self.assertFalse(_is_linux_cifs(Path("/mnt/team nas/checkpoints")))
         with tempfile.TemporaryDirectory() as folder:
             checkpoint = Checkpoint(folder)
             sync = os.fsync
@@ -833,7 +772,7 @@ else:
                 self.assertNotIn(directory, json.dumps(outcome.job["spec"]))
                 again = client.run_command(args, mode="qualify", key="example", wait=False, **options)
                 self.assertEqual(again["job_id"], outcome.job["id"])
-                cli_run = subprocess.run([str(cli), "run", "--verified", "--key", "example",
+                cli_run = subprocess.run([str(cli), "run", "--portable", "--verified", "--key", "example",
                                           "--priority", "low", "--preemptible",
                                           "--needs", "{platform: cpu, cpu_cores: 1}", "--input", "number=../number",
                                           "--reference", "result=../expected", "--", *args],
@@ -1064,7 +1003,8 @@ entries:
             self.client.submit_yaml("- not-a-job")
 
     def test_00_resumable_command_preempted_and_reloaded(self):
-        # This job occupies the only fake accelerator.
+        # This job occupies the only fake accelerator: it states its card memory
+        # and its RAM, so the planner has nothing left to guess.
         # Real runner, cooperative SIGTERM, attempt-specific checkpoint copy.
         script = self.root / "resumable.py"
         script.write_text('''import time, os
@@ -1090,7 +1030,7 @@ with StopSignal() as stop:
 print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=True)
 ''')
         spec = self.spec([sys.executable, str(script)], advanced={"resumable": True, "checkpoint": "local_files"})
-        spec["needs"]["memory_gb"] = 8
+        spec["needs"].update(memory_gb=8, host_memory_gb=1)
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
         job = self.client.submit(spec)
         production = None

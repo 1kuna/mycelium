@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Python client and resumable job helpers for Mycelium"
 readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
 dependencies = []
 
 [project.optional-dependencies]

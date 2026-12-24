@@ -95,6 +95,9 @@ func TestMountedColdTierDemotesWithPacingDisabled(t *testing.T) {
 					t.Fatal("cold tier did not finish its pass")
 				}
 			}
+			// The stored file wakes a second pass at once. Both must end before
+			// time moves, or the next wait can end before the aged pass starts.
+			awaitPass()
 			awaitPass()
 			blob := filepath.Join("blobs", ref.SHA256[:2], ref.SHA256)
 			if _, err := os.Stat(filepath.Join(hot, blob)); err != nil {

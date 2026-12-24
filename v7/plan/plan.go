@@ -111,13 +111,14 @@ type job struct {
 	active     *holder  // current attempt supplying downstream forecasts
 	candidates []*route // routes with room when last checked, once listed
 	listed     bool
+	templates  []*route // by machine, then variant
 	position   int
 }
 
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, next: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{},
 		running: map[string]int{}, group: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
-			Prewarm: map[string]*contract.EnvironmentRecipe{}, PrewarmJobs: map[string][]string{}, PrewarmDemand: map[string]contract.PrewarmDemand{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i, m := range s.Machines {
 		if a := s.Now.Add(m.Allowance); i == 0 || a.Before(p.next) {
 			p.next = a
@@ -144,7 +145,8 @@ func newPass(s *contract.Snapshot) *pass {
 		p.machines = append(p.machines, p.newMachine(&s.Machines[i]))
 	}
 	slices.SortFunc(p.machines, func(a, b *machine) int { return compareStrings(a.v.ID, b.v.ID) })
-	for _, m := range p.machines {
+	for i, m := range p.machines {
+		m.index = i
 		p.byID[m.v.ID] = m
 	}
 	p.scarcities()
@@ -231,25 +233,10 @@ func (p *pass) soon(m *machine) time.Time { return p.now.Add(m.v.Allowance) }
 // producer runs with a known duration, else the next re-decision.
 func (p *pass) upstreamBy(j *job) time.Time {
 	pj := p.jobs[j.v.Upstream]
-	if pj == nil || pj.v.Running == nil {
+	if pj == nil || pj.v.Running == nil || pj.active == nil {
 		return p.next
 	}
-	if !pj.v.LegacyPlan {
-		if pj.active == nil {
-			return p.next
-		}
-		return maxTime(p.next, pj.active.end)
-	}
-	best := contract.Unknown
-	for k, e := range pj.v.Estimates {
-		if k.Machine == pj.v.Running.Machine && e.Duration != contract.Unknown {
-			best = min(best, e.Duration)
-		}
-	}
-	if best == contract.Unknown {
-		return p.next
-	}
-	return maxTime(p.next, pj.v.Running.StartedAt.Add(best))
+	return maxTime(p.next, pj.active.end)
 }
 
 func maxTime(a, b time.Time) time.Time {

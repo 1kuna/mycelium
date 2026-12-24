@@ -23,6 +23,10 @@ the launcher reaches readiness.
 export PYTHONPATH=clients/python/src:clients/python/tests
 MYCE_TEST_SERVING=1 MYCE_TEST_CLI=myce "$TEST_PYTHON" -m unittest test_serving.QualificationTests test_serving.StartupTests
 myce dev --workers 2 -- env MYCE_TEST_SERVING=1 "$TEST_PYTHON" -m unittest test_serving.ServingTests
+myce dev --workers 3 -- env MYCE_TEST_SERVING=1 MYCE_TEST_WORKERS=3 "$TEST_PYTHON" -m unittest \
+  test_serving.ServingTests.test_waiting_chat_fills_each_card_that_opens
+myce dev --workers 1 --fake-cards 3 -- env MYCE_TEST_SERVING=1 MYCE_TEST_CARDS=3 "$TEST_PYTHON" -m unittest \
+  test_serving.ServingTests.test_added_engine_leaves_a_waiting_job_all_its_cards
 ```
 
 ## Measure a serving candidate
@@ -187,8 +191,8 @@ forecast error must also meet the 20% median and 40% p90 limits.
 
 ## Run a portable command (v8 preview)
 
-Use the installed v8 CLI and client from a clean Git project without an
-adapter. Pass arguments as a list. The default runs the command once.
+Use the installed v8 CLI and client from a Git project. It sends the files as
+they are on disk. Pass arguments as a list. The default runs the command once.
 
 ```python
 from mycelium import Client

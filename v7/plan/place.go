@@ -67,18 +67,26 @@ func (p *pass) place(j *job) {
 			}
 		}
 		for _, r := range cold {
-			if p.canChoosePreparation(r) {
+			if p.canPrepare(r) {
 				leastCold = min(leastCold, j.v.Refused[r.m.v.ID])
 			}
 		}
 		if leastWarm < math.MaxInt && leastCold < leastWarm {
 			cold = slices.DeleteFunc(cold, func(r *route) bool {
-				return !p.canChoosePreparation(r) || j.v.Refused[r.m.v.ID] != leastCold
+				return !p.canPrepare(r) || j.v.Refused[r.m.v.ID] != leastCold
 			})
 			open = slices.DeleteFunc(open, func(r *route) bool { return j.v.Refused[r.m.v.ID] > leastCold })
 		}
 	}
 	var preparing *route
+	if i := slices.IndexFunc(routes, func(r *route) bool {
+		return r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block)
+	}); i >= 0 {
+		preparing, cold = routes[i], nil
+		state := preparing.m.v.Environments[preparing.missing.Key]
+		state.Machine = preparing.m.v.ID
+		p.out.Environments[id] = state
+	}
 	if len(cold) > 0 && !slices.ContainsFunc(open, (*route).startable) {
 		preparing = p.prewarm(j, cold)
 	}
@@ -87,7 +95,7 @@ func (p *pass) place(j *job) {
 		p.out.Reasons[id] = p.reason(contract.ReasonProjectLimit, "", nil, limit)
 		return
 	}
-	var now, wait, fenced []*route
+	var now, wait, fenced, due []*route
 	for _, r := range open {
 		switch {
 		case r.fence != nil:
@@ -98,19 +106,28 @@ func (p *pass) place(j *job) {
 			wait = append(wait, r)
 		}
 	}
+	for _, r := range routes {
+		// Room a release just returned is due at the machine's next
+		// reading: a known wait to weigh, never a start before it.
+		if r.ruled == "" && r.missing == nil && r.block != nil && r.m.due && r.block.By != nil {
+			r.start, r.known = *r.block.By, true
+			due = append(due, r)
+		}
+	}
 	if len(now) > 0 {
 		// First respect isolation, interactive reserves and protected starts.
 		// Only then prefer a route that already passed the result check.
 		if slices.ContainsFunc(now, (*route).matched) {
 			now = preferMatched(now)
 			wait = slices.DeleteFunc(wait, func(r *route) bool { return !r.matched() })
+			due = slices.DeleteFunc(due, func(r *route) bool { return !r.matched() })
 		}
-		b, why := p.best(append(now, wait...))
+		b, why := p.best(slices.Concat(now, wait, due))
 		if len(cold) > 0 && j.pricesPreparation() {
 			// Include the build and comparable backlog before passing
 			// up an immediate start on a prepared worker.
 			cold = slices.DeleteFunc(cold, func(r *route) bool {
-				return !p.canChoosePreparation(r) || !p.fasterPreparation(r, b) ||
+				return !p.canPrepare(r) || !p.fasterPreparation(r, b) ||
 					slices.ContainsFunc(now, func(other *route) bool { return !p.fasterPreparation(r, other) })
 			})
 			if len(cold) > 0 {
@@ -121,6 +138,10 @@ func (p *pass) place(j *job) {
 		if !b.startable() {
 			f, fwhy := p.best(now)
 			if j.v.Opening == nil && p.worthWaiting(j, b, f) {
+				if slices.Contains(due, b) {
+					p.out.Reasons[id] = p.reason(contract.ReasonFasterElsewhere, b.m.v.ID, &b.start, "room returns at the machine's next reading; waiting is expected to finish sooner")
+					return
+				}
 				p.head(j, b, contract.ReasonFasterElsewhere, b.start, true, p.releasedBy(b, b.start), "waiting is expected to finish sooner")
 				p.adviseEarlierGPU(b, open)
 				return
@@ -130,23 +151,25 @@ func (p *pass) place(j *job) {
 		p.start(j, b, why)
 		return
 	}
-	if p.makeRoom(j, routes, wait, only) {
+	if !j.v.Spare && p.makeRoom(j, routes, wait, only) {
 		return
 	}
-	if j.v.Replica && preparing != nil && preparing.fits && preparing.fence == nil && p.canChoosePreparation(preparing) {
+	if j.v.Replica && preparing != nil && preparing.fits && preparing.fence == nil && p.canPrepare(preparing) {
 		p.waitForEnvironment(j, preparing)
 		return
 	}
 	// A nearest reason describes one wait. Every otherwise viable peer
 	// may have the idle cache that can clear it.
-	if preparing == nil || !slices.Contains(p.out.PrewarmJobs[preparing.m.v.ID], id) {
+	if preparing == nil || !p.waitsOnBuild(preparing.m, id) {
+		yields := false // on one machine at most
 		for _, r := range routes {
 			if r.diskBlocked || r.missing != nil && r.m.v.Prewarm && r.allowsPreparation() && p.preparationDiskBlocked(r) {
 				p.reclaim(r)
+				yields = yields || p.yieldDisk(r)
 			}
 		}
 	}
-	if p.drain != nil {
+	if p.drain != nil && !j.v.Spare {
 		p.withOpenings(func() { p.considerDrain(j, routes) })
 	}
 	if len(wait) > 0 {
@@ -397,6 +420,8 @@ func short(r *route) string {
 		return "qualified host sharing limit"
 	case m.crowdsCUDALaunch(r, nil):
 		return fmt.Sprintf("pending shared CUDA launch: needs %s, %s immediately free after reservations", gib(r.host), gib(max(0, m.cudaSlack(nil))))
+	case r.width > 0 && slices.ContainsFunc(r.cands, func(d *device) bool { return m.noServer(d, r) }):
+		return contract.NoGPUServerDetail
 	case r.width > 0:
 		if !r.wholeDev && m.pools["ram"] != nil && m.cudaSlack(nil) < r.host {
 			for _, d := range r.cands {
@@ -413,9 +438,6 @@ func short(r *route) string {
 		cards := "cards"
 		if r.width == 1 {
 			cards = "card"
-		}
-		if r.j.v.LegacyPlan {
-			return fmt.Sprintf("%d free %s %s", r.width, r.v.Target.Platform, cards)
 		}
 		if pin := r.j.v.PinDevice; pin != "" {
 			return "needs capacity on pinned device " + pin
@@ -469,6 +491,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 		causes          []contract.StopCause
 		tier            int
 		cost, discarded time.Duration
+		loss            time.Duration // run time a restart discards, plus its wait for room elsewhere
 	}
 	var best *option
 	pending := (*holder).releasing
@@ -480,7 +503,7 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 	// A worker can send a stale reading while stopping this head's
 	// chosen holder. A fresh sample is required to start, but its brief
 	// absence must not displace a second host. Idle starts ran above.
-	if !admitting && !j.v.LegacyPlan && len(wait) > 0 {
+	if !admitting && len(wait) > 0 {
 		for _, r := range routes {
 			if reason := p.resamplingRelease(r); reason != nil {
 				p.out.Reasons[j.v.ID] = *reason
@@ -512,19 +535,23 @@ func (p *pass) makeRoom(j *job, routes, wait []*route, only *machine) bool {
 			continue
 		}
 		o := &option{r: r, victims: victims}
-		if !j.v.LegacyPlan {
-			o.tier = top(victims)
-		}
+		o.tier = top(victims)
 		for _, h := range victims {
-			o.causes = append(o.causes, causes[slices.Index(cands, h)])
+			cause := causes[slices.Index(cands, h)]
+			o.causes = append(o.causes, cause)
 			o.cost += p.moveCost(h.job.v, h.a.Machine)
 			// Break equal move costs by how much command time a restart
 			// would discard. A grant in setup hasn't run the command.
-			if !j.v.LegacyPlan && !h.a.Resumable && !h.a.Launching && !h.a.StartedAt.IsZero() {
+			if !h.a.Resumable && !h.a.Launching && !h.a.StartedAt.IsZero() {
 				o.discarded += min(math.MaxInt64-o.discarded, max(0, p.now.Sub(h.a.StartedAt)))
 			}
+			if cause == contract.StopYield && !h.a.Resumable {
+				wait, _ := p.elsewhere(h)
+				o.loss += min(contract.Unknown-o.loss, wait)
+			}
 		}
-		if slices.Contains(o.causes, contract.StopYield) && !p.worthMoving(j, wait, o.cost) {
+		o.loss += min(contract.Unknown-o.loss, o.discarded)
+		if slices.Contains(o.causes, contract.StopYield) && !p.worthMoving(j, wait, o.cost, o.loss) {
 			continue
 		}
 		if best != nil {
@@ -634,13 +661,15 @@ func overdueRoute(r *route) bool {
 	return ok
 }
 
-// Equal-priority route swaps must save more waiting than the move costs.
-func (p *pass) worthMoving(j *job, wait []*route, cost time.Duration) bool {
-	if p.now.Sub(j.v.Queued) < cost {
+// Equal-priority route swaps must save more waiting than the move costs
+// and a restart from scratch loses. Without room elsewhere the displaced job
+// comes back to the same machine, where each later waiter can stop it again.
+func (p *pass) worthMoving(j *job, wait []*route, cost, loss time.Duration) bool {
+	if p.now.Sub(j.v.Queued) < cost || loss == contract.Unknown {
 		return false
 	}
 	for _, r := range wait {
-		if r.known && r.start.Sub(p.now) <= cost {
+		if r.known && r.start.Sub(p.now)-cost <= loss {
 			return false
 		}
 	}
@@ -694,14 +723,16 @@ func permitsRestart(waiter, batch *contract.JobView) bool {
 // A strict tier advantage reclaims room immediately from non-production
 // attempts. Equal-tier jobs can only swap routes for a scarce machine.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil ||
+	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil || !j.v.DiskRetries[h.a.Machine].Presses(p.now) ||
 		p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
 		return "", false
 	}
 	if j.rank.tier == h.tier {
 		if onlyOne && h.a.Class != "interactive" &&
-			(h.a.Resumable && !h.a.LastSave.IsZero() || permitsRestart(j.v, h.job.v)) && p.elsewhere(h) {
-			return contract.StopYield, true
+			(h.a.Resumable && !h.a.LastSave.IsZero() || permitsRestart(j.v, h.job.v)) {
+			if _, ok := p.elsewhere(h); ok {
+				return contract.StopYield, true
+			}
 		}
 		return "", false
 	}
@@ -735,24 +766,31 @@ func (p *pass) moveCost(j *contract.JobView, machine string) time.Duration {
 }
 
 // A peer can be occupied, but the displaced job must fit there once room
-// frees. Use the same estimates, devices and blockers as queued work.
-func (p *pass) elsewhere(h *holder) bool {
-	j := h.job
+// frees. Use the same estimates, devices and blockers as queued work. The
+// wait is until the first peer has room, or Unknown with no forecast.
+func (p *pass) elsewhere(h *holder) (time.Duration, bool) {
+	j, wait, found := h.job, contract.Unknown, false
 	for _, m := range p.machines {
 		if m.v.ID == h.a.Machine || m.block != nil {
 			continue
 		}
 		for vi := range j.v.Variants {
-			r := p.eligibleRoute(j, vi, m, &j.v.Variants[vi], p.estimate(j, vi, m))
+			r := p.admit(*p.template(j, vi, m))
 			if !r.open() {
 				continue
 			}
+			if _, ok := m.fit(r, nil); ok {
+				return 0, true
+			}
 			if _, ok := m.fit(r, p.releasable(r)); ok {
-				return true
+				found = true
+				if at, _, _, known := p.earliest(r); known {
+					wait = min(wait, max(0, at.Sub(p.now)))
+				}
 			}
 		}
 	}
-	return false
+	return wait, found
 }
 
 // stopOrder is memory v2's: the lowest tier first, then attempts over

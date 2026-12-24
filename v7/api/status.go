@@ -148,7 +148,10 @@ func compactJob(j contract.Job) contract.CompactJob {
 	c := contract.CompactJob{
 		ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey,
 		Class: class(j.Spec), Priority: j.Spec.JobPriority, State: j.State, Attempt: j.Attempt, Machine: j.Machine,
-		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds,
+		VariantAdvice: j.VariantAdvice, Hold: j.Hold, PieceHolds: j.PieceHolds, Stall: j.Stall, RebuiltBy: j.RebuiltBy,
+	}
+	if j.Batch != nil {
+		c.Parent = j.Batch.Parent
 	}
 	switch {
 	case j.State.Terminal():
@@ -165,6 +168,8 @@ func compactJob(j contract.Job) contract.CompactJob {
 	}
 	if j.Hold != nil {
 		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
+	} else if j.Stall != nil {
+		c.Reason, c.Next = j.Stall.String(), j.Stall.Action(j.ID)
 	} else if j.State != contract.StateRunning {
 		c.Reason = j.Reason
 	}
@@ -219,8 +224,14 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 	if reason := m.Inventory.IsolatedEnvironmentBuilds; reason != "" && reason != "ready" && reason != viewFailure {
 		detail = append(detail, "isolated builds: "+reason)
 	}
+	if lacks := m.Inventory.GuestKernel; lacks != "" {
+		detail = append(detail, "guests: "+lacks)
+	}
 	if cleanup := m.DarwinCleanupDetail(); cleanup != "" {
 		detail = append(detail, cleanup)
+	}
+	if care := m.Inventory.MachineCare; care != "" && care != "current" {
+		detail = append(detail, care)
 	}
 	if reason := m.Inventory.DarwinJobRetirement.Fault; reason != "" {
 		detail = append(detail, reason)
@@ -279,6 +290,10 @@ func alertNext(a contract.Alert) string {
 	switch a.Code {
 	case "machine_silent":
 		return "check that " + a.Machine + " is up and its worker running"
+	case contract.AlertQueueMovePending:
+		return "install the queue's release on " + a.Machine
+	case contract.AlertPlannerFailed:
+		return "read the crash in the queue's log; the queue plans again on its own once the cause is gone"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
@@ -413,6 +428,10 @@ func Alerts(v contract.View) []contract.Alert {
 		if !slices.ContainsFunc(out, func(o contract.Alert) bool { return o.Code == a.Code && o.Machine == a.Machine }) {
 			out = append(out, a)
 		}
+	}
+	if f := v.Plan.Failed; f != nil {
+		add(contract.Alert{Code: contract.AlertPlannerFailed, Owner: contract.OwnerOperator, Since: f.Since,
+			Text: "the planner crashed, so nothing new starts; what runs goes on: " + f.Text})
 	}
 	machines := map[string]contract.MachineView{}
 	for _, m := range v.Machines {

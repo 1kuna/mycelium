@@ -2,10 +2,73 @@
 
 Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get-the-result).
 
+## Run a project command
+
+Put `myce run --` in front of the command you would run locally, from the root
+of the checkout or worktree:
+
+```sh
+myce run -- ./scripts/test-all.sh
+myce run -- uv run pytest
+myce run --os macos -- swift test
+myce run -- uv run python local-only/try.py --scene /tmp/scene.json --out out/a.json
+myce run --input local-only/frames -- python local-only/try.py
+myce run -- python local-only/try.py --seed {} --out out/{}.json ::: 1 2 3
+```
+
+It waits, then prints the command's output, or a test suite's totals, on
+stdout. The exit code, time and machine go to stderr. A failure adds what
+failed and `myce logs JOB_ID` for the rest. Use `--wait` to stream the log
+instead, or `--detach` for only the job ID. If the wait is interrupted, repeat
+the command to rejoin the same job. Repeating a finished command with the same
+files returns its saved result. To run it again, for example to time it, add a
+new `--key`.
+
+- **Files.** Every tracked file goes with its edits, and so does every new file
+  Git doesn't ignore. A file the command names goes too when Git ignores it or
+  it lies outside the project. An outside file lands in the project's root and
+  its argument is rewritten to match. For a file or folder that only the script
+  names, add `--input PATH`, or `--input DEST=PATH` to choose its place.
+  Mycelium reads the script first. It stops if an import would be missing and
+  notes other files that stay here, with the flags to add. No other ignored
+  file goes. A file that looks like a credential stops the submission. If a
+  match such as `token.txt` is harmless, send it with `--input DEST=PATH`. Production jobs
+  take code only from commits. The job sees a fresh Git repository with one commit, so
+  commands that need the project's history can't run this way yet.
+- **Results.** Files the command writes come back to the same places here,
+  after a failure too. That includes ignored folders the command or its script
+  names, such as `out/`. Others are listed, and `--output PATH` brings them
+  back. A path outside the project works too, such as `--out /tmp/r.json`. A
+  rerun replaces the result of an earlier run. A replaced file keeps its
+  permissions. Your own edits stay: if you edited a file after sending it, it
+  is write-protected, or two trials wrote different content under one name, the
+  returned copy goes to `.mycelium/results/JOB_ID` instead.
+  Files the command deletes and links it creates aren't changed here. Use `--out DIR` to collect everything in one folder. After
+  `--detach`, `myce wait JOB_ID` puts the files in place, once.
+- **Trials.** Each value after `:::` is one run. `{}` marks where it goes,
+  otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
+  several arguments. The runs share one upload, can use several machines at
+  once and don't stop each other.
+- **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
+  script you run, supplies its tools. Without one, Mycelium supplies the tools
+  the command names, itself or in the shell scripts it runs, such as ffmpeg,
+  Node, Go or uv. The project's own file sets the version: `go.mod` or
+  `go.work`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`,
+  `rust-toolchain.toml`, or the range in `package.json`, `pyproject.toml` or
+  `Cargo.toml`. A pinned version can come as a later release of the same
+  series. Otherwise it's the version this machine uses. If no machine can have
+  the version, nothing is sent. Swift is the machine's own. It doesn't search the rest
+  of the source, so a tool that only a test starts must be declared. A failed
+  run names a missing tool and prints the command that declares it. `uv.lock`
+  projects run through `uv run` with their development groups.
+- **System.** Use `--os macos` or `--os linux` if the suite only works there.
+- **Services.** Databases, containers and installed apps aren't supplied. Tests
+  that need them behave as they would on a machine without them.
+
 ## Ways to submit
 
-- **v8 preview** — From a clean Git root without an adapter, run
-  `myce run --portable --output result.txt --out ../accepted -- python3 measure.py`.
+- **Command details** — From a Git root, run
+  `myce run --output result.txt --out ../accepted -- python3 measure.py`.
   To check first, use `myce run --resolve -- python3 measure.py` with the
   same input, output and GPU requirements. This asks the queue about live
   targets without uploading the source archive, creating a job or running
@@ -55,8 +118,10 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   `--input DEST=PATH` a separate file destination, even on case-insensitive
   workers. Top-level `.myce-` names are reserved. Keep credentials
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
-  private files. Myce refuses common credential files and arguments.
-  It detects committed locks in the project root. Python commands,
+  private files. Myce refuses common credential files and arguments, and a
+  settings file such as `.npmrc` when it holds a password or token. The refusal
+  names the file.
+  It detects locks in the project root. Python commands,
   including `pytest` and `torchrun`, use `uv.lock` or `pixi.lock`, then
   `pylock.toml`, then `requirements.txt`. Node commands, including `npm` and
   `tsx`, use `package-lock.json` first. Shells, `make`, `just` and `env` use
@@ -89,11 +154,10 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   interpreters, following virtual environment links to their base Python
   and skipping links into the checkout. It checks only the frozen pair
   and disables builds and downloads. To use the committed lock as-is,
-  request `uv run --frozen`. Use `uv run --no-dev` if a dev group exists
-  and the job can run without it. Move standalone `uv.toml` settings
+  request `uv run --frozen`. With development groups, an editable install,
+  extras or other uv options, the job runs your `uv run` command itself. Move standalone `uv.toml` settings
   into `[tool.uv]` in the committed `pyproject.toml` or use an adapter.
-  Move inline script dependencies into the project lock. For an editable
-  install, extra groups or other uv options, use an explicit adapter.
+  Move inline script dependencies into the project lock.
   Without a lock a bare executable becomes a required worker tool. Direct scripts
   with `#!/usr/bin/env python3` or `#!/usr/bin/env node` use the same locks
   as the interpreter command. For flags use `#!/usr/bin/env -S python3 -u`.
@@ -118,7 +182,7 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   adapter. A committed executable takes precedence over matching source files.
   Use `--needs` for requirements the command cannot reveal. For example,
   `myce run --resolve --needs '{platform: [cuda, xpu], cpu_cores: 4, host_memory_gb: 8, min_device_memory_gb: 16}' -- python3 measure.py`.
-  Replace `--resolve` with `--portable --wait` to run. List only backends
+  Remove `--resolve` to run. List only backends
   the command supports. The same map accepts resource requirements including
   tools and sharding, plus `disk` for storage. A device memory minimum or
   a GPU selector rules out CPU even if the command supports both.
@@ -196,7 +260,7 @@ Detail for "Submit and get the result" in [the guide](../SKILL.md#submit-and-get
   `myce run --wait --entry NAME`.
   Add `--out DIR` to wait and fetch declared outputs. To pass arguments to the
   entry, use `myce run --wait --entry NAME -- ARGS`.
-- **One-off:** `myce run --wait -- CMD` runs an installed command; `--out DIR
+- **One-off:** outside a checkout, `myce run --wait -- CMD` runs an installed command; `--out DIR
   --output NAME` returns its files. Use `--output NAME` by itself to keep a file
   for `myce result` later. `--gpu cuda|xpu|metal` asks for an accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
@@ -227,9 +291,9 @@ For CI on merges to main, commit an entry with the suite command and use the
 
 ## Source and keys
 
-An entry sends committed Git `HEAD`. Untracked files that aren't ignored
-refuse the run. `source: {git: HEAD, paths: [scripts/]}` sends selected
-paths; `source: {directory: DIR}` sends a folder. The adapter itself is
+An entry sends the files on disk, as a [project command](#run-a-project-command)
+does. `source: {git: HEAD, paths: [scripts/]}` sends selected
+paths. A production entry needs those files committed; `source: {directory: DIR}` sends a folder. The adapter itself is
 frozen separately, so uncommitted edits to it are fine.
 
 The default key comes from the entry, source and arguments, so the same run
@@ -258,7 +322,9 @@ Memory is learned per frozen recipe: command, arguments, working directory,
 environment, lock or extension, sidecars and input identities. Size
 declarations, keys and job IDs aren't part of it. A revised recipe starts
 from its declaration again; a clean run of a recipe clears an earlier memory
-raise for it.
+raise for it. A preempted or cancelled attempt that used more than its charge
+raises the next one. One that used less changes nothing, because it might still
+have grown.
 
 ## Environments
 
@@ -294,7 +360,7 @@ A stale lock, or one from an older Pixi, is refused with
 `job_environment_invalid`: run `pixi lock` with 0.81.0 or later and commit.
 npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
 
 Mycelium doesn't run container images. Lock the image's Python stack instead,
 declare weights as `model_snapshots`, and run a server as a native sidecar
@@ -358,8 +424,11 @@ can be shared. Use `advanced: {worker_data: ephemeral}` to request an
 
 Leave sizes out unless you know the real peak; Mycelium measures every run.
 A command with no `needs` runs on CPU. `cpu_cores` sets the thread count the
-job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). GPU and memory
-declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
+job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). Leave it out and an
+experiment gets one thread plus a share of the cores its machine has spare when
+it starts, so read `MYCE_CPUS` instead of the machine's core count. Production
+and `--reference` runs get no extra threads, because a thread count can change
+the last digits of a result. GPU and memory declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 

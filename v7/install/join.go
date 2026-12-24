@@ -16,12 +16,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -190,8 +192,10 @@ func Handlers(q contract.Queue, pin, token string, self *Self) (join, fleet http
 			return
 		}
 		if raw, err := q.Setting(r.Context(), contract.SettingRelease); err == nil && len(raw) > 0 {
-			inv.Release = new(Release)
-			json.Unmarshal(raw, inv.Release)
+			var r Release
+			if json.Unmarshal(raw, &r) == nil && len(r.Targets) > 0 { // this queue runs it
+				inv.Release = &r
+			}
 		}
 		reply(w, inv)
 	})
@@ -341,14 +345,14 @@ func inviteCmd(ctx context.Context, args []string, stdout, stderr io.Writer) err
 	}
 	join := cmpOr(*origin, c.Queue())
 	if u, _ := url.Parse(join); u == nil || u.Scheme != "https" || isLoopback(u.Hostname()) {
-		return errors.New("a new machine joins over the queue's pinned HTTPS endpoint; pass --queue with an https address it can reach")
+		return errors.New("a new machine joins over the queue's pinned HTTPS endpoint; pass --queue with an https address it can reach, or run myce attach, which finds it")
 	}
 	var inv Invitation
 	if err := c.Call(ctx, http.MethodPost, "/api/invites", map[string]int{"expires_seconds": int(ttl.Seconds())}, &inv); err != nil {
 		return err
 	}
 	if inv.Release == nil {
-		return errors.New("release_unavailable: approve a signed release first (myce release approve), so the new machine can verify the myce it fetches")
+		return errors.New("release_unavailable: approve a signed release first (myce release approve), so the new machine can verify the myce it fetches. myce attach needs none")
 	}
 	line, err := inviteLine(*inv.Release, join, inv.Fingerprint, inv.Ticket)
 	if err != nil {
@@ -417,12 +421,17 @@ func joinCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error
 	if err != nil {
 		return err
 	}
-	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop(), StorageGB: *storage}
 	prev, err := readPrevious(l.Config())
 	if err != nil {
 		return err
 	}
-	prev.carryStorage(&n, func(name string) bool { return isSet(f, name) })
+	// An invite can change fleets. Keep only the storage the owner lends, not
+	// settings such as the native roots granted to the previous fleet.
+	n := contract.NodeConfig{Roles: []string{"worker"}, Role: "node", Personal: laptop(), StorageGB: prev.StorageGB,
+		StorageRole: prev.StorageRole, StorageDisk: prev.StorageDisk, StorageDiskGB: prev.StorageDiskGB}
+	if isSet(f, "storage-gb") {
+		n.StorageGB = *storage
+	}
 	s, err := plan(l, n, prev)
 	if err != nil {
 		return err
@@ -519,14 +528,88 @@ var discover = Discover
 // browseFor bounds the discovery a failed join address falls back to.
 var browseFor = 5 * time.Second
 
-// Advertise announces the queue's joining endpoint on the local network.
-func Advertise(port int, fingerprint string) (stop func(), err error) {
+// announce is one announcement; tests replace it.
+var announce = func(name string, port int, fingerprint string) (interface{ Shutdown() }, error) {
+	return zeroconf.Register(name, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
+}
+
+// announcedName tells hubs apart, even two on one computer.
+func announcedName(host, fingerprint string) string {
+	name := "mycelium-" + strings.TrimSuffix(host, ".local")
+	return name[:min(len(name), 63-9)] + "-" + fingerprint[:8] // 63 is the longest name DNS can carry
+}
+
+// Advertise announces the queue's joining endpoint on the local network, and
+// again whenever this machine's addresses change: an announcement stays with
+// the network ports it began on, and computers look for a hub that moved. A
+// hub may start before its network, so it keeps trying. A copy stays quiet.
+func Advertise(port int, fingerprint string, copied func() bool) (stop func()) {
 	host, _ := os.Hostname()
-	s, err := zeroconf.Register("mycelium-"+host, mdnsService, "local.", port, []string{"pin=" + fingerprint}, nil)
-	if err != nil {
-		return nil, err
+	name := announcedName(host, fingerprint)
+	var s interface{ Shutdown() }
+	at, said := "", false
+	update := func() {
+		now := addresses()
+		quiet := copied()
+		if !quiet && (now == "" || now == at && s != nil) {
+			return
+		}
+		if s != nil {
+			s.Shutdown()
+			s = nil
+		}
+		if quiet {
+			return
+		}
+		next, err := announce(name, port, fingerprint)
+		if err != nil {
+			if !said {
+				log.Printf("not announced on the network yet, trying again: %v", err)
+			}
+			said = true
+			return
+		}
+		s, at, said = next, now, false
 	}
-	return s.Shutdown, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		for {
+			update()
+			select {
+			case <-ctx.Done():
+				if s != nil {
+					s.Shutdown()
+				}
+				return
+			case <-time.After(browseFor): // no computer looks for less long
+			}
+		}
+	}()
+	return func() { cancel(); <-ended }
+}
+
+// addresses is every network port here with its addresses.
+func addresses() string {
+	all, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var out []string
+	for _, i := range all {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		at, _ := i.Addrs()
+		for _, a := range at {
+			if ip, ok := a.(*net.IPNet); ok && ip.IP.To4() != nil { // IPv6 ones come and go by design
+				out = append(out, fmt.Sprint(i.Index, i.Name, a))
+			}
+		}
+	}
+	slices.Sort(out)
+	return strings.Join(out, " ")
 }
 
 func writeFile(path string, data []byte, mode os.FileMode) error {

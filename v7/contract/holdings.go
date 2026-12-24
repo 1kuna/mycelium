@@ -35,11 +35,13 @@ type Holdings struct {
 }
 
 // PeerEndpoint is where a machine serves its cache: a TLS port with a
-// per-session certificate whose pin the queue hands to fetchers. The address
-// is the one the queue saw the report come from.
+// per-session certificate and key, which the queue hands to fetchers: machines
+// need no secret in common, and none sends another the key it uses at the
+// queue. The address is the one the queue saw the report come from.
 type PeerEndpoint struct {
 	Port int    `json:"port"`
 	Pin  string `json:"pin"` // Fingerprint of the certificate
+	Key  string `json:"key"` // the bearer key it answers to
 }
 
 // HoldingsReply tells the worker whether the queue holds its Version, when
@@ -52,7 +54,25 @@ type HoldingsReply struct {
 	Period time.Duration `json:"period"`
 	Keep   []FileRef     `json:"keep,omitempty"`
 	Drop   []string      `json:"drop,omitempty"`
+	Gone   []string      `json:"gone,omitempty"`  // those of Drop that the queue deleted: nothing here will read them again
 	Check  []FileRef     `json:"check,omitempty"` // files a fetcher could not verify from this machine: hash them again
+}
+
+// Leaving is POST /api/files/leaving: Machine is about to leave the fleet
+// for good. What it keeps stops counting as a copy, so others are made. It
+// asks every second until no file is left that only it keeps, and on until it
+// has gone.
+type Leaving struct {
+	Machine string `json:"machine"`
+}
+
+// LeavingReply says how many files only that machine keeps, by the last list
+// it sent. Known is false while the queue has no list, as just after it
+// restarts. Without Present nothing can be copied from the machine.
+type LeavingReply struct {
+	Known   bool `json:"known"`
+	Present bool `json:"present"`
+	Only    int  `json:"only"`
 }
 
 // FileSuspects is POST /api/files/holders/SHA256: the machines a download
@@ -64,11 +84,12 @@ type FileSuspects struct {
 }
 
 // FileHolder is one machine serving a file: GET /api/files/holders/SHA256.
-// Fetchers use the base URL with the fleet token and trust only Pin.
+// Fetchers use the base URL with Key and trust only Pin.
 type FileHolder struct {
 	Machine string `json:"machine"`
 	URL     string `json:"url"` // https://HOST:PORT
 	Pin     string `json:"pin"`
+	Key     string `json:"key"` // empty from a worker older than this field: it answers to the fleet token
 }
 
 // FileHolders is the reply of GET /api/files/holders/SHA256.
@@ -162,6 +183,12 @@ func HoldingsVersion(files []FileRef, kept []string) string {
 // IdlePeriod is the check-in period of a machine where nothing changes. A
 // machine reports its holdings at the same pace.
 const IdlePeriod = 5 * time.Second
+
+// MachineLossGrace is how long the queue waits for a silent machine before it
+// gives that machine's grants to others. A deploy has taken 50 seconds. Leave
+// five of the longest check-in periods for the worker to report once the
+// queue is reachable again. A worker out of contact this long begins no command.
+const MachineLossGrace = 50*time.Second + 5*IdlePeriod
 
 // SilentPeriods is how many check-in periods the queue waits before it
 // calls a machine silent.

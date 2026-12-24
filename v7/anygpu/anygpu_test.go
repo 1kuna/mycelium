@@ -1,0 +1,251 @@
+package anygpu
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"image"
+	"image/png"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func files(name string, b []byte) Files {
+	return Files{name: func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }}
+}
+
+func npy(v ...float32) []byte {
+	header := "{'descr': '<f4', 'fortran_order': False, 'shape': (4,), }\n"
+	b := append([]byte("\x93NUMPY\x01\x00"), byte(len(header)), 0)
+	b, _ = binary.Append(append(b, header...), binary.LittleEndian, v)
+	return b
+}
+
+func gray(v ...uint8) []byte {
+	var b bytes.Buffer
+	_ = png.Encode(&b, &image.Gray{Pix: v, Stride: 1, Rect: image.Rect(0, 0, 1, len(v))})
+	return b.Bytes()
+}
+
+func TestCompare(t *testing.T) {
+	for _, tc := range []struct {
+		name, file      string
+		ref, got, noise []byte
+		verdict         Verdict
+		why             string
+		withoutNoise    Verdict
+	}{
+		{"equal", "r.json", []byte(`{"text":"hi","p":0.5}`), []byte(`{"text":"hi","p":0.5}`), []byte(`{"text":"hi","p":0.6}`), Same, "", Same},
+		{"spacing and key order are not the answer", "r.json", []byte(`{"a":1,"p":0.5}`), []byte("{\"p\": 0.5,\n\"a\": 1}"), []byte(`{"a":1,"p":0.5}`), Same, "", Same},
+		{"within its own movement", "r.json", []byte(`{"p":[0.5000,0.2000]}`), []byte(`{"p":[0.5002,0.2001]}`), []byte(`{"p":[0.5001,0.2002]}`), Same, "", NeedsNoise},
+		{"past its own movement", "r.json", []byte(`{"p":[0.5000,0.2000]}`), []byte(`{"p":[0.5100,0.2001]}`), []byte(`{"p":[0.5101,0.2001]}`), Differs, "p is off", NeedsNoise},
+		// A small value is judged by its own field, not hidden by a large one.
+		{"small field beside a large one", "r.json", []byte(`{"big":[90000.5],"small":[0.01]}`), []byte(`{"big":[90000.5],"small":[0.02]}`), []byte(`{"big":[90001.5],"small":[0.02]}`), Differs, "small is off", NeedsNoise},
+		{"small number listed beside a large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.5,0.011]}`), []byte(`{"p":[1000.6,0.011]}`), Differs, "near 1e-2", NeedsNoise},
+		{"small number far past its own movement", "r.json", []byte(`{"p":[0.9123,0.0100]}`), []byte(`{"p":[0.9123,0.0130]}`), []byte(`{"p":[0.9134,0.01306]}`), Differs, "near 1e-2", NeedsNoise},
+		{"small number that moves with the large one", "r.json", []byte(`{"p":[1000.5,0.01]}`), []byte(`{"p":[1000.6,0.010001]}`), []byte(`{"p":[1000.7,0.010002]}`), Same, "", NeedsNoise},
+		{"another word", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"for"}`), Differs, "words", NeedsNoise},
+		{"a choice that noise flips too", "r.json", []byte(`{"text":"four"}`), []byte(`{"text":"for"}`), []byte(`{"text":"fore"}`), Unproven, "rounding noise alone", NeedsNoise},
+		{"another whole number", "r.json", []byte(`{"id":7}`), []byte(`{"id":8}`), []byte(`{"id":8}`), Differs, "words", NeedsNoise},
+		{"chaos proves nothing", "r.npy", npy(1, 2, 3, 4), npy(1, 2, 3, 5), npy(4, 3, 2, 1), Unproven, "from rounding noise alone", NeedsNoise},
+		{"numpy", "r.npy", npy(1, 2, 3, 4), npy(1, 2, 3, 4.0001), npy(1, 2, 3, 4.0002), Same, "", NeedsNoise},
+		{"a value turned into nothing", "r.npy", npy(1, 2, 3, 4), npy(1, 2, 3, float32(nan())), npy(1, 2, 3, 4), Unproven, "from rounding noise alone", NeedsNoise},
+		{"text table", "r.csv", []byte("a,b\nx1,0.25\n"), []byte("a,b\nx1,0.75\n"), []byte("a,b\nx1,0.75\n"), Differs, "off", NeedsNoise},
+		{"small numbers in a log beside a large one", "r.txt", []byte("loss: 0.30\naccuracy: 98.52\n"), []byte("loss: 0.31\naccuracy: 98.52\n"), []byte("loss: 0.3101\naccuracy: 98.61\n"), Differs, "loss: is off", NeedsNoise},
+		{"picture", "r.png", gray(200, 90), gray(200, 91), gray(200, 92), Same, "", NeedsNoise},
+		{"another picture", "r.png", gray(200, 90), gray(200, 99), gray(200, 100), Differs, "the image is off", NeedsNoise},
+		// An area moves with the shape it measures; an id does not.
+		{"a count beside its mask", "r.csv", []byte("id,area\n1,76034\n2,4332\n"), []byte("id,area\n1,76033\n2,4333\n"), []byte("id,area\n1,76035\n2,4333\n"), Same, "", NeedsNoise},
+		{"another id in a table", "r.csv", []byte("id,area\n1,76034\n"), []byte("id,area\n3,76034\n"), []byte("id,area\n3,76035\n"), Differs, "column 1 (id) is off", NeedsNoise},
+		{"unknown bytes", "r.bin", []byte{0, 1}, []byte{0, 2}, []byte{0, 2}, Unproven, "not a kind of file", Unproven},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, why, err := Compare(files(tc.file, tc.ref), files(tc.file, tc.got), slices.Repeat([]Files{files(tc.file, tc.noise)}, NoiseRuns)...)
+			if err != nil || got != tc.verdict || !strings.Contains(why, tc.why) {
+				t.Errorf("Compare = %v, %q, %v; want %v, %q", got, why, err, tc.verdict, tc.why)
+			}
+			if got, why, err := Compare(files(tc.file, tc.ref), files(tc.file, tc.got)); err != nil || got != tc.withoutNoise {
+				t.Errorf("Compare without noise = %v, %q, %v; want %v", got, why, err, tc.withoutNoise)
+			}
+		})
+	}
+	if v, _, _ := Compare(nil, files("a", nil)); v != Unproven {
+		t.Errorf("no reference = %v", v)
+	}
+	if v, why, _ := Compare(files("a", nil), files("b", nil)); v != Differs || !strings.Contains(why, "a is missing, b is extra") {
+		t.Errorf("other files = %v, %q", v, why)
+	}
+}
+
+// One noise run can move a single number by next to nothing, which says little
+// of a right answer. More are asked for until together they settle it.
+func TestCompareAsksForMoreNoise(t *testing.T) {
+	number := func(v float64) Files { return files("r.json", fmt.Appendf(nil, `{"loss":%v}`, v)) }
+	noise := []Files{number(0.50101), number(0.5004), number(0.5021), number(0.5002), number(0.5017)}
+	for name, tc := range map[string]struct {
+		got  float64
+		runs int
+		want Verdict
+	}{
+		"right, once three runs moved it enough": {0.501, 3, Same},
+		"right, before that":                     {0.501, 2, NeedsNoise},
+		"wrong, while noise could still show it": {0.509, 4, NeedsNoise},
+		"wrong, whatever noise did":              {0.509, 5, Differs},
+		"wrong by more than any noise explains":  {0.52, 1, Differs},
+	} {
+		// The noise is around the answer it was run beside.
+		runs := []Files{}
+		for i := range tc.runs {
+			b, _, _ := read(noise[i]["r.json"])
+			c, _ := parseJSON(b)
+			runs = append(runs, number(c.values["loss"][0]-0.501+tc.got))
+		}
+		if got, why, err := Compare(number(0.5), number(tc.got), runs...); err != nil || got != tc.want {
+			t.Errorf("%s = %v, %q, %v; want %v", name, got, why, err, tc.want)
+		}
+	}
+}
+
+// Which noise run came first must not decide: one that moves the answer by far
+// too much is judged with the others.
+func TestCompareIgnoresTheOrderOfNoise(t *testing.T) {
+	number := func(v float64) Files { return files("r.json", fmt.Appendf(nil, `{"loss":%v}`, v)) }
+	noise := []Files{number(0.5085), number(0.5003), number(0.5002), number(0.5001)}
+	for i := range noise {
+		runs := append(slices.Clone(noise[i:]), noise[:i]...)
+		if got, why, err := Compare(number(0.5), number(0.5004), runs...); err != nil || got != Same {
+			t.Errorf("starting with run %d = %v, %q, %v", i, got, why, err)
+		}
+		if got, _, _ := Compare(number(0.5), number(0.5004), runs[:1]...); got != NeedsNoise {
+			t.Errorf("after run %d alone = %v", i, got)
+		}
+	}
+}
+
+// Noise flips a few pixels somewhere in a set of masks, rarely in the same
+// one twice. The whole set says how many are too many.
+func TestCompareMasks(t *testing.T) {
+	set := func(flips ...int) Files {
+		out := Files{}
+		for i, n := range flips {
+			v := make([]uint8, 10000)
+			for k := range v[:5000] {
+				v[k] = 255
+			}
+			for k := range n {
+				v[k] = 0
+			}
+			name := "masks/" + string(rune('0'+i)) + ".png"
+			b := gray(v...)
+			out[name] = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(b)), nil }
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		got, noise Files
+		want       Verdict
+	}{
+		"flips elsewhere":    {set(0, 2, 0, 1), set(1, 2, 0, 0), Same},
+		"noise flips none":   {set(0, 1, 0, 0), set(0, 1, 0, 0), Differs},
+		"one wrong mask":     {set(0, 0, 0, 40), set(9, 9, 9, 40), Differs},
+		"wrong all over":     {set(9, 9, 9, 9), set(9, 9, 9, 11), Differs},
+		"noise ruins a mask": {set(0, 0, 0, 1), set(0, 0, 3000, 1), Unproven},
+	} {
+		if got, why, err := Compare(set(0, 0, 0, 0), tc.got, slices.Repeat([]Files{tc.noise}, NoiseRuns)...); err != nil || got != tc.want {
+			t.Errorf("%s = %v, %q, %v; want %v", name, got, why, err, tc.want)
+		}
+	}
+	if got, _, _ := Compare(set(0, 0), set(0, 1)); got != NeedsNoise {
+		t.Errorf("without noise = %v", got)
+	}
+}
+
+// Outputs that would match whatever the GPU did show nothing.
+func TestTooLittle(t *testing.T) {
+	for name, tc := range map[string]struct {
+		file string
+		body []byte
+		want bool
+	}{
+		"empty":             {"r.txt", nil, true},
+		"done":              {"r.json", []byte(`{"done":true,"status":"ok","path":"out/results/long/name/of/a/file.wav"}`), true},
+		"a round number":    {"r.json", []byte(`{"version":1.0,"steps":1000}`), true},
+		"zeros":             {"r.npy", npy(0, 0, 0, 0), true},
+		"a blank picture":   {"r.png", gray(make([]uint8, 100)...), true},
+		"headings alone":    {"r.csv", []byte("utterance,word_error_rate,character_error_rate,seconds\n"), true},
+		"a measured number": {"r.json", []byte(`{"loss":0.48213}`), false},
+		"an array":          {"r.npy", npy(1, 2, 3, 4), false},
+		"a sentence":        {"r.json", []byte(`{"text":"the quick brown fox jumps over the lazy dog"}`), false},
+		"a picture":         {"r.png", gray(append(make([]uint8, 50), 9, 40, 80, 120, 7, 8, 1, 2, 3, 4, 5, 6, 77, 78)...), false},
+	} {
+		if got, err := TooLittle(files(tc.file, tc.body)); err != nil || got != tc.want {
+			t.Errorf("%s: too little = %v, %v", name, got, err)
+		}
+	}
+}
+
+func nan() float64 { var z float64; return z / z }
+
+func TestInstallAndReport(t *testing.T) {
+	dir := t.TempDir()
+	env, err := Install(dir, "xpu", Noise, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env["ANYGPU"] != "check" || env["ANYGPU_JITTER"] != "1" || env["ANYGPU_FROM"] != "xpu" {
+		t.Errorf("env = %v", env)
+	}
+	if other, err := Install(t.TempDir(), "xpu", Noise, "two"); err != nil || other["ANYGPU_NOISE_SEED"] == env["ANYGPU_NOISE_SEED"] {
+		t.Errorf("two noise runs have the same noise: %v, %v", other, err)
+	}
+	if _, err := os.Stat(filepath.Join(env["PYTHONPATH"], "sitecustomize.py")); err != nil {
+		t.Error(err)
+	}
+	if r, err := ReadReport(dir); err != nil || r.Loaded {
+		t.Errorf("a program that never loaded the layer = %+v, %v", r, err)
+	}
+	for name, body := range map[string]string{
+		"1.json": `{"refused":["compiled NVIDIA kernels"],"checked":3,"random_ops":1,"mismatch":[{"op":"aten.x","what":"error 1"}]}`,
+		"2.json": `{"refused":["compiled NVIDIA kernels"],"checked":2,"mismatch":[]}`,
+	} {
+		if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := ReadReport(dir)
+	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 {
+		t.Errorf("report = %+v, %v", r, err)
+	}
+}
+
+// A program may set its own PYTHONPATH or start children with a fresh
+// environment. The layer must still load in them, or they would not see the
+// GPU the program was written for.
+func TestLayerReachesChildren(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	env, err := Install(t.TempDir(), "xpu", Check, "one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := `import os, sys; print("sitecustomize" in sys.modules and hasattr(sys.modules["sitecustomize"], "_Hook"), os.environ.get("ANYGPU_FROM"), os.environ["PYTHONPATH"].endswith("/own"))`
+	c := exec.Command(python, "-c", `import os, subprocess, sys
+os.environ["PYTHONPATH"] = "/own"
+for env in (None, {"PYTHONPATH": "/own"}, dict(os.environ)):
+    subprocess.run([sys.executable, "-c", sys.argv[1]], env=env, check=True)`, child)
+	c.Env = os.Environ()
+	for k, v := range env {
+		c.Env = append(c.Env, k+"="+v)
+	}
+	out, err := c.CombinedOutput()
+	if want := strings.Repeat("True xpu True\n", 3); err != nil || string(out) != want {
+		t.Errorf("children = %q, %v; want %q", out, err, want)
+	}
+}

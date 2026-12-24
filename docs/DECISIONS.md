@@ -58,7 +58,7 @@ approve individual workloads for production or change shared model defaults.
 
 - Owner-fixable launch refusals end the job as failed with the cause and the action to take. Waits for memory, capacity, inventory and rank keep their existing behavior. (MY-75)
 - Check every independent prerequisite available at submission and recheck mutable prerequisites before launch. Return all known submission errors together before queuing. On any terminal failure, send one completion to the submitting agent's registered receiver with the known errors and what to fix. A move, retry or hold that keeps the job alive sends no completion. (MY-75)
-- An agent learns that its work is over in the most token-efficient way: one signal when the entire job finishes, fails, or fails because it stalled. Waiting in the queue is not a stall. No wake per job or per event by default. Detect stalls without hardcoded limits. The method is open ([#1504](https://github.com/1kuna/mycelium/issues/1504)). (MY-75, 2026-12-22)
+- An agent learns that its work is over in the most token-efficient way: one signal when the entire job finishes, fails, or fails because it stalled. Waiting in the queue is not a stall. No wake per job or per event by default. Detect stalls without hardcoded limits. Method, the implementer's reading rather than Zach's ruling: silence is compared with earlier finished runs of the same job, and a stalled job is reported but keeps running ([#1504](https://github.com/1kuna/mycelium/issues/1504)). (MY-75, 2026-12-22)
 
 <details><summary>Sources</summary>
 
@@ -77,7 +77,7 @@ approve individual workloads for production or change shared model defaults.
 - An agent throws a job in the queue with at most light preconfiguration; Mycelium puts it on the machine that makes the most sense and runs it. No heavy user preconfiguration. (MY-01)
 - Mycelium creates no work of its own. It is a queue that keeps submitted work running; agents choose priorities, and results go back to the submitting agent. The goal is a fully loaded queue running jobs on the machines effectively 24/7. (MY-52)
 - Progress is measured by three numbers: idle hours while runnable work waited (about zero); jobs that name a machine without a real software reason (zero); and the share of the non-production week the GPUs are busy (rising). (MY-52)
-- A queue that places whole jobs and pieces is the right shape, with no external scheduler. More machines speed up divisible work, not one indivisible job. Mycelium does not translate software from one accelerator to another.
+- A queue that places whole jobs and pieces is the right shape, with no external scheduler. More machines speed up divisible work, not one indivisible job.
 - Public docs and the public repository describe generic machines and job kinds. Deployment-specific production windows, host roles and project holds live in the local queue's policy or database, never hardcoded here. (MY-01, MY-29)
 - Installation and normal operation need no Docker. (MY-13)
 - Keep the web status page and npm environments.
@@ -117,7 +117,7 @@ approve individual workloads for production or change shared model defaults.
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a><a id="my-84"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
@@ -129,8 +129,9 @@ approve individual workloads for production or change shared model defaults.
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
 - Interactive is a job class for live serving and local models for agents. (MY-76)
-- Each job carries its own priority level, set by the submitter and ranked the same across every project: urgent work starts as soon as possible, and low work keeps idle machines busy only while nothing more important waits, yielding at once and resuming later. Machines should almost never sit idle. (MY-78)
-- Follow the [architecture reset](architecture-reset.md). Remove unnecessary mechanisms and use existing libraries wherever they cover the required behavior. (MY-79)
+- Each job carries its own priority level, set by the submitter and ranked the same across every project: urgent work starts as soon as possible, and low work keeps idle machines busy only while nothing more important waits. It makes way for that and resumes later, within MY-84. Machines should almost never sit idle. (MY-78)
+- A low-priority job is stopped only to make room for more important work, never at random, and a stop keeps its progress wherever that can be kept. (MY-84) Orchestrator's reading, not the maintainer's words: it makes way at once whenever its progress can be kept, because it has saved or because it can be put away whole, also before its first save. Only one that would have to start over is weighed: it keeps its place while stopping it throws away more time than the waiting job gains. Production and urgent work never wait for either to finish, and a job that only borrows room another one is waiting for always gives it back at once.
+- Follow the [architecture reset](https://github.com/1kuna/mycelium/blob/2b240b2b5318b2ae95638d88efbb8ef84fab8db8/docs/architecture-reset.md). Remove unnecessary mechanisms and use existing libraries wherever they cover the required behavior. (MY-79)
 - The fleet's standard local agent model is Qwen4-35B-A3B with DFlash 2 and 256K context, served in interactive mode as a shared service to every authorized client, never specific to one project. It is the only served model; there is no second model to test. ([2026-12-13](#local-models-2026-12-13))
 - Mycelium runs the models we want in the most optimized way for any request, on any machine they fit on. A client asks for a model and a context length. Mycelium picks the fastest qualified recipe and host from measured performance, memory fit, concurrency, queue time and correctness. New backends join only through qualification. No per-project special cases and no silent model swaps (#3249). ([2026-12-13](#local-models-2026-12-13))
 - Mycelium tunes regularly used models by itself in otherwise idle time, on every machine each can run on, and sets the faster settings automatically. A model one job needed once is never tuned. This replaces operator approval for these settings. Implementer's reading: answers must stay correct, a win must repeat, and one step undoes it (#3701). ([2026-12-22](#self-tuning-2026-12-22))
@@ -165,6 +166,8 @@ approve individual workloads for production or change shared model defaults.
 
 - MY-76, direct from Zach, 2026-12-09: “yes add an interactive tier because that could work for spinning up local models for agents”.
 - MY-78, 2026-12-15, relayed by a consumer project's orchestrator: “allow jobs to have priority levels lol. thats like the point. i want some things to run immediately but queue up things that i may want to run when the machines are quiet and nothing important is waiting. because i'd always have the machines running no matter what pretty much.”
+- MY-84, 2026-12-24, relayed by the Mycelium orchestrator, asked whether a low-priority job that would have to start over may keep its place while stopping it costs more than the waiting job gains: “the low priority one i don’t understand. yes? idk why we’d randomly cancel it.”
+- MY-84, 2026-12-24, on that answer: “Going back to the low priority thing, I thought we saved work at every step, and that was how it would continue on other machines. So if we cancel a low priority job or a stop a low priority job for more important work, wouldn't it save no matter what, since the transfer function would have to do the same thing?”
 - MY-79, 2026-12-15: “can you follow the astra plan with some workers to make the changes and refactor so we stop adding to bullshit that just breaks everything? if it's wired badly then make it not wired badly lol”
 - MY-79, 2026-12-17: “your objective is to resolve all the design issues, to get mycelium to reflect my vision, and to simplify the codebase significantly. right now everything is terribly overengineered and we keep fixing bugs that only come up because of our bad design.”
 - MY-79, 2026-12-17: “yeah lets get rid of all this unnecessary bullshit and use existing libraries wherever we can”
@@ -184,11 +187,11 @@ approve individual workloads for production or change shared model defaults.
 - Fleet machines keep about 40 GiB of disk free, every fleet machine, not only the agents' workstation. (MY-58)
 - Proactively reclaim idle worker cache to leave headroom above the admission floor. Keep live, queued and production references. (MY-58)
 - An attempt that grows past its expected peak while the host is inside its memory reserve may be stopped at once, in any tier. Production attempts are the kernel's preferred out-of-memory victims ahead of host programs. (MY-59)
-- Memory admission follows the memory v2 design ([design-memory-v2.md](design-memory-v2.md)). (MY-60)
+- Memory admission follows the memory v2 design ([approved text](https://github.com/1kuna/mycelium/blob/2b240b2b5318b2ae95638d88efbb8ef84fab8db8/docs/design-memory-v2.md); [current behaviour](v7/memory-model.md)). (MY-60)
 - CPU work is charged the cores it actually uses, learned from its runs. (MY-61)
 - The agents' workstation accepts test jobs within a small allowance. (MY-62)
 - Mycelium uses the memory a machine actually has free, as any app would, with no fixed per-machine ceiling. The agents' workstation slice (MY-45, MY-62) and the CUDA node's 4 GB reserve (MY-48) stay. (MY-63)
-- Machines join and leave seamlessly per the [seamless-membership design](design-seamless-membership.md). When the owner returns, a lent machine's jobs freeze; those that can save move and continue elsewhere, the rest stay frozen. A plugged-in lending machine stays awake. Mycelium gets a menu-bar icon. (MY-65)
+- Machines join and leave seamlessly per the [seamless-membership design](https://github.com/1kuna/mycelium/blob/2b240b2b5318b2ae95638d88efbb8ef84fab8db8/docs/design-seamless-membership.md). When the owner returns, a lent machine's jobs freeze; those that can save move and continue elsewhere, the rest stay frozen. A plugged-in lending machine stays awake. Mycelium gets a menu-bar icon. (MY-65)
 - Served models get no reasoning budget or thinking cap. Generation length is bounded only by the caller's harness context limits and compaction.
 - Collapse duplicate paths to the one the [approved cut list](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/single-path.md) names: one status reason and renderer; the measured-memory rule only (declared sizes and `job resize` go); remove production leases, the `/v1` model endpoint and catalog, NAS output delivery and scoped credentials; one `inputs` map (shared inputs and model snapshots fold in); adapter entries with variants for extensions; accepted backends plus one reasoned pin; `leave` plus one off-limits switch; `local_files` checkpoints; `myce result` with 3-day retention; reservations as a job asking for its machine alone; one pause/resume. (MY-69)
 
@@ -218,7 +221,7 @@ approve individual workloads for production or change shared model defaults.
 - The CUDA node keeps a 4 GB owner memory reserve. (MY-48)
 - The owner's personal machines, including the RTX 4090 Windows desktop, lend compute only while the owner switches them on. They're off by default, with a simple on/off app (#2682). On lends fully: the owner's own use doesn't freeze or move the work, and Off is the only thing that takes it away. This replaces MY-57's "entirely off limits". (MY-72)
 - Mycelium uses the queue host's GPUs while the production editor service runs there. That service uses only the host's CPU, so the fix is keeping Mycelium's disk I/O from starving it, not keeping Mycelium off. (MY-50, 2026-12-13)
-- Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Implementation contract](design-queue-consensus.md). (MY-40)
+- Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Design](design-queue-failover.md). (MY-40)
 - The split queue's first members are the large unified-memory node and a dedicated small Mac, not the agents' host, whose disk is nearly always full. The goal is spreading load across every machine instead of piling it on one. (MY-40, 2026-12-13)
 - Contention between the queue and jobs on one machine is fixed by spreading the queue across machines, never by adding hardware such as a dedicated queue disk. (MY-40, 2026-12-13)
 
@@ -263,6 +266,32 @@ approve individual workloads for production or change shared model defaults.
 ### r6.77 cutover finalization
 
 - 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
+
+### Reliability first
+<a id="my-80"></a><a id="my-82"></a><a id="my-83"></a><a id="my-85"></a>
+
+- Making Mycelium dependable is the top priority. Dependable means stable, and also that every machine able to do waiting work is filled with it. (MY-80)
+- Mycelium decides what runs where, so agents never spend tokens working it out. It should run for anyone, on any mix of computers. (MY-80)
+- A small local model that helps with decisions is an idea to research, as an option for fleets that can host one. (MY-80)
+- The Windows app waits until Mycelium is popular. (MY-80)
+- Experimental work is proven before it merges, and the repository is kept clean and organized as the public project it is. (MY-80)
+- A project can run its uncommitted changes. (MY-80)
+- Tests may run on GitHub-hosted runners while those are free for public repositories. (MY-81)
+- Mycelium is released under the MIT License. (MY-82)
+- Work isn’t tied to the computer it runs on, and no computer repeats finished work. Both are carried through until they fully work ([#3969](https://github.com/1kuna/mycelium/issues/3969), [#3970](https://github.com/1kuna/mycelium/issues/3970)). (MY-83)
+- Features that have been added are turned on, so that they get tested in use. (MY-85) Orchestrator's reading, not the maintainer's words: this covers moving running jobs, copies of running jobs, Linux guests, and GPU jobs rebuilt for another maker's GPU. Each goes on once its known faults are fixed. For guests and copies that is [#4047](https://github.com/1kuna/mycelium/pull/4047), and for rebuilt GPU jobs the correction for 16-bit numbers.
+- Orchestrator's reading, not the maintainer's words: new features wait unless they remove a cause of failure. The proof is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
+
+<details><summary>Sources</summary>
+
+- MY-80, 2026-12-22: “primarily just getting it like actually functional because we've been kind of churning on it for a couple months and it's just not that good. not that reliable. And that's the main thing I'm concerned with”; “the way we test experimental stuff, it gets proven in a way before it's merged. And like, we start treating this as a public repo as the public repo that it is. So like making things cleaner, making them more organized”; “mycelium should be able to run everything”, on uncommitted changes.
+- MY-80, later the same day: “what I mean by reliability is, yes, the stability, but also like actually filling up machines that are capable of doing the work”; “the purpose is to not have agents talking to each other and wasting tokens figuring out what should go where, just make a piece of software that's intelligent enough to figure it out”; on a local decision model, “maybe it could be … a toggleable option … It's just ideas that I had. You can do the research and figure it out”; “I don't really care about the Windows thing right now”.
+- MY-81, direct from Zach, 2026-12-22, withdrawing a request made the same evening to move every test off GitHub-hosted runners because of their cost: “oh if they don’t charge for public repos then it’s fine to keep them on github my bad”
+- MY-82, 2026-12-23: “go with MIT for the license”.
+- MY-83, 2026-12-23, on the orchestrator’s proposal: “save it so you can make sure we work on that till it’s done and fully functioning”; “yes i’d like you to work on it”.
+- MY-85, 2026-12-24, relayed by the Mycelium orchestrator: “you can enable the features that you added because we need to test them somehow.”
+
+</details>
 
 ### 7. One runtime; fix forward
 <a id="my-03"></a><a id="my-42"></a>

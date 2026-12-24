@@ -4,20 +4,17 @@ import { execFileSync } from "node:child_process";
 const rules = [
   ["job ownership and concurrency", [
     /^v7\/(?:core|dev|plan|runtime|worker|wsl)\//,
-    /^internal\/myce\/(?:cancellation|engine|memory_.*(?:queue|stop)|preempt|priority_preemption|queue|schedule|shared_queue|worker)/,
   ]],
   ["customer work and recovery", [
     /^v7\/(?:files|store|localfs)\//,
     /^v7\/(?:env\/(?:env|retention)|contract\/paths)\.go$/,
     /^v7\/(?:api\/(?:deliver|destinations)|client\/files|install\/personal[^/]*)\./,
     /^clients\/python\/src\/mycelium\/checkpoint\./,
-    /^internal\/myce\/(?:checkpoint|deliver|file_|history_retention|jobfiles|log_retention|scratch_retention|storage|recovery|shared_input_recovery)/,
   ]],
   ["security and host control", [
     /^v7\/(?:confine|winaccount)\//,
     /^v7\/(?:api\/(?:handler|routes|machines)|cli\/admin|install\/(?:install|join|macos_identity|release))\./,
     /^v7\/cmd\/(?:reexec|platform|qualify)_/,
-    /^internal\/(?:cli\/(?:install|cancel)|myce\/(?:client_authority|fleet_install|install|local_secrets|machine_install|onboarding_storage|privacy|uninstall))/,
     /^(?:deploy\/|scripts\/v7-deploy\.py$|\.github\/CODEOWNERS$)/,
   ]],
 ];

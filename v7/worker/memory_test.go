@@ -2,12 +2,13 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 const memoryGiB = 1 << 30
@@ -39,16 +40,16 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 	check := func(s contract.Sample, room uint64) {
 		t.Helper()
 		p := s.Pools[0]
-		if p.ReserveBytes != reserve || p.OwnersPeakBytes != 0 || p.Ceiling() != capacity-reserve {
+		if p.ReserveBytes != reserve || p.Ceiling() != capacity-reserve {
 			t.Fatalf("load changed the RAM reserve or ceiling: %+v", p)
 		}
-		m := contract.MachineView{ID: "node", Lending: true, Fresh: true, Sample: s, Inventory: contract.Inventory{
+		m := contract.MachineView{ID: "node", Session: "s", Lending: true, Fresh: true, Sample: s, Inventory: contract.Inventory{
 			LogicalCPUs: 8, RAMBytes: capacity, Kind: contract.MachineKind{Platforms: []string{"cpu"}, MemoryLayout: "unified"}},
 			Running: []contract.RunningAttempt{{Ref: ref1, Cores: 2, Expected: map[string]uint64{"ram": expected}}}}
 		for _, n := range []uint64{room, room + 1} {
 			other := contract.JobView{ID: "other", Ready: true, State: contract.StateQueued, Class: "experiment",
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: n}}}
-			result := plan.New().Plan(contract.Snapshot{Now: h.clock.Now(), Machines: []contract.MachineView{m}, Jobs: []contract.JobView{other}})
+			result := pour.New().Plan(contract.Snapshot{Now: h.clock.Now(), Machines: []contract.MachineView{m}, Jobs: []contract.JobView{other}})
 			if len(result.Stops) > 0 || (len(result.Starts) > 0) != (n == room) {
 				t.Fatalf("at %d bytes of room, n=%d starts=%v stops=%v", room, n, result.Starts, result.Stops)
 			}
@@ -114,6 +115,9 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			h := newHarness(t)
 			const expected, reserve = 84 * memoryGiB, 4 * memoryGiB
 			over := uint64(8439 * memoryGiB / 100)
+			h.prober.set(func(s *contract.Sample) {
+				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * memoryGiB, FreeBytes: 117 * memoryGiB, ReserveBytes: reserve}}
+			})
 			inside := contract.AttemptRef{Job: "inside", Attempt: 1}
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{
 				start(ref1, func(l *contract.Launch) {
@@ -194,6 +198,48 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 	}
 }
 
+type failedMemory struct{ contract.Prober }
+
+func (failedMemory) Memory(context.Context, []contract.Process) (contract.Sample, error) {
+	return contract.Sample{}, errors.New("no reading")
+}
+
+// One core fills several GiB between two readings a period apart, and then the
+// kernel picks who goes.
+func TestMemoryReadSoonerWhileRAMGoesFast(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	for _, c := range []struct {
+		free uint64 // GiB, a period after the last
+		want time.Duration
+	}{
+		{40, contract.MemoryPeriod},
+		{36, contract.MemoryPeriod}, // enough for nine more such readings
+		{12, contract.MemoryPeriod / 4},
+		{12, contract.MemoryPeriod},
+		{20, contract.MemoryPeriod},
+	} {
+		h.clock.Advance(contract.MemoryPeriod)
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: c.free * memoryGiB}}
+		})
+		h.w.observe(h.ctx, false)
+		if wait, watching := h.w.nextMemory(); !watching || wait != c.want {
+			t.Fatalf("%d GiB free: next reading in %s, want %s (watching %t)", c.free, wait, c.want, watching)
+		}
+	}
+	h.w.mu.Lock()
+	h.w.memoryWait = 0
+	h.w.mu.Unlock()
+	h.w.cfg.Prober = failedMemory{h.prober}
+	h.w.observe(h.ctx, false)
+	if wait, _ := h.w.nextMemory(); wait != contract.MemoryPeriod {
+		t.Fatalf("after a failed reading the next comes in %s", wait)
+	}
+}
+
 func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h := newHarness(t)
 	h.runner.waiting = true
@@ -216,43 +262,4 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
 	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
-}
-
-func TestOwnersPeakUsesOnlyConsecutiveIdleReadings(t *testing.T) {
-	h := newHarness(t)
-	sample := func(used uint64) uint64 {
-		h.prober.set(func(s *contract.Sample) {
-			s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: 64*memoryGiB - used}}
-		})
-		h.clock.Advance(time.Second)
-		h.cycle()
-		return h.api.last().Sample.Pools[0].OwnersPeakBytes
-	}
-	sample(memoryGiB)
-	// An ordinary host still samples owner memory while prewarming.
-	ctx, cancel := context.WithCancelCause(h.ctx)
-	defer cancel(nil)
-	h.w.preparation = &preparation{key: "env", ctx: ctx, cancel: cancel, started: h.clock.Now()}
-	sample(6 * memoryGiB)
-	if p := sample(6 * memoryGiB); p != 6*memoryGiB {
-		t.Fatalf("owners' peak %d; want 6 GiB", p)
-	}
-	h.w.preparation = nil
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	sample(40 * memoryGiB)
-	h.runner.proc(0).exit(contract.Exit{})
-	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
-	h.until(h.gone(ref1), false)
-	// RAM still reports the ended tree; the next idle reading drops it.
-	sample(40 * memoryGiB)
-	if p := sample(2 * memoryGiB); p != 6*memoryGiB {
-		t.Fatalf("attempt memory changed the owners' peak to %d", p)
-	}
-	h.clock.Advance(24 * time.Hour)
-	if p := sample(2 * memoryGiB); p != 2*memoryGiB {
-		t.Fatalf("expired owners' peak %d; want 2 GiB", p)
-	}
 }

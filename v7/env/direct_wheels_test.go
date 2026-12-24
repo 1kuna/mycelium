@@ -1,13 +1,11 @@
 package env
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,9 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 type wheelTransport func(*http.Request) (*http.Response, error)
@@ -80,7 +79,7 @@ func TestDirectWheelCache(t *testing.T) {
 			clock := contract.NewFakeClock(time.Unix(1_000_000, 0))
 			c := newCacheWithClock(t.TempDir(), nil, nil, clock).public
 			scratch := t.TempDir()
-			f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+			f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, nil)
 			if errors.Is(err, contract.ErrPublicEnvironment) != tc.permanent || (err == nil) != tc.success {
 				t.Fatalf("download: %v", err)
 			}
@@ -92,7 +91,7 @@ func TestDirectWheelCache(t *testing.T) {
 			} else {
 				f.Close()
 				clock.Advance(time.Hour)
-				f, err = c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+				f, err = c.openDirectWheel(t.Context(), wheel, scratch, true, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -145,7 +144,7 @@ func TestDirectWheelRedirectsContinueUntilDownloadOrCycle(t *testing.T) {
 				t.Fatal(err)
 			}
 			cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
-			f, err := cache.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+			f, err := cache.openDirectWheel(t.Context(), wheel, t.TempDir(), true, nil)
 			if cycle {
 				if !errors.Is(err, contract.ErrPublicEnvironmentBuild) || !strings.Contains(err.Error(), "earlier URL") ||
 					strings.Contains(err.Error(), "sig=private") || calls != 13 {
@@ -296,7 +295,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", 0, plan)
+	_, broker, err := cache.public.serveWheels(ctx, t.TempDir(), strings.Repeat("a", 64), "", nil, plan, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,60 +333,5 @@ archive = {url = %q, hashes = {sha256 = %q}}
 	<-done
 	if ctx.Err() != nil {
 		t.Fatal("broker waited for the caller's deadline")
-	}
-}
-
-func TestWheelBrokerServesDelayedRequest(t *testing.T) {
-	const filename = "fixture-1.0-py3-none-any.whl"
-	const payload = "verified wheel fixture"
-	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(payload)))
-	plan, err := parseWheelPlan(fmt.Appendf(nil, `
-lock-version = "1.0"
-created-by = "uv"
-[[packages]]
-name = "fixture"
-version = "1.0"
-archive = {url = "https://files.pythonhosted.org/%s", hashes = {sha256 = %q}}
-`, filename, digest), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	original := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = original })
-	http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
-		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
-	})
-	cache := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{})
-	_, broker, err := cache.public.serveWheels(t.Context(), t.TempDir(), "", "", 0, plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer broker.release()
-	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", broker.listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(12 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	for path := range broker.wheels {
-		if _, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: fixture\r\n", path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Finish the header after the retired five-second allowance.
-	time.Sleep(6 * time.Second)
-	if _, err := io.WriteString(conn, "\r\n"); err != nil {
-		t.Fatal(err)
-	}
-	res, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	body, err := io.ReadAll(res.Body)
-	if err != nil || res.StatusCode != http.StatusOK || string(body) != payload {
-		t.Fatalf("delayed wheel response: status %d, body %q, error %v", res.StatusCode, body, err)
 	}
 }

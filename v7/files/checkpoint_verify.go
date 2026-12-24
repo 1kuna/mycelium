@@ -1,6 +1,7 @@
 package files
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,17 +21,12 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 	if !validRef(ref) {
 		return false, ErrIntegrity
 	}
-	if s.expired != nil {
-		if gone, err := s.expired(ctx, ref.SHA256); gone || err != nil {
-			return false, err
-		}
-	}
 	f, _, gone, err := s.openLocal(ref.SHA256, -1)
 	if gone || err != nil {
 		return false, err
 	}
 	if f != nil {
-		_, err = verifyBlobFile(ctx, f, ref, nil, nil)
+		_, err = verifyBlobFile(ctx, f, ref, nil, nil, nil)
 		f.Close()
 		if !errors.Is(err, ErrIntegrity) {
 			return err == nil, err
@@ -39,32 +35,35 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 	corrupt := f != nil
 	var coldErr error
 	if s.cold != nil {
-		cold, _, gone, err := s.cold.find(ref.SHA256, ref.SizeBytes)
+		cold, info, gone, err := s.cold.find(ref.SHA256, ref.SizeBytes)
 		if gone {
 			return false, err
 		}
 		coldErr = err
 		if cold != nil {
 			defer cold.Close()
+			source := &failingReader{Reader: cold}
 			if corrupt {
-				coldErr = s.repairCheckpoint(ctx, ref, cold)
+				coldErr = s.repairCheckpoint(ctx, ref, source)
 			} else {
-				_, coldErr = verifyBlobFile(ctx, cold, ref, nil, nil)
+				_, coldErr = verifyBlobFile(ctx, cold, ref, nil, nil, nil)
+				source.err = coldErr
 			}
 			if coldErr == nil {
 				return true, nil
 			}
+			if errors.Is(coldErr, ErrIntegrity) || source.err != nil && ctx.Err() == nil {
+				s.cold.copies.distrust(blobFile(ref), info)
+			}
 			corrupt = corrupt || errors.Is(coldErr, ErrIntegrity)
 		}
 	}
-	if s.peerToken != "" {
-		for _, holder := range s.index.Holders(ref.SHA256, "") {
-			err := s.verifyPeerCheckpoint(ctx, ref, holder.URL, holder.Pin, corrupt)
-			if err == nil {
-				return true, nil
-			}
-			corrupt = corrupt || errors.Is(err, ErrIntegrity)
+	for _, holder := range s.index.Holders(ref.SHA256, "") {
+		err := s.verifyPeerCheckpoint(ctx, ref, holder, corrupt)
+		if err == nil {
+			return true, nil
 		}
+		corrupt = corrupt || errors.Is(err, ErrIntegrity)
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -79,14 +78,29 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 	return false, coldErr
 }
 
-func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, url, pin string, repair bool) error {
-	transport := contract.PinnedTransport(pin)
+// failingReader keeps a read error apart from those of what is done with
+// the bytes.
+type failingReader struct {
+	io.Reader
+	err error
+}
+
+func (r *failingReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		r.err = err
+	}
+	return n, err
+}
+
+func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, holder contract.FileHolder, repair bool) error {
+	transport := contract.PinnedTransport(holder.Pin)
 	defer transport.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+blobsPath+ref.SHA256, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, holder.URL+blobsPath+ref.SHA256, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.peerToken)
+	req.Header.Set("Authorization", "Bearer "+cmp.Or(holder.Key, s.peerToken))
 	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return err
@@ -131,12 +145,5 @@ func (s *Store) repairCheckpoint(ctx context.Context, ref contract.FileRef, sour
 		return err
 	}
 	defer unlock()
-	if s.expired != nil {
-		if gone, err := s.expired(ctx, ref.SHA256); err != nil {
-			return err
-		} else if gone {
-			return unavailable()
-		}
-	}
 	return s.placeLocked(ref, tmp, true)
 }

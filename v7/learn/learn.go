@@ -12,9 +12,11 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -159,6 +161,25 @@ type window struct {
 	Peaks  []uint64 `json:"peaks,omitempty"`  // last horizon clean accepted peaks, oldest first
 	Raised uint64   `json:"raised,omitempty"` // R5: 2 x max(peak, E) after a stop over E or a kernel kill
 	From   uint64   `json:"from,omitempty"`   // max(peak, E) that the raise doubled
+	Runs   uint64   `json:"runs,omitempty"`   // of a kind: jobs that ended well, over all pools (runsOf)
+	Since  uint64   `json:"since,omitempty"`  // of a kind: that count when it was raised
+}
+
+// runsOf names the count of a kind's jobs that ended well which speaks for a
+// variant: one for every way it runs as written, and each rebuilt form's own,
+// since another maker's card says nothing about what a form needs.
+func runsOf(variant string) string {
+	if contract.WrittenKey(variant) {
+		return ""
+	}
+	return variant
+}
+
+// kindNeeds is the most a kind of work has needed lately. A stop for memory
+// shows only that one of the kind needs more, so what it adds halves with
+// each job of the kind that has ended well since (runsOf).
+func (w *window) kindNeeds(runs uint64) uint64 {
+	return max(w.e(), w.Raised>>min(runs-min(runs, w.Since), 63))
 }
 
 func (w *window) e() uint64 {
@@ -192,14 +213,18 @@ type PoolPeaks struct {
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
-	Builds   setupTimes                    `json:"builds,omitempty"`
-	Routes   map[string]*route             `json:"routes,omitempty"`
-	Windows  map[string]*window            `json:"windows,omitempty"`
-	Siblings map[string]*window            `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
-	Firsts   map[string][]uint64           `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
-	Seen     map[string]bool               `json:"seen,omitempty"`     // works already in Firsts
-	Rate     map[string]*ratio             `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
-	Staged   map[contract.WorkKey]*moments `json:"staged,omitempty"`
+	Builds   setupTimes                     `json:"builds,omitempty"`
+	Routes   map[string]*route              `json:"routes,omitempty"`
+	Windows  map[string]*window             `json:"windows,omitempty"`
+	Siblings map[string]*window             `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
+	Kinds    map[string]*window             `json:"kinds,omitempty"`    // program|family|pool -> clean peaks across a kind of work
+	Firsts   map[string][]uint64            `json:"firsts,omitempty"`   // family|pool -> each work's first clean peak (R6 step 5)
+	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
+	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
+	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
+	Forms    map[string]contract.FormResult `json:"forms,omitempty"`    // formKey -> the newest verdict
+	NoGuest  map[string]string              `json:"no_guest,omitempty"` // guestKey -> why a guest couldn't run it
+	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"`  // GPU platform -> device faults alone and shared
 	// Readers outside the estimator: the portability report's clean peaks
 	// and each machine's interruption count (host faults and planned ends).
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
@@ -217,6 +242,9 @@ func (s *State) init() {
 	if s.Siblings == nil {
 		s.Siblings = map[string]*window{}
 	}
+	if s.Kinds == nil {
+		s.Kinds = map[string]*window{}
+	}
 	if s.Firsts == nil {
 		s.Firsts = map[string][]uint64{}
 	}
@@ -228,6 +256,12 @@ func (s *State) init() {
 	}
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
+	}
+	if s.NoGuest == nil {
+		s.NoGuest = map[string]string{}
+	}
+	if s.Forms == nil {
+		s.Forms = map[string]contract.FormResult{}
 	}
 	if s.CleanPeaks == nil {
 		s.CleanPeaks = map[contract.WorkKey]PoolPeaks{}
@@ -243,6 +277,7 @@ func (s *State) Clone() *State {
 	if s != nil {
 		out.Folded = s.Folded
 		out.Builds = maps.Clone(s.Builds)
+		out.Sharing = maps.Clone(s.Sharing)
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
 			c := *r
@@ -265,7 +300,7 @@ func (s *State) Clone() *State {
 			}
 			return o
 		}
-		out.Windows, out.Siblings = cloneWindows(s.Windows), cloneWindows(s.Siblings)
+		out.Windows, out.Siblings, out.Kinds = cloneWindows(s.Windows), cloneWindows(s.Siblings), cloneWindows(s.Kinds)
 		out.Firsts = make(map[string][]uint64, len(s.Firsts))
 		for k, f := range s.Firsts {
 			out.Firsts[k] = slices.Clone(f)
@@ -281,6 +316,8 @@ func (s *State) Clone() *State {
 			m := *m
 			out.Staged[k] = &m
 		}
+		out.Forms = maps.Clone(s.Forms)
+		out.NoGuest = maps.Clone(s.NoGuest)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
 	}
@@ -301,7 +338,7 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 	for _, o := range sorted {
 		s.fold(o)
 		s.Folded++
-		if o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned {
+		if o.Form == nil && (o.Outcome == contract.OutcomeHostFault || o.Outcome == contract.OutcomePlanned) {
 			s.Interruptions[o.Machine]++
 		}
 		if o.Outcome == contract.OutcomeAccepted && o.Work != "" {
@@ -331,20 +368,10 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 // Observations dated after now are not facts yet and are left out. prior
 // is never modified.
 func Build(prior *State, obs []contract.Observation, now time.Time) contract.Estimator {
-	return build(prior, obs, func(o *contract.Observation) bool { return !o.At.After(now) })
-}
-
-// BuildCommitted learns from the observations visible at a committed root.
-// Their timestamps order samples within that root.
-func BuildCommitted(prior *State, obs []contract.Observation) contract.Estimator {
-	return build(prior, obs, nil)
-}
-
-func build(prior *State, obs []contract.Observation, include func(*contract.Observation) bool) contract.Estimator {
 	e := &estimator{State: prior.Clone()}
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
-		if include == nil || include(&obs[i]) {
+		if !obs[i].At.After(now) {
 			sorted = append(sorted, &obs[i])
 		}
 	}
@@ -420,6 +447,13 @@ func platformKey(w contract.WorkKey, variant, layout string) string {
 	return string(w) + "\x00" + variant + "\x00p:" + layout
 }
 
+// formKey names one form of one kind of work, whose identity includes its
+// project. Every machine of the variant's kind shares the verdict, and each
+// version of the translation has its own.
+func formKey(w contract.WorkKey, variant, from, version string) string {
+	return string(w) + "\x00" + variant + "\x00" + from + "\x00" + version
+}
+
 func family(variant, layout string) string { return variant + "/" + layout }
 
 // A mismatch stays closed even if an overlapping attempt succeeds.
@@ -455,13 +489,22 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 }
 
 func (s *State) fold(o *contract.Observation) {
+	if f := o.Form; f != nil {
+		key := formKey(f.Program, o.Variant, f.From, f.Version)
+		s.Forms[key] = s.Forms[key].Then(*f, o.At)
+	}
+	if o.NoGuest != "" {
+		s.NoGuest[guestKey(o.Program, o.Guest)] = o.NoGuest
+	}
 	if o.BuildRecipe != "" {
 		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
 		return
 	}
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
-		return // planned and cancelled ends teach nothing
+		s.foldStopped(o)
+		return // a requested end says nothing about time or success
 	}
+	s.foldSharing(o)
 	layout := o.Platform.MemoryLayout
 	exact, plat := s.route(machineKey(o.Work, o.Variant, o.Machine)), s.route(platformKey(o.Work, o.Variant, layout))
 	accepted := o.Outcome == contract.OutcomeAccepted
@@ -531,32 +574,39 @@ func (s *State) fold(o *contract.Observation) {
 		return // the execution recipe was not recorded and cannot be recovered
 	}
 	fam := family(o.Variant, layout)
-	for pool, pk := range o.Peaks {
-		k := string(o.MemoryWork) + "\x00" + fam + "\x00" + pool
-		w := s.Windows[k]
-		if w == nil {
-			w = &window{}
-			s.Windows[k] = w
+	var kind *window
+	if o.Program != "" {
+		if kind = windowOf(s.Kinds, o.Program, runsOf(o.Variant), ""); accepted {
+			kind.Runs++
 		}
+	}
+	for pool, pk := range o.Peaks {
+		short := !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE) // it was stopped for wanting more
+		if kind != nil {
+			w := windowOf(s.Kinds, o.Program, fam, pool)
+			if accepted && pk.Clean {
+				w.addPeak(pk.Bytes)
+				if pk.Bytes >= w.From {
+					w.Raised, w.From = 0, 0
+				}
+			} else if past := max(pk.Bytes, pk.Expected); short && contract.AddBytes(past, past) > w.kindNeeds(kind.Runs) {
+				w.From, w.Raised, w.Since = past, contract.AddBytes(past, past), kind.Runs
+			}
+		}
+		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
 		switch {
 		case accepted && pk.Clean:
 			w.addPeak(pk.Bytes)
 			w.Raised, w.From = 0, 0
 			if o.Work != "" {
-				sk := string(o.Work) + "\x00" + fam + "\x00" + pool
-				sw := s.Siblings[sk]
-				if sw == nil {
-					sw = &window{}
-					s.Siblings[sk] = sw
-				}
-				sw.addPeak(pk.Bytes)
+				windowOf(s.Siblings, o.Work, fam, pool).addPeak(pk.Bytes)
 			}
 			fk := string(cmp.Or(o.Work, o.MemoryWork)) + "\x00" + fam + "\x00" + pool
 			if !s.Seen[fk] {
 				s.Seen[fk] = true
 				s.Firsts[fam+"\x00"+pool] = append(s.Firsts[fam+"\x00"+pool], pk.Bytes)
 			}
-		case !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE):
+		case short:
 			w.From = max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
 				w.From = max(w.From, w.current())
@@ -566,6 +616,68 @@ func (s *State) fold(o *contract.Observation) {
 	}
 }
 
+// foldSharing counts device faults alone and beside another process. How a
+// command itself ended says nothing about the card.
+func (s *State) foldSharing(o *contract.Observation) {
+	parts := strings.Split(o.Variant, "/")
+	if o.DeviceOverlap == nil || o.Run <= 0 || o.Outcome == contract.OutcomeJobFault || len(parts) < 3 || parts[2] == "cpu" {
+		return
+	}
+	if s.Sharing == nil {
+		s.Sharing = map[string]contract.Sharing{}
+	}
+	c, fault := s.Sharing[parts[2]], 0.0
+	if o.Outcome == contract.OutcomeHostFault {
+		fault = 1
+	}
+	if *o.DeviceOverlap > 0 {
+		c.Shared, c.SharedFaults = c.Shared+1, c.SharedFaults+fault
+	} else {
+		c.Alone, c.AloneFaults = c.Alone+1, c.AloneFaults+fault
+	}
+	s.Sharing[parts[2]] = c
+}
+
+// foldStopped learns memory from a run that was asked to end. It might
+// still have grown, so its peak counts only when it passed the job's charge.
+// This holds for a model engine too: one released before it did much work
+// can peak far below what the next one will need.
+func (s *State) foldStopped(o *contract.Observation) {
+	if !o.Stopped || o.MemoryWork == "" {
+		return
+	}
+	fam := family(o.Variant, o.Platform.MemoryLayout)
+	for pool, pk := range o.Peaks {
+		if !pk.Clean || pk.Expected == 0 || pk.Bytes <= pk.Expected {
+			continue
+		}
+		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
+		if pk.Bytes > w.Raised {
+			w.addPeak(pk.Bytes)
+			w.Raised, w.From = 0, 0
+		}
+	}
+}
+
+func windowKey(work contract.WorkKey, fam, pool string) string {
+	return string(work) + "\x00" + fam + "\x00" + pool
+}
+
+// lookup finds a window without building its key: every estimate asks for several.
+func lookup(windows map[string]*window, work contract.WorkKey, fam, pool string) *window {
+	var room [256]byte
+	k := append(append(append(append(append(room[:0], work...), 0), fam...), 0), pool...)
+	return windows[string(k)]
+}
+
+func windowOf(windows map[string]*window, work contract.WorkKey, fam, pool string) *window {
+	k := windowKey(work, fam, pool)
+	if windows[k] == nil {
+		windows[k] = &window{}
+	}
+	return windows[k]
+}
+
 // current is the E a stop is measured against: the raise while it stands,
 // else the window's maximum.
 func (w *window) current() uint64 {
@@ -573,6 +685,36 @@ func (w *window) current() uint64 {
 		return w.Raised
 	}
 	return w.e()
+}
+
+// Met reports whether anything was learned of this job itself in form v.
+func (e *estimator) Met(input contract.EstimateInput, v contract.Variant, m contract.MachineView) bool {
+	kind := m.Inventory.KindFor(v.Target)
+	vk := contract.VariantKeyOn(v, kind)
+	if e.Routes[jobKey(input.Job, vk, m.ID)] != nil || e.Routes[platformKey(input.Work, vk, kind.MemoryLayout)] != nil {
+		return true
+	}
+	fam := family(vk, kind.MemoryLayout)
+	for _, pool := range []string{"ram", "card"} {
+		if lookup(e.Windows, input.MemoryWork, fam, pool) != nil || lookup(e.Siblings, input.Work, fam, pool) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// Refused answers for one form of one kind of work under one translation.
+func (e *estimator) Refused(r contract.RebuiltBy) string {
+	return e.Forms[formKey(r.Program, r.Form, "", r.Version)].Refused
+}
+
+// Unsuited answers for a program, whose code is part of what it is known by.
+func (e *estimator) Unsuited(program contract.WorkKey) string {
+	return e.NoGuest[guestKey(program, contract.GuestVersion)]
+}
+
+func guestKey(program contract.WorkKey, version int) string {
+	return string(program) + "\x00" + strconv.Itoa(version)
 }
 
 // Estimate answers the one estimate for a route. Each term takes the exact
@@ -594,6 +736,15 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	out := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Success: 1,
 		Cores: float64(v.CPUCores), SaveTime: contract.Unknown}
+	if v.Form != nil {
+		lane, _ := m.Inventory.Lane(v.Target)
+		version := ""
+		if v.Form.Kind == contract.FormGPU { // the machine's own translation is what would run
+			version = cmp.Or(m.Inventory.FormVersion, anygpu.Version())
+		}
+		f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From, version)]
+		out.FormLeft, out.Refused, out.TryAfter = f.Left(), f.Refused, f.After
+	}
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)
 		for _, proof := range exact.Comparisons {
@@ -629,8 +780,14 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if exact != nil && len(exact.Comparisons) == 0 && exact.Device != nil && v.Cards == 1 && !v.Exclusive && comparableCards(m.Inventory.Devices, v.Target.Platform) {
 		out.DeviceTiming = exact.Device.timing(m.Inventory.Fingerprint)
 	}
+	if v.Cards > 0 {
+		out.Sharing = e.Sharing[v.Target.Platform]
+	}
 	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes
+	if r := e.Rate[m.ID]; r != nil && r.Secs > 0 {
+		out.FetchRate = r.Bytes / r.Secs
+	}
 	fam := family(vk, layout)
 	host, device := v.DeclaredMemory(layout)
 	out.PeakHost, out.HostSource = e.peak(memoryWork, work, fam, "ram", poolMax(m, "ram", m.Inventory.RAMBytes), poolReach(m, "ram", m.Inventory.RAMBytes), host, true)
@@ -638,8 +795,32 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		out.PeakHost, out.HostSource = v.MinHostBytes, contract.MemoryMinimum
 	}
 	out.DeclaredHost = out.HostSource == contract.MemoryDeclared
+	if input.Program != "" && len(e.Kinds) > 0 {
+		var ended uint64
+		if kind := lookup(e.Kinds, input.Program, "", ""); kind != nil {
+			out.KindRuns = kind.Runs
+		}
+		if kind := lookup(e.Kinds, input.Program, runsOf(vk), ""); kind != nil {
+			ended = kind.Runs
+		}
+		if w := lookup(e.Kinds, input.Program, fam, "ram"); w != nil {
+			out.KindHost = w.kindNeeds(ended)
+			if w.Raised > 0 {
+				out.KindPast = w.From
+			}
+		}
+		if w := lookup(e.Kinds, input.Program, fam, "card"); w != nil {
+			out.KindCard = w.kindNeeds(ended)
+		}
+	}
+	if w := lookup(e.Windows, memoryWork, fam, "ram"); w != nil && out.HostSource == contract.MemoryDoubled {
+		out.HostPast = w.From
+	}
 	if v.Cards > 0 && layout != "unified" {
 		out.PeakCard, out.CardSource = e.peak(memoryWork, work, fam, "card", deviceReach(m, v), 0, device, false)
+		if w := lookup(e.Windows, memoryWork, fam, "card"); w != nil && out.CardSource == contract.MemoryDoubled {
+			out.CardPast = w.From
+		}
 	}
 	return out
 }
@@ -678,7 +859,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	}
 	// A prewarm can serve many commands. Price each missing recipe once
 	// on this worker, then price the launch as it will be after publication.
-	if !input.LegacyPlan && v.HasEnvironment() {
+	if v.HasEnvironment() {
 		m.Ready = slices.Clip(m.Ready)
 		for {
 			r := v.MissingBeforeGrant(input.Ephemeral, &m, m.Ready)
@@ -700,7 +881,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	prepared := v.Prepared(input.Ephemeral, &m)
 	// Old prepared observations can include attempt-private builds when a
 	// different job had this lock cached. Their run times remain usable.
-	retained := prepared && !input.LegacyPlan && v.HasEnvironment()
+	retained := prepared && v.HasEnvironment()
 	addLaunch := func(seconds float64) time.Duration {
 		d := secs(seconds)
 		if d < 0 || d >= contract.Unknown-staging {
@@ -737,7 +918,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 //  6. cold unknown live reach (capacity: live RAM reach, or zero until the
 //     planner sizes the selected discrete card from its own readings).
 func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, maxCap, reach, typed uint64, useMedian bool) (uint64, contract.MemorySource) {
-	if w := e.Windows[string(memoryWork)+"\x00"+fam+"\x00"+pool]; w != nil {
+	if w := e.Windows[windowKey(memoryWork, fam, pool)]; w != nil {
 		if w.Raised > 0 {
 			if capped := min(w.Raised, maxCap); capped > w.From {
 				return capped, contract.MemoryDoubled
@@ -749,7 +930,7 @@ func (e *estimator) peak(memoryWork, work contract.WorkKey, fam, pool string, ma
 		}
 	}
 	if work != "" {
-		if sw := e.Siblings[string(work)+"\x00"+fam+"\x00"+pool]; sw != nil && len(sw.Peaks) > 0 {
+		if sw := e.Siblings[windowKey(work, fam, pool)]; sw != nil && len(sw.Peaks) > 0 {
 			return sw.e(), contract.MemorySibling
 		}
 	}

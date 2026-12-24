@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Deploy the checked-out v7 commit to the whole fleet in one command.
 
-Build every target in parallel, sign the Mac binary and check the changes
-since the running release. Only then publish, approve and wait for the queue
-and workers to converge. See docs/operations.md#deploy-a-v7-hotfix.
+Build every target in parallel, sign the Mac binary, prove it on the spare
+Macs, run the tests that need a real Mac and require CI's evidence for this
+commit. Only then publish, approve and wait for the queue and workers to
+converge. See docs/operations.md#deploy-a-v7-hotfix.
 """
 import argparse
 import base64
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import platform
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,7 +29,10 @@ REQUIREMENT = ('anchor apple generic and certificate leaf[field.1.2.840.113635.1
                f'exists and identifier "{IDENTIFIER}"')
 TARGETS = [('linux', 'amd64', '0'), ('linux', 'arm64', '0'), ('darwin', 'arm64', '1')]
 POLL = 0.5  # seconds between status reads: the receipt's time resolution
-CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; CI usually finishes before the Mac tests
+CI_POLL, CI_TIMEOUT = 15, 1800  # seconds; the limit is for a run to appear, not to finish
+# main-quick's `release` job passes only after every macOS and Linux
+# job it needs. windows-commands is one leg of a matrix, so it is named here.
+RELEASE_JOBS = ('release', 'windows-commands')
 WAITING = ('silent', 'unknown')  # machines not checking in now are not waited for
 
 
@@ -60,6 +65,7 @@ def build(out, version, targets=TARGETS):
 
 def sign(binary, version):
     subprocess.run(['codesign', '--force', '--options', 'runtime', '--timestamp', '--identifier', IDENTIFIER,
+                    '--entitlements', str(Path(__file__).resolve().parent.parent / 'deploy/guest.entitlements'),
                     '--sign', developer_id(), str(binary)], check=True, capture_output=True)
     run('codesign', '--verify', '--strict', '-R=' + REQUIREMENT, str(binary))
     if json.loads(run(str(binary), 'version'))['version'] != version:
@@ -131,68 +137,79 @@ def clean_commit() -> str:
     return run('git', 'rev-parse', 'HEAD').strip()
 
 
-def running_release(ledger: Path):
-    """The queue release the newest receipt in the ledger saw. Reading the
-    ledger, not the queue, lets a deploy qualify while the queue is down."""
-    for receipt in sorted(ledger.glob('*/receipt.json'), reverse=True):
-        if version := json.loads(receipt.read_text())['queue']['version']:
-            return version
-    return 'unknown'  # selects every package
-
-
-def check_ci(commit, jobs, out, deadline):
-    """Require each job to pass in main-quick on the main push of this exact commit."""
+def check_ci(commit, out, deadline):
+    """Require main-quick's release evidence for this exact commit on main.
+    Nothing here talks to the queue being replaced."""
     gh = ['gh', 'run', '--repo', '1kuna/mycelium']
     while True:
         runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
                               '--commit', commit, '--limit', '1', '--json', 'databaseId'))
         if runs:
-            evidence = json.loads(run(*gh, 'view', str(runs[0]['databaseId']), '--json', 'headSha,jobs'))
+            number = runs[0]['databaseId']
+            evidence = json.loads(run(*gh, 'view', str(number), '--json', 'headSha,status,conclusion,jobs'))
             if evidence['headSha'] != commit:
-                raise ValueError(f'main-quick run {runs[0]["databaseId"]} is not for {commit}')
-            states = {job['name']: (job['status'], job['conclusion']) for job in evidence['jobs']}
-            if all(states.get(job, ('', ''))[0] == 'completed' for job in jobs):
-                failed = [job for job in jobs if states[job][1] != 'success']
-                if failed:
-                    raise ValueError(f'no passing {", ".join(failed)} check for {commit}')
-                print(f'ci: {", ".join(jobs)} passed in main-quick run {runs[0]["databaseId"]}', file=out, flush=True)
+                raise ValueError(f'main-quick run {number} is not for {commit}')
+            jobs = {job['name']: job for job in evidence['jobs']}
+            done = [name for name in RELEASE_JOBS if jobs.get(name, {}).get('status') == 'completed']
+            failed = [name for name in done if jobs[name]['conclusion'] != 'success']
+            if evidence['status'] == 'completed':
+                failed += [name for name in RELEASE_JOBS if name not in jobs]
+            if failed and evidence['conclusion'] == 'cancelled':
+                raise ValueError(f'main-quick run {number} for {commit} was cancelled, usually because a newer commit '
+                                 'replaced it; deploy a newer commit')
+            if failed:
+                raise ValueError(f'no passing {", ".join(failed)} check for {commit} in main-quick run {number}')
+            if len(done) == len(RELEASE_JOBS):
+                print(f'ci: {", ".join(done)} passed in main-quick run {number}', file=out, flush=True)
                 return
-        if time.monotonic() > deadline:
-            raise ValueError(f'main-quick {", ".join(jobs)} for {commit} did not finish in time')
+        elif time.monotonic() > deadline:
+            raise ValueError(f'main-quick never started for {commit}')
         time.sleep(CI_POLL)
 
 
-def selection(previous):
-    return json.loads(run(sys.executable, 'scripts/gate-related.py', '--release', previous))
+def check_real_mac(log):
+    """Hosted macOS runners can't run these packages, so CI leaves them here."""
+    result = subprocess.run(['bash', 'scripts/gate.sh', 'release-real-mac'], stdout=log, stderr=subprocess.STDOUT,
+                            env=dict(os.environ, MYCE_GATE='native'))
+    if result.returncode:
+        raise ValueError(f'release checks failed on this Mac (exit {result.returncode}), see {log.name}')
 
 
-def covered(packages):
-    return sorted(set(packages['darwin'] + packages['windows']).union(packages['linux']))
+PROVE = """
+dir=$(mktemp -d /private/tmp/myce-prove-XXXXXX) && trap 'rm -rf "$dir"' EXIT && chmod 755 "$dir" && tar -xf - -C "$dir" &&
+    cd "$dir/v7/scenario" && MYCE_CANDIDATE="$dir/myce" ./scenario.test -test.v -test.timeout 20m -test.run '^TestCandidate$' 2>&1
+"""
 
 
-def check_release(previous: str, commit: str, log: Path) -> list[str]:
-    """Darwin tests run here; Linux and Windows evidence comes from CI.
-    Nothing here talks to the queue being replaced."""
-    packages = selection(previous)
-    print(f'checking release against {previous} (log: {log})', file=sys.stderr, flush=True)
-    with log.open('w') as out:
-        for package in packages['no_tests']:
-            print(f'{package}: no test files on any platform', file=out, flush=True)
-        print('darwin: ' + ' '.join(packages['darwin']), file=out, flush=True)
-        result = subprocess.run(['bash', 'scripts/gate.sh', 'release', *packages['darwin']], stdout=out,
-                                stderr=subprocess.STDOUT)
-        if result.returncode:
-            raise ValueError(f'release checks failed (exit {result.returncode}), see {log}')
-        # CI runs every package's Linux-only tests, which covers any selection.
-        jobs = ['linux-release'] if packages['linux'] else []
-        if packages['windows']:
-            # The commands lane runs the Windows-only tests using an installed runner.
-            if packages['windows'] != ['./v7/cmd']:
-                raise ValueError(f'no Windows check for {packages["windows"]}')
-            jobs.append('windows-commands')
-        if jobs:
-            check_ci(commit, jobs, out, time.monotonic() + CI_TIMEOUT)
-    return covered(packages)
+def prove(cfg, out, log):
+    """Run this exact Mac build as its own small fleet on the spare Macs,
+    beside their workers, before any machine can fetch it."""
+    if not cfg.get('spare_macs'):
+        raise ValueError('name spare_macs in the deploy config, or pass --outage to restore service without them')
+    checkpoint = Path('clients/python/src/mycelium/checkpoint.py')
+    root = out / 'prove'
+    (root / 'v7/scenario').mkdir(parents=True)
+    (root / checkpoint.parent).mkdir(parents=True)
+    shutil.copy(checkpoint, root / checkpoint)
+    shutil.copy(out / 'myce-darwin-arm64', root / 'myce')
+    run('go', 'test', '-c', '-o', str(root / 'v7/scenario/scenario.test'), './v7/scenario', capture=False,
+        env=dict(os.environ, GOOS='darwin', GOARCH='arm64', CGO_ENABLED='1'))
+    bundle = root.with_suffix('.tar')
+    subprocess.run(['tar', 'cf', str(bundle), '-C', str(root), '.'], check=True)
+
+    def on(host):
+        with bundle.open('rb') as stream:
+            return subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=15', host, PROVE], stdin=stream,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(on, cfg['spare_macs']))
+    log.write_bytes(b''.join(r.stdout for r in results))
+    if any(r.returncode not in (0, 255) for r in results):
+        raise ValueError(f'the release failed on a spare Mac, see {log}')
+    # ssh exits 255 when it can't reach the Mac. One that is away proves nothing.
+    if not any(r.returncode == 0 and b'--- PASS: TestCandidate' in r.stdout for r in results):
+        raise ValueError(f'no spare Mac could try the release, see {log}')
 
 
 def fresh_workers(snapshot):
@@ -287,40 +304,15 @@ def save(path, value):
         os.close(directory)
 
 
-def deploy(cfg, timeout, *, prepare_only=False):
+def deploy(cfg, timeout, *, prepare_only=False, outage=False):
     root = Path(cfg.get('ledger', Path.home() / '.local/state/mycelium/deploys')).expanduser()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (root / 'deploy.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return deploy_locked(cfg, timeout, root, prepare_only=prepare_only)
+        return deploy_locked(cfg, timeout, root, prepare_only=prepare_only, outage=outage)
 
 
-def upgrade_queue(cfg, out, target):
-    spec = cfg['queue_upgrade']
-    artifact = spec['artifact']
-    version = target['version']
-    request = dict(previous=target['upgrade_from'], version=version,
-                   origin=target['publisher'] + '/' + version,
-                   signed=base64.b64encode((out / 'release.json').read_bytes()).decode(),
-                   digest=target['artifacts'][artifact])
-    # On resume, fetch the exact qualified bytes from the immutable release.
-    binary = out / artifact
-    if not binary.exists() or hashlib.sha256(binary.read_bytes()).hexdigest() != request['digest']:
-        with binary.open('wb') as dst:
-            remote = cfg['publisher_dir'] + '/' + shlex.quote(version + '/' + artifact)
-            subprocess.run(shlex.split(cfg['publisher_sh']) + ['cat ' + remote], stdout=dst, check=True)
-    run_queue_step(spec, request, binary)
-
-
-def run_queue_step(spec, request, binary):
-    script = Path(__file__).with_name('v7-queue-upgrade.py').read_text()
-    header = json.dumps(dict(config=spec, request=request)).encode() + b'\n'
-    result = subprocess.run(shlex.split(spec['shell']) + ['python3 -c ' + shlex.quote(script)],
-                            input=header + binary.read_bytes(), stdout=sys.stderr)
-    result.check_returncode()
-
-
-def deploy_locked(cfg, timeout, root, *, prepare_only):
+def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
     start = time.monotonic()
     phases = {}
 
@@ -356,17 +348,19 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
             # operator CLI is needed to reconcile an interrupted release.
             build(out, version, [spec for spec in TARGETS if spec[0] == 'darwin'])
             sign(out / 'myce-darwin-arm64', version)
-            previous, packages = target['previous'], target['packages']
         else:
             build(out, version)
             t = mark('build', t)
             sign(out / 'myce-darwin-arm64', version)
             t = mark('sign', t)
-            previous = running_release(root)
-            packages = check_release(previous, commit, log)
+            with log.open('w') as evidence, ThreadPoolExecutor() as pool:
+                proof = None if outage else pool.submit(prove, cfg, out, ledger / 'prove.log')
+                check_real_mac(evidence)
+                if proof:
+                    proof.result()
+                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
             t = mark('tests', t)
-            target.update(previous=previous, packages=packages,
-                          artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
+            target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
             save(intent, target)
         if clean_commit() != commit:
             raise ValueError('checkout changed during release checks')
@@ -385,52 +379,32 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
         (ledger / 'pending.tar').unlink(missing_ok=True)
         t = mark('publish', t)
         if prepare_only:
-            print(json.dumps(dict(version=version, commit=commit, packages=packages, log=str(log))))
+            print(json.dumps(dict(version=version, commit=commit, log=str(log))))
             return 0
-        if 'upgrade_from' not in target:
-            before = status(cli, auth)
-            if before is None:
-                raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
-            running = before.get('queue_release')
-            if running not in (previous, version) and not set(covered(selection(running))) <= set(packages):
-                raise ValueError(f'queue runs {running}; the tests covered only changes since {previous}')
-            if before.get('hyphas') and not before.get('machines'):
-                raise ValueError('queue omitted machine freshness before approval')
-            roster = target.setdefault('roster', {})
-            expected = set(target.get('expected', [])) | fresh_workers(before)
-            target['expected'] = sorted(expected)
-            for name, row in machine_rows(before).items():
-                inv = row.get('inventory', {})
-                roster[name] = dict(version=row.get('version'), state=row.get('state'),
-                                    inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
-            if 'queue_upgrade' in cfg and running != version:
-                if not running:
-                    raise ValueError('queue upgrade requires the current release identity')
-                target.update(upgrade_from=running,
-                              upgrade_config=hashlib.sha256(json.dumps(cfg['queue_upgrade'], sort_keys=True).encode()).hexdigest())
-            save(intent, target)
-        if 'upgrade_from' in target:
-            roster, expected = target['roster'], set(target['expected'])
-            if not target.get('upgraded'):
-                config_hash = hashlib.sha256(json.dumps(cfg.get('queue_upgrade'), sort_keys=True).encode()).hexdigest()
-                if config_hash != target['upgrade_config']:
-                    raise ValueError('restore the original queue upgrade configuration to resume')
-                upgrade_queue(cfg, out, target)
-                target['upgraded'] = True
-                save(intent, target)
-                t = mark('queue_upgrade', t)
-        else:
-            try:
-                run(cli, 'release', 'approve', '--standalone-only', *release_flags, *auth)
-            except subprocess.CalledProcessError as exc:
-                raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
+        before = status(cli, auth)
+        if before is None:
+            raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
+        if before.get('hyphas') and not before.get('machines'):
+            raise ValueError('queue omitted machine freshness before approval')
+        roster = target.setdefault('roster', {})
+        expected = set(target.get('expected', [])) | fresh_workers(before)
+        target['expected'] = sorted(expected)
+        for name, row in machine_rows(before).items():
+            inv = row.get('inventory', {})
+            roster[name] = dict(version=row.get('version'), state=row.get('state'),
+                                inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
+        save(intent, target)
+        try:
+            run(cli, 'release', 'approve', *release_flags, *auth)
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
         approved = t = mark('approve', t)
 
         receipt = convergence(cli, auth, version, expected, start, approved + timeout,
                               roster=roster, artifacts=target['artifacts'])
         mark('converge', t)
-        receipt.update(version=version, commit=commit, phases_s=phases, tests='PASS', packages=packages,
-                       log=str(log), total_s=round(time.monotonic() - start, 1))
+        receipt.update(version=version, commit=commit, phases_s=phases, tests='PASS', log=str(log),
+                       total_s=round(time.monotonic() - start, 1))
         print(f"queue {receipt['queue']['version']} at {receipt['queue']['converged_s']} s", file=sys.stderr)
         for m in receipt['machines']:
             print(f"{m['machine']} {m['version']} binary={m['binary']} service={m['service']}", file=sys.stderr)
@@ -447,23 +421,17 @@ def deploy_locked(cfg, timeout, root, *, prepare_only):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
     p.add_argument('--prepare-only', action='store_true',
                    help='qualify and publish the signed release without contacting the queue')
-    p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
+    p.add_argument('--outage', action='store_true',
+                   help='restore service without proving the release on the spare Macs first')
+    p.add_argument('config', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
     os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
-    if args.rehearse_queue_upgrade:
-        if args.config or args.prepare_only:
-            p.error('rehearsal takes only an offline copy directory')
-        return subprocess.call(['go', 'run', './v7/cmd', 'queue', 'upgrade', '--dry-run',
-                                str(args.rehearse_queue_upgrade.resolve())])
-    if not args.config:
-        p.error('a deploy config is required')
     cfg = json.loads(args.config.read_text())
-    return deploy(cfg, args.timeout, prepare_only=args.prepare_only)
+    return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 
 
 if __name__ == '__main__':

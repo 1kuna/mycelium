@@ -12,6 +12,15 @@ import (
 
 const WorkerDataEphemeral = "ephemeral"
 
+// SavesWhole reports whether a job that keeps no saves may be saved whole by
+// the machine it runs on. Such a save holds its memory, its settings and the
+// files it opened, so production and private work is never saved that way. Nor
+// is a job that says it is unsandboxed. One that says nothing may use its
+// machine's files and network too: its guest notices, and it starts over there.
+func (s *Spec) SavesWhole() bool {
+	return !s.Resumable && s.EffectiveClass() != "production" && s.WorkerData == "" && s.Isolation != "unsandboxed"
+}
+
 // TrialIdentity lets a retry find a pending or failed qualification.
 // Neither value is evidence about what the worker actually ran.
 type TrialIdentity struct {
@@ -81,6 +90,7 @@ type Spec struct {
 	Reason              string               `json:"reason,omitempty" yaml:"reason,omitempty"`
 	RequirementReasons  map[string]string    `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 	RequireTarget       bool                 `json:"require_target,omitempty" yaml:"require_target,omitempty"`
+	OnlyPlatform        bool                 `json:"only_platform,omitempty" yaml:"-"` // the caller chose this GPU maker: run it there and nowhere else
 	AllowedMachines     []string             `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines    []string             `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	KeepOnFailure       []KeepFile           `json:"keep_on_failure,omitempty" yaml:"keep_on_failure,omitempty"`
@@ -96,6 +106,7 @@ type Spec struct {
 	// Client-set.
 	AuthoringOrigin     string         `json:"authoring_origin,omitempty" yaml:"-"`
 	ReplicaDrainSeconds int            `json:"replica_drain_seconds,omitempty" yaml:"-"`
+	ReplicaSpare        bool           `json:"replica_spare,omitempty" yaml:"-"` // take only room that waiting jobs leave; a low job then also gives it back as soon as more urgent work wants it
 	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
 	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
 	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`
@@ -205,8 +216,8 @@ func (s Spec) CheckIdentity() string {
 var SpecOmitted = []string{
 	"advanced", "after", "allow_cpu_fallback", "args", "checkpoint_grace", "checkpoint_policy", "diagnostics", "disk", "environment",
 	"exclusive_device", "execution", "expected_minutes", "extension", "extension_check.*", "extension_digest", "fan_out",
-	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "outputs",
-	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "require_target", "requirement_reasons", "resume_compatibility",
+	"files", "give_up_at", "inputs", "isolation", "keep_on_failure", "memory_limit_gb", "model_snapshots", "only_platform", "outputs",
+	"pipeline", "placement_cost", "prepare_source", "profile_memory", "reason", "reference", "replica_drain_seconds", "replica_spare", "require_target", "requirement_reasons", "resume_compatibility",
 	"run", "shared_inputs", "size_hint", "supersedes", "targets", "trial", "verified_only", "wall_time",
 }
 
@@ -498,6 +509,7 @@ type EnvironmentRecipe struct {
 	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
 	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches
 	Platform         string            `json:"platform" yaml:"-"`
+	Retarget         bool              `json:"retarget,omitempty" yaml:"-"` // the lock is for another GPU: rebuild it for Platform first
 	Backend          string            `json:"backend,omitempty" yaml:"backend,omitempty"`
 	Environment      string            `json:"environment,omitempty" yaml:"environment,omitempty"`
 	Manifest         string            `json:"manifest,omitempty" yaml:"manifest,omitempty"`

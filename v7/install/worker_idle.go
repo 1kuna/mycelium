@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,8 +20,6 @@ import (
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
 )
-
-var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker first, or wait for its jobs to finish and stop the worker")
 
 // Hold through service activation so two installers cannot both pass the
 // idle check and replace the same files.
@@ -55,6 +55,18 @@ func (s Setup) checkWorkerIdle(ctx context.Context) error {
 		return fmt.Errorf("worker_install_idle_unknown: could not verify the worker and its job trees are stopped: %w", err)
 	}
 	return err
+}
+
+var installProbe = workerProbe{
+	output: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return exec.CommandContext(ctx, name, args...).Output()
+	},
+	cgroups: "/sys/fs/cgroup",
+}
+
+type workerProbe struct {
+	output  func(context.Context, string, ...string) ([]byte, error)
+	cgroups string
 }
 
 func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string) error {
@@ -93,6 +105,11 @@ func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string)
 			return nil
 		}
 		name := d.Name()
+		if name == contract.JobsUnit(unit) {
+			if err := probeJobsIdle(path); err != nil {
+				return err
+			}
+		}
 		if name == unit || name == priorSlice ||
 			strings.HasPrefix(name, "myce-worker@") && strings.HasSuffix(name, ".service") ||
 			strings.HasPrefix(name, "myce-attempt-") && strings.HasSuffix(name, ".scope") {
@@ -110,6 +127,22 @@ func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string)
 		}
 	}
 	return p.executableIdle(ctx, l, "exe")
+}
+
+// probeJobsIdle leaves out the holder, which outlives every job.
+func probeJobsIdle(path string) error {
+	entries, err := os.ReadDir(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() && e.Name() != contract.JobsHolder {
+			if err := probeCgroupIdle(filepath.Join(path, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func probeCgroupIdle(path string) error {
@@ -157,8 +190,8 @@ func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
 	return err
 }
 
-// The installed executable also runs manually started workers and attempt
-// supervisors. Inspect its path without reading arguments or environment.
+// The installed executable is also every other role on the machine and its
+// CLI. Only a worker or an attempt's supervisor makes the worker busy.
 func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string) error {
 	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,"+column+"=")
 	if err != nil {
@@ -167,7 +200,15 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string
 	self := strconv.Itoa(os.Getpid())
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, executable, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if pid != self && strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") == l.Binary() {
+		if pid == self || strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") != l.Binary() {
+			continue
+		}
+		args, err := p.output(ctx, "/bin/ps", "-ww", "-p", pid, "-o", "args=")
+		if err != nil {
+			return err
+		}
+		words := strings.Fields(string(args))
+		if slices.Contains(words, "join") || slices.Contains(words, runtime.ChildArg) {
 			return errWorkerBusy
 		}
 	}

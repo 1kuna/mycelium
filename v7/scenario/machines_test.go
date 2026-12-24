@@ -1,17 +1,8 @@
 package scenario
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
-	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -40,8 +31,16 @@ func TestLeave(t *testing.T) {
 		for range 5 {
 			f.step()
 		}
-		if f.machine("cpu-a").runs(j.ID) {
+		m := f.machine("cpu-a")
+		if m.runs(j.ID) {
 			t.Fatal("a leaving machine started work")
+		}
+		if !m.reply.Leaving {
+			t.Fatal("a leaving machine was not told")
+		}
+		m.restartWorker()
+		if m.checkin().Leaving {
+			t.Fatal("a new worker session is still leaving")
 		}
 	})
 	t.Run("leave --now moves running work to a peer", func(t *testing.T) {
@@ -255,159 +254,6 @@ func TestSaveAndMove(t *testing.T) {
 			t.Fatalf("charged %+v", got)
 		}
 	})
-	t.Run("a failing NAS mirror is reported and the queue keeps serving", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		f.nas = filepath.Join(f.root, "nas")
-		if err := os.WriteFile(f.nas, nil, 0o600); err != nil { // no folder can be made under it
-			t.Fatal(err)
-		}
-		f.restart()
-		var logs syncBuffer
-		log.SetOutput(&logs)
-		defer log.SetOutput(os.Stderr)
-		ctx, cancel := context.WithCancel(f.ctx)
-		ran := make(chan error, 1)
-		go func() { ran <- f.node.Run(ctx) }()
-		defer cancel()
-		m := f.machine("cpu-a")
-		j := f.submit(resumable(command("mirrored")))
-		f.until("running", m.runsAny(j.ID))
-		if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
-			t.Fatalf("save %+v %v", ack, err)
-		}
-		waitFor(t, "the mirror failure", func() bool { return strings.Contains(logs.String(), "checkpoint mirror") || len(ran) > 0 })
-		if len(ran) > 0 {
-			t.Fatalf("the queue stopped: %v", <-ran)
-		}
-		m.exit(j.ID, 0, nil)
-		f.until("it succeeds", f.is(j.ID, contract.StateSucceeded))
-		cancel()
-		if err := <-ran; err != nil {
-			t.Fatalf("run: %v", err)
-		}
-	})
-	t.Run("a hung NAS delays neither retention nor check-ins, shows in status, and the mirror finishes once it answers", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		f.nas, f.keep = filepath.Join(f.root, "nas"), 30*time.Minute
-		f.restart()
-		ctx, cancel := context.WithCancel(f.ctx)
-		ran := make(chan error, 1)
-		go func() { ran <- f.node.Run(ctx) }()
-		defer func() {
-			cancel()
-			if err := <-ran; err != nil {
-				t.Errorf("run: %v", err)
-			}
-		}()
-		orphan := f.put("an upload no job names")
-		m := f.machine("cpu-a")
-		j := f.submit(resumable(command("mirrored")))
-		f.until("running", m.runsAny(j.ID))
-		// The job's mirror folder holds a FIFO where checkpoint.json goes:
-		// the mirror's first NAS operation for it blocks in the kernel, as
-		// on a hung mount, until something opens the other end.
-		dir := filepath.Join(f.nas, "mycelium-checkpoint-mirror", j.ID)
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		fifo := filepath.Join(dir, "checkpoint.json")
-		makeTestFIFO(t, fifo)
-		if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
-			t.Fatalf("save %+v %v", ack, err)
-		}
-		var nas *os.File
-		waitFor(t, "the mirror to block on the NAS", func() bool {
-			var err error
-			nas, err = os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0) // succeeds only once the mirror waits on it
-			return err == nil
-		})
-		defer nas.Close()
-
-		// An hour on, the hourly retention sweep runs and the queue answers
-		// check-ins (step fails the test on a check-in error) while the
-		// mirror stays blocked.
-		f.clock.Advance(time.Hour)
-		waitFor(t, "the sweep to free the orphan", func() bool { _, err := f.fetch(orphan); return code(err) == contract.CodeResultExpired })
-		f.step()
-		f.step()
-		alerts := func() []string {
-			raw, err := f.c.Status(f.ctx, "")
-			var st contract.CompactStatus
-			if err == nil {
-				err = json.Unmarshal(raw, &st)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			var codes []string
-			for _, a := range st.Alerts {
-				codes = append(codes, a.Code)
-			}
-			return codes
-		}
-		if got := alerts(); !slices.Contains(got, "checkpoint_mirror_stuck") {
-			t.Fatalf("status alerts %v", got)
-		}
-
-		// The NAS answers: the same pass finishes and the alert clears.
-		nas.Close()
-		waitFor(t, "the mirror to finish", func() bool {
-			if info, err := os.Lstat(fifo); err != nil || !info.Mode().IsRegular() {
-				return false // still the FIFO: reading it would block the test
-			}
-			data, err := os.ReadFile(fifo)
-			var cp contract.FileCheckpoint
-			return err == nil && json.Unmarshal(data, &cp) == nil && cp.Generation == 1
-		})
-		if got := alerts(); len(got) != 0 {
-			t.Fatalf("status alerts %v after the mirror finished", got)
-		}
-	})
-	t.Run("a mirrored checkpoint goes once its finished job's files expire, and an unknown job's stays", func(t *testing.T) {
-		f := newFleet(t, cpuBox)
-		f.nas = filepath.Join(f.root, "nas")
-		f.restart()
-		ctx, cancel := context.WithCancel(f.ctx)
-		ran := make(chan error, 1)
-		go func() { ran <- f.node.Run(ctx) }()
-		defer func() {
-			cancel()
-			if err := <-ran; err != nil {
-				t.Errorf("run: %v", err)
-			}
-		}()
-		mirrored := func(id string) bool {
-			_, err := os.Stat(filepath.Join(f.nas, "mycelium-checkpoint-mirror", id, "checkpoint.json"))
-			return err == nil
-		}
-		m := f.machine("cpu-a")
-		save := func(name string) string {
-			j := f.submit(resumable(command(name)))
-			f.until("running", m.runsAny(j.ID))
-			if ack, err := m.save(j.ID, 1, "s1"); err != nil || !ack.Accepted {
-				t.Fatalf("save %+v %v", ack, err)
-			}
-			waitFor(t, "the mirror of "+name, func() bool { return mirrored(j.ID) })
-			return j.ID
-		}
-		done := save("done")
-		unknown := filepath.Join(f.nas, "mycelium-checkpoint-mirror", "00000000deadbeef")
-		if err := os.MkdirAll(unknown, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(unknown, "checkpoint.json"), []byte("{}"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		m.exit(done, 0, nil)
-		f.until("it succeeds", f.is(done, contract.StateSucceeded))
-		f.clock.Advance(73 * time.Hour)
-		f.step()
-		live := save("live") // a job change starts the next pass
-		waitFor(t, "the expired mirror to go", func() bool { return !mirrored(done) })
-		if !mirrored(live) || !mirrored(filepath.Base(unknown)) {
-			t.Fatal("a live or unknown job's mirror was removed")
-		}
-	})
 	t.Run("a sleep notice resumes the job elsewhere at once without a charge", func(t *testing.T) {
 		f := newFleet(t, cpuBox, cpuBox)
 		a, b := f.machine("cpu-a"), f.machine("cpu-b")
@@ -602,10 +448,15 @@ func TestRestart(t *testing.T) {
 	j := f.submit(keyed(command("survivor"), "keep-1"))
 	f.until("running", m.runsAny(j.ID))
 	f.restart()
+	f.clock.Advance(2 * time.Minute) // preparing to serve takes longer than the whole grace
+	f.node.StartServing()
 	f.clock.Advance(10 * time.Second) // inside the restart grace
 	f.tick()
 	if f.state(j.ID) != contract.StateRunning {
 		t.Fatalf("requeued before the worker reported: %s", f.state(j.ID))
+	}
+	if v, err := f.node.Queue.View(f.ctx); err != nil || len(v.Machines) != 1 || v.Machines[0].Silent {
+		t.Fatalf("machine silent before the restart grace: %+v %v", v.Machines, err)
 	}
 	m.checkin()
 	for range 30 {
@@ -644,9 +495,36 @@ func TestCustody(t *testing.T) {
 		if !found {
 			t.Fatalf("stale %v", reply.Stale)
 		}
+		stale := func(what string, err error) {
+			t.Helper()
+			if code(err) != contract.CodeRequestStale {
+				t.Errorf("%s: %v", what, err)
+			}
+		}
+		current := m.attempt(j.ID).ref
+		result := contract.AttemptResult{Ref: bogus, Machine: m.id, Session: m.session, Success: true, Released: true, Outcome: contract.OutcomeAccepted}
+		stale("another attempt's result", m.c.Complete(f.ctx, result))
+		result.Ref, result.Session = current, "other"
+		stale("another session's result", m.c.Complete(f.ctx, result))
+		_, err := m.c.PublishCheckpoint(f.ctx, contract.CheckpointPublication{Ref: bogus, Machine: m.id, Session: m.session, Checkpoint: contract.FileCheckpoint{Generation: 1}})
+		stale("another attempt's save", err)
+		stale("another session's logs", m.c.AppendLogs(f.ctx, contract.LogBatch{Machine: m.id, Session: "other", Chunks: []contract.LogChunk{{Ref: current, Text: "no"}}}))
+		stale("logs that include another attempt's", m.c.AppendLogs(f.ctx, contract.LogBatch{Machine: m.id, Session: m.session,
+			Chunks: []contract.LogChunk{{Ref: current, Text: "ok\n"}, {Ref: bogus, Text: "no"}}}))
+		if err := m.c.AppendLogs(f.ctx, contract.LogBatch{Machine: m.id, Session: m.session, Chunks: []contract.LogChunk{{Ref: current, Text: "ok\n"}}}); err != nil {
+			t.Fatal(err)
+		}
+		if logs, err := f.c.Logs(f.ctx, j.ID, 0); err != nil || len(logs) != 1 || logs[0].Text != "ok\n" {
+			t.Fatalf("logs %+v %v", logs, err)
+		}
 		if _, err := m.save(j.ID, 1, "s"); err != nil {
 			t.Fatalf("the current attempt's save: %v", err)
 		}
+		result.Session = m.session
+		if err := m.c.Complete(f.ctx, result); err != nil {
+			t.Fatalf("the current attempt's result: %v", err)
+		}
+		stale("a second result", m.c.Complete(f.ctx, result))
 	})
 	t.Run("a newer restarted worker adopts its running attempt", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
@@ -688,22 +566,4 @@ func TestCustody(t *testing.T) {
 			t.Fatalf("twin: %v", err)
 		}
 	})
-}
-
-// syncBuffer collects log lines written from the queue's goroutines.
-type syncBuffer struct {
-	mu sync.Mutex
-	b  bytes.Buffer
-}
-
-func (s *syncBuffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.Write(p)
-}
-
-func (s *syncBuffer) String() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.b.String()
 }

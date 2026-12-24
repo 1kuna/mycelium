@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,7 +25,7 @@ func peerHolding(t *testing.T, q *queueSide, machine string, data []byte) *Peers
 	cache := t.TempDir()
 	ref := refOf(data)
 	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
-	p, err := ServePeers(cache, "secret-token", &meter{})
+	p, err := ServePeers(cache, &meter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,14 +60,13 @@ func TestGetReadsFromAPeerNotTheQueue(t *testing.T) {
 	if served := q.store.index.served.Load() - before; served != 0 {
 		t.Fatalf("queue served %d bytes, want 0", served)
 	}
-	if n := q.t.(*transfer).moved.peer.Load(); n != ref.SizeBytes {
+	if n := q.t.(*transfer).moved.peer.Load(); !carried(n, ref.SizeBytes) {
 		t.Fatalf("peer bytes %d, want %d", n, ref.SizeBytes)
 	}
 }
 
 func TestVerifyCheckpointRepairsCorruptQueueCopyFromPeer(t *testing.T) {
 	q := newQueueSide(t)
-	q.store.peerToken = "secret-token"
 	data := []byte("saved state")
 	ref, err := putBytes(t, q, data)
 	if err != nil {
@@ -138,7 +136,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("wrong bytes")
 	}
-	if served := q.store.index.served.Load() - before; served != int64(len(data)-half) {
+	if served := q.store.index.served.Load() - before; !carried(served, int64(len(data)-half)) {
 		t.Fatalf("queue served %d bytes, want the remaining %d", served, len(data)-half)
 	}
 	if len(q.store.Holders(ref.SHA256)) != 1 {
@@ -160,7 +158,7 @@ func TestGetResumesFromTheQueueWhenAPeerGoesAway(t *testing.T) {
 	}
 }
 
-// Peers refuse a caller without the fleet token, and a fetcher trusts only
+// Peers answer only to the key the queue hands out, not the fleet token, and a fetcher trusts only
 // the pin the queue handed it.
 func TestPeersAuthenticate(t *testing.T) {
 	q := newQueueSide(t)
@@ -169,7 +167,7 @@ func TestPeersAuthenticate(t *testing.T) {
 	p := peerHolding(t, q, "holder", data)
 	url := "https://127.0.0.1:" + strconv.Itoa(p.Endpoint().Port) + blobsPath + ref.SHA256
 	hc := &http.Client{Transport: contract.PinnedTransport(p.Endpoint().Pin)}
-	for token, want := range map[string]int{"": 401, "wrong": 401, "secret-token": 200} {
+	for token, want := range map[string]int{"": 401, "secret-token": 401, p.key: 200} {
 		req, _ := http.NewRequest(http.MethodGet, url, nil)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
@@ -322,6 +320,13 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 			t.Fatalf("fetcher at %s: %+v", queueHost, got)
 		}
 	}
+	// The holder heard from last comes first: one that just vanished falls
+	// behind those still there.
+	r.Machine = "queue-host"
+	x.report(r, "10.0.0.8")
+	if got := x.Holders(a.SHA256, ""); got[0].Machine != "queue-host" {
+		t.Fatalf("order %+v", got)
+	}
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Host = "[fd00::5]:8443"
 	if h := requestHost(req); h != "fd00::5" {
@@ -330,61 +335,5 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "queue.example:443")
 	if h := requestHost(req); h != "queue.example" {
 		t.Fatalf("forwarded requestHost %q", h)
-	}
-}
-
-func TestQuarantinedFileCanBeRestored(t *testing.T) {
-	for _, method := range []string{"upload", "peer"} {
-		t.Run(method, func(t *testing.T) {
-			data := []byte("surviving copy of quarantined bytes")
-			ref := refOf(data)
-			var pending atomic.Bool
-			pending.Store(true)
-			q := newQueueSide(t, OnStored(func(got contract.FileRef) error {
-				if got == ref {
-					pending.Store(false)
-				}
-				return nil
-			}), OnExpired(func(_ context.Context, sha string) (bool, error) {
-				if sha == ref.SHA256 && pending.Load() {
-					return false, &contract.APIError{Status: 503, Code: contract.CodeFileReconciliationPending}
-				}
-				return false, nil
-			}))
-			if err := q.store.expireLocal(ref); err != nil {
-				t.Fatal(err)
-			}
-			q.store.index.referenced([]contract.FileRef{ref})
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			if method == "upload" {
-				path := filepath.Join(t.TempDir(), "upload")
-				writeFile(t, path, data)
-				if _, err := putPath(ctx, q.t, path); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				peerHolding(t, q, "surviving-peer", data)
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, q.srv.URL+blobsPath+ref.SHA256, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Authorization", "Bearer secret-token")
-				req.Header.Set("Range", "bytes=2-5")
-				res, err := q.srv.Client().Do(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				received, err := io.ReadAll(res.Body)
-				res.Body.Close()
-				if err != nil || res.StatusCode != http.StatusPartialContent || !bytes.Equal(received, data[2:6]) {
-					t.Fatalf("queue range read = %d %q, %v", res.StatusCode, received, err)
-				}
-			}
-			if pending.Load() {
-				t.Fatal("verified copy was not published")
-			}
-			readBlob(t, q.store, ref, string(data))
-		})
 	}
 }

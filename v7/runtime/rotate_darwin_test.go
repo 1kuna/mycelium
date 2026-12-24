@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -150,8 +149,20 @@ func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	if bytes, unmeasured := darwinResidueBytes(root.FS(), "vault"); bytes < siblingBytes || unmeasured != 1 {
+	if bytes, unmeasured := darwinResidueBytes(root, "vault"); bytes < siblingBytes || unmeasured != 1 {
 		t.Fatalf("partially measurable vault counted %d bytes and %d inaccessible entries", bytes, unmeasured)
+	}
+	// Entries that can be named but not looked at, as a vault is even to root.
+	if err := os.Chmod(vault, 0400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(vault, 0700) })
+	names, err := darwinNames(root, "vault")
+	if err != nil || !slices.Equal(names, []string{"a-opaque", "z-sibling"}) {
+		t.Fatalf("one protected entry hid the folder's names: %q %v", names, err)
+	}
+	if _, unmeasured := darwinResidueBytes(root, "vault"); unmeasured != 2 {
+		t.Fatalf("%d entries counted as inaccessible, want 2", unmeasured)
 	}
 }
 
@@ -320,12 +331,12 @@ func TestDarwinRetirementAuditsPublicPerUserData(t *testing.T) {
 				t.Fatal(err)
 			}
 			st := info.Sys().(*syscall.Stat_t)
-			entries, err := fs.ReadDir(root.FS(), ".")
+			names, err := darwinNames(root, ".")
 			if err != nil {
 				t.Fatal(err)
 			}
 			probes := 0
-			err = auditDarwinPublicResidue(darwinOpaqueTree{root, tc.file, tc.rootOpaque}, st.Uid, parent, st, entries, false, func(request darwinResidueProbe) error {
+			err = auditDarwinPublicResidue(darwinOpaqueTree{root, tc.file, tc.rootOpaque}, st.Uid, parent, st, names, false, func(request darwinResidueProbe) error {
 				probes++
 				if request.Parent != parent || request.Inode != st.Ino || request.Device != st.Dev || !slices.Equal(request.Names, []string{tc.file}) {
 					t.Fatalf("peer audit lost the pinned directory or audited the wrong entry: %+v", request)

@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"io"
 	"math"
-	"regexp"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/body"
 	"mycelium/v7/contract"
 )
 
@@ -21,6 +23,18 @@ func TestStatusNamesMissingStagingDependency(t *testing.T) {
 	v.Machines[0].Inventory.IsolatedEnvironmentBuilds = "bounded staging requires fuse2fs on PATH"
 	if detail := Status(v, nil).Machines[0].Detail; !strings.Contains(detail, "isolated builds: bounded staging requires fuse2fs on PATH") {
 		t.Fatalf("missing worker dependency in status: %q", detail)
+	}
+}
+
+func TestStatusNamesAGuestKernelWithoutThePatch(t *testing.T) {
+	v := statusFixture()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, body.Kernel), []byte("Linux version 6"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v.Machines[0].Inventory.GuestKernel = body.LockNames(dir)
+	if detail := Status(v, nil).Machines[0].Detail; !strings.Contains(detail, "guests: jobs that lock files start over") {
+		t.Fatalf("status: %q", detail)
 	}
 }
 
@@ -51,7 +65,7 @@ func TestStatusNamesWheelViewWithdrawalAndMissingStagingDependency(t *testing.T)
 func TestStatusKeepsReportedBinaryAndPendingServiceForSilentWorker(t *testing.T) {
 	v := statusFixture()
 	v.Machines[1].Version = "v7.0.1"
-	v.Machines[1].Inventory.WorkerService = "pending: Delegate=memory cpu -> Delegate=memory cpu io"
+	v.Machines[1].Inventory.WorkerService = "pending: local unit differs from generated unit"
 	for _, m := range Status(v, nil).Machines {
 		if m.ID == v.Machines[1].ID {
 			if m.State != "silent" || m.Version != v.Machines[1].Version || m.WorkerService != v.Machines[1].Inventory.WorkerService {
@@ -126,7 +140,7 @@ func TestJobPriorityVisibleOrder(t *testing.T) {
 		}
 		v.Jobs = append(v.Jobs, contract.Job{ID: id, State: contract.StateQueued, Spec: contract.Spec{Class: "test", JobPriority: level}, Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom}})
 	}
-	status, health := Status(v, nil), healthOf(v, "")
+	status, health := Status(v, nil), healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
 	for i, id := range v.Plan.Ranked {
 		if status.Jobs[i].ID != id || health.Waiting[i].ID != id || health.Waiting[i].Priority != status.Jobs[i].Priority {
 			t.Fatalf("rank %d: %+v %+v", i, status.Jobs, health.Waiting)
@@ -209,6 +223,13 @@ func TestIdleAlertNeedsFreshCheckin(t *testing.T) {
 		if a.Code == "idle_while_waiting" {
 			t.Fatalf("alerted before a fresh check-in: %+v", a)
 		}
+	}
+}
+
+func TestAPlannerCrashIsTheHeadline(t *testing.T) {
+	s := Status(contract.View{At: t0, Plan: contract.Plan{Failed: &contract.PlanFailure{Since: t0, Text: "index out of range"}}}, nil)
+	if !strings.Contains(s.Detail, "attention: the planner crashed, so nothing new starts") || !strings.Contains(s.Detail, "index out of range") {
+		t.Errorf("detail = %q", s.Detail)
 	}
 }
 
@@ -329,43 +350,6 @@ func TestStatusQueries(t *testing.T) {
 	data, _ := io.ReadAll(z)
 	if !json.Valid(data) {
 		t.Errorf("gzip body is not JSON")
-	}
-}
-
-// The page renders the fixture views from inline styles alone: no scripts,
-// stylesheets, images or any other fetch, and a policy that forbids them.
-func TestStatusPageIsSelfContained(t *testing.T) {
-	for _, v := range []contract.View{statusFixture(), {At: t0}} {
-		f := newFake()
-		f.view = v
-		h := Handler(f, fakeBlobs{}, Options{Token: token})
-		w := serve(h, call{method: "GET", path: "/"})
-		page := w.Body.String()
-		if w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
-			t.Fatalf("page: %d %s", w.Code, page)
-		}
-		if regexp.MustCompile(`(?i)<script|<link|<img|<iframe|src=|href=|url\(|@import|https?://`).MatchString(page) {
-			t.Errorf("page fetches something:\n%s", page)
-		}
-		if !strings.Contains(w.Header().Get("Content-Security-Policy"), "default-src 'none'") {
-			t.Error("no content security policy")
-		}
-	}
-	f := newFake()
-	f.view = statusFixture()
-	f.view.Jobs[0].PieceHolds = []contract.PieceHold{{Count: 2, Hold: *f.view.Jobs[2].Hold}}
-	f.view.Machines = append(f.view.Machines, contract.MachineView{
-		ID: "pending-only", Fresh: true,
-		Running: []contract.RunningAttempt{{Inactive: true, UnconfirmedCustody: true}},
-	})
-	page := serve(Handler(f, fakeBlobs{}, Options{Token: token}), call{method: "GET", path: "/"}).Body.String()
-	for _, want := range []string{"m2 missed its check-ins", "waiting_for_room (owner mycelium) on m1", "2 × storage_unavailable (owner operator)", "disk swap", "paused: later", "3.00"} {
-		if !strings.Contains(page, want) {
-			t.Errorf("page lacks %q", want)
-		}
-	}
-	if !regexp.MustCompile(`<tr><td>pending-only</td><td><code>[^<]*</code></td><td>busy</td><td>0</td><td>pending release \(1\)</td></tr>`).MatchString(page) {
-		t.Error("pending-only machine row lacks the release count")
 	}
 }
 

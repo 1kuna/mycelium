@@ -1,6 +1,17 @@
 package contract
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
+
+// JobsHolder is the subgroup of the process that keeps a jobs unit alive.
+const JobsHolder = "holder"
+
+// JobsUnit names the systemd unit that holds the jobs of the worker's unit.
+func JobsUnit(worker string) string {
+	return strings.TrimSuffix(worker, ".service") + "-jobs.service"
+}
 
 // HTTP routes. "Consumer" routes are the compatibility surface: same paths,
 // methods, bodies and error codes as r6.77, because the Python client and
@@ -24,6 +35,7 @@ const (
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
 	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
 	RouteResolve      = "POST /api/resolve"      // read-only: which targets could run this
@@ -32,12 +44,14 @@ const (
 	RouteExtensionGet = "GET /api/extensions/{digest}"
 	RouteExtensions   = "GET /api/extensions" // -> []Extension, files left out
 	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"
-	RouteUploads      = "/api/files/uploads/"          // tus 1.0: POST create, HEAD offset, PATCH append
-	RouteBlob         = "GET /api/files/blobs/{hash}"  // also HEAD; ETag "\"sha256\"", Content-Length exact
-	RouteInputClaim   = "POST /api/files/input-claims" // {project,class,file} -> {id,...}; any claim is good
-	RoutePreflight    = "POST /api/files/preflight"    // FileManifest -> {ok}; 507 file_store_capacity
+	RouteUploads      = "/api/files/uploads/"                // tus 1.0: POST create, HEAD offset, PATCH append
+	RouteBlob         = "GET /api/files/blobs/{hash}"        // also HEAD; ETag "\"sha256\"", Content-Length exact
+	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
+	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
+	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
 	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
 	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
 
@@ -134,11 +148,26 @@ const (
 	CheckpointMarker        = "generation.json"     // written last, atomically
 	CheckpointGenerationDir = "generation-"         // + N, strictly rising
 	CheckpointPortableFile  = "myce-torch.pt"       // the Python helper's PyTorch save
+	CheckpointProgramFile   = "program.zst"         // a whole frozen program (package follow)
 	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
+	CheckpointRefused       = ".myce-refused"       // helper: this run can't be saved, and why
+	CheckpointWanted        = ".myce-wanted"        // worker: the stop that follows asks for a save, where a signal alone could mean either
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
+
+// LogSentFile, beside an attempt's folders, says how many bytes of its output
+// the queue has.
+const LogSentFile = "log.sent"
+
+// LogApartFile, beside it, has a line for each piece of the output counted in
+// LogSpan.Apart: where it begins and its length, -1 for all that follows.
+const LogApartFile = "log.apart"
+
+// LogTailFile, beside it, is there once a job that is copied has ended. It says
+// where the output begins that no copy holds: LogSpan.Tail.
+const LogTailFile = "log.tail"
 
 // SourceBundle is the Spec.Files name of a frozen source bundle
 // (prepare_source): the worker unpacks it into the work folder.
@@ -153,6 +182,48 @@ var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPD
 // marker. It holds a state dictionary, not replay a target's code needs, so
 // it resumes on any target (spec §3.5).
 func PortableCheckpoint(generation int64, files FileManifest) bool {
-	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+CheckpointPortableFile]
+	return onlyFile(generation, files, CheckpointPortableFile)
+}
+
+// ProgramCheckpoint reports a whole program frozen in the Linux guest. It resumes in the
+// same guest under any system, on processors of the same kind. Its files are the
+// guest's disk and then what changed on it since, in order, and ProgramOutput
+// where what it printed waits for the save.
+func ProgramCheckpoint(generation int64, files FileManifest) bool {
+	return ProgramParts(generation, files) > 0
+}
+
+// ProgramParts counts the parts of such a save. Anything else has none.
+func ProgramParts(generation int64, files FileManifest) int {
+	n := len(files)
+	if _, ok := files[ProgramOutput(generation)]; ok {
+		n--
+	}
+	for i := range n {
+		if _, ok := files[ProgramPart(generation, i)]; !ok {
+			return 0
+		}
+	}
+	return n
+}
+
+// ProgramOutput names what the program printed between the save before and
+// this one. It is shown only once the queue has this one, and its machine may
+// be lost just then: whoever carries on shows what is missing.
+func ProgramOutput(generation int64) string {
+	return CheckpointGenerationDir + strconv.FormatInt(generation, 10) + "/output"
+}
+
+// ProgramPart is the name of file i of a whole program's save.
+func ProgramPart(generation int64, i int) string {
+	name := CheckpointGenerationDir + strconv.FormatInt(generation, 10) + "/" + CheckpointProgramFile
+	if i > 0 {
+		name += "." + strconv.Itoa(i)
+	}
+	return name
+}
+
+func onlyFile(generation int64, files FileManifest, name string) bool {
+	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+name]
 	return ok && len(files) == 1
 }

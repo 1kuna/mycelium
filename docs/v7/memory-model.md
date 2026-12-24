@@ -3,7 +3,7 @@
 Mycelium charges a job's expected peak to the memory pools it uses. The
 worker measures the same pools throughout the attempt. The planner uses
 those readings to place and pack work, and the worker keeps the host safe at
-the RAM reserve. [Scheduling model](scheduling-model.md) · [Memory v2](../design-memory-v2.md)
+the RAM reserve. [Scheduling model](scheduling-model.md)
 
 ## Pools and charging
 
@@ -27,9 +27,8 @@ lanes that require exclusive access hold their assigned cards whole.
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
 footprint leaves the full commitment held. Available slack is
-`min(free − R − Σh, capacity − R − P − Σc)`. `R` is the RAM reserve and
-`P` is the largest observed owner footprint in the last 24 hours,
-measured only when the worker has no attempts. A pool admits an attempt
+`min(free − R − Σh, capacity − R − Σc)`. `R` is the RAM reserve. Memory other
+programs use counts while they use it, through `free`. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
 For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
@@ -49,11 +48,7 @@ release and a fresh reading establish the available room. While the result
 is pending, the bound worker can report that the process tree has exited.
 A current sample without that attempt's footprint makes its compute room
 available. The attempt still owns its result and concurrency slots until
-settlement. [Memory v2 R1–R3](../design-memory-v2.md)
-
-Standalone and returned queues use this exit evidence. Replicated queues
-retain the earlier compute charge through settlement so replay of their
-committed plans, check-ins and admissions produces the original roots.
+settlement.
 
 ## Learning
 
@@ -63,17 +58,22 @@ platform family.
 | Evidence | Expected peak |
 | --- | --- |
 | Proven memory failure | Twice the larger of the peak and grant, capped when the machine can provide an increase |
-| Clean exact-recipe history | Maximum of the last 20 accepted peaks for the frozen command, environment and inputs |
+| Clean exact-recipe history | Maximum of the last 20 learned peaks for the frozen command, environment and inputs |
 | Clean sibling history | Maximum of the last 20 accepted peaks for the base recipe, shared by its pieces |
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
-On standalone and returned queues, an opted-in `memory_limit_gb` can also
+An opted-in `memory_limit_gb` can also
 bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
 commands on a worker that enforces the cap with cgroup v2. The queue
 rechecks containment before granting the start. Live RAM, the owner
 reserve, and the job's hard minimum still apply.
+
+An accepted run teaches its clean peak. An attempt that was stopped might
+still have grown, so its peak counts only when it passed the job's charge. It
+can raise the next charge, never lower it. A model engine is no exception: one
+released before it did much work peaks below what the next one will need.
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card
@@ -84,28 +84,46 @@ assigned cards. Individual card readings remain available in attempt history.
 
 ## Pressure and custody
 
-A stale memory sample, RAM at the reserve, or OS memory pressure holds new
-starts. The worker can stop an attempt that grows beyond its RAM peak at
+New work starts when its expected peak fits the room defined above. The
+planner, the worker's launch check and background builds use the same sum.
+A stale memory sample or RAM at the reserve holds new starts. The worker can stop an attempt that grows beyond its RAM peak at
 the reserve. The queue can order a memory stop when RAM cannot cover its
 commitments. A verified overshoot can raise the reservation for the next
 attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
 
-A memory-limited background build on a dedicated Linux worker keeps running
-through pressure events while RAM remains above the reserve after every
-attempt's full commitment. The kernel raises those events for any process
-that waits on memory, including one at its own limit, and the build is capped
-at the room it was admitted with. It stops when that room is gone. During a
-launch, only the physical reserve can show that. New grants stay held until a
-paired reading clears the event.
+An OS memory warning can also mean no room for new starts. The probe decides
+that once, when it reads the pool:
 
-An attempt that already holds its grant doesn't wait for the event to clear.
-On Linux the worker takes one fresh paired reading before launch and starts
-the attempt if its reservation still fits above the reserve. Reclaiming file
-cache can stall tasks for minutes while most memory stays available, and a
-refusal there repeats staging and setup.
+- **macOS:** the kernel's warning or critical level holds new starts.
+- **Linux:** a memory stall is reported and holds nothing. Reclaiming file
+  cache can stall tasks for minutes while most memory stays available.
+- **Linux with a CUDA device that shares host RAM:** a current full stall
+  holds new starts, CPU work included, because both draw on one pool. This
+  exception exists because the cause is unknown: the driver has failed to
+  allocate during stalls while the host showed tens of GiB free. Remove it
+  when [#3812](https://github.com/1kuna/mycelium/issues/3812) explains why.
+
+The warning applies only to new starts. A grant the worker already holds
+launches if its reservation still fits above the reserve, and a running build
+stops only when the room it was admitted with is gone. While a launch is in
+progress, only the physical reserve can show that.
+
+Every launch refusal and build stop in the worker log, and each new wait for
+room in the queue log, records the memory reading and the room calculated
+from it.
+
+The worker reads memory every 200 ms while jobs run. When RAM goes faster than
+that allows, the next reading comes once half of what is free would be gone. The
+kernel can still be first, for one, when many threads take memory at once.
+
+A job's footprint counts what it wrote to `/dev/shm`, which is
+[its own](../native-isolation.md#shared-memory) and ends with it. Files in
+another tmpfs count too, but stay until someone deletes them.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
 then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+`systemd-oomd` ignores that preference, so it must
+[leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

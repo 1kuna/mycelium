@@ -43,7 +43,7 @@ func submissionDelivery(job *store.Job, name string) contract.SubmissionDelivery
 }
 
 func (q *Queue) SubmissionHeads(_ context.Context, now time.Time) ([]contract.SubmissionDelivery, *contract.SubmissionDelivery, time.Time, error) {
-	out, err := q.local().submissionHeads(now)
+	out, err := q.submissionHeads(now)
 	return out.heads, out.oldest, out.nextRetry, err
 }
 
@@ -53,7 +53,7 @@ type submissionBatch struct {
 	nextRetry time.Time
 }
 
-func (q queueView) submissionHeads(now time.Time) (out submissionBatch, err error) {
+func (q *Queue) submissionHeads(now time.Time) (out submissionBatch, err error) {
 	err = q.read(func(tx *store.Tx) error {
 		out.heads, out.oldest, out.nextRetry, err = tx.SubmissionHeads(now)
 		return err
@@ -61,11 +61,7 @@ func (q queueView) submissionHeads(now time.Time) (out submissionBatch, err erro
 	return
 }
 
-func (q *Queue) FailedSubmissions(_ context.Context) (contract.WebhookRetries, error) {
-	return q.local().failedSubmissions()
-}
-
-func (q queueView) failedSubmissions() (n contract.WebhookRetries, err error) {
+func (q *Queue) FailedSubmissions(_ context.Context) (n contract.WebhookRetries, err error) {
 	cutoff := q.clock.Now().Add(-contract.WebhookRetention)
 	err = q.read(func(tx *store.Tx) error {
 		n, err = tx.FailedSubmissions(cutoff)
@@ -99,7 +95,7 @@ func (q *Queue) resultRetention() time.Duration {
 }
 
 func (q *Queue) CompletionHeads(_ context.Context, now time.Time) ([]contract.CompletionDelivery, time.Time, error) {
-	out, err := q.local().completionHeads(now)
+	out, err := q.completionHeads(now)
 	return out.heads, out.nextRetry, err
 }
 
@@ -108,7 +104,7 @@ type completionBatch struct {
 	nextRetry time.Time
 }
 
-func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
+func (q *Queue) completionHeads(now time.Time) (completionBatch, error) {
 	retention := q.resultRetention()
 	var out completionBatch
 	err := q.read(func(tx *store.Tx) error {
@@ -132,11 +128,7 @@ func (q queueView) completionHeads(now time.Time) (completionBatch, error) {
 	return out, err
 }
 
-func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (contract.WebhookRetries, error) {
-	return q.local().failedCompletions(now)
-}
-
-func (q queueView) failedCompletions(now time.Time) (count contract.WebhookRetries, err error) {
+func (q *Queue) FailedCompletions(_ context.Context, now time.Time) (count contract.WebhookRetries, err error) {
 	err = q.read(func(tx *store.Tx) error {
 		count, err = tx.FailedCompletions(now, q.resultRetention())
 		return err

@@ -506,9 +506,9 @@ func TestSchedulingModel(t *testing.T) {
 		}
 	})
 
-	// A forecast and the ability to interrupt a job are both insufficient
-	// to promise its release before the protected opening.
-	t.Run("overlapping small jobs wait for a protected big job", func(t *testing.T) {
+	// Room held for a big job is lent only to work that is out by its own time
+	// limit, or can be stopped when the big job's turn comes.
+	t.Run("small jobs only borrow room held for a big job", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
 		f := newFleet(t, unified)
@@ -518,6 +518,10 @@ func TestSchedulingModel(t *testing.T) {
 		// Teach blocker's duration = 2h so the fence has a known t*.
 		blockerSpec := sized(gpu("blocker", 16), 4) // 20 GiB unified
 		f.learn(m, blockerSpec, 2*time.Hour)
+
+		movable := sized(gpu("movable-preemptible", 16), 4)
+		movable.Preemptible = true
+		f.learn(m, movable, time.Minute)
 
 		blocker := f.submit(keyed(blockerSpec, "run-blocker"))
 		f.until("blocker runs", m.runsAny(blocker.ID))
@@ -530,37 +534,40 @@ func TestSchedulingModel(t *testing.T) {
 
 		shortWall := sized(gpu("short-wall", 10), 4)
 		shortWall.WallTime = "10m"
-		movable := sized(gpu("movable-preemptible", 16), 4)
-		movable.Preemptible = true
-		waiting := []string{
-			f.submit(shortWall).ID,
-			f.submit(sized(resumable(gpu("movable-resumable", 16)), 4)).ID,
-			f.submit(movable).ID,
-			f.submit(sized(gpu("unmovable-unknown", 16), 4)).ID,
-		}
+		bounded := f.submit(shortWall).ID
+		borrower := f.submit(keyed(movable, "borrows")).ID
+		staying := f.submit(sized(gpu("unmovable-unknown", 16), 4)).ID
+		f.until("the bounded and the preemptible job borrow the room", func() bool { return m.runs(bounded) && m.runs(borrower) })
 		for range 4 {
 			f.step()
-			for _, id := range waiting {
-				if m.runs(id) || f.reason(id) != contract.ReasonBehindHigher {
-					t.Fatalf("%s escaped the opening: running=%v reason=%q", id, m.runs(id), f.reason(id))
-				}
+			if m.runs(staying) || f.reason(staying) != contract.ReasonBehindHigher {
+				t.Fatalf("a job that may stay took the held room: running=%v reason=%q", m.runs(staying), f.reason(staying))
 			}
 		}
 		if err := m.exit(blocker.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
+		for range 4 {
+			f.step()
+		}
+		if m.stopped(borrower) != nil {
+			t.Fatal("stopped while the other job still keeps the big one from starting")
+		}
+		if err := m.exit(bounded, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("the borrower gives the room back", func() bool { return m.stopped(borrower) != nil })
+		if err := m.exit(borrower, 143, nil); err != nil {
+			t.Fatal(err)
+		}
 		f.until("big head starts on actual release", m.runsAny(head.ID))
+		if m.runs(borrower) || m.runs(staying) {
+			t.Fatal("a small job took the room the big job was waiting for")
+		}
 		if err := m.exit(head.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
-		f.until("small jobs start after the head exits", func() bool {
-			for _, id := range waiting {
-				if !m.runs(id) {
-					return false
-				}
-			}
-			return true
-		})
+		f.until("small jobs start after the head exits", func() bool { return m.runs(borrower) && m.runs(staying) })
 	})
 
 	// 3. A model that fits one card never shards, even with a second card idle;
@@ -671,20 +678,18 @@ func TestSchedulingModel(t *testing.T) {
 		f.until("interactive resumes after production", m.runsAny(srv.ID))
 	})
 
-	// 5. Never stuck: unrunnable submissions fail at submit with concrete fixes,
+	// 5. Never stuck: unrunnable work waits with a concrete fix,
 	// unrecoverable RAM exhaustion fails cleanly, non-memory command exits do
 	// not double RAM E, and pending discrete-card grants recheck card room.
-	t.Run("never stuck: submit refusal, unrecoverable RAM fail, clean non-memory faults, discrete grant recheck", func(t *testing.T) {
+	t.Run("never stuck: unrunnable work, unrecoverable RAM fail, clean non-memory faults, discrete grant recheck", func(t *testing.T) {
 		f := newFleet(t, twoGPU) // two 24 GiB CUDA cards, 128 GiB RAM
 		m := f.machine("two-gpu-a")
 		m.reserve = 4 * gib // 124 GiB static RAM ceiling
 
-		// (a) Unrunnable job fails at submit with actionable fix.
-		if _, err := f.c.Submit(f.ctx, sized(gpu("no-shard-30g", 30), 4), ""); err == nil ||
-			!strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) ||
-			!strings.Contains(err.Error(), "shardable: true") {
-			t.Fatalf("expected no_qualified_target suggesting shardable: true, got %v", err)
-		}
+		// (a) A job no machine can run waits with an actionable fix.
+		large := sized(gpu("no-card-30g", 30), 4)
+		large.Needs.MinDeviceMemoryGB = 30
+		waits(f, f.submit(large), "30.0 GiB", "24.0 GiB")
 
 		// (b) Non-memory command_exit whose RAM peak exceeded E above reserve
 		// must NOT double RAM E on the next run.

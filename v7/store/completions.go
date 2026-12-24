@@ -49,7 +49,7 @@ func (t *Tx) migrateCompletions(now time.Time) error {
 		FROM settings, json_each(settings.data) AS entry WHERE settings.id = ?`, legacyKey); err != nil {
 		return err
 	}
-	if _, err := t.insert(CompletionDeliveries, `INSERT INTO completion_deliveries(id, data, target, finished)
+	if _, err := t.insert(`INSERT INTO completion_deliveries(id, data, target, finished)
 		SELECT j.id, coalesce(r.outcome, '{}'),
 			j.project || '/' || json_extract(j.data, '$.notify'),
 			`+webhookTime("json_extract(j.data, '$.finished_at')")+`
@@ -64,7 +64,7 @@ func (t *Tx) migrateCompletions(now time.Time) error {
 	if _, err := t.remove(Settings, "id = ?", legacyKey); err != nil {
 		return err
 	}
-	_, err = t.insert("meta", "INSERT INTO meta VALUES ('completion_deliveries', 1)")
+	_, err = t.insert("INSERT INTO meta VALUES ('completion_deliveries', 1)")
 	return err
 }
 
@@ -174,15 +174,20 @@ func (t *Tx) CompletionHeads(now time.Time, retention time.Duration) ([]Completi
 		if row == 0 {
 			continue
 		}
-		var rawJob, rawOutcome []byte
-		if err := t.tx.QueryRow(`SELECT j.data, d.data FROM completion_deliveries d
-			JOIN jobs j ON j.id = d.id WHERE d.rowid = ?`, row).Scan(&rawJob, &rawOutcome); err != nil {
+		rawOutcome, err := t.row(CompletionDeliveries, "rowid = ?", row)
+		if err != nil {
+			return nil, next, err
+		}
+		rawJob, err := t.row(Jobs, "id = (SELECT id FROM completion_deliveries WHERE rowid = ?)", row)
+		if err != nil {
 			return nil, next, err
 		}
 		var head CompletionHead
-		if err := json.Unmarshal(rawJob, &head.Job); err != nil {
+		j, err := t.DecodeJob(rawJob)
+		if err != nil {
 			return nil, next, err
 		}
+		head.Job = *j
 		if err := json.Unmarshal(rawOutcome, &head.Outcome); err != nil {
 			return nil, next, err
 		}

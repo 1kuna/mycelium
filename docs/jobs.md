@@ -1,16 +1,25 @@
 # Jobs
 
-Run `myce run -- CMD` for one installed command. For project work, start with
-[an adapter entry](adapter.md). This page is the job reference: commands, spec
+Run `myce run -- CMD` from the root of a Git checkout to run the project as it is
+on disk, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
+Outside a checkout it runs one installed command in an empty directory. For
+reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
 ## One-line commands
 
 ```sh
-myce run -- echo hello
+myce run --portable=false -- uname -sm
+myce run --cpu 2 --detach -- ./scripts/task.sh
 myce run --gpu cuda --project demo -- python task.py
-myce run --cpu 2 --detach -- python task.py
+myce run -- python try.py --seed {} --out out/{}.json ::: 1 2 3
 ```
+
+The last line runs the command once per value. Local files the command names
+are sent with it, and the files it writes come back.
+
+Inside a checkout, `--portable=false` runs a quick check in an empty directory,
+as in the first line. Without it the command sends the whole project first.
 
 Arguments pass literally; use `sh -c '...'` for shell syntax. Defaults: CPU,
 one core, project `default`, class `experiment`, not resumable. Mycelium
@@ -52,7 +61,7 @@ myce spec check --resolve --entry NAME
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
-| `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
+| `needs.cpu_cores` | 1 charged | Threads the job is told to run. Omitted, an experiment is told its charge plus a share of the cores its machine has spare. Admission uses measured use when known |
 | `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums. A positive `min_device_memory_gb` requires that much total device memory and excludes CPU even on a mixed platform list. |
 | `needs.memory_gb` | Auto | Total first-run device memory for GPU work, or RAM for CPU work |
 | `needs.gpu.shardable` | `false` | The command can partition across the assigned cards when its model outgrows one card |
@@ -113,7 +122,7 @@ advanced:
 |---|---|---|
 | `resumable` | `false` | The command implements the [checkpoint contract](files.md#resumable-jobs) |
 | `checkpoint` | Configured mode | `local_files` for the Python checkpoint helper |
-| `wall_time` | Unlimited | Per-attempt limit (Go duration) |
+| `wall_time` | Unlimited | Per-attempt limit (Go duration), without the time other work kept it from a processor |
 | `allow_cpu_fallback` | `false` | GPU work may run on CPU with `MYCE_DEVICE=cpu` when no GPU fits. Incompatible with a device pin or device memory minimum. |
 | `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |
@@ -221,6 +230,10 @@ producer, map its output names directly. Status shows `dependency.state`
 (`blocked`, then `ready`). A failed producer fails waiting consumers
 (`upstream_failed`). Cancelling the producer cancels waiting consumers
 (`upstream_cancelled`). Expired producer outputs give `result_expired`.
+Production that asks for a result made in a [rebuilt form](scheduling.md#gpu-forms)
+or a trial gets `result_rebuilt`: run the producer again with `--platform` and a
+new key, and submit `after` that job. Of a fan-out, only the pieces it takes
+files from matter.
 
 ## Keyed submission and cancellation
 
@@ -287,11 +300,6 @@ can retry on accelerators on other eligible hosts. The recorded host stays
 excluded from accelerator placement for that job. Healthy cards on that host
 can still run other jobs. The quarantined device needs its own clearance.
 
-After a staging failure on one host, that host cools down for the job
-(`host_cooldown`, recorded in `host_avoidance`). Another eligible host can
-take it meanwhile, and after repeated stops placement prefers a ready
-alternative.
-
 ## Production stages and drains
 
 Queued production jobs, including stages waiting on `after:`, are protected
@@ -303,8 +311,9 @@ and routes receive generic unknown-command or unknown-route errors.
 
 `myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
 jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
-or cancellation, 2 on a usage or API error, 3 on `--timeout` and 4 on
-interruption. A timeout or interruption leaves the jobs running. Resume the
+or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
+interruption and 5 for a hold you need to fix or when only
+[stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the
 wait with the same IDs. `myce status JOB --history` prints retained execution
 history as JSON.
 

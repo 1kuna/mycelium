@@ -22,6 +22,43 @@ actionable hold, resolve it and repeat the wait with the same IDs. After
 timeout or interruption, wait again with those IDs. A wait ending early
 leaves the jobs in the queue.
 
+It also exits 5 once every job still pending has stalled, with the counts,
+each stall's evidence and the finished jobs' failures in one report. Jobs that
+share a cause share a line. Other running jobs keep the wait open. The
+stalled jobs keep running: cancel and resubmit them, or pass `--verbose` to
+wait through.
+
+### Stalled or slow
+
+`stall` in `myce status ID --json` and wait replies means a running command
+showed no sign of work for more than twice the longest finished run of the
+same project and job name, or `20/n` times it while only `n` runs are known.
+Signs of work are disk and GPU activity, output, progress-file updates, saves,
+and CPU use above a twentieth of the command's own average, since hung
+processes often poll. It clears if the job works again. A job waiting on
+a stalled upstream names it, and a fan-out stalls when all its unfinished
+pieces have.
+
+A job is never called stalled without a finished run to compare with, in the
+`interactive` class, or on a GPU whose activity the worker can't
+read (Metal, and CUDA through WSL). `quiet_seconds` in job status still says
+how long a measured command has been silent. A hung job that keeps printing or
+computing isn't detected; put a time limit in the command if you know one.
+
+Jobs that outrank others get the processors first. Time in which other work
+kept a job from a processor isn't silence and doesn't count toward its
+`wall_time`. Job status gives it as `waited_seconds`. Once it exceeds the same
+bound as silence does, the job is reported like a stalled one, but there is
+nothing wrong with it: it goes on as the others finish.
+
+### Find the outcome later
+
+`myce status --project PROJECT [--since DURATION]` prints one line of counts
+for the project's retained jobs, then what failed or stalled and what to do.
+It also lists finished jobs that `must not be used`: they ran rebuilt for another
+GPU maker, and a later check found that form wrong. Run them again as it says,
+then whatever used their results. In JSON, `rebuilt_by[].refused` says why.
+
 If a guest lane fails to answer a PATH check, the worker retries automatically.
 Check the guest service from the worker account if the failure persists.
 Keep the queued job and its ID. A successful probe can resume placement.
@@ -66,14 +103,14 @@ observed by the planner.
 | `machine_silent` | mycelium | The only fitting machines missed check-ins. Assigned attempts keep their numbers through deploy gaps. After 75 seconds without contact, or 150 seconds during widespread silence, a reachable peer can retry from the last accepted checkpoint. |
 | `waiting_for_memory_reading` | mycelium | A fitting worker is checking in. Placement waits for a current host or card memory reading. |
 | `memory_headroom` | operator | A worker could not allocate RAM. It can retry when a fresh reading shows more usable RAM or that memory pressure cleared. |
-| `disk_headroom` | operator | A worker could not allocate disk space. The worker retries when a fresh reading shows more room. |
-| `retrying` | mycelium | Requeued after an attempt ended, or a worker asked for a retry delay (launch or environment-preparation headroom). Mycelium places it again automatically once an eligible worker's delay has passed; other eligible workers can take it sooner. |
-| `launch_failure` | operator | A launch prerequisite or isolation facility failed on this route. The hold names the last completed step. An eligible peer can take the job. After repair, the affected worker can take it again when it reports a new session, release, or inventory fingerprint. |
+| `disk_headroom` | operator | A worker could not allocate disk space, or the job needs more than it can free now; the detail gives both sizes. The job starts when a fresh reading shows room. |
+| `retrying` | mycelium | Requeued after an attempt ended, or a machine could not start the job, including a failed package build. Mycelium tries that machine again after a minute, then waits twice as long each time in a row it fails, up to 32 minutes. A launch that works or a restarted worker clears the delay. Other eligible machines can take the job sooner. |
+| `launch_failure` | operator | This machine can't install the job's packages, or its environment build needs repair. `hold.next` names the fix. An eligible peer can take the job. |
 | `waiting_on_upstream` | mycelium | Its `after:` producer isn't accepted yet. Check the producer. |
 | `paused` | consumer | Resume it when ready, or wait for the pause to expire. |
 | `needs_you` | consumer | Fix the spec, inputs, lock or recipe that `hold.detail` names. |
 | `parity_required` | consumer | The project hasn't approved this kind of machine. Compare outputs with the reference, then [record approval](portability.md). |
-| `cant_run_anywhere` | consumer | Every machine rules it out. Run `myce spec check --resolve`, then add a variant or drop a requirement. |
+| `cant_run_anywhere` | consumer | No computer attached now can run it, and the reason names what is missing. It starts by itself when one that can joins. To run it sooner, use `myce spec check --resolve`, then add a variant or drop a requirement. |
 | `darwin_job_repair` | mycelium | Plain macOS accounts are withheld. Wait for the worker’s next automatic repair. |
 | `darwin_job_cleanup` | operator | The same repair step failed again. Give the operator the job ID and hold. |
 | `machine_off` | operator | Host or device maintenance. Wait, or ask the operator. |
@@ -115,7 +152,8 @@ what happened in words.
   generic build failure is the machine's: the job runs again elsewhere with no
   waiting period. A missing or invalid save (`checkpoint_floor_missing`),
   input, source, lock or working folder is the job's: it ends `failed`.
-- **Your command's exit:** Check `exit_code`. With logging enabled, a
+- **Your command's exit:** Check `exit_code`. A command ended by a signal has
+  no exit code; the reason names the signal. With logging enabled, a
   failed command can include a hint about Python or Node imports, native
   libraries or accelerator support. Confirm the cause in `myce logs JOB_ID`.
   A command that redirects its output can leave the log empty.
@@ -138,7 +176,8 @@ what happened in words.
 Production comes first, then interactive services, then all other classes.
 Within each group, `urgent` precedes `normal` and `low` across projects.
 Use `myce priority JOB_ID --project PROJECT --priority LEVEL` for a live job.
-Its pieces inherit the change. Submission retries recover the original job.
+Its pieces inherit the change, and a running one gets its new share of the
+processors within seconds. Submission retries recover the original job.
 
 Free capacity is used first. Low work must support tested saves (`resumable`)
 or permit restarting from scratch (`--preemptible`). It yields immediately
@@ -218,6 +257,9 @@ the loss in its history. A command failure still ends the job.
   `execution_cause.detail_code` and `execution_cause.reason` give the
   classified failure and installer exit code. With logging enabled, `myce logs JOB`
   shows the last 4 KiB of installer output. Fleet-token holders can read job logs.
+  `package_platform_unsupported` means a package has no build for that machine's
+  platform. The job goes to another machine, or fails if none can run it. Use a
+  version that supports the platform and resubmit.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
   An installer that exhausts its background RAM allocation can retry when a
   fresh reading supports a larger allocation.
@@ -231,7 +273,8 @@ the loss in its history. A command failure still ends the job.
     `cause`, and `readings` (the pool sample behind the stop).
 
 Mycelium learns each job's disk use; give hints or a hard `min_scratch_bytes`
-in `advanced.disk`.
+in `advanced.disk`. The machine keeps the declared disk for the job until its
+command ends.
 
 ## Failed jobs
 
@@ -262,13 +305,13 @@ only the first action and may be reporting a different job or host.
 Recheck the changed entry with `myce spec check --resolve --entry NAME`.
 The accepted job keeps its submitted requirements.
 
-`myce health` labels fleet idle-hour estimates as current-plan figures.
-Its separate historical observations cover the last 24 hours. They show
-when the planner found spare room that a waiting job could have used with
-a compatible variant or a relaxed pin. Historical fleet idle hours are unknown.
+`myce health` reports how long each CPU pool or GPU sat idle beside ready
+work, by reason. Add `--since 72h` for a longer period, or `--until TIME` for
+an earlier one. Records go back 7 days. For the same period it counts the jobs
+Mycelium itself delayed or broke, by cause.
 
 `myce health --project PROJECT --json` reports each machine's
-`blocked_jobs` by cause and `idle_slot_hours.opportunity` for that project in
-the last 24 hours. Hours summarize recorded spans once per slot within
+`blocked_jobs` by cause and `project_opportunity_hours`: the hours a compatible
+variant or a relaxed pin would have opened. Hours summarize recorded spans once per slot within
 the project. Projects can have
 opportunities on the same slot.

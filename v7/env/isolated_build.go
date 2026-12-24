@@ -24,11 +24,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 // PrivateInstallReason says why an attempt that keeps its worker data
@@ -161,13 +162,11 @@ func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint6
 			add(wheel, wheelPlatforms(wheel.URL))
 		}
 	}
-	// Three times the archives covers download, unpack and build files.
-	// The base covers managed Python, uv and filesystem overhead.
 	estimate := func(bytes uint64) uint64 {
 		if all == 0 {
 			return 0
 		}
-		return contract.AddBytes(512<<20, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
+		return stagingForArchives(bytes)
 	}
 	var targets map[contract.ExecutionTarget]uint64
 	for i, target := range uvStagingTargets {
@@ -181,6 +180,14 @@ func uvLockStaging(lock uvImageLock) (uint64, map[contract.ExecutionTarget]uint6
 	}
 	return estimate(all), targets
 }
+
+// Three times the archives covers download, unpack and build files.
+// The base covers managed Python, uv and filesystem overhead.
+func stagingForArchives(bytes uint64) uint64 {
+	return contract.AddBytes(stagingBase, contract.AddBytes(bytes, contract.AddBytes(bytes, bytes)))
+}
+
+const stagingBase = 512 << 20
 
 var macWheelTag = regexp.MustCompile(`^macosx_[0-9]+_[0-9]+_(arm64|x86_64|universal2)$`)
 var linuxWheelTag = regexp.MustCompile(`^(?:linux|manylinux(?:1|2010|2014|_[0-9]+_[0-9]+)|musllinux_[0-9]+_[0-9]+)_(x86_64|aarch64|i686|armv7l|ppc64le|s390x|riscv64)$`)
@@ -425,7 +432,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Classify after cleanup. A killed helper may report only its signal,
 	// while a recorded installer exit still describes a completed failure.
 	defer func() {
-		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !buildResourceRefusal(err) {
+		if canceled := ctx.Err(); canceled != nil && !errors.Is(err, errBuildStepStillRunning) && !IsInstallerExit(err) && !hostRefusal(err) {
 			err = canceled
 		}
 	}()
@@ -438,7 +445,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err := lock.preflight(pinnedUVVersion); err != nil {
 		return marker{}, err
 	}
-	stage := filepath.Join(c.root, publicBuilds, r.Key)
+	stage := c.buildStage(r.Key)
 	if err := c.cleanPublicBuild(ctx, stage); err != nil {
 		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
 	}
@@ -450,22 +457,62 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	staging := cmp.Or(c.fixedStaging, r.IsolatedStagingBytes(measured))
 	publish := filepath.Join(stage, "publish")
 	backing := filepath.Join(stage, buildVolumeBacking)
-	var hold contract.DiskReservation
-	if c.sweep != nil {
-		hold, err = c.sweep.Reserve(c.buildWrite(ctx, r.Key, req.AttemptOnly),
-			contract.DiskWrite{Path: backing, Bytes: staging},
-			contract.DiskWrite{Path: publish, Bytes: staging})
-		if err != nil {
-			return marker{}, err
-		}
-		// Release after staging cleanup. Any backing file left for recovery
-		// already occupies disk and the installer cannot write outside it.
-		defer hold.Release()
+	write := c.buildWrite(ctx, r.Key, req.AttemptOnly)
+	if req.Spare() {
+		write = files.WithSpare(write) // it must not evict what production reads
 	}
-	defer func() {
-		if errors.Is(err, errBuildStepStillRunning) {
-			return
+	var hold contract.DiskReservation
+	reserve := func() (err error) {
+		if c.sweep != nil {
+			hold, err = c.sweep.Reserve(write,
+				contract.DiskWrite{Path: backing, Bytes: staging},
+				contract.DiskWrite{Path: publish, Bytes: staging})
 		}
+		return err
+	}
+	release := func() {
+		if hold != nil {
+			hold.Release()
+			hold = nil
+		}
+	}
+	if err := reserve(); err != nil {
+		return marker{}, err
+	}
+	// Release after staging cleanup. A volume left to a running installer
+	// is sealed first, so it can't write unreserved space.
+	defer func() { release() }()
+	var mounted *buildVolume // nil while the build writes to the worker's own disk
+	finished := freeOnceCanceled(ctx, stage)
+	defer func() {
+		var pending *BuildCleanupPending
+		if errors.As(err, &pending) {
+			// The late exit owns this folder through detach. The recipe is
+			// free: another build of it works in a folder of its own.
+			done := c.leaveBehind(stage)
+			free := func() {}
+			if mounted == nil {
+				free, release = release, free // it may still write what it was granted
+			}
+			pending.cleanup = func(ctx context.Context) error {
+				err := removeBuildStage(ctx, stage)
+				if err == nil {
+					finished() // before a new build can have this folder
+					done()
+					free()
+				}
+				return err
+			}
+			if mounted == nil {
+				return
+			}
+			// A stalled volume holds this no longer than its abort takes.
+			if open := mounted.seal(context.WithoutCancel(ctx)); open != nil {
+				log.Printf("worker: isolated environment %s: could not seal its build volume: %.1024q", short(r.Key), open.Error())
+			}
+			return // unfinished: its installer may be waiting on the volume
+		}
+		defer finished()
 		// A fresh, bounded detach can finish cleanup after cancellation
 		// interrupted the publication detach.
 		if cleanup := removeBuildStage(ctx, stage); cleanup != nil {
@@ -476,25 +523,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}()
-	volume, err := c.mountBuildVolume(ctx, stage, staging, hold, req.DiskWeight)
-	if err != nil {
-		if errors.Is(err, syscall.ENOSPC) {
-			return marker{}, err
-		}
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-	}
+	volume := filepath.Join(stage, "work")
 	// Grant only a child of the mounted filesystem. Its writable path
 	// ceases to exist if the mount goes away.
 	work := filepath.Join(volume, "build")
 	image := filepath.Join(work, "image")
-	if err := os.MkdirAll(image, 0700); err != nil {
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-	}
-	for name, data := range r.Files {
-		if err := os.WriteFile(filepath.Join(work, name), data, 0600); err != nil {
-			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-		}
-	}
 	environ := buildEnv(work, work)
 	environ["HOME"] = work
 	environ["UV_PYTHON_INSTALL_DIR"] = filepath.Join(image, "python")
@@ -515,14 +548,25 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			environ["PATH"] = joinPath(filepath.Join(dir, "usr", "bin"), environ["PATH"])
 		}
 	}
-	uv, err := installer.stage(ctx, volume)
-	if err != nil {
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
-	}
-	// The sandbox makes TMPDIR the build's HOME. Write there only now, before
-	// package code can replace the directory with a link.
-	if err := writeBuildConfig(environ["TMPDIR"]); err != nil {
-		return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+	var uv string
+	prepare := func() error {
+		if err := os.MkdirAll(image, 0700); err != nil {
+			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+		}
+		for name, data := range r.Files {
+			if err := os.WriteFile(filepath.Join(work, name), data, 0600); err != nil {
+				return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+			}
+		}
+		if uv, err = installer.stage(ctx, volume); err != nil {
+			return isolationSetupFailure(contract.BuildDiagnosticMissingTool, err)
+		}
+		// The sandbox makes TMPDIR the build's HOME. Write there only now, before
+		// package code can replace the directory with a link.
+		if err := writeBuildConfig(environ["TMPDIR"]); err != nil {
+			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+		}
+		return nil
 	}
 	start := time.Now()
 	m := marker{Key: r.Key, RecipeKey: RecipeKey(r), Backend: r.Backend, IsolatedBuild: true, WheelRecordsChecked: true,
@@ -532,28 +576,122 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			req.BuildPhase(name)
 		}
 	}
-	runWith := func(environ map[string]string, args ...string) error {
+	// The first size is a guess: a lock can leave out the size of its largest
+	// wheels. The volume takes more room from the machine as the installer needs
+	// it, for itself and for the copy it publishes. Near the end of that room,
+	// take what is left.
+	extend := func(bytes uint64) error {
+		reserve := func(bytes uint64) (uint64, error) {
+			more := mounted.releasable(bytes)
+			if more == 0 {
+				return 0, files.ErrNoRoom
+			}
+			return more, files.Grow(write, hold, map[string]uint64{backing: more, publish: more})
+		}
+		more, err := reserve(bytes)
+		if errors.Is(err, files.ErrNoRoom) {
+			if left := min(bytes, files.ReservationRoom(err, 0)/2) / volumeUnit * volumeUnit; left > 0 {
+				more, err = reserve(left)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		err = mounted.grow(more)
+		staging = mounted.bytes
+		return err
+	}
+	step := func(environ map[string]string, args ...string) error {
 		phase("install")
 		reading, err := c.runIsolatedBuildStep(ctx, stage, work, uv, append([]string{uv, "--no-progress"}, args...), environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 		return err
 	}
-	run := func(args ...string) error { return runWith(environ, args...) }
-	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
-	switch path.Base(r.LockFile) {
-	case "uv.lock", "pyproject.toml":
-		err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
-	case "requirements.txt":
-		err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
-		if err == nil {
-			python := filepath.Join(image, "venv", "bin", "python")
-			var installed bool
-			if public {
-				installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
-					unsized: staging, logs: logs, run: runWith})
+	run := func(args ...string) error {
+		for {
+			before := staging
+			stop := keepRoom(mounted, extend)
+			err := step(environ, args...)
+			if failed := stop(); failed != nil {
+				log.Printf("worker: isolated environment %s: could not grow its build volume: %.1024q", short(r.Key), failed.Error())
 			}
-			if err == nil && !installed {
+			var failure *contract.CauseError
+			full := errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit && ctx.Err() == nil
+			if full {
+				// The installer outran the growth. It keeps what it finished, so
+				// repeat the step once the volume is much larger.
+				if short := extend(staging); short != nil && !errors.Is(short, files.ErrNoRoom) {
+					return short
+				}
+			}
+			if staging > before {
+				fmt.Fprintf(logs, "environment %s: grew its build volume from %d to %d MiB\n", short(r.Key), before>>20, staging>>20)
+				c.recordBytes(sizeKey(r), staging) // a build stopped from here on starts at this size
+			}
+			if !full || staging-before < before/4 {
+				return err
+			}
+		}
+	}
+	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
+	python := filepath.Join(image, "venv", "bin", "python")
+	var installed bool
+	if c.keepsWheels(req) && publicPythonRecipe(r) {
+		// Nothing in this install writes more than its archives unpack to, and
+		// uv gets no archive before the machine has reserved that. The worker's
+		// own disk takes it then, many times faster than a volume does, and
+		// the image needs no second copy.
+		if err := prepare(); err != nil {
+			return marker{}, err
+		}
+		budget := &wheelBudget{hold: hold, path: publish, write: write, unsized: staging, held: 2 * staging, total: stagingBase,
+			grew: func(held uint64) { c.recordBytes(sizeKey(r), held/2) }} // a build stopped from here on starts at this size
+		stop := budget.charge(volume, filepath.Join(image, "venv"))
+		if err = step(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"]); err == nil {
+			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
+				logs: logs, run: step, budget: budget})
+		}
+		stop()
+		if errors.Is(err, errNoUnpackRoom) {
+			// The machine had no more room to give. Wait until it does.
+			return marker{}, c.recordDiskOverage(r, staging, max(contract.AddBytes(staging, staging/4), budget.total/2), err)
+		}
+		if err == nil && !installed {
+			if err := os.RemoveAll(volume); err != nil {
+				return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+			}
+			// The volume needs the whole first reservation again. It may evict
+			// the archives this try kept.
+			release()
+			if err := reserve(); err != nil {
+				return marker{}, err
+			}
+		}
+	}
+	if err == nil && !installed {
+		capacity := staging
+		if c.fixedStaging == 0 {
+			if capacity, err = c.buildCapacity(staging); err != nil {
+				return marker{}, err
+			}
+		}
+		mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.Share)
+		if err != nil {
+			if errors.Is(err, syscall.ENOSPC) {
+				return marker{}, err
+			}
+			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+		}
+		if err := prepare(); err != nil {
+			return marker{}, err
+		}
+		switch path.Base(r.LockFile) {
+		case "uv.lock", "pyproject.toml":
+			err = run("sync", "--frozen", "--no-dev", "--no-install-project", "--no-editable", "--python", r.Python)
+		case "requirements.txt":
+			err = run("venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
+			if err == nil {
 				args := []string{"pip", "sync", "--python", python}
 				if public {
 					args = append(args, "--only-binary", ":all:")
@@ -565,34 +703,24 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	if err != nil {
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
-			// The installer writes only to its bounded volume, so running out
-			// of space means the volume was too small, even when the installer
-			// removed its partial files before exiting. A full volume gives only
-			// a lower bound: grow geometrically without skipping the
-			// all-platform budget that this build might already fit.
-			twice := contract.AddBytes(staging, staging)
-			next := contract.AddBytes(twice, twice)
-			if r.AllPlatformStagingEstimate != 0 {
-				if all := r.IsolatedStagingBytes(r.AllPlatformStagingEstimate); all > staging {
-					next = min(next, all)
-				}
-				// Fit both copies in the room observed before allocating the
-				// backing file. When already at capacity, wait for at least
-				// one more allocation unit instead of repeating a known failure.
-				const mib = 1 << 20
-				room := files.AdmissionRoom(hold, contract.AddBytes(next, next))
-				next = min(next, max(contract.AddBytes(staging, mib), room/(2*mib)*mib))
+			// The machine had no more room to give. Wait until it does.
+			next := contract.AddBytes(staging, staging/4)
+			if mounted != nil && mounted.releasable(volumeUnit) == 0 {
+				next = outgrown(staging, hold) // the volume was the limit
 			}
 			return marker{}, c.recordDiskOverage(r, staging, next, err)
 		}
 		return marker{}, err
 	}
 	phase("verify")
-	free, _, err := localfs.Usage(volume)
-	if err != nil {
-		return marker{}, err
+	var used uint64
+	if mounted != nil {
+		free, _, err := localfs.Usage(volume)
+		if err != nil {
+			return marker{}, err
+		}
+		used = staging - min(staging, free)
 	}
-	used := staging - min(staging, free)
 	if runtime.GOOS == "linux" {
 		// Drop the cache's names after measuring staging. Verification
 		// must still reject every remaining hard link in the image.
@@ -636,7 +764,21 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		return marker{}, err
 	}
 	m.Bytes = imageBytes
-	if copyBytes > staging {
+	if mounted == nil {
+		for name, contents := range relocated {
+			if err := overwrite(filepath.Join(image, filepath.FromSlash(name)), contents); err != nil {
+				return marker{}, err
+			}
+		}
+		phase("publish")
+		m.measure(req, start)
+		if err := c.publishImageTree(ctx, image, m, logs); err != nil {
+			return marker{}, err
+		}
+		c.recordBytes(r.Key, max(measured, copyBytes))
+		return m, nil
+	}
+	if copyBytes > staging && files.Grow(write, hold, map[string]uint64{publish: copyBytes - staging}) != nil {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
 		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
@@ -665,7 +807,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return hold.Allocate(publish, uint64(size), allocate)
 		}
 	}
-	if err := c.copyBuildPublication(ctx, req.DiskWeight, publish, image, relocated, allocatePublication); err != nil {
+	if err := c.copyBuildPublication(ctx, req.Share, publish, image, relocated, allocatePublication); err != nil {
 		return marker{}, err
 	}
 	if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
@@ -680,6 +822,44 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	// Keep learned headroom for transient installer files on future rebuilds.
 	c.recordBytes(r.Key, max(measured, copyBytes, used+used/8))
 	return m, nil
+}
+
+// keepRoom grows a volume ahead of the installer writing to it, until the
+// returned function stops it and reports the last failure other than a full
+// machine.
+func keepRoom(v *buildVolume, extend func(uint64) error) func() error {
+	const ahead = 1 << 30
+	quit, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		var failed error
+		var refused time.Time
+		look := time.NewTicker(100 * time.Millisecond)
+		defer look.Stop()
+		for {
+			select {
+			case <-quit:
+				done <- failed
+				return
+			case <-look.C:
+			}
+			free, _, err := localfs.Usage(v.work)
+			if err == nil {
+				err = v.charge()
+			}
+			if err == nil && free < min(ahead, v.bytes/2) && time.Since(refused) > time.Second {
+				if err = extend(ahead); err != nil {
+					refused = time.Now()
+				}
+			}
+			if err != nil && !errors.Is(err, files.ErrNoRoom) {
+				failed = err
+			}
+		}
+	}()
+	return func() error {
+		close(quit)
+		return <-done
+	}
 }
 
 func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, source string, replacements map[string][]byte, reserve func(int64, func() (bool, error)) (bool, error)) error {
@@ -697,13 +877,18 @@ func (c *Cache) copyBuildPublication(ctx context.Context, weight int, dest, sour
 	return localfs.CopyDiskTree(ctx, dest, os.DirFS(source), replacements, allocate)
 }
 
-func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
-	key := r.Key
+// sizeKey keeps a corrected size apart from the last published one while
+// workers that only know the all-platform estimate can still read it.
+func sizeKey(r contract.EnvironmentRecipe) string {
 	if r.AllPlatformStagingEstimate != 0 {
-		key = stagingRetryPrefix + key
+		return stagingRetryPrefix + r.Key
 	}
+	return r.Key
+}
+
+func (c *Cache) recordDiskOverage(r contract.EnvironmentRecipe, staging, need uint64, err error) error {
 	failure := buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticDiskLimit, err)
-	if need > staging && c.recordBytes(key, need) == nil {
+	if need > staging && c.recordBytes(sizeKey(r), need) == nil {
 		failure.Cause.Class = contract.BuildReservationGrew
 	}
 	return failure
@@ -758,7 +943,7 @@ func (c *Cache) runIsolatedBuildStep(ctx context.Context, stage, work, uv string
 			Dirs:    contract.AttemptDirs{Root: stage, Work: work, Tmp: tmp, Scratch: tmp},
 			Workdir: work, Command: argv, Env: environ, ReadRoots: []string{uv},
 			IsolatedBuild: true, Network: true, OOMScoreAdj: req.OOMScoreAdj,
-			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: output, DiskWeight: req.DiskWeight,
+			Background: req.BackgroundRAM > 0, MemoryLimit: req.BackgroundRAM, Logs: output, Share: req.Share,
 		}
 		if req.PrepareStep != nil {
 			defer req.PrepareStep(&spec)()
@@ -778,8 +963,7 @@ var errIsolatedImageBudget = errors.New("environment image exceeds its staging v
 // every byte, so disk admission charges the logical size with allocation
 // and metadata overhead.
 func isolatedPublishBytes(ctx context.Context, image string, relocated map[string][]byte) (reservation, payload uint64, err error) {
-	const block = 16 << 10
-	reservation = block // ready marker
+	reservation = allocationBytes(0) // ready marker
 	err = filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -804,11 +988,16 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 		if entry.Type().IsRegular() {
 			payload = contract.AddBytes(payload, uint64(size))
 		}
-		n := contract.AddBytes(uint64(size), block-1) / block * block
-		reservation = contract.AddBytes(reservation, contract.AddBytes(n, block))
+		reservation = contract.AddBytes(reservation, allocationBytes(uint64(size)))
 		return nil
 	})
 	return reservation, payload, err
+}
+
+// allocationBytes is the room a file of size can take with its metadata.
+func allocationBytes(size uint64) uint64 {
+	const block = 16 << 10
+	return contract.AddBytes(contract.AddBytes(size, block-1)/block*block, block)
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

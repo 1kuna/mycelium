@@ -63,7 +63,7 @@ func isolationSetupFailure(detail string, err error) *contract.CauseError {
 
 func isolatedInstallerFailure(key string, err error, output installerOutput, lock installerLock) error {
 	var exit *buildStepExit
-	if !buildResourceRefusal(err) && (!errors.As(err, &exit) || exit.exit.Cause != nil) {
+	if !hostRefusal(err) && (!errors.As(err, &exit) || exit.exit.Cause != nil) {
 		if len(output.tail) > 0 {
 			logInstallerFailure(key, err, output)
 		}
@@ -76,8 +76,11 @@ func logInstallerFailure(key string, err error, output installerOutput) {
 	log.Printf("worker: environment %q: installer failed: %.1024q; output tail: %q", short(key), err.Error(), output.tail)
 }
 
-func buildResourceRefusal(err error) bool {
-	return preparationHeadroom(err) != nil
+// hostRefusal reports that the host refused or withdrew the step, which says
+// nothing about the installer or this machine's isolation.
+func hostRefusal(err error) bool {
+	var refused *contract.CauseError
+	return preparationHeadroom(err) != nil || errors.As(err, &refused) && refused.Cause.Code == contract.CauseContactLost
 }
 
 func installerFailure(key string, err error, output installerOutput, lock installerLock, version func() string) error {
@@ -85,8 +88,8 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 		return err
 	}
 	logInstallerFailure(key, err, output)
-	if buildResourceRefusal(err) {
-		// A typed host allocation failure asks the worker to wait for headroom.
+	if hostRefusal(err) {
+		// The worker waits for headroom, or hands the job back.
 		return err
 	}
 	detail := installerDiagnostic(output.tail, lock, version)
@@ -135,6 +138,10 @@ func installerDiagnostic(output []byte, lock installerLock, version func() strin
 		strings.Contains(text, "no such file or directory") && strings.Contains(text, "error: command"),
 		strings.Contains(text, "can't find rust compiler"):
 		return contract.BuildDiagnosticMissingTool
+	// uv names the tag that ruled out every wheel, or the platform a lock omits.
+	case strings.Contains(text, "wheels with a matching platform tag"),
+		strings.Contains(text, "doesn't have a source distribution or wheel for the current platform"):
+		return contract.BuildDiagnosticPlatform
 	case strings.Contains(text, "build backend"), strings.Contains(text, "failed to build"):
 		return contract.BuildDiagnosticBackend
 	default:

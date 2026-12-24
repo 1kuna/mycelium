@@ -17,6 +17,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/localfs"
 )
 
 type preservation struct {
@@ -80,7 +81,7 @@ func (p preservedAttempts) Entries() []contract.CacheEntry {
 		var bytes uint64
 		_ = filepath.Walk(kept.Path, func(_ string, info fs.FileInfo, err error) error {
 			if err == nil && info.Mode().IsRegular() {
-				bytes = contract.AddBytes(bytes, uint64(info.Size()))
+				bytes = contract.AddBytes(bytes, localfs.Allocated(info))
 			}
 			return nil
 		})
@@ -185,6 +186,12 @@ func (w *worker) finishDeletion(a *attempt) {
 			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
+		if len(rec.SharedModels) > 0 {
+			receipt.Retained = append(receipt.Retained, contract.RetainedSharedModels)
+			for _, model := range rec.SharedModels {
+				receipt.RetainedArtifacts = append(receipt.RetainedArtifacts, "model:"+model)
+			}
+		}
 		rec = record{Ref: a.ref, Session: w.session, Dirs: a.dirs, PrivateData: true, Pin: rec.Pin,
 			PublicEnvironment: rec.PublicEnvironment, RetainedImages: appendUnique(slices.Clone(rec.RetainedImages), rec.ImageViews),
 			Deletion: receipt}
@@ -246,8 +253,11 @@ func appendUnique(dst, src []string) []string {
 // A temporary local filesystem error leaves the journal in place. Try at
 // the normal contact period and preserve it if this process shuts down.
 func (w *worker) retryCustody(a *attempt, op func() error) bool {
-	for {
+	for failed := false; ; failed = true {
 		err := op()
+		w.mu.Lock()
+		a.filesStay = err != nil && failed // once can be a file still in use
+		w.mu.Unlock()
 		if err == nil {
 			return true
 		}

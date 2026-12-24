@@ -3,11 +3,14 @@
 package env
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +28,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 )
 
@@ -253,7 +257,7 @@ func TestPartialWheelResume(t *testing.T) {
 			c := newCacheWithClock(t.TempDir(), nil, nil, contract.SystemClock{}).public
 			partial := filepath.Join(c.root, publicWheelDir, wheel.digest+partialWheel)
 			mustWrite(t, partial, tc.partial, 0600)
-			f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+			f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, nil)
 			if got, _ := registry.take(); !slices.Equal(got, tc.requests) {
 				t.Errorf("requests %q, want %q", got, tc.requests)
 			}
@@ -283,7 +287,7 @@ func TestPartialWheelResume(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
-			_, err := c.openDirectWheel(ctx, wheel, t.TempDir(), true, 0)
+			_, err := c.openDirectWheel(ctx, wheel, t.TempDir(), true, nil)
 			done <- err
 		}()
 		<-registry.stalled
@@ -297,7 +301,7 @@ func TestPartialWheelResume(t *testing.T) {
 		registry.stall[name] = false
 		registry.mu.Unlock()
 		scratch := t.TempDir()
-		f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, 0)
+		f, err := c.openDirectWheel(t.Context(), wheel, scratch, true, nil)
 		if err != nil {
 			t.Fatalf("concurrent download: %v", err)
 		}
@@ -334,7 +338,7 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", unsized, plan)
+		_, server, err = c.serveWheels(t.Context(), t.TempDir(), strings.Repeat("a", 64), "", c.wheelRoom(unsized), plan, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -451,7 +455,7 @@ func TestWheelFailureClassification(t *testing.T) {
 	open := func(t *testing.T, c *Cache, transport wheelTransport) error {
 		t.Helper()
 		http.DefaultTransport = transport
-		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, 0)
+		f, err := c.openDirectWheel(t.Context(), wheel, t.TempDir(), true, nil)
 		if err == nil {
 			f.Close()
 			t.Fatal("download succeeded")
@@ -533,7 +537,7 @@ func TestWheelFailureClassification(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer f.Close()
-		if _, err := newCache(t).fetchWheel(t.Context(), wheel, f, sha256.New(), 0, 0); err == nil || transientWheelFailure(err) {
+		if _, err := newCache(t).fetchWheel(t.Context(), wheel, f, sha256.New(), 0, nil); err == nil || transientWheelFailure(err) {
 			t.Fatalf("failed local write: %v", err)
 		}
 	})
@@ -617,82 +621,282 @@ wheels = [
 	}
 }
 
-// The isolated volume is discarded with each interrupted build. Its
-// sandboxed installer must reach the broker, and the archives must survive.
-func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
-	requireBuildVolume(t)
-	need(t, "curl")
-	const small, large = "small-1.0-py3-none-any.whl", "large-1.0-py3-none-any.whl"
-	registry := &wheelRegistry{files: map[string][]byte{small: bytes.Repeat([]byte("s"), 1000), large: bytes.Repeat([]byte("l"), 100_000)},
-		stall: map[string]bool{large: true}}
-	useRegistry(t, registry)
-	state := t.TempDir()
-	root := filepath.Join(state, "cache", "environments")
+// uvLockRecipe locks the registry's wheels as uv does. PyPI lists a source
+// archive beside most wheels, which makes the image the project's own.
+func uvLockRecipe(wheels map[string][]byte) contract.EnvironmentRecipe {
+	lock := "version = 1\nrequires-python = \">=3.12\"\n"
+	for _, name := range []string{"small", "large"} {
+		file := name + "-1.0-py3-none-any.whl"
+		lock += fmt.Sprintf("[[package]]\nname = %q\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n"+
+			"sdist = { url = \"https://files.pythonhosted.org/packages/%s-1.0.tar.gz\", hash = \"sha256:%064d\" }\n"+
+			"wheels = [{ url = \"https://files.pythonhosted.org/packages/%s\", hash = \"sha256:%x\" }]\n", name, name, 1, file, sha256.Sum256(wheels[file]))
+	}
+	lock += "[[package]]\nname = \"fixture\"\nversion = \"0\"\nsource = { virtual = \".\" }\n"
+	return contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
+		"pyproject.toml": []byte("[project]\nname = \"fixture\"\nversion = \"0\"\n"), "uv.lock": []byte(lock)}}
+}
+
+// pinnedWheelUV stands in for uv, which would need a registry index and a
+// Python download. It fetches every planned wheel through the sandbox.
+func pinnedWheelUV(t *testing.T, plan []byte) {
 	fixturePinnedUV(t, `#!/bin/sh
 set -eu
 case "${2:-} ${3:-}" in
 " ") echo 'uv 0.9.27' ;;
-"venv "*)
+"venv "*|"sync --frozen")
 	mkdir -p "$UV_PROJECT_ENVIRONMENT/bin" "$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages"
 	printf 'home = %s\n' "$UV_PYTHON_INSTALL_DIR" > "$UV_PROJECT_ENVIRONMENT/pyvenv.cfg"
 	printf '#!/bin/sh\nexit 0\n' > "$UV_PROJECT_ENVIRONMENT/bin/python"
 	chmod 700 "$UV_PROJECT_ENVIRONMENT/bin/python"
 	;;
-"pip compile")
+"pip compile"|"export --offline")
 	cat > pylock.toml <<'PLAN'
-`+string(registryPlan(registry.files))+`
+`+string(plan)+`
 PLAN
 	;;
 "pip sync")
+	case "$*" in *--dry-run*) exit 0 ;; esac
 	grep -o 'http://127[^"'"'"']*' pylock.toml | while read -r url; do
 		curl -fsS --noproxy '*' "$url" >> "$UV_PROJECT_ENVIRONMENT/payload"
 	done
 	;;
+*) exit 9 ;;
 esac
 `)
+}
+
+func isolatedWheelCache(t *testing.T, sweep contract.Sweeper) *Cache {
+	t.Helper()
+	state := t.TempDir()
+	root := filepath.Join(state, "cache", "environments")
 	run := runtime.New(runtime.Config{StateRoot: state, BuildDataRoot: filepath.Dir(root), PublicImages: PublicImageRoot(root), PrivateWheelCache: ProjectWheelCache(root)})
-	c := NewWithProjectWheels(root, files.NewSweeper(0), run, nil, nil).(*Cache)
-	c.public.fixedStaging = 96 << 20
+	c := NewWithProjectWheels(root, sweep, run, nil, nil).(*Cache)
+	c.public.fixedStaging, c.project.fixedStaging = 96<<20, 96<<20
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Skip(reason)
 	}
-	recipe := pythonRequirements(fmt.Sprintf("small==1.0 --hash=sha256:%x\nlarge==1.0 --hash=sha256:%x\n",
-		sha256.Sum256(registry.files[small]), sha256.Sum256(registry.files[large])))
+	return c
+}
+
+// Each interrupted build discards its folder, and a build stopped for memory
+// used to download everything again. Its sandboxed installer must reach the
+// broker, and the archives must survive. Wheels need no build volume.
+func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
+	requireBuildVolume(t)
+	need(t, "curl")
+	const small, large = "small-1.0-py3-none-any.whl", "large-1.0-py3-none-any.whl"
+	wheels := map[string][]byte{small: fixtureWheel(t, "small"),
+		large: fixtureWheelWithMain(t, "large", "print("+strings.Repeat("'padding' ", 4000)+")")}
+	for name, recipe := range map[string]contract.EnvironmentRecipe{
+		"requirements.txt": pythonRequirements(fmt.Sprintf("small==1.0 --hash=sha256:%x\nlarge==1.0 --hash=sha256:%x\n",
+			sha256.Sum256(wheels[small]), sha256.Sum256(wheels[large]))),
+		"uv.lock": uvLockRecipe(wheels),
+	} {
+		t.Run(name, func(t *testing.T) {
+			registry := &wheelRegistry{files: wheels, stall: map[string]bool{large: true}}
+			useRegistry(t, registry)
+			pinnedWheelUV(t, registryPlan(wheels))
+			c := isolatedWheelCache(t, files.NewSweeper(0))
+			selectIsolatedRecipe(&recipe, "fixture")
+			recipe = recipe.SelectImage()
+			ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := c.Prepare(ctx, contract.EnvRequest{Recipe: recipe})
+				done <- err
+			}()
+			select {
+			case <-registry.stalled:
+			case err := <-done:
+				t.Fatalf("install ended before the interruption: %v", err)
+			}
+			builds := func(name string) []string {
+				found, _ := filepath.Glob(filepath.Join(c.root, "*", publicBuilds, recipe.Key, name))
+				return found
+			}
+			if len(builds("work")) != 1 || len(builds(buildVolumeBacking)) != 0 {
+				t.Errorf("wheels are installing on a build volume: %q", builds("*"))
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("interrupted install: %v", err)
+			}
+			if len(builds("*")) != 0 {
+				t.Fatal("interrupted build left its folder")
+			}
+			registry.take()
+			registry.mu.Lock()
+			registry.stall[large] = false
+			registry.mu.Unlock()
+			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Release(act.Key)
+			half := len(wheels[large]) / 2
+			if got, sent := registry.take(); !slices.Equal(got, []string{fmt.Sprintf("%s bytes=%d-", large, half)}) || sent != len(wheels[large])-half {
+				t.Fatalf("resumed build requested %q and %d bytes", got, sent)
+			}
+			images, _ := filepath.Glob(filepath.Join(c.root, "*", envsDir, act.Key, "venv", "payload"))
+			if len(images) != 1 {
+				t.Fatalf("published images: %q", images)
+			}
+			payload, err := os.ReadFile(images[0])
+			if err != nil || !bytes.Equal(payload, append(bytes.Clone(wheels[small]), wheels[large]...)) {
+				t.Fatalf("published payload has %d bytes: %v", len(payload), err)
+			}
+		})
+	}
+}
+
+// A wheel can unpack to far more than any lock says. The installer writes to
+// the machine's own disk, so it must not get an archive the machine has not
+// reserved room to unpack.
+func TestIsolatedInstallReservesBeforeUnpacking(t *testing.T) {
+	requireBuildVolume(t)
+	need(t, "curl")
+	const small, large = "small-1.0-py3-none-any.whl", "large-1.0-py3-none-any.whl"
+	var archive bytes.Buffer
+	z := zip.NewWriter(&archive)
+	f, err := z.Create("large/payload")
+	if err == nil {
+		_, err = io.CopyN(f, zeros{}, 600<<20)
+	}
+	if err := errors.Join(err, z.Close()); err != nil {
+		t.Fatal(err)
+	}
+	wheels := map[string][]byte{small: fixtureWheel(t, "small"), large: archive.Bytes()}
+	registry := &wheelRegistry{files: wheels}
+	useRegistry(t, registry)
+	pinnedWheelUV(t, registryPlan(wheels))
+	recipe := uvLockRecipe(wheels)
 	selectIsolatedRecipe(&recipe, "fixture")
 	recipe = recipe.SelectImage()
-	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := c.Prepare(ctx, contract.EnvRequest{Recipe: recipe})
-		done <- err
-	}()
-	select {
-	case <-registry.stalled:
-	case err := <-done:
-		t.Fatalf("install ended before the interruption: %v", err)
+	c := isolatedWheelCache(t, files.NewSweeper(1<<30))
+	_, err = c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+	var failure *contract.CauseError
+	if !errors.As(err, &failure) || !failure.Cause.BuildDiskReservationGrew() {
+		t.Fatalf("a full machine did not ask for more room: %v", err)
 	}
-	cancel()
-	if err := <-done; !errors.Is(err, context.Canceled) {
-		t.Fatalf("interrupted install: %v", err)
-	}
-	if exists(filepath.Join(c.public.root, publicBuilds, recipe.Key)) {
-		t.Fatal("interrupted build left its volume")
+	if next := 2 * c.project.measuredBytes(recipe.Key); next < 1100<<20 {
+		t.Fatalf("the next build reserves only %d bytes", next)
 	}
 	registry.take()
-	registry.mu.Lock()
-	registry.stall[large] = false
-	registry.mu.Unlock()
+	c.project.sweep, c.public.sweep = files.NewSweeper(4<<30), files.NewSweeper(4<<30)
 	act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.Release(act.Key)
-	if got, sent := registry.take(); !slices.Equal(got, []string{large + " bytes=50000-"}) || sent != 50_000 {
-		t.Fatalf("resumed build requested %q and %d bytes", got, sent)
-	}
-	payload, err := os.ReadFile(filepath.Join(PublicImageRoot(root), act.Key, "venv", "payload"))
-	if err != nil || !bytes.Equal(payload, append(bytes.Clone(registry.files[small]), registry.files[large]...)) {
-		t.Fatalf("published payload has %d bytes: %v", len(payload), err)
+	if got, _ := registry.take(); len(got) != 0 {
+		t.Fatalf("the next build downloaded %q again", got)
 	}
 }
+
+// Room for the build is enough. Keeping its archives must not take more, evict
+// more, or leave a larger size behind that fits even less.
+func TestIsolatedInstallNeedsNoRoomBeyondItsReservation(t *testing.T) {
+	requireBuildVolume(t)
+	need(t, "curl")
+	raw := make([]byte, 8<<20)
+	rand.Read(raw)
+	wheels := map[string][]byte{"small-1.0-py3-none-any.whl": fixtureWheel(t, "small"),
+		"large-1.0-py3-none-any.whl": fixtureWheelWithMain(t, "large", "print('"+hex.EncodeToString(raw)+"')")}
+	useRegistry(t, &wheelRegistry{files: wheels})
+	pinnedWheelUV(t, registryPlan(wheels))
+	for name, tc := range map[string]struct {
+		staging, slack uint64
+		inputs         int // of 1 GiB, which waiting experiments read
+		direct         bool
+	}{
+		"tight store":                     {staging: 1 << 30, slack: 4 << 20},
+		"store full of waiting inputs":    {staging: 1 << 30, inputs: 8},
+		"no room to unpack from archives": {staging: 96 << 20, slack: 4 << 20, direct: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sweep := files.NewSweeper(max(2*tc.staging+tc.slack, uint64(tc.inputs)<<30))
+			c := isolatedWheelCache(t, sweep)
+			c.public.fixedStaging, c.project.fixedStaging = tc.staging, tc.staging
+			inputs, needed := &waitingInputs{}, map[string]string{}
+			for i := range tc.inputs {
+				key := fmt.Sprintf("input/%d", i)
+				inputs.entries = append(inputs.entries, contract.CacheEntry{Key: key, Volume: c.root, Bytes: 1 << 30})
+				needed[key] = "experiment"
+			}
+			sweep.Register(inputs)
+			sweep.SetNeeded(needed)
+			recipe := uvLockRecipe(wheels)
+			selectIsolatedRecipe(&recipe, "fixture")
+			recipe = recipe.SelectImage()
+			var logs bytes.Buffer
+			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe, Logs: &logs})
+			if err != nil {
+				t.Fatalf("%v\n%s", err, logs.String())
+			}
+			c.Release(act.Key)
+			if direct := strings.Contains(logs.String(), "installing directly"); direct != tc.direct {
+				t.Errorf("installed directly = %t\n%s", direct, logs.String())
+			}
+			if left := len(inputs.Entries()); left < tc.inputs-2 {
+				t.Errorf("evicted %d of %d waiting inputs", tc.inputs-left, tc.inputs)
+			}
+			if size := c.project.measuredBytes(recipe.Key); size > tc.staging {
+				t.Errorf("the next build reserves %d MiB", size>>20)
+			}
+		})
+	}
+}
+
+type waitingInputs struct {
+	mu      sync.Mutex
+	entries []contract.CacheEntry
+}
+
+func (w *waitingInputs) Entries() []contract.CacheEntry {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.entries)
+}
+
+func (w *waitingInputs) Remove(_ context.Context, key string) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.entries = slices.DeleteFunc(w.entries, func(e contract.CacheEntry) bool { return e.Key == key })
+	return nil
+}
+
+// Bytes uv has written show as used on the disk, so they must not stay pending
+// too. Links from the venv to uv's cache take no room.
+func TestWheelInstallChargesWhatItWrites(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	venv := filepath.Join(work, "venv")
+	if err := os.MkdirAll(venv, 0700); err != nil {
+		t.Fatal(err)
+	}
+	sweep := files.NewSweeper(0)
+	hold, err := sweep.Reserve(t.Context(), contract.DiskWrite{Path: filepath.Join(root, "publish"), Bytes: 64 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	stop := (&wheelBudget{hold: hold}).charge(work, venv)
+	mustWrite(t, filepath.Join(work, "unpacked"), bytes.Repeat([]byte("x"), 16<<20), 0600)
+	if err := os.Link(filepath.Join(work, "unpacked"), filepath.Join(venv, "unpacked")); err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	id, err := localfs.Volume(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := files.SampleWrites(sweep, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0].Writes
+	if len(writes) != 1 || writes[0].Peak != 64<<20 || writes[0].Remaining > 48<<20 || writes[0].Remaining < 47<<20 {
+		t.Fatalf("pending writes: %+v", writes)
+	}
+}
+
+type zeros struct{}
+
+func (zeros) Read(b []byte) (int, error) { clear(b); return len(b), nil }

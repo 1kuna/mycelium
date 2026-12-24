@@ -12,12 +12,19 @@ import (
 type attemptKey struct{}
 type contentKey struct{}
 type backgroundKey struct{}
+type spareKey struct{}
 
 // WithBackground marks writes made ahead of need, such as a waiting job's
 // inputs (#3378). They may evict only entries nobody reads, and they teach
 // the sweep an entry's cost but not a read.
 func WithBackground(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundKey{}, true)
+}
+
+// WithSpare marks writes no production job waits for. They may take what other
+// waiting jobs read, but never what production does.
+func WithSpare(ctx context.Context) context.Context {
+	return context.WithValue(ctx, spareKey{}, true)
 }
 
 func background(ctx context.Context) bool {
@@ -66,7 +73,14 @@ func SampleWrites(sweep contract.Sweeper, volumes []contract.DiskVolume) []contr
 				continue
 			}
 			v.FreeBytes, v.TotalBytes = free, total
-			v.RoomBytes, v.LentBytes, _ = s.roomLocked(dev, free, total)
+			v.RoomBytes, v.LentBytes, v.OverBytes = s.roomLocked(dev, free, total)
+			if s.counted {
+				idle := func(files idleFiles) uint64 {
+					reach := s.reachLocked(dev, free, total, files)
+					return reach - min(reach, v.RoomBytes)
+				}
+				v.Idle = &contract.IdleDisk{ForProduction: idle(s.idle), ForOthers: idle(s.spare)}
+			}
 			v.WritesUnpaired = false
 			for hold := range s.reserved[dev] {
 				v.Writes = append(v.Writes, hold.receipt)

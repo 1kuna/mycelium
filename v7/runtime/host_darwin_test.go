@@ -280,7 +280,7 @@ fi
 				}
 				s.Env["VIRTUAL_ENV"] = view
 			}
-			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("write to the published image was not refused: %+v\n%s", exit, logs.String())
 			}
 		})
@@ -356,7 +356,7 @@ if (printf new > "${PAYLOAD%/*}/new") 2>/dev/null; then exit 53; fi
 				}
 				return evict.Remove(t.Context(), "idle")
 			}
-			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("plain launch during eviction failed: %+v", exit)
 			}
 			if _, err := os.Stat(idle); !os.IsNotExist(err) {
@@ -385,15 +385,13 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	runner := New(Config{Installed: true, EnvironmentCache: cacheRoot, PublicImages: env.PublicImageRoot(cacheRoot),
 		EnvironmentEntryParents: env.EnvironmentEntryParents(cacheRoot)})
 	cache := env.New(cacheRoot, nil, runner)
-	if err := cache.RecoverBuilds(t.Context()); err != nil {
-		t.Fatalf("worker recovery depended on the ACL migration: %v", err)
-	}
+	cache.RecoverBuilds(t.Context())
 	if err := cache.PruneRetired(t.Context()); err == nil {
 		t.Fatal("migration claimed success while an unfinished cache was unreadable")
 	}
 	before := darwinTestSpec(t, `test "$(/usr/bin/id -u)" -lt 1073741824`)
 	before.PlainPayload = true
-	if exit := waitExitOf(t, start(t, runner, before), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, before)); exit.Code != 0 {
 		t.Fatalf("Seatbelt launch during migration failed: %+v", exit)
 	}
 	// The previous installer settles and the incomplete entry can be evicted.
@@ -409,7 +407,7 @@ func TestDarwinCacheMigrationFailureKeepsSeatbeltUntilRetry(t *testing.T) {
 	after := darwinTestSpec(t, `test "$(/usr/bin/id -u)" -ge 1073741824 && "$TOOL"`)
 	after.PlainPayload = true
 	after.ExecRoots, after.Env["TOOL"] = []string{tools}, tool
-	if exit := waitExitOf(t, start(t, runner, after), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, after)); exit.Code != 0 {
 		t.Fatalf("UID launch with an explicit cache tool grant failed: %+v", exit)
 	}
 }
@@ -458,7 +456,7 @@ test ! -x "$ABANDONED"
 `)
 	s.PlainPayload, s.Env["ABANDONED"], s.Env["READY"] = true, leftovers[0], marker
 	s.ReadRoots = []string{ready}
-	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 		t.Fatalf("abandoned cache visible to a UID job: %+v", exit)
 	}
 }
@@ -505,7 +503,7 @@ if (printf changed > "$INTERPRETER") 2>/dev/null; then exit 51; fi
 	s.PlainPayload, s.Env["PYTHON"], s.Env["INTERPRETER"] = true, filepath.Join(act.Dir, "venv", "bin", "python"), bin
 	s.ReadRoots = []string{act.Dir, python}
 	s.ReadOnly = []string{cacheRoot}
-	if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 		t.Fatalf("retained environment could not run its late interpreter read-only: %+v", exit)
 	}
 }
@@ -612,7 +610,7 @@ test "$(/bin/cat "$PAYLOAD")" = published
 `)
 			s.PlainPayload = true
 			s.Env["PAYLOAD"], s.ReadRoots = filepath.Join(final, "payload"), []string{final}
-			if exit := waitExitOf(t, start(t, runner, s), 5*time.Second); exit.Code != 0 {
+			if exit := waitExitOf(t, start(t, runner, s)); exit.Code != 0 {
 				t.Fatalf("migration interfered with the published entry: %+v", exit)
 			}
 		})
@@ -709,7 +707,7 @@ exec "$INTERPRETER"
 	s.Isolation, s.Logs = "sandboxed", &logs
 	r := New(Config{StateRoot: state, Hide: []string{install}, Credentials: []string{credential, protected},
 		EnvironmentCache: environments, EnvironmentEntryParents: parents})
-	if exit := waitExitOf(t, start(t, r, s), 5*time.Second); exit.Code != 0 || exit.Signaled {
+	if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 || exit.Signaled {
 		t.Fatalf("sandboxed input and runtime access: %+v\n%s", exit, logs.String())
 	}
 }
@@ -737,7 +735,7 @@ func TestDarwinSeatbeltDoesNotNest(t *testing.T) {
 			s := spec(t, "")
 			s.Command, s.Isolation, s.Logs = probe, c.isolation, &logs
 			s.PlainPayload = c.payload
-			e := waitExitOf(t, start(t, New(Config{Installed: c.installed}), s), 20*time.Second)
+			e := waitExitOf(t, start(t, New(Config{Installed: c.installed}), s))
 			if e.Code != 71 || e.Cause != nil || !strings.Contains(logs.String(), "sandbox_apply: Operation not permitted") {
 				t.Fatalf("expected payload's second profile to be refused, got exit %+v\n%s", e, logs.String())
 			}
@@ -810,8 +808,13 @@ if (!$parent) {
 }
 waitpid($parent, 0);
 '
+# The job owns what was staged for it, as it does on Linux.
+/bin/chmod 0600 staged/input
+/usr/bin/touch -t 202001010000 staged/input
+/usr/bin/git init -q staged
+/usr/bin/git -C staged add input
 while [ ! -s pids ]; do /bin/sleep 0.02; done
-while [ ! -f finish ]; do /bin/sleep 0.02; done
+while [ ! -f "$CHECKPOINT/finish" ]; do /bin/sleep 0.02; done
 for marker in .myce-sending.json .myce-accepted.json; do
     test "$(/bin/cat "$CHECKPOINT/$marker")" = fixture
     test ! -w "$CHECKPOINT/$marker"
@@ -820,6 +823,9 @@ done
 	s.PlainPayload = true
 	stagedWork := filepath.Join(s.Dirs.Work, "staged")
 	if err := os.MkdirAll(stagedWork, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedWork, "input"), []byte("fixture"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	state := darwinTestRoot(t)
@@ -847,16 +853,14 @@ done
 	proc := start(t, New(Config{Installed: true, StateRoot: state, Credentials: []string{credential}}), s)
 	pidFile := filepath.Join(s.Dirs.Work, "pids")
 	done := proc.Done()
-	for deadline := time.Now().Add(10 * time.Second); len(readPids(t, pidFile)) == 0; time.Sleep(20 * time.Millisecond) {
+	waitFor(t, "a detached child", func() bool {
 		select {
 		case e := <-done:
 			t.Fatalf("job exited before detaching a child: %+v\n%s", e, logs.String())
 		default:
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("detached child did not start\n%s", logs.String())
-		}
-	}
+		return len(readPids(t, pidFile)) != 0
+	})
 	pid := readPids(t, pidFile)[0]
 	if reading, err := proc.Reading(); err != nil || reading.Footprint["ram"] == 0 {
 		t.Fatalf("plain job memory reading %+v: %v", reading, err)
@@ -880,10 +884,10 @@ done
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "finish"), nil, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(s.Dirs.Checkpoint, "finish"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, proc, 15*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, proc); e.Code != 0 {
 		t.Fatalf("plain job exit %+v\n%s", e, logs.String())
 	}
 	if alive(pid) {
@@ -898,6 +902,31 @@ done
 	}
 	if _, err := os.Stat(s.Dirs.Tmp); !os.IsNotExist(err) {
 		t.Fatalf("worker could not clean up the private temp: %v", err)
+	}
+	if err := os.RemoveAll(s.Dirs.Root); err != nil {
+		t.Fatalf("worker could not clean up the attempt: %v", err)
+	}
+}
+
+// The worker launches again when a command could not start, and that launch can
+// get another account.
+func TestDarwinPlainJobLaunchesAgainInTheSameFolder(t *testing.T) {
+	requireDisposableDarwinPool(t)
+	s := darwinTestSpec(t, "/bin/chmod 0600 input")
+	s.PlainPayload = true
+	if err := os.MkdirAll(s.Dirs.Work, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "input"), []byte("fixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var logs logBuf
+	s.Logs = &logs
+	runner := New(Config{Installed: true, StateRoot: darwinTestRoot(t)})
+	for launch := range 2 {
+		if e := waitExitOf(t, start(t, runner, s)); e.Code != 0 {
+			t.Fatalf("launch %d: %+v\n%s", launch+1, e, logs.String())
+		}
 	}
 	if err := os.RemoveAll(s.Dirs.Root); err != nil {
 		t.Fatalf("worker could not clean up the attempt: %v", err)
@@ -995,19 +1024,10 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 		}
 		if got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 ||
 			got.ExecutionCause == nil || *got.ExecutionCause != refusal.Cause || got.Hold == nil ||
-			got.Hold.Code != contract.ReasonLaunchFailure || got.Hold.Owner != contract.OwnerOperator ||
-			got.Hold.Scope != "m1" || got.Hold.By != nil || got.Hold.Clears == "" || got.Hold.Next == "" {
+			got.Hold.Code != contract.ReasonRetrying || got.Hold.Owner != contract.OwnerMycelium ||
+			got.Hold.Scope != "m1" || got.Hold.By == nil || got.Hold.Clears == "" || got.Hold.Next == "" {
 			t.Fatalf("layout refusal did not settle as a machine wait: state=%s retries=%d losses=%d cause=%+v hold=%+v",
 				got.State, got.InfrastructureRetries, got.Losses, got.ExecutionCause, got.Hold)
-		}
-		// Elapsed time alone cannot repair a protected-storage overlap.
-		clock.Advance(contract.EnvironmentRetryDelay)
-		checkin("m1")
-		tick()
-		for _, directive := range checkin("m1") {
-			if directive.Action == contract.ActStart && directive.Ref.Job == job.ID {
-				t.Fatalf("unchanged layout was re-offered after the old retry delay: %+v", directive.Ref)
-			}
 		}
 		checkin("m2")
 		tick()
@@ -1056,7 +1076,7 @@ func TestDarwinPlainLaunchWithPublishedPixiEnvironment(t *testing.T) {
 	s.Env["PRIVATE_WHEEL"] = wheel
 	var logs logBuf
 	s.Logs = &logs
-	if exit := waitExitOf(t, start(t, r, s), 10*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
 		t.Fatalf("migrated Pixi environment did not launch under the job UID: %+v\n%s", exit, logs.String())
 	}
 }
@@ -1191,11 +1211,11 @@ done
 	if err := exec.Command("/bin/chmod", "-N", credential).Run(); err != nil {
 		t.Fatal(err)
 	}
-	if exit := waitExitOf(t, start(t, runner, next), 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, start(t, runner, next)); exit.Code != 0 {
 		t.Fatalf("second job could not use the staged input: %+v", exit)
 	}
 	checkActive("secure")
-	if exit := waitExitOf(t, active, 5*time.Second); exit.Code != 0 {
+	if exit := waitExitOf(t, active); exit.Code != 0 {
 		t.Fatalf("credential became readable in the running job: %+v", exit)
 	}
 }
@@ -1236,6 +1256,59 @@ func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
 	}
 }
 
+// Every worker on a Mac takes its accounts from one pool.
+func TestDarwinPoolTellsWhatIsLeased(t *testing.T) {
+	pool := &darwinJobPool{uids: []uint32{1 << 30, 1<<30 + 1, 1<<30 + 2}, dir: t.TempDir()}
+	kept, gone := t.TempDir(), filepath.Join(t.TempDir(), "gone")
+	worker := os.Getpid()
+	born, err := birthOf(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []contract.AttemptRef
+	for i, root := range []string{kept, gone} {
+		ref := contract.AttemptRef{Job: root, Attempt: 1}
+		want = append(want, ref)
+		lease := darwinJobLease{Key: "k", Ref: ref, Root: root, Temp: "tmp", Worker: worker, WorkerBorn: born}
+		if err := writeDarwinJobLease(pool.leasePath(pool.uids[i]), lease); err != nil {
+			t.Fatal(err)
+		}
+		// The worker lives on, but nothing can start any more once its folder has gone.
+		if idle, err := lease.canReclaim(); err != nil || idle != (root == gone) {
+			t.Fatalf("lease of %s can be reclaimed: %v, %v", root, idle, err)
+		}
+	}
+	if got := pool.leased(); !slices.Equal(got, want) {
+		t.Fatalf("leased to %v, want %v", got, want)
+	}
+}
+
+// Some programs drop the access entry that lets the worker into their files.
+func TestDarwinPoolTakesBackAccountWhoseTempItCannotDelete(t *testing.T) {
+	const uid = 1<<31 - 2 // nobody's
+	root := t.TempDir()
+	private := filepath.Join(root, "tmp", "private")
+	if err := os.MkdirAll(filepath.Join(private, "file"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(private, 0700)
+	pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{uid}}
+	lease := darwinJobLease{Key: "k", Root: root, Temp: "tmp", Worker: 1, WorkerBorn: "gone", Leader: 1, LeaderBorn: "gone"}
+	if err := writeDarwinJobLease(pool.leasePath(uid), lease); err != nil {
+		t.Fatal(err)
+	}
+	reset := 0
+	if err := pool.repair(func(uint32) error { reset++; return nil }); err != nil || reset != 1 {
+		t.Fatalf("repaired with %d resets: %v", reset, err)
+	}
+	if left := append(pool.unavailable(), pool.leased()...); len(left) != 0 {
+		t.Fatalf("still withheld: %v", left)
+	}
+}
+
 func TestDarwinPoolReplacesAccountAndFencesOldCustody(t *testing.T) {
 	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})
@@ -1251,7 +1324,7 @@ printf private > previous-result
 `)
 	first.PlainPayload = true
 	old := start(t, runner, first)
-	if e := waitExitOf(t, old, 15*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, old); e.Code != 0 {
 		t.Fatalf("first attempt: %+v", e)
 	}
 	if _, err := os.Stat(first.Dirs.Tmp); !os.IsNotExist(err) {
@@ -1290,7 +1363,7 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, stale, 5*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, stale); e.Code != 0 {
 		t.Fatalf("retired custody lost its recorded exit: %+v", e)
 	}
 	if len(pool.uids) > 1 {
@@ -1322,14 +1395,14 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 		if sibling.(*process).plan.Policy.JobUID == after.JobUID {
 			t.Fatal("overlapping attempts shared a job account")
 		}
-		if e := waitExitOf(t, sibling, 15*time.Second); e.Code != 0 {
+		if e := waitExitOf(t, sibling); e.Code != 0 {
 			t.Fatalf("concurrent leased account: %+v", e)
 		}
 	}
 	if err := os.WriteFile(filepath.Join(second.Dirs.Work, "finished"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, active, 15*time.Second); e.Code != 0 {
+	if e := waitExitOf(t, active); e.Code != 0 {
 		t.Fatalf("the active lease did not survive old custody cleanup: %+v", e)
 	}
 }
@@ -1403,8 +1476,144 @@ func TestSharedHostThaw(t *testing.T) {
 	if err := proc.Thaw(false); err != nil {
 		t.Fatal(err)
 	}
-	exit := waitExitOf(t, proc, 15*time.Second)
+	exit := waitExitOf(t, proc)
 	if _, err := os.Stat(file("after")); err != nil || exit.Code != 0 {
 		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
+	}
+}
+
+// A process forked while its job was in the background keeps that for good if
+// the change back misses it. This job forks all the time. A change can miss one
+// that is just starting, which on a busy Mac takes a while, so the worker looks
+// again at a later reading, and that has to put it right.
+func TestNoProcessStaysInTheBackground(t *testing.T) {
+	s := spec(t, `while :; do for i in 1 2 3 4; do (sleep 0.02; sleep 0.02) & done; wait; done`)
+	p := start(t, New(Config{}), s).(*process)
+	for i := range 20 {
+		background := i%2 == 0
+		for looks := 1; ; looks++ {
+			if err := p.Background(background, 0); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			pids, err := p.g.members()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrong := slices.DeleteFunc(pids, func(pid int) bool {
+				is, err := inBackground(pid)
+				return err != nil || is == background
+			})
+			if len(wrong) == 0 {
+				break
+			}
+			if looks == 10 {
+				t.Fatalf("change %d: after %d looks these are not in the background as wanted (%t): %v", i, looks, background, wrong)
+			}
+		}
+	}
+}
+
+// Four processes in the background got less done than one outside it while
+// three fast cores had nothing to do. Those that fit stay there, the same ones
+// from one time to the next.
+func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
+	s := spec(t, `for i in 1 2 3 4; do (while :; do :; done) & done; wait`)
+	p := start(t, New(Config{}), s).(*process)
+	outside := func(on bool, keep float64) (busy []int) {
+		t.Helper()
+		if err := p.Background(on, keep); err != nil {
+			t.Fatal(err)
+		}
+		pids, err := p.g.members()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range pids {
+			is, err := inBackground(pid)
+			if u, _ := procUsage(pid); err == nil && !is && u.cpu > 0.2 {
+				busy = append(busy, pid)
+			}
+		}
+		slices.Sort(busy)
+		return busy
+	}
+	for range 2 {
+		if _, err := p.Reading(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	p.Reading()
+	first := outside(true, 3)
+	time.Sleep(1100 * time.Millisecond)
+	p.Reading()
+	if again := outside(true, 3); len(first) != 3 || !slices.Equal(first, again) {
+		t.Fatalf("outside the background: %v, then %v, want the same three", first, again)
+	}
+	if n := outside(true, 0); len(n) != 0 {
+		t.Fatalf("still outside: %v", n)
+	}
+	if n := outside(false, 0); len(n) != 4 {
+		t.Fatalf("back: %v, want all four", n)
+	}
+}
+
+// A process that stayed and kept starting others made every change fail: there
+// was always a new one outside the background. The worker tried again at each
+// reading, and held the job's lock for a third of the time.
+func TestAProcessThatStaysMayStartOthers(t *testing.T) {
+	s := spec(t, `while :; do n=0; while [ $n -lt 300 ]; do n=$((n+1)); done; sleep 0.02 & done`)
+	p := start(t, New(Config{}), s).(*process)
+	for range 3 {
+		if _, err := p.Reading(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	p.Reading()
+	if err := p.Background(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	if stay := p.g.(*sessionGroup).split.stay; len(stay) != 1 {
+		t.Fatalf("%d processes stay, want the one that starts the others", len(stay))
+	}
+}
+
+// A job may put a process in the background itself (taskpolicy -b), and nobody
+// else can take that back: the worker once tried for ever, holding the lock
+// that stopping the job needs. A process the job has paused stays paused. That
+// one pauses itself: macOS drops a stop sent to a process that is just becoming
+// another program, as a child the shell has only now started is.
+func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
+	s := spec(t, `taskpolicy -b sleep 33.71 & sh -c 'kill -STOP $$' & wait`)
+	p := start(t, New(Config{}), s).(*process)
+	count := func(is func(bsdShortInfo) bool) (n int) {
+		pids, _ := p.g.members()
+		for _, pid := range pids {
+			if info, err := shortInfo(pid); err == nil && is(info) {
+				n++
+			}
+		}
+		return n
+	}
+	stopped := func() int { return count(func(i bsdShortInfo) bool { return i.Status == 4 }) } // SSTOP
+	waitFor(t, "a paused process and one in the background by its own choice", func() bool {
+		return stopped() == 1 && count(func(i bsdShortInfo) bool { return unix.ByteSliceToString(i.Comm[:]) == "sleep" }) == 1
+	})
+	for _, background := range []bool{true, false} {
+		done := make(chan error, 1)
+		go func() { done <- p.Background(background, 0) }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("background %v: still at it after 10 s", background)
+		}
+		if n := stopped(); n != 1 {
+			t.Fatalf("background %v: %d processes paused, want the job's own one", background, n)
+		}
 	}
 }

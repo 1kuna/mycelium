@@ -9,7 +9,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	"mycelium/v7/runtime"
 )
 
 func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
@@ -19,6 +22,8 @@ func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 	}{
 		{name: "live worker", services: "myce-worker.service loaded active running Mycelium worker", busy: true},
 		{name: "remaining delegated tree", group: "app.slice/myce-worker.service", populated: "1", busy: true},
+		{name: "job in the jobs unit", group: "app.slice/myce-worker-jobs.service/attempt-a-1", populated: "1", busy: true},
+		{name: "jobs unit with only its holder", group: "app.slice/myce-worker-jobs.service/holder", populated: "1"},
 		{name: "remaining legacy tree", group: "myce.slice/myce-jobs.slice/myce-attempt-test.scope", populated: "1", busy: true},
 		{name: "previous custom cgroup", group: "old-cgroup", priorSlice: "/user-manager/old-cgroup", populated: "1", busy: true},
 		{name: "manual worker", manual: true, busy: true},
@@ -42,10 +47,7 @@ func TestInstallWorkerRequiresIdleInstallation(t *testing.T) {
 			t.Cleanup(func() { installProbe, Service = previousProbe, previousService })
 			installProbe = workerProbe{cgroups: root, output: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "/bin/ps" {
-					if tc.manual {
-						return []byte("100 " + s.Binary() + "\n"), nil
-					}
-					return nil, nil
+					return sharedBinaryPS(s.Layout, tc.manual, args), nil
 				}
 				if name != "systemctl" || args[0] != "--user" {
 					t.Fatalf("unexpected probe: %s %v", name, args)
@@ -121,21 +123,50 @@ func TestInstallWorkerChecksMacAgentAndDetachedProcesses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l := Layout{Home: t.TempDir(), OS: "darwin", Role: "worker"}
-			p := workerProbe{output: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+			p := workerProbe{output: func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if name == "/bin/launchctl" {
 					return []byte("PID Status Label\n" + tc.agents), nil
 				}
 				if name != "/bin/ps" {
 					t.Fatalf("unexpected probe: %s", name)
 				}
-				if tc.detached {
-					return []byte("100 " + l.Binary() + "\n"), nil
-				}
-				return nil, nil
+				return sharedBinaryPS(l, tc.detached, args), nil
 			}}
 			if err := p.macIdle(t.Context(), l); tc.busy && !errors.Is(err, errWorkerBusy) || !tc.busy && err != nil {
 				t.Fatalf("macOS idle check returned %v, want busy %t", err, tc.busy)
 			}
 		})
+	}
+}
+
+// sharedBinaryPS is ps on a machine whose queue and CLI always run from the
+// shared binary, plus a supervisor when one is left.
+func sharedBinaryPS(l Layout, supervisor bool, args []string) []byte {
+	commands := map[string]string{
+		"100": l.Binary() + " queue --config " + l.Config(),
+		"101": l.Binary() + " wait job-1",
+		"102": l.Binary() + " " + runtime.ChildArg + " supervise plan.json",
+	}
+	if i := slices.Index(args, "-p"); i >= 0 {
+		return []byte(commands[args[i+1]] + "\n")
+	}
+	out := "100 " + l.Binary() + "\n101 " + l.Binary() + " (deleted)\n"
+	if supervisor {
+		out += "102 " + l.Binary() + "\n"
+	}
+	return []byte(out)
+}
+
+func TestUncoveredLimits(t *testing.T) {
+	const unset = "MemoryMax=infinity\nTasksMax=4000\n"
+	for _, tc := range []struct{ name, worker, jobs, want string }{
+		{"both units covered by service.d", "MemoryMax=8\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have their own", "MemoryMax=1\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have something else", "MemoryMax=1\nTasksMax=4000\n", unset + "Nice=1\n", "MemoryMax"},
+		{"one of two devices", unset + "IOReadBandwidthMax=/dev/a 10\nIOReadBandwidthMax=/dev/b infinity\n", unset, "IOReadBandwidthMax"},
+	} {
+		if got := strings.Join(uncoveredLimits(tc.worker+"\n"+tc.jobs+"\n"+unset), ","); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

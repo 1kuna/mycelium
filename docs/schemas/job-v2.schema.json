@@ -601,64 +601,6 @@
       ],
       "type": "object"
     },
-    "AttemptStall": {
-      "properties": {
-        "application_progress": {
-          "type": "string"
-        },
-        "attempt": {
-          "type": "integer"
-        },
-        "basis": {
-          "type": "string"
-        },
-        "bound_seconds": {
-          "type": "number"
-        },
-        "checkins": {
-          "type": "integer"
-        },
-        "cpu": {
-          "type": "string"
-        },
-        "duration_samples": {
-          "type": "integer"
-        },
-        "elapsed_seconds": {
-          "type": "number"
-        },
-        "idle_seconds": {
-          "type": "number"
-        },
-        "io": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "log_output": {
-          "type": "string"
-        },
-        "work_dir": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "basis",
-        "attempt",
-        "elapsed_seconds",
-        "idle_seconds",
-        "bound_seconds",
-        "checkins",
-        "cpu",
-        "io",
-        "work_dir",
-        "application_progress",
-        "log_output"
-      ],
-      "type": "object"
-    },
     "AttemptStopObservation": {
       "properties": {
         "at": {
@@ -2516,6 +2458,9 @@
     },
     "FileRef": {
       "properties": {
+        "executable": {
+          "type": "boolean"
+        },
         "sha256": {
           "type": "string"
         },
@@ -3460,6 +3405,14 @@
           ],
           "x-contract": "diagnostic"
         },
+        "rebuilt_by": {
+          "description": "The rebuilt forms its result came through, directly or further up; absent when only programs run as written made it.",
+          "items": {
+            "$ref": "#/$defs/RebuiltBy"
+          },
+          "type": "array",
+          "x-contract": "diagnostic"
+        },
         "resume_files": {
           "$ref": "#/$defs/FileCheckpoint",
           "x-contract": "diagnostic"
@@ -3495,8 +3448,20 @@
           "$ref": "#/$defs/StagingTimings",
           "x-contract": "diagnostic"
         },
+        "quiet_seconds": {
+          "description": "How long the running command has shown no CPU, disk, GPU or output. Alone it proves nothing; stall is the judgment.",
+          "minimum": 0,
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
+        "waited_seconds": {
+          "description": "How much of its run the command was ready to go on while other work had the processors. Its wall_time leaves this out.",
+          "minimum": 0,
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
         "stall": {
-          "$ref": "#/$defs/AttemptStall",
+          "$ref": "#/$defs/JobStall",
           "x-contract": "diagnostic"
         },
         "start_by_explicit": {
@@ -3825,6 +3790,52 @@
         "limitation",
         "remaining_work_unknown",
         "samples"
+      ],
+      "type": "object"
+    },
+    "JobStall": {
+      "description": "A running job silent for far longer than finished runs of the same project and name took. It keeps running.",
+      "properties": {
+        "longest_run_seconds": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "machine": {
+          "type": "string"
+        },
+        "piece": {
+          "description": "The first stalled piece's job ID.",
+          "type": "string"
+        },
+        "pieces": {
+          "description": "Stalled pieces of a fan-out.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "quiet_seconds": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "runs": {
+          "description": "Finished runs compared.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "upstream": {
+          "description": "The stalled job this one waits for.",
+          "type": "string"
+        },
+        "waited_seconds": {
+          "description": "Set when the job is not silent, but other work has had the processors for this long.",
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "quiet_seconds",
+        "longest_run_seconds",
+        "runs",
+        "machine"
       ],
       "type": "object"
     },
@@ -4712,6 +4723,37 @@
       ],
       "type": "object"
     },
+    "RebuiltBy": {
+      "properties": {
+        "form": {
+          "description": "The machine kind and GPU it ran on, and the GPU maker it was written for.",
+          "type": "string"
+        },
+        "pieces": {
+          "description": "Of a fan-out: the pieces made in it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "program": {
+          "description": "The kind of work.",
+          "type": "string"
+        },
+        "refused": {
+          "description": "Why this form was found wrong for this kind of work since. Absent while it was not.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The translation it ran under.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "form"
+      ],
+      "type": "object"
+    },
     "PieceBinding": {
       "properties": {
         "execution": {
@@ -4749,6 +4791,13 @@
         "ready_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "rebuilt_by": {
+          "description": "The rebuilt forms these files came through, directly or further up; absent when all were made as written.",
+          "items": {
+            "$ref": "#/$defs/RebuiltBy"
+          },
+          "type": "array"
         },
         "state": {
           "enum": [

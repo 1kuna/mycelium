@@ -36,6 +36,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteStatus, s.status)
 	m.HandleFunc(contract.RouteHealth, s.health)
 	m.HandleFunc(contract.RouteStatusPage, s.page)
+	m.HandleFunc(contract.RouteWatch, s.picture)
 	m.HandleFunc(contract.RouteIdleRelease, func(w http.ResponseWriter, r *http.Request) {
 		var engines []contract.IdleEngine
 		if decode(w, r, &engines) {
@@ -53,13 +54,6 @@ func (s *server) routes() {
 	// input claims and checkpoint resume reads.
 	m.Handle(filesPrefix, s.blobs)
 
-	if s.o.WorkerTransfer != nil {
-		m.HandleFunc(contract.RouteEvidence, s.evidence)
-		m.HandleFunc(contract.RouteLaunch, s.launch)
-		m.HandleFunc(contract.RouteDetails, s.details)
-		m.HandleFunc(contract.RouteDemand, s.demand)
-		m.HandleFunc(contract.RouteConfirmDemand, s.confirmDemand)
-	}
 	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
 	m.HandleFunc(contract.RouteCheckinHint, s.checkinHint)
@@ -70,6 +64,8 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteLogBatch, s.logBatch)
 	m.HandleFunc(contract.RouteSleep, s.sleep)
 	m.HandleFunc(contract.RouteLeave, s.leave)
+	m.HandleFunc(contract.RouteBody, s.body)
+	m.HandleFunc(contract.RouteDonor, s.donor)
 
 	m.HandleFunc(contract.RouteHostOff, s.hostOff)
 	m.HandleFunc(contract.RouteHostState, s.hostState)
@@ -86,17 +82,21 @@ func (s *server) routes() {
 	if s.o.Fleet != nil {
 		m.Handle("/api/fleet/", s.o.Fleet)
 	}
+	if s.o.Attach != nil {
+		m.Handle("/api/attach/", s.o.Attach)
+	}
+	if s.o.Line != nil {
+		m.Handle("GET /attach", s.o.Line)
+		m.Handle("GET /attach/myce", s.o.Line)
+		m.Handle("GET /api/attach/door", s.o.Line)
+	}
 	if s.o.Dev != nil {
 		m.Handle("/api/dev/", s.o.Dev)
 	}
 }
 
 func (s *server) ping(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{"version": 1, "fingerprint": s.o.Fingerprint, "queue_progress": s.prog.read()}
-	if s.o.Cluster != nil {
-		out["cluster"] = s.o.Cluster
-	}
-	reply(w, out)
+	reply(w, map[string]any{"version": 1, "fingerprint": s.o.Fingerprint, "queue_progress": s.prog.read()})
 }
 
 // ---- jobs ---------------------------------------------------------------
@@ -498,13 +498,22 @@ func (s *server) checkinHint(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *server) prefetch(w http.ResponseWriter, r *http.Request) {
+	var req contract.PrefetchRequest
+	if !decodeWorker(w, r, &req) {
+		return
+	}
+	inputs, err := s.q.FetchPrefetch(r.Context(), req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	reply(w, inputs)
+}
+
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin
 	if !decodeWorker(w, r, &c) {
-		return
-	}
-	if s.o.Cluster != nil && c.Round == 0 {
-		fail(w, refusal(http.StatusConflict, contract.CodeClusterRequired))
 		return
 	}
 	c.TerminalGeneration = r.Header.Get(contract.TerminalGenerationHeader)
@@ -518,6 +527,7 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	out.QueueRelease, out.QueueReplaced = s.o.Release, s.o.Replaced != nil && s.o.Replaced()
 	s.checkTools(c.Machine, &out)
 	reply(w, out)
 }

@@ -7,9 +7,7 @@ import (
 	"mycelium/v7/store"
 )
 
-// A deploy has taken 50 seconds. Leave five of the longest check-in
-// periods for the worker to report once the queue is reachable again.
-const machineLossGrace = 50*time.Second + 5*idlePeriod
+const machineLossGrace = contract.MachineLossGrace
 
 var contactExpired = &contract.Cause{Operation: "machine", Class: "lost", Code: "contact_expired"}
 
@@ -29,7 +27,9 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		return
 	}
 	a.ExpiredAt = tptr(w.now)
-	q.requeue(w, w.job(j.ID), "worker contact expired")
+	j = w.job(j.ID)
+	j.CutOff = true
+	q.requeue(w, j, "worker contact expired")
 }
 
 func (q *Queue) settleExpiry(w *txn, a *store.Attempt) {
@@ -80,7 +80,7 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 	job := w.job(j.ID)
 	recovered := w.attempt(store.AttemptID(a.Ref))
 	job.LastGranted = max(job.LastGranted, job.Attempt)
-	job.Attempt, job.State, job.Cause = a.Ref.Attempt, contract.StateRunning, nil
+	job.Attempt, job.State, job.Cause, job.CutOff = a.Ref.Attempt, contract.StateRunning, nil, false
 	if a.Stop != nil {
 		job.State = contract.StateStopping
 		stop := *a.Stop

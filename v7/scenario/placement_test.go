@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/store"
@@ -248,18 +249,67 @@ func TestPlacement(t *testing.T) {
 			t.Fatal("ran where its input must be fetched")
 		}
 	})
+	t.Run("jobs with a large input wait for its holder within a learned wait", func(t *testing.T) {
+		f := newFleet(t, cpuBox)
+		far := f.machine("cpu-a")
+		corpus := contract.SharedInput{NAS: "corpus.bin", SHA256: strings.Repeat("c", 64), SizeBytes: int64(600 * gib)}
+		spec := func() contract.Spec {
+			s := sized(command("crunch"), 40) // one per machine at a time
+			s.SharedInputs = map[string]contract.SharedInput{"corpus": corpus}
+			return s
+		}
+		// The far machine learns the work's run time and its own fetch
+		// rate: 600 GiB in ten minutes.
+		warm := f.submit(spec())
+		f.until("the first run starts", far.runsAny(warm.ID))
+		a := far.attempt(warm.ID)
+		a.staged, a.staging = 600*gib, 10*time.Minute
+		if err := far.exit(warm.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.step()
+		holder := f.join(cpuBox, "holder")
+		holder.cached = []string{contract.SharedInputKey(corpus)}
+		f.step()
+		first := f.submit(spec())
+		f.clock.Advance(time.Millisecond) // jobs from one instant have no first
+		second := f.submit(spec())
+		f.until("the first starts", func() bool { return holder.runs(first.ID) || far.runs(first.ID) })
+		if !holder.runs(first.ID) {
+			t.Fatal("the first job fetched 600 GiB while the holder was free")
+		}
+		for range 20 {
+			f.step()
+			if far.runs(second.ID) {
+				t.Fatal("the second job fetched 600 GiB instead of waiting about a minute for the holder")
+			}
+		}
+		if got := f.reason(second.ID); got != string(contract.ReasonFasterElsewhere) {
+			t.Fatalf("second waits with %q", got)
+		}
+		if err := holder.exit(first.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		f.until("the second starts on the holder", holder.runsAny(second.ID))
+	})
 }
 
 // Never stuck (spec §2.4 items 8-10, §7.2).
 func TestNeverStuck(t *testing.T) {
 	t.Parallel()
-	t.Run("a route that failed reruns on the only machine with no timer", func(t *testing.T) {
+	t.Run("a route that failed reruns on the only machine after its retry delay", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
 		m.refuse = &contract.Cause{Operation: "staging", Class: "host", Code: "staging_failed"}
 		j := f.submit(command("retry-here"))
 		f.until("refused once", func() bool { return m.starts >= 1 })
 		m.refuse = nil
+		f.step()
+		f.step()
+		if m.starts != 1 {
+			t.Fatalf("the failed start was repeated at once: %d starts", m.starts)
+		}
+		f.clock.Advance(contract.EnvironmentRetryDelay)
 		f.until("it reruns on the same machine", m.runsAny(j.ID))
 		if got := f.job(j.ID); got.InfrastructureRetries != 0 || got.State != contract.StateRunning {
 			t.Fatalf("after a refused launch: %+v", got)
@@ -313,9 +363,6 @@ func TestNeverStuck(t *testing.T) {
 		f.step()
 		if h := f.job(j.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere || h.Scope != "" {
 			t.Fatalf("hold %+v", h)
-		}
-		if _, err := f.c.Submit(f.ctx, s, ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
-			t.Fatalf("submit on non-empty fleet: %v, want %s", err, contract.CodeNoQualifiedTarget)
 		}
 	})
 }
@@ -405,6 +452,46 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
+	for _, planner := range []string{"plan", "pour"} {
+		t.Run("a GPU job waits for a GPU server and others don't "+planner, func(t *testing.T) {
+			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+			f := newFleet(t, unified)
+			f.planner = planner
+			f.restart()
+			m := f.machine("unified-a")
+			m.noGPUServer = true
+			m.checkin()
+			card, plain := f.submit(gpu("card", 20)), f.submit(sized(command("plain"), 1))
+			f.until("the plain command starts", m.runsAny(plain.ID))
+			for range 8 {
+				f.step()
+			}
+			if j := f.job(card.ID); j.Attempt != 0 || j.State != contract.StateQueued || j.Hold == nil || !strings.Contains(j.Hold.Detail, contract.NoGPUServerDetail) {
+				t.Fatalf("GPU job: attempt %d, state %s, hold %+v", j.Attempt, j.State, j.Hold)
+			}
+			m.noGPUServer = false
+			f.until("the GPU job starts", m.runsAny(card.ID))
+
+			// After losing two servers it doesn't wait for a third.
+			for losses := range 2 {
+				a := m.attempt(card.ID)
+				err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				a.phase = contract.PhaseExited
+				m.mu.Unlock()
+				m.noGPUServer = losses == 1
+				f.until("the GPU job starts again", m.runsAny(card.ID))
+			}
+			if got := f.job(card.ID).Attempt; got != 3 {
+				t.Fatalf("attempt %d", got)
+			}
+		})
+	}
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
@@ -561,7 +648,7 @@ func TestFiles(t *testing.T) {
 		s.SharedInputs = map[string]contract.SharedInput{"corpus": {SHA256: corpus.SHA256, SizeBytes: corpus.SizeBytes}}
 		f.submit(s)
 		f.clock.Advance(100 * 3600e9)
-		gone, err := f.node.Queue.(contract.FileSweep).CondemnFiles(f.ctx, f.clock.Now().Add(-72*3600e9))
+		gone, err := f.node.Queue.CondemnFiles(f.ctx, f.clock.Now().Add(-72*3600e9))
 		if err != nil || len(gone) != 0 {
 			t.Fatalf("condemned %v %v", gone, err)
 		}
@@ -696,10 +783,14 @@ func (f *fleet) learn(m *machine, s contract.Spec, run time.Duration) {
 func TestRunningJobPriorityChange(t *testing.T) {
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
-	spec := sized(command("borrower"), 60)
-	spec.Project, spec.SubmissionKey, spec.Preemptible = "a", "stable", true
+	spec := sized(resumable(command("borrower")), 60)
+	spec.Project, spec.SubmissionKey = "a", "stable"
 	borrower := f.submit(spec)
 	f.until("borrower starts", m.runsAny(borrower.ID))
+	m.checkin()
+	if _, err := m.save(borrower.ID, 1, "s1"); err != nil { // so a stop loses nothing
+		t.Fatal(err)
+	}
 	next := sized(command("next"), 60)
 	next.Project = "b"
 	waiter := f.submit(next)
@@ -751,8 +842,23 @@ func TestRankPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		f.until("heavy starts", m.runsAny(hj.ID))
-		if got := f.job(lj.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 {
-			t.Fatalf("moved job %s retries %d", got.State, got.InfrastructureRetries)
+		if got := f.job(lj.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 || got.Losses != 0 {
+			t.Fatalf("moved job %s retries %d losses %d", got.State, got.InfrastructureRetries, got.Losses)
+		}
+		// The history names the stop's rank, never the other project's job.
+		var history contract.LedgerPage
+		if err := f.c.Call(f.ctx, http.MethodGet, client.JobPath(lj.ID, "/ledger"), nil, &history); err != nil {
+			t.Fatal(err)
+		}
+		reasons := map[string]string{}
+		for _, e := range history.Entries {
+			reasons[e.State] = e.Reason
+		}
+		if got, want := reasons[string(contract.StateStopping)], "stop: rank (urgent priority experiment, checkpoint requested)"; got != want {
+			t.Fatalf("stop recorded as %q, want %q", got, want)
+		}
+		if got := reasons[string(contract.StateQueued)]; got != "planned: stop planned rank" {
+			t.Fatalf("requeue recorded as %q", got)
 		}
 		if err := m.exit(hj.ID, 0, nil); err != nil {
 			t.Fatal(err)

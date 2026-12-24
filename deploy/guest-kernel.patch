@@ -1,0 +1,84 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Lets the guest hide one more processor feature from its programs, so that a
+job copied on one machine can wake on another. And has the audit of a lock say
+which file it is on, which may be closed by the time anyone looks. Applies to
+Linux 6.12.123.
+
+--- a/arch/arm64/kernel/pi/idreg-override.c
++++ b/arch/arm64/kernel/pi/idreg-override.c
+@@ -152,6 +152,7 @@
+ 	.name		= "id_aa64isar1",
+ 	.override	= &id_aa64isar1_override,
+ 	.fields		= {
++		FIELD("bf16", ID_AA64ISAR1_EL1_BF16_SHIFT, NULL),
+ 		FIELD("gpi", ID_AA64ISAR1_EL1_GPI_SHIFT, NULL),
+ 		FIELD("gpa", ID_AA64ISAR1_EL1_GPA_SHIFT, NULL),
+ 		FIELD("api", ID_AA64ISAR1_EL1_API_SHIFT, NULL),
+--- a/fs/locks.c
++++ b/fs/locks.c
+@@ -48,6 +48,7 @@
+  * children.
+  *
+  */
++#include <linux/audit.h>
+ #include <linux/capability.h>
+ #include <linux/file.h>
+ #include <linux/fdtable.h>
+@@ -2117,6 +2118,31 @@
+ }
+ EXPORT_SYMBOL(locks_lock_inode_wait);
+ 
++/* Mycelium looks for this in the kernel to know that it has the patch. */
++static const char audit_lock_mark[] __used = "mycelium: a lock names its file";
++
++/* Which file a lock is on: it may be closed by the time anyone reads of it. */
++static void audit_lock(struct file *filp)
++{
++	struct filename *name;
++	char *buf, *path;
++
++	if (audit_dummy_context())
++		return;
++	buf = __getname();
++	if (!buf)
++		return;
++	path = file_path(filp, buf, PATH_MAX);
++	if (!IS_ERR(path)) {
++		name = getname_kernel(path);
++		if (!IS_ERR(name)) {
++			audit_inode(name, filp->f_path.dentry, 0);
++			putname(name);
++		}
++	}
++	__putname(buf);
++}
++
+ /**
+  *	sys_flock: - flock() system call.
+  *	@fd: the file descriptor to lock.
+@@ -2159,6 +2185,7 @@
+ 	f = fdget(fd);
+ 	if (!fd_file(f))
+ 		return error;
++	audit_lock(fd_file(f));
+ 
+ 	if (type != F_UNLCK && !(fd_file(f)->f_mode & (FMODE_READ | FMODE_WRITE)))
+ 		goto out_putf;
+@@ -2288,6 +2315,7 @@
+ 	struct file_lock *fl;
+ 	int error;
+ 
++	audit_lock(filp);
+ 	fl = locks_alloc_lock();
+ 	if (fl == NULL)
+ 		return -ENOMEM;
+@@ -2422,6 +2450,8 @@
+ 	if (file_lock == NULL)
+ 		return -ENOLCK;
+ 
++	audit_lock(filp);
++
+ 	error = flock_to_posix_lock(filp, file_lock, flock);
+ 	if (error)
+ 		goto out;

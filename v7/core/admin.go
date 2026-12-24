@@ -146,10 +146,6 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 
 // Parity lists production parity approvals (MY-19, MY-51).
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
-	return q.local().parity()
-}
-
-func (q queueView) parity() ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
 		var err error
@@ -199,8 +195,14 @@ func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove
 	})
 	if remove {
 		// A worker can check in before the next plan is published.
-		// Retain the recipe and its claimants for failure settlement.
-		q.plan.PrewarmDemand = nil
+		// Retain each recipe and its claimants for failure settlement.
+		builds := make(map[string][]*contract.Build, len(q.plan.Builds))
+		for id, bs := range q.plan.Builds {
+			for _, b := range bs {
+				builds[id] = append(builds[id], &contract.Build{Recipe: b.Recipe, Jobs: b.Jobs})
+			}
+		}
+		q.plan.Builds = builds
 		q.plan.Prefetch = nil
 	} else {
 		q.approvals = append(q.approvals, p)
@@ -282,10 +284,10 @@ func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contrac
 
 // Receiver returns a project's registered webhook receiver.
 func (q *Queue) Receiver(ctx context.Context, project, name string) (contract.Receiver, error) {
-	return q.local().receiver(project, name)
+	return q.receiver(project, name)
 }
 
-func (q queueView) receiver(project, name string) (contract.Receiver, error) {
+func (q *Queue) receiver(project, name string) (contract.Receiver, error) {
 	var r contract.Receiver
 	found := false
 	err := q.read(func(tx *store.Tx) (err error) {
@@ -327,6 +329,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	q.exts[e.Digest] = e
 	q.latestExt[e.Name] = e.Digest
+	q.demand.stale = true
 	return contract.ExtensionRegistration{OK: true}, nil
 }
 
@@ -389,10 +392,6 @@ func (q *Queue) extensions() ([]contract.Extension, error) {
 
 // IndexedFile identifies a blob from the same durable index retention uses.
 func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
-	return q.local().indexedFile(sha)
-}
-
-func (q queueView) indexedFile(sha string) (contract.FileRef, bool, error) {
 	var row store.File
 	var found bool
 	err := q.read(func(tx *store.Tx) error {
@@ -406,10 +405,6 @@ func (q queueView) indexedFile(sha string) (contract.FileRef, bool, error) {
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
 // the database transaction. The caller decides which copies reside locally.
 func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
-	return q.local().oldestFiles()
-}
-
-func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	var refs []contract.FileRef
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
@@ -423,6 +418,23 @@ func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	})
 	return refs, err
 }
+
+// LiveCheckpoints are the files unfinished jobs would resume from.
+func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []contract.FileRef
+	for _, j := range q.jobs {
+		if !j.State.Terminal() {
+			out = append(out, j.SavedFiles()...)
+		}
+	}
+	return out, nil
+}
+
+// ReclaimPending is always false here: a condemned file keeps its index row
+// until its bytes are gone.
+func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
 
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
@@ -438,15 +450,14 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	// A finished job holds its files for the retention after it finished;
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
-		before = time.Time{} // keep everything
+		before = time.Time{} // keep everything that wasn't dropped
 	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
 	}
-	q.sweepBefore = before
-	if before.IsZero() {
-		q.mu.Unlock()
-		return nil, nil
+	if dropped := store.Dropped.Add(1); before.Before(dropped) {
+		before = dropped
 	}
+	q.sweepBefore = before
 	q.named = map[string]bool{}
 	q.mu.Unlock()
 
@@ -514,6 +525,10 @@ func (q *Queue) releaseCondemned() {
 	q.mu.Unlock()
 }
 
+// FilesDropped tells of files that nobody will want again, such as a finished
+// job's saves, which hold its memory: a sweep of any cutoff removes them.
+func (q *Queue) FilesDropped() <-chan struct{} { return q.dropped }
+
 // FinishFileSweep removes index rows only for files whose bytes were removed.
 // An upload that landed during the sweep can name its digest again, so a
 // newer row survives. Failed unlinks and interrupted passes remain indexed.
@@ -552,10 +567,6 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 
 func sweepExpired(file store.File, before time.Time) bool { return file.Seen.Before(before) }
 
-// condemnBatch is the index rows one write transaction deletes: a check-in's
-// commit waits behind at most one batch, not the whole expired backlog.
-const condemnBatch = 1000
-
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {
@@ -566,20 +577,25 @@ func (q *Queue) held() map[string]bool {
 		}
 	}
 	for _, j := range q.jobs {
-		hold(refs(stored(j.Spec)))
+		if inputsHeld(j, q.jobs[j.Parent]) {
+			hold(refs(j.OwnInputs))
+		} else {
+			hold(refs(stored(j.Spec)))
+		}
 		hold(refs(j.Outputs))
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}
-		if c := j.Checkpoint; c != nil {
-			hold(append(refs(c.Files), c.Marker))
-		}
+		hold(j.SavedFiles())
 	}
 	for _, out := range q.pieces {
 		hold(refs(out.files))
 	}
 	for _, a := range q.attempts {
 		hold(refs(a.Kept))
+		if a.EndedAt == nil {
+			hold(a.Sending)
+		}
 	}
 	for _, e := range q.exts {
 		hold(extensionFiles(e))
@@ -594,8 +610,8 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
-func (d decision) seeFile(ref contract.FileRef) error {
-	return d.change(func(w *txn) error {
+func (q *Queue) seeFile(ref contract.FileRef) error {
+	return q.tx(func(w *txn) error {
 		w.see = append(w.see, ref)
 		return nil
 	})
@@ -624,7 +640,7 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}
-	return true, q.local().seeFile(ref)
+	return true, q.seeFile(ref)
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
@@ -636,5 +652,5 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().seeFile(ref)
+	return q.seeFile(ref)
 }

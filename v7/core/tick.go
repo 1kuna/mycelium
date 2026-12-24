@@ -14,7 +14,8 @@ import (
 // Tick applies custody expiry and clocked stops, then replans.
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
-	lost, err := q.local().stageTick()
+	q.markAway(q.clock.Now())
+	lost, err := q.stageTick()
 	if err == nil {
 		q.publishLosses(lost)
 	}
@@ -23,12 +24,13 @@ func (q *Queue) Tick(ctx context.Context) error {
 		return err
 	}
 	logLosses(lost)
+	q.startJudging(ctx)
 	return q.planPass()
 }
 
-func (q decision) stageTick() ([]machineLoss, error) {
+func (q *Queue) stageTick() ([]machineLoss, error) {
 	var lost []machineLoss
-	err := q.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		lost = q.tickMachines(w)
 		q.tickPipelineItems(w)
 		return nil
@@ -58,6 +60,9 @@ type machineLoss struct {
 
 // lossDeadlines takes one transport snapshot. A majority outage gets one
 // extra recovery window, for both expiry and an unrelated session's bind.
+// A machine already overdue while another overdue one still reported left on
+// its own, so it isn't part of the outage: counting it would double the wait
+// for every later loss in a fleet that machines join and leave.
 func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
@@ -66,18 +71,27 @@ func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 
 func (q *Queue) lossDeadlinesLocked(now time.Time) map[string]machineLoss {
 	deadlines := make(map[string]machineLoss, len(q.machines))
-	past := 0
+	var newest time.Time // the last word of any overdue machine
 	for id, m := range q.machines {
 		arrived := q.contacts[id].arrived
-		deadline := maxTime(q.openedAt, m.lastSeen, arrived).Add(machineLossGrace)
-		deadlines[id] = machineLoss{id, m.lastSeen, arrived, deadline}
-		if !now.Before(deadline) {
-			past++
+		heard := maxTime(q.openedAt, m.lastSeen, arrived)
+		deadlines[id] = machineLoss{id, m.lastSeen, arrived, heard.Add(machineLossGrace)}
+		if !now.Before(heard.Add(machineLossGrace)) && heard.After(newest) {
+			newest = heard
 		}
 	}
-	if len(deadlines) >= 2 && 2*past > len(deadlines) {
-		for id, l := range deadlines {
+	past, all := 0, 0
+	for _, l := range deadlines {
+		if l.deadline.After(newest) {
+			all++
 			if !now.Before(l.deadline) {
+				past++
+			}
+		}
+	}
+	if all >= 2 && 2*past > all {
+		for id, l := range deadlines {
+			if !now.Before(l.deadline) && l.deadline.After(newest) {
 				l.deadline = l.deadline.Add(machineLossGrace)
 				deadlines[id] = l
 			}
@@ -98,20 +112,14 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			delete(deadlines, id)
 		}
 	}
-	q.tickTimers(w, deadlines)
-	return lost
-}
-
-// A replicated loss is its own fenced command. In that case only the
-// remaining timers run here, with no local transport observations.
-func (q *Queue) tickTimers(w *txn, losses map[string]machineLoss) {
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
-		_, silent := losses[a.Machine]
-		q.tickGrant(w, a, silent)
+		_, silent := deadlines[a.Machine]
+		q.tickGrant(w, a, silent || q.goesOnElsewhere(w, a))
 	}
 	q.tickStops(w)
 	q.tickJobs(w)
+	return lost
 }
 
 func (q *Queue) tickGrant(w *txn, a *store.Attempt, silent bool) {
@@ -168,10 +176,65 @@ func (q *Queue) tickJobs(w *txn) {
 			expired := w.job(id)
 			expired.LastHold = q.waitState(j).Hold
 			q.finish(w, expired, contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
+		case j.State == contract.StateQueued && j.Checkpoint.Whole() && q.nothingWakes(w, j) != "":
+			q.startOver(w, w.job(id), "myce: it starts over, as no machine here can go on from its save now: "+q.nothingWakes(w, j))
 		case q.startMissed(w, j):
 			q.finish(w, w.job(id), contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
 		}
 	}
+}
+
+// nothingWakes says why no machine that is here, or off for now, can go on from the whole of j
+// that was saved. It is "" when one can, however busy it is, and while one that
+// is set to move jobs isn't ready for them.
+func (q *Queue) nothingWakes(w *txn, j *store.Job) (why string) {
+	if w.now.Sub(q.openedAt) < machineLossGrace { // not all have come back yet
+		return ""
+	}
+	allowed, moves := q.policy.AllowedMachines(j.Spec), false
+	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
+		m := q.machines[id]
+		if !q.policyAllows(j.Spec, id) || allowed != nil && !slices.Contains(allowed, id) || slices.Contains(j.Spec.ExcludedMachines, id) {
+			continue
+		}
+		inv := admissionInventory(&m.rec)
+		lane, ok := inv.Lane(j.Checkpoint.Target)
+		ready := ok && slices.Contains(lane.Sandbox, contract.SandboxMoves)
+		if moves = moves || ready || inv.MovesJobs; m.lost || !ready {
+			continue
+		}
+		not := lane.CantWake(j.Checkpoint.Needs)
+		if not == "" { // one that is off comes back
+			return ""
+		}
+		if m.rec.Off == "" {
+			why = not
+		}
+	}
+	if !moves {
+		return "none it may use is set to move jobs any more"
+	}
+	return why
+}
+
+// startOver has a queued job go on without its save, and says why in its log.
+func (q *Queue) startOver(w *txn, j *store.Job, why string) {
+	at := contract.AttemptRef{Job: j.ID, Attempt: j.Checkpoint.Attempt}
+	w.dropSave(j.Checkpoint)
+	j.Checkpoint = nil
+	w.note(j.ID, why)
+	w.extra = append(w.extra, func(tx *store.Tx) error {
+		row, err := lastLog(tx, at)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			row = &store.LogRow{Job: at.Job, Attempt: at.Attempt}
+		}
+		row.At, row.Text, row.Raw, row.Tail = w.now, why+"\n", nil, false // End stays: it is not of the attempt's own output
+		_, err = tx.Append(store.Logs, *row, at.Job, w.now.UnixNano())
+		return err
+	})
 }
 
 // startMissed reports a production job whose command cannot have started
@@ -202,15 +265,6 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	}
 	m := q.machines[a.Machine]
 	return m == nil || m.sample.At.After(cutoff)
-}
-
-// prune removes records past retention (retention.go). It touches no
-// in-memory queue state except under q.mu, and every statement reads only
-// the rows it deletes through an index, in short transactions: after
-// downtime the backlog is large, and every check-in's commit waits for the
-// writer.
-func (q *Queue) prune() error {
-	return q.pruneWith(q.maintenance())
 }
 
 // Reserve one writer turn per maintenance batch, just like a queue

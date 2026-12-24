@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -260,6 +261,22 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	}
 	if info, err := os.Stat(work + "/train.py"); err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("source not unpacked with its mode: %v", err)
+	} else if age := time.Since(info.ModTime()); age < time.Second || age > time.Hour {
+		t.Fatalf("a file packed without a time was dated %s ago, want just before the command", age)
+	}
+	tool := q.storeBytes(t, []byte("#!/bin/sh"))
+	tool.Executable = true
+	if _, err := s.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"tool": tool}}, work); err != nil {
+		t.Fatal(err)
+	}
+	back := filepath.Join(t.TempDir(), "tool")
+	if err := q.t.Get(ctx, tool, back); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{filepath.Join(work, "tool"), back} {
+		if info, err := os.Stat(name); err != nil || info.Mode().Perm()&0o100 == 0 {
+			t.Fatalf("%s lost its executable bit: %v", name, err)
+		}
 	}
 	// The job's copy is its own.
 	if err := os.WriteFile(work+"/cfg.json", []byte("changed"), 0o644); err != nil {
@@ -454,7 +471,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			result := make(chan error, 1)
 			work := t.TempDir()
 			go func() {
-				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work)
+				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
 				result <- err
 			}()
 			select {
@@ -488,11 +505,12 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	weights := pattern(70_000)
 	config := `{"layers":2}`
 	var auth []string
+	var gated any = false
 	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		auth = append(auth, r.Header.Get("Authorization"))
 		switch r.URL.Path {
 		case "/api/models/org/tiny/revision/" + rev:
-			json.NewEncoder(w).Encode(map[string]any{"sha": rev, "siblings": []any{
+			json.NewEncoder(w).Encode(map[string]any{"sha": rev, "private": false, "gated": gated, "siblings": []any{
 				map[string]any{"rfilename": "config.json", "size": len(config), "blobId": gitBlob(config)},
 				map[string]any{"rfilename": "model.safetensors", "size": 1, "blobId": strings.Repeat("0", 40),
 					"lfs": map[string]any{"sha256": refOf(weights).SHA256, "size": len(weights)}},
@@ -536,7 +554,28 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 	}
 	attempt := t.TempDir()
 	launch.WorkerData = contract.WorkerDataEphemeral
-	private, err := s.Stage(ctx, launch, filepath.Join(attempt, "work"))
+	shared, err := s.Stage(ctx, launch, filepath.Join(attempt, "work"))
+	if err != nil || shared.Bytes != 0 || shared.Env["MYCE_MODEL_TINY"] != got.Env["MYCE_MODEL_TINY"] ||
+		!slices.Equal(shared.SharedModels, []string{"org/tiny@" + rev}) {
+		t.Fatalf("an ephemeral job did not reuse the cached model: %+v, %v", shared, err)
+	}
+	// A public model joins the cache from an ephemeral job too. One that
+	// needs access, or any on a machine that keeps nothing, stays private.
+	fresh := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	if first, err := fresh.Stage(ctx, launch, filepath.Join(t.TempDir(), "work")); err != nil || first.Bytes == 0 || len(first.SharedModels) != 1 {
+		t.Fatalf("first public model: %+v, %v", first, err)
+	}
+	if again, err := fresh.Stage(ctx, launch, filepath.Join(t.TempDir(), "work")); err != nil || again.Bytes != 0 {
+		t.Fatalf("the public model was downloaded again: %+v, %v", again, err)
+	}
+	keepsNothing := launch
+	keepsNothing.NoRetainedData = true
+	if out, err := s.Stage(ctx, keepsNothing, filepath.Join(t.TempDir(), "work")); err != nil || out.Bytes == 0 || len(out.SharedModels) != 0 {
+		t.Fatalf("a machine that keeps nothing used the shared cache: %+v, %v", out, err)
+	}
+	gated = "manual"
+	s2 := NewStager(t.TempDir(), "", nil, nil, WithHub(hubSrv.URL, tokenFile, hubSrv.Client()))
+	private, err := s2.Stage(ctx, launch, filepath.Join(attempt, "work"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -546,6 +585,9 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 		readEnvFile(t, private.Env, "MYCE_MODEL_TINY", "config.json") != config {
 		t.Fatalf("ephemeral model was not staged in the attempt: %q", path)
 	}
+	if len(private.SharedModels) != 0 || len(s2.Cached()) != 0 {
+		t.Fatalf("a gated model entered the shared cache: %v", s2.Cached())
+	}
 	if err := os.RemoveAll(attempt); err != nil {
 		t.Fatal(err)
 	}
@@ -553,8 +595,8 @@ func TestStageModelSnapshotFromTheHub(t *testing.T) {
 		t.Fatal("ephemeral cleanup removed the pre-existing shared model")
 	}
 
-	gated := contract.Launch{Models: map[string]contract.ModelSnapshot{"g": {Repo: "org/gated", Revision: rev}}}
-	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, gated, t.TempDir()); return err }()); cause.Code != "model_snapshot_access" {
+	refused := contract.Launch{Models: map[string]contract.ModelSnapshot{"g": {Repo: "org/gated", Revision: rev}}}
+	if cause := causeCode(t, func() error { _, err := s.Stage(ctx, refused, t.TempDir()); return err }()); cause.Code != "model_snapshot_access" {
 		t.Fatalf("gated: %+v", cause)
 	}
 	short := contract.Launch{Models: map[string]contract.ModelSnapshot{"s": {Repo: "org/tiny", Revision: "main"}}}
@@ -657,7 +699,7 @@ func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
 			})
 		}
 		group.Wait()
-		if got := q.store.index.served.Load() - before; got != want {
+		if got := q.store.index.served.Load() - before; !carried(got, want) {
 			t.Fatalf("served %d bytes, want %d", got, want)
 		}
 	}

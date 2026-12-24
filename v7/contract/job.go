@@ -3,6 +3,7 @@ package contract
 import (
 	"cmp"
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -13,6 +14,13 @@ import (
 type FileRef struct {
 	SHA256    string `json:"sha256" yaml:"sha256"`
 	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
+	// Executable is how to place the file. It is no part of its bytes.
+	Executable bool `json:"executable,omitempty" yaml:"executable,omitempty"`
+}
+
+// SameBytes reports whether both name the same content.
+func (ref FileRef) SameBytes(other FileRef) bool {
+	return ref.SHA256 == other.SHA256 && ref.SizeBytes == other.SizeBytes
 }
 
 // FileManifest maps a clean relative name to its bytes.
@@ -22,6 +30,8 @@ type FileManifest map[string]FileRef
 type FileCheckpoint struct {
 	Generation int64        `json:"generation"`
 	Files      FileManifest `json:"files"`
+	Needs      []string     `json:"needs,omitempty"` // of a whole program: ExecutionLane.CantWake
+	Shown      int64        `json:"shown,omitempty"` // bytes of output the queue has from the attempt that saved it, and any since
 }
 
 // JobState values are the r6.77 states. Terminal: succeeded, failed, cancelled.
@@ -109,6 +119,7 @@ type Job struct {
 	Beside          *Load            `json:"beside,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
+	RebuiltBy       []RebuiltBy      `json:"rebuilt_by,omitempty"` // the rebuilt forms its result came through; none for one made only by programs run as written
 	FilesExpired    bool             `json:"files_expired,omitempty"`
 	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
 	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
@@ -134,6 +145,55 @@ type Job struct {
 	CompletionTarget string `json:"-"` // --notify receiver name; read by completion delivery, never in a reply
 
 	EnvironmentPreparation *EnvironmentPreparation `json:"environment_preparation,omitempty"`
+
+	Stall *Stall `json:"stall,omitempty"`
+	// QuietSeconds is how long the running command has shown no sign of
+	// work. Alone it proves nothing: Stall is the judgment.
+	QuietSeconds float64 `json:"quiet_seconds,omitempty"`
+	// WaitedSeconds is how much of its run the command was ready to go on
+	// while other work had the processors. Its wall_time leaves this out.
+	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
+}
+
+// Stall is evidence that a running job has stopped working: it has been
+// silent for far longer than finished runs of the same job took in full, or
+// other work has kept it from the processors for that long. The job keeps
+// running, and the evidence clears if it works again.
+type Stall struct {
+	QuietSeconds      float64 `json:"quiet_seconds"`
+	WaitedSeconds     float64 `json:"waited_seconds,omitempty"` // set when it is not silent, but kept waiting for a processor
+	LongestRunSeconds float64 `json:"longest_run_seconds"`
+	Runs              int     `json:"runs"` // finished runs compared
+	Machine           string  `json:"machine"`
+	Pieces            int     `json:"pieces,omitempty"`   // a fan-out's stalled pieces
+	Piece             string  `json:"piece,omitempty"`    // the first of them
+	Upstream          string  `json:"upstream,omitempty"` // this job waits for the stalled one
+}
+
+func (s Stall) String() string {
+	span := func(seconds float64) string { return (time.Duration(seconds) * time.Second).String() }
+	what := "no CPU, disk, GPU or output for " + span(s.QuietSeconds)
+	if s.WaitedSeconds > 0 {
+		what = "other work had the processors for " + span(s.WaitedSeconds) + " of its run"
+	}
+	text := fmt.Sprintf("%s on %s; %d finished runs took at most %s", what, s.Machine, s.Runs, span(s.LongestRunSeconds))
+	switch {
+	case s.Upstream != "":
+		return "waits for stalled job " + s.Upstream + ": " + text
+	case s.Pieces > 0:
+		return fmt.Sprintf("all %d unfinished pieces stalled, first %s: %s", s.Pieces, s.Piece, text)
+	}
+	return "stalled: " + text
+}
+
+// Action is the owner's choice for stalled job id: only they can tell
+// whether its work is worth keeping.
+func (s Stall) Action(id string) string {
+	id = cmp.Or(s.Upstream, s.Piece, id)
+	if s.WaitedSeconds > 0 {
+		return fmt.Sprintf("myce wait --verbose %s to keep waiting: it goes on as others finish", id)
+	}
+	return fmt.Sprintf("read myce logs %s, then myce cancel %s and resubmit, or myce wait --verbose %s to keep waiting", id, id, id)
 }
 
 // ApplicationProgress is the current attempt's own progress file
@@ -284,6 +344,7 @@ type DependencyState struct {
 	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
+	RebuiltBy []RebuiltBy  `json:"rebuilt_by,omitempty"` // the rebuilt forms these files came through, directly or further up
 }
 
 // FanOutState is a fan-out parent's pieces. Next counts the pieces
@@ -452,6 +513,7 @@ type WaitState struct {
 	Revision      uint64      `json:"revision"`
 	Spec          *WaitSpec   `json:"spec,omitempty"`
 	StartedAt     *time.Time  `json:"started_at,omitempty"`
+	Stall         *Stall      `json:"stall,omitempty"`
 }
 
 type WaitSpec struct {
@@ -563,6 +625,7 @@ type CompactJob struct {
 	Hold          *Hold       `json:"hold,omitempty"`
 	PieceHolds    []PieceHold `json:"piece_holds,omitempty"`
 	ID            string      `json:"id"`
+	Parent        string      `json:"parent,omitempty"` // the fan-out this job is a piece of
 	Name          string      `json:"name"`
 	Project       string      `json:"project"`
 	SubmissionKey string      `json:"submission_key,omitempty"`
@@ -574,6 +637,8 @@ type CompactJob struct {
 	Reason        string      `json:"reason,omitempty"`
 	Next          string      `json:"next,omitempty"`
 	VariantAdvice []string    `json:"variant_advice,omitempty"`
+	Stall         *Stall      `json:"stall,omitempty"`
+	RebuiltBy     []RebuiltBy `json:"rebuilt_by,omitempty"`
 }
 
 type CompactMachine struct {
@@ -595,31 +660,16 @@ type CompactLocal struct {
 }
 
 const (
-	AlertCheckpointMirrorStuck       = "checkpoint_mirror_stuck"
-	AlertCheckpointMirrorFailing     = "checkpoint_mirror_failing"
-	AlertCheckpointMirrorHeldByFloor = "checkpoint_mirror_held_by_floor"
+	AlertQueueMovePending = "queue_move_pending"
+	AlertPlannerFailed    = "planner_failed"
 )
 
-type VolumeFloor struct {
-	FreeBytes     uint64                 `json:"free_bytes"`
-	FloorBytes    uint64                 `json:"floor_bytes"`
-	HeldCount     uint64                 `json:"held_count,omitempty"`
-	RequiredBytes uint64                 `json:"required_bytes,omitempty"`
-	HeldJobs      []CheckpointMirrorHold `json:"held_jobs,omitempty"`
-}
-
-type CheckpointMirrorHold struct {
-	Job           string `json:"job"`
-	RequiredBytes uint64 `json:"required_bytes"`
-}
-
 type Alert struct {
-	Code        string       `json:"code"`
-	Owner       Owner        `json:"owner"`
-	Machine     string       `json:"machine,omitempty"`
-	Since       time.Time    `json:"since"`
-	Text        string       `json:"text"`
-	VolumeFloor *VolumeFloor `json:"volume_floor,omitempty"`
+	Code    string    `json:"code"`
+	Owner   Owner     `json:"owner"`
+	Machine string    `json:"machine,omitempty"`
+	Since   time.Time `json:"since"`
+	Text    string    `json:"text"`
 }
 
 // APIError is every error body: {"error": text, "code": code, "field"?}.
@@ -709,10 +759,12 @@ const (
 	CodeSubmissionInvalid  = "submission_key_invalid"
 	CodeJobUnknown         = "job_unknown"
 	CodeJobAmbiguous       = "job_id_ambiguous"
+	CodeMachineRemoved     = "machine_removed" // the owner took this computer's access away
 	CodeMachineUnknown     = "machine_unknown" // a check-in without inventory from a machine the queue doesn't know: send it
 	CodeNoQualifiedTarget  = "no_qualified_target"
 	CodePolicyRevision     = "policy_revision_conflict"
 	CodeResultExpired      = "result_expired" // HTTP 410
+	CodeResultRebuilt      = "result_rebuilt" // HTTP 409: production asked for a result made in a rebuilt form
 	CodeArtifactUnknown    = "artifact_unknown"
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: retention removed or is removing a named file; upload it again
@@ -727,6 +779,3 @@ const CodeCompletionTargetUnregistered = "completion_target_unregistered"
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"
 const CodeCheckpointIntegrityFailed = "checkpoint_integrity_failed"
-
-// CodeFileReconciliationPending means a verified upload can restore a quarantined digest.
-const CodeFileReconciliationPending = "file_reconciliation_pending"

@@ -1,19 +1,18 @@
 package core
 
 import (
-	"crypto/sha256"
 	"errors"
 	"slices"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/paged"
-	"mycelium/v7/store"
 )
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
+	t.Parallel()
 	for _, change := range []string{"host off", "device off", "card remapped", "same slot new UUID", "qualification window"} {
 		t.Run(change, func(t *testing.T) {
 			e, inv, _ := wholeDeviceFixture(t)
@@ -59,41 +58,6 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 			}
 		})
 	}
-	t.Run("migration retains item custody in control reads", func(t *testing.T) {
-		f := newPipelineFixture(t, 2)
-		lease := f.pull(f.worker).Tasks[0]
-		engine, _, _ := migrateCommands(t, f.e)
-		must(t, engine.data.Read(t.Context(), func(v *paged.View) error {
-			parent, err := loadControl(v, f.parent)
-			if err != nil {
-				return err
-			}
-			key, err := store.PagedData(v, store.Jobs, f.worker.Replica.Job)
-			if err != nil {
-				return err
-			}
-			links, err := readLinks(v, store.RowNumber(key))
-			if err != nil {
-				return err
-			}
-			if !slices.Contains(links[:], sha256.Sum256([]byte(f.parent))) {
-				t.Fatal("migrated resident lost its retention link to the pipeline")
-			}
-			for _, id := range parent.Children {
-				item, err := loadControl(v, id)
-				if err != nil {
-					return err
-				}
-				if !pipelineTask(&item.Job) || item.Pipeline.Pipeline != f.parent {
-					t.Fatalf("missing migrated item %s", id)
-				}
-				if id == lease.Ref.Job && (len(item.Pipeline.Attempts) != 1 || item.Pipeline.Attempts[0].Replica != f.worker.Replica) {
-					t.Fatal("migration lost the resident lease")
-				}
-			}
-			return nil
-		}))
-	})
 	t.Run("batch fits remaining state volume", func(t *testing.T) {
 		const gib = 1 << 30
 		f := pipelineFixtureWithInput(t, 3, 6*gib)
@@ -348,5 +312,40 @@ func (f *pipelineFixture) finish(w contract.PipelineWorker, r contract.AttemptRe
 	f.e.t.Helper()
 	if err := f.e.q.SettlePipeline(f.e.ctx, f.result(w, r, cause)); err != nil {
 		f.e.t.Fatal(err)
+	}
+}
+
+// Cancelling one item must not cost its siblings their leases, however long
+// the resident takes to reach a safe point. Alone with it, the resident gets
+// one control window from when it could turn to that item.
+func TestItemCancelKeepsSiblingLeases(t *testing.T) {
+	f := newPipelineFixture(t, 3)
+	f.finish(f.worker, f.pull(f.worker).Tasks[0].Ref, "")
+	batch := f.pull(f.worker).Tasks
+	if len(batch) != 2 {
+		t.Fatalf("leases: %+v", batch)
+	}
+	_, err := f.e.q.Cancel(f.e.ctx, batch[0].Ref.Job)
+	must(t, err)
+	pass := func(seconds int) contract.PipelineLeases {
+		for range seconds {
+			f.e.clock.Advance(time.Second)
+			f.checkin("m1", "initial", "", running(f.worker.Replica))
+			f.e.tick()
+		}
+		return f.pull(f.worker)
+	}
+	if got := pass(60); got.Drain || len(got.Tasks) != 2 {
+		t.Fatalf("a sibling's cancel stopped the resident: %+v", got)
+	}
+	f.finish(f.worker, batch[1].Ref, "")
+	if got := f.e.job(batch[1].Ref.Job); got.State != contract.StateSucceeded || len(got.Pipeline.Attempts) != 1 {
+		t.Fatalf("sibling: %s %+v", got.State, got.Pipeline)
+	}
+	if got := pass(2); got.Drain {
+		t.Fatal("stopped before the resident could reach the cancelled item")
+	}
+	if got := pass(30); !got.Drain {
+		t.Fatal("kept a resident that ignores the cancel of its only item")
 	}
 }

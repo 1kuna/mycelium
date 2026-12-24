@@ -100,7 +100,12 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 	if l.Variant.Cards == 0 {
 		platform = "cpu"
 	}
-	cpus := strconv.Itoa(max(1, int(math.Ceil(l.Cores))))
+	if f := l.Variant.Form; f != nil && f.Kind == contract.FormGPU {
+		platform = f.From // the program sees the GPU it was written for
+	}
+	charged := max(1, int(math.Ceil(l.Cores)))
+	threads := cmp.Or(l.Threads, charged)
+	cpus := strconv.Itoa(threads)
 	selectors := make([]string, 0, len(devices))
 	for _, dev := range devices {
 		selectors = append(selectors, dev.Selector)
@@ -173,6 +178,12 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		if _, set := env[k]; !set {
 			env[k] = cpus
 		}
+	}
+	// Threads beyond its charge run on cores it may have to give back. OpenMP
+	// threads spin while they wait for each other, which on shared cores made
+	// one program 17 times slower beside others. Asleep they cost nothing.
+	if _, set := env["OMP_WAIT_POLICY"]; !set && threads > charged {
+		env["OMP_WAIT_POLICY"] = "passive"
 	}
 	return env
 }

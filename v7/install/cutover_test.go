@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -65,7 +67,8 @@ func TestReinstallKeepsPinnedWorkerSettings(t *testing.T) {
 		Host: "saved-worker", JoiningFile: l.JoiningFile(), Queue: queue, PersonalApp: true,
 		Path: "/tools/bin", NASRoot: "/shared", ReserveGB: 4, Role: "interactive",
 		ReadRoots: []string{"/data"}, ExecRoots: []string{"/tools"}, SliceGB: 6,
-		SliceCores: 3, Hidden: []string{"/credentials/old"},
+		SliceCores: 3, Hidden: []string{"/credentials/old"}, Slice: "saved.slice", SetupPermits: 2,
+		StorageRole: "storage", StorageGB: 90, StorageDisk: root, StorageDiskGB: 40,
 	}
 	if err := writeJSON(l.Config(), cfg); err != nil {
 		t.Fatal(err)
@@ -86,7 +89,8 @@ func TestReinstallKeepsPinnedWorkerSettings(t *testing.T) {
 		got.NASRoot != cfg.NASRoot || got.ReserveGB != 6 || got.Role != cfg.Role ||
 		got.SliceGB != cfg.SliceGB || got.SliceCores != cfg.SliceCores ||
 		!slices.Equal(got.ReadRoots, cfg.ReadRoots) || !slices.Equal(got.ExecRoots, cfg.ExecRoots) ||
-		!slices.Contains(got.Hidden, cfg.Hidden[0]) {
+		!slices.Contains(got.Hidden, cfg.Hidden[0]) || got.Slice != cfg.Slice || got.SetupPermits != 2 ||
+		got.StorageRole != "storage" || got.StorageGB != 90 || got.StorageDisk != root || got.StorageDiskGB != 40 {
 		t.Fatalf("reinstalled worker settings: %+v", got)
 	}
 	if token, gotPin, err := client.Authority(got); err != nil || token != fleetToken || gotPin != pin {
@@ -129,6 +133,61 @@ func TestReinstallKeepsQueueDatabaseAndIdentity(t *testing.T) {
 	}
 }
 
+// A new hub and its own worker install with nothing but the binary, and a
+// repeated hub install keeps the token its workers already hold.
+func TestFirstInstallNeedsNoToken(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(contract.EnvToken, "")
+	t.Setenv(contract.EnvQueue, "")
+	run := func(args ...string) error {
+		var out, stderr bytes.Buffer
+		if Main(append([]string{"install"}, args...), &out, &stderr) != 0 {
+			return errors.New(stderr.String())
+		}
+		return nil
+	}
+	installed := func(role string) (token, queue string) {
+		l, _ := localLayout(root, role)
+		cfg, err := client.ReadInstalled(l.Config())
+		if err == nil {
+			token, _, err = client.Authority(cfg)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token, cfg.Queue
+	}
+	if err := run("worker", "--root", root, "--queue", "http://hub.example:7331"); err == nil {
+		t.Fatal("a worker with no hub and no token installed")
+	}
+	if err := run("queue", "--root", root, "--listen", "127.0.0.1:0", "--joining-listen", ":0"); err != nil {
+		t.Fatal(err)
+	}
+	token, queue := installed("queue")
+	if len(token) < 26 {
+		t.Fatal("the new hub has no strong token")
+	}
+	if err := run("worker", "--root", root); err != nil {
+		t.Fatal(err)
+	}
+	if gotToken, gotQueue := installed("worker"); gotToken != token || gotQueue != queue {
+		t.Fatalf("the hub's worker reaches %s with a matching token: %v", gotQueue, gotToken == token)
+	}
+	if err := run("queue", "--root", root); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := installed("queue"); again != token {
+		t.Fatal("a repeated install replaced the hub's token")
+	}
+	l, _ := localLayout(root, "queue")
+	if err := os.Remove(l.Credentials()); err != nil {
+		t.Fatal(err)
+	}
+	if err := run("queue", "--root", root); err == nil {
+		t.Fatal("an installed hub with a missing token got a new one")
+	}
+}
+
 // Uninstall waits until the queue holds nothing from this machine before it
 // stops the worker and removes its state, and never removes r6.77's state.
 func TestUninstallDrainsBeforeRemoving(t *testing.T) {
@@ -165,19 +224,126 @@ func TestUninstallDrainsBeforeRemoving(t *testing.T) {
 	if code := Main([]string{"install", "worker", "--root", root, "--queue", srv.URL, "--role", "node"}, &out, &errOut); code != 0 {
 		t.Fatalf("install exit %d: %s", code, errOut.String())
 	}
+	if dest, err := os.Readlink(l.Command()); err != nil || dest != l.Binary() {
+		t.Fatalf("PATH link: %q %v", dest, err)
+	}
+	// A queue on the same machine keeps running the shared file.
+	queue, _ := localLayout(root, "queue")
+	if code := Main([]string{"install", "queue", "--root", root}, &out, &errOut); code != 0 {
+		t.Fatalf("install queue exit %d: %s", code, errOut.String())
+	}
+	if code := Main([]string{"uninstall", "--root", root, "--role", "queue"}, &out, &errOut); code != 0 {
+		t.Fatalf("uninstall queue exit %d: %s", code, errOut.String())
+	}
+	if _, err := os.Stat(l.Binary()); err != nil || queue.Binary() != l.Binary() {
+		t.Fatalf("removing the queue took the worker's executable: %v", err)
+	}
 	if code := Main([]string{"uninstall", "--root", root}, &out, &errOut); code != 0 {
 		t.Fatalf("uninstall exit %d: %s", code, errOut.String())
 	}
 	if !left.Load() || reads.Load() < 3 {
 		t.Fatalf("left %v, %d status reads", left.Load(), reads.Load())
 	}
-	for _, gone := range []string{l.State(), l.Config(), l.Credentials(), l.Binary(), l.Unit()} {
-		if _, err := os.Stat(gone); !os.IsNotExist(err) {
+	for _, gone := range []string{l.State(), l.Config(), l.Credentials(), l.Binary(), l.Command(), l.Unit()} {
+		if _, err := os.Lstat(gone); !os.IsNotExist(err) {
 			t.Errorf("%s left behind", gone)
 		}
 	}
 	if b, err := os.ReadFile(old); err != nil || string(b) != "r6.77 database" {
 		t.Fatalf("r6.77 state removed: %v", err)
+	}
+}
+
+// An attached computer leaves as any worker does, once its work has ended and
+// no file is left that only it keeps, and gives up its own key last. One whose
+// access is already gone, or whom the queue has forgotten, just cleans up.
+func TestUninstallAttached(t *testing.T) {
+	noService(t)
+	for _, how := range []string{"", "detached", "forgotten", "now"} {
+		t.Run(how, func(t *testing.T) {
+			detached, forgotten, now := how == "detached", how == "forgotten", how == "now"
+			root := t.TempDir()
+			l, _ := localLayout(root, "worker")
+			var mu sync.Mutex
+			var asked []string
+			left, only, kept := false, 0, filepath.Join(l.State(), "cache", "inputs", "kept", "x")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/ping" {
+					w.Write([]byte("{}"))
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				asked = append(asked, r.Method+" "+r.URL.Path)
+				switch call := asked[len(asked)-1]; {
+				case detached:
+					apiError(w, 401, contract.CodeMachineRemoved, "removed")
+				case forgotten && strings.Contains(call, "/m-1/"):
+					apiError(w, 404, contract.CodeMachineUnknown, "machine is unknown")
+				case call == "POST /api/workers/m-1/leave":
+					if only < 3 && !now {
+						t.Error("left while it still had the only copy: a worker that has left stops")
+					}
+					left = true
+					w.Write([]byte(`{"waiting_for_non_resumable":false}`))
+				case call == "GET /api/hosts/m-1/maintenance":
+					var st contract.HostState
+					if left { // still running, until it is asked again
+						st.Running = []contract.AttemptRef{{Job: "j", Attempt: 1}}
+					}
+					json.NewEncoder(w).Encode(st)
+				case call == "POST /api/files/leaving":
+					if _, err := os.Stat(kept); err != nil {
+						t.Error("the only copy was removed")
+					}
+					if now && !left {
+						t.Error("waited for its last copies")
+					}
+					left = false
+					only++
+					json.NewEncoder(w).Encode(contract.LeavingReply{Known: only > 1, Present: true, Only: max(0, 3-only)})
+				case call == "DELETE /api/attach/self":
+					w.Write([]byte("{}"))
+				default:
+					apiError(w, 401, contract.CodeAuthRequired, call)
+				}
+			}))
+			defer srv.Close()
+			s := Setup{Layout: l, Node: contract.NodeConfig{Host: "m-1", Attached: true, StateRoot: l.State(), CacheRoot: filepath.Join(l.State(), "cache")}}
+			s.Authorize(srv.URL, "own", "")
+			if err := s.Apply(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFile(filepath.Join(s.Node.CacheRoot, "inputs", "x"), []byte("a job's file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeFile(kept, []byte("a kept file"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"uninstall", "--root", root}
+			if now {
+				args = append(args, "--now")
+			}
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != 0 {
+				t.Fatalf("uninstall exit %d: %s", code, errOut.String())
+			}
+			if last := asked[len(asked)-1]; !detached && last != "DELETE /api/attach/self" {
+				t.Errorf("kept its access at the queue: %v", asked)
+			}
+			if how == "" && only != 4 {
+				t.Errorf("left after asking %d times, before its last file was copied", only)
+			}
+			filepath.WalkDir(root, func(path string, d os.DirEntry, _ error) error {
+				if !d.IsDir() {
+					t.Errorf("%s left behind", path)
+				}
+				return nil
+			})
+			if prev, err := readPrevious(l.Config()); err != nil || prev.Queue != "" {
+				t.Errorf("it can't attach again: %v %v", prev.Queue, err)
+			}
+		})
 	}
 }
 

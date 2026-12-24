@@ -32,21 +32,43 @@ In-service binary upgrades use the existing custody handoff.
 | Settled | An outcome, a terminal job decision, the recovery deadline, or a later start offer closes the result fence. No settled attempt can become current again. |
 | Released | The exact custodian accounts for cleanup or the queue withdraws an unsent grant. Release drops the reservation. |
 
-The [shared queue](../design-queue-consensus.md#fence-every-check-in-round)
-commits a round before every start, including resends. Equal rounds cannot
-repeat reconciliation. Older rounds and retired predecessor sessions
-cannot prove release or refresh contact. An older worker ledger must never
-be restored under the same identity.
+The queue numbers each delivery and refuses one that a newer delivery
+overtook. Older rounds and retired predecessor sessions cannot prove release
+or refresh contact. An older worker ledger must never be restored under the
+same identity.
 
 The loss deadline is 75 seconds after the last fresh bound or successor
-check-in arrival. Allow the full window from standalone listener readiness
-or, on each election, from the leader's readiness to reconcile. Observed
+check-in arrival. Allow the full window from the queue's readiness to
+serve. Observed
 deploy gaps reached 50 seconds and workers check in every 1–5 seconds. The
 extra 25 seconds covers five slow check-ins. If a majority of two or more
 machines fall silent, allow one more window for a queue-side outage. Loss
 then proceeds within 150 seconds plus the queue tick. Placement freshness
 uses the shorter measured report allowance. Task leases can use the same
 loss transition.
+
+A worker begins a command only within the same 75 seconds of sending its
+last answered check-in. The queue counts from the arrival, which is later, so
+it can't yet have given the job to a peer. A worker that finishes setup out
+of contact holds the command. The reply that restores contact cancels the
+start if the grant expired. If contact lapses during the final custody write,
+the worker hands the start back and the job is placed again uncharged. The
+launcher checks the same deadline right before the job's first process, since
+a paused supervisor can resume long after the worker's last check. The worker
+never waits for contact while holding the lock that an upgrade takes. An
+extension check job's setup and check follow the same rule. Both limits count time
+asleep, and setting the wall clock doesn't move the worker's.
+
+A sleep notice ends grants at once, without waiting for silence. The worker
+puts itself out of contact before sending it and stays there, even if the
+reply is lost, until a later check-in is answered. A notice carries the same
+delivery and round numbers as check-ins, so one that arrives after the
+machine has woken and checked in is refused.
+
+A command that was already running when contact
+broke keeps running, because a queue outage must not end work. If a peer then
+retries the job, both copies can run, and only the current attempt's result
+counts.
 
 A live proof is a held runtime handle whose process identity was checked.
 A worker includes that proof on its first check-in after adoption whenever
@@ -117,7 +139,7 @@ After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
 reservation stays associated with its old ID and still requires exact
 release if that identity returns. An exact report from a successor can
-account for the predecessor's inventory. In shared mode the worker saves
+account for the predecessor's inventory. The worker saves
 the intended handoff before sending it. A crash or lost reply leaves the
 successor able to account for cleanup without reviving a retired session.
 

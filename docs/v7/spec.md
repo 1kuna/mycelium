@@ -69,8 +69,7 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
 3. **No network or bulk I/O under the queue lock.** Hashing, blob stats, NAS
    access, HTTP calls and webhook delivery happen outside it. The pattern is:
    snapshot under the lock, work outside, recheck the fence (attempt,
-   revision, condemned file) inside. In shared mode release `q.mu` before
-   persistence or quorum waits. Publish memory changes after local apply.
+   revision, condemned file) inside.
 4. **Attempt-specific results.** Every worker report names a
    `contract.AttemptRef`. A report, result or checkpoint for anything but the
    job's current attempt on its bound machine session is refused with
@@ -83,14 +82,11 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
 6. **One binary, plain-command workers.** `myce` is the CLI, the queue role
    (`myce queue`), the worker role (`myce join`) and `myce dev`. Jobs are
    native commands. No Docker.
-7. **MY-40 shared authority.** Standalone SQLite remains authoritative until
-   a sealed cutover. In shared mode, trusted queue members maintain complete
-   SQLite replicas. Three configured voters elect a leader and require two
-   durable copies to commit, with both majorities required during joint
-   membership changes. Acknowledge mutations and issue starts only after
-   quorum commit and local apply. Payload bytes remain on independent shared
-   storage outside Raft.
-8. **No timers in waits.** No cooldown, back-off or exclusion timer. A
+7. **MY-40.** One plain SQLite database with one writer decides. The
+   [failover design](../design-queue-failover.md) keeps full copies of it on
+   other machines. Payload files stay outside that log.
+8. **No timers in waits.** The one exception is a start that failed on a
+   machine: that route backs off (§4.4) and the job can start elsewhere. A
    waiting job has one `contract.Reason`; Mycelium-owned reasons carry `By`
    from measurements; everything else names its owner and next action.
 
@@ -167,13 +163,13 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   A failed route stays a route: its lower success makes it costlier (§2.4).
 - **Preflight and failures** ([MY-75](../DECISIONS.md#my-75)). Submission
   validates the job spec, extension and version, environment lock and its
-  companion files, declared placement and resume requirements, static fleet
-  feasibility against registered machines (refusing with `no_qualified_target`
-  and actionable fixes when no registered machine can ever satisfy the job's
-  targets, pins, or hardware requirements), stored files,
-  dependency mappings, and shared NAS paths readable from the queue. The
+  companion files, declared placement and resume requirements (refusing with
+  `no_qualified_target` when they contradict each other or the project's
+  policy), stored files, dependency mappings, and shared NAS paths readable from the queue. The
   response lists the independent problems found before any job is queued.
-  Workers verify source, inputs, model snapshots and accepted checkpoint
+  Work that no registered machine can run yet is accepted. It waits as
+  `cant_run_anywhere`, naming what is missing, and starts when a machine that
+  fits joins. Workers verify source, inputs, model snapshots and accepted checkpoint
   files before launch. An owner-fixable refusal ends the job as `failed`
   with the failing subject, a diagnostic code, and what to fix before
   resubmitting. `myce wait` wakes and exits 1, including when there were
@@ -182,14 +178,19 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   memory or device capacity, rank, an upstream result, or an explicit
   pause. Extension qualification runs on the assigned worker if it is
   needed. A job sends no completion while it is waiting, moving or retrying.
+- **Stalls.** The worker reports how long each running command has shown no
+  CPU, disk, GPU, output or save activity. The queue calls that a stall when
+  it exceeds the longest accepted run of the same project and name times
+  `max(2, 20/n)`, where `n` is the number of those runs it retains. A stall
+  is derived on read, sends nothing and never stops a job. No accepted run,
+  the `interactive` class or an unmeasured GPU means no judgment.
 
 ### 2.3 Files, results and checkpoints
 
-- The queue keeps immutable SHA-256-addressed files. Standalone queues
-  can use local storage and a cold tier. In shared mode at least two
-  members serve independent shared storage. Keep payloads outside Raft.
-  Acknowledge a resumable upload (tus) offset only after its bytes are
-  durable and the leader commits and applies the matching metadata.
+- The queue keeps immutable SHA-256-addressed files. The queue
+  can use local storage and a cold tier. Acknowledge a resumable upload (tus)
+  offset only after its bytes are durable and the queue has committed the
+  matching metadata.
   Finish after size and digest verification. Return HTTP 507
   `file_store_capacity` when the upload would cross the disk floor.
 - Inputs are copied to the executing machine's local disk first, whatever
@@ -210,14 +211,15 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   accepted attempt's outputs become the result. `myce result` verifies size
   and SHA-256 as it downloads. A failed attempt can publish `keep_on_failure`
   files, fetched with `--attempt N`.
-- Finished jobs' files are kept 72 hours (queue `--file-retention`), then
+- Finished jobs' files are kept 72 hours, then
   return `result_expired` (MY-47). For `advanced.worker_data: ephemeral`,
   the worker deletes and verifies the private attempt tree and custody
   payload after the queue accepts the result. The tree includes staged
-  source, shared inputs, model snapshots, outputs, checkpoints, scratch,
+  source, shared inputs, private or gated model snapshots, outputs, checkpoints, scratch,
   logs and any attempt-private environment or downloads.
   The worker may reuse a content-addressed environment and package downloads
-  when it verifies a pinned uv lock uses public PyPI or PyTorch packages.
+  when it verifies a pinned uv lock uses public PyPI or PyTorch packages,
+  and a model snapshot the hub offers to anyone.
   The command sees the shared cache read-only. Local dependencies, sources
   whose provenance the worker cannot verify, and extension environments
   that can run setup or checks stay private. The per-attempt
@@ -231,8 +233,9 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   the queue accepts it for the current attempt only, and the next attempt
   resumes from the newest accepted generation, on any machine whose target
   its `resume_compatibility` allows (§3.5).
-- A worker can join without a NAS mount. Where configured, the worker's
-  NAS root mirrors accepted checkpoints and serves shared inputs. In shared
+- A worker can join without a NAS mount. Where configured, the NAS root
+  serves shared inputs, and the queue keeps a second copy of its files on its
+  [own NAS directory](../operations.md#keep-a-second-copy-on-a-nas). In shared
   mode every accepted portable generation needs verified shared backing.
 - Every file in the queue's store is also kept by a worker that lends
   storage, on a different host, and copied again from the survivor when a
@@ -287,7 +290,7 @@ built whole. What package `plan` must do:
    still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
    blocks further movable backfill while releasing, preventing starvation
    ([scheduling-model.md](scheduling-model.md)).
-7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78). A higher
+7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78, MY-84). A higher
    class band or job priority can reclaim the room it needs on one host
    when the releases would make it fit (memory v2 R2). Prefer idle capacity
    and keep disjoint work running. A move retains the old reservation until
@@ -313,12 +316,16 @@ built whole. What package `plan` must do:
     deterministically, the job fails with one finding and one action.
 11. **Memory** follows the [v7 memory model](memory-model.md) and
     [v7 scheduling model](scheduling-model.md), applying memory v2 (MY-60) with
-    one ruled RAM reserve, measured owners' peak, sibling memory learning, and
+    one ruled RAM reserve, sibling memory learning, and
     memory-based card placement
     ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each
     attempt has an expected peak E in each pool it uses. The planner applies
     R1–R3 and the queue's RAM move. The worker applies the immediate short-RAM
     stop. Learning applies R5. CPU is charged measured cores (MY-61).
+    The threads a command is told are fixed at grant, apart from that charge:
+    its declared `cpu_cores`, or its charge plus a share of the machine's
+    spare cores. Production and compared runs are told their charge. Cores
+    lent this way count as free to new work and are not learned as a need.
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.
@@ -368,8 +375,7 @@ maintenance:
   arrival. Duplicate and stale rounds cannot extend custody. Successful
   reconciliation updates the sample and exchanges directives.
 - **Restart safety**: the queue persists custody before it confirms anything.
-  Each new leader gives workers a full custody window from readiness to
-  reconcile, even when the listener was already open. A restarted
+  A queue that has just opened gives workers a full custody window. A restarted
   worker adopts, cleans or reports unresolved custody before taking new work.
   A worker that loses the network keeps running and buffers logs and results.
   After a split, the committed start offer and runtime proof decide which
@@ -385,10 +391,15 @@ maintenance:
   changeable later (#3372). Everything the worker stores lives inside it,
   and no machine goes below about 40 GiB free (MY-58). Without a
   reservation the hourly pass keeps MY-58's headroom instead. Only entries
-  a live attempt holds and reserved writes are pinned. One sweep per machine
+  a live attempt holds and reserved writes are pinned. A job's declared disk
+  is reserved until its command ends, less what the command has on disk.
+  Builds and prefetches also leave the room a waiting production job needs,
+  once there is that much (#3966). One sweep per machine
   evicts on demand: unneeded entries, then retained failure files, then
   entries only queued work reads, each lowest learned value first (reuse
   decayed per attempt times seconds to produce again, per byte; #3373).
+  A write that wouldn't fit even then evicts nothing, and only production
+  work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
@@ -400,8 +411,8 @@ maintenance:
 - One instruction file, `.mycelium/adapter.yaml`, strict YAML with named
   entries (command, needs, targets, environment, source, inputs, outputs,
   checks, pieces). Profiles and extensions are the same kind of file (MY-17,
-  MY-22). `myce run --entry NAME --wait --out DIR` freezes the committed
-  source, submits, waits and downloads verified outputs; a repeat with the
+  MY-22). `myce run --entry NAME --wait --out DIR` freezes the
+  files on disk (committed source for production), submits, waits and downloads verified outputs; a repeat with the
   same code and arguments returns the same job.
 - Project environments from uv, Pixi or npm locks travel with the file; each
   worker builds and verifies its own copy from the exact locked recipe
@@ -438,8 +449,9 @@ An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If bo
 
 - `myce status` prints the fleet state, one sentence and the next action;
   `myce status JOB` the job's reason and next action from the plan; `--json`
-  the record; `--history` retained evidence. The web status page shows the
-  same document. MY-52's three numbers are on both.
+  the record; `--history` retained evidence. MY-52's three numbers are in it.
+  The web status page (`GET /`, `myce watch`) draws every machine and job live
+  from `GET /api/watch`, the queue's newest state, without taking its lock.
 - Health alerts come from check-ins, maintenance and attempt outcomes, and are
   delivered to a local hook executable, never with the fleet token.
 - Completion delivery: a job bound at submission or by `notify attach` posts to the
@@ -512,14 +524,14 @@ less on stderr, never different stdout.
 
 | Command | Flags and forms | Exit codes |
 |---|---|---|
-| `myce run [flags] -- CMD...` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default `default`), `--class`, `--deadline RFC3339`, `--name`, `--detach`, `--wait`, `--out DIR` (requires `--output`), `--output NAME` (repeat; keep for `result` or `--out`), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
+| `myce run [flags] -- CMD...` runs the checkout as it is on disk, or an empty directory outside one or with `--portable=false` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default `default`), `--class`, `--deadline RFC3339`, `--name`, `--os macos\|linux`, `--detach`, `--wait`, `--out DIR` (requires `--output` outside a checkout), `--output NAME` (repeat; keep for `result` or `--out`), `--input PATH\|DEST=PATH` (repeat; also send a local file or folder), `::: VALUE...` after `CMD` (one run per value), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
 | `myce run --entry NAME [--adapter PATH] [--platform P] [--input DEST=PATH]... [--wait\|--out DIR] [-- ARGS]` | adapter entry; `--gpu --cpu --project --name --detach --output` refused with an entry | as above; 75 `submission_busy` after 30 minutes behind a concurrent run from the same checkout |
 | `myce submit [--files-from DIR] job.yaml` | prints the job ID | 0/1 |
 | `myce init [--entry NAME] [--resumable] [--lock FILE] [--python VER] [-- CMD]` | writes an adapter entry | 0/1 |
 | `myce spec check [--resolve] [--smoke] [--package-cache DIR] [--inspect-nas] [--files-from DIR] [--entry NAME] [--platform P] [--json] FILE [-- CMD]` | offline check; `--resolve` asks the queue (read-only); `--smoke` stages and runs locally, offline | 0/1 |
 | `myce portability [--adapter PATH] [--entry NAME] [--extension NAME@VER] [--project P] [--json]` | read-only advice | 0/1 |
-| `myce status [JOB] [--json] [--history] [--sections LIST]` | default: state, one sentence, next action | 0/1 |
-| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 otherwise |
+| `myce status [JOB] [--json] [--history] [--sections LIST]`, `myce status --project P [--since D]` | default: state, one sentence, next action; `--project`: counts, then what failed or stalled | 0/1 |
+| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 failure, 5 a hold to fix or only stalled jobs left |
 | `myce result JOB --out DIR [--attempt N]` | verifies size and SHA-256 | 0; nonzero with the code on stderr (`result_expired`, ...) |
 | `myce logs JOB [--follow]` | | |
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |
@@ -547,7 +559,7 @@ in [`paths.go`](../../v7/contract/paths.go), with r6.77 methods, bodies,
 status codes and error codes. Specifics a writer can miss:
 
 - Auth: `Authorization: Bearer TOKEN` (and HTTP Basic with the token as the
-  password for the status page). 401 `authentication_required`. Only
+  password for the web page and its data). 401 `authentication_required`. Only
   `POST /api/invites/redeem` is unauthenticated.
 - Errors: `{"error": text, "code": snake_case, "field"?: name}`, with
   `Retry-After` on retryable refusals. Exact bodies:
@@ -740,8 +752,7 @@ the scenario that asserted it and names the change.
 ### 4.1 Where v7 lives
 
 **A `v7/` directory in the existing module** (`mycelium/v7/...`), not a new
-module. v7 uses one `go.sum`. P10 embeds `go.etcd.io/raft/v3` in the
-queue role. The cutover becomes "point `cmd/myce` at `v7/cmd`,
+module. v7 uses one `go.sum`. The cutover becomes "point `cmd/myce` at `v7/cmd`,
 delete `internal/` and the old `cmd/myce` files", with no import-path rewrite
 of a nested module. The import overlay (§6.1) compiles against the r6.77 tree
 it reads. The r6 source tree was removed after cutover (#2985). A mechanical
@@ -758,7 +769,7 @@ v7/store      <- contract                  SQLite facts, replay batches and dura
 v7/core       <- contract, store           queue authority; implements contract.Queue
 v7/learn      <- contract                  estimates (pure)
 v7/plan       <- contract                  planner (pure)
-v7/files      <- contract                  blob store, tus, transfer, stager, sweep, mirror
+v7/files      <- contract                  blob store, NAS copies, tus, transfer, stager, sweep
 v7/api        <- contract                  HTTP handler, status, page, health, delivery
 v7/env        <- contract                  environments, extensions, variants, resolve, portability
 v7/author     <- contract                  adapter and batch YAML, source freeze, receipts, init, smoke
@@ -770,7 +781,6 @@ v7/cli        <- contract, client, author  myce commands
 v7/install    <- contract, client          install, join, invite, service units, release
 v7/dev        <- every package             myce dev
 v7/cmd        <- every package             main wiring (integration owner)
-v7/shared     <- contract, store           embedded Raft, peer transport and snapshots (P10)
 ```
 
 Only `cli` imports `client` and `author`; only `dev` and `cmd` import across
@@ -780,10 +790,7 @@ function type, wired in `v7/cmd`.
 ### 4.3 Data flow
 
 ```
-consumer or worker -> API -> standalone writer or shared leader -> core
-standalone write   -> SQLite facts + migration journal when enabled -> publish
-shared write       -> prepare -> Raft quorum -> SQLite apply -> publish -> reply
-shared read        -> leader ReadIndex -> apply through barrier -> consistent view
+consumer or worker -> API -> core -> SQLite commit -> publish -> reply
 worker             -> stage -> prepare -> run -> upload -> complete -> release
 ```
 
@@ -794,15 +801,9 @@ worker             -> stage -> prepare -> run -> upload -> complete -> release
   placement inputs (MY-30, MY-70). Snapshot under `q.mu`, do verification
   outside it and the writer, then recheck custody, file generations,
   revisions and all ranked inputs in the writer. Recompute stale plans.
-  In shared mode keep one proposal outstanding. Release `q.mu` before
-  storage and quorum waits. Apply proceeds independently of the writer.
-  Publish matching SQLite and memory versions before replying or waking
-  event readers. A prepared grant confers no authority.
+  A prepared grant confers no authority until it commits.
 - **A check-in** records volatile samples in memory. Persist the round,
   receipt and custody decisions together before returning directives (§4.4).
-- **Shared reads** go to the leader. Each read barrier has a unique context
-  across retries and restarts. Other members can show explicitly stale
-  diagnostics locally.
 - **Facts only in SQLite**: jobs (spec, state, revision, timestamps, counters,
   current attempt, pause), attempts (machine, session, variant, devices,
   grant/start/end times, outcome, result), submissions, accepted checkpoints,
@@ -821,10 +822,8 @@ worker             -> stage -> prepare -> run -> upload -> complete -> release
   events and event receipts keep 24 hours; capacity misses 24 hours;
   completion deliveries 72 hours. Expiry runs as bounded decisions (at most
   64 records each), oldest first, and records no change.
-- **Startup** restores the applied index and membership together, replays
-  committed changes and loads current jobs, attempts, machines and fences.
-  Page history from SQLite. Only a leader through its current-term barrier
-  can reconcile workers or run decision loops in shared mode.
+- **Startup** loads current jobs, attempts, machines and fences. Page history
+  from SQLite.
 
 ### 4.4 Worker protocol
 
@@ -838,18 +837,11 @@ keep reading the previous release's form during the roll. Consumer job specs
 and operator requests, including `/api/workers/{id}/leave`, remain strict.
 
 Use the existing `stop` and `kill` actions for stops whose behavior only
-needs additive fields. If a new action must stop the attempt, send it with
-`fallback_action: "stop"` and the usual `cause`, `save` and `grace` fields.
-A worker that only recognizes the fallback applies its usual stop path,
-including cooperative exit on XPU. Workers that predate fallbacks still
-need the existing action. Any other unsupported action is logged and has
+needs additive fields. An unsupported action is logged and has
 no effect on the attempt.
 
-`contract/worker.go` carries one inventory and its reply. Deploy support
-for [round fencing](../design-queue-consensus.md#fence-every-check-in-round)
-and durable launch journals before activating shared mode. Require those
-capabilities on every worker that can act. A check-in still authorizes
-launch without a separate round trip.
+`contract/worker.go` carries one inventory and its reply. A check-in
+authorizes launch without a separate round trip.
 
 1. The plan commits an unsent grant for attempt N of job J to machine M
    and its session. Only a committed offer can start N.
@@ -881,10 +873,17 @@ launch without a separate round trip.
    also raises the next RAM reservation using the kernel peak. A kill at the
    job's own memory cap ends the job with `memory_killed` and the measured
    peak, even while a sidecar is still starting.
-   A refusal to create attempt directories, record custody, or launch the
-   prepared attempt holds that route until the worker reports a new session,
-   release, or inventory fingerprint. The hold names the failed operation and
-   last completed step. Other routes can take the same job.
+   Any other host failure before the command starts, such as staging, a
+   package build or the launch itself, closes that route for a minute, then
+   twice as long after each failure in a row, up to 32 minutes. A launch that works, or a new
+   worker session, release or inventory fingerprint, clears the delay. The
+   hold names the failed operation and last completed step. Other routes can
+   take the same job. A sidecar that isn't ready within its timeout, or exits
+   before it is, follows this rule and counts as a loss. The third such
+   attempt in a row fails the job with `sidecar_failed`. A sidecar that can't
+   be executed fails it at once, like the command. An attempt whose GPU
+   server ended first is ended and counts as a loss. After two of them the
+   job starts without a GPU server, so a broken server never fails it.
    Other host refusals before launch inform the success estimate without
    spending that budget. For background builds, a preparation receipt binds
    the failure to the waiting jobs and lets the queue count it once across
@@ -912,8 +911,9 @@ launch without a separate round trip.
 
 Check-in period: the reply's `Period`, about 1 s while anything changes and
 longer when nothing does, measured from queue load. A v8 worker can also
-wait for an authenticated, session-specific hint that a grant, new build,
-prefetch or tool check needs its attention. The hint only requests an early
+wait for an authenticated, session-specific hint that a new order for one of
+its attempts (start, stop, cancel or kill), new build, prefetch or tool check
+needs its attention. The hint only requests an early
 check-in. It carries no job data, renews no lease and authorizes no action.
 An older peer or a lost hint leaves normal check-ins in force. The measured placement
 allowance and the custody deadline serve different decisions. See the
@@ -937,7 +937,6 @@ budget.
 | P7 | Environments, extensions, authoring | `v7/env`, `v7/author` | writer 7 | 5,800 | Environments, VariantCompiler, AdviceFunc, Submission |
 | P8 | CLI, client, dev, install, release | `v7/cli`, `v7/client`, `v7/dev`, `v7/install` | writer 8 | 6,100 | WorkerAPI, Submission, NodeConfig, routes |
 | P9 | Wiring | `v7/cmd` | integration owner | 200 | all |
-| P10 | MY-40 shared authority | `v7/shared` | writer 1 after P1, or integration | 1,200 | P1 replay batches and durable apply |
 | | **Total** | | | **48,600** | |
 
 With six writers: writer 1 takes P3 after the store, and writer 6 takes P8's
@@ -981,16 +980,7 @@ func (q *Queue) Close() error
 ```
 
 P1 owns `store`. Keep one table per fact (§4.3), WAL, `synchronous=FULL`
-and short transactions. P10 uses its
-[replay contract](../design-queue-consensus.md#make-v7-writes-replayable).
-Prepare exact, versioned effects before commit. Include SQLite storage
-classes, index values, order-sensitive row IDs, append counters after
-pruning, explicit deletes, delivery effects, migration markers and
-receipt-only writes. While seeding, commit the standalone migration journal
-atomically with each source transaction. In shared mode apply committed
-batches in order with the receipt, event rows, queue sequence and applied
-index in one transaction. Persist membership with its applied index.
-Publish after apply. The existing event stream alone cannot seed a replica.
+and short transactions.
 
 **Owns.** `v7/store`, `v7/core`, `v7/cutover`, the queue's SQLite schema, the
 `.myce-format` marker of the queue state root, the dump format in §6.1.
@@ -1054,8 +1044,8 @@ classification.
   production is never stopped for non-production; a job with no history
   places exactly by the tie order; idle slots are listed and classified.
 - Table tests for the 2026-12-07 stuck cases (#2829, #2832, #2843): a job that
-  failed on one machine runs on another, and with no timer reruns on the same
-  machine when it is the only one; a 71 GB build with 150 GB free above the
+  failed on one machine runs on another, and reruns on the same machine after
+  its retry delay when it is the only one; a 71 GB build with 150 GB free above the
   floor is not refused; device setup on an idle card beside sibling work
   starts; "can't run anywhere" is never scoped to one machine.
 - One case each: the tail rule (`faster_elsewhere`), the backfill upper
@@ -1117,24 +1107,19 @@ response body or log line ever contains the token (the test scans them all);
 `/api/ping` answers while a fake queue blocks every other call; a clean
 handler restart resends no recorded webhook, and a crash between the
 receiver's acknowledgement and its record resends it with the same
-`delivery_id`; the status page renders the
-fixture views with no external fetches.
+`delivery_id`; the status page makes no
+external fetches.
 
 ### P4. Files (writer 4)
 
 **Functionality.** §2.3 and §3.4, both sides. Standalone storage uses
 `blobs/AB/SHA256` under the configured root, resumable tus uploads,
 verification on finish, GET/HEAD with Range, ETag and exact length, the
-507 floor check, retention and checkpoint mirroring.
+507 floor check, retention and second copies on a NAS.
 
-In [shared mode](../design-queue-consensus.md#files-stay-outside-raft)
-use immutable names relative to independent shared storage. Route bytes
-through healthy file endpoints. The leader commits session generations,
-contiguous offsets, project-scoped wheel references, verified blobs and
-checkpoint references. Flush bytes before acknowledging progress. Recheck
-custody and file fences after verification. Commit condemnation before
-removing the exact generation. Keep all bulk I/O outside `q.mu` and the
-writer.
+Flush bytes before acknowledging progress. Recheck custody and file fences
+after verification. Commit condemnation before removing the exact generation.
+Keep all bulk I/O outside `q.mu` and the writer.
 
 Client and worker responsibilities include `Transfer` (resumable, stall
 detection by progress, no fixed deadline), the per-machine input cache
@@ -1182,8 +1167,7 @@ live job's input however old; a submit racing condemnation is refused as
 retryable; the real Python helper's `save_files` loop (run with `python3 -I`
 when available) publishes generations, sees `.myce-accepted.json` and keeps
 at most three; an archive shared input and a manifest tree stage; output
-contract refusals. In shared mode lose one file endpoint mid-PATCH,
-resume on a different mount root and verify the result. Check wheel
+contract refusals. Check wheel
 isolation and stale cleanup after a digest is reused.
 
 ### P5. Worker and move path (writer 5)
@@ -1194,9 +1178,10 @@ A sampler beside the loop reads the machine every `Period` and on each host
 signal; each check-in carries the newest finished sample, so a probe that
 blocks (a driver busy with a large allocation) never silences the machine.
 Memory is applied as soon as it is read, one reading at a time, because a
-reading consumes the kernel's pressure event. The slower inventory, disk and
+reading consumes the kernel's stall event. The slower inventory, disk and
 cache readings follow beside it and never replace newer memory evidence.
-While any attempt runs, it also reads memory alone every 200 ms for the
+While any attempt runs, it also reads memory alone every 200 ms, or sooner
+while RAM is going so fast that half of what is free would be gone by then, for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
@@ -1206,7 +1191,9 @@ collect outputs, upload, `Complete` → on `release`, clean. The move path
 where safe, publish the final checkpoint after exact exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. The worker stops started attempts whose
 complete reading is over their RAM E when RAM is at or below its reserve.
-OS pressure holds new starts. Wall time. On recovery, reconcile durable
+Environment builds give their RAM back first, within five seconds.
+An OS memory warning holds new starts where the probe says it means no room
+([memory model](memory-model.md#pressure-and-custody)). Wall time. On recovery, reconcile durable
 custody under §4.4 before replaying any pre-start record. Adopt verified
 trees with `Runner.Adopt` and retain unresolved evidence. Clean settled
 attempts and remove unclaimed folders after accounting for custody.
@@ -1264,9 +1251,9 @@ order. Security: the job env never contains `MYCE_TOKEN`, `MYCE_QUEUE`,
 process tree with the attempt's directories, filtered environment, device
 binding (CUDA ordinals in the job's view, XPU and Metal selectors), CPU
 weight and opt-in memory cap. Linux: a cgroup v2 per attempt under the worker
-slice (memory, CPU, freeze), bubblewrap namespaces for sandboxed stages with
-the Landlock-and-seccomp path where namespaces are refused, offline by
-default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
+slice (memory, CPU, freeze), a `/dev/shm` per attempt, bubblewrap namespaces for
+sandboxed stages with the Landlock-and-seccomp path where namespaces are
+refused, offline by default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
 background priority. Exact kill of the whole tree with PID-reuse guards
 (birth identity); custody records and `Adopt` after a worker restart;
 per-attempt readings by memory v2's counting rule (cgroup
@@ -1278,7 +1265,7 @@ runner hides each of them behind a kernel boundary and keeps only the
 worker's own state root and the attempt's grants open (MY-23). `probe`: inventory (OS, arch, CPUs,
 RAM, chassis, devices per platform: NVML or `nvidia-smi` for CUDA, Level Zero
 or sysfs for XPU, Metal through the system profiler; fingerprints), live
-samples (pools with the RAM reserve and owners' peak, free CPUs, disk volumes and
+samples (pools with the RAM reserve, free CPUs, disk volumes and
 floors), owner presence and signals (macOS idle time, sleep and wake, power
 and thermal; Linux equivalents where they exist), shared-host pressure, and
 `Fake` inventory for `myce dev`.
@@ -1335,8 +1322,8 @@ required/preferred/any, `targets`, `allow_cpu_fallback`,
 advice functions for `/api/resolve` and `/api/portability` with r6.77's JSON
 shapes. `author`: the adapter file (strict YAML; entries, pieces, inputs,
 outputs, environments, checks, extensions as entries with variants), batch
-YAML, folding `advanced` into the wire form, frozen source bundles from the
-committed Git tree (`prepare_source`), receipts under `.mycelium/receipts/`,
+YAML, folding `advanced` into the wire form, frozen source bundles from a Git
+tree of the files on disk (`prepare_source`), receipts under `.mycelium/receipts/`,
 content-derived submission keys identical to r6.77's for identical entries,
 `myce init` templates (including `--resumable`), and `spec check --smoke`
 (stage source and inputs in a temporary directory, run one command offline,
@@ -1412,8 +1399,9 @@ writes anything that marks the role as v7, so a rerun after a failed install
 carries it again; the queue only loads it and refuses to start without one,
 never minting a certificate of its own. v7's state
 root is the role's `v7` folder, beside r6.77's untouched `state`. A Linux
-worker unit delegates its cgroup, runs the worker in its `worker` subgroup
-and attempts beside it, with `KillMode=process`, so a restart or upgrade
+worker starts a second delegated unit beside its own and keeps attempts there,
+because systemd 258 and later can't restart a unit that holds them without
+taking their limits. Both have `KillMode=process`, so a restart or upgrade
 keeps running attempts. Release: `myce release
 approve` (signed manifest, Ed25519 publisher key), the fleet target as a
 setting; workers fetch and verify their artifact on check-in, replace the
@@ -1461,34 +1449,15 @@ verification refuses a bad signature.
 
 ### P9. Wiring (integration owner)
 
-`v7/cmd/main.go` wires `myce queue` through store → core (with `plan.New()`,
+`v7/cmd/main.go` wires `myce queue` through store → core (with `pour.New()`,
 `learn.Build`, `env.Variants`, `files.OpenStore`) → api (with `env.Resolve`,
-`env.Portability`, the install handlers) → the HTTP server. A cluster
-root always starts through P10. Each member runs transport, Raft, durable
-apply, snapshots and request routing. The standalone writer or ready leader
-alone owns planning, `Queue.Tick`, startup mutations, retention decisions,
-`files.Sweep`, `api.Deliver`, hooks and release decisions. Bind these loops
-to the leadership term, stop them on withdrawal and fence in-flight
-outcomes. Workers retain their own runtime and cleanup responsibilities.
+`env.Portability`, the install handlers) → the HTTP server. The
+queue role alone owns planning, `Queue.Tick`, startup mutations, retention
+decisions, `files.Sweep`, `api.Deliver`, hooks and release decisions. Workers
+retain their own runtime and cleanup responsibilities.
 `myce join` builds probe → runtime → env → files → worker with the client as
 its `WorkerAPI`. Everything else goes to `cli.Main`, `dev.Session` or
 `install.Main`.
-
-### P10. MY-40 shared authority
-
-Implement the [replicated queue contract](../design-queue-consensus.md)
-in `v7/shared` with embedded etcd Raft. Three voters elect one leader.
-Learners replicate and can report explicitly stale diagnostics. Route all
-authoritative reads and writes through the leader. Persist Raft state
-before dependent sends. Commit through a majority, apply locally through
-P1 and fence every start-bearing round. Restore snapshots with their
-applied configuration and replay committed entries before serving.
-
-Bound both local stalls and outstanding commits even when heartbeats
-succeed. Start reconnect grace when each leader can reconcile. Require the
-[laptop and pair proofs](../design-queue-consensus.md#proof-required-before-deployment)
-and [sealed migration](../design-queue-consensus.md#moving-the-live-queue)
-before switching the live queue. The r6.77 import below is historical.
 
 ## 6. Cutover
 
@@ -1613,7 +1582,7 @@ exclusive), and rewrite only `wire.go`'s worker double against the v7 worker
 protocol. Each assertion that names a retired mechanism (`host_avoidance`,
 hold kinds) is rewritten to the v7 reason code, with the change named in the
 test. Add the never-stuck scenarios: a failed route reruns on the only
-machine with no timer; an evicted environment becomes `preparing`; device
+machine after its retry delay; an evicted environment becomes `preparing`; device
 setup runs beside sibling work; every waiting job has a valid reason after
 every tick.
 

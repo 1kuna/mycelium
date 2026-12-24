@@ -10,17 +10,22 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/follow"
 	"mycelium/v7/internal/launch"
+	"mycelium/v7/runtime"
 )
 
 // Existing standalone recovery fixtures create records without a running worker.
@@ -29,12 +34,16 @@ func writeRecord(root string, rec record) error {
 	return w.writeRecord(rec)
 }
 
+const testCluster = "02000000000000000000000000000000"
+
 type roundAPI struct {
 	*fakeAPI
 	key  ed25519.PublicKey
 	term uint64
-	sent contract.Checkin
-	edit func(*contract.CheckinReply)
+	// plain answers as a queue without a cluster.
+	plain bool
+	sent  contract.Checkin
+	edit  func(*contract.CheckinReply)
 }
 
 func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
@@ -43,9 +52,11 @@ func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.
 	if err != nil {
 		return reply, err
 	}
-	reply.Binding = &contract.CheckinBinding{
-		Cluster: "test", Machine: c.Machine, Ledger: c.Ledger,
-		Session: c.Session, Round: c.Round, Term: api.term,
+	if !api.plain {
+		reply.Binding = &contract.CheckinBinding{
+			Cluster: testCluster, Machine: c.Machine, Ledger: c.Ledger,
+			Session: c.Session, Round: c.Round, Term: api.term,
+		}
 	}
 	if api.edit != nil {
 		api.edit(&reply)
@@ -58,7 +69,27 @@ func (api *roundAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.
 	return reply, nil
 }
 
-func replicatedWorker(t *testing.T) (*harness, *roundAPI) {
+// onBothPaths runs one body against a plain queue and a replicated one: what
+// protects work on a worker must not depend on which queue it reports to.
+func onBothPaths(t *testing.T, body func(*testing.T, *harness, *roundAPI)) {
+	t.Helper()
+	for _, plain := range []bool{true, false} {
+		name := "replicated"
+		if plain {
+			name = "plain"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := queueWorker(t, plain)
+				body(t, h, api)
+			})
+		})
+	}
+}
+
+func replicatedWorker(t *testing.T) (*harness, *roundAPI) { return queueWorker(t, false) }
+
+func queueWorker(t *testing.T, plain bool) (*harness, *roundAPI) {
 	h := newHarness(t)
 	h.stop()
 	h.w.wg.Wait()
@@ -68,15 +99,18 @@ func replicatedWorker(t *testing.T) (*harness, *roundAPI) {
 	h.prober.set(func(s *contract.Sample) {
 		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 6 << 30, ReserveBytes: 1 << 30}}
 	})
-	api := &roundAPI{fakeAPI: h.api, term: 4}
-	h.bootReplicated(api)
+	api := &roundAPI{fakeAPI: h.api, term: 4, plain: plain}
+	h.bootQueue(api)
 	return h, api
 }
 
-func (h *harness) bootReplicated(api *roundAPI) {
+func (h *harness) bootQueue(api *roundAPI) {
 	h.t.Helper()
 	cfg := h.config()
-	cfg.Cluster, cfg.API, cfg.SealKey = "test", api, api.key
+	cfg.API = api
+	if !api.plain {
+		cfg.Cluster, cfg.SealKey = testCluster, api.key
+	}
 	w, err := newWorker(cfg)
 	if err != nil {
 		h.t.Fatal(err)
@@ -126,7 +160,7 @@ func TestReplicatedHandoff(t *testing.T) {
 			h.expectBound(true)
 			first := h.w.session
 			h.crash()
-			h.bootReplicated(api)
+			h.bootQueue(api)
 			second := h.w.session
 			block := h.w.handoffPath() + ".tmp"
 			switch failure {
@@ -160,7 +194,7 @@ func TestReplicatedHandoff(t *testing.T) {
 			wantRetry.Retry = true
 			original := packet(t, wantRetry)
 			h.crash()
-			h.bootReplicated(api)
+			h.bootQueue(api)
 			third := h.w.session
 			api.offline = false
 			api.edit = func(r *contract.CheckinReply) {
@@ -223,8 +257,8 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.crash()
-		h.bootReplicated(api)
-		generation := contract.TerminalGeneration{Cluster: "test", Term: api.term, Index: 19, Sequence: 18, Root: [32]byte{9}, Generation: "export-18"}
+		h.bootQueue(api)
+		generation := contract.TerminalGeneration{Cluster: testCluster, Term: api.term, Index: 19, Sequence: 18, Root: [32]byte{9}, Generation: "export-18"}
 		sign := func(g contract.TerminalGeneration) *contract.TerminalSeal {
 			return &contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(signer, g.SigningBytes())}
 		}
@@ -248,7 +282,7 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 		h.cycle()
 		h.expectBound(false)
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		for _, name := range []string{"", "other"} {
 			api.edit = func(r *contract.CheckinReply) { r.Binding.Generation = name }
 			h.cycle()
@@ -274,6 +308,103 @@ func TestReplicatedTerminalHandoff(t *testing.T) {
 			t.Fatalf("lost or duplicated the running tree on return: %+v", api.sent.Attempts)
 		}
 	})
+}
+
+type announcedCluster struct {
+	*fakeAPI
+	profile contract.QueueCluster
+}
+
+func (a announcedCluster) QueueCluster(context.Context) (contract.QueueCluster, error) {
+	return a.profile, nil
+}
+
+// The queue that continues an ended cluster holds this machine under the
+// last session that committed. Whether the unconfirmed round was that one or
+// not, the running attempt must be adopted under it, once.
+func TestQueueMove(t *testing.T) {
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("last round committed=%t", committed), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h, api := replicatedWorker(t)
+				key, signer, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				api.key = key
+				h.crash()
+				h.bootQueue(api)
+				if err := pinQueue(h.root, pinnedQueue{QueueCluster: contract.QueueCluster{Cluster: testCluster, SealKey: key}}); err != nil {
+					t.Fatal(err)
+				}
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+				h.cycle()
+				synctest.Wait()
+				live := h.runner.proc(0)
+				live.mu.Lock()
+				live.verified = true
+				live.mu.Unlock()
+				h.runner.adopt[ref1] = live
+				h.crash()
+				h.bootQueue(api)
+				api.drop, api.offline = 1, !committed
+				h.cycle()
+				api.offline = false
+				held := api.session
+				if (held == h.w.session) != committed {
+					t.Fatal("the lost round committed under the wrong session")
+				}
+				sign := func(m contract.QueueMove) contract.QueueMove {
+					m.Signature = ed25519.Sign(signer, m.SigningBytes())
+					return m
+				}
+				move := sign(contract.QueueMove{Cluster: testCluster, Term: api.term, Queue: "next"})
+				old := sign(contract.QueueMove{Cluster: testCluster, Term: api.term - 1, Queue: "next"})
+				other := sign(contract.QueueMove{Cluster: "other", Term: api.term, Queue: "next"})
+				forged := move
+				forged.Queue = "elsewhere"
+				for _, bad := range []contract.QueueMoved{{QueueMove: old}, {QueueMove: other}, {QueueMove: forged}, {QueueMove: move, Session: "stranger"}} {
+					api.edit = func(r *contract.CheckinReply) { *r = contract.CheckinReply{Moved: &bad} }
+					h.cycle()
+					if h.w.upgraded || !api.sent.Retry {
+						t.Fatalf("moved on %+v", bad)
+					}
+				}
+				api.edit = func(r *contract.CheckinReply) {
+					*r = contract.CheckinReply{Moved: &contract.QueueMoved{QueueMove: move, Session: held}}
+				}
+				h.w.mu.Lock()
+				h.w.off = true
+				h.w.mu.Unlock()
+				h.cycle() // a restart would turn it On; the move is saved for the next start
+				if to, err := MovedTo(h.root); h.w.restarting() || to != "next" || err != nil {
+					t.Fatalf("switched Off: restarting=%t, moved to %q, %v", h.w.restarting(), to, err)
+				}
+				h.w.mu.Lock()
+				h.w.off = false
+				h.w.mu.Unlock()
+				if !h.w.restarting() || !h.w.reexec {
+					t.Fatal("a launch can still start after the move")
+				}
+				if pinned, err := PinnedCluster(h.root); !h.w.upgraded || pinned != nil || err != nil {
+					t.Fatalf("did not move: %+v %v", pinned, err)
+				}
+				h.crash()
+				api.session = held // the refused rounds never reached a real queue
+				h.boot()
+				h.cycle()
+				synctest.Wait()
+				c := h.api.last()
+				if c.Round != 0 || c.PreviousSession != held || h.api.session != h.w.session || len(c.Attempts) != 1 || !c.Attempts[0].LiveTree || h.runner.count() != 1 {
+					t.Fatalf("lost or duplicated the running tree: %+v", c)
+				}
+				h.w.cfg.API = announcedCluster{h.api, contract.QueueCluster{Cluster: testCluster, SealKey: key}}
+				if err := h.w.pinCluster(h.ctx); err == nil || !strings.Contains(err.Error(), "moved") {
+					t.Fatalf("returned to the ended cluster: %v", err)
+				}
+			})
+		})
+	}
 }
 
 func TestReplicatedReplyBinding(t *testing.T) {
@@ -364,7 +495,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 		t.Fatal("receipt did not advance to a fresh sample")
 	}
 	h.crash()
-	h.bootReplicated(api)
+	h.bootQueue(api)
 	api.term--
 	h.cycle()
 	h.expectBound(false)
@@ -415,9 +546,8 @@ func testRetryBeforeCommit(t *testing.T, outage time.Duration) {
 
 // A reply decided seconds after a fresh reading still starts work the
 // worker's current reading fits (12-14: 5-18 s check-ins withheld the fleet).
-func TestReplicatedSlowCheckinStarts(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestSlowCheckinStarts(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		api.edit = func(r *contract.CheckinReply) {
 			h.clock.Advance(18 * time.Second)
 			r.Directives = []contract.Directive{start(ref1)}
@@ -444,7 +574,7 @@ func (s samplingStager) Stage(ctx context.Context, l contract.Launch, dir string
 	return s.fakeStager.Stage(ctx, l, dir)
 }
 
-func TestReplicatedStartRAM(t *testing.T) {
+func TestStartRAM(t *testing.T) {
 	for _, tc := range []struct {
 		name                      string
 		free                      uint64
@@ -457,8 +587,7 @@ func TestReplicatedStartRAM(t *testing.T) {
 		{name: "aged during setup", free: 6 << 30, duringSetup: true, stale: true, allow: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				sample := func() {
 					h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = tc.free })
 					h.w.observe(h.ctx, false)
@@ -506,9 +635,8 @@ func TestReplicatedStartRAM(t *testing.T) {
 	}
 }
 
-func TestReplicatedIdleStart(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestIdleStart(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		api.push(contract.CheckinReply{Period: 5 * time.Second})
 		h.cycle()
 		h.clock.Advance(2 * time.Second)
@@ -525,9 +653,8 @@ func TestReplicatedIdleStart(t *testing.T) {
 	})
 }
 
-func TestReplicatedStopDuringRAMProbe(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestStopDuringRAMProbe(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		gate := make(chan struct{})
 		resume := sync.OnceFunc(func() { close(gate) })
 		defer resume()
@@ -567,7 +694,9 @@ type admissionRunner struct {
 	h                  *harness
 	dropAt             string
 	pressureAt         string
-	inFlight           chan struct{}
+	silentAt           string
+	silentIn           string // contact lapses inside the handoff
+	lateAt             string // contact lapses before the released launcher begins it
 	holdCheck          bool
 	check              *fakeProc
 	prepared, released []string
@@ -587,11 +716,14 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	if r.pressureAt == cmd {
 		r.h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
 		r.h.w.observe(r.h.ctx, false)
-		if r.inFlight != nil {
-			r.h.prober.gate = r.inFlight
-			r.h.prober.entered = make(chan struct{}, 1)
-			go r.h.w.observe(r.h.ctx, false)
-			<-r.h.prober.entered
+	}
+	if r.silentAt == cmd {
+		r.h.clock.Advance(contract.MachineLossGrace)
+	}
+	if record := s.Record; r.silentIn == cmd {
+		s.Record = func(c contract.Custody) error {
+			r.h.clock.Advance(contract.MachineLossGrace)
+			return record(c)
 		}
 	}
 	if err := s.ReleaseSupervisor(p.Custody(), func() error {
@@ -602,6 +734,8 @@ func (r *admissionRunner) Start(_ context.Context, s contract.ProcessSpec) (cont
 	}
 	if r.holdCheck && cmd == "check" {
 		r.check = p
+	} else if r.lateAt == cmd {
+		p.exit(contract.Exit{Code: 125, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}})
 	} else {
 		p.exit(contract.Exit{})
 	}
@@ -648,8 +782,190 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	}
 }
 
+// dropProber drops file cache as the machine does: all it can at once, which
+// may be less than it offered.
+type dropProber struct {
+	*fakeProber
+	keeps uint64
+	err   error
+	drops atomic.Int32
+}
+
+func (p *dropProber) DropCache(context.Context) error {
+	p.drops.Add(1)
+	if p.err != nil {
+		return p.err
+	}
+	p.set(func(s *contract.Sample) {
+		s.Pools = slices.Clone(s.Pools)
+		s.Pools[0].ReclaimableBytes -= s.Pools[0].ReleasableBytes - p.keeps
+		s.Pools[0].ReleasableBytes = 0
+	})
+	return p.err
+}
+
+func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
+	const gib = uint64(1) << 30
+	for _, tt := range []struct {
+		name         string
+		cache, keeps uint64
+		waiting      []uint64 // launches, by the RAM they need
+		drops        int32
+		detail       string // of each refusal; "" starts
+		err          error  // of the drop
+		says         string // the refusal
+	}{
+		{"fits only after a drop", 40, 0, []uint64{46}, 1, "", nil, ""},
+		{"fits already", 40, 0, []uint64{9}, 0, "", nil, ""},
+		{"would not fit anyway", 30, 0, []uint64{46}, 0, contract.ErrLaunchRAM.Cause.DetailCode, nil, ""},
+		{"three wait", 40, 0, []uint64{16, 15, 15}, 1, "", nil, ""},
+		{"the drop gives less", 40, 30, []uint64{46}, 1, contract.DetailCacheNotFreed, nil, "after the worker dropped file cache"},
+		{"the drop fails", 40, 0, []uint64{46}, 1, contract.DetailCacheNotFreed, errors.New("no helper"), "the worker could not drop file cache"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib, err: tt.err}
+			h.w.cfg.Prober = &follow.Mover{Prober: prober} // as on a machine whose jobs can move
+			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			fill := func() {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * gib, FreeBytes: 72 * gib, ReserveBytes: 4 * gib,
+						ReclaimableBytes: 59 * gib, ReleasableBytes: tt.cache * gib}}
+				})
+				h.w.observe(h.ctx, false)
+			}
+			fill()
+			add := func(job string, gb uint64) *attempt {
+				ref := contract.AttemptRef{Job: job, Attempt: 1}
+				d := start(ref)
+				d.Launch.Expected["ram"], d.Launch.Devices = gb*gib, []string{"cuda:0"}
+				a := &attempt{ref: ref, launch: *d.Launch, launchCtx: h.ctx}
+				h.w.attempts[ref] = a
+				t.Cleanup(func() { delete(h.w.attempts, ref) })
+				return a
+			}
+			var waiting []*attempt
+			for i, gb := range tt.waiting {
+				waiting = append(waiting, add(fmt.Sprint("waits", i), gb))
+			}
+			if len(waiting) == 1 {
+				h.w.freeRoom(h.ctx, waiting[0])
+				if prober.drops.Load() != 0 {
+					t.Fatal("dropped cache for a launch that shares its card with nobody")
+				}
+			}
+			add("peer", 0)
+			var launches sync.WaitGroup
+			for _, a := range waiting {
+				launches.Go(func() { h.w.freeRoom(h.ctx, a) })
+			}
+			launches.Wait()
+			for _, a := range waiting {
+				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
+					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
+				}
+				if tt.name == "would not fit anyway" { // 59 of 72 GiB is cache, 30 of that its own to drop: 43 for 46 and the reserve
+					if r := a.refusedRAM; r == nil || r.Usable != 43*gib || r.Short != 7*gib {
+						t.Errorf("the queue is told %+v", r)
+					}
+				}
+			}
+			if n := prober.drops.Load(); n != tt.drops {
+				t.Errorf("%d drops, want %d", n, tt.drops)
+			}
+			if tt.drops == 0 {
+				return
+			}
+			// Another program reads its files again and fills that room.
+			for _, a := range waiting {
+				delete(h.w.attempts, a.ref)
+			}
+			prober.keeps, prober.err = 0, nil
+			fill()
+			next := add("next", 46)
+			h.w.freeRoom(h.ctx, next)
+			if n := prober.drops.Load(); n != tt.drops {
+				t.Error("a launch planned before the last drop caused another")
+			}
+			next.launch.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+			more := int32(1)
+			if tt.detail != "" { // drops don't help now, and the planner is told
+				more = 0
+				if n := h.w.sample.Pools[0].ReleasableBytes; n != 0 {
+					t.Errorf("the planner is still offered %d bytes of cache", n)
+				}
+			}
+			h.w.freeRoom(h.ctx, next)
+			if n := prober.drops.Load(); n != tt.drops+more {
+				t.Errorf("%d drops once a new plan came, want %d", n, tt.drops+more)
+			}
+			if more == 0 {
+				h.w.noDropsUntil = h.w.clock.Now()
+				fill()
+				if h.w.freeRoom(h.ctx, next); prober.drops.Load() != tt.drops+1 {
+					t.Error("no drop once the wait was over")
+				}
+			}
+		})
+	}
+}
+
+// serverRunner keeps no GPU server ready.
+type serverRunner struct{ *fakeRunner }
+
+func (serverRunner) KeepGPUServer(context.Context, func()) {}
+
+func (serverRunner) GPUServerMissing() time.Time { return time.Unix(1, 0) }
+
+func (r serverRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if s.GPUServer {
+		return nil, contract.ErrNoGPUServer
+	}
+	return r.fakeRunner.Start(ctx, s)
+}
+
+// Only small GPU work needs a server. Without one it goes back to the queue
+// untried, with a reading that says why.
+func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, class string
+		devices     []string
+		whole       bool
+		starts      bool
+	}{
+		{"small GPU job", "batch", []string{"cuda:0"}, false, false},
+		{"whole GPU", "batch", []string{"cuda:0"}, true, true},
+		{"model server", "interactive", []string{"cuda:0"}, false, true},
+		{"no GPU", "batch", nil, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := makeHarness(t)
+			inv, _ := h.prober.Inventory(t.Context())
+			inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
+			h.prober.inv = &inv
+			cfg := h.config()
+			cfg.Runner = serverRunner{h.runner}
+			h.bootWith(cfg)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Class, l.Devices, l.WholeDevices = tc.class, tc.devices, tc.whole
+			})}})
+			h.cycle()
+			if tc.starts {
+				h.until(h.phase(ref1, contract.PhaseRunning), true)
+				return
+			}
+			h.until(h.phase(ref1, contract.PhaseRefused), true)
+			h.cycle()
+			report, _ := h.report(ref1)
+			if !report.Cause.ReservationSuperseded() || report.Cause.Reason != contract.NoGPUServerDetail || !h.w.sample.Pools[0].NoGPUServer {
+				t.Fatalf("handed back as %+v, with pools %+v", report.Cause, h.w.sample.Pools)
+			}
+		})
+	}
+}
+
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
-	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
 	builder.Launch.Expected["ram"] = 2 << 30
 	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
@@ -715,73 +1031,85 @@ func TestSharedQualificationRAM(t *testing.T) {
 	})
 }
 
+// Qualification runs on the attempt's own grant, so an OS hold on new starts
+// must not repeat its staging and setup.
 func TestQualificationPressure(t *testing.T) {
-	for _, outcome := range []string{"clear", "stalled with room", "less room", "timeout", "cancel", "in flight"} {
-		t.Run(outcome, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
-				runner := &admissionRunner{h: h, pressureAt: "check"}
-				if outcome == "in flight" {
-					runner.inFlight = make(chan struct{})
-				}
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		runner := &admissionRunner{h: h, pressureAt: "check"}
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+		h.cycle()
+		synctest.Wait()
+		if strings.Join(runner.released, ",") != "setup,check" || h.phase(ref1, contract.PhaseRefused)() {
+			t.Fatalf("a held grant waited for the OS warning: %v", runner.released)
+		}
+	})
+}
+
+// The check is a check job's command, so it begins only in contact.
+func TestCheckJobOutOfContact(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved=%t", moved), func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				runner := &admissionRunner{h: h, silentAt: "check"}
 				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
 				h.cycle()
 				synctest.Wait()
-				if len(runner.released) != 1 || runner.released[0] != "setup" || h.phase(ref1, contract.PhaseRefused)() {
-					t.Fatalf("expected suspended check after setup, released=%v", runner.released)
+				if got := strings.Join(runner.released, ","); got != "setup" {
+					t.Fatalf("out of contact the job began %s", got)
 				}
-				switch outcome {
-				case "in flight":
-					h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
-					close(runner.inFlight)
-					synctest.Wait()
-					if len(runner.released) != 1 || h.phase(ref1, contract.PhaseRefused)() {
-						t.Fatal("a probe already in progress decided admission")
-					}
-					h.w.observe(h.ctx, false)
-				case "cancel":
-					h.w.attempts[ref1].stopLaunch()
-					synctest.Wait()
-					if len(runner.released) != 1 || !h.phase(ref1, contract.PhaseRefused)() {
-						t.Fatal("cancelled supervisor released or still waiting")
-					}
-					return
-				case "timeout":
-					h.clock.Advance(h.w.currentPeriod())
-				default:
-					h.prober.set(func(s *contract.Sample) {
-						s.Pools[0].Pressure = outcome != "clear"
-						if outcome == "less room" {
-							s.Pools[0].FreeBytes = 1 << 30
-						}
-					})
-					h.w.observe(h.ctx, false)
+				want := "setup,check"
+				if moved {
+					want = "setup"
+					api.push(contract.CheckinReply{Stale: []contract.AttemptRef{ref1}})
 				}
+				h.cycle()
 				synctest.Wait()
-				if outcome == "clear" || outcome == "stalled with room" || outcome == "in flight" {
-					if strings.Join(runner.released, ",") != "setup,check" || len(runner.prepared) != 2 {
-						t.Fatalf("expected one setup and check, got %v / %v", runner.prepared, runner.released)
-					}
-				} else if len(runner.released) != 1 || !h.phase(ref1, contract.PhaseRefused)() {
-					t.Fatalf("check escaped RAM gate or stalled, released=%v", runner.released)
-				} else {
-					r := h.w.attempts[ref1].report()
-					want := map[string]string{"timeout": "timed out", "less room": "reserve"}[outcome]
-					if !r.Cause.ReservationSuperseded() || !strings.Contains(r.Cause.Reason, want) {
-						t.Fatalf("missing %q in refusal: %+v", want, r.Cause)
-					}
+				if got := strings.Join(runner.released, ","); got != want {
+					t.Fatalf("back in contact the job began %s, want %s", got, want)
 				}
 			})
 		})
 	}
 }
 
-func TestReplicatedQualificationRAM(t *testing.T) {
+func TestCheckJobLosesContactInHandoff(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		runner   admissionRunner
+		released string
+	}{
+		{"recording setup", admissionRunner{silentIn: "setup"}, ""},
+		{"launching setup", admissionRunner{lateAt: "setup"}, "setup"},
+		{"recording check", admissionRunner{silentIn: "check"}, "setup"},
+		{"launching check", admissionRunner{lateAt: "check"}, "setup,check"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testCheckJobLosesContact(t, tc.runner, tc.released) })
+	}
+}
+
+func testCheckJobLosesContact(t *testing.T, runner admissionRunner, released string) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		runner := runner
+		runner.h = h
+		h.w.cfg.Envs = env.New(t.TempDir(), nil, &runner)
+		api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
+		h.cycle()
+		synctest.Wait()
+		h.cycle()
+		r, ok := h.report(ref1)
+		if _, verdict := h.api.result(); verdict || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+			r.Cause.Code != contract.CauseContactLost || strings.Join(runner.released, ",") != released {
+			t.Fatalf("verdict=%t, began %v, %+v", verdict, runner.released, r)
+		}
+	})
+}
+
+func TestQualificationRAM(t *testing.T) {
 	for _, step := range []string{"setup", "check"} {
 		t.Run(step, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				runner := &admissionRunner{h: h, dropAt: step}
 				h.w.cfg.Envs = env.New(t.TempDir(), nil, runner)
 				api.push(contract.CheckinReply{Directives: []contract.Directive{qualificationStart()}})
@@ -800,9 +1128,8 @@ func TestReplicatedQualificationRAM(t *testing.T) {
 	}
 }
 
-func TestReplicatedLaunchPressure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, _ := replicatedWorker(t)
+func TestLaunchPressure(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, _ *roundAPI) {
 		checkLaunchPressure(t, h, start(ref1))
 	})
 }
@@ -837,52 +1164,20 @@ func checkLaunchPressure(t *testing.T, h *harness, directive contract.Directive)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{directive}})
 	h.cycle()
 	synctest.Wait()
-	if h.phase(ref1, contract.PhaseRunning)() || h.phase(ref1, contract.PhaseRefused)() || !h.w.startMu.TryLock() {
-		t.Fatal("launched without a fresh reading, discarded a staged attempt or blocked other launches")
-	}
-	h.w.startMu.Unlock()
-	h.w.observe(h.ctx, false)
-	synctest.Wait()
 	if h.runner.count() != 1 || !h.phase(ref1, contract.PhaseRunning)() {
-		t.Fatal("a stall with room discarded a staged attempt")
+		t.Fatal("an OS hold on new starts discarded a staged attempt that had room")
 	}
 	if !h.w.checkin().Sample.Pools[0].Pressure {
-		t.Fatal("the stall stopped holding new grants")
-	}
-	h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = false })
-	h.clock.Advance(contract.LinuxPressureWindow)
-	h.w.observe(h.ctx, false)
-	synctest.Wait()
-	if h.w.checkin().Sample.Pools[0].Pressure {
-		t.Fatal("paired reading after the pressure window did not reopen admission")
+		t.Fatal("the queue was not told to hold new grants")
 	}
 }
 
-func TestStartDeadlineDuringPressure(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
-		startBy := h.clock.Now().Add(time.Second)
-		h.w.cfg.Stager = samplingStager{sample: func() {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-			h.w.observe(h.ctx, false)
-		}}
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.StartBy = &startBy })}})
-		h.cycle()
-		synctest.Wait()
-		// The start context expires before the worker's pressure timer.
-		time.Sleep(time.Second)
-		synctest.Wait()
-		h.cycle()
-		r, ok := h.report(ref1)
-		if !ok || r.Started || r.Cause == nil || r.Cause.Code != "start_deadline_exceeded" || h.runner.count() != 0 {
-			t.Fatalf("pressure wait outlived the launch deadline: %+v", r)
-		}
-	})
-}
-
-func TestReplicatedRAMDuringCustodySync(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestRAMDuringCustodySync(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		var logged bytes.Buffer
+		previous := log.Writer()
+		log.SetOutput(&logged)
+		defer log.SetOutput(previous)
 		writes := 0
 		h.w.syncFile = func(f *os.File) error {
 			if f.Name() == recordPath(h.root, ref1)+".tmp" {
@@ -903,12 +1198,14 @@ func TestReplicatedRAMDuringCustodySync(t *testing.T) {
 			r.Cause.Code != contract.CauseMemoryHeadroom || !strings.Contains(r.Cause.Reason, "reserve") || h.runner.count() != 0 {
 			t.Fatalf("released the supervisor without room: %+v", r)
 		}
+		if got := logged.String(); !strings.Contains(got, "launch refused: ") || !strings.Contains(got, "free_bytes=1073741824 ") || !strings.Contains(got, " room_bytes=0 pressure=true ") {
+			t.Fatalf("refusal lost the reading it was decided on: %s", got)
+		}
 	})
 }
 
 func TestStartDeadlineDuringCustodySync(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		startBy := h.clock.Now().Add(time.Minute)
 		writes := 0
 		h.w.syncFile = func(f *os.File) error {
@@ -932,9 +1229,93 @@ func TestStartDeadlineDuringCustodySync(t *testing.T) {
 	})
 }
 
-func TestReplicatedConcurrentReservations(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+// A custody write can outlast the queue's patience after the first contact
+// check. The command must not begin, and the check-in loop must stay free to
+// upgrade: it takes the lock that write holds.
+func TestContactLostDuringCustodySync(t *testing.T) {
+	for _, upgrading := range []bool{false, true} {
+		t.Run(fmt.Sprintf("upgrading=%t", upgrading), func(t *testing.T) {
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+				stalled, resume := make(chan struct{}), make(chan struct{})
+				writes := 0
+				h.w.syncFile = func(f *os.File) error {
+					if f.Name() == recordPath(h.root, ref1)+".tmp" {
+						if writes++; writes == 2 {
+							close(stalled)
+							<-resume
+						}
+					}
+					return f.Sync()
+				}
+				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+				h.cycle()
+				<-stalled
+				lapse := func() {
+					h.clock.Advance(contract.MachineLossGrace)
+					close(resume)
+				}
+				if upgrading {
+					h.w.cfg.Upgrade = func(context.Context, contract.ReleaseTarget) error { lapse(); return nil }
+					api.push(contract.CheckinReply{Release: &contract.ReleaseTarget{Version: "next"}})
+					h.cycle()
+				} else {
+					lapse()
+				}
+				synctest.Wait()
+				h.cycle()
+				r, ok := h.report(ref1)
+				if h.w.upgraded != upgrading || !ok || r.Phase != contract.PhaseRefused || r.Cause == nil ||
+					r.Cause.Code != contract.CauseContactLost || h.runner.count() != 0 {
+					t.Fatalf("upgraded=%t, %+v", h.w.upgraded, r)
+				}
+			})
+		})
+	}
+}
+
+// sleepyRunner runs real processes and sends a sleep notice right after the
+// worker's last contact check, before the supervisor is released.
+type sleepyRunner struct {
+	contract.Runner
+	h *harness
+}
+
+func (r sleepyRunner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	record := s.Record
+	s.Record = func(c contract.Custody) error {
+		err := record(c)
+		r.h.w.signal(r.h.ctx, contract.SignalSleepSoon)
+		return err
+	}
+	return r.Runner.Start(ctx, s)
+}
+
+func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
+	for _, plain := range []bool{true, false} {
+		t.Run(fmt.Sprintf("plain=%t", plain), func(t *testing.T) {
+			h, api := queueWorker(t, plain)
+			api.loseSleep = true // otherwise the worker also stops the attempt
+			h.w.cfg.Runner = sleepyRunner{runtime.New(runtime.Config{}), h}
+			ran := filepath.Join(t.TempDir(), "ran")
+			api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+				l.Command = []string{"/bin/sh", "-c", `touch "$0"`, ran}
+			})}})
+			h.cycle()
+			var r contract.AttemptResult
+			// No check-in: an answered one would rightly let the command begin.
+			h.wait(func() (ok bool) { r, ok = h.api.result(); return ok }, false, func() {})
+			if _, err := os.Stat(ran); !os.IsNotExist(err) {
+				t.Errorf("the command ran after the sleep notice: %v", err)
+			}
+			if r.Outcome != contract.OutcomeHostFault || r.Cause == nil || r.Cause.Code != contract.CauseContactLost {
+				t.Errorf("result %s, cause %+v", r.Outcome, r.Cause)
+			}
+		})
+	}
+}
+
+func TestConcurrentReservations(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		// The first tree holds a GiB even without a measured footprint.
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
@@ -972,10 +1353,9 @@ func (p footprintProbe) Memory(ctx context.Context, procs []contract.Process) (c
 	return s, err
 }
 
-func TestReplicatedExactFit(t *testing.T) {
+func TestExactFit(t *testing.T) {
 	for _, concurrent := range []bool{false, true} {
-		synctest.Test(t, func(t *testing.T) {
-			h, api := replicatedWorker(t)
+		onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 			h.w.cfg.Prober = footprintProbe{h.prober}
 			grant := ref1
 			trees := uint64(1)
@@ -1019,9 +1399,8 @@ func TestReplicatedExactFit(t *testing.T) {
 // Deliver the second grant while the peer is still live. A separate
 // release-time probe would now be blocked with the peer in its process
 // list, and finish only after the peer has given up its reservation.
-func TestReplicatedExitDuringSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestExitDuringSample(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		synctest.Wait()
@@ -1052,9 +1431,8 @@ func TestReplicatedExitDuringSample(t *testing.T) {
 
 // The regular sampler can also finish after a peer exits but before
 // delivery. Use the newer sample without charging a retired reservation.
-func TestReplicatedCompletedPeerSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestCompletedPeerSample(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		h.w.cfg.Prober = footprintProbe{h.prober}
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
@@ -1083,9 +1461,8 @@ func TestReplicatedCompletedPeerSample(t *testing.T) {
 	})
 }
 
-func TestReplicatedUnpairedSample(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, _ := replicatedWorker(t)
+func TestUnpairedSample(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, _ *roundAPI) {
 		h.cycle()
 		seq := h.w.sample.Sequence
 		gate := make(chan struct{})
@@ -1110,58 +1487,57 @@ func TestReplicatedUnpairedSample(t *testing.T) {
 	})
 }
 
-func TestReplicatedSampleOrder(t *testing.T) {
-	h, _ := replicatedWorker(t)
-	h.cycle()
-	first := h.w.sample.Sequence
-	h.w.observe(h.ctx, false)
-	h.cycle()
-	if first == 0 || h.w.sample.Sequence != first+2 {
-		t.Fatal("full and memory samples did not share one sequence")
-	}
-	// The old grant fits by itself. Only a later sample can invalidate
-	// it on account of another reservation, including after a restart.
-	l := *start(ref1).Launch
-	l.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
-	a := h.w.newAttempt(l, record{})
-	peer := *start(contract.AttemptRef{Job: "peer", Attempt: 1}).Launch
-	peer.Expected["ram"] = 6 << 30
-	h.w.mu.Lock()
-	h.w.attempts[a.ref] = a
-	h.w.attempts[peer.Ref] = h.w.newAttempt(peer, record{})
-	h.w.mu.Unlock()
-	if err := h.w.admitStart(a); err != nil {
-		t.Fatal("re-evaluated the planned sample")
-	}
-	a.launch.PlannedOn.Session = "predecessor"
-	if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
-		t.Fatal("a successor reused the predecessor's sample sequence")
-	}
-	delete(h.w.attempts, peer.Ref)
-	a.launch.PlannedOn.Session = h.w.session
-	h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
-	if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
-		t.Fatal("ignored new installer cleanup on the planned reading")
-	}
+func TestSampleOrder(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, _ *roundAPI) {
+		h.cycle()
+		first := h.w.sample.Sequence
+		h.w.observe(h.ctx, false)
+		h.cycle()
+		if first == 0 || h.w.sample.Sequence != first+2 {
+			t.Fatal("full and memory samples did not share one sequence")
+		}
+		// The old grant fits by itself. Only a later sample can invalidate
+		// it on account of another reservation, including after a restart.
+		l := *start(ref1).Launch
+		l.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+		a := h.w.newAttempt(l, record{})
+		peer := *start(contract.AttemptRef{Job: "peer", Attempt: 1}).Launch
+		peer.Expected["ram"] = 6 << 30
+		h.w.mu.Lock()
+		h.w.attempts[a.ref] = a
+		h.w.attempts[peer.Ref] = h.w.newAttempt(peer, record{})
+		h.w.mu.Unlock()
+		if err := h.w.admitStart(a); err != nil {
+			t.Fatal("re-evaluated the planned sample")
+		}
+		a.launch.PlannedOn.Session = "predecessor"
+		if err := h.w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
+			t.Fatal("a successor reused the predecessor's sample sequence")
+		}
+		h.w.mu.Lock() // the log sender reads the attempts
+		delete(h.w.attempts, peer.Ref)
+		h.w.buildCleanup = []preparationCleanup{{ram: peer.Expected["ram"], pending: &env.BuildCleanupPending{}}}
+		h.w.mu.Unlock()
+		a.launch.PlannedOn.Session = h.w.session
+		if !errors.Is(h.w.admitStart(a), contract.ErrLaunchRAM) {
+			t.Fatal("ignored new installer cleanup on the planned reading")
+		}
+	})
 }
 
-func TestReplicatedRefusalRefresh(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h, api := replicatedWorker(t)
+func TestRefusalRefresh(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 		flush := make(chan struct{})
 		h.api.logGate = flush
 		logEntered := make(chan struct{})
 		h.api.logEntered = logEntered
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure = true })
-			h.w.observe(h.ctx, false)
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 1 << 30 })
+			h.w.observe(h.ctx, false) // no room is left for the grant
 			r.Directives = []contract.Directive{start(ref1)}
 		}
 		h.cycle()
 		api.edit = nil
-		synctest.Wait()
-		h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 1 << 30 })
-		h.w.observe(h.ctx, false) // the fresh reading has no room for the held grant
 		// The log loop and refusal can contend for the spool mutex.
 		// Wait for the actual flush instead of waiting for both to park.
 		<-logEntered
@@ -1192,16 +1568,14 @@ func TestReplicatedRefusalRefresh(t *testing.T) {
 		case <-h.w.wake:
 		default:
 		}
-		// The renewed pressure event started another confirmation window.
-		h.clock.Advance(contract.LinuxPressureWindow)
-		h.prober.set(func(s *contract.Sample) { s.Pools[0].Pressure, s.Pools[0].FreeBytes = false, 6<<30 })
+		h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 6 << 30 })
 		h.w.observe(h.ctx, true)
 		if len(h.w.wake) == 0 {
 			t.Fatal("fresh reading did not wake the heartbeat")
 		}
 		h.w.cycle(h.ctx)
 		r, ok := h.report(ref1)
-		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before || api.sent.Sample.Pools[0].Pressure {
+		if !ok || !r.Cause.ReservationSuperseded() || r.RefusedSequence != before || api.sent.Sample.MemoryStale || api.sent.Sample.Sequence <= before {
 			t.Fatalf("missing refreshed reservation refusal: %+v", api.sent)
 		}
 	})
@@ -1264,29 +1638,30 @@ func TestReplicatedLedgerDuringCheckin(t *testing.T) {
 	}
 }
 
-func TestReplicatedRebindFailure(t *testing.T) {
-	h, api := replicatedWorker(t)
-	api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.runner.adopt[ref1] = h.runner.proc(0)
-	h.crash()
-	h.bootReplicated(api)
-	block := recordPath(h.root, ref1) + ".tmp"
-	if err := os.Mkdir(block, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	h.cycle()
-	h.expectBound(false)
-	if err := os.Remove(block); err != nil {
-		t.Fatal(err)
-	}
-	h.cycle()
-	h.expectBound(true)
-	recs, err := readRecords(h.root)
-	if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || h.runner.count() != 1 {
-		t.Fatalf("failed to rebind the running attempt exactly once: %v", err)
-	}
+func TestRebindFailure(t *testing.T) {
+	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		h.runner.adopt[ref1] = h.runner.proc(0)
+		h.crash()
+		h.bootQueue(api)
+		block := recordPath(h.root, ref1) + ".tmp"
+		if err := os.Mkdir(block, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		h.cycle()
+		h.expectBound(api.plain) // a full disk must not keep releases from a plain worker
+		if err := os.Remove(block); err != nil {
+			t.Fatal(err)
+		}
+		h.cycle()
+		h.expectBound(true)
+		recs, err := readRecords(h.root)
+		if err != nil || len(recs) != 1 || recs[0].Session != h.w.session || h.runner.count() != 1 {
+			t.Fatalf("failed to rebind the running attempt exactly once: %v", err)
+		}
+	})
 }
 
 func TestReplicatedResultAndRelease(t *testing.T) {
@@ -1342,11 +1717,10 @@ func TestReplicatedResultAndRelease(t *testing.T) {
 	})
 }
 
-func TestReplicatedHeartbeatDuringSync(t *testing.T) {
+func TestHeartbeatDuringSync(t *testing.T) {
 	for _, stage := range []string{"result", "rebind"} {
 		t.Run(stage, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				h, api := replicatedWorker(t)
+			onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
 				api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 				h.cycle()
 				synctest.Wait()
@@ -1354,7 +1728,7 @@ func TestReplicatedHeartbeatDuringSync(t *testing.T) {
 				if stage == "rebind" {
 					h.runner.adopt[ref1] = proc
 					h.crash()
-					h.bootReplicated(api)
+					h.bootQueue(api)
 				}
 
 				entered, resume := make(chan struct{}), make(chan struct{})
@@ -1587,7 +1961,7 @@ func TestReplicatedStagedStart(t *testing.T) {
 		}
 		h.runner.adopt[ref1] = h.runner.proc(0)
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		h.cycle()
 		synctest.Wait()
 		if h.runner.count() != 1 || len(api.last().Attempts) != 1 || api.last().Attempts[0].Ref != ref1 || api.last().Attempts[0].Phase != contract.PhaseRunning {
@@ -1620,7 +1994,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			defer a.cancel()
 			a.phase, a.mainAt = contract.PhaseRunning, &began
 			h.w.attempts[ref1] = a
-			h.w.preparation = &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}
+			h.w.preparations = map[string]*preparation{"build": &preparation{key: "build", id: "active", started: began, ctx: ctx, cancel: cancel, running: true}}
 			var uploads int
 			h.w.cfg.PublishEvidence = func(_ context.Context, data []byte) (contract.WorkerVersion, error) {
 				uploads++
@@ -1720,7 +2094,7 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatal("fresh check-in failed to use the exact committed version")
 		}
 		h.crash()
-		h.bootReplicated(api)
+		h.bootQueue(api)
 		api.edit = func(reply *contract.CheckinReply) { reply.Binding.Replayed = true }
 		h.cycle()
 		if !api.last().Retry || !bytes.Equal(c.Frozen, api.last().Frozen) {

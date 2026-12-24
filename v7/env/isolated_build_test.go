@@ -327,10 +327,6 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 			if got, want := disk.DiskDemand(v, m, true), 4*selected.Environment.IsolatedStagingBytes(0); got != want {
 				t.Fatalf("private disk admission = %d, want %d", got, want)
 			}
-			legacy := contract.JobView{LegacyPlan: true}
-			if got, want := legacy.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
-				t.Fatalf("legacy private disk admission = %d, want %d", got, want)
-			}
 			m.BuildStaging = map[string]uint64{key: 1 << 30}
 			if got := disk.DiskDemand(v, m, true); got != 4<<30 {
 				t.Fatalf("measured private disk admission = %d, want 4 GiB", got)
@@ -343,10 +339,8 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 			if got, want := disk.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
 				t.Fatalf("older worker got reduced admission: %d, want %d", got, want)
 			}
-			old := legacy.VariantForInventory(v, inv)
-			if want := uint64(512<<20 + 3*all); old.Environment.StagingEstimate != want || old.SidecarEnvironments[0].StagingEstimate != want ||
-				v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
-				t.Fatalf("legacy replay or compiled recipe lost its all-platform estimate of %d", want)
+			if want := uint64(512<<20 + 3*all); v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
+				t.Fatalf("compiled recipe lost its all-platform estimate of %d", want)
 			}
 		})
 	}
@@ -393,6 +387,13 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	if got := installerFailure("fixture", refused, installerOutput{}, installerLock{}, nil); got != refused {
 		t.Fatalf("installer setup changed a typed disk refusal into a build verdict: %v", got)
 	}
+	lost := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}}
+	for _, got := range []error{installerFailure("fixture", lost, installerOutput{}, installerLock{}, nil),
+		isolatedInstallerFailure("fixture", lost, installerOutput{}, installerLock{})} {
+		if got != lost {
+			t.Errorf("lost contact became a build or isolation verdict: %v", got)
+		}
+	}
 }
 
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
@@ -406,6 +407,7 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 		{"Git operation failed\nfatal: cannot create directory: No\n      space left on device", contract.BuildDiagnosticDiskLimit},
 		{"Failed to build fixture: Disk quota\r\n    exceeded", contract.BuildDiagnosticDiskLimit},
 		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
+		{"  × No solution found when resolving dependencies:\n  ╰─▶ Because example==1 has no wheels with a matching platform tag\n      (e.g., `macosx_27_0_arm64`) and you require example==1, we\n      can conclude that your requirements are unsatisfiable.", contract.BuildDiagnosticPlatform},
 		{"opaque-customer-token-fixture", contract.BuildDiagnosticInstaller},
 	} {
 		err := isolatedInstallerFailure("fixture", &buildStepExit{exit: contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)}, installerLock{})

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -23,30 +22,34 @@ import (
 )
 
 // find resolves a job ID or unique prefix. The caller holds q.mu.
-func (q queueView) find(id string) (*store.Job, error) {
+func (q *Queue) find(id string) (*store.Job, error) {
 	if id == "" {
 		return nil, apiErr(404, contract.CodeJobUnknown, "job is unknown")
 	}
 	if j := q.jobs[id]; j != nil {
 		return j, nil
 	}
-	if q.pin != nil {
-		return q.pinnedJob(id)
-	}
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
 	var matched string
-	var row []byte
+	var found *store.Job
 	var ambiguous bool
+	var invalid error // the row was read, and isn't a job
 	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
+		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
 			if matched == "" {
-				matched, row = jid, data
+				matched = jid
 			} else {
 				ambiguous = matched != id
 			}
 			return nil
-		})
+		}); err != nil || matched == "" || ambiguous {
+			return err
+		}
+		if found, invalid = tx.Job(matched); errors.Is(invalid, store.ErrCorrupt) {
+			return invalid
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, apiErr(503, "status_unavailable", "the queue could not read the job, retry with the same ID")
@@ -59,10 +62,10 @@ func (q queueView) find(id string) (*store.Job, error) {
 	}
 	j := q.jobs[matched]
 	if j == nil {
-		j = new(store.Job)
-		if err := json.Unmarshal(row, j); err != nil {
-			return nil, err
+		if invalid != nil {
+			return nil, invalid
 		}
+		j = found
 	}
 	if j.ID != matched {
 		return nil, errors.New("stored job ID does not match its row")
@@ -81,17 +84,17 @@ func (q *Queue) lookup(id string) *store.Job {
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	q.mu.Lock()
-	return q.local().readJob(q.local().find(id))
+	return q.readJob(q.find(id))
 }
 
 // readJob snapshots the detailed reply and releases q.mu before doing
 // eligibility checks or reading retained attempts and pieces.
-func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
+func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
 	if err != nil {
 		q.mu.Unlock()
 		return contract.Job{}, err
 	}
-	out := q.project(j)
+	out, est := q.project(j), q.estimatesAt(q.clock.Now())
 	ports := q.portAdvice
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
@@ -113,16 +116,11 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		variants, ext = q.variants[j.ID], q.extensionFor(j.Spec)
 	}
 	q.mu.Unlock()
+	markRefused(&out, est)
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
 	if report := out.Portability; report != nil {
-		if q.statusPeaks != nil && work != "" {
-			learnedPeaks, observations, err = q.reportPeaks(work)
-			if err != nil {
-				return contract.Job{}, err
-			}
-		}
 		if work != "" {
 			report.HostPeak = max(report.HostPeak, learnedPeaks.RAM)
 			report.DevicePeak = max(report.DevicePeak, learnedPeaks.Card)
@@ -152,7 +150,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			if est != nil {
 				fillEstimates(&snap, est)
 			}
-			ports = plan.ComparePorts(snap, plan.New().Plan(snap))
+			ports = plan.ComparePorts(snap, q.cfg.Planner, q.cfg.Planner.Plan(snap))
 		}
 	}
 	if ports != nil && !out.State.Terminal() {
@@ -162,7 +160,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			out.Portability.Comparisons = lines
 		}
 	}
-	out, err = q.history(out, j.Checkpoint, lastGranted)
+	out, err = q.history(out, j.NewestSave(), lastGranted)
 	if err != nil {
 		return contract.Job{}, err
 	}
@@ -245,7 +243,7 @@ func (f family) release(p pieceFact) string {
 // job at submit, so each is materialized, its job the wave) with its
 // registered dependents, and every piece and dependent job as a member with
 // its release. It reads finished pieces' rows outside q.mu.
-func (q queueView) results(out contract.Job, f family) contract.Job {
+func (q *Queue) results(out contract.Job, f family) contract.Job {
 	if out.FanOut == nil {
 		return out
 	}
@@ -309,7 +307,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 	}
 	if !j.State.Terminal() {
 		wait := q.waitState(j)
-		out.Hold, out.PieceHolds, out.VariantAdvice = wait.Hold, wait.PieceHolds, wait.VariantAdvice
+		out.Hold, out.PieceHolds, out.VariantAdvice, out.Stall = wait.Hold, wait.PieceHolds, wait.VariantAdvice, wait.Stall
 		out.Reason = wait.Reason
 		if out.Hold != nil {
 			out.Reason = out.Hold.Reason
@@ -331,7 +329,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if a.Ref.Attempt == j.Attempt {
 			cur = a
 		} else {
-			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
+			out.Copies = append(out.Copies, attemptCopy(j.NewestSave(), a))
 		}
 	}
 	if pipelineTask(j) && j.Attempt > 0 {
@@ -343,12 +341,16 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if pipelineResident(j) {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
-		current(&out, j.Checkpoint, cur)
+		current(&out, j.NewestSave(), cur)
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
 		if cur.App != nil && j.State != contract.StateQueued {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
+		}
+		if j.State == contract.StateRunning {
+			r := q.reading(cur)
+			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}
 	}
 	return out
@@ -369,6 +371,7 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	if r := q.reason(j); r != nil {
 		s.Hold, s.Reason, s.VariantAdvice = r.Hold(), r.Code, r.VariantAdvice
 	}
+	s.Stall = q.stall(j)
 	return s
 }
 
@@ -458,7 +461,7 @@ func attemptCopy(ck *store.Checkpoint, a *store.Attempt) contract.AttemptCopy {
 // history adds a job's stored attempts to its reply: the files failed
 // attempts kept, and the current attempt once it is no longer live. It
 // reads the job's own attempt rows through the job index, outside q.mu.
-func (q queueView) history(out contract.Job, ck *store.Checkpoint, lastGranted int) (contract.Job, error) {
+func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int) (contract.Job, error) {
 	if out.Attempt == 0 {
 		return out, nil
 	}
@@ -594,6 +597,11 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 	if est != nil {
 		fillEstimates(&s, est)
 	}
+	if p, ok := q.cfg.Planner.(contract.IdleReleaser); ok {
+		// It answers from this snapshot in a few passes. A busy fleet reports
+		// more often than that, so waiting for a quiet moment would answer nobody.
+		return p.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
+	}
 	return plan.IdleRelease(s, engines, func() bool {
 		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
 	})
@@ -605,20 +613,18 @@ func (q *Queue) View(ctx context.Context) (contract.View, error) {
 	q.mu.Lock()
 	// Keep the retention cutoff at view entry even if Seq waits on a writer.
 	now := q.clock.Now()
-	return q.local().view(now, q.writerSeq())
+	return q.view(now, q.writerSeq())
 }
 
 // liveView projects a stable queue image. The caller holds the lock or
 // owns an immutable reconstruction at the named command base.
 func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]bool) {
 	v := contract.View{At: now, Plan: q.plan, Policy: q.policy, Estimator: q.estimatesAt(now)}
-	if !q.legacyPlacement {
-		// Look up kinds after unlock without exposing the evidence IDs or
-		// reading a newer policy. Writers replace the whole slice.
-		rows := q.approvals
-		v.ApprovedKinds = func(project, work string) []string {
-			return contract.ApprovedKinds(rows, project, work)
-		}
+	// Look up kinds after unlock without exposing the evidence IDs or
+	// reading a newer policy. Writers replace the whole slice.
+	rows := q.approvals
+	v.ApprovedKinds = func(project, work string) []string {
+		return contract.ApprovedKinds(rows, project, work)
 	}
 	for slot, since := range q.capacitySpells {
 		v.CapacitySpells = append(v.CapacitySpells, slot.spell(since, q.plan.At))
@@ -639,10 +645,11 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, e := range q.exts {
 		v.Extensions = append(v.Extensions, e)
 	}
+	v.Alerts = q.moveAlerts()
 	return v, live
 }
 
-func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
+func (q *Queue) view(now time.Time, seq uint64) (contract.View, error) {
 	v, live := q.liveView(now, seq)
 	ports := q.portAdvice
 	if len(q.attempts) > 0 {
@@ -681,23 +688,23 @@ func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 		}
 		return nil
 	})
+	for i := range v.Jobs {
+		markRefused(&v.Jobs[i], v.Estimator)
+	}
 	return v, err
 }
 
-// Standalone views share raw history so each caller gets its own decoded
-// values. Writers mark IDs under evmu and never wait for a scan.
+// Views share finished jobs, which nobody may change. Writers
+// mark IDs under evmu and never wait for a scan.
 type retainedJobs struct {
 	dirty map[string]bool // under evmu, nil forces a fresh snapshot
 
 	mu     sync.Mutex
 	cutoff int64
-	rows   map[string][]byte
+	rows   map[string]*store.Job
 }
 
-func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
-	if q.pin != nil {
-		return q.pinnedRetained(cutoff, visit)
-	}
+func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
 	const where = "live=0 AND finished >= ?"
 	cache := &q.retained
 	cache.mu.Lock()
@@ -716,11 +723,16 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 	if cache.rows == nil || len(dirty) != 0 {
 		err := q.read(func(tx *store.Tx) error {
 			save := func(id string, data []byte) error {
-				cache.rows[id] = data
-				return nil
+				j := new(store.Job)
+				err := json.Unmarshal(data, j)
+				// Views read names, projects, classes and checkpoints, never a
+				// finished job's input files, which are most of its bytes.
+				j.Spec.Files = nil
+				cache.rows[id] = j
+				return err
 			}
 			if cache.rows == nil {
-				cache.rows = make(map[string][]byte)
+				cache.rows = make(map[string]*store.Job)
 				return tx.Scan(store.Jobs, where, []any{cutoff}, save)
 			}
 			for id := range dirty {
@@ -736,26 +748,14 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 			return err
 		}
 	}
-	var retainedBytes int
-	for id, data := range cache.rows {
-		var j store.Job
-		if err := json.Unmarshal(data, &j); err != nil {
-			cache.rows = nil
-			return err
-		}
+	for id, j := range cache.rows {
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		retainedBytes += len(data)
-		if err := visit(&j); err != nil {
+		if err := visit(j); err != nil {
 			return err
 		}
-	}
-	// Large manifests can dwarf the rest of a queue. Don't pin an
-	// arbitrarily large history in memory between reads.
-	if retainedBytes > 128<<20 {
-		cache.rows = nil
 	}
 	return nil
 }
@@ -772,6 +772,9 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
+	if j.Trial == nil { // nobody uses what a trial makes
+		out.RebuiltBy = j.MadeRebuilt()
+	}
 	out.PipelineTasks = j.PipelineTasks
 	if j.Pipeline != nil {
 		member := j.Pipeline.PipelineJob
@@ -781,7 +784,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
 	}
-	if c := j.Checkpoint; c != nil {
+	if c := j.NewestSave(); c != nil {
 		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
 		out.Progress = c.Generation
 	}
@@ -800,7 +803,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
 		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
-		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
+		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired || j.Diagnostic == contract.CodeResultRebuilt {
 		out.Next = out.FailureAction()
 	}
 	return out
@@ -820,7 +823,7 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 		return contract.WaitReply{}, err
 	}
 	q.mu.Lock()
-	reply, moved, err := q.local().waitStates(r.IDs, r.After)
+	reply, moved, err := q.waitStates(r.IDs, r.After)
 	if err != nil || moved || r.Seconds <= 0 {
 		return q.finishWait(reply, err)
 	}
@@ -833,13 +836,13 @@ func (q *Queue) Wait(ctx context.Context, r contract.WaitRequest) (contract.Wait
 		return contract.WaitReply{}, err
 	}
 	q.mu.Lock()
-	reply, _, err = q.local().waitStates(ids, r.After)
+	reply, _, err = q.waitStates(ids, r.After)
 	return q.finishWait(reply, err)
 }
 
 type waitSnapshot struct {
 	contract.WaitReply
-	// Only standalone waits defer attempt reads until after releasing q.mu.
+	// Defer attempt reads until after releasing q.mu.
 	diagnostics map[int]contract.AttemptRef
 }
 
@@ -882,7 +885,7 @@ func retainedAction(tx *store.Tx, ref contract.AttemptRef) (string, error) {
 	return ref.KeptFileAction(), nil
 }
 
-func (q queueView) waitStates(ids []string, after map[string]uint64) (waitSnapshot, bool, error) {
+func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot, bool, error) {
 	var reply waitSnapshot
 	reply.Jobs = make([]contract.WaitState, 0, len(ids))
 	moved := false
@@ -892,7 +895,7 @@ func (q queueView) waitStates(ids []string, after map[string]uint64) (waitSnapsh
 			return waitSnapshot{}, false, err
 		}
 		s := q.waitState(j)
-		if q.pin == nil && s.Next == "" && len(j.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(j) {
+		if s.Next == "" && len(j.Spec.KeepOnFailure) > 0 && q.checkDiagnostics(j) {
 			if reply.diagnostics == nil {
 				reply.diagnostics = make(map[int]contract.AttemptRef)
 			}
@@ -913,25 +916,82 @@ func (q queueView) waitStates(ids []string, after map[string]uint64) (waitSnapsh
 // Logs returns a job's log chunks after seq.
 func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
 	q.mu.Lock()
-	j, err := q.local().find(id)
+	j, err := q.find(id)
 	q.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	return q.local().logs(j.ID, after)
+	return q.logs(j.ID, after)
 }
 
-func (q queueView) logs(id string, after int64) ([]contract.Log, error) {
+func (q *Queue) logs(id string, after int64) ([]contract.Log, error) {
+	const page = 1000
 	out := []contract.Log{}
-	err := q.jobRows(store.Logs, id, after, math.MaxInt64, 1000, func(n int64, data []byte) error {
-		var row store.LogRow
-		if err := unmarshal(data, &row); err != nil {
-			return err
+	for {
+		var tails []bool
+		all := out
+		if err := q.jobRows(store.Logs, id, after, math.MaxInt64, page, func(n int64, data []byte) error {
+			var row store.LogRow
+			if err := unmarshal(data, &row); err != nil {
+				return err
+			}
+			all, tails, after = append(all, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()}), append(tails, row.Tail), n
+			return nil
+		}); err != nil {
+			return nil, err
 		}
-		out = append(out, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()})
+		if !slices.Contains(tails, true) {
+			return all, nil
+		}
+		fates, err := q.tailFates(id) // read after the rows, so none is older than they are
+		if err != nil {
+			return nil, err
+		}
+		for i, l := range all[len(out):] {
+			if !tails[i] || fates[l.Attempt] == tailShown {
+				out = append(out, l)
+			} else if fates[l.Attempt] != tailVoid {
+				return out, nil // not known yet: a reader comes back for the rest
+			}
+		}
+		if len(tails) < page || len(out) >= page { // a short page is the last one
+			return out, nil
+		}
+	}
+}
+
+const (
+	tailShown = 1 + iota
+	tailVoid
+)
+
+func (q *Queue) jobAttempts(id string, visit func(*store.Attempt) error) error {
+	return q.read(func(tx *store.Tx) error { return tx.Attempts("job = ?", []any{id}, visit) })
+}
+
+// tailFates says for each ended attempt of a job whether what it printed after
+// its last copy counts (LogSpan.Tail), or the job went on from the copy.
+func (q *Queue) tailFates(id string) (map[int]int, error) {
+	fates := map[int]int{}
+	if err := q.jobAttempts(id, func(a *store.Attempt) error {
+		switch moves := a.Outcome == contract.OutcomeHostFault || a.Outcome == contract.OutcomePlanned || a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected; {
+		case a.EndedAt == nil:
+		case moves:
+			fates[a.Ref.Attempt] = tailVoid
+		default:
+			fates[a.Ref.Attempt] = tailShown
+		}
 		return nil
-	})
-	return out, err
+	}); err != nil {
+		return nil, err
+	}
+	var j *store.Job
+	var err error
+	err = q.read(func(tx *store.Tx) (err error) { j, err = tx.Job(id); return err })
+	if err == nil && j != nil && j.State.Terminal() && fates[j.Attempt] == tailVoid {
+		fates[j.Attempt] = tailShown // nothing prints it again
+	}
+	return fates, err
 }
 
 // Ledger pages a job's retained evidence up to highWater; a negative
@@ -940,7 +1000,7 @@ func (q queueView) logs(id string, after int64) ([]contract.Log, error) {
 // imported at cutover starts its v7 ledger later, without r6.77's entries.
 func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit int) (contract.LedgerPage, error) {
 	q.mu.Lock()
-	j, err := q.local().find(id)
+	j, err := q.find(id)
 	var queued time.Time
 	if err == nil {
 		id, queued = j.ID, j.Queued
@@ -949,10 +1009,10 @@ func (q *Queue) Ledger(ctx context.Context, id string, after, highWater, limit i
 	if err != nil {
 		return contract.LedgerPage{}, err
 	}
-	return q.local().ledger(id, queued, after, highWater, limit)
+	return q.ledger(id, queued, after, highWater, limit)
 }
 
-func (q queueView) ledger(id string, queued time.Time, after, highWater, limit int) (contract.LedgerPage, error) {
+func (q *Queue) ledger(id string, queued time.Time, after, highWater, limit int) (contract.LedgerPage, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
@@ -987,7 +1047,7 @@ func (q queueView) ledger(id string, queued time.Time, after, highWater, limit i
 	return page, err
 }
 
-func (q queueView) ledgerBounds(page *contract.LedgerPage, queued time.Time, newest bool) error {
+func (q *Queue) ledgerBounds(page *contract.LedgerPage, queued time.Time, newest bool) error {
 	first := func(data []byte) error {
 		var e contract.LedgerEntry
 		if err := unmarshal(data, &e); err != nil {
@@ -995,23 +1055,6 @@ func (q queueView) ledgerBounds(page *contract.LedgerPage, queued time.Time, new
 		}
 		page.Complete = e.At.Equal(queued)
 		return nil
-	}
-	if q.pin != nil {
-		seen := false
-		return store.LookupRows(q.pin, store.Ledger, "job", page.JobID, func(row int64) error {
-			if newest {
-				page.HighWater = int(row)
-			}
-			if seen {
-				return nil
-			}
-			seen = true
-			var data bytes.Buffer
-			if err := store.CopyColumn(q.pin, store.Ledger, row, "data", &data); err != nil {
-				return err
-			}
-			return first(data.Bytes())
-		})
 	}
 	return q.read(func(tx *store.Tx) error {
 		if newest {
@@ -1026,38 +1069,10 @@ func (q queueView) ledgerBounds(page *contract.LedgerPage, queued time.Time, new
 	})
 }
 
-func (q queueView) jobRows(table, id string, after, through int64, limit int, visit func(int64, []byte) error) error {
-	if q.pin == nil {
-		return q.read(func(tx *store.Tx) error {
-			return tx.Scan(table, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{id, after, through, limit}, func(n string, data []byte) error { return visit(atoi64(n), data) })
-		})
-	}
-	stop := errors.New("page complete")
-	err := store.LookupRows(q.pin, table, "job", id, func(row int64) error {
-		if row <= after {
-			return nil
-		}
-		if row > through || limit == 0 {
-			return stop
-		}
-		limit--
-		var data bytes.Buffer
-		if err := store.CopyColumn(q.pin, table, row, "data", &data); err != nil {
-			return err
-		}
-		if table == store.Ledger {
-			raw, err := loadLedger(q.pin, data.Bytes())
-			if err != nil {
-				return err
-			}
-			return visit(row, raw)
-		}
-		return visit(row, data.Bytes())
+func (q *Queue) jobRows(table, id string, after, through int64, limit int, visit func(int64, []byte) error) error {
+	return q.read(func(tx *store.Tx) error {
+		return tx.Scan(table, "job = ? AND n > ? AND n <= ? ORDER BY n LIMIT ?", []any{id, after, through, limit}, func(n string, data []byte) error { return visit(atoi64(n), data) })
 	})
-	if err == stop {
-		return nil
-	}
-	return err
 }
 
 func waitForJobs(ctx context.Context, clock contract.Clock, subscribe func(context.Context, uint64) (contract.EventStream, error), seq uint64, r contract.WaitRequest, reply contract.WaitReply) ([]string, error) {

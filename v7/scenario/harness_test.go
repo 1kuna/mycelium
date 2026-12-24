@@ -36,18 +36,19 @@ const gib = uint64(1) << 30
 
 // fleet is one queue and its machines.
 type fleet struct {
-	t     *testing.T
-	ctx   context.Context
-	root  string
-	nas   string        // checkpoint mirror root, when set
-	keep  time.Duration // file retention; 0 is the default 72 hours
-	clock *contract.FakeClock
-	node  *dev.QueueNode
-	srv   *httptest.Server
-	c     *client.Client
-	token string
-	m     map[string]*machine
-	order []string
+	planner string // the queue's; "" is the default
+	t       *testing.T
+	ctx     context.Context
+	root    string
+	nas     string        // checkpoint mirror root, when set
+	keep    time.Duration // file retention; 0 is the default 72 hours
+	clock   *contract.FakeClock
+	node    *dev.QueueNode
+	srv     *httptest.Server
+	c       *client.Client
+	token   string
+	m       map[string]*machine
+	order   []string
 }
 
 func newFleet(t *testing.T, kinds ...kind) *fleet {
@@ -63,7 +64,7 @@ func newFleet(t *testing.T, kinds ...kind) *fleet {
 
 func (f *fleet) open() {
 	f.t.Helper()
-	cfg := dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas}
+	cfg := dev.QueueConfig{DB: filepath.Join(f.root, "queue", "queue.db"), Clock: f.clock, Retention: cmp.Or(f.keep, core.DefaultFileRetention), NASRoot: f.nas, Planner: f.planner}
 	n, err := dev.NewQueue(cfg)
 	if err != nil {
 		f.t.Fatal(err)
@@ -316,9 +317,11 @@ type machine struct {
 	ownerRAM    uint64
 	deviceUsed  map[string]uint64 // device memory outside managed attempts
 	reserve     uint64
+	othersCache uint64 // file cache the worker can't free
 	ownerCPUs   float64
 	diskFree    uint64
 	ramPressure bool
+	noGPUServer bool
 	ready       []string
 	cached      []string
 	refuse      *contract.Cause // set: refuse every new start with this cause
@@ -343,6 +346,8 @@ type held struct {
 	began     *time.Time    // when its command began, as a worker stamps it; nil if refused
 	foot      uint64        // RAM footprint the double reports
 	run       time.Duration // run time its result reports; 0 = a minute
+	staged    uint64
+	staging   time.Duration
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -387,7 +392,7 @@ func (m *machine) sample() contract.Sample {
 		s.Disk[0].FreeBytes, s.Disk[0].RoomBytes = m.diskFree, m.diskFree-min(m.diskFree, 40*gib)
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
-		ReserveBytes: m.reserve, Pressure: m.ramPressure})
+		ReserveBytes: m.reserve, Pressure: m.ramPressure, NoGPUServer: m.noGPUServer, ReclaimableBytes: m.othersCache})
 	for _, d := range m.k.devices {
 		if !d.Unified {
 			used := cards[d.ID] + m.deviceUsed[d.ID]
@@ -410,7 +415,7 @@ func (m *machine) checkin() contract.CheckinReply {
 func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	c := contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-scenario",
-		Sample: m.sample(), Ready: m.ready, Prewarm: true, PrewarmReceipts: true, PublicEnvironments: m.publicEnvironments,
+		Sample: m.sample(), Ready: m.ready, Prewarm: true, ParallelBuilds: true, PrewarmReceipts: true, PublicEnvironments: m.publicEnvironments,
 		Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)
@@ -542,7 +547,8 @@ func (m *machine) exit(job string, exitCode int, outputs map[string]string) erro
 		m.f.t.Fatalf("%s holds no attempt of %s", m.id, job)
 	}
 	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &exitCode, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
-		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Clean: true}}}
+		Setup: a.staging, Staging: a.staging, StagedBytes: a.staged,
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Expected: a.launch.Expected["ram"], Clean: true}}}
 	switch {
 	case a.stop != nil && exitCode != 0:
 		res.Outcome, res.Cause = contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(a.stop.Cause)}

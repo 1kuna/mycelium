@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,18 +48,23 @@ type fakeAPI struct {
 	custodyProofs bool
 	offline       bool
 	replies       []contract.CheckinReply // consumed in order; empty => an empty reply
+	approved      *contract.ReleaseTarget // named in every reply, as a queue does
 	drop          int                     // the next n replies are lost after the queue saw the check-in
 	checkins      []contract.Checkin
 	results       []contract.AttemptResult
 	logs          []string
 	logBytes      map[contract.AttemptRef]int64
 	loseLogReply  bool
+	slept         int
+	loseSleep     bool // the queue applied a sleep notice but its reply is lost
 	loseComplete  bool
 	stale         map[contract.AttemptRef]bool // Complete and logs refused as stale
 	// session is the one the queue holds this machine's attempts under, as
 	// core does: a new session takes over only when it names this one as
 	// its previous session. Reports under any other session are stale.
 	session           string
+	logsApart         int64         // LogSpan.Apart of the newest span
+	logsTail          string        // what came as LogSpan.Tail
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	logEntered        chan struct{}
 	logsOffline       bool // only log uploads fail; check-ins keep working
@@ -84,8 +90,14 @@ func (f *fakeAPI) Checkin(_ context.Context, c contract.Checkin) (contract.Check
 		f.session = c.Session
 	}
 	var r contract.CheckinReply
-	if len(f.replies) > 0 {
+	// A queue holds a start until the check-in carries a current RAM reading.
+	held := c.Sample.MemoryStale && len(f.replies) > 0 && slices.ContainsFunc(f.replies[0].Directives,
+		func(d contract.Directive) bool { return d.Action == contract.ActStart })
+	if len(f.replies) > 0 && !held {
 		r, f.replies = f.replies[0], f.replies[1:]
+	}
+	if f.approved != nil {
+		r.Release = f.approved
 	}
 	r.CustodyProofs = r.CustodyProofs || f.custodyProofs
 	if r.CustodyProofs {
@@ -187,8 +199,11 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 			if c.Text != "" || span.Count != int64(len(span.Data)) || span.Stream != "combined" {
 				return errors.New("invalid combined log span")
 			}
-			f.logs = append(f.logs, string(span.Data))
+			f.logs, f.logsApart = append(f.logs, string(span.Data)), span.Apart
 			f.logBytes[c.Ref] += span.Count
+			if span.Tail {
+				f.logsTail += string(span.Data)
+			}
 			if f.loseLogReply {
 				f.loseLogReply = false
 				return errOffline
@@ -200,7 +215,15 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	return nil
 }
 
-func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error { return nil }
+func (f *fakeAPI) Sleep(context.Context, contract.SleepNotice) error {
+	f.mu.Lock()
+	f.slept++
+	f.mu.Unlock()
+	if f.loseSleep {
+		return errOffline
+	}
+	return nil
+}
 
 func (f *fakeAPI) Job(_ context.Context, id, _ string) (contract.Job, error) {
 	f.mu.Lock()
@@ -250,16 +273,19 @@ type fakeProc struct {
 	done chan contract.Exit
 	once sync.Once
 
-	mu         sync.Mutex
-	terminated int
-	killed     int
-	frozen     bool
-	background bool
-	thaws      int
-	treeExit   time.Time
-	started    time.Time
-	killHold   <-chan struct{} // test can withhold exact exit after a kill
-	verified   bool            // runtime has checked the live process identity
+	mu             sync.Mutex
+	terminated     int
+	killed         int
+	frozen         bool
+	background     bool
+	keep           float64
+	thaws          int
+	failBackground int // changes of priority that fail first
+	changes        int // and those that worked
+	treeExit       time.Time
+	started        time.Time
+	killHold       <-chan struct{} // test can withhold exact exit after a kill
+	verified       bool            // runtime has checked the live process identity
 }
 
 func newProc(ref contract.AttemptRef, dirs contract.AttemptDirs, ev *events) *fakeProc {
@@ -281,8 +307,8 @@ func (p *fakeProc) Custody() contract.Custody {
 	return contract.Custody{Ref: p.ref, Leader: 4242, Birth: "birth", Group: "4242", Dirs: p.dirs}
 }
 func (p *fakeProc) Done() <-chan contract.Exit { return p.done }
-func (p *fakeProc) SetDiskWeight(weight int) error {
-	p.ev.add(fmt.Sprintf("disk weight %d", weight))
+func (p *fakeProc) SetShare(share int) error {
+	p.ev.add(fmt.Sprintf("share %d", share))
 	return nil
 }
 func (p *fakeProc) Terminate() error {
@@ -313,6 +339,17 @@ func (p *fakeProc) Thaw(background bool) error {
 	p.frozen, p.background = false, background
 	p.thaws++
 	p.mu.Unlock()
+	return nil
+}
+func (p *fakeProc) Background(on bool, keep float64) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.failBackground > 0 {
+		p.failBackground--
+		return errors.New("process table busy")
+	}
+	p.background, p.keep = on, keep
+	p.changes++
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
@@ -434,7 +471,6 @@ type fakeProber struct {
 	gate        chan struct{} // set: Sample waits until it closes, as nvidia-smi waits on a busy driver
 	entered     chan struct{} // receipt of a blocked read
 	hostGate    chan struct{} // set: Sample blocks here after its memory reading
-	pulse       bool          // a pressure event the next memory reading consumes
 	memoryReads int
 }
 
@@ -485,12 +521,14 @@ func (p *fakeProber) read(ctx context.Context) (contract.Sample, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sample
-	if p.pulse {
-		p.pulse = false
-		s.Pools = slices.Clone(s.Pools)
-		s.Pools[0].Pressure = true
-	}
 	s.At = p.clock.Now()
+	// Each real reading has maps of its own, which the worker changes and then
+	// hands on to results that are written without its lock.
+	s.Attempts = slices.Clone(s.Attempts)
+	for i := range s.Attempts {
+		r := &s.Attempts[i]
+		r.Footprint, r.HighWater = maps.Clone(r.Footprint), maps.Clone(r.HighWater)
+	}
 	return s, nil
 }
 
@@ -503,6 +541,7 @@ func (p *fakeProber) Memory(ctx context.Context, _ []contract.Process) (contract
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
 func (p *fakeProber) AllowSleep()                         {}
+func (p *fakeProber) DropCache(context.Context) error     { return nil }
 
 func (p *fakeProber) set(f func(*contract.Sample)) {
 	p.mu.Lock()
@@ -525,7 +564,7 @@ func (fakeEnvs) AttemptFailures(contract.Inventory) []string { return nil }
 
 func (fakeEnvs) Ready(contract.Inventory) []string    { return []string{"env"} }
 func (fakeEnvs) Release(...string)                    {}
-func (fakeEnvs) RecoverBuilds(context.Context) error  { return nil }
+func (fakeEnvs) RecoverBuilds(context.Context)        {}
 func (fakeEnvs) HoldRecovered(...string) func()       { return func() {} }
 func (fakeEnvs) PruneRetired(context.Context) error   { return nil }
 func (fakeEnvs) Entries() []contract.CacheEntry       { return nil }
@@ -556,6 +595,18 @@ func (e stalledEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (cont
 	}
 	e.entered <- struct{}{}
 	<-ctx.Done()
+	return contract.Activation{}, ctx.Err()
+}
+
+// stuckEnvs ignores a request to stop.
+type stuckEnvs struct {
+	fakeEnvs
+	entered, release chan struct{}
+}
+
+func (e stuckEnvs) Prepare(ctx context.Context, _ contract.EnvRequest) (contract.Activation, error) {
+	e.entered <- struct{}{}
+	<-e.release
 	return contract.Activation{}, ctx.Err()
 }
 
@@ -670,6 +721,7 @@ func (p fakePublisher) Final(context.Context) error {
 
 // harness is one worker over fakes, driven a check-in at a time.
 type harness struct {
+	moves   bool // this machine may put its jobs away whole
 	t       *testing.T
 	ctx     context.Context
 	stop    context.CancelFunc
@@ -699,6 +751,8 @@ func makeHarness(t *testing.T) *harness {
 	h.api = &fakeAPI{ev: h.ev, stale: map[contract.AttemptRef]bool{}}
 	h.runner = &fakeRunner{ev: h.ev, adopt: map[contract.AttemptRef]*fakeProc{}}
 	h.prober = &fakeProber{clock: h.clock}
+	// A queue grants work only to a worker that measured RAM.
+	h.prober.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 48 << 30, ReserveBytes: 1 << 30}}
 	h.xfer = &fakeTransfer{blobs: map[string][]byte{}}
 	return h
 }
@@ -727,7 +781,7 @@ func (h *harness) bootWith(cfg Config) {
 // config is the worker config over the harness's fakes.
 func (h *harness) config() Config {
 	cfg := Config{
-		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root},
+		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root, MovesJobs: h.moves},
 		API:      h.api,
 		Runner:   h.runner,
 		Prober:   h.prober,

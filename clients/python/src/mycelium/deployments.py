@@ -13,18 +13,18 @@ from aiohttp import web
 
 from .client import ModelNotLoadedError, environment_files
 from .gguf import MAX_SLOTS, Model, Refusal, TARGETS, capacity, measured, memory, plan, project
-from .serving import (DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize,
-                      drain_engines, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
+from .serving import (Capacity, DEFAULT_IDLE_SECONDS, Gateway, PoolState, admit, authorize, checking_offers,
+                      drain_engines, growing, handle_errors, maintain, reconcile_status, residency, restore, serve, stage,
                       targets, workflow_control, workflow_routes)
 
 
-class Deployment:
+class Deployment(Capacity):
     """One model, with a measured launch recipe for each qualified backend."""
 
     def __init__(self, context, pools, *, args=None):
         self.args = args
         self.context = context
-        self.pools = pools
+        super().__init__(pools)
         for pool in pools[1:]:
             pool.workflows = pools[0].workflows
 
@@ -43,6 +43,7 @@ class Deployment:
             status.update(recipe=primary.state.recipe, job_ids=sorted(
                 child for pool in self.pools for child in pool.published))
             status["class"] = primary.job["class"]
+        status.update(self.report())
         changes = [pool.replacement for pool in self.pools if pool.replacement]
         if changes:
             status["replacement"] = "failed" if "failed" in changes else "starting"
@@ -66,85 +67,15 @@ class Deployment:
         await pool.restore_sets()
         pool.state.save()
 
-    async def reconsider_wait(self):
-        """Another backend may have opened since a cold request was queued."""
-        current = next(pool for pool in self.pools if pool.published)
-        child, = current.published
-        status = await asyncio.to_thread(current.client.get, child)
-        if status["state"] != "queued" or status.get("attempt") or current.connected:
-            return
-        machines = (await asyncio.to_thread(current.client.status, sections="machines"))["machines"]
-        if fit_order(current, current.job, machines)[0]:
-            return
-        for pool in sorted(self.pools, key=lambda p: p.slots, reverse=True):
-            if pool is current:
-                continue
-            job = pool.job
-            if pool.state.high_water:
-                job, _ = await measured_copy(pool)
-            if not fit_order(pool, job, machines)[0]:
-                continue
-            try:
-                key = await pool.submit_set(job, 1)
-            except ModelNotLoadedError:
-                continue
-            try:
-                chat = child not in current.state.workflow_only
-                if not await current.withdraw(child):
-                    return
-                pool.publish(key, chat=chat)
-                pool.workflows.move(child, pool.sets[key][0])
-                return
-            finally:
-                if pool.state.keys.get(key) is None:
-                    await pool.stop(key)
-
-    async def reserve(self, *, reconsider=False, chat=True):
-        """Admit one engine. A failed immediate fit leaves no demand behind."""
-        if reconsider:
-            await self.reconsider_wait()
-            return
+    async def candidates(self):
         if self.args is not None:
             await self.size_engine()
-        candidates = []
-        for pool in self.pools:
-            job = pool.job
-            if pool.live() or pool.state.high_water:
-                try:
-                    job, _ = await measured_copy(pool)
-                except Refusal as exc:
-                    if exc.status != 409:
-                        raise
-                    continue
-            candidates.append((pool, job))
-        if not candidates:
-            raise Refusal(503, "not_ready", "waiting for an engine measurement")
-        if len(candidates) > 1:
-            client = candidates[0][0].client
-            machines = (await asyncio.to_thread(client.status, sections="machines"))["machines"]
-            # Prefer room already available over reclaim, then the faster
-            # measured cold load. Only the planner grants room, including
-            # concurrent grants and ranked releases.
-            candidates.sort(key=lambda pair: fit_order(*pair, machines), reverse=True)
-            for pool, job in candidates:
-                try:
-                    await pool.reserve(1, job, chat=chat, queue=False)
-                except ModelNotLoadedError:
-                    continue
-                return
-        pool, job = candidates[0]
-        await pool.reserve(1, job, chat=chat)
+        return await super().candidates()
 
-
-def fit_order(pool, job, machines):
-    needs = job["needs"]
-    batch = (pool.slots, math.ceil(needs["memory_gb"] * 1024),
-             max(1, math.ceil(needs.get("host_memory_gb", 0) * 1024)))
-    ready = [m for m in machines if (m.get("sample") or {}).get("free_cpus", 0) >= needs.get("cpu_cores", 0)]
-    room = list(memory(ready, job["targets"]))
-    eligible = bool(room) or any(memory(machines, job["targets"]))
-    # Among backends that fit, the one measured to load fastest answers first.
-    return bool(capacity(batch, room)), eligible, -(pool.state.cold_ms or 0), pool.slots
+    async def measured_job(self, pool):
+        if pool.live() or pool.state.high_water:
+            return (await measured_copy(pool))[0]
+        return pool.job
 
 
 async def machines_after(client, child, deadline):
@@ -176,7 +107,11 @@ async def measured_copy(pool):
         job = await asyncio.to_thread(pool.client.get, child)
         if job["state"] != "running" or job["attempt"] != replica.attempt:
             raise Refusal(409, "model_loading", "model is loading, retry later")
-        for name, value in measured(job).items():
+        try:
+            peaks = measured(job)
+        except Refusal:
+            continue  # this machine can't report one, so use the saved peak or the declared size
+        for name, value in peaks.items():
             state.high_water[name] = max(value, state.high_water.get(name, 0))
     if state.high_water:
         state.save()
@@ -288,6 +223,7 @@ class Deployments:
         self.lock = asyncio.Lock()
         self.tuner = None
         self.wake = asyncio.Event()
+        self.crowded = asyncio.Event()
         self.engine_model = pools[0].engine_model
         self.aliases = {}
         self.register(args.model, Deployment(args.deploy_context, pools))
@@ -295,6 +231,7 @@ class Deployments:
         self.targets = [t for t in TARGETS if t["platform"] in platforms]
 
     def register(self, name, group):
+        group.crowded = self.crowded
         for pool in group.pools:
             pool.wake = self.wake
             pool.tuner = self.tuner
@@ -305,7 +242,6 @@ class Deployments:
         app.router.add_get("/v1/deployments", self.status)
         app.router.add_get("/status", self.status)
         app.router.add_post("/v1/drain", self.drain)
-        app.router.add_post("/v1/resume", self.drain)
         app.router.add_put("/v1/deployments", self.deploy)
         app.router.add_get("/v1/models", self.models)
         app.router.add_post("/v1/chat/completions", self.chat)
@@ -320,14 +256,15 @@ class Deployments:
 
     async def drain(self, request):
         body = await self.read(request)
-        return await drain_engines(self.lock, lambda: self.lookup(body["model"]).pools, body,
-                                   resume=request.path == "/v1/resume")
+        return await drain_engines(self.lock, lambda: self.lookup(body["model"]).pools, body)
 
     async def maintenance(self, app):
         def pools():
             return [pool for group in self.aliases.values() for pool in group.pools]
 
-        async with maintain(self.lock, pools, self.wake):
+        async with (maintain(self.lock, pools, self.wake),
+                    growing(self.lock, lambda: list(self.aliases.values()), self.crowded),
+                    checking_offers(lambda: list(self.aliases.values()))):
             yield
 
     async def shutdown(self, app):

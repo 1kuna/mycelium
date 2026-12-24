@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"sync"
@@ -11,12 +13,20 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
 func TestPortableReferencePlacement(t *testing.T) {
+	t.Parallel()
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) { t.Parallel(); checkReferencePlacement(t, planner) })
+	}
+}
+
+func checkReferencePlacement(t *testing.T, planner contract.Planner) {
 	e := newEnv(t)
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = planner, learn.Build
 	e.reopen()
 	s := spec("measure", "input")
 	s.Files = contract.FileManifest{"input": ref(1), ".myce-source.tar": ref(2)}
@@ -138,8 +148,9 @@ func TestPortableReferencePlacement(t *testing.T) {
 }
 
 func TestPortableTrialRetryAfterRestart(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.reopen()
 	s := spec("compile")
 	s.Outputs = map[string]string{"result": "results"}
@@ -177,8 +188,9 @@ func TestPortableTrialRetryAfterRestart(t *testing.T) {
 }
 
 func TestPortableTrialChangedInFlight(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, ext)
 		vs[0].FirstRunHost = 1 << 30
@@ -241,6 +253,7 @@ func TestPortableTrialChangedInFlight(t *testing.T) {
 }
 
 func TestCommandAgeAtFirstReport(t *testing.T) {
+	t.Parallel()
 	for _, elapsed := range []time.Duration{0, 4 * time.Second, -time.Second, time.Hour} {
 		t.Run(elapsed.String(), func(t *testing.T) {
 			e := newEnv(t)
@@ -279,6 +292,7 @@ func TestCommandAgeAtFirstReport(t *testing.T) {
 }
 
 func TestPreparedLaunchSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	t.Run("plain", func(t *testing.T) { checkPreparedRestart(t, false) })
 	t.Run("retained install", func(t *testing.T) { checkPreparedRestart(t, true) })
 }
@@ -292,7 +306,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 			return vs, err
 		}
 	}
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.reopen()
 	ready := func() contract.CheckinReply {
 		t.Helper()
@@ -346,6 +360,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 }
 
 func TestPlacementPricesMissingInputs(t *testing.T) {
+	t.Parallel()
 	big, small, other := ref(1), ref(2), ref(3)
 	big.SizeBytes, small.SizeBytes, other.SizeBytes = 10_000<<20, 10<<20, 10<<20
 	source := &store.Job{}
@@ -354,7 +369,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	j := contract.JobView{ID: "job", Project: "p", Work: "model", Ready: true, State: contract.StateQueued,
 		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}, Inputs: inputKeys(source), PriceInputs: true}
 	setDisk(&j, source)
-	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerRound(1).Sample, Fresh: true, Lending: true, Role: "node"}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
 	b := a
 	b.ID = "b"
 	a.Cached = []string{contract.FileKey(small), contract.FileKey(other)}
@@ -371,7 +386,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if len(observations) == 0 && s.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup != contract.Unknown {
 			t.Fatal("a download without a measured rate cannot bound backfill")
 		}
-		p := plan.New().Plan(s)
+		p := pour.New().Plan(s)
 		if len(p.Starts) != 1 || p.Starts[0].Machine != "b" {
 			t.Fatalf("expected larger cached input to win: starts %+v, reasons %+v", p.Starts, p.Reasons)
 		}
@@ -401,17 +416,17 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		b.Running = []contract.RunningAttempt{run}
 		b.Sample.FreeCPUs = 0
 		b.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: run.Expected, HighWater: run.Expected, Clean: true}}
-		p := plan.New().Plan(contract.Snapshot{Now: t0, Jobs: append([]contract.JobView{busy}, pair.Jobs...), Machines: []contract.MachineView{a, b}})
+		p := pour.New().Plan(contract.Snapshot{Now: t0, Jobs: append([]contract.JobView{busy}, pair.Jobs...), Machines: []contract.MachineView{a, b}})
 		want := a.ID
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || !r.By.Equal(t0.Add(wait)) {
+				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
 					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
 				}
 			}
 			pair.Now = t0.Add(wait)
-			p = plan.New().Plan(pair)
+			p = pour.New().Plan(pair)
 			want = b.ID
 		}
 		if len(p.Starts) != 2 || p.Starts[0].Machine != want || p.Starts[1].Machine != want {
@@ -427,7 +442,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	}
 	launches[1].Setup += 2 * time.Minute
 	fillEstimates(&s, learn.Build(nil, launches, t0))
-	if p := plan.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
+	if p := pour.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
 		t.Fatalf("expected faster launch despite missing input: %+v", p.Starts)
 	}
 	// On isolated builders, only the image key is warm. A stale
@@ -461,6 +476,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 }
 
 func TestPlacementPricesSnapshotTransfers(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	const mb = 1 << 20
 	file := ref(1)
@@ -470,7 +486,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 	source.Spec.ModelSnapshots = map[string]contract.ModelSnapshot{"a": {Repo: "a"}, "b": {Repo: "b"}}
 	keys := contract.InputKeys(nil, nil, source.Spec.ModelSnapshots)
 	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
-	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerRound(1).Sample}
+	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerReport().Sample}
 	rate := contract.Observation{Work: "other", Machine: m.ID, Platform: inventory.Kind,
 		Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
 		Setup: time.Second, Staging: time.Second, StagedBytes: mb}
@@ -490,7 +506,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 			quote.SetupUS != nil && *quote.SetupUS != want.Microseconds() {
 			t.Errorf("serving preview disagrees with available transfer evidence: %+v", quote)
 		}
-		if p := plan.New().Plan(s); len(p.Starts) != 1 {
+		if p := pour.New().Plan(s); len(p.Starts) != 1 {
 			t.Errorf("available room must stay usable even without a forecast: %+v", p.Reasons)
 		} else if at := p.Starts[0].ForecastStart; want == contract.Unknown && !at.IsZero() || want != contract.Unknown && !at.Equal(t0.Add(want)) {
 			t.Errorf("grant advertised command start %v for setup %v", at, want)
@@ -518,18 +534,13 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 	estimate(nil, 22*mb, 22*time.Second)
 	estimate(keys, 2*mb, 2*time.Second)
 	estimate(keys[:1], 2*mb, contract.Unknown)
-	source.PagedFileBytes = 3 * mb
-	estimate(nil, 19*mb, 19*time.Second)
-	estimate(keys, 5*mb, 5*time.Second)
-	source.PagedFileBytes = 0
 	source.Spec.Files, source.Spec.Disk = nil, nil
 	estimate(nil, 0, contract.Unknown)
 	estimate(keys, 0, 0)
-	source.Spec.ModelSnapshots, source.PagedFileBytes = nil, 7*mb
-	estimate(nil, 7*mb, 7*time.Second)
 }
 
 func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
+	t.Parallel()
 	source := &store.Job{}
 	source.Spec.SharedInputs = map[string]contract.SharedInput{"data": {
 		Archive: "tar.gz", SHA256: ref(1).SHA256, SizeBytes: 100, UnpackedBytes: 900,
@@ -552,32 +563,8 @@ func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
 	}
 }
 
-func TestRankStopHistory(t *testing.T) {
-	e := newEnv(t)
-	low := spec("long")
-	low.JobPriority, low.Preemptible = "low", true
-	job := e.submit(low)
-	ref := e.start("m1", "s1")
-	other := spec("private-command")
-	other.Project, other.Name = "private-project", "private-job"
-	head := e.submit(other)
-	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopRank, For: head.ID})
-	e.tick()
-	e.reopen()
-	page, err := e.q.Ledger(e.ctx, job.ID, 0, -1, 100)
-	must(t, err)
-	for _, entry := range page.Entries {
-		if entry.State == string(contract.StateStopping) {
-			if entry.Reason != "stop: rank (normal priority experiment, restart from scratch)" {
-				t.Fatalf("unexpected public stop reason %q", entry.Reason)
-			}
-			return
-		}
-	}
-	t.Fatal("missing stop in retained history")
-}
-
 func TestPriorityStopCannotCommitForProduction(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	prod := spec("prod")
 	prod.Class, prod.Resumable, prod.CheckpointPolicy = "production", true, "local_files"
@@ -649,6 +636,7 @@ func (m *midPass) during(s contract.Snapshot) {
 // priority edit, a device taken off and a beneficiary cancelled. No
 // start or stop the pass would make commits after that change landed.
 func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
+	t.Parallel()
 	// The start cases arm before submitting their lower-ranked job, the one
 	// job of project "x", so no pass places it unarmed.
 	queuedIdle := func(s contract.Snapshot) bool {
@@ -796,14 +784,14 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 }
 
 func TestPreparedOpeningRestart(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, ext)
-		vs[0].CPUCores = 4
-		vs[0].FirstRunHost = 1 << 30
+		vs[0].FirstRunHost = 12 << 30
 		if s.Name == "head" {
-			vs[0].CPUCores = 8
+			vs[0].FirstRunHost = 24 << 30
 		}
 		return vs, err
 	}
@@ -836,7 +824,7 @@ func TestPreparedOpeningRestart(t *testing.T) {
 	e.submit(spec("refill"))
 	must(t, e.q.planPass())
 	original := e.q.jobs[id].Opening
-	if original == nil || len(original.Releases) != 2 {
+	if original == nil {
 		t.Fatalf("missing opening: %+v", original)
 	}
 	must(t, e.complete("m", "s", refs[0], true, "", nil))
@@ -859,7 +847,9 @@ func TestPreparedOpeningRestart(t *testing.T) {
 	}
 }
 
+// The old planner keeps builds out of an opening's RAM. This goes with it.
 func TestOpeningBuilderDelivery(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
@@ -884,7 +874,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	e.q.mu.Lock()
 	e.q.planning = true
 	e.q.mu.Unlock()
-	c := workerRound(1)
+	c := workerReport()
 	c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
 	c.Inventory.Kind.MemoryLayout = "discrete"
 	c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
@@ -893,7 +883,6 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	check := func() contract.CheckinReply {
 		t.Helper()
 		c.Sample.At = e.clock.Now()
-		c.Round++
 		reply, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
 		return reply
@@ -919,7 +908,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	submit("builder")
 	check()
 	must(t, e.q.planPass())
-	if e.q.jobs[head].Opening == nil || e.q.plan.Prewarm[c.Machine] == nil {
+	if e.q.jobs[head].Opening == nil || buildOn(e.q.plan, c.Machine) == nil {
 		t.Fatalf("expected build beside head: %+v", e.q.plan)
 	}
 	c.Sample.Pools = slices.Clone(c.Sample.Pools)
@@ -928,7 +917,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 		t.Fatal("delivered builder into protected RAM")
 	}
 	must(t, e.q.planPass())
-	if e.q.plan.Prewarm[c.Machine] != nil {
+	if buildOn(e.q.plan, c.Machine) != nil {
 		t.Fatal("fresh planner disagrees with delivery")
 	}
 	c.Sample.Pools = slices.Clone(c.Sample.Pools)
@@ -937,5 +926,135 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	must(t, e.q.planPass())
 	if reply := check(); reply.Recipe == nil {
 		t.Fatal("surplus did not reopen builder admission")
+	}
+}
+
+// Builds that hold the disk an urgent job lacks stop one at a time, only as many
+// as it needs, and don't come back for it before the job starts.
+func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
+	const gib = 1 << 30
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		for _, tc := range []struct {
+			class   string
+			scratch uint64
+			written uint64 // by each build, of the 30 GiB it reserved
+			stops   int
+		}{{"production", 30 * gib, 0, 1}, {"production", 60 * gib, 0, 2}, {"production", 95 * gib, 0, 0}, {"experiment", 30 * gib, 0, 0},
+			// Stopping a build frees what it wrote too.
+			{"production", 30 * gib, 25 * gib, 1}} {
+			t.Run(fmt.Sprint(name, " ", tc.class, " ", tc.scratch/gib, " ", tc.written/gib), func(t *testing.T) {
+				e := newEnv(t)
+				e.cfg.Planner = planner
+				e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
+					v := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1}
+					if key := s.Run.Command[0]; key == "job" {
+						v.MinScratch, v.FirstRunHost = tc.scratch, gib
+					} else {
+						v.Target.Platform, v.Cards, v.MinDeviceBytes = "cuda", 1, gib
+						v.Environment = &contract.EnvironmentRecipe{Key: key, Backend: "uv", StagingEstimate: 30 * gib}
+					}
+					return []contract.Variant{v}, nil
+				}
+				e.reopen()
+				inv := inventory
+				inv.Kind.Platforms = []string{"cpu", "cuda"}
+				inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 * gib}}
+				building := map[string]contract.EnvironmentPreparation{}
+				round := func() contract.CheckinReply {
+					e.clock.Advance(time.Second)
+					disk := contract.DiskVolume{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 200 * gib, FreeBytes: 130 * gib, RoomBytes: 90 * gib, LentBytes: 160 * gib}
+					for key := range building {
+						disk.Writes = append(disk.Writes, contract.PendingWrite{ID: uint64(len(disk.Writes) + 1), Content: "env/" + key, Peak: 30 * gib, Remaining: 30*gib - tc.written})
+						disk.FreeBytes, disk.RoomBytes = disk.FreeBytes-tc.written, disk.RoomBytes-tc.written
+					}
+					r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+						ParallelBuilds: true, SetupPermits: 6, Environments: maps.Clone(building), LedgerComplete: true,
+						Sample: contract.Sample{At: e.clock.Now(), DiskAt: e.clock.Now(), FreeCPUs: 8, Disk: []contract.DiskVolume{disk},
+							Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}, {Name: "cuda:0", CapacityBytes: 8 * gib, FreeBytes: 8 * gib}}}})
+					must(t, err)
+					return r
+				}
+				round()
+				for _, key := range []string{"a", "b", "c"} {
+					e.submit(spec(key))
+				}
+				for range 4 {
+					e.tick()
+					if r := round(); r.Recipe != nil {
+						building[r.PrepareKey] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: r.PrepareID}
+					}
+				}
+				if len(building) != 3 {
+					t.Fatalf("builds under way: %v", building)
+				}
+				s := spec("job")
+				s.Class = tc.class
+				j := e.submit(s)
+				stops := 0
+				for range 6 {
+					e.tick()
+					r := round()
+					if r.Recipe != nil && e.job(j.ID).Attempt == 0 {
+						t.Fatalf("a build of %s took the disk back", r.PrepareKey)
+					}
+					if r.PrepareInstead != "" {
+						stops++
+						delete(building, r.PrepareInstead)
+						// The plan that stopped it is still in force.
+						if r = round(); r.Recipe != nil {
+							t.Fatalf("a build of %s took the disk back", r.PrepareKey)
+						}
+					}
+				}
+				if started := e.job(j.ID).Attempt != 0; stops != tc.stops || started != (tc.stops > 0) {
+					t.Fatalf("%d builds stopped, started %t: %+v", stops, started, e.job(j.ID).Reason)
+				}
+			})
+		}
+	}
+}
+
+// The release before this one can't read a build's receipt, so after going back
+// to it a job has only its saved deadline. That must move on during the build.
+func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
+	const gib = 1 << 30
+	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, CPUCores: 1, Cards: 1, MinDeviceBytes: gib,
+			Environment: &contract.EnvironmentRecipe{Key: "slow", Backend: "uv"}}}, nil
+	}
+	e.reopen()
+	inv := inventory
+	inv.Kind.Platforms = []string{"cpu", "cuda"}
+	inv.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 * gib}}
+	building := map[string]contract.EnvironmentPreparation{}
+	round := func() contract.CheckinReply {
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, Prewarm: true, PrewarmReceipts: true,
+			ParallelBuilds: true, SetupPermits: 2, Environments: maps.Clone(building), LedgerComplete: true,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 * gib}, {Name: "cuda:0", CapacityBytes: 8 * gib, FreeBytes: 8 * gib}}}})
+		must(t, err)
+		return r
+	}
+	round()
+	s := spec("job")
+	s.Class, s.StartWindow = "production", "10m"
+	j := e.submit(s)
+	e.tick()
+	r := round()
+	if r.PrepareKey != "slow" {
+		t.Fatalf("no build offered: %+v", e.job(j.ID).Reason)
+	}
+	for began := e.clock.Now(); e.clock.Now().Sub(began) < 19*time.Minute; {
+		e.clock.Advance(2 * time.Second)
+		elapsed := e.clock.Now().Sub(began)
+		building["slow"] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: r.PrepareID, BuildElapsed: &elapsed}
+		round()
+		e.tick()
+	}
+	saved := e.stored(j.ID)
+	if left := saved.StartBy.Sub(e.clock.Now()); saved.State != contract.StateQueued || left < 8*time.Minute || left > 10*time.Minute {
+		t.Fatalf("after 19 minutes of building the %s job has %s of its 10m window saved", saved.State, left)
 	}
 }

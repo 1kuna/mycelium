@@ -146,14 +146,6 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 		if startOf(tight, job.ID) == nil || startOf(tight, cpu.ID) != nil {
 			t.Errorf("CPU work consumed the shared launch reservation: %+v", tight.Starts)
 		}
-		legacy := s
-		legacy.Jobs = slices.Clone(s.Jobs)
-		for i := range legacy.Jobs {
-			legacy.Jobs[i].LegacyPlan = true
-		}
-		if len(planChecked(t, legacy).Starts) != 2 {
-			t.Fatal("changed the recorded placement during legacy replay")
-		}
 		ram.ReclaimableBytes -= 6 * gb
 		room := planChecked(t, s)
 		if len(room.Starts) != 2 || room.Starts[0].Job != job.ID || room.Starts[1].Job != cpu.ID {
@@ -439,17 +431,14 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 		// the last quarter takes eight seconds at the shared rate.
 		for _, tc := range []struct {
 			setup, overlap, want time.Duration
-			legacy               bool
 		}{
-			{2 * time.Second, 0, 10 * time.Second, false},
-			{6 * time.Second, 0, 4 * time.Second, false},
-			{2 * time.Second, 2 * time.Second, 16 * time.Second, false},
-			{0, 0, 16 * time.Second, false},
-			{2 * time.Second, 0, 16 * time.Second, true},
+			{2 * time.Second, 0, 10 * time.Second},
+			{6 * time.Second, 0, 4 * time.Second},
+			{2 * time.Second, 2 * time.Second, 16 * time.Second},
+			{0, 0, 16 * time.Second},
 		} {
 			host := node("a", 8, 64, card{"cuda:0", "cuda", 16})
 			running := j
-			running.LegacyPlan = tc.legacy
 			run(&host, &running, t0.Add(-4*time.Second), "cuda:0")
 			host.Sample.Attempts[0].DeviceOverlap = tc.overlap
 			peer := cardJob("peer", "cuda", 1, 1, 2, 6)
@@ -542,15 +531,15 @@ func TestHolderAfterSharedPeerLeaves(t *testing.T) {
 		waiting.Estimates = map[contract.RouteKey]contract.Estimate{key: slow}
 		next := cardJob("next", "cuda", 1, 1, 2, 6)
 		next.Estimates = map[contract.RouteKey]contract.Estimate{key: e}
-		s := snapshot([]contract.MachineView{host}, waiting, next)
-		p := newPass(&s)
-		machine := p.byID[host.ID]
-		r := p.routeNow(p.jobs[waiting.ID], 0, machine)
-		p.take(r, r.devices)
 		for _, setup := range []time.Duration{0, 6 * time.Second} {
 			estimate := e
 			estimate.Setup = setup
 			next.Estimates[key] = estimate
+			s := snapshot([]contract.MachineView{host}, waiting, next)
+			p := newPass(&s)
+			machine := p.byID[host.ID]
+			r := p.routeNow(p.jobs[waiting.ID], 0, machine)
+			p.take(r, r.devices)
 			r = p.routeNow(p.jobs[next.ID], 0, machine)
 			want := 8 * time.Second
 			if setup > 0 {

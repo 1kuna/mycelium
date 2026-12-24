@@ -36,20 +36,26 @@ func supervisorCodeHash() (string, error) {
 // statFields parses /proc/PID/stat after the command name, which may hold
 // spaces and parentheses. Field 3 (state) is index 0.
 func statFields(pid int) ([]string, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	return readStat(fmt.Sprintf("/proc/%d/stat", pid))
+}
+
+// readStat returns ESRCH itself for a process that is gone. One can exit
+// before its file is opened (ENOENT) or between the open and the read (ESRCH).
+func readStat(path string) ([]string, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			return nil, syscall.ESRCH
 		}
 		return nil, err
 	}
 	i := bytes.LastIndexByte(data, ')')
 	if i < 0 {
-		return nil, fmt.Errorf("malformed /proc/%d/stat", pid)
+		return nil, fmt.Errorf("malformed %s", path)
 	}
 	f := strings.Fields(string(data[i+1:]))
 	if len(f) < 20 {
-		return nil, fmt.Errorf("malformed /proc/%d/stat", pid)
+		return nil, fmt.Errorf("malformed %s", path)
 	}
 	return f, nil
 }
@@ -312,6 +318,11 @@ func pollExit(fd int) error {
 	}
 }
 
+func inBackground(pid int) (bool, error) {
+	priority, err := unix.Getpriority(unix.PRIO_PROCESS, pid)
+	return priority == 1, err // the kernel's 20 - nice
+}
+
 // setBackground uses the lowest nice level. Raising it back needs
 // CAP_SYS_NICE, which a worker without a cgroup may not have; that error is
 // reported, not hidden. Cgroup attempts use cpu.weight instead.
@@ -427,3 +438,19 @@ func taskRSS(path string) (uint64, error) {
 // clockTicks is USER_HZ, fixed at 100 by the kernel ABI on every
 // architecture Linux reports through /proc.
 const clockTicks = 100
+
+// processWaited is how long the process's first thread has been ready to run
+// while other work had the processors; 0 where that can't be read.
+func processWaited(pid int) time.Duration {
+	t, _ := readTaskTime(pid)
+	return time.Duration(t.waited)
+}
+
+func readTaskTime(tid int) (t taskTime, ok bool) {
+	data, _ := os.ReadFile(fmt.Sprintf("/proc/%d/schedstat", tid)) // nanoseconds run, waited, and turns
+	_, err := fmt.Sscan(string(data), &t.ran, &t.waited)
+	return t, err == nil
+}
+
+// FastCores is 0: each job has its share of the processors for good.
+func FastCores() float64 { return 0 }

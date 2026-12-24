@@ -127,7 +127,7 @@ esac
                 (root / tool).write_text('#!/bin/sh\nexit 0\n')
                 (root / tool).chmod(0o755)
             (root / 'go').write_text(
-                '#!/bin/sh\nif [ "$1" = env ]; then echo go1.25.6; '
+                '#!/bin/sh\nif [ "$1" = env ]; then echo go1.26.7; '
                 'else printf "%s\\n" "$*" > go-args; fi\n')
             (root / 'go').chmod(0o755)
             (root / 'scripts').mkdir()
@@ -281,23 +281,6 @@ esac
             run = subprocess.run([sys.executable, runner, 'true'], env=env, capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("absolute scratch directory", run.stderr)
-
-    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin release slot')
-    def test_worker_release_uses_scratch_for_sandbox_slot(self):
-        runner = Path(__file__).resolve().with_name('gate-go-cache.py')
-        sandbox = """
-import pwd, runpy, sys, types
-pwd.getpwuid = lambda uid: types.SimpleNamespace(pw_dir='/var/empty')
-sys.argv.pop(0)
-runpy.run_path(sys.argv[0], run_name='__main__')
-"""
-        with tempfile.TemporaryDirectory() as folder:
-            env = dict(os.environ, MYCE_JOB_ID='fixture', MYCE_SCRATCH_DIR=folder)
-            env.pop('GATE_DARWIN_SLOT_DIR', None)
-            command = [sys.executable, '-c', sandbox, runner, '--test-slot', 'true']
-            run = subprocess.run(command, env=env, capture_output=True, text=True)
-            self.assertEqual(run.returncode, 0, run.stderr)
-            self.assertTrue((Path(folder) / 'test-slots/mycelium-test-slot').is_file())
 
     def test_next_gate_trims_after_sigterm(self):
         runner = Path(__file__).resolve().with_name('gate-go-cache.py')

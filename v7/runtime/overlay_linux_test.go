@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -99,6 +100,39 @@ func requireOverlay(t *testing.T, r *Runner, view *contract.EnvironmentOverlay, 
 	t.Cleanup(view.Close)
 }
 
+// Bubblewrap killed as it starts leaves a child that never exits and keeps
+// its output open. A cancel must not wait for it, or a worker can't stop.
+func TestCanceledOverlayEndsBubblewrapsChild(t *testing.T) {
+	dir := t.TempDir()
+	tool, started := filepath.Join(dir, "bwrap"), filepath.Join(dir, "started")
+	script := "#!/bin/sh\nsleep 60 &\necho $! > " + started + ".new\nmv " + started + ".new " + started + "\nwait\n"
+	if err := os.WriteFile(tool, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- runOverlayCommand(ctx, procenv.CommandContext(ctx, tool)) }()
+	var child int
+	for deadline := time.Now().Add(10 * time.Second); child == 0; time.Sleep(5 * time.Millisecond) {
+		data, _ := os.ReadFile(started)
+		child, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+		if time.Now().After(deadline) {
+			t.Fatal("the stand-in never started its child")
+		}
+	}
+	defer syscall.Kill(child, syscall.SIGKILL)
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the cancel is waiting for bubblewrap's child")
+	}
+}
+
 func TestPreparedEnvironmentOverlayStages(t *testing.T) {
 	scratch, image, sidecar := t.TempDir(), t.TempDir(), t.TempDir()
 	for _, dir := range []string{image, sidecar} {
@@ -152,7 +186,7 @@ printf checkpoint > "$CHECKPOINT/save"`, contract.OverlayMain},
 			logs := &logBuf{}
 			s.Logs = logs
 			p := start(t, r, s)
-			if e := waitExitOf(t, p, 5*time.Second); e.Code != 0 {
+			if e := waitExitOf(t, p); e.Code != 0 {
 				t.Fatalf("overlay stage failed: %+v\n%s", e, logs.String())
 			}
 			if stage.stage == contract.OverlayMain {
@@ -256,7 +290,7 @@ func TestOverlayAttachmentFailureBeforeCustody(t *testing.T) {
 	}
 	proc, err := r.Start(t.Context(), s)
 	if proc != nil {
-		waitExitOf(t, proc, 5*time.Second)
+		waitExitOf(t, proc)
 	}
 	if !errors.Is(err, contract.ErrPublicViewUnavailable) || !strings.Contains(err.Error(), "attach environment overlay") {
 		t.Fatalf("launch did not return the attachment failure: %v", err)
@@ -320,7 +354,7 @@ if [ "$ISOLATION" = unsandboxed ]; then printf 'ordinary write\n' > "$OUTSIDE"; 
 				s.EnvOverlay = overlay
 				requireOverlay(t, r, overlay, s.Dirs.Scratch, isolation)
 				p := start(t, r, s)
-				if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 0 {
+				if exit := waitExitOf(t, p); exit.Code != 0 {
 					t.Fatalf("overlay launch: %+v\n%s", exit, logs.String())
 				}
 				if b, err := os.ReadFile(filepath.Join(image, "package")); err != nil || string(b) != "original\n" {
@@ -408,14 +442,14 @@ while true; do sleep 0.05; done
 				if err := proc.Terminate(); err != nil {
 					t.Fatal(err)
 				}
-				if e := waitExitOf(t, proc, 10*time.Second); e.Code != 9 {
+				if e := waitExitOf(t, proc); e.Code != 9 {
 					t.Fatalf("cancel exit: %+v", e)
 				}
 			} else {
 				if err := syscall.Kill(custody.Leader, syscall.SIGKILL); err != nil {
 					t.Fatal(err)
 				}
-				if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+				if e := waitExitOf(t, proc); !lostExit(e) {
 					t.Fatalf("crashed supervisor exit: %+v", e)
 				}
 			}

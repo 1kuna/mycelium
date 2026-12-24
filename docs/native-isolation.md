@@ -67,13 +67,32 @@ or remove the worker account's access to the runtime socket. The worker caches
 the namespace probe for its service lifetime, so restart it after a launcher
 or namespace policy change.
 
+### Shared memory
+
+Files in `/dev/shm` are RAM. On Linux each job has its own, which its command
+and sidecars share. It counts towards the job's memory and ends with the job's
+last process. A plain job's is as large as the machine's, and a sandboxed job's
+is half the RAM. So a job finds nothing there
+from an earlier one, and can't share files there with another job or with
+programs on the machine. Pass files between jobs as outputs and inputs, and
+keep what a resumed job needs in its checkpoint.
+
+Plain jobs use the machine's `/dev/shm` instead where they can't have their own.
+What they leave there holds memory until someone deletes it. That is so
+
+- without bubblewrap, for Landlock has no private folders (`myce attach` says so)
+- where `/dev/shm` is larger than half the RAM and bubblewrap is older than 0.7
+- where the worker keeps its own folders under `/dev/shm`
+
+The worker finds out at each launch. It never costs a machine its sandbox.
+
 ### Platform details
 
 - **Linux namespaces:** private user, mount, PID, IPC and network namespaces
   with a read-only host view and Landlock content grants; only reserved
   sidecar loopback ports. Linux does not yet offer outbound network to
   sandboxed jobs, so declare `needs.network: true` only where a host qualifies
-  it; otherwise submission is refused with `no_qualified_target`.
+  it; otherwise the job waits as `cant_run_anywhere`.
 - **Linux fallback (Landlock and seccomp):** content limited to granted paths,
   but file metadata (`stat`, `chmod`) is not isolated, and reserved sidecar
   ports are reachable on any address.
@@ -114,6 +133,48 @@ or namespace policy change.
 `myce host clear-isolation HOST` clears a host's isolation hold after you
 repair the job-specific path or grant it named.
 
+### Jobs in a guest
+
+A Mac runs Linux jobs in a small guest, and so does any machine that
+[moves jobs](operations.md#move-jobs-while-they-run). The isolation mode stays as
+the job set it. What the job needs beyond its guest is noticed, and the job
+starts over on a real machine ([how](operations.md#run-linux-jobs-on-macs)).
+These things aren't noticed, so a result could differ:
+
+- Facts that differ between any two machines. Example: a job prints the memory
+  size, the kernel version, a network card's name or a reading below `/sys`.
+  Another is the processor: number libraries pick their code by it, so the last
+  digits of a calculation can differ, as between any two kinds of machine. A
+  simulation that builds on those digits can then end differently.
+- A user that a system service made up for itself while it runs (systemd's
+  `DynamicUser`). Example: `id earlyoom` says there is no such user.
+- One process looked up by its number below `/proc`. Example: `cat /proc/1234/status`
+  for another program's number says there is no such file. And a number that both a
+  program of the machine and one of the job's own have means the job's. Listing all
+  programs, or signalling or asking about one by its number (`kill -0 1234`), is
+  noticed.
+- What is mounted where, and the machine's settings and free space. Examples:
+  `/proc/mounts`, `sysctl vm.overcommit_memory`, `df`. Go, Java and many number
+  libraries read the first at every start to find their own limits, so noticing it
+  would send nearly every job away. The job's disk claims 1 TB free, whatever the
+  machine has, so a program that sizes a file by the free space makes it too big.
+- That a single request for more memory than the machine has is refused. A guest
+  grants every request, as only memory that is used takes room. Example: a test that
+  expects asking for 1 TB to fail sees it succeed, and fails.
+- How much room the job's own files take on the disk. Example: `du` in the job's
+  folder. For the machine's files it is the machine's answer.
+- A file made and removed again outside the job's folders. Example: a job makes
+  `/tmp/lock` for a moment to keep another job out. The other job doesn't see it.
+- A port that the kernel picks and that is closed again at once. Example: a job
+  opens a server on port 0 of all addresses and ends it before it is looked at.
+- A `/proc` of its own that is mounted under another name (`mount -t proc x /mnt/p`).
+  Mounted as `proc`, as `unshare --mount-proc` and `bwrap --proc` do, it is noticed.
+- A change to the machine's own files after the job read them, when that machine
+  is gone by the time the job ends. While it is there, Mycelium checks.
+
+A job that listens on `127.0.0.1` for another job on the same machine waits in
+vain, since that job is in a guest of its own. Give the two one job, or use files.
+
 ## Launch failures
 
 The runtime reports OS resource failures with operation `launch`, class
@@ -142,6 +203,10 @@ Declare downloads or external APIs the payload makes at run time. Environment
 and input preparation happen outside the payload and keep network access.
 
 ## Optional administrator action: per-host AppArmor user namespaces
+
+Install bubblewrap with the system's package manager first (`sudo apt-get
+install bubblewrap` on Debian and Ubuntu). Restart the worker service after
+any change here, since it checks once when it starts.
 
 On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, v7 can
 use bubblewrap when the installed `bwrap` binary has a scoped AppArmor

@@ -216,6 +216,9 @@ func chassis() string {
 
 func containment(string) string { return "none" } // macOS has no kernel memory containment
 
+// OOMD: only Linux has systemd-oomd.
+func OOMD(context.Context) string { return "" }
+
 // allowSleep lets an announced sleep proceed.
 func allowSleep() { C.myce_allow_sleep() }
 
@@ -280,7 +283,7 @@ type pressureReading struct{}
 
 func openPressure() pressureReading { return pressureReading{} }
 
-func (*pressureReading) read() bool {
+func (*pressureReading) read(time.Time) bool {
 	level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
 	return err == nil && level >= 2 // warn or critical
 }

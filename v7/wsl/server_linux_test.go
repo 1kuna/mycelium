@@ -36,11 +36,12 @@ type testProcess struct {
 	done    chan contract.Exit
 }
 
-func (p *testProcess) Ref() contract.AttemptRef   { return p.custody.Ref }
-func (p *testProcess) Custody() contract.Custody  { return p.custody }
-func (p *testProcess) Started() (time.Time, bool) { return time.Time{}, false }
-func (p *testProcess) Done() <-chan contract.Exit { return p.done }
-func (p *testProcess) Thaw(bool) error            { return nil }
+func (p *testProcess) Ref() contract.AttemptRef       { return p.custody.Ref }
+func (p *testProcess) Custody() contract.Custody      { return p.custody }
+func (p *testProcess) Started() (time.Time, bool)     { return time.Time{}, false }
+func (p *testProcess) Done() <-chan contract.Exit     { return p.done }
+func (p *testProcess) Thaw(bool) error                { return nil }
+func (p *testProcess) Background(bool, float64) error { return nil }
 func (p *testProcess) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{Ref: p.Ref(), Footprint: map[string]uint64{"ram": 1 << 26}, Clean: true}, nil
 }
@@ -270,6 +271,8 @@ type guestAdmission struct {
 	offered bool
 	refusal contract.AttemptReport
 }
+
+func (*guestAdmission) Sleep(context.Context, contract.SleepNotice) error { return nil }
 
 func (a *guestAdmission) Checkin(_ context.Context, c contract.Checkin) (contract.CheckinReply, error) {
 	r := contract.CheckinReply{CustodyProofs: true, Period: 100 * time.Millisecond, Binding: &contract.CheckinBinding{

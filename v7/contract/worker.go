@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"time"
@@ -60,21 +61,23 @@ type Checkin struct {
 	LedgerComplete  bool            `json:"ledger_complete,omitempty"`  // inventory can prove omission in this check-in
 	LegacyReleases  []LegacyRelease `json:"legacy_releases,omitempty"`  // separately verified holds from before ledger IDs
 	Version         string          `json:"version"`
-	Inventory       *Inventory      `json:"inventory,omitempty"` // sent when changed and on the first check-in
-	Sample          Sample          `json:"sample"`              // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
-	Ready           []string        `json:"ready,omitempty"`     // prepared environment keys, qualified and failed variant keys
-	Cached          []string        `json:"cached,omitempty"`    // input cache keys
-	Attempts        []AttemptReport `json:"attempts"`            // every attempt this worker holds, including released ones not yet acknowledged
+	Inventory       *Inventory      `json:"inventory,omitempty"`      // sent when changed and on the first check-in
+	Sample          Sample          `json:"sample"`                   // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
+	Ready           []string        `json:"ready,omitempty"`          // prepared environment keys, qualified and failed variant keys
+	Cached          []string        `json:"cached,omitempty"`         // input cache keys
+	Attempts        []AttemptReport `json:"attempts"`                 // every attempt this worker holds, including released ones not yet acknowledged
+	NeededVersion   string          `json:"needed_version,omitempty"` // the CheckinReply.Needed this worker protects
 
 	SetupPermits       int                               `json:"setup_permits,omitempty"`
-	Prewarm            bool                              `json:"prewarm,omitempty"`       // understands GPU environment preparation
+	Prewarm            bool                              `json:"prewarm,omitempty"` // understands GPU environment preparation
+	ParallelBuilds     bool                              `json:"parallel_builds,omitempty"`
 	BuildCleanup       bool                              `json:"build_cleanup,omitempty"` // waiting for an isolated installer to exit
 	SupportsSharedHost bool                              `json:"supports_shared_host,omitempty"`
-	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // active shared builder's reservation
+	BuildRAM           uint64                            `json:"build_ram,omitempty"`           // held by canceled installers that have not exited
 	PrewarmReceipts    bool                              `json:"prewarm_receipts,omitempty"`    // reports the build request and typed failure
 	PublicEnvironments bool                              `json:"public_environments,omitempty"` // can retain read-only public environments for ephemeral jobs
 	Environments       map[string]EnvironmentPreparation `json:"environments,omitempty"`        // active and failed builds by recipe key
-	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // private to the receipt's job logs, never a planner input
+	PreparationLog     *PreparationLog                   `json:"preparation_log,omitempty"`     // one failed build's output, private to its receipt's job logs, never a planner input
 	BuildStaging       map[string]uint64                 `json:"build_staging"`                 // measured build sizes by recipe key; absent on older workers
 }
 
@@ -247,6 +250,18 @@ func SetupLimit(configured int) int {
 }
 
 const CauseSetupBusy = "setup_busy"
+
+// CauseGuestUnsuited says that a job needs what only a real machine of its kind
+// has. The queue keeps it out of guests from then on, and counts no failure.
+const CauseGuestUnsuited = "guest_unsuited"
+
+// GuestVersion goes up whenever guests can do more, so that programs they
+// could not run before are tried again.
+const GuestVersion = 5
+
+// CauseContactLost hands back a start whose custody write outlasted the
+// worker's contact with the queue. The command never began.
+const CauseContactLost = "contact_lost"
 const CauseImplementationChanged = "implementation_changed"
 
 type AttemptReport struct {
@@ -263,6 +278,9 @@ type AttemptReport struct {
 	StopKind        StopCause          `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading `json:"memory_at_stop,omitempty"`
 	Stopping        bool               `json:"stopping,omitempty"`          // the worker already initiated a stop
+	CanMove         string             `json:"can_move,omitempty"`          // MoveProgram, MoveSaves, or "" when stopping it loses its work
+	StaysWhy        string             `json:"stays_why,omitempty"`         // why CanMove is ""
+	Priority        string             `json:"priority,omitempty"`          // what the running tree is ranked by; "" when that can't change
 	RunBeforeReport time.Duration      `json:"run_before_report,omitempty"` // elapsed on the worker clock at check-in
 	Started         bool               `json:"started"`                     // the command itself began; the queue reads StartedAt
 	StartedAt       *time.Time         `json:"started_at,omitempty"`        // when it began, by the worker's clock: the queue's only evidence of a start, and how it judges a start window
@@ -271,6 +289,7 @@ type AttemptReport struct {
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
+	FilesStay       bool               `json:"files_stay,omitempty"` // its files can't be deleted, though the worker keeps trying
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
@@ -278,6 +297,15 @@ type AttemptReport struct {
 
 // FirstSaveGrace is the existing allowance for a save with no measured duration.
 const FirstSaveGrace = 15 * time.Minute
+
+// FreezeTime is how long a program that holds so much RAM stands still to be
+// put away and brought back: freezing and thawing it, and packing its memory.
+// Both were measured between a Mac and a Linux machine and hardly depend on
+// either. A frozen program gets FirstSaveGrace before it is ended, so that a
+// slow disk costs no work, but after FreezeTime it is late.
+func FreezeTime(ram uint64) time.Duration {
+	return 4*time.Second + time.Duration(float64(ram)/(1<<30)*3*float64(time.Second))
+}
 
 // SaveProgress pairs the last published generation with work on its successor.
 type SaveProgress struct {
@@ -330,6 +358,7 @@ const (
 	RetainedPublicEnvironment  = "public_package_environment"
 	RetainedPublicDownloads    = "public_package_downloads"
 	RetainedProjectEnvironment = "project_package_environment"
+	RetainedSharedModels       = "shared_model_snapshots"
 )
 
 // EnvironmentView describes a copy-on-write activation or why it was skipped.
@@ -396,6 +425,51 @@ func (s TerminalSeal) Valid(key ed25519.PublicKey, cluster string, highest uint6
 		ed25519.Verify(key, s.SigningBytes(), s.Signature)
 }
 
+// QueueMove ends a replicated queue. Cluster signs it once, at the last
+// term it served; every machine then continues with Queue, which numbers no
+// rounds.
+type QueueMove struct {
+	Cluster   string `json:"cluster"`
+	Term      uint64 `json:"term"`
+	Queue     string `json:"queue"`
+	Signature []byte `json:"signature"`
+}
+
+func (m QueueMove) SigningBytes() []byte {
+	m.Signature = nil
+	data, _ := json.Marshal(m)
+	return append([]byte("mycelium/queue-move/v1\x00"), data...)
+}
+
+// Valid accepts only the pinned cluster's own word, and never from before a
+// term this worker has already followed.
+func (m QueueMove) Valid(key ed25519.PublicKey, cluster string, highest uint64) bool {
+	return len(key) == ed25519.PublicKeySize && m.Cluster == cluster && m.Cluster != "" &&
+		m.Queue != "" && m.Term != 0 && m.Term >= highest && ed25519.Verify(key, m.SigningBytes(), m.Signature)
+}
+
+// QueueMoveRecord is the queue.move setting. The queue checks its own copy
+// with SealKey; workers check theirs with the key they pinned.
+type QueueMoveRecord struct {
+	QueueMove
+	SealKey ed25519.PublicKey `json:"seal_key"`
+}
+
+// QueueID is how a move and QueueHeader write a queue's own number.
+func QueueID(id uint64) string { return fmt.Sprintf("%016x", id) }
+
+// QueueHeader names a queue in both directions. A moved worker sends the
+// queue it moved to and accepts no answer from another.
+const QueueHeader = "X-Myce-Queue"
+
+// QueueMoved answers a numbered round after the move. Session is the one the
+// queue holds for this machine: the round it never confirmed either
+// committed there or did not.
+type QueueMoved struct {
+	QueueMove
+	Session string `json:"session,omitempty"`
+}
+
 // CheckinBinding identifies the outstanding inventory a replicated reply
 // belongs to. A replay acknowledges reconciliation without issuing actions.
 type CheckinBinding struct {
@@ -416,7 +490,9 @@ type WorkerSession struct {
 	Session string `json:"session"`
 }
 
-const CheckinHintWait = 25 * time.Second
+// CheckinHintWait is short, because a machine that doesn't come back for the
+// next hint is one that is cut off or dead.
+const CheckinHintWait = 2 * time.Second
 
 // CheckinHints is transient, outside both the ledger and frozen replies.
 type CheckinHints interface {
@@ -450,29 +526,39 @@ type CheckinReply struct {
 	Details        *WorkerVersion  `json:"details,omitempty"`
 	Offers         []LaunchVersion `json:"offers,omitempty"`
 	Seal           *TerminalSeal   `json:"seal,omitempty"`
+	Moved          *QueueMoved     `json:"moved,omitempty"`            // the only field set when present
 	NoRetainedData bool            `json:"no_retained_data,omitempty"` // effective host policy, including a live shared profile
 
-	Binding       *CheckinBinding   `json:"binding,omitempty"`
-	ReleaseAcks   []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
-	CustodyProofs bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
-	DeletionAcks  []AttemptRef      `json:"deletion_acks,omitempty"`
-	Directives    []Directive       `json:"directives"`
-	Period        time.Duration     `json:"period"`            // next check-in, measured from queue load
-	Off           string            `json:"off,omitempty"`     // host maintenance reason
-	Leaving       bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
-	Release       *ReleaseTarget    `json:"release,omitempty"`
-	Stale         []AttemptRef      `json:"stale,omitempty"`     // reported attempts the queue does not own: stop and clean
-	Needed        map[string]string `json:"needed,omitempty"`    // protected cache key -> highest class or extension
-	Prefetch      string            `json:"prefetch,omitempty"`  // a waiting job expected here: stage its inputs now (#3378)
-	DiskNeed      map[string]uint64 `json:"disk_need,omitempty"` // volume ID -> room wanted in the storage reservation
-	Tools         []string          `json:"tools,omitempty"`     // every needs.tools name of live jobs; the worker reports checked and found names in inventory
+	Binding        *CheckinBinding   `json:"binding,omitempty"`
+	ReleaseAcks    []AttemptRef      `json:"release_acks,omitempty"`   // exact releases committed by the queue
+	CustodyProofs  bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
+	DeletionAcks   []AttemptRef      `json:"deletion_acks,omitempty"`
+	Directives     []Directive       `json:"directives"`
+	Period         time.Duration     `json:"period"`            // next check-in, measured from queue load
+	Off            string            `json:"off,omitempty"`     // host maintenance reason
+	Leaving        bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing
+	Release        *ReleaseTarget    `json:"release,omitempty"`
+	Stale          []AttemptRef      `json:"stale,omitempty"`           // reported attempts the queue does not own: stop and clean
+	Needed         map[string]string `json:"needed,omitempty"`          // protected cache key -> highest class or extension
+	NeededVersion  string            `json:"needed_version,omitempty"`  // names Needed, which is left out when the worker already has it
+	Prefetch       string            `json:"prefetch,omitempty"`        // a waiting job expected here, or a running one and the number of its copy: stage its inputs now (#3378)
+	DiskNeed       map[string]uint64 `json:"disk_need,omitempty"`       // volume ID -> room wanted in the storage reservation
+	ProductionDisk map[string]uint64 `json:"production_disk,omitempty"` // the same, for waiting production: it may take files that production reads
+	Tools          []string          `json:"tools,omitempty"`           // every needs.tools name of live jobs; the worker reports checked and found names in inventory
+
+	// QueueRelease is the release the answering queue runs. QueueReplaced: its
+	// file has changed since it started, so it has yet to prove the new one. A
+	// queue with other members always says so: theirs may have changed.
+	QueueRelease  string `json:"queue_release,omitempty"`
+	QueueReplaced bool   `json:"queue_replaced,omitempty"`
 
 	// Release the reported builder or retry only for this exact preparation.
 	ReleasePreparations map[string]string  `json:"release_preparations,omitempty"`
-	PrepareKey          string             `json:"prepare_key,omitempty"`         // this worker's next ranked environment build
+	PrepareKey          string             `json:"prepare_key,omitempty"`         // the next environment to build beside those under way
+	PrepareInstead      string             `json:"prepare_instead,omitempty"`     // the build that gives up its room to PrepareKey
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
-	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Linux I/O share
+	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
 }
 
@@ -486,6 +572,7 @@ type WorkerDetails struct {
 	Session             string             `json:"session"`
 	Ledger              string             `json:"ledger"`
 	DiskNeed            map[string]uint64  `json:"disk_need,omitempty"`
+	ProductionDisk      map[string]uint64  `json:"production_disk,omitempty"`
 	Tools               []string           `json:"tools,omitempty"`
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`
 }
@@ -583,19 +670,16 @@ func (c *Cause) BuildRepairDetail() string {
 	return cmp.Or(c.Reason, BuildDiagnosticReason(c.DetailCode)) + ". Last completed step: " + step
 }
 
-// OtherPreparation returns the recipe occupying the worker's serial builder
-// if it is different from the requested key.
-func OtherPreparation(reports map[string]EnvironmentPreparation, key string) string {
-	var first string
-	for active, report := range reports {
-		if report.Cause != nil && report.Cause.Code == CauseBuildCleanup {
-			continue
-		}
-		if active != key && report.State == EnvironmentBuilding && (first == "" || active < first) {
-			first = active
+// ActiveBuilds lists the recipes a worker reports it is building now.
+func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
+	var active []string
+	for key, report := range reports {
+		if report.State == EnvironmentBuilding && (report.Cause == nil || report.Cause.Code != CauseBuildCleanup) {
+			active = append(active, key)
 		}
 	}
-	return first
+	slices.Sort(active)
+	return active
 }
 
 // BuildRAMWait records the failed allocation budget and the sample used
@@ -631,7 +715,7 @@ func (r *EnvironmentRecipe) IsolatedStagingBytes(measured uint64) uint64 {
 
 func (r *EnvironmentRecipe) PreparationDisk(scratch uint64, staging map[string]uint64) uint64 {
 	if r.IsolatedImage() {
-		// The verified copy and the preallocated volume coexist at publication.
+		// The verified copy and the build volume coexist at publication.
 		staged := r.IsolatedStagingBytes(staging[r.Key])
 		return max(scratch, AddBytes(staged, staged))
 	}
@@ -652,6 +736,10 @@ const CauseEnvironmentNotReady = "environment_not_ready"
 const EnvironmentCacheMiss = "cache_miss"
 
 const CauseQualificationFailed = "qualification_failed"
+
+// CauseFormRefused is a fact about one derived form of a kind of work: it
+// can't run there. It is no fault of the job or the machine.
+const CauseFormRefused = "form_refused"
 
 const EnvironmentViewWithdrawn = "wheel_image_view_withdrawn"
 
@@ -699,6 +787,7 @@ const (
 	BuildDiagnosticSetup        = "build_setup_failed"
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
+	BuildDiagnosticPlatform     = "package_platform_unsupported"
 )
 
 // BuildDiagnosticReason is the public description of an environment build finding.
@@ -730,6 +819,8 @@ func BuildDiagnosticReason(code string) string {
 		return "the lock requires a newer package manager than this worker provides"
 	case BuildDiagnosticTimeout:
 		return "the environment build exceeded its two-hour limit"
+	case BuildDiagnosticPlatform:
+		return "a required package has no build for this machine's platform"
 	default:
 		return "the worker could not complete environment setup"
 	}
@@ -742,19 +833,20 @@ const (
 	ActStop    DirectiveAction = "stop"    // save and exit when Save, else terminate with Grace
 	ActKill    DirectiveAction = "kill"    // now, any tier (memory R4 or cancel after grace)
 	ActRelease DirectiveAction = "release" // queue accepted the result; clean up and forget
+	ActRank    DirectiveAction = "rank"    // its job's priority changed: give it that share of the processors and disk
 )
 
 type Directive struct {
 	Permit          *LaunchPermit   `json:"permit,omitempty"`
 	Ref             AttemptRef      `json:"ref"`
 	Action          DirectiveAction `json:"action"`
-	FallbackAction  DirectiveAction `json:"fallback_action,omitempty"` // stop when Action is unsupported
 	Launch          *Launch         `json:"launch,omitempty"`
 	ResultAbandoned bool            `json:"result_abandoned,omitempty"` // queue ended the attempt without accepting a result
 	ResultAccepted  bool            `json:"result_accepted,omitempty"`  // release confirms a committed result transfer
 	Save            bool            `json:"save,omitempty"`
 	Grace           time.Duration   `json:"grace,omitempty"`
 	Cause           StopCause       `json:"cause,omitempty"`
+	Priority        string          `json:"priority,omitempty"` // what to rank it by
 }
 
 // PlanSample identifies the worker reading used to grant a reservation.
@@ -784,6 +876,7 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
+	Trial                 string          `json:"trial,omitempty"` // TrialCheck or TrialNoise: the result is compared, never delivered
 	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
 	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
 	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`
@@ -804,11 +897,15 @@ type Launch struct {
 	Env              map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
 	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
 	Variant          Variant                  `json:"variant"`
+	FormVersion      string                   `json:"form_version,omitempty"` // the GPU translation a rebuilt form was granted under, and must run under
 	Devices          []string                 `json:"devices,omitempty"`
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
+	NoGPUServer      bool                     `json:"no_gpu_server,omitempty"` // start it without a GPU server: it lost too many
 	Cores            float64                  `json:"cores"`
-	Expected         map[string]uint64        `json:"expected"` // pool -> E; the worker's own stop rule uses it
+	Threads          int                      `json:"threads,omitempty"`    // what its command is told to run; 0: its cores
+	Expected         map[string]uint64        `json:"expected"`             // pool -> E; the worker's own stop rule uses it
+	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
@@ -820,6 +917,7 @@ type Launch struct {
 	Outputs          map[string]string        `json:"outputs,omitempty"`
 	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
 	Resumable        bool                     `json:"resumable"`
+	SavesWhole       bool                     `json:"saves_whole,omitempty"`       // the machine may save it whole (Spec.SavesWhole)
 	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
 	Resume           *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
 	SaveTime         time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet
@@ -839,7 +937,8 @@ type Launch struct {
 // for the current attempt on its bound session (else ErrStale), verifies
 // every output ref exists in the store outside its lock, then commits.
 type AttemptResult struct {
-	OutputsCached bool `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
+	Form          *FormReport `json:"form,omitempty"`
+	OutputsCached bool        `json:"outputs_cached,omitempty"` // all published outputs were also cached locally
 	// Time with another running process tree on the same device. Nil when
 	// the worker did not observe the full attempt, including after adoption.
 	DeviceOverlap *time.Duration `json:"device_overlap,omitempty"`
@@ -870,6 +969,7 @@ type AttemptResult struct {
 	Disk            *DiskUse            `json:"disk,omitempty"`
 	Beside          *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	Released        bool                `json:"released"`         // processes, devices and memory released exactly
+	Quiet           time.Duration       `json:"quiet,omitempty"`  // longest stretch without a sign of work
 }
 
 // MemoryPeak is the public per-attempt peak in the job reply.
@@ -890,6 +990,10 @@ type CheckpointPublication struct {
 	Checkpoint  FileCheckpoint `json:"checkpoint"`
 	SaveSeconds float64        `json:"save_seconds"`
 	Marker      FileRef        `json:"marker"` // the generation.json bytes
+	// Sending names the files of a whole program's save before the first of them
+	// is sent, and nothing else is set but its generation. If it's never accepted,
+	// they go when the attempt ends: they hold the job's memory.
+	Sending []FileRef `json:"sending,omitempty"`
 }
 
 type CheckpointAck struct {
@@ -916,6 +1020,19 @@ type LogSpan struct {
 	Offset int64  `json:"offset"`
 	Count  int64  `json:"count"`
 	Data   []byte `json:"data"`
+	// Apart is how much of the stream up to the end of this Mycelium wrote, or
+	// the job once it had started over: nothing a job that goes on from its
+	// save would print. Only told for jobs that are saved whole.
+	Apart int64 `json:"apart,omitempty"`
+	// Tail: the job printed this after its last copy and then ended. Until its
+	// result is in, losing the machine means that it is printed again elsewhere,
+	// so nobody is shown it before.
+	Tail bool `json:"tail,omitempty"`
+}
+
+func (s LogSpan) Valid() bool {
+	return s.Stream == "combined" && s.Count > 0 && s.Count <= LogSpanLimit && s.Count == int64(len(s.Data)) &&
+		s.Offset >= 0 && s.Offset <= 1<<63-1-s.Count
 }
 
 const LogCursorConflict = "log_cursor_conflict"
@@ -929,7 +1046,19 @@ const LogSpanLimit = 256 << 10
 type SleepNotice struct {
 	Machine string `json:"machine"`
 	Session string `json:"session"`
+	// Delivery follows the check-ins' DeliveryNumber, and Round is the newest
+	// numbered round begun. A notice older than an applied check-in is refused:
+	// the machine has woken since. Workers before these fields send neither.
+	Delivery uint64 `json:"delivery,omitempty"`
+	Round    uint64 `json:"round,omitempty"`
+	// Gone says the machine's access has ended for good. It can never confirm
+	// that its processes stopped, so nothing waits for it to.
+	Gone bool `json:"gone,omitempty"`
 }
+
+// SettingQueueMove holds the QueueMoveRecord that ended this queue's predecessor.
+// The import writes it with the rows it brings over.
+const SettingQueueMove = "queue.move"
 
 // SettingRelease is the queue setting holding the approved fleet release.
 // Package install writes it; core reads its Targets ("os/arch" -> target)

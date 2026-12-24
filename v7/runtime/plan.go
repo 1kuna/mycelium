@@ -30,7 +30,7 @@ type plan struct {
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
-	DiskWeight  int                  `json:"-"`                      // set on the cgroup at creation
+	Share       int                  `json:"share,omitempty"`
 	KernelGroup bool                 `json:"kernel_group,omitempty"` // the worker owns a cgroup across supervisor exit
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
@@ -42,6 +42,7 @@ type plan struct {
 	SidecarOverlays  []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
 	Exe              string                        `json:"exe"`
 	PreparedOverlays bool                          `json:"prepared_overlays,omitempty"` // supervisor inherits mount and lease FDs
+	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree
 }
 
 func (p *plan) spoolsLogs() bool { return !p.StreamLogsOnly && !p.Policy.IsolatedBuild }
@@ -83,6 +84,7 @@ type policy struct {
 	Enforcer  string   `json:"enforcer,omitempty"`   // seatbelt | bwrap | landlock
 	Tool      string   `json:"tool,omitempty"`       // the confiner's absolute path, never looked up on the job's PATH
 	Nodes     []string `json:"nodes,omitempty"`      // sandbox: the attempt's device nodes
+	Shm       []string `json:"shm,omitempty"`        // bwrap, plain commands: what gives them their own /dev/shm; none: the machine's
 	Mark      string   `json:"mark,omitempty"`       // seatbelt: the global name only this attempt's profile denies
 	Home      string   `json:"home,omitempty"`       // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
 	StateRoot string   `json:"state_root,omitempty"` // protect eval receipts even for disposable workers outside the home directory
@@ -201,7 +203,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 
 	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
-		Cores: s.Cores, Background: s.Background, DiskWeight: s.DiskWeight, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
+		Cores: s.Cores, Background: s.Background, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {
 			return nil, fmt.Errorf("runtime: invalid environment overlay paths")

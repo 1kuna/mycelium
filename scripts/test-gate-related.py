@@ -47,7 +47,7 @@ class SelectorTests(unittest.TestCase):
     def test_quick_checks_edited_tools_and_executable_docs(self):
         for path, suite in (("scripts/dev.py", "@dev"),
                             ("skills/mycelium/scripts/go-cache-seed.py", "@go-cache-seed"),
-                            ("docs/operations.md", "@python-client"),
+                            ("examples/quickstart.yaml", "@python-client"),
                             ("docs/v7/pipelines.md", "v7/author")):
             with self.subTest(path=path):
                 self.assertIn(suite, self.selection([path]))
@@ -57,7 +57,7 @@ class PullRequestSelectorTests(unittest.TestCase):
     def selection(self, *paths):
         packages = [f"mycelium/{name}|||" for name in (
             "docs/schemas", "v7/api", "v7/author", "v7/contract", "v7/env", "v7/files",
-            "v7/internal/paged", "v7/internal/command", "v7/plan", "v7/scenario", "v7/store",
+            "v7/plan", "v7/scenario", "v7/store",
         )] + [
             "mycelium/skills|||",
             "mycelium/v7/cli|mycelium/skills||",
@@ -65,7 +65,8 @@ class PullRequestSelectorTests(unittest.TestCase):
             "mycelium/v7/core|mycelium/v7/store||",
             "mycelium/v7/worker||mycelium/v7/core|",
             "mycelium/v7/contract/pinned|mycelium/docs/schemas||",
-            "mycelium/v7/dev|||mycelium/v7/contract/pinned",
+            "mycelium/v7/pour|||",
+            "mycelium/v7/dev|mycelium/v7/core mycelium/v7/pour||mycelium/v7/contract/pinned",
         ]
         with patch.object(selector, "output", return_value=packages):
             return selector.pr_suites(paths)
@@ -75,13 +76,14 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_source_changes_follow_transitive_and_test_imports(self):
         self.assertEqual(self.selection("v7/store/store.go"),
-                         ["v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+                         ["@python-client", "v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+        self.assertEqual(self.selection("v7/pour/place.go"),
+                         ["@python-client", "v7/dev", "v7/pour", "v7/scenario"])
 
     def test_prose_and_executable_documents_have_distinct_consumers(self):
-        self.assertEqual(self.selection("README.md", "docs/assets/how-it-works.svg"), [])
+        self.assertEqual(self.selection("README.md", "docs/operations.md", "docs/assets/how-it-works.svg"), [])
         self.assertEqual(self.selection("docs/v7/pipelines.md"), ["v7/author"])
-        for path in ("docs/operations.md", "examples/quickstart-input/hello.txt"):
-            self.assertEqual(self.selection(path), ["@python-client"])
+        self.assertEqual(self.selection("examples/quickstart-input/hello.txt"), ["@python-client"])
 
     def test_embedded_skill_reaches_go_consumers_and_executable_guides_reach_python(self):
         self.assertEqual(self.selection("skills/mycelium/SKILL.md"),
@@ -92,18 +94,17 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_schemas_follow_imports_and_direct_fixture_readers(self):
         self.assertEqual(self.selection("docs/schemas/job-v2.schema.json"), [
-            "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
+            "@python-client", "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
         ])
         self.assertEqual(self.selection("v7/contract/pinned/examples/r6.77_error-job-unknown.json"),
-                         ["v7/contract/pinned", "v7/dev", "v7/scenario"])
+                         ["@python-client", "v7/contract/pinned", "v7/dev", "v7/scenario"])
         self.assertEqual(self.selection("docs/schemas/examples/error-job-unknown.json"),
-                         ["v7/api", "v7/contract", "v7/internal/paged", "v7/scenario"])
+                         ["v7/api", "v7/contract", "v7/scenario"])
 
     def test_go_tests_that_read_fixtures_or_run_python_are_selected(self):
         self.assertEqual(self.selection("v7/author/testdata/golden/r677.json"), ["v7/author", "v7/env"])
         self.assertEqual(self.selection("clients/python/src/mycelium/checkpoint.py"),
-                         ["@python-client", "v7/files", "v7/internal/command", "v7/scenario"])
-        self.assertIn("v7/internal/command", self.selection("v7/contract/job.go"))
+                         ["@python-client", "v7/files", "v7/scenario"])
 
     def test_unknown_or_gate_changes_run_every_suite_even_in_a_mixed_diff(self):
         for path in ("go.mod", "v7/removed/example.go", "docs/schemas/example.json",
@@ -121,7 +122,7 @@ class PullRequestSelectorTests(unittest.TestCase):
     def test_diff_status_controls_fallback(self):
         for raw, expected in (
                 (b"", None),
-                (b":100644 100644 a b M\0docs/operations.md\0", ["@python-client"]),
+                (b":100644 100644 a b M\0docs/operations.md\0", []),
                 (b":000000 100644 a b A\0docs/path with spaces\nand newline.md\0", []),
                 (b":100644 000000 a b D\0docs/operations.md\0", None),
                 (b":100644 100755 a b M\0docs/operations.md\0", None),
@@ -130,6 +131,34 @@ class PullRequestSelectorTests(unittest.TestCase):
             with self.subTest(raw=raw), patch.object(selector.subprocess, "check_output", return_value=raw) as git:
                 self.assertEqual(selector.pr_packages("base"), expected)
                 self.assertIn("--no-renames", git.call_args.args[0])
+
+
+class PullRequestJobTests(unittest.TestCase):
+    def jobs(self, paths, suites):
+        tested = {"darwin": ["./v7/core", "./v7/plan", "./v7/scenario", "./v7/worker"]}
+        with patch.object(selector, "pr_paths", return_value=paths), \
+                patch.object(selector, "pr_packages", return_value=suites), \
+                patch.object(selector, "release_packages", return_value=tested):
+            found = selector.pr_jobs("base")
+            return found["go"], found["python"], [shard["name"] for shard in found["shards"]]
+
+    def test_python_change_runs_its_suite_without_platform_jobs(self):
+        self.assertEqual(self.jobs(["clients/python/tests/test_tuning.py", "docs/services.md"], ["@python-client"]),
+                         (False, True, []))
+        self.assertEqual(self.jobs(["clients/python/src/mycelium/tuning.py"],
+                                   ["@python-client", "v7/plan", "v7/scenario"]),
+                         (False, True, ["integration", "packages"]))
+
+    def test_go_change_runs_platform_jobs_and_only_affected_shards(self):
+        self.assertEqual(self.jobs(["v7/worker/run.go"], ["v7/scenario", "v7/worker"]),
+                         (True, False, ["integration", "packages"]))
+        core = ["core-1", "core-2", "core-3", "core-4"]
+        self.assertEqual(self.jobs(["v7/core/plan_test.go"], ["v7/core"]), (True, False, core))
+
+    def test_unknown_change_runs_everything(self):
+        everything = (True, True, ["core-1", "core-2", "core-3", "core-4", "integration", "packages"])
+        self.assertEqual(self.jobs(["go.mod"], None), everything)
+        self.assertEqual(self.jobs(None, None), everything)
 
 
 class ReleaseSelectorTests(unittest.TestCase):
@@ -145,38 +174,23 @@ class ReleaseSelectorTests(unittest.TestCase):
             path.parent.mkdir(parents=True)
             path.touch()
 
-    def test_release_includes_embedded_inputs_and_drops_removed_packages(self):
-        paths = ["skills/mycelium/SKILL.md", "v7/removed/old.go", "v7/api/routes.go"]
-        packages = ["mycelium/" + name + " fixture_test.go" for name in ("skills", "v7/cli", "v7/api", "v7/plan")]
-        with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=[packages, packages, paths]):
-            git.return_value.returncode = 0
-            selected = selector.release_packages("v7.0.1-g123456789")
-            self.assertEqual(selected["darwin"], ["./skills", "./v7/api", "./v7/cli"])
-            self.assertEqual(selected["linux"], {})
-
     def test_release_routes_linux_tests_and_lists_truly_testless_packages(self):
         common = ["mycelium/v7/localfs", "mycelium/v7/winaccount", "mycelium/v7/contract/pinned", "mycelium/v7/cmd"]
         darwin = common + ["mycelium/v7/wsl", "mycelium/v7/runtime runtime_test.go"]
         linux = common + ["mycelium/v7/wsl server_linux_test.go", "mycelium/v7/runtime runtime_test.go env_linux_test.go"]
-        for version in ("unknown", "v7.0.1-g123456789"):
-            outputs = [darwin, linux]
-            if version != "unknown":
-                outputs.append(["go.mod"])
-            outputs.append(["mycelium/v7/cmd platform_windows_test.go"])
-            with patch.object(selector.subprocess, "run") as git, patch.object(selector, "output", side_effect=outputs) as calls:
-                git.return_value.returncode = 0
-                selected = selector.release_packages(version)
-                self.assertEqual([c.kwargs["env"]["GOOS"] for c in calls.call_args_list[:2]], ["darwin", "linux"])
-                self.assertEqual(selected["darwin"], ["./v7/runtime"])
-                self.assertEqual(selected["linux"], {"./v7/runtime": ["env_linux_test.go"],
-                                                     "./v7/wsl": ["server_linux_test.go"]})
-                self.assertEqual(selected["windows"], ["./v7/cmd"])
-                self.assertEqual(selected["no_tests"], ["./v7/contract/pinned", "./v7/localfs", "./v7/winaccount"])
+        outputs = [darwin, linux, ["mycelium/v7/cmd platform_windows_test.go"]]
+        with patch.object(selector, "output", side_effect=outputs) as calls:
+            selected = selector.release_packages()
+        self.assertEqual([c.kwargs["env"]["GOOS"] for c in calls.call_args_list[:2]], ["darwin", "linux"])
+        self.assertEqual(selected["darwin"], ["./v7/runtime"])
+        self.assertEqual(selected["linux"], {"./v7/runtime": ["env_linux_test.go"], "./v7/wsl": ["server_linux_test.go"]})
+        self.assertEqual(selected["windows"], ["./v7/cmd"])
+        self.assertEqual(selected["no_tests"], ["./v7/contract/pinned", "./v7/localfs", "./v7/winaccount"])
 
     def test_release_refuses_unrunnable_test_files(self):
         with patch.object(selector, "test_files", return_value={"v7/wsl": set()}):
             with self.assertRaisesRegex(ValueError, "v7/wsl has tests"):
-                selector.release_packages("unknown")
+                selector.release_packages()
 
 
 if __name__ == "__main__":

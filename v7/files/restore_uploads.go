@@ -143,6 +143,19 @@ func (c *ColdTier) restoreExpiry(ctx context.Context, cold *os.Root) error {
 		if present || err != nil {
 			return err
 		}
+		// A row with its bytes on the share outranks an old marker. A
+		// queue restored onto an empty disk imports these again.
+		if ref, indexed, err := c.index.IndexedFile(sha); err != nil {
+			return err
+		} else if indexed {
+			f, _, err := openColdBlob(cold, sha, ref.SizeBytes)
+			if f != nil {
+				return f.Close()
+			}
+			if err != nil {
+				return err
+			}
+		}
 		if err := s.makeShard(sha); err != nil {
 			return err
 		}
@@ -254,7 +267,7 @@ func (c *ColdTier) completedUpload(root *os.Root, sha string) (bool, error) {
 	if f == nil && !expired && err == nil {
 		// Retention can leave an index row while it removes the bytes.
 		// A missing copy must not cause us to discard a resumable prefix.
-		f, _, _, err = openColdBlob(root, sha, ref.SizeBytes, true)
+		f, _, err = openColdBlob(root, sha, ref.SizeBytes)
 	}
 	if f != nil {
 		return true, f.Close()

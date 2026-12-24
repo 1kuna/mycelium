@@ -2,6 +2,8 @@ package env
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -189,8 +191,8 @@ func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 	for i, name := range []string{"full", "near", "fits"} {
 		m.ID = name
 		m.Sample.FreeCPUs = 6
-		m.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 24 << 30, FreeBytes: 12 << 30,
-			ReserveBytes: 3 << 30, OwnersPeakBytes: []uint64{21 << 30, 13<<30 + 512<<20, 13 << 30}[i]}}
+		m.Sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 24 << 30, ReserveBytes: 3 << 30,
+			FreeBytes: []uint64{3<<30 + 1, 10<<30 + 512<<20, 11 << 30}[i]}}
 		v.Machines = append(v.Machines, m)
 	}
 	spec := contract.Spec{Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"metal"}},
@@ -223,7 +225,7 @@ func TestResolveDistinguishesEligibilityFromCurrentRoom(t *testing.T) {
 	spec.Needs.MemoryGB = 5
 	v.Machines[2].Sample.MemoryStale = true
 	check("0.0 GiB allocatable", "", "no current RAM reading")
-	v.Machines[0].Sample.Pools[0].OwnersPeakBytes = 0
+	v.Machines[0].Sample.Pools[0].FreeBytes = 12 << 30
 	v.Machines[0].Sample.FreeCPUs = 2
 	v.Machines[1].Running = []contract.RunningAttempt{{Expected: map[string]uint64{"ram": 1 << 30}}}
 	check("cores", "6.5 GiB allocatable", "no current RAM reading")
@@ -424,7 +426,7 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeJobFault,
 			Comparison: contract.Comparison{Failed: &contract.FailedTrial{Fingerprint: m.Inventory.ComparisonFingerprint(v), Revision: trial.target.Revision, Job: id}},
 		}}, nil)
-		view.Estimator = learn.BuildCommitted(&failed, nil)
+		view.Estimator = learn.Build(&failed, nil, time.Now().AddDate(100, 0, 0))
 		if after := resolve(); after.Revision != trial.target.Revision || after.Comparison != "unverified" || !after.Eligible {
 			t.Fatalf("unchanged failure not recovered: %+v -> %+v", trial.target, after)
 		}
@@ -460,11 +462,11 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 			t.Fatal(err)
 		}
 		v := variants[0]
-		view.Estimator = learn.BuildCommitted(nil, []contract.Observation{{
+		view.Estimator = learn.Build(nil, []contract.Observation{{
 			Job: job, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
 			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeAccepted,
 			Comparison: contract.Comparison{Matched: true, Devices: devices, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
-		}})
+		}}, time.Now().AddDate(100, 0, 0))
 	}
 	record("private-first")
 	lane.ToolVersions["nvcc"] = "unrelated"
@@ -705,7 +707,7 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
-	view.Estimator = learn.BuildCommitted(&restored, nil)
+	view.Estimator = learn.Build(&restored, nil, time.Now().AddDate(100, 0, 0))
 	body, _ := json.Marshal(resolveRequest{Spec: spec})
 	raw, err := Resolve(t.Context(), body, view)
 	if err != nil {
@@ -892,8 +894,8 @@ func TestPortabilityByMachineKind(t *testing.T) {
 
 func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	v := fleet()
-	v.Machines[0].Inventory.Sandbox, v.Machines[0].Inventory.ProjectNPM = []string{"bwrap"}, true
-	v.Machines[1].Inventory.Sandbox, v.Machines[1].Inventory.ProjectNPM = []string{"seatbelt"}, true
+	v.Machines[0].Inventory.Sandbox = []string{"bwrap"}
+	v.Machines[1].Inventory.Sandbox = []string{"seatbelt"}
 	body, _ := json.Marshal(resolveRequest{Spec: contract.Spec{Environment: contract.Environment{
 		Backend: "npm", LockFile: "package-lock.json",
 		Files: map[string][]byte{
@@ -909,7 +911,7 @@ func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	}
 	r := out.(ResolveReport)
 	if len(r.Resolved) != 1 || !strings.HasPrefix(r.Resolved[0], v.Machines[0].ID+" ") ||
-		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer") {
+		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer does not cover") {
 		t.Fatalf("resolve disagreed with the lock platform: %+v", r)
 	}
 }
@@ -925,6 +927,16 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if tools := variants[0].Tools; len(tools) != 0 {
+		t.Fatalf("a Pixi layer that brings Node still needs the machine's %v", tools)
+	}
+	plain := spec
+	plain.Environment.Files = maps.Clone(spec.Environment.Files)
+	delete(plain.Environment.Files, "pixi.lock")
+	delete(plain.Environment.Files, "pixi.toml")
+	if vs, err := Variants(plain, nil); err != nil || !slices.Equal(vs[0].Tools, []string{"node", "npm"}) {
+		t.Fatalf("an npm lock without its own Node must ask machines for one: %+v, %v", vs, err)
+	}
 	view := fleet()
 	linux, mac := view.Machines[0], view.Machines[1]
 	linux.ID, linux.Inventory.Sandbox = "z-linux", []string{"bwrap"}
@@ -934,7 +946,7 @@ func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	s := contract.Snapshot{Now: view.At, Machines: []contract.MachineView{mac, linux}, Jobs: []contract.JobView{j}}
 	for i := range s.Machines {
 		m := &s.Machines[i]
-		m.Inventory.ProjectNPM, m.Lending, m.Role = true, true, "node"
+		m.Lending, m.Role = true, "node"
 		m.Sample = contract.Sample{At: view.At, FreeCPUs: float64(m.Inventory.LogicalCPUs),
 			Pools: []contract.Pool{{Name: "ram", FreeBytes: m.Inventory.RAMBytes, CapacityBytes: m.Inventory.RAMBytes}},
 			Disk:  []contract.DiskVolume{{ID: "root", TotalBytes: 1000 << 30, FreeBytes: 500 << 30, RoomBytes: 460 << 30, LentBytes: 960 << 30}}}

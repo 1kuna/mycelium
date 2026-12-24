@@ -15,13 +15,14 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
-	"mycelium/v7/plan"
+	"mycelium/v7/internal/testhost"
+	"mycelium/v7/pour"
 	run "mycelium/v7/runtime"
 )
 
 func TestMain(m *testing.M) {
 	run.RunChild()
-	os.Exit(m.Run())
+	os.Exit(testhost.Main(m))
 }
 
 type stoppingViewRunner struct {
@@ -110,6 +111,18 @@ func TestProtectedImageCopyMountFailure(t *testing.T) {
 		}
 		t.Skipf("real bubblewrap namespaces unavailable: %v", err)
 	}
+	// The runtime looks bwrap up once per process, and an earlier test may
+	// have made it find the real one.
+	const own = "MYCE_TEST_OWN_PROCESS"
+	if os.Getenv(own) == "" {
+		child := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		child.Env = append(os.Environ(), own+"=1")
+		out, err := child.CombinedOutput()
+		if t.Logf("%s", out); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 
 	dir := t.TempDir()
 	failBind := filepath.Join(dir, "fail-bind")
@@ -158,7 +171,7 @@ exec %[4]q "$@"
 				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 			})
 			q, err := core.Open(core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 				Variants: env.Variants, Register: env.Register,
 				LegacyFingerprint: func(contract.Spec) string { return "" },
 			})

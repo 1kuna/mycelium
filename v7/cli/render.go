@@ -28,6 +28,12 @@ func jobReason(j contract.Job) (reason, next string) {
 	if c := j.ExecutionCause; j.State == contract.StateFailed && c != nil && c.Operation == "sidecar" && c.DetailCode != "" {
 		return clauses(". ", j.Reason, strings.ReplaceAll(c.DetailCode, "_", " ")), ""
 	}
+	if reason, next := j.RefusedResult(); reason != "" && j.State == contract.StateSucceeded {
+		return reason, next
+	}
+	if j.Stall != nil {
+		return j.Stall.String(), j.Stall.Action(j.ID)
+	}
 	if h := j.Hold; h != nil {
 		reason = cmpOr(h.Summary(), strings.ReplaceAll(h.Kind, "_", " "))
 		if j.State.Terminal() {
@@ -79,6 +85,12 @@ func statusLine(j contract.Job) string {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
+		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
+	}
+	if j.Stall == nil && j.StartedAt != nil && j.WaitedSeconds > time.Since(*j.StartedAt).Seconds()/2 {
+		parts = append(parts, fmt.Sprintf("Other work had the processors for %s of its run", time.Duration(j.WaitedSeconds)*time.Second))
+	}
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
 		if j.State.Terminal() {
@@ -92,7 +104,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice})
+	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 

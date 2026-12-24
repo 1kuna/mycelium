@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
 )
@@ -75,12 +76,16 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		Containment: containment(p.cfg.Slice),
 		Role:        p.cfg.Role,
 		StorageRole: p.cfg.StorageRole,
+		OOMD:        OOMD(ctx),
 	}
 	if p.cfg.Role == "interactive" {
 		inv.StorageRole = contract.NoRetainedData
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)
+	if len(devices) > 0 {
+		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
+	}
 	inv.Fingerprint = fingerprint(inv, osVersion())
 	p.mu.Lock()
 	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint
@@ -141,7 +146,8 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 		interval = 0
 	}
 	p.lastAt = s.At
-	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all})
+	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
+	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
@@ -173,17 +179,25 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		inv = &i
 	}
-	s := contract.Sample{Attempts: runtime.Readings(ctx, attempts)}
+	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
 	if ram, err := hostMemory(); err == nil {
 		ram.Name = "ram"
 		ram.ReserveBytes = uint64(p.cfg.ReserveGB * (1 << 30))
-		ram.Pressure = p.pressure.read()
 		if p.cfg.Role == "interactive" && p.cfg.SliceGB > 0 {
 			ram.SliceBytes = uint64(p.cfg.SliceGB * (1 << 30))
 		}
-		if !slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
-			ram.ReclaimableBytes = 0
+		unifiedCUDA := slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA)
+		if !unifiedCUDA {
+			ram.ReclaimableBytes, ram.ReleasableBytes, ram.CacheAdvice = 0, 0, ""
 		}
+		p.mu.Lock()
+		ram.OSWarning = p.pressure.read(s.At)
+		p.mu.Unlock()
+		// A Linux stall means a task waited for memory, often to reclaim file
+		// cache while most RAM stays available, or that one cgroup is at its
+		// own limit, so it says nothing about room. A macOS warning is a
+		// sustained level.
+		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
 		s.Pools = append(s.Pools, ram)
 	}
 	s.At = time.Now()
@@ -211,24 +225,36 @@ func presence(cfg contract.NodeConfig, chassis string) contract.OwnerPresence {
 
 type cpuTicks struct{ busy, total uint64 }
 
+// cpuInterval is the shortest stretch a reading of the processors may cover.
+// Counters move once every 10 ms on each core, and a queue that has just
+// granted work asks for a report at once. A reading over those few
+// milliseconds is chance: on a steady machine it swung by half its cores, and
+// each swing took the grant back and asked again, over a thousand times for
+// one job. Half a second is fifty ticks of every core, and short enough that
+// each of a busy worker's reports, one a second, brings a new reading.
+const cpuInterval = 500 * time.Millisecond
+
 // cpuMeter turns cumulative tick counters into the idle fraction of the
 // latest measured interval.
 type cpuMeter struct {
-	base cpuTicks // the reading the next interval is measured from
-	last float64  // idle fraction of the last measured interval
+	base cpuTicks  // the reading the next interval is measured from
+	at   time.Time // when base was read
+	last float64   // idle fraction of the last measured interval
+
+	from, to time.Time // that interval
 }
 
-// idle folds in a reading. Counters that haven't advanced since the base
-// measured no interval: the base stays, so the next reading spans the whole
-// gap, and the last measured fraction stands. Counters that went backwards
-// (a reset) start a new base.
-func (m *cpuMeter) idle(now cpuTicks) float64 {
+// idle folds in a reading. Until an interval is long enough to measure, the
+// base stays, so the next reading spans the whole gap, and the last measured
+// fraction stands. Counters that went backwards (a reset) start a new base.
+func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 	switch {
 	case m.base.total == 0 || now.total < m.base.total || now.busy < m.base.busy:
-		m.base = now
-	case now.total > m.base.total:
+		m.base, m.at = now, at
+	case now.total > m.base.total && (at.Sub(m.at) >= cpuInterval || at.Before(m.at)):
 		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
-		m.base = now
+		m.from, m.to = m.at, at
+		m.base, m.at = now, at
 	}
 	return m.last
 }
@@ -313,4 +339,10 @@ func (p *pauses) usual() time.Duration {
 	s := slices.Clone(p.seen)
 	slices.Sort(s)
 	return s[len(s)*9/10]
+}
+
+// FreeRAM is memory no program holds, and the machine's memory in all.
+func FreeRAM() (free, total uint64, err error) {
+	p, err := hostMemory()
+	return p.FreeBytes, p.CapacityBytes, err
 }

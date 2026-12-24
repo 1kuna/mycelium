@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -30,15 +31,23 @@ func status(ctx context.Context, s stdio, args []string) error {
 	asJSON := f.Bool("json", false, "print the queue's status document")
 	history := f.Bool("history", false, "print retained evidence as JSON")
 	sections := f.String("sections", "", "print these status sections as JSON (jobs, machines, alerts, idle, usage, storage)")
+	project := f.String("project", "", "print one short report of this project's retained jobs: counts, then what failed or stalled")
+	since := f.Duration("since", 0, "with --project, only jobs submitted within this long")
 	if err := parseMixed(f, args); err != nil {
 		return err
 	}
 	if f.NArg() > 1 || f.NArg() == 1 && *sections != "" {
 		return errors.New("usage: myce status [JOB_ID] [--json | --history] | myce status --sections LIST")
 	}
+	if *project != "" && (f.NArg() == 1 || *asJSON || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
+		return errors.New("usage: myce status --project PROJECT [--since DURATION]")
+	}
 	c, err := a.client()
 	if err != nil {
 		return err
+	}
+	if *project != "" {
+		return projectOutcome(ctx, s.out, c, *project, *since)
 	}
 	if f.NArg() == 1 {
 		path := client.JobPath(f.Arg(0))
@@ -137,6 +146,84 @@ func status(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
+// projectOutcome is the one lookup for an agent that lost its wait or its
+// job IDs: what the project's jobs came to, for the tokens of a wait report.
+func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, project string, since time.Duration) error {
+	q := url.Values{"jobs": {"all"}, "sections": {"jobs"}, "project": {project}}
+	if since > 0 {
+		q.Set("since", time.Now().Add(-since).UTC().Format(time.RFC3339Nano))
+	}
+	raw, err := c.Status(ctx, q.Encode())
+	if err != nil {
+		return err
+	}
+	var view contract.CompactStatus
+	if err := json.Unmarshal(raw, &view); err != nil {
+		return err
+	}
+	counts := map[string]int{}
+	var problems []outcome
+	jobs := append(view.Jobs, view.Paused...)
+	reports := map[string]bool{} // a fan-out that names its refused pieces itself
+	for _, j := range jobs {
+		reports[j.ID] = j.State == contract.StateSucceeded || j.State == contract.StateFailed
+	}
+	for _, j := range jobs {
+		refused := j.State == contract.StateSucceeded && slices.ContainsFunc(j.RebuiltBy, func(r contract.RebuiltBy) bool { return r.Refused != "" })
+		if refused && (j.Parent == "" || !reports[j.Parent]) {
+			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "must not be used:", oneLine(j.Reason)), oneLine(j.Next))})
+		}
+		if j.Parent != "" {
+			continue // its fan-out reports it
+		}
+		state := string(j.State)
+		if j.Stall != nil {
+			state = "stalled"
+		}
+		counts[state]++
+		if state == "stalled" || j.State == contract.StateFailed {
+			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "failed.", oneLine(j.Reason)), cmpOr(oneLine(j.Next), "check myce status "+j.ID))})
+			if j.Stall != nil {
+				problems[len(problems)-1].text = clauses("; next: ", clauses(" ", j.Name, j.Stall.String()), j.Stall.Action(j.ID))
+			}
+		}
+	}
+	var parts []string
+	for _, state := range []string{"succeeded", "failed", "stalled", "cancelled", "running", "stopping", "queued", "paused"} {
+		if counts[state] > 0 || state == "succeeded" || state == "failed" {
+			parts = append(parts, fmt.Sprintf("%d %s", counts[state], state))
+		}
+	}
+	_, err = fmt.Fprintln(out, clauses("\n", project+": "+strings.Join(parts, ", "), strings.Join(outcomeLines(problems), "\n")))
+	return err
+}
+
+// outcome is one job that needs its owner: what happened and what to do.
+type outcome struct{ id, text string }
+
+// outcomeLines says a shared cause once. A batch usually fails for one
+// reason, and repeating it for every job costs its reader for nothing.
+func outcomeLines(rows []outcome) []string {
+	ids := map[string][]string{}
+	var order []string
+	slices.SortFunc(rows, func(a, b outcome) int { return strings.Compare(a.id, b.id) })
+	for _, r := range rows {
+		text := strings.ReplaceAll(r.text, r.id, "JOB_ID")
+		if ids[text] == nil {
+			order = append(order, text)
+		}
+		ids[text] = append(ids[text], r.id)
+	}
+	lines := make([]string, len(order))
+	for i, text := range order {
+		if len(ids[text]) == 1 {
+			text = strings.ReplaceAll(text, "JOB_ID", ids[text][0])
+		}
+		lines[i] = strings.Join(ids[order[i]], " ") + " " + text
+	}
+	return lines
+}
+
 // jobHistory reads through the first page's high-water mark, so a busy job
 // cannot keep moving the end of the history while the CLI is reading it.
 func jobHistory(ctx context.Context, out io.Writer, c *client.Client, path string) error {
@@ -216,13 +303,13 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, err}
 	}
 	var succeeded []string
-	var failures []string
+	var ended []outcome
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
 		case contract.StateFailed, contract.StateCancelled:
-			failures = append(failures, waitFailure(w))
+			ended = append(ended, outcome{w.ID, strings.TrimPrefix(waitFailure(w), w.ID+" ")})
 		}
 		if !*verbose || !changed {
 			return nil
@@ -234,6 +321,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		_, err := fmt.Fprintln(out, waitLine(w))
 		return err
 	})
+	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
 	case errors.Is(context.Cause(ctx), errWaitTimeout):
@@ -241,17 +329,20 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	case ctx.Err() != nil:
 		return fail(4, "wait interrupted; jobs continue")
 	case errors.As(err, &action):
-		if len(succeeded)+len(failures) == 0 {
+		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
 		}
-		slices.Sort(failures)
-		return fail(5, "%d succeeded, %d failed or cancelled so far. %s",
-			len(succeeded), len(failures), clauses("\n", action.Error(), strings.Join(failures, "\n")))
+		stalled := ""
+		if action.stalled > 0 {
+			stalled = fmt.Sprintf(", %d stalled", action.stalled)
+		}
+		return fail(5, "%d succeeded, %d failed or cancelled%s so far. %s",
+			len(succeeded), len(ended), stalled, clauses("\n", action.Error(), strings.Join(failures, "\n")))
 	case err != nil:
 		return &exitError{2, fmt.Errorf("wait: %w", err)}
 	}
 
-	outcome := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(failures))
+	outcome := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
 	if !*summary && len(succeeded) == 1 && !failed && f.NArg() == 1 {
 		outcome = succeeded[0] + " succeeded"
 	}
@@ -284,7 +375,27 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
-	slices.Sort(failures)
+	for _, id := range f.Args() {
+		if note := sourceNote(author.JobSource(id)); note != "" {
+			fmt.Fprintln(s.err, id+" ran "+note)
+		}
+		if *outDir != "" || !author.JobReturns(id) {
+			continue
+		}
+		var note string
+		j, err := c.Job(ctx, id, "")
+		if err == nil {
+			var jobs []ran
+			if jobs, err = runs(ctx, c, j); err == nil {
+				note, err = bringBack(ctx, c, id, jobs, "", false)
+			}
+		}
+		if err != nil {
+			downloadErrors = append(downloadErrors, fmt.Sprintf("%s: its files are not here: %s", id, err))
+		} else if note != "" {
+			fmt.Fprintln(s.err, note)
+		}
+	}
 	switch {
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", outcome, strings.Join(append(failures, downloadErrors...), "\n"))
@@ -319,9 +430,18 @@ func waitFailure(w contract.WaitState) string {
 	return fmt.Sprintf("%s %s; next: %s", w.ID, clauses(". ", displayState(w.State), reason), failureNext(w))
 }
 
-type waitIntervention struct{ details []string }
+// waitIntervention ends a compact wait early: jobs need a fix, or only
+// stalled jobs remain and waiting longer would tell the caller nothing.
+type waitIntervention struct {
+	details []string
+	stalled int
+}
 
 func (e *waitIntervention) Error() string {
+	if e.stalled > 0 {
+		return "Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.\n" +
+			strings.Join(e.details, "\n")
+	}
 	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs.\n" +
 		strings.Join(e.details, "\n")
 }
@@ -369,6 +489,7 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 	}
 	shown, ended := map[string]string{}, map[string]bool{}
 	var actions []string
+	stalled := map[string]outcome{}
 	observeBatch := func(ids []string, reply contract.WaitReply) error {
 		if len(reply.Jobs) != len(ids) {
 			return fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
@@ -391,8 +512,13 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			if !w.State.Terminal() {
 				delete(pending, ids[i])
 				pending[w.ID] = w.Revision
+				delete(stalled, w.ID)
+				if w.Stall != nil {
+					stalled[w.ID] = outcome{w.ID, w.Stall.String() + "; next: " + w.Stall.Action(w.ID)}
+				}
 				continue
 			}
+			delete(stalled, w.ID)
 			delete(pending, ids[i])
 			failed = failed || w.State != contract.StateSucceeded
 		}
@@ -440,6 +566,9 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			}
 			slices.Sort(actions)
 			return failed, &waitIntervention{details: slices.Compact(actions)}
+		}
+		if stopForAction && len(pending) > 0 && len(stalled) == len(pending) {
+			return failed, &waitIntervention{details: outcomeLines(slices.Collect(maps.Values(stalled))), stalled: len(stalled)}
 		}
 	}
 	return failed, nil
@@ -516,6 +645,18 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			if info, err := os.Lstat(p); err == nil && !info.IsDir() {
 				return verified, failed("result_invalid", errors.New("result parent must be a directory"))
 			}
+		}
+		if path.Base(name) == author.WrittenFiles {
+			archive := dest + ".part"
+			if err := c.Get(ctx, files[name], archive); err != nil {
+				return verified, failed("", err)
+			}
+			names, _, err := author.Unpack(archive, filepath.Dir(dest))
+			if err = errors.Join(err, os.Remove(archive)); err != nil {
+				return verified, failed("", err)
+			}
+			verified += len(names)
+			continue
 		}
 		if err := c.Get(ctx, files[name], dest); err != nil {
 			return verified, failed("", err)

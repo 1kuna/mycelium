@@ -207,6 +207,7 @@ func (s spec) production() bool { return s.Class == "production" || s.Priority =
 // bytes that become submission identity.
 type selected struct {
 	discovery *Discovery
+	sent      *Sent // how a Git HEAD source differs from the commit
 	spec
 	Source      source
 	Check       []string
@@ -387,6 +388,7 @@ func (p *selected) narrow(want string) error {
 	if !slices.Contains(allowed, want) {
 		return &PlatformError{want, allowed}
 	}
+	p.OnlyPlatform = true
 	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t target) bool { return t.Platform != "" && t.Platform != want })
 	if p.Native != nil {
 		x := *p.Native

@@ -13,6 +13,7 @@ import (
 // TestAttemptCustody runs the queue protocol across loss, recovery and
 // replacement boundaries using the same clock for every transition.
 func TestAttemptCustody(t *testing.T) {
+	t.Parallel()
 	t.Run("deploy gap", func(t *testing.T) {
 		for _, phase := range []contract.AttemptPhase{"unsent", "offered", contract.PhasePreparing, contract.PhaseStaging, contract.PhaseRunning} {
 			for _, restart := range []string{"queue first", "worker first"} {
@@ -324,11 +325,8 @@ func TestAttemptCustody(t *testing.T) {
 						t.Fatalf("historical replacement: %+v", d)
 					}
 				}
-				replica, journal, _ := migrateCommands(t, e)
-				must(t, journal.Close())
 				e.reopen()
 				e.reopen() // migration keeps the reservation and is idempotent
-				compareCustodyStartup(t, e, replica, original)
 				canRecover := disposition == "original only" || disposition == "timeout held"
 				wantHeld := canRecover || disposition == "superseded" || disposition == "worker restart" || disposition == "duplicate still held"
 				if held := custodyHeld(e, original); held != wantHeld {
@@ -390,6 +388,88 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
+	t.Run("a machine that said goodbye can be forgotten at once", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("moved"))
+		original := e.start("m1", "s1")
+		if err := e.q.Sleep(e.ctx, contract.SleepNotice{Machine: "m1", Session: "s1"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.HostState(e.ctx, "m1"); code(err) != contract.CodeMachineUnknown || !custodyHeld(e, original) {
+			t.Fatalf("leave did not forget just the machine: %v", err)
+		}
+		e.checkin("m2", "t1")
+		e.tick()
+		if next := find(e.checkin("m2", "t1"), contract.ActStart); next == nil || next.Ref.Job != j.ID || next.Ref.Attempt != 2 {
+			t.Fatalf("its job did not move: %+v", next)
+		}
+	})
+
+	t.Run("a cancel does not wait for a machine that is gone", func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("cancelled"))
+		original := e.start("m1", "s1")
+		if err := e.q.Sleep(e.ctx, contract.SleepNotice{Machine: "m1", Session: "s1", Gone: true}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.q.Leave(e.ctx, "m1", true); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateQueued || custodyHeld(e, original) {
+			t.Fatalf("its job is %s, reservation held: %t", got.State, custodyHeld(e, original))
+		}
+		if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.job(j.ID); got.State != contract.StateCancelled {
+			t.Fatalf("cancelled job is %s", got.State)
+		}
+	})
+
+	t.Run("a machine returns at once for work its first reading opens", func(t *testing.T) {
+		e := newEnv(t)
+		send := func(cpus float64) time.Duration {
+			t.Helper()
+			r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inventory,
+				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: cpus}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return r.Period
+		}
+		send(0)
+		if got := send(0); got != idlePeriod {
+			t.Fatalf("still without a reading: %v", got)
+		}
+		if got := send(8); got != busyPeriod {
+			t.Fatalf("first reading: %v", got)
+		}
+		if got := send(8); got != idlePeriod {
+			t.Fatalf("nothing new: %v", got)
+		}
+	})
+
+	t.Run("machines that left earlier are no outage", func(t *testing.T) {
+		e := newEnv(t)
+		e.checkin("gone1", "g1")
+		e.checkin("gone2", "g2")
+		e.clock.Advance(2 * machineLossGrace)
+		e.tick()
+		j := e.submit(spec("later"))
+		e.start("m1", "s1")
+		e.checkin("m2", "t1")
+		e.clock.Advance(machineLossGrace - time.Second)
+		e.checkin("m2", "t1")
+		e.clock.Advance(time.Second)
+		e.tick()
+		if j := e.job(j.ID); j.Attempt != 2 {
+			t.Fatalf("a lost machine's job waited an outage's window: attempt %d", j.Attempt)
+		}
+	})
+
 	t.Run("result verification crosses an offer", func(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("blocked result"))
@@ -433,6 +513,7 @@ func TestAttemptCustody(t *testing.T) {
 }
 
 func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("reinstall"))
 	original := e.start("m1", "s1")
@@ -471,6 +552,7 @@ func TestCustodyRejectsLedgerlessReinstall(t *testing.T) {
 }
 
 func TestRejectedReplacementLedgerDoesNotDelayFailover(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	inv := inventory
 	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
@@ -509,6 +591,7 @@ func TestRejectedReplacementLedgerDoesNotDelayFailover(t *testing.T) {
 }
 
 func TestCustodyWaitsForTheBoundSession(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("one session"))
 	original := e.start("m1", "s1")
@@ -538,6 +621,7 @@ func TestCustodyWaitsForTheBoundSession(t *testing.T) {
 }
 
 func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("maintenance on a peer"))
 	original := e.start("m1", "s1")
@@ -566,6 +650,7 @@ func TestCustodyWithdrawsUnofferedMaintenanceGrant(t *testing.T) {
 }
 
 func TestCustodyPublicationPendingEnds(t *testing.T) {
+	t.Parallel()
 	for _, trigger := range []string{"publication", "tick", "check-in", "cancel", "maintenance", "leave"} {
 		t.Run(trigger, func(t *testing.T) {
 			e := newEnv(t)
@@ -627,6 +712,7 @@ func TestCustodyPublicationPendingEnds(t *testing.T) {
 }
 
 func TestLeaveDuringExpiryHonorsSavingPolicyOnReturn(t *testing.T) {
+	t.Parallel()
 	for _, resumable := range []bool{false, true} {
 		e := newEnv(t)
 		s := spec("return")
@@ -656,6 +742,7 @@ func TestLeaveDuringExpiryHonorsSavingPolicyOnReturn(t *testing.T) {
 }
 
 func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	j := e.submit(spec("leaving"))
 	original := e.start("m1", "s1")
@@ -707,6 +794,7 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 }
 
 func TestSettledReleaseByLedger(t *testing.T) {
+	t.Parallel()
 	for _, legacy := range []bool{false, true} {
 		name := "recorded inventory"
 		if legacy {
@@ -805,6 +893,7 @@ func TestSettledReleaseByLedger(t *testing.T) {
 }
 
 func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
+	t.Parallel()
 	for _, delivery := range []string{"unsent", "lost offer reply", "lost offer returns before settlement", "reported staging"} {
 		t.Run(delivery, func(t *testing.T) {
 			e := newEnv(t)
@@ -874,6 +963,7 @@ func TestEphemeralGrantLostBeforeStaging(t *testing.T) {
 }
 
 func TestIncompleteLedgerWithholdsStartAndAcceptsRelease(t *testing.T) {
+	t.Parallel()
 	e := newEnv(t)
 	inv := inventory
 	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}

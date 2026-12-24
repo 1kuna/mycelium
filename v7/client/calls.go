@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -146,22 +147,33 @@ func (c *Client) Checkin(ctx context.Context, in contract.Checkin) (contract.Che
 }
 
 // WatchCheckins runs independently of the worker's control exchanges.
-// A queue without hints, or a lost connection, leaves the timer in charge.
+// Whatever goes wrong, it asks again, as the queue takes a machine that asks for
+// nothing as gone: only a refused login or version ends it.
 func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, wake func()) {
 	body, _ := json.Marshal(id)
 	r := request{method: http.MethodPost, path: "/api/workers/checkin-hint", body: body, hold: contract.CheckinHintWait}
+	pause := time.Second
 	for ctx.Err() == nil {
 		var early bool
 		if err := c.do(ctx, r, &early); err != nil {
-			if !r.queueUnavailable(err) {
+			var api *contract.APIError
+			if errors.As(err, &api) && (api.Status == http.StatusUnauthorized || api.Status == http.StatusUpgradeRequired) {
 				return
 			}
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(contract.IdlePeriod):
+			case <-time.After(pause):
 			}
-		} else if early {
+			if r.queueUnavailable(err) {
+				pause = time.Second
+			} else { // a queue without hints isn't asked every second
+				pause = min(2*pause, 30*time.Second)
+			}
+			continue
+		}
+		pause = time.Second
+		if early {
 			wake()
 		}
 	}

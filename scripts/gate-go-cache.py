@@ -3,7 +3,6 @@
 import fcntl
 import os
 from pathlib import Path
-import pwd
 import re
 import signal
 import stat
@@ -15,7 +14,6 @@ import sys
 SHARDS = {f"{i:02x}" for i in range(256)}
 OBJECT = re.compile(r"[0-9a-f]{64}-[ad]")
 LOCK_ENV = "GATE_GOCACHE_LOCK_FD"
-TEST_SLOT_ENV = "GATE_DARWIN_TEST_SLOT"
 
 
 def children(path):
@@ -56,10 +54,8 @@ def trim(root, cap, min_age=0):
             break
         path.unlink(missing_ok=True)
         remaining -= size
-    after = sum(size for _, size, _ in inventory(root)) if remaining != before else before
-    print(f"go cache: {before} bytes before, {after} bytes after (cap {cap} bytes)", flush=True)
-    if after > cap and not min_age:
-        raise ValueError("Go cache object allocation exceeds cap")
+    # Builds outside the gate lock may be adding entries now; the next gate trims those.
+    print(f"go cache: {before} bytes before, {remaining} bytes after (cap {cap} bytes)", flush=True)
 
 
 def trim_alone(root, lock, cap):
@@ -78,7 +74,7 @@ def trim_alone(root, lock, cap):
         fcntl.flock(lock, fcntl.LOCK_SH)
 
 
-def run(command, root, lock, cap, slot=None):
+def run(command, root, lock, cap):
     interrupted = 0
     child = None
 
@@ -96,13 +92,9 @@ def run(command, root, lock, cap, slot=None):
     trim_alone(root, lock, cap)
     if interrupted:
         return 128 + interrupted
-    # Keep both locks with the gate if the supervisor exits first.
+    # Keep the lock with the gate if the supervisor exits first.
     env = dict(os.environ, GOCACHE=str(root), **{LOCK_ENV: str(lock)})
-    descriptors = (lock,)
-    if slot is not None:
-        env[TEST_SLOT_ENV] = "held"
-        descriptors += (slot,)
-    child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=descriptors)
+    child = subprocess.Popen(command, env=env, start_new_session=True, pass_fds=(lock,))
     if interrupted:
         forward(interrupted, None)
     status = child.wait()
@@ -114,7 +106,7 @@ def run(command, root, lock, cap, slot=None):
         return 128 - status
     try:
         trim_alone(root, lock, cap)
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
         print(f"go cache: {exc}", file=sys.stderr)
         if report := os.environ.get("GATE_FAILURE_REPORT"):
             with open(report, "a") as out:
@@ -123,42 +115,9 @@ def run(command, root, lock, cap, slot=None):
     return status
 
 
-def run_release(command, root, lock, cap):
-    # Match testhost.openSlot even when the gate isolates HOME.
-    home = pwd.getpwuid(os.getuid()).pw_dir
-    directory = Path(home) / "Library" / "Caches"
-    if home == "/var/empty" and os.environ.get("GATE_DARWIN_SLOT_DIR"):
-        directory = Path(os.environ["GATE_DARWIN_SLOT_DIR"])
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
-    slot = os.open(directory / "mycelium-test-slot", flags, 0o600)
-    try:
-        # Close admission while existing focused suites drain. Their children
-        # can still finish using the locks they inherited.
-        admission = os.open(directory / "mycelium-test-slot-admit", flags, 0o600)
-        try:
-            try:
-                fcntl.flock(admission, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print("Waiting for the Mycelium release gate test slot", flush=True)
-                fcntl.flock(admission, fcntl.LOCK_EX)
-                fcntl.flock(slot, fcntl.LOCK_EX)
-        finally:
-            os.close(admission)
-        print("Acquired the Mycelium release gate test slot", flush=True)
-        return run(command, root, lock, cap, slot)
-    finally:
-        os.close(slot)
-
-
 def main(command):
-    release_slot = bool(command and command[0] == "--test-slot")
-    if release_slot:
-        command = command[1:]
     if not command:
-        raise ValueError("usage: gate-go-cache.py [--test-slot] COMMAND [ARGS ...]")
-    os.environ.pop(TEST_SLOT_ENV, None)
+        raise ValueError("usage: gate-go-cache.py COMMAND [ARGS ...]")
     if sys.platform == "darwin":
         # Workers expose the Pixi bin directory without running activation
         # hooks. Use Apple's shims and the selected developer tools' SDK for
@@ -173,12 +132,7 @@ def main(command):
             raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
         # v7 gives each attempt a private scratch tree, removed on release.
         os.environ.update(GOCACHE=str(scratch / "go-build"), GOTMPDIR=str(scratch))
-        # A dedicated sandbox account has no writable user cache. Keep
-        # nested gate and test processes on the same attempt-owned slots.
-        if sys.platform == "darwin" and pwd.getpwuid(os.getuid()).pw_dir == "/var/empty":
-            os.environ["GATE_DARWIN_SLOT_DIR"] = str(scratch / "test-slots")
-        if not release_slot:
-            os.execvp(command[0], command)
+        os.execvp(command[0], command)
 
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))
     if cap < 0:
@@ -191,8 +145,6 @@ def main(command):
     lock = os.open(root / "gate.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_SH)
-        if release_slot:
-            return run_release(command, root, lock, cap)
         return run(command, root, lock, cap)
     finally:
         os.close(lock)

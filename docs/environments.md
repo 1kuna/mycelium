@@ -34,7 +34,7 @@ Each file is limited to 1 MiB. Optional
   solve. A stale lock, or one from an older Pixi, is refused at submission with
   `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
 
 Submission checks the npm manifest, lock structure and optional Pixi file
 pair together. A proven recipe fault ends the job
@@ -86,8 +86,20 @@ and isolated images for each extension's most recently registered version,
 versions referenced by queued or running work, and versions that ran in a
 production attempt within the last seven days.
 
-The build can use system tools, read-only build tools, the network and a
-private writable volume. The worker sizes it from the same recipe's last
+When every package has a wheel on a public registry, no package code runs
+during the install, and what it writes is known in advance. The worker
+downloads and verifies each wheel, reserves the room it unpacks to, and only
+then hands it to uv. uv installs in the same sandbox, in a folder on the
+worker's own disk, and the finished image is moved into place without a copy.
+Kept downloads take their room from the build's own reservation. When the
+machine has room for the environment but not for the downloads too, the build
+uses a volume like any other and uv downloads directly. When the environment
+itself can't fit, the build reports `build_disk_limit` and waits for a larger
+reservation, with its downloads kept.
+
+Any other build can run package code, so it gets a private writable volume
+that refuses writes past its reservation. It can use system tools, read-only
+build tools and the network. The worker sizes the volume from the same recipe's last
 measurement when available. Otherwise it uses 512 MiB for Python, tools
 and filesystem overhead plus three times the source archive sizes and
 the sizes of wheels that could run on the worker's OS and architecture
@@ -95,31 +107,34 @@ when that worker advertises support for the smaller estimate. Other
 workers count every wheel. The estimate includes wheels with unfamiliar
 platform tags. The factor covers downloading, unpacking and building.
 When `uv.lock` supplies no usable sizes, staging starts with 1 GiB.
+That size is only a start. A lock can leave out the size of its largest
+wheels, as locks from the PyTorch index do.
 Admission reserves room above the disk floor for the build volume and a
-verified copy of the same size. Only the host's room above its floor, or
-its storage reservation, bounds them.
+verified copy of the same size. While the installer runs, the worker
+reserves more for both and gives it to the mounted volume before it fills,
+so the installer continues without a restart. A build that no production job
+waits for never evicts files that production reads. The volume can grow to
+twice its first size, or to 16 GiB if that is more, as far as the host can
+make room. On macOS it can't pass half the room that was free when it was
+made. A build that fills its whole volume records a larger size, and the next
+try gets a volume four times as large, or less if the host could not make
+room for that.
 The worker holds that room until the build and its staging cleanup finish,
-so competing admissions share the same disk budget.
+so builds and other writers share the same disk budget. The volume refuses
+a write past what its build has reserved.
 Status gives the required and available bytes when the build is waiting for
-disk. When a build outgrows its reservation, it reports `build_disk_limit`
-and retries when the worker can increase the reservation. A complete
-image that is too large to publish gives the next build an exact copy
-requirement. If the installer fills the volume before finishing, the
-worker normally grows the staging budget fourfold. For a target-specific
-build it tries the all-platform estimate first if smaller, and allows
-both copies to fit within the room observed at admission. If the full
-volume already used that allowance, the worker waits for more space.
-Each retry reserves both copies again. Older workers keep the last
-learned size or use the all-platform estimate for a cold build. Growth never
-counts against the build retry budget. When the host cannot hold the
-larger build, it waits for disk like any other write and status says the
-worker needs more disk space.
+disk. If an installer fills the volume faster than it grows, the worker
+doubles the volume and repeats that installer step with its finished
+downloads still there. When the host has no more room to give, the build
+reports `build_disk_limit`, the worker records a reservation a quarter
+larger, and the build retries when that fits. This never counts against the
+build retry budget.
 Linux uses bubblewrap and an ext4 backing
 file mounted with `fuse2fs`. The worker needs `mke2fs`, `fusermount3` and
 access to `/dev/fuse`. A missing tool such as `fuse2fs` appears by name in
 worker inventory and `myce status`. Install it on the worker's `PATH` and
 restart the worker to rerun the capability probe. macOS uses Seatbelt and a
-preallocated APFS disk image. Workers start reporting custody while the
+sparse APFS disk image. Workers start reporting custody while the
 isolated build probe is pending. The probe runs the same pinned, verified uv
 as real isolated builds, writes its version through the sandbox, and unmounts
 the volume before advertising support. Windows and workers without these
@@ -133,7 +148,7 @@ retry policy. Status and the worker log report a stable code, such as
 repository, background preparation lets uv wait for the checkout lock up to
 the build deadline. Foreground installation uses uv's default lock timeout.
 A lock timeout reports `build_lock_timeout`.
-Background preparation holds one setup permit, so uv installs wheels into the
+Background preparations run beside each other, so uv installs wheels into the
 environment with one thread (`UV_CONCURRENT_INSTALLS=1`) and downloads and
 extracts at most eight at once (`UV_CONCURRENT_DOWNLOADS=8`). Foreground
 installation and recipe build steps keep uv's defaults. These limits reduce
@@ -142,9 +157,10 @@ If a wheel download stalls past uv's read window during extraction, the worker
 waits and repeats the install with a longer window, keeping finished downloads.
 A corrupt archive or a disk error still fails the build.
 
-Stopping uv discards every wheel it is still downloading or unpacking. For a
-`requirements.txt` made only of exact pins from public registries, shared
-installs and isolated image builds therefore get their wheels through the
+Stopping uv discards every wheel it is still downloading or unpacking. Shared
+installs of a `requirements.txt` made only of exact pins from public
+registries, and isolated image builds of such a file or of a `uv.lock` whose
+packages all have public wheels, therefore get their wheels through the
 worker. uv still resolves, selects and installs them. The worker keeps each
 verified archive by SHA-256, along with the bytes of unfinished ones, so the
 next install on that worker continues where the last one stopped. An archive
@@ -152,8 +168,7 @@ reaches uv only after its whole digest matches. The archives count against
 the disk floor and are evicted like other cache entries. uv downloads
 directly when a pin needs a source build or another index, or when the
 worker cannot keep the archives, for example with no room or an unwritable
-cache directory. `uv.lock` installs outside verified wheel
-images, and attempts that own their whole cache, also use uv directly.
+cache directory. Other `uv.lock` installs, and attempts that own their whole cache, also use uv directly.
 
 If a Linux worker cannot create a launch view for an authored wheel lock
 or isolated image, the attempt uses a writable copy inside the masked
@@ -197,35 +212,9 @@ work into CPU work. A job whose platforms don't overlap its environment's
 recipes is refused with `job_environment_platform_mismatch`. Pixi locks can
 supply tools such as ffmpeg.
 
-## Queue-visible environment library
-
-An operator can publish named environments in a catalog that the queue reads at
-startup (`myce queue --environment-config library/catalog.yaml`); relative
-inputs resolve beside it, and a restart reloads it:
-
-```yaml
-environments:
-  torch-cuda:
-    cuda: {python: '3.12', lock_file: torch-cuda/requirements.txt}
-  torch-xpu:
-    xpu: {python: '3.12', lock_file: torch-xpu/uv.lock}
-  cpu-tools:
-    cpu: {backend: pixi, lock_file: cpu-tools/pixi.lock}
-  llama-cpp:
-    cuda: {binary: binaries/cuda/llama-cli}
-    metal: {binary: binaries/metal/llama-cli}
-  custom-gpu-tool:
-    cuda: {build: ["/shared/build-gpu-tool", "--output", "{root}/bin"]}
-```
-
-Jobs select one by name (`environment: torch-cuda`). Each name maps platforms
-to a recipe: Python (`python` and `lock_file`), Pixi, a `binary`, or a `build`
-command that writes executables under `{root}/bin`. Submitted jobs keep the recipe they were frozen with.
-
 ## Cache, placement and failures
 
-Workers keep environments in `--environment-cache` (default
-`STATE_DIR/environment-cache`). The cache has no size of its own: it uses the
+Workers keep environments in their own cache folder. The cache has no size of its own: it uses the
 disk down to the floor, and a build that needs room evicts environments no
 attempt is using right now, those nobody needs first and those production
 needs last. A production-qualified extension (a registered version whose work
@@ -262,7 +251,10 @@ A worker-side build failure can retry on another eligible worker. Status and
 history report the build finding, including failures before the first attempt.
 `myce status JOB --json` puts the finding in `execution_cause.detail_code`.
 The reason includes the installer exit code when available. If the worker
-recognizes only the exit, it reports `installer_exit`. The worker logs the
+recognizes only the exit, it reports `installer_exit`. When a package has no
+build for the machine's platform, it reports `package_platform_unsupported`.
+That machine isn't offered the job again. The job runs on a machine that can
+install the packages, or fails with that code when there is none. The worker logs the
 last 4 KiB of installer output locally. With job logging enabled,
 `myce logs JOB` shows that tail, including preparation failures at attempt
 zero. Anyone with the fleet token can read job logs. Set `logs: none` to

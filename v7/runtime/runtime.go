@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -80,9 +81,11 @@ type Runner struct {
 	cfg      Config
 	exe      string
 	once     sync.Once
+	again    sync.Mutex
 	host     host
 	setup    error
 	cacheACL sync.Mutex // one Darwin cache ACL writer at a time
+	gpu      gpuServers
 }
 
 // New returns the runner. Host setup (cgroup delegation, sandbox detection)
@@ -90,30 +93,37 @@ type Runner struct {
 func New(cfg Config) contract.Runner { return &Runner{cfg: cfg} }
 
 func (r *Runner) init() error {
-	r.once.Do(func() {
-		exe, err := os.Executable()
-		if err == nil {
-			exe, err = filepath.EvalSymlinks(exe)
-		}
-		if err != nil {
-			r.setup = fmt.Errorf("runtime: own executable: %w", err)
-			return
-		}
-		r.exe = exe
-		r.host, r.setup = newHost(r.cfg)
-		if r.setup == nil && r.cfg.PublicImages != "" {
-			if r.host.protectsPublicImages() {
-				// A mount-based policy needs this root before the first job,
-				// even if images are published while that job is running.
-				r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
-			} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
-				r.cfg.PublicImages = ""
-			} else if err != nil {
-				r.setup = err
-			}
-		}
-	})
+	r.once.Do(r.prepare)
+	r.again.Lock()
+	defer r.again.Unlock()
+	if r.setup != nil {
+		r.prepare() // the service manager may only have been slow to answer
+	}
 	return r.setup
+}
+
+func (r *Runner) prepare() {
+	exe, err := os.Executable()
+	if err == nil {
+		exe, err = filepath.EvalSymlinks(exe)
+	}
+	if err != nil {
+		r.setup = fmt.Errorf("runtime: own executable: %w", err)
+		return
+	}
+	r.exe = exe
+	r.host, r.setup = newHost(r.cfg)
+	if r.setup == nil && r.cfg.PublicImages != "" {
+		if r.host.protectsPublicImages() {
+			// A mount-based policy needs this root before the first job,
+			// even if images are published while that job is running.
+			r.setup = os.MkdirAll(r.cfg.PublicImages, 0700)
+		} else if _, err := os.Lstat(r.cfg.PublicImages); errors.Is(err, os.ErrNotExist) {
+			r.cfg.PublicImages = ""
+		} else if err != nil {
+			r.setup = err
+		}
+	}
 }
 
 func (r *Runner) ProtectsPublicImages() bool {
@@ -163,10 +173,24 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, fmt.Errorf("runtime: attempt directory: %w", err)
 		}
 	}
+	var gpu *gpuServer
+	if s.GPUServer {
+		var err error
+		if gpu, err = r.takeGPUServer(ctx); err != nil {
+			return nil, err
+		}
+		defer func() {
+			if gpu != nil {
+				r.giveBackGPUServer(gpu)
+			}
+		}()
+		gpu.serve(&s)
+	}
 	p, err := buildPlan(s, r.cfg, r.exe, r.host.renumbers)
 	if err != nil {
 		return nil, err
 	}
+	gpu.grant(p)
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
@@ -280,7 +304,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 					err = fmt.Errorf("settle failed environment attachment (%v): %w", err, cleanupErr)
 				}
 			}
-		} else if p.Policy.JobUser != "" {
+		} else if p.Policy.JobUser != "" || s.GPUServer {
 			err = errors.Join(err, g.kill())
 		}
 		g.close()
@@ -307,7 +331,12 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		proc.exits = stream
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
-		_, err := io.WriteString(hold, goAhead)
+		// A launch refused before this leaves the server for the next job.
+		if err := gpu.join(g); err != nil {
+			return err
+		}
+		gpu = nil
+		_, err := io.WriteString(hold, goLine(s.StartDeadline()))
 		return err
 	}); err != nil {
 		return abort(fmt.Errorf("runtime: authorize supervisor: %w", err))
@@ -475,6 +504,11 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 			if _, err := session.members(); err != nil {
 				return nil, custodyError(err)
 			}
+		}
+	}
+	if g, ok := g.(interface{ restore(uint64) error }); ok {
+		if err := g.restore(p.MemoryLimit); err != nil {
+			log.Printf("worker: %v: its limits may be missing: %v", c.Ref, err)
 		}
 	}
 	proc := newProcess(r.host, &p, g, c.Leader, c.Birth)
