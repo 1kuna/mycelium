@@ -264,7 +264,7 @@ type worker struct {
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
-	buildStops   map[string]buildStop // builds stopped for RAM, by recipe, until one ends
+	buildStops   map[string]uint64 // the most RAM each build stopped for it held, by recipe, until it ends
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -1988,6 +1988,7 @@ func (w *worker) checkin() contract.Checkin {
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = w.stoppingLocked() > 0
 	c.Environments = maps.Clone(w.prepReports)
+	w.buildWaitsLocked(c.Environments)
 	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
 		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
 	})

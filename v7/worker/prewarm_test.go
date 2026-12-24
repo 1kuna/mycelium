@@ -2,6 +2,7 @@ package worker
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -1397,13 +1398,19 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 		peaks   []uint64      // the most urgent first
 		tooBig  bool          // the first doesn't fit even alone until RAM comes free
 		minutes int
+		taken   [2]time.Duration // jobs have all the RAM from the first to the second
+		urgent  int              // how many of peaks are there at once, and waited for
+		first   time.Duration    // when the first of the others comes; one more follows every 45 s
 	}{
-		{"eight of 1 GiB", 600 * time.Millisecond, 0, 30 * time.Second, 1024, same(8, 1024), false, 10},
-		{"no reserve", 600 * time.Millisecond, 0, 12 * time.Second, 0, same(8, 1024), false, 10},
-		{"after a download", 600 * time.Millisecond, 20 * time.Second, 12 * time.Second, 0, same(8, 1024), false, 10},
-		{"ten of 3 GiB", 600 * time.Millisecond, 0, 3 * time.Second, 4096, same(10, 3072), false, 20},
-		{"slow to exit", 3 * time.Second, 0, 12 * time.Second, 4096, same(8, 1024), false, 10},
-		{"one too large for the machine", 600 * time.Millisecond, 0, 30 * time.Second, 1024, append(same(1, 6144), same(6, 1024)...), true, 10},
+		{"eight of 1 GiB", 600 * time.Millisecond, 0, 30 * time.Second, 1024, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
+		{"no reserve", 600 * time.Millisecond, 0, 12 * time.Second, 0, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
+		{"after a download", 600 * time.Millisecond, 20 * time.Second, 12 * time.Second, 0, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
+		{"ten of 3 GiB", 600 * time.Millisecond, 0, 3 * time.Second, 4096, same(10, 3072), false, 20, [2]time.Duration{}, 0, 0},
+		{"slow to exit", 3 * time.Second, 0, 12 * time.Second, 4096, same(8, 1024), false, 10, [2]time.Duration{}, 0, 0},
+		{"one too large for the machine", 600 * time.Millisecond, 0, 30 * time.Second, 1024, append(same(1, 6144), same(6, 1024)...), true, 10, [2]time.Duration{}, 0, 0},
+		{"small ones keep coming after jobs took the RAM", 600 * time.Millisecond, 0, 40 * time.Second, 0, append(same(1, 2560), same(40, 1024)...), false, 6, [2]time.Duration{38 * time.Second, 48 * time.Second}, 1, 0},
+		{"tiny ones keep coming after jobs took the RAM", 600 * time.Millisecond, 0, 40 * time.Second, 0, append(same(1, 2560), same(40, 300)...), false, 6, [2]time.Duration{38 * time.Second, 48 * time.Second}, 1, 0},
+		{"small ones keep coming beside two large", 600 * time.Millisecond, 0, 40 * time.Second, 0, append(same(2, 2560), same(40, 1024)...), false, 8, [2]time.Duration{}, 2, 35 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -1417,7 +1424,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 				envs.mu.Unlock()
 				w.stopPreparations()
 			})
-			free, ready, stops := 4096*mib, map[string]bool{}, 0
+			free, ready, stops, opened := 4096*mib, map[string]bool{}, 0, h.clock.Now()
 			key := func(i int) string { return fmt.Sprintf("build-%02d", i) }
 			settle := func() {
 				w.mu.Lock()
@@ -1457,8 +1464,12 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 						}
 					}
 					envs.mu.Unlock()
+					age := h.clock.Now().Sub(opened)
 					physical := tc.reserve*mib + free + uint64(tick%7)*20*mib
-					if held >= physical {
+					if age >= tc.taken[0] && age < tc.taken[1] {
+						physical = tc.reserve*mib + held
+					}
+					if held > physical {
 						t.Fatalf("the builds took all the RAM there was: %d of %d MiB", held/mib, physical/mib)
 					}
 					h.prober.set(func(s *contract.Sample) {
@@ -1473,6 +1484,9 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 						c := w.checkin()
 						for i := range tc.peaks {
 							r := c.Environments[key(i)]
+							if tc.urgent > 0 && i >= tc.urgent && age < tc.first+time.Duration(i-tc.urgent)*45*time.Second {
+								break // yet to come
+							}
 							if ready[key(i)] || r.State == contract.EnvironmentBuilding || r.WaitingToRetry(h.clock.Now(), c.Sample) {
 								continue
 							}
@@ -1503,7 +1517,11 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 			if tc.tooBig {
 				want--
 			}
-			if !run(time.Duration(tc.minutes)*time.Minute, func() bool { return len(ready) == want }) {
+			built := func() bool { return len(ready) == want }
+			if want = cmp.Or(tc.urgent, want); tc.urgent > 0 {
+				built = func() bool { return ready[key(0)] && ready[key(tc.urgent-1)] }
+			}
+			if !run(time.Duration(tc.minutes)*time.Minute, built) {
 				t.Fatalf("%d of %d built in %d minutes, %d stops", len(ready), want, tc.minutes, stops)
 			}
 			t.Logf("%d built in %s, %d stops", want, h.clock.Now().Sub(start), stops)
@@ -1511,7 +1529,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 				return
 			}
 			run(5*time.Minute, func() bool { return false })
-			if r := w.checkin().Environments[key(0)]; ready[key(0)] || !strings.Contains(r.Detail, "even with no other build") {
+			if r := w.checkin().Environments[key(0)]; ready[key(0)] || !strings.Contains(r.Detail, "ran short with no other build") {
 				t.Fatalf("the status hides that the build doesn't fit: %+v", r)
 			}
 			free = 8192 * mib
