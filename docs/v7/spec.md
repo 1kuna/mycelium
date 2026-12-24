@@ -69,8 +69,7 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
 3. **No network or bulk I/O under the queue lock.** Hashing, blob stats, NAS
    access, HTTP calls and webhook delivery happen outside it. The pattern is:
    snapshot under the lock, work outside, recheck the fence (attempt,
-   revision, condemned file) inside. In shared mode release `q.mu` before
-   persistence or quorum waits. Publish memory changes after local apply.
+   revision, condemned file) inside.
 4. **Attempt-specific results.** Every worker report names a
    `contract.AttemptRef`. A report, result or checkpoint for anything but the
    job's current attempt on its bound machine session is refused with
@@ -83,13 +82,9 @@ Carried from AGENTS.md and the rulings. Each is checked at integration.
 6. **One binary, plain-command workers.** `myce` is the CLI, the queue role
    (`myce queue`), the worker role (`myce join`) and `myce dev`. Jobs are
    native commands. No Docker.
-7. **MY-40 shared authority.** Standalone SQLite remains authoritative until
-   a sealed cutover. In shared mode, trusted queue members maintain complete
-   SQLite replicas. Three configured voters elect a leader and require two
-   durable copies to commit, with both majorities required during joint
-   membership changes. Acknowledge mutations and issue starts only after
-   quorum commit and local apply. Payload bytes remain on independent shared
-   storage outside Raft.
+7. **MY-40.** One plain SQLite database with one writer decides. The
+   [failover design](../design-queue-failover.md) keeps full copies of it on
+   other machines. Payload files stay outside that log.
 8. **No timers in waits.** The one exception is a start that failed on a
    machine: that route backs off (§4.4) and the job can start elsewhere. A
    waiting job has one `contract.Reason`; Mycelium-owned reasons carry `By`
@@ -192,11 +187,10 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 
 ### 2.3 Files, results and checkpoints
 
-- The queue keeps immutable SHA-256-addressed files. Standalone queues
-  can use local storage and a cold tier. In shared mode at least two
-  members serve independent shared storage. Keep payloads outside Raft.
-  Acknowledge a resumable upload (tus) offset only after its bytes are
-  durable and the leader commits and applies the matching metadata.
+- The queue keeps immutable SHA-256-addressed files. The queue
+  can use local storage and a cold tier. Acknowledge a resumable upload (tus)
+  offset only after its bytes are durable and the queue has committed the
+  matching metadata.
   Finish after size and digest verification. Return HTTP 507
   `file_store_capacity` when the upload would cross the disk floor.
 - Inputs are copied to the executing machine's local disk first, whatever
@@ -381,8 +375,7 @@ maintenance:
   arrival. Duplicate and stale rounds cannot extend custody. Successful
   reconciliation updates the sample and exchanges directives.
 - **Restart safety**: the queue persists custody before it confirms anything.
-  Each new leader gives workers a full custody window from readiness to
-  reconcile, even when the listener was already open. A restarted
+  A queue that has just opened gives workers a full custody window. A restarted
   worker adopts, cleans or reports unresolved custody before taking new work.
   A worker that loses the network keeps running and buffers logs and results.
   After a split, the committed start offer and runtime proof decide which
@@ -759,8 +752,7 @@ the scenario that asserted it and names the change.
 ### 4.1 Where v7 lives
 
 **A `v7/` directory in the existing module** (`mycelium/v7/...`), not a new
-module. v7 uses one `go.sum`. P10 embeds `go.etcd.io/raft/v3` in the
-queue role. The cutover becomes "point `cmd/myce` at `v7/cmd`,
+module. v7 uses one `go.sum`. The cutover becomes "point `cmd/myce` at `v7/cmd`,
 delete `internal/` and the old `cmd/myce` files", with no import-path rewrite
 of a nested module. The import overlay (§6.1) compiles against the r6.77 tree
 it reads. The r6 source tree was removed after cutover (#2985). A mechanical
@@ -789,7 +781,6 @@ v7/cli        <- contract, client, author  myce commands
 v7/install    <- contract, client          install, join, invite, service units, release
 v7/dev        <- every package             myce dev
 v7/cmd        <- every package             main wiring (integration owner)
-v7/shared     <- contract, store           embedded Raft, peer transport and snapshots (P10)
 ```
 
 Only `cli` imports `client` and `author`; only `dev` and `cmd` import across
@@ -799,10 +790,7 @@ function type, wired in `v7/cmd`.
 ### 4.3 Data flow
 
 ```
-consumer or worker -> API -> standalone writer or shared leader -> core
-standalone write   -> SQLite facts + migration journal when enabled -> publish
-shared write       -> prepare -> Raft quorum -> SQLite apply -> publish -> reply
-shared read        -> leader ReadIndex -> apply through barrier -> consistent view
+consumer or worker -> API -> core -> SQLite commit -> publish -> reply
 worker             -> stage -> prepare -> run -> upload -> complete -> release
 ```
 
@@ -813,15 +801,9 @@ worker             -> stage -> prepare -> run -> upload -> complete -> release
   placement inputs (MY-30, MY-70). Snapshot under `q.mu`, do verification
   outside it and the writer, then recheck custody, file generations,
   revisions and all ranked inputs in the writer. Recompute stale plans.
-  In shared mode keep one proposal outstanding. Release `q.mu` before
-  storage and quorum waits. Apply proceeds independently of the writer.
-  Publish matching SQLite and memory versions before replying or waking
-  event readers. A prepared grant confers no authority.
+  A prepared grant confers no authority until it commits.
 - **A check-in** records volatile samples in memory. Persist the round,
   receipt and custody decisions together before returning directives (§4.4).
-- **Shared reads** go to the leader. Each read barrier has a unique context
-  across retries and restarts. Other members can show explicitly stale
-  diagnostics locally.
 - **Facts only in SQLite**: jobs (spec, state, revision, timestamps, counters,
   current attempt, pause), attempts (machine, session, variant, devices,
   grant/start/end times, outcome, result), submissions, accepted checkpoints,
@@ -840,10 +822,8 @@ worker             -> stage -> prepare -> run -> upload -> complete -> release
   events and event receipts keep 24 hours; capacity misses 24 hours;
   completion deliveries 72 hours. Expiry runs as bounded decisions (at most
   64 records each), oldest first, and records no change.
-- **Startup** restores the applied index and membership together, replays
-  committed changes and loads current jobs, attempts, machines and fences.
-  Page history from SQLite. Only a leader through its current-term barrier
-  can reconcile workers or run decision loops in shared mode.
+- **Startup** loads current jobs, attempts, machines and fences. Page history
+  from SQLite.
 
 ### 4.4 Worker protocol
 
@@ -860,11 +840,8 @@ Use the existing `stop` and `kill` actions for stops whose behavior only
 needs additive fields. An unsupported action is logged and has
 no effect on the attempt.
 
-`contract/worker.go` carries one inventory and its reply. Deploy support
-for [round fencing](../design-queue-consensus.md#fence-every-check-in-round)
-and durable launch journals before activating shared mode. Require those
-capabilities on every worker that can act. A check-in still authorizes
-launch without a separate round trip.
+`contract/worker.go` carries one inventory and its reply. A check-in
+authorizes launch without a separate round trip.
 
 1. The plan commits an unsent grant for attempt N of job J to machine M
    and its session. Only a committed offer can start N.
@@ -960,7 +937,6 @@ budget.
 | P7 | Environments, extensions, authoring | `v7/env`, `v7/author` | writer 7 | 5,800 | Environments, VariantCompiler, AdviceFunc, Submission |
 | P8 | CLI, client, dev, install, release | `v7/cli`, `v7/client`, `v7/dev`, `v7/install` | writer 8 | 6,100 | WorkerAPI, Submission, NodeConfig, routes |
 | P9 | Wiring | `v7/cmd` | integration owner | 200 | all |
-| P10 | MY-40 shared authority | `v7/shared` | writer 1 after P1, or integration | 1,200 | P1 replay batches and durable apply |
 | | **Total** | | | **48,600** | |
 
 With six writers: writer 1 takes P3 after the store, and writer 6 takes P8's
@@ -1004,16 +980,7 @@ func (q *Queue) Close() error
 ```
 
 P1 owns `store`. Keep one table per fact (§4.3), WAL, `synchronous=FULL`
-and short transactions. P10 uses its
-[replay contract](../design-queue-consensus.md#make-v7-writes-replayable).
-Prepare exact, versioned effects before commit. Include SQLite storage
-classes, index values, order-sensitive row IDs, append counters after
-pruning, explicit deletes, delivery effects, migration markers and
-receipt-only writes. While seeding, commit the standalone migration journal
-atomically with each source transaction. In shared mode apply committed
-batches in order with the receipt, event rows, queue sequence and applied
-index in one transaction. Persist membership with its applied index.
-Publish after apply. The existing event stream alone cannot seed a replica.
+and short transactions.
 
 **Owns.** `v7/store`, `v7/core`, `v7/cutover`, the queue's SQLite schema, the
 `.myce-format` marker of the queue state root, the dump format in §6.1.
@@ -1150,14 +1117,9 @@ external fetches.
 verification on finish, GET/HEAD with Range, ETag and exact length, the
 507 floor check, retention and second copies on a NAS.
 
-In [shared mode](../design-queue-consensus.md#files-stay-outside-raft)
-use immutable names relative to independent shared storage. Route bytes
-through healthy file endpoints. The leader commits session generations,
-contiguous offsets, project-scoped wheel references, verified blobs and
-checkpoint references. Flush bytes before acknowledging progress. Recheck
-custody and file fences after verification. Commit condemnation before
-removing the exact generation. Keep all bulk I/O outside `q.mu` and the
-writer.
+Flush bytes before acknowledging progress. Recheck custody and file fences
+after verification. Commit condemnation before removing the exact generation.
+Keep all bulk I/O outside `q.mu` and the writer.
 
 Client and worker responsibilities include `Transfer` (resumable, stall
 detection by progress, no fixed deadline), the per-machine input cache
@@ -1205,8 +1167,7 @@ live job's input however old; a submit racing condemnation is refused as
 retryable; the real Python helper's `save_files` loop (run with `python3 -I`
 when available) publishes generations, sees `.myce-accepted.json` and keeps
 at most three; an archive shared input and a manifest tree stage; output
-contract refusals. In shared mode lose one file endpoint mid-PATCH,
-resume on a different mount root and verify the result. Check wheel
+contract refusals. Check wheel
 isolation and stale cleanup after a digest is reused.
 
 ### P5. Worker and move path (writer 5)
@@ -1488,34 +1449,15 @@ verification refuses a bad signature.
 
 ### P9. Wiring (integration owner)
 
-`v7/cmd/main.go` wires `myce queue` through store → core (with `plan.New()`,
+`v7/cmd/main.go` wires `myce queue` through store → core (with `pour.New()`,
 `learn.Build`, `env.Variants`, `files.OpenStore`) → api (with `env.Resolve`,
-`env.Portability`, the install handlers) → the HTTP server. A cluster
-root always starts through P10. Each member runs transport, Raft, durable
-apply, snapshots and request routing. The standalone writer or ready leader
-alone owns planning, `Queue.Tick`, startup mutations, retention decisions,
-`files.Sweep`, `api.Deliver`, hooks and release decisions. Bind these loops
-to the leadership term, stop them on withdrawal and fence in-flight
-outcomes. Workers retain their own runtime and cleanup responsibilities.
+`env.Portability`, the install handlers) → the HTTP server. The
+queue role alone owns planning, `Queue.Tick`, startup mutations, retention
+decisions, `files.Sweep`, `api.Deliver`, hooks and release decisions. Workers
+retain their own runtime and cleanup responsibilities.
 `myce join` builds probe → runtime → env → files → worker with the client as
 its `WorkerAPI`. Everything else goes to `cli.Main`, `dev.Session` or
 `install.Main`.
-
-### P10. MY-40 shared authority
-
-Implement the [replicated queue contract](../design-queue-consensus.md)
-in `v7/shared` with embedded etcd Raft. Three voters elect one leader.
-Learners replicate and can report explicitly stale diagnostics. Route all
-authoritative reads and writes through the leader. Persist Raft state
-before dependent sends. Commit through a majority, apply locally through
-P1 and fence every start-bearing round. Restore snapshots with their
-applied configuration and replay committed entries before serving.
-
-Bound both local stalls and outstanding commits even when heartbeats
-succeed. Start reconnect grace when each leader can reconcile. Require the
-[laptop and pair proofs](../design-queue-consensus.md#proof-required-before-deployment)
-and [sealed migration](../design-queue-consensus.md#moving-the-live-queue)
-before switching the live queue. The r6.77 import below is historical.
 
 ## 6. Cutover
 

@@ -56,15 +56,14 @@ func validPlacementCost(table *contract.PlacementCost) bool {
 func (q *Queue) WithdrawReplica(ctx context.Context, id string) (contract.Cancellation, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	local := q.local()
-	j, err := local.find(id)
+	j, err := q.find(id)
 	if err != nil {
 		return contract.Cancellation{}, err
 	}
-	return local.withdrawReplica(j, id)
+	return q.withdrawReplica(j, id)
 }
 
-func (q decision) withdrawReplica(j *store.Job, id string) (contract.Cancellation, error) {
+func (q *Queue) withdrawReplica(j *store.Job, id string) (contract.Cancellation, error) {
 	// A lost reply can be retried after the parent has settled.
 	if j.ID == id && j.Parent != "" && j.Attempt == 0 {
 		if j.State == contract.StateCancelled {
@@ -178,7 +177,7 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 	// Only the proposed children change between alternatives. Project them
 	// on a private image and reuse the immutable prefix and its estimates.
 	image := queueImage(Config{Clock: contract.NewFakeClock(base.Now)})
-	image.policy, image.legacyPlacement = base.Policy, q.legacyPlacement
+	image.policy = base.Policy
 	for _, a := range proposals {
 		if err := ctx.Err(); err != nil {
 			return out, err

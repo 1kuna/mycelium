@@ -89,14 +89,9 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 		FROM pragma_page_count, pragma_freelist_count, pragma_page_size, pragma_application_id, pragma_user_version`).Scan(&size, &waste, &pageSize, &appID, &version); err != nil {
 		return false, err
 	}
-	var logged, moving bool
-	if err := c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='changes'), EXISTS(SELECT 1 FROM sqlite_schema WHERE name='migration_pins')`).Scan(&logged, &moving); err != nil || !logged {
+	var logged bool
+	if err := c.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='changes')`).Scan(&logged); err != nil || !logged {
 		return false, err
-	}
-	if moving { // a move to the paged queue compares the whole change log
-		if err := c.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM migration_pins)").Scan(&moving); err != nil || moving {
-			return false, err
-		}
 	}
 	// Measuring every row of a large log takes longer than the copy. Row
 	// numbers rise without gaps, so evenly spaced ones stand for the rest.
@@ -212,7 +207,7 @@ func copyRows(ctx context.Context, c *sql.DB) error {
 		return err
 	}
 	// A table missing from a damaged list of tables would go unnoticed.
-	for _, table := range append(PagedTables(), "meta", manifests, "receipts") {
+	for _, table := range append(rowTables(), "meta", manifests) {
 		if !slices.ContainsFunc(all, func(o object) bool { return o.kind == "table" && o.name == table }) {
 			return fmt.Errorf("it has no table %s yet", table)
 		}

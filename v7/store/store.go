@@ -80,9 +80,6 @@ func schema() []string {
 	out := []string{
 		tableSchema("meta"),
 		tableSchema(manifests),
-		`CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS migration_journal(seq INTEGER PRIMARY KEY, batch BLOB NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS migration_pins(id TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
 		tableSchema("changes"),
 		`CREATE INDEX IF NOT EXISTS changes_at_seq ON changes(at,seq)`,
 		`DROP INDEX IF EXISTS changes_at`,
@@ -118,6 +115,25 @@ func tableSchema(table string) string {
 	return "CREATE TABLE IF NOT EXISTS " + table + "(" + cols + sumColumn(table) + end + ")"
 }
 
+// columns lists the columns of a table that carries checksums.
+func columns(table string) []string {
+	if names, ok := keyed[table]; ok {
+		return append([]string{"id", "data"}, names...)
+	}
+	if names, ok := appended[table]; ok {
+		return append([]string{"data"}, names...) // n aliases rowid
+	}
+	switch table {
+	case manifests:
+		return []string{"id", "data"}
+	case "meta":
+		return []string{"key", "value"}
+	case "changes":
+		return []string{"seq", "n", "at", "tbl", "id", "op", "data"}
+	}
+	return nil
+}
+
 // Change is one row change inside a commit. Op is put, delete or append. Data
 // is what the row's event says and not the row: a parent job is hundreds of
 // kilobytes and changes with each of its pieces.
@@ -140,11 +156,9 @@ type Commit struct {
 type DB struct {
 	w, r  *sql.DB
 	clock contract.Clock
-	role  databaseRole
-	seed  *seedFile
-	lock  *localfs.HeldLock // held until Close: one process owns a standalone queue
+	lock  *localfs.HeldLock // held until Close: one process owns the queue
 
-	path    string // of a standalone queue
+	path    string
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
 
@@ -158,11 +172,8 @@ type DB struct {
 	id         uint64
 	generation uint64
 	subs       []func(Commit)
-	streams    []func(Commit)
-	advanced   chan struct{}
 
-	migration sync.RWMutex // drains seed copies before ownership changes
-	owner     *Journal
+	copying sync.RWMutex // a backup reads the open database, so Close waits for it
 }
 
 // Open opens or creates the database at path. It refuses a database another
@@ -231,7 +242,7 @@ func openLocked(path string, clock contract.Clock) (*DB, error) {
 			}
 		}
 	}
-	d, err := openDatabase(name, nil, clock, standalone)
+	d, err := openDatabase(name, clock)
 	if err != nil {
 		stop()
 		return nil, err
@@ -274,14 +285,6 @@ func createPrivate(path string) error {
 	return f.Close()
 }
 
-type databaseRole int
-
-const (
-	standalone databaseRole = iota
-	migrationSeed
-	replica
-)
-
 func sqlitePath(path string) (string, error) {
 	if filepath.VolumeName(path) != "" {
 		abs, err := filepath.Abs(path)
@@ -318,81 +321,39 @@ func sqliteDSN(path, query string) string {
 	return u.String()
 }
 
-func openDatabase(path string, file *seedFile, clock contract.Clock, role databaseRole) (*DB, error) {
-	mode := "rwc"
-	if role != standalone {
-		mode = "rw"
-	}
-	pool := func(query string) (*sql.DB, error) { return quietsql.Open(sqliteDSN(path, query)), nil }
-	if file != nil {
-		pool = func(query string) (*sql.DB, error) { return file.pool(path, query) }
-	}
-	query := "mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
-	if role == standalone {
-		query += "&_pragma=wal_autocheckpoint(0)" // see DB.checkpoint
-		// Any connection that reads while a commit lands can take SQLite's
-		// writer lock for a moment, to read the WAL's index again. SQLite
-		// waits for it only at the start of a transaction: one that has read
-		// before its first write fails at once.
-		query += "&_txlock=immediate"
-	}
-	w, err := pool(query)
-	if err != nil {
-		return nil, err
-	}
+func openDatabase(path string, clock contract.Clock) (*DB, error) {
+	// See DB.checkpoint for wal_autocheckpoint.
+	//
+	// Any connection that reads while a commit lands can take SQLite's
+	// writer lock for a moment, to read the WAL's index again. SQLite
+	// waits for it only at the start of a transaction: one that has read
+	// before its first write fails at once. Hence immediate.
+	w := quietsql.Open(sqliteDSN(path, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
 	w.SetMaxOpenConns(1)
-	var appID int
-	if err := w.QueryRow("PRAGMA application_id").Scan(&appID); err != nil {
+	// One commit, so a fresh database pays one sync rather than one per statement.
+	if err := createSchema(w); err != nil {
 		w.Close()
-		return nil, err
+		return nil, fmt.Errorf("store schema: %w", err)
 	}
-	if (appID == seedAppID) != (role != standalone) {
-		w.Close()
-		return nil, errors.New("store: database role does not match seed marker")
-	}
-	if role == standalone {
-		// One commit, so a fresh database pays one sync rather than one per statement.
-		if err := createSchema(w); err != nil {
-			w.Close()
-			return nil, fmt.Errorf("store schema: %w", err)
-		}
-	}
-	r, err := pool("mode=ro&_pragma=query_only(1)")
-	if err != nil {
-		w.Close()
-		return nil, err
-	}
-	d := &DB{w: w, r: r, clock: clock, role: role, damaged: make(chan struct{})}
+	r := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
+	d := &DB{w: w, r: r, clock: clock, damaged: make(chan struct{})}
 	var seq sql.NullInt64
 	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		d.Close()
 		return nil, err
 	}
 	d.seq = uint64(seq.Int64)
-	if role == migrationSeed {
-		if err := checkSeed(w); err != nil {
-			d.Close()
-			return nil, err
-		}
-	}
 	return d, nil
 }
 
 func (d *DB) Close() error {
 	if d.stop != nil {
-		d.stop() // first: a backup holds migration
+		d.stop() // first: a backup holds copying
 	}
-	d.migration.Lock()
-	defer d.migration.Unlock()
+	d.copying.Lock()
+	defer d.copying.Unlock()
 	d.background.Wait()
 	err := errors.Join(d.r.Close(), d.w.Close())
-	if d.seed != nil {
-		err = errors.Join(err, d.seed.Close())
-		d.seed = nil
-	}
-	if d.owner != nil {
-		err = errors.Join(err, d.owner.unlock())
-	}
 	if d.lock != nil {
 		err = errors.Join(err, d.lock.Close())
 	}
@@ -414,15 +375,6 @@ func (d *DB) Subscribe(fn func(Commit)) {
 	d.subs = append(d.subs, fn)
 }
 
-// SubscribeStream delivers ordinary commits inline. For journaled writes
-// it sends only the durable cursor (nil Changes), so even a queue with no
-// event readers never reconstructs a fan-out on the writer.
-func (d *DB) SubscribeStream(fn func(Commit)) {
-	d.wmu.Lock()
-	defer d.wmu.Unlock()
-	d.streams = append(d.streams, fn)
-}
-
 // Read runs fn in a read transaction: a consistent snapshot of the database.
 func (d *DB) Read(fn func(*Tx) error) error {
 	if err := d.usable(); err != nil {
@@ -433,7 +385,7 @@ func (d *DB) Read(fn func(*Tx) error) error {
 		return d.check(err)
 	}
 	defer tx.Rollback()
-	return d.check(fn(&Tx{db: d, tx: tx}))
+	return d.check(fn(&Tx{tx: tx}))
 }
 
 // Write runs fn in one transaction. Its changes become one commit with the
@@ -445,9 +397,6 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 }
 
 func (d *DB) write(fn func(*Tx) error) (uint64, error) {
-	if d.role != standalone {
-		return 0, errSeed
-	}
 	if err := d.usable(); err != nil {
 		return 0, err
 	}
@@ -458,21 +407,11 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	defer d.rollback(tx)
-	t := &Tx{db: d, tx: tx, write: true}
-	journal, err := d.journaling(tx)
-	if err != nil {
-		return 0, err
-	}
-	if journal {
-		t.stream, err = beginCapture(tx, d.seq+1)
-		if err != nil {
-			return 0, err
-		}
-	}
+	t := &Tx{tx: tx, write: true}
 	if err := fn(t); err != nil {
 		return 0, err
 	}
-	if len(t.changes) == 0 && (!journal || !t.stream.changed) {
+	if len(t.changes) == 0 {
 		err := tx.Commit()
 		if err != nil {
 			d.renewWriter()
@@ -480,14 +419,7 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return d.seq, err
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
-	if journal {
-		if len(d.subs) != 0 {
-			t.stream.notify = &c.Changes
-		}
-		if err := t.stream.finish(t, c); err != nil {
-			return 0, err
-		}
-	} else if err := t.record(c); err != nil {
+	if err := t.record(c); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -495,7 +427,10 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 			return 0, err
 		}
 	}
-	d.publish(c, journal)
+	d.seq = c.Seq
+	for _, fn := range d.subs {
+		fn(c)
+	}
 	select {
 	case d.committed <- struct{}{}:
 	default: // the checkpoint already has work
@@ -505,27 +440,12 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 
 func (t *Tx) record(c Commit) error {
 	for n, ch := range c.Changes {
-		if _, err := t.insert("changes", `INSERT INTO changes(seq, n, at, tbl, id, op, data) VALUES(?,?,?,?,?,?,?)`, c.Seq, n, c.At.UnixNano(), ch.Table, ch.ID, ch.Op, []byte(ch.Data)); err != nil {
+		if _, err := t.insert(`INSERT INTO changes(seq, n, at, tbl, id, op, data) VALUES(?,?,?,?,?,?,?)`, c.Seq, n, c.At.UnixNano(), ch.Table, ch.ID, ch.Op, []byte(ch.Data)); err != nil {
 			return err
 		}
 	}
-	_, err := t.insert("meta", `INSERT INTO meta(key, value) VALUES('seq', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, c.Seq)
+	_, err := t.insert(`INSERT INTO meta(key, value) VALUES('seq', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, c.Seq)
 	return err
-}
-
-func (d *DB) publish(c Commit, streamed bool) {
-	d.seq = c.Seq
-	d.wakeReaders()
-	stream := c
-	if streamed {
-		stream.Changes = nil
-	}
-	for _, fn := range d.streams {
-		fn(stream)
-	}
-	for _, fn := range d.subs {
-		fn(c)
-	}
 }
 
 // VisitChanges walks a fixed committed range one row at a time. Release
@@ -538,7 +458,7 @@ func (d *DB) VisitChanges(ctx context.Context, after, through uint64, visit func
 		var ch Change
 		var data []byte
 		var intact bool
-		err := d.r.QueryRowContext(ctx, `SELECT seq,n,at,tbl,id,op,data,`+(&Tx{db: d}).intact("changes", "")+` FROM changes
+		err := d.r.QueryRowContext(ctx, `SELECT seq,n,at,tbl,id,op,data,`+(&Tx{}).intact("changes", "")+` FROM changes
 			WHERE (seq,n)>(?,?) AND seq<=? ORDER BY seq,n LIMIT 1`, seq, ordinal, through).
 			Scan(&seq, &ordinal, &at, &ch.Table, &ch.ID, &ch.Op, &data, &intact)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -602,9 +522,9 @@ func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	return out, rows.Err()
 }
 
-// Prune removes the oldest changes before before, at most limit rows, even
-// before journaling starts. A commit larger than limit goes over several
-// calls, so no write is longer than limit rows.
+// Prune removes the oldest changes before before, at most limit rows, A commit
+// larger than limit goes over several calls, so no write is longer than
+// limit rows.
 func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	var n int64
 	_, err := d.Write(func(t *Tx) (err error) {
@@ -614,7 +534,7 @@ func (d *DB) Prune(before time.Time, limit int) (int64, error) {
 	return n, err
 }
 
-// Prune records exact event keys for replication. It follows the (at, seq)
+// Prune follows the (at, seq)
 // index, so it reads only the rows it removes.
 func (t *Tx) Prune(before time.Time, limit int) (int64, error) {
 	if !t.write {
@@ -637,12 +557,9 @@ func (t *Tx) Expire(table, where string, args ...any) (int64, error) {
 
 // Tx is one transaction. Reads see the transaction's own writes.
 type Tx struct {
-	db      *DB
 	tx      *sql.Tx
 	write   bool
 	changes []Change
-	batch   *writeBatch
-	stream  *journalCapture
 
 	manifests map[string]*contract.SharedFiles
 }
@@ -666,12 +583,13 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	// in the UPDATE would dirty both index pages on every such check-in.
 	if table == Attempts {
 		const update = "UPDATE attempts SET data=? WHERE id=? AND job=? AND live=?"
-		n, err := t.affected(table, false, update, data, id, cols[0], cols[1])
+		n, err := t.affected(update, data, id, cols[0], cols[1])
 		if err != nil {
 			return err
 		}
 		if n != 0 {
-			return t.change(Change{Table: table, ID: id, Op: "put", Data: t.changeData(v, data)})
+			t.changes = append(t.changes, Change{Table: table, ID: id, Op: "put", Data: changeData(v)})
+			return nil
 		}
 	}
 	set := "data=excluded.data"
@@ -681,22 +599,19 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 		marks += ",?"
 	}
 	q := fmt.Sprintf(`INSERT INTO %s(id, data%s) VALUES(%s) ON CONFLICT(id) DO UPDATE SET %s`, table, prefixed(names), marks, set)
-	if _, err := t.insert(table, q, append([]any{id, data}, cols...)...); err != nil {
+	if _, err := t.insert(q, append([]any{id, data}, cols...)...); err != nil {
 		return err
 	}
-	return t.change(Change{Table: table, ID: id, Op: "put", Data: t.changeData(v, data)})
+	t.changes = append(t.changes, Change{Table: table, ID: id, Op: "put", Data: changeData(v)})
+	return nil
 }
 
-// changeData is what the change log keeps of a row: what its event says. The
-// paged queue's log holds whole rows, so a move to it copies them.
-func (t *Tx) changeData(v any, row []byte) json.RawMessage {
-	if t.stream != nil || t.batch != nil {
-		return row
-	}
+// changeData is what the change log keeps of a row: what its event says.
+func changeData(v any) json.RawMessage {
 	var said any
 	switch v := v.(type) {
 	case Job:
-		return t.changeData(&v, row)
+		return changeData(&v)
 	case *Job:
 		said = map[string]any{"id": v.ID, "state": v.State, "revision": v.Revision}
 	case contract.SubmissionDelivery:
@@ -721,7 +636,8 @@ func (t *Tx) Delete(table, id string) error {
 		return err
 	}
 	if n > 0 {
-		return t.change(Change{Table: table, ID: id, Op: "delete"})
+		t.changes = append(t.changes, Change{Table: table, ID: id, Op: "delete"})
+		return nil
 	}
 	return nil
 }
@@ -740,11 +656,12 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 		return 0, err
 	}
 	marks := "?" + strings.Repeat(",?", len(names))
-	n, err := t.insert(table, fmt.Sprintf(`INSERT INTO %s(data%s) VALUES(%s)`, table, prefixed(names), marks), append([]any{data}, cols...)...)
+	n, err := t.insert(fmt.Sprintf(`INSERT INTO %s(data%s) VALUES(%s)`, table, prefixed(names), marks), append([]any{data}, cols...)...)
 	if err != nil {
 		return 0, err
 	}
-	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: t.changeData(v, data)})
+	t.changes = append(t.changes, Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: changeData(v)})
+	return n, nil
 }
 
 // Exec runs a bulk statement on an append-only table (retention pruning).
@@ -761,8 +678,8 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 		return 0, err
 	}
 	if n > 0 {
-		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
-		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: t.changeData(nil, data)})
+		t.changes = append(t.changes, Change{Table: table, ID: "*", Op: "delete"})
+		return n, nil
 	}
 	return n, nil
 }
@@ -839,6 +756,26 @@ func (t *Tx) Count(table, where string, args ...any) (int, error) {
 	}
 	var n int
 	return n, t.tx.QueryRow(q, args...).Scan(&n)
+}
+
+func (t *Tx) insert(stmt string, args ...any) (int64, error) {
+	res, err := t.tx.Exec(stmt, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (t *Tx) affected(stmt string, args ...any) (int64, error) {
+	res, err := t.tx.Exec(stmt, args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func (t *Tx) remove(table, where string, args ...any) (int64, error) {
+	return t.affected("DELETE FROM "+table+" WHERE "+where, args...)
 }
 
 func prefixed(names []string) string {

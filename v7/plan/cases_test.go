@@ -149,11 +149,10 @@ func TestVerifiedFirstTrials(t *testing.T) {
 		{"only gpu for next job", 514, 177, 0, false},
 		{"gpu setup", 514, 177, 400, false},
 		{"equal", 177, 177, 0, false},
-		{"legacy", 177, 514, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			j := cpuJob("portable", 1, 1)
-			j.VerifiedOnly, j.LegacyPlan = true, tc.name == "legacy"
+			j.VerifiedOnly = true
 			j.Variants = append(j.Variants, cardJob(j.ID, "metal", 1, 1, 2, 8).Variants[0])
 			for i, ms := range []int{tc.cpuMS, tc.gpuMS} {
 				d := time.Duration(ms) * time.Millisecond
@@ -567,11 +566,6 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	if st := startOf(p, j.ID); st == nil || !st.Prepare {
 		t.Fatalf("a private install cannot attach the retained job's recipe: %+v", st)
 	}
-	private.LegacyPlan = true
-	p = planChecked(t, snapshot([]contract.MachineView{warm}, private))
-	if st := startOf(p, j.ID); st == nil || st.Prepare {
-		t.Fatalf("legacy grant changed during replay: %+v", st)
-	}
 	j.Refused = map[string]int{warm.ID: 1}
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
 	if st := startOf(p, j.ID); st != nil || buildOn(p, cold.ID) != j.Variants[0].Environment {
@@ -611,11 +605,6 @@ func TestPlacementRequiresReportedTools(t *testing.T) {
 	j := cpuJob("j", 1, 1)
 	j.Variants[0].Tools = []string{"tar"}
 	m := node("a", 8, 32)
-	j.LegacyPlan = true
-	if p := planChecked(t, snapshot([]contract.MachineView{m}, j)); p.Reasons[j.ID].Code != contract.ReasonCantRunAnywhere {
-		t.Fatalf("legacy replay changed the recorded tool refusal: %+v", p)
-	}
-	j.LegacyPlan = false
 	for _, checked := range [][]string{nil, {"tar"}} {
 		m.Inventory.ToolsAsked = checked
 		p := planChecked(t, snapshot([]contract.MachineView{m}, j))
@@ -661,7 +650,7 @@ func TestWheelImageProofPendingKeepsRouteEligible(t *testing.T) {
 	m.Inventory.WheelImageProbePending = true
 	j := cpuJob("wheel job", 1, 1)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "wheel image", LockFile: "pylock.toml"}
-	if _, why := StaticFit(&j, &j.Variants[0], &m); why != "" {
+	if why, _ := j.Never(&j.Variants[0], &m, true); why != "" {
 		t.Fatalf("pending proof failed admission: %s", why)
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))
@@ -934,13 +923,6 @@ func TestTailRule(t *testing.T) {
 				t.Errorf("setup %v: left free peer idle: %+v", setup, p.Reasons["j"])
 			}
 		}
-		holder.LegacyPlan = true
-		p = plan(time.Hour)
-		for _, id := range []string{"j", dependent.ID} {
-			if r := p.Reasons[id]; r.By == nil || !r.By.Equal(t0.Add(9*time.Minute)) {
-				t.Errorf("%s: legacy opening changed: %+v", id, r)
-			}
-		}
 	})
 	p := planChecked(t, snapshot([]contract.MachineView{fast, slow}, busy, work("j")))
 	r := p.Reasons["j"]
@@ -1032,11 +1014,6 @@ func TestPriorityAcrossProjectsAndDevices(t *testing.T) {
 		!strings.Contains(detail, "needs capacity on pinned device cuda:0") {
 		t.Fatalf("missing pinned device constraint: %q", detail)
 	}
-	s.Jobs[2].LegacyPlan = true
-	if detail := planChecked(t, s).Reasons[test.ID].Detail; !strings.Contains(detail, "1 free cuda card") {
-		t.Fatalf("legacy wait changed: %q", detail)
-	}
-	s.Jobs[2].LegacyPlan = false
 	s.Jobs[2].Class = "production"
 	if p := planChecked(t, s); len(p.Stops) != 1 || p.Stops[0].Grace != time.Minute+m.Allowance {
 		t.Fatalf("lost interactive grace: %+v", p.Stops)
@@ -1809,21 +1786,19 @@ func TestMakingRoomAcrossMachines(t *testing.T) {
 	for _, tc := range []struct {
 		name, priority, want string
 		age, setup           time.Duration
-		legacy, launching    bool
+		launching            bool
 	}{
-		{"protect higher priority", "normal", "second", time.Second, time.Minute, false, false},
-		{"protect longer unsaved run", "low", "second", time.Hour, 0, false, false},
-		{"reverse ages", "low", "first", time.Second, 0, false, false},
-		{"prefer cheaper move", "low", "first", time.Hour, time.Minute, false, false},
-		{"staging is not execution", "low", "first", time.Hour, 0, false, true},
-		{"legacy placement", "low", "first", time.Hour, 0, true, false},
+		{"protect higher priority", "normal", "second", time.Second, time.Minute, false},
+		{"protect longer unsaved run", "low", "second", time.Hour, 0, false},
+		{"reverse ages", "low", "first", time.Second, 0, false},
+		{"prefer cheaper move", "low", "first", time.Hour, time.Minute, false},
+		{"staging is not execution", "low", "first", time.Hour, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := node("a", 8, 64), node("b", 8, 64)
 			first, second, head := cpuJob("first", 8, 4), cpuJob("second", 8, 4), cpuJob("head", 8, 4)
 			first.Priority, second.Priority, head.Priority = tc.priority, "low", "urgent"
 			first.Preemptible, second.Preemptible = true, true
-			first.LegacyPlan, second.LegacyPlan, head.LegacyPlan = tc.legacy, tc.legacy, tc.legacy
 			second.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: a.ID}: {Setup: tc.setup}}
 			run(&a, &first, t0.Add(-tc.age))
 			run(&b, &second, t0.Add(-time.Minute))
@@ -1872,7 +1847,6 @@ func TestReclaimDuringWorkerResample(t *testing.T) {
 		func(s *contract.Snapshot) { s.Machines[0].Off = "maintenance" },
 		func(s *contract.Snapshot) { s.Machines[0].DevicesOff = map[string]string{"xpu:0": "maintenance"} },
 		func(s *contract.Snapshot) { s.Jobs[2].StartBy = &first.Running.ReleaseBy },
-		func(s *contract.Snapshot) { s.Jobs[2].LegacyPlan = true },
 	} {
 		next := s
 		next.Jobs = slices.Clone(s.Jobs)
@@ -2329,10 +2303,6 @@ func TestDeviceFloorAcrossGrantUpgrade(t *testing.T) {
 			if next == nil || deliver(next) != "" || layout == "unified" && next.Expected["ram"] != 16*gb ||
 				layout == "discrete" && next.WholePeaks["cuda:0"] != 16*gb {
 				t.Errorf("minimum lost after replanning: %+v", next)
-			}
-			j.LegacyPlan = true
-			if deliver(old) != "" {
-				t.Error("changed delivery during historical replay")
 			}
 		})
 	}

@@ -267,15 +267,13 @@ type HealthReport struct {
 
 // RecordRetentionHealth describes the current or most recent retention pass.
 type RecordRetentionHealth struct {
-	State                string    `json:"state"`
-	Cutoff               time.Time `json:"cutoff,omitzero"`
-	LastPass             time.Time `json:"last_pass,omitzero"`
-	JobsExamined         int       `json:"jobs_examined"`
-	UnscannedJobs        int       `json:"unscanned_jobs"`
-	JobsDetached         int       `json:"jobs_detached"`
-	FamiliesDetached     int       `json:"families_detached"`
-	FamiliesDeferred     int       `json:"families_deferred"`
-	ConversionUnverified bool      `json:"conversion_unverified,omitempty"`
+	State            string    `json:"state"`
+	Cutoff           time.Time `json:"cutoff,omitzero"`
+	LastPass         time.Time `json:"last_pass,omitzero"`
+	JobsExamined     int       `json:"jobs_examined"`
+	JobsDetached     int       `json:"jobs_detached"`
+	FamiliesDetached int       `json:"families_detached"`
+	FamiliesDeferred int       `json:"families_deferred"`
 }
 
 // FileCopiesHealth says how far the queue's files are from two durable

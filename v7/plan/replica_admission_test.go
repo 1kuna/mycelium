@@ -98,7 +98,7 @@ func TestQualifiedHostSharing(t *testing.T) {
 }
 
 func TestReplicaLeavesOnlyProductionDevice(t *testing.T) {
-	for _, phase := range []string{"preparing", "queued", "draining", "active", "released", "legacy", "registry"} {
+	for _, phase := range []string{"preparing", "queued", "draining", "active", "released", "registry"} {
 		fast := node("fast", 16, 64, card{"cuda:0", "cuda", 48})
 		spare := node("spare", 16, 64, card{"xpu:0", "xpu", 32})
 		fast.Inventory.Devices[0].Fingerprint, spare.Inventory.Devices[0].Fingerprint = "gpu", "peer"
@@ -106,9 +106,8 @@ func TestReplicaLeavesOnlyProductionDevice(t *testing.T) {
 		head.Class, head.Variants[0].Exclusive = "production", true
 		var jobs []contract.JobView
 		switch phase {
-		case "preparing", "legacy", "registry":
+		case "preparing", "registry":
 			fast.Prewarm = true
-			head.LegacyPlan = phase == "legacy"
 			head.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "build"}
 			if phase == "registry" {
 				fast.Environments = map[string]contract.EnvironmentPreparation{"build": {RegistryWait: true}}

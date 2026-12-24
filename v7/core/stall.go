@@ -4,7 +4,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -109,14 +108,3 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 }
 
 func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
-
-// finishedRuns are the retained runs a pinned view judges stalls against.
-func (e *executor) finishedRuns(v *paged.View) ([]contract.Observation, error) {
-	return e.runs.read(v, store.Observations, func(v *paged.View, row int64) (contract.Observation, bool, error) {
-		var o contract.Observation
-		if err := readJSON(v, store.Column(store.Observations, row, "data"), &o); err != nil {
-			return o, false, err
-		}
-		return contract.Observation{Name: o.Name, Outcome: o.Outcome, Run: o.Run}, o.Name != "" && o.Outcome == contract.OutcomeAccepted, nil
-	})
-}

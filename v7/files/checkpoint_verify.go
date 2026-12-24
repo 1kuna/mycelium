@@ -21,11 +21,6 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 	if !validRef(ref) {
 		return false, ErrIntegrity
 	}
-	if s.expired != nil {
-		if gone, err := s.expired(ctx, ref.SHA256); gone || err != nil {
-			return false, err
-		}
-	}
 	f, _, gone, err := s.openLocal(ref.SHA256, -1)
 	if gone || err != nil {
 		return false, err
@@ -150,12 +145,5 @@ func (s *Store) repairCheckpoint(ctx context.Context, ref contract.FileRef, sour
 		return err
 	}
 	defer unlock()
-	if s.expired != nil {
-		if gone, err := s.expired(ctx, ref.SHA256); err != nil {
-			return err
-		} else if gone {
-			return unavailable()
-		}
-	}
 	return s.placeLocked(ref, tmp, true)
 }

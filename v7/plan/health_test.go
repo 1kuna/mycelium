@@ -246,23 +246,4 @@ func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 		}
 	}
 
-	for i := range s.Jobs {
-		s.Jobs[i].LegacyPlan = true
-	}
-	p = newPass(&s)
-	p.place(p.jobs[limited.ID])
-	legacy, reports := p.idle(nil)
-	if len(legacy) != 2 || legacy[0].Job != limited.ID || legacy[1].Job != limited.ID {
-		t.Fatalf("legacy replay changed the first fitting wait: %+v", legacy)
-	}
-	for _, slot := range reports {
-		if slot.Reason != "" {
-			t.Errorf("a replicated plan gained a reason its committed bytes lack: %+v", slot)
-		}
-	}
-	s.Machines[0].Sample.Pools = nil
-	p = newPass(&s)
-	if _, reports = p.idle(nil); len(reports) != 0 {
-		t.Errorf("a replicated plan reported a machine without a memory reading: %+v", reports)
-	}
 }

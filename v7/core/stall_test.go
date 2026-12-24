@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // A stall is silence well past any finished run of the same work. It is
@@ -14,17 +14,15 @@ import (
 func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	ctx := t.Context()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
-	open, generation := returnedMemberFixture(t, e.cfg)
-	q, _ := open()
-	report := workerRound(1)
-	report.TerminalGeneration, report.ControlBytes = generation.Generation, contract.ControlBytes
+	e.cfg.Planner = pour.New()
+	e.reopen()
+	q := e.q
+	report := workerReport()
 	check := func() contract.CheckinReply {
 		t.Helper()
-		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Round
+		report.Sample.At, report.Sample.Sequence = e.clock.Now(), report.Sample.Sequence+1
 		reply, err := q.Checkin(ctx, report)
 		must(t, err)
-		report.Round++
 		return reply
 	}
 	quiet := func(silence time.Duration, refs ...contract.AttemptRef) contract.CheckinReply {
@@ -51,13 +49,11 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 			e.clock.Advance(time.Second)
 			must(t, q.Tick(ctx))
 			reply := quiet(0, refs...)
-			report.Staged = reply.Offers
 			for _, d := range append(reply.Directives, quiet(0, refs...).Directives...) {
 				if d.Action == contract.ActStart && !slices.Contains(refs, d.Ref) {
 					refs = append(refs, d.Ref)
 				}
 			}
-			report.Staged = nil
 		}
 		quiet(0, refs...)
 		return refs
@@ -87,7 +83,6 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	work := spec("work")
 	work.Name, work.Class = "gate", "production"
 	check()
-	must(t, q.memberOwner.(*terminalOwner).restoreProjections())
 
 	first := submit(work)
 	refs := start()

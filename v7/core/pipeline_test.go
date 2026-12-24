@@ -1,7 +1,6 @@
 package core
 
 import (
-	"crypto/sha256"
 	"errors"
 	"slices"
 	"strconv"
@@ -10,8 +9,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/paged"
-	"mycelium/v7/store"
 )
 
 func TestResidentPipelineLeaseCustody(t *testing.T) {
@@ -61,41 +58,6 @@ func TestResidentPipelineLeaseCustody(t *testing.T) {
 			}
 		})
 	}
-	t.Run("migration retains item custody in control reads", func(t *testing.T) {
-		f := newPipelineFixture(t, 2)
-		lease := f.pull(f.worker).Tasks[0]
-		engine, _, _ := migrateCommands(t, f.e)
-		must(t, engine.data.Read(t.Context(), func(v *paged.View) error {
-			parent, err := loadControl(v, f.parent)
-			if err != nil {
-				return err
-			}
-			key, err := store.PagedData(v, store.Jobs, f.worker.Replica.Job)
-			if err != nil {
-				return err
-			}
-			links, err := readLinks(v, store.RowNumber(key))
-			if err != nil {
-				return err
-			}
-			if !slices.Contains(links[:], sha256.Sum256([]byte(f.parent))) {
-				t.Fatal("migrated resident lost its retention link to the pipeline")
-			}
-			for _, id := range parent.Children {
-				item, err := loadControl(v, id)
-				if err != nil {
-					return err
-				}
-				if !pipelineTask(&item.Job) || item.Pipeline.Pipeline != f.parent {
-					t.Fatalf("missing migrated item %s", id)
-				}
-				if id == lease.Ref.Job && (len(item.Pipeline.Attempts) != 1 || item.Pipeline.Attempts[0].Replica != f.worker.Replica) {
-					t.Fatal("migration lost the resident lease")
-				}
-			}
-			return nil
-		}))
-	})
 	t.Run("batch fits remaining state volume", func(t *testing.T) {
 		const gib = 1 << 30
 		f := pipelineFixtureWithInput(t, 3, 6*gib)

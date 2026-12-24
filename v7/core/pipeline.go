@@ -236,19 +236,15 @@ func (q *Queue) pipelineRoom(parent *store.Job, stage int, view func(string) *st
 func (q *Queue) PullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().pullPipeline(ctx, r)
+	return q.pullPipeline(ctx, r)
 }
 
-func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
-	q := d.Queue
+func (q *Queue) pullPipeline(ctx context.Context, r contract.PipelinePull) (contract.PipelineLeases, error) {
 	var reply contract.PipelineLeases
 	if err := ctx.Err(); err != nil {
 		return reply, err
 	}
-	if settled, err := d.publicationFence(r.Replica, r.Machine, r.Session); err != nil || settled {
-		if settled && err == nil {
-			err = contract.ErrStale
-		}
+	if err := q.publicationFence(r.Replica, r.Machine, r.Session); err != nil {
 		return reply, err
 	}
 	a := q.current(r.Replica, r.Machine, r.Session)
@@ -318,7 +314,7 @@ func (d decision) pullPipeline(ctx context.Context, r contract.PipelinePull) (co
 	if a.PipelineReadyAt != nil && len(candidates) == 0 {
 		return reply, nil
 	}
-	err := d.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		wa := w.attempt(store.AttemptID(r.Replica))
 		if wa.PipelineReadyAt == nil {
 			wa.PipelineReadyAt = tptr(w.now)
@@ -385,9 +381,6 @@ func pipelineInputRoom(sample contract.Sample) uint64 {
 // A resident can outlive its original placement. Check new batches against
 // current maintenance and holds, keeping issued leases in the same custody.
 func (q *Queue) residentRouteAvailable(a *store.Attempt, s contract.Spec) bool {
-	if q.legacyPlacement {
-		return true
-	}
 	m := q.machines[a.Machine]
 	if m.rec.Off != "" {
 		return false
@@ -439,7 +432,7 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 		return pipelineField("deleted_at", "verify removal of the scoped task tree before settling")
 	}
 	q.mu.Lock()
-	err := q.local().checkPipelineSettlement(r)
+	err := q.checkPipelineSettlement(r)
 	verify, epoch := pipelinePublishes(q.jobs[r.Ref.Job], r, q.clock.Now()), q.epoch
 	q.mu.Unlock()
 	if err == errPipelineSettled {
@@ -454,7 +447,7 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if err := q.local().checkPipelineSettlement(r); err == errPipelineSettled {
+	if err := q.checkPipelineSettlement(r); err == errPipelineSettled {
 		return nil
 	} else if err != nil {
 		return err
@@ -470,12 +463,11 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 			return statErr
 		}
 	}
-	return q.local().settlePipeline(r)
+	return q.settlePipeline(r)
 }
 
-func (d decision) settlePipeline(r contract.PipelineSettlement) error {
-	q := d.Queue
-	return d.change(func(w *txn) error {
+func (q *Queue) settlePipeline(r contract.PipelineSettlement) error {
+	return q.tx(func(w *txn) error {
 		j := w.job(r.Ref.Job)
 		lease := &editPipeline(j).Attempts[r.Ref.Attempt-1]
 		lease.DeletedAt, lease.Timing = &r.DeletedAt, r.Timing
@@ -504,8 +496,7 @@ func (d decision) settlePipeline(r contract.PipelineSettlement) error {
 	})
 }
 
-func (d decision) checkPipelineSettlement(r contract.PipelineSettlement) error {
-	q := d.Queue
+func (q *Queue) checkPipelineSettlement(r contract.PipelineSettlement) error {
 	j := q.jobs[r.Ref.Job]
 	if j == nil && q.db != nil {
 		j = q.lookup(r.Ref.Job) // finished: a repeat after a lost reply
@@ -520,10 +511,7 @@ func (d decision) checkPipelineSettlement(r contract.PipelineSettlement) error {
 	if lease.DeletedAt != nil {
 		return errPipelineSettled
 	}
-	if settled, err := d.publicationFence(r.Replica, r.Machine, r.Session); err != nil || settled {
-		if settled && err == nil {
-			err = contract.ErrStale
-		}
+	if err := q.publicationFence(r.Replica, r.Machine, r.Session); err != nil {
 		return err
 	}
 	if !pipelinePublishes(j, r, q.clock.Now()) {
@@ -621,10 +609,6 @@ func (q *Queue) holdsPipelineItem(w *txn, j *store.Job) bool {
 // reports one stage fault against the unfinished items it leaves behind.
 func (q *Queue) failPipelineStage(w *txn, resident *store.Job) {
 	parent := w.view(resident.Pipeline.Pipeline)
-	if parent == nil && w.custody != nil && w.custody.returned {
-		w.walk(jobTask{ID: resident.ID, Op: failResidentItems})
-		return
-	}
 	if parent == nil || parent.State.Terminal() {
 		return
 	}

@@ -18,7 +18,7 @@ func incarnation(root *os.Root, name string, info os.FileInfo) (string, error) {
 		return "", err
 	}
 	if !os.SameFile(info, current) {
-		return "", ErrMemberCopy
+		return "", ErrCopy
 	}
 	var st windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &st); err != nil {
@@ -28,7 +28,7 @@ func incarnation(root *os.Root, name string, info os.FileInfo) (string, error) {
 		return "", ErrVolumeID
 	}
 	if st.FileIndexLow == 0 && st.FileIndexHigh == 0 {
-		return "", ErrUnstableIdentity
+		return "", ErrInode
 	}
 	if st.CreationTime == (windows.Filetime{}) {
 		return "", ErrBirthTime

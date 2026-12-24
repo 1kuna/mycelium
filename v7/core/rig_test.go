@@ -1,76 +1,49 @@
 package core
 
 import (
-	"bytes"
 	"cmp"
-	"context"
-	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
-	"mycelium/v7/internal/launch"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
-// rig is one queue under test, over either engine. Tests drive it through
-// the calls workers and consumers make, so what they prove about the paged
-// engine holds for the plain one that replaces it.
+// rig is one queue under test. Tests drive it through the calls workers and
+// consumers make.
 type rig struct {
 	contract.Queue
 	*env
-	returned   bool
-	generation contract.TerminalGeneration
-	openMember func() (*Member, func())
-	closeQueue func()
 }
 
-func eachEngine(t *testing.T, test func(*testing.T, *rig)) {
-	for _, returned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
-			t.Parallel()
-			e := newEnv(t)
-			e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
-			test(t, newRig(t, e, returned))
-		})
-	}
+func liveRig(t *testing.T) *rig {
+	t.Helper()
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Register = environment.Variants, environment.Register
+	return newRig(t, e)
 }
 
-func newRig(t *testing.T, e *env, returned bool) *rig {
+func newRig(t *testing.T, e *env) *rig {
 	t.Helper()
 	e.cfg.Learn = learn.Build
 	if e.cfg.Planner == e.planner { // the stand-in only suits tests of one queue
-		e.cfg.Planner = plan.New()
+		e.cfg.Planner = pour.New()
 	}
-	r := &rig{env: e, returned: returned}
-	if returned {
-		r.openMember, r.generation = returnedMemberFixture(t, e.cfg)
-	} else {
-		must(t, e.q.Close())
-	}
-	r.open(t)
-	r.load(t)
+	r := &rig{env: e}
+	r.restart(t)
 	return r
 }
 
-// open starts the queue without the state it rebuilds in the background.
-func (r *rig) open(t *testing.T) {
+func (r *rig) restart(t *testing.T) {
 	t.Helper()
-	if r.returned {
-		r.Queue, r.closeQueue = r.openMember()
-		last := r.Queue
-		t.Cleanup(func() {
-			// Whatever a test leaves in the paged queue must survive a move.
-			if r.Queue == last && !t.Failed() {
-				r.convert(t, context.Background())
-			}
-		})
-		return
-	}
+	must(t, r.env.q.Close())
 	r.env.open()
 	q := r.env.q
 	// Plan only when the test says so, not whenever the scheduler gets to it.
@@ -78,21 +51,7 @@ func (r *rig) open(t *testing.T) {
 	q.mu.Lock()
 	q.planning = true
 	q.mu.Unlock()
-	r.Queue, r.closeQueue = q, func() { must(t, q.Close()) }
-}
-
-func (r *rig) load(t *testing.T) {
-	t.Helper()
-	if m, ok := r.Queue.(*Member); ok {
-		must(t, m.memberOwner.(*terminalOwner).restoreProjections())
-	}
-}
-
-func (r *rig) restart(t *testing.T) {
-	t.Helper()
-	r.closeQueue()
-	r.open(t)
-	r.load(t)
+	r.Queue = q
 }
 
 func (r *rig) plan(t *testing.T) {
@@ -101,14 +60,10 @@ func (r *rig) plan(t *testing.T) {
 	must(t, r.Tick(t.Context()))
 }
 
-// react lets the queue plan for what it was just told. The plain engine
-// plans at once if that asked for a plan; the paged one at its next tick.
+// react lets the queue plan for what it was just told, if that asked for a
+// plan.
 func (r *rig) react(t *testing.T) {
 	t.Helper()
-	if r.returned {
-		must(t, r.Tick(t.Context()))
-		return
-	}
 	q := r.env.q
 	q.mu.Lock()
 	asked := q.dirty
@@ -137,27 +92,17 @@ func (r *rig) read(t *testing.T, id string) contract.Job {
 type station struct {
 	r *rig
 	contract.Checkin
-	staged [][]byte
-	moved  bool // follows a plain queue, which numbers no rounds
 }
 
 func (r *rig) station(machine string) *station {
-	c := workerRound(0)
+	c := workerReport()
 	c.Machine, c.Session, c.Ledger = machine, machine+"-session", machine+"-ledger"
-	c.TerminalGeneration = r.generation.Generation
-	if r.returned {
-		c.ControlBytes = contract.ControlBytes
-	}
 	return &station{r: r, Checkin: c}
 }
 
-// report sends the next round and returns the reply as it came.
 func (s *station) report(t *testing.T, attempts ...contract.AttemptReport) contract.CheckinReply {
 	t.Helper()
 	s.Sample.Sequence++
-	if !s.moved {
-		s.Round++
-	}
 	s.Sample.At = s.r.clock.Now()
 	s.Attempts = attempts
 	return s.send(t)
@@ -167,38 +112,15 @@ func (s *station) send(t *testing.T) contract.CheckinReply {
 	t.Helper()
 	reply, err := s.r.Queue.Checkin(t.Context(), s.Checkin)
 	must(t, err)
-	if s.r.returned && (reply.Binding == nil || reply.Binding.Generation != s.r.generation.Generation) {
-		t.Fatalf("missing returned binding: %+v", reply)
-	}
 	s.Inventory = nil
 	return reply
 }
 
-// exchange reports, and stages a launch the queue offers so that the reply
-// carries its start.
-func (s *station) exchange(t *testing.T, attempts ...contract.AttemptReport) contract.CheckinReply {
-	t.Helper()
-	reply := s.report(t, attempts...)
-	if len(reply.Offers) == 0 {
-		return reply
-	}
-	s.staged = nil
-	for _, v := range reply.Offers {
-		var body bytes.Buffer
-		must(t, s.r.Queue.(*Member).FetchLaunch(t.Context(), contract.LaunchRequest{Machine: s.Machine, Session: s.Session, Ledger: s.Ledger, Version: v}, &body))
-		s.staged = append(s.staged, body.Bytes())
-	}
-	s.Staged = reply.Offers
-	reply = s.report(t, attempts...)
-	s.Staged = nil
-	return reply
-}
-
-// start exchanges once and requires exactly one start.
+// start reports once and requires exactly one start.
 func (s *station) start(t *testing.T, attempts ...contract.AttemptReport) contract.AttemptRef {
 	t.Helper()
 	var refs []contract.AttemptRef
-	for _, d := range s.exchange(t, attempts...).Directives {
+	for _, d := range s.report(t, attempts...).Directives {
 		if d.Action == contract.ActStart {
 			refs = append(refs, d.Ref)
 		}
@@ -211,12 +133,12 @@ func (s *station) start(t *testing.T, attempts ...contract.AttemptReport) contra
 	return refs[0]
 }
 
-// idle exchanges once and requires that nothing starts.
+// idle reports once and requires that nothing starts.
 func (s *station) idle(t *testing.T, attempts ...contract.AttemptReport) contract.CheckinReply {
 	t.Helper()
 	reply := s.report(t, attempts...)
-	if d := find(reply, contract.ActStart); d != nil || len(reply.Offers) != 0 {
-		t.Fatalf("%s was given work: offers %+v, start %+v", s.Machine, reply.Offers, d)
+	if d := find(reply, contract.ActStart); d != nil {
+		t.Fatalf("%s was given work: %+v", s.Machine, d)
 	}
 	return reply
 }
@@ -234,14 +156,73 @@ func (s *station) finish(t *testing.T, r contract.AttemptResult) {
 	must(t, s.r.Queue.Complete(t.Context(), r))
 }
 
-// launch returns what a start directive runs, wherever this engine keeps it.
-func (s *station) launch(t *testing.T, d *contract.Directive) contract.Launch {
-	t.Helper()
-	if d.Launch != nil {
-		return *d.Launch
+func workerReport() contract.Checkin {
+	inv := inventory
+	return contract.Checkin{
+		Machine: "worker", Session: "first", Ledger: "ledger", LedgerComplete: true,
+		Inventory: &inv, Sample: contract.Sample{At: t0, FreeCPUs: 8,
+			Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}},
 	}
-	size := binary.BigEndian.Uint32(s.staged[d.Permit.Ordinal])
-	var header launch.Header
-	must(t, json.Unmarshal(s.staged[d.Permit.Ordinal][4:4+size], &header))
-	return header.Launch
+}
+
+func previewSpec(t *testing.T, view contract.View, s contract.Spec) environment.ResolveReport {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{"spec": s})
+	must(t, err)
+	out, err := environment.Resolve(t.Context(), b, view)
+	must(t, err)
+	return out.(environment.ResolveReport)
+}
+
+func demandBundle(version int) contract.Extension {
+	doc := fmt.Sprintf(`name: shared
+version: '%d'
+purpose: test
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      one: {lock_file: requirements.txt, python: '3.12'}
+    execution: {main: {command: [run], environment: one}}
+`, version)
+	return contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(doc), "requirements.txt": []byte(fmt.Sprintf("# revision %d\n", version))}}
+}
+
+func isolatedStagingSpec(t *testing.T) contract.Spec {
+	t.Helper()
+	s := spec("fixture")
+	s.Environment = contract.Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{}}
+	for _, name := range []string{"pyproject.toml", "uv.lock"} {
+		raw, err := os.ReadFile(filepath.Join("..", "env", "testdata", "uv-locks", "registry", name))
+		must(t, err)
+		s.Environment.Files[name] = raw
+	}
+	lock := string(s.Environment.Files["uv.lock"])
+	lock = strings.Replace(lock, "size = 25901", "size = 178956970", 1)
+	const root = "\n\n[[package]]\nname = \"environment-fixture\""
+	const wheel = `wheels = [{ url = "https://example.org/docopt-0.6.2-py3-none-win_amd64.whl", hash = "sha256:49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491", size = 1431655765 }]`
+	s.Environment.Files["uv.lock"] = []byte(strings.Replace(lock, root, "\n"+wheel+root, 1))
+	return s
+}
+
+// Arm both queue implementations before the same decision. A disconnected
+// wait might finish after the replacement is already listening.
+func watchHints(t *testing.T, hints contract.CheckinHints, c contract.Checkin) func(int) {
+	t.Helper()
+	id := contract.WorkerSession{Machine: c.Machine, Session: c.Session}
+	_, disconnected := hints.WatchCheckin(id)
+	ready, stop := hints.WatchCheckin(id)
+	disconnected()
+	t.Cleanup(stop)
+	id.Session += "-retired"
+	stale, retire := hints.WatchCheckin(id)
+	t.Cleanup(retire)
+	return func(want int) {
+		t.Helper()
+		if len(ready) != want || len(stale) != 0 {
+			t.Fatalf("%T check-in hints current=%d (want %d) retired=%d", hints, len(ready), want, len(stale))
+		}
+		if want == 1 {
+			<-ready
+		}
+	}
 }

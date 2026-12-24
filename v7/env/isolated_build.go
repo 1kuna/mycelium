@@ -24,11 +24,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 // PrivateInstallReason says why an attempt that keeps its worker data

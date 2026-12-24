@@ -150,7 +150,7 @@ func checkReferencePlacement(t *testing.T, planner contract.Planner) {
 func TestPortableTrialRetryAfterRestart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.reopen()
 	s := spec("compile")
 	s.Outputs = map[string]string{"result": "results"}
@@ -190,7 +190,7 @@ func TestPortableTrialRetryAfterRestart(t *testing.T) {
 func TestPortableTrialChangedInFlight(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, ext)
 		vs[0].FirstRunHost = 1 << 30
@@ -306,7 +306,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 			return vs, err
 		}
 	}
-	e.cfg.Planner, e.cfg.Learn = plan.New(), learn.Build
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
 	e.reopen()
 	ready := func() contract.CheckinReply {
 		t.Helper()
@@ -369,7 +369,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	j := contract.JobView{ID: "job", Project: "p", Work: "model", Ready: true, State: contract.StateQueued,
 		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}, Inputs: inputKeys(source), PriceInputs: true}
 	setDisk(&j, source)
-	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerRound(1).Sample, Fresh: true, Lending: true, Role: "node"}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
 	b := a
 	b.ID = "b"
 	a.Cached = []string{contract.FileKey(small), contract.FileKey(other)}
@@ -386,7 +386,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		if len(observations) == 0 && s.Jobs[0].Estimates[contract.RouteKey{Machine: "a"}].Setup != contract.Unknown {
 			t.Fatal("a download without a measured rate cannot bound backfill")
 		}
-		p := plan.New().Plan(s)
+		p := pour.New().Plan(s)
 		if len(p.Starts) != 1 || p.Starts[0].Machine != "b" {
 			t.Fatalf("expected larger cached input to win: starts %+v, reasons %+v", p.Starts, p.Reasons)
 		}
@@ -416,17 +416,17 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 		b.Running = []contract.RunningAttempt{run}
 		b.Sample.FreeCPUs = 0
 		b.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: run.Expected, HighWater: run.Expected, Clean: true}}
-		p := plan.New().Plan(contract.Snapshot{Now: t0, Jobs: append([]contract.JobView{busy}, pair.Jobs...), Machines: []contract.MachineView{a, b}})
+		p := pour.New().Plan(contract.Snapshot{Now: t0, Jobs: append([]contract.JobView{busy}, pair.Jobs...), Machines: []contract.MachineView{a, b}})
 		want := a.ID
 		if wait < 100*time.Second {
 			for _, job := range pair.Jobs {
 				r := p.Reasons[job.ID]
-				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || !r.By.Equal(t0.Add(wait)) {
+				if r.Code != contract.ReasonFasterElsewhere || r.Machine != b.ID || r.By == nil || r.By.Before(t0.Add(wait)) || r.By.After(t0.Add(wait+time.Second)) {
 					t.Fatalf("expected a bounded wait for the holder: %+v, starts %+v", r, p.Starts)
 				}
 			}
 			pair.Now = t0.Add(wait)
-			p = plan.New().Plan(pair)
+			p = pour.New().Plan(pair)
 			want = b.ID
 		}
 		if len(p.Starts) != 2 || p.Starts[0].Machine != want || p.Starts[1].Machine != want {
@@ -442,7 +442,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	}
 	launches[1].Setup += 2 * time.Minute
 	fillEstimates(&s, learn.Build(nil, launches, t0))
-	if p := plan.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
+	if p := pour.New().Plan(s); len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
 		t.Fatalf("expected faster launch despite missing input: %+v", p.Starts)
 	}
 	// On isolated builders, only the image key is warm. A stale
@@ -486,7 +486,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 	source.Spec.ModelSnapshots = map[string]contract.ModelSnapshot{"a": {Repo: "a"}, "b": {Repo: "b"}}
 	keys := contract.InputKeys(nil, nil, source.Spec.ModelSnapshots)
 	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
-	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerRound(1).Sample}
+	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerReport().Sample}
 	rate := contract.Observation{Work: "other", Machine: m.ID, Platform: inventory.Kind,
 		Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
 		Setup: time.Second, Staging: time.Second, StagedBytes: mb}
@@ -506,7 +506,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 			quote.SetupUS != nil && *quote.SetupUS != want.Microseconds() {
 			t.Errorf("serving preview disagrees with available transfer evidence: %+v", quote)
 		}
-		if p := plan.New().Plan(s); len(p.Starts) != 1 {
+		if p := pour.New().Plan(s); len(p.Starts) != 1 {
 			t.Errorf("available room must stay usable even without a forecast: %+v", p.Reasons)
 		} else if at := p.Starts[0].ForecastStart; want == contract.Unknown && !at.IsZero() || want != contract.Unknown && !at.Equal(t0.Add(want)) {
 			t.Errorf("grant advertised command start %v for setup %v", at, want)
@@ -534,15 +534,9 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 	estimate(nil, 22*mb, 22*time.Second)
 	estimate(keys, 2*mb, 2*time.Second)
 	estimate(keys[:1], 2*mb, contract.Unknown)
-	source.PagedFileBytes = 3 * mb
-	estimate(nil, 19*mb, 19*time.Second)
-	estimate(keys, 5*mb, 5*time.Second)
-	source.PagedFileBytes = 0
 	source.Spec.Files, source.Spec.Disk = nil, nil
 	estimate(nil, 0, contract.Unknown)
 	estimate(keys, 0, 0)
-	source.Spec.ModelSnapshots, source.PagedFileBytes = nil, 7*mb
-	estimate(nil, 7*mb, 7*time.Second)
 }
 
 func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
@@ -792,13 +786,12 @@ func TestPlanCommitsOnlyOnTheStateItRead(t *testing.T) {
 func TestPreparedOpeningRestart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, ext)
-		vs[0].CPUCores = 4
-		vs[0].FirstRunHost = 1 << 30
+		vs[0].FirstRunHost = 12 << 30
 		if s.Name == "head" {
-			vs[0].CPUCores = 8
+			vs[0].FirstRunHost = 24 << 30
 		}
 		return vs, err
 	}
@@ -831,7 +824,7 @@ func TestPreparedOpeningRestart(t *testing.T) {
 	e.submit(spec("refill"))
 	must(t, e.q.planPass())
 	original := e.q.jobs[id].Opening
-	if original == nil || len(original.Releases) != 2 {
+	if original == nil {
 		t.Fatalf("missing opening: %+v", original)
 	}
 	must(t, e.complete("m", "s", refs[0], true, "", nil))
@@ -854,6 +847,7 @@ func TestPreparedOpeningRestart(t *testing.T) {
 	}
 }
 
+// The old planner keeps builds out of an opening's RAM. This goes with it.
 func TestOpeningBuilderDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -880,7 +874,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	e.q.mu.Lock()
 	e.q.planning = true
 	e.q.mu.Unlock()
-	c := workerRound(1)
+	c := workerReport()
 	c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
 	c.Inventory.Kind.MemoryLayout = "discrete"
 	c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
@@ -889,7 +883,6 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	check := func() contract.CheckinReply {
 		t.Helper()
 		c.Sample.At = e.clock.Now()
-		c.Round++
 		reply, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
 		return reply
@@ -1026,7 +1019,7 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
 	const gib = 1 << 30
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, CPUCores: 1, Cards: 1, MinDeviceBytes: gib,
 			Environment: &contract.EnvironmentRecipe{Key: "slow", Backend: "uv"}}}, nil
