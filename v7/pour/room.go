@@ -74,6 +74,8 @@ type hold struct {
 	begins time.Time         // the same, but still what was forecast once that has passed
 	end    time.Time         // best guess; zero for work that never ends by itself
 	sure   time.Time         // when a hard limit ends it; zero without one
+	likely time.Time         // when it is done going by its past runs, for one that is only tried
+	brief  bool              // it is done before the room gathered here is ready
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
