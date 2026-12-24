@@ -241,6 +241,8 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 		return nil
 	})
 	must(t, errors.Join(err, db.Close()))
+	path, err = filepath.EvalSymlinks(path) // the store opens the real file
+	must(t, err)
 	var row atomic.Pointer[func(deleted bool)] // called at each row retention reads or deletes
 	var finished chan struct{}
 	var checkpoint atomic.Bool
