@@ -2840,6 +2840,24 @@
           "$ref": "#/$defs/BatchWork",
           "x-contract": "diagnostic"
         },
+        "cpu": {
+          "description": "The processor time the latest measured attempt's command received, and how long it stood ready while other work had the processors.",
+          "properties": {
+            "seconds": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "waited_seconds": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "seconds"
+          ],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "beside": {
           "description": "What everything else on the machine used while the latest measured attempt's command ran, averaged over the run.",
           "properties": {

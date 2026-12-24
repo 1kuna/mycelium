@@ -36,6 +36,10 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if got := statusLine(j); !strings.HasPrefix(got, "queued for 1h30m, started 1 time · attempt 3. ") {
 		t.Fatalf("placement wait: %s", got)
 	}
+	j.State, j.CPU = contract.StateFailed, &contract.CPUUse{Seconds: 41, WaitedSeconds: 120}
+	if got := statusLine(j); !strings.Contains(got, "It got 41s of processor time and stood ready for 2m0s while other work") {
+		t.Fatalf("a failed job hides the processor time it got: %s", got)
+	}
 }
 
 // Agents asked status, then logs, then status again. One status names every
