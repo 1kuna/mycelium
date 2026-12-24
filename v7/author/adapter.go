@@ -14,6 +14,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/v7/contract"
 )
 
 const (
@@ -437,7 +439,7 @@ func portable(name string) bool {
 
 // inputName is a portable destination outside the reserved staging names.
 func inputName(name string) bool {
-	return portable(name) && name != ".myce-source.tar" && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
+	return portable(name) && !contract.SourcePart(name) && name != ".myce-inputs" && !strings.HasPrefix(name, ".myce-inputs/")
 }
 
 // outputDeclaration is a file, a folder ("dir/") or a glob.

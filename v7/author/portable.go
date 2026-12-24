@@ -828,7 +828,7 @@ func (d *Discovery) lockError(err error) error {
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[string]bool) error {
+func (pl *plan) inspect(ctx context.Context, s *spec, stage string, files map[string]bool) error {
 	d := pl.discovery
 	uv, err := pl.prepareUV(s, files)
 	if err != nil {
@@ -882,11 +882,11 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 		args[path.Clean(arg)] = true
 	}
-	f, err := os.Open(archive)
+	f, done, err := openSource(stage)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer done()
 	tree.archive = f
 	tr := tar.NewReader(f)
 	var sources []string
@@ -898,6 +898,9 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		}
 		if err != nil {
 			return err
+		}
+		if h.Typeflag == tar.TypeXGlobalHeader { // names the parts, not a file
+			continue
 		}
 		why := "looks like a credential"
 		stop := credentialFile(h.Name)

@@ -66,7 +66,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 	if err != nil {
 		return err
 	}
-	if err = untar(filepath.Join(stage, "source.tar"), work); err != nil {
+	if err = untar(stage, work); err != nil {
 		return err
 	}
 	env := map[string]string{"PATH": os.Getenv("PATH"), "HOME": scratch, "TMPDIR": filepath.Join(scratch, "tmp"),
@@ -90,7 +90,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 				path = dir
 			}
 			env["MYCE_INPUT_"+strings.ToUpper(input)] = path
-		case name != "files/.myce-source.tar":
+		case !contract.SourcePart(strings.TrimPrefix(name, "files/")):
 			dest := filepath.Join(work, strings.TrimPrefix(name, "files/"))
 			if err = os.MkdirAll(filepath.Dir(dest), 0700); err == nil {
 				err = os.Link(filepath.Join(stage, file), dest)
@@ -120,12 +120,12 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 	return runOffline(ctx, run, work, env)
 }
 
-func untar(archive, dest string) error {
-	f, err := os.Open(archive)
+func untar(stage, dest string) error {
+	f, done, err := openSource(stage)
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer done()
 	tr := tar.NewReader(f)
 	for {
 		h, err := tr.Next()
@@ -134,6 +134,9 @@ func untar(archive, dest string) error {
 		}
 		if err != nil {
 			return err
+		}
+		if h.Typeflag == tar.TypeXGlobalHeader {
+			continue
 		}
 		p := filepath.Join(dest, filepath.FromSlash(h.Name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {

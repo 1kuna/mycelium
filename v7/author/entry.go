@@ -527,7 +527,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 		return contract.Submission{}, err
 	}
 	for name, file := range r.Uploads {
-		if name == "files/.myce-source.tar" {
+		if name == "files/"+contract.SourceBundle {
 			sub.Source = filepath.Join(dir, file)
 		} else {
 			sub.LocalInputs[strings.TrimPrefix(name, "files/")] = filepath.Join(dir, file)

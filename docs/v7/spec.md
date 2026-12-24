@@ -203,6 +203,10 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   it to `spec.files[".myce-source.tar"].sha256` in the receipt printed by
   `myce run --entry NAME`. The archive itself is not copied into the work
   directory. This digest covers the archive bytes before input overlays.
+  A source over 1 MiB can travel in parts of about 8 MiB, named
+  `.myce-source.tar.NNNNNN`, so an edit resends and stores only the parts it
+  touches. `.myce-source.tar` then only records a digest of the
+  parts, so its digest still changes with any file.
   Git sources are frozen from a resolved tree, with no commit ID in the
   archive's file reference. The environment variable is absent when there
   is no source archive. Job and activation environment settings cannot set it.
