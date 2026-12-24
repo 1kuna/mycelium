@@ -383,7 +383,9 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		p.Folders = append(p.Folders, folder{Path: o, Own: true})
 	}
 	for _, in := range s.InputPaths {
-		p.show(in)
+		if err := p.show(in); err != nil {
+			return nil, err
+		}
 	}
 	// Everything it needs is here before the job counts as begun. Its loans are
 	// its own from here on: this worker may be another one when it ends.
@@ -403,27 +405,30 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 
 // show lets the job see one of its inputs. Only folders can be shared, so a
 // file comes with the folder it is in, of which the job sees nothing else.
-func (p *Plan) show(in string) {
+func (p *Plan) show(in string) error {
 	dir, only := in, []string(nil)
-	if st, err := os.Stat(in); err == nil && !st.IsDir() {
+	if st, err := os.Stat(in); err != nil {
+		return err
+	} else if !st.IsDir() {
 		dir, only = filepath.Dir(in), []string{in}
 	}
 	for i, f := range p.Folders {
 		switch {
 		case !body.Under(dir, f.Path):
 		case f.Only == nil:
-			return
+			return nil
 		case dir != f.Path:
 			p.Folders[i].Only = append(f.Only, in) // the way to it
 		case only == nil:
 			p.Folders[i].Only = nil
-			return
+			return nil
 		default:
 			p.Folders[i].Only = append(f.Only, in)
-			return
+			return nil
 		}
 	}
 	p.Folders = append(p.Folders, folder{Path: dir, Only: only})
+	return nil
 }
 
 // shows reports whether p, here, is something the job may see.
@@ -464,7 +469,7 @@ func (r *Runner) Adopt(ctx context.Context, c contract.Custody, logs io.Writer, 
 	if err != nil {
 		return p, err
 	}
-	if _, serr := os.Stat(beside(c.Dirs, "use")); serr != nil {
+	if _, serr := os.Stat(beside(c.Dirs, "use")); errors.Is(serr, os.ErrNotExist) {
 		return p, nil
 	}
 	return follow(p, beside(c.Dirs, "use")), nil
@@ -511,6 +516,9 @@ type use struct {
 	Limit bool // what it ran out of was its own limit
 	Late  late // what it had to wait for
 	Cause *contract.Cause
+	// Over says that the job ended as this process did and that everything it
+	// was told and left behind is right. Nothing else makes a result count.
+	Over bool
 }
 
 // Beside the use file: the worker wants the guest to stand still, and it does,
@@ -538,6 +546,9 @@ func follow(p contract.Process, file string) contract.Process {
 			}
 			if u.Cause != nil && e.Cause == nil {
 				e.Cause = u.Cause
+			}
+			if !u.Over && e.Cause == nil {
+				e.Cause = &contract.Cause{Operation: "follow", Class: "host", Code: "guest_failed", Reason: "nothing says how its guest ended"}
 			}
 			if u.OOM {
 				e.OOM, e.MemoryLimitHit, e.RAMPeak = true, u.Limit, max(e.RAMPeak, u.RAM)

@@ -8,9 +8,12 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"mycelium/v7/localfs"
 )
 
 // bring makes the names that will be collected look in the shared work
@@ -37,19 +40,29 @@ func bring(work, changed, back string, names []string) error {
 	defer to.RemoveAll(freshFolder)
 	b := &bringer{from, to, changed, map[string]bool{".": true}}
 	for _, name := range names {
-		name = strings.TrimSuffix(name, "/")
-		for _, p := range matches(from, name) {
+		ps, err := matches(from, name)
+		if err != nil {
+			return err
+		}
+		for _, p := range ps {
 			if err := b.bring(filepath.Clean(p)); err != nil {
 				return err
 			}
 		}
 	}
 	for _, name := range names { // what it took away
-		for _, p := range matches(to, strings.TrimSuffix(name, "/")) {
-			if _, err := from.Lstat(p); errors.Is(err, fs.ErrNotExist) {
-				if err := to.RemoveAll(p); err != nil {
+		ps, err := matches(to, name)
+		if err != nil {
+			return err
+		}
+		for _, p := range ps {
+			if _, err := from.Lstat(p); localfs.Gone(err) {
+				err = to.RemoveAll(p)
+				if err != nil {
 					return err
 				}
+			} else if err != nil {
+				return err
 			}
 		}
 	}
@@ -71,12 +84,16 @@ func bring(work, changed, back string, names []string) error {
 const freshFolder = ".myce-back"
 
 // matches finds what a declared name means, links themselves included.
-func matches(r *os.Root, name string) []string {
+func matches(r *os.Root, name string) ([]string, error) {
+	name = strings.TrimSuffix(name, "/")
 	if !strings.ContainsAny(name, "*?[") {
-		return []string{name}
+		return []string{name}, nil
 	}
-	found, _ := fs.Glob(r.FS(), name) // the worker complains of a bad one
-	return found
+	found, err := localfs.Glob(r, name)
+	if errors.Is(err, path.ErrBadPattern) { // the worker complains of it
+		err = nil
+	}
+	return found, err
 }
 
 var errNames = errors.New("it has files whose names this machine's disk can't tell apart or keep")
@@ -111,7 +128,7 @@ func (b *bringer) folder(p string) error {
 
 func (b *bringer) bring(p string) error {
 	st, err := b.from.Lstat(p)
-	if errors.Is(err, fs.ErrNotExist) {
+	if localfs.Gone(err) {
 		return nil
 	}
 	if err != nil {
@@ -140,9 +157,15 @@ func (b *bringer) bring(p string) error {
 	}
 	b.made[p] = true
 	at := filepath.Join(freshFolder, p)
-	if _, err := os.Lstat(filepath.Join(b.changed, p)); err != nil && st.Mode().IsRegular() { // there already, as the job got it
+	_, err = os.Lstat(filepath.Join(b.changed, p))
+	if err != nil && !localfs.Gone(err) {
+		return err
+	}
+	if err != nil && st.Mode().IsRegular() { // there already, as the job got it
 		if _, err := b.to.Lstat(at); err == nil {
 			return named(p, fs.ErrExist)
+		} else if !localfs.Gone(err) {
+			return err
 		}
 		return b.to.Rename(p, at)
 	}
@@ -167,13 +190,18 @@ func put(from *os.Root, p string, to *os.Root, at string, told func(int64)) erro
 		if err != nil {
 			return named(p, err)
 		}
+		var all int64
 		for err == nil {
 			var n int64
 			n, err = io.CopyN(w, r, 16<<20)
 			told(n)
+			all += n
 		}
 		if err == io.EOF {
 			err = nil
+		}
+		if err == nil && all != st.Size() {
+			err = fmt.Errorf("%d bytes came of %s, which has %d", all, p, st.Size())
 		}
 		return errors.Join(err, w.Close())
 	case st.Mode()&fs.ModeSymlink != 0:

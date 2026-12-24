@@ -5,7 +5,9 @@ package follow
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/gob"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -211,6 +213,9 @@ func (k *keeper) run() (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	if sum := sha256.Sum256(program); hex.EncodeToString(sum[:]) != p.About.Program {
+		return 0, errors.New("the guest's program on this machine isn't the donor's")
+	}
 	free, total, err := probe.FreeRAM()
 	if err != nil {
 		return 0, err
@@ -305,7 +310,9 @@ func (k *keeper) run() (int, error) {
 			if m.Out.FD == 2 {
 				w = os.Stderr
 			}
-			_, _ = w.Write(m.Out.Data)
+			if _, err := w.Write(m.Out.Data); err != nil {
+				return 0, fmt.Errorf("its output: %w", err)
+			}
 		case m.Use != nil:
 			k.tell(func(u *use) { u.RAM, u.CPU = max(u.RAM, cmp.Or(g.Memory(), m.Use.RAM)), m.Use.CPU })
 		case m.Notes != nil:
@@ -328,7 +335,7 @@ func (k *keeper) ended(s *shelf, d *Donor, m said) {
 	s.mu.Lock()
 	late := s.late
 	s.mu.Unlock()
-	k.tell(func(u *use) { u.OOM, u.Limit, u.Late = m.OOM, m.Limit, late })
+	k.tell(func(u *use) { u.OOM, u.Limit, u.Late, u.Over = m.OOM, m.Limit, late, true })
 	if m.End.Code == 0 {
 		short, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = d.call(short, routeUsed, s.missed(m.Opened), nil)

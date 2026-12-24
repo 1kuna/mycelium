@@ -5,11 +5,13 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"runtime"
 	"sort"
 	"strings"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/launch"
+	"mycelium/v7/localfs"
 )
 
 // Collect lists the files dir's outputs declare, as sorted result names
@@ -24,6 +26,9 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 		return nil, nil
 	}
 	root, err := os.OpenRoot(dir)
+	if err != nil && !localfs.Gone(err) {
+		return nil, unread(err)
+	}
 	if err != nil {
 		return nil, fail("output_contract", "missing", "", err)
 	}
@@ -36,9 +41,13 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 	found := map[string]bool{}
 	pending := map[string]bool{}
 	groups := make([][]string, len(decls))
+	has := func(string) (bool, error) { return true, nil }
+	if prepared.Variant.Target.OS == "linux" && runtime.GOOS != "linux" {
+		has = (&spelled{root: root}).has // the job told apart what this disk doesn't
+	}
 	var scanErr error
 	for i, decl := range decls {
-		if scanErr = collectOne(root, decl, found, func(name string) {
+		if scanErr = collectOne(root, decl, has, found, func(name string) {
 			groups[i] = append(groups[i], name)
 			pending[name] = true
 		}); scanErr != nil {
@@ -94,14 +103,54 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 	return out, nil
 }
 
-func collectOne(root *os.Root, decl string, found map[string]bool, candidate func(string)) error {
+// spelled looks names up as Linux does, on a disk that also finds a file by
+// other spellings of its name.
+type spelled struct {
+	root *os.Root
+	dirs map[string]map[string]bool
+}
+
+func (s *spelled) has(name string) (bool, error) {
+	dir := path.Dir(name)
+	if dir != "." {
+		if ok, err := s.has(dir); !ok || err != nil {
+			return ok, err
+		}
+	}
+	names, ok := s.dirs[dir]
+	if !ok {
+		es, err := fs.ReadDir(s.root.FS(), dir)
+		if err != nil && !localfs.Gone(err) {
+			return false, err
+		}
+		names = map[string]bool{}
+		for _, e := range es {
+			names[e.Name()] = true
+		}
+		if s.dirs == nil {
+			s.dirs = map[string]map[string]bool{}
+		}
+		s.dirs[dir] = names
+	}
+	return names[path.Base(name)], nil
+}
+
+func collectOne(root *os.Root, decl string, has func(string) (bool, error), found map[string]bool, candidate func(string)) error {
 	base, folder := strings.CutSuffix(decl, "/")
 	if !cleanName(base) || workerOwned(base) {
 		return fail("output_contract", "invalid_name", "", errors.New("output names are clean relative paths"))
 	}
 	if !folder && !strings.ContainsAny(base, "*?[") {
 		info, err := root.Lstat(base)
+		if err == nil {
+			var ok bool
+			if ok, err = has(base); err == nil && !ok {
+				err = fs.ErrNotExist
+			}
+		}
 		switch {
+		case err != nil && !localfs.Gone(err):
+			return unread(err)
 		case err != nil:
 			return fail("output_contract", "missing", "", err)
 		case info.Mode()&fs.ModeSymlink != 0:
@@ -115,8 +164,10 @@ func collectOne(root *os.Root, decl string, found map[string]bool, candidate fun
 	matches := []string{base}
 	if !folder {
 		var err error
-		if matches, err = fs.Glob(root.FS(), base); err != nil {
+		if matches, err = localfs.Glob(root, base); errors.Is(err, path.ErrBadPattern) {
 			return fail("output_contract", "invalid_name", "", err)
+		} else if err != nil {
+			return unread(err)
 		}
 	}
 	any := false
@@ -124,8 +175,20 @@ func collectOne(root *os.Root, decl string, found map[string]bool, candidate fun
 		if workerOwned(match) {
 			continue
 		}
+		ok, err := has(match)
+		if err != nil {
+			return unread(err)
+		}
+		if !ok && !folder {
+			continue
+		}
 		info, err := root.Lstat(match)
+		if err == nil && !ok {
+			err = fs.ErrNotExist
+		}
 		switch {
+		case err != nil && !localfs.Gone(err):
+			return unread(err)
 		case err != nil:
 			return fail("output_contract", "missing", "", err)
 		case info.Mode()&fs.ModeSymlink != 0:
@@ -155,6 +218,9 @@ func collectOne(root *os.Root, decl string, found map[string]bool, candidate fun
 			if _, ok := CauseOf(err); ok {
 				return err
 			}
+			if !localfs.Gone(err) {
+				return unread(err)
+			}
 			return fail("output_contract", "missing", "", err)
 		}
 	}
@@ -162,6 +228,15 @@ func collectOne(root *os.Root, decl string, found map[string]bool, candidate fun
 		return noOutputMatch(folder)
 	}
 	return nil
+}
+
+// unread is a folder of the job's that can't be read. Unless the job closed
+// it, that says nothing of the job.
+func unread(err error) error {
+	if _, ok := localfs.Answer(err); ok {
+		return fail("output_contract", "unreadable", "", err)
+	}
+	return fail("outputs", "host", "output_unreadable", err)
 }
 
 func noOutputMatch(folder bool) error {

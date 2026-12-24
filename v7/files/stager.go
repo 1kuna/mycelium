@@ -434,20 +434,34 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	if runtime.GOOS == "linux" {
 		return s.tree(ctx, key, dir, bytes, build)
 	}
-	// A tree from a release that didn't look may have lost a file already.
+	// A tree from a release that didn't look may have lost a file already. Jobs
+	// of this machine's own go on using it as they did.
 	looked := filepath.Join(s.root, "names", filepath.Base(key))
-	if _, err := os.Stat(looked); err != nil {
+	note := func() error {
+		return errors.Join(os.MkdirAll(filepath.Dir(looked), 0o755), os.WriteFile(looked, nil, 0o644))
+	}
+	if _, err := os.Stat(looked); guest && err != nil {
 		if _, err := os.Stat(filepath.Join(s.root, key)); err == nil {
-			if err := s.apart(guest, filepath.Join(s.root, "tmp", "x"), names); err != nil {
-				return "", 0, err
+			err := s.apart(guest, filepath.Join(s.root, "tmp", "x"), names)
+			if err == nil {
+				err = note()
+			}
+			if err != nil {
+				if c, ok := CauseOf(err); ok && c.Code == contract.CauseGuestUnsuited {
+					return "", 0, err
+				}
+				return "", 0, &contract.CauseError{Err: err, Cause: contract.Cause{Operation: "input_staging", Class: "host", Code: contract.CauseGuestUnsuited,
+					Reason: "this machine can't tell whether a shared folder it has kept every name"}}
 			}
 		}
 	}
-	at, n, err := s.tree(ctx, key, dir, bytes, build)
-	if err == nil {
-		err = errors.Join(os.MkdirAll(filepath.Dir(looked), 0o755), os.WriteFile(looked, nil, 0o644))
-	}
-	return at, n, err
+	return s.tree(ctx, key, dir, bytes, func(tmp string, reserve func(uint64) error) (uint64, error) {
+		n, err := build(tmp, reserve)
+		if err == nil {
+			err = note()
+		}
+		return n, err
+	})
 }
 
 // apart has names name every file of a tree that is to be placed at at.

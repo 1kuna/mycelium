@@ -14,6 +14,7 @@ import (
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 )
 
 // saves keeps the folder a job saves in on the guest's own disk, where every
@@ -48,7 +49,9 @@ func newSaves(mine, theirs string, uid, gid int) (s *saves, err error) {
 		return nil, err
 	}
 	for _, n := range []string{contract.CheckpointMarker, contract.CheckpointAccepted, contract.CheckpointSending, contract.CheckpointAwaiting} {
-		s.known[n], _ = read(s.mine, n)
+		if s.known[n], err = read(s.mine, n); err != nil {
+			return nil, err
+		}
 	}
 	s.sent, s.copied = generation(s.known[contract.CheckpointMarker]), 0
 	return s, nil
@@ -87,10 +90,17 @@ func (s *saves) copy(from *os.Root, p string, to *os.Root, at string) error {
 // read is a small file's contents, nil without one.
 func read(r *os.Root, name string) ([]byte, error) {
 	st, err := r.Lstat(name)
+	if localfs.Gone(err) {
+		return nil, nil
+	}
 	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
 		return nil, err
 	}
-	return r.ReadFile(name)
+	b, err := r.ReadFile(name)
+	if localfs.Gone(err) { // another took its place just now
+		return nil, nil
+	}
+	return b, err
 }
 
 func generation(marker []byte) int64 {
@@ -105,7 +115,10 @@ func generation(marker []byte) int64 {
 
 // pass gives a small file to the other side if it says something new.
 func (s *saves) pass(from, to *os.Root, name string) (bool, error) {
-	b, _ := read(from, name)
+	b, err := read(from, name)
+	if err != nil {
+		return false, err
+	}
 	if b == nil || bytes.Equal(b, s.known[name]) {
 		return false, nil
 	}
@@ -178,7 +191,10 @@ func (s *saves) round() error {
 
 // newest gives the machine the newest finished save, its marker last.
 func (s *saves) newest() error {
-	marker, _ := read(s.mine, contract.CheckpointMarker)
+	marker, err := read(s.mine, contract.CheckpointMarker)
+	if err != nil {
+		return err
+	}
 	if marker == nil || bytes.Equal(marker, s.known[contract.CheckpointMarker]) {
 		return nil
 	}
@@ -191,10 +207,11 @@ func (s *saves) newest() error {
 		err := s.copy(s.mine, name, s.theirs, savesFresh)
 		s.copied = 0
 		if errors.Is(err, fs.ErrNotExist) {
-			if now, _ := read(s.mine, contract.CheckpointMarker); !bytes.Equal(now, marker) {
+			now, rerr := read(s.mine, contract.CheckpointMarker)
+			if rerr == nil && !bytes.Equal(now, marker) {
 				return nil // the job made another and took this one away
 			}
-			err = nil // it is as incomplete there, which the worker says
+			err = rerr // it is as incomplete there, which the worker says
 		}
 		if err != nil {
 			return err

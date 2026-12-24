@@ -13,7 +13,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -67,7 +68,7 @@ type lends struct {
 
 // unsaid is how long a loan lasts without a word. The queue has given up on a
 // machine by then, and its jobs have what they need of the environment.
-const unsaid = 75 * time.Second
+var unsaid = 75 * time.Second
 
 type file struct {
 	path, sha string
@@ -409,40 +410,22 @@ func (d *donor) list(w http.ResponseWriter, r *http.Request) {
 
 func (d *donor) listing(p string) *body.Listing {
 	p = filepath.Clean(p)
-	l := &body.Listing{Ents: map[string]*body.Meta{}}
+	seen := func(q string) bool { return !d.hidden(q) }
 	if d.bare(p) {
-		es, _ := os.ReadDir(p)
-		for _, e := range es {
-			if !d.hidden(filepath.Join(p, e.Name())) {
-				l.Closed = append(l.Closed, e.Name())
-			}
-		}
-		return l
+		return body.Names(p, seen)
 	}
 	if !d.open(p) && !d.above(p) {
-		l.Err = 2
-		return l
+		return &body.Listing{Err: int(syscall.ENOENT)}
 	}
-	es, err := os.ReadDir(p)
-	if err != nil {
-		l.Err = errno(err)
-		return l
-	}
-	for _, e := range es {
-		q := filepath.Join(p, e.Name())
-		m := body.Lstat(q)
-		if m != nil && slices.Contains(served, e.Name()) && filepath.Base(p) == "bin" {
-			l.Closed = append(l.Closed, e.Name())
-			continue
+	l := body.List(p, func(string) bool { return true })
+	for name, m := range l.Ents {
+		q := filepath.Join(p, name)
+		if slices.Contains(served, name) && filepath.Base(p) == "bin" || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+			delete(l.Ents, name)
+			l.Closed = append(l.Closed, name)
 		}
-		if m == nil || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
-			if m != nil && !d.hidden(q) {
-				l.Closed = append(l.Closed, e.Name())
-			}
-			continue
-		}
-		l.Ents[e.Name()] = m
 	}
+	l.Closed = slices.DeleteFunc(l.Closed, func(name string) bool { return d.hidden(filepath.Join(p, name)) })
 	return l
 }
 
@@ -478,8 +461,9 @@ func (d *donor) blob(p string, off int64) (b body.Blob) {
 	}
 	defer f.Close()
 	b.Data = make([]byte, min(body.Chunk, max(m.Size-off, 0)))
-	if _, err := f.ReadAt(b.Data, off); err != nil && err != io.EOF {
-		b.Err = err.Error()
+	if n, err := f.ReadAt(b.Data, off); n < len(b.Data) {
+		b.Data, b.Err = nil, fmt.Sprintf("reading %s at %d: %v", p, off+int64(n), err)
+		return
 	}
 	if b.Sig = m.Sig(); body.Lstat(p).Sig() != b.Sig {
 		b.Err = "changed while being read: " + p

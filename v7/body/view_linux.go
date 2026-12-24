@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -44,8 +43,8 @@ func Mount(dir string, home Home) (*View, error) {
 	root := &node{v: v, p: "/", m: &Meta{Mode: syscall.S_IFDIR | 0o755, Nlink: 2}}
 	srv, err := fs.Mount(dir+"/f", root, &fs.Options{
 		EntryTimeout: &long, AttrTimeout: &long, NegativeTimeout: &long,
-		MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true, DisableXAttrs: true, MaxStackDepth: 1,
-			FsName: "home", Options: []string{"default_permissions"}, MaxReadAhead: 1 << 20},
+		MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true, DisableXAttrs: true,
+			FsName: "home", Options: []string{"default_permissions"}, MaxReadAhead: 1 << 20, MaxWrite: 1 << 20, DisableSplice: true},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("view: %w", err)
@@ -99,7 +98,8 @@ func (v *View) meets(p string) {
 	v.Distrust("it looks for " + p + ", which stays on the machine that has it")
 }
 
-func (v *View) met() bool {
+// Met reports whether that is something home keeps to itself.
+func (v *View) Met() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.closed
@@ -120,8 +120,14 @@ func (v *View) list(d string) *Listing {
 		return l
 	}
 	l, err := v.home.List(d)
+	why := ""
 	if err != nil {
-		v.Distrust("home: " + err.Error())
+		why = err.Error()
+	} else {
+		why = l.Broken()
+	}
+	if why != "" {
+		v.Distrust("home: listing " + d + ": " + why)
 		l = &Listing{Err: int(syscall.EIO)}
 	}
 	v.mu.Lock()
@@ -196,12 +202,23 @@ func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 	return fs.NewListDirStream(es), 0
 }
 
-type opened struct{ f *os.File }
-
-func (o *opened) PassthroughFd() (int, bool) { return int(o.f.Fd()), true }
-func (o *opened) Read(_ context.Context, b []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	return fuse.ReadResultFd(o.f.Fd(), off, len(b)), 0
+// opened is a file as its reader has it. Every read comes through here the
+// first time, so that none fails or falls short without the job ending: some
+// programs would take that for an answer.
+type opened struct {
+	n *node
+	f *os.File
 }
+
+func (o *opened) Read(_ context.Context, b []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	b = b[:min(int64(len(b)), max(o.n.m.Size-off, 0))]
+	if n, err := o.f.ReadAt(b, off); n < len(b) {
+		o.n.v.Distrust(fmt.Sprintf("reading %s at %d: %v", o.n.p, off+int64(n), err))
+		return nil, syscall.EIO
+	}
+	return fuse.ReadResultData(b), 0
+}
+
 func (o *opened) Release(context.Context) syscall.Errno { o.f.Close(); return 0 }
 
 func (n *node) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -210,7 +227,7 @@ func (n *node) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Err
 		n.v.Distrust(err.Error())
 		return nil, 0, syscall.EIO
 	}
-	return &opened{f}, fuse.FOPEN_KEEP_CACHE, 0
+	return &opened{n, f}, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (v *View) open(p, sig string) (*os.File, error) {
@@ -228,11 +245,11 @@ func (v *View) open(p, sig string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The kernel reads the rest without asking here. A file that can't be read
-	// must end the job: some programs would take that for an answer.
-	if _, err := f.ReadAt(make([]byte, 1), 0); err != nil && err != io.EOF {
-		f.Close()
-		return nil, fmt.Errorf("reading %s: %w", p, err)
+	// The view keeps what was read of it, so the guest need not keep what it
+	// got from the machine underneath as well.
+	var on unix.Statfs_t
+	if unix.Fstatfs(int(f.Fd()), &on) == nil && on.Type == unix.FUSE_SUPER_MAGIC {
+		_, _ = unix.FcntlInt(f.Fd(), unix.F_SETFL, unix.O_RDONLY|unix.O_DIRECT)
 	}
 	return f, nil
 }

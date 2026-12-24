@@ -1,6 +1,7 @@
 package body
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,6 +9,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 func TestMain(m *testing.M) {
@@ -152,5 +156,95 @@ func TestWhatIsKeptBackEndsTheJob(t *testing.T) {
 		if e.Closed != closed || (e.Why != "") != closed {
 			t.Errorf("%s: %+v", script, e)
 		}
+	}
+}
+
+// faulty is this machine as a home where one thing goes wrong.
+type faulty struct {
+	here
+	dir  string // can't be listed
+	from string // the file that is
+	to   string // served from here
+}
+
+func (f faulty) List(d string) (*Listing, error) {
+	if f.dir != "" && d == f.dir {
+		return &Listing{Err: int(syscall.EIO)}, nil // what follow answers when its ReadDir fails
+	}
+	return f.here.List(d)
+}
+
+func (f faulty) Place(p, sig string) (string, error) {
+	if p == f.from {
+		return f.to, nil
+	}
+	return p, nil
+}
+
+// bad is a file whose second MiB can't be read.
+type bad struct{ fs.Inode }
+
+func (b *bad) Getattr(_ context.Context, _ fs.FileHandle, o *fuse.AttrOut) syscall.Errno {
+	o.Mode, o.Size = 0o444, 2<<20
+	return 0
+}
+func (b *bad) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) { return nil, 0, 0 }
+func (b *bad) Read(_ context.Context, _ fs.FileHandle, d []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	if off+int64(len(d)) > 1<<20 {
+		return nil, syscall.EIO
+	}
+	return fuse.ReadResultData(make([]byte, len(d))), 0
+}
+
+type badRoot struct{ fs.Inode }
+
+func (r *badRoot) OnAdd(ctx context.Context) {
+	r.AddChild("f", r.NewPersistentInode(ctx, &bad{}, fs.StableAttr{}), false)
+}
+
+func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	work, back := t.TempDir(), t.TempDir()
+	for p, n := range map[string]int{"/dir/data": 1, "/big": 2 << 20, "/short": 1} {
+		_ = os.MkdirAll(filepath.Dir(work+p), 0o755)
+		if err := os.WriteFile(work+p, make([]byte, n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = os.WriteFile(work+"/whole", []byte("whole\n"), 0o644)
+	_ = os.WriteFile(work+"/part", []byte("wh"), 0o644)
+	srv, err := fs.Mount(back, &badRoot{}, &fs.Options{MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true}})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer srv.Unmount()
+	for name, c := range map[string]struct {
+		home   faulty
+		script string
+	}{
+		"a folder that can't be listed": {faulty{dir: work + "/dir"}, "n=$(ls " + work + "/dir 2>/dev/null | wc -l); echo files: $n"},
+		"an error inside a file":        {faulty{from: work + "/big", to: back + "/f"}, "n=$(cat " + work + "/big 2>/dev/null | wc -c); echo bytes: $n of 2097152"},
+		"a file cut short":              {faulty{from: work + "/whole", to: work + "/part"}, "echo contents: $(cat " + work + "/whole)"},
+	} {
+		room := t.TempDir()
+		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
+			t.Skip(err)
+		}
+		v, err := Mount(room, c.home)
+		if err != nil {
+			t.Skip(err)
+		}
+		var out string
+		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", c.script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: "/", Umask: 0o022, Host: "h",
+			Emit: func(o Out) { out += string(o.Data) }, Started: func(func(syscall.Signal)) {}})
+		if e.Why == "" && e.Code == 0 {
+			t.Errorf("%s: accepted, having printed %q", name, out)
+		} else {
+			t.Logf("%s: %+v %q", name, e, out)
+		}
+		_ = v.Close(room)
+		_ = syscall.Unmount(room, syscall.MNT_DETACH)
 	}
 }

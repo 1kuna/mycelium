@@ -134,3 +134,53 @@ func TestAMergedTreeInTheCacheIsNotUsed(t *testing.T) {
 		}
 	}
 }
+
+// folds skips where the disk keeps names apart.
+func folds(t *testing.T) {
+	d := t.TempDir()
+	writeFile(t, d+"/a", nil)
+	if _, err := os.Stat(d + "/A"); err != nil {
+		t.Skip("this disk keeps both")
+	}
+}
+
+// A declared output that a Linux job never made is missing, although this
+// disk finds another one under that name.
+func TestAnOutputHasItsExactName(t *testing.T) {
+	folds(t)
+	for _, c := range [][2]string{{"Report.json", "report.json"}, {"caf\u00e9.json", "cafe\u0301.json"}} {
+		work := t.TempDir()
+		writeFile(t, work+"/"+c[1], []byte("only one was made"))
+		l := contract.Launch{Outputs: map[string]string{c[0]: "", "*.json": ""}}
+		l.Variant.Target.OS = "linux"
+		if names, err := Collect(work, l); err == nil {
+			t.Errorf("made %+q, accepted %+q", c[1], names)
+		}
+	}
+}
+
+// With guests off, a shared folder already here goes on being usable while the
+// NAS isn't there.
+func TestACachedTreeNeedsNoNAS(t *testing.T) {
+	folds(t)
+	nas, cache := t.TempDir(), t.TempDir()
+	in := contract.SharedInput{Archive: "tar", NAS: "in.tar", UnpackedBytes: 1 << 20}
+	packed(t, filepath.Join(nas, in.NAS), []string{"a.txt", "b.txt"})
+	b, err := os.ReadFile(filepath.Join(nas, in.NAS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.SHA256, in.SizeBytes = sha256Hex(b), int64(len(b))
+	l := contract.Launch{SharedInputs: map[string]contract.SharedInput{"x": in}}
+	s := NewStager(cache, nas, nil, nil)
+	if _, err := s.Stage(t.Context(), l, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(filepath.Join(cache, "names")) // as a release before this one left it
+	if err := os.Remove(filepath.Join(nas, in.NAS)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Stage(t.Context(), l, t.TempDir()); err != nil {
+		t.Errorf("a cached folder of an ordinary Mac job: %v", err)
+	}
+}

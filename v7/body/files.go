@@ -8,8 +8,12 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
+
+	"mycelium/v7/localfs"
 )
 
 // Meta is one directory entry as home, the machine whose files are shown, has it.
@@ -18,6 +22,25 @@ type Meta struct {
 	Size, Mtime, Ctime    int64
 	Ino                   uint64
 	Link                  string
+}
+
+// Look describes what is at p on this machine, nil when nothing is. An error
+// means that nobody can tell.
+func Look(p string) (*Meta, error) {
+	m, err := lstat(p)
+	if localfs.Gone(err) {
+		return nil, nil
+	}
+	return m, err
+}
+
+// Lstat is Look for where it makes no difference why nothing can be said.
+func Lstat(p string) *Meta {
+	m, err := Look(p)
+	if err != nil {
+		return nil
+	}
+	return m
 }
 
 const absent = "-"
@@ -32,6 +55,13 @@ func (m *Meta) Sig() string {
 		return fmt.Sprintf("d%o", m.Mode)
 	}
 	return fmt.Sprintf("%o.%d.%d.%d.%d", m.Mode, m.Size, m.Mtime, m.Ctime, m.Ino)
+}
+
+// SizeIn is the size of the file that sig was made of.
+func SizeIn(sig string) (n int64, ok bool) {
+	var mode uint32
+	_, err := fmt.Sscanf(sig, "%o.%d.", &mode, &n)
+	return n, err == nil
 }
 
 // identity is who a file in a view is, and the number shown for it. Who it is
@@ -60,6 +90,67 @@ type Listing struct {
 	Ents map[string]*Meta
 	// Closed are names that home has and keeps to itself.
 	Closed []string
+	// Fault is why home can't say what is in this folder.
+	Fault string
+}
+
+// failed notes what kept home from looking. It reports whether there was
+// anything.
+func (l *Listing) failed(err error) bool {
+	if no, ok := localfs.Answer(err); ok {
+		l.Err = int(no)
+	} else {
+		l.Fault = err.Error()
+	}
+	return err != nil
+}
+
+// Broken is why a program can't be told what this listing says, "" when it can.
+func (l *Listing) Broken() string {
+	if _, ok := localfs.Answer(syscall.Errno(l.Err)); l.Err != 0 && !ok {
+		return fmt.Sprintf("error %d", l.Err)
+	}
+	return l.Fault
+}
+
+// List describes a folder on this machine and everything in it that shows
+// picks. What this user may not look at is closed.
+func List(dir string, shows func(p string) bool) *Listing {
+	l := &Listing{Ents: map[string]*Meta{}}
+	es, err := os.ReadDir(dir)
+	if l.failed(err) {
+		return l
+	}
+	for _, e := range es {
+		p := filepath.Join(dir, e.Name())
+		if !shows(p) {
+			continue
+		}
+		m, err := Look(p)
+		if _, ok := localfs.Answer(err); !ok {
+			return &Listing{Fault: err.Error()}
+		} else if err != nil {
+			l.Closed = append(l.Closed, e.Name())
+		} else if m != nil {
+			l.Ents[e.Name()] = m
+		}
+	}
+	return l
+}
+
+// Names is List without a look at each: all of them are closed.
+func Names(dir string, shows func(p string) bool) *Listing {
+	l := &Listing{Ents: map[string]*Meta{}}
+	es, err := os.ReadDir(dir)
+	if l.failed(err) {
+		return l
+	}
+	for _, e := range es {
+		if shows(filepath.Join(dir, e.Name())) {
+			l.Closed = append(l.Closed, e.Name())
+		}
+	}
+	return l
 }
 
 // Blob is part of a file's contents, with what home says the whole file is.
