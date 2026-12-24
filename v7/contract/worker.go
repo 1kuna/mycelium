@@ -257,7 +257,7 @@ const CauseGuestUnsuited = "guest_unsuited"
 
 // GuestVersion goes up whenever guests can do more, so that programs they
 // could not run before are tried again.
-const GuestVersion = 2
+const GuestVersion = 3
 
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.

@@ -402,10 +402,13 @@ func nameServers() string {
 	return p
 }
 
-// hidden reports whether no job sees p on this machine either, or sees only
-// Go's counts of its own use there, which it does as well without.
+// hidden reports whether no job sees p on this machine either, or does as well
+// without: Go's counts of its own use, and systemd's list of users that
+// running services made up for themselves, which libc asks about every user it
+// doesn't know.
 func (d *donor) hidden(p string) bool {
-	return strings.Contains(p+"/", "/go/telemetry/") || slices.ContainsFunc(d.Hidden, func(h string) bool { return body.Under(p, h) })
+	return strings.Contains(p+"/", "/go/telemetry/") || body.Under(p, "/run/systemd/userdb") ||
+		slices.ContainsFunc(d.Hidden, func(h string) bool { return body.Under(p, h) })
 }
 
 // shut reports whether only the names in a folder are told.

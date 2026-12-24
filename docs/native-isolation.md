@@ -139,10 +139,12 @@ A Mac runs Linux jobs in a small guest, and so does any machine that
 [moves jobs](operations.md#move-jobs-while-they-run). The isolation mode stays as
 the job set it. What the job needs beyond its guest is noticed, and the job
 starts over on a real machine ([how](operations.md#run-linux-jobs-on-macs)).
-Four things can't be noticed, so a result could differ:
+These things aren't noticed, so a result could differ:
 
 - Facts that differ between any two machines. Example: a job prints the memory
   size, the kernel version, a network card's name or a reading below `/sys`.
+- A user that a system service made up for itself while it runs (systemd's
+  `DynamicUser`). Example: `id earlyoom` says there is no such user.
 - One process looked up by its number. Example: `cat /proc/1234/status` for
   another program's number says there is no such file. Listing all programs, or
   signalling one, is noticed.
