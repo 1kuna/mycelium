@@ -14,7 +14,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // rig is one queue under test, over either engine. Tests drive it through
@@ -44,7 +44,7 @@ func newRig(t *testing.T, e *env, returned bool) *rig {
 	t.Helper()
 	e.cfg.Learn = learn.Build
 	if e.cfg.Planner == e.planner { // the stand-in only suits tests of one queue
-		e.cfg.Planner = plan.New()
+		e.cfg.Planner = pour.New()
 	}
 	r := &rig{env: e, returned: returned}
 	if returned {

@@ -15,7 +15,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 const classMachinePolicy = `version: 1
@@ -358,7 +358,7 @@ func TestReturnedProductionParity(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	open, generation := returnedMemberFixture(t, e.cfg)
 	m, closeMember := open()
 	worker := workerRound(1)

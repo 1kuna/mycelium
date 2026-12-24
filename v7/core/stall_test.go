@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // A stall is silence well past any finished run of the same work. It is
@@ -14,7 +14,7 @@ import (
 func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	ctx := t.Context()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	open, generation := returnedMemberFixture(t, e.cfg)
 	q, _ := open()
 	report := workerRound(1)

@@ -16,7 +16,7 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/internal/testhost"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	run "mycelium/v7/runtime"
 )
 
@@ -171,7 +171,7 @@ exec %[4]q "$@"
 				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 			})
 			q, err := core.Open(core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 				Variants: env.Variants, Register: env.Register,
 				LegacyFingerprint: func(contract.Spec) string { return "" },
 			})

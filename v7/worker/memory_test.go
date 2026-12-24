@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 const memoryGiB = 1 << 30
@@ -43,13 +43,13 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 		if p.ReserveBytes != reserve || p.Ceiling() != capacity-reserve {
 			t.Fatalf("load changed the RAM reserve or ceiling: %+v", p)
 		}
-		m := contract.MachineView{ID: "node", Lending: true, Fresh: true, Sample: s, Inventory: contract.Inventory{
+		m := contract.MachineView{ID: "node", Session: "s", Lending: true, Fresh: true, Sample: s, Inventory: contract.Inventory{
 			LogicalCPUs: 8, RAMBytes: capacity, Kind: contract.MachineKind{Platforms: []string{"cpu"}, MemoryLayout: "unified"}},
 			Running: []contract.RunningAttempt{{Ref: ref1, Cores: 2, Expected: map[string]uint64{"ram": expected}}}}
 		for _, n := range []uint64{room, room + 1} {
 			other := contract.JobView{ID: "other", Ready: true, State: contract.StateQueued, Class: "experiment",
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: n}}}
-			result := plan.New().Plan(contract.Snapshot{Now: h.clock.Now(), Machines: []contract.MachineView{m}, Jobs: []contract.JobView{other}})
+			result := pour.New().Plan(contract.Snapshot{Now: h.clock.Now(), Machines: []contract.MachineView{m}, Jobs: []contract.JobView{other}})
 			if len(result.Stops) > 0 || (len(result.Starts) > 0) != (n == room) {
 				t.Fatalf("at %d bytes of room, n=%d starts=%v stops=%v", room, n, result.Starts, result.Stops)
 			}
