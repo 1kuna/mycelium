@@ -28,6 +28,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -353,7 +354,8 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03).
+// refuses a non-empty root without it (MY-03). The marker is synced before it
+// gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
 	if data, err := os.ReadFile(marker); err == nil {
@@ -368,6 +370,9 @@ func claimStateRoot(dir, dbName string) error {
 	}
 	for _, e := range entries {
 		name := e.Name()
+		if strings.HasPrefix(name, ".myce-format.tmp-") {
+			continue // a power cut came before the marker was in place
+		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
 		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
@@ -378,7 +383,7 @@ func claimStateRoot(dir, dbName string) error {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: message}
 		}
 	}
-	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
+	return localfs.WriteDurable(marker, []byte(contract.StateFormat))
 }
 
 func (q *Queue) load(tx *store.Tx) error {
