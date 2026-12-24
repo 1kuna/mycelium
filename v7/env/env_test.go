@@ -943,6 +943,7 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 func TestPassCountsForEveryProjectsImage(t *testing.T) {
 	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	c, runner, _ := newCache(t)
+	c.project = newCacheAt(ProjectWheelCache(c.root), nil, c.run, c.clock)
 	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
 	qualify := func(project string, change func(*contract.EnvRequest)) (string, int) {
 		t.Helper()
