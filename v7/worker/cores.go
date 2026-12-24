@@ -1,0 +1,89 @@
+package worker
+
+import (
+	"time"
+
+	"mycelium/v7/contract"
+)
+
+// coreUse is the cores an attempt used, and those it would have used had it
+// never waited for one.
+type coreUse struct{ cores, wants float64 }
+
+// coreMark is what an attempt had used, and waited for a processor, by at.
+type coreMark struct {
+	at     time.Time
+	cpu    float64
+	waited time.Duration
+}
+
+// own is how long it did not wait between m and n.
+func (m coreMark) own(n coreMark) time.Duration {
+	return n.at.Sub(m.at) - max(0, n.waited-m.waited)
+}
+
+func (m coreMark) until(n coreMark) coreUse {
+	cpu := max(0, n.cpu-m.cpu)
+	return coreUse{cpu / n.at.Sub(m.at).Seconds(), cpu / m.own(n).Seconds()}
+}
+
+// coreLog tells the cores an attempt uses now from a pause. Its marks end the
+// last few stretches of an idle check-in period, as many as the queue waits
+// before it takes a machine for silent.
+type coreLog struct {
+	since       coreMark // where its average starts
+	marks       []coreMark
+	past        int     // stretches between since and the marks
+	least, most float64 // cores used in any of those
+}
+
+// now is the average of an attempt that began at start, until all its last
+// stretches lie above that, or below: one that reads a file for a few seconds
+// is as wide as it was, and one that has moved on to narrower work is not.
+// Once they lie beyond everything before them the average starts again there,
+// so a pause does not bring back how narrow it was while it set up. It is nil
+// until the attempt has run for a second.
+func (l *coreLog) now(start, at time.Time, r contract.AttemptReading) *coreUse {
+	if l.since.at.IsZero() {
+		l.since.at = start
+	}
+	here := coreMark{at, r.CPUSeconds, r.Waited}
+	if len(l.marks) == 0 {
+		l.marks = append(l.marks, here)
+	}
+	// A shorter time of its own says nothing of what it wants.
+	ended := at.Sub(l.marks[len(l.marks)-1].at) >= contract.IdlePeriod && l.marks[len(l.marks)-1].own(here) >= time.Second
+	if ended {
+		l.marks = append(l.marks, here)
+	}
+	if len(l.marks) > contract.SilentPeriods+1 {
+		n := l.marks[0].until(l.marks[1]).cores
+		if l.past == 0 {
+			l.least, l.most = n, n
+		}
+		l.past, l.least, l.most = l.past+1, min(l.least, n), max(l.most, n)
+		l.marks = l.marks[1:]
+	}
+	var least, most coreUse
+	settled := len(l.marks) > contract.SilentPeriods
+	if settled {
+		least = l.marks[0].until(l.marks[1])
+		most = least
+		for i, m := range l.marks[2:] {
+			n := l.marks[i+1].until(m)
+			least = coreUse{min(least.cores, n.cores), min(least.wants, n.wants)}
+			most = coreUse{max(most.cores, n.cores), max(most.wants, n.wants)}
+		}
+		if ended && l.past >= contract.SilentPeriods && (least.cores > l.most || most.cores < l.least) {
+			l.since, l.past = l.marks[0], 0
+		}
+	}
+	if l.since.own(here) < time.Second {
+		return nil
+	}
+	use := l.since.until(here)
+	if settled {
+		use = coreUse{min(max(use.cores, least.cores), most.cores), min(max(use.wants, least.wants), most.wants)}
+	}
+	return &use
+}

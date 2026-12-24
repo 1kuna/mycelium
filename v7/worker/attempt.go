@@ -84,8 +84,7 @@ type attempt struct {
 	waitedBefore    time.Duration // for a processor, under earlier workers
 	waitedKept      time.Duration // and in all, as the next one will find it
 	cores           float64
-	did, ran        float64       // processor seconds, and seconds it did not wait for one: each reading's count half as much at the next
-	waited          time.Duration // for a processor, up to cpuAt
+	coreLog         coreLog
 	coresAt, cpuAt  time.Time
 	cpu             float64
 	reading         contract.AttemptReading
