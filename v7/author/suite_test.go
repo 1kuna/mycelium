@@ -156,12 +156,24 @@ func TestSuiteTools(t *testing.T) {
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
 	}
+	// go.mod decides, even where this machine has an older Go. With no way to
+	// supply it, nothing is sent.
+	mod, _ := checkout(t, map[string]string{"go.mod": "module x\n\ngo 1.26.7\n", "tools.sh": "go test ./...\n"})
+	if s := suiteFor(mod, "bash", "tools.sh"); !slices.Equal(s.supplied, []string{"go >=1.26.7,<1.27.0 (go.mod)"}) {
+		t.Fatalf("go.mod: %+v", s.supplied)
+	}
 	// A tool that can't be locked doesn't stop the command.
 	if err := errors.Join(os.Rename(filepath.Join(bin, "pixi"), filepath.Join(bin, "pixi-ok")), os.WriteFile(filepath.Join(bin, "pixi"), []byte("#!/bin/sh\necho no solution\nexit 1\n"), 0755)); err != nil {
 		t.Fatal(err)
 	}
 	if s = suiteFor(dir, "npm", "test"); s.environment.LockFile != "" || !strings.HasPrefix(s.note, "npm can't be supplied") || !strings.Contains(s.note, "no solution") {
 		t.Fatalf("unsolvable: %+v", s)
+	}
+	writeFiles(t, mod, map[string]string{"go.mod": "module x\n\ngo 1.99.0\n"})
+	if tree, _, err := worktree(ctx, mod, source{}, false); err != nil {
+		t.Fatal(err)
+	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
+		t.Fatalf("impossible version: %v", err)
 	}
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
 		t.Fatal(err)

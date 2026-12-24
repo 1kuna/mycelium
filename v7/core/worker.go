@@ -867,7 +867,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.WorkerStopAt = w.now
 			if r.Phase == contract.PhaseSaving && r.StopKind != contract.StopMemory {
 				wa.WorkerStopGrace = q.window(wa.Machine)
-				if j := w.jobOr(a.Ref.Job); j != nil {
+				if wa.CanMove == contract.MoveProgram {
+					wa.WorkerStopGrace += q.freezing(wa)
+				} else if j := w.jobOr(a.Ref.Job); j != nil {
 					if c := j.SaveFor(a.VariantKey); c != nil && c.SaveSeconds > 0 {
 						wa.WorkerStopGrace += time.Duration(c.SaveSeconds * float64(time.Second))
 					}

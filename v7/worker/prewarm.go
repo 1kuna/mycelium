@@ -485,7 +485,9 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 
 // shortOfRAM has p's build wait for more room than it ran short with.
 func shortOfRAM(report *contract.EnvironmentPreparation, p *preparation, room uint64) {
-	report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &contract.BuildRAMWait{At: p.ramAt, Room: room, Once: p.lastShort.Once, Held: p.lastShort.Held}, room
+	wait := p.lastShort
+	wait.At, wait.Room, wait.Most = p.ramAt, room, max(wait.Most, p.usedRAM)
+	report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &wait, room
 }
 
 // shareBuild gives the step under way its build's present share where the
@@ -554,11 +556,15 @@ func (w *worker) checkPreparations(s contract.Sample) {
 			// Another program can come or go just then. So it takes two tries in
 			// a row in which the build held the same part of its room, however
 			// well its footprint reads.
-			had, last, room := min(p.admittedRAM, w.preparationRAM(s)), p.lastShort, report.ShortRAM
-			if a, b := float64(p.usedRAM)*float64(last.Once), float64(last.Held)*float64(had); min(a, b) > 0.9*max(a, b) {
+			had, last, room := p.admittedRAM, p.lastShort, report.ShortRAM
+			if left := w.preparationRAM(s); left < had/10*9 { // readings wander less than that
+				had = left
+			}
+			held := min(p.usedRAM, had)
+			if a, b := float64(held)*float64(last.Once), float64(last.Held)*float64(had); min(a, b) > 0.9*max(a, b) {
 				room = max(room, min(had, last.Once))
 			}
-			p.lastShort.Once, p.lastShort.Held = had, p.usedRAM
+			p.lastShort.Once, p.lastShort.Held = had, held
 			shortOfRAM(&report, p, room)
 			w.prepReports[p.key] = report
 		}

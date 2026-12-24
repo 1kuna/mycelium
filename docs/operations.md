@@ -814,14 +814,18 @@ environment is built while other jobs keep the machine busy, and `myce status`
 says whether it is being built, is next, or what it waits for.
 
 When builds together run short of RAM, the least urgent and newest stop first
-and the most urgent goes on. A stopped build's next try asks for twice the RAM
-it had, or all that can come free there. It claims that RAM as a job of its rank
-does, so nothing less urgent takes it.
+and the most urgent goes on. A stopped build tries again with the RAM that is
+free now, on any machine that has more than the build was seen to need. It
+claims that RAM as a job of its rank does, so nothing less urgent takes it.
 
 A build that runs short twice with no other build beside it, and no job there
-starting or ending meanwhile, needs more than the machine can give. Both tries
-must have held the same part of the RAM they had, because another program that
-takes RAM can stop a build too. The build is then given up on that machine: it keeps no RAM there, and its job goes to another machine.
+starting or ending meanwhile, needs more than it had. Both tries must have held
+the same part of that RAM, because another program that takes RAM can stop a
+build too. It then waits for jobs there to end, unless another machine can build
+it now. That wait lasts as long as those jobs do, and jobs that would still run
+when its RAM is due can't start in it. If not even the end of every job there
+would give it more, the build is given up on that machine: it keeps no RAM
+there, and its job goes to another machine.
 `myce status` then names the machine and the RAM the build ran short with. If no
 machine can build it, the job waits with the reason `memory_headroom`. The build
 is tried again once the machine can give it more: end a service or another
@@ -2237,7 +2241,11 @@ environment build offer. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
 
-The queue prefers ordinary hosts that can start the work. On shared hosts
+A shared host is the last choice, because jobs there slow down whoever works on
+it. A job goes there only when no other host can start it about as soon: within
+a few seconds, or a tenth of the job's own run if that is longer, counted from
+when it was queued. Production and interactive work still go where they are done
+first, and work that fits nowhere else runs there as before. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
 installers, extension setup and checks, sidecars and the main command. Build
 volume helpers, macOS cache and job permission tools, and Linux overlay

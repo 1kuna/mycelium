@@ -52,7 +52,12 @@ new `--key`.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
   script you run, supplies its tools. Without one, Mycelium supplies the tools
   the command names, itself or in the shell scripts it runs, such as ffmpeg,
-  Node, Go or uv, at the versions this machine uses. It doesn't search the rest
+  Node, Go or uv. The project's own file sets the version: `go.mod` or
+  `go.work`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`,
+  `rust-toolchain.toml`, or the range in `package.json`, `pyproject.toml` or
+  `Cargo.toml`. A pinned version can come as a later release of the same
+  series. Otherwise it's the version this machine uses. If no machine can have
+  the version, nothing is sent. Swift is the machine's own. It doesn't search the rest
   of the source, so a tool that only a test starts must be declared. A failed
   run names a missing tool and prints the command that declares it. `uv.lock`
   projects run through `uv run` with their development groups.

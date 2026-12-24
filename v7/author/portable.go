@@ -930,7 +930,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
 		dir, file := path.Split(h.Name)
-		if lock, ok := s.Environment.Files[file]; ok && dir == lockDir(s.Environment) && d.suite.supplied == nil {
+		if lock, ok := s.Environment.Files[file]; ok && dir == lockDir(s.Environment) && d.suite.generated[file] == nil {
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
@@ -1000,7 +1000,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		slices.Sort(d.Observed.Files)
 		d.Observed.Files = slices.Compact(d.Observed.Files)
 	}
-	if d.suite.supplied == nil && len(d.Observed.Locks) != len(s.Environment.Files) {
+	if len(d.Observed.Locks)+len(d.suite.generated) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
