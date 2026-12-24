@@ -337,6 +337,9 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	if l.Root == "" {
 		stayOn(ctx, stderr)
+		if role == "worker" {
+			adviseOOMD(ctx, stderr)
+		}
 	}
 	_, err = fmt.Fprint(stdout, s.Describe())
 	return err

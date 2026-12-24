@@ -111,7 +111,8 @@ and prints the installation plan. The worker measures its hardware, chassis and
 mounted NAS by itself. Afterwards,
 `myce status` lists anything wrong with this machine's services as `health:`
 lines. On Linux, install keeps the services running when that user is logged
-out. Where that needs an administrator, it prints the command.
+out. Where that needs an administrator, it prints the command. It does the same
+if [systemd-oomd could kill jobs](#keep-systemd-oomd-off-the-workers-jobs).
 
 Install takes only what it can't measure:
 
@@ -830,6 +831,26 @@ ten minutes and 300 production SQLite syncs, with every sync at or below
 time 20 synced 4 KiB writes on the queue's volume
 (`dd if=/dev/zero of=FILE bs=4k count=20 oflag=dsync`). Healthy is
 milliseconds in total.
+
+### Keep systemd-oomd off the worker's jobs
+
+Some Linux distributions let `systemd-oomd` watch every user's services. When
+their memory is under pressure for some seconds, it kills whichever group of
+processes reclaims most. That can be a production job, or an Intel GPU job in
+the middle of its work, although another job caused the shortage. The worker
+already makes room by stopping the jobs that outgrew their size.
+
+Installing or attaching a Linux worker prints the command that turns it off,
+and `myce health` shows it under each machine whose worker found it on:
+
+```sh
+sudo systemctl set-property user@UID.service ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto
+```
+
+It takes effect at once, survives a reboot and restarts nothing. The other
+services of that user lose the protection too. To go back, set
+`ManagedOOMMemoryPressure=kill` the same way. The worker looks once as it
+starts, so the line stays until its next start.
 
 ### Qualify a fleet storage layout
 

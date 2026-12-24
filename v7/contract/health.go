@@ -402,6 +402,7 @@ type MachineHealth struct {
 	Down     bool              `json:"down,omitempty"` // it should be working and has stopped checking in
 	LastSeen time.Time         `json:"last_seen,omitzero"`
 	Leftover *BuildCleanupHold `json:"leftover,omitempty"` // a stopped setup it is still clearing
+	OOMD     string            `json:"oomd,omitempty"`     // see Inventory
 }
 
 // IdleReason is how long a CPU pool with a whole core free, or an unused
