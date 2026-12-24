@@ -453,7 +453,6 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		Unsized:           m.unsized,
-		DiskLeaving:       q.diskLeaving(m),
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
 		Preparing:         m.rec.Receipts(m.environments, m.offered),
@@ -461,6 +460,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		BuildCleanup:      m.buildCleanupHold(),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
+	v.DiskLeaving, v.FilesStay = q.diskLeaving(m)
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
 		v.Ready, v.Cached = nil, nil

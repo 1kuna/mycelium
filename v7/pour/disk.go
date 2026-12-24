@@ -213,6 +213,19 @@ func (d disk) later(r *route, now bool) bool {
 	return true
 }
 
+// waits says how r's job gets the disk it lacks here.
+func (d disk) waits(r *route) string {
+	evicts := d
+	evicts.freed = 0
+	switch {
+	case evicts.later(r, false):
+		return "needs more disk: the sweep evicts cache nobody is using"
+	case d.later(r, false):
+		return "needs more disk: work that ended there still has to deliver its results and delete its files"
+	}
+	return d.short(r.writes)
+}
+
 // diskShort says why r's machine can't have the disk r needs, whatever its
 // worker evicts, or "". Only work there that leaves gives it back.
 func (r *route) diskShort() string {
