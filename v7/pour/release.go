@@ -15,7 +15,7 @@ import (
 // if their gateway keeps them. The result has to come sooner by more than
 // loading them again takes, so none leaves for room that opens soon anyway.
 func (planner) IdleRelease(s contract.Snapshot, idle []contract.IdleEngine, current func() bool) contract.IdleRelease {
-	base := newPass(&s)
+	base := withoutTrials(&s)
 	idle = slices.DeleteFunc(slices.Clone(idle), func(e contract.IdleEngine) bool { return base.engine(e.AttemptRef) == nil || e.ReloadMS <= 0 })
 	slices.SortFunc(idle, func(a, b contract.IdleEngine) int {
 		return cmp.Or(cmp.Compare(a.ReloadMS, b.ReloadMS), strings.Compare(a.Job, b.Job))
@@ -30,7 +30,7 @@ func (planner) IdleRelease(s contract.Snapshot, idle []contract.IdleEngine, curr
 		if len(set) == 0 || !current() {
 			break
 		}
-		all := without(&s, set)
+		all := pourWithout(&s, set)
 		for _, j := range base.waiting {
 			if j.start != nil || j.v.Spare || all.jobs[j.v.ID].start == nil {
 				continue
@@ -42,7 +42,7 @@ func (planner) IdleRelease(s contract.Snapshot, idle []contract.IdleEngine, curr
 					return contract.IdleRelease{}
 				}
 				fewer := slices.Delete(slices.Clone(out), i, i+1)
-				if h := without(&s, fewer).jobs[j.v.ID].start; h != nil {
+				if h := pourWithout(&s, fewer).jobs[j.v.ID].start; h != nil {
 					out, start = fewer, h
 				}
 			}
@@ -86,11 +86,18 @@ func (p *pass) engine(ref contract.AttemptRef) *hold {
 	return nil
 }
 
-// without plans s as it would be read if the engines out had left.
-func without(s *contract.Snapshot, out []contract.IdleEngine) *pass {
-	gone := func(ref contract.AttemptRef) bool {
+// pourWithout places the work of s as if the engines out had left.
+func pourWithout(s *contract.Snapshot, out []contract.IdleEngine) *pass {
+	left := without(s, func(ref contract.AttemptRef) bool {
 		return slices.ContainsFunc(out, func(e contract.IdleEngine) bool { return e.AttemptRef == ref })
-	}
+	})
+	p := withoutTrials(&left)
+	p.pour()
+	return p
+}
+
+// without is s as it would be read if the attempts gone names had left.
+func without(s *contract.Snapshot, gone func(contract.AttemptRef) bool) contract.Snapshot {
 	left := *s
 	left.Machines, left.Jobs = slices.Clone(s.Machines), slices.Clone(s.Jobs)
 	for i := range left.Jobs {
@@ -123,7 +130,5 @@ func without(s *contract.Snapshot, out []contract.IdleEngine) *pass {
 		m.Running = slices.DeleteFunc(slices.Clone(m.Running), func(a contract.RunningAttempt) bool { return gone(a.Ref) })
 		m.Sample.Attempts = slices.DeleteFunc(slices.Clone(m.Sample.Attempts), func(rd contract.AttemptReading) bool { return gone(rd.Ref) })
 	}
-	p := newPass(&left)
-	p.pour()
-	return p
+	return left
 }

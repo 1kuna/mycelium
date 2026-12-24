@@ -30,27 +30,34 @@ type recheck struct {
 // follow the last on idle room without waiting for a later job of the kind.
 // The caller holds q.mu.
 func (q *Queue) rechecksDue() []contract.Recheck {
+	if len(q.rebuildFor()) == 0 {
+		q.unfinished = nil
+		return nil
+	}
 	var out []contract.Recheck
 	known := map[string]*recheck{}
 	for _, t := range q.trials {
-		if !t.NeedsNoise || q.jobs[t.Source] != nil || slices.ContainsFunc(q.trials, func(o store.Trial) bool { return o.Check == t.Job }) {
+		if !t.NeedsNoise || q.jobs[t.Source] != nil || slices.Contains(q.hopeless, t.Job) || slices.ContainsFunc(q.trials, func(o store.Trial) bool { return o.Check == t.Job }) {
 			continue
 		}
 		r := q.unfinished[t.Source]
 		if r == nil {
 			src := q.storedJob(t.Source)
 			if src == nil {
+				q.hopeless = append(q.hopeless, t.Job)
 				continue
 			}
 			j := &store.Job{ID: src.ID, State: contract.StateQueued, Spec: trialSpec(src, contract.Variant{}), Trial: &store.Trial{Work: t.Work, Program: t.Program}}
 			v, err := q.compileVariants(j.Spec, q.extensionFor(j.Spec))
-			if err != nil {
-				continue // it can no longer run anywhere
+			if err != nil { // it can no longer run anywhere
+				q.hopeless = append(q.hopeless, t.Job)
+				continue
 			}
 			r = &recheck{job: j, source: src, variants: v}
 		}
 		if q.expired(r.source) || q.private(r.source) {
-			continue // the next job of the kind starts the check over
+			q.hopeless = append(q.hopeless, t.Job)
+			continue
 		}
 		known[t.Source] = r
 		v := q.jobView(r.job, nil)
@@ -88,7 +95,10 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 			return // one at a time
 		}
 		if other.Report == nil || other.Report.Version != q.machineForms(st.Machine) {
-			// This machine has another translation now, so the check starts over.
+			if q.goesOn(other) {
+				return // a machine that still has that translation goes on with it
+			}
+			// None has it any more, so the check starts over.
 			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
 			continue
 		}
@@ -206,6 +216,21 @@ func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contra
 		return // it waits for room, or the machine can't build now
 	}
 	w.formVerdict(f.Job, machine, f.Work, f.Variant, v)
+}
+
+// goesOn says whether a machine that t's form is for still has the translation
+// t ran under, so that a noise run there would say something about it.
+func (q *Queue) goesOn(t store.Trial) bool {
+	on := strings.SplitN(t.Variant, "/", 4)
+	if t.Report == nil || len(on) < 4 {
+		return false
+	}
+	for id, m := range q.machines {
+		if _, ok := m.rec.Inventory.Lane(contract.ExecutionTarget{OS: on[0], Arch: on[1], Platform: on[2]}); ok && q.machineForms(id) == t.Report.Version {
+			return true
+		}
+	}
+	return false
 }
 
 // machineForms is the version of the translation a machine runs.
@@ -505,6 +530,19 @@ func (q *Queue) startJudging(ctx context.Context) {
 
 func (q *Queue) judgeTrials(ctx context.Context) error {
 	q.mu.Lock()
+	if len(q.hopeless) > 0 { // the next job of the kind starts the check over
+		err := q.tx(func(w *txn) error {
+			w.setTrials(func(t store.Trial) (store.Trial, bool) {
+				return t, !t.NeedsNoise || !slices.Contains(q.hopeless, t.Job)
+			})
+			return nil
+		})
+		if err != nil {
+			q.mu.Unlock()
+			return err
+		}
+		q.hopeless = nil
+	}
 	pending := slices.Clone(q.trials)
 	live := map[string]bool{}
 	for _, t := range pending {

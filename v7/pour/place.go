@@ -274,7 +274,7 @@ func (h *hold) owes(j *job) bool {
 // send it back again it would never finish, and all of its time is lost.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
-	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
+	case urgent(j) || j.lent(h):
 		return true
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
@@ -283,6 +283,9 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 }
 
 func (p *pass) limit(v *contract.JobView) string {
+	if v.Trial {
+		return ""
+	}
 	if n, ok := p.s.Policy.Limits[v.Project]; ok && p.running[v.Project] >= n {
 		return fmt.Sprintf("%d running", n)
 	}
@@ -589,7 +592,7 @@ type leave struct {
 	h    *hold
 	cost time.Duration
 	to   choice // where it carries on; empty when it goes back to the queue
-	free bool   // trials and starts of this pass lose nothing
+	free bool   // a start of this pass loses nothing
 }
 
 // clear makes room for j by moving, or putting back, the work that costs
@@ -763,10 +766,6 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	if h.leaves || h.stuck {
 		return l, false
 	}
-	if h.a != nil && h.a.Trial { // even of a job that has since finished
-		l.free = true
-		return l, true
-	}
 	if h.j == nil || h.j == j {
 		return l, false
 	}
@@ -908,14 +907,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 			continue
 		}
 		stopped = true
-		cause := contract.StopYield
-		switch {
-		case h.tier > j.tier && urgent(j):
-			cause = contract.StopPreempt
-		case h.tier > j.tier || h.back:
-			cause = contract.StopRank
-		}
-		p.stop(h, cause, j, l.to)
+		p.stop(h, causeFor(h, j), j, l.to)
 		at = later(at, h.end)
 	}
 	if !stopped {
@@ -934,6 +926,17 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 	j.aim = aim{r, devs, at}
 	p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &at, "")
 	return true
+}
+
+// causeFor says why h stops for j.
+func causeFor(h *hold, j *job) contract.StopCause {
+	switch {
+	case h.tier > j.tier && urgent(j):
+		return contract.StopPreempt
+	case h.tier > j.tier || h.back:
+		return contract.StopRank
+	}
+	return contract.StopYield
 }
 
 func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
@@ -1104,7 +1107,7 @@ func (p *pass) move() {
 			continue // it would not hear of it
 		}
 		for _, h := range slices.Clone(m.holds) {
-			if h.a == nil || h.j == nil || h.r == nil || h.r.never != "" && !h.r.known || h.leaves || h.stuck || h.end.IsZero() || h.a.Launching || h.a.Trial ||
+			if h.a == nil || h.j == nil || h.r == nil || h.r.never != "" && !h.r.known || h.leaves || h.stuck || h.end.IsZero() || h.a.Launching ||
 				h.a.Class == "production" || h.a.Class == "interactive" || !(h.a.Resumable || h.a.CanMove != "" || h.j.v.Preemptible) {
 				continue
 			}
@@ -1259,7 +1262,7 @@ func (p *pass) try() {
 	var order []*job
 	for i := range p.s.Jobs {
 		j := p.jobs[p.s.Jobs[i].ID]
-		if a := j.v.Running; a != nil && a.Trial || serves(j.v) {
+		if j.v.Trial || serves(j.v) {
 			continue // a check of work that never ends would never end either
 		}
 		again[kind(j)]++

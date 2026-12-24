@@ -511,6 +511,227 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 	}
 }
 
+// unsettled is a rig whose first check needs noise runs and whose jobs are done.
+func unsettled(t *testing.T) (*formRig, *station) {
+	t.Helper()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	f.job(t)
+	f.job(t)
+	for range 8 {
+		if f.live[mac] == nil {
+			f.round(t)
+		}
+	}
+	zero := 0
+	f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51012, 0.7323]}`)})
+	for f.live[f.home] != nil {
+		f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
+		f.round(t)
+	}
+	must(t, f.q.judgeTrials(t.Context()))
+	if len(f.q.trials) == 0 || !f.q.trials[0].NeedsNoise {
+		t.Fatalf("setup: %+v", f.q.trials)
+	}
+	return f, mac
+}
+
+// noisy is that rig with a noise run under way.
+func noisy(t *testing.T) (*formRig, *station) {
+	t.Helper()
+	f, mac := unsettled(t)
+	for range 8 {
+		if f.live[mac] == nil {
+			f.round(t)
+		}
+	}
+	if d := f.live[mac]; d == nil || d.Launch.Trial != contract.TrialNoise {
+		t.Fatalf("setup: %+v", d)
+	}
+	return f, mac
+}
+
+// The queue's own runs take nothing from the project whose work they repeat:
+// neither its share nor one of the jobs it may run at once.
+func TestTrialsCountForNoProject(t *testing.T) {
+	t.Parallel()
+	f, mac := noisy(t)
+	f.q.policy.Limits = map[string]int{"p": 1}
+	usage := func() float64 {
+		f.q.mu.Lock()
+		defer f.q.mu.Unlock()
+		return f.q.snapshot().Usage["p"]
+	}
+	before := usage()
+	for range 60 {
+		f.clock.Advance(time.Minute)
+		f.home.report(t)
+		mac.report(t, running(f.live[mac].Ref))
+	}
+	if after := usage(); after > before {
+		t.Errorf("an hour of noise raised its project's use from %.0f to %.0f", before, after)
+	}
+	id := f.job(t)
+	for range 4 {
+		f.round(t)
+	}
+	if d := f.live[f.home]; d == nil || d.Ref.Job != id {
+		t.Errorf("a job waits beside an idle machine: %+v", f.q.plan.Reasons[id])
+	}
+
+	// Nor does the limit keep a check from starting while a job runs.
+	f, mac = unsettled(t)
+	f.q.policy.Limits = map[string]int{"p": 1}
+	own := spec("python", "other.py")
+	f.queue(t, own)
+	for range 8 {
+		f.round(t)
+	}
+	if f.live[f.home] == nil || f.live[mac] == nil {
+		t.Errorf("home runs %+v, the other machine %+v", f.live[f.home], f.live[mac])
+	}
+}
+
+// A check that waits for a noise run costs a pass nothing while no form may
+// run, and goes away once its files have.
+func TestPendingChecksCostNothing(t *testing.T) {
+	t.Parallel()
+	for _, off := range []bool{true, false} {
+		f, mac := unsettled(t)
+		if off {
+			f.cfg.RebuildFor = []string{}
+		}
+		compiled, forms := 0, f.cfg.Variants
+		f.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+			compiled++
+			return forms(s, x)
+		}
+		f.restart(t)
+		look := func() (due int) {
+			f.q.mu.Lock()
+			defer f.q.mu.Unlock()
+			compiled = 0
+			for range 10 {
+				due = len(f.q.snapshot().Rechecks)
+			}
+			return due
+		}
+		if off {
+			if due := look(); due != 0 || compiled != 0 {
+				t.Errorf("nothing may be rebuilt, and 10 passes compiled %d and offered %d", compiled, due)
+			}
+			continue
+		}
+		f.clock.Advance(DefaultFileRetention + time.Hour)
+		f.home.report(t)
+		mac.report(t)
+		if due := look(); due != 0 || compiled > 1 {
+			t.Errorf("its files are gone, and 10 passes compiled %d and offered %d", compiled, due)
+		}
+		if must(t, f.q.judgeTrials(t.Context())); len(f.q.trials) != 0 {
+			t.Errorf("still pending: %+v", f.q.trials)
+		}
+	}
+}
+
+// Only a machine with the translation that made a check goes on with it. Once
+// none has it, the check starts over.
+func TestACheckStaysWithItsTranslation(t *testing.T) {
+	t.Parallel()
+	for _, waiting := range []bool{false, true} { // whether jobs of the kind keep coming
+		f := newFormRig(t, 2)
+		f.replaceWorker(t, f.macs[1], "newer")
+		f.job(t)
+		f.job(t)
+		runs, zero := map[string]int{}, 0
+		settled := func() (versions []string) {
+			for _, o := range f.q.obs {
+				if o.Form != nil && (o.Form.Shown || o.Form.Refused != "") {
+					versions = append(versions, o.Form.Version)
+				}
+			}
+			return versions
+		}
+		for i := 0; i < 40 && len(settled()) < 2; i++ {
+			if waiting {
+				f.job(t)
+			}
+			f.round(t)
+			for _, s := range f.macs {
+				if d := f.live[s]; d != nil {
+					if d.Launch.Trial != "" {
+						runs[s.Machine+" "+d.Launch.Trial]++
+					}
+					f.end(t, s, contract.AttemptResult{Success: true, ExitCode: &zero, Form: &contract.FormReport{Version: f.q.machineForms(s.Machine), Checked: 3},
+						Outputs: f.blobs.keep(fmt.Sprintf(`{"p": [0.5101%d, 0.7323]}`, i%7))})
+				}
+			}
+			for f.live[f.home] != nil {
+				f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
+			}
+			must(t, f.q.judgeTrials(t.Context()))
+			// They take turns at being too busy.
+			f.q.machines["mac0"].rec.Off, f.q.machines["mac1"].rec.Off = "", ""
+			f.q.machines[fmt.Sprintf("mac%d", i%2)].rec.Off = "busy"
+		}
+		if got := settled(); len(got) == 0 || runs["mac0 "+contract.TrialCheck] > 1 || runs["mac1 "+contract.TrialCheck] > 1 {
+			t.Errorf("jobs keep coming=%t: runs %v, settled for %v, pending %+v", waiting, runs, got, f.q.trials)
+		}
+	}
+
+	f, mac := unsettled(t)
+	first := f.q.trials[0].Job
+	f.replaceWorker(t, mac, "newer")
+	for range 12 {
+		if d := f.live[mac]; d == nil {
+			f.round(t)
+		} else if d.Launch.Trial == contract.TrialCheck {
+			break
+		} else { // planned just before that
+			f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomePlanned, Cause: &contract.Cause{Code: "stopped"}})
+		}
+		f.clock.Advance(time.Hour) // such a run is tried again later
+		f.home.report(t)
+		if f.live[mac] == nil {
+			mac.report(t)
+		} else {
+			mac.report(t, running(f.live[mac].Ref))
+		}
+	}
+	if d := f.live[mac]; d == nil || d.Launch.Trial != contract.TrialCheck || slices.ContainsFunc(f.q.trials, func(p store.Trial) bool { return p.Job == first }) {
+		t.Errorf("no machine has its translation any more: %+v, pending %+v", d, f.q.trials)
+	}
+}
+
+// Turning a machine off lets jobs there finish, and stops a trial at once.
+func TestTurningAMachineOffStopsItsTrial(t *testing.T) {
+	t.Parallel()
+	for _, device := range []string{"", "mac0-0"} {
+		f, mac := noisy(t)
+		own := f.job(t)
+		for range 4 {
+			if f.live[f.home] == nil {
+				f.round(t)
+			}
+		}
+		if d := f.live[f.home]; d == nil || d.Ref.Job != own {
+			t.Fatalf("setup: %+v", d)
+		}
+		for _, h := range []contract.HostOff{{Machine: mac.Machine, Device: device, Off: true}, {Machine: f.home.Machine, Off: true}} {
+			if _, err := f.q.SetHostOff(t.Context(), h); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.plan(t)
+		if find(mac.report(t, running(f.live[mac].Ref)), contract.ActStop) == nil {
+			t.Errorf("device %q: the trial goes on", device)
+		}
+		if find(f.home.report(t, running(f.live[f.home].Ref)), contract.ActStop) != nil {
+			t.Errorf("device %q: the job was stopped", device)
+		}
+	}
+}
+
 // A check whose files expired before its next noise run ends without a word,
 // and the next job of the kind starts it over.
 func TestFormTrialStartsOverOnceItsFilesExpire(t *testing.T) {

@@ -249,8 +249,8 @@ func (p *pass) finish() contract.Plan {
 		p.out.Starts = append(p.out.Starts, p.startOf(h, h.r.why()))
 		p.out.Reasons[h.j.v.ID] = p.starting(h)
 	}
-	for i := range p.s.Jobs {
-		v := &p.s.Jobs[i]
+	for i := range p.all.Jobs {
+		v := &p.all.Jobs[i]
 		if _, ok := p.out.Reasons[v.ID]; ok || v.State.Terminal() {
 			continue
 		}
@@ -263,8 +263,8 @@ func (p *pass) finish() contract.Plan {
 			code, at := contract.ReasonStarting, p.now.Add(p.typical.beat)
 			if v.State == contract.StateStopping {
 				code = contract.ReasonReleasing
-				if on := p.jobs[v.ID].on; on != nil {
-					at = later(at, on.end)
+				if j := p.jobs[v.ID]; j != nil && j.on != nil {
+					at = later(at, j.on.end)
 				}
 			}
 			p.out.Reasons[v.ID] = p.reason(code, v.Running.Machine, &at, "")

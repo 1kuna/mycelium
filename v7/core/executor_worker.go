@@ -793,7 +793,7 @@ func (s *custodyStep) scan() error {
 	}
 	if slotOnly {
 		grouped := job.Parent != ""
-		if !a.Executable() || job.State.Terminal() || job.Attempt != a.Ref.Attempt || !grouped && s.req.custodyBase.limits[job.Spec.Project] == 0 {
+		if !a.Executable() || job.Trial != nil || job.State.Terminal() || job.Attempt != a.Ref.Attempt || !grouped && s.req.custodyBase.limits[job.Spec.Project] == 0 {
 			return nil
 		}
 		slot := &peerSlot{Job: job.ID, Project: job.Spec.Project, GrantedAt: a.GrantedAt, Order: a.GrantOrder, Unsent: a.Unsent}

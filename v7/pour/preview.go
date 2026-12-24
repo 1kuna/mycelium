@@ -16,8 +16,9 @@ type aim struct {
 // PreviewReplicas says what the last count jobs of s would meet if they were
 // submitted now, by the same pass that would place them.
 func (planner) PreviewReplicas(s contract.Snapshot, count int) []contract.ReplicaQuote {
-	p := newPass(&s)
+	p := withoutTrials(&s)
 	p.pour()
+	p.giveWay()
 	quotes := make([]contract.ReplicaQuote, count)
 	for i := range quotes {
 		j, q := p.jobs[s.Jobs[len(s.Jobs)-count+i].ID], &quotes[i]

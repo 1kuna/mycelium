@@ -94,6 +94,7 @@ type Queue struct {
 	privateJobs, privateBefore map[string]bool
 
 	unfinished  map[string]*recheck // finished job -> what its check still has to run
+	hopeless    []string            // checks that need a run nothing can make any more
 	learned     *learn.State        // observations folded when their records expired
 	estimator   contract.Estimator
 	estAt       int // len(obs) the estimator was built from

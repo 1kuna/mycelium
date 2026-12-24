@@ -28,9 +28,10 @@ func New() contract.Planner { return planner{} }
 func (planner) Rebuilds() {}
 
 func (planner) Plan(s contract.Snapshot) contract.Plan {
-	p := newPass(&s)
+	p := withoutTrials(&s)
 	p.pour()
 	p.move()
+	p.giveWay()
 	p.pause()
 	p.try()
 	return p.finish()
@@ -61,6 +62,7 @@ func (p *pass) pour() {
 
 type pass struct {
 	s        *contract.Snapshot
+	all      *contract.Snapshot // s before trials were taken out of it
 	now      time.Time
 	machines []*machine
 	byID     map[string]*machine
@@ -105,7 +107,7 @@ type typical struct {
 }
 
 func newPass(s *contract.Snapshot) *pass {
-	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
+	p := &pass{s: s, all: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
 		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
@@ -198,7 +200,12 @@ func compareDeadline(a, b *time.Time) int {
 	return 0
 }
 
+// count adds v to what its project and its fan-out run. A trial is the queue's
+// own work, so it counts for neither.
 func (p *pass) count(v *contract.JobView, n int) {
+	if v.Trial {
+		return
+	}
 	p.running[v.Project] += n
 	if v.Group != "" {
 		p.group[v.Group] += n
@@ -218,7 +225,7 @@ func (p *pass) learnTypical() {
 	}
 	for i := range p.s.Jobs {
 		v := &p.s.Jobs[i]
-		if v.Running != nil && v.Running.Trial {
+		if v.Trial {
 			continue
 		}
 		best, ram := contract.Unknown, int64(0)

@@ -268,12 +268,17 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Usage[p] = decay(u, now).Seconds
 	}
 	for _, t := range q.trials {
-		if !t.NeedsNoise {
-			if s.Checking == nil {
-				s.Checking = map[string]bool{}
+		key, only := string(t.Program)+"\x00"+t.Variant, ""
+		if t.NeedsNoise {
+			if _, under := s.Checking[key]; under || !q.goesOn(t) {
+				continue // the next run starts the check over
 			}
-			s.Checking[string(t.Program)+"\x00"+t.Variant] = true
+			only = t.Report.Version
 		}
+		if s.Checking == nil {
+			s.Checking = map[string]string{}
+		}
+		s.Checking[key] = only
 	}
 	fed := q.forProduction()
 	q.privateJobs, q.privateBefore = nil, q.privateJobs // keeps what the last pass used, and no more
@@ -294,7 +299,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		j := q.jobs[a.Ref.Job]
 		ra := q.attemptView(a)
 		if a.StartedAt != nil {
-			if j != nil && a.EndedAt == nil {
+			if j != nil && j.Trial == nil && a.EndedAt == nil {
 				through := now
 				if a.ExpiredAt != nil {
 					through = *a.ExpiredAt
@@ -504,7 +509,7 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
-	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
+	v := contract.JobView{ID: j.ID, Trial: j.Trial != nil, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses}
 	s := j.Spec
@@ -845,7 +850,8 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 						others--
 					}
 					e.FormLeft = max(0, e.FormLeft-others)
-					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
+					only, checking := s.Checking[string(use.program)+"\x00"+use.variant]
+					e.Checking = checking && (only == "" || only != formsOf(m.Inventory))
 					if e.FormLeft == 0 && !own {
 						closed[kind] = e
 					}

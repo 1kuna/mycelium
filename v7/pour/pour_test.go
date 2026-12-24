@@ -8,6 +8,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -427,11 +428,11 @@ func mustHold(t *testing.T, s contract.Snapshot, pl contract.Plan) {
 				t.Fatalf("production %v stopped for %s", x.Ref, x.Cause)
 			}
 			forProduction := x.For != "" && jobs[x.For].Class == "production"
-			if !a.Resumable && a.CanMove == "" && !j.Preemptible && !a.Trial && !forProduction {
+			if !a.Trial && !a.Resumable && a.CanMove == "" && !j.Preemptible && !forProduction {
 				t.Fatalf("%v cannot be restarted and was stopped for %s", x.Ref, x.Cause)
 			}
 		}
-		if f := jobs[x.For]; f != nil && contract.BuildTier(f.Spare, f.Class, f.Priority) > contract.BuildTier(j.Spare, a.Class, j.Priority) {
+		if f := jobs[x.For]; f != nil && !a.Trial && contract.BuildTier(f.Spare, f.Class, f.Priority) > contract.BuildTier(j.Spare, a.Class, j.Priority) {
 			t.Fatalf("%v stopped for lower-priority %s", x.Ref, x.For)
 		}
 	}
@@ -1106,6 +1107,169 @@ func TestARecheckChangesNothingElse(t *testing.T) {
 	}
 	if ran < 50 {
 		t.Fatalf("only %d noise runs", ran)
+	}
+}
+
+// runTrials adds to s a trial on every machine that has room for one, as its
+// worker would measure it.
+func runTrials(r *rand.Rand, s *contract.Snapshot) (n int) {
+	s.Jobs = slices.Clone(s.Jobs)
+	for i := range s.Machines {
+		m := &s.Machines[i]
+		ram, cores := uint64(1+r.IntN(20))*gb, 0.5+float64(r.IntN(8))
+		if free := m.Sample.Pools[0].FreeBytes; free < ram+3*gb || m.Sample.FreeCPUs <= cores {
+			continue
+		}
+		id := fmt.Sprintf("trial%d", i)
+		t := work(id, time.Hour, cores, ram/gb, m.Inventory.Kind.OS)
+		a := contract.RunningAttempt{Ref: contract.AttemptRef{Job: id, Attempt: 1}, Machine: m.ID, Cores: cores, Expected: map[string]uint64{"ram": ram},
+			StartedAt: s.Now.Add(-time.Duration(r.IntN(100)) * time.Minute), Trial: true, Class: "experiment", Guessed: r.IntN(3) == 0}
+		foot := map[string]uint64{"ram": ram}
+		m.Sample.Pools = slices.Clone(m.Sample.Pools)
+		for k := range m.Inventory.Devices {
+			d := &m.Inventory.Devices[k]
+			pl := slices.IndexFunc(m.Sample.Pools, func(pl contract.Pool) bool { return pl.Name == d.ID })
+			if d.Platform == "cpu" || pl < 0 || slices.ContainsFunc(m.Running, func(o contract.RunningAttempt) bool { return slices.Contains(o.Devices, d.ID) }) {
+				continue
+			}
+			a.Devices, a.Whole, foot[d.ID] = []string{d.ID}, r.IntN(2) == 0, 4*gb
+			a.Expected[d.ID] = 4 * gb
+			break
+		}
+		for k := range m.Sample.Pools {
+			m.Sample.Pools[k].FreeBytes -= foot[m.Sample.Pools[k].Name]
+		}
+		if room := m.Sample.Fill.Room; room != nil {
+			m.Sample.Fill.Room = map[string]uint64{"ram": room["ram"] - min(room["ram"], ram)}
+		}
+		m.Sample.FreeCPUs -= cores
+		m.Sample.Attempts = append(slices.Clone(m.Sample.Attempts), contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: cores, Clean: true})
+		m.Running = append(slices.Clone(m.Running), a)
+		t.v.Trial, t.v.State, t.v.Running = true, contract.StateRunning, &a
+		t.v.Project = fmt.Sprintf("p%d", r.IntN(3))
+		s.Jobs = append(s.Jobs, t.v)
+		n++
+	}
+	return n
+}
+
+// Every job gets the place it would get if no trial ran anywhere: at once
+// where there is room beside them, else as soon as those in the way have left.
+func TestRunningTrialsHoldNothingUp(t *testing.T) {
+	t.Parallel()
+	var starts, waits, ran atomic.Int64
+	seeds(t, 300, func(t *testing.T, seed uint64) {
+		r := rand.New(rand.NewPCG(seed, 11))
+		w := randomWorld(r)
+		limits := contract.Policy{}
+		if seed%3 == 0 {
+			limits.Limits = map[string]int{"p0": 1 + r.IntN(3)}
+		}
+		for step := range 12 {
+			w.submit(randomJob(r, fmt.Sprintf("j%02d", step)), randomJob(r, fmt.Sprintf("k%02d", step)))
+			s, with := w.snapshot(), w.snapshot()
+			s.Policy, with.Policy = limits, limits
+			ran.Add(int64(runTrials(r, &with)))
+			alone, pl := New().Plan(s), New().Plan(with)
+			mustHold(t, with, pl)
+			leaving := map[string]bool{}
+			var stops []contract.AttemptRef
+			for _, x := range pl.Stops {
+				if strings.HasPrefix(x.Ref.Job, "trial") {
+					m := with.Machines[0].ID
+					for _, v := range with.Jobs {
+						if v.ID == x.Ref.Job {
+							m = v.Running.Machine
+						}
+					}
+					leaving[m] = true
+				} else {
+					stops = append(stops, x.Ref)
+				}
+			}
+			var others []contract.AttemptRef
+			for _, x := range alone.Stops {
+				others = append(others, x.Ref)
+			}
+			if !slices.Equal(stops, others) {
+				t.Fatalf("seed %d, step %d: stops %v with trials, %v without", seed, step, stops, others)
+			}
+			now := map[string]contract.Start{}
+			for _, st := range pl.Starts {
+				now[st.Job] = st
+			}
+			placed := map[string]bool{}
+			for _, st := range alone.Starts {
+				placed[st.Job] = true
+				if got, ok := now[st.Job]; ok {
+					starts.Add(1)
+					if got.Machine != st.Machine || got.Variant != st.Variant || !slices.Equal(got.Devices, st.Devices) {
+						t.Fatalf("seed %d, step %d: %s starts at %+v with trials, %+v without", seed, step, st.Job, got, st)
+					}
+					continue
+				}
+				waits.Add(1)
+				if why := pl.Reasons[st.Job]; why.Code != contract.ReasonReleasing || why.Machine != st.Machine || !leaving[st.Machine] {
+					t.Fatalf("seed %d, step %d: %s would start on %s, and gets %+v, stops %+v", seed, step, st.Job, st.Machine, why, pl.Stops)
+				}
+			}
+			for id, why := range alone.Reasons {
+				if got := pl.Reasons[id]; !placed[id] && (got.Code != why.Code || got.Machine != why.Machine) {
+					t.Fatalf("seed %d, step %d: %s: %+v with trials, %+v without", seed, step, id, got, why)
+				}
+			}
+			w.step(t, 30*time.Second)
+		}
+	})
+	t.Cleanup(func() {
+		if ran.Load() < 1000 || starts.Load() < 100 || waits.Load() < 100 {
+			t.Errorf("%d trials, %d starts beside them, %d in their place", ran.Load(), starts.Load(), waits.Load())
+		}
+	})
+}
+
+// A job whose best machine runs a check has it within a minute, however long
+// the check would go on and whatever else is free.
+func TestAJobNeverWaitsForACheck(t *testing.T) {
+	t.Parallel()
+	for _, known := range []bool{true, false} {
+		for _, slow := range []time.Duration{0, 5 * time.Hour} {
+			for _, measured := range []bool{true, false} {
+				w := newWorld(box("fast", 8, 32, "darwin", gpu("metal:0", "metal", 16)), box("slow", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+				check := onGPU(work("check", 2*time.Hour, 2, 6, "darwin"), "metal", 6)
+				check.v.Variants[0].Exclusive, check.v.Trial, check.v.State = true, true, contract.StateRunning
+				check.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "check", Attempt: 1}, Machine: "fast", Devices: []string{"metal:0"}, Whole: true, Cores: 2,
+					Expected: map[string]uint64{"ram": 6 * gb}, StartedAt: w.now, Trial: true, Class: "experiment", Guessed: !measured}
+				w.submit(check)
+				know := func(j *truth, vi int, m string) {
+					w.seen[w.key(j, vi, m)] = contract.Estimate{Duration: j.run[vi], Spread: time.Minute, Success: 1, Samples: 5, Cores: 2, SaveTime: contract.Unknown}
+				}
+				if measured {
+					know(check, 0, "fast")
+				}
+				w.now = w.now.Add(10 * time.Minute)
+				real := onGPU(work("real", time.Hour, 2, 8, "darwin"), "metal", 8)
+				real.v.Variants[0].Exclusive = true
+				if slow > 0 {
+					v := real.v.Variants[0]
+					v.Target = contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cuda"}
+					real.v.Variants, real.run = append(real.v.Variants, v), append(real.run, slow)
+				}
+				w.submit(real)
+				if known {
+					for vi := range real.run {
+						know(real, vi, []string{"fast", "slow"}[vi])
+					}
+				}
+				at := w.now
+				for real.on == nil && w.now.Sub(at) < time.Hour {
+					w.step(t, 10*time.Second)
+				}
+				if took := real.begun.Sub(at); real.on == nil || took > time.Minute || known && real.on.Machine != "fast" {
+					t.Errorf("known=%t, slower machine %s, check measured=%t: on %+v after %s", known, slow, measured, real.on, took)
+				}
+			}
+		}
 	}
 }
 

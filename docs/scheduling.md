@@ -35,9 +35,9 @@ derived variant is never first choice by default: it has to be shown.
    One noise run can move a single number by almost nothing, so there are at
    least three, each with noise of its own and judged together, and up to five
    if three don't settle it. They follow each other on machines nothing waiting
-   can use, without waiting for a later job of the kind, and like any trial
-   they give way at once. If the check's files expire first (72 hours), the next
-   job of the kind starts it over.
+   can use that runs the same version of the translation, without waiting for a
+   later job of the kind. If the check's files expire first (72 hours), or no
+   machine has that version any more, the check starts over.
    In CSV and TSV tables that includes whole numbers the noise also moves, such
    as an area. Black-and-white masks are judged by the share of pixels that
    flips, with the noise measured over a numbered set of them. Small numbers
@@ -61,7 +61,9 @@ ran: a new version starts again. A job runs under the version it was placed for;
 if its worker is updated before it starts, it is placed again.
 
 A trial's output is never delivered. Trials do not count against a project's
-share. A job that fails in a rebuilt form for any reason runs again as written,
+share or its limit. Jobs are placed as if no trial were running: one whose
+place a trial takes up stops it, and starts once it has left. Turning a machine
+or GPU off stops a trial there at once, so draining never waits for one. A job that fails in a rebuilt form for any reason runs again as written,
 never in another form, and the form is refused if that succeeds. Running out of
 time or memory says nothing about its answers, so then the form only rests for
 a while. Work whose result a production job is waiting for runs as written, and

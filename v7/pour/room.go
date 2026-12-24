@@ -44,6 +44,8 @@ type machine struct {
 	agreed  bool                  // its starts were weighed when they were planned
 	took    []contract.UnsizedRun // jobs of unknown size there, smallest first; those that run have no end
 	likes   map[*job]sizes
+	trials  []*hold  // trials there that this pass places work without
+	was     *machine // the same machine with them
 }
 
 type pool struct {

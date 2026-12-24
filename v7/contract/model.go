@@ -1168,8 +1168,10 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
-	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
+	RebuildFor []string `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	// Program and variant key of each form with a check still to be judged ->
+	// the only translation that can go on with it, or "" while a run is under way.
+	Checking map[string]string `json:"-"`
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1334,6 +1336,7 @@ func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Tim
 }
 
 type JobView struct {
+	Trial         bool           `json:",omitempty"` // the queue's own check of a form: it counts for no project
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
 	NoGPUServer   bool           `json:",omitempty"` // it starts without one (Launch.NoGPUServer)
