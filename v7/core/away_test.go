@@ -150,6 +150,8 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("some")}}}}); err != nil {
 		t.Fatal(err)
 	}
+	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
+	in("a", nil, r)
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
 	gone()
 	e.clock.Advance(awayAfter + time.Second)
