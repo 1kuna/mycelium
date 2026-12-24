@@ -605,8 +605,11 @@ func TestAGuestJobHasItsTempFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	for tmp, want := range map[string]string{link + "/tmp": d.Tmp, d.Tmp: d.Tmp, "/var/tmp": "/var/tmp"} {
-		if got := translate(map[string]string{"TMPDIR": tmp}, nil, d)["TMPDIR"]; got != want {
-			t.Errorf("TMPDIR %s is %s in the guest, not %s", tmp, got, want)
+		got := translate(map[string]string{"TMPDIR": tmp, "TMP": tmp, "TEMP": tmp}, nil, d)
+		for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+			if got[k] != want {
+				t.Errorf("%s %s is %s in the guest, not %s", k, tmp, got[k], want)
+			}
 		}
 	}
 }
