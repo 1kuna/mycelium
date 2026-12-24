@@ -2393,9 +2393,8 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		}
 	}
 	h.prober.set(func(s *contract.Sample) {
-		s.FreeCPUs = 1
 		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
-		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
+		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true}} // no room
 	})
 	h.restart()
 	marker := filepath.Join(custodyDir(h.root), ledgerName)
