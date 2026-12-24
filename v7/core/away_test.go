@@ -90,6 +90,9 @@ func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {
 	if e.q.jobs[id].CutOff {
 		t.Fatal("still marked once it runs again")
 	}
+	if !e.q.attempts[store.AttemptID(d.Ref)].CutOff {
+		t.Fatal("the machine no longer knows why it has the job")
+	}
 	if err := e.q.AppendLogs(e.ctx, line); code(err) != code(contract.ErrStale) {
 		t.Fatalf("late output: %v", err)
 	}

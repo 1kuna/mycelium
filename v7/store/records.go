@@ -300,6 +300,7 @@ type Attempt struct {
 	CanMove           string                       `json:"can_move,omitempty"`
 	StaysWhy          string                       `json:"stays_why,omitempty"`
 	Carried           bool                         `json:"carried,omitempty"`   // granted where the last stop meant the work to carry on
+	CutOff            bool                         `json:"cut_off,omitempty"`   // granted because the machine before went silent
 	ReleaseBy         time.Time                    `json:"release_by,omitzero"` // deadline of the first observed or ordered stop
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`

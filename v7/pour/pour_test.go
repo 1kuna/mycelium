@@ -2345,6 +2345,75 @@ func TestACutOffJobSharesTheCores(t *testing.T) {
 	}
 }
 
+// All that a big machine ran may come at once. Those jobs together get one
+// machine's worth of cores where they land, over as many plans as it takes,
+// and none that work which outranks them uses.
+func TestCutOffJobsDontBuryAMachine(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		class      string
+		busy, lost int
+		cores      float64
+		starts     int
+	}{
+		{"experiment", 8, 40, 1, 8},
+		{"experiment", 8, 20, 8, 1},
+		{"experiment", 8, 20, 3, 2},
+		{"production", 7, 1, 8, 0},
+		{"production", 7, 20, 1, 1},
+		{"production", 4, 20, 2, 2},
+	} {
+		w := newWorld(box("a", 8, 256, "linux"))
+		run := func(j *truth, class string, cores float64, cut bool) {
+			j.n = 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: cores, Threads: int(cores),
+				Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute), CutOff: cut}
+		}
+		for i := range c.busy {
+			j := work(fmt.Sprintf("busy%d", i), time.Hour, 1, 1, "linux")
+			j.v.Class = c.class
+			run(j, c.class, 1, false)
+			w.submit(j)
+		}
+		for i := range c.lost {
+			j := work(fmt.Sprintf("lost%d", i), time.Hour, c.cores, 1, "linux")
+			j.v.CutOff, j.v.Resumable, j.v.Variants[0].FirstRunHost = true, true, gb
+			w.submit(j)
+		}
+		starts := 0
+		for range c.lost + 1 {
+			s := w.snapshot()
+			s.Machines[0].Sample.FreeCPUs = max(0, float64(8-c.busy)-float64(starts)*c.cores)
+			for _, st := range New().Plan(s).Starts {
+				j := w.jobs[st.Job]
+				j.v.CutOff = false // it runs again
+				run(j, "experiment", st.Cores, true)
+				starts++
+			}
+		}
+		if starts != c.starts {
+			t.Errorf("%d of %d cut-off jobs of %v cores started beside %d of %s, want %d", starts, c.lost, c.cores, c.busy, c.class, c.starts)
+		}
+	}
+}
+
+// What a job waits for on a machine that answers is said, not that the one it
+// was on is silent.
+func TestACutOffJobSaysWhatItWaitsFor(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 8, 64, "linux"), box("b", 8, 64, "linux"))
+	j := work("lost", time.Hour, 1, 4, "linux")
+	j.v.CutOff, j.v.Resumable, j.v.Variants[0].FirstRunHost = true, true, 4*gb
+	w.submit(j)
+	s := w.snapshot()
+	s.Machines[0].Silent = true
+	s.Machines[1].Sample.Pools[0].FreeBytes = gb
+	pl := New().Plan(s)
+	if r := pl.Reasons["lost"]; len(pl.Starts) > 0 || r.Machine != "b" || r.Code != contract.ReasonWaitingForRoom || !strings.Contains(r.Detail, "RAM") {
+		t.Fatalf("starts %+v, reason %+v", pl.Starts, r)
+	}
+}
+
 // Ten jobs that each climb to a quarter of the machine say nothing about their
 // size, and what ran before was small or nothing. They must not fill it far
 // past what it has. Small ones must not wait for each other.

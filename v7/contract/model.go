@@ -1313,6 +1313,7 @@ type RunningAttempt struct {
 	CanMove  string            `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
 	StaysWhy string            `json:",omitempty"` // why CanMove is ""
 	StopTo   string            `json:",omitempty"` // machine a stop in progress is carrying it to
+	CutOff   bool              `json:",omitempty"` // it came here because its machine went silent
 }
 
 const (

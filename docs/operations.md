@@ -788,10 +788,11 @@ Linux machines take such jobs over, but make no copies themselves yet.
   with the next one for five seconds, longer on a connection that is often late,
   the queue gives the jobs that were copied within the last 75 seconds to other
   machines. Other jobs wait those 75 seconds as before.
-- With the new planner (`"planner": "pour"`) a job that lost its machine goes
-  before others of its class and doesn't wait for a free core: it shares those
-  that work of its own rank or lower uses. It does wait for memory, and where
-  work that outranks it uses every core.
+- A job that lost its machine goes before others of its class and doesn't wait
+  for a free core: it shares those that work of its own rank or lower uses.
+  All jobs that come to a machine this way get at most its number of cores
+  together, and none that work which outranks them uses. The rest go to other
+  machines or wait, as all do for memory.
 - Such a guess may be wrong. If the machine is still there, some work was done
   twice. Only the machine that has the job now can deliver its result, saves and
   output.
