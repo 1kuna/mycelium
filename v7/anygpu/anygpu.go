@@ -11,9 +11,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 )
 
@@ -48,7 +50,8 @@ const (
 
 // Install writes the layer under dir and returns the variables that load it
 // into every Python process of a job written for from ("cuda", "xpu" or "metal").
-func Install(dir, from string, mode Mode) (map[string]string, error) {
+// run names the job: noise runs of different names get different noise.
+func Install(dir, from string, mode Mode, run string) (map[string]string, error) {
 	code, reports := filepath.Join(dir, "shim"), filepath.Join(dir, "reports")
 	for _, d := range []string{code, reports} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -73,7 +76,9 @@ func Install(dir, from string, mode Mode) (map[string]string, error) {
 		env["ANYGPU"] = string(Check)
 	}
 	if mode == Noise {
-		env["ANYGPU_JITTER"] = "1"
+		h := fnv.New32a()
+		h.Write([]byte(run))
+		env["ANYGPU_JITTER"], env["ANYGPU_NOISE_SEED"] = "1", strconv.FormatUint(uint64(h.Sum32()), 10)
 	}
 	return env, nil
 }

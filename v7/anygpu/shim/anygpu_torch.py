@@ -218,6 +218,10 @@ def install(torch):
             if err > tol * scale + 16 * EPS.get(g[i].dtype, 2**-24) * insize: return f"output {i}: error {err:.3g} against a largest value of {scale:.3g}"
         return ""
 
+    if JITTER:                      # its own stream: the program's seed must neither repeat the noise nor be used up by it
+        noise = torch.Generator(REAL); noise.manual_seed(int(os.environ.get("ANYGPU_NOISE_SEED", 0)))
+    def own_noise(x, draw): return draw(x.shape, dtype=torch.float32, device=x.device, generator=noise)
+
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
             with torch._C.DisableTorchFunction():          # in here devices are the real ones
@@ -299,16 +303,16 @@ def install(torch):
             if a > 2**-24:
                 for x in tree_flatten(out)[0]:
                     if is_t(x) and x.is_floating_point() and on_gpu(x):
-                        x.detach().mul_((1 + JITTER * a * torch.randn_like(x, dtype=torch.float32).clamp_(-3, 3)).to(x.dtype))
+                        x.detach().mul_((1 + JITTER * a * own_noise(x, torch.randn).clamp_(-3, 3)).to(x.dtype))
                 return out
             for x in tree_flatten(out)[0]:
                 if is_t(x) and x.dtype in EPS:
-                    x.detach().mul_(1 + JITTER * EPS[x.dtype] * torch.randn_like(x, dtype=torch.float32).clamp_(-3, 3).to(x.dtype)
+                    x.detach().mul_(1 + JITTER * EPS[x.dtype] * own_noise(x, torch.randn).clamp_(-3, 3).to(x.dtype)
                                     if x.dtype is torch.float32 else self.lsb(x))
             return out
 
         def lsb(self, x):                     # half types: move about one value in four by one rounding step
-            r = torch.rand_like(x, dtype=torch.float32)
+            r = own_noise(x, torch.rand)
             return (1 + 2 * EPS[x.dtype] * ((r > .875).float() - (r < .125).float())).to(x.dtype)
 
         def random(self, f, args, kw):

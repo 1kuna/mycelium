@@ -24,7 +24,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
+	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
 		return
 	}
 	v := variants[st.Variant]
@@ -43,12 +43,13 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 		}
 		// The noise run must repeat the same work, whichever job asked.
 		first := cmp.Or(w.view(other.Source), q.storedJob(other.Source))
-		if first == nil || q.storedJob(other.Job) == nil {
-			// Its records have expired, so there is nothing left to finish.
+		if run := q.storedJob(other.Job); first == nil || run == nil || q.expired(first) || q.expired(run) || q.private(first) {
+			// Its files have expired, or it may no longer be run again, so
+			// there is nothing left to finish.
 			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
 			continue
 		}
-		t.Kind, t.Check, t.Source, src = contract.TrialNoise, other.Job, other.Source, first
+		t.Kind, t.Check, t.Noise, t.Source, src = contract.TrialNoise, other.Job, other.Noise, other.Source, first
 	}
 	j := &store.Job{ID: t.Job, Spec: trialSpec(src, v), Trial: &t}
 	j.MemoryRecipe = j.Spec.MemoryRecipe()
@@ -288,7 +289,7 @@ func (q *Queue) dropFormSaves(w *txn) {
 		if fed == nil {
 			fed = q.forProduction()
 		}
-		all := q.asWritten(j, fed) != ""
+		all := takenBack(j, fed) != ""
 		for form, s := range j.FormSaves {
 			if all || q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, s.Target.Platform) {
 				w.dropFormSave(w.job(id), form)
@@ -321,8 +322,20 @@ func (q *Queue) runsRebuilt(id string) bool {
 	return a != nil && a.EndedAt == nil && !contract.WrittenKey(a.VariantKey)
 }
 
-// asWritten says why a job may run in no rebuilt form; "" means it may.
+// asWritten says why a job may start in no rebuilt form; "" means it may.
 func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
+	if why := takenBack(j, fed); why != "" {
+		return why
+	}
+	if q.private(j) {
+		return "it is production's, uses its results or keeps no data on workers, so it runs as written"
+	}
+	return ""
+}
+
+// takenBack says why even what a rebuilt form already did for a job doesn't
+// count; "" means it does.
+func takenBack(j *store.Job, fed map[string]bool) string {
 	switch {
 	case j.FormFailed != "":
 		return "this job failed in a rebuilt form, so it runs as written"
@@ -330,6 +343,48 @@ func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
 		return "a production job takes its result, so it runs as written"
 	}
 	return ""
+}
+
+// private is work no form is ever checked with, since a check runs it once
+// more on another machine: production's own, work that uses production's
+// results, directly or through others, and work that asks for its data not to
+// stay on workers. Where the records behind it are gone it may be, so nothing
+// new starts, but what already ran stands. The caller holds q.mu.
+func (q *Queue) private(j *store.Job) bool {
+	if j.Spec.WorkerData == contract.WorkerDataEphemeral || j.Spec.EffectiveClass() == "production" {
+		return true
+	}
+	for _, id := range []string{j.Parent, afterJob(j)} {
+		if id == "" {
+			continue
+		}
+		known, ok := q.privateJobs[id]
+		if !ok {
+			known, ok = q.privateBefore[id]
+		}
+		if !ok {
+			from := q.jobs[id]
+			if from == nil {
+				from = q.storedJob(id)
+			}
+			known = from == nil || q.private(from)
+		}
+		if q.privateJobs == nil {
+			q.privateJobs = map[string]bool{}
+		}
+		q.privateJobs[id] = known
+		if known {
+			return true
+		}
+	}
+	return false
+}
+
+func afterJob(j *store.Job) string {
+	if j.Spec.After == nil {
+		return ""
+	}
+	return j.Spec.After.Job
 }
 
 // forProduction is the work whose results a production job is waiting for,
@@ -358,7 +413,7 @@ func (q *Queue) forProduction() map[string]bool {
 // was refused, or production came to wait for it.
 func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
 	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
-		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || q.asWritten(j, q.forProduction()) != "")
+		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || takenBack(j, q.forProduction()) != "")
 }
 
 // stopForProduction sends back work that was already running rebuilt when a
@@ -425,10 +480,12 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 			}
 			w.setTrials(func(p store.Trial) (store.Trial, bool) {
 				switch {
-				case p.Job == t.Job && noise:
+				case p.Job == t.Job && noise && t.Check == "":
 					p.NeedsNoise = true
 				case p.Job == t.Job:
 					return p, false
+				case t.Check == p.Job && noise:
+					p.Noise = append(slices.Clone(t.Noise), t.Job)
 				case t.Check == p.Job:
 					return p, verdict == contract.FormResult{} // the ordinary run is settled with its noise run
 				}
@@ -466,7 +523,7 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		return refuse(t.Report.Refused)
 	}
 	src := q.storedJob(t.Source)
-	if src == nil || src.State != contract.StateSucceeded {
+	if src == nil || src.State != contract.StateSucceeded || q.expired(src) {
 		return contract.FormResult{}, false, nil
 	}
 	if t.Failed != "" {
@@ -495,16 +552,22 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	if err != nil {
 		return contract.FormResult{}, false, err
 	}
-	var moved anygpu.Files
+	var moved []anygpu.Files
 	if t.Kind == contract.TrialNoise {
-		moved = candidate
 		check := q.storedJob(t.Check)
-		if check == nil || !slices.EqualFunc(check.RebuiltBy, run.RebuiltBy, contract.RebuiltBy.Same) {
-			return contract.FormResult{}, false, nil // runs of two translations say nothing of either
+		if check == nil || q.expired(check) {
+			return contract.FormResult{}, false, nil // too late: the next job of the kind starts the check over
+		}
+		for _, id := range append(slices.Clone(t.Noise), t.Job) {
+			n := q.storedJob(id)
+			if n == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
+				return contract.FormResult{}, false, nil // runs of two translations say nothing of either
+			}
+			moved = append(moved, q.outputs(ctx, n))
 		}
 		candidate = q.outputs(ctx, check)
 	}
-	result, why, err := anygpu.Compare(reference, candidate, moved)
+	result, why, err := anygpu.Compare(reference, candidate, moved...)
 	switch {
 	case err != nil:
 		return contract.FormResult{}, false, err
@@ -513,7 +576,7 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	case result == anygpu.Same:
 		verdict.Shown = true
 		return verdict, false, nil
-	case result == anygpu.NeedsNoise:
+	case result == anygpu.NeedsNoise && !(t.Kind == contract.TrialNoise && t.Report.Random):
 		return contract.FormResult{}, true, nil
 	case t.Report.Random:
 		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")")

@@ -748,6 +748,7 @@ type Trial struct {
 	Kind    string           `json:"kind"` // contract.TrialCheck or TrialNoise
 
 	Check      string               `json:"check,omitempty"` // a noise run's ordinary run
+	Noise      []string             `json:"noise,omitempty"` // earlier noise runs, which did not settle it
 	NeedsNoise bool                 `json:"needs_noise,omitempty"`
 	Report     *contract.FormReport `json:"report,omitempty"`
 	Failed     string               `json:"failed,omitempty"` // the program failed there
