@@ -405,6 +405,10 @@ func serves(v *contract.JobView) bool {
 	return v.Replica || v.ResidentStage || v.Class == "interactive" && v.WallTime == 0
 }
 
+// used says whether people or agents work on m themselves. Jobs there slow
+// them down, so it is the last choice.
+func (m *machine) used() bool { return m.v.Role == "interactive" }
+
 // endOf guesses when work ends. With no history, or once it has outlasted
 // its history, the best guess is that it runs as long again as it has.
 func (p *pass) endOf(h *hold) time.Time {
