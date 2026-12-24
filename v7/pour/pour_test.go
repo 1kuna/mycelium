@@ -1451,6 +1451,32 @@ func TestAMachineThatVanishesLetsGo(t *testing.T) {
 	}
 }
 
+// Another worker on a Mac takes its accounts from the same ones. A job sent
+// there without one is refused, and was sent again seconds later.
+func TestAccountsOthersTookAreNotFree(t *testing.T) {
+	mac, other := box("a", 8, 32, "darwin"), box("b", 4, 32, "darwin")
+	mac.Inventory.DarwinJobSlots, mac.Sample.DarwinJobsTaken = 2, 2
+	on := func(ms ...contract.MachineView) (string, contract.Reason) {
+		w := newWorld(ms...)
+		w.submit(work("j", time.Hour, 1, 1, "darwin"))
+		pl := New().Plan(w.snapshot())
+		if len(pl.Starts) == 0 {
+			return "", pl.Reasons["j"]
+		}
+		return pl.Starts[0].Machine, contract.Reason{}
+	}
+	if m, why := on(mac); m != "" || !strings.Contains(why.Detail, "job accounts are in use") {
+		t.Fatalf("started on %q without an account: %+v", m, why)
+	}
+	if m, _ := on(mac, other); m != "b" {
+		t.Fatalf("started on %q, not where there is room", m)
+	}
+	mac.Sample.DarwinJobsTaken = 1
+	if m, _ := on(mac); m != "a" {
+		t.Fatal("did not start with an account free")
+	}
+}
+
 // What an author calls a minimum is one. Everything else said about size only
 // decides what is tried first.
 func TestMinimumsHold(t *testing.T) {

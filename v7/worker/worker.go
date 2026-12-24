@@ -1925,6 +1925,10 @@ func (w *worker) checkin() contract.Checkin {
 	}); ok {
 		inv.DarwinJobSlots, unavailable = runner.DarwinJobSlots()
 	}
+	var leased []contract.AttemptRef
+	if runner, ok := w.cfg.Runner.(interface{ DarwinJobLeases() []contract.AttemptRef }); ok {
+		leased = runner.DarwinJobLeases()
+	}
 	if runner, ok := w.cfg.Runner.(interface {
 		DarwinJobRetirement() contract.DarwinJobRetirement
 	}); ok {
@@ -2036,7 +2040,12 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Environments[prep.key] = report
 	}
-	c.Sample.DarwinJobsUnavailable = unavailable
+	c.Sample.DarwinJobsUnavailable, c.Sample.DarwinJobsTaken = unavailable, 0
+	for _, ref := range leased {
+		if w.attempts[ref] == nil {
+			c.Sample.DarwinJobsTaken++
+		}
+	}
 	if len(unavailable) > 0 {
 		c.Sample.DarwinRepair.RetryAt = w.darwinRepair.RetryAt
 		if slices.Equal(unavailable, w.repairAccounts) {

@@ -1256,6 +1256,33 @@ func TestDarwinJobSlotWithheldWhenJournalAndMarkerWritesFail(t *testing.T) {
 	}
 }
 
+// Every worker on a Mac takes its accounts from one pool.
+func TestDarwinPoolTellsWhatIsLeased(t *testing.T) {
+	pool := &darwinJobPool{uids: []uint32{1 << 30, 1<<30 + 1, 1<<30 + 2}, dir: t.TempDir()}
+	kept, gone := t.TempDir(), filepath.Join(t.TempDir(), "gone")
+	worker := os.Getpid()
+	born, err := birthOf(worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want []contract.AttemptRef
+	for i, root := range []string{kept, gone} {
+		ref := contract.AttemptRef{Job: root, Attempt: 1}
+		want = append(want, ref)
+		lease := darwinJobLease{Key: "k", Ref: ref, Root: root, Temp: "tmp", Worker: worker, WorkerBorn: born}
+		if err := writeDarwinJobLease(pool.leasePath(pool.uids[i]), lease); err != nil {
+			t.Fatal(err)
+		}
+		// The worker lives on, but nothing can start any more once its folder has gone.
+		if idle, err := lease.canReclaim(); err != nil || idle != (root == gone) {
+			t.Fatalf("lease of %s can be reclaimed: %v, %v", root, idle, err)
+		}
+	}
+	if got := pool.leased(); !slices.Equal(got, want) {
+		t.Fatalf("leased to %v, want %v", got, want)
+	}
+}
+
 func TestDarwinPoolReplacesAccountAndFencesOldCustody(t *testing.T) {
 	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})
