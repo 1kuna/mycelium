@@ -1428,7 +1428,6 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 // has to show the planner that the wide ones have turned to narrower work, and
 // not take a few seconds of reading a file for that.
 func TestAJobStartsOnceWiderOnesTurnNarrow(t *testing.T) {
-	const cores, gb = 20, uint64(1) << 30
 	every := func(at, period, last time.Duration) bool { return at%period >= period-last } // the last of each period
 	for name, c := range map[string]struct {
 		width func(i int, at time.Duration) float64
@@ -1504,71 +1503,14 @@ func TestAJobStartsOnceWiderOnesTurnNarrow(t *testing.T) {
 			class, lows, beat := []string{"production", "experiment"}[k&1], 18*(k>>1&1), []time.Duration{time.Second, 5 * time.Second}[k>>2]
 			t.Run(fmt.Sprintf("%s, %s beside %d low ones, a reading every %s", name, class, lows, beat), func(t *testing.T) {
 				t.Parallel()
-				start := time.Unix(1e9, 0)
-				job := func(id, class string, n int) contract.JobView {
-					return contract.JobView{ID: id, Project: "p", Class: class, Ready: true, Preemptible: true, Queued: start, Work: contract.WorkKey(id), MemoryWork: contract.WorkKey(id),
-						Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}, CPUCores: n, FirstRunHost: gb}}}
-				}
-				four := job("four", class, 4)
-				four.State = contract.StateQueued
-				four.Estimates = map[contract.RouteKey]contract.Estimate{{Machine: "a"}: {Duration: 20 * time.Minute, Spread: time.Minute, Success: 1, Samples: 9, Cores: 4, SaveTime: contract.Unknown,
-					PeakHost: gb, HostSource: contract.MemoryLearned}}
-				jobs := []contract.JobView{four}
-				m := contract.MachineView{ID: "a", Session: "a", Role: "node", Fresh: true, Lending: true, Allowance: 3 * beat, SetupPermits: 64,
-					Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
-						LogicalCPUs: cores, RAMBytes: 200 * gb, Chassis: "server", Fingerprint: "fp"},
-					Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 200 * gb, FreeBytes: 150 * gb}},
-						Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 900 * gb, FreeBytes: 900 * gb, RoomBytes: 900 * gb, LentBytes: 900 * gb}}}}
-				logs, used := make([]coreLog, 2+lows), make([]contract.AttemptReading, 2+lows)
-				m.Running = make([]contract.RunningAttempt, 2+lows)
-				for i := range used {
-					j, n := job(fmt.Sprintf("j%02d", i), class, 10), 10
-					if i >= 2 {
-						j, n = job(j.ID, "experiment", 1), 1
-						j.Priority = "low"
-					}
-					ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
-					m.Running[i] = contract.RunningAttempt{Ref: ref, Machine: "a", Class: j.Class, Cores: float64(n), Threads: n, Expected: map[string]uint64{"ram": gb}, StartedAt: start}
-					j.Running, j.State = &m.Running[i], contract.StateRunning
-					jobs = append(jobs, j)
-					used[i] = contract.AttemptReading{Ref: ref, Footprint: map[string]uint64{"ram": gb}, HighWater: map[string]uint64{"ram": gb}, Clean: true}
-				}
-				planner, started := pour.New(), time.Duration(0)
-				for at := time.Second; at <= 21*time.Minute && started == 0; at += time.Second {
-					left := float64(cores)
-					for i := range used {
-						want := 1.0
-						if i < 2 {
-							want = c.width(i, at-time.Second)
-						}
-						got := want
-						if i >= 2 {
-							got = min(1, left/float64(len(used)-i))
-						}
-						left -= got
-						used[i].CPUSeconds += got
-						if want > 0 {
-							used[i].Waited += time.Duration((1 - got/want) * float64(time.Second))
-						}
-					}
-					if at%beat != 0 {
-						continue
-					}
-					now := start.Add(at)
-					m.Sample.At, m.Sample.FreeCPUs, m.Sample.Attempts = now, left, slices.Clone(used)
-					for i := range logs {
-						if use := logs[i].now(start, now, used[i]); use != nil {
-							m.Sample.Attempts[i].Cores, m.Sample.Attempts[i].Wants = use.cores, &use.wants
-						}
-					}
-					if at < c.asks {
-						continue
-					}
-					pl := planner.Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: jobs})
-					if jobs[0].Opening = pl.Openings["four"]; len(pl.Starts) > 0 {
+				started := time.Duration(0)
+				w := wideWorld{class: class, charge: 10, lows: lows, beat: beat, asks: c.asks, last: 21 * time.Minute, width: c.width}
+				w.run(class, 1, 4, func(at time.Duration, starts int) bool {
+					if starts > 0 {
 						started = at
 					}
-				}
+					return starts == 0
+				})
 				if (started > 0) != (c.by > 0) || started > c.by || started > 0 && started < c.by-20*time.Second {
 					t.Errorf("started after %v, not by %v", started, c.by)
 				}
@@ -1577,10 +1519,149 @@ func TestAJobStartsOnceWiderOnesTurnNarrow(t *testing.T) {
 	}
 }
 
+// Cores are lent once: those a wide job has beyond its charge go to new work,
+// and not again to the next while that waits for them.
+func TestBusyCoresAreLentOnce(t *testing.T) {
+	for name, c := range map[string]struct {
+		asks  time.Duration
+		width func(i int, at time.Duration) float64
+	}{
+		"wide once set up": {10*time.Minute + 30*time.Second, func(_ int, at time.Duration) float64 {
+			if at < 10*time.Minute {
+				return 1
+			}
+			return 10
+		}},
+		"a minute's pause in every ten": {0, func(_ int, at time.Duration) float64 {
+			if at%(10*time.Minute) >= 9*time.Minute {
+				return 0
+			}
+			return 10
+		}},
+	} {
+		for k := range 6 {
+			class, charge := []string{"production", "experiment"}[k&1], []float64{1, 9, 10}[k>>1]
+			t.Run(fmt.Sprintf("%s, %s charged %v", name, class, charge), func(t *testing.T) {
+				t.Parallel()
+				all := 2
+				w := wideWorld{class: class, charge: charge, beat: 5 * time.Second, asks: c.asks, last: 21 * time.Minute, width: c.width}
+				w.run("experiment", 60, 1, func(_ time.Duration, starts int) bool {
+					all += starts
+					return true
+				})
+				if all > wideCores+2 {
+					t.Errorf("%d jobs on %d cores", all, wideCores)
+				}
+			})
+		}
+	}
+}
+
+const wideCores = 20
+
+// wideWorld is a machine of 20 cores with two jobs as wide as width says and
+// some low ones of one core. Its planner sees what a worker reports of them.
+type wideWorld struct {
+	class            string  // of the wide ones
+	charge           float64 // and the cores each was granted
+	lows             int
+	beat, asks, last time.Duration // between readings, until others arrive, and until the end
+	width            func(i int, at time.Duration) float64
+}
+
+// run has n jobs of so many cores arrive, starts what the planner says, and
+// tells planned how many until that returns false.
+func (w wideWorld) run(class string, n, cores int, planned func(at time.Duration, starts int) bool) {
+	const gb = uint64(1) << 30
+	start := time.Unix(1e9, 0)
+	job := func(id, class string, cores int) contract.JobView {
+		return contract.JobView{ID: id, Project: "p", Class: class, State: contract.StateQueued, Ready: true, Preemptible: true, Queued: start, Work: contract.WorkKey(id), MemoryWork: contract.WorkKey(id),
+			Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}, CPUCores: cores, FirstRunHost: gb}},
+			Estimates: map[contract.RouteKey]contract.Estimate{{Machine: "a"}: {Duration: 20 * time.Minute, Spread: time.Minute, Success: 1, Samples: 9, Cores: float64(cores), SaveTime: contract.Unknown,
+				PeakHost: gb, HostSource: contract.MemoryLearned}}}
+	}
+	m := contract.MachineView{ID: "a", Session: "a", Role: "node", Fresh: true, Lending: true, Allowance: 3 * w.beat, SetupPermits: 64,
+		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "arm64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
+			LogicalCPUs: wideCores, RAMBytes: 200 * gb, Chassis: "server", Fingerprint: "fp"},
+		Sample: contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 200 * gb, FreeBytes: 100 * gb}},
+			Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 900 * gb, FreeBytes: 900 * gb, RoomBytes: 900 * gb, LentBytes: 900 * gb}}}}
+	var jobs []contract.JobView
+	var logs []coreLog
+	var used []contract.AttemptReading
+	var wants []float64
+	var tiers []int
+	begin := func(j *contract.JobView, cores float64, threads int, at time.Duration) {
+		a := contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: 1}, Machine: "a", Class: j.Class, Cores: cores, Threads: threads, Expected: map[string]uint64{"ram": gb}, StartedAt: start.Add(at)}
+		j.Running, j.State = &a, contract.StateRunning
+		m.Running, logs, wants = append(m.Running, a), append(logs, coreLog{}), append(wants, float64(threads))
+		tiers = append(tiers, contract.JobTier(j.Class, j.Priority))
+		used = append(used, contract.AttemptReading{Ref: a.Ref, Footprint: map[string]uint64{"ram": gb}, HighWater: map[string]uint64{"ram": gb}, Clean: true})
+	}
+	for i := range 2 + w.lows {
+		if i < 2 {
+			jobs = append(jobs, job(fmt.Sprint("wide", i), w.class, 10))
+			begin(&jobs[i], w.charge, 10, 0)
+			continue
+		}
+		jobs = append(jobs, job(fmt.Sprint("low", i), "experiment", 1))
+		jobs[i].Priority = "low"
+		begin(&jobs[i], 1, 1, 0)
+	}
+	for i := range n {
+		jobs = append(jobs, job(fmt.Sprintf("new%02d", i), class, cores))
+	}
+	planner := pour.New()
+	for at := time.Second; at <= w.last; at += time.Second {
+		wants[0], wants[1] = w.width(0, at-time.Second), w.width(1, at-time.Second)
+		left := float64(wideCores)
+		for tier := range contract.JobTier("experiment", "low") + 1 { // each rank shares what those above it leave
+			asked := 0.0
+			for i := range used {
+				if tiers[i] == tier {
+					asked += wants[i]
+				}
+			}
+			share := min(1, left/max(1e-9, asked))
+			for i := range used {
+				if tiers[i] == tier && wants[i] > 0 {
+					used[i].CPUSeconds += wants[i] * share
+					used[i].Waited += time.Duration((1 - share) * float64(time.Second))
+				}
+			}
+			left = max(0, left-asked)
+		}
+		if at%w.beat != 0 {
+			continue
+		}
+		now := start.Add(at)
+		m.Sample.At, m.Sample.FreeCPUs, m.Sample.Attempts = now, left, slices.Clone(used)
+		for i := range logs {
+			if use := logs[i].now(m.Running[i].StartedAt, now, used[i]); use != nil {
+				m.Sample.Attempts[i].Cores, m.Sample.Attempts[i].Wants = use.cores, &use.wants
+			}
+		}
+		if at < w.asks {
+			continue
+		}
+		pl := planner.Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: jobs})
+		for _, s := range pl.Starts {
+			begin(&jobs[slices.IndexFunc(jobs, func(j contract.JobView) bool { return j.ID == s.Job })], s.Cores, int(s.Cores), at)
+		}
+		for i := range jobs {
+			jobs[i].Opening = pl.Openings[jobs[i].ID]
+		}
+		if !planned(at, len(pl.Starts)) {
+			return
+		}
+	}
+}
+
 // What a job reports is its average until its use has changed for good, in
-// either direction, and what it would use without waiting is not what it got.
+// either direction and under any worker, and what it would use without waiting
+// is not what it got.
 func TestCoresNow(t *testing.T) {
 	noise := rand.New(rand.NewPCG(1, 2))
+	const restart = 4000 // seconds in, another worker takes over
 	for name, c := range map[string]struct {
 		width       func(sec int) float64
 		share       float64 // of the time it has a processor
@@ -1592,6 +1673,15 @@ func TestCoresNow(t *testing.T) {
 		"narrow since a minute":          {func(s int) float64 { return []float64{10, 1}[min(1, s/3600)] }, 0.5, 3660, 1, 1},
 		"wide since a minute":            {func(s int) float64 { return []float64{1, 10}[min(1, s/3600)] }, 0.5, 3660, 10, 10},
 		"uneven, and pauses a minute in": {func(s int) float64 { return (9 + 2*noise.Float64()) * float64(min(1, s%60/5)) }, 1, 600, 8.5, 11},
+		"wide once set up, with pauses": {func(s int) float64 {
+			switch {
+			case s < 3600:
+				return 1
+			case s%60 < 5:
+				return 0
+			}
+			return 10
+		}, 1, 3900, 8.5, 10},
 		"half the time since a burst": {func(s int) float64 {
 			switch {
 			case s < 3600:
@@ -1606,8 +1696,11 @@ func TestCoresNow(t *testing.T) {
 		for s := range 4800 {
 			r.CPUSeconds += c.width(s) * c.share
 			r.Waited += time.Duration((1 - c.share) * float64(time.Second))
+			if s == restart {
+				l = coreLog{}
+			}
 			use := l.now(start, start.Add(time.Duration(s+1)*time.Second), r)
-			if s < c.from || use == nil {
+			if s < c.from || s >= restart && s < restart+120 || use == nil { // a new worker needs a while
 				continue
 			}
 			if got := use.wants; got < c.least-0.01 || got > c.most+0.01 || math.Abs(use.cores-got*c.share) > 0.01 {

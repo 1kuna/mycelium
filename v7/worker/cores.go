@@ -50,6 +50,10 @@ func (l *coreLog) now(start, at time.Time, r contract.AttemptReading) *coreUse {
 	here := coreMark{at, r.CPUSeconds, r.Waited}
 	if len(l.marks) == 0 {
 		l.marks = append(l.marks, here)
+		if at.Sub(start) >= contract.SilentPeriods*contract.IdlePeriod { // under an earlier worker: its average is all that is known of that
+			n := l.since.until(here).cores
+			l.past, l.least, l.most = contract.SilentPeriods, n, n
+		}
 	}
 	// A shorter time of its own says nothing of what it wants.
 	ended := at.Sub(l.marks[len(l.marks)-1].at) >= contract.IdlePeriod && l.marks[len(l.marks)-1].own(here) >= time.Second
