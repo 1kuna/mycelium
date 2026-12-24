@@ -1,7 +1,8 @@
 # Seeing your mycelium
 
 `myce status` shows current work, machines, holds and health. For one job:
-`myce status JOB_ID`, `myce wait JOB_ID`, `myce logs JOB_ID`.
+`myce status JOB_ID`, `myce wait JOB_ID`, `myce logs JOB_ID`. `status` and
+`wait` take several IDs.
 
 <a id="watching-it-work"></a>
 
@@ -48,9 +49,17 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
   refresh misses the read deadline, the reason is `refresh in progress` and
   `freshness.plan_refreshing` is true. Host fences appear in the machine's
   availability and in `myce host status HOST`.
-- `myce status JOB_ID` prints the current state, reason and any hold action.
-  For queued or paused jobs, stderr adds the client time, actual starts
-  and hold owner. An attempt can be refused before the command starts.
+- In a project's folder, plain `myce status` shows that project's jobs and only
+  counts the others.
+- Jobs that wait for the same reason share one line, and workers on the same
+  release share one. A long queue shows its first 12 reasons, and
+  `--sections jobs` has every row.
+- `myce status JOB_ID...` prints one line per job: its state, for how long or
+  how long ago it ended, the attempt and machine, then the reason and any hold
+  action. A waiting job also says how often its command really started, since an
+  attempt can be refused before that. A failed command adds its own error, so
+  `myce logs` is only for the whole log. With `--json` it prints one document
+  per line.
   For a `needs_you` pause, fix what the hold names and read `myce logs JOB_ID` before resuming.
   For failures, stderr gives the same next step as the completion webhook.
 - Every view is a rendering of one projection: the committed state and the
