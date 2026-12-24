@@ -129,11 +129,6 @@ and the worker waits for a complete check-in before replaying a launch.
 An extension qualification uses the granted devices. Its runtime records
 custody in the attempt directory before starting the check, and a successor
 waits for exact exit before replaying or releasing the attempt.
-For a qualification predating this journal, recovery uses the legacy Linux
-cgroup or the macOS Seatbelt mark and supervisor exit. A stale directory
-from before process launch carries no custody. An unmarked tree without a
-reliable exit proof keeps its reservation until the operator can establish
-host quiescence and preserve the legacy directory outside the active cache.
 
 After the old ID falls silent and a peer has been offered a replacement
 for every expired hold, `myce leave` can forget the old inventory. Each
@@ -142,18 +137,6 @@ release if that identity returns. An exact report from a successor can
 account for the predecessor's inventory. The worker saves
 the intended handoff before sending it. A crash or lost reply leaves the
 successor able to account for cleanup without reviving a retired session.
-
-Legacy `worker/restart` endings inferred release from a session change.
-Their sent grants keep a reservation and their outcome stays fenced. Legacy
-`machine/lost` rows without the old reconciliation mark also keep a
-reservation. The loader translates a legacy timeout into expiry only when
-it can identify the prior charge and prove no newer offer. For
-`duplicate_reconciled`, the release bit distinguishes an outstanding
-reservation from a completed cleanup. Unsent withdrawals, verified releases,
-and accepted outcomes survive reload. Offers from before ledger identities
-require an explicit exact report or [verified historical release evidence](../operations.md#reconcile-a-pre-ledger-linux-grant)
-once they expire or settle. Session ancestry alone cannot account for an
-omitted historical grant.
 
 Expiry leaves usage and retry accounting open while the original can
 return. Restoration continues the original attempt and its runtime clock.

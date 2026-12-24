@@ -1,15 +1,6 @@
 package author
 
-import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
-	"maps"
-	"slices"
-	"strings"
-
-	"mycelium/v7/contract"
-)
+import "mycelium/v7/contract"
 
 // The grammar types carry r6.77's field order; these copy them onto the
 // wire types field by field.
@@ -186,48 +177,4 @@ func baselines(in map[string]baseline) map[string]contract.ExtensionBaseline {
 		out[k] = contract.ExtensionBaseline(b)
 	}
 	return out
-}
-
-// LegacyFingerprint is r6.77's submission fingerprint of a folded spec: the
-// SHA-256 of its JSON in r6.77's own field order, without key and authoring
-// origin. r6.77 stored it for every keyed submission before resolving the
-// spec, so a consumer's resend of an imported keyed job matches it.
-func LegacyFingerprint(s contract.Spec) string {
-	data, err := LegacySubmissionJSON(s)
-	if err != nil {
-		return ""
-	}
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
-
-// LegacySubmissionJSON exposes the original field order for streaming
-// a keyed retry whose file dictionary is held outside the typed spec.
-func LegacySubmissionJSON(s contract.Spec) ([]byte, error) {
-	data, err := json.Marshal(s)
-	if err != nil {
-		return nil, err
-	}
-	var r spec // r6.77's layout, field for field
-	if err := json.Unmarshal(data, &r); err != nil {
-		return nil, err
-	}
-	if r.AuthoringOrigin == "command" && len(r.Outputs) > 0 && len(r.Files) == 0 {
-		// r6.77's `myce run --output` sent its output names as the job's one
-		// stored file, which v7's run doesn't send; r6.77 fingerprinted that.
-		r.Files = manifest{runOutputManifest: runOutputs(r.Outputs)}
-	}
-	r.SubmissionKey, r.AuthoringOrigin = "", ""
-	r.JobPriority = "" // r6.77 had only the legacy priority class.
-	return json.Marshal(r)
-}
-
-// runOutputManifest is the file r6.77's `myce run --output` attached: the
-// sorted output names, one per line.
-const runOutputManifest = ".myce-outputs"
-
-func runOutputs(outputs map[string]string) fileRef {
-	body := strings.Join(slices.Sorted(maps.Keys(outputs)), "\n") + "\n"
-	sum := sha256.Sum256([]byte(body))
-	return fileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(body))}
 }

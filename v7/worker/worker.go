@@ -162,9 +162,8 @@ type worker struct {
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
 	syncFile          func(*os.File) error // custody journals
-	legacyReleases    []contract.LegacyRelease
-	environ           []string // the worker's own environment, read once; jobs get the filtered part
-	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
+	environ           []string             // the worker's own environment, read once; jobs get the filtered part
+	shieldsWheelCache bool                 // this runner protects project wheels from its new attempts
 	wheelViewProbe    func(context.Context, string, func()) error
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
@@ -734,9 +733,6 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
-		log.Printf("worker: legacy custody: %v", err)
-	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
 		inv, err = w.cfg.Prober.Inventory(ctx)
@@ -1099,9 +1095,6 @@ func (w *worker) cycle(ctx context.Context) {
 		w.answered.Store(w.lastCheckin.UnixNano())
 	}
 	w.blockedSaid = false
-	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
-		return slices.Contains(reply.ReleaseAcks, r.Ref)
-	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	if sent := c.PreparationLog; sent != nil {
