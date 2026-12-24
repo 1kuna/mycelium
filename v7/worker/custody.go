@@ -25,32 +25,31 @@ import (
 // start directive arrives and kept until the attempt is cleaned. It is what
 // a restarted worker adopts from (spec §4.4 step 5).
 type record struct {
-	Pin                   *contract.LaunchVersion   `json:"pin,omitempty"`
-	Ref                   contract.AttemptRef       `json:"ref"`
-	Session               string                    `json:"session"` // the worker session the queue holds it under
-	Launch                contract.Launch           `json:"launch"`
-	LaunchProofSHA256     string                    `json:"launch_proof_sha256,omitempty"`
-	Dirs                  contract.AttemptDirs      `json:"dirs"`
-	Granted               time.Time                 `json:"granted"`
-	Custody               *contract.Custody         `json:"custody,omitempty"` // set once the command started
-	ShieldsWheelCache     bool                      `json:"shields_wheel_cache,omitempty"`
-	JournalsQualification bool                      `json:"journals_qualification,omitempty"`
-	PrivateInstallerLogs  bool                      `json:"private_installer_logs,omitempty"`
-	StartedAt             time.Time                 `json:"started_at,omitempty"`
-	Setup                 time.Duration             `json:"setup"`
-	Staging               time.Duration             `json:"staging"`
-	Staged                uint64                    `json:"staged_bytes"`
-	DiskBase              uint64                    `json:"disk_base,omitempty"`   // in the attempt's folders when its command started
-	Released              bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
-	Preserved             bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release
-	DeleteTree            bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
-	PrivateData           bool                      `json:"private_data,omitempty"`
-	EnvironmentView       *contract.EnvironmentView `json:"environment_view,omitempty"`
-	PublicEnvironment     string                    `json:"public_environment,omitempty"`
-	RetainedImages        []string                  `json:"retained_images,omitempty"`
-	ImageViews            []string                  `json:"image_views,omitempty"`
-	SharedModels          []string                  `json:"shared_models,omitempty"`
-	Deletion              *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
+	Pin                  *contract.LaunchVersion   `json:"pin,omitempty"`
+	Ref                  contract.AttemptRef       `json:"ref"`
+	Session              string                    `json:"session"` // the worker session the queue holds it under
+	Launch               contract.Launch           `json:"launch"`
+	LaunchProofSHA256    string                    `json:"launch_proof_sha256,omitempty"`
+	Dirs                 contract.AttemptDirs      `json:"dirs"`
+	Granted              time.Time                 `json:"granted"`
+	Custody              *contract.Custody         `json:"custody,omitempty"` // set once the command started
+	ShieldsWheelCache    bool                      `json:"shields_wheel_cache,omitempty"`
+	PrivateInstallerLogs bool                      `json:"private_installer_logs,omitempty"`
+	StartedAt            time.Time                 `json:"started_at,omitempty"`
+	Setup                time.Duration             `json:"setup"`
+	Staging              time.Duration             `json:"staging"`
+	Staged               uint64                    `json:"staged_bytes"`
+	DiskBase             uint64                    `json:"disk_base,omitempty"`   // in the attempt's folders when its command started
+	Released             bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
+	Preserved            bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release
+	DeleteTree           bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
+	PrivateData          bool                      `json:"private_data,omitempty"`
+	EnvironmentView      *contract.EnvironmentView `json:"environment_view,omitempty"`
+	PublicEnvironment    string                    `json:"public_environment,omitempty"`
+	RetainedImages       []string                  `json:"retained_images,omitempty"`
+	ImageViews           []string                  `json:"image_views,omitempty"`
+	SharedModels         []string                  `json:"shared_models,omitempty"`
+	Deletion             *contract.DeletionReceipt `json:"deletion,omitempty"` // unset time means deletion is pending
 	// LogBase is the log spool's length when the tree started: what came
 	// before (environment preparation) is not in the supervisor's log.
 	LogBase     int64                   `json:"log_base,omitempty"`
@@ -73,7 +72,6 @@ type stopped struct {
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
 
 const ledgerName = "ledger"
-const legacyReleasesName = "verified-legacy-releases"
 
 func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, "custody.lock") }
 
@@ -108,44 +106,6 @@ func readLedger(dir string) (string, error) {
 	return string(id), nil
 }
 
-// The operator may attest individual pre-ledger grants using independently
-// verified installation and physical release evidence. This stays in that ledger
-// directory and is absent on a fresh installation.
-func readLegacyReleases(dir string) ([]contract.LegacyRelease, error) {
-	data, err := os.ReadFile(filepath.Join(dir, legacyReleasesName))
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var releases []contract.LegacyRelease
-	if err := json.Unmarshal(data, &releases); err != nil {
-		return nil, fmt.Errorf("worker: verified legacy custody: %w", err)
-	}
-	for _, r := range releases {
-		if _, ok := attemptName(r.Ref); !ok || r.Ref.Attempt == 0 || r.Session == "" {
-			return nil, errors.New("worker: verified legacy release needs an attempt and session")
-		}
-	}
-	return releases, nil
-}
-
-func (w *worker) verifiedLegacyReleases(ctx context.Context) []contract.LegacyRelease {
-	runner, ok := w.cfg.Runner.(interface {
-		VerifyLegacyReleases(context.Context, []contract.LegacyRelease) ([]contract.LegacyRelease, error)
-	})
-	if !ok {
-		return nil
-	}
-	verified, err := runner.VerifyLegacyReleases(ctx, w.legacyReleases)
-	if err != nil {
-		log.Printf("worker: legacy custody: %v", err)
-		return nil
-	}
-	return verified
-}
-
 // CheckStorageIdle refuses to move state a stopped worker still has to adopt.
 func CheckStorageIdle(stateRoot string) error {
 	entries, err := os.ReadDir(custodyDir(stateRoot))
@@ -153,7 +113,7 @@ func CheckStorageIdle(stateRoot string) error {
 		return err
 	}
 	for _, e := range entries {
-		if e.Name() != ledgerName && e.Name() != legacyReleasesName {
+		if e.Name() != ledgerName {
 			return errors.New("the local worker still has attempt custody; switch On, then wait for Off")
 		}
 	}
@@ -275,13 +235,6 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		reset = a.dirs.Work
 	}
 	return w.retryCustody(a, func() error {
-		// A GPU extension can qualify locally even when the queue last
-		// saw a warm host. Check both journals before removing any tree.
-		if !a.rec.JournalsQualification && (a.launch.Check || a.launch.Extension != nil && len(a.launch.Devices) > 0) {
-			if err := w.checkLegacyQualification(a); err != nil {
-				return err
-			}
-		}
 		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {
 			if err := env.FinishRecoveredPreparation(w.ctx, root, w.cfg.Runner, grant); err != nil {
 				return err
@@ -301,12 +254,10 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		w.lockRecord(a)
 		defer w.mu.Unlock()
 		rec := a.rec
-		rec.JournalsQualification = true
 		rec.ImageViews = nil
 		if err := w.writeRecordLocked(a, rec); err != nil {
 			return err
 		}
-		a.rec.JournalsQualification = true
 		a.rec.ImageViews = nil
 		return nil
 	})
@@ -315,40 +266,6 @@ func (w *worker) prepareReplay(a *attempt) bool {
 func environmentViewsIdle(runner any, root string) error {
 	if inspector, ok := runner.(interface{ OverlayViewsIdle(string) error }); ok {
 		return inspector.OverlayViewsIdle(root)
-	}
-	return nil
-}
-
-// Older workers put checks in unjournaled temporary cache directories. A
-// check removes its directory after exit. If one remains, require a runtime
-// proof before either replay or cleanup, even if the queue has moved the job.
-func (w *worker) checkLegacyQualification(a *attempt) error {
-	for _, root := range []string{filepath.Join(w.cfg.Node.CacheRoot, "environments"), privateEnvironmentRoot(a.dirs)} {
-		entries, err := os.ReadDir(root)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		for _, entry := range entries {
-			if !entry.IsDir() || !strings.HasPrefix(entry.Name(), ".check-") {
-				continue
-			}
-			work := filepath.Join(root, entry.Name())
-			files, err := os.ReadDir(work)
-			if errors.Is(err, fs.ErrNotExist) || err == nil && len(files) == 0 {
-				// Preparation creates a private temp directory before Start,
-				// and Unix runners also publish their supervisor plan first.
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if probe, ok := w.cfg.Runner.(interface {
-				LegacyQualificationExited(context.Context, string) bool
-			}); ok && probe.LegacyQualificationExited(w.ctx, work) {
-				continue
-			}
-			return errors.New("an unjournaled qualification tree may still be running")
-		}
 	}
 	return nil
 }

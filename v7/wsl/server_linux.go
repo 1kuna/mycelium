@@ -383,10 +383,6 @@ func (b *Server) Control(c Control, _ *bool) error {
 		return p.Terminate()
 	case "kill":
 		return p.Kill()
-	case "freeze":
-		return p.Freeze()
-	case "thaw":
-		return p.Thaw(c.Background)
 	case "background":
 		return p.Background(c.Background, 0)
 	}

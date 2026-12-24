@@ -54,7 +54,7 @@ func TestUnifiedLoadPreservesReserveAndSlack(t *testing.T) {
 				t.Fatalf("at %d bytes of room, n=%d starts=%v stops=%v", room, n, result.Starts, result.Stops)
 			}
 		}
-		if term, kill, _, _ := h.runner.proc(0).state(); term != 0 || kill != 0 {
+		if term, kill, _ := h.runner.proc(0).state(); term != 0 || kill != 0 {
 			t.Fatalf("load stopped: term=%d kill=%d", term, kill)
 		}
 	}
@@ -150,7 +150,7 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			}{{reserve + 17*memoryGiB, false, false}, {reserve + 17*memoryGiB, true, false}, {reserve, false, true}} {
 				set(reading.free, reading.pressure, reading.incomplete)
 				h.cycle()
-				if term, kill, _, _ := a.state(); term != 0 || kill != 0 {
+				if term, kill, _ := a.state(); term != 0 || kill != 0 {
 					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
 				}
 			}
@@ -158,23 +158,23 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			h.clock.Advance(contract.MemoryPeriod)
 			h.w.observe(h.ctx, false)
 			if kind != "xpu" {
-				h.until(func() bool { _, kill, _, _ := a.state(); return kill == 1 }, false)
+				h.until(func() bool { _, kill, _ := a.state(); return kill == 1 }, false)
 			}
-			term, kill, _, _ := a.state()
+			term, kill, _ := a.state()
 			if kind == "xpu" {
 				if term != 1 || kill != 0 {
 					t.Fatalf("XPU memory stop: TERM=%d KILL=%d", term, kill)
 				}
 				h.clock.Advance(3 * h.w.currentPeriod())
 				h.cycle()
-				if term, kill, _, _ := a.state(); term != 1 || kill != 0 {
+				if term, kill, _ := a.state(); term != 1 || kill != 0 {
 					t.Fatalf("XPU tree received another signal: TERM=%d KILL=%d", term, kill)
 				}
 				a.exit(contract.Exit{Code: 143, Signaled: true})
 			} else if kill != 1 {
 				t.Fatalf("over-E attempt kept running on short RAM: TERM=%d KILL=%d", term, kill)
 			}
-			if term, kill, _, _ := b.state(); term != 0 || kill != 0 {
+			if term, kill, _ := b.state(); term != 0 || kill != 0 {
 				t.Fatalf("within-E attempt stopped: TERM=%d KILL=%d", term, kill)
 			}
 			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
@@ -253,7 +253,7 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
 	p := h.runner.proc(0)
-	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
+	if term, kill, _ := p.state(); term != 0 || kill != 0 {
 		t.Fatalf("stopped a launch whose command had not started: TERM=%d KILL=%d", term, kill)
 	}
 	p.mu.Lock()
@@ -261,5 +261,5 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	p.mu.Unlock()
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
-	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+	h.until(func() bool { _, kill, _ := p.state(); return kill == 1 }, false)
 }

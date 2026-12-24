@@ -684,13 +684,9 @@ type use struct {
 	Over bool
 }
 
-// Beside the use file: the worker wants the guest to stand still, and it does,
-// or to give way to the owner's programs.
-const (
-	pauseWanted = ".pause"
-	pausedNow   = ".paused"
-	yieldWanted = ".yield"
-)
+// Beside the use file: the worker wants the guest to give way to the owner's
+// programs.
+const yieldWanted = ".yield"
 
 type followed struct {
 	contract.Process
@@ -735,25 +731,6 @@ func (f *followed) Done() <-chan contract.Exit { return f.done }
 // Moves reports whether the job can be put away whole.
 func (f *followed) Moves() bool { return f.read().Moves }
 
-// Freeze holds the guest, whose processors belong to a process of the
-// system's and not to the job's tree.
-func (f *followed) Freeze() error {
-	if err := os.WriteFile(f.file+pauseWanted, nil, 0o600); err != nil {
-		return err
-	}
-	return f.held(true)
-}
-
-func (f *followed) Thaw(background bool) error {
-	err := os.Remove(f.file + pauseWanted)
-	if err == nil {
-		err = f.held(false)
-	} else if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	return errors.Join(err, f.yield(background), f.Process.Thaw(background))
-}
-
 func (f *followed) Background(on bool, keep float64) error {
 	return errors.Join(f.yield(on), f.Process.Background(on, keep))
 }
@@ -766,16 +743,6 @@ func (f *followed) yield(on bool) error {
 		return err
 	}
 	return nil
-}
-
-func (f *followed) held(want bool) error {
-	for range 100 { // two seconds: the guest looks ten times in one
-		if _, err := os.Stat(f.file + pausedNow); (err == nil) == want {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return errors.New("the guest does not answer")
 }
 
 func (f *followed) LiveTree() bool {

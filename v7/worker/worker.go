@@ -162,9 +162,8 @@ type worker struct {
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
 	syncFile          func(*os.File) error // custody journals
-	legacyReleases    []contract.LegacyRelease
-	environ           []string // the worker's own environment, read once; jobs get the filtered part
-	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
+	environ           []string             // the worker's own environment, read once; jobs get the filtered part
+	shieldsWheelCache bool                 // this runner protects project wheels from its new attempts
 	wheelViewProbe    func(context.Context, string, func()) error
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
@@ -220,6 +219,7 @@ type worker struct {
 	prefetchActive    string // may still be finishing after a hint was withdrawn
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
+	repairFault       string // last account repair result; only the repair loop uses it
 	repairAccounts    []contract.AttemptRef
 	// memoryRead is held from a memory reading to its application. Reading
 	// consumes the pressure event, so readings apply once and in order.
@@ -422,8 +422,16 @@ func (w *worker) repairDarwinAccounts() time.Duration {
 		return 0
 	}
 	var operation string
-	if err := accounts.RepairDarwinJobSlots(); err != nil {
-		log.Printf("worker: repair plain macOS job accounts: %v", err)
+	err := accounts.RepairDarwinJobSlots()
+	// The queue's health report shows a fault that lasts. Retries are often a
+	// second apart, so the log names each fault once.
+	if fault := fmt.Sprint(err); fault != w.repairFault {
+		w.repairFault = fault
+		if err != nil {
+			log.Printf("worker: repair plain macOS job accounts: %v", err)
+		}
+	}
+	if err != nil {
 		operation = "repair"
 		if strings.Contains(err.Error(), "retire macOS job account:") {
 			operation = "delete"
@@ -724,9 +732,6 @@ func (w *worker) start(ctx context.Context) error {
 	})
 	if err != nil {
 		return err
-	}
-	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
-		log.Printf("worker: legacy custody: %v", err)
 	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
@@ -1090,9 +1095,6 @@ func (w *worker) cycle(ctx context.Context) {
 		w.answered.Store(w.lastCheckin.UnixNano())
 	}
 	w.blockedSaid = false
-	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
-		return slices.Contains(reply.ReleaseAcks, r.Ref)
-	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	if sent := c.PreparationLog; sent != nil {
@@ -1538,8 +1540,8 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample the owner freeze and thaw (MY-65,
-// MY-72) once the slower host readings finish.
+// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
 		w.checkRecoveredExits()
