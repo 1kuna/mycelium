@@ -235,7 +235,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		m.setupFree-- // a canceled installer keeps its permit until it exits
 	}
 	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
-	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
+	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable)-mv.Sample.DarwinJobsTaken)
 	m.disk, m.diskCeil = math.MaxInt64, math.MaxInt64
 	for i := range mv.Inventory.Devices {
 		d := &mv.Inventory.Devices[i]
