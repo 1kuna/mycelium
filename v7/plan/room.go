@@ -178,7 +178,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		// An exited tree with no remaining footprint in the worker's
 		// reading holds no compute. Its bound attempt still owns the
 		// result and any project or fan-out slot until settlement.
-		if a.Exited && !a.HoldExitedCompute && !a.Inactive && reading == nil {
+		if a.Exited && !a.Inactive && reading == nil {
 			continue
 		}
 		h := &holder{a: a, commit: map[string]int64{}, cores: a.Cores, devices: a.Devices, wholeDev: a.Whole, stopping: a.Stopping, backfill: a.Backfill}
@@ -288,7 +288,7 @@ func (p *pass) newMachine(mv *contract.MachineView) *machine {
 		if h.job != nil && a.Variant >= 0 && a.Variant < len(h.job.v.Variants) {
 			variant = &h.job.v.Variants[a.Variant]
 			if m.volumes.space != nil && !a.Exited {
-				demand := setupDemand(h.job.v, h.job.v.VariantForInventory(*variant, mv.Inventory), mv, a, m.volumes.private[a.Ref])
+				demand := setupDemand(h.job.v, variant.ForInventory(mv.Inventory), mv, a, m.volumes.private[a.Ref])
 				m.volumes = m.volumes.charge(demand)
 			} else if (a.Launching || !mv.Inventory.RetainsData(0)) && !a.Exited && m.disk > 0 {
 				need := h.job.v.DiskDemand(*variant, mv, a.Launching)
@@ -331,12 +331,12 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	e := p.estimate(h.job, vi, m).OnDevices(h.devices)
 	start := h.a.StartedAt
-	if !h.a.Launching && !h.job.v.LegacyPlan {
+	if !h.a.Launching {
 		start = start.Add(-h.a.RunBeforeReport)
 	}
 	// A grant's timestamp includes no execution. Cache reports during
 	// staging can change the next job's setup estimate, not this grant's.
-	if h.a.Launching && !h.job.v.LegacyPlan {
+	if h.a.Launching {
 		start = h.a.ForecastStart
 		// A job with nothing to fetch is due to start at once. Its start is
 		// overdue only when the worker could have reported it and has not.
@@ -351,11 +351,7 @@ func (p *pass) describe(m *machine, h *holder) {
 	}
 	h.start = start
 	if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 && len(h.devices) == 1 && !h.wholeDev {
-		if h.job.v.LegacyPlan {
-			e = h.progress(e, m.sampleThrough(p.now), m.devicePeers(h.devices[0], nil) > 1)
-		} else {
-			h.timed = true
-		}
+		h.timed = true
 	}
 	h.forecastEnd(e, p.now)
 }
@@ -838,7 +834,7 @@ func (m *machine) cudaSlack(g gone) int64 {
 // Once both commands have started they can use ordinary host accounting.
 func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 	ram := m.pools["ram"]
-	if ram == nil || ram.reclaimable == 0 || len(m.holders) < 2 || r.j.v.LegacyPlan || m.cudaSlack(g) >= r.host {
+	if ram == nil || ram.reclaimable == 0 || len(m.holders) < 2 || m.cudaSlack(g) >= r.host {
 		return false
 	}
 	for _, d := range m.v.Inventory.Devices {
@@ -930,7 +926,7 @@ func (r *route) usesCandidateDevice(h *holder) bool {
 
 func (p *pass) interactiveResidents(r *route) []string {
 	var ids []string
-	deviceOnly := !r.j.v.LegacyPlan && r.m.fitsHost(r, p.releasable(r))
+	deviceOnly := r.m.fitsHost(r, p.releasable(r))
 	for _, h := range r.m.holders {
 		if deviceOnly && !r.usesCandidateDevice(h) {
 			continue
@@ -994,32 +990,15 @@ func (p *pass) trackStart(r *route, h *holder) {
 	if r.est.Setup != contract.Unknown {
 		h.start = p.now.Add(r.est.Setup)
 		h.forecastEnd(r.est, p.now)
-		h.timed = !r.j.v.LegacyPlan && len(h.devices) == 1 && !h.wholeDev &&
+		h.timed = len(h.devices) == 1 && !h.wholeDev &&
 			r.est.DeviceTiming.Solo > 0 && r.est.DeviceTiming.Shared > 0
 	}
 	r.devices = h.devices
 	r.j.started = r
 	for _, id := range h.devices {
-		if !r.j.v.LegacyPlan {
-			p.forecastSharing(m, id)
-		} else if !h.start.IsZero() && m.devicePeers(id, nil) == 2 {
-			p.legacySharing(m, id, h)
-		}
+		p.forecastSharing(m, id)
 	}
 	m.sortHolders()
-}
-
-// Replay the original transition when the second holder was admitted.
-func (p *pass) legacySharing(m *machine, id string, added *holder) {
-	for _, h := range m.holders {
-		if h == added || len(h.devices) != 1 || h.devices[0] != id || h.wholeDev || !h.end.After(maxTime(p.now, added.start)) {
-			continue
-		}
-		e := p.estimate(h.job, h.variantIndex(), m).OnDevices(h.devices)
-		if e.DeviceTiming.Solo > 0 && e.DeviceTiming.Shared > 0 {
-			h.forecastEnd(h.progress(e, added.start, true), p.now)
-		}
-	}
 }
 
 type placement struct {

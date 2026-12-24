@@ -20,8 +20,8 @@ func pipelineResident(j *store.Job) bool {
 func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job, error) {
 	spec, notify := a.submitted, a.request.NotifyTarget
 	q.mu.Lock()
-	if j, err := q.local().replay(a); j != nil || err != nil {
-		return q.local().readJob(j, err)
+	if j, err := q.replay(a); j != nil || err != nil {
+		return q.readJob(j, err)
 	}
 	epoch := q.epoch
 	q.mu.Unlock()
@@ -37,13 +37,12 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	}
 
 	q.mu.Lock()
-	local := q.local()
-	if j, err := local.replay(a); j != nil || err != nil {
-		return local.readJob(j, err)
+	if j, err := q.replay(a); j != nil || err != nil {
+		return q.readJob(j, err)
 	}
 	var parent *store.Job
-	err := local.change(func(w *txn) error {
-		if err := contract.ValidationErrors(preflight, local.checkCompletionTarget(spec.Project, notify)); err != nil {
+	err := q.tx(func(w *txn) error {
+		if err := contract.ValidationErrors(preflight, q.checkCompletionTarget(spec.Project, notify)); err != nil {
 			return err
 		}
 		if err := q.fenced("pipeline.files", epoch, files); err != nil {
@@ -59,7 +58,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 		})
 		return nil
 	})
-	return local.readJob(parent, err)
+	return q.readJob(parent, err)
 }
 
 func (q *Queue) preparePipeline(ctx context.Context, a *admission, id func(int) string) ([]*store.Job, contract.FileManifest, error) {

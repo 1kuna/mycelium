@@ -259,7 +259,7 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 		if now.Before(expires) {
 			next = earliest(next, expires)
 		} else if d.active[receiverKey{p.Project, oldest.ReceiverName}] != p.ID {
-			if err := d.q.RecordSubmissionDelivery(ctx, p.ID, contract.WebhookOutcome{Expired: true, Fence: oldest.Outcome.Fence}); err != nil {
+			if err := d.q.RecordSubmissionDelivery(ctx, p.ID, contract.WebhookOutcome{Expired: true}); err != nil {
 				return next, err
 			}
 			next = now // bound cleanup to one expired row per pass
@@ -301,10 +301,6 @@ func (d *deliverer) pass(ctx context.Context) (time.Time, error) {
 			recv = contract.Receiver{} // this name has no completion receiver
 		}
 		digest := recv.Digest()
-		if fence := hook.outcome.Fence; fence.Row != 0 && fence.Receiver != digest {
-			next = now
-			continue
-		}
 		if hook.outcome.Receiver == digest && hook.outcome.RetryAt != nil && now.Before(*hook.outcome.RetryAt) {
 			next = earliest(next, earliest(*hook.outcome.RetryAt, hook.expires))
 			continue
@@ -349,7 +345,6 @@ func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string)
 			expiry = hook.expires
 		}
 		rec := hook.outcome.AfterPost(d.clock.Now(), digest, failure, expiry)
-		rec.Fence = hook.outcome.Fence
 		d.mu.Lock()
 		d.finished = append(d.finished, postedWebhook{hook: hook, outcome: rec})
 		d.mu.Unlock()

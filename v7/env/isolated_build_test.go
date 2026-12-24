@@ -327,10 +327,6 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 			if got, want := disk.DiskDemand(v, m, true), 4*selected.Environment.IsolatedStagingBytes(0); got != want {
 				t.Fatalf("private disk admission = %d, want %d", got, want)
 			}
-			legacy := contract.JobView{LegacyPlan: true}
-			if got, want := legacy.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
-				t.Fatalf("legacy private disk admission = %d, want %d", got, want)
-			}
 			m.BuildStaging = map[string]uint64{key: 1 << 30}
 			if got := disk.DiskDemand(v, m, true); got != 4<<30 {
 				t.Fatalf("measured private disk admission = %d, want 4 GiB", got)
@@ -343,10 +339,8 @@ func TestIsolatedUVLockStagingFollowsInventory(t *testing.T) {
 			if got, want := disk.DiskDemand(v, m, true), 4*v.Environment.IsolatedStagingBytes(0); got != want {
 				t.Fatalf("older worker got reduced admission: %d, want %d", got, want)
 			}
-			old := legacy.VariantForInventory(v, inv)
-			if want := uint64(512<<20 + 3*all); old.Environment.StagingEstimate != want || old.SidecarEnvironments[0].StagingEstimate != want ||
-				v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
-				t.Fatalf("legacy replay or compiled recipe lost its all-platform estimate of %d", want)
+			if want := uint64(512<<20 + 3*all); v.Environment.StagingEstimate != want || v.SidecarEnvironments[0].StagingEstimate != want {
+				t.Fatalf("compiled recipe lost its all-platform estimate of %d", want)
 			}
 		})
 	}

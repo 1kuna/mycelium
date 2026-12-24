@@ -201,14 +201,14 @@ class LoopTests(unittest.TestCase):
         def pending():
             return next(iter(tuner.read()["pending"].values()), None)
 
-        # A real job arrives while the first trial is measuring. The trial's turn is
-        # held open, so the real job can only finish if the trial is stopped for it.
+        # An urgent job arrives while the first trial is measuring. The trial's turn is
+        # held open, so the job can only finish if the trial is stopped for it.
         tuner.step()
         trial = pending()["job"]
         self.assertTrue(gate.measuring.wait(60))
         arrived = time.time()
-        real = client.submit({"name": "real", "project": "fixture", "class": "experiment", "needs": needs,
-                              "advanced": {"exclusive": "device"}, "run": {"command": ["true"]}})
+        real = client.submit({"name": "real", "project": "fixture", "class": "experiment", "job_priority": "urgent",
+                              "needs": needs, "advanced": {"exclusive": "device"}, "run": {"command": ["true"]}})
         self.assertEqual(client.wait(real["id"], timeout=60)["state"], "succeeded")
         print(f"real job finished {time.time() - arrived:.1f}s after it arrived", file=sys.stderr)
         self.assertNotEqual(client.get(trial)["state"], "succeeded")

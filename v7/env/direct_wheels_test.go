@@ -14,9 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 type wheelTransport func(*http.Request) (*http.Response, error)

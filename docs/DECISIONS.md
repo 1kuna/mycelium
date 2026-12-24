@@ -222,7 +222,7 @@ approve individual workloads for production or change shared model defaults.
 - The CUDA node keeps a 4 GB owner memory reserve. (MY-48)
 - The owner's personal machines, including the RTX 4090 Windows desktop, lend compute only while the owner switches them on. They're off by default, with a simple on/off app (#2682). On lends fully: the owner's own use doesn't freeze or move the work, and Off is the only thing that takes it away. This replaces MY-57's "entirely off limits". (MY-72)
 - Mycelium uses the queue host's GPUs while the production editor service runs there. That service uses only the host's CPU, so the fix is keeping Mycelium's disk I/O from starving it, not keeping Mycelium off. (MY-50, 2026-12-13)
-- Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Implementation contract](design-queue-consensus.md). (MY-40)
+- Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Design](design-queue-failover.md). (MY-40)
 - The split queue's first members are the large unified-memory node and a dedicated small Mac, not the agents' host, whose disk is nearly always full. The goal is spreading load across every machine instead of piling it on one. (MY-40, 2026-12-13)
 - Contention between the queue and jobs on one machine is fixed by spreading the queue across machines, never by adding hardware such as a dedicated queue disk. (MY-40, 2026-12-13)
 

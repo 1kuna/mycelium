@@ -675,7 +675,8 @@ through `engine_pool.py`. A wrapper script may do that in its last line.
 
 Each trial is a `tune-` job with `--priority low`, preemptible and pinned to
 one device. The queue starts it only when nothing ranked higher wants the
-room, and stops it when such work arrives. A stopped trial starts over later
+room. Urgent and production work stops it at once, and other work does when
+it gains more than the trial loses. A stopped trial starts over later
 and leaves no result. One trial waits per device type at a time. Other `low`
 jobs have the same rank, so they wait for a running trial to finish. Cancel a
 trial to give up on it until the next day.

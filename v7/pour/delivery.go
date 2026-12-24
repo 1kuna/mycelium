@@ -46,7 +46,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		return r.never, false
 	}
 	pin := j.v.PinDevice
-	if leavesPin(r.v) {
+	if r.v.LeavesPin() {
 		pin = ""
 	}
 	r.ram, r.cores, r.width, r.whole = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole

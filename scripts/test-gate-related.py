@@ -57,7 +57,7 @@ class PullRequestSelectorTests(unittest.TestCase):
     def selection(self, *paths):
         packages = [f"mycelium/{name}|||" for name in (
             "docs/schemas", "v7/api", "v7/author", "v7/contract", "v7/env", "v7/files",
-            "v7/internal/paged", "v7/internal/command", "v7/plan", "v7/scenario", "v7/store",
+            "v7/plan", "v7/scenario", "v7/store",
         )] + [
             "mycelium/skills|||",
             "mycelium/v7/cli|mycelium/skills||",
@@ -65,7 +65,8 @@ class PullRequestSelectorTests(unittest.TestCase):
             "mycelium/v7/core|mycelium/v7/store||",
             "mycelium/v7/worker||mycelium/v7/core|",
             "mycelium/v7/contract/pinned|mycelium/docs/schemas||",
-            "mycelium/v7/dev|||mycelium/v7/contract/pinned",
+            "mycelium/v7/pour|||",
+            "mycelium/v7/dev|mycelium/v7/core mycelium/v7/pour||mycelium/v7/contract/pinned",
         ]
         with patch.object(selector, "output", return_value=packages):
             return selector.pr_suites(paths)
@@ -75,7 +76,9 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_source_changes_follow_transitive_and_test_imports(self):
         self.assertEqual(self.selection("v7/store/store.go"),
-                         ["v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+                         ["@python-client", "v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+        self.assertEqual(self.selection("v7/pour/place.go"),
+                         ["@python-client", "v7/dev", "v7/pour", "v7/scenario"])
 
     def test_prose_and_executable_documents_have_distinct_consumers(self):
         self.assertEqual(self.selection("README.md", "docs/operations.md", "docs/assets/how-it-works.svg"), [])
@@ -91,18 +94,17 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_schemas_follow_imports_and_direct_fixture_readers(self):
         self.assertEqual(self.selection("docs/schemas/job-v2.schema.json"), [
-            "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
+            "@python-client", "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
         ])
         self.assertEqual(self.selection("v7/contract/pinned/examples/r6.77_error-job-unknown.json"),
-                         ["v7/contract/pinned", "v7/dev", "v7/scenario"])
+                         ["@python-client", "v7/contract/pinned", "v7/dev", "v7/scenario"])
         self.assertEqual(self.selection("docs/schemas/examples/error-job-unknown.json"),
-                         ["v7/api", "v7/contract", "v7/internal/paged", "v7/scenario"])
+                         ["v7/api", "v7/contract", "v7/scenario"])
 
     def test_go_tests_that_read_fixtures_or_run_python_are_selected(self):
         self.assertEqual(self.selection("v7/author/testdata/golden/r677.json"), ["v7/author", "v7/env"])
         self.assertEqual(self.selection("clients/python/src/mycelium/checkpoint.py"),
-                         ["@python-client", "v7/files", "v7/internal/command", "v7/scenario"])
-        self.assertIn("v7/internal/command", self.selection("v7/contract/job.go"))
+                         ["@python-client", "v7/files", "v7/scenario"])
 
     def test_unknown_or_gate_changes_run_every_suite_even_in_a_mixed_diff(self):
         for path in ("go.mod", "v7/removed/example.go", "docs/schemas/example.json",
@@ -133,7 +135,7 @@ class PullRequestSelectorTests(unittest.TestCase):
 
 class PullRequestJobTests(unittest.TestCase):
     def jobs(self, paths, suites):
-        tested = {"darwin": ["./v7/core", "./v7/internal/command", "./v7/scenario", "./v7/worker"]}
+        tested = {"darwin": ["./v7/core", "./v7/plan", "./v7/scenario", "./v7/worker"]}
         with patch.object(selector, "pr_paths", return_value=paths), \
                 patch.object(selector, "pr_packages", return_value=suites), \
                 patch.object(selector, "release_packages", return_value=tested):
@@ -144,7 +146,7 @@ class PullRequestJobTests(unittest.TestCase):
         self.assertEqual(self.jobs(["clients/python/tests/test_tuning.py", "docs/services.md"], ["@python-client"]),
                          (False, True, []))
         self.assertEqual(self.jobs(["clients/python/src/mycelium/tuning.py"],
-                                   ["@python-client", "v7/internal/command", "v7/scenario"]),
+                                   ["@python-client", "v7/plan", "v7/scenario"]),
                          (False, True, ["integration", "packages"]))
 
     def test_go_change_runs_platform_jobs_and_only_affected_shards(self):

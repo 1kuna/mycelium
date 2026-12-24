@@ -118,7 +118,7 @@ type job struct {
 func newPass(s *contract.Snapshot) *pass {
 	p := &pass{s: s, now: s.Now, next: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{},
 		running: map[string]int{}, group: map[string]int{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
-			Builds: map[string][]*contract.Build{}, RecordedBuilds: contract.NoRecordedBuilds(), Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
+			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i, m := range s.Machines {
 		if a := s.Now.Add(m.Allowance); i == 0 || a.Before(p.next) {
 			p.next = a
@@ -233,25 +233,10 @@ func (p *pass) soon(m *machine) time.Time { return p.now.Add(m.v.Allowance) }
 // producer runs with a known duration, else the next re-decision.
 func (p *pass) upstreamBy(j *job) time.Time {
 	pj := p.jobs[j.v.Upstream]
-	if pj == nil || pj.v.Running == nil {
+	if pj == nil || pj.v.Running == nil || pj.active == nil {
 		return p.next
 	}
-	if !pj.v.LegacyPlan {
-		if pj.active == nil {
-			return p.next
-		}
-		return maxTime(p.next, pj.active.end)
-	}
-	best := contract.Unknown
-	for k, e := range pj.v.Estimates {
-		if k.Machine == pj.v.Running.Machine && e.Duration != contract.Unknown {
-			best = min(best, e.Duration)
-		}
-	}
-	if best == contract.Unknown {
-		return p.next
-	}
-	return maxTime(p.next, pj.v.Running.StartedAt.Add(best))
+	return maxTime(p.next, pj.active.end)
 }
 
 func maxTime(a, b time.Time) time.Time {

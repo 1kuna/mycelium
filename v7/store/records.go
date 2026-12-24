@@ -17,9 +17,7 @@ type Job struct {
 	Pipeline      *PipelineMember              `json:"pipeline,omitempty"`
 	PipelineTasks map[string]map[string]string `json:"pipeline_tasks,omitempty"`
 
-	Opening              *contract.Opening `json:"opening,omitempty"`
-	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
-	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
+	Opening *contract.Opening `json:"opening,omitempty"`
 
 	Trial      *Trial `json:"trial,omitempty"`       // this job only checks a form of another
 	FormFailed string `json:"form_failed,omitempty"` // variant key of a derived form it failed in
@@ -54,6 +52,7 @@ type Job struct {
 	CarryTo         string    `json:"-"`                  // where its last attempt meant it to carry on, until a grant is delivered
 	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
+	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`
@@ -82,7 +81,6 @@ type Job struct {
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
 
 	// Limit immediate placement retries across grants and leader changes.
-	LastRAMRetry time.Time `json:"last_ram_retry,omitzero"`
 
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
@@ -263,7 +261,6 @@ type Attempt struct {
 	Variant       int                              `json:"variant"`
 	VariantKey    string                           `json:"variant_key"`
 	Target        contract.ExecutionTarget         `json:"target"`
-	DeviceCount   int                              `json:"-"` // projection when names are held by the immutable grant
 	Devices       []string                         `json:"devices,omitempty"`
 	Whole         bool                             `json:"whole_devices,omitempty"` // holds its devices whole (contract.SharesDevice)
 	Unsent        bool                             `json:"unsent,omitempty"`        // first start directive has never been sent
@@ -299,6 +296,7 @@ type Attempt struct {
 	CanMove           string                       `json:"can_move,omitempty"`
 	StaysWhy          string                       `json:"stays_why,omitempty"`
 	Carried           bool                         `json:"carried,omitempty"`   // granted where the last stop meant the work to carry on
+	CutOff            bool                         `json:"cut_off,omitempty"`   // granted because the machine before went silent
 	ReleaseBy         time.Time                    `json:"release_by,omitzero"` // deadline of the first observed or ordered stop
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
@@ -695,7 +693,7 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 	if err != nil {
 		return err
 	}
-	_, err = t.affected(Files, false, `INSERT INTO files(id, data, seen)
+	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
 		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
 	return err

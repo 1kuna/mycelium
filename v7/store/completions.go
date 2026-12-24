@@ -49,7 +49,7 @@ func (t *Tx) migrateCompletions(now time.Time) error {
 		FROM settings, json_each(settings.data) AS entry WHERE settings.id = ?`, legacyKey); err != nil {
 		return err
 	}
-	if _, err := t.insert(CompletionDeliveries, `INSERT INTO completion_deliveries(id, data, target, finished)
+	if _, err := t.insert(`INSERT INTO completion_deliveries(id, data, target, finished)
 		SELECT j.id, coalesce(r.outcome, '{}'),
 			j.project || '/' || json_extract(j.data, '$.notify'),
 			`+webhookTime("json_extract(j.data, '$.finished_at')")+`
@@ -64,7 +64,7 @@ func (t *Tx) migrateCompletions(now time.Time) error {
 	if _, err := t.remove(Settings, "id = ?", legacyKey); err != nil {
 		return err
 	}
-	_, err = t.insert("meta", "INSERT INTO meta VALUES ('completion_deliveries', 1)")
+	_, err = t.insert("INSERT INTO meta VALUES ('completion_deliveries', 1)")
 	return err
 }
 
