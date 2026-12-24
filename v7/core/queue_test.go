@@ -13,6 +13,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -5231,5 +5233,28 @@ func TestEphemeralStartDeadlineAttemptEndsWithReceipt(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.WorkerDataDeletions[st.Ref.Attempt].Machine != "m1" || len(got.WorkerDataPending) != 0 {
 		t.Fatalf("receipt %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
+	}
+}
+
+// A power cut while a new queue claims its folder leaves the marker's
+// temporary file, and the next start must still open.
+func TestClaimStateRootAfterPowerCut(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".myce-format.tmp-1"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // claims it, then finds its own marker
+		if err := claimStateRoot(dir, "queue.db"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "other"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, ".myce-format")); err != nil {
+		t.Fatal(err)
+	}
+	if err := claimStateRoot(dir, "queue.db"); err == nil {
+		t.Error("claimed a folder that holds something else")
 	}
 }

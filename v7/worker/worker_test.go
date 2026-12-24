@@ -1717,43 +1717,73 @@ func TestCoresNow(t *testing.T) {
 	}
 }
 
-// Idle cores are an average since the reading before. A job that has just ended
-// must not count there, or the one waiting for its room seems not to fit, other
-// work gets in, and that is stopped a moment later.
+// Idle cores are an average over the last stretch that was measured. A job that
+// has just ended must not count there, or the one waiting for its room seems not
+// to fit, other work gets in, and that is stopped a moment later. Nor does it
+// free more than it had, though it went quiet before it ended.
 func TestEndedJobLeavesItsCoresAtOnce(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	cpu := 0.0
-	read := func(free float64, on bool) {
-		h.clock.Advance(4 * time.Second)
-		h.prober.set(func(s *contract.Sample) {
-			s.FreeCPUs, s.Attempts = free, nil
-			if on {
-				cpu += 24 // 6 of the 8 cores
-				s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: cpu, Clean: true}}
+	for _, c := range []struct {
+		name  string
+		cores float64         // of 8, used by the job
+		rest  float64         // used by everything else
+		quiet time.Duration   // before it ends
+		reads []time.Duration // when the readings after its end are taken, since the last one before it
+	}{
+		{name: "a second into a reading", cores: 6, rest: 1, reads: []time.Duration{5 * time.Second, 9 * time.Second}},
+		{name: "quiet first", cores: 4, rest: 4, quiet: 900 * time.Millisecond, reads: []time.Duration{1100 * time.Millisecond, 2 * time.Second}},
+		{name: "readings too soon to measure", cores: 6, rest: 1, reads: []time.Duration{1100 * time.Millisecond, 1300 * time.Millisecond, 2300 * time.Millisecond, 3300 * time.Millisecond}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			begun := h.clock.Now()
+			ended := begun.Add(time.Hour)
+			used := func(at time.Time) float64 { // CPU seconds by then
+				if last := ended.Add(-c.quiet); at.After(last) {
+					at = last
+				}
+				return c.cores * at.Sub(begun).Seconds()
+			}
+			var from, to time.Time
+			raw := 0.0
+			read := func(at time.Time) {
+				h.clock.Advance(at.Sub(h.clock.Now()))
+				if to.IsZero() || at.Sub(to) >= 500*time.Millisecond { // as the meter does
+					if from, to = to, at; !from.IsZero() {
+						raw = 8 - c.rest - (used(to)-used(from))/to.Sub(from).Seconds()
+					}
+				}
+				h.prober.set(func(s *contract.Sample) {
+					s.FreeCPUs, s.CPUFrom, s.CPUTo, s.Attempts = raw, from, to, nil
+					if at.Before(ended) {
+						s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: used(at), Clean: true}}
+					}
+				})
+				h.w.observe(h.ctx, true)
+			}
+			free := func(when string, want float64) {
+				t.Helper()
+				if s := h.w.checkin().Sample; math.Abs(s.FreeCPUs-want) > 1e-9 {
+					t.Errorf("%s: %.2f cores are free, want %.2f", when, s.FreeCPUs, want)
+				}
+			}
+			read(begun.Add(4 * time.Second))
+			last := begun.Add(8 * time.Second)
+			read(last)
+			free("while it runs", 8-c.rest-c.cores)
+			ended = last.Add(max(c.quiet, time.Second))
+			h.clock.Advance(ended.Sub(last))
+			h.runner.proc(0).exit(contract.Exit{At: ended})
+			h.wait(h.phase(ref1, contract.PhaseExited), false, func() {})
+			free("at its end", 8-c.rest)
+			for _, at := range c.reads {
+				read(last.Add(at))
+				free(fmt.Sprintf("%v later", at), 8-c.rest)
 			}
 		})
-		h.w.observe(h.ctx, true)
 	}
-	free := func(want float64) {
-		t.Helper()
-		if s := h.w.checkin().Sample; math.Abs(s.FreeCPUs-want) > 1e-9 {
-			t.Fatalf("%.2f cores are free, want %.2f", s.FreeCPUs, want)
-		}
-	}
-	read(1, true)
-	read(1, true) // something else on the machine uses the other one
-	free(1)
-	h.clock.Advance(time.Second)
-	h.runner.proc(0).exit(contract.Exit{At: h.clock.Now()})
-	h.wait(h.phase(ref1, contract.PhaseExited), false, func() {})
-	free(7)
-	read(5.8, false) // it ran for one of these five seconds
-	free(7)
-	read(7, false)
-	free(7)
 }
 
 // The time a job waits for a processor is not its own, also across a restart:

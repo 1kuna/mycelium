@@ -128,6 +128,21 @@ func LaunchShortfall(mv *contract.MachineView, devices []string) uint64 {
 	return uint64(-m.cudaSlack(nil))
 }
 
+// Shortfall is how much more RAM the held grants need for a launch on
+// devices, and whether that has to be free at once.
+func Shortfall(mv *contract.MachineView, devices []string) (short uint64, atOnce bool) {
+	m := accountMemory(mv)
+	if m.pools["ram"] == nil {
+		return 0, false
+	}
+	for _, d := range mv.Inventory.Devices {
+		if d.UnifiedCUDA() && slices.Contains(devices, d.ID) && m.devicePeers(d.ID, nil) > 1 {
+			return uint64(max(0, -m.cudaSlack(nil))), true
+		}
+	}
+	return uint64(max(0, -m.pools["ram"].slack)), false
+}
+
 // Room is the host RAM left for one more reservation once every held grant
 // has its full commitment. Placement, launches and builds share its sums.
 func Room(mv *contract.MachineView) uint64 {

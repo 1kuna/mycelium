@@ -848,6 +848,11 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		}
 	}
 	l.cost = p.loss(h)
+	if !urgent(j) && !p.keeps(h) {
+		// What it lost before counts too. Each stop may be worth it by itself,
+		// but work that comes again and again would keep it from ever finishing.
+		l.cost += h.j.v.Thrown
+	}
 	if l.to.r != nil {
 		l.cost = max(l.cost, p.there(h, l.to)-h.end.Sub(p.now))
 	} else if h.r != nil {
@@ -875,9 +880,16 @@ func (p *pass) loss(h *hold) time.Duration {
 
 // keeps says whether h carries on after a stop where it was. A program that
 // can be frozen does from its first moment. One that saves by itself has to
-// have shown it: it, or a job like it, has saved before.
+// have shown it: it has saved before, or a job like it has and it has not yet
+// been stopped in vain itself.
 func (p *pass) keeps(h *hold) bool {
-	return h.a.CanMove == contract.MoveProgram || h.a.Resumable && (!h.a.LastSave.IsZero() || p.saving(h.j, h.a.Machine) != contract.Unknown)
+	switch {
+	case h.a.CanMove == contract.MoveProgram:
+		return true
+	case !h.a.Resumable:
+		return false
+	}
+	return !h.a.LastSave.IsZero() || h.j != nil && h.j.v.Thrown == 0 && p.saving(h.j, h.a.Machine) != contract.Unknown
 }
 
 // there is how long h would still take if it moved: stopping, getting ready

@@ -26,6 +26,7 @@ type route struct {
 
 	ram       int64
 	opening   int64    // more than it had here when memory ran out; zero if it never did
+	launch    int64    // more than it had here when its worker refused to launch it; zero if it never did
 	guest     string   // RAM pool of the guest it runs in
 	card      int64    // on each card
 	rest      bool     // nothing says how much of a card it needs
@@ -172,7 +173,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Missing(m.v))
-	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
+	r.opening, r.launch = clamp(j.v.RAMRetries[m.v.ID].Needs), clamp(j.v.RAMRetries[m.v.ID].Launch)
 	return r, lane, pending
 }
 

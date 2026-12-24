@@ -208,8 +208,7 @@ type worker struct {
 	sample            contract.Sample
 	hostAt            time.Time  // when the last host reading was taken
 	diskBytes         uint64     // moved by then
-	cpuFrom, cpuTo    time.Time  // what sample.FreeCPUs is the average of
-	gone              []coreSpan // commands that ended since hostAt
+	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
@@ -1793,11 +1792,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if dt := s.At.Sub(w.hostAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.hostAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
-	from := w.hostAt
-	for _, g := range w.gone {
-		s.FreeCPUs = min(float64(w.inventory.LogicalCPUs), s.FreeCPUs+g.during(from, s.At))
-	}
-	w.gone = slices.DeleteFunc(w.gone, func(g coreSpan) bool { return !g.end.After(s.At) })
+	w.freeGoneLocked(&s)
 	w.hostAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
@@ -1810,7 +1805,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if publish {
 		last := w.sample
 		s.Sequence, s.At, s.MemoryStale, s.Pools, s.Attempts = last.Sequence, last.At, last.MemoryStale, last.Pools, last.Attempts
-		w.sample, w.cpuFrom, w.cpuTo = s, from, s.At
+		w.sample = s
 		w.diskFailed = false
 		if w.awaitingHost || w.reportFreshHost {
 			w.awaitingHost, w.reportFreshHost = false, false
