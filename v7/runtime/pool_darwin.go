@@ -453,9 +453,10 @@ func resetDarwinJob(uid uint32, lease darwinJobLease, resetAccount func(uint32) 
 	root, err := os.OpenRoot(lease.Root)
 	if err == nil {
 		defer root.Close()
-		if err := root.RemoveAll(lease.Temp); err != nil {
-			return err
-		}
+		// A job can make files here that the worker may not delete. The
+		// account's next UID can't reach them either, and the helper deletes
+		// them with the attempt, so they don't hold the account back.
+		_ = root.RemoveAll(lease.Temp)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

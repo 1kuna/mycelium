@@ -171,7 +171,9 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		"(echo >/dev/tcp/127.0.0.1/1) 2>/dev/null; exit 0":            "", // nobody listens at home either
 		"while [ ! -e " + home + "/later ]; do sleep .1; done":        home + "/later",
 	} {
-		time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		if reaches == home+"/later" { // only here: it must not be there before this one looks
+			time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		}
 		room := t.TempDir()
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 			t.Skip(err)
@@ -192,7 +194,6 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		}
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
-		_ = os.Remove(home + "/later")
 	}
 }
 
