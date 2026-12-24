@@ -2,6 +2,7 @@ package learn
 
 import (
 	"encoding/json"
+	"math"
 	"reflect"
 	"testing"
 	"time"
@@ -519,6 +520,27 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 		if job, scoped := jobOf(k); scoped && job != "live" {
 			t.Fatalf("finished job's own route kept: %q", k)
 		}
+	}
+}
+
+// What work used on one machine says nothing about another that has its own
+// runs. Work that fills a big machine would otherwise ask more of a small one
+// than it has, and one odd run would make a whole batch wait.
+func TestCoresAreEachMachinesOwn(t *testing.T) {
+	var series []contract.Observation
+	see := func(on string, cores float64, n int) {
+		for range n {
+			o := obs(len(series), on, contract.OutcomeAccepted, time.Hour)
+			o.CPUCores = cores
+			series = append(series, o)
+		}
+	}
+	see("big", 14, 5)
+	see("odd", 7, 1)
+	see("odd", 1, 1)
+	see("small", 7.5, 5)
+	if got := Build(nil, series, t0.Add(1000*time.Hour)).Estimate(workInput(""), cpuVariant, machine("small", "fp1")).Cores; math.Abs(got-7.5) > 0.01 {
+		t.Errorf("%v cores on the small machine, want the 7.5 it used there", got)
 	}
 }
 
