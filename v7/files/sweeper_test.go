@@ -726,3 +726,53 @@ func TestSpareWriteBesideKeptRoomEvictsNothing(t *testing.T) {
 		t.Errorf("refused a write that fits beside the kept room: %v", err)
 	}
 }
+
+// Idle files that can't be removed are no room to wait for, until they can.
+func TestFilesThatStayAreNoRoom(t *testing.T) {
+	const gib = 1 << 30
+	root, freed := t.TempDir(), uint64(0)
+	idle := &shelf{entries: []contract.CacheEntry{{Key: "open", Volume: root, Bytes: 4 * gib}}, freed: &freed}
+	held := &stuckShelf{shelf: idle, stuck: true}
+	s := NewSweeper(8 * gib).(*sweeper)
+	s.Register(held)
+	s.disk = func(string) (uint64, uint64, error) { return 900*gib + freed, 1000 * gib, nil }
+	id, err := localfs.Volume(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reach := func() uint64 {
+		if err := s.Trim(t.Context(), root, false); err != nil {
+			t.Fatal(err)
+		}
+		return SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0].Idle.ForProduction
+	}
+	if got := reach(); got != 4*gib {
+		t.Fatalf("%d idle bytes before trying", got)
+	}
+	if err := CheckHeadroom(t.Context(), s, root, 6*gib); !errors.Is(err, ErrNoRoom) {
+		t.Fatal(err)
+	}
+	if got := reach(); got != 0 {
+		t.Errorf("counts on %d bytes that can't be removed", got)
+	}
+	held.stuck = false
+	if err := CheckHeadroom(t.Context(), s, root, 6*gib); err != nil {
+		t.Errorf("did not try again: %v", err)
+	}
+	idle.entries = []contract.CacheEntry{{Key: "open", Volume: root, Bytes: 4 * gib}}
+	if got := reach(); got != 4*gib {
+		t.Errorf("counts on %d bytes once the file was removed and came back", got)
+	}
+}
+
+type stuckShelf struct {
+	*shelf
+	stuck bool
+}
+
+func (s *stuckShelf) Remove(ctx context.Context, key string) error {
+	if s.stuck {
+		return errors.New("still open")
+	}
+	return s.shelf.Remove(ctx, key)
+}
