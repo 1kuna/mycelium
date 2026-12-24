@@ -1030,8 +1030,9 @@ func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKe
 	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
 }
 
-// noteSetUp remembers that a command began in the environment of v here, which
-// shows that this machine can set it up. A short job ends before any plan sees it.
+// noteSetUp remembers that a command began in the environment of v, set up here
+// for it. That shows this machine can set it up, and a short job ends before any
+// plan sees it. An environment that was ready already would show nothing.
 func (m *machine) noteSetUp(v *contract.Variant, now time.Time) {
 	if v.Environment == nil {
 		return

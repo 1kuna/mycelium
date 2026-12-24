@@ -61,12 +61,12 @@ func (p *pass) brokenSetups(m *machine) *broken {
 	for i := range m.v.Running {
 		a := &m.v.Running[i]
 		j := p.jobs[a.Ref.Job]
-		if j == nil || a.Variant < 0 || a.Variant >= len(j.v.Variants) || !worst.covers(&j.v.Variants[a.Variant]) {
+		if j == nil || !a.Prepare || a.Variant < 0 || a.Variant >= len(j.v.Variants) || !worst.covers(&j.v.Variants[a.Variant]) {
 			continue
 		}
 		if a.Launching {
 			worst.trying = worst.trying || !a.Exited
-		} else if a.StartedAt.After(worst.last) {
+		} else if a.StartedAt.Add(-a.RunBeforeReport).After(worst.last) {
 			return nil // it does, though the queue has restarted since
 		}
 	}

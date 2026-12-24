@@ -1202,7 +1202,7 @@ type MachineView struct {
 	Reserve      uint64               // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM  bool                 // an immediate stop needs a newer memory reading
 	Unsized      []UnsizedRun         `json:"-"` // the last jobs of unknown size that ended here
-	SetUp        map[string]time.Time `json:"-"` // environment recipe -> when a command last began in it here
+	SetUp        map[string]time.Time `json:"-"` // environment recipe -> when a command last began in one set up here for it
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
@@ -1237,6 +1237,7 @@ type RunningAttempt struct {
 	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only
 	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
 	Launching          bool              // the worker has not reported a command start
+	Prepare            bool              `json:",omitempty"` // its environment was not ready when it was granted
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
 	ExitedAt           time.Time         `json:",omitzero"`  // when it reported that; its result is accepted a moment later
 	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement

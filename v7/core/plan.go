@@ -372,7 +372,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	v := contract.RunningAttempt{
 		LaunchProofSHA256: a.LaunchProofSHA256,
 		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
-		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited, ExitedAt: a.ExitedAt,
+		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Prepare: a.Prepare, Exited: a.Phase == contract.PhaseExited, ExitedAt: a.ExitedAt,
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),

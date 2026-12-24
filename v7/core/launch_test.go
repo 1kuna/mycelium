@@ -578,9 +578,9 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = plan.New()
+	recipe := contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
-		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
-			CPUCores: 1, Environment: &contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}}}, nil
+		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, Environment: &recipe}}, nil
 	}
 	e.reopen()
 	inv := inventory
@@ -625,12 +625,25 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	if retry == nil || retry.Ref.Job != j.ID {
 		t.Fatalf("fresh proof should make the route eligible without waiting: %+v", retry)
 	}
-	// The first word of its start is that it has ended. The planner still learns
-	// that this machine can set such jobs up.
-	at := e.clock.Now()
-	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: retry.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: new(int),
-		Outcome: contract.OutcomeAccepted, StartedAt: &at, Released: true, Run: time.Second}))
-	if up := e.q.snapshot().Machines[0].SetUp; !up["image"].Equal(at) {
+	// The first word of a start is that it has ended. The planner still learns
+	// that this machine can set such jobs up, if this one had to be.
+	ran := func(start *contract.Directive) map[string]time.Time {
+		at := e.clock.Now()
+		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: start.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: new(int),
+			Outcome: contract.OutcomeAccepted, StartedAt: &at, Released: true, Run: time.Second}))
+		return e.q.snapshot().Machines[0].SetUp
+	}
+	if up := ran(retry); len(up) != 0 {
+		t.Fatalf("its environment was ready, yet it counts as set up: %v", up)
+	}
+	recipe = contract.EnvironmentRecipe{Key: "packages", Backend: "npm", LockFile: "package-lock.json"}
+	e.submit(spec("y"))
+	e.tick()
+	fresh := find(check(), contract.ActStart)
+	if fresh == nil {
+		t.Fatal("a job that needs a new environment did not start")
+	}
+	if up := ran(fresh); !up["packages"].Equal(e.clock.Now()) {
 		t.Fatalf("a job that ran there left no trace of its setup: %v", up)
 	}
 }

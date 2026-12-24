@@ -523,8 +523,8 @@ func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
 		j.LaunchFailures = withFailure(j.LaunchFailures, a.Machine, a.VariantKey, nil)
 	}
 	m := q.machines[a.Machine]
-	if vs := q.variants[j.ID]; m != nil && a.Variant >= 0 && a.Variant < len(vs) {
-		m.noteSetUp(&vs[a.Variant], w.now)
+	if vs := q.variants[j.ID]; m != nil && a.Prepare && a.Variant >= 0 && a.Variant < len(vs) {
+		m.noteSetUp(&vs[a.Variant], w.now.Add(-a.RunBeforeReport))
 	}
 	if m != nil && replicaEngine(j) {
 		work := q.work(j)
