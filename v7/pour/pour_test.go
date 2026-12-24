@@ -1826,8 +1826,19 @@ func TestLentRoomComesBackInTime(t *testing.T) {
 
 // Work that borrowed the room of a gathering owes it to that job. When the job
 // goes away, its room is free, and another of the same rank waits its turn.
+// So does the job itself if it left and gathers there again.
 func TestALoanIsOwedToItsLender(t *testing.T) {
 	t.Parallel()
+	for name, leaves := range map[string]func(w *world, big *truth){
+		"goes away": func(_ *world, big *truth) { big.v.Ready = false },
+		// It gathered elsewhere since, so what started here meanwhile owes it nothing.
+		"comes back": func(w *world, big *truth) { big.v.Opening.Since = w.now },
+	} {
+		t.Run(name, func(t *testing.T) { loanOutlivesItsLender(t, leaves) })
+	}
+}
+
+func loanOutlivesItsLender(t *testing.T, leaves func(*world, *truth)) {
 	w := newWorld(box("a", 16, 64, "linux"))
 	known := func(id string, run time.Duration, ram uint64) *truth {
 		j := work(id, run, 1, ram, "linux")
@@ -1845,19 +1856,21 @@ func TestALoanIsOwedToItsLender(t *testing.T) {
 		known(fmt.Sprint("small", i), 3*time.Hour, 4)
 	}
 	w.step(t, 10*time.Minute)
-	lent := 0
+	lent := map[string]bool{}
 	for _, j := range w.jobs {
 		if j.on != nil && j.on.Backfill {
-			lent++
+			lent[j.v.ID] = true
 		}
 	}
-	if big.v.Opening == nil || lent == 0 {
-		t.Fatalf("gathering %+v, %d on loan: want some beside a gathering", big.v.Opening, lent)
+	if big.v.Opening == nil || len(lent) == 0 {
+		t.Fatalf("gathering %+v, %d on loan: want some beside a gathering", big.v.Opening, len(lent))
 	}
-	big.v.Ready = false
-	for range 30 {
-		if pl := w.step(t, time.Minute); len(pl.Stops) != 0 {
-			t.Fatalf("stopped %+v for work of the same rank", pl.Stops)
+	leaves(w, big)
+	for range 150 { // past the end of the first
+		for _, st := range w.step(t, time.Minute).Stops {
+			if lent[st.Ref.Job] {
+				t.Fatalf("stopped %+v for work of the same rank", st)
+			}
 		}
 	}
 }

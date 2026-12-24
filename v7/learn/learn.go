@@ -228,6 +228,8 @@ type State struct {
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
 	Interruptions map[string]int                 `json:"interruptions,omitempty"`
 	Folded        int64                          `json:"folded"` // observations folded so far
+
+	needs map[string][]*route // coresKey -> the machine routes in Routes that measured it
 }
 
 func (s *State) init() {
@@ -264,6 +266,20 @@ func (s *State) init() {
 	if s.Interruptions == nil {
 		s.Interruptions = map[string]int{}
 	}
+	if s.needs == nil {
+		s.needs = map[string][]*route{}
+		for k, r := range s.Routes {
+			if work, variant, ok := machineRoute(k); ok && r.Cores.known() {
+				s.needed(work, variant, r)
+			}
+		}
+	}
+}
+
+// needed files r, which has measured cores, under what it measured them of.
+func (s *State) needed(work contract.WorkKey, variant string, r *route) {
+	k := string(coresKey(nil, work, variant))
+	s.needs[k] = append(s.needs[k], r)
 }
 
 // Clone is a deep copy; a nil State clones to an empty one.
@@ -443,6 +459,22 @@ func machineKey(w contract.WorkKey, variant, machine string) string {
 	return string(w) + "\x00" + variant + "\x00m:" + machine
 }
 
+// machineRoute takes a machineKey apart.
+func machineRoute(k string) (work contract.WorkKey, variant string, ok bool) {
+	w, rest, _ := strings.Cut(k, "\x00")
+	variant, _, ok = strings.Cut(rest, "\x00m:")
+	return contract.WorkKey(w), variant, ok
+}
+
+// coresKey names what decides how many cores work can use: the work, and what
+// besides the processor it runs on, but not the machine's kind.
+func coresKey(room []byte, w contract.WorkKey, variant string) []byte {
+	for range 2 { // its OS and architecture
+		_, variant, _ = strings.Cut(variant, "/")
+	}
+	return append(append(append(room, w...), 0), variant...)
+}
+
 func buildKey(machine, fingerprint, recipe string) string {
 	return machine + "\x00" + fingerprint + "\x00" + recipe
 }
@@ -533,6 +565,9 @@ func (s *State) fold(o *contract.Observation) {
 		if accepted {
 			r.OK++
 			if o.CPUCores > 0 {
+				if r == exact && !r.Cores.known() {
+					s.needed(o.Work, o.Variant, r)
+				}
 				r.Cores.add(o.CPUCores)
 			}
 		}
@@ -763,8 +798,15 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 		// that only failed is costlier but never priced out of reach.
 		out.Success = (r.OK + 1) / (r.Ends + 1)
 	}
-	if r := pick(func(r *route) bool { return r.Cores.known() }); r != nil {
-		out.Cores = r.Cores.mean()
+	// On a crowded machine work gets fewer cores than it can use. What it used
+	// there would crowd that machine again, so the machine where it used most
+	// speaks for all.
+	var room [256]byte
+	if needs := e.needs[string(coresKey(room[:0], work, vk))]; len(needs) > 0 {
+		out.Cores = 0
+		for _, r := range needs {
+			out.Cores = max(out.Cores, r.Cores.mean())
+		}
 	}
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
