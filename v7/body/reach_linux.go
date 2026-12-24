@@ -834,11 +834,19 @@ func (c *calls) reach(e *event) (why string, asks func() string) {
 			return "it can be reached from the network at " + at, nil
 		}
 	case unix.SYS_FLOCK, unix.SYS_FCNTL:
-		p, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", e.pid, int32(e.args[0])))
-		if err != nil {
-			p = c.v.shared(c.own) // it is closed by now, so it may be any of them
+		// The guest's kernel says which file it is (deploy/guest-kernel.patch).
+		// By now that may be closed.
+		p := ""
+		if len(e.paths) > 0 {
+			p = e.paths[0]
 		}
-		if strings.HasPrefix(p, "/") && !c.mine(p) {
+		if p == "" {
+			p, _ = os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", e.pid, int32(e.args[0])))
+		}
+		if p == "" {
+			return "it locks a file, and which one can't be told", nil
+		}
+		if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "/memfd:") && !c.mine(p) {
 			return "it locks " + p, nil
 		}
 	case unix.SYS_SHMGET, unix.SYS_SEMGET, unix.SYS_MSGGET, unix.SYS_MQ_OPEN:
@@ -896,18 +904,6 @@ func (c *calls) there(what string, unanswered bool) bool {
 
 func (c *calls) mine(p string) bool {
 	return slices.ContainsFunc(c.own, func(o string) bool { return Under(p, o) }) || Under(p, "/dev") || Under(p, "/proc") || Under(p, "/sys")
-}
-
-// shared is one of home's files that the job opened and that others there may
-// use too, "" when there is none.
-func (v *View) shared(own []string) string {
-	opened, _ := v.Seen()
-	for _, p := range opened {
-		if !slices.ContainsFunc(own, func(o string) bool { return Under(p, o) }) && !v.still(p) {
-			return p
-		}
-	}
-	return ""
 }
 
 // still reports whether p is among what doesn't change at home while a job runs.

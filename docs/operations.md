@@ -659,6 +659,9 @@ Test another version before using it, with the package tests in `v7/body` on tha
 kernel. On 7.0 no program started from the donor's files, as the kernel refuses
 `security.capability` there without asking Mycelium.
 
+Without the patch, a job that locks a file of its own and closes it at once may be
+sent to a real machine, since the guest can't tell which file it was.
+
 The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
 donor and find a new donor by themselves. `myce status` shows these jobs like
 any others.
