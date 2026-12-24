@@ -81,10 +81,11 @@ func TestSharedBuildHelperPriority(t *testing.T) {
 // fuse2fs took four times as long for each file once volumes were sized by the
 // machine's free disk instead of the build.
 func TestBuildCapacityFollowsTheBuild(t *testing.T) {
-	c := &Cache{root: t.TempDir()}
+	disk := t.TempDir()
+	c := &Cache{root: filepath.Join(disk, "private")} // nothing has created it yet
 	least := uint64(math.MaxUint64)
 	if runtime.GOOS == "darwin" {
-		free, total, err := localfs.Usage(c.root)
+		free, total, err := localfs.Usage(disk)
 		if err != nil {
 			t.Fatal(err)
 		}
