@@ -165,6 +165,7 @@ type Checkpoint struct {
 	Marker      contract.FileRef         `json:"marker"`
 	Target      contract.ExecutionTarget `json:"target"`
 	SaveSeconds float64                  `json:"save_seconds,omitempty"`
+	Needs       []string                 `json:"needs,omitempty"`   // contract.FileCheckpoint.Needs
 	Program     bool                     `json:"program,omitempty"` // contract.ProgramCheckpoint, kept where Files is not
 	Attempt     int                      `json:"attempt"`
 	Machine     string                   `json:"machine,omitempty"`
@@ -557,8 +558,9 @@ type LogRow struct {
 	Attempt int       `json:"attempt"`
 	At      time.Time `json:"at"`
 	Text    string    `json:"text"`
-	Raw     []byte    `json:"raw,omitempty"` // preserve non-UTF-8 and split code points
-	End     int64     `json:"end,omitempty"` // worker's stream offset after this chunk
+	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
+	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
+	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
 }
 
 func (r LogRow) Contents() string {

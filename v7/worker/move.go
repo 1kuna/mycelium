@@ -239,7 +239,7 @@ func (w *worker) watchSaving(a *attempt) {
 			w.mu.Unlock()
 			return
 		}
-		if why, refused := saveRefused(a.dirs.Checkpoint); refused {
+		if why, refused := saveRefused(a.dirs.Checkpoint); refused && a.launch.SavesWhole { // otherwise the file is the job's own
 			a.stays = why
 			switch a.stop.cause {
 			case contract.StopCancel, contract.StopMemory, contract.StopSplit:
@@ -383,8 +383,20 @@ func (a *attempt) observeCores(at time.Time, cpu float64) {
 	a.cpuAt, a.cpu = at, cpu
 }
 
+// rankLocked has a's tree served by priority from now on: on Linux by its
+// share, on a Mac by the next look at who outranks whom.
+func (a *attempt) rankLocked(priority string) {
+	if p, ok := a.proc.(interface{ SetShare(int) error }); ok {
+		if err := p.SetShare(contract.Share(a.launch.Class, priority)); err != nil {
+			log.Printf("worker: %v: share: %v", a.ref, err)
+			return // the queue sees the old one in the next report
+		}
+	}
+	a.priority = priority
+}
+
 // outrankedLocked lists the attempts that have to leave the fast cores to
-// others. Linux gives each job its share by rank for good. macOS has no such
+// others. Linux gives each job its share by rank. macOS has no such
 // share: its nice levels change nothing between programs, and a lower class
 // costs a job a quarter of its speed even alone. So a job runs as usual until
 // what outranks it keeps whole cores busy, and also then if the fast cores
@@ -406,7 +418,7 @@ func (w *worker) outrankedLocked() map[*attempt]float64 {
 		}
 	}
 	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
-		return max(contract.JobTier(a.launch.Class, a.launch.Priority), contract.JobTier("interactive", "low"))
+		return max(contract.JobTier(a.launch.Class, a.priority), contract.JobTier("interactive", "low"))
 	}
 	slices.SortFunc(line, func(a, b *attempt) int {
 		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))

@@ -15,7 +15,8 @@ const WorkerDataEphemeral = "ephemeral"
 // SavesWhole reports whether a job that keeps no saves may be saved whole by
 // the machine it runs on. Such a save holds its memory, its settings and the
 // files it opened, so production and private work is never saved that way. Nor
-// is an unsandboxed job, whose files are the machine's own.
+// is a job that says it is unsandboxed. One that says nothing may use its
+// machine's files and network too: its guest notices, and it starts over there.
 func (s *Spec) SavesWhole() bool {
 	return !s.Resumable && s.EffectiveClass() != "production" && s.WorkerData == "" && s.Isolation != "unsandboxed"
 }

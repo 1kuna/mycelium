@@ -841,6 +841,52 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 	return errors.Join(errs...)
 }
 
+// WithCache is the stager's transfer for saves: one a machine fetched ahead, or
+// for an earlier try, is not fetched again.
+func (s *Stager) WithCache() contract.Transfer { return cachedTransfer{s.t, s} }
+
+type cachedTransfer struct {
+	contract.Transfer
+	s *Stager
+}
+
+// place gives dest its own copy of ref: from the cache if that has it, otherwise
+// straight from the queue. What isn't there yet doesn't go in, as the job has
+// room for its own copy only.
+func (c cachedTransfer) place(ctx context.Context, ref contract.FileRef, dest string) error {
+	if c.s.copyCached(ctx, ref, dest) {
+		return nil
+	}
+	return c.Get(ctx, ref, dest)
+}
+
+func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest string) bool {
+	s.staging.RLock()
+	defer s.staging.RUnlock()
+	key := contract.FileKey(ref)
+	path := filepath.Join(s.root, key)
+	lock := s.keyLock(key)
+	if lock.Acquire(ctx, 1) != nil { // held while it is being fetched ahead
+		return false
+	}
+	defer lock.Release(1)
+	reader, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "restore-")
+	if err != nil {
+		return false
+	}
+	defer os.RemoveAll(reader)
+	if s.use(key, reader) != nil {
+		return false
+	}
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(path, dest, 0o600) != nil {
+		return false
+	}
+	touch(path)
+	s.moved.hits.Add(1)
+	s.read(ctx, key, 0, uint64(ref.SizeBytes))
+	return true
+}
+
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.

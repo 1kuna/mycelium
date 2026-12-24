@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -23,6 +24,7 @@ type Meta struct {
 	Size, Mtime, Ctime    int64
 	Ino                   uint64
 	Link                  string
+	Kept                  bool // home shows that it is there and keeps what is in it
 }
 
 // Look describes what is at p on this machine, nil when nothing is. An error
@@ -91,6 +93,10 @@ type Listing struct {
 	Ents map[string]*Meta
 	// Closed are names that home has and keeps to itself.
 	Closed []string
+	// Still is set where nothing is expected to change while a job runs.
+	Still bool
+	// Asked are the names the job was told about where it isn't, "" for all.
+	Asked map[string]bool
 	// Fault is why home can't say what is in this folder.
 	Fault string
 }
@@ -179,6 +185,41 @@ type Blob struct {
 type Home interface {
 	List(dir string) (*Listing, error)
 	Place(path, sig string) (string, error) // where in this guest its contents are, once they are there
+	Again(dir string) (*Listing, error)     // List as it is now
+	Listens(port string) (bool, error)      // whether anyone at home does, on "tcp 80" for instance
+}
+
+// Aside reports whether p is in a folder that programs keep only for themselves
+// and that changes no result: what Python has compiled, and Go's counts of its
+// own use.
+func Aside(p string) bool {
+	return strings.Contains(p+"/", "/__pycache__/") || strings.Contains(p+"/", "/go/telemetry/")
+}
+
+// Listens reports whether some program on this machine listens where port says,
+// as in "tcp 5432".
+func Listens(port string) (bool, error) {
+	kind, n, _ := strings.Cut(port, " ")
+	p, err := strconv.Atoi(n)
+	if err != nil || kind != "tcp" && kind != "udp" {
+		return false, fmt.Errorf("no port: %q", port)
+	}
+	state := map[string]string{"tcp": "0A", "udp": "07"}[kind]
+	for _, f := range []string{"/proc/net/" + kind, "/proc/net/" + kind + "6"} {
+		b, err := os.ReadFile(f)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		for l := range strings.Lines(string(b)) {
+			if c := strings.Fields(l); len(c) > 3 && c[3] == state && strings.HasSuffix(c[1], fmt.Sprintf(":%04X", p)) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // Chunk is the most of a file that travels in one Blob.

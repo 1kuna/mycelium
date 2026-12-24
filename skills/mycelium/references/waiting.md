@@ -176,7 +176,8 @@ what happened in words.
 Production comes first, then interactive services, then all other classes.
 Within each group, `urgent` precedes `normal` and `low` across projects.
 Use `myce priority JOB_ID --project PROJECT --priority LEVEL` for a live job.
-Its pieces inherit the change. Submission retries recover the original job.
+Its pieces inherit the change, and a running one gets its new share of the
+processors within seconds. Submission retries recover the original job.
 
 Free capacity is used first. Low work must support tested saves (`resumable`)
 or permit restarting from scratch (`--preemptible`). It yields immediately

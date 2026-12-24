@@ -148,7 +148,8 @@ projects. Existing and unmarked work is normal. Low work must be resumable
 or explicitly permit restarting from scratch with `--preemptible`.
 
 Change a live job and its pieces with
-`myce priority JOB_ID --project PROJECT --priority urgent`.
+`myce priority JOB_ID --project PROJECT --priority urgent`. A running one gets
+its new share of the processors at its worker's next check-in.
 The API accepts `job_priority` on submission and
 `POST /api/jobs/{id}/priority` with `{"project":"example","priority":"urgent"}`.
 Use the parent ID. A retry with the submission key returns the existing

@@ -164,6 +164,9 @@ func (w *world) snapshot() contract.Snapshot {
 			}
 			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
 			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
+			if r := min(1, w.rate(t)/w.fast(m.ID)); r < 1 { // it waits for a core the rest of the time
+				reading.Cores, reading.CPUSeconds, reading.Wants = reading.Cores*r, reading.CPUSeconds*r, &t.cores
+			}
 			if !w.bare {
 				reading.Growth = map[string]float64{"ram": float64(t.foot(ran)-t.foot(ran-w.every)) / max(1, w.every.Seconds())}
 			}
@@ -2793,6 +2796,73 @@ func TestOverlappingProductionStopsNothing(t *testing.T) {
 		if j.on == nil || w.stops > 0 {
 			t.Fatalf("step %d started %t, %d stops", i, j.on != nil, w.stops)
 		}
+	}
+}
+
+// The cores of low work are lent to new work once. As many normal jobs start
+// beside it as if it weren't there, however crowded it is, and whatever the
+// work there used before. Beside production, where they need cores of their
+// own, low work stops only for one that then gets them, not where the normal
+// work there would take them first.
+func TestLowWorkLendsItsCoresOnce(t *testing.T) {
+	t.Parallel()
+	const cores = 20
+	stops := 0
+	check := func(wants, production, lows, normals int, age time.Duration, before float64) {
+		w := newWorld(box("a", cores, 200, "linux"))
+		share := min(1, float64(cores-production)/float64(max(1, lows+normals)))
+		now := map[string]float64{}
+		for i := range production + lows + normals {
+			j := work(fmt.Sprintf("j%02d", i), 10*time.Hour, 1, 1, "linux")
+			j.v.Preemptible, j.v.Variants[0].FirstRunHost, j.n = true, gb, 1
+			ran := 20 * time.Minute
+			switch now[j.v.ID] = share; {
+			case i < production:
+				j.v.Class, now[j.v.ID] = "production", 1
+			case i < production+lows:
+				j.v.Priority, ran = "low", age
+			}
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: j.v.Class, Cores: 1, Threads: 1,
+				Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-ran)}
+			w.submit(j)
+		}
+		for i := range 40 {
+			j := work(fmt.Sprintf("new%02d", i), 20*time.Minute, float64(wants), 1, "linux")
+			w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: 20 * time.Minute, Spread: time.Minute, Success: 1, Samples: 9, Cores: float64(wants), SaveTime: contract.Unknown}
+			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+			w.submit(j)
+		}
+		s := w.snapshot()
+		one := 1.0
+		for i := range s.Machines[0].Sample.Attempts {
+			r, a := &s.Machines[0].Sample.Attempts[i], s.Machines[0].Running[i]
+			r.Cores, r.Wants, r.CPUSeconds = now[r.Ref.Job], &one, now[r.Ref.Job]*t0.Sub(a.StartedAt).Seconds()
+			if a.Class != "production" && w.jobs[r.Ref.Job].v.Priority != "low" {
+				r.CPUSeconds *= before // until a moment ago
+			}
+		}
+		pl := New().Plan(s)
+		room := max(0, cores-production-normals)
+		n := len(pl.Starts) * wants
+		if stops += len(pl.Stops); n > room+wants-1 || n < room-wants+1 && production == 0 || room < wants && len(pl.Stops) > 0 {
+			t.Errorf("%d jobs of %d cores started and %d low ones stopped beside %d in production, %d normal and %d low, %v old, %v times as wide before",
+				len(pl.Starts), wants, len(pl.Stops), production, normals, lows, age, before)
+		}
+	}
+	for normals := range 45 {
+		for _, lows := range []int{0, 1, 3, 8} {
+			for _, wants := range []int{1, 4} {
+				for _, production := range []int{0, 1} {
+					check(wants, production, lows, normals, 20*time.Minute, 1)
+					for _, before := range []float64{0.1, 1, 10} {
+						check(wants, production, lows, normals, time.Minute, before)
+					}
+				}
+			}
+		}
+	}
+	if stops == 0 {
+		t.Error("no low work stopped at all")
 	}
 }
 

@@ -2,6 +2,9 @@ package body
 
 import (
 	"context"
+	"encoding/binary"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +15,8 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) {
@@ -34,7 +39,9 @@ func (here) List(d string) (*Listing, error) {
 	return l, nil
 }
 
-func (here) Place(p, _ string) (string, error) { return p, nil }
+func (here) Place(p, _ string) (string, error)  { return p, nil }
+func (h here) Again(d string) (*Listing, error) { return h.List(d) }
+func (here) Listens(port string) (bool, error)  { return Listens(port) }
 
 // asRoot says whether this test is root. Where it may become root it runs the
 // test again that way, and passes or fails with it.
@@ -74,7 +81,7 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	defer v.Close(room)
 	run := func(script string, signal syscall.Signal) (string, Ending) {
 		var out strings.Builder
-		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: work, Umask: 0o022, Host: "there",
+		e := v.Run(room, Child{Own: []string{work}, Path: "sh", Argv: []string{"sh", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: work, Umask: 0o022, Host: "there",
 			Emit: func(o Out) { out.Write(o.Data) },
 			Started: func(send func(syscall.Signal)) {
 				if signal != 0 {
@@ -106,6 +113,102 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	}
 }
 
+// calm is a home where nothing is expected to change.
+type calm struct{ here }
+
+func (calm) List(d string) (*Listing, error) {
+	l, err := here{}.List(d)
+	l.Still = true
+	return l, err
+}
+
+// A guest never gives a result that the machine itself wouldn't: a job that
+// needs more than a guest has is told apart from one that doesn't.
+func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	home, own := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(home+"/there", []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	uc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	_, udp, _ := net.SplitHostPort(uc.LocalAddr().String())
+	for script, reaches := range map[string]string{
+		"cat " + home + "/there; echo x >f; mkdir d; mv f d; rm -r d":            "",
+		"echo x >/tmp/mine; mkdir /tmp/d; rm -r /tmp/mine /tmp/d":                "",
+		"[ -e " + home + "/none ] || [ -e /dev/none ] || exit 0":                 "",
+		"mkdir " + home + "/__pycache__; echo x >" + home + "/__pycache__/a.pyc": "",
+		"mkdir /tmp/.criu.move_mount_set_group.055nAt; sleep 1":                  "", // the freezer's
+		"echo x >/tmp/left":                                           "/tmp/left",
+		"echo x >/tmp/.criu.left":                                     "/tmp/.criu.left",
+		"mkdir " + home + "/new":                                      home + "/new",
+		"echo y >>" + home + "/there":                                 home + "/there",
+		"rm " + home + "/there":                                       home + "/there",
+		"chmod 700 " + home:                                           home,
+		"[ -e /dev/tty0 ] || [ -e /dev/console ] || exit 0":           "/dev/",
+		"(echo >/dev/tcp/192.0.2.1/80) 2>/dev/null; exit 0":           "192.0.2.1:80",
+		"(echo >/dev/udp/192.0.2.1/53) 2>/dev/null; exit 0":           "192.0.2.1:53",
+		"(echo >/dev/tcp/2001:db8::1/80) 2>/dev/null; exit 0":         "[2001:db8::1]:80",
+		"(echo >/dev/tcp/127.0.0.1/" + port + ") 2>/dev/null; exit 0": "tcp " + port,
+		"(echo >/dev/udp/127.0.0.1/" + udp + ") 2>/dev/null; exit 0":  "udp " + udp,
+		"(echo >/dev/tcp/127.0.0.1/1) 2>/dev/null; exit 0":            "", // nobody listens at home either
+		"while [ ! -e " + home + "/later ]; do sleep .1; done":        home + "/later",
+	} {
+		time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		room := t.TempDir()
+		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
+			t.Skip(err)
+		}
+		v, err := Mount(room, here{}, nil)
+		if err != nil {
+			t.Skip(err)
+		}
+		began := time.Now()
+		e := v.Run(room, Child{Path: "bash", Argv: []string{"bash", "-c", script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: own, Own: []string{own}, Umask: 0o022, Host: "there",
+			Emit: func(o Out) { t.Logf("%s: %s", script, o.Data) }, Started: func(func(syscall.Signal)) {}})
+		if e.Closed != (reaches != "") || !strings.Contains(e.Why, reaches) || reaches == "" && (e.Why != "" || e.Code != 0) {
+			t.Errorf("%s: %+v", script, e)
+		}
+		t.Logf("%s: %q after %s", script, e.Why, time.Since(began).Round(time.Millisecond))
+		if b, _ := os.ReadFile(home + "/there"); string(b) != "x" {
+			t.Fatalf("%s changed home", script)
+		}
+		_ = v.Close(room)
+		_ = syscall.Unmount(room, syscall.MNT_DETACH)
+		_ = os.Remove(home + "/later")
+	}
+}
+
+// A port that a program chose itself, where others can reach it, is a reach. One
+// that the kernel picks, as for any client, is not.
+func TestAChosenPortIsAReach(t *testing.T) {
+	for at, want := range map[string]string{
+		"0.0.0.0:8000": "port 8000", "[::]:8000": "port 8000", "10.0.2.15:53": "port 53", "[::ffff:10.0.2.15]:53": "port 53",
+		"0.0.0.0:0": "", "[::]:0": "", "127.0.0.1:8000": "", "127.0.0.5:8000": "", "[::1]:8000": "", "[::ffff:127.0.0.1]:8000": "",
+	} {
+		a := netip.MustParseAddrPort(at)
+		b := binary.NativeEndian.AppendUint16(nil, map[bool]uint16{true: unix.AF_INET, false: unix.AF_INET6}[a.Addr().Is4()])
+		b = binary.BigEndian.AppendUint16(b, a.Port())
+		if a.Addr().Is6() {
+			b = append(b, 0, 0, 0, 0) // the flow
+		}
+		if got := waits(append(append(b, a.Addr().AsSlice()...), make([]byte, 8)...)); got != want {
+			t.Errorf("%s: %q, want %q", at, got, want)
+		}
+	}
+}
+
 // A job that moved keeps every file it knew, whatever happened at home
 // meanwhile, and no two of its files are ever taken for one.
 func TestFilesStayThemselvesAfterAMove(t *testing.T) {
@@ -124,7 +227,7 @@ func TestFilesStayThemselvesAfterAMove(t *testing.T) {
 			t.Skip(err)
 		}
 		defer syscall.Unmount(room, syscall.MNT_DETACH)
-		v, err := Mount(room, here{}, known)
+		v, err := Mount(room, calm{}, known)
 		if err != nil {
 			t.Skip(err)
 		}
@@ -331,7 +434,7 @@ func TestAGuestsFolderGoesWithIt(t *testing.T) {
 		}
 	}
 	time.Sleep(200 * time.Millisecond)
-	left, _ := filepath.Glob(tmp + "/g*")
+	left, _ := filepath.Glob(kit + "/look*")
 	if len(left) != 0 {
 		t.Errorf("%d of %d guests left their folder behind", len(left), n)
 	}

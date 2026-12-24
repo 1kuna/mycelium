@@ -1082,8 +1082,10 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "too little memory"
 	case v.MinCPUCores > inv.LogicalCPUs:
 		return "too few cores"
-	case jv.Frozen && (v.Form != nil || !slices.Contains(lane.Sandbox, contract.SandboxMoves)):
-		return "it was put away while it ran, and this machine can't wake such jobs"
+	case jv.Frozen && v.Form != nil:
+		return "it was put away while it ran as written"
+	case jv.Frozen && lane.CantWake(jv.Needs) != "":
+		return lane.CantWake(jv.Needs)
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox"
 	}

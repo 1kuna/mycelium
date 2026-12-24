@@ -161,6 +161,7 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 		fillEstimates(&snap, q.estimator)
 	}
 	p := q.decide(snap)
+	at := q.standby(snap, &p)
 
 	publish, err := q.apply(p)
 	if err != nil {
@@ -178,6 +179,9 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	return func() {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
+		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
+			b.StandBy(at)
+		}
 		q.portAdvice = plan.ComparePorts(snap, q.cfg.Planner, p)
 		if q.cfg.Watch != nil {
 			q.cfg.Watch(snap, p)
@@ -217,6 +221,10 @@ func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contra
 
 func (p *pendingEstimator) Verdict(r contract.RebuiltBy) contract.FormResult {
 	return p.build().Verdict(r)
+}
+
+func (p *pendingEstimator) Unsuited(program contract.WorkKey) string {
+	return p.build().Unsuited(program)
 }
 
 func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
@@ -447,7 +455,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	if m.lastSeen.IsZero() {
 		elapsed, silentAfter = now.Sub(q.openedAt), machineLossGrace
 	}
-	silent := m.lost || elapsed > silentAfter
+	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
@@ -518,7 +526,9 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		}
 		v.FormSaves[form] = q.resumeTargets(j, &s.Checkpoint, v.Variants)
 	}
-	v.Frozen, v.NoGuest = j.Checkpoint.Whole(), j.NoGuest
+	if v.Frozen, v.NoGuest = j.Checkpoint.Whole(), j.NoGuest; v.Frozen {
+		v.Needs = j.Checkpoint.Needs
+	}
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
@@ -676,6 +686,12 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 		d.InputBytes = contract.AddBytes(d.InputBytes, restore)
 		if setup != nil {
 			setup.RestoreBytes = restore
+			if c := j.Checkpoint; c != nil && restore == size(c) {
+				setup.Restore = map[string]uint64{}
+				for _, f := range c.Files {
+					setup.Restore[contract.FileKey(f)] = uint64(max(0, f.SizeBytes))
+				}
+			}
 			setup.Copies = contract.AddBytes(setup.Copies, restore)
 		}
 	}
@@ -764,7 +780,11 @@ type unproven struct {
 // check has shown is asked about once for its kind: only advice can use it.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
-		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{}
+		j := &s.Jobs[i]
+		j.Estimates = map[contract.RouteKey]contract.Estimate{}
+		if j.NoGuest == "" && !j.Frozen { // what is frozen ran in one
+			j.NoGuest = est.Unsuited(j.Program)
+		}
 	}
 	for _, m := range s.Machines {
 		var cached map[string]bool
@@ -812,6 +832,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	wj.ReplacementRelease = nil
 	carried := wj.CarryTo == st.Machine
 	wj.YieldTo, wj.CarryTo = "", ""
+	if est := w.q.estimator; est != nil && wj.NoGuest == "" && !wj.Checkpoint.Whole() {
+		wj.NoGuest = est.Unsuited(w.q.program(wj)) // as the plan had it
+	}
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{

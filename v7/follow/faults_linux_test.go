@@ -587,6 +587,9 @@ func TestAnyFaultLeavesTheRightResultOrNone(t *testing.T) {
 	}
 	wg.Wait()
 	t.Logf("%d faults: %d right results, %d refused", len(faults), right, none)
+	if right == 0 {
+		t.Error("every job was refused, so this shows nothing")
+	}
 }
 
 // The same with other faults than a disk's: KINDS picks from pairs, for-good, eacces,

@@ -1267,7 +1267,7 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		w.prefetchHint = ""
 		return
 	}
-	if job == w.prefetchActive {
+	if job == w.prefetchActive || sameJob(job, w.prefetchActive) { // a newer copy shares most of the one being fetched
 		return
 	}
 	evictions := stager.Evictions()
@@ -1302,6 +1302,12 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	})
+}
+
+func sameJob(a, b string) bool {
+	a, _, copied := strings.Cut(a, "@")
+	b, _, _ = strings.Cut(b, "@")
+	return copied && a == b
 }
 
 // lend applies a changed storage reservation from the installed config
@@ -1738,6 +1744,9 @@ func (w *worker) applyLocked(s contract.Sample) {
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
 				a.observeCores(s.At, r.CPUSeconds)
+				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
+					r.Cores, r.Wants = now.cores, &now.wants
+				}
 			}
 			a.reading = r
 			if incomplete {
@@ -2228,6 +2237,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				continue
 			}
 			w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+		case contract.ActRank:
+			if a != nil && a.live() && a.stop == nil { // one asked to leave already comes first
+				a.rankLocked(d.Priority)
+			}
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned

@@ -30,6 +30,8 @@ type FileManifest map[string]FileRef
 type FileCheckpoint struct {
 	Generation int64        `json:"generation"`
 	Files      FileManifest `json:"files"`
+	Needs      []string     `json:"needs,omitempty"` // of a whole program: ExecutionLane.CantWake
+	Shown      int64        `json:"shown,omitempty"` // bytes of output the queue has from the attempt that saved it, and any since
 }
 
 // JobState values are the r6.77 states. Terminal: succeeded, failed, cancelled.

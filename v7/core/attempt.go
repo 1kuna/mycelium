@@ -178,6 +178,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
 	}
+	if unsuited {
+		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), contract.GuestVersion
+	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
 		if !w.replicated() {
@@ -716,8 +719,11 @@ func causeText(c *contract.Cause) string {
 	return strings.Trim(c.Operation+" "+c.Class+" "+c.Code, " ")
 }
 
-func (w *txn) dropSave(c *store.Checkpoint) {
-	w.drop = append(w.drop, append(refs(c.Files), c.Marker)...)
+// dropSave lets go of a save, but for what a newer one still needs.
+func (w *txn) dropSave(c *store.Checkpoint, newer ...contract.FileRef) {
+	w.drop = append(w.drop, slices.DeleteFunc(append(refs(c.Files), c.Marker), func(r contract.FileRef) bool {
+		return slices.Contains(newer, r)
+	})...)
 }
 
 // requeue returns a job to the queue. A piece of a paused fan-out returns
