@@ -17,12 +17,18 @@ import (
 
 // Only an outstanding wait holds memory. Missing a hint costs at most
 // the usual check-in interval. A late disconnect cannot remove a new wait.
-type checkinHints struct{ waits sync.Map }
+type checkinHints struct {
+	waits   sync.Map
+	mu      sync.Mutex
+	present map[string]*presence // by machine
+	now     func() time.Time     // the system's when nil
+}
 
 func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
 	c := make(chan struct{}, 1)
 	h.waits.Store(id, c)
-	return c, func() { h.waits.CompareAndDelete(id, c) }
+	h.came(id)
+	return c, func() { h.waits.CompareAndDelete(id, c); h.went(id) }
 }
 
 func (h *checkinHints) WakeCheckin(id contract.WorkerSession) {
@@ -1704,7 +1710,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	defer q.mu.Unlock()
 	for _, c := range b.Chunks {
 		a := q.attempts[store.AttemptID(c.Ref)]
-		if a == nil || a.Machine != b.Machine || a.Session != b.Session {
+		if a == nil || a.Machine != b.Machine || a.Session != b.Session || a.ExpiredAt != nil && a.EndedAt != nil { // another took over, and writes that again
 			return contract.ErrStale
 		}
 		if c.Span != nil && (c.Text != "" || !c.Span.Valid()) {

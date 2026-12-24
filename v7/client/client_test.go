@@ -334,7 +334,7 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 			case 1:
 				return nil, io.ErrUnexpectedEOF
 			case 2:
-				if time.Since(start) < contract.IdlePeriod {
+				if time.Since(start) < time.Second {
 					t.Fatal("retried a lost hint without backoff")
 				}
 				<-time.After(contract.CheckinHintWait)
@@ -345,7 +345,7 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"20"}},
 					Body: io.NopCloser(strings.NewReader("{}"))}, nil
 			case 5:
-				if time.Since(start) < 2*contract.CheckinHintWait+contract.IdlePeriod+20*time.Second {
+				if time.Since(start) < 2*contract.CheckinHintWait+21*time.Second {
 					t.Fatal("ignored request backoff")
 				}
 				body = "true"

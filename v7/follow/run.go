@@ -404,6 +404,12 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	if thaw != nil && cs.since(disk) != nil {
 		cs.last = nil // the next save is a whole one
 	}
+	if p.Copies {
+		if err := cs.out.hold(p.Disk + ".out"); err != nil {
+			return 0, false, err
+		}
+		defer func() { err = errors.Join(err, cs.out.all()) }()
+	}
 	over := make(chan struct{})
 	defer close(over)
 	g, err := body.Boot(p.Dir, program, body.Machine{CPUs: p.CPUs, Memory: memory &^ (1<<21 - 1), Shares: shares, Disk: p.Disk, Network: p.Network})
@@ -470,11 +476,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 				go cs.ask(over)
 			}
 		case m.Out != nil:
-			w := os.Stdout
-			if m.Out.FD == 2 {
-				w = os.Stderr
-			}
-			if _, err := w.Write(m.Out.Data); err != nil {
+			if err := cs.out.write(int(m.Out.FD), m.Out.Data); err != nil {
 				return 0, up, fmt.Errorf("its output: %w", err)
 			}
 		case m.Use != nil:

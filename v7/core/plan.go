@@ -451,7 +451,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	if m.lastSeen.IsZero() {
 		elapsed, silentAfter = now.Sub(q.openedAt), machineLossGrace
 	}
-	silent := m.lost || elapsed > silentAfter
+	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
 		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,

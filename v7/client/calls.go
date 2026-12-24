@@ -159,7 +159,7 @@ func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, w
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(contract.IdlePeriod):
+			case <-time.After(time.Second):
 			}
 		} else if early {
 			wake()

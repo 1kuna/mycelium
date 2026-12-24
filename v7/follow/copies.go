@@ -34,6 +34,8 @@ type copies struct {
 	asked time.Time
 	still time.Duration // how long the last one held the job up
 	fails int
+	out   outputs
+	mark  int64 // of what it had written at the newest copy
 }
 
 // since makes disk what the newest save holds.
@@ -61,9 +63,17 @@ func (c *copies) ask(over <-chan struct{}) {
 		select {
 		case <-over:
 			return
-		case <-time.After(max(wait, time.Second)):
+		case <-time.After(min(max(wait, 0)+50*time.Millisecond, time.Second)):
 		}
-		if wait > 0 || !c.sent() {
+		if !c.sent() {
+			continue
+		}
+		if err := c.out.show(c.mark); err != nil {
+			fmt.Fprintln(os.Stderr, "myce: its output:", err)
+			return
+		}
+		c.mark = 0
+		if wait > 0 {
 			continue
 		}
 		c.k.mu.Lock()
@@ -81,6 +91,9 @@ func (c *copies) ask(over <-chan struct{}) {
 		case <-done:
 		}
 		began = time.Now()
+	}
+	if err := c.out.all(); err != nil {
+		fmt.Fprintln(os.Stderr, "myce: its output:", err)
 	}
 }
 
@@ -100,6 +113,7 @@ func (c *copies) sent() bool {
 // held is called while the job stands still, and lets it run on.
 func (c *copies) held(disk *os.File, m said, goOn func()) {
 	c.saves = c.done
+	mark := c.out.at()
 	fail := func(why string) {
 		c.fails++
 		fmt.Fprintln(os.Stderr, "myce: it could not be copied:", why)
@@ -124,7 +138,7 @@ func (c *copies) held(disk *os.File, m said, goOn func()) {
 			fail(err.Error())
 			return
 		}
-		c.fails = 0
+		c.fails, c.mark = 0, mark
 		c.finish()
 	}()
 }

@@ -205,6 +205,7 @@ type machine struct {
 	delivery uint64 // its number, on the plain queue
 	reported int    // attempts listed by the last check-in
 	lost     bool
+	away     bool // see markAway
 
 	unsized []contract.UnsizedRun // see contract.MachineView
 	written map[contract.AttemptRef]written
@@ -246,6 +247,7 @@ func queueImage(cfg Config) *Queue {
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
 		condemned: map[string]bool{}, fence: map[string]uint64{},
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
+		checkinHints: checkinHints{now: cfg.Clock.Now},
 	}
 }
 

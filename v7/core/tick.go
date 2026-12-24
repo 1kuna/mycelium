@@ -14,6 +14,7 @@ import (
 // Tick applies custody expiry and clocked stops, then replans.
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
+	q.markAway(q.clock.Now())
 	lost, err := q.local().stageTick()
 	if err == nil {
 		q.publishLosses(lost)
@@ -121,7 +122,7 @@ func (q *Queue) tickTimers(w *txn, losses map[string]machineLoss) {
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		_, silent := losses[a.Machine]
-		q.tickGrant(w, a, silent)
+		q.tickGrant(w, a, silent || q.goesOnElsewhere(w, a))
 	}
 	q.tickStops(w)
 	q.tickJobs(w)

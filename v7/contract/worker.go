@@ -476,7 +476,9 @@ type WorkerSession struct {
 	Session string `json:"session"`
 }
 
-const CheckinHintWait = 25 * time.Second
+// CheckinHintWait is short, because a machine that doesn't come back for the
+// next hint is one that is cut off or dead.
+const CheckinHintWait = 2 * time.Second
 
 // CheckinHints is transient, outside both the ledger and frozen replies.
 type CheckinHints interface {
