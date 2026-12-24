@@ -227,7 +227,10 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.Outputs[WrittenFiles] = "results"
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
-	cmd.Discovery.Inferred.Supplied, cmd.Discovery.Inferred.Undeclared = suite.supplied, suite.undeclared
+	cmd.Discovery.Inferred.Supplied = suite.supplied
+	if suite.note != "" {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, suite.note)
+	}
 	cmd.Discovery.detectedLock = ""
 	if cmd.Lock == "" {
 		cmd.Discovery.detectedLock = e.Environment.LockFile
@@ -242,7 +245,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			e.Outputs = map[string]string{}
 		}
 		for dest, file := range cmd.References {
-			if !inputName(dest) || strings.ContainsAny(dest, "*?[") || credentialFile(filepath.ToSlash(file)) {
+			if !inputName(dest) || strings.ContainsAny(dest, "*?[") || holdsCredential(filepath.ToSlash(file), under(root, file)) {
 				return contract.Submission{}, nil, refusal(64, "--reference requires a single result name and a local reference file")
 			}
 			local := under(root, file)
