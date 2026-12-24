@@ -609,6 +609,9 @@ func (q *Queue) held() map[string]bool {
 	}
 	for _, a := range q.attempts {
 		hold(refs(a.Kept))
+		if a.EndedAt == nil {
+			hold(a.Sending)
+		}
 	}
 	for _, e := range q.exts {
 		hold(extensionFiles(e))

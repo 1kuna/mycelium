@@ -655,6 +655,10 @@ Linux 6.12.123 with [this patch](../deploy/guest-kernel.patch),
 install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
 ```
 
+Test another version before using it, with the package tests in `v7/body` on that
+kernel. On 7.0 no program started from the donor's files, as the kernel refuses
+`security.capability` there without asking Mycelium.
+
 The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
 donor and find a new donor by themselves. `myce status` shows these jobs like
 any others.
@@ -771,6 +775,9 @@ Linux machines take such jobs over, but make no copies themselves yet.
   machine here has that, the job starts over and its log says why.
 - Copies are saves like any other. The queue takes them from the machine that has
   the job, keeps the newest, and keeps its files on two machines.
+  All of a job's copies go within minutes of its end, also one that was still
+  being sent. A machine that never comes back keeps what is on its own disk: its
+  running jobs' folders and copies, which hold their memory.
 - A worker always has a request waiting at the queue. When it doesn't come back
   with the next one for five seconds, longer on a connection that is often late,
   the queue gives the jobs that were copied within the last 75 seconds to other

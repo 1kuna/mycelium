@@ -1651,6 +1651,9 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 }
 
 func checkpointFiles(p contract.CheckpointPublication) contract.FileManifest {
+	if p.Sending != nil {
+		return nil // none is here yet
+	}
 	files := contract.FileManifest{contract.CheckpointMarker: p.Marker}
 	maps.Copy(files, p.Checkpoint.Files)
 	return files
@@ -1673,6 +1676,14 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 
 func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
 	s := q.jobs[p.Ref.Job].Spec
+	if p.Sending != nil {
+		return contract.CheckpointAck{}, q.change(func(w *txn) error {
+			a := w.attempt(store.AttemptID(p.Ref))
+			w.drop = append(w.drop, slices.DeleteFunc(slices.Clone(a.Sending), func(r contract.FileRef) bool { return slices.Contains(p.Sending, r) })...)
+			a.Sending = p.Sending
+			return nil
+		})
+	}
 	// A job that keeps its own saves may call its files what it likes.
 	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
 	if program && !s.SavesWhole() {
@@ -1680,7 +1691,7 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 	}
 	err := q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
-		a.LastSave = w.now
+		a.LastSave, a.Sending = w.now, nil
 		j := w.job(p.Ref.Job)
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,

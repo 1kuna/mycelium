@@ -23,12 +23,12 @@ import (
 func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober, sweep contract.Sweeper) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
 	native, ok := r.(*runtime.Runner)
-	if !ok || goruntime.GOARCH != "arm64" {
+	if !ok {
 		return r, cache, p
 	}
 	// A job that began in a guest ends as one, also when that was turned off since.
 	r = &follow.Runner{Runner: native}
-	if !n.LinuxGuests && !n.MovesJobs {
+	if !n.LinuxGuests && !n.MovesJobs || goruntime.GOARCH != "arm64" {
 		return r, cache, p
 	}
 	api, ok := cfg.API.(interface {

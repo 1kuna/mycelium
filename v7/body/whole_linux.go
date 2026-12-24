@@ -28,7 +28,7 @@ import (
 
 const (
 	kitDir   = "/dev/.myce" // the guest's own files, as the job's world sees them
-	firstPID = 20000        // the job's process numbers start here, clear of the guest's own
+	firstPID = 20000        // the job's process numbers start here, clear of those the freezer needs to wake it
 	// Freeze is the signal that asks a whole job's world to put it away.
 	Freeze = syscall.SIGPWR
 	// Copy asks for a copy of it, which leaves it held still, and Go lets it go on.
@@ -281,10 +281,12 @@ func clear(dir string) {
 	}
 }
 
+// processes are all of the job's. The kernel keeps them in its group whatever
+// their numbers are, which start again near 300 when they run out.
 func processes() (ps []int) {
-	es, _ := os.ReadDir("/proc")
-	for _, e := range es {
-		if n, err := strconv.Atoi(e.Name()); err == nil && n >= firstPID {
+	b, _ := os.ReadFile(kitDir + "/group/cgroup.procs")
+	for f := range strings.FieldsSeq(string(b)) {
+		if n, err := strconv.Atoi(f); err == nil {
 			ps = append(ps, n)
 		}
 	}

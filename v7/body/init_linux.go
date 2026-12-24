@@ -34,6 +34,8 @@ func Guest(serve func(io.ReadWriteCloser)) {
 	// A program may ask for far more memory than it uses. Where it came from,
 	// with more of it, that was given; what it does use is still limited.
 	_ = os.WriteFile("/proc/sys/vm/overcommit_memory", []byte("1"), 0)
+	// A job that starts very many processes gets no number twice.
+	_ = os.WriteFile("/proc/sys/kernel/pid_max", []byte("4194304"), 0)
 	_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: 1 << 16, Max: 1 << 16})
 	_ = unix.Sethostname([]byte("guest"))
 	go lean()

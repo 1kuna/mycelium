@@ -156,7 +156,11 @@ These things aren't noticed, so a result could differ:
 - What is mounted where, and the machine's settings and free space. Examples:
   `/proc/mounts`, `sysctl vm.overcommit_memory`, `df`. Go, Java and many number
   libraries read the first at every start to find their own limits, so noticing it
-  would send nearly every job away.
+  would send nearly every job away. The job's disk claims 1 TB free, whatever the
+  machine has, so a program that sizes a file by the free space makes it too big.
+- That a single request for more memory than the machine has is refused. A guest
+  grants every request, as only memory that is used takes room. Example: a test that
+  expects asking for 1 TB to fail sees it succeed, and fails.
 - How much room the job's own files take on the disk. Example: `du` in the job's
   folder. For the machine's files it is the machine's answer.
 - A file made and removed again outside the job's folders. Example: a job makes

@@ -534,7 +534,7 @@ func (w *wire) looked() string {
 			}
 			p, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", e.Fd))
 			unix.Close(int(e.Fd))
-			if at == "" && int(e.Pid) >= firstPID && !w.freezers[int(e.Pid)] && others.MatchString(p) {
+			if at == "" && e.Pid != int32(os.Getpid()) && !w.freezers[int(e.Pid)] && others.MatchString(p) {
 				at = p
 			}
 		}
@@ -602,7 +602,8 @@ func rule(calls []int, fields ...is) []byte {
 var byProcess = []int{
 	unix.SYS_KILL, unix.SYS_TKILL, unix.SYS_TGKILL, unix.SYS_PIDFD_OPEN, unix.SYS_RT_SIGQUEUEINFO, unix.SYS_RT_TGSIGQUEUEINFO,
 	unix.SYS_GETPGID, unix.SYS_GETSID, unix.SYS_PRLIMIT64, unix.SYS_SCHED_GETAFFINITY, unix.SYS_SCHED_SETAFFINITY,
-	unix.SYS_SCHED_GETSCHEDULER, unix.SYS_SCHED_GETPARAM, unix.SYS_SCHED_GETATTR, unix.SYS_PROCESS_VM_READV,
+	unix.SYS_SCHED_GETSCHEDULER, unix.SYS_SCHED_GETPARAM, unix.SYS_SCHED_GETATTR, unix.SYS_SCHED_SETSCHEDULER, unix.SYS_SCHED_SETPARAM,
+	unix.SYS_SCHED_SETATTR, unix.SYS_SCHED_RR_GET_INTERVAL, unix.SYS_PROCESS_VM_READV,
 	unix.SYS_PTRACE, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET, // these name it second
 }
 
@@ -616,7 +617,7 @@ func rules() (out [][]byte) {
 		rule([]int{unix.SYS_FLOCK}, exit(0)),
 		rule([]int{unix.SYS_FCNTL}, arg(1, unix.AUDIT_GREATER_THAN_OR_EQUAL, unix.F_GETLK), arg(1, unix.AUDIT_LESS_THAN_OR_EQUAL, unix.F_SETLKW), exit(0)),
 		rule([]int{unix.SYS_FCNTL}, arg(1, unix.AUDIT_GREATER_THAN_OR_EQUAL, unix.F_OFD_GETLK), arg(1, unix.AUDIT_LESS_THAN_OR_EQUAL, unix.F_OFD_SETLKW), exit(0)),
-		rule(byProcess, exit(syscall.ESRCH)),
+		rule(append(byProcess, unix.SYS_CAPGET), exit(syscall.ESRCH)),
 		rule([]int{unix.SYS_SHMGET, unix.SYS_SEMGET, unix.SYS_MSGGET}, exit(syscall.ENOENT)),
 		rule([]int{unix.SYS_MQ_OPEN, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY, unix.SYS_PERF_EVENT_OPEN, unix.SYS_BPF}),
 		rule([]int{unix.SYS_INOTIFY_ADD_WATCH, unix.SYS_FANOTIFY_MARK}),
@@ -864,6 +865,8 @@ func (c *calls) reach(e *event) (why string, asks func() string) {
 		}
 	case unix.SYS_PTRACE, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET:
 		return "", c.process(int32(e.args[1]))
+	case unix.SYS_CAPGET: // which one isn't told
+		return "it asks what another process may do", nil
 	case unix.SYS_SOCKET:
 		return fmt.Sprintf("it opens a kind of socket a guest doesn't have (%d, %d)", e.args[0], e.args[2]), nil
 	}
@@ -874,10 +877,10 @@ func (c *calls) reach(e *event) (why string, asks func() string) {
 }
 
 // process is what it means that the job found no process n here: nothing when
-// its machine has none either. When that can't answer, one of its own has ended.
+// its machine has none either. When that can't answer, it may have one.
 func (c *calls) process(n int32) func() string {
 	return func() string {
-		if n != 0 && c.there(fmt.Sprintf("process %d", n), max(n, -n) < firstPID) {
+		if n != 0 && c.there(fmt.Sprintf("process %d", n), true) {
 			return fmt.Sprintf("it looks for process %d of its machine", max(n, -n))
 		}
 		return ""

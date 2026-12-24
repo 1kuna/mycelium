@@ -269,6 +269,10 @@ func TestAnUnsuitedJobsWholeSaveGoesAtOnce(t *testing.T) {
 		r.blobs.add(refs(checkpointFiles(p))...)
 		_, err := r.Queue.PublishCheckpoint(t.Context(), p)
 		must(t, err)
+		// Another copy was on its way when it ended.
+		_, err = r.Queue.PublishCheckpoint(t.Context(), contract.CheckpointPublication{Ref: at, Machine: w.Machine, Session: w.Session,
+			Checkpoint: contract.FileCheckpoint{Generation: 2}, Sending: []contract.FileRef{ref(102), ref(2)}})
+		must(t, err)
 		w.finish(t, contract.AttemptResult{Ref: at, Released: true, Outcome: contract.OutcomeHostFault,
 			Cause: &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "closed"}})
 		got := map[contract.FileRef]bool{}
@@ -282,8 +286,8 @@ func TestAnUnsuitedJobsWholeSaveGoesAtOnce(t *testing.T) {
 				got[f] = true
 			}
 		}
-		if !got[ref(1)] || !got[ref(101)] {
-			t.Errorf("after the drop: memory image swept %v, marker swept %v", got[ref(1)], got[ref(101)])
+		if !got[ref(1)] || !got[ref(101)] || !got[ref(2)] || !got[ref(102)] {
+			t.Errorf("after the drop only %v are swept", got)
 		}
 	})
 }
