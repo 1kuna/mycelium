@@ -63,7 +63,8 @@ func checkDarwinJobServices(uid uint32) error {
 	}
 	for _, pid := range pids {
 		switch darwinProcessPath(pid) {
-		case "/usr/sbin/distnoted", "/usr/libexec/lsd", "/usr/libexec/secd",
+		case "/usr/sbin/distnoted", "/usr/libexec/lsd", "/usr/libexec/secd", "/usr/libexec/containermanagerd",
+			"/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/XPCServices/com.apple.CoreSimulator.CoreSimulatorService.xpc/Contents/MacOS/com.apple.CoreSimulator.CoreSimulatorService",
 			"/System/Library/Frameworks/Metal.framework/Versions/A/XPCServices/MTLCompilerService.xpc/Contents/MacOS/MTLCompilerService":
 		default:
 			return errors.New("plain macOS job account still has processes")
