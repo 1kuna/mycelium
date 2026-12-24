@@ -208,6 +208,26 @@ func TestACopyNeedsItsProcessor(t *testing.T) {
 	if b, c := in("b", []string{"fp"}).Prefetch, in("c", more).Prefetch; b != "" || c != id+"@1" {
 		t.Fatalf("b fetches %q, c %q", b, c)
 	}
+	// Off for a moment, c is still one that can go on from it.
+	off := func(off bool) {
+		t.Helper()
+		if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "c", Off: off, Reason: "test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	off(true)
+	for range 80 {
+		e.clock.Advance(2 * time.Second)
+		in("c", more)
+		if d := find(in("b", []string{"fp"}), contract.ActStart); d != nil {
+			t.Fatalf("b was given %+v while c was off", d)
+		}
+		e.tick()
+	}
+	if e.q.jobs[id].Checkpoint == nil {
+		t.Fatal("the copy was dropped while c was off")
+	}
+	off(false)
 	var d *contract.Directive
 	for range 80 { // z is lost, and c before the job is its
 		e.clock.Advance(2 * time.Second)

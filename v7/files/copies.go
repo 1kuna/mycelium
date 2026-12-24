@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -173,21 +174,21 @@ const storeName = ""
 // soft state: what machines report after a restart rebuilds it, and nothing
 // here is a promise a machine has to remember.
 type copies struct {
-	host      string              // the queue's own machine; "" while the store keeps no copies
-	own       map[string]int64    // the store's own files
-	refs      map[string]int64    // the files the queue's index references, wherever their bytes are
-	listing   map[string]struct{} // files removed while own was first listed; nil once it is complete
-	condemned map[string]struct{} // digests retention removed and nothing stored again
-	dirty     map[string]struct{} // digests whose holders changed
-	fresh     map[string]uint64   // files the store just took, by the report count then
-	reports   uint64              // listings applied so far
-	standby   map[string]string   // files of running jobs' saves, and the machine each job would go on at
-	waiting   map[string]bool     // digests no free machine could take; true when under two copies
-	feeding   string              // the digest a machine is fetching from the store alone
-	ownOut    map[string]struct{} // the store's files to move off so its disk has room
-	ownReview map[string]struct{} // the store's files it may be able to drop
-	ownGoing  map[string]struct{} // the store's files being unlinked now
-	rescan    bool                // a machine came free: look at waiting again
+	host      string                            // the queue's own machine; "" while the store keeps no copies
+	own       map[string]int64                  // the store's own files
+	refs      map[string]int64                  // the files the queue's index references, wherever their bytes are
+	listing   map[string]struct{}               // files removed while own was first listed; nil once it is complete
+	condemned map[string]struct{}               // digests retention removed and nothing stored again
+	dirty     map[string]struct{}               // digests whose holders changed
+	fresh     map[string]uint64                 // files the store just took, by the report count then
+	reports   uint64                            // listings applied so far
+	standby   atomic.Pointer[map[string]string] // files of running jobs' saves, and the machine each job would go on at
+	waiting   map[string]bool                   // digests no free machine could take; true when under two copies
+	feeding   string                            // the digest a machine is fetching from the store alone
+	ownOut    map[string]struct{}               // the store's files to move off so its disk has room
+	ownReview map[string]struct{}               // the store's files it may be able to drop
+	ownGoing  map[string]struct{}               // the store's files being unlinked now
+	rescan    bool                              // a machine came free: look at waiting again
 	wake      chan struct{}
 	lent      chan struct{} // closed when the first machine reports room to keep files
 }
@@ -642,6 +643,10 @@ func (x *index) mayDrop(sha, machine string) bool {
 // free leaves out the candidates that are busy with another fetch.
 func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
 	var hs []CopyHolder
+	var standby map[string]string
+	if at := x.standby.Load(); at != nil {
+		standby = *at
+	}
 	if _, ok := x.own[sha]; ok {
 		c := CopyHolder{Machine: storeName, Hosts: []string{x.host}, Present: true, Kept: true}
 		_, c.WantsOut = x.ownOut[sha]
@@ -666,7 +671,7 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 			continue
 		}
 		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Going: h.going, Cached: held, Keeping: keeping,
-			Storage: h.storage, StandsBy: x.standby[sha] == name, Room: uint64(max(room, 0))}
+			Storage: h.storage, StandsBy: standby[sha] == name, Room: uint64(max(room, 0))}
 		if _, kept := h.kept[sha]; kept {
 			c.Kept, c.Cached = true, false
 		}
@@ -963,11 +968,10 @@ func (x *index) protection(now time.Time) contract.Copies {
 const refsPeriod = time.Minute
 
 // StandBy says which machine each file of a running job's save is wanted at,
-// so that the second copy the file gets anyway is the one that helps.
+// so that the second copy the file gets anyway is the one that helps. The queue
+// says it while it holds its own lock, so it waits for none here.
 func (s *Store) StandBy(at map[string]string) {
-	s.index.mu.Lock()
-	defer s.index.mu.Unlock()
-	s.index.standby = at
+	s.index.standby.Store(&at)
 }
 
 // KeepCopies starts the two-copy rule for this store, the kept files of the

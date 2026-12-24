@@ -850,20 +850,41 @@ type cachedTransfer struct {
 	s *Stager
 }
 
-// place gives dest its own copy of ref by way of the cache.
+// place gives dest its own copy of ref: from the cache if that has it, otherwise
+// straight from the queue. What isn't there yet doesn't go in, as the job has
+// room for its own copy only.
 func (c cachedTransfer) place(ctx context.Context, ref contract.FileRef, dest string) error {
-	c.s.staging.RLock()
-	defer c.s.staging.RUnlock()
-	reader, err := os.MkdirTemp(filepath.Join(c.s.root, "tmp"), "restore-")
+	if c.s.copyCached(ctx, ref, dest) {
+		return nil
+	}
+	return c.Get(ctx, ref, dest)
+}
+
+func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest string) bool {
+	s.staging.RLock()
+	defer s.staging.RUnlock()
+	key := contract.FileKey(ref)
+	path := filepath.Join(s.root, key)
+	lock := s.keyLock(key)
+	if lock.Acquire(ctx, 1) != nil { // held while it is being fetched ahead
+		return false
+	}
+	defer lock.Release(1)
+	reader, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "restore-")
 	if err != nil {
-		return err
+		return false
 	}
 	defer os.RemoveAll(reader)
-	path, _, err := c.s.file(ctx, ref, reader, func(to string) error { return c.Get(ctx, ref, to) })
-	if err != nil {
-		return err
+	if s.use(key, reader) != nil {
+		return false
 	}
-	return placeCopy(path, dest, 0o600)
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(path, dest, 0o600) != nil {
+		return false
+	}
+	touch(path)
+	s.moved.hits.Add(1)
+	s.read(ctx, key, 0, uint64(ref.SizeBytes))
+	return true
 }
 
 // tree returns the cached tree for key, building it on a miss. bytes is

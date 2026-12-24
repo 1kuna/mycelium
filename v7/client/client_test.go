@@ -350,9 +350,15 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 				}
 				body = "true"
 			case 6:
-				status, body = http.StatusNotFound, "{}" // older queue
+				status, body = http.StatusNotFound, "{}" // a proxy, or an older queue
+			case 7:
+				status, body = http.StatusInternalServerError, "{}"
+			case 8:
+				body = "<html>"
+			case 9:
+				status, body = http.StatusUnauthorized, "{}"
 			default:
-				t.Fatal("kept trying after a downgrade")
+				t.Fatal("kept trying after its login was refused")
 			}
 			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
@@ -361,7 +367,7 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 			t.Fatal(err)
 		}
 		c.WatchCheckins(t.Context(), id, func() { wakes++ })
-		if calls != 6 || wakes != 1 {
+		if calls != 9 || wakes != 1 {
 			t.Fatalf("got %d waits, %d early check-ins", calls, wakes)
 		}
 	})

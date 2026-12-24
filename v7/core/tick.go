@@ -190,7 +190,7 @@ func (q *Queue) tickJobs(w *txn) {
 	}
 }
 
-// nothingWakes says why no machine that is here can go on from the whole of j
+// nothingWakes says why no machine that is here, or off for now, can go on from the whole of j
 // that was saved. It is "" when one can, however busy it is, and when none here
 // takes such jobs at all.
 func (q *Queue) nothingWakes(w *txn, j *store.Job) (why string) {
@@ -201,12 +201,16 @@ func (q *Queue) nothingWakes(w *txn, j *store.Job) (why string) {
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
 		m := q.machines[id]
 		lane, ok := admissionInventory(&m.rec).Lane(j.Checkpoint.Target)
-		if m.lost || m.rec.Off != "" || !ok || !slices.Contains(lane.Sandbox, contract.SandboxMoves) || !q.policyAllows(j.Spec, id) ||
+		if m.lost || !ok || !slices.Contains(lane.Sandbox, contract.SandboxMoves) || !q.policyAllows(j.Spec, id) ||
 			allowed != nil && !slices.Contains(allowed, id) || slices.Contains(j.Spec.ExcludedMachines, id) {
 			continue
 		}
-		if why = lane.CantWake(j.Checkpoint.Needs); why == "" {
+		not := lane.CantWake(j.Checkpoint.Needs)
+		if not == "" { // one that is off comes back
 			return ""
+		}
+		if m.rec.Off == "" {
+			why = not
 		}
 	}
 	return why

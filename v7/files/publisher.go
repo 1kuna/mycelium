@@ -221,6 +221,9 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
 		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files, Needs: m.Body.Needs},
 	})
+	if err != nil || !ack.Accepted && ack.Generation < gen {
+		p.holds = nil // it may have lost one: the next try sends them all
+	}
 	if err != nil {
 		return err
 	}
