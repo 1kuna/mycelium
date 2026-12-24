@@ -55,6 +55,8 @@ func (q *Queue) checkOf(id string, src *store.Job, r contract.CheckRequest) (con
 	switch {
 	case src == nil:
 		return refuse("no job " + id)
+	case len(q.rebuildFor()) == 0:
+		return refuse("this queue runs every job as written: its rebuild_for is empty, or its planner is not pour")
 	case src.Spec.Check != nil:
 		return refuse("that job is a check itself; name the job whose program it checks, " + src.Spec.Check.Job)
 	case q.private(src):
