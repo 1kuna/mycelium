@@ -876,8 +876,10 @@ The command adds a socket that only that user can open,
 helper runs `echo 1 > /proc/sys/vm/drop_caches` and reads nothing it is sent.
 Take both away with `sudo "$(command -v myce)" allow-cache --undo`.
 
-The worker log compares what each drop promised with what it gained. What a drop
-could not free doesn't count as room for the next ten minutes.
+Launches planned together share one drop. The worker log compares what each drop
+promised with what it gained. What a drop could not free doesn't count as room
+for the next ten minutes. If a drop fails, or its job still can't start, the
+worker drops nothing for ten minutes.
 
 ### Qualify a fleet storage layout
 
@@ -1449,7 +1451,9 @@ Uninstall stops new work and waits for the queue to hold nothing from this
 machine. Resumable work saves and moves. Other work finishes on the worker, or
 `--now` stops it and restarts it elsewhere. `--now` also deletes files that only
 this machine holds without waiting for copies. Then uninstall stops the service and
-deletes the binary, configuration, credential copy, log and worker state.
+deletes the binary, configuration, credential copy, log and worker state. The
+[file cache helper](#let-the-worker-drop-file-cache) goes too, or uninstall
+prints the command that removes it where that needs a password.
 External data directories and NAS data stay in place. Keep the queue reachable
 until it finishes. If it stops partway through, run it again.
 

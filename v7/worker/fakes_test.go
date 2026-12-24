@@ -534,6 +534,7 @@ func (p *fakeProber) Memory(ctx context.Context, _ []contract.Process) (contract
 
 func (p *fakeProber) Signals() <-chan contract.HostSignal { return p.sig }
 func (p *fakeProber) AllowSleep()                         {}
+func (p *fakeProber) DropCache(context.Context) error     { return nil }
 
 func (p *fakeProber) set(f func(*contract.Sample)) {
 	p.mu.Lock()

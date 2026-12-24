@@ -73,6 +73,18 @@ func CacheAdvice(ctx context.Context) string {
 // has mapped. Programs keep their memory, and read files again as they need
 // them.
 func (p *local) DropCache(ctx context.Context) error {
+	err := askForDrop(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	m, readErr := meminfo()
+	if readErr == nil { // what is left can't be freed now, also where the helper failed
+		kept.set(cleanCache(m), time.Now())
+	}
+	return errors.Join(err, readErr)
+}
+
+func askForDrop(ctx context.Context) error {
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", dropSocket(os.Getuid()))
 	if err != nil {
 		return fmt.Errorf("ask for the file cache to be dropped: %w", err)
@@ -81,17 +93,10 @@ func (p *local) DropCache(ctx context.Context) error {
 	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	conn.SetDeadline(time.Now().Add(time.Minute))       // other launches wait for this one
 	said, err := io.ReadAll(io.LimitReader(conn, 1024)) // the helper closes it when it is done
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
 	if text := strings.TrimSpace(string(said)); err != nil || text != dropped {
-		err = fmt.Errorf("the file cache was not dropped: the helper said %q: %v", text, err)
+		return fmt.Errorf("the file cache was not dropped: the helper said %q: %v", text, err)
 	}
-	m, readErr := meminfo()
-	if readErr == nil { // what is left can't be freed now, also where the helper failed
-		kept.set(cleanCache(m), time.Now())
-	}
-	return errors.Join(err, readErr)
+	return nil
 }
 
 const dropped = "dropped"
@@ -137,33 +142,31 @@ PrivateNetwork=yes
 	}
 }
 
+// UndoDrops is the shell command that removes user uid's helper as root, or ""
+// where there is none. The socket's file goes last, so a repeat finishes it.
+func UndoDrops(uid int) string {
+	base := filepath.Join("/etc/systemd/system", dropUnit(uid))
+	if _, err := os.Stat(base + ".socket"); errors.Is(err, os.ErrNotExist) {
+		return ""
+	}
+	return fmt.Sprintf("systemctl disable --now %s.socket && rm -f %s@.service && rm -f %s.socket && systemctl daemon-reload", dropUnit(uid), base, base)
+}
+
 // AllowDrops sets the helper up for user uid's worker, or removes it. It runs
 // as root.
 func AllowDrops(ctx context.Context, uid int, allow bool) error {
-	systemctl := func(args ...string) error {
-		if out, err := exec.CommandContext(ctx, "systemctl", args...).CombinedOutput(); err != nil {
-			return fmt.Errorf("systemctl %s: %w: %s", strings.Join(args, " "), err, out)
-		}
-		return nil
-	}
-	socket, units := dropUnit(uid)+".socket", dropUnits(uid)
+	do := UndoDrops(uid)
 	if allow {
-		for path, text := range units {
+		for path, text := range dropUnits(uid) {
 			if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
 				return err
 			}
 		}
-		return errors.Join(systemctl("daemon-reload"), systemctl("enable", socket), systemctl("restart", socket))
+		socket := dropUnit(uid) + ".socket"
+		do = fmt.Sprintf("systemctl daemon-reload && systemctl enable %s && systemctl restart %s", socket, socket)
 	}
-	if _, err := os.Stat(filepath.Join("/etc/systemd/system", socket)); err == nil {
-		if err := systemctl("disable", "--now", socket); err != nil {
-			return err
-		}
+	if out, err := exec.CommandContext(ctx, "/bin/sh", "-c", do).CombinedOutput(); err != nil {
+		return fmt.Errorf("%s: %w: %s", do, err, out)
 	}
-	for path := range units {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	return systemctl("daemon-reload")
+	return nil
 }

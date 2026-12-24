@@ -23,6 +23,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/follow"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/runtime"
 )
@@ -786,17 +787,21 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 type dropProber struct {
 	*fakeProber
 	keeps uint64
+	err   error
 	drops atomic.Int32
 }
 
 func (p *dropProber) DropCache(context.Context) error {
 	p.drops.Add(1)
+	if p.err != nil {
+		return p.err
+	}
 	p.set(func(s *contract.Sample) {
 		s.Pools = slices.Clone(s.Pools)
 		s.Pools[0].ReclaimableBytes -= s.Pools[0].ReleasableBytes - p.keeps
 		s.Pools[0].ReleasableBytes = 0
 	})
-	return nil
+	return p.err
 }
 
 func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
@@ -807,23 +812,29 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 		waiting      []uint64 // launches, by the RAM they need
 		drops        int32
 		detail       string // of each refusal; "" starts
+		err          error  // of the drop
+		says         string // the refusal
 	}{
-		{"fits only after a drop", 40, 0, []uint64{46}, 1, ""},
-		{"fits already", 40, 0, []uint64{9}, 0, ""},
-		{"would not fit anyway", 30, 0, []uint64{46}, 0, contract.ErrLaunchRAM.Cause.DetailCode},
-		{"three wait", 40, 0, []uint64{16, 15, 15}, 1, ""},
-		{"the drop gives less", 40, 30, []uint64{46}, 1, contract.DetailCacheNotFreed},
+		{"fits only after a drop", 40, 0, []uint64{46}, 1, "", nil, ""},
+		{"fits already", 40, 0, []uint64{9}, 0, "", nil, ""},
+		{"would not fit anyway", 30, 0, []uint64{46}, 0, contract.ErrLaunchRAM.Cause.DetailCode, nil, ""},
+		{"three wait", 40, 0, []uint64{16, 15, 15}, 1, "", nil, ""},
+		{"the drop gives less", 40, 30, []uint64{46}, 1, contract.DetailCacheNotFreed, nil, "after the worker dropped file cache"},
+		{"the drop fails", 40, 0, []uint64{46}, 1, contract.DetailCacheNotFreed, errors.New("no helper"), "the worker could not drop file cache"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib}
-			h.w.cfg.Prober = prober
+			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib, err: tt.err}
+			h.w.cfg.Prober = &follow.Mover{Prober: prober} // as on a machine whose jobs can move
 			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
-			h.prober.set(func(s *contract.Sample) {
-				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * gib, FreeBytes: 72 * gib, ReserveBytes: 4 * gib,
-					ReclaimableBytes: 59 * gib, ReleasableBytes: tt.cache * gib}}
-			})
-			h.w.observe(h.ctx, false)
+			fill := func() {
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 121 * gib, FreeBytes: 72 * gib, ReserveBytes: 4 * gib,
+						ReclaimableBytes: 59 * gib, ReleasableBytes: tt.cache * gib}}
+				})
+				h.w.observe(h.ctx, false)
+			}
+			fill()
 			add := func(job string, gb uint64) *attempt {
 				ref := contract.AttemptRef{Job: job, Attempt: 1}
 				d := start(ref)
@@ -850,12 +861,45 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			launches.Wait()
 			for _, a := range waiting {
-				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail {
-					t.Errorf("%s: %v, want refusal %q", a.ref.Job, err, tt.detail)
+				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
+					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
 				}
 			}
 			if n := prober.drops.Load(); n != tt.drops {
 				t.Errorf("%d drops, want %d", n, tt.drops)
+			}
+			if tt.drops == 0 {
+				return
+			}
+			// Another program reads its files again and fills that room.
+			for _, a := range waiting {
+				delete(h.w.attempts, a.ref)
+			}
+			prober.keeps, prober.err = 0, nil
+			fill()
+			next := add("next", 46)
+			h.w.freeRoom(h.ctx, next)
+			if n := prober.drops.Load(); n != tt.drops {
+				t.Error("a launch planned before the last drop caused another")
+			}
+			next.launch.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+			more := int32(1)
+			if tt.detail != "" { // drops don't help now, and the planner is told
+				more = 0
+				if n := h.w.sample.Pools[0].ReleasableBytes; n != 0 {
+					t.Errorf("the planner is still offered %d bytes of cache", n)
+				}
+			}
+			h.w.freeRoom(h.ctx, next)
+			if n := prober.drops.Load(); n != tt.drops+more {
+				t.Errorf("%d drops once a new plan came, want %d", n, tt.drops+more)
+			}
+			if more == 0 {
+				h.w.noDropsUntil = h.w.clock.Now()
+				fill()
+				if h.w.freeRoom(h.ctx, next); prober.drops.Load() != tt.drops+1 {
+					t.Error("no drop once the wait was over")
+				}
 			}
 		})
 	}

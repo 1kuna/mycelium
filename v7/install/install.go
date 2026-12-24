@@ -60,7 +60,7 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release|allow-cache")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -718,6 +718,9 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if err := l.end(ctx); err != nil {
 		return err
+	}
+	if *role == "worker" && *root == "" {
+		forgetCache(ctx, stderr)
 	}
 	if cfg.Attached {
 		// The worker has stopped, so its credential has no more use.

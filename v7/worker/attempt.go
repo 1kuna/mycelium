@@ -70,7 +70,7 @@ type attempt struct {
 	refusedSequence uint64
 	refusedDisk     *contract.DiskRetry
 	refusedRAM      *contract.RAMRetry
-	droppedCache    bool // the worker had file cache dropped for this launch
+	dropped         string // how dropping file cache for this launch went; "" didn't try
 	stop            *stopReq
 	mayMove         bool          // NodeConfig.MovesJobs
 	stays           string        // why its last save failed for good: it can't leave this machine
@@ -1342,11 +1342,30 @@ func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
 	a.refusedSequence = w.sample.Sequence
 	cause := contract.ErrLaunchRAM.Cause
 	cause.Reason = reason
-	if a.droppedCache {
+	if a.dropped != "" {
 		cause.DetailCode = contract.DetailCacheNotFreed
-		cause.Reason += " after the worker dropped file cache"
+		cause.Reason += a.dropped
+		// Something fills that room as fast as a drop makes it, or drops fail.
+		w.noDropsUntil = w.clock.Now().Add(noDrops)
+		w.sample.Pools = w.withoutDropsLocked(w.sample.Pools)
 	}
 	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
+}
+
+// noDrops is how long a drop that didn't let its launch start rules out others.
+const noDrops = 10 * time.Minute
+
+// withoutDropsLocked is pools with no cache to drop while drops don't help, so
+// that the planner doesn't offer launches that need one. The caller holds w.mu.
+func (w *worker) withoutDropsLocked(pools []contract.Pool) []contract.Pool {
+	if !w.clock.Now().Before(w.noDropsUntil) {
+		return pools
+	}
+	pools = slices.Clone(pools)
+	for i := range pools {
+		pools[i].ReleasableBytes = 0
+	}
+	return pools
 }
 
 // freeRoom has the machine's clean file cache dropped when a shared CUDA launch
@@ -1355,12 +1374,12 @@ func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
 // free. Running programs have to read their files again, so it happens for
 // nothing less.
 func (w *worker) freeRoom(ctx context.Context, a *attempt) {
-	prober, ok := w.cfg.Prober.(interface {
-		DropCache(context.Context) error
-	})
-	if !ok || !w.sharedCUDA(a) {
+	if !w.sharedCUDA(a) {
 		return
 	}
+	w.mu.Lock()
+	a.dropped = "" // an earlier step's drop says nothing about this one
+	w.mu.Unlock()
 	need := func() (short, cache, free uint64) {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -1376,21 +1395,29 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 	if !helps() {
 		return
 	}
-	// One drop serves every launch that waits for it.
+	// One drop serves every launch of the plans made before it.
 	w.dropping.Lock()
 	defer w.dropping.Unlock()
 	w.readMemory(ctx)
-	if !helps() || ctx.Err() != nil {
+	planned := a.launch.PlannedOn
+	w.mu.Lock()
+	served := w.droppedAt > 0 && (planned.Session != w.session || planned.Sequence < w.droppedAt)
+	w.mu.Unlock()
+	if served || !helps() || ctx.Err() != nil {
 		return
 	}
 	_, promised, before := need()
-	w.mu.Lock()
-	a.droppedCache = true
-	w.mu.Unlock()
 	began := w.clock.Now()
-	err := prober.DropCache(ctx)
+	err := w.cfg.Prober.DropCache(ctx)
 	w.readMemory(ctx)
 	short, _, after := need()
+	w.mu.Lock()
+	w.droppedAt = w.sample.Sequence
+	a.dropped = " after the worker dropped file cache"
+	if err != nil {
+		a.dropped = " and the worker could not drop file cache"
+	}
+	w.mu.Unlock()
 	log.Printf("worker: %v: dropped file cache for a shared CUDA launch in %s: promised_bytes=%d gained_bytes=%d still_short_bytes=%d error=%v",
 		a.ref, w.clock.Now().Sub(began).Round(time.Millisecond), promised, int64(after)-int64(before), short, err)
 }

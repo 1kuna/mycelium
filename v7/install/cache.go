@@ -6,10 +6,23 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 
 	"mycelium/v7/probe"
 )
+
+// forgetCache takes the helper away with the worker, or says how where that
+// needs a password.
+func forgetCache(ctx context.Context, stderr io.Writer) {
+	undo := probe.UndoDrops(os.Getuid())
+	if undo == "" {
+		return
+	}
+	if err := exec.CommandContext(ctx, "sudo", "-n", "/bin/sh", "-c", undo).Run(); err != nil {
+		fmt.Fprintf(stderr, "The helper that drops file cache is still here. To remove it: sudo sh -c '%s'\n", undo)
+	}
+}
 
 // allowCacheCmd is the administrator's half of CacheNeedsPermission.
 func allowCacheCmd(ctx context.Context, args []string, stdout, _ io.Writer) error {
