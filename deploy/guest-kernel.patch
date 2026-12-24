@@ -25,10 +25,13 @@ Linux 6.12.123.
  #include <linux/capability.h>
  #include <linux/file.h>
  #include <linux/fdtable.h>
-@@ -2117,6 +2118,28 @@
+@@ -2117,6 +2118,31 @@
  }
  EXPORT_SYMBOL(locks_lock_inode_wait);
  
++/* Mycelium looks for this in the kernel to know that it has the patch. */
++static const char audit_lock_mark[] __used = "mycelium: a lock names its file";
++
 +/* Which file a lock is on: it may be closed by the time anyone reads of it. */
 +static void audit_lock(struct file *filp)
 +{
@@ -54,7 +57,7 @@ Linux 6.12.123.
  /**
   *	sys_flock: - flock() system call.
   *	@fd: the file descriptor to lock.
-@@ -2159,6 +2182,7 @@
+@@ -2159,6 +2185,7 @@
  	f = fdget(fd);
  	if (!fd_file(f))
  		return error;
@@ -62,7 +65,7 @@ Linux 6.12.123.
  
  	if (type != F_UNLCK && !(fd_file(f)->f_mode & (FMODE_READ | FMODE_WRITE)))
  		goto out_putf;
-@@ -2288,6 +2312,7 @@
+@@ -2288,6 +2315,7 @@
  	struct file_lock *fl;
  	int error;
  
@@ -70,7 +73,7 @@ Linux 6.12.123.
  	fl = locks_alloc_lock();
  	if (fl == NULL)
  		return -ENOMEM;
-@@ -2422,6 +2447,8 @@
+@@ -2422,6 +2450,8 @@
  	if (file_lock == NULL)
  		return -ENOLCK;
  

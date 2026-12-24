@@ -518,13 +518,13 @@ var others = regexp.MustCompile(`^/proc/(\d+(/task/\d+)?/net/((tcp|udp|udplite|r
 // looked is the next such file that the job opened, "" when there is none.
 func (w *wire) looked() string {
 	b := make([]byte, 4096)
-	for {
+	for w.looks >= 0 {
 		n, err := unix.Read(w.looks, b)
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil || n <= 0 {
+		if err == unix.EAGAIN || err == unix.EBADF {
 			return ""
+		}
+		if err != nil || n <= 0 { // one file couldn't be shown, and more may wait
+			continue
 		}
 		at := ""
 		for len := uint32(0); n >= unix.FAN_EVENT_METADATA_LEN; b, n = b[len:], n-int(len) {
@@ -543,6 +543,7 @@ func (w *wire) looked() string {
 		}
 		b = make([]byte, 4096)
 	}
+	return ""
 }
 
 func (w *wire) watch(say func(Ending)) {
@@ -603,7 +604,7 @@ var byProcess = []int{
 	unix.SYS_KILL, unix.SYS_TKILL, unix.SYS_TGKILL, unix.SYS_PIDFD_OPEN, unix.SYS_RT_SIGQUEUEINFO, unix.SYS_RT_TGSIGQUEUEINFO,
 	unix.SYS_GETPGID, unix.SYS_GETSID, unix.SYS_PRLIMIT64, unix.SYS_SCHED_GETAFFINITY, unix.SYS_SCHED_SETAFFINITY,
 	unix.SYS_SCHED_GETSCHEDULER, unix.SYS_SCHED_GETPARAM, unix.SYS_SCHED_GETATTR, unix.SYS_SCHED_SETSCHEDULER, unix.SYS_SCHED_SETPARAM,
-	unix.SYS_SCHED_SETATTR, unix.SYS_SCHED_RR_GET_INTERVAL, unix.SYS_PROCESS_VM_READV,
+	unix.SYS_SCHED_SETATTR, unix.SYS_SCHED_RR_GET_INTERVAL, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV, unix.SYS_SETPGID,
 	unix.SYS_PTRACE, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET, // these name it second
 }
 
@@ -611,12 +612,16 @@ func rules() (out [][]byte) {
 	exit := func(e syscall.Errno) is { return is{unix.AUDIT_EXIT, equal, -int(e)} }
 	arg := func(n int, op uint32, v int) is { return is{unix.AUDIT_ARG0 + uint32(n), op, v} }
 	return [][]byte{
-		rule([]int{unix.SYS_CONNECT, unix.SYS_SENDTO, unix.SYS_SENDMSG}, exit(syscall.ECONNREFUSED)),
+		rule([]int{unix.SYS_CONNECT, unix.SYS_SENDTO, unix.SYS_SENDMSG, unix.SYS_SENDMMSG}, exit(syscall.ECONNREFUSED)),
 		rule([]int{unix.SYS_BIND}, exit(syscall.EADDRNOTAVAIL)),
 		rule([]int{unix.SYS_BIND, unix.SYS_LISTEN}, exit(0)),
 		rule([]int{unix.SYS_FLOCK}, exit(0)),
 		rule([]int{unix.SYS_FCNTL}, arg(1, unix.AUDIT_GREATER_THAN_OR_EQUAL, unix.F_GETLK), arg(1, unix.AUDIT_LESS_THAN_OR_EQUAL, unix.F_SETLKW), exit(0)),
 		rule([]int{unix.SYS_FCNTL}, arg(1, unix.AUDIT_GREATER_THAN_OR_EQUAL, unix.F_OFD_GETLK), arg(1, unix.AUDIT_LESS_THAN_OR_EQUAL, unix.F_OFD_SETLKW), exit(0)),
+		rule([]int{unix.SYS_FCNTL}, arg(1, equal, unix.F_SETLEASE), exit(0)),
+		rule([]int{unix.SYS_FCNTL}, arg(1, equal, unix.F_NOTIFY), exit(0)),
+		rule([]int{unix.SYS_FCNTL}, arg(1, equal, unix.F_SETOWN), exit(syscall.ESRCH)),
+		rule([]int{unix.SYS_MOUNT, unix.SYS_MOVE_MOUNT}, exit(0)),
 		rule(append(byProcess, unix.SYS_CAPGET), exit(syscall.ESRCH)),
 		rule([]int{unix.SYS_SHMGET, unix.SYS_SEMGET, unix.SYS_MSGGET}, exit(syscall.ENOENT)),
 		rule([]int{unix.SYS_MQ_OPEN, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY, unix.SYS_PERF_EVENT_OPEN, unix.SYS_BPF}),
@@ -685,7 +690,7 @@ func (c *calls) heard() error {
 // event is what the kernel says of one call.
 type event struct {
 	call, exit, pid int
-	args            [3]uint64
+	args            [4]uint64
 	saddr           []byte
 	cwd             string
 	paths           []string
@@ -767,7 +772,7 @@ func (c *calls) record(open map[string]*event, kind int, text string) {
 				e.exit = num()
 			case "pid":
 				e.pid = num()
-			case "a0", "a1", "a2":
+			case "a0", "a1", "a2", "a3":
 				e.args[k[1]-'0'], _ = strconv.ParseUint(val, 16, 64)
 			}
 		case unix.AUDIT_SOCKADDR:
@@ -810,7 +815,7 @@ func (c *calls) freezers(id string) bool {
 // Asks finds out from its machine when that decides it.
 func (c *calls) reach(e *event) (why string, asks func() string) {
 	switch e.call {
-	case unix.SYS_CONNECT, unix.SYS_SENDTO, unix.SYS_SENDMSG:
+	case unix.SYS_CONNECT, unix.SYS_SENDTO, unix.SYS_SENDMSG, unix.SYS_SENDMMSG:
 		if len(e.saddr) > 2 && binary.NativeEndian.Uint16(e.saddr) == unix.AF_UNIX && e.saddr[2] == 0 {
 			return fmt.Sprintf("it talks to %q on its machine", "@"+strings.TrimRight(string(e.saddr[3:]), "\x00")), nil
 		}
@@ -834,19 +839,20 @@ func (c *calls) reach(e *event) (why string, asks func() string) {
 			return "it can be reached from the network at " + at, nil
 		}
 	case unix.SYS_FLOCK, unix.SYS_FCNTL:
-		// The guest's kernel says which file it is (deploy/guest-kernel.patch).
-		// By now that may be closed.
-		p := ""
-		if len(e.paths) > 0 {
-			p = e.paths[0]
+		if e.call == unix.SYS_FCNTL {
+			switch e.args[1] {
+			case unix.F_SETOWN:
+				return "", c.process(int32(e.args[2]))
+			case unix.F_SETLEASE, unix.F_NOTIFY:
+				return "it waits for other programs to use a file", nil
+			}
 		}
-		if p == "" {
-			p, _ = os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", e.pid, int32(e.args[0])))
-		}
-		if p == "" {
+		// Only the guest's kernel can say which file it is (LockNames). By now
+		// the job may have closed it, and have another by that number.
+		if len(e.paths) == 0 || e.paths[0] == "" {
 			return "it locks a file, and which one can't be told", nil
 		}
-		if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "/memfd:") && !c.mine(p) {
+		if p := e.paths[0]; strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "/memfd:") && !c.mine(p) {
 			return "it locks " + p, nil
 		}
 	case unix.SYS_SHMGET, unix.SYS_SEMGET, unix.SYS_MSGGET, unix.SYS_MQ_OPEN:
@@ -870,6 +876,12 @@ func (c *calls) reach(e *event) (why string, asks func() string) {
 			return p == "/proc" || p == "." && e.cwd == "/proc" || p == "proc" && e.cwd == "/"
 		}) {
 			return "it lists the programs that run on its machine", nil
+		}
+	case unix.SYS_MOUNT, unix.SYS_MOVE_MOUNT:
+		// What only shows a folder again, or changes how it is shown, has no news.
+		const again = unix.MS_BIND | unix.MS_REMOUNT | unix.MS_MOVE | unix.MS_PRIVATE | unix.MS_SLAVE | unix.MS_SHARED | unix.MS_UNBINDABLE
+		if (e.call == unix.SYS_MOVE_MOUNT || e.args[3]&again == 0) && slices.ContainsFunc(e.paths, func(p string) bool { return filepath.Base(p) == "proc" }) {
+			return "it has a /proc of its own, where what it looks at isn't seen", nil
 		}
 	case unix.SYS_PTRACE, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET:
 		return "", c.process(int32(e.args[1]))

@@ -165,6 +165,10 @@ These things aren't noticed, so a result could differ:
   folder. For the machine's files it is the machine's answer.
 - A file made and removed again outside the job's folders. Example: a job makes
   `/tmp/lock` for a moment to keep another job out. The other job doesn't see it.
+- A port that the kernel picks and that is closed again at once. Example: a job
+  opens a server on port 0 of all addresses and ends it before it is looked at.
+- A `/proc` of its own that is mounted under another name (`mount -t proc x /mnt/p`).
+  Mounted as `proc`, as `unshare --mount-proc` and `bwrap --proc` do, it is noticed.
 - A change to the machine's own files after the job read them, when that machine
   is gone by the time the job ends. While it is there, Mycelium checks.
 

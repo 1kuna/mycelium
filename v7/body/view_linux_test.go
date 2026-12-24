@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -192,6 +193,67 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
 		_ = os.Remove(home + "/later")
+	}
+}
+
+// By the time a lock is heard of, its file's number may be another file's.
+func TestALockCountsWhenItsFileIsNotNamed(t *testing.T) {
+	own := t.TempDir()
+	f, err := os.Create(own + "/new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c := &calls{own: []string{own}}
+	for _, call := range []int{unix.SYS_FLOCK, unix.SYS_FCNTL} {
+		e := &event{call: call, pid: os.Getpid(), args: [4]uint64{uint64(f.Fd())}}
+		if why, _ := c.reach(e); why == "" {
+			t.Errorf("call %d on a file the kernel didn't name was taken for %s", call, f.Name())
+		}
+		e.paths = []string{f.Name()}
+		if why, _ := c.reach(e); why != "" {
+			t.Errorf("call %d on its own file: %s", call, why)
+		}
+	}
+}
+
+func TestOneFileThatCannotBeShownHidesNoOther(t *testing.T) {
+	udp := func(at int) (int, *unix.SockaddrInet4) {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		if err := unix.Bind(fd, &unix.SockaddrInet4{Port: at, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+			t.Fatal(err)
+		}
+		to, _ := unix.Getsockname(fd)
+		return fd, to.(*unix.SockaddrInet4)
+	}
+	looks, here := udp(0)
+	w := &wire{looks: looks}
+	gone, there := udp(0)
+	_ = unix.Close(gone)
+	if err := errors.Join(unix.Connect(w.looks, there), unix.Send(w.looks, []byte("x"), 0)); err != nil { // so its next read fails
+		t.Fatal(err)
+	}
+	locks, err := unix.Open("/proc/locks", unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := unix.FanotifyEventMetadata{Event_len: unix.FAN_EVENT_METADATA_LEN, Fd: int32(locks), Pid: 1}
+	from, _ := udp(there.Port)
+	if err := unix.Sendto(from, unsafe.Slice((*byte)(unsafe.Pointer(&e)), unsafe.Sizeof(e)), 0, here); err != nil {
+		t.Fatal(err)
+	}
+	if p := w.looked(); p != "/proc/locks" {
+		t.Fatalf("saw %q", p)
+	}
+}
+
+func TestACopyIsRefusedWhenItsProgramsCannotBeListed(t *testing.T) {
+	if ps, err := processes(); err == nil {
+		t.Fatalf("there is no job here, but %d programs", len(ps))
 	}
 }
 

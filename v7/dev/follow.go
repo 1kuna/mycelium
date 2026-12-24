@@ -49,6 +49,10 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		tree := filepath.Join(n.CacheRoot, "environments")
 		exe, err := os.Executable()
 		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Moves: n.MovesJobs, Call: api.Call}
+		if why := body.LockNames(state); why != "" {
+			log.Printf("worker: guests: %s", why)
+			p = &follow.Lacks{Prober: p, Why: why}
+		}
 		open := append(append([]string{tree}, n.ReadRoots...), n.ExecRoots...)
 		go func() {
 			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,

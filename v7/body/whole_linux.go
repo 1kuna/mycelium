@@ -268,7 +268,11 @@ func (w *world) wake() error {
 	}
 	clear(kitDir + "/img")
 	top := w.root
-	for _, p := range processes() {
+	ps, err := processes()
+	if err != nil {
+		return err
+	}
+	for _, p := range ps {
 		top = max(top, p)
 	}
 	return lastPID(top)
@@ -283,14 +287,14 @@ func clear(dir string) {
 
 // processes are all of the job's. The kernel keeps them in its group whatever
 // their numbers are, which start again near 300 when they run out.
-func processes() (ps []int) {
-	b, _ := os.ReadFile(kitDir + "/group/cgroup.procs")
+func processes() (ps []int, err error) {
+	b, err := os.ReadFile(kitDir + "/group/cgroup.procs")
 	for f := range strings.FieldsSeq(string(b)) {
 		if n, err := strconv.Atoi(f); err == nil {
 			ps = append(ps, n)
 		}
 	}
-	return ps
+	return ps, err
 }
 
 // freeze writes the job's memory to the images folder and ends it, or with
@@ -355,7 +359,11 @@ func (w *world) dump(more []string) string {
 	// From here until release it is the freezer that calls the kernel from
 	// inside the job's processes.
 	_, _ = w.busy.WriteAt(binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, uint64(tick())), math.MaxInt64), 0)
-	for _, p := range processes() {
+	ps, err := processes()
+	if err != nil {
+		return "what it runs can't be told: " + err.Error()
+	}
+	for _, p := range ps {
 		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p))
 		s := strings.Fields(string(b[strings.LastIndex(string(b), ")")+1:]))
 		if p != w.root && len(s) > 1 && s[0] != "Z" && s[1] == "1" {
