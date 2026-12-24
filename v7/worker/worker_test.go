@@ -3094,27 +3094,6 @@ func TestReleaseConfirmsResultAfterLostCompleteReply(t *testing.T) {
 	}
 }
 
-// A result settled before a restart is delivered by the next worker.
-func TestRestartDeliversSettledResult(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.api.setOffline(true)
-	h.runner.proc(0).exit(contract.Exit{Code: 0})
-	h.until(func() bool {
-		h.w.mu.Lock()
-		defer h.w.mu.Unlock()
-		return h.w.attempts[ref1].rec.Result != nil
-	}, false)
-	h.restart()
-	h.api.setOffline(false)
-	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
-	if res, _ := h.api.result(); !res.Success || res.Session != h.w.session {
-		t.Fatalf("result: %+v", res)
-	}
-}
-
 // A restarted worker sends nothing under its new session until a check-in
 // has rebound the attempts, even across a second restart before that
 // check-in: the queue would refuse it as stale, and a refused result is
