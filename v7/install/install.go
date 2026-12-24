@@ -41,7 +41,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate", "attach", "detach":
+	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate", "attach", "detach", "allow-cache":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -60,13 +60,13 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release|allow-cache")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "detach": detachCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "detach": detachCmd, "allow-cache": allowCacheCmd,
 	}
 	commands["attach"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return attachCmd(ctx, args, stdin, out, errOut)
@@ -339,6 +339,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		stayOn(ctx, stderr)
 		if role == "worker" {
 			adviseOOMD(ctx, stderr)
+			adviseCache(ctx, stderr)
 		}
 	}
 	_, err = fmt.Fprint(stdout, s.Describe())
@@ -717,6 +718,9 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if err := l.end(ctx); err != nil {
 		return err
+	}
+	if *role == "worker" && *root == "" {
+		forgetCache(ctx, stderr)
 	}
 	if cfg.Attached {
 		// The worker has stopped, so its credential has no more use.

@@ -240,11 +240,11 @@ comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
 
 When two jobs share a unified CUDA device, the worker needs enough RAM
-immediately free at launch. File cache the worker filled itself counts,
-because on Linux the worker gives it back and reads memory again before it
-starts the command. Other programs' cache doesn't count. If the room still isn't
-there, the job waits a minute or more before that computer tries again, and
-loses no attempt. The planner keeps that room available while a
+immediately free at launch. Clean file cache counts once
+[the worker may drop it](operations.md#let-the-worker-drop-file-cache). It does
+so only when a job fits that way and no other, and reads memory again before it
+starts the command. If the room still isn't there, the job waits a minute or
+more before that computer tries again, and loses no attempt. The planner keeps that room available while a
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
 

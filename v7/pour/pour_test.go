@@ -2544,6 +2544,10 @@ func TestUnifiedCardSharesWhatTheWorkerCanFree(t *testing.T) {
 	if strings.Contains(why.Next, "gathering") {
 		t.Errorf("nothing is being gathered, but it says %q", why.Next)
 	}
+	ram.CacheAdvice = contract.CacheNeedsPermission
+	if why := New().Plan(w.snapshot()).Reasons["next"]; why.Next != contract.CacheNeedsPermission {
+		t.Errorf("only that cache is in the way, but the owner is told %q", why.Next)
+	}
 	for own, starts := range map[uint64]int{40: 0, 41: 1, 80: 1} {
 		ram.ReleasableBytes = own * gb
 		s := w.snapshot()
