@@ -958,6 +958,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		d := releaseDirective(wa)
 		return &d, false
 	}
+	if j := w.jobOr(a.Ref.Job); a.Stop == nil && r.Priority != "" && j != nil && contract.JobTier(a.Class, r.Priority) != contract.JobTier(a.Class, j.Priority) {
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActRank, Priority: cmp.Or(j.Priority, "normal")}, false
+	}
 	return stopDirective(a), false
 }
 
