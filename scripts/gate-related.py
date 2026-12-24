@@ -152,6 +152,8 @@ def pr_suites(paths):
             if dependent <= sources:
                 break
             sources.update(dependent)
+        if "v7/dev" in sources:
+            tests.add("@python-client")  # it runs its jobs on the `myce dev` queue
     return sorted(sources | tests)
 
 
