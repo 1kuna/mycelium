@@ -29,13 +29,14 @@ type fakePlanner struct {
 	mu    sync.Mutex
 	stops []contract.Stop
 	idle  bool // starts nothing
+	aside int64
 }
 
 func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 	p.mu.Lock()
 	stops := p.stops
 	p.stops = nil
-	idle := p.idle
+	idle, aside := p.idle, p.aside
 	p.mu.Unlock()
 	out := contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}, Stops: stops}
 	busy := map[string]bool{}
@@ -71,7 +72,7 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 				continue
 			}
 			busy[m.ID], placed = true, true
-			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryDeclared}, Cores: 1, Why: "first fit"})
+			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryDeclared}, Cores: 1, Aside: aside, Why: "first fit"})
 			break
 		}
 		if !placed && releasing {
