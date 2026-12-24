@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
@@ -150,11 +151,23 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 		}
 	}
 	if missing := missingTools(log); len(missing) > 0 {
-		manifest := "pixi.toml"
-		if e := j.Spec.Environment; path.Base(e.LockFile) == "pixi.lock" {
-			manifest = path.Join(path.Dir(e.LockFile), manifest)
+		add := make([]string, len(missing))
+		for i, tool := range missing {
+			add[i] = cmp.Or(author.ToolPackage(tool), tool)
 		}
-		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. If a conda package provides it, add it to %s and run pixi lock", strings.Join(missing, ", "), manifest))
+		// A generated pixi.lock exists only in the job.
+		lock := j.Spec.Environment.LockFile
+		_, err := os.Stat(lock)
+		how := "pixi add --no-install " + strings.Join(add, " ")
+		switch {
+		case path.Base(lock) == "pixi.lock" && err == nil:
+			how += " --manifest-path " + path.Join(path.Dir(lock), "pixi.toml")
+		case lock == "" || path.Base(lock) == "pixi.lock":
+			how = "pixi init --platform linux-64 --platform linux-aarch64 --platform osx-arm64 && " + how
+		default: // two locks in one project would be ambiguous
+			how = fmt.Sprintf("myce run --needs '{tools: [%s]}' -- COMMAND", strings.Join(missing, ", "))
+		}
+		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. To declare what the project needs: %s", strings.Join(missing, ", "), how))
 	}
 	return head, clauses("\n", append(parts, "full log: myce logs "+j.ID)...)
 }
