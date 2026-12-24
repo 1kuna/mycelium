@@ -754,6 +754,10 @@ func (l Layout) end(ctx context.Context) error {
 	for started := time.Now(); ; {
 		err := s.checkWorkerIdle(ctx)
 		if !errors.Is(err, errWorkerBusy) {
+			if err == nil && l.OS == "linux" && l.Root == "" {
+				// It isn't loaded when this worker never ran.
+				_ = Service(ctx, "systemctl", "--user", "stop", contract.JobsUnit(filepath.Base(l.Unit())))
+			}
 			return err
 		}
 		if time.Since(started) > 4*goodbye { // twice what the worker allows itself to say goodbye and end its jobs

@@ -50,10 +50,16 @@ func (r *Runner) FreeCache(ctx context.Context, n uint64) error {
 
 func workerGroup(slice string) string {
 	self, err := ownCgroup()
-	if err != nil || slice == "" || self != filepath.Join(slice, workerLeaf) {
+	if err != nil || slice == "" {
 		return ""
 	}
-	return self
+	if self == filepath.Join(slice, workerLeaf) {
+		return self
+	}
+	if _, err := os.Stat(filepath.Join(self, "memory.stat")); err == nil && filepath.Base(self) == workerLeaf && workerUnit(slice, self) != "" {
+		return self // jobs from before the jobs unit are beside it
+	}
+	return workerUnit(slice, self)
 }
 
 // reclaim asks the kernel for n bytes. Zero bytes only checks that it takes

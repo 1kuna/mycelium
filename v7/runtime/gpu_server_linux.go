@@ -90,6 +90,9 @@ func (r *Runner) KeepGPUServer(ctx context.Context, changed func()) {
 	}()
 	root := filepath.Join(r.cfg.StateRoot, "gpu") // short: a socket path holds 107 bytes
 	endLeftGPUServers(slice, root)
+	if old := r.host.(linuxHost).workerUnit; old != "" {
+		endLeftGPUServers(old, root)
+	}
 	missing, told := false, ""
 	settle := func(s *gpuServer, err error) {
 		var extra *gpuServer

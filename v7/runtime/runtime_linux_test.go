@@ -543,11 +543,12 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 	slice := t.TempDir()
 	queue := filepath.Join(slice, "myce-queue.service")
 	worker := filepath.Join(slice, workerLeaf)
+	installed, jobs := filepath.Join(slice, "myce-worker.service"), filepath.Join(slice, "myce-worker-jobs.service")
 	production := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "production", Attempt: 1}))
 	install := filepath.Join(slice, attemptCgroup(contract.AttemptRef{Job: "env-build"}))
 	leaf := filepath.Join(production, limitLeaf)
 	initial := "default 100"
-	for _, group := range []string{slice, queue, worker, production, leaf, install} {
+	for _, group := range []string{slice, queue, worker, installed, jobs, production, leaf, install} {
 		if err := os.MkdirAll(group, 0755); err != nil {
 			t.Fatal(err)
 		}
@@ -566,6 +567,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 	}
 	preferWorker(slice, worker)
 	preferWorker(slice, install)
+	preferWorker(jobs, filepath.Join(installed, workerLeaf))
 	p := &process{g: &cgroupGroup{path: leaf}, plan: &plan{Cores: 2}}
 	if err := p.SetShare(contract.Share("production", "urgent")); err != nil {
 		t.Fatal(err)
@@ -574,7 +576,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	for group, want := range map[string]string{
-		slice: initial, queue: "default 1000", worker: "default 1000", production: "default 120", leaf: initial, install: "default 2",
+		slice: initial, queue: "default 1000", worker: "default 1000", installed: "default 1000", jobs: initial, production: "default 120", leaf: initial, install: "default 2",
 	} {
 		path := filepath.Join(group, "io.weight")
 		if got, err := os.ReadFile(path); err != nil || string(got) != want {
@@ -582,7 +584,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		}
 	}
 	for group, want := range map[string]int{
-		slice: 100, queue: 100, worker: mostWeight, production: 200, leaf: 100, install: 2,
+		slice: 100, queue: 100, worker: mostWeight, installed: 100, jobs: 100, production: 200, leaf: 100, install: 2,
 	} {
 		got, _ := os.ReadFile(filepath.Join(group, "cpu.weight"))
 		if n, _ := strconv.Atoi(string(got)); n != want {

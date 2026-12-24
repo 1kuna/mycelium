@@ -1438,8 +1438,9 @@ writes anything that marks the role as v7, so a rerun after a failed install
 carries it again; the queue only loads it and refuses to start without one,
 never minting a certificate of its own. v7's state
 root is the role's `v7` folder, beside r6.77's untouched `state`. A Linux
-worker unit delegates its cgroup, runs the worker in its `worker` subgroup
-and attempts beside it, with `KillMode=process`, so a restart or upgrade
+worker starts a second delegated unit beside its own and keeps attempts there,
+because systemd 258 and later can't restart a unit that holds them without
+taking their limits. Both have `KillMode=process`, so a restart or upgrade
 keeps running attempts. Release: `myce release
 approve` (signed manifest, Ed25519 publisher key), the fleet target as a
 setting; workers fetch and verify their artifact on check-in, replace the

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 type linuxHost struct {
 	probePidfd func() error
 	slice      string // "" = no containment
+	workerUnit string // cgroup of the worker's own unit, when its jobs have theirs. Workers from before kept them here.
 	enforcer   string // bwrap | landlock | ""
 	tool       string
 }
@@ -54,20 +56,22 @@ func newHost(cfg Config) (host, error) {
 			return nil, err
 		}
 		h.slice = slice
+		if self, err := ownCgroup(); err == nil {
+			h.workerUnit = workerUnit(slice, self)
+		}
 	}
 	return h, nil
 }
 
 // WorkerSlice resolves the configured slice once, so the runner and the
-// probe see the same cgroup: the installed unit's name becomes the cgroup
-// systemd delegated to it, and a path systemd prints becomes one under
+// probe see the same cgroup: the installed unit's name becomes the cgroup of
+// the jobs unit beside it, and a path systemd prints becomes one under
 // /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
 // and reported the worker's memory as uncontained.
 func WorkerSlice(configured string) string {
-	if strings.HasSuffix(configured, ".service") && !strings.Contains(configured, "/") {
-		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", configured).Output()
-		group := strings.TrimSpace(string(out))
-		if err != nil || group == "" {
+	if isUnit(configured) {
+		group, err := jobsGroup(configured)
+		if err != nil {
 			return configured // the runner reports why it can't use it
 		}
 		configured = group
@@ -211,10 +215,15 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		return nil, custodyError(err)
 	}
 	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
-		if h.slice == "" || !within(h.slice, path) || path == h.slice {
+		inside := func(group string) bool { return group != "" && group != path && within(group, path) }
+		if !inside(h.slice) && !inside(h.workerUnit) {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
-		return &cgroupGroup{path: path}, nil
+		g := &cgroupGroup{path: path}
+		if err := g.restore(p.MemoryLimit); err != nil {
+			log.Printf("worker: %v: its limits may be missing: %v", c.Ref, err)
+		}
+		return g, nil
 	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)

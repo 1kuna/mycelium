@@ -762,16 +762,18 @@ override. Drain before reducing a fixed limit and restart to apply it.
 
 ### Share a host's disk and processors with more important work
 
-On Linux, the installed queue and the worker's own control cgroup have a disk
-weight of 1000. Attempts and environment builds get their own shares before
+On Linux, the installed queue and the worker's own unit have a disk weight of
+1000. Jobs are in a unit beside the worker's, `myce-worker-jobs.service`, which
+the worker starts and nothing restarts, so a worker that crashes, restarts or
+upgrades leaves them their limits. Attempts and environment builds get their own shares before
 their processes start. A build uses the priority of the job that requested it.
 The formatter and FUSE server for a bounded build volume also use the
 build's weight, since the server writes the backing image.
-The worker unit delegates `io` (`Delegate=memory cpu io`).
+Both of the worker's units delegate `io` (`Delegate=memory cpu io`).
 
 The same share, times the cores a job uses, is its `cpu.weight`, except that
-production and interactive work all count as 100 there. The worker's own
-control cgroup has the highest one there is. A job asked to stop gets the
+production and interactive work all count as 100 there. The worker's unit has
+the same `cpu.weight` as the unit with all its jobs. A job asked to stop gets the
 share of urgent production, since someone waits for its room.
 
 | Work | Urgent | Normal | Low |
@@ -817,14 +819,14 @@ Persist a validated profile only for the tested device. To roll back
 a live profile, write `MAJ:MIN enable=0` to `io.cost.qos`, restore the
 previous model and QoS, and restore or disable its boot rule.
 
-Remove a bandwidth cap left on a worker unit, then lift any rate the worker
-wrote into its own leaf:
+Remove a bandwidth cap left on a worker unit:
 
 ```sh
 systemctl --user set-property myce-worker.service IOReadBandwidthMax= IOWriteBandwidthMax=
-# For each device row in the leaf's io.max:
-echo "$devno rbps=max wbps=max" > "/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value myce-worker.service)/worker/io.max"
 ```
+
+A limit set on `myce-worker.service` holds for the worker alone. One for all of
+its jobs together goes on `myce-worker-jobs.service`.
 
 To accept a layout, measure under representative concurrent load: at least
 ten minutes and 300 production SQLite syncs, with every sync at or below
