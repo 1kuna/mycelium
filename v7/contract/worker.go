@@ -858,7 +858,6 @@ type LaunchPermit struct {
 
 // Launch is everything a worker needs to run one exact attempt.
 type Launch struct {
-	Trial                 string          `json:"trial,omitempty"` // TrialCheck or TrialNoise: the result is compared, never delivered
 	ComparisonFingerprint string          `json:"comparison_fingerprint,omitempty"`
 	CacheOutputs          bool            `json:"cache_outputs,omitempty"` // another job is waiting for these files
 	Pipeline              *PipelineLaunch `json:"pipeline,omitempty"`

@@ -30,6 +30,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RoutePause, s.pause)
 	m.HandleFunc(contract.RouteResume, s.resume)
 	m.HandleFunc(contract.RouteCancel, s.cancel)
+	m.HandleFunc(contract.RouteCheck, s.check)
 	m.HandleFunc(contract.RouteWithdrawReplica, s.cancel)
 	m.HandleFunc(contract.RouteCancelKey, s.cancelKey)
 	m.HandleFunc(contract.RouteWait, s.wait)
@@ -281,6 +282,16 @@ func (s *server) pause(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	j, err := s.q.Pause(r.Context(), id, body)
+	s.answerJob(w, j, err, id)
+}
+
+func (s *server) check(w http.ResponseWriter, r *http.Request) {
+	var body contract.CheckRequest
+	if !decode(w, r, &body) {
+		return
+	}
+	id := r.PathValue("id")
+	j, err := s.q.Check(r.Context(), id, body)
 	s.answerJob(w, j, err, id)
 }
 

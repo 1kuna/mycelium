@@ -61,6 +61,10 @@ type card struct {
 }
 
 // hold is work that takes room: running, started by this pass, or on its way.
+// goneTier is behind every job: work that has left, and is only still in the
+// machine's reading.
+var goneTier = contract.BuildTier(true, "", "") + 1
+
 type hold struct {
 	j      *job                     // nil when its job is not in the snapshot
 	a      *contract.RunningAttempt // nil for this pass's starts
@@ -268,7 +272,7 @@ func (p *pass) account(m *machine) {
 	for _, ref := range slices.SortedFunc(maps.Keys(readings), func(a, b contract.AttemptRef) int {
 		return cmp.Or(strings.Compare(a.Job, b.Job), cmp.Compare(a.Attempt, b.Attempt))
 	}) {
-		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: contract.TrialTier, leaves: true, end: p.soon(m)}
+		h := &hold{need: map[string]int64{}, cores: readings[ref].Cores, tier: goneTier, leaves: true, end: p.soon(m)}
 		for name, n := range readings[ref].Footprint {
 			h.need[name] = clamp(n)
 		}
@@ -365,9 +369,6 @@ func (p *pass) describe(m *machine, h *hold) {
 				m.disk, h.disk = m.disk.spend(w), contract.AddBytes(h.disk, w.state)
 			}
 		}
-	}
-	if a.Trial {
-		h.tier = contract.TrialTier
 	}
 	h.slot = !a.Exited && (h.r == nil || h.r.slot) && m.v.Inventory.DarwinJobSlots > 0 && !slices.Contains(m.v.Sample.DarwinJobsUnavailable, a.Ref)
 	if h.slot {

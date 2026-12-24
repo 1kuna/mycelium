@@ -45,7 +45,6 @@ type shadowDiff struct {
 	ShadowStarts []shadowStart `json:"shadow_starts,omitempty"` // only the shadow
 	LiveStops    []shadowStop  `json:"live_stops,omitempty"`
 	ShadowStops  []shadowStop  `json:"shadow_stops,omitempty"`
-	Trials       int           `json:"trials,omitempty"`
 	Failed       string        `json:"failed,omitempty"`
 }
 
@@ -113,7 +112,7 @@ func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDi
 	}
 	d.LiveStarts, d.Same = only(live, own)
 	d.ShadowStarts, _ = only(own, live)
-	d.LiveStops, d.ShadowStops, d.Trials = stops(live), stops(own), len(own.Trials)
+	d.LiveStops, d.ShadowStops = stops(live), stops(own)
 	return d
 }
 

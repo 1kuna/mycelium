@@ -54,7 +54,7 @@ func (s spec) contract() contract.Spec {
 	if s.FanOut != nil {
 		f := contract.FanOut{MaxConcurrency: s.FanOut.MaxConcurrency, ShareXPU: s.FanOut.ShareXPU}
 		for _, p := range s.FanOut.Pieces {
-			f.Pieces = append(f.Pieces, contract.FanOutPiece(p))
+			f.Pieces = append(f.Pieces, contract.FanOutPiece{Key: p.Key, Args: p.Args})
 		}
 		out.FanOut = &f
 	}

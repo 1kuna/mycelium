@@ -21,7 +21,6 @@ type route struct {
 	never   string                      // why it can never run here
 	block   *contract.Reason            // why it cannot start now, other than room
 	missing *contract.EnvironmentRecipe // has to be built before a start
-	trial   bool                        // unproven: may only run beside the normal route
 
 	ram       int64
 	opening   int64    // more than it had here when memory ran out; zero if it never did
@@ -59,7 +58,7 @@ func isPrivate(j *contract.JobView, v *contract.Variant) bool {
 
 func leavesPin(v *contract.Variant) bool { return v.Form != nil && v.Form.Private }
 
-func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
+func (r *route) open() bool { return r.never == "" && r.block == nil && r.missing == nil }
 
 func worse(r *route) bool { return r.worse }
 
@@ -77,9 +76,8 @@ func (p *pass) route(j *job, vi int, m *machine) *route {
 	return *r
 }
 
-// unproven is the route of a rebuilt form that no job may take now, or nil
-// for any other. Only a trial, or the reason a job waits, has a use for its
-// price: they ask price.
+// unproven is the route of a rebuilt form that no job may take, or nil for
+// any other. Only the advice to check it has a use for its price.
 func (p *pass) unproven(j *job, vi int, m *machine) *route {
 	v := &j.v.Variants[vi]
 	if !rebuilt(v) {
@@ -91,12 +89,45 @@ func (p *pass) unproven(j *job, vi int, m *machine) *route {
 		r.never, _ = p.never(r)
 		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
 		return r
-	case e.Refused == "" && e.FormLeft <= 0:
-		r.trial = true
+	case e.Refused == "" && !e.Shown:
 		r.never, _ = p.never(r)
+		r.never = cmp.Or(r.never, "it has not been checked on this maker's GPU: "+check(r))
 		return r
 	}
 	return nil
+}
+
+func check(r *route) string { return "myce check " + r.j.v.ID + " --on " + r.v.Target.Platform }
+
+// couldCheck is the command that would let j's kind of work use another
+// maker's GPU, if one stands idle that j waits in vain for.
+func (p *pass) couldCheck(j *job) string {
+	k := kind(j)
+	if r, ok := p.checks[k]; ok {
+		if r == nil {
+			return ""
+		}
+		on := *r
+		on.j = j
+		return check(&on) + ", once: then jobs like it can use the idle GPU of " + r.m.v.ID
+	}
+	p.checks[k] = nil
+	for _, m := range p.machines {
+		for vi := range j.v.Variants {
+			v := &j.v.Variants[vi]
+			e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
+			if !ok || !rebuilt(v) || e.Shown || e.Refused != "" {
+				continue
+			}
+			on := *p.price(j, vi, m)
+			on.missing = nil // the check builds it
+			if c, ok := p.canStart(&on); on.never == "" && on.block == nil && ok && !c.back {
+				p.checks[k] = &on
+				return p.couldCheck(j)
+			}
+		}
+	}
+	return ""
 }
 
 func (p *pass) price(j *job, vi int, m *machine) *route {
@@ -112,7 +143,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 		return r
 	}
 	v := r.v
-	r.trial = v.Form != nil && v.Form.Check && est.FormLeft <= 0 // a program that follows its files to a borrowed lane is unchanged
 	r.away = j.v.PinHost != "" && j.v.PinHost != m.v.ID
 	r.cores = max(cmp.Or(est.Cores, float64(v.CPUCores), 1), float64(v.MinCPUCores))
 	if limit := j.v.RAMLimit; est.HostSource == contract.MemoryCapacity && limit > 0 && (est.PeakHost == 0 || limit < est.PeakHost) &&
@@ -143,11 +173,6 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
 			r.block = &x
 		}
-	}
-	if r.block == nil && p.now.Before(est.TryAfter) {
-		x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, "its form rebuilt for this GPU could not be prepared, or ran out of time or memory, last time")
-		x.Clears, x.Next = "it is tried again after "+est.TryAfter.UTC().Format(time.RFC3339), "none: the job runs as written meanwhile"
-		r.block = &x
 	}
 	return r
 }

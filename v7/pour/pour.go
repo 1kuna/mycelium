@@ -32,7 +32,6 @@ func (planner) Plan(s contract.Snapshot) contract.Plan {
 	p.pour()
 	p.move()
 	p.pause()
-	p.try()
 	return p.finish()
 }
 
@@ -60,6 +59,7 @@ func (p *pass) pour() {
 }
 
 type pass struct {
+	checks   map[contract.WorkKey]*route // by kind of work: a form worth checking, or nil
 	s        *contract.Snapshot
 	now      time.Time
 	machines []*machine
@@ -105,7 +105,7 @@ type typical struct {
 }
 
 func newPass(s *contract.Snapshot) *pass {
-	p := &pass{s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
+	p := &pass{checks: map[contract.WorkKey]*route{}, s: s, now: s.Now, byID: map[string]*machine{}, jobs: map[string]*job{}, running: map[string]int{}, group: map[string]int{},
 		ended: map[string]bool{}, stuck: map[string]stuck{}, out: contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{},
 			Builds: map[string][]*contract.Build{}, Environments: map[string]contract.EnvironmentPreparation{}, DiskNeed: map[string]uint64{}}}
 	for i := range s.Machines {
@@ -218,9 +218,6 @@ func (p *pass) learnTypical() {
 	}
 	for i := range p.s.Jobs {
 		v := &p.s.Jobs[i]
-		if v.Running != nil && v.Running.Trial {
-			continue
-		}
 		best, ram := contract.Unknown, int64(0)
 		card := map[string]int64{}
 		for k, e := range v.Estimates {

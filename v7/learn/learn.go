@@ -495,7 +495,7 @@ func (r *route) comparison(o *contract.Observation) *comparison {
 func (s *State) fold(o *contract.Observation) {
 	if f := o.Form; f != nil {
 		key := formKey(f.Program, o.Variant, f.From, f.Version)
-		s.Forms[key] = s.Forms[key].Then(*f, o.At)
+		s.Forms[key] = s.Forms[key].Then(*f)
 	}
 	if o.BuildRecipe != "" {
 		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
@@ -704,9 +704,9 @@ func (e *estimator) Met(input contract.EstimateInput, v contract.Variant, m cont
 	return false
 }
 
-// Refused answers for one form of one kind of work under one translation.
-func (e *estimator) Refused(r contract.RebuiltBy) string {
-	return e.Forms[formKey(r.Program, r.Form, "", r.Version)].Refused
+// Verdict answers for one form of one kind of work under one translation.
+func (e *estimator) Verdict(r contract.RebuiltBy) contract.FormResult {
+	return e.Forms[formKey(r.Program, r.Form, "", r.Version)]
 }
 
 // Estimate answers the one estimate for a route. Each term takes the exact
@@ -735,7 +735,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 			version = cmp.Or(m.Inventory.FormVersion, anygpu.Version())
 		}
 		f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From, version)]
-		out.FormLeft, out.Refused, out.TryAfter = f.Left(), f.Refused, f.After
+		out.Shown, out.Refused = f.Shown, f.Refused
 	}
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)

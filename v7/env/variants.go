@@ -127,7 +127,24 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 	if err := contract.ValidationErrors(findings...); err != nil {
 		return nil, err
 	}
-	return append(out, gpuForms(s, nil, out)...), nil
+	return checked(s, append(out, gpuForms(s, nil, out)...))
+}
+
+// checked leaves a piece of a FormCheck the one way it is there to run.
+func checked(s contract.Spec, all []contract.Variant) ([]contract.Variant, error) {
+	if s.Form == nil {
+		return all, nil
+	}
+	for _, v := range all {
+		if v.Target.Platform != s.Form.On || (v.Form == nil) != (s.Form.Mode == contract.FormWritten) {
+			continue
+		}
+		if v.Form != nil {
+			v.Form = &contract.Form{Kind: v.Form.Kind, From: v.Form.From, Mode: s.Form.Mode}
+		}
+		return []contract.Variant{v}, nil
+	}
+	return nil, invalid("job_platform_invalid", "this program can't be rebuilt for "+s.Form.On)
 }
 
 // gpuForms are the ways to run a job on GPUs its author never wrote for: the

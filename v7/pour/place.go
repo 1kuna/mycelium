@@ -3,7 +3,6 @@ package pour
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -113,7 +112,7 @@ func (p *pass) place(j *job) {
 func (p *pass) roomy(j *job) []*route {
 	routes := p.routes(j)
 	hold := func(now bool) bool {
-		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && r.squeezed) })
+		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && r.holds && !(now && r.squeezed) })
 	}
 	// Where only an owner's own programs stand in the way, nobody can say when
 	// they leave. The job waits for that as long as it would run, and no more;
@@ -274,7 +273,7 @@ func (h *hold) owes(j *job) bool {
 // send it back again it would never finish, and all of its time is lost.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
-	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
+	case urgent(j) || j.lent(h):
 		return true
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
@@ -306,7 +305,7 @@ func (p *pass) routes(j *job) []*route {
 		}
 	}
 	if fails && slices.ContainsFunc(out, func(r *route) bool {
-		if r.never != "" || r.trial || r.block != nil || r.worse || r.squeezed && !r.holds || r.m.fails(p.now, r) {
+		if r.never != "" || r.block != nil || r.worse || r.squeezed && !r.holds || r.m.fails(p.now, r) {
 			return false
 		}
 		_, _, ok := p.opening(r, true)
@@ -589,7 +588,7 @@ type leave struct {
 	h    *hold
 	cost time.Duration
 	to   choice // where it carries on; empty when it goes back to the queue
-	free bool   // trials and starts of this pass lose nothing
+	free bool   // starts of this pass lose nothing
 }
 
 // clear makes room for j by moving, or putting back, the work that costs
@@ -637,7 +636,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
 		// Where the files of two jobs stay for good, the next one's would too.
 		stay := r.m.v.FilesStay > 1
-		o := option{r: r, tier: contract.TrialTier + 1}
+		o := option{r: r, tier: goneTier + 1}
 		removed := func(h *hold) bool {
 			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
@@ -762,10 +761,6 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	l := leave{h: h}
 	if h.leaves || h.stuck {
 		return l, false
-	}
-	if h.a != nil && h.a.Trial { // even of a job that has since finished
-		l.free = true
-		return l, true
 	}
 	if h.j == nil || h.j == j {
 		return l, false
@@ -958,7 +953,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 // one ordered in its place gets its full time before a third is.
 func (p *pass) overdue(j *job) bool {
 	return slices.ContainsFunc(p.routes(j), func(r *route) bool {
-		return r.never == "" && !r.trial && slices.ContainsFunc(r.m.holds, func(h *hold) bool { return h.stuck })
+		return r.never == "" && slices.ContainsFunc(r.m.holds, func(h *hold) bool { return h.stuck })
 	})
 }
 
@@ -999,7 +994,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var best *claim
 	soonest := contract.Unknown
 	for _, r := range routes {
-		if r.never != "" || r.trial || r.block != nil {
+		if r.never != "" || r.block != nil {
 			continue
 		}
 		if b := r.m.breaks(r); b != nil && b.trying {
@@ -1021,11 +1016,6 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	for _, r := range routes {
 		if best != nil {
 			break
-		}
-		if r.never == "" && r.trial {
-			if r = p.price(j, r.vi, r.m); worse(r) {
-				continue // place left out the priced ones
-			}
 		}
 		if r.never != "" {
 			if !slices.Contains(never, r.never) {
@@ -1055,7 +1045,9 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	}
 	at := later(best.at, p.soon(m))
 	if len(m.claims) > 0 {
-		return p.reason(contract.ReasonBehindHigher, m.v.ID, &at, "behind "+m.claims[0].j.v.ID), best
+		x := p.reason(contract.ReasonBehindHigher, m.v.ID, &at, "behind "+m.claims[0].j.v.ID)
+		x.Next = cmp.Or(p.couldCheck(j), x.Next)
+		return x, best
 	}
 	if !j.v.Spare { // an added engine takes what is left, and keeps none for later
 		best.due = best.at
@@ -1063,6 +1055,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	}
 	x := p.waitsForRoom(best.r, &at)
 	x.Detail += p.frees(best, routes)
+	x.Next = cmp.Or(p.couldCheck(j), x.Next)
 	return x, best
 }
 
@@ -1104,7 +1097,7 @@ func (p *pass) move() {
 			continue // it would not hear of it
 		}
 		for _, h := range slices.Clone(m.holds) {
-			if h.a == nil || h.j == nil || h.r == nil || h.r.never != "" && !h.r.known || h.leaves || h.stuck || h.end.IsZero() || h.a.Launching || h.a.Trial ||
+			if h.a == nil || h.j == nil || h.r == nil || h.r.never != "" && !h.r.known || h.leaves || h.stuck || h.end.IsZero() || h.a.Launching ||
 				h.a.Class == "production" || h.a.Class == "interactive" || !(h.a.Resumable || h.a.CanMove != "" || h.j.v.Preemptible) {
 				continue
 			}
@@ -1206,7 +1199,7 @@ func (p *pass) pause() {
 		if len(m.holds) == 0 || m.block != nil && m.block.Code == contract.ReasonMachineSilent {
 			continue
 		}
-		used, top := 0.0, contract.TrialTier+1
+		used, top := 0.0, goneTier+1
 		for _, h := range m.holds {
 			h.cores = max(h.cores, p.pausedCores(h))
 			used += h.cores
@@ -1236,122 +1229,6 @@ func (p *pass) pausedCores(h *hold) float64 {
 		return h.a.Cores
 	}
 	return 0
-}
-
-// try runs forms nobody has proven yet, on machines no waiting job can use
-// as it is, and has the environments they lack rebuilt there first. What a
-// trial proves pays off only when the same work comes again, so it takes a
-// kind of work that recurs, shortest first, and each form once.
-func (p *pass) try() {
-	key := func(j *job, v *contract.Variant, m *machine) string {
-		return j.v.Project + "\x00" + string(kind(j)) + "\x00" + contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
-	}
-	trying := map[string]bool{}
-	for _, m := range p.machines {
-		for _, h := range m.holds {
-			if h.a != nil && h.a.Trial && h.r != nil {
-				trying[key(h.j, h.r.v, m)] = true
-			}
-		}
-	}
-	again := map[contract.WorkKey]float64{} // runs seen and jobs here
-	seen := map[contract.WorkKey]float64{}
-	var order []*job
-	for i := range p.s.Jobs {
-		j := p.jobs[p.s.Jobs[i].ID]
-		if a := j.v.Running; a != nil && a.Trial || serves(j.v) {
-			continue // a check of work that never ends would never end either
-		}
-		again[kind(j)]++
-		for k, e := range j.v.Estimates {
-			if !rebuilt(&j.v.Variants[k.Variant]) {
-				seen[kind(j)] = max(seen[kind(j)], e.Samples, float64(e.KindRuns))
-			}
-		}
-		// A result made in a rebuilt form is not known to be good.
-		if a := j.v.Running; a != nil && a.Variant < len(j.v.Variants) && rebuilt(&j.v.Variants[a.Variant]) {
-			continue
-		}
-		if slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check }) {
-			order = append(order, j)
-		}
-	}
-	slices.SortStableFunc(order, func(a, b *job) int { return cmp.Compare(p.lasts(a), p.lasts(b)) })
-	wanted := map[*machine]bool{}
-	for _, m := range p.machines {
-		wanted[m] = slices.ContainsFunc(p.waiting, func(j *job) bool {
-			if j.start != nil || !j.v.Ready || j.v.Reason != nil {
-				return false
-			}
-			for vi := range j.v.Variants {
-				if r := p.route(j, vi, m); r.never == "" && !r.trial {
-					return true
-				}
-			}
-			return false
-		})
-		if !wanted[m] && len(contract.ActiveBuilds(m.v.Environments)) > 0 {
-			p.out.Quiet = append(p.out.Quiet, m.v.ID)
-		}
-	}
-	for _, j := range order {
-		if again[kind(j)]+seen[kind(j)] < 2 {
-			continue
-		}
-		var now []choice
-		builds := map[string]*route{}
-		building := map[string]bool{}
-		for _, r := range p.routes(j) {
-			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
-				continue
-			}
-			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {
-				continue
-			}
-			if r = p.price(j, r.vi, r.m); r.never != "" {
-				continue
-			}
-			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
-				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
-			}
-			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {
-				continue
-			}
-			on := *r
-			lowest := *j
-			lowest.tier, lowest.look = contract.TrialTier, ""
-			on.j = &lowest
-			if r.missing != nil {
-				k := key(j, r.v, r.m)
-				if (len(r.m.disk.vols) == 0 || r.m.disk.fits(r.writes, false)) && p.canBuild(&lowest, &on) &&
-					(builds[k] == nil || r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding) {
-					builds[k] = r
-				}
-				continue
-			}
-			if c, ok := p.canStart(&on); ok && !c.back {
-				now = append(now, c)
-			}
-		}
-		if c := pick(now); c.r != nil {
-			trying[key(j, c.r.v, c.r.m)] = true
-			h := c.r.m.add(c.r, c.devs, p.now)
-			c.r.m.setups--
-			c.r.m.disk = c.r.m.disk.spend(c.r.writes)
-			p.out.Trials = append(p.out.Trials, p.startOf(h, "checks this form against a known-good result"))
-		}
-		for _, k := range slices.Sorted(maps.Keys(builds)) {
-			r := builds[k]
-			state := r.m.v.Environments[r.missing.Key]
-			if trying[k] || building[k] && state.State != contract.EnvironmentBuilding {
-				continue
-			}
-			trying[k] = true
-			lowest := *j
-			lowest.tier, lowest.look = contract.TrialTier, ""
-			p.build(&lowest, r, state)
-		}
-	}
 }
 
 // kind is what a form's proof speaks for.

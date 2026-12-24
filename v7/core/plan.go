@@ -87,7 +87,7 @@ func (q *Queue) decide(s contract.Snapshot) (p contract.Plan) {
 			}
 			log.Printf("queue: ALERT: the planner crashed: %v\n%s", r, debug.Stack())
 			p = q.plan
-			p.At, p.Starts, p.Stops, p.Trials, p.Fences = s.Now, nil, nil, nil, nil
+			p.At, p.Starts, p.Stops, p.Fences = s.Now, nil, nil, nil
 			p.Failed = &contract.PlanFailure{Since: since, Text: fmt.Sprint(r)}
 		}
 	}()
@@ -205,7 +205,7 @@ func logRoomHolds(snap contract.Snapshot, before, after map[string]contract.Reas
 	}
 }
 
-// Views can see a completed trial before the next planning pass. Share
+// Views can see a completed check before the next planning pass. Share
 // one build for that committed prefix, evaluated outside the queue lock.
 type pendingEstimator struct {
 	build func() contract.Estimator
@@ -215,7 +215,9 @@ func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contra
 	return p.build().Estimate(input, variant, machine)
 }
 
-func (p *pendingEstimator) Refused(r contract.RebuiltBy) string { return p.build().Refused(r) }
+func (p *pendingEstimator) Verdict(r contract.RebuiltBy) contract.FormResult {
+	return p.build().Verdict(r)
+}
 
 func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
 	return p.build().Met(input, variant, machine)
@@ -266,14 +268,6 @@ func (q *Queue) snapshot() contract.Snapshot {
 	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers(), RebuildFor: q.rebuildFor()}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
-	}
-	for _, t := range q.trials {
-		if !t.NeedsNoise {
-			if s.Checking == nil {
-				s.Checking = map[string]bool{}
-			}
-			s.Checking[string(t.Program)+"\x00"+t.Variant] = true
-		}
 	}
 	fed := q.forProduction()
 	q.privateJobs, q.privateBefore = nil, q.privateJobs // keeps what the last pass used, and no more
@@ -377,9 +371,6 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
 		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
-	}
-	if j := q.jobs[a.Ref.Job]; j != nil {
-		v.Trial = j.Trial != nil
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
@@ -759,29 +750,7 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// formUse is one rebuilt form of one kind of work.
-type formUse struct {
-	program contract.WorkKey
-	variant string // VariantKeyOn the machine
-}
-
-// formInUse is the form j runs in now, if its result will count against what
-// the form's last check let through. An extension checks itself every time.
-func formInUse(s *contract.Snapshot, j *contract.JobView) (formUse, bool) {
-	a := j.Running
-	if a == nil || a.Trial || j.Extension != "" || a.Variant < 0 || a.Variant >= len(j.Variants) {
-		return formUse{}, false
-	}
-	v := j.Variants[a.Variant]
-	i := slices.IndexFunc(s.Machines, func(m contract.MachineView) bool { return m.ID == a.Machine })
-	if v.Form == nil || !v.Form.Check || i < 0 {
-		return formUse{}, false
-	}
-	return formUse{j.Program, contract.VariantKeyOn(v, s.Machines[i].Inventory.KindFor(v.Target))}, true
-}
-
-// unproven is what the estimate of a form with no results left to give rests
-// on, for a job unlike any that has run in it: its kind of work and the size
+// unproven is what the estimate of a form that no check has shown rests on, for a job unlike any that has run in it: its kind of work and the size
 // its job declares.
 type unproven struct {
 	machine, platform      string
@@ -791,17 +760,11 @@ type unproven struct {
 	leastHost, leastDevice uint64
 }
 
-// fillEstimates asks the estimator about every route. One that a form may not
-// take now is asked about once for its kind: only a trial can use it.
+// fillEstimates asks the estimator about every route. One in a form that no
+// check has shown is asked about once for its kind: only advice can use it.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
 		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{}
-	}
-	using := map[formUse]int{}
-	for i := range s.Jobs {
-		if use, ok := formInUse(s, &s.Jobs[i]); ok {
-			using[use]++
-		}
 	}
 	for _, m := range s.Machines {
 		var cached map[string]bool
@@ -833,14 +796,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 				}
 				e := est.Estimate(input, v, m)
 				if rebuilt {
-					use := formUse{j.Program, contract.VariantKeyOn(j.Variants[vi], m.Inventory.KindFor(v.Target))}
-					others := using[use]
-					if own, ok := formInUse(s, j); ok && own == use {
-						others--
-					}
-					e.FormLeft = max(0, e.FormLeft-others)
-					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
-					if e.FormLeft == 0 && !own {
+					if !e.Shown && !own {
 						closed[kind] = e
 					}
 					e.Refused = cmp.Or(j.AsWritten, e.Refused)
@@ -984,10 +940,9 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 			wanted = q.wantedOutputs()
 		}
 		var granted []*store.Attempt
-		left := map[formUse]int{}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
-			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && q.takesForm(j, st, left) {
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
@@ -995,9 +950,6 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 			}
 		}
 		q.setThreads(w, granted)
-		for i, st := range p.Trials {
-			q.startTrial(w, st, len(p.Starts)+i)
-		}
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)
 		}
@@ -1025,34 +977,6 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 		q.plan, q.planPolicyRevision = p, q.policy.Revision
 		q.capacitySpells = spells
 	}, err
-}
-
-// takesForm spends one of the results a form's last check let through. A plan
-// can start more jobs at once than that: the rest are placed again next pass,
-// with these counted.
-func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int) bool {
-	v, m := q.variants[j.ID][st.Variant], q.machines[st.Machine]
-	if v.Form == nil || !v.Form.Check {
-		return true
-	}
-	if !slices.Contains(q.rebuildFor(), v.Target.Platform) || q.asWritten(j, q.forProduction()) != "" {
-		return false
-	}
-	if j.Spec.Extension != "" || q.estimator == nil || m == nil {
-		return true
-	}
-	use := formUse{q.program(j), contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target))}
-	if _, ok := left[use]; !ok {
-		n := q.estimator.Estimate(contract.EstimateInput{Work: q.work(j), Program: use.program}, v, contract.MachineView{ID: st.Machine, Inventory: m.rec.Inventory}).FormLeft
-		for _, a := range q.attempts {
-			if o := q.jobs[a.Ref.Job]; o != nil && o.Trial == nil && a.EndedAt == nil && a.VariantKey == use.variant && q.program(o) == use.program {
-				n--
-			}
-		}
-		left[use] = n
-	}
-	left[use]--
-	return left[use] >= 0
 }
 
 func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
@@ -1218,7 +1142,7 @@ func (q *Queue) recipeTiers() map[string]int {
 		for _, v := range q.variants[j.ID] {
 			tier := tier
 			if v.Form != nil && v.Form.Check {
-				tier = contract.TrialTier // it was rebuilt for a trial, and yields to any job's own
+				tier = contract.BuildTier(true, "", "") // it yields to any job's own
 			}
 			variantDemand([]contract.Variant{v}, j.Spec.Class, func(key, _ string) {
 				recordRecipeTier(tiers, key, tier)

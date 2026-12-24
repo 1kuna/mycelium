@@ -21,10 +21,10 @@ type Job struct {
 	PagedCheckpointBytes uint64            `json:"-"` // one installed resume copy
 	PagedFileBytes       uint64            `json:"-"` // effective uploaded and dependency sizes when their dictionaries are external
 
-	Trial      *Trial `json:"trial,omitempty"`       // this job only checks a form of another
-	FormFailed string `json:"form_failed,omitempty"` // variant key of a derived form it failed in
-	FormWhy    string `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
-	FormBy     string `json:"form_by,omitempty"`     // version of the translation it failed under
+	FormReport *contract.FormReport `json:"form_report,omitempty"` // what a piece of a FormCheck saw
+	FormFailed string               `json:"form_failed,omitempty"` // variant key of a derived form it failed in
+	FormWhy    string               `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
+	FormBy     string               `json:"form_by,omitempty"`     // version of the translation it failed under
 
 	// RebuiltBy is what rebuilt programs made its result, whole or in part.
 	RebuiltBy []contract.RebuiltBy `json:"rebuilt_by,omitempty"`
@@ -151,9 +151,6 @@ func (j *Job) RebuiltIn(taken map[string]string, made []contract.RebuiltBy) []co
 			}
 		}
 		out = append(out, r)
-	}
-	if j.Trial != nil && len(out) == 0 {
-		out = append(out, contract.RebuiltBy{Form: j.Trial.Variant, Program: j.Trial.Program})
 	}
 	if j.Dependency != nil {
 		out = contract.AddRebuilt(out, j.Dependency.RebuiltBy...)
@@ -734,22 +731,4 @@ func (t *Tx) Observe(o contract.Observation) error {
 func itoa(n int) string {
 	b, _ := json.Marshal(n)
 	return string(b)
-}
-
-// Trial is one internal run of a job in a form not yet shown right. Its
-// output is compared with the job's own accepted result.
-type Trial struct {
-	Job     string           `json:"job"`    // the run itself
-	Source  string           `json:"source"` // the job whose result is the reference
-	Work    contract.WorkKey `json:"work"`
-	Program contract.WorkKey `json:"program"` // the kind of work the verdict is for
-	Variant string           `json:"variant"` // VariantKeyOn the machine
-	Machine string           `json:"machine"`
-	Kind    string           `json:"kind"` // contract.TrialCheck or TrialNoise
-
-	Check      string               `json:"check,omitempty"` // a noise run's ordinary run
-	Noise      []string             `json:"noise,omitempty"` // earlier noise runs, which did not settle it
-	NeedsNoise bool                 `json:"needs_noise,omitempty"`
-	Report     *contract.FormReport `json:"report,omitempty"`
-	Failed     string               `json:"failed,omitempty"` // the program failed there
 }

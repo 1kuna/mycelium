@@ -158,7 +158,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 			BuildRecipe: p.Key, Setup: p.BuildElapsed})
 	}
 	build := q.plan.Build(id, p.Key)
-	if p.Fault == nil || p.Form != nil || build == nil {
+	if p.Fault == nil || build == nil {
 		return
 	}
 	failure := p.Fault.Cause
@@ -166,6 +166,10 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 	for _, jid := range build.Jobs {
 		j := w.jobOr(jid)
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
+			continue
+		}
+		if p.Form != nil { // the job keeps its tries: it can still run as written
+			w.job(jid).FormFailed = p.Form.Variant
 			continue
 		}
 		if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
@@ -237,25 +241,6 @@ func releasePreparations(c contract.Checkin, reply *contract.CheckinReply, live 
 			reply.ReleasePreparations = make(map[string]string)
 		}
 		reply.ReleasePreparations[key] = report.PrepareID
-	}
-}
-
-// keepRebuilds lets an environment being rebuilt for another GPU finish while
-// the plan asks for it or no waiting job could use the machine, though the
-// job it began for may have ended. Any other claim on the machine ends it.
-func (q *Queue) keepRebuilds(m *machine, c contract.Checkin, reply *contract.CheckinReply) {
-	for _, p := range m.rec.Preparations {
-		if p.Form == nil || c.Environments[p.Key].State != contract.EnvironmentBuilding {
-			continue
-		}
-		if q.plan.Build(m.rec.ID, p.Key) != nil || slices.Contains(q.plan.Quiet, m.rec.ID) {
-			delete(reply.ReleasePreparations, p.Key)
-			continue
-		}
-		if reply.ReleasePreparations == nil {
-			reply.ReleasePreparations = map[string]string{}
-		}
-		reply.ReleasePreparations[p.Key] = c.Environments[p.Key].PrepareID
 	}
 }
 

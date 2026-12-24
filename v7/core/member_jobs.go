@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -379,6 +380,10 @@ func (m *Member) Reprioritize(ctx context.Context, id string, r contract.Priorit
 
 func (m *Member) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
 	return m.jobRequest(ctx, command.Request{Op: command.Pause, First: id}, r)
+}
+
+func (m *Member) Check(context.Context, string, contract.CheckRequest) (contract.Job, error) {
+	return contract.Job{}, apiErr(http.StatusNotImplemented, "check_unavailable", "checks of a rebuilt program require a single-writer queue authority")
 }
 
 // The job digest binds the immutable input, checkpoint and dependency

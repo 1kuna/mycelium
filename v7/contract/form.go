@@ -3,7 +3,6 @@ package contract
 import (
 	"slices"
 	"strings"
-	"time"
 )
 
 // Form says how a Variant that nobody wrote came to be. The queue derives
@@ -12,11 +11,12 @@ import (
 type Form struct {
 	Kind string `json:"kind"`           // what the worker must be able to do: FormGPU, FormGuest, ...
 	From string `json:"from,omitempty"` // what it was written for, e.g. "cuda"
-	// Check marks a form whose program is not the one the author ran. Its
-	// result counts only once Estimate.Shown says this kind of work matched
-	// a known-good result here. Until then it can only run as a trial, and
-	// production never runs in it: a later sample may still find it wrong.
+	// Check marks a form whose program is not the one the author ran. No job
+	// runs in it until Estimate.Shown says a check (FormCheck) of this kind of
+	// work matched, and production never does.
 	Check bool `json:"check,omitempty"`
+	// Mode is set on a piece of such a check, which runs in this form only.
+	Mode FormMode `json:"mode,omitempty"`
 	// Private runs the attempt with everything it stages, builds and writes
 	// under its own root, deleted when it ends. It is how a job pinned for its
 	// data can run on a machine that may not keep that data.
@@ -120,9 +120,29 @@ type FormBuild struct {
 	Variant string  `json:"variant"` // VariantKeyOn the machine
 }
 
-// TrialTier ranks unproven runs and what is built for them behind every real
-// job, added engines included.
-var TrialTier = BuildTier(true, "", "") + 1
+// FormCheck makes a fan-out the check of one job's program on other makers'
+// GPUs. Its pieces are ordinary jobs: the program as written, and rebuilt for
+// each of those GPUs once plainly and a few times with noise. When it ends the
+// queue compares their outputs, and the verdict holds for the job's kind.
+type FormCheck struct {
+	Job     string  `json:"job"` // where the program came from
+	Program WorkKey `json:"program"`
+	Work    WorkKey `json:"work"`
+}
+
+// FormRun says which way one piece of a check runs its program.
+type FormRun struct {
+	On   string   `json:"on"` // the GPU platform
+	Mode FormMode `json:"mode"`
+}
+
+type FormMode string
+
+const (
+	FormWritten FormMode = "written"
+	FormChecked FormMode = "check" // rebuilt, with every kind of operation checked
+	FormNoise   FormMode = "noise" // the same with rounding-sized noise, which shows how far the answer moves by itself
+)
 
 // CanRunForm reports whether this machine's worker has the feature v needs.
 // Moving off a pin needs only an attempt-private root, which every worker has.
@@ -132,6 +152,7 @@ func (i Inventory) CanRunForm(v Variant) bool {
 
 // FormReport is what the worker saw when it ran a derived form.
 type FormReport struct {
+	Variant  string `json:"variant,omitempty"`  // VariantKeyOn the machine, set by the queue
 	Version  string `json:"version,omitempty"`  // of the feature that made the form; a proof belongs to it
 	Refused  string `json:"refused,omitempty"`  // why it can't run there
 	Mismatch string `json:"mismatch,omitempty"` // a step of the program that gave a wrong answer
@@ -139,64 +160,24 @@ type FormReport struct {
 	Checked  int    `json:"checked,omitempty"`  // operations on this GPU that were compared with the processor's answer
 }
 
-// FormResult is a verdict on one form of one kind of work. With none of
-// Shown, Refused and Unsettled, a real job of that kind used the form.
+// FormResult is a verdict on one form of one kind of work.
 type FormResult struct {
-	Program WorkKey `json:"program,omitempty"` // the kind of work
-	Version string  `json:"version,omitempty"`
-	From    string  `json:"from,omitempty"` // the lane's From, for files that follow a job
-	Shown   bool    `json:"shown,omitempty"`
-	Refused string  `json:"refused,omitempty"`
-	// A proof made on some jobs is only a sample of its kind. The first check
-	// that matches lets two results through before the next one is due, and
-	// every later one four. The number must not keep growing: where one input
-	// in ten differs, doubling lets ever more wrong answers out before a check
-	// meets one, while a fixed number lets out about that number.
-	Checks int `json:"checks,omitempty"` // that matched
-	Used   int `json:"used,omitempty"`   // results since the last of them
-	// Unsettled is why a try showed nothing either way, such as a download that
-	// failed. It is tried again, but each such try in a row waits twice as long.
-	Unsettled string    `json:"unsettled,omitempty"`
-	Tries     int       `json:"tries,omitempty"`
-	After     time.Time `json:"after,omitzero"`
+	Program   WorkKey `json:"program,omitempty"` // the kind of work
+	Version   string  `json:"version,omitempty"`
+	From      string  `json:"from,omitempty"` // the lane's From, for files that follow a job
+	Shown     bool    `json:"shown,omitempty"`
+	Refused   string  `json:"refused,omitempty"`
+	Unsettled string  `json:"unsettled,omitempty"` // why a check showed nothing either way
+	Withdrawn bool    `json:"withdrawn,omitempty"` // forget what was known
 }
 
-// Left is how many more results real work may take from the form. At zero a
-// check is due, and it goes back to being a trial until one matches again.
-func (f FormResult) Left() int {
-	if !f.Shown {
-		return 0
-	}
-	return max(0, 2*min(f.Checks, 2)-f.Used)
-}
-
-const maxFormRetry = 24 * time.Hour
-
-// Then is what is known after one more verdict or use. The first refusal of a
-// version stands: no later match takes it back.
-func (f FormResult) Then(next FormResult, at time.Time) FormResult {
-	same := f.Version == next.Version && f.Program == next.Program
+// Then is what is known after one more verdict. A refusal stands until it is
+// withdrawn: no later match takes it back.
+func (f FormResult) Then(next FormResult) FormResult {
 	switch {
-	case next.Unsettled != "":
-		if !same {
-			f = FormResult{Program: next.Program, Version: next.Version, From: next.From}
-		}
-		f.Unsettled, f.After = next.Unsettled, at.Add(min(EnvironmentRetryDelay<<min(f.Tries, 20), maxFormRetry))
-		f.Tries++
-		return f
-	case next.Refused != "":
-		return next
-	case next.Shown && same:
-		if f.Refused != "" {
-			return f
-		}
-		next.Checks, next.Used = f.Checks+1, 0
-	case next.Shown:
-		next.Checks, next.Used = 1, 0
-	case same:
-		f.Used++
-		return f
-	default:
+	case next.Withdrawn:
+		return FormResult{}
+	case f.Refused != "", next.Unsettled != "" && f.Shown:
 		return f
 	}
 	return next
@@ -212,15 +193,8 @@ func (v Variant) FormBlocker(i Inventory, e Estimate) string {
 		return "the worker cannot run this form"
 	case e.Refused != "":
 		return e.Refused
-	case v.Form.Check && e.FormLeft <= 0:
+	case v.Form.Check && !e.Shown:
 		return "not yet shown to give the same answer there"
 	}
 	return ""
 }
-
-// Trial runs: the ordinary one, and one with rounding-sized noise that shows
-// how far the program's own answer moves.
-const (
-	TrialCheck = "check"
-	TrialNoise = "noise"
-)

@@ -1036,11 +1036,9 @@ type Estimate struct {
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
-	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
-	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
-	Checking bool      `json:"-"`                   // a try of this form has yet to be judged
-	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
+	Shown    bool   `json:"shown,omitempty"`   // a check of this Form.Check form matched
+	Refused  string `json:"refused,omitempty"` // why this form can never run this work here
+	KindRuns uint64 `json:"-"`                 // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1141,8 +1139,8 @@ type Estimator interface {
 	// Met reports whether this job, or one whose work or recipe is the same,
 	// ever ran in this form. The rest of its kind are estimated alike.
 	Met(input EstimateInput, variant Variant, machine MachineView) bool
-	// Refused is why a rebuilt form was found wrong, "" if it was not.
-	Refused(RebuiltBy) string
+	// Verdict is what checks have shown of a rebuilt form.
+	Verdict(RebuiltBy) FormResult
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -1168,8 +1166,7 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
-	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
+	RebuildFor []string `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1261,7 +1258,6 @@ type RunningAttempt struct {
 
 	Known    map[string]uint64 `json:"-"`          // the size a guess has turned out to have, by the plan whose grants are being rechecked
 	Guessed  bool              `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
-	Trial    bool              `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
 	CanPause bool              `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
 	Paused   bool              `json:",omitempty"` // it is stopped in place now
 	CanMove  string            `json:",omitempty"` // MoveProgram, MoveSaves, or "" when stopping it loses its work
@@ -1797,12 +1793,6 @@ type Plan struct {
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
 	Paused map[AttemptRef]string `json:"-"`
-	// Trials run an unproven form on capacity nothing else wants. Each is
-	// checked against the job's normal result and never delivered.
-	Trials []Start `json:",omitempty"`
-	// Quiet are the machines no waiting job could use. A rebuild that began
-	// for a trial may finish there after its job has ended.
-	Quiet []string `json:",omitempty"`
 
 	// Failed is a crash of the planner. The queue sets it on the last plan
 	// that worked, with nothing in it left to do, and keeps going.

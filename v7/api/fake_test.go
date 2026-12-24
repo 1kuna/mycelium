@@ -129,6 +129,10 @@ func (f *fakeQueue) Wait(ctx context.Context, r contract.WaitRequest) (contract.
 	return out, nil
 }
 
+func (f *fakeQueue) Check(ctx context.Context, id string, r contract.CheckRequest) (contract.Job, error) {
+	return f.find(id)
+}
+
 func (f *fakeQueue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	if err := f.enter("Cancel"); err != nil {
 		return contract.Cancellation{}, err

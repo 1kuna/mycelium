@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"maps"
@@ -15,58 +16,80 @@ import (
 	"mycelium/v7/store"
 )
 
-// trialsSetting holds the form checks still without a verdict.
-const trialsSetting = "core.trials"
+// noiseRuns is how many of a check's pieces run with noise.
+const noiseRuns = anygpu.NoiseRuns
 
-// startTrial runs job st.Job once more in a form not yet shown right. The run
-// is its own job, so nothing it does can reach the job it checks: that job
-// keeps its place, its attempts and its result.
-func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
-	src := w.view(st.Job)
-	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
-		return
+// Check submits one ordinary low-priority job that runs the program of job id
+// as written and rebuilt for each GPU platform of r.On, or every one it can be.
+// A match lets the kind of work use those GPUs until it is withdrawn, or the
+// program or the translation changes.
+func (q *Queue) Check(ctx context.Context, id string, r contract.CheckRequest) (contract.Job, error) {
+	q.mu.Lock()
+	src := cmp.Or(q.jobs[id], q.storedJob(id))
+	if src != nil && len(src.Children) > 0 {
+		src = cmp.Or(q.jobs[src.Children[0]], q.storedJob(src.Children[0]))
 	}
-	v := variants[st.Variant]
-	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Program: q.program(src), Variant: contract.VariantKeyOn(v, q.machines[st.Machine].rec.Inventory.KindFor(v.Target)), Machine: st.Machine, Kind: contract.TrialCheck}
-	for _, other := range w.pendingTrials() {
-		if other.Program != t.Program || other.Variant != t.Variant {
-			continue
-		}
-		if !other.NeedsNoise || t.Check != "" {
-			return // one at a time
-		}
-		if other.Report == nil || other.Report.Version != q.machineForms(st.Machine) {
-			// This machine has another translation now, so the check starts over.
-			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
-			continue
-		}
-		// The noise run must repeat the same work, whichever job asked.
-		first := cmp.Or(w.view(other.Source), q.storedJob(other.Source))
-		if run := q.storedJob(other.Job); first == nil || run == nil || q.expired(first) || q.expired(run) || q.private(first) {
-			// Its files have expired, or it may no longer be run again, so
-			// there is nothing left to finish.
-			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
-			continue
-		}
-		t.Kind, t.Check, t.Noise, t.Source, src = contract.TrialNoise, other.Job, other.Noise, other.Source, first
+	spec, forms, err := q.checkOf(id, src, r.On, r.Withdraw)
+	if err != nil {
+		q.mu.Unlock()
+		return contract.Job{}, err
 	}
-	j := &store.Job{ID: t.Job, Spec: trialSpec(src, v), Trial: &t}
-	j.MemoryRecipe = j.Spec.MemoryRecipe()
-	q.initialize(w, j)
-	w.create(j)
-	st.Job = j.ID
-	w.grant(st, order, j, v)
-	w.trials = append(slices.Clone(w.pendingTrials()), t)
+	if r.Withdraw {
+		err = q.tx(func(w *txn) error {
+			for _, m := range q.machines {
+				for _, v := range forms {
+					w.formVerdict(src.ID, m.rec.ID, contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target)), contract.FormResult{Program: q.program(src), Withdrawn: true})
+				}
+			}
+			return nil
+		})
+		return q.local().readJob(src, err)
+	}
+	for _, j := range q.jobs {
+		if c := j.Spec.Check; c != nil && len(j.Children) > 0 && c.Program == spec.Check.Program && slices.EqualFunc(j.Spec.FanOut.Pieces, spec.FanOut.Pieces, func(a, b contract.FanOutPiece) bool { return a.Key == b.Key }) {
+			return q.local().readJob(j, nil) // one is under way
+		}
+	}
+	q.mu.Unlock()
+	return q.Submit(ctx, contract.SubmitRequest{Spec: spec})
 }
 
-// trialSpec is the job's own program and inputs without what belongs to the
-// job alone: its key, its deadline, its class and whoever waits for it.
-func trialSpec(src *store.Job, v contract.Variant) contract.Spec {
+// checkOf is the job that checks src's program, and the forms it is about.
+func (q *Queue) checkOf(id string, src *store.Job, on []string, withdraw bool) (contract.Spec, []contract.Variant, error) {
+	refuse := func(why string) (contract.Spec, []contract.Variant, error) {
+		return contract.Spec{}, nil, fieldErr(contract.CodeRequestInvalid, "check", why)
+	}
+	switch {
+	case src == nil:
+		return refuse("no job " + id)
+	case src.Spec.Check != nil:
+		return refuse("that job is a check itself; name the job whose program it checks, " + src.Spec.Check.Job)
+	case q.private(src):
+		return refuse("it is production's, uses its results or keeps no data on workers, so its kind of work always runs as written")
+	case !withdraw && src.State.Terminal() && q.expired(src):
+		return refuse("its files have expired; name a newer job of its kind")
+	}
+	ext, err := q.resolveExtension(&src.Spec)
+	if err != nil {
+		return contract.Spec{}, nil, err
+	}
+	all, err := q.cfg.Variants(src.Spec, ext)
+	if err != nil {
+		return contract.Spec{}, nil, err
+	}
+	var forms []contract.Variant
+	for _, v := range all {
+		if v.Form != nil && v.Form.Check && slices.Contains(q.rebuildFor(), v.Target.Platform) && (len(on) == 0 || slices.Contains(on, v.Target.Platform)) {
+			forms = append(forms, v)
+		}
+	}
+	if len(forms) == 0 {
+		return refuse("its program can't be rebuilt for another maker's GPU: that takes PyTorch, a locked environment, one GPU, and no --platform or reference in how it was submitted")
+	}
 	s := src.Spec
-	s.Name = cmp.Or(s.Name, "job") + " (check on " + v.Target.Platform + ")"
-	s.SubmissionKey, s.Supersedes, s.After, s.FanOut, s.Deadline, s.StartBy, s.StartWindow, s.GiveUpAt = "", "", nil, nil, nil, nil, "", nil
-	s.Class, s.JobPriority, s.Preemptible, s.Resumable = "", "low", true, false
+	s.Name = cmp.Or(s.Name, "job") + " (check)"
+	s.SubmissionKey, s.Supersedes, s.After, s.Deadline, s.StartBy, s.StartWindow, s.GiveUpAt = "", "", nil, nil, nil, "", nil
+	s.Class, s.JobPriority, s.Preemptible, s.Resumable, s.AuthoringOrigin = "", "low", true, false, ""
 	s.KeepOnFailure = nil
 	if d := src.Dependency; d != nil && len(d.Files) > 0 {
 		s.Files = maps.Clone(s.Files)
@@ -75,26 +98,16 @@ func trialSpec(src *store.Job, v contract.Variant) contract.Spec {
 		}
 		maps.Copy(s.Files, d.Files)
 	}
-	return s
-}
-
-func (w *txn) pendingTrials() []store.Trial {
-	if w.trials != nil {
-		return w.trials
-	}
-	return w.q.trials
-}
-
-// setTrials replaces the pending list. An empty list is still a change.
-func (w *txn) setTrials(fn func(store.Trial) (store.Trial, bool)) {
-	next := []store.Trial{}
-	for _, t := range w.pendingTrials() {
-		if t, keep := fn(t); keep {
-			next = append(next, t)
+	s.Check = &contract.FormCheck{Job: src.ID, Program: q.program(src), Work: q.work(src)}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: string(contract.FormWritten), Form: &contract.FormRun{On: forms[0].Form.From, Mode: contract.FormWritten}}}}
+	for _, v := range forms {
+		p := v.Target.Platform
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: p, Form: &contract.FormRun{On: p, Mode: contract.FormChecked}})
+		for n := range noiseRuns {
+			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("%s-noise-%d", p, n+1), Form: &contract.FormRun{On: p, Mode: contract.FormNoise}})
 		}
 	}
-	w.trials = next
-	w.kick = true
+	return s, forms, nil
 }
 
 // formFault says why an attempt's form, rather than its job, was at fault.
@@ -102,7 +115,7 @@ func (w *txn) setTrials(fn func(store.Trial) (store.Trial, bool)) {
 // runs again as written; if it fails there too, the job is at fault.
 func (q *Queue) formFault(a *store.Attempt, outcome contract.Outcome, cause *contract.Cause) string {
 	variants := q.variants[a.Ref.Job]
-	if a.Variant < 0 || a.Variant >= len(variants) || variants[a.Variant].Form == nil || cause == nil {
+	if a.Variant < 0 || a.Variant >= len(variants) || variants[a.Variant].Form == nil || variants[a.Variant].Form.Mode != "" || cause == nil {
 		return ""
 	}
 	if cause.Code == contract.CauseFormRefused {
@@ -138,23 +151,12 @@ func rebuildFault(c *contract.Cause) bool {
 	return c != nil && c.Code == contract.CauseEnvironmentBuildFailed && !c.BuildDiskReservationGrew()
 }
 
-// rebuildFailed records how rebuilding an environment for a form ended. The
-// job it was for keeps its tries: it can still run as written.
+// rebuildFailed records that a form's environment can't be rebuilt there. The
+// jobs it was for keep their tries: they can still run as written.
 func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contract.Cause, version string) {
-	if cause == nil {
-		return
+	if cause != nil && (cause.Code == contract.CauseFormRefused || cause.DetailCode == contract.BuildDiagnosticPlatform) {
+		w.formVerdict(f.Job, machine, f.Variant, contract.FormResult{Program: f.Program, Version: version, Refused: cmp.Or(cause.Reason, causeText(cause))})
 	}
-	v := contract.FormResult{Program: f.Program, Version: version}
-	why := cmp.Or(cause.Reason, causeText(cause))
-	switch {
-	case cause.Code == contract.CauseFormRefused, cause.DetailCode == contract.BuildDiagnosticPlatform:
-		v.Refused = why
-	case rebuildFault(cause), cause.LaunchFaultCode() != "":
-		v.Unsettled = "its environment could not be rebuilt: " + why
-	default:
-		return // it waits for room, or the machine can't build now
-	}
-	w.formVerdict(f.Job, machine, f.Work, f.Variant, v)
 }
 
 // machineForms is the version of the translation a machine runs.
@@ -176,55 +178,18 @@ func formVersion(a *store.Attempt) string {
 	return a.RebuiltBy[0].Version
 }
 
-// dropSource gives up on checks against a job that has just finished in a
-// rebuilt form: its result is itself unproven.
-func (w *txn) dropSource(job string) {
-	if slices.ContainsFunc(w.pendingTrials(), func(t store.Trial) bool { return t.Source == job }) {
-		w.setTrials(func(t store.Trial) (store.Trial, bool) { return t, t.Source != job })
-	}
-}
-
-func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, fault string) {
-	w.setTrials(func(t store.Trial) (store.Trial, bool) {
-		if t.Job != j.ID {
-			return t, true
-		}
-		t.Report = &contract.FormReport{}
-		if res != nil && res.Form != nil {
-			*t.Report = *res.Form
-		}
-		t.Report.Version = formVersion(a)
-		t.Failed = fault
-		if cause != nil && cause.Code == contract.CauseFormRefused {
-			t.Report.Refused = fault
-		}
-		if outcome == contract.OutcomeAccepted || fault != "" && !rebuildFault(cause) && !onlyRoom(a, cause) {
-			return t, true
-		}
-		// Nothing was learned, and it may run again: at once if it only made
-		// way, later each time if it failed or its machine ran short.
-		if rebuildFault(cause) {
-			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause, t.Report.Version)
-		} else if fault != "" || a.Stop == nil || a.Stop.Cause == contract.StopMemory || a.Stop.Cause == contract.StopCancel {
-			w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, contract.FormResult{Program: t.Program, Version: t.Report.Version,
-				Unsettled: "its trial ended early: " + causeText(cause)})
-		}
-		return t, false
-	})
-}
-
-func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant string, f contract.FormResult) {
+func (w *txn) formVerdict(job, machine, variant string, f contract.FormResult) {
 	f.Version = cmp.Or(f.Version, w.q.machineForms(machine))
-	w.obs = append(w.obs, contract.Observation{Job: job, Work: work, Variant: variant, Machine: machine, At: w.now, Outcome: contract.OutcomePlanned, Form: &f})
+	w.obs = append(w.obs, contract.Observation{Job: job, Variant: variant, Machine: machine, At: w.now, Outcome: contract.OutcomePlanned, Form: &f})
 	w.observed = append(w.observed, contract.AttemptRef{Job: job})
 	w.kick = true
-	if f.Refused != "" {
+	if f.Refused != "" || f.Withdrawn {
 		w.withdrawForm(contract.RebuiltBy{Form: variant, Program: f.Program, Version: f.Version})
 	}
 }
 
 // withdrawForm sends back every job of the kind still running in a form that
-// has just been shown wrong, or that went on from a save made in it. They run
+// has just been shown wrong or withdrawn, or that went on from a save made in it. They run
 // again as written. Production never runs in a form that needs checking, so
 // none of it is ever here to stop. Another translation's work stays.
 func (w *txn) withdrawForm(r contract.RebuiltBy) {
@@ -240,7 +205,7 @@ func (w *txn) withdrawForm(r contract.RebuiltBy) {
 	}
 	for id, a := range q.attempts {
 		j := w.view(a.Ref.Job)
-		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || !slices.ContainsFunc(a.RebuiltBy, r.Same) {
+		if j == nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || !slices.ContainsFunc(a.RebuiltBy, r.Same) {
 			continue
 		}
 		w.attempt(id).FormRefused = true // also when it is already stopping for something else
@@ -265,7 +230,7 @@ func markRefused(j *contract.Job, est contract.Estimator) {
 		return
 	}
 	for i := range j.RebuiltBy {
-		j.RebuiltBy[i].Refused = est.Refused(j.RebuiltBy[i])
+		j.RebuiltBy[i].Refused = est.Verdict(j.RebuiltBy[i]).Refused
 	}
 	switch reason, next := j.RefusedResult(); {
 	case reason == "":
@@ -412,7 +377,7 @@ func (q *Queue) forProduction() map[string]bool {
 // formWithdrawn reports a rebuilt run whose result may not be used: its form
 // was refused, or production came to wait for it.
 func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
-	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
+	return j.Spec.Check == nil && !contract.WrittenKey(a.VariantKey) &&
 		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || takenBack(j, q.forProduction()) != "")
 }
 
@@ -422,7 +387,7 @@ func (q *Queue) stopForProduction(w *txn) {
 	var fed map[string]bool
 	for _, a := range q.attempts {
 		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
-		if j == nil || j.Trial != nil || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
+		if j == nil || j.State.Terminal() || a.Stop != nil || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
 			variants[a.Variant].Form == nil || !variants[a.Variant].Form.Check {
 			continue
 		}
@@ -435,151 +400,136 @@ func (q *Queue) stopForProduction(w *txn) {
 	}
 }
 
-// startJudging compares finished trials in the background: reading two
-// results can take a while, and nothing waits for the verdict.
+// startJudging settles the checks whose pieces have all ended. Reading the
+// results can take a while, so it happens in the background.
 func (q *Queue) startJudging(ctx context.Context) {
+	var ready []*store.Job
 	q.mu.Lock()
-	idle := len(q.trials) == 0
+	for _, j := range q.jobs {
+		if j.Spec.Check != nil && len(j.Children) > 0 && !j.State.Terminal() && !slices.ContainsFunc(j.Children, func(id string) bool { return q.jobs[id] != nil }) {
+			ready = append(ready, j)
+		}
+	}
 	q.mu.Unlock()
-	if idle || !q.judging.CompareAndSwap(false, true) {
+	if len(ready) == 0 || !q.judging.CompareAndSwap(false, true) {
 		return
 	}
 	go func() {
 		defer q.judging.Store(false)
-		if err := q.judgeTrials(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("queue: form check: %v", err)
+		for _, j := range ready {
+			if err := q.judgeCheck(ctx, j); err != nil && ctx.Err() == nil {
+				log.Printf("queue: check %s: %v", j.ID, err)
+			}
 		}
 	}()
 }
 
-func (q *Queue) judgeTrials(ctx context.Context) error {
-	q.mu.Lock()
-	pending := slices.Clone(q.trials)
-	live := map[string]bool{}
-	for _, t := range pending {
-		live[t.Job], live[t.Source] = q.jobs[t.Job] != nil, q.jobs[t.Source] != nil
+func (q *Queue) judgeCheck(ctx context.Context, parent *store.Job) error {
+	pieces := map[string]*store.Job{}
+	for i, id := range parent.Children {
+		if pieces[parent.Spec.FanOut.Pieces[i].Key] = q.storedJob(id); pieces[parent.Spec.FanOut.Pieces[i].Key] == nil {
+			return errors.New("piece " + id + " is gone")
+		}
 	}
-	q.mu.Unlock()
-	var failures []error
-	for _, t := range pending {
-		if live[t.Job] || live[t.Source] || t.NeedsNoise {
+	verdicts := map[string]contract.FormResult{}
+	var says []string
+	matched := 0
+	for _, p := range parent.Spec.FanOut.Pieces {
+		if p.Form.Mode != contract.FormChecked {
 			continue
 		}
-		verdict, noise, err := q.judge(ctx, t)
+		v, err := q.judge(ctx, pieces, p.Key)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if err != nil { // a result that can't be read now won't be there later
-			failures = append(failures, err)
-			verdict, noise = contract.FormResult{Version: t.Report.Version, Unsettled: "its result could not be read: " + err.Error()}, false
+			v = contract.FormResult{Unsettled: "a result could not be read: " + err.Error()}
 		}
-		q.mu.Lock()
-		err = q.tx(func(w *txn) error {
-			if !slices.ContainsFunc(w.pendingTrials(), func(p store.Trial) bool { return p.Job == t.Job && !p.NeedsNoise }) {
-				return nil // settled or dropped while this was reading
-			}
-			w.setTrials(func(p store.Trial) (store.Trial, bool) {
-				switch {
-				case p.Job == t.Job && noise && t.Check == "":
-					p.NeedsNoise = true
-				case p.Job == t.Job:
-					return p, false
-				case t.Check == p.Job && noise:
-					p.Noise = append(slices.Clone(t.Noise), t.Job)
-				case t.Check == p.Job:
-					return p, verdict == contract.FormResult{} // the ordinary run is settled with its noise run
-				}
-				return p, true
-			})
-			if verdict != (contract.FormResult{}) {
-				verdict.Program = t.Program
-				w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, verdict)
-			}
-			return nil
-		})
-		q.mu.Unlock()
-		if err != nil {
-			failures = append(failures, err)
+		switch verdicts[p.Key] = v; {
+		case v.Shown:
+			matched++
+			says = append(says, "matches on "+p.Key)
+		case v.Refused != "":
+			says = append(says, "stays off "+p.Key+": "+v.Refused)
+		default:
+			says = append(says, "showed nothing for "+p.Key+": "+v.Unsettled)
 		}
 	}
-	return errors.Join(failures...)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error {
+		if j := w.view(parent.ID); j == nil || j.State.Terminal() {
+			return nil // cancelled while this was reading
+		}
+		for on, v := range verdicts {
+			if r := pieces[on].FormReport; r != nil {
+				v.Program, v.Version = parent.Spec.Check.Program, r.Version
+				w.formVerdict(parent.ID, "", r.Variant, v)
+			}
+		}
+		state, code := contract.StateSucceeded, ""
+		if matched == 0 {
+			state, code = contract.StateFailed, "check_no_match"
+		}
+		q.finish(w, w.job(parent.ID), state, code, strings.Join(says, "; "))
+		return nil
+	})
 }
 
-// judge settles one finished trial against its job's accepted result. An
-// empty verdict means there was nothing to compare it with.
-func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.FormResult, noise bool, err error) {
-	if t.Report != nil {
-		verdict.Version = t.Report.Version
-	}
-	refuse := func(why string) (contract.FormResult, bool, error) {
-		verdict.Refused = why
-		return verdict, false, nil
-	}
-	unsettled := func(why string) (contract.FormResult, bool, error) {
-		verdict.Unsettled = why
-		return verdict, false, nil
-	}
-	if t.Report != nil && t.Report.Refused != "" {
-		return refuse(t.Report.Refused)
-	}
-	src := q.storedJob(t.Source)
-	if src == nil || src.State != contract.StateSucceeded || q.expired(src) {
-		return contract.FormResult{}, false, nil
-	}
-	if t.Failed != "" {
-		return refuse(t.Failed)
-	}
-	run := q.storedJob(t.Job)
-	if run == nil || run.State != contract.StateSucceeded || t.Report == nil {
-		return contract.FormResult{}, false, nil
-	}
-	if t.Report.Mismatch != "" {
-		return refuse("a step gave a wrong answer there: " + t.Report.Mismatch)
-	}
-	if src.Spec.Extension != "" {
+// judge compares one rebuilt piece of a check with the one that ran as written.
+func (q *Queue) judge(ctx context.Context, pieces map[string]*store.Job, on string) (verdict contract.FormResult, err error) {
+	refuse := func(why string) (contract.FormResult, error) { return contract.FormResult{Refused: why}, nil }
+	unsettled := func(why string) (contract.FormResult, error) { return contract.FormResult{Unsettled: why}, nil }
+	written, run := pieces[string(contract.FormWritten)], pieces[on]
+	r := run.FormReport
+	switch {
+	case r != nil && r.Refused != "":
+		return refuse(r.Refused)
+	case written.State != contract.StateSucceeded:
+		return unsettled("it did not finish as written either: " + written.Reason)
+	case run.State != contract.StateSucceeded && run.ExitCode != nil && *run.ExitCode != 0:
+		return refuse("the program failed there: " + run.Reason)
+	case run.State != contract.StateSucceeded || r == nil:
+		return unsettled("it did not finish there: " + run.Reason)
+	case r.Mismatch != "":
+		return refuse("a step gave a wrong answer there: " + r.Mismatch)
+	case run.Spec.Extension != "":
 		// It ran, so the extension's own check passed there first. That is
 		// the rule for its ordinary jobs, and there is no second one.
-		verdict.Shown = true
-		return verdict, false, nil
-	}
-	if t.Report.Checked == 0 {
+		return contract.FormResult{Shown: true}, nil
+	case r.Checked == 0:
 		return unsettled("none of its work was seen to run on that GPU")
 	}
-	reference, candidate := q.outputs(ctx, src), q.outputs(ctx, run)
+	reference := q.outputs(ctx, written)
 	// Only the comparison can show the form wrong. An answer that says
 	// nothing can still not show it right.
 	weak, err := anygpu.TooLittle(reference)
 	if err != nil {
-		return contract.FormResult{}, false, err
+		return verdict, err
 	}
-	var moved []anygpu.Files
-	if t.Kind == contract.TrialNoise {
-		check := q.storedJob(t.Check)
-		if check == nil || q.expired(check) {
-			return contract.FormResult{}, false, nil // too late: the next job of the kind starts the check over
+	var noise []anygpu.Files
+	for n := range noiseRuns {
+		// Runs of two translations say nothing of either.
+		if p := pieces[fmt.Sprintf("%s-noise-%d", on, n+1)]; p.State == contract.StateSucceeded && p.FormReport != nil && p.FormReport.Version == r.Version {
+			noise = append(noise, q.outputs(ctx, p))
 		}
-		for _, id := range append(slices.Clone(t.Noise), t.Job) {
-			n := q.storedJob(id)
-			if n == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
-				return contract.FormResult{}, false, nil // runs of two translations say nothing of either
-			}
-			moved = append(moved, q.outputs(ctx, n))
-		}
-		candidate = q.outputs(ctx, check)
 	}
-	result, why, err := anygpu.Compare(reference, candidate, moved...)
+	// A run is asked for only if those before it settle nothing.
+	result, why := anygpu.NeedsNoise, ""
+	for n := 0; n <= len(noise) && result == anygpu.NeedsNoise; n++ {
+		if result, why, err = anygpu.Compare(reference, q.outputs(ctx, run), noise[:n]...); err != nil {
+			return verdict, err
+		}
+	}
 	switch {
-	case err != nil:
-		return contract.FormResult{}, false, err
 	case result == anygpu.Same && weak:
 		return unsettled("its result says too little to prove anything")
 	case result == anygpu.Same:
-		verdict.Shown = true
-		return verdict, false, nil
-	case result == anygpu.NeedsNoise && !(t.Kind == contract.TrialNoise && t.Report.Random):
-		return contract.FormResult{}, true, nil
-	case t.Report.Random:
+		return contract.FormResult{Shown: true}, nil
+	case r.Random:
 		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")")
+	case result == anygpu.NeedsNoise:
+		return unsettled("too few of its noise runs finished: " + why)
 	case result == anygpu.Unproven:
 		return refuse("its answer can't be checked: " + why)
 	}

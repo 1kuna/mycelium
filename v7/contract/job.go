@@ -448,6 +448,13 @@ type Cancellation struct {
 	AcknowledgedAt *time.Time `json:"acknowledged_at"`
 }
 
+// CheckRequest asks whether a job's program gives the same answer rebuilt for
+// other GPU platforms: those of On, or every one it can be.
+type CheckRequest struct {
+	On       []string `json:"on,omitempty"`
+	Withdraw bool     `json:"withdraw,omitempty"` // forget what a check found
+}
+
 type PauseJobRequest struct {
 	Reason         string     `json:"reason"`
 	Until          *time.Time `json:"until,omitempty"`

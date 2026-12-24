@@ -76,6 +76,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
+	if j := w.view(a.Ref.Job); j != nil && j.Spec.Form != nil && cause != nil && (cause.Code == contract.CauseFormRefused || qualificationRefusal) {
+		outcome = contract.OutcomeJobFault // a piece of a check runs no other way
+	}
 	formFault, asReported := q.formFault(a, outcome, cause), outcome
 	if formFault != "" {
 		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
@@ -144,10 +147,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
-		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
-			o.Form = &contract.FormResult{Program: q.program(j), Version: formVersion(a)} // an extension checks itself each time
-			w.dropSource(j.ID)
-		}
 	}
 	if res != nil {
 		o.Run, o.Setup, o.Staging, o.StagedBytes, o.Peaks, o.CPUCores, o.Quiet = res.Run, res.Setup, res.Staging, res.StagedBytes, res.Peaks, res.CPUCores, res.Quiet
@@ -204,9 +203,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
-	if j.Trial == nil { // the queue's own checks cost their project nothing
-		q.chargeUsage(w, j.Spec.Project, a, o.Run)
-	}
+	q.chargeUsage(w, j.Spec.Project, a, o.Run)
 	if expired {
 		if a.StartedAt != nil && outcome == contract.OutcomeHostFault {
 			recordLoss(j)
@@ -230,23 +227,21 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
-	if j.Trial != nil {
-		w.trialEnded(j, a, outcome, cause, res, formFault)
+	if j.Spec.Form != nil && res != nil && res.Form != nil {
+		r := *res.Form
+		r.Variant, r.Version = a.VariantKey, formVersion(a)
+		j.FormReport = &r
 	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
-	case j.Trial != nil && outcome != contract.OutcomeAccepted:
-		j.Cause = cause
-		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
 	case formFault != "":
 		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, formVersion(a)
 		if rebuildFault(cause) {
 			j.FormWhy = ""
-			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause, j.FormBy)
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Program: q.program(j), Variant: a.VariantKey}, cause, j.FormBy)
 		} else if onlyRoom(a, cause) {
 			j.FormWhy = ""
-			w.formVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: formFault})
 		}
 		q.requeue(w, j, "runs as written instead: "+formFault)
 	case j.Spec.ReplicaDrainSeconds > 0 && a.Stop != nil && priorityStop(a.Stop.Cause):
@@ -263,7 +258,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.ExitCode, j.Cause, j.Outputs, j.RebuiltBy = res.ExitCode, nil, res.Outputs, a.RebuiltBy
 		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
 			// The job was fine as written, so the form was at fault.
-			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
+			w.formVerdict(j.ID, a.Machine, j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
 		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
 	case unsuited:
@@ -846,6 +841,7 @@ func (q *Queue) settleParent(w *txn, id string) {
 func (q *Queue) settleFamily(w *txn, p *store.Job, pending, failed bool, files contract.FileManifest, report func(int) (string, []contract.PieceHold)) {
 	switch {
 	case pending:
+	case p.Spec.Check != nil && p.CancelledAt == nil: // judgeCheck ends it
 	case !failed:
 		p.Outputs = maps.Clone(files)
 		q.finish(w, p, contract.StateSucceeded, "", "")
@@ -1247,9 +1243,6 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 // extension + models + memory limit + isolation, omitting inputs and piece
 // args); a fan-out's pieces share their parent's.
 func (q *Queue) work(j *store.Job) contract.WorkKey {
-	if j.Trial != nil {
-		return j.Trial.Work // its spec left out what a check must not repeat
-	}
 	var parent *store.Job
 	if j.Parent != "" {
 		parent = q.jobs[j.Parent]

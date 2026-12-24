@@ -868,6 +868,33 @@ func priority(ctx context.Context, s stdio, args []string) error {
 	return printRaw(s.out, raw)
 }
 
+func check(ctx context.Context, s stdio, args []string) error {
+	f, a := newFlags(s, "check")
+	var r contract.CheckRequest
+	on := f.String("on", "", "GPU platforms to check, such as metal or cuda,metal (default: every other maker's this program can be rebuilt for)")
+	f.BoolVar(&r.Withdraw, "withdraw", false, "forget what a check found: jobs like this one run as written again")
+	if err := positionals(f, args, 1, "usage: myce check JOB_ID [--on cuda,metal,xpu] [--withdraw]"); err != nil {
+		return err
+	}
+	if *on != "" {
+		r.On = strings.Split(*on, ",")
+	}
+	c, err := a.client()
+	if err != nil {
+		return err
+	}
+	var j contract.Job
+	if err := c.Call(ctx, http.MethodPost, client.JobPath(f.Arg(0), "/check"), r, &j); err != nil {
+		return err
+	}
+	if r.Withdraw {
+		fmt.Fprintln(s.out, "jobs like "+j.ID+" run as written again")
+		return nil
+	}
+	fmt.Fprintf(s.out, "%s runs it as written and rebuilt, on room other work leaves. For the verdict: myce wait %s\n", j.ID, j.ID)
+	return nil
+}
+
 func resume(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "resume")
 	if err := positionals(f, args, 1, "usage: myce resume JOB_ID"); err != nil {

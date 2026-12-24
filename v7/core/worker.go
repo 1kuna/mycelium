@@ -541,9 +541,6 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
-	if m := q.machines[c.Machine]; m != nil {
-		q.keepRebuilds(m, c, reply)
-	}
 	reply.NeededVersion = demand.version
 	if c.NeededVersion != demand.version {
 		reply.Needed = demand.needed
@@ -1900,9 +1897,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v, FormVersion: formVersion(a),
 		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
-	}
-	if j.Trial != nil {
-		l.Trial = j.Trial.Kind
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil

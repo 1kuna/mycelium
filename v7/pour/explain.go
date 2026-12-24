@@ -67,8 +67,6 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	switch {
 	case r.block != nil:
 		return *r.block
-	case r.trial:
-		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, "this form has not matched a known-good result yet")
 	}
 	if why := r.diskShort(); why != "" {
 		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
@@ -312,9 +310,6 @@ func (p *pass) copyOn(j *job, m *machine, c *card) string {
 	why := "no compatible variant"
 	for vi := range j.v.Variants {
 		on := *p.route(j, vi, m)
-		if on.never == "" && on.trial {
-			on = *p.price(j, vi, m)
-		}
 		on.cards = slices.DeleteFunc(slices.Clone(on.cards), func(k *card) bool { return on.width == 1 && k != c })
 		switch {
 		case on.never != "":

@@ -622,7 +622,7 @@ func capacityWait(code string) bool {
 
 func pieceSpec(spec contract.Spec, p contract.FanOutPiece) contract.Spec {
 	c := spec
-	c.FanOut, c.SubmissionKey, c.AuthoringOrigin = nil, "", "fan_out_child"
+	c.FanOut, c.SubmissionKey, c.AuthoringOrigin, c.Form = nil, "", "fan_out_child", p.Form
 	switch {
 	case spec.ExtensionDigest != "":
 		c.Args = append(slices.Clone(spec.Args), p.Args...)
@@ -718,15 +718,12 @@ func (q *Queue) checkProducer(w *txn, s contract.Spec) error {
 		}
 	}
 	if len(findings) == 0 && s.EffectiveClass() == "production" {
-		made, source := q.upstream(w, a).rebuilt, p.ID
-		if p.Trial != nil || !p.State.Terminal() && a.Piece == "" {
+		made := q.upstream(w, a).rebuilt
+		if !p.State.Terminal() && a.Piece == "" {
 			made = p.RebuiltIn(a.Outputs, q.pieces[p.ID].rebuilt) // some of it is known before it ends
 		}
-		if p.Trial != nil {
-			source = p.Trial.Source
-		}
 		if len(made) > 0 {
-			return apiErr(409, contract.CodeResultRebuilt, rebuiltResult(source, made))
+			return apiErr(409, contract.CodeResultRebuilt, rebuiltResult(p.ID, made))
 		}
 	}
 	return contract.ValidationErrors(findings...)

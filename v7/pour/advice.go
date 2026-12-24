@@ -140,7 +140,7 @@ func (p *pass) whyUnused(s *slot, j *job) {
 	for vi := range j.v.Variants {
 		on := *p.route(j, vi, s.m)
 		gpus = gpus || on.v.Cards > 0
-		if on.trial || on.v.Target.Platform != s.platform() || (on.v.Cards > 0) != (s.c != nil) {
+		if on.v.Target.Platform != s.platform() || (on.v.Cards > 0) != (s.c != nil) {
 			continue
 		}
 		if on.width == 1 {
@@ -243,7 +243,7 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 
 // opens lists the slots r could start on now.
 func (p *pass) opens(r *route) []string {
-	if r.never != "" || r.trial || r.block != nil || r.m.tight || r.m.noServer(r) || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+	if r.never != "" || r.block != nil || r.m.tight || r.m.noServer(r) || len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
 		return nil
 	}
 	if r.width != 1 {
@@ -332,7 +332,7 @@ func (p *pass) aboutMachine(j *job, m *machine) []change {
 	var out []change
 	for vi := range j.v.Variants {
 		r := p.route(j, vi, m)
-		if r.never != "" || r.trial {
+		if r.never != "" {
 			continue
 		}
 		on, c := *m, change{}

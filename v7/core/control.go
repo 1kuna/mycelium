@@ -370,7 +370,7 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 			// A refusal drops the saves of live jobs. This one was not.
 			if est := q.estimatesAt(w.now); est != nil {
 				for form, s := range j.FormSaves {
-					if slices.ContainsFunc(s.RebuiltBy, func(r contract.RebuiltBy) bool { return est.Refused(r) != "" }) {
+					if slices.ContainsFunc(s.RebuiltBy, func(r contract.RebuiltBy) bool { return est.Verdict(r).Refused != "" }) {
 						w.dropFormSave(j, form)
 					}
 				}

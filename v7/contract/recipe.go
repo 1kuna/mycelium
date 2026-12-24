@@ -33,6 +33,9 @@ func (s Spec) recipeFields() (RunSpec, *ExecutionSpec, Environment) {
 // isolation) while leaving out per-piece inputs, upstream files and piece
 // arguments. Changing the command or environment produces a new sibling key.
 func (s Spec) SiblingRecipe() WorkKey {
+	if s.Check != nil {
+		return s.Check.Work
+	}
 	if len(s.Reference) != 0 {
 		return s.ComparisonWork()
 	}
@@ -77,6 +80,9 @@ func (s Spec) SiblingRecipe() WorkKey {
 // it: words, the values of options, settings files and precisions. A command
 // whose program can't be told from its values is a kind of its own.
 func (s Spec) ProgramRecipe() WorkKey {
+	if s.Check != nil {
+		return s.Check.Program
+	}
 	if len(s.Reference) != 0 || len(s.ExtensionCheck) > 0 {
 		return s.SiblingRecipe()
 	}

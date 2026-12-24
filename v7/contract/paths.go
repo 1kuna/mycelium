@@ -30,6 +30,7 @@ const (
 	RoutePause        = "POST /api/jobs/{id}/pause"  // PauseJobRequest -> Job
 	RouteResume       = "POST /api/jobs/{id}/resume" // ResumeJobRequest -> Job
 	RouteCancel       = "POST /api/jobs/{id}/cancel" // -> Cancellation
+	RouteCheck        = "POST /api/jobs/{id}/check"  // CheckRequest -> Job, the check
 	RouteCancelKey    = "POST /api/jobs/cancel"      // {project, submission_key} -> Cancellation
 	RouteWait         = "POST /api/wait"             // WaitRequest -> WaitReply
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full

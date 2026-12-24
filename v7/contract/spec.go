@@ -70,6 +70,8 @@ type Spec struct {
 	Pipeline *PipelineSpec    `json:"pipeline,omitempty" yaml:"pipeline,omitempty"`
 	FanOut   *FanOut          `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
 	After    *PieceDependency `json:"after,omitempty" yaml:"after,omitempty"`
+	Check    *FormCheck       `json:"check,omitempty" yaml:"-"` // set by the queue
+	Form     *FormRun         `json:"form,omitempty" yaml:"-"`  // of one piece of a Check
 
 	Deadline *time.Time `json:"deadline,omitempty" yaml:"deadline,omitempty"`
 	Logs     string     `json:"logs,omitempty" yaml:"logs,omitempty"`
@@ -335,6 +337,7 @@ type FanOut struct {
 type FanOutPiece struct {
 	Key  string   `json:"key" yaml:"key"`
 	Args []string `json:"args,omitempty" yaml:"args,omitempty"`
+	Form *FormRun `json:"form,omitempty" yaml:"-"` // of a Check
 }
 
 type PieceDependency struct {
