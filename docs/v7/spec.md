@@ -243,92 +243,75 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 
 ### 2.4 Placement: never stuck, one estimate, one objective
 
-The scheduler is the design's
-[never-stuck section](../design-proposal.md#measured-work-and-completion-aware-placement),
-built whole. What package `plan` must do:
+The planner is package `v7/pour`. Nothing is refused, it is priced: getting
+ready, running and the chance of failing, for every way a job could run on
+every machine. `v7/plan`, which it replaced on 2026-12-24, stays only as the
+[way back](../operations.md#compare-or-switch-the-planner), and its rules are in
+the [older scheduling model](scheduling-model.md).
 
-1. **Rank is a hard order.** Heads are taken by class band, job priority and
-   fair share (least recent project use, 24-hour half-life). Within a project
-   later stages of started pipelines come first, followed by deadline, age
-   and stable ID. A lower-ranked job never starts ahead of a higher-ranked one
-   unless there is spare concurrent room and no higher-ranked job is waiting
-   for it (MY-70).
-2. **Hard facts veto; everything else is cost.** Vetoes: no variant for the
-   machine's OS/arch/backend; a device or host too small for the job's
-   expected peak (memory v2 R1); an isolation, network or tool requirement
-   the host can't meet; a pin, allow-list or exclusion; machine or device
-   off; a silent machine; the disk floor; a ruled slice (MY-45, MY-48,
-   MY-62); lending off on a personal machine; a checkpoint whose target can't
-   resume there. That is the whole list.
-3. **One estimate per (work, variant, machine)** from package `learn`:
-   duration (decayed mean and spread), success (accepted ÷ attributed ends),
-   setup (measured build, check and staging), memory expected peaks (exact
-   recipe -> sibling command+environment -> declared -> RAM family median ->
-   single-pool reach; see [v7 scheduling model](scheduling-model.md)),
-   measured cores, measured save time. Fallbacks for a missing key: same work
-   and variant on the same platform, then (RAM memory only) the family median,
-   then unknown. A job's own attempts outrank its kind's. No benchmark, probe or
-   forecast feeds it (MY-49).
-4. **One objective.** Within rank order, each head takes the route with the
-   least `T = wait + setup + duration ÷ success` (`contract.Estimate.T`).
-   Routes whose `T` differ by less than their combined spread tie, and the tie
-   order breaks the tie: starts now, fewer jobs whose only opening is there,
-   least scarce machine (MY-18), CPU work off card machines, fewer cards (one
-   card before sharded), warm cache, existing environment, smaller machine,
-   an idle card before sharing one, pack occupied machines tightly before
-   empty ones, then ID. With no
-   history every spread is unbounded, so the objective starts as the tie order
-   and departs only on clear evidence.
-5. **A slower machine takes the job** unless faster routes are expected to
-   finish it, and the comparable backlog behind it, first; then the job waits
-   as `faster_elsewhere` with `By` = that start.
-6. **Fences and backfill.** A head that fits a pool's reach but not its free
-   room fences that room until its earliest start `t*` (memory v2 R3).
-   Lower-ranked work may start past a fence when it leaves the head's room free,
-   when its wall limit plus known setup and save time fits before `t*`,
-   or when it is movable (`resumable` or `preemptible`) and another attempt
-   still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
-   blocks further movable backfill while releasing, preventing starvation
-   ([scheduling-model.md](scheduling-model.md)).
-7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78, MY-84). A higher
-   class band or job priority can reclaim the room it needs on one host
-   when the releases would make it fit (memory v2 R2). Prefer idle capacity
-   and keep disjoint work running. A move retains the old reservation until
-   exact release. Running production keeps its room. Interactive attempts get
-   their full stop grace when preempted. Equal priority permits a portable
-   job to move off a scarce route when it can fit elsewhere and the added
-   wait exceeds its move cost. The move costs save time plus setup at the
-   destination. Fair share orders admissions only.
-8. **Every waiting job has one reason** (`contract.Reason`) with owner,
-   clearing condition, and `By` when Mycelium owns it. "Can't run anywhere"
-   only when every machine rules the job out; otherwise the reason is the one
-   on the machine where it is nearest to starting.
-9. **Idle while waiting is a defect.** Every pass lists slots with room beside
-   a ready job that could use them (`contract.IdleSlot`), legitimate only
-   under another owner's reason or a Mycelium reason inside its `By`. Status
-   shows the split live as MY-52's first number; a defect that survives a pass
-   after the machine's next fresh check-in raises a health alert.
-10. **Preparation is part of the attempt.** A route that needs an environment
-    build, qualification check or input staging starts as an attempt whose
-    first phases are `staging` and `preparing`; setup holds its assigned cards
-    unless its recipe asks for the host (#2832). A build that fails on one
-    machine lowers that route's success; when every compatible builder fails
-    deterministically, the job fails with one finding and one action.
-11. **Memory** follows the [v7 memory model](memory-model.md) and
-    [v7 scheduling model](scheduling-model.md), applying memory v2 (MY-60) with
-    one ruled RAM reserve, sibling memory learning, and
-    memory-based card placement
-    ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each
-    attempt has an expected peak E in each pool it uses. The planner applies
-    R1–R3 and the queue's RAM move. The worker applies the immediate short-RAM
-    stop. Learning applies R5. CPU is charged measured cores (MY-61).
-    The threads a command is told are fixed at grant, apart from that charge:
-    its declared `cpu_cores`, or its charge plus a share of the machine's
-    spare cores. Production and compared runs are told their charge. Cores
-    lent this way count as free to new work and are not learned as a need.
+1. **Rank.** Class band, then job priority. Then a job whose gathered room is
+   due, so what others gave up for it isn't wasted. Then the project that has
+   used the least lately (24-hour half-life). Inside a project: later stages of
+   started pipelines, deadline, age and stable ID.
+2. **Only what waiting can't change rules a machine out.** Its system or GPU
+   maker, a pin, allow-list or exclusion, a missing sandbox, a minimum the
+   author set (`min_device_memory_gb`, `min_cpu_cores`), or a checkpoint that
+   can't resume there. A machine that is off, silent, out of disk or not lending
+   is waited for or passed over.
+3. **One estimate per (work, variant, machine)** from package `learn`: duration
+   and spread, success (accepted ÷ attributed ends), setup, memory peaks,
+   measured cores and save time. What was measured there comes first, then what
+   the same job takes elsewhere, then what jobs usually take, so every route has
+   a price. No benchmark, probe or forecast feeds it (MY-49).
+4. **Memory is evidence or a guess.** A measured peak is a limit. A declared
+   size, or none, only decides how much to try first. With nothing to go by, a
+   job is given the RAM that comes with its cores. Jobs of unknown size start a
+   few at a time and more join as the first ones level off. The
+   [memory model](memory-model.md) has the pools and the stop rules.
+5. **Cores are shared.** More work starts while it raises the machine's output.
+   Work may slow what it outranks, never what outranks it. A GPU job is worth its
+   cores, because its GPU would sit still without them.
+6. **The soonest result wins.** Among results no evidence tells apart, the route
+   that leaves the most room for work with fewer options. A machine someone works
+   on comes last. A job waits for a faster machine only if it would clearly
+   finish sooner there, behind everything already waiting for it.
+7. **Gathering room.** A job that finds no room keeps the soonest opening, one
+   gathering per machine, so smaller work can't keep slipping in ahead of it.
+   Others may use that room if they are out in time: their `wall_time` ends
+   first, they are known to be brief, or they can be stopped and give it back.
+8. **Making room** (MY-56, MY-70, MY-78, MY-84). The planner stops or moves work
+   only when the waiting job gains more than that work loses, so no stop is
+   undone by the next. Urgent work takes its room at once. Low work whose
+   progress can be kept makes way at once. Low work that would start over keeps
+   its place while stopping it costs more. A move keeps the old reservation until
+   exact release.
+9. **Moving running work.** Once nothing waiting wants the room, a job moves to
+   where it would clearly finish sooner, by more than both forecasts could be
+   wrong.
+10. **Every waiting job has one reason** (`contract.Reason`) with owner, clearing
+    condition, and `By` when Mycelium owns it. "Can't run anywhere" only when
+    every machine rules the job out.
+11. **Idle while waiting is a defect.** Every pass lists slots with room beside a
+    ready job that could use them (`contract.IdleSlot`). Status shows them live,
+    and one that survives a pass after the machine's next fresh check-in raises a
+    health alert.
+12. **Getting ready happens during the wait.** A machine builds the environment
+    of a job expected there, and fetches the inputs of the first one, behind
+    everything that can start.
+13. **Unproven forms are tried on what is left**, on machines no waiting job can
+    use as it is ([GPU forms](../scheduling.md#gpu-forms)).
 
-The planner is a pure function over a `contract.Snapshot`. One pass fills
-every free slot it can; a check-in hands a machine all of its planned starts.
+At delivery the queue checks only what may have changed since the plan: memory,
+disk, slots, exclusive use and limits. Busier processors never withdraw a start.
+
+The threads a command is told are fixed at grant: its declared `cpu_cores`, or
+its charge plus a share of the machine's spare cores. Production and compared
+runs are told their charge. Cores lent this way count as free to new work and are
+not learned as a need.
+
+The planner is a pure function over a `contract.Snapshot`: no clock, no I/O, and
+the same plan for the same snapshot. One pass fills every free slot it can, and a
+check-in hands a machine all of its planned starts.
 
 ### 2.5 Moving work
 
@@ -360,10 +343,13 @@ maintenance:
 
 ### 2.6 Machines
 
-- **Join**: `myce invite` prints one line; pasting it on a new machine
-  installs a verified worker and waits until the fleet sees it (MY-08).
-  Discovery finds addresses; trust comes only from the pinned joining
-  identity. A laptop or battery chassis makes a personal machine.
+- **Join**: `myce attach` prints one line; pasting it on a new machine installs
+  the worker, and someone on the fleet approves that computer
+  ([steps](../operations.md#4-add-each-other-machine)). The approval is the trust
+  decision, and the machine gets its own credential. `myce invite` prints a line
+  with a one-time ticket for scripts and for the personal apps (MY-08). Discovery
+  finds addresses and grants no trust. A laptop or battery chassis makes a
+  personal machine.
 - **Lending**: a personal machine lends while its owner's switch is on; a
   plugged-in lending Mac stays awake. A dedicated machine lends whenever it is
   up. It offers what is actually free, with no authored budget (MY-63).
@@ -505,8 +491,7 @@ generic unknown-field or unknown-command error.
   tail code, the three guards, the transient build retry timer, one build per
   worker, host-wide device setup, stored qualification records, per-cache
   size caps, paused jobs pinning cache.
-- Legacy checkpoint formats (`nas`, `local_first`); see the cutover
-  precondition in §6.1.
+- Legacy checkpoint formats (`nas`, `local_first`).
 - The start-gate launch-authorization handshake and its protocol headers.
 
 ## 3. Compatibility that must hold
@@ -539,7 +524,7 @@ less on stderr, never different stdout.
 | `myce notify set TARGET --project PROJECT`, `myce notify attach JOB_ID TARGET`, `myce file put [--project P] FILE`, `myce file get --size-bytes N SHA256 DEST` | | |
 | `myce extension init [--name N] [--gpu P] FOLDER`, `myce extension add [--local] FOLDER`, `myce extension list [--gpu P --device N]`, `myce extension check --static [--digest SHA256] FOLDER`, `myce extension check --gpu P [--device N] [--digest SHA256] [--host H] [--timeout D] [--reserve] NAME@VERSION` | `check` runs the registered variant's check as a queue job (project `extension-check`, keyed by the printed check ID) pinned to the host and device, and prints the r6.77 report line, `check ID ...` and `PASS check NAME@VERSION` | 0 passed; 1 failed or refused |
 | `myce dev -- CMD` | disposable queue, 2 fake workers by default; sets `MYCE_QUEUE`/`MYCE_TOKEN` in the child env | the child's code |
-| `myce join`, `myce leave [--name H] [--now]`, `myce invite`, `myce install`, `myce uninstall`, `myce version`, `myce skill` | operator; keep the names | |
+| `myce attach [CODE]`, `myce detach NAME`, `myce join`, `myce leave [--name H] [--now]`, `myce invite`, `myce install`, `myce uninstall`, `myce version`, `myce skill` | operator; keep the names | |
 | `myce host off\|on\|status [HOST] [DEVICE] [--wait] [--timeout] [--reason] [--expected-return] [--stop] [--history]`, `myce policy get [--yaml]\|set --if-revision N`, `myce parity list\|add\|remove`, `myce release approve ...` | operator; keep the names | |
 
 Every queue command takes `--config`, `--queue` (env `MYCE_QUEUE`), `--token`
@@ -647,7 +632,7 @@ status codes and error codes. Specifics a writer can miss:
 - Adapter file: `docs/adapter.md` is the format reference and
   `internal/authoring` the r6.77 behaviour. Package `author` must lower every
   entry r6.77 accepts to the same wire spec, so content-derived submission
-  keys stay stable (a repeat after cutover returns the imported job).
+  keys stay stable.
 - Validation refusals keep their r6.77 codes for the cases the skill and docs
   name: `checkpoint_policy_unsupported`, `job_worker_data_unsupported`,
   `job_platform_invalid`, `job_placement_invalid`, `job_execution_invalid`,
@@ -743,22 +728,14 @@ the scenario that asserted it and names the change.
   `hold` gains `by` and loses `expires`.
 - `host_avoidance` and other r6.77 diagnostics leave the job reply.
 - Status text is shorter; `--history` JSON is v7's ledger.
-- r6.77 workers are refused with HTTP 426 (the fleet cutover is all at once,
-  §6.2).
+- r6.77 workers are refused with HTTP 426.
 
 ## 4. Architecture
 
 ### 4.1 Where v7 lives
 
-**A `v7/` directory in the existing module** (`mycelium/v7/...`), not a new
-module. v7 uses one `go.sum`. The cutover becomes "point `cmd/myce` at `v7/cmd`,
-delete `internal/` and the old `cmd/myce` files", with no import-path rewrite
-of a nested module. The import overlay (§6.1) compiles against the r6.77 tree
-it reads. The r6 source tree was removed after cutover (#2985). A mechanical
-`git mv v7/* .` with an import rewrite is optional.
-
-Writers merged to branch `v7` until the cutover. Since 2026-12-09 `main`
-carries v7; merge there.
+In the `v7/` directory of the one module (`mycelium/v7/...`). The r6 source tree
+was removed after the cutover (#2985). Merge to `main`.
 
 ### 4.2 Packages and one-way imports
 
@@ -767,7 +744,8 @@ v7/contract   shared types; imports nothing from v7
 v7/store      <- contract                  SQLite facts, replay batches and durable apply
 v7/core       <- contract, store           queue authority; implements contract.Queue
 v7/learn      <- contract                  estimates (pure)
-v7/plan       <- contract                  planner (pure)
+v7/pour       <- contract                  planner (pure)
+v7/plan       <- contract                  the planner before it, kept as the way back
 v7/files      <- contract                  blob store, NAS copies, tus, transfer, stager, sweep
 v7/api        <- contract                  HTTP handler, status, page, health, delivery
 v7/env        <- contract                  environments, extensions, variants, resolve, portability
@@ -927,8 +905,8 @@ budget.
 | # | Piece | Packages | Owner | Budget | Contract it builds against |
 |---|---|---|---|---:|---|
 | P0 | Contract | `v7/contract` | architect (done) | 1,900 | — |
-| P1 | Queue core, store, cutover import | `v7/store`, `v7/core`, `v7/cutover` | writer 1 | 7,700 | Queue, Planner, Estimator, Blobs, VariantCompiler |
-| P2 | Planner and learning | `v7/plan`, `v7/learn` | writer 2 | 5,000 | Snapshot, Plan, Reason, Observation, Estimate |
+| P1 | Queue core, store | `v7/store`, `v7/core` | writer 1 | 7,700 | Queue, Planner, Estimator, Blobs, VariantCompiler |
+| P2 | Planner and learning | `v7/pour`, `v7/learn` | writer 2 | 5,000 | Snapshot, Plan, Reason, Observation, Estimate |
 | P3 | API, status, health | `v7/api` | writer 3 | 4,300 | Queue, Blobs, AdviceFunc, routes |
 | P4 | Files | `v7/files` | writer 4 | 5,400 | Blobs, Transfer, Stager, Sweeper, Queue.CondemnFiles |
 | P5 | Worker and move path | `v7/worker` | writer 5 | 4,800 | WorkerAPI, Runner, Prober, Environments, Stager, Transfer, Sweeper |
@@ -942,7 +920,7 @@ With six writers: writer 1 takes P3 after the store, and writer 6 takes P8's
 install half. With eight, the table stands. Every piece can start now: no
 piece needs another's code, only the contract and fakes.
 
-### P1. Queue core, store and cutover import (writer 1)
+### P1. Queue core and store (writer 1)
 
 **Functionality.** The queue authority: everything in §2.2 and the queue-side
 halves of §2.3, §2.5 and §2.6. Submission (validation, folding `advanced`,
@@ -981,8 +959,8 @@ func (q *Queue) Close() error
 P1 owns `store`. Keep one table per fact (§4.3), WAL, `synchronous=FULL`
 and short transactions.
 
-**Owns.** `v7/store`, `v7/core`, `v7/cutover`, the queue's SQLite schema, the
-`.myce-format` marker of the queue state root, the dump format in §6.1.
+**Owns.** `v7/store`, `v7/core`, the queue's SQLite schema and the
+`.myce-format` marker of the queue state root.
 
 **Acceptance.**
 - Fake-clock unit tests: a keyed submit returns the same job (including after
@@ -1000,16 +978,12 @@ and short transactions.
 - Replay across a crash at every commit boundary. Compare typed rows,
   next append IDs, order, receipts, delivery obligations and indexed reads.
 - Clock lint: no `time.Now`, `Sleep`, `After` or `Tick` in `core` or `store`.
-- Import: a synthetic r6.77 dump in testdata imports with every job, attempt
-  count, key, accepted checkpoint, file ref, extension, machine and policy
-  intact; a non-terminal job with a retired format is reported.
 - Load: 15,000 retained jobs and 60 live jobs open in under 2 s on a laptop;
   check-in p99 under 50 ms with 10 machines and 500 queued jobs.
 
 ### P2. Planner and learning (writer 2)
 
-**Functionality.** §2.4 entire, and memory v2's R1–R5 (R4's queue-side
-forecast only). `plan` is a pure function: no I/O, no clock reads (time is
+**Functionality.** §2.4 entire. `pour` is a pure function: no I/O, no clock reads (time is
 `Snapshot.Now`), deterministic for a given snapshot. `learn` folds
 observations into estimates: decayed mean and spread of accepted run time,
 success over attributed ends, setup from measured build and check seconds and
@@ -1021,34 +995,27 @@ fingerprint change resets that machine's setup term.
 **Interface.**
 
 ```go
-package plan
+package pour
 
-func New() contract.Planner                              // Plan(contract.Snapshot) contract.Plan
-func Check(s contract.Snapshot, p contract.Plan) []error // the invariants; tests and dev builds call it
+func New() contract.Planner // Plan(contract.Snapshot) contract.Plan
 
 package learn
 
 func Build(obs []contract.Observation, now time.Time) contract.Estimator
 ```
 
-**Owns.** `v7/plan`, `v7/learn`; the rank order, the tie order, what each
+**Owns.** `v7/pour`, `v7/learn`; the rank order, what each
 reason code means and how its `By` is derived, the idle-slot
 classification.
 
 **Acceptance.**
-- `Check` invariants as property tests over at least 2,000 generated
-  snapshots: every non-running job has one valid reason; `cant_run_anywhere`
-  only when every machine rules it out; no start overcommits a pool by R1; no
-  lower-ranked start takes room a waiting higher-ranked job can use (MY-70);
-  production is never stopped for non-production; a job with no history
-  places exactly by the tie order; idle slots are listed and classified.
+- The rules of §2.4 as tests beside the planner, and whole-queue scenarios in
+  `v7/scenario`.
 - Table tests for the 2026-12-07 stuck cases (#2829, #2832, #2843): a job that
   failed on one machine runs on another, and reruns on the same machine after
   its retry delay when it is the only one; a 71 GB build with 150 GB free above the
   floor is not refused; device setup on an idle card beside sibling work
   starts; "can't run anywhere" is never scoped to one machine.
-- One case each: the tail rule (`faster_elsewhere`), the backfill upper
-  bound, the two-stop guard, scarce-host yield, production room-making (R2).
 - `learn`: convergence on a fake series; planned and cancelled ends ignored;
   a fingerprint change resets setup; R5 doubling and recovery.
 - Speed: one pass over 500 queued jobs and 12 machines under 20 ms.
@@ -1302,8 +1269,7 @@ verify none survive; freeze and thaw; adopt after a simulated worker restart
 `MYCE_TOKEN` removal as a table test; the fleet credentials unreadable from a
 sandboxed child (bubblewrap on Linux, Seatbelt on macOS; skipped with a named
 reason when the tool is absent). Linux: a cgroup memory cap kills inside the
-attempt only. The live canaries (§7.4) cover device binding and readings per
-machine kind.
+attempt only.
 
 ### P7. Environments, extensions and authoring (writer 7)
 
@@ -1457,210 +1423,3 @@ retain their own runtime and cleanup responsibilities.
 `myce join` builds probe → runtime → env → files → worker with the client as
 its `WorkerAPI`. Everything else goes to `cli.Main`, `dev.Session` or
 `install.Main`.
-
-## 6. Cutover
-
-### 6.1 One-time import of live state
-
-The [retired importer](https://github.com/1kuna/mycelium/tree/4c51102d6/v7/cutover) never re-implemented r6.77's storage codec (split fields,
-compressed job records, normalized-state markers). Instead:
-
-1. **Export with r6.77's own code.** `v7/cutover/export_overlay.go.txt` is a
-   test file in package `myce`, overlaid onto a checkout of the deployed
-   release to run the export with the retired release's own decoder. It opens a completed SQLite online backup with
-   `myce.Open`, walks the decoded state, and writes one JSON-lines dump:
-
-   ```
-   {"kind":"header","release":"r6.77","snapshot_at":...,"marker":"normalized-state-v3"}
-   {"kind":"policy","revision":N,"yaml":"..."}
-   {"kind":"machine","id":..,"inventory":{..},"role":..,"maintenance":{..},"devices_off":{..}}
-   {"kind":"extension","digest":..,"extension":{..}}
-   {"kind":"parity","approval":{..}}
-   {"kind":"receiver","project":..,"name":..,"url":..}
-   {"kind":"job","id":..,"spec":{..},"state":..,"submission_key":..,"queued":..,"attempt":N,
-    "losses":..,"infrastructure_retries":..,"preemption_count":..,"pause":{..},
-    "fan_out_children":[..],"batch_parent":..,"dependency":{..},
-    "accepted_checkpoint":{"generation":N,"files":{..},"target":{..},"save_seconds":S},
-    "output_refs":{..},"kept":{..},"finished_at":..,"exit_code":..,"cause":{..}}
-   {"kind":"observation", ...one per retained attempt with an attributed outcome...}
-   {"kind":"file","sha256":..,"size_bytes":..,"uploaded_at":..}
-   {"kind":"setting","key":..,"value":..}
-   ```
-
-   It exports every non-terminal job, and terminal jobs finished within the
-   72-hour file retention, so results stay fetchable and keyed repeats return
-   them. Older history stays in the read-only r6.77 backup until cutover finalization.
-2. **Import** with `cutover.Import(dump, db string, clock contract.Clock)
-   (Report, error)` into a fresh v7 database. Running and stopping jobs
-   become `queued` with their accepted checkpoint (the fleet is quiesced
-   first, §6.2, so none should remain). Observations seed `learn`, so v7
-   starts with r6.77's measured durations and peaks.
-3. **Files.** v7's store keeps the same `blobs` layout by SHA-256; the
-   importer hard-links (same volume) or copies the referenced r6.77 blobs into
-   the v7 state root and verifies each digest. The finalization step retires the r6.77 root after verifying the v7 store.
-4. **Report.** Counts by kind and state; every non-terminal job using a
-   retired format (`nas` or `local_first` checkpoints, NAS-path `inputs`
-   without a digest, NAS result delivery) by ID; every file reference missing
-   from the store. A non-empty retired-format list blocks the cutover until
-   those jobs finish, are re-submitted in the current format, or the
-   maintainer accepts their restart from scratch.
-
-### 6.2 Fleet cutover: all at once, at a quiet time
-
-**Settled: all at once, not MY-42 rolling interop.** The fleet switched in
-one planned pause. The rollback period ended on 2026-12-09 and finalization
-retired r6.77's state ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
-The rest of this section is the cutover design, kept as history.
-
-Why: rolling interop means v7 speaking r6.77's worker protocol
-(`host-launch-v3` with about a dozen protocol headers and a 109-field machine
-report), adopting r6.77 attempts from r6.77 custody records, and leaving a
-database r6.77 can reopen. That is the code v7 exists to delete, kept for one
-release, at an estimated 6,000 to 8,000 extra lines. All at once costs one
-planned pause of the fleet.
-
-Procedure ([archived runbook](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md)):
-
-1. **Preconditions.** v7 passed §7 on the candidate. The import dry run on a
-   fresh backup reports no retired-format jobs (or the maintainer accepted
-   the list). No production attempt is running, and no queued production job
-   has a start window or `start_by` inside the next hour. A morning with a
-   scheduled production run is avoided by choosing the time, not by a freeze
-   (MY-32).
-2. **Quiesce r6.77.** `myce host off --stop` on every host with the reason
-   "v7 cutover": no new starts; saving jobs save and requeue through the move
-   path without a retry charge; non-saving lower-tier work stops and will
-   restart. Wait for `myce host status --wait` on every host: no known work
-   or cleanup left. Queued and paused jobs, production included, keep their
-   IDs, keys, inputs and accepted checkpoints.
-3. **Freeze and back up.** Stop the r6.77 queue service and take the final
-   SQLite backup. The r6.77 database and store become read-only.
-4. **Export, import, verify** with §6.1, checking the report against the dry
-   run.
-5. **Start v7.** Start the v7 queue on the queue host with the imported
-   database (`myce install queue --db IMPORTED.db`; the installer refuses to
-   replace an r6.77 queue before an import exists). Replace the binary on each machine through the existing install
-   path (same unit names, token file and host IDs); each v7 worker starts
-   with a fresh state root and reports in. v7 refuses r6.77 workers with 426,
-   so a machine that missed the swap shows at once. Turn the hosts back on.
-6. **Prove** with the live canaries (§7.4). Consumer work then resumes by
-   itself: the imported queue starts placing.
-
-**Production jobs survive.** Queued and paused production jobs are imported
-with their keys, inputs, checkpoints and start windows; the importer records
-the quiesce interval as a pause, so the cutover doesn't count against a start
-window. A production job running at the chosen time blocks the cutover
-(step 1) instead of being stopped.
-
-**Finalization.** The [finalization step](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md#finalize-the-cutover)
-retires the older layout after checking that v7 uses its own state and blob
-entries. Environments rebuild on first demand.
-
-## 7. Integration pass
-
-One integration owner runs it after the pieces land on `v7`.
-
-### 7.1 Wire
-
-1. Merge the pieces in dependency order: P0 → P6, P4, P2 → P7 → P1 → P5 →
-   P3 → P8 → P9. Each must build and pass its own tests alone.
-2. Apply the contract change requests from the handoffs in one commit, then
-   fix each piece by deleting the code the change replaced.
-3. Write `v7/cmd` (P9). `go vet ./v7/... && go test ./v7/...` green, with the
-   clock lint.
-4. Count lines; report any piece over its budget by a quarter.
-
-### 7.2 Port the scenario suite
-
-`internal/scenario` already drives the product only through an HTTP handler,
-a clock and a tick, with its own JSON wire types. Move it to `v7/scenario`,
-keep every consumer journey (submit, run anywhere, wait, results, cancel,
-leave, production, save and move, pipeline, restart, placement, waits,
-memory, files, idle, rank order, rank paths, rank bypass, admission, custody,
-exclusive), and rewrite only `wire.go`'s worker double against the v7 worker
-protocol. Each assertion that names a retired mechanism (`host_avoidance`,
-hold kinds) is rewritten to the v7 reason code, with the change named in the
-test. Add the never-stuck scenarios: a failed route reruns on the only
-machine after its retry delay; an evicted environment becomes `preparing`; device
-setup runs beside sibling work; every waiting job has a valid reason after
-every tick.
-
-The `TestScenarioWorker*` journeys (two dev machines, real commands: every
-planned stop cause moving a saving job; owner return with the CPU back within
-a second and at most one save interval lost; sleep; a refused launch; a
-foreground restart that keeps custody; no process left behind) become
-`v7/scenario/worker_test.go` over `myce dev`.
-
-### 7.3 Production replay against r6.77
-
-This section records the cutover replay design. The adapter lives in the [retired importer history](https://github.com/1kuna/mycelium/tree/4c51102d6/v7/cutover).
-
-The [r6.77 release replay](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/development.md#queue-scenarios-and-release-replay) opened a private SQLite backup in the
-deployed and candidate builds by overlaying a test into each. For v7 the
-deployed leg stays and the candidate leg changes:
-
-- **Deployed leg** (r6.77): unchanged.
-- **Candidate leg** (v7): export the same backup with the §6.1 overlay,
-  import it into a temporary v7 database, open `core` with a fake clock, and
-  drive it through the same HTTP surface, with the captured worker readings
-  (`GET /api/status?view=snapshot&sections=machines`) turned into v7
-  check-ins by a small adapter in `v7/cutover/replay_test.go`.
-- **Timed leg** (the design's "How improvement is measured"): from two
-  private backups a day apart, replay the day on a fake clock. Submissions
-  arrive at their recorded times; an attempt lasts its recorded duration where
-  it really ran and its estimate elsewhere; both builds face the same
-  durations.
-- **Pass** (MY-71): defect idle-while-waiting slot-hours about zero and no
-  higher than r6.77; queue completion time no worse; rank order, measured
-  memory (no pool overcommitted under R1) and production protection hold;
-  load time and check-in latency no worse than r6.77 at production scale. A
-  changed offer is reported, not failed.
-
-### 7.4 Live canary per machine kind
-
-After the replay passes and before the fleet cutover, run the v7 binary in
-`myce dev` mode on one machine of each kind (no fleet involvement, MY-37).
-Repeat the same jobs on the live fleet right after step 5 of §6.2:
-
-| Kind | Canary |
-|---|---|
-| macOS Metal | the resumable PyTorch `run-anywhere` example on `metal`; owner return freezes within a second and a saving job moves; `phys_footprint` readings; a sleep notice resumes the job elsewhere |
-| Linux CUDA | single-card admission and sharing; `CUDA_VISIBLE_DEVICES` ordinals in the job's view; NVML device memory readings; cgroup memory cap; a unified-memory host reads one pool |
-| Linux XPU | a job on one card while setup runs on the other (#2832); a cooperative XPU stop is not killed; DRM fdinfo readings |
-| Queue host | the v7 queue serving the fleet: submit, wait, cancel, checkpoint resume and verified result fetch; restart the queue mid-run and confirm workers reconnect without requeueing; `myce host status --wait` |
-
-Each canary records pass or fail on the cutover issue, with what it couldn't
-show.
-
-## 8. Cutover decisions (settled)
-
-The cutover is done; these are its record, not open questions.
-
-1. **All-at-once fleet cutover instead of MY-42 rolling interop** (§6.2).
-2. **Retired-format jobs at cutover.** MY-73 retires legacy checkpoint
-   formats, NAS-path input maps and NAS result delivery "after migration".
-   A non-production job still using them restarted in the current format; a
-   production one blocked the cutover until it finished
-   ([archived runbook](https://github.com/1kuna/mycelium/blob/3d6c3424e3a5e80d8e73accd32b5917a1f1838f9/docs/v7/cutover.md)).
-3. **r6.77 caches are not reused.** Environments rebuild on first demand
-   after cutover, and finalization retired the old caches.
-
-## 9. Not verified by this blueprint
-
-- The line budgets are estimates from responsibilities and the r6.77
-  subsystem targets. Nothing here is prototyped; the planner and the runtime
-  are the least certain.
-- r6.77's adapter lowering and content-derived key rules weren't read line
-  by line; P7's golden tests are what prove key stability.
-- Which retired-format jobs exist in the live queue is unknown until the
-  import dry run.
-- The menu-bar app (`apps/macos-menubar`, Swift, outside the line count) was
-  checked only for its use of `myce status --json` and `myce leave --now`.
-- The Python client was read for routes and fields, not exhaustively. Any
-  further job-reply field it reads gets added to `contract.Job` at
-  integration.
-- The timed replay leg is specified in the design (slice B) and may not exist
-  in the gate script yet.
-- The `contract.Job` field list comes from the Python client, the scenario
-  wire types, the skill and the documented examples. A consumer reading an
-  r6.77 diagnostic field outside that list would break; none was found.
