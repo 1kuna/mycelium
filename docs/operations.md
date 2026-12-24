@@ -708,7 +708,7 @@ If a grant returns with `reservation_superseded`, check the refusal reason
 in the attempt or worker log. It distinguishes a missing memory reading,
 the RAM reserve, and reservations that no longer fit, and the worker log
 records the reading and the room calculated from it. Shared CUDA launches also need enough immediately free RAM.
-`cache_not_freed` means the worker gave back its own file cache for one and still lacked room.
+`cache_not_freed` means the worker freed file cache for one and still lacked room.
 An installer that is still stopping keeps its RAM reservation through
 cleanup. A fresh reading lets the queue reconsider the job.
 
@@ -812,6 +812,30 @@ It takes effect at once, survives a reboot and restarts nothing. The other
 services of that user lose the protection too. To go back, set
 `ManagedOOMMemoryPressure=kill` the same way. The worker looks once as it
 starts, so the line stays until its next start.
+
+### Let the worker free file cache
+
+Copies, builds and backups leave their files in RAM. On a Linux machine whose
+Nvidia GPU shares that RAM, a second GPU job can start only in RAM that is
+wholly free, so the worker frees as much of that cache as the job needs. It
+leaves running jobs, programs' memory and swap alone, and takes the cache that
+has gone unused longest first.
+
+It can always do this for its own cache, for finished jobs and for the user's
+other services. Cache left by login sessions (SSH, a terminal) and by system
+services belongs to root. Installing or attaching a worker prints the command
+that lets the worker free that too, and a job that waits only for this names it:
+
+```sh
+sudo "$(command -v myce)" allow-cache
+```
+
+Run it once as the worker's user. It takes effect at once, survives a reboot
+and restarts nothing. Cache the kernel charges to no service or session
+stays, because the kernel can't take it without touching running jobs, and the
+worker doesn't count it. The command hands that user three kernel files, through
+`/etc/systemd/system/user@UID.service.d/50-mycelium-cache.conf`. To go back,
+delete that file and restart the machine.
 
 ### Qualify a fleet storage layout
 

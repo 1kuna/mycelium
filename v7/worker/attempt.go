@@ -1306,13 +1306,12 @@ func (w *worker) refuseRAMLocked(a *attempt, reason string) error {
 	cause.Reason = reason
 	if a.freedCache {
 		cause.DetailCode = contract.DetailCacheNotFreed
-		cause.Reason += " after the worker freed its own file cache"
+		cause.Reason += " after the worker freed file cache"
 	}
 	return &contract.CauseError{Cause: cause, Err: contract.ErrLaunchRAM}
 }
 
-// freeRoom gives back the worker's own file cache when a shared CUDA launch
-// needs that RAM. CUDA has failed to allocate over cache the kernel counted
+// freeRoom frees file cache when a shared CUDA launch needs that RAM. CUDA has failed to allocate over cache the kernel counted
 // as available (#3788), so admitStart then judges only what a new reading
 // shows free.
 func (w *worker) freeRoom(ctx context.Context, a *attempt) {
@@ -1345,7 +1344,7 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 		left -= asked
 		w.readMemory(ctx)
 		short, cache = need()
-		log.Printf("worker: %v: asked for %d bytes of its own file cache back for a shared CUDA launch in %s: still_short_bytes=%d error=%v",
+		log.Printf("worker: %v: asked for %d bytes of file cache back for a shared CUDA launch in %s: still_short_bytes=%d error=%v",
 			a.ref, asked, w.clock.Now().Sub(began).Round(time.Millisecond), short, err)
 		if err != nil { // the kernel keeps the rest: admitStart hands the grant back
 			return

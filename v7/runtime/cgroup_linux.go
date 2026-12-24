@@ -91,6 +91,7 @@ func setupSlice(slice string) (string, error) {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
 	preferWorker(slice, self)
+	clearShields(slice)
 	return slice, nil
 }
 

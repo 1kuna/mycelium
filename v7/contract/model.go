@@ -136,6 +136,12 @@ func OOMDAdvice(unit string) string {
 		"To turn that off: sudo systemctl set-property " + unit + " ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto"
 }
 
+// What lets a worker free more of the file cache other programs left behind.
+const (
+	CacheNeedsPermission = `let the worker free file cache that other programs left behind: run sudo "$(command -v myce)" allow-cache there once`
+	CacheNeedsKernel     = "update the Linux kernel there: this one can't free file cache without touching programs' memory"
+)
+
 const NoRetainedData = "no-retained-data"
 
 const (
@@ -285,9 +291,11 @@ type Pool struct {
 	// Available RAM requiring reclaim on a unified CUDA host. Older
 	// samples omit this and retain their original admission behavior.
 	ReclaimableBytes uint64 `json:"reclaimable_bytes,omitempty"`
-	// The part of ReclaimableBytes that is the worker's own file cache. The
-	// worker frees what a shared CUDA launch needs of it before the launch.
+	// The part of ReclaimableBytes that is file cache the worker can free. It
+	// frees what a shared CUDA launch needs of it before the launch.
 	ReleasableBytes uint64 `json:"releasable_bytes,omitempty"`
+	// CacheAdvice is what a person can do so the worker can free the rest.
+	CacheAdvice string `json:"cache_advice,omitempty"`
 	// NoGPUServer is a unified CUDA host whose worker could not start a GPU
 	// server for the next job that needs one (UsesGPUServer). It keeps trying.
 	NoGPUServer bool `json:"no_gpu_server,omitempty"`

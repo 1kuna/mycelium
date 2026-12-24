@@ -47,8 +47,9 @@ type machine struct {
 
 type pool struct {
 	free, cap int64
-	cache     int64 // part of free that is any file cache (unified CUDA)
-	reclaim   int64 // part of free that is file cache its worker can't free (unified CUDA)
+	cache     int64  // part of free that is any file cache (unified CUDA)
+	reclaim   int64  // part of free that is file cache its worker can't free (unified CUDA)
+	advice    string // what lets its worker free more of that
 }
 
 type card struct {
@@ -127,7 +128,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
-			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
+			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes)), advice: pl.CacheAdvice}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
 		if pl.NoGPUServer {
 			m.noSpare, m.failing = true, pl.NoGPUServerSince

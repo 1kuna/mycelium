@@ -41,6 +41,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	"mycelium/v7/probe"
+	workrt "mycelium/v7/runtime"
 )
 
 const (
@@ -766,6 +767,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	}
 	stayOn(ctx, stderr)
 	adviseOOMD(ctx, stderr)
+	adviseCache(ctx, stderr)
 	for _, d := range inv.Devices {
 		if d.Fault == "driver_unavailable" {
 			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", gpuMaker(d.Platform))
@@ -839,6 +841,15 @@ func stayOn(ctx context.Context, stderr io.Writer) {
 func adviseOOMD(ctx context.Context, stderr io.Writer) {
 	if advice := contract.OOMDAdvice(probe.OOMD(ctx)); advice != "" {
 		fmt.Fprintln(stderr, advice)
+	}
+}
+
+// adviseCache does the same for the one permission a worker can't give itself.
+// Only a GPU that shares the machine's RAM needs it.
+func adviseCache(ctx context.Context, stderr io.Writer) {
+	inv, err := probe.CurrentInventory(ctx)
+	if advice := workrt.CacheAdvice(); err == nil && advice != "" && slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
+		fmt.Fprintln(stderr, "To "+advice)
 	}
 }
 

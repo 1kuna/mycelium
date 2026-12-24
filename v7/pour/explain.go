@@ -73,9 +73,26 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	if why := r.diskShort(); why != "" {
 		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
 	}
-	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
+	x := p.waitsForRoom(r, &at)
 	x.By = nil // it doesn't fit even once all that will end by itself has ended
-	x.Next = "wait, or free that room: Mycelium is not clearing any for it now"
+	if x.Next == says[x.Code][1] {
+		x.Next = "wait, or free that room: Mycelium is not clearing any for it now"
+	}
+	return x
+}
+
+// shortAtOnce says whether r waits for RAM that is wholly free.
+func (m *machine) shortAtOnce(r *route) bool {
+	return m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(nil) < r.ram
+}
+
+// waitsForRoom is the reason r waits, with what a person can do about it where
+// file cache its worker can't free is all that is in the way.
+func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
+	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
+	if ram := r.m.pools["ram"]; ram != nil && ram.advice != "" && r.m.free("ram", nil) >= r.ram && r.m.shortAtOnce(r) {
+		x.Next = ram.advice
+	}
 	return x
 }
 
@@ -105,7 +122,7 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs capacity on %d %s cards", r.width, r.v.Target.Platform)
 	case r.width > 0 && slices.ContainsFunc(m.holds, func(h *hold) bool { return h.whole && len(h.devs) > 0 }):
 		return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
-	case m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(nil) < r.ram:
+	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
 			gib(r.ram), gib(max(0, m.atOnce(nil))), gib(m.pools["ram"].reclaim), m.holders("ram"))
 	case !m.bears(r, nil):

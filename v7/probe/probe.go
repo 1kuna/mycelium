@@ -189,7 +189,8 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		if !unifiedCUDA {
 			ram.ReclaimableBytes = 0
 		} else {
-			ram.ReleasableBytes = min(ram.ReclaimableBytes, runtime.WorkerCache(p.cfg.Slice))
+			free, more := runtime.FileCache(p.cfg.Slice)
+			ram.ReleasableBytes, ram.CacheAdvice = min(ram.ReclaimableBytes, free), more
 		}
 		p.mu.Lock()
 		ram.OSWarning = p.pressure.read(s.At)

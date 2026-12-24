@@ -275,7 +275,7 @@ func TestCacheNotFreedWaits(t *testing.T) {
 		return find(checkin(), contract.ActStart)
 	}
 	cause := contract.ErrLaunchRAM.Cause
-	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker freed its own file cache"
+	cause.DetailCode, cause.Reason = contract.DetailCacheNotFreed, "not enough RAM after the worker freed file cache"
 	for _, wait := range []time.Duration{time.Minute, 2 * time.Minute} {
 		first := offer()
 		if first == nil {

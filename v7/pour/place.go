@@ -1015,7 +1015,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		best.due = best.at
 		p.claim(best)
 	}
-	return p.reason(contract.ReasonWaitingForRoom, m.v.ID, &at, p.lacks(best.r)), best
+	return p.waitsForRoom(best.r, &at), best
 }
 
 // gathers says whether j was gathering room for r's form there last time.

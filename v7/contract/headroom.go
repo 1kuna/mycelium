@@ -36,7 +36,7 @@ func UsesGPUServer(class string, wholeDevices bool) bool {
 }
 
 // DetailCacheNotFreed marks a reservation that still lacked RAM after the
-// worker gave back its own file cache for it.
+// worker freed file cache for it.
 const DetailCacheNotFreed = "cache_not_freed"
 
 // ReservationSuperseded distinguishes a changed sample from an allocation
