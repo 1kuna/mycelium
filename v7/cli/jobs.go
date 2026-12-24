@@ -36,10 +36,10 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if err := parseMixed(f, args); err != nil {
 		return err
 	}
-	if f.NArg() > 1 || f.NArg() == 1 && *sections != "" {
-		return errors.New("usage: myce status [JOB_ID] [--json | --history] | myce status --sections LIST")
+	if f.NArg() > 0 && *sections != "" || f.NArg() > 1 && *history {
+		return errors.New("usage: myce status [JOB_ID...] [--json] | myce status JOB_ID --history | myce status --sections LIST")
 	}
-	if *project != "" && (f.NArg() == 1 || *asJSON || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
+	if *project != "" && (f.NArg() > 0 || *history || *sections != "") || isSet(f, "since") && (*project == "" || *since <= 0) {
 		return errors.New("usage: myce status --project PROJECT [--since DURATION]")
 	}
 	c, err := a.client()
@@ -47,37 +47,13 @@ func status(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	if *project != "" {
-		return projectOutcome(ctx, s.out, c, *project, *since)
+		return projectOutcome(ctx, s.out, c, *project, *since, *asJSON)
 	}
-	if f.NArg() == 1 {
-		path := client.JobPath(f.Arg(0))
-		if *history {
-			return jobHistory(ctx, s.out, c, path+"/ledger")
-		}
-		var raw []byte
-		if err := c.Call(ctx, http.MethodGet, path+"?view=status", nil, &raw); err != nil {
-			return err
-		}
-		if *asJSON {
-			return printRaw(s.out, raw)
-		}
-		var j contract.Job
-		if err := json.Unmarshal(raw, &j); err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
-			return err
-		}
-		if guidance := jobGuidance(j, time.Now()); guidance != "" {
-			if _, err := fmt.Fprintln(s.err, guidance); err != nil {
-				return err
-			}
-		}
-		// statusLine already printed comparisons in the variant advice.
-		if j.Portability != nil {
-			j.Portability.Comparisons = nil
-		}
-		return printPortability(s.out, j.Portability)
+	if *history && f.NArg() == 1 {
+		return jobHistory(ctx, s.out, c, client.JobPath(f.Arg(0))+"/ledger")
+	}
+	if f.NArg() > 0 {
+		return statusJobs(ctx, s, c, f.Args(), *asJSON)
 	}
 	q := url.Values{}
 	if *sections != "" {
@@ -100,28 +76,37 @@ func status(ctx context.Context, s stdio, args []string) error {
 	if err := json.Unmarshal(raw, &view); err != nil {
 		return err
 	}
+	// Whoever asks from a project wants its jobs and what they need. Everyone
+	// else's are a count.
+	home := author.CheckoutProject(ctx)
+	mine := func(j contract.CompactJob) bool { return j.Project == home }
+	jobs, own := append(slices.Clone(view.Jobs), view.Paused...), ""
+	if slices.ContainsFunc(jobs, mine) {
+		own = projectLines(home, jobs)
+		other := func(j contract.CompactJob) bool { return !mine(j) }
+		jobs = slices.DeleteFunc(jobs, other)
+		view.Jobs, view.Paused = slices.DeleteFunc(view.Jobs, other), slices.DeleteFunc(view.Paused, other)
+	}
 	state, sentence, next := fleetSummary(view)
 	if _, err := fmt.Fprintf(s.out, "%s: %s.\n", state, sentence); err != nil {
 		return err
 	}
-	for _, m := range view.Machines {
-		if m.Version != "" || m.WorkerService != "" {
-			if _, err := fmt.Fprintf(s.out, "%s reported binary %s · worker service %s\n",
-				m.ID, cmpOr(oneLine(m.Version), "unknown"), cmpOr(oneLine(m.WorkerService), "unknown")); err != nil {
-				return err
-			}
-		}
-		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
-			if _, err := fmt.Fprintf(s.out, "%s wheel images unavailable: %s\n", m.ID, reason); err != nil {
-				return err
-			}
-		}
+	if _, err := fmt.Fprint(s.out, machineLines(view.Machines)); err != nil {
+		return err
 	}
 	_, err = fmt.Fprintf(s.out, "next: %s\n", next)
-	for _, j := range append(view.Jobs, view.Paused...) {
-		if err == nil && (j.Hold != nil || len(j.PieceHolds) > 0) {
-			_, err = fmt.Fprintln(s.out, waitLine(contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Hold: j.Hold, PieceHolds: j.PieceHolds}))
+	if err == nil && own != "" {
+		_, err = fmt.Fprintln(s.out, own)
+	}
+	var held []outcome
+	for _, j := range jobs {
+		if j.Hold != nil || len(j.PieceHolds) > 0 {
+			line := waitLine(contract.WaitState{ID: j.ID, State: j.State, Reason: j.Reason, Hold: j.Hold, PieceHolds: j.PieceHolds})
+			held = append(held, outcome{j.ID, strings.TrimPrefix(line, j.ID+" ")})
 		}
+	}
+	if err == nil && len(held) > 0 {
+		_, err = fmt.Fprintln(s.out, strings.Join(groupLines(held, 12, 5, "myce status --sections jobs"), "\n"))
 	}
 	if err == nil {
 		err = printPipelines(s.out, view.Pipelines)
@@ -146,9 +131,63 @@ func status(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
+// statusJobs answers for every job named, so a caller with several needs one
+// call. A failed command's own explanation comes with it.
+func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, asJSON bool) error {
+	var open []string
+	var problems []error
+	for _, id := range ids {
+		var raw []byte
+		if err := c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &raw); err != nil {
+			if len(ids) == 1 || ctx.Err() != nil {
+				return err
+			}
+			problems = append(problems, fmt.Errorf("%s: %w", id, err)) // the others still have answers
+			continue
+		}
+		if asJSON {
+			if err := printRaw(s.out, raw); err != nil {
+				return err
+			}
+			continue
+		}
+		var j contract.Job
+		if err := json.Unmarshal(raw, &j); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
+			return err
+		}
+		if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
+			if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
+				return err
+			}
+		} else if guidance := jobGuidance(j); guidance != "" {
+			if _, err := fmt.Fprintln(s.err, guidance); err != nil {
+				return err
+			}
+		}
+		if !j.State.Terminal() {
+			open = append(open, j.ID)
+		}
+		// Placement advice is for a look at one job that has no machine yet, and
+		// statusLine already printed comparisons in the variant advice.
+		if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+			j.Portability.Comparisons = nil
+			if err := printPortability(s.out, j.Portability); err != nil {
+				return err
+			}
+		}
+	}
+	if len(open) > 0 {
+		fmt.Fprintf(s.err, "To hear when it ends, run this once in the background: myce wait %s\n", strings.Join(open, " "))
+	}
+	return errors.Join(problems...)
+}
+
 // projectOutcome is the one lookup for an agent that lost its wait or its
 // job IDs: what the project's jobs came to, for the tokens of a wait report.
-func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, project string, since time.Duration) error {
+func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, project string, since time.Duration, asJSON bool) error {
 	q := url.Values{"jobs": {"all"}, "sections": {"jobs"}, "project": {project}}
 	if since > 0 {
 		q.Set("since", time.Now().Add(-since).UTC().Format(time.RFC3339Nano))
@@ -156,6 +195,9 @@ func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, projec
 	raw, err := c.Status(ctx, q.Encode())
 	if err != nil {
 		return err
+	}
+	if asJSON {
+		return printRaw(out, raw)
 	}
 	var view contract.CompactStatus
 	if err := json.Unmarshal(raw, &view); err != nil {
@@ -194,7 +236,7 @@ func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, projec
 			parts = append(parts, fmt.Sprintf("%d %s", counts[state], state))
 		}
 	}
-	_, err = fmt.Fprintln(out, clauses("\n", project+": "+strings.Join(parts, ", "), strings.Join(outcomeLines(problems), "\n")))
+	_, err = fmt.Fprintln(out, clauses("\n", project+": "+strings.Join(parts, ", "), strings.Join(groupLines(problems, 12, 5, "add --json"), "\n")))
 	return err
 }
 
@@ -204,9 +246,16 @@ type outcome struct{ id, text string }
 // outcomeLines says a shared cause once. A batch usually fails for one
 // reason, and repeating it for every job costs its reader for nothing.
 func outcomeLines(rows []outcome) []string {
+	slices.SortFunc(rows, func(a, b outcome) int { return strings.Compare(a.id, b.id) })
+	return groupLines(rows, len(rows), len(rows), "")
+}
+
+// groupLines joins the jobs that share a text, in the order given. It shows
+// at most groups lines with at most names IDs on each. rest says where the
+// other rows are.
+func groupLines(rows []outcome, groups, names int, rest string) []string {
 	ids := map[string][]string{}
 	var order []string
-	slices.SortFunc(rows, func(a, b outcome) int { return strings.Compare(a.id, b.id) })
 	for _, r := range rows {
 		text := strings.ReplaceAll(r.text, r.id, "JOB_ID")
 		if ids[text] == nil {
@@ -214,12 +263,25 @@ func outcomeLines(rows []outcome) []string {
 		}
 		ids[text] = append(ids[text], r.id)
 	}
-	lines := make([]string, len(order))
+	var lines []string
+	left := 0
 	for i, text := range order {
-		if len(ids[text]) == 1 {
-			text = strings.ReplaceAll(text, "JOB_ID", ids[text][0])
+		jobs := ids[text]
+		if i >= groups {
+			left += len(jobs)
+			continue
 		}
-		lines[i] = strings.Join(ids[order[i]], " ") + " " + text
+		who := strings.Join(jobs[:min(names, len(jobs))], " ")
+		if len(jobs) > names {
+			who += fmt.Sprintf(" and %d more", len(jobs)-names)
+		}
+		if len(jobs) == 1 {
+			text = strings.ReplaceAll(text, "JOB_ID", jobs[0])
+		}
+		lines = append(lines, who+" "+text)
+	}
+	if left > 0 {
+		lines = append(lines, fmt.Sprintf("%d more: %s", left, rest))
 	}
 	return lines
 }
@@ -321,6 +383,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		_, err := fmt.Fprintln(out, waitLine(w))
 		return err
 	})
+	if !*verbose && !*summary && context.Cause(ctx) == nil {
+		ended = explainAll(ctx, c, ended)
+	}
 	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
@@ -345,6 +410,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	outcome := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
 	if !*summary && len(succeeded) == 1 && !failed && f.NArg() == 1 {
 		outcome = succeeded[0] + " succeeded"
+	}
+	if !*summary && !*verbose && *outDir == "" {
+		outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
 	}
 	var downloadErrors []string
 	if *outDir != "" {
@@ -375,10 +443,10 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
+	for _, line := range sourceLines(f.Args()) {
+		fmt.Fprintln(s.err, line)
+	}
 	for _, id := range f.Args() {
-		if note := sourceNote(author.JobSource(id)); note != "" {
-			fmt.Fprintln(s.err, id+" ran "+note)
-		}
 		if *outDir != "" || !author.JobReturns(id) {
 			continue
 		}
@@ -418,6 +486,17 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	return nil
 }
 
+// sourceLines says which edits the jobs ran with, once for jobs sent together.
+func sourceLines(ids []string) []string {
+	var rows []outcome
+	for _, id := range ids {
+		if note := sourceNote(author.JobSource(id)); note != "" {
+			rows = append(rows, outcome{id, "ran " + note})
+		}
+	}
+	return outcomeLines(rows)
+}
+
 func failureNext(w contract.WaitState) string {
 	return cmpOr(oneLine(w.Next), "check myce status "+w.ID)
 }
@@ -442,7 +521,7 @@ func (e *waitIntervention) Error() string {
 		return "Stalled jobs keep running until you stop them. Repeat the wait with the same IDs after you do.\n" +
 			strings.Join(e.details, "\n")
 	}
-	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs.\n" +
+	return "Action needed. Jobs continue or stay paused. After addressing the hold, repeat the wait with the same IDs. To drop a job instead: myce cancel JOB_ID\n" +
 		strings.Join(e.details, "\n")
 }
 

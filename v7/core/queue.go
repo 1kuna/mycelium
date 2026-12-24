@@ -177,6 +177,13 @@ func (m *queueLock) Unlock() {
 	m.state.Unlock()
 }
 
+// RLock reads committed memory, even while a decision is on its way to disk.
+// A read that waited its turn in line would cost everyone behind it a
+// check-in's commit. The holder writes nothing, and takes no sequence number:
+// a commit can be durable before memory shows it.
+func (m *queueLock) RLock()   { m.state.Lock() }
+func (m *queueLock) RUnlock() { m.state.Unlock() }
+
 // Keep the decision reserved even if the store rolls back. The caller
 // regains exclusive access before handling either result.
 func (m *queueLock) outside(fn func()) {

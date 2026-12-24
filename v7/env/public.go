@@ -134,6 +134,26 @@ func publicUVLock(lock, manifest []byte) bool {
 	return true
 }
 
+// publicWheelIn says whether a lock names a wheel the worker can keep.
+func publicWheelIn(lock []byte) bool {
+	var uv struct {
+		Package []struct {
+			Wheels []struct{ URL, Hash string }
+		}
+	}
+	if toml.Unmarshal(lock, &uv) != nil {
+		return false
+	}
+	for _, p := range uv.Package {
+		for _, w := range p.Wheels {
+			if _, err := publicWheel(w.URL, strings.TrimPrefix(w.Hash, "sha256:")); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func publicRegistryURL(raw string) bool { return parsePublicRegistryURL(raw) != nil }
 
 // publicWheelFinding explains when a recipe cannot be resolved into a

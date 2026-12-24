@@ -502,6 +502,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
+	q.shareBuilds(c, reply)
 	if m := q.machines[c.Machine]; m != nil {
 		q.keepRebuilds(m, c, reply)
 	}
@@ -1235,7 +1236,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			if sample.HasVolumeLedger() {
 				disk = b.Recipe.BuildDisk(c.BuildStaging)
 			}
-			if sample.FreeCPUs >= 1 && (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
+			if (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
 				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, "") {
 				q.offerPreparation(w, rec, c, b, reply)
 			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.Replaces) {
