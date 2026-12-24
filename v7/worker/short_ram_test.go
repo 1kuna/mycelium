@@ -51,8 +51,8 @@ type simItem struct {
 	build, service      bool
 	unknown             bool // how long it takes
 	at, takes, grows    time.Duration
-	ram                 uint64 // MiB
-	stops, cuts         int // of its builds, and of its job
+	ram                 uint64      // MiB
+	stops, cuts         int         // of its builds, and of its job
 	on                  *simMachine // of a job
 	begun, ended        time.Time
 	room, roomy         time.Duration // how long a machine has had room for it as the first in line, now and at most
@@ -361,7 +361,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 		{"two large, small ones keep coming", append(large(2), small(40, 1024, 35*s)...), 2, none, 1, 10, 10 * time.Minute, nil},
 		{"others took the RAM, small ones keep coming", append(large(1), small(40, 1024, 0)...), 1, taken, 1, 10, 10 * time.Minute, nil},
 		{"others took the RAM, tiny ones keep coming", append(large(1), small(40, 300, 0)...), 1, taken, 1, 10, 10 * time.Minute, nil},
-		{"others took the RAM, beside a job of hours", append(one(2600), long(1024)), 1, taken, 1, 10, 10 * time.Minute, nil},
+		{"others took the RAM between two check-ins, beside a job of hours", append(one(2600), long(1024)), 1, []simUse{{38*s + 3*s/10, 39 * s, 1 << 20}}, 1, 10, 10 * time.Minute, nil},
 		{"beside a job of hours, another machine is full at first", append(one(3584), long(1024)), 1, none, 1, 10, 10 * time.Minute, []simUse{{0, 5 * time.Minute, 1 << 20}}},
 		{"beside one too large", tooLarge(same(6)), 6, none, 1, 30, 10 * time.Minute, nil},
 		{"beside one too large that reads 99%", tooLarge(same(6)), 6, none, 0.99, 30, 10 * time.Minute, nil},
@@ -390,7 +390,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 // once one of them has room for it. One that never fits is given up after a few
 // tries, and no RAM stays kept for either.
 func TestAnyBuildsShortOfRAM(t *testing.T) {
-	for seed := range uint64(8) {
+	for _, seed := range []uint64{20, 29, 41, 43, 57} { // a build waited too long, or ran on and on, by an earlier rule
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			m, never := anyRAMSim(seed)
@@ -402,7 +402,7 @@ func TestAnyBuildsShortOfRAM(t *testing.T) {
 			}
 			m.run(t, 12*time.Hour, builds)
 			for _, it := range builds {
-				if it.ended.IsZero() && it.room > 0 || it.roomy > time.Hour {
+				if it.roomy > 20*time.Minute {
 					t.Errorf("a machine had room for %s for %s: %s/%s of %d MiB from %s, %d stops, ended %v", it.id, it.roomy, it.class, it.priority, it.ram, it.at, it.stops, it.ended)
 				}
 			}
@@ -428,7 +428,7 @@ func TestAnyBuildsShortOfRAM(t *testing.T) {
 				most = max(most, it.stops)
 			}
 			t.Logf("%d stops, at most %d of one build, %d after the last tries; %d never fit", m.stops, most, m.stops-before, len(never))
-			if m.stops > before {
+			if m.stops > before || most > 100 {
 				t.Error("a build that can't fit is tried on and on")
 			}
 		})
