@@ -238,6 +238,11 @@ func TestACopyNeedsItsProcessor(t *testing.T) {
 		Checkpoint: contract.FileCheckpoint{Generation: 1, Needs: more, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
 		t.Fatal(err)
 	}
+	e.q.checkinHints.now = e.clock.Now
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "z", Session: "s1", Chunks: []contract.LogChunk{
+		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
+		t.Fatal(err)
+	}
 	in("b", []string{"fp"})
 	in("c", more)
 	e.tick()
@@ -278,7 +283,7 @@ func TestACopyNeedsItsProcessor(t *testing.T) {
 	var said bool
 	if err := e.q.db.Read(func(tx *store.Tx) error {
 		last, err := lastLog(tx, at)
-		said = last != nil && strings.Contains(last.Text, "starts over") && strings.Contains(last.Text, "ebf16")
+		said = last != nil && !last.Tail && strings.Contains(last.Text, "starts over") && strings.Contains(last.Text, "ebf16")
 		return err
 	}); err != nil || !said {
 		t.Fatalf("its log doesn't say that it starts over: %v", err)

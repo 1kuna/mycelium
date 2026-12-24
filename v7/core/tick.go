@@ -237,7 +237,7 @@ func (q *Queue) startOver(w *txn, j *store.Job, why string) {
 		if row == nil {
 			row = &store.LogRow{Job: at.Job, Attempt: at.Attempt}
 		}
-		row.At, row.Text, row.Raw = w.now, why+"\n", nil // End stays: it is not of the attempt's own output
+		row.At, row.Text, row.Raw, row.Tail = w.now, why+"\n", nil, false // End stays: it is not of the attempt's own output
 		_, err = tx.Append(store.Logs, *row, at.Job, w.now.UnixNano())
 		return err
 	})
