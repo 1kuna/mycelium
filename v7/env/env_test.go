@@ -938,6 +938,56 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 }
 
+// An extension check runs under its own project, so its pass was kept with an
+// image the live project never uses, and the first live job checked again.
+func TestPassCountsForEveryProjectsImage(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
+	qualify := func(project string, change func(*contract.EnvRequest)) (string, int) {
+		t.Helper()
+		recipe := contract.EnvironmentRecipe{Platform: "fake", LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{
+			"requirements.txt": []byte("docopt @ git+https://github.com/docopt/docopt@" + strings.Repeat("a", 40) + "\n")}}
+		selectIsolatedRecipe(&recipe, project)
+		if !recipe.IsolatedImage() {
+			t.Fatal("the recipe has no image")
+		}
+		req := contract.EnvRequest{Recipe: recipe, Target: x.Variants[0].Target, Extension: x, Devices: []contract.Device{card},
+			JobEnv: attemptEnv(t, x), ExtensionCache: t.TempDir()}
+		if change != nil {
+			change(&req)
+		}
+		before := len(runner.started())
+		act := contract.Activation{Key: recipe.ImageKey, Dir: t.TempDir(), Env: map[string]string{}}
+		if err := c.qualify(t.Context(), c, req, act, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(c.project.root, imageChecksDir, recipe.ImageKey), len(runner.started()) - before
+	}
+	checked, runs := qualify(contract.ExtensionCheckProject, nil)
+	if runs != 1 {
+		t.Fatalf("first check ran %d times", runs)
+	}
+	live, runs := qualify("live", nil)
+	if live == checked || runs != 0 {
+		t.Fatalf("the live project checked %d times after a pass", runs)
+	}
+	if err := os.RemoveAll(checked); err != nil { // evicted with its image
+		t.Fatal(err)
+	}
+	if _, runs = qualify("live", nil); runs != 0 {
+		t.Fatal("the pass went with the other project's image")
+	}
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Recheck = true }); runs != 1 {
+		t.Fatal("an explicit check reused a pass")
+	}
+	other := card
+	other.Identity = "right"
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Devices = []contract.Device{other} }); runs != 1 {
+		t.Fatal("another card inherited the pass")
+	}
+}
+
 // A second activation can fail the automatic check while the explicit
 // check's original environment still has its own pass.
 func TestQualificationAcrossActivations(t *testing.T) {
