@@ -70,6 +70,9 @@ struct PopoverSnapshotTests {
         let stopping = try Self.render(PopoverState(phase: .stopping, laptop: true, busy: true), dark: false, name: "stopping")
         let off = try Self.render(.previewOff, dark: false, name: "off")
         #expect(stopping.size.height > off.size.height + 20)
+        let saving = try Self.render(PopoverState(phase: .stopping, laptop: true, busy: true, jobs: PopoverState.previewLending.jobs,
+                                                  now: PopoverState.previewLending.now), dark: false, name: "stopping-jobs")
+        #expect(saving.size.height > stopping.size.height + 40)
     }
 
     /// A ready update offers its one button; the other states only inform.
@@ -100,11 +103,24 @@ struct PopoverSnapshotTests {
         #expect(old.size.height > rep.size.height + 40)
     }
 
-    @Test func menuBarRing() {
-        let off = MenuBarLabel.ring(phase: .off, share: 0)
-        let lending = MenuBarLabel.ring(phase: .lending, share: 0.38)
-        #expect(off.isTemplate && lending.isTemplate)
-        #expect(off.size == NSSize(width: 16, height: 16))
+    /// Ready, working, and cut off from the fleet must not look alike.
+    @Test func menuBarTellsStatesApart() throws {
+        let labels = [
+            MenuBarLabel(phase: .off), MenuBarLabel(phase: .starting), MenuBarLabel(phase: .lending),
+            MenuBarLabel(phase: .lending, jobs: 1, share: 0.38), MenuBarLabel(phase: .lending, link: .unreachable, jobs: 1, share: 0.38),
+        ]
+        let images = labels.map { MenuBarLabel.image($0.mark) } + [MenuBarLabel.image(.solid, updateReady: true)]
+        let templates = images.filter { $0.isTemplate }.count
+        let distinct = Set(images.compactMap { $0.tiffRepresentation }).count
+        #expect(templates == images.count && distinct == images.count)
+    }
+
+    @Test(arguments: [false, true])
+    func onWithoutWork(dark: Bool) throws {
+        for (name, link) in [("ready", FleetLink.ready), ("connecting", .connecting), ("paused", .paused), ("unreachable", .unreachable)] {
+            let rep = try Self.render(PopoverState(phase: .lending, link: link, laptop: true), dark: dark, name: name)
+            #expect(rep.size.height > 100)
+        }
     }
 }
 

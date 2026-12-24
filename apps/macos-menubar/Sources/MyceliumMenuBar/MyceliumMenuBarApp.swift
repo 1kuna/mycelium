@@ -33,7 +33,8 @@ struct MyceliumMenuBarApp: App {
             .onAppear { model.menuOpen = true }
             .onDisappear { model.menuOpen = false }
         } label: {
-            MenuBarLabel(phase: model.phase, share: model.usage.share)
+            MenuBarLabel(phase: model.phase, link: model.link, jobs: model.jobs.count, share: model.usage.share,
+                         updateReady: model.updateReady)
         }
         .menuBarExtraStyle(.window)
     }

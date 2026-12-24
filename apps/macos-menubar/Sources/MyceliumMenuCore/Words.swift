@@ -13,12 +13,43 @@ public enum Words {
         }
     }
 
+    /// The big word while On without a figure to show; nil when the figure leads.
+    public static func headline(_ link: FleetLink, jobs: Int) -> String? {
+        switch link {
+        case .unreachable: "No answer"
+        case .paused: "Paused"
+        case .connecting: jobs > 0 ? nil : "Connecting"
+        case .ready: jobs > 0 ? nil : "Ready"
+        }
+    }
+
+    public static func sentence(_ link: FleetLink, jobs: Int) -> String {
+        switch link {
+        case .unreachable: "This Mac can't reach its fleet. It keeps trying, and jobs already here carry on."
+        case .paused: "Your fleet has set this Mac aside, so no new work comes."
+        case .connecting where jobs == 0: "Checking in with the fleet."
+        case .ready where jobs == 0: "On, and waiting for work."
+        case .connecting, .ready: jobs == 1 ? "of this Mac is working on 1 job" : "of this Mac is working on \(jobs) jobs"
+        }
+    }
+
+    public static func quit(_ phase: Phase) -> String { phase == .lending ? "Switch off and quit" : "Quit" }
+
+    /// The menu-bar item, read aloud and shown on hover.
+    public static func menuBar(_ phase: Phase, link: FleetLink, jobs: Int, share: Double, updateReady: Bool) -> String {
+        var text = "Mycelium: " + headline(phase)
+        if phase == .lending {
+            text += ", " + (headline(link, jobs: jobs)?.lowercased() ?? "\(jobs == 1 ? "1 job" : "\(jobs) jobs"), \(lent(share))% of this Mac")
+        }
+        return updateReady ? text + ". Update ready" : text
+    }
+
     public static func sentence(_ phase: Phase) -> String {
         switch phase {
         case .notSetUp: "Mycelium's worker isn't installed on this Mac."
         case .off: "Nothing from the fleet runs on this Mac."
-        case .starting: "Joining the fleet. Work arrives at the next check-in."
-        case .lending: "of this Mac is working for the fleet"
+        case .starting: "Starting Mycelium on this Mac."
+        case .lending: "On, and waiting for work."
         case .stopping: "Saving this Mac's jobs so other machines can carry on."
         }
     }
@@ -42,9 +73,9 @@ public enum Words {
     }
 
     /// The first changes of an update, or what happens next.
-    public static func updateLines(_ update: AppUpdate) -> [String] {
+    public static func updateLines(_ update: AppUpdate, working: Bool = false) -> [String] {
         switch update {
-        case .ready(let notes): Array(notes.prefix(2)) + ["Mycelium reopens in a moment. Jobs keep running."]
+        case .ready(let notes): Array(notes.prefix(2)) + [working ? "Takes a moment. Your jobs keep running." : "Takes a moment, then Mycelium reopens."]
         case .installing: ["Mycelium reopens in a moment."]
         case .behind: ["It downloads by itself as soon as it's available. This Mac can keep lending meanwhile."]
         case .failed(let reason): [reason, "This version still works. Mycelium tries again within the hour."]
@@ -56,15 +87,19 @@ public enum Words {
         "\(Int((max(0, min(1, fraction)) * 100).rounded()))"
     }
 
+    /// The share lent while jobs run, which is never nothing: 0.002 → "<1".
+    public static func lent(_ share: Double) -> String { share < 0.005 ? "<1" : percent(share) }
+
     /// Gigabytes, whole when ten or more: 21.3 GB → "21", 3.46 → "3.5".
     public static func gigabytes(_ bytes: UInt64) -> String {
         let gb = Double(bytes) / 1_073_741_824
+        if gb < 0.05 { return "0" }
         return gb >= 10 || gb == gb.rounded() ? "\(Int(gb.rounded()))" : String(format: "%.1f", gb)
     }
 
     /// Busy cores, whole when one or more: 6.7 → "7", 0.4 → "0.4".
     public static func cores(_ cores: Double) -> String {
-        cores >= 1 || cores == 0 ? "\(Int(cores.rounded()))" : String(format: "%.1f", cores)
+        cores >= 1 || cores < 0.05 ? "\(Int(cores.rounded()))" : String(format: "%.1f", cores)
     }
 
     /// Compact elapsed time: 45 s, 18 min, 3 h 05 min, 2 d 4 h.

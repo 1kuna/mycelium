@@ -28,6 +28,16 @@ public enum LendMode: String, CaseIterable, Sendable {
     }
 }
 
+/// Whether the fleet can use a Mac that is On, as the fleet last said.
+public enum FleetLink: Equatable, Sendable {
+    /// The worker runs and the fleet hasn't taken it up yet.
+    case connecting
+    case ready
+    /// Someone set this Mac aside in the fleet, so no work comes.
+    case paused
+    case unreachable
+}
+
 /// What this Mac is doing for the fleet, from launchd's view of the worker and
 /// the switch action in flight, if any.
 public enum Phase: Equatable, Sendable {
