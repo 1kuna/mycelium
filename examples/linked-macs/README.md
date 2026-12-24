@@ -9,6 +9,8 @@ Prototypes and measurements for [the design](../../docs/design-linked-pair.md) o
 | [split.py](split.py) | Cuts a model between unequal computers by their speed, with released MLX |
 | [measure.py](measure.py) | Checks a split's answers against the whole model, times one computer's part, and times the sums |
 | [predict.py](predict.py) | Works out what a pair would do, checked against three published pairs |
+| [meet.py](meet.py) | Makes two computers wait for each other before a run |
+| [linked_test.go.txt](linked_test.go.txt) | Go tests of a file coming two ways, and of how fast one moves. Copy to `v7/files/linked_test.go` to run |
 | [parts.py](parts.py) | A job in independent parts, to compare one computer, two, and the queue |
 
 ```sh

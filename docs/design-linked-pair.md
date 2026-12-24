@@ -18,7 +18,7 @@ For many requests to a model that fits on each Mac, a copy on each is better tha
 
 | | Published | Consequence |
 |---|---|---|
-| Ordinary networking over it | [64 Gbit/s, 8 GB/s](https://www.geeky-gadgets.com/thunderbolt-5-performance-speed-test/) between an M4 Max and a Thunderbolt 5 mini | Files move about as fast as an SSD reads |
+| Ordinary networking over it | [64 Gbit/s, 8 GB/s](https://www.geeky-gadgets.com/thunderbolt-5-performance-speed-test/) between an M4 Max and a Thunderbolt 5 mini | Faster than our code moves a file today (step 1) |
 | Direct memory, one cable | [20 Gbit/s one way, 10.7 Gbit/s for a sum over both](https://arxiv.org/abs/2609.18066) with Apple's MLX code of early 2026 | A quarter of the cable's rating. Newer pairs fit about 26 Gbit/s |
 | Direct memory, small message | 21 µs, against 211 µs on 10-gigabit Ethernet (same paper) | A sum inside a running model costs about 50 µs, once the processor and GPU have handed over |
 | An M5 Max's own memory | 614 GB/s | The halves must talk little |
@@ -45,9 +45,14 @@ and two to four times too high for a split model.
 `files follow` finds its donor the same way (`Body.URL`, one address) and needs the same list.
 
 **When the cable is pulled.** A download continues from the byte it reached over the next way. That is today's
-code: `TestTwoWaysToOneMachine` lists one machine at two addresses and cuts the quicker one half way.
+code: `TestTwoWaysToOneMachine` in [linked_test.go.txt](../examples/linked-macs/linked_test.go.txt) lists one machine at two addresses and cuts the
+quicker one half way through 64 MB. The other carried the remaining 32 MB, three times out of three.
 
-**What we must write:** the address list, the remembered rates and the rate for each pair. macOS makes the
+**What limits it is our code, not the cable.** One file moved at about 700 MB/s with both ends on one busy M4, eight times
+in twelve, and at about 290 to 550 the other four. The cable carries ten times that. That is still well above Wi-Fi. Getting more out of the cable needs work on
+how a file is received: it is written, forced to disk, then read again to check it, one step after another.
+
+**What we must write:** the address list, the remembered rates and the rate for each pair. Then receiving faster. macOS makes the
 Thunderbolt network by itself, with no Recovery step.
 
 ## Step 2: one job in parts
@@ -116,7 +121,7 @@ the difference. Speeds come from what `learn` holds for that work on each chip, 
 the start when there is nothing yet.
 
 The two patches in #69 are not open any more. Both were
-[closed unmerged on December 5](https://github.com/ml-explore/mlx/pull/4465#issuecomment-1): the MLX maintainers don't want to test
+[closed unmerged on December 5](https://github.com/ml-explore/mlx/pull/4465): the MLX maintainers don't want to test
 uneven setups. They also spread a remainder evenly; neither takes a speed. Slicing the weights ourselves avoids carrying
 a patched MLX.
 
@@ -136,7 +141,25 @@ SPLIT_RESULTS
 
 ### What the pair would gain
 
-MODELLED
+**Everything in this table is worked out, not measured.** [predict.py](../examples/linked-macs/predict.py) takes published speeds of each
+Mac alone and of the cable. One cost was fitted to one published pair; it then comes within 9% of two others.
+Each figure is the pair against the M5 Max alone, once with 40 GPU cores and once with 32.
+
+| Model | Reading the prompt | Writing, split by speed | Writing, equal halves (what exo and MLX do) |
+|---|---|---|---|
+| 4B dense, 4-bit | ×0.76 / ×0.89 | ×0.84 / ×0.99 | ×0.70 / ×0.88 |
+| 35B with 3B active, 4-bit | ×0.83 / ×0.96 | ×0.89 / ×1.04 | ×0.73 / ×0.91 |
+| 32B dense, 4-bit | ×0.79 / ×0.92 | **×1.12 / ×1.28** (24 to 27, 18 to 23 tokens/s) | ×0.88 / ×1.09 |
+| 70B dense, 4-bit | ×0.82 / ×0.95 | **×1.21 / ×1.36** (11 to 13, 8 to 11) | ×0.94 / ×1.15 |
+| 70B dense, 8-bit | ×0.82 / ×0.95 | **×1.27 / ×1.42** (6 to 7, 4 to 6) | ×0.97 / ×1.19 |
+
+- **No better than the Studio alone:** small models, mixture-of-experts models with few active, and reading a prompt with any model
+  split this way. Splitting by speed is worth 20 to 30% over equal halves, but the sums cost more than that saves.
+- **Long prompts could gain with whole layers on each Mac instead**, up to ×1.5 to ×1.6, if one Mac reads the next piece of
+  the prompt while the other finishes this one. Writing then gains nothing. MLX's own whole-layer split doesn't overlap the pieces, so this is
+  a ceiling, not a plan.
+- **What would change the answer:** the cost of one sum. At 30 µs the 35B model just gains (×1.03) and the 70B gives ×1.27; at 100 µs
+  they fall to ×0.66 and ×1.10. Cable day measures it first.
 
 ### When the planner would use a pair
 
@@ -198,7 +221,7 @@ For steps 1 and 2 alone, only 1 and 2 above are needed.
 In this order, and each decides whether the next is worth it:
 
 1. `link.py` on both: each names the other's port.
-2. Copy a 20 GB file both ways. Expected: SSD speed or the code's own limit below.
+2. Copy a 20 GB file both ways. Expected: 700 MB/s or a little more, the code's own limit.
 3. The parts job on both, against the two alone.
 4. `measure.py link` with `--backend jaccl`. The prediction rests on 50 µs a sum and 3.3 GB/s.
 5. `measure.py pair` on a 32B dense model against the Studio alone. **Build step 3 only if this writes at least 1.15 times as fast**, or a

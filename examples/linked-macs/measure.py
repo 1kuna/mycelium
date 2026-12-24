@@ -141,7 +141,13 @@ def worker(a):
 
     if a.do == "link":
         return link(a, group, add)
-    model = load(a.model)
+    def fetch():
+        model = load(a.model)
+        if a.exact:
+            model.set_dtype(mx.float32)
+        return model
+
+    model = fetch()
     if a.stock:
         model.shard(group)
         parts = "mlx-lm's own equal split"
@@ -159,7 +165,7 @@ def worker(a):
     if rank:
         print(json.dumps({"rank": rank, "gb": held}), flush=True)
         return
-    whole = load(a.model)
+    whole = fetch()
     want, told = answer(whole, words(a.model), a.steps)
     same = next((i for i, (x, y) in enumerate(zip(wrote, told)) if x != y), len(told))
     off = mx.abs(logits - want)
@@ -225,6 +231,7 @@ if __name__ == "__main__":
     p.add_argument("--speeds", type=lambda s: [float(x) for x in s.split(",")], default=[1, 1])
     p.add_argument("--parts", type=lambda s: [int(x) for x in s.split(",")], default=[8, 2, 6, 4, 5, 3, 7, 8])
     p.add_argument("--stock", action="store_true", help="mlx-lm's own equal split, to compare with")
+    p.add_argument("--exact", action="store_true", help="in 32 bits, where rounding hides nothing")
     p.add_argument("--prompt", type=int, default=2048)
     p.add_argument("--steps", type=int, default=48)
     p.add_argument("--rounds", type=int, default=3)
