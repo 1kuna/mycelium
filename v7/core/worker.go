@@ -1215,6 +1215,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker off or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
+		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):
+			withdrawn = "worker's GPU translation changed since placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
 			withdrawn = "worker cannot enforce the interactive reserve"
 		case mv.CustodyIncomplete:
@@ -1560,7 +1562,7 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		if !contract.WrittenKey(a.VariantKey) {
-			s := store.FormSave{Checkpoint: c, RebuiltBy: q.rebuiltBy(j, a, q.formVersion(a, nil))}
+			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
 			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
 				j.FormSaves = map[string]store.FormSave{}
 			}
@@ -1779,7 +1781,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
-		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
+		Extension: q.extensionFor(s), Args: s.Args, Variant: v, FormVersion: formVersion(a),
 		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}

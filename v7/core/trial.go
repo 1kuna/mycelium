@@ -134,11 +134,11 @@ func rebuildFault(c *contract.Cause) bool {
 
 // rebuildFailed records how rebuilding an environment for a form ended. The
 // job it was for keeps its tries: it can still run as written.
-func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contract.Cause) {
+func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contract.Cause, version string) {
 	if cause == nil {
 		return
 	}
-	v := contract.FormResult{Program: f.Program, Version: w.q.machineForms(machine)}
+	v := contract.FormResult{Program: f.Program, Version: version}
 	why := cmp.Or(cause.Reason, causeText(cause))
 	switch {
 	case cause.Code == contract.CauseFormRefused, cause.DetailCode == contract.BuildDiagnosticPlatform:
@@ -154,18 +154,20 @@ func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contra
 // machineForms is the version of the translation a machine runs.
 func (q *Queue) machineForms(machine string) string {
 	if m := q.machines[machine]; m != nil && m.rec.Inventory.FormVersion != "" {
-		return m.rec.Inventory.FormVersion
+		return formsOf(m.rec.Inventory)
 	}
 	return anygpu.Version()
 }
 
-// formVersion is the one an attempt ran under: what its worker said, or what
-// its machine had when it was granted.
-func (q *Queue) formVersion(a *store.Attempt, res *contract.AttemptResult) string {
-	if res != nil && res.Form != nil && res.Form.Version != "" {
-		return res.Form.Version
+func formsOf(i contract.Inventory) string { return cmp.Or(i.FormVersion, anygpu.Version()) }
+
+// formVersion is the translation a rebuilt attempt was granted under, "" for
+// one run as written. The worker that reports its end may have another.
+func formVersion(a *store.Attempt) string {
+	if len(a.RebuiltBy) == 0 {
+		return ""
 	}
-	return cmp.Or(a.FormVersion, q.machineForms(a.Machine))
+	return a.RebuiltBy[0].Version
 }
 
 // dropSource gives up on checks against a job that has just finished in a
@@ -181,12 +183,11 @@ func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcom
 		if t.Job != j.ID {
 			return t, true
 		}
-		if res != nil {
-			t.Report = res.Form
+		t.Report = &contract.FormReport{}
+		if res != nil && res.Form != nil {
+			*t.Report = *res.Form
 		}
-		if t.Report == nil {
-			t.Report = &contract.FormReport{Version: w.q.formVersion(a, res)}
-		}
+		t.Report.Version = formVersion(a)
 		t.Failed = fault
 		if cause != nil && cause.Code == contract.CauseFormRefused {
 			t.Report.Refused = fault
@@ -197,7 +198,7 @@ func (w *txn) trialEnded(j *store.Job, a *store.Attempt, outcome contract.Outcom
 		// Nothing was learned, and it may run again: at once if it only made
 		// way, later each time if it failed or its machine ran short.
 		if rebuildFault(cause) {
-			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause)
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: t.Source, Work: t.Work, Program: t.Program, Variant: t.Variant}, cause, t.Report.Version)
 		} else if fault != "" || a.Stop == nil || a.Stop.Cause == contract.StopMemory || a.Stop.Cause == contract.StopCancel {
 			w.formVerdict(t.Source, t.Machine, t.Work, t.Variant, contract.FormResult{Program: t.Program, Version: t.Report.Version,
 				Unsettled: "its trial ended early: " + causeText(cause)})
@@ -212,28 +213,28 @@ func (w *txn) formVerdict(job, machine string, work contract.WorkKey, variant st
 	w.observed = append(w.observed, contract.AttemptRef{Job: job})
 	w.kick = true
 	if f.Refused != "" {
-		w.withdrawForm(f.Program, variant)
+		w.withdrawForm(contract.RebuiltBy{Form: variant, Program: f.Program, Version: f.Version})
 	}
 }
 
 // withdrawForm sends back every job of the kind still running in a form that
-// has just been shown wrong. They run again as written. Production never runs
-// in a form that needs checking, so none of it is ever here to stop.
-func (w *txn) withdrawForm(program contract.WorkKey, variant string) {
+// has just been shown wrong, or that went on from a save made in it. They run
+// again as written. Production never runs in a form that needs checking, so
+// none of it is ever here to stop. Another translation's work stays.
+func (w *txn) withdrawForm(r contract.RebuiltBy) {
 	q := w.q
 	for id := range q.jobs {
 		j := w.view(id)
 		if j == nil {
 			continue
 		}
-		if _, ok := j.FormSaves[variant]; ok && q.program(j) == program {
-			w.dropFormSave(w.job(id), variant)
+		if s, ok := j.FormSaves[r.Form]; ok && slices.ContainsFunc(s.RebuiltBy, r.Same) {
+			w.dropFormSave(w.job(id), r.Form)
 		}
 	}
 	for id, a := range q.attempts {
-		j, variants := w.view(a.Ref.Job), q.variants[a.Ref.Job]
-		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || a.Variant < 0 || a.Variant >= len(variants) ||
-			variants[a.Variant].Form == nil || a.VariantKey != variant || q.program(j) != program {
+		j := w.view(a.Ref.Job)
+		if j == nil || j.Trial != nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || !slices.ContainsFunc(a.RebuiltBy, r.Same) {
 			continue
 		}
 		w.attempt(id).FormRefused = true // also when it is already stopping for something else
@@ -251,16 +252,6 @@ func (w *txn) dropFormSave(j *store.Job, form string) {
 	delete(j.FormSaves, form)
 }
 
-// rebuiltBy is what had a part in what a has made: its own form, under this
-// version, and those behind the save it went on from.
-func (q *Queue) rebuiltBy(j *store.Job, a *store.Attempt, version string) []contract.RebuiltBy {
-	var before []contract.RebuiltBy
-	if s, ok := j.FormSaves[a.VariantKey]; ok {
-		before = s.RebuiltBy
-	}
-	return contract.AddRebuilt(before, contract.RebuiltBy{Form: a.VariantKey, Program: q.program(j), Version: version})
-}
-
 // markRefused says on a job's reply which forms behind its result have been
 // found wrong since. It may learn first, so call it without q.mu.
 func markRefused(j *contract.Job, est contract.Estimator) {
@@ -270,8 +261,12 @@ func markRefused(j *contract.Job, est contract.Estimator) {
 	for i := range j.RebuiltBy {
 		j.RebuiltBy[i].Refused = est.Refused(j.RebuiltBy[i])
 	}
-	if reason, next := j.RefusedResult(); reason != "" {
+	switch reason, next := j.RefusedResult(); {
+	case reason == "":
+	case j.State == contract.StateSucceeded:
 		j.Reason, j.Next = reason, next
+	default: // a fan-out that failed has a reason and a next step already
+		j.Reason = strings.TrimSpace(j.Reason + " Also, " + reason)
 	}
 }
 

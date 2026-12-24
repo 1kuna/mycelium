@@ -1276,24 +1276,11 @@ func TestASaveBelongsToItsForm(t *testing.T) {
 	}
 }
 
-// upgrade gives the worker on s another translation.
-func (f *formRig) upgrade(t *testing.T, s *station, version string, attempts ...contract.AttemptReport) {
-	t.Helper()
-	f.q.mu.Lock()
-	inventory := f.q.machines[s.Machine].rec.Inventory
-	f.q.mu.Unlock()
-	inventory.FormVersion = version
-	s.Inventory = &inventory
-	s.report(t, attempts...)
-}
-
 // Every form keeps a save of its own, whichever of them ran last, and loses
 // only that when it is refused or the job gets as far as written.
 func TestEveryFormKeepsItsOwnSave(t *testing.T) {
 	t.Parallel()
-	const cudaForm = "linux/arm64/cuda/1/gpu-from-xpu"
-	f := newFormRig(t, 1, contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Platform: "cuda"}, Cards: 1, CPUCores: 1, Exclusive: true,
-		Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}})
+	f := newFormRig(t, 1, otherForm())
 	id := f.resumableRun(t)
 	mac := f.macs[0]
 	off := func(s *station, off bool) {
@@ -1384,7 +1371,7 @@ func TestAReopenedJobLeavesRefusedSaves(t *testing.T) {
 			f := newFormRig(t, 1)
 			mac := f.macs[0]
 			runs := func(version string) {
-				f.upgrade(t, mac, version)
+				f.replaceWorker(t, mac, version)
 				f.know(t, metalForm, contract.FormResult{Shown: true})
 			}
 			runs("one")
@@ -1395,7 +1382,7 @@ func TestAReopenedJobLeavesRefusedSaves(t *testing.T) {
 				runs("two")
 				f.runsOn(t, mac, id)
 				// Its worker is replaced again while it runs.
-				f.upgrade(t, mac, "three", running(f.live[mac].Ref))
+				f.replaceWorker(t, mac, "three")
 				f.save(t, mac, 2, true)
 				f.end(t, mac, moved)
 			}
@@ -1427,12 +1414,12 @@ func TestResultsOfARefusedFormAreFound(t *testing.T) {
 	mac := f.macs[0]
 	rebuilt := []string{f.rebuiltRun(t)}
 	f.succeed(t, mac)
-	f.upgrade(t, mac, "earlier")
+	f.replaceWorker(t, mac, "earlier")
 	f.know(t, metalForm, contract.FormResult{Shown: true})
 	other := f.job(t)
 	f.runsOn(t, mac, other)
 	f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: new(int), Outputs: f.blobs.keep(`{"p": [0.51234]}`), Form: &contract.FormReport{Version: "earlier"}})
-	f.upgrade(t, mac, "")
+	f.replaceWorker(t, mac, "")
 	f.know(t, metalForm, contract.FormResult{Shown: true})
 
 	// Two pieces, one of them made as written.
@@ -1510,13 +1497,357 @@ func TestResultsOfARefusedFormAreFound(t *testing.T) {
 		if n := got[fan].Next; !strings.Contains(n, "--platform xpu") {
 			t.Errorf("%s: next %q", when, n)
 		}
-		if n := got[taker].Next; !strings.Contains(n, "run job "+fan+" again") {
+		if n := got[taker].Next; !strings.Contains(n, "myce status "+fan) {
 			t.Errorf("%s: next for what took it %q", when, n)
 		}
 		if by := got[taker].RebuiltBy; len(by) != 1 || by[0].Form != metalForm || len(by[0].Pieces) != 0 {
 			t.Errorf("%s: what took it was made by %+v", when, by)
 		}
 		f.restart(t)
+	}
+}
+
+func (f *formRig) giveUp(t *testing.T, id string) {
+	t.Helper()
+	f.q.mu.Lock()
+	defer f.q.mu.Unlock()
+	must(t, f.q.tx(func(w *txn) error {
+		f.q.finish(w, w.job(id), contract.StateFailed, "infrastructure_retries_exhausted", "")
+		return nil
+	}))
+}
+
+// queueSaving queues a job that saves, with the GPU it was written for busy.
+func (f *formRig) queueSaving(t *testing.T) string {
+	t.Helper()
+	f.occupyHome(t)
+	s := spec("python", "a.py", "--seed", "1")
+	s.Outputs = map[string]string{"out.json": "results"}
+	s.Resumable, s.Preemptible, s.CheckpointPolicy = true, true, "local_files"
+	return f.queue(t, s).ID
+}
+
+func (f *formRig) succeedUnder(t *testing.T, s *station, version string) {
+	t.Helper()
+	zero := 0
+	f.end(t, s, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51234]}`), Form: &contract.FormReport{Version: version}})
+}
+
+func yielded(version string) contract.AttemptResult {
+	return contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopYield, Form: &contract.FormReport{Version: version}}
+}
+
+// replaceWorker succeeds the worker on s by a new process with another translation; it
+// carries on what the old one ran.
+func (f *formRig) replaceWorker(t *testing.T, s *station, version string) contract.CheckinReply {
+	t.Helper()
+	f.q.mu.Lock()
+	inv := f.q.machines[s.Machine].rec.Inventory
+	f.q.mu.Unlock()
+	inv.FormVersion = version
+	s.Inventory = &inv
+	s.PreviousSession, s.Session = s.Session, s.Session+"+"
+	var on []contract.AttemptReport
+	if d := f.live[s]; d != nil {
+		on = append(on, running(d.Ref))
+	}
+	return s.report(t, on...)
+}
+
+// An update replaces the worker while a rebuilt run goes on. The successor
+// reports its own translation (worker/form.go formResult), not the one that ran.
+func TestAResultNamesTheTranslationThatRan(t *testing.T) {
+	t.Parallel()
+	for _, saved := range []bool{false, true} {
+		f := newFormRig(t, 1)
+		mac := f.macs[0]
+		f.replaceWorker(t, mac, "one")
+		f.know(t, metalForm, contract.FormResult{Shown: true, Version: "one"})
+		id := f.queueSaving(t)
+		f.runsOn(t, mac, id)
+		if saved {
+			f.save(t, mac, 1, true)
+		}
+		f.replaceWorker(t, mac, "two")
+		f.succeedUnder(t, mac, "two")
+		f.know(t, metalForm, contract.FormResult{Refused: "its answers differ by 3%", Version: "one"})
+		j, err := f.q.Job(t.Context(), id)
+		must(t, err)
+		if why, _ := j.RefusedResult(); why == "" {
+			t.Errorf("saved %t: %s, made under translation one, which is refused; nothing says so: %+v", saved, j.State, j.RebuiltBy)
+		}
+	}
+}
+
+// Rebuilding is turned off while a run goes on that itself went on from an
+// earlier translation's save.
+func TestTurningRebuildsOffKeepsWhatARunCameFrom(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	f.replaceWorker(t, mac, "one")
+	f.know(t, metalForm, contract.FormResult{Shown: true, Version: "one"})
+	id := f.queueSaving(t)
+	f.runsOn(t, mac, id)
+	f.save(t, mac, 5, true)
+	f.end(t, mac, yielded("one"))
+	f.replaceWorker(t, mac, "two")
+	f.know(t, metalForm, contract.FormResult{Shown: true, Version: "two"})
+	if n := resumes(f.runsOn(t, mac, id)); n != 5 {
+		t.Fatalf("setup: from %d", n)
+	}
+	f.cfg.RebuildFor = []string{}
+	f.restart(t)
+	for s, d := range f.live {
+		s.report(t, running(d.Ref))
+	}
+	f.plan(t)
+	f.succeedUnder(t, mac, "two")
+	f.know(t, metalForm, contract.FormResult{Refused: "different", Version: "one"})
+	j, err := f.q.Job(t.Context(), id)
+	must(t, err)
+	if why, _ := j.RefusedResult(); why == "" {
+		t.Errorf("%s from save 5 of refused translation one; nothing says so: %+v", j.State, j.RebuiltBy)
+	}
+}
+
+// One piece of a fan-out ends rebuilt, the other fails. Its result can still
+// be taken with after, but the project's list has only the fan-out.
+func TestARefusedPieceOfAFailedFanOutIsFound(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+	f.occupyHome(t)
+	f.succeed(t, f.home)
+	home := func(off bool) {
+		_, err := f.q.SetHostOff(t.Context(), contract.HostOff{Machine: f.home.Machine, Off: off, Reason: "test"})
+		must(t, err)
+	}
+	home(true)
+	s := spec("python", "a.py", "--seed", "1")
+	s.Outputs = map[string]string{"out.json": "results"}
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	fan := f.queue(t, s).ID
+	for i := 0; i < 6 && f.live[mac] == nil; i++ {
+		f.round(t)
+	}
+	piece := f.live[mac].Ref.Job
+	f.succeed(t, mac)
+	f.q.cfg.RebuildFor = []string{}
+	home(false)
+	for i := 0; i < 8 && !f.q.storedJob(fan).State.Terminal(); i++ {
+		f.round(t)
+		if f.live[f.home] != nil {
+			f.fail(t, f.home)
+		}
+	}
+	f.know(t, metalForm, contract.FormResult{Refused: "different"})
+	v, err := f.q.View(t.Context())
+	must(t, err)
+	listed, marked := false, false
+	for _, j := range v.Jobs {
+		why, _ := j.RefusedResult()
+		if j.ID == piece {
+			marked = why != ""
+		}
+		listed = listed || why != "" && j.Batch == nil
+	}
+	if p := f.q.storedJob(fan); p.State != contract.StateFailed || !marked || !listed {
+		t.Errorf("fan-out %s; its refused piece is marked %t, listed %t", p.State, marked, listed)
+	}
+	p, err := f.q.Job(t.Context(), fan)
+	must(t, err)
+	if failure := f.q.storedJob(fan).Reason; !strings.Contains(p.Reason, failure) || !strings.Contains(p.Reason, "found wrong") {
+		t.Errorf("the fan-out says %q, it failed for %q", p.Reason, failure)
+	}
+}
+
+// A late refusal of the translation before this one takes this one's save too.
+func TestALateRefusalLeavesANewerTranslationsWork(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	f.replaceWorker(t, mac, "two")
+	f.know(t, metalForm, contract.FormResult{Shown: true, Version: "two"})
+	id := f.queueSaving(t)
+	f.runsOn(t, mac, id)
+	f.save(t, mac, 50, true)
+	f.know(t, metalForm, contract.FormResult{Refused: "different", Version: "one"})
+	stopped := false
+	for _, a := range f.q.attempts {
+		stopped = stopped || a.Ref.Job == id && a.FormRefused
+	}
+	if len(f.q.jobs[id].FormSaves) == 0 || stopped {
+		t.Errorf("save 50 of translation two, never refused: kept %t, run stopped %t", len(f.q.jobs[id].FormSaves) > 0, stopped)
+	}
+}
+
+// What a job saved in each form is let go once it has ended and its files' time is up.
+func TestFormSavesAreReleased(t *testing.T) {
+	t.Parallel()
+	for _, how := range []string{"live", "succeeded", "failed", "cancelled", "refused"} {
+		f := newFormRig(t, 1, otherForm())
+		mac := f.macs[0]
+		id := f.resumableRun(t)
+		f.save(t, mac, 50, true)
+		f.q.mu.Lock()
+		must(t, f.q.tx(func(w *txn) error {
+			j := w.job(id)
+			s := j.FormSaves[metalForm]
+			extra := f.blobs.keep("the other form's save")["out.json"]
+			s.Files, s.Marker = contract.FileManifest{"generation-9/checkpoint": extra}, extra
+			j.FormSaves = map[string]store.FormSave{metalForm: j.FormSaves[metalForm], cudaForm: s}
+			w.see = append(w.see, extra)
+			return nil
+		}))
+		f.q.mu.Unlock()
+		files := f.q.jobs[id].SavedFiles()
+		switch how {
+		case "succeeded":
+			f.succeed(t, mac)
+		case "failed", "refused":
+			f.end(t, mac, moved)
+			if how == "failed" {
+				f.giveUp(t, id)
+			} else {
+				f.know(t, metalForm, contract.FormResult{Refused: "x"})
+				f.know(t, cudaForm, contract.FormResult{Refused: "x"})
+			}
+		case "cancelled":
+			_, err := f.q.Cancel(t.Context(), id)
+			must(t, err)
+			f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomeCancelled})
+		}
+		sweep := func() (n int) {
+			gone, err := f.q.CondemnFiles(t.Context(), f.clock.Now())
+			must(t, err)
+			for _, x := range files {
+				if slices.ContainsFunc(gone, func(g contract.FileRef) bool { return g.SHA256 == x.SHA256 }) {
+					n++
+				}
+			}
+			return n
+		}
+		early := sweep()
+		f.clock.Advance(DefaultFileRetention + time.Hour)
+		late := sweep()
+		t.Logf("%s: of %d save files, %d let go at once, %d after retention", how, len(files), early, late)
+		if early != 0 || (how == "live") != (late == 0) {
+			t.Errorf("%s: %d at once, %d after", how, early, late)
+		}
+	}
+}
+
+// A refusal that comes while a save's files are being checked.
+func TestARefusalDuringASaveDropsIt(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	id := f.resumableRun(t)
+	mac := f.macs[0]
+	in, block := make(chan struct{}), make(chan struct{})
+	file, mark, ref := f.blobs.keep("w")["out.json"], f.blobs.keep("m")["out.json"], f.live[mac].Ref
+	f.blobs.mu.Lock()
+	f.blobs.statEntered, f.blobs.block = in, block
+	f.blobs.mu.Unlock()
+	got := make(chan contract.CheckpointAck, 1)
+	go func() {
+		ack, _ := f.q.PublishCheckpoint(t.Context(), contract.CheckpointPublication{Ref: ref, Machine: mac.Machine, Session: mac.Session, SaveSeconds: 1, Marker: mark,
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{contract.CheckpointGenerationDir + "1/state.pt": file}}})
+		got <- ack
+	}()
+	<-in
+	f.know(t, metalForm, contract.FormResult{Refused: "different"})
+	f.blobs.mu.Lock()
+	f.blobs.block = nil
+	f.blobs.mu.Unlock()
+	close(block)
+	if ack := <-got; ack.Accepted || len(f.q.jobs[id].FormSaves) > 0 {
+		t.Errorf("kept: %+v", ack)
+	}
+}
+
+// A grant names the translation it was made for. A worker updated before it
+// arrives has another, which may be refused, so the job is placed again.
+func TestAGrantRunsUnderItsOwnTranslation(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	f.replaceWorker(t, mac, "one")
+	f.know(t, metalForm, contract.FormResult{Shown: true, Version: "one"})
+	f.know(t, metalForm, contract.FormResult{Refused: "different", Version: "two"})
+	id := f.queueSaving(t)
+	granted := false
+	for i := 0; i < 5 && !granted; i++ {
+		f.plan(t)
+		for _, a := range f.q.attempts {
+			granted = granted || a.Ref.Job == id && a.Unsent && a.Live()
+		}
+	}
+	if !granted {
+		t.Fatal("setup: nothing granted")
+	}
+	if d := find(f.replaceWorker(t, mac, "two"), contract.ActStart); d != nil {
+		t.Fatalf("started under a refused translation: %+v", d.Ref)
+	}
+	for range 3 {
+		if f.round(t); f.live[mac] != nil && f.live[mac].Ref.Job == id {
+			t.Fatal("placed under a refused translation")
+		}
+	}
+	f.replaceWorker(t, mac, "three")
+	f.know(t, metalForm, contract.FormResult{Shown: true, Version: "three"})
+	if d := f.runsOn(t, mac, id); d.Launch.FormVersion != "three" {
+		t.Errorf("told to run under %q", d.Launch.FormVersion)
+	}
+	f.succeedUnder(t, mac, "four")
+	j, err := f.q.Job(t.Context(), id)
+	must(t, err)
+	if len(j.RebuiltBy) != 1 || j.RebuiltBy[0].Version != "three" || j.Losses+j.InfrastructureRetries != 0 {
+		t.Errorf("made by %+v; losses %d, retries %d", j.RebuiltBy, j.Losses, j.InfrastructureRetries)
+	}
+}
+
+// A trial proves, or refuses, the translation it ran under, whatever its
+// worker was updated to before it ended.
+func TestATrialProvesTheTranslationThatRan(t *testing.T) {
+	t.Parallel()
+	for _, right := range []bool{true, false} {
+		f := newFormRig(t, 1)
+		mac := f.macs[0]
+		f.replaceWorker(t, mac, "one")
+		f.job(t)
+		f.job(t)
+		for i := 0; i < 6 && (f.live[mac] == nil || f.live[f.home] == nil); i++ {
+			f.round(t)
+		}
+		if f.live[mac] == nil || f.live[mac].Launch.Trial == "" {
+			t.Fatal("setup: no trial")
+		}
+		f.replaceWorker(t, mac, "two")
+		zero := 0
+		fine := contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51234, 0.7323, 0.1177, 0.9021]}`), Form: &contract.FormReport{Version: "two", Checked: 3}}
+		if right {
+			f.end(t, mac, fine)
+		} else {
+			f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Form: &contract.FormReport{Version: "two", Refused: "compiled kernels"},
+				Cause: &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "compiled kernels"}})
+		}
+		for i := 0; i < 4 && len(f.q.trials) > 0; i++ {
+			if f.live[f.home] != nil {
+				f.end(t, f.home, fine)
+			}
+			must(t, f.q.judgeTrials(t.Context()))
+		}
+		var got []contract.FormResult
+		for _, o := range f.q.obs {
+			if o.Form != nil && (o.Form.Shown || o.Form.Refused != "") {
+				got = append(got, *o.Form)
+			}
+		}
+		if len(got) != 1 || got[0].Version != "one" || got[0].Shown != right {
+			t.Errorf("right answer %t: verdicts %+v; still pending %+v", right, got, f.q.trials)
+		}
 	}
 }
 

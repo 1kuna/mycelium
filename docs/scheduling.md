@@ -49,7 +49,8 @@ different kinds. The first match lets two results through before the form
 is tried again, and every later one four, counting jobs still running. One
 mismatch refuses the form for the whole kind, and jobs still running in it go
 back to run as written. Proofs belong to the version of the translation that
-ran: a new version starts again.
+ran: a new version starts again. A job runs under the version it was placed for;
+if its worker is updated before it starts, it is placed again.
 
 A trial's output is never delivered. Trials do not count against a project's
 share. A job that fails in a rebuilt form for any reason runs again as written,

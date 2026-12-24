@@ -137,7 +137,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if outcome == contract.OutcomeAccepted {
 		o.Name = workName(j) // stalls are judged against these runs only
 		if v := q.variants[j.ID]; j.Trial == nil && j.Spec.Extension == "" && a.Variant >= 0 && a.Variant < len(v) && v[a.Variant].Form != nil && v[a.Variant].Form.Check {
-			o.Form = &contract.FormResult{Program: q.program(j), Version: q.formVersion(a, res)} // an extension checks itself each time
+			o.Form = &contract.FormResult{Program: q.program(j), Version: formVersion(a)} // an extension checks itself each time
 			w.dropSource(j.ID)
 		}
 	}
@@ -232,10 +232,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.Cause = cause
 		q.finish(w, j, contract.StateCancelled, "", "check ended without a result: "+cmp.Or(formFault, causeText(cause)))
 	case formFault != "":
-		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, q.formVersion(a, res)
+		j.Cause, j.FormFailed, j.FormWhy, j.FormBy = cause, a.VariantKey, formFault, formVersion(a)
 		if rebuildFault(cause) {
 			j.FormWhy = ""
-			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause)
+			w.rebuildFailed(a.Machine, &contract.FormBuild{Job: j.ID, Work: q.work(j), Program: q.program(j), Variant: a.VariantKey}, cause, j.FormBy)
 		} else if onlyRoom(a, cause) {
 			j.FormWhy = ""
 			w.formVerdict(j.ID, a.Machine, q.work(j), a.VariantKey, contract.FormResult{Program: q.program(j), Version: j.FormBy, Unsettled: formFault})
@@ -252,10 +252,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				AttemptRef: a.Ref, Parent: j.Parent, Piece: j.Piece,
 			})
 		}
-		j.ExitCode, j.Cause, j.Outputs, j.RebuiltBy = res.ExitCode, nil, res.Outputs, nil
-		if !contract.WrittenKey(a.VariantKey) {
-			j.RebuiltBy = q.rebuiltBy(j, a, q.formVersion(a, res))
-		}
+		j.ExitCode, j.Cause, j.Outputs, j.RebuiltBy = res.ExitCode, nil, res.Outputs, a.RebuiltBy
 		if j.FormFailed != "" && j.FormWhy != "" && contract.WrittenKey(a.VariantKey) {
 			// The job was fine as written, so the form was at fault.
 			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})

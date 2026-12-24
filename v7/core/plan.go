@@ -855,7 +855,10 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
 	}
 	if !contract.WrittenKey(a.VariantKey) {
-		a.FormVersion = w.q.machineForms(a.Machine)
+		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}
+		if s, ok := wj.FormSaves[a.VariantKey]; ok {
+			a.RebuiltBy = contract.AddRebuilt(a.RebuiltBy, s.RebuiltBy...)
+		}
 	}
 	if _, refused := wj.DiskRetries[st.Machine]; refused {
 		a.DiskRoom = m.sample.FreeRoom()

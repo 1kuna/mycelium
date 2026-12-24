@@ -162,7 +162,16 @@ func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, projec
 	}
 	counts := map[string]int{}
 	var problems []outcome
-	for _, j := range append(view.Jobs, view.Paused...) {
+	jobs := append(view.Jobs, view.Paused...)
+	reports := map[string]bool{} // a fan-out that names its refused pieces itself
+	for _, j := range jobs {
+		reports[j.ID] = j.State == contract.StateSucceeded || j.State == contract.StateFailed
+	}
+	for _, j := range jobs {
+		refused := j.State == contract.StateSucceeded && slices.ContainsFunc(j.RebuiltBy, func(r contract.RebuiltBy) bool { return r.Refused != "" })
+		if refused && (j.Parent == "" || !reports[j.Parent]) {
+			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "must not be used:", oneLine(j.Reason)), oneLine(j.Next))})
+		}
 		if j.Parent != "" {
 			continue // its fan-out reports it
 		}
@@ -171,9 +180,6 @@ func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, projec
 			state = "stalled"
 		}
 		counts[state]++
-		if j.State == contract.StateSucceeded && slices.ContainsFunc(j.RebuiltBy, func(r contract.RebuiltBy) bool { return r.Refused != "" }) {
-			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "must not be used:", oneLine(j.Reason)), oneLine(j.Next))})
-		}
 		if state == "stalled" || j.State == contract.StateFailed {
 			problems = append(problems, outcome{j.ID, clauses("; next: ", clauses(" ", j.Name, "failed.", oneLine(j.Reason)), cmpOr(oneLine(j.Next), "check myce status "+j.ID))})
 			if j.Stall != nil {

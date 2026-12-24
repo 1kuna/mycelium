@@ -21,6 +21,12 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 	if !gpuForm(l) {
 		return func(map[string]string) {}, nil
 	}
+	// A worker updated while the job was staging starts it over. What proves
+	// a form, and what its result is marked with, is what it was granted under.
+	if l.FormVersion != "" && l.FormVersion != anygpu.Version() {
+		return nil, &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
+			Reason: "the worker's GPU translation changed after placement"}}
+	}
 	mode := anygpu.Run
 	switch {
 	case l.Extension != nil: // its own check decides, and must see what its jobs will
@@ -54,7 +60,7 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
 	}
-	res.Form = &contract.FormReport{Version: anygpu.Version(), Random: r.Random > 0, Checked: r.Checked}
+	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked}
 	if len(r.Mismatch) > 0 {
 		res.Form.Mismatch = r.Mismatch[0]
 	}

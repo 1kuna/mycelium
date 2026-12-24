@@ -697,7 +697,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	form, err := installForm(l, a.dirs)
 	if err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err), nil
+		cause := &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}
+		var changed *contract.CauseError
+		if errors.As(err, &changed) {
+			cause = &changed.Cause
+		}
+		return w.refuse(a, cause, err), nil
 	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)

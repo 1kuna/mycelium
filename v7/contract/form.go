@@ -55,7 +55,8 @@ type RebuiltBy struct {
 	Refused string   `json:"refused,omitempty"` // only in replies: why that form was found wrong since
 }
 
-func (r RebuiltBy) same(o RebuiltBy) bool {
+// Same reports whether one verdict is about both.
+func (r RebuiltBy) Same(o RebuiltBy) bool {
 	return r.Form == o.Form && r.Program == o.Program && r.Version == o.Version
 }
 
@@ -72,7 +73,7 @@ func (r RebuiltBy) Platforms() (on, from string) {
 func AddRebuilt(list []RebuiltBy, more ...RebuiltBy) []RebuiltBy {
 	out := slices.Clone(list)
 	for _, r := range more {
-		i := slices.IndexFunc(out, r.same)
+		i := slices.IndexFunc(out, r.Same)
 		if i < 0 {
 			out = append(out, r)
 			continue
@@ -88,8 +89,9 @@ func AddRebuilt(list []RebuiltBy, more ...RebuiltBy) []RebuiltBy {
 
 // RefusedResult tells the owner of a finished job that a form its result came
 // from has been found wrong since, and what to do. Both are empty for others.
+// Pieces of a fan-out have results of their own, even when it failed.
 func (j Job) RefusedResult() (reason, next string) {
-	if j.State != StateSucceeded {
+	if j.State != StateSucceeded && (j.FanOut == nil || !j.State.Terminal()) {
 		return "", ""
 	}
 	i := slices.IndexFunc(j.RebuiltBy, func(r RebuiltBy) bool { return r.Refused != "" })
@@ -103,8 +105,8 @@ func (j Job) RefusedResult() (reason, next string) {
 		what = "the result of " + strings.Join(r.Pieces, ", ")
 	}
 	next = "run it again with --platform " + from + " and a new --key"
-	if d := j.Dependency; d != nil && slices.ContainsFunc(d.RebuiltBy, r.same) {
-		what, next = "a result it was made from", "run job "+d.Job+" again with --platform "+from+" and a new --key, then this one after it"
+	if d := j.Dependency; d != nil && slices.ContainsFunc(d.RebuiltBy, r.Same) {
+		what, next = "a result it was made from", "do what myce status "+d.Job+" says, then run this one after it with a new --key"
 	}
 	return what + " comes from a program written for " + from + " and rebuilt for " + on + ", which was found wrong there later: " + r.Refused, next
 }

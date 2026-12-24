@@ -307,9 +307,12 @@ type Attempt struct {
 
 	WorkerSaveProgress contract.SaveProgress `json:"worker_save_progress,omitzero"`
 
-	FormVersion string           `json:"form_version,omitempty"` // the translation its machine had when it was granted a rebuilt form
-	FormRefused bool             `json:"form_refused,omitempty"` // its rebuilt form was shown wrong while it ran
-	Replacement *ReplacementStop `json:"replacement,omitempty"`  // placement hold survives changes to Stop
+	// RebuiltBy is fixed when a rebuilt form is granted: that form and its
+	// translation first, then those behind the save it goes on from. It runs
+	// under that translation or not at all.
+	RebuiltBy   []contract.RebuiltBy `json:"rebuilt_by,omitempty"`
+	FormRefused bool                 `json:"form_refused,omitempty"` // its rebuilt form was shown wrong while it ran
+	Replacement *ReplacementStop     `json:"replacement,omitempty"`  // placement hold survives changes to Stop
 }
 
 // Live reports whether the attempt may still hold its machine.
