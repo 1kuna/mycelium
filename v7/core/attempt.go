@@ -327,7 +327,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			recordLoss(j)
 			recordRefusal(j, a.Machine)
 		}
-		q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, detail)
+		q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, detail, false)
 		q.requeue(w, j, detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
@@ -340,7 +340,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
-			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason)
+			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false)
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// Only retiring a live grant earns an immediate pass. Alternating
 			// readings may invalidate its replacement too. Let the regular
@@ -418,9 +418,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 
 // retryRoute keeps a job off a machine it could not start on, longer each
 // time in a row. Nothing the worker reports shows whether the fault cleared.
-func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string) {
+func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string, setup bool) {
 	m := w.machine(machine)
-	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail,
+	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Setup: setup,
 		Cache: j.Cause != nil && j.Cause.DetailCode == contract.DetailCacheNotFreed}
 	if !q.legacyPlacement {
 		last := j.LaunchFailures[machine][variant]
@@ -442,7 +442,7 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 	recordLoss(j)
 	if !q.legacyPlacement {
 		for _, key := range variants {
-			q.retryRoute(w, j, machine, key, w.machine(machine).Session, "environment build failed: "+finding)
+			q.retryRoute(w, j, machine, key, w.machine(machine).Session, "environment build failed: "+finding, true)
 		}
 	}
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)

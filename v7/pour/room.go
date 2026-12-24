@@ -29,6 +29,7 @@ type machine struct {
 	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
 	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
+	broken  *broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
 	short   bool                  // memory is at the reserve
@@ -159,6 +160,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block = p.blockOf(m)
+	m.broken = p.brokenSetups(m)
 	m.tally()
 	return m
 }
