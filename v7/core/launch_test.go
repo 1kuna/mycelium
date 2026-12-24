@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+	"mycelium/v7/learn"
 	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/pour"
@@ -1379,5 +1380,66 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 		if j.State.Terminal() || j.Losses != 0 || j.NoGuest != why.Reason || len(j.LaunchFailures) != 0 || len(j.Refused) != 0 {
 			t.Errorf("started %t: %s, %d losses, %q, %v", started, j.State, j.Losses, j.NoGuest, j.LaunchFailures)
 		}
+	}
+}
+
+// A job that starts, then fails for memory without being killed for it, has
+// nothing to learn a size from. It must not start again every second, nor wait
+// long once the machine has room.
+func TestStartedJobWithoutMemoryWaits(t *testing.T) {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner, e.cfg.Learn = planner, learn.Build
+			e.reopen()
+			s := spec("x")
+			s.Class = "production"
+			e.submit(s)
+			say := func(free uint64, reports ...contract.AttemptReport) contract.CheckinReply {
+				inv := inventory
+				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+					Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free}}, FreeCPUs: 8}})
+				must(t, err)
+				return r
+			}
+			fails := func(d *contract.Directive, read *contract.RAMRetry) {
+				say(20<<30-300<<20, running(d.Ref)) // what it holds comes back, and is no more room than it had
+				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Second,
+					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"},
+					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}, RefusedRAM: read}))
+			}
+			next := func(free uint64) *contract.Directive {
+				e.clock.Advance(time.Second)
+				say(free)
+				e.tick()
+				return find(say(free), contract.ActStart)
+			}
+			tries := 0
+			for range 200 {
+				if d := next(20 << 30); d != nil {
+					tries++
+					fails(d, nil)
+				}
+			}
+			if tries < 10 || tries > 15 {
+				t.Fatalf("started %d times in 200 s", tries)
+			}
+			for next(20<<30) == nil { // the last try, which fails too
+			}
+			fails(find(say(20<<30), contract.ActStart), nil)
+			d := next(21 << 30)
+			if d == nil {
+				t.Fatal("it waits although the machine has more room than when it failed")
+			}
+			fails(d, &contract.RAMRetry{At: e.clock.Now(), Usable: 22 << 30})
+			for range 60 {
+				if next(21<<30) != nil {
+					t.Fatal("it started again with less room than when it failed")
+				}
+			}
+			if next(23<<30) == nil {
+				t.Fatal("it waits although others gave back room")
+			}
+		})
 	}
 }

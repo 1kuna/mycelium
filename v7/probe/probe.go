@@ -76,6 +76,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		Containment: containment(p.cfg.Slice),
 		Role:        p.cfg.Role,
 		StorageRole: p.cfg.StorageRole,
+		OOMD:        OOMD(ctx),
 	}
 	if p.cfg.Role == "interactive" {
 		inv.StorageRole = contract.NoRetainedData
