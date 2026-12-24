@@ -11,6 +11,7 @@ import (
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
+	"mycelium/v7/store"
 )
 
 // A start whose reply was lost never ran, because the worker's complete
@@ -490,5 +491,75 @@ func TestExtensionVersionConflict(t *testing.T) {
 	changed.Files["requirements.txt"] = []byte("# other\n")
 	if _, err := r.AddExtension(t.Context(), changed); code(err) != "extension_version_conflict" {
 		t.Fatalf("changed files under the same version: %v", err)
+	}
+}
+
+// A piece that failed on infrastructure and kept a save can be resumed while
+// its siblings run. Its failure no longer counts against the parent.
+func TestResumeReopensAPiece(t *testing.T) {
+	t.Parallel()
+	r := liveRig(t)
+	w := r.station("worker")
+	w.report(t)
+	s := spec("work")
+	s.Resumable = true
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	parent := r.queue(t, s)
+	lost := parent.FanOut.Children[0]
+	r.q.mu.Lock()
+	must(t, r.q.tx(func(tx *txn) error {
+		j := tx.job(lost)
+		j.Checkpoint = &store.Checkpoint{Generation: 1, Target: contract.ExecutionTarget{OS: inventory.Kind.OS, Arch: inventory.Kind.Arch, Platform: "cpu"}, Files: contract.FileManifest{"save": ref(1)}}
+		r.q.finish(tx, j, contract.StateFailed, "infrastructure_retries_exhausted", "")
+		return nil
+	}))
+	r.q.mu.Unlock()
+	if got := r.read(t, parent.ID); got.State.Terminal() {
+		t.Fatalf("the parent settled with a piece left: %s", got.State)
+	}
+	_, err := r.Resume(t.Context(), lost, contract.ResumeJobRequest{IfRevision: r.read(t, lost).PauseRevision})
+	must(t, err)
+	if again, err := r.Resume(t.Context(), lost, contract.ResumeJobRequest{}); err == nil {
+		t.Fatalf("a repeat under the old revision was accepted: %+v", again.State)
+	}
+	for range 2 {
+		r.plan(t)
+		w.finish(t, contract.AttemptResult{Ref: w.start(t), Success: true})
+		w.idle(t)
+	}
+	if got := r.read(t, parent.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("the parent is %s: %s", got.State, got.Reason)
+	}
+}
+
+// A grant that counted on a ready environment is taken back when the worker
+// no longer has it, and the job is charged nothing.
+func TestGrantWithoutItsEnvironment(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+		return []contract.Variant{{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
+			Environment: &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated"}}}, nil
+	}
+	r := newRig(t, e)
+	w := r.station("worker")
+	w.Inventory.WheelImages, w.Inventory.IsolatedEnvironmentBuilds = true, "ready"
+	w.Ready = []string{"isolated"}
+	w.report(t)
+	j := r.queue(t, spec("x"))
+	r.plan(t)
+	if got := r.read(t, j.ID); got.Attempt != 1 {
+		t.Fatalf("nothing was granted: %+v", got.State)
+	}
+	w.Ready = nil
+	w.idle(t)
+	if got := r.read(t, j.ID); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("state %s, losses %d, retries %d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+	w.Ready = []string{"isolated"}
+	w.idle(t)
+	r.plan(t)
+	if ref := w.start(t); ref.Attempt != 2 {
+		t.Fatalf("started %+v", ref)
 	}
 }

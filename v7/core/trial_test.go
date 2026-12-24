@@ -30,13 +30,17 @@ type contentBlobs struct {
 }
 
 func (b contentBlobs) Open(_ context.Context, r contract.FileRef) (io.ReadCloser, error) {
+	b.mu.Lock() // the queue compares in the background
+	defer b.mu.Unlock()
 	return io.NopCloser(bytes.NewReader(b.data[r.SHA256])), nil
 }
 
 func (b contentBlobs) keep(s string) contract.FileManifest {
 	sum := sha256.Sum256([]byte(s))
 	r := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(s))}
+	b.mu.Lock()
 	b.data[r.SHA256] = []byte(s)
+	b.mu.Unlock()
 	b.add(r)
 	return contract.FileManifest{"out.json": r}
 }

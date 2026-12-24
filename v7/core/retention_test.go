@@ -249,3 +249,34 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 		t.Fatal("settled delivery remains")
 	}
 }
+
+// A job's records stay while an attempt of it may still hold a machine.
+func TestRetentionWaitsForRelease(t *testing.T) {
+	t.Parallel()
+	env := newEnv(t)
+	old := t0.Add(-2 * RecordRetention)
+	a := &store.Attempt{Ref: contract.AttemptRef{Job: "held", Attempt: 1}, Machine: "gone", GrantedAt: old, EndedAt: &old, Outcome: contract.OutcomeHostFault}
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for _, id := range []string{"held", "free"} {
+			if err := tx.PutJob(&store.Job{ID: id, Spec: spec(id), Attempt: 1, State: contract.StateFailed, Queued: old, FinishedAt: &old, Revision: 2}); err != nil {
+				return err
+			}
+		}
+		return tx.PutAttempt(a)
+	})
+	must(t, err)
+	env.reopen()
+	must(t, env.q.PruneRecords(t.Context()))
+	if s := env.q.RecordRetentionHealth(); s.FamiliesDetached != 1 || s.FamiliesDeferred != 1 {
+		t.Fatalf("retention: %+v", s)
+	}
+	_, err = env.q.Job(t.Context(), "held")
+	must(t, err)
+	a.Released = true
+	_, err = env.q.db.Write(func(tx *store.Tx) error { return tx.PutAttempt(a) })
+	must(t, err)
+	must(t, env.q.PruneRecords(t.Context()))
+	if _, err := env.q.Job(t.Context(), "held"); err == nil {
+		t.Fatal("the released job's records remain")
+	}
+}
