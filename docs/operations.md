@@ -678,9 +678,11 @@ any others.
   - sends anything beyond its own machine, looks up a name, or is refused by a
     port of its own where a program listens on the donor;
   - takes a port of its own choice, or listens, where other computers can reach
-    it, locks a file that isn't its own, lists or
-    signals the donor's processes, or uses shared memory or message queues
-    others may have made;
+    it, or one that a program of the donor has already;
+  - locks a file that isn't its own, in any of Linux's ways, or uses shared memory
+    or message queues others may have made;
+  - lists the donor's processes, signals or asks about one by its number, or reads
+    the lists of the donor's connections, locks or keys below `/proc`;
   - has files whose names the Mac's disk would merge or can't keep. That disk
     folds case, accents, `ß` and more, so Mycelium makes each name there and
     looks, for inputs, outputs and saves.

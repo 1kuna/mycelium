@@ -148,9 +148,17 @@ These things aren't noticed, so a result could differ:
   simulation that builds on those digits can then end differently.
 - A user that a system service made up for itself while it runs (systemd's
   `DynamicUser`). Example: `id earlyoom` says there is no such user.
-- One process looked up by its number. Example: `cat /proc/1234/status` for
-  another program's number says there is no such file. Listing all programs, or
-  signalling one, is noticed.
+- One process looked up by its number below `/proc`. Example: `cat /proc/1234/status`
+  for another program's number says there is no such file. And a number that both a
+  program of the machine and one of the job's own have means the job's. Listing all
+  programs, or signalling or asking about one by its number (`kill -0 1234`), is
+  noticed.
+- What is mounted where, and the machine's settings and free space. Examples:
+  `/proc/mounts`, `sysctl vm.overcommit_memory`, `df`. Go, Java and many number
+  libraries read the first at every start to find their own limits, so noticing it
+  would send nearly every job away.
+- How much room the job's own files take on the disk. Example: `du` in the job's
+  folder. For the machine's files it is the machine's answer.
 - A file made and removed again outside the job's folders. Example: a job makes
   `/tmp/lock` for a moment to keep another job out. The other job doesn't see it.
 - A change to the machine's own files after the job read them, when that machine
