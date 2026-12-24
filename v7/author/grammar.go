@@ -81,6 +81,7 @@ type spec struct {
 	ResumeCompatibility *resumeCompatibility     `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
 	Preemptible         bool                     `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
 	WorkerData          string                   `json:"worker_data,omitempty" yaml:"-"`
+	Digits              string                   `json:"digits,omitempty" yaml:"-"`
 	AllowCPUFallback    bool                     `json:"allow_cpu_fallback,omitempty" yaml:"-"`
 	ExclusiveDevice     bool                     `json:"exclusive_device,omitempty" yaml:"-"`
 	Advanced            *advanced                `json:"advanced,omitempty" yaml:"advanced,omitempty"`
@@ -90,6 +91,7 @@ type spec struct {
 type advanced struct {
 	CheckpointPolicy    string               `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
 	WorkerData          string               `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`
+	Digits              string               `json:"digits,omitempty" yaml:"digits,omitempty"`
 	AllowCPUFallback    bool                 `json:"allow_cpu_fallback,omitempty" yaml:"allow_cpu_fallback,omitempty"`
 	Exclusive           string               `json:"exclusive,omitempty" yaml:"exclusive,omitempty"`
 	ExclusiveDevice     bool                 `json:"exclusive_device,omitempty" yaml:"exclusive_device,omitempty"`

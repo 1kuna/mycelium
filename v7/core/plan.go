@@ -524,6 +524,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		}
 		v.FormSaves[form] = q.resumeTargets(j, &s.Checkpoint, v.Variants)
 	}
+	v.Digits = s.Digits
 	if v.Frozen, v.NoGuest = j.Checkpoint.Whole(), j.NoGuest; v.Frozen {
 		v.Needs = j.Checkpoint.Needs
 	}

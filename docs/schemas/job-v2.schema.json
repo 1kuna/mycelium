@@ -74,6 +74,9 @@
         "checkpoint": {
           "type": "string"
         },
+        "digits": {
+          "type": "string"
+        },
         "disk": {
           "$ref": "#/$defs/DiskNeeds"
         },
@@ -5890,6 +5893,10 @@
         },
         "deadline": {
           "format": "date-time",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
+        "digits": {
           "type": "string",
           "x-contract": "diagnostic"
         },

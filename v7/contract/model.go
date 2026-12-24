@@ -1404,6 +1404,7 @@ type JobView struct {
 	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	Needs         []string                     `json:",omitempty"` // and only where a lane has these Features
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
+	Digits        string                       `json:",omitempty"` // Spec.Digits
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
 	Estimates     map[RouteKey]Estimate `json:"-"` // filled by core from the Estimator

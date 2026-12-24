@@ -135,6 +135,7 @@ advanced:
 | `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
 | `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
+| `digits` | The named processor | `any`: a job for one kind of processor may start where another stands in for it, such as an Intel job on a Mac. Number libraries choose their code by the processor, so the last digits may differ |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
 | `keep_on_failure` | None | Files a failed attempt publishes |
 | `logs` | `keep` | `none` discards stdout and stderr |

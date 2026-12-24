@@ -12,6 +12,11 @@ import (
 
 const WorkerDataEphemeral = "ephemeral"
 
+// DigitsAny lets a job run where another kind of processor stands in for the one
+// it names. Number libraries pick their code by the processor, so the last digits
+// of a result may differ there.
+const DigitsAny = "any"
+
 // SavesWhole reports whether a job that keeps no saves may be saved whole by
 // the machine it runs on. Such a save holds its memory, its settings and the
 // files it opened, so production and private work is never saved that way. Nor
@@ -99,6 +104,7 @@ type Spec struct {
 	SizeHint            SizeHint             `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
 	MemoryLimitGB       *float64             `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
 	WorkerData          string               `json:"worker_data,omitempty" yaml:"-"`
+	Digits              string               `json:"digits,omitempty" yaml:"-"`
 	AllowCPUFallback    bool                 `json:"allow_cpu_fallback,omitempty" yaml:"-"`
 	ExclusiveDevice     bool                 `json:"exclusive_device,omitempty" yaml:"-"`
 	Workload            *Workload            `json:"workload,omitempty" yaml:"workload,omitempty"`
@@ -184,7 +190,7 @@ func (s Spec) public() Spec {
 	p := Spec{Name: s.Name, Project: s.Project, Priority: s.Priority, JobPriority: s.JobPriority, Class: s.Class, SubmissionKey: s.SubmissionKey,
 		Needs: s.Needs, Logs: s.Logs, Deadline: s.Deadline, Resumable: s.Resumable, Preemptible: s.Preemptible,
 		StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines,
-		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin, WorkerData: s.WorkerData}
+		Workload: s.Workload, AuthoringOrigin: s.AuthoringOrigin, WorkerData: s.WorkerData, Digits: s.Digits}
 	var check map[string]json.RawMessage
 	if json.Unmarshal(s.ExtensionCheck, &check) == nil && check != nil {
 		kept := map[string]json.RawMessage{"work": json.RawMessage(`""`), "directory": json.RawMessage(`""`)}
@@ -428,6 +434,7 @@ type Advanced struct {
 	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
 	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
 	WorkerData          string               `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`
+	Digits              string               `json:"digits,omitempty" yaml:"digits,omitempty"`
 	AllowCPUFallback    bool                 `json:"allow_cpu_fallback,omitempty" yaml:"allow_cpu_fallback,omitempty"`
 	Exclusive           string               `json:"exclusive,omitempty" yaml:"exclusive,omitempty"`
 	ExclusiveDevice     bool                 `json:"exclusive_device,omitempty" yaml:"exclusive_device,omitempty"`

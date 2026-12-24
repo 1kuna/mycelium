@@ -28,6 +28,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "production needs its tools on the machine itself", ""
 	case lane.From != "" && j.NoGuest != "":
 		return "a guest can't run it: " + j.NoGuest, ""
+	case lane.From != "" && lane.Kind.Arch != inv.Kind.Arch && j.Digits != DigitsAny && !j.Frozen:
+		return "it asks for a real " + lane.Kind.Arch + " processor (advanced.digits: any allows others)", ""
 	case j.Frozen && v.Form != nil:
 		return "it was put away while it ran as written", ""
 	case j.Frozen && lane.CantWake(j.Needs) != "":

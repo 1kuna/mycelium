@@ -1106,6 +1106,24 @@ func TestAJobFollowsItsFilesToABorrowedLane(t *testing.T) {
 	}
 }
 
+// Another kind of processor may change the last digits of a result, so a job starts on
+// one that stands in for its own only if its author allows that.
+func TestOnlyAJobThatAllowsItStartsOnAnotherProcessor(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("mac", 10, 16, "darwin"))
+	mac := &w.machines[0].Inventory
+	mac.Lanes = []contract.ExecutionLane{{Kind: mac.Kind}, {Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}}, From: "intel"}}
+	exact, any := work("exact", time.Hour, 4, 1, "linux"), work("any", time.Hour, 4, 1, "linux")
+	for _, j := range []*truth{exact, any} {
+		j.v.Work, j.v.Variants[0].Target.Arch = "same", "amd64"
+	}
+	any.v.Digits = contract.DigitsAny
+	w.submit(exact, any)
+	if starts := New().Plan(w.snapshot()).Starts; len(starts) != 1 || starts[0].Job != "any" {
+		t.Fatalf("started %+v, want only the job that allows it", starts)
+	}
+}
+
 // An unproven form never carries a job's result. Work that comes back has it
 // tried on room nothing else wants, once, and real work takes that room at once.
 func TestUnprovenFormsAreOnlyTried(t *testing.T) {

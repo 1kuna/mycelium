@@ -112,6 +112,9 @@ func (s *Spec) ValidateJob() error {
 	default:
 		findings = append(findings, foldErr("job_execution_invalid", "isolation", "isolation must be sandboxed, ci or unsandboxed"))
 	}
+	if s.Digits != "" && s.Digits != DigitsAny {
+		findings = append(findings, foldErr("job_spec_invalid", "digits", "digits must be any"))
+	}
 	findings = append(findings, s.ValidateRecovery())
 	p := s.Needs.Platform
 	for _, name := range append(slices.Clone(p.Required), p.Preferred...) {

@@ -27,7 +27,7 @@ func (s spec) contract() contract.Spec {
 		GiveUpAt: s.GiveUpAt, StartBy: s.StartBy, StartWindow: s.StartWindow, ExpectedMinutes: s.ExpectedMinutes,
 		Isolation: s.Isolation, Reason: s.Reason, RequirementReasons: s.RequirementReasons, RequireTarget: s.RequireTarget, OnlyPlatform: s.OnlyPlatform,
 		AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, SizeHint: contract.SizeHint(s.SizeHint),
-		MemoryLimitGB: s.MemoryLimitGB, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, ExclusiveDevice: s.ExclusiveDevice,
+		MemoryLimitGB: s.MemoryLimitGB, WorkerData: s.WorkerData, Digits: s.Digits, AllowCPUFallback: s.AllowCPUFallback, ExclusiveDevice: s.ExclusiveDevice,
 		AuthoringOrigin: s.AuthoringOrigin, PrepareSource: s.PrepareSource, ProfileMemory: s.ProfileMemory,
 	}
 	if s.Execution != nil {
