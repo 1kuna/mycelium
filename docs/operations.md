@@ -837,7 +837,8 @@ changes as jobs come and go.
 Programs that Mycelium doesn't run come first, on any computer. The cores they
 used over the last fifteen seconds are not offered to jobs, so a dip of a second
 or two doesn't let more in. Neither is the RAM they hold, nor what they have
-compressed or swapped out beyond the memory reserve. A computer busy with other
+compressed or swapped out, as far as they would take it back while the job runs
+and the memory reserve doesn't cover it. A computer busy with other
 work so takes fewer jobs, or none, and takes more again as that work ends.
 Production and interactive jobs still start there, and nothing that runs is
 stopped for it.
