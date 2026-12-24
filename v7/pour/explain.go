@@ -120,6 +120,37 @@ func (p *pass) lacks(r *route) string {
 	return "needs the machine to itself"
 }
 
+// frees names the cards c waits for and what has to end there, and a model
+// that would make room if it left: its gateway unloads it once it is idle.
+func (p *pass) frees(c *claim, routes []*route) string {
+	s := ""
+	if len(c.devs) > 0 {
+		var ids []string
+		for _, h := range c.r.m.holds {
+			if h.id() != "" && by(c.at)(h) && slices.ContainsFunc(h.devs, func(d string) bool { return slices.Contains(c.devs, d) }) {
+				ids = append(ids, h.id())
+			}
+		}
+		if s = ": " + strings.Join(c.devs, " and ") + " is expected first"; len(ids) > 0 {
+			s += ", after " + strings.Join(ids, ", ")
+		}
+	}
+	for _, r := range routes {
+		if !r.open() {
+			continue
+		}
+		for _, h := range r.m.holds {
+			if h.a == nil || p.engine(h.a.Ref) == nil {
+				continue
+			}
+			if devs, ok := r.m.fit(r, func(o *hold) bool { return o == h }); ok {
+				return s + ", or " + cmp.Or(strings.Join(devs, " and "), "room on "+r.m.v.ID) + " sooner if the model " + h.id() + " is idle and leaves"
+			}
+		}
+	}
+	return s
+}
+
 // holders names the jobs that take the most of a pool, largest first.
 func (m *machine) holders(pool string) string {
 	hs := slices.DeleteFunc(slices.Clone(m.holds), func(h *hold) bool { return h.need[pool] == 0 || h.id() == "" })

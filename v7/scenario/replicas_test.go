@@ -136,12 +136,23 @@ func TestOnDemandReclaim(t *testing.T) {
 
 func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 	t.Parallel()
+	for _, planner := range []string{"", "pour"} {
+		t.Run("planner "+planner, func(t *testing.T) { replicaDrain(t, planner) })
+	}
+}
+
+func replicaDrain(t *testing.T, planner string) {
+	t.Parallel()
 	single := xpuHost
 	single.devices = single.devices[:1]
-	f := newFleet(t, single)
+	f := newFleet(t)
+	f.planner = planner
+	f.restart()
+	f.join(single, "xpu-a")
 	m := f.machine("xpu-a")
 	s := replicaSpec("elastic")
 	s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	s.ExclusiveDevice = planner == "pour" // the other keeps a card a model has to itself
 	s.ReplicaDrainSeconds = 1801
 	if status, _ := f.call("POST", "/api/jobs/replicas/queue", s); status != 400 {
 		t.Fatalf("unbounded drain accepted: %d", status)

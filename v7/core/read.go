@@ -607,6 +607,11 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 	if est != nil {
 		fillEstimates(&s, est)
 	}
+	if p, ok := q.cfg.Planner.(contract.IdleReleaser); ok {
+		// It answers from this snapshot in a few passes. A busy fleet reports
+		// more often than that, so waiting for a quiet moment would answer nobody.
+		return p.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
+	}
 	return plan.IdleRelease(s, engines, func() bool {
 		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
 	})
