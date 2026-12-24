@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -146,15 +145,20 @@ func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
 			w.report(t, running(at))
 			save := func(n int) error {
 				p := contract.CheckpointPublication{Ref: at, Machine: w.Machine, Session: w.Session, Marker: ref(base + 100 + n),
-					Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{fmt.Sprintf("generation-%d/%s", n, contract.CheckpointProgramFile): ref(base + n)}}}
+					Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{contract.ProgramPart(int64(n), 0): ref(base + n)}}}
+				if n == 3 { // what changed since the one before, on top of it
+					p.Checkpoint.Files = contract.FileManifest{contract.ProgramPart(3, 0): ref(base + 2), contract.ProgramPart(3, 1): ref(base + 3)}
+				}
 				r.blobs.add(refs(checkpointFiles(p))...)
 				_, err := r.Queue.PublishCheckpoint(t.Context(), p)
 				return err
 			}
-			swept := func() (n int) {
+			swept := func(of ...int) (n int) {
 				count := func(f contract.FileRef) {
-					if f == ref(base+1) || f == ref(base+2) {
-						n++
+					for _, i := range of {
+						if f == ref(base+i) {
+							n++
+						}
 					}
 				}
 				if m, ok := r.Queue.(*Member); ok {
@@ -173,12 +177,16 @@ func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
 				t.Fatalf("%s: saved whole: %v", c.name, err)
 			}
 			if c.kept {
-				if n := swept(); n != 0 {
+				if n := swept(1); n != 0 {
 					t.Fatal("a sweep took the save of a running job")
 				}
 				must(t, save(2))
-				if n := swept(); n != 1 {
+				if n := swept(1, 2); n != 1 {
 					t.Fatalf("%d saves swept after a newer one, want the old one", n)
+				}
+				must(t, save(3))
+				if n := swept(2, 3); n != 0 {
+					t.Fatal("a sweep took what the newest save still needs")
 				}
 			}
 			exit := 0
@@ -186,7 +194,7 @@ func TestAWholeSaveIsKeptNoLongerThanItsJob(t *testing.T) {
 			if got := r.read(t, j.ID); got.State != contract.StateSucceeded {
 				t.Fatalf("%s: %s", c.name, got.State)
 			}
-			if n := swept(); c.kept && n == 0 {
+			if n := swept(2, 3); c.kept && n != 2 {
 				t.Fatal("the save outlived its job")
 			}
 		}

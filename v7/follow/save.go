@@ -52,6 +52,9 @@ func savedFiles(dir string) (contract.FileManifest, int64, error) {
 	return m.Myce.Files, m.Myce.Generation, nil
 }
 
+// mostParts bounds a save, as each part is a file of its own to fetch.
+const mostParts = 16
+
 // keep makes disk the newest save. If only says what changed since the last
 // one, that is all it writes, and the parts of the last one stay part of it
 // for as long as they aren't larger than the whole would be.
@@ -69,7 +72,7 @@ func keep(dir string, disk *os.File, about saved, free, only []span, asked time.
 	for i := 1; i < len(old); i++ {
 		more += old[contract.ProgramPart(n, i)].SizeBytes
 	}
-	if only == nil || len(old) == 0 || more > old[contract.ProgramPart(n, 0)].SizeBytes {
+	if only == nil || len(old) == 0 || len(old) == mostParts || more > old[contract.ProgramPart(n, 0)].SizeBytes {
 		old, only = nil, nil
 	}
 	for i := range len(old) {

@@ -17,8 +17,9 @@ import (
 // the pages it wrote since the copy before and this machine clones the
 // guest's disk. What changed on the disk is then sent while it runs on.
 
-// copyShare is how much longer a job runs between copies than one takes, so
-// that they cost it about 2%. It is also how much work a lost machine loses.
+// copyShare is how much longer a job runs between copies than it stands still
+// for one, so that they cost it about 2%. That is also the most work it loses
+// with its machine.
 const copyShare = 50
 
 // copies are those of one job's guest.
@@ -31,7 +32,7 @@ type copies struct {
 	done  chan struct{} // closed when the copy asked for is done with
 	saves chan struct{} // the same, once its job stands still for it
 	asked time.Time
-	took  time.Duration
+	still time.Duration // how long the last one held the job up
 	fails int
 }
 
@@ -56,7 +57,7 @@ func (c *copies) since(disk *os.File) error {
 // ask has a job copied whenever that is worth it.
 func (c *copies) ask(over <-chan struct{}) {
 	for began := time.Now(); c.fails < 3; {
-		wait := max(c.took*copyShare, 5*time.Second) - time.Since(began)
+		wait := max(c.still*copyShare, 5*time.Second) - time.Since(began)
 		select {
 		case <-over:
 			return
@@ -113,7 +114,7 @@ func (c *copies) held(disk *os.File, m said, goOn func()) {
 	}
 	now, err := cloneOpen(disk, c.at)
 	goOn()
-	fmt.Fprintln(os.Stderr, "DEBUG still", time.Since(c.asked))
+	c.still = time.Since(c.asked)
 	if err != nil {
 		fail(err.Error())
 		return
@@ -129,8 +130,6 @@ func (c *copies) held(disk *os.File, m said, goOn func()) {
 }
 
 func (c *copies) finish() {
-	c.took = time.Since(c.asked)
-	fmt.Fprintln(os.Stderr, "DEBUG took", c.took)
 	close(c.done)
 }
 
