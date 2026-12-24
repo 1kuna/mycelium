@@ -50,6 +50,7 @@ type route struct {
 	stays  time.Duration // nearly any job there would be done by then
 	away   bool          // not where its author pinned it
 	worse  bool          // a rebuilt form that takes longer than the job's own
+	only   bool          // others of its kind there count at what they use, as all other work does
 }
 
 // isPrivate says whether everything the attempt touches is deleted after it.

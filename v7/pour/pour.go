@@ -79,6 +79,8 @@ type job struct {
 	v      *contract.JobView
 	tier   int
 	look   string // its shape, once asked for
+	work   *breed // all jobs of the same work share it
+	kind   *breed // and all of one kind
 	usage  float64
 	owed   bool // the room it is gathering is due, or was cleared for it
 	pos    int
@@ -90,6 +92,9 @@ type job struct {
 	aim    aim           // where it waits
 	hope   time.Duration // when it expects a result from where it waits, from now
 }
+
+// breed says on which machines jobs of one work or kind have been this pass.
+type breed struct{ on []bool }
 
 func (j *job) waits() bool { return j.v.State == contract.StateQueued && j.v.Running == nil }
 
@@ -116,10 +121,18 @@ func newPass(s *contract.Snapshot) *pass {
 			}
 		}
 	}
+	names := map[contract.WorkKey]*breed{}
+	like := func(k contract.WorkKey) *breed {
+		if names[k] == nil {
+			names[k] = &breed{on: make([]bool, len(s.Machines))}
+		}
+		return names[k]
+	}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project],
 			owed: v.Opening != nil && !v.Opening.By.After(s.Now)}
+		j.work, j.kind = like(v.Work), like(kind(j))
 		p.jobs[v.ID] = j
 		switch {
 		case v.State.Terminal():

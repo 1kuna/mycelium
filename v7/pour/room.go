@@ -259,7 +259,7 @@ func (p *pass) account(m *machine) {
 			lent += spare
 		}
 		used += h.cores
-		m.holds = append(m.holds, h)
+		m.hold(h)
 		p.describe(m, h)
 	}
 	// Work that has just gone is still in the reading. Its room is on its way.
@@ -693,23 +693,50 @@ func (m *machine) gains(r *route, g gone) bool {
 	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)
 }
 
-// siblings is how many more cores than they use now jobs of r's kind there
-// would use if each took what r is charged. Jobs of one kind behave alike, and
-// those that began together read their data together and then want their cores
-// together. So none gets a core that another like it was given and has yet to
-// use. All other work counts at what it uses. Production takes what is unused,
-// and a GPU is worth its cores.
+// siblings is how many of the unused cores there other jobs of r's kind have
+// yet to use. Jobs of one kind behave alike, and those that began together read
+// their data together and then want their cores together. So each still wants
+// what it is charged, but no more than r is, for a wide job says nothing of a
+// narrow one. Other work counts at what it uses. Of those cores, what work that
+// was queued after r's job has taken is not held against that job, or work that
+// keeps arriving could pass it for ever. Production takes what is unused, and a
+// GPU is worth its cores.
 func (m *machine) siblings(r *route, g gone) float64 {
-	n := 0.0
-	if urgent(r.j) || r.width > 0 {
-		return n
+	if r.only || urgent(r.j) || r.width > 0 || !r.j.work.on[m.i] && !r.j.kind.on[m.i] {
+		return 0
 	}
+	unused, passed := 0.0, 0.0
 	for _, h := range m.holds {
-		if h.j != nil && akin(h.j, r.j) && h.tier <= r.j.tier && (h.a == nil || !h.a.Paused) && (g == nil || !g(h)) {
-			n += max(0, r.cores-h.cores)
+		switch {
+		case h.j == nil || h.tier > r.j.tier || g != nil && g(h):
+		case akin(h.j, r.j):
+			if h.a == nil || !h.a.Paused {
+				own := r.cores
+				if h.r != nil {
+					own = min(own, h.r.cores)
+				}
+				unused += max(0, own-h.cores)
+			}
+		case h.j.v.Queued.After(r.j.v.Queued):
+			passed += h.cores
 		}
 	}
-	return n
+	return max(0, unused-passed)
+}
+
+// leftAlone says whether r has room there but for the cores that others of its
+// kind have yet to use. No other work has to make way for it then, now or later.
+func (m *machine) leftAlone(r *route) bool {
+	if m.siblings(r, nil) == 0 {
+		return false
+	}
+	only := *r
+	only.only = true
+	if _, ok := m.fit(&only, nil); !ok {
+		return false
+	}
+	_, ok := m.fit(r, nil)
+	return !ok
 }
 
 // below is how many cores work ranked under tier uses, once the work g marks
@@ -951,7 +978,13 @@ func (m *machine) add(r *route, devs []string, start time.Time) *hold {
 
 func (m *machine) restore(h *hold) {
 	m.charge(h, 1)
-	m.holds = append(m.holds, h)
+	m.hold(h)
+}
+
+func (m *machine) hold(h *hold) {
+	if m.holds = append(m.holds, h); h.j != nil {
+		h.j.work.on[m.i], h.j.kind.on[m.i] = true, true
+	}
 }
 
 func (m *machine) drop(h *hold) {
