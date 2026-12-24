@@ -1829,6 +1829,9 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		}
 	}
 	j := w.job(a.Ref.Job)
+	if copied(j) && j.Checkpoint.Attempt != a.Ref.Attempt {
+		q.wakes = max(w.now.Sub(a.GrantedAt), q.wakes*9/10)
+	}
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	if j.Attempt == a.Ref.Attempt {
 		j.Opening = nil

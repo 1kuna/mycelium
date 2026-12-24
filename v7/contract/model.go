@@ -1435,6 +1435,16 @@ type JobView struct {
 	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
+
+	Copy *JobCopy `json:",omitempty"` // while it runs: what it goes on from if its machine is lost
+}
+
+// JobCopy is a recent copy of a whole running job, safe outside its machine.
+type JobCopy struct {
+	At       time.Time        // when its machine sent it
+	Needs    []string         `json:",omitempty"` // it wakes only where a lane has these Features
+	Missing  map[string]int64 // bytes yet to fetch, for each machine here that could ever wake it
+	Takeover time.Duration    // from the loss of its machine until it runs again: as measured, and until one woke only the time to notice
 }
 
 // Resumes reports whether v could go on from its save on machines of kind k.
