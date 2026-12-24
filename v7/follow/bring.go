@@ -3,6 +3,7 @@
 package follow
 
 import (
+	"archive/tar"
 	"errors"
 	"fmt"
 	"io"
@@ -226,5 +227,55 @@ func put(from *os.Root, p string, to *os.Root, at string, told func(int64)) erro
 		return named(p, to.Symlink(l, at))
 	default: // stands for something that isn't a file, which is all that matters
 		return named(p, to.Symlink("not a file", at))
+	}
+}
+
+// ship writes everything in dir to w, and unship makes it again in another.
+func ship(dir string, w io.Writer) error {
+	t := tar.NewWriter(w)
+	return errors.Join(t.AddFS(linksToo{os.DirFS(dir)}), t.Close())
+}
+
+// linksToo lets a tar have what links say instead of what they lead to.
+type linksToo struct{ fs.FS }
+
+func (l linksToo) ReadLink(n string) (string, error)   { return fs.ReadLink(l.FS, n) }
+func (l linksToo) Lstat(n string) (fs.FileInfo, error) { return fs.Lstat(l.FS, n) }
+
+func unship(r io.Reader, dir string) error {
+	to, err := os.OpenRoot(dir)
+	if err != nil {
+		return err
+	}
+	defer to.Close()
+	for t := tar.NewReader(r); ; {
+		h, err := t.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		name := filepath.Clean(h.Name)
+		if name == "." {
+			continue
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			err = to.MkdirAll(name, 0o755)
+		case tar.TypeSymlink:
+			err = to.Symlink(h.Linkname, name)
+		case tar.TypeReg:
+			var w *os.File
+			if w, err = to.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600|fs.FileMode(h.Mode).Perm()); err == nil {
+				_, err = io.Copy(w, t)
+				err = errors.Join(err, w.Close())
+			}
+		default:
+			err = fmt.Errorf("%s: not a file", name)
+		}
+		if err != nil {
+			return err
+		}
 	}
 }

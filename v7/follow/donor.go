@@ -57,6 +57,7 @@ type donor struct {
 	files   sync.Once
 	program file
 	kernel  file
+	freezer file
 	mu      sync.Mutex
 	lends   map[string]lends // by the name of each loan
 }
@@ -116,6 +117,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeUsed, d.used)
 	m.Handle(routeProgram, &d.program)
 	m.Handle(routeKernel, &d.kernel)
+	m.Handle(routeFreezer, &d.freezer)
 	m.HandleFunc(routeDisk, d.disk)
 	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		given, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -218,11 +220,12 @@ func (d *donor) about(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	d.load()
-	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Program: d.program.sha, Kernel: d.kernel.sha}
-	var herr, gerr error
+	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Program: d.program.sha, Kernel: d.kernel.sha, Freezer: d.freezer.sha}
+	var herr, gerr, uerr error
 	a.Host, herr = os.Hostname()
 	a.Groups, gerr = os.Getgroups()
-	if err := errors.Join(herr, gerr); err != nil {
+	a.Umask, uerr = umask()
+	if err := errors.Join(herr, gerr, uerr); err != nil {
 		log.Printf("follow: nothing is lent while this can't be told: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
@@ -282,6 +285,7 @@ func (d *donor) load() {
 			return
 		}
 		d.kernel.read(filepath.Join(d.State, body.Kernel))
+		d.freezer.read(filepath.Join(d.State, body.Freezer))
 	})
 }
 
@@ -606,4 +610,19 @@ func (d *donor) learn(q usedAsk) {
 			_ = os.Rename(tmp, p)
 		}
 	}
+}
+
+// umask is this process's own, which Linux tells without changing it.
+func umask() (int, error) {
+	if runtime.GOOS != "linux" {
+		return 0o022, nil
+	}
+	b, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	_, rest, _ := strings.Cut(string(b), "\nUmask:")
+	line, _, _ := strings.Cut(rest, "\n")
+	n, err := strconv.ParseInt(strings.TrimSpace(line), 8, 32)
+	return int(n), err
 }

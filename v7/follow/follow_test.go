@@ -252,7 +252,7 @@ func TestTranslate(t *testing.T) {
 func TestOwnFoldersAreSeen(t *testing.T) {
 	work := filepath.Clean(t.TempDir()) // the temporary folder may be given with a doubled slash
 	write(t, work+"/sub/in.txt", "x")
-	p := Plan{Folders: []folder{{Path: work, Own: true}}, About: about{UID: 1000, GID: 1000}}
+	p := Plan{Folders: []folder{{Path: work, Seen: work, Own: true}}, About: about{UID: 1000, GID: 1000}}
 	l := &body.Listing{Err: 2}
 	p.lead(filepath.Dir(work), l)
 	if m := l.Ents[filepath.Base(work)]; l.Err != 0 || m == nil || !m.Dir() || m.UID != 1000 {

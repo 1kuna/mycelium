@@ -2,12 +2,10 @@ package body
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"strings"
 	"sync"
 	"syscall"
@@ -71,15 +69,18 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		if in.Decode(&m) != nil {
 			break
 		}
-		if m.Up {
+		switch {
+		case m.Up:
 			c.Started(func(s syscall.Signal) { _ = cmd.Process.Signal(s) })
-		} else {
+		case m.Stays != "":
+			c.Stays(m.Stays)
+		default:
 			e = m
 		}
 	}
 	wg.Wait()
 	_ = cmd.Wait()
-	if e.Why == "" && !e.Over {
+	if e.Why == "" && !e.Over && e.Frozen == nil {
 		e.Why = "stopped without a verdict"
 	}
 	if _, why := v.Seen(); why != "" {
@@ -113,16 +114,12 @@ func must(what string, err error) {
 	}
 }
 
-// inside is the first process of a child's private world. It starts the child,
-// passes signals on to it and reaps orphans. When the child ends, so does
-// everything it left behind.
+// inside is the first process of a child's private world.
 func inside() {
 	var s Child
 	must("files", unix.CloseRange(3, 1<<30, unix.CLOSE_RANGE_CLOEXEC)) // what the guest has open is not the child's
 	spec, _ := io.ReadAll(os.NewFile(3, "s"))
 	must("spec", json.Unmarshal(spec, &s))
-	sig := make(chan os.Signal, 8)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGPIPE)
 	must("mounts", unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""))
 	must("proc", unix.Mount("proc", s.Root+"/proc", "proc", unix.MS_NOSUID, ""))
 	var group *os.File
@@ -140,55 +137,7 @@ func inside() {
 	}
 	_ = unix.Sethostname([]byte(s.Host))
 	loUp()
-	must("root", pivot(s.Root))
-	null, err := os.Open("/dev/null")
-	must("input", err)
-	pr, pw, err := os.Pipe()
-	must("pipe", err)
-	c := exec.Command("/proc/self/exe")
-	c.Args, c.Env, c.Dir = []string{becomeName}, []string{}, "/"
-	c.Stdin, c.Stdout, c.Stderr, c.ExtraFiles = null, os.Stdout, os.Stderr, []*os.File{pr}
-	gs := make([]uint32, len(s.Groups))
-	for i, g := range s.Groups {
-		gs[i] = uint32(g)
-	}
-	c.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: &syscall.Credential{Uid: uint32(s.UID), Gid: uint32(s.GID), Groups: gs}}
-	if group != nil { // this process stays outside, to say how it ended
-		c.SysProcAttr.UseCgroupFD, c.SysProcAttr.CgroupFD = true, int(group.Fd())
-	}
-	must("start", c.Start())
-	pr.Close()
-	_, _ = pw.Write(spec)
-	pw.Close()
-	must("verdict", say(Ending{Up: true}))
-	go func() {
-		for g := range sig {
-			_ = syscall.Kill(-c.Process.Pid, g.(syscall.Signal))
-		}
-	}()
-	for {
-		var ws syscall.WaitStatus
-		pid, err := syscall.Wait4(-1, &ws, 0, nil)
-		if err == syscall.EINTR {
-			continue
-		}
-		must("wait", err)
-		if pid != c.Process.Pid {
-			continue
-		}
-		e := Ending{Code: ws.ExitStatus(), Over: true}
-		if ws.Signaled() {
-			e.Code, e.Signal = 128+int(ws.Signal()), int(ws.Signal())
-		}
-		must("verdict", say(e))
-		os.Exit(0)
-	}
-}
-
-// pivot makes root the real one: programs in a chroot can't make sandboxes of
-// their own.
-func pivot(root string) error {
-	return errors.Join(unix.Mount(root, root, "", unix.MS_BIND|unix.MS_REC, ""), os.Chdir(root), unix.PivotRoot(".", "."), unix.Unmount(".", unix.MNT_DETACH), os.Chdir("/"))
+	whole(&s, spec, group)
 }
 
 // become turns into the job's program.

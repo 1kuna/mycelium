@@ -213,6 +213,7 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			f.StringVar(&n.Slice, "cgroup-slice", n.Slice, "Linux: the worker's delegated cgroup v2 slice")
 			f.BoolVar(&n.Personal, "personal", n.Personal, "the owner's own machine (detected from a laptop chassis)")
 			f.BoolVar(&n.LinuxGuests, "linux-guests", n.LinuxGuests, "Mac: run ARM Linux jobs in guests; ARM Linux: lend this machine's tools and environments to them")
+			f.BoolVar(&n.MovesJobs, "moves-jobs", n.MovesJobs, "ARM Linux or Mac: start ordinary jobs so that they can move to another machine while they run, and carry on ones that did")
 			list(&n.ReadRoots, "native-read-root", "folder native jobs may read (repeat)")
 			list(&n.ExecRoots, "native-exec-root", "folder native jobs may read and execute (repeat)")
 		}

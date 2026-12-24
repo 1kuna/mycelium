@@ -498,6 +498,7 @@ type custodyEdit struct {
 	Observation   *contract.Observation `json:",omitempty"`
 	Miss          *capacityRow          `json:",omitempty"`
 	File          *contract.FileRef     `json:",omitempty"`
+	Drop          *contract.FileRef     `json:",omitempty"`
 	Log           *store.LogRow         `json:",omitempty"`
 }
 
@@ -1365,7 +1366,8 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 				return err
 			}
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil && len(row.Checkpoint.Files) > 0 {
+		// A whole program is one file, kept on the row so whatever drops the save can name it.
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && !row.Checkpoint.Whole() && len(row.Checkpoint.Files) > 0 {
 			checkpoint := *row.Checkpoint
 			checkpoint.Files = nil
 			row.Checkpoint = &checkpoint
@@ -1434,6 +1436,11 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 	}
 	for _, ref := range w.see {
 		if err := s.enqueueEdit(custodyEdit{File: &ref}); err != nil {
+			return err
+		}
+	}
+	for _, ref := range w.drop {
+		if err := s.enqueueEdit(custodyEdit{Drop: &ref}); err != nil {
 			return err
 		}
 	}
@@ -1638,6 +1645,8 @@ func (s *custodyStep) persistEdit() error {
 		return putJSON(s.tx.Batch(), paged.Key{Space: paged.Work, Owner: dirtyUsage, Seq: uint64(row)}, true)
 	case edit.File != nil:
 		return s.see(*edit.File)
+	case edit.Drop != nil:
+		return dropFile(s.tx, *edit.Drop, s.f.Clock)
 	case edit.Observation != nil:
 		return appendPaged(s.tx, store.Observations, edit.Observation, edit.Observation.At.UnixNano())
 	case edit.Miss != nil:

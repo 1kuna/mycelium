@@ -3404,8 +3404,12 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 			t.Fatalf("unconfirmed custody was not escalated: %s, %v", note, err)
 		}
 	}
+	// An empty guest disk left by a machine that died is long but takes no room.
+	if f, err := os.Create(filepath.Join(spec.Dirs.Root, "follow.disk")); err != nil || runtime.GOOS != "windows" && f.Truncate(1<<40) != nil || f.Close() != nil {
+		t.Fatal(err)
+	}
 	entries := preservedAttempts{h.root}.Entries()
-	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 {
+	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 || entries[0].Bytes > 1<<30 {
 		t.Fatalf("retained files were not charged as pinned storage: %+v", entries)
 	}
 	sweep := files.NewSweeper(3)
@@ -5971,6 +5975,83 @@ func TestUnchangedDemandStaysProtected(t *testing.T) {
 		}
 		if !maps.Equal(sweep.keys, step.want) {
 			t.Fatalf("after %+v the worker protects %v, want %v", step.reply, sweep.keys, step.want)
+		}
+	}
+}
+
+// A frozen program can be far larger than the work in it. Its save is dropped
+// once sending it costs more than the work, but never because the queue is away.
+func TestASaveWorthLessThanSendingItIsDropped(t *testing.T) {
+	h := makeHarness(t)
+	h.moves = true
+	h.publish = func(_ contract.AttemptRef, dir, _ string) Publisher {
+		return slowPublisher{fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}}
+	}
+	h.boot()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false)
+	proc.exit(contract.Exit{})
+	h.until(func() bool { return slices.Contains(h.ev.all(), "sending") }, false)
+	results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+	h.api.mu.Lock()
+	h.api.offline = true
+	h.api.mu.Unlock()
+	h.cycle()
+	h.clock.Advance(2 * time.Minute)
+	time.Sleep(20 * time.Millisecond)
+	if results() != 0 {
+		t.Fatal("it gave up while the queue was away")
+	}
+	h.api.mu.Lock()
+	h.api.offline = false
+	h.api.mu.Unlock()
+	h.until(func() bool { return results() == 1 }, true)
+	if r := h.api.results[0]; r.Outcome != contract.OutcomePlanned || r.StopKind != contract.StopLeave {
+		t.Fatalf("result: %+v", r)
+	}
+}
+
+type slowPublisher struct{ fakePublisher }
+
+func (p slowPublisher) Final(ctx context.Context) error {
+	p.ev.add("sending")
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// The worker restarts while a job is being put away. The save finishes meanwhile
+// and the process around the guest ends with follow.Moved (75).
+func TestAJobPutAwayWhileItsWorkerRestartsIsNoFailure(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		h := makeHarness(t)
+		h.moves = true
+		h.boot()
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+		h.until(func() bool { return h.runner.count() == 1 }, false)
+		proc := h.runner.proc(0)
+		h.clock.Advance(time.Minute)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+		h.until(func() bool { n, _, _, _ := proc.state(); return n > 0 }, false)
+		results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+		if restart {
+			h.runner.mu.Lock()
+			h.runner.adopt[ref1] = proc
+			h.runner.mu.Unlock()
+			h.stop()
+			h.w.wg.Wait()
+			proc.exit(contract.Exit{Code: 75})
+			h.boot()
+		} else {
+			proc.exit(contract.Exit{Code: 75})
+		}
+		h.until(func() bool { return results() == 1 }, true)
+		r := h.api.results[0]
+		if r.Outcome != contract.OutcomePlanned {
+			t.Errorf("restart=%v: a job that was put away was reported as %s (%+v)", restart, r.Outcome, r.Cause)
 		}
 	}
 }

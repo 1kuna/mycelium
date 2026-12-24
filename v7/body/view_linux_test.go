@@ -67,7 +67,7 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	if err := syscall.Mkfifo(work+"/pipe", 0o600); err != nil {
 		t.Fatal(err)
 	}
-	v, err := Mount(room, here{})
+	v, err := Mount(room, here{}, nil)
 	if err != nil {
 		t.Skip(err)
 	}
@@ -103,6 +103,63 @@ func TestAJobSeesHomeAndChangesNothingThere(t *testing.T) {
 	}
 	if _, e := run("cat pipe", 0); e.Why == "" {
 		t.Error("a pipe that nobody here writes to was taken for an answer")
+	}
+}
+
+// A job that moved keeps every file it knew, whatever happened at home
+// meanwhile, and no two of its files are ever taken for one.
+func TestFilesStayThemselvesAfterAMove(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	home := t.TempDir()
+	for _, n := range []string{"a", "b", "c"} {
+		if err := os.WriteFile(home+"/"+n, []byte(n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look := func(known map[string]*Listing) (string, map[string]*Listing) {
+		room := t.TempDir()
+		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
+			t.Skip(err)
+		}
+		defer syscall.Unmount(room, syscall.MNT_DETACH)
+		v, err := Mount(room, here{}, known)
+		if err != nil {
+			t.Skip(err)
+		}
+		defer v.Close(room)
+		var out strings.Builder
+		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", "stat -c '%n %i %s %Y' *"}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: home, Umask: 0o022, Host: "there",
+			Emit: func(o Out) { out.Write(o.Data) }, Started: func(func(syscall.Signal)) {}})
+		if e.Code != 0 || e.Why != "" {
+			t.Fatalf("%s, %+v", out.String(), e)
+		}
+		return out.String(), v.Dirs()
+	}
+	before, known := look(nil)
+	// Home gives the numbers of files that are gone to others.
+	for _, n := range []string{"a", "b"} {
+		if err := os.Remove(home + "/" + n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, n := range []string{"b", "a", "d"} {
+		if err := os.WriteFile(home+"/"+n, []byte("other "+n), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	after, _ := look(known)
+	if after != before {
+		t.Errorf("before the move:\n%safter it:\n%s", before, after)
+	}
+	seen := map[string]bool{}
+	for l := range strings.Lines(after) {
+		if f := strings.Fields(l); seen[f[1]] {
+			t.Errorf("two files have one number:\n%s", after)
+		} else {
+			seen[f[1]] = true
+		}
 	}
 }
 
@@ -146,7 +203,7 @@ func TestWhatIsKeptBackEndsTheJob(t *testing.T) {
 			t.Skip(err)
 		}
 		defer syscall.Unmount(room, syscall.MNT_DETACH)
-		v, err := Mount(room, keepsBack{})
+		v, err := Mount(room, keepsBack{}, nil)
 		if err != nil {
 			t.Skip(err)
 		}
@@ -232,7 +289,7 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 			t.Skip(err)
 		}
-		v, err := Mount(room, c.home)
+		v, err := Mount(room, c.home, nil)
 		if err != nil {
 			t.Skip(err)
 		}
@@ -246,5 +303,36 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 		}
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
+	}
+}
+
+// The process around a guest closes it and ends, as follow.Main does when a job
+// ends by itself. A stand-in for firecracker is enough: only the folder counts.
+func TestAGuestsFolderGoesWithIt(t *testing.T) {
+	if kit := os.Getenv("TEST_GUEST_KIT"); kit != "" {
+		g, err := startGuest(filepath.Join(kit, Kernel), "none", Machine{CPUs: 1, Memory: 1 << 30}, os.Stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		g.close()
+		os.Exit(0)
+	}
+	kit, tmp := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(kit, Firecracker), []byte("#!/bin/sh\nexec sleep 20\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const n = 20
+	for range n {
+		c := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+		c.Env = append(os.Environ(), "TEST_GUEST_KIT="+kit, "TMPDIR="+tmp)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	left, _ := filepath.Glob(tmp + "/g*")
+	if len(left) != 0 {
+		t.Errorf("%d of %d guests left their folder behind", len(left), n)
 	}
 }

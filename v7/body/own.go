@@ -38,6 +38,13 @@ const port = 5001
 // Kernel is the guest kernel's name in the folder guests start from.
 const Kernel = "kernel-" + runtime.GOARCH
 
+// Freezer is the archive beside it with what freezes a job (deploy/guest-freezer.sh).
+const Freezer = "criu.cpio"
+
+// Firecracker starts guests on Linux. It has no folders to share and, without
+// the owner's help, no network, so a guest there gets its files over its socket.
+const Firecracker = "firecracker"
+
 // options hide from guests what only some machines' processors have and a
 // program could not do without once it had found it.
 const options = "arm64.nopauth arm64.nosve arm64.nosme arm64.nomte random.trust_cpu=on"
@@ -55,9 +62,14 @@ type Machine struct {
 func Boot(dir string, program []byte, m Machine) (*Own, error) {
 	sum := sha256.Sum256(program)
 	id := hex.EncodeToString(sum[:])
-	initrd := filepath.Join(dir, id+".initrd")
-	if st, err := os.Stat(initrd); err != nil || st.Size() != int64(len(cpio("init", nil))+(len(program)+3)&^3) {
-		if err := saveInit(initrd, program); err != nil {
+	freezer, err := os.ReadFile(filepath.Join(dir, Freezer))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	sum = sha256.Sum256(freezer)
+	initrd := filepath.Join(dir, id+"-"+hex.EncodeToString(sum[:4])+".initrd")
+	if st, err := os.Stat(initrd); err != nil || st.Size() != int64(len(cpio("init", nil))+(len(program)+3)&^3+len(freezer)) {
+		if err := saveInit(initrd, program, freezer); err != nil {
 			return nil, err
 		}
 	}
@@ -148,14 +160,14 @@ func (o *Own) Yield(on bool) error { return o.g.yield(on) }
 // apart from what the guest says.
 func (o *Own) Memory() uint64 { return o.g.memory() }
 
-// saveInit wraps a program as a guest's whole system.
-func saveInit(to string, program []byte) error {
+// saveInit wraps a program as a guest's whole system, with another archive beside it.
+func saveInit(to string, program, more []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(to), ".initrd-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = f.Write(cpio("init", program))
+	_, err = f.Write(append(cpio("init", program), more...))
 	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
@@ -175,4 +187,20 @@ func cpio(name string, data []byte) []byte {
 	entry(name, 0o100755, data)
 	entry("TRAILER!!!", 0, nil)
 	return out.Bytes()
+}
+
+// CanGuest says why no guest can start on this Linux machine from what is in
+// dir, or "".
+func CanGuest(dir string) string {
+	for _, f := range []string{Kernel, Freezer, Firecracker} {
+		if _, err := os.Stat(filepath.Join(dir, f)); err != nil {
+			return "the guest's " + f + " is missing"
+		}
+	}
+	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		return "this account can't open /dev/kvm"
+	}
+	f.Close()
+	return ""
 }

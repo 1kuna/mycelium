@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"time"
 
 	"mycelium/v7/confine"
@@ -141,6 +143,15 @@ func readSaveProgress(dir string, exited <-chan struct{}) (contract.SaveProgress
 		return contract.SaveProgress{Generation: published.Myce.Generation}, nil
 	}
 	return p, err
+}
+
+// saveRefused reads a program's word that it can't be saved here, and why.
+func saveRefused(dir string) (string, bool) {
+	b, err := confine.ReadFile(dir, contract.CheckpointRefused, 4<<10)
+	if err != nil {
+		return "", false
+	}
+	return cmp.Or(strings.TrimSpace(strings.ToValidUTF8(string(b), "")), "it can't be saved"), true
 }
 
 // progressUnit is r6.77's rule for a progress file's unit.

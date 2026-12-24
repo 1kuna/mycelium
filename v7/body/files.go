@@ -163,6 +163,9 @@ func Names(dir string, shows func(p string) bool) *Listing {
 	return l
 }
 
+// Fixed is the Sig of a file that nobody changes while it is read.
+const Fixed = "fixed"
+
 // Blob is part of a file's contents, with what home says the whole file is.
 type Blob struct {
 	Sig  string
