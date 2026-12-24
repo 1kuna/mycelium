@@ -82,7 +82,7 @@ type attempt struct {
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
 	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
-	unsure          bool          // the last change failed, or an earlier worker made it
+	unsure          bool          // the last change failed or was only now made, or an earlier worker made it
 	waitedBefore    time.Duration // for a processor, under earlier workers
 	waitedKept      time.Duration // and in all, as the next one will find it
 	cores           float64

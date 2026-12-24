@@ -50,10 +50,8 @@ type group interface {
 	id() string
 	started(leader int, birth string)
 	members() ([]int, error)
-	freeze() error
-	thaw(background bool) error
-	background(on bool, keep float64) error // the same without resuming anything
-	kill() error                            // success proves no member remains
+	background(on bool, keep float64) error
+	kill() error // success proves no member remains
 	usage() (usage, error)
 	peak() uint64    // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool // the kernel enforces the attempt's memory cap
@@ -211,12 +209,6 @@ func (p *process) Kill() error {
 		return p.Terminate()
 	}
 	return custodyError(p.g.kill())
-}
-
-func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
-
-func (p *process) Thaw(background bool) error {
-	return custodyError(p.g.thaw(background || p.plan.Background))
 }
 
 // Background changes the priority alone: what the job itself has paused stays
