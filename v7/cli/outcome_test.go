@@ -1,0 +1,75 @@
+package cli
+
+import (
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+func TestOutcomeText(t *testing.T) {
+	noise := strings.Repeat("tests/test_a.py ........ [ 10%]\n", 500)
+	for _, tc := range []struct {
+		name, log, counts string
+		failed            bool
+		want, reject      []string
+	}{
+		{name: "pytest pass", log: noise + "==== 12 passed, 3 skipped in 1.20s ====\n", counts: "12 passed, 3 skipped in 1.20s"},
+		{name: "pytest failure", failed: true, counts: "1 failed, 2 passed in 0.1s",
+			log:  noise + "=== FAILURES ===\nlong trace\n=== short test summary info ===\nSKIPPED [1] x: no tool\nFAILED tests/a.py::test_x - AssertionError: 1 != 2\n\x1b[31m=== 1 failed, 2 passed in 0.1s ===\x1b[0m\n",
+			want: []string{"tests/a.py::test_x - AssertionError: 1 != 2"}, reject: []string{"SKIPPED", "10%", "\x1b"}},
+		{name: "go", failed: true, log: "ok  \tx/a\t0.1s\n" + noise + "--- FAIL: TestB (0.00s)\n    b_test.go:9: got 3\nFAIL\nFAIL\tx/b\t0.2s\n", want: []string{"--- FAIL: TestB", "got 3"}},
+		{name: "node", failed: true, log: "✖ adds (1ms)\n  Expected 3\nℹ tests 4\nℹ pass 3\nℹ fail 1\n", counts: "ℹ tests 4; ℹ pass 3; ℹ fail 1", want: []string{"✖ adds", "Expected 3"}},
+		{name: "missing tool", failed: true, log: noise + "run.sh: line 3: deno: command not found\n", want: []string{"deno: command not found"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counts, failures := outcomeText(tc.log, tc.failed, outcomeBytes)
+			if counts != tc.counts || !tc.failed && failures != "" || len(failures) > outcomeBytes+100 {
+				t.Fatalf("counts %q, %d bytes: %q", counts, len(failures), failures)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(failures, want) {
+					t.Fatalf("missing %q in %q", want, failures)
+				}
+			}
+			for _, reject := range tc.reject {
+				if strings.Contains(failures, reject) {
+					t.Fatalf("kept %q in %q", reject, failures)
+				}
+			}
+		})
+	}
+	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
+	if _, failures := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
+		t.Fatalf("unbounded failure: %d bytes", len(failures))
+	}
+}
+
+func TestMissingTools(t *testing.T) {
+	log := "sh: git: command not found\nFileNotFoundError: [Errno 2] No such file or directory: 'sh'\nexec: \"no-such-tool\": executable file not found in $PATH\nprobe_tool_missing:git\n"
+	if got := missingTools(log); !slices.Equal(got, []string{"git", "sh"}) {
+		t.Fatalf("missing %v", got)
+	}
+}
+
+// The queue's reply leaves out what the job was sent, and hears of a short
+// trial's start only with its result.
+func TestTrialOutcomes(t *testing.T) {
+	api, url := newFake(t)
+	c, err := client.New(client.Config{Queue: url, Token: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(seconds int) *time.Time { t := time.Unix(int64(1000+seconds), 0); return &t }
+	code := 3
+	trial := contract.Job{ID: "trial-1", State: contract.StateFailed, ExitCode: &code, AssignedAt: at(0), WorkerStartedAt: at(1), StartedAt: at(5), FinishedAt: at(5)}
+	api.jobs[trial.ID] = &trial
+	var out strings.Builder
+	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}})
+	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(out.String(), "with exit code 3 in 4s") {
+		t.Fatalf("%v\n%s", err, &out)
+	}
+}

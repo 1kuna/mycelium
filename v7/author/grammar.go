@@ -484,7 +484,6 @@ type piece struct {
 type source struct {
 	AdapterFile string   `json:"-" yaml:"-"`
 	Paths       []string `json:"paths,omitempty" yaml:"paths,omitempty"`
-	AllowDirty  bool     `json:"allow_dirty,omitempty" yaml:"allow_dirty,omitempty"`
 	Git         string   `json:"git,omitempty" yaml:"git,omitempty"`
 	Directory   string   `json:"directory,omitempty" yaml:"directory,omitempty"`
 	Snapshot    string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`

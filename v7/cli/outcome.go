@@ -1,0 +1,201 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/v7/author"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+// outcomeBytes is what one finished command may cost its reader. The whole
+// log stays one command away.
+const outcomeBytes = 6000
+
+var (
+	ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
+	// How test tools print totals: pytest, node, jest, vitest, cargo, swift, unittest.
+	countLine = regexp.MustCompile(`(?i)\b\d+ (passed|failed|failures?|errors?|skipped)\b|^(ℹ|#) (tests|pass|fail|skipped) \d+|^Ran \d+ tests?|^Executed \d+ tests?|^Test run with \d+ tests?`)
+	// The first line of one failure.
+	failLine = regexp.MustCompile(`^\s*(--- FAIL|FAIL\b|FAILED\b|ERROR\b|E  |not ok\b|✖|✗|×|●|panic:|fatal:|error(\[\w+\])?:)|(?i)\b(command not found|no such file or directory|missing required|modulenotfounderror|cannot find (module|package))|: error: |: Test.* failed`)
+	// How shells and languages report a program they can't find.
+	missingTool = regexp.MustCompile(`(?m)([\w.+-]+): (?:command )?not found$|No such file or directory: ['"]([\w.+-]+)['"]|exec: "([\w.+-]+)": executable file not found|spawn ([\w.+-]+) ENOENT|missing[\w ]*: ?([\w.+-]+)`)
+	fileName    = regexp.MustCompile(`[A-Za-z0-9_.@+-]+(/[A-Za-z0-9_.@+-]+)+`)
+)
+
+// outcomeText reduces a command's log to its totals and, after a failure, what
+// failed and why. Unfamiliar output keeps its last lines.
+func outcomeText(log string, failed bool, limit int) (counts, detail string) {
+	log = strings.ReplaceAll(ansi.ReplaceAllString(log, ""), "\r\n", "\n")
+	lines := strings.Split(strings.TrimSpace(log), "\n")
+	var totals []string
+	for _, line := range lines[max(0, len(lines)-40):] {
+		if countLine.MatchString(line) && !failLine.MatchString(line) {
+			totals = append(totals, strings.Trim(line, "= \t"))
+		}
+	}
+	counts = strings.Join(slices.Compact(totals), "; ")
+	if !failed && counts != "" {
+		return counts, ""
+	}
+	if whole := strings.TrimSpace(log); !failed && len(whole) <= limit {
+		return "", whole
+	}
+	pick := map[int]bool{}
+	summary := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "short test summary info") })
+	if summary >= 0 {
+		for i := summary + 1; i < len(lines); i++ {
+			pick[i] = !strings.HasPrefix(lines[i], "SKIPPED")
+		}
+	} else {
+		for i, line := range lines {
+			if failed && failLine.MatchString(line) {
+				for j := i; j < min(i+4, len(lines)); j++ {
+					pick[j] = true
+				}
+			}
+		}
+		for i := max(0, len(lines)-12); i < len(lines); i++ {
+			pick[i] = true
+		}
+	}
+	var out []string
+	size, hidden := 0, 0
+	for i, line := range lines {
+		if !pick[i] || strings.TrimSpace(line) == "" {
+			continue
+		}
+		if len(line) > 400 {
+			line = strings.ToValidUTF8(line[:400], "") + "…"
+		}
+		if size += len(line) + 1; size > limit {
+			hidden++
+			continue
+		}
+		out = append(out, line)
+	}
+	if hidden > 0 {
+		out = append(out, fmt.Sprintf("… %d more lines", hidden))
+	}
+	return counts, strings.Join(out, "\n")
+}
+
+// What the worker says while it prepares the tools isn't the command's output.
+var setupLine = regexp.MustCompile(`(?m)^environment [0-9a-f]{12}: .*\n`)
+
+// jobLog reads the last attempt's whole log.
+func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
+	var text strings.Builder
+	var cursor int64
+	attempt := 0
+	err := drainLogs(ctx, c, id, &cursor, func(l contract.Log) error {
+		if l.Attempt != attempt {
+			attempt = l.Attempt
+			text.Reset()
+		}
+		text.WriteString(l.Text)
+		return nil
+	})
+	return setupLine.ReplaceAllString(text.String(), ""), err
+}
+
+// commandOutcome is the whole answer to an attached run: the result, where
+// it ran and how long it took, then the command's own output within limit
+// bytes, or what explains a failure.
+func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int) (string, string) {
+	ok := j.State == contract.StateSucceeded
+	head := j.ID + " " + map[bool]string{true: "succeeded", false: displayState(j.State)}[ok]
+	if j.ExitCode != nil && *j.ExitCode != 0 {
+		head += fmt.Sprintf(" with exit code %d", *j.ExitCode)
+	}
+	if started := j.StartedAt; started != nil && j.FinishedAt != nil {
+		// The queue hears of a short command's start late, sometimes only with
+		// its result. The worker noted when it really began.
+		if at := j.WorkerStartedAt; at != nil && at.Before(*started) && j.AssignedAt != nil && at.After(*j.AssignedAt) {
+			started = at
+		}
+		head += " in " + j.FinishedAt.Sub(*started).Round(time.Second).String()
+	}
+	if j.Machine != "" {
+		head += " on " + j.Machine
+	}
+	log, err := jobLog(ctx, c, j.ID)
+	if err != nil {
+		return head, "log unavailable: " + err.Error()
+	}
+	counts, detail := outcomeText(log, !ok, limit)
+	head = clauses(": ", head, counts)
+	if ok {
+		if detail != "" && len(strings.TrimSpace(log)) > limit {
+			head += ". Last lines only, full log: myce logs " + j.ID
+		}
+		return head, detail
+	}
+	parts := []string{detail}
+	if root, err := os.Getwd(); err == nil {
+		id := j.ID
+		if j.Batch != nil {
+			id = j.Batch.Parent
+		}
+		for _, name := range author.Unsent(ctx, root, id, fileName.FindAllString(log, -1)) {
+			parts = append(parts, fmt.Sprintf("%s is here but Git ignores it, so it wasn't sent. If the command needs it, add --input %s", name, name))
+		}
+	}
+	if missing := missingTools(log); len(missing) > 0 {
+		manifest := "pixi.toml"
+		if e := j.Spec.Environment; path.Base(e.LockFile) == "pixi.lock" {
+			manifest = path.Join(path.Dir(e.LockFile), manifest)
+		}
+		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. If a conda package provides it, add it to %s and run pixi lock", strings.Join(missing, ", "), manifest))
+	}
+	return head, clauses("\n", append(parts, "full log: myce logs "+j.ID)...)
+}
+
+// missingTools names programs a failed command couldn't find that this
+// machine has, so the same command can pass here and fail there.
+func missingTools(log string) []string {
+	var names []string
+	for _, m := range missingTool.FindAllStringSubmatch(ansi.ReplaceAllString(log, ""), -1) {
+		name := strings.Join(m[1:], "")
+		if _, err := exec.LookPath(name); err == nil && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// sourceNote names the edits a job ran with and the commit beneath them.
+func sourceNote(sent *author.Sent) string {
+	if !sent.Uncommitted() {
+		return ""
+	}
+	var changes []string
+	for _, group := range []struct {
+		label string
+		names []string
+	}{{"edited", sent.Changed}, {"new", sent.Added}, {"deleted", sent.Deleted}} {
+		if len(group.names) > 0 {
+			changes = append(changes, fmt.Sprintf("%d %s (%s)", len(group.names), group.label, shortList(group.names)))
+		}
+	}
+	base := "with no commit yet"
+	if sent.Base != "" {
+		base = "on top of commit " + sent.Base[:min(12, len(sent.Base))]
+	}
+	return "uncommitted changes " + base + ": " + strings.Join(changes, ", ")
+}
+
+func shortList(names []string) string {
+	if len(names) > 5 {
+		return strings.Join(names[:5], ", ") + fmt.Sprintf(" and %d more", len(names)-5)
+	}
+	return strings.Join(names, ", ")
+}
