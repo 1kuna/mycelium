@@ -106,7 +106,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 		w.machine(m.ID).SetBuild(p.End(w.now))
 		return // resource and cache waits carry a receipt but spend no retry
 	}
-	if !q.legacyPlacement && report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
+	if report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
 		timed := *failure
 		seconds := report.BuildElapsed.Seconds()
 		timed.BuildSeconds = &seconds
@@ -168,12 +168,12 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 		if j == nil || j.State != contract.StateQueued || j.CancelledAt != nil {
 			continue
 		}
-		if (!q.legacyPlacement || len(q.policy.ClassAllow) > 0) && !q.policyAllows(j.Spec, id) {
+		if !q.policyAllows(j.Spec, id) {
 			continue
 		}
 		// Several jobs can share this build. Check the lane each selected
 		// before charging a retry, retaining logs or failing the job.
-		if !q.legacyPlacement && len(j.Spec.ExtensionCheck) == 0 {
+		if len(j.Spec.ExtensionCheck) == 0 {
 			kinds := productionKinds(q.approvals, j.Spec.Project, j.Spec.EffectiveClass(), q.extensionFor(j.Spec))
 			if !q.plan.PrewarmTargets[jid].ApprovedBy(kinds) {
 				continue
@@ -191,9 +191,6 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 		case failure.Code == contract.CauseIsolatedBuildUnavailable || failure.BuildDiskReservationGrew():
 			// A corrected reservation or withdrawn capability changes the
 			// next placement without consuming an infrastructure retry.
-			if q.legacyPlacement && failure.BuildDiskReservationGrew() {
-				continue
-			}
 			w.job(jid).Cause = failure
 			w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
 		case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
@@ -312,16 +309,8 @@ func (q *Queue) offerPreparation(w *txn, m *store.Machine, c contract.Checkin, b
 	}
 	p := m.Build(r.Key)
 	if p == nil {
-		var id string
-		if w.custody != nil {
-			id = derivedID(w.custody.seed, "preparation", 0)
-		} else {
-			id = newID()
-		}
-		p = &store.Preparation{ID: id, Key: r.Key, Form: b.Form}
-		if !q.legacyPlacement {
-			p.Fingerprint = m.Inventory.Fingerprint
-		}
+		p = &store.Preparation{ID: newID(), Key: r.Key, Form: b.Form}
+		p.Fingerprint = m.Inventory.Fingerprint
 		if c.Sample.HasVolumeLedger() {
 			p.DiskBytes = r.BuildDisk(c.BuildStaging)
 		}

@@ -160,19 +160,19 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			// Cores it only used because it was lent them are not what it needs.
 			o.CPUCores = min(o.CPUCores, max(a.Cores, float64(max(v[a.Variant].CPUCores, v[a.Variant].MinCPUCores))))
 		}
-		o.Prepared = !q.legacyPlacement && !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
+		o.Prepared = !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks
 		o.Disk, o.Beside = res.Disk, res.Beside
 		a.Disk, a.Beside = res.Disk, res.Beside
-		if !q.legacyPlacement && res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
+		if res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
 			a.WorkerSetup = &contract.WorkerSetup{
 				StagingSeconds:     res.Staging.Seconds(),
 				PreparationSeconds: (res.Setup - res.Staging).Seconds(),
 				StagedBytes:        res.StagedBytes,
 			}
 		}
-		if !q.legacyPlacement && max(len(a.Devices), a.DeviceCount) == 1 && !a.Whole && res.DeviceOverlap != nil &&
+		if len(a.Devices) == 1 && !a.Whole && res.DeviceOverlap != nil &&
 			*res.DeviceOverlap >= 0 && *res.DeviceOverlap <= res.Run {
 			o.DeviceOverlap = res.DeviceOverlap
 		}
@@ -189,9 +189,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
-		if !w.replicated() {
-			o.Program = q.program(j)
-		}
+		o.Program = q.program(j)
 	}
 	if headroom && cause.Code == contract.CauseMemoryHeadroom && o.Peaks["ram"].Killed {
 		// The wait costs no retry, but a kernel kill is evidence for R5.
@@ -207,8 +205,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	stripNonMemoryRAMRaise(&o, a)
 	excludeUnprovenMemoryStop(&o, a)
 	// A memory stop recast as planned above is still no evidence of need.
-	// Voters replay ends that were committed without this field.
-	o.Stopped = !q.legacyPlacement && a.StartedAt != nil && o.Outcome == outcome &&
+	o.Stopped = a.StartedAt != nil && o.Outcome == outcome &&
 		(outcome == contract.OutcomePlanned || outcome == contract.OutcomeCancelled)
 	w.obs = append(w.obs, o)
 	w.observed = append(w.observed, a.Ref)
@@ -234,7 +231,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	// Every other host fault before the command starts keeps the route too.
 	// Races with the machine's own readings were set aside as planned above,
 	// and a worker that lost isolated builds has already withdrawn them.
-	if !q.legacyPlacement && lastLaunchStep == "" && !buildRefusal && outcome == contract.OutcomeHostFault &&
+	if lastLaunchStep == "" && !buildRefusal && outcome == contract.OutcomeHostFault &&
 		a.StartedAt == nil && a.Phase == contract.PhaseRefused && cause != nil && cause.Code != contract.CauseIsolatedBuildUnavailable {
 		lastLaunchStep = "received the launch grant"
 	}
@@ -262,7 +259,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.CancelledAt = tptr(w.now)
 		q.finish(w, j, contract.StateCancelled, "", "model unloaded for higher-priority work")
 	case outcome == contract.OutcomeAccepted:
-		if a.CacheOutputs && res.OutputsCached && !q.legacyPlacement {
+		if a.CacheOutputs && res.OutputsCached {
 			m := w.machine(a.Machine)
 			m.CachedResults = append(slices.Clip(m.CachedResults), store.CachedResult{
 				AttemptRef: a.Ref, Parent: j.Parent, Piece: j.Piece,
@@ -321,8 +318,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		recordLoss(j)
 		j.Cause = cause
 		q.finish(w, j, contract.StateFailed, cause.Code, fmt.Sprintf("its outputs could not be read after any of %d runs: %s", j.OutputLosses, cmp.Or(cause.Reason, causeText(cause))))
-	// Voters keep replaying the original decision until a separate activation.
-	case a.StartedAt == nil && launchWait && (w.custody == nil || w.custody.returned):
+	case a.StartedAt == nil && launchWait:
 		j.Cause = cause
 		recordRefusal(j, a.Machine)
 		detail := cmp.Or(cause.Reason, causeText(cause))
@@ -350,15 +346,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false)
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
-			if refusal != nil && refusal.RefusedRAM != nil && refusal.RefusedRAM.Short > 0 && !q.legacyPlacement {
+			if refusal != nil && refusal.RefusedRAM != nil && refusal.RefusedRAM.Short > 0 {
 				w.waitForLaunchRoom(j, a, *refusal.RefusedRAM, cause.Reason)
-			}
-			// Only retiring a live grant earns an immediate pass. Alternating
-			// readings may invalidate its replacement too. Let the regular
-			// scheduler handle that case until the next busy heartbeat.
-			if w.replicated() && !w.now.Before(j.LastRAMRetry.Add(busyPeriod)) {
-				j.LastRAMRetry = w.now
-				w.replanRAM = a.Machine
 			}
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
 			var refusedDisk *contract.DiskRetry
@@ -376,7 +365,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				refusedRAM = res.RefusedRAM
 			}
 			w.waitForRAM(j, a.Machine, cause, refusedRAM)
-			if peak := o.Peaks["ram"]; a.StartedAt != nil && !peak.Killed && !q.legacyPlacement {
+			if peak := o.Peaks["ram"]; a.StartedAt != nil && !peak.Killed {
 				retry := j.RAMRetries[a.Machine]
 				retry.Held = peak.Bytes
 				j.RAMRetries[a.Machine] = retry
@@ -409,7 +398,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		if !q.legacyPlacement && a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
+		if a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
 			if retry, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
 				j.RAMRetries = maps.Clone(j.RAMRetries)
 				if j.RAMRetries == nil {
@@ -423,7 +412,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if cause != nil && cause.Code == contract.CauseContactLost {
 			j.Cause, detail = cause, cmp.Or(cause.Reason, detail)
 		}
-		if !q.legacyPlacement && cause == nil && a.Stop != nil {
+		if cause == nil && a.Stop != nil {
 			detail = "stop: " + string(a.Stop.Cause)
 		}
 		q.requeue(w, j, string(outcome)+": "+detail)
@@ -436,13 +425,11 @@ func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, deta
 	m := w.machine(machine)
 	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Setup: setup,
 		Cache: j.Cause != nil && j.Cause.DetailCode == contract.DetailCacheNotFreed}
-	if !q.legacyPlacement {
-		last := j.LaunchFailures[machine][variant]
-		if replicaEngine(j) {
-			last = m.LoadFailures[q.work(j)][variant]
-		}
-		hold.RetryAfter(last, w.now)
+	last := j.LaunchFailures[machine][variant]
+	if replicaEngine(j) {
+		last = m.LoadFailures[q.work(j)][variant]
 	}
+	hold.RetryAfter(last, w.now)
 	q.holdRoute(w, j, machine, variant, hold)
 }
 
@@ -454,10 +441,8 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 		finding = cause.DetailCode + ": " + finding
 	}
 	recordLoss(j)
-	if !q.legacyPlacement {
-		for _, key := range variants {
-			q.retryRoute(w, j, machine, key, w.machine(machine).Session, "environment build failed: "+finding, true)
-		}
+	for _, key := range variants {
+		q.retryRoute(w, j, machine, key, w.machine(machine).Session, "environment build failed: "+finding, true)
 	}
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
@@ -512,7 +497,7 @@ func replicaEngine(j *store.Job) bool {
 
 func (q *Queue) holdRoute(w *txn, j *store.Job, machine, variant string, hold contract.LaunchFailure) {
 	j.LaunchFailures = withFailure(j.LaunchFailures, machine, variant, &hold)
-	if q.legacyPlacement || !replicaEngine(j) {
+	if !replicaEngine(j) {
 		return
 	}
 	m := w.machine(machine)
@@ -529,9 +514,6 @@ func (q *Queue) holdRoute(w *txn, j *store.Job, machine, variant string, hold co
 
 // launched forgets the failures before a launch that worked.
 func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
-	if q.legacyPlacement {
-		return
-	}
 	j.SidecarFailures = 0
 	if _, failed := j.LaunchFailures[a.Machine][a.VariantKey]; failed {
 		j.LaunchFailures = withFailure(j.LaunchFailures, a.Machine, a.VariantKey, nil)
@@ -825,11 +807,6 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	w.walk(append(next, jobTask{ID: j.ID, Op: resolveDependency, Consumers: true})...)
 }
 
-type familyFold struct {
-	pending, failed bool
-	report          func(int) (string, []contract.PieceHold)
-}
-
 // settleParent folds a fan-out's pieces into the parent's state. Pieces that
 // finished in earlier writes come from the parent's tally, never their rows:
 // this runs under q.mu on every piece's finish.
@@ -840,10 +817,6 @@ func (q *Queue) settleParent(w *txn, id string) {
 		return
 	}
 	p := w.job(id)
-	if fold := w.family; fold != nil {
-		q.settleFamily(w, p, fold.pending, fold.failed, nil, fold.report)
-		return
-	}
 	out, ok := w.pieces[id]
 	if !ok {
 		out = q.pieces[id].clone()
@@ -867,28 +840,21 @@ func (q *Queue) settleParent(w *txn, id string) {
 	// result verified and retention never let go of.
 	w.pieces[id] = out
 	p.RebuiltBy = out.rebuilt
-	q.settleFamily(w, p, pending, len(out.failed) != 0, out.files, out.failure)
-}
-
-// The paged writer retains references to the failing pieces and renders
-// their report on read. The state decision only needs the two reductions.
-func (q *Queue) settleFamily(w *txn, p *store.Job, pending, failed bool, files contract.FileManifest, report func(int) (string, []contract.PieceHold)) {
 	switch {
 	case pending:
-	case !failed:
-		p.Outputs = maps.Clone(files)
+	case len(out.failed) == 0:
+		p.Outputs = maps.Clone(out.files)
 		q.finish(w, p, contract.StateSucceeded, "", "")
 	case p.CancelledAt != nil:
 		q.finish(w, p, contract.StateCancelled, "", "cancel requested")
 	default:
-		reason, holds := report(len(p.Children))
+		reason, holds := out.failure(len(p.Children))
 		p.PieceHolds = holds
 		q.finish(w, p, contract.StateFailed, "pieces_failed", reason)
 	}
 }
 
-// Both the standalone transaction and the paged read projection render
-// immutable terminal evidence in the same order.
+// failure renders the failed pieces in a fixed order.
 func (out accepted) failure(total int) (string, []contract.PieceHold) {
 	failed := slices.Clone(out.failed)
 	var holds []contract.PieceHold
@@ -1086,9 +1052,7 @@ func (q *Queue) resolve(w *txn, id string) {
 		u.rebuilt[i].Pieces = nil // the producer's, not this job's
 	}
 	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files, RebuiltBy: u.rebuilt}
-	if !q.legacyPlacement {
-		dep.ReadyAt = tptr(w.now)
-	}
+	dep.ReadyAt = tptr(w.now)
 	w.see = append(w.see, refs(files)...)
 	if len(cj.Children) == 0 {
 		q.follow(w, cj, dep)
@@ -1306,7 +1270,7 @@ func chargeSlots(u store.Use, now, ended time.Time, seconds float64) store.Use {
 }
 
 func slotSeconds(a *store.Attempt, run time.Duration) float64 {
-	return run.Seconds() * float64(max(1, len(a.Devices), a.DeviceCount))
+	return run.Seconds() * float64(max(1, len(a.Devices)))
 }
 
 func decay(u store.Use, now time.Time) store.Use {

@@ -12,123 +12,118 @@ import (
 	"mycelium/v7/pour"
 )
 
-// The new planner drives a whole queue, over either engine: it fills the
+// The new planner drives a whole queue: it fills the
 // machine past what jobs claim, its grants survive the recheck that delivers
 // them, production gets its place with no more stopped than that takes, and
 // what was stopped runs again.
 func TestPourRunsTheQueue(t *testing.T) {
 	t.Parallel()
-	for _, returned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
-			t.Parallel()
-			e := newEnv(t)
-			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
-			watched, shown := 0, contract.Snapshot{}
-			var runs []contract.Observation
-			e.cfg.Show = func(s contract.Snapshot, _ contract.Plan, finished []contract.Observation) { shown, runs = s, finished }
-			// A shadow plans on what it was shown while the queue moves on.
-			var shadow sync.WaitGroup
-			defer shadow.Wait()
-			e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) {
-				watched += len(p.Starts)
-				shadow.Go(func() { pour.New().Plan(s) })
-			}
-			r := newRig(t, e, returned)
-			w := r.station("worker")
-			w.report(t)
-			live := map[string]contract.AttemptRef{}
-			var stopping []contract.AttemptRef
-			reports := func() (rs []contract.AttemptReport) {
-				for _, ref := range live {
-					rs = append(rs, running(ref))
-				}
-				return rs
-			}
-			// round reports what runs, lets the queue plan and obeys it.
-			round := func() {
-				t.Helper()
-				r.plan(t)
-				for _, d := range w.exchange(t, reports()...).Directives {
-					switch d.Action {
-					case contract.ActStart:
-						live[d.Ref.Job] = d.Ref
-					case contract.ActStop:
-						if !slices.Contains(stopping, d.Ref) {
-							stopping = append(stopping, d.Ref)
-						}
-					}
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
+	watched, shown := 0, contract.Snapshot{}
+	var runs []contract.Observation
+	e.cfg.Show = func(s contract.Snapshot, _ contract.Plan, finished []contract.Observation) { shown, runs = s, finished }
+	// A shadow plans on what it was shown while the queue moves on.
+	var shadow sync.WaitGroup
+	defer shadow.Wait()
+	e.cfg.Watch = func(s contract.Snapshot, p contract.Plan) {
+		watched += len(p.Starts)
+		shadow.Go(func() { pour.New().Plan(s) })
+	}
+	r := newRig(t, e)
+	w := r.station("worker")
+	w.report(t)
+	live := map[string]contract.AttemptRef{}
+	var stopping []contract.AttemptRef
+	reports := func() (rs []contract.AttemptReport) {
+		for _, ref := range live {
+			rs = append(rs, running(ref))
+		}
+		return rs
+	}
+	// round reports what runs, lets the queue plan and obeys it.
+	round := func() {
+		t.Helper()
+		r.plan(t)
+		for _, d := range w.report(t, reports()...).Directives {
+			switch d.Action {
+			case contract.ActStart:
+				live[d.Ref.Job] = d.Ref
+			case contract.ActStop:
+				if !slices.Contains(stopping, d.Ref) {
+					stopping = append(stopping, d.Ref)
 				}
 			}
-			finish := func(id string, outcome contract.Outcome) {
-				t.Helper()
-				exit := 0
-				w.finish(t, contract.AttemptResult{Ref: live[id], Released: true, Success: outcome == contract.OutcomeAccepted, ExitCode: &exit, Outcome: outcome, Run: 60e9})
-				delete(live, id)
+		}
+	}
+	finish := func(id string, outcome contract.Outcome) {
+		t.Helper()
+		exit := 0
+		w.finish(t, contract.AttemptResult{Ref: live[id], Released: true, Success: outcome == contract.OutcomeAccepted, ExitCode: &exit, Outcome: outcome, Run: 60e9})
+		delete(live, id)
+	}
+	var small []string
+	for i := range 3 {
+		s := spec("small", fmt.Sprint(i))
+		s.Needs.CPUCores, s.Needs.HostMemoryGB = 3, 6
+		small = append(small, r.queue(t, s).ID)
+	}
+	for range 3 { // the worker prepares two launches at a time
+		round()
+	}
+	if len(live) != 3 {
+		view, err := r.View(t.Context())
+		must(t, err)
+		t.Fatalf("%d of 3 jobs run on 8 cores: %+v", len(live), view.Plan.Reasons)
+	}
+	s := spec("urgent")
+	s.Class, s.Needs.CPUCores, s.Needs.HostMemoryGB = "production", 2, 16
+	prod := r.queue(t, s).ID
+	round()
+	if len(stopping) != 1 || live[prod].Job != "" {
+		t.Fatalf("stopped %v for production, want just one; production is %+v", stopping, r.read(t, prod).Reason)
+	}
+	out := stopping[0].Job
+	finish(out, contract.OutcomePlanned)
+	round()
+	if live[prod].Job == "" {
+		t.Fatalf("production waits after its room was cleared: %+v", r.read(t, prod).Reason)
+	}
+	r.restart(t)
+	w.report(t, reports()...)
+	finish(prod, contract.OutcomeAccepted)
+	round()
+	if live[out].Attempt != 2 {
+		t.Fatalf("the stopped job did not run again: %+v", r.read(t, out).Reason)
+	}
+	if watched < 5 {
+		t.Fatalf("a watcher saw %d starts, want all 5", watched)
+	}
+	for _, id := range small {
+		finish(id, contract.OutcomeAccepted)
+		if got := r.read(t, id); got.State != contract.StateSucceeded {
+			t.Fatalf("%s ended as %s", id, got.State)
+		}
+	}
+	// The web page counts these, so an idle queue still shows them
+	// with its newest readings, on either engine and after a restart.
+	for range 2 {
+		w.report(t)
+		round()
+		n := 0
+		for _, o := range runs {
+			if o.Job != "" && o.Outcome == contract.OutcomeAccepted && !o.At.IsZero() && o.Machine == "worker" {
+				n++
 			}
-			var small []string
-			for i := range 3 {
-				s := spec("small", fmt.Sprint(i))
-				s.Needs.CPUCores, s.Needs.HostMemoryGB = 3, 6
-				small = append(small, r.queue(t, s).ID)
-			}
-			for range 3 { // the worker prepares two launches at a time
-				round()
-			}
-			if len(live) != 3 {
-				view, err := r.View(t.Context())
-				must(t, err)
-				t.Fatalf("%d of 3 jobs run on 8 cores: %+v", len(live), view.Plan.Reasons)
-			}
-			s := spec("urgent")
-			s.Class, s.Needs.CPUCores, s.Needs.HostMemoryGB = "production", 2, 16
-			prod := r.queue(t, s).ID
-			round()
-			if len(stopping) != 1 || live[prod].Job != "" {
-				t.Fatalf("stopped %v for production, want just one; production is %+v", stopping, r.read(t, prod).Reason)
-			}
-			out := stopping[0].Job
-			finish(out, contract.OutcomePlanned)
-			round()
-			if live[prod].Job == "" {
-				t.Fatalf("production waits after its room was cleared: %+v", r.read(t, prod).Reason)
-			}
-			r.restart(t)
-			w.report(t, reports()...)
-			finish(prod, contract.OutcomeAccepted)
-			round()
-			if live[out].Attempt != 2 {
-				t.Fatalf("the stopped job did not run again: %+v", r.read(t, out).Reason)
-			}
-			if watched < 5 {
-				t.Fatalf("a watcher saw %d starts, want all 5", watched)
-			}
-			for _, id := range small {
-				finish(id, contract.OutcomeAccepted)
-				if got := r.read(t, id); got.State != contract.StateSucceeded {
-					t.Fatalf("%s ended as %s", id, got.State)
-				}
-			}
-			// The web page counts these, so an idle queue still shows them
-			// with its newest readings, on either engine and after a restart.
-			for range 2 {
-				w.report(t)
-				round()
-				n := 0
-				for _, o := range runs {
-					if o.Job != "" && o.Outcome == contract.OutcomeAccepted && !o.At.IsZero() && o.Machine == "worker" {
-						n++
-					}
-				}
-				if n != 4 {
-					t.Fatalf("shown %d finished jobs, want 4, at %s: %+v", n, shown.Now, runs)
-				}
-				if m := shown.Machines[0]; len(m.Running) != 0 || !m.Fresh || shown.Now.Sub(m.Sample.At) > 2*time.Second {
-					t.Fatalf("an idle queue shows %+v at %s", m, shown.Now)
-				}
-				shown, runs = contract.Snapshot{}, nil
-				r.restart(t)
-			}
-		})
+		}
+		if n != 4 {
+			t.Fatalf("shown %d finished jobs, want 4, at %s: %+v", n, shown.Now, runs)
+		}
+		if m := shown.Machines[0]; len(m.Running) != 0 || !m.Fresh || shown.Now.Sub(m.Sample.At) > 2*time.Second {
+			t.Fatalf("an idle queue shows %+v at %s", m, shown.Now)
+		}
+		shown, runs = contract.Snapshot{}, nil
+		r.restart(t)
 	}
 }
 
@@ -165,57 +160,52 @@ func (d *brittleDelivery) Check(s contract.Start) (string, bool) {
 // that works goes on from there.
 func TestAPlannerCrashCostsOnlyItsPass(t *testing.T) {
 	t.Parallel()
-	for _, returned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
-			t.Parallel()
-			e, b := newEnv(t), &brittle{Planner: pour.New()}
-			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, b
-			r := newRig(t, e, returned)
-			w := r.station("worker")
-			w.report(t)
-			first := r.queue(t, spec("first"))
-			r.plan(t)
-			d := find(w.exchange(t), contract.ActStart)
-			if d == nil {
-				t.Fatal("setup")
-			}
-			w.report(t, running(d.Ref))
-			b.plans = true
-			second := r.queue(t, spec("second"))
-			var since time.Time
-			for range 2 {
-				r.plan(t)
-				view, err := r.View(t.Context())
-				must(t, err)
-				f := view.Plan.Failed
-				if f == nil || f.Text != "lost its way" || !since.IsZero() && !f.Since.Equal(since) {
-					t.Fatalf("the crash is not shown, or not since it began: %+v", f)
-				}
-				since = f.Since
-				if again := find(w.exchange(t, running(d.Ref)), contract.ActStart); again != nil {
-					t.Fatalf("started %+v from a plan that failed", again.Ref)
-				}
-			}
-			zero := 0
-			w.finish(t, contract.AttemptResult{Ref: d.Ref, Released: true, Success: true, ExitCode: &zero, Outcome: contract.OutcomeAccepted, Run: 60e9})
-			if got := r.read(t, first.ID); got.State != contract.StateSucceeded {
-				t.Fatalf("the job that ran ended as %s", got.State)
-			}
-			b.plans, b.checks = false, true
-			r.plan(t)
-			if d = find(w.exchange(t), contract.ActStart); d != nil {
-				t.Fatalf("delivered %+v without a check", d.Ref)
-			}
-			b.checks = false
-			w.report(t)
-			r.plan(t)
-			if d = find(w.exchange(t), contract.ActStart); d == nil || d.Ref.Job != second.ID {
-				t.Fatalf("after the crashes the waiting job got %+v: %+v", d, r.read(t, second.ID).Reason)
-			}
-			if view, err := r.View(t.Context()); err != nil || view.Plan.Failed != nil {
-				t.Fatalf("the alert stays: %+v, %v", view.Plan.Failed, err)
-			}
-		})
+	e, b := newEnv(t), &brittle{Planner: pour.New()}
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, b
+	r := newRig(t, e)
+	w := r.station("worker")
+	w.report(t)
+	first := r.queue(t, spec("first"))
+	r.plan(t)
+	d := find(w.report(t), contract.ActStart)
+	if d == nil {
+		t.Fatal("setup")
+	}
+	w.report(t, running(d.Ref))
+	b.plans = true
+	second := r.queue(t, spec("second"))
+	var since time.Time
+	for range 2 {
+		r.plan(t)
+		view, err := r.View(t.Context())
+		must(t, err)
+		f := view.Plan.Failed
+		if f == nil || f.Text != "lost its way" || !since.IsZero() && !f.Since.Equal(since) {
+			t.Fatalf("the crash is not shown, or not since it began: %+v", f)
+		}
+		since = f.Since
+		if again := find(w.report(t, running(d.Ref)), contract.ActStart); again != nil {
+			t.Fatalf("started %+v from a plan that failed", again.Ref)
+		}
+	}
+	zero := 0
+	w.finish(t, contract.AttemptResult{Ref: d.Ref, Released: true, Success: true, ExitCode: &zero, Outcome: contract.OutcomeAccepted, Run: 60e9})
+	if got := r.read(t, first.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("the job that ran ended as %s", got.State)
+	}
+	b.plans, b.checks = false, true
+	r.plan(t)
+	if d = find(w.report(t), contract.ActStart); d != nil {
+		t.Fatalf("delivered %+v without a check", d.Ref)
+	}
+	b.checks = false
+	w.report(t)
+	r.plan(t)
+	if d = find(w.report(t), contract.ActStart); d == nil || d.Ref.Job != second.ID {
+		t.Fatalf("after the crashes the waiting job got %+v: %+v", d, r.read(t, second.ID).Reason)
+	}
+	if view, err := r.View(t.Context()); err != nil || view.Plan.Failed != nil {
+		t.Fatalf("the alert stays: %+v, %v", view.Plan.Failed, err)
 	}
 }
 
@@ -224,65 +214,64 @@ func TestAPlannerCrashCostsOnlyItsPass(t *testing.T) {
 // guess, and the same job was granted and refused without end.
 func TestPourDeliversWhatItLearned(t *testing.T) {
 	t.Parallel()
-	pourEngine(t, func(t *testing.T, r *rig) {
-		w := r.station("worker")
-		w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
-		w.Sample.Pools[0].CapacityBytes = 24 << 30
-		w.report(t)
-		exit := 0
-		r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
+	r := pourRig(t)
+	w := r.station("worker")
+	w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
+	w.Sample.Pools[0].CapacityBytes = 24 << 30
+	w.report(t)
+	exit := 0
+	r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
+	r.plan(t)
+	w.finish(t, contract.AttemptResult{Ref: w.start(t), Released: true, Success: true, ExitCode: &exit, Run: 60e9,
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 << 30, Clean: true}}})
+	w.report(t)
+	s := spec("piece")
+	s.Needs.CPUCores = 4
+	s.FanOut = &contract.FanOut{}
+	for i := range 6 {
+		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
+	}
+	r.queue(t, s)
+	var live []contract.AttemptRef
+	reports := func() (rs []contract.AttemptReport) {
+		for _, ref := range live {
+			rs = append(rs, running(ref))
+		}
+		return rs
+	}
+	for i := 0; i < 8 && len(live) < 2; i++ { // the second starts once the first has stayed level
 		r.plan(t)
-		w.finish(t, contract.AttemptResult{Ref: w.start(t), Released: true, Success: true, ExitCode: &exit, Run: 60e9,
-			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 << 30, Clean: true}}})
-		w.report(t)
-		s := spec("piece")
-		s.Needs.CPUCores = 4
-		s.FanOut = &contract.FanOut{}
-		for i := range 6 {
-			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
-		}
-		r.queue(t, s)
-		var live []contract.AttemptRef
-		reports := func() (rs []contract.AttemptReport) {
-			for _, ref := range live {
-				rs = append(rs, running(ref))
+		for _, d := range w.report(t, reports()...).Directives {
+			if d.Action == contract.ActStart {
+				live = append(live, d.Ref)
 			}
-			return rs
 		}
-		for i := 0; i < 8 && len(live) < 2; i++ { // the second starts once the first has stayed level
-			r.plan(t)
-			for _, d := range w.exchange(t, reports()...).Directives {
-				if d.Action == contract.ActStart {
-					live = append(live, d.Ref)
-				}
-			}
-			r.clock.Advance(5 * time.Second)
-			w.report(t, reports()...)
-		}
-		if len(live) != 2 {
-			t.Fatalf("%d unsized pieces run on 8 cores, want 2", len(live))
-		}
-		// Each was given half the machine. One ends having used a gigabyte.
+		r.clock.Advance(5 * time.Second)
 		w.report(t, reports()...)
-		w.finish(t, contract.AttemptResult{Ref: live[0], Released: true, Success: true, ExitCode: &exit, Run: 60e9,
-			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
-		live = live[1:]
-		big := spec("big") // needs the room the other piece no longer holds
-		big.Class, big.Needs.CPUCores, big.Needs.HostMemoryGB = "production", 1, 18
-		id := r.queue(t, big).ID
-		for range 3 {
-			w.report(t, reports()...)
-			r.plan(t)
-			for _, d := range w.exchange(t, reports()...).Directives {
-				if d.Action == contract.ActStart {
-					live = append(live, d.Ref)
-				}
+	}
+	if len(live) != 2 {
+		t.Fatalf("%d unsized pieces run on 8 cores, want 2", len(live))
+	}
+	// Each was given half the machine. One ends having used a gigabyte.
+	w.report(t, reports()...)
+	w.finish(t, contract.AttemptResult{Ref: live[0], Released: true, Success: true, ExitCode: &exit, Run: 60e9,
+		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
+	live = live[1:]
+	big := spec("big") // needs the room the other piece no longer holds
+	big.Class, big.Needs.CPUCores, big.Needs.HostMemoryGB = "production", 1, 18
+	id := r.queue(t, big).ID
+	for range 3 {
+		w.report(t, reports()...)
+		r.plan(t)
+		for _, d := range w.report(t, reports()...).Directives {
+			if d.Action == contract.ActStart {
+				live = append(live, d.Ref)
 			}
 		}
-		if j := r.read(t, id); j.State != contract.StateRunning || j.Attempt != 1 {
-			t.Fatalf("after 3 rounds it is %s on attempt %d: %+v", j.State, j.Attempt, j.Reason)
-		}
-	})
+	}
+	if j := r.read(t, id); j.State != contract.StateRunning || j.Attempt != 1 {
+		t.Fatalf("after 3 rounds it is %s on attempt %d: %+v", j.State, j.Attempt, j.Reason)
+	}
 }
 
 // The queue tells the planner how fast each job's memory grows, from two
@@ -360,38 +349,37 @@ func TestBurstsDoNotPutJobsBack(t *testing.T) {
 // it waits for a job split into pieces.
 func TestPourStartsTheNextStepFirst(t *testing.T) {
 	t.Parallel()
-	pourEngine(t, func(t *testing.T, r *rig) {
-		r.blobs.add(ref(1))
-		w := r.station("worker")
-		w.report(t)
-		first := spec("first")
-		first.Needs.CPUCores = 8
-		first.Outputs = map[string]string{"out": "out"}
-		first.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "only"}}}
-		begun := r.queue(t, first)
-		r.plan(t)
-		run := w.start(t)
-		w.report(t, running(run))
-		other, next := spec("other"), spec("next")
-		other.Needs.CPUCores, next.Needs.CPUCores = 8, 8
-		next.After = &contract.PieceDependency{Job: begun.ID, Outputs: map[string]string{"in": "only/out"}}
-		r.queue(t, other)
-		id := r.queue(t, next).ID
-		ended := running(run)
-		ended.Phase = contract.PhaseExited
-		w.report(t, ended)
-		r.plan(t)
-		if d := find(w.exchange(t, ended), contract.ActStart); d != nil {
-			t.Fatalf("%s started while the next step's turn was coming", d.Ref.Job)
-		}
-		exit := 0
-		w.finish(t, contract.AttemptResult{Ref: run, Released: true, Success: true, ExitCode: &exit, Run: 60e9, Outputs: contract.FileManifest{"out": ref(1)}})
-		w.report(t)
-		r.plan(t)
-		if d := w.start(t); d.Job != id {
-			t.Fatalf("%s started, want the next step", d.Job)
-		}
-	})
+	r := pourRig(t)
+	r.blobs.add(ref(1))
+	w := r.station("worker")
+	w.report(t)
+	first := spec("first")
+	first.Needs.CPUCores = 8
+	first.Outputs = map[string]string{"out": "out"}
+	first.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "only"}}}
+	begun := r.queue(t, first)
+	r.plan(t)
+	run := w.start(t)
+	w.report(t, running(run))
+	other, next := spec("other"), spec("next")
+	other.Needs.CPUCores, next.Needs.CPUCores = 8, 8
+	next.After = &contract.PieceDependency{Job: begun.ID, Outputs: map[string]string{"in": "only/out"}}
+	r.queue(t, other)
+	id := r.queue(t, next).ID
+	ended := running(run)
+	ended.Phase = contract.PhaseExited
+	w.report(t, ended)
+	r.plan(t)
+	if d := find(w.report(t, ended), contract.ActStart); d != nil {
+		t.Fatalf("%s started while the next step's turn was coming", d.Ref.Job)
+	}
+	exit := 0
+	w.finish(t, contract.AttemptResult{Ref: run, Released: true, Success: true, ExitCode: &exit, Run: 60e9, Outputs: contract.FileManifest{"out": ref(1)}})
+	w.report(t)
+	r.plan(t)
+	if d := w.start(t); d.Job != id {
+		t.Fatalf("%s started, want the next step", d.Job)
+	}
 }
 
 // A chat model's preview comes from the planner that would place it. Today's
@@ -399,29 +387,28 @@ func TestPourStartsTheNextStepFirst(t *testing.T) {
 // that this one has no room.
 func TestPourPreviewsWhatItWouldPlace(t *testing.T) {
 	t.Parallel()
-	pourEngine(t, func(t *testing.T, r *rig) {
-		w := r.station("worker")
-		w.report(t)
-		s := spec("small")
-		s.Needs.CPUCores = 1
-		r.queue(t, s)
-		r.plan(t)
-		w.report(t, running(w.start(t)))
-		chat := spec("engine")
-		chat.Class, chat.Preemptible, chat.SubmissionKey = "interactive", true, "chat"
-		chat.Needs.CPUCores = 1
-		chat.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
-		preview, err := r.PreviewReplicas(t.Context(), contract.ReplicaPreviewRequest{Sets: []contract.Spec{chat}})
-		must(t, err)
-		if q := preview.Sets[0][0]; !q.Ready || q.Machine != "worker" || q.WaitUS == nil || *q.WaitUS != 0 {
-			t.Fatalf("preview: %+v", q)
-		}
-		set, err := r.Submit(t.Context(), contract.SubmitRequest{Spec: chat, Replicas: true})
-		must(t, err)
-		if j := r.read(t, set.FanOut.Children[0]); j.State != contract.StateRunning {
-			t.Fatalf("the previewed engine is %s: %+v", j.State, j.Reason)
-		}
-	})
+	r := pourRig(t)
+	w := r.station("worker")
+	w.report(t)
+	s := spec("small")
+	s.Needs.CPUCores = 1
+	r.queue(t, s)
+	r.plan(t)
+	w.report(t, running(w.start(t)))
+	chat := spec("engine")
+	chat.Class, chat.Preemptible, chat.SubmissionKey = "interactive", true, "chat"
+	chat.Needs.CPUCores = 1
+	chat.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
+	preview, err := r.PreviewReplicas(t.Context(), contract.ReplicaPreviewRequest{Sets: []contract.Spec{chat}})
+	must(t, err)
+	if q := preview.Sets[0][0]; !q.Ready || q.Machine != "worker" || q.WaitUS == nil || *q.WaitUS != 0 {
+		t.Fatalf("preview: %+v", q)
+	}
+	set, err := r.Submit(t.Context(), contract.SubmitRequest{Spec: chat, Replicas: true})
+	must(t, err)
+	if j := r.read(t, set.FanOut.Children[0]); j.State != contract.StateRunning {
+		t.Fatalf("the previewed engine is %s: %+v", j.State, j.Reason)
+	}
 }
 
 // Jobs that fail teach no size. That they ended without trouble over memory
@@ -432,7 +419,7 @@ func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
-	r := newRig(t, e, false)
+	r := newRig(t, e)
 	w := r.station("worker")
 	w.SetupPermits = 8
 	w.report(t)
@@ -448,7 +435,7 @@ func TestFailedJobsOfUnknownSizeStillWiden(t *testing.T) {
 		t.Helper()
 		r.plan(t)
 		live = nil
-		for _, d := range w.exchange(t).Directives {
+		for _, d := range w.report(t).Directives {
 			if d.Action == contract.ActStart {
 				live = append(live, d.Ref)
 			}
@@ -497,7 +484,7 @@ func TestKeptRoomDoesNotPlanForever(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
-	r := newRig(t, e, false)
+	r := newRig(t, e)
 	w := r.station("worker")
 	w.Sample.Pools[0].Pressure, w.Sample.Pools[0].FreeBytes = true, 3<<30 // nothing may start now
 	w.report(t)
@@ -519,15 +506,11 @@ func TestKeptRoomDoesNotPlanForever(t *testing.T) {
 	}
 }
 
-func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
-	for _, returned := range []bool{false, true} {
-		t.Run(fmt.Sprintf("returned=%t", returned), func(t *testing.T) {
-			t.Parallel()
-			e := newEnv(t)
-			e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
-			test(t, newRig(t, e, returned))
-		})
-	}
+func pourRig(t *testing.T) *rig {
+	t.Helper()
+	e := newEnv(t)
+	e.cfg.Variants, e.cfg.Register, e.cfg.Planner = environment.Variants, environment.Register, pour.New()
+	return newRig(t, e)
 }
 
 // A worker deletes a stopped job's files once its result is delivered, and

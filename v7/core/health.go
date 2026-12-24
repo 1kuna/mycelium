@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -146,10 +145,6 @@ func (w *txn) recordCapacity(miss contract.CapacityMiss) {
 }
 
 func (w *txn) addCapacity(miss capacityRow) {
-	if w.custody != nil {
-		w.custody.Misses = append(w.custody.Misses, miss)
-		return
-	}
 	w.extra = append(w.extra, func(tx *store.Tx) error {
 		_, err := tx.Append(store.CapacityMisses, miss, miss.At.UnixNano())
 		return err
@@ -167,10 +162,6 @@ func (q *Queue) RecordStoreRefusal(machine, stage, remedy string, bytes uint64) 
 }
 
 func (q *Queue) CapacityHistory(from, through time.Time) ([]contract.CapacityMiss, error) {
-	return q.local().capacityHistory(from, through)
-}
-
-func (q queueView) capacityHistory(from, through time.Time) ([]contract.CapacityMiss, error) {
 	var out []contract.CapacityMiss
 	add := func(miss capacityRow) {
 		out = append(out, miss.CapacityMiss)
@@ -178,21 +169,6 @@ func (q queueView) capacityHistory(from, through time.Time) ([]contract.Capacity
 			miss.Job = id
 			out = append(out, miss.CapacityMiss)
 		}
-	}
-	if q.pin != nil {
-		err := planRows(q.pin, store.CapacityMisses, func(v *paged.View, n int64) error {
-			at, err := readInt(v, store.CapacityMisses, n, "at")
-			if err != nil || at < from.UnixNano() || at > through.UnixNano() {
-				return err
-			}
-			var miss capacityRow
-			if err := readJSON(v, store.Column(store.CapacityMisses, n, "data"), &miss); err != nil {
-				return err
-			}
-			add(miss)
-			return nil
-		})
-		return out, err
 	}
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.CapacityMisses, "at >= ? AND at <= ?", []any{from.UnixNano(), through.UnixNano()}, func(_ string, data []byte) error {

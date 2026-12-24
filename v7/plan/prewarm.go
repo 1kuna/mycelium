@@ -30,7 +30,7 @@ func preferIsolatedRoutes(routes []*route) []*route {
 
 func (j *job) pricesPreparation() bool {
 	v := j.v
-	return v.Opening == nil && (v.Replica && v.PlacementCost != nil || v.VerifiedOnly && !v.LegacyPlan)
+	return v.Opening == nil && (v.Replica && v.PlacementCost != nil || v.VerifiedOnly)
 }
 
 func (p *pass) fasterPreparation(cold, other *route) bool {
@@ -193,7 +193,7 @@ func (p *pass) waitForEnvironment(j *job, r *route) {
 	}
 	// Keep a replacement's opening while it builds. An admitted exclusive
 	// production build also needs its opening clear of new resident engines.
-	protect := !j.v.LegacyPlan && j.v.Class == "production" && r.wholeDev
+	protect := j.v.Class == "production" && r.wholeDev
 	if (j.v.Replica || protect) && r.fence == nil && p.canPrepare(r) {
 		p.fenceRoom(r, p.now, true, p.releasedBy(r, p.now))
 	}

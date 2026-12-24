@@ -17,9 +17,6 @@ import (
 // gives none. Production, and work checked against another run's output, keep
 // their charge: a thread count can change the last digits of a result.
 func (q *Queue) setThreads(w *txn, granted []*store.Attempt) {
-	if q.legacyPlacement {
-		return
-	}
 	sharing := map[string][]*store.Attempt{}
 	for _, a := range granted {
 		s := &w.jobOr(a.Ref.Job).Spec

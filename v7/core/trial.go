@@ -24,7 +24,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
+	if src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
 		return
 	}
 	v := variants[st.Variant]

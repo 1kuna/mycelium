@@ -341,3 +341,10 @@ func buildOn(p contract.Plan, machine string) *contract.EnvironmentRecipe {
 	}
 	return nil
 }
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -328,7 +328,7 @@ func (m *machine) withDiskRoom(j *contract.JobView, v contract.Variant) (*machin
 		on.disk = m.diskCeil
 		return &on, uint64(need - m.disk)
 	}
-	demand := m.volumes.atLeast(setupDemand(j, j.VariantForInventory(v, m.v.Inventory), m.v, nil, 0), j.DiskRetries[m.v.ID].Missing(m.v))
+	demand := m.volumes.atLeast(setupDemand(j, v.ForInventory(m.v.Inventory), m.v, nil, 0), j.DiskRetries[m.v.ID].Missing(m.v))
 	if m.volumes.fits(demand, false) || !m.volumes.fits(demand, true) {
 		return m, 0
 	}
