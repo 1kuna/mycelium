@@ -15,6 +15,8 @@ linux TestGPUServerGoneWithItsMachine a delegated cgroup
 linux TestLeftGPUServersEnd a delegated cgroup
 linux TestWorkerServiceLiveDelegation a dedicated systemd user
 linux TestPrepareWithdrawsIsolationWithoutFuseAccess a host without /dev/fuse
+linux TestDroppedMessagesAreNoAllClear root, to write to the kernel's log
+linux TestOtherFaultsLeaveTheRightResultOrNone minutes, for the kinds of fault it is given
 linux TestNativePublicClone a volume that can clone files
 linux TestWarmPublicImageRefreshesLastUsed/private_view a volume that can clone files
 any TestEphemeralSourceImageReuse public downloads
