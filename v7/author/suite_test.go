@@ -162,8 +162,8 @@ func TestSuiteTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent := t.TempDir()
-	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "npm test\n", "c": "ffmpeg\n"})
-	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", ""); err != nil || !slices.Equal(s.supplied, []string{"nodejs 26"}) {
+	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
 		t.Fatalf("sent scripts: %+v, %v", s, err)
 	}
 	// go.mod decides, even where this machine has an older Go. With no way to
