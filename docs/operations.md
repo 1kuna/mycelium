@@ -821,8 +821,8 @@ wholly free, so the worker frees as much of that cache as the job needs. It
 leaves running jobs, programs' memory and swap alone, and takes the cache that
 has gone unused longest first.
 
-It can always do this for its own cache, for finished jobs and for the user's
-other services. Cache left by login sessions (SSH, a terminal) and by system
+It can always do this for its own cache and for what finished jobs and the
+user's stopped services left behind. Cache left by login sessions (SSH, a terminal) and by system
 services belongs to root. Installing or attaching a worker prints the command
 that lets the worker free that too, and a job that waits only for this names it:
 

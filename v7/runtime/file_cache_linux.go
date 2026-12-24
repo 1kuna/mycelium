@@ -75,43 +75,34 @@ func cachePermissions(uid int) []string {
 	}
 }
 
-// cacheGroups lists what the worker may free from, its own cache first. Each
-// group around the worker adds what is outside the one before it.
+// cacheGroups lists what the worker may free from, its own cache first. In
+// each group around the worker it leaves alone every running group it can, so
+// what goes there is the cache of programs that have ended.
 func cacheGroups(root, slice, leaf string) []cacheGroup {
 	groups := []cacheGroup{{path: leaf}}
 	// Shielding a group covers those inside it only with this mount option.
 	if mounts, err := os.ReadFile("/proc/self/mounts"); err != nil || !bytes.Contains(mounts, []byte("memory_recursiveprot")) {
 		return groups
 	}
-	children, err := filepath.Glob(filepath.Join(slice, "*", "memory.low"))
-	if err != nil {
-		return groups
-	}
-	for i := range children {
-		children[i] = filepath.Dir(children[i])
-	}
-	around := []cacheGroup{{slice, children}}
-	for child := slice; within(root, filepath.Dir(child)) && filepath.Dir(child) != root; child = filepath.Dir(child) {
-		around = append(around, cacheGroup{filepath.Dir(child), []string{child}})
-	}
-	if system := filepath.Join(root, "system.slice"); !within(system, slice) {
-		around = append(around, cacheGroup{path: system})
-	}
-	for _, g := range around {
-		if g.allowed() {
+	for inner, path := leaf, slice; within(root, path) && path != root; inner, path = path, filepath.Dir(path) {
+		if g := (cacheGroup{path: path}); writable(path, "memory.reclaim") && writable(inner, "memory.low") {
+			lows, _ := filepath.Glob(filepath.Join(path, "*", "memory.low"))
+			for _, low := range lows {
+				if child := filepath.Dir(low); writable(child, "memory.low") {
+					g.shield = append(g.shield, child)
+				}
+			}
 			groups = append(groups, g)
 		}
+	}
+	if system := filepath.Join(root, "system.slice"); !within(system, slice) && writable(system, "memory.reclaim") {
+		groups = append(groups, cacheGroup{path: system})
 	}
 	return groups
 }
 
-func (g cacheGroup) allowed() bool {
-	for _, s := range g.shield {
-		if err := unix.Access(filepath.Join(s, "memory.low"), unix.W_OK); err != nil && !errors.Is(err, unix.ENOENT) {
-			return false
-		}
-	}
-	return unix.Access(filepath.Join(g.path, "memory.reclaim"), unix.W_OK) == nil
+func writable(group, file string) bool {
+	return unix.Access(filepath.Join(group, file), unix.W_OK) == nil
 }
 
 // freeable is the cache in g outside the groups it leaves alone.
