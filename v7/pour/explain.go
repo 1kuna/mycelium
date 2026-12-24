@@ -46,15 +46,19 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 	return r
 }
 
+// nearer says whether a is the better one of two reasons to name. What a
+// machine that answers lacks says more than that another one is silent.
 func nearer(a, b contract.Reason) bool {
 	rank := func(r contract.Reason) (int, time.Time) {
 		switch {
+		case r.Code == contract.ReasonMachineSilent:
+			return 2, time.Time{}
 		case r.By != nil && r.Owner == contract.OwnerMycelium:
 			return 0, *r.By
 		case r.Owner == contract.OwnerMycelium:
 			return 1, time.Time{}
 		}
-		return 2, time.Time{}
+		return 3, time.Time{}
 	}
 	ra, ta := rank(a)
 	rb, tb := rank(b)
@@ -230,6 +234,9 @@ func (r *route) why() string {
 	s := fmt.Sprintf("ready in %s, runs %s (%s)", r.ready.Round(time.Second), r.run.Round(time.Second), how)
 	if r.away {
 		s += ", off its pinned machine and deleted after"
+	}
+	if r.short && r.squeezed {
+		s += fmt.Sprintf(", tried by itself in %s of the %s it is thought to need", gib(r.ram), gib(r.stated[0]))
 	}
 	return s
 }

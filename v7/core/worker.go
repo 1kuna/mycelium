@@ -1833,6 +1833,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		a.RunBeforeReport = elapsed
 	}
 	j := w.job(a.Ref.Job)
+	j.CutOff = false
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	if j.Attempt == a.Ref.Attempt {
 		j.Opening = nil

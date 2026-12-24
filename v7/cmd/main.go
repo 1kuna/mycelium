@@ -32,6 +32,7 @@ import (
 	"mycelium/v7/follow"
 	"mycelium/v7/install"
 	"mycelium/v7/internal/startup"
+	"mycelium/v7/machine"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -419,6 +420,11 @@ func workerRole(args []string) (err error) {
 		return err
 	}
 	service := install.WorkerService(n, configPath, exe)
+	go func() {
+		if err := machine.KeepSilent(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "worker: sound can last until the next machine check: %v\n", err)
+		}
+	}()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),

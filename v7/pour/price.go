@@ -33,6 +33,7 @@ type route struct {
 	blind     bool     // and no other job says how large they get
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
+	short     bool     // programs there that aren't ours have part of that room now
 	stated    [2]int64 // that size: RAM, and memory on each card
 	leastCard int64    // it cannot work with less on each card
 	width     int
@@ -251,6 +252,10 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.Cap)
 	}
+	size := most // that a guess goes by
+	if m.used() {
+		size = could // someone's programs come and go, and say nothing about it
+	}
 	// What others of its kind needed in this very form: a job new to it learns
 	// from them, however much less it uses as written.
 	var kindHost, kindCard int64
@@ -268,7 +273,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
-		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
+		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(size)*min(1, r.cores/max(1, m.cores)))
 		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
@@ -278,7 +283,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
-		r.ram = max(r.ram, min(most, m.like(r.j).usual)) // or what those like it there are on their way to
+		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	least += clamp(lane.GuestRAM)
@@ -286,9 +291,14 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}
 	most, r.ram = max(most, least), max(r.ram, least) // under that it cannot work, so it waits for it
-	r.holds, r.stated[0] = r.ram <= could, r.ram
+	r.holds, r.short, r.stated[0] = r.ram <= could, r.ram > most, r.ram
+	// Too little room says nothing about what the job needs. Where someone
+	// works, it waits for all of it. Any other machine it may try by itself.
 	switch {
 	case r.ram <= most:
+	case m.used() && r.ram <= could:
+	case m.used():
+		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
 	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
 	case rebuilt(v):

@@ -150,7 +150,7 @@ class LoopTests(unittest.TestCase):
         tuner.step()
         client.submit.assert_called_once()
         spec = client.submit.call_args.args[0]
-        self.assertEqual((spec["job_priority"], spec["preemptible"], spec["exclusive_device"]), ("low", True, True))
+        self.assertEqual((spec["job_priority"], spec["preemptible"], spec["replica_spare"], spec["exclusive_device"]), ("low", True, True, True))
         engine, = [t["identity"] for t in tuner.read()["pending"].values()]
         tuner.change(lambda state: state["engines"].update({engine: dict(blank(), steps={"ubatch": 1})}))
         self.assertIn("ENGINE_SETTINGS", str(tuner.configure(job, job)))
