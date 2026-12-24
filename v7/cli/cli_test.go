@@ -1906,7 +1906,7 @@ await import('https://example.org/private')`,
 		return *r.Spec
 	}
 	for _, args := range [][]string{{"npm", "test"}, {"./report"}} {
-		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(program(&spec), args) {
+		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files["package-lock.json"])*len(spec.Environment.Files["package.json"]) == 0 || !slices.Equal(program(&spec), args) {
 			t.Fatalf("missing npm recipe for %v: %v", args, spec.Environment)
 		}
 		if args[0] == "./report" && !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
