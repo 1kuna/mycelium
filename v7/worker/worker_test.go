@@ -1,12 +1,14 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -1328,6 +1330,13 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 			t.Fatalf("owner here %v: stopped %d", here, stopped)
 		}
 	}
+	looks := func() int { p.mu.Lock(); defer p.mu.Unlock(); return p.changes }
+	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = true })
+	before := looks()
+	h.cycle()
+	h.until(func() bool { _, _, _, background := p.state(); return background }, false)
+	h.cycle() // a process that was just starting may have been missed
+	h.until(func() bool { return looks() >= before+2 }, false)
 }
 
 // A production render beside ten busy jobs took twice as long as alone. On a
@@ -4592,12 +4601,19 @@ func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
 	h.w.repairDarwinAccounts()
 	h.restart()
 	h.w.cfg.Runner = runner
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
 	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
 		t.Fatal("reported stale evidence before startup repair")
 	}
 	h.w.repairDarwinAccounts()
 	if got := h.w.checkin().Sample.DarwinRepair; !got.Repeated || got.Operation != "delete" {
 		t.Fatalf("lost repeated deletion evidence: %+v", got)
+	}
+	h.w.repairDarwinAccounts()
+	if n := strings.Count(logged.String(), "private helper output"); n != 1 {
+		t.Fatalf("logged one lasting fault %d times", n)
 	}
 	runner.err = nil
 	h.w.repairDarwinAccounts()

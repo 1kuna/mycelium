@@ -1283,6 +1283,32 @@ func TestDarwinPoolTellsWhatIsLeased(t *testing.T) {
 	}
 }
 
+// Some programs drop the access entry that lets the worker into their files.
+func TestDarwinPoolTakesBackAccountWhoseTempItCannotDelete(t *testing.T) {
+	const uid = 1<<31 - 2 // nobody's
+	root := t.TempDir()
+	private := filepath.Join(root, "tmp", "private")
+	if err := os.MkdirAll(filepath.Join(private, "file"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(private, 0700)
+	pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{uid}}
+	lease := darwinJobLease{Key: "k", Root: root, Temp: "tmp", Worker: 1, WorkerBorn: "gone", Leader: 1, LeaderBorn: "gone"}
+	if err := writeDarwinJobLease(pool.leasePath(uid), lease); err != nil {
+		t.Fatal(err)
+	}
+	reset := 0
+	if err := pool.repair(func(uint32) error { reset++; return nil }); err != nil || reset != 1 {
+		t.Fatalf("repaired with %d resets: %v", reset, err)
+	}
+	if left := append(pool.unavailable(), pool.leased()...); len(left) != 0 {
+		t.Fatalf("still withheld: %v", left)
+	}
+}
+
 func TestDarwinPoolReplacesAccountAndFencesOldCustody(t *testing.T) {
 	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})
@@ -1457,23 +1483,32 @@ func TestSharedHostThaw(t *testing.T) {
 }
 
 // A process forked while its job was in the background keeps that for good if
-// the change back misses it. This job forks all the time.
+// the change back misses it. This job forks all the time. A change can miss one
+// that is just starting, which on a busy Mac takes a while, so the worker looks
+// again at a later reading, and that has to put it right.
 func TestNoProcessStaysInTheBackground(t *testing.T) {
 	s := spec(t, `while :; do for i in 1 2 3 4; do (sleep 0.02; sleep 0.02) & done; wait; done`)
 	p := start(t, New(Config{}), s).(*process)
 	for i := range 20 {
 		background := i%2 == 0
-		if err := p.Thaw(background); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(10 * time.Millisecond)
-		pids, err := p.g.members()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, pid := range pids {
-			if is, err := inBackground(pid); err == nil && is != background {
-				t.Fatalf("change %d: process %d in the background: %t, want %t", i, pid, is, background)
+		for looks := 1; ; looks++ {
+			if err := p.Background(background, 0); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			pids, err := p.g.members()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrong := slices.DeleteFunc(pids, func(pid int) bool {
+				is, err := inBackground(pid)
+				return err != nil || is == background
+			})
+			if len(wrong) == 0 {
+				break
+			}
+			if looks == 10 {
+				t.Fatalf("change %d: after %d looks these are not in the background as wanted (%t): %v", i, looks, background, wrong)
 			}
 		}
 	}

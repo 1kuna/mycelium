@@ -219,8 +219,8 @@ func (p *pass) account(m *machine) {
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
-				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
-					if !answered {
+				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching && !slices.Contains(a.Stated, name) {
+					if !answered && foot > 0 { // one that has taken nothing yet says nothing
 						// As much again as it has is the most its past can promise.
 						need = foot + min(foot, int64(max(0, g)*ran.Seconds()))
 						if need-foot > foot/2 { // still climbing: it may well take what it was given

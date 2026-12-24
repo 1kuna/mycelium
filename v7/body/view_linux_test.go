@@ -55,7 +55,25 @@ func asRoot(t *testing.T) bool {
 	if os.Getenv("CI") != "true" {
 		t.Skip("mounting takes root")
 	}
-	out, err := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$").CombinedOutput()
+	f, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.timeout=30s", "-test.run=^"+t.Name()+"$")
+	c.Stdout, c.Stderr = f, f
+	if err := c.Start(); err != nil {
+		t.Fatal("as root: ", err)
+	}
+	// A process stuck in the kernel can't be killed, so this doesn't wait for that.
+	ended := make(chan error, 1)
+	go func() { ended <- c.Wait() }()
+	select {
+	case err = <-ended:
+	case <-time.After(40 * time.Second):
+		err = errors.New("it doesn't end")
+	}
+	out, _ := os.ReadFile(f.Name())
 	if t.Logf("%s", out); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatal("as root: ", err)
 	}
@@ -171,7 +189,9 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		"(echo >/dev/tcp/127.0.0.1/1) 2>/dev/null; exit 0":            "", // nobody listens at home either
 		"while [ ! -e " + home + "/later ]; do sleep .1; done":        home + "/later",
 	} {
-		time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		if reaches == home+"/later" { // only here: it must not be there before this one looks
+			time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		}
 		room := t.TempDir()
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 			t.Skip(err)
@@ -192,7 +212,6 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		}
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
-		_ = os.Remove(home + "/later")
 	}
 }
 
@@ -475,11 +494,14 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 	}
 	_ = os.WriteFile(work+"/whole", []byte("whole\n"), 0o644)
 	_ = os.WriteFile(work+"/part", []byte("wh"), 0o644)
-	srv, err := fs.Mount(back, &badRoot{}, &fs.Options{MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true}})
+	_, err := fs.Mount(back, &badRoot{}, &fs.Options{MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true}})
 	if err != nil {
 		t.Skip(err)
 	}
-	defer srv.Unmount()
+	// A view that closes while the job still reads can leave a file here open.
+	// This process would then wait for itself when it exits, for good, unless
+	// nothing asks this filesystem any more.
+	defer syscall.Unmount(back, syscall.MNT_FORCE|syscall.MNT_DETACH)
 	for name, c := range map[string]struct {
 		home   faulty
 		script string
