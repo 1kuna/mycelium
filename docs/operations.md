@@ -1565,6 +1565,9 @@ the link. Move away the one that isn't yours. To put the link back, run
 `ln -s standby/needs-a-newer-myce/queue.db queue.db` in the queue's folder.
 Restore a backup into an empty directory, as above.
 
+If the disk fills up, the queue ends and starts again until there is room. What
+it confirmed is kept.
+
 The setting needs a disk that can hold links, so it doesn't work on Windows
 without the right to make them.
 

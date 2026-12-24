@@ -218,6 +218,27 @@ Its speed on the same database, medians of two runs:
 | Result | 7 | 12 |
 | Status | 33–35 | 33–35 |
 
+Later runs of the same code, on the 1.27 GB database:
+
+| Faults | Members | Lost, doubled or contradicted | Longest pause |
+| --- | --- | --- | --- |
+| Leader cut, full disk, cut while full; 6 | 1 | 0 | 10.6 s |
+| Leader cut, all cut, standby away, stuck disk, full disk; 5 | 3 | 0 | 16.3 s |
+
+On a small database, another 11 faults with one member and 16 with three also
+lost nothing. With one member nobody takes over, so a stuck disk stops the queue
+for as long as it is stuck. After the runs with one member, the log was turned
+off and the plain database held every confirmed job.
+
+Speed on one computer, medians of two runs each:
+
+| Milliseconds | Without the log | With it, alone | With two standbys |
+| --- | --- | --- | --- |
+| Check-in | 1.4 | 1.8 | 6.8 |
+| Submit | 7.5 | 13.4 | 22.5 |
+| Result | 7.0 | 7.5 | 16.3 |
+| Status | 57 | 54 | 53 |
+
 Three deliberately broken versions show that the test can see these failures.
 Replying before the majority had the decision lost confirmed jobs. Skipping the
 lead check let a thawed old leader answer. A disk that lied about syncing
