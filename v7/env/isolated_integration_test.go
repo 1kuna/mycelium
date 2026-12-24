@@ -52,13 +52,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
-	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform"} {
+	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform", "unhashed pins beside a wheel link"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture := kind
 			if kind == "bad hash" || kind == "multi-platform" {
 				fixture = "registry"
 			}
-			r := sourceLockFixture(t, fixture)
+			var r contract.EnvironmentRecipe
+			if kind == "unhashed pins beside a wheel link" { // PyPI has no wheel for docopt
+				r = pythonRequirements("docopt==0.6.2\nsix @ https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl\n")
+			} else {
+				r = sourceLockFixture(t, fixture)
+			}
 			c.project.fixedStaging = 768 << 20
 			if kind == "bad hash" {
 				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")

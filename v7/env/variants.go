@@ -72,7 +72,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
-		selectIsolatedRecipe(&r, s.Project)
+		selectImage(&r, s)
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))
@@ -347,7 +347,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
 			r = extensionRecipe(r, e, t.Platform)
-			selectIsolatedRecipe(&r, s.Project)
+			selectImage(&r, s)
 			v.Environment = &r
 			addBuildTools(&v, r)
 		}
@@ -355,7 +355,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		for _, sc := range ev.Execution.Sidecars {
 			if r, ok := ev.Environments[sc.Environment]; ok && !seen[sc.Environment] {
 				r = extensionRecipe(r, e, t.Platform)
-				selectIsolatedRecipe(&r, s.Project)
+				selectImage(&r, s)
 				v.SidecarEnvironments = append(v.SidecarEnvironments, r)
 				addBuildTools(&v, r)
 				seen[sc.Environment] = true

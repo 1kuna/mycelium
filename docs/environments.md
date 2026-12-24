@@ -79,7 +79,10 @@ Workers advertising `isolated_environment_builds: ready` prepare frozen
 `uv.lock` and requirements recipes before granting work. Pin registry
 requirements to exact versions with SHA-256 hashes. Use a full commit for
 Git or an explicit URL and SHA-256 for a source archive in
-`requirements.txt`. Public wheel images are shared. Private packages and
+`requirements.txt`. When the file has such links or index lines, its
+pins and wheel links from PyPI or PyTorch need no hash: the first build decides
+which files an exact version means, and later attempts of an ephemeral job
+reuse that image. Public wheel images are shared. Private packages and
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes

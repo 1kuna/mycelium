@@ -459,9 +459,33 @@ func TestPipCompileRequirements(t *testing.T) {
 }
 
 func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
-	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
+	for _, lines := range []string{
+		"--extra-index-url https://download.pytorch.org/whl/xpu\nexample[extra]==1+xpu ; sys_platform == 'linux'",
+		"example==1\nother @ git+https://example.invalid/other@" + strings.Repeat("a", 40),
+		"example @ https://download.pytorch.org/whl/example-1-py3-none-any.whl",
+	} {
+		r := pythonRequirements(lines + "\n")
+		a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b")
+		if a == "" || a == b {
+			t.Errorf("exact pins from a public registry need one image per project: %q, %q", a, b)
+		}
+	}
+	for _, line := range []string{"example>=1", "example==1", "--index-url https://registry.invalid/simple\nexample==1",
+		"example @ https://example.invalid/example-1-py3-none-any.whl", "example @ https://files.pythonhosted.org/example-1.tar.gz", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
 		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
 			t.Errorf("%q selected retained image %s", line, key)
+		}
+	}
+}
+
+// Jobs that keep their worker data already share an ordinary environment for
+// these pins, so an image for them would only be built a second time.
+func TestUnhashedPinsSelectAnImageOnlyForEphemeralJobs(t *testing.T) {
+	for data, image := range map[string]bool{"": false, contract.WorkerDataEphemeral: true} {
+		r := pythonRequirements("example==1\nother @ https://download.pytorch.org/whl/other-1-py3-none-any.whl\n")
+		selectImage(&r, contract.Spec{Project: "fixture", WorkerData: data})
+		if (r.ImageKey != "") != image {
+			t.Errorf("worker data %q selected image %q", data, r.ImageKey)
 		}
 	}
 }

@@ -5535,7 +5535,7 @@ func TestPrivateInstallReasonShowsDuringPreparation(t *testing.T) {
 	gate := gatedEnvs{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	h.w.cfg.Envs = gate
 	recipe := contract.EnvironmentRecipe{Key: "env", Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
-		Files: map[string][]byte{"requirements.txt": []byte("--index-url https://pypi.org/simple\npackaging==25.0\n")}}
+		Files: map[string][]byte{"requirements.txt": []byte("--index-url https://pypi.org/simple\npackaging>=25.0\n")}}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.WorkerData = contract.WorkerDataEphemeral
 		l.Extension = &contract.Extension{}

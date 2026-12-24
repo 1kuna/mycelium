@@ -79,6 +79,7 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 // only on the recipe and project.
 type isolatedSelection struct {
 	key      string
+	hashed   bool
 	estimate uint64
 	targets  map[contract.ExecutionTarget]uint64
 }
@@ -88,14 +89,14 @@ var (
 	isolatedCache = map[string]isolatedSelection{}
 )
 
-func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
+// It reports whether the lock's hashes fix every byte of the image.
+func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) (hashed bool) {
 	raw, err := json.Marshal(struct {
 		R       *contract.EnvironmentRecipe
 		Project string
 	}{r, project})
 	if err != nil {
-		selectIsolatedRecipeUncached(r, project)
-		return
+		return selectIsolatedRecipeUncached(r, project)
 	}
 	sum := sha256.Sum256(raw)
 	id := string(sum[:])
@@ -104,8 +105,8 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 	isolatedMu.Unlock()
 	if !ok {
 		c := *r
-		selectIsolatedRecipeUncached(&c, project)
-		s = isolatedSelection{c.ImageKey, c.StagingEstimate, c.TargetStaging}
+		hashed := selectIsolatedRecipeUncached(&c, project)
+		s = isolatedSelection{c.ImageKey, hashed, c.StagingEstimate, c.TargetStaging}
 		isolatedMu.Lock()
 		if len(isolatedCache) >= 4096 {
 			clear(isolatedCache)
@@ -114,21 +115,33 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 		isolatedMu.Unlock()
 	}
 	r.ImageKey, r.StagingEstimate, r.TargetStaging = s.key, s.estimate, s.targets
+	return s.hashed
 }
 
-func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) {
+// selectImage gives a job's recipe the image it can use. Without hashes, only
+// a job that would otherwise install for itself gets one: any other already
+// has the worker's shared environment of the same recipe, which stays its own.
+func selectImage(r *contract.EnvironmentRecipe, s contract.Spec) {
+	if before := *r; !selectIsolatedRecipe(r, s.Project) && s.WorkerData != contract.WorkerDataEphemeral {
+		*r = before
+	}
+}
+
+func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) (hashed bool) {
 	r.ImageKey = isolatedImageKey(*r, project)
+	_, hashed = frozenRequirements(string(r.Files["requirements.txt"]))
 	if r.ImageKey == "" {
-		return
+		return hashed
 	}
 	var lock uvImageLock
 	if toml.Unmarshal(r.Files["uv.lock"], &lock) != nil {
-		return
+		return hashed
 	}
 	all, targets := uvLockStaging(lock)
 	if all != 0 {
 		r.StagingEstimate, r.TargetStaging = all, targets
 	}
+	return hashed
 }
 
 var uvStagingTargets = [...]contract.ExecutionTarget{
@@ -289,10 +302,12 @@ func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
 	}
 	switch path.Base(r.LockFile) {
 	case "requirements.txt":
-		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 && frozenRequirements(string(raw)) {
-			// A public requirements image installs wheels only. Author an
-			// explicit archive URL or uv.lock for source builds.
-			return publicPythonRecipe(r), nil
+		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 {
+			if frozen, _ := frozenRequirements(string(raw)); frozen {
+				// A public requirements image installs wheels only. Author an
+				// explicit archive URL or uv.lock for source builds.
+				return publicPythonRecipe(r), nil
+			}
 		}
 	case "uv.lock", "pyproject.toml":
 		if len(r.Files) == 2 {
@@ -302,49 +317,65 @@ func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
 	return false, invalid("job_environment_invalid", "environment images require exact Python pins with SHA-256 hashes or full Git commits")
 }
 
-func frozenRequirements(requirements string) bool {
+// frozenRequirements reports whether the text alone fixes what it installs,
+// and whether its hashes also fix every byte. PyPI and PyTorch name one
+// release per version, so an exact pin or wheel URL there needs no hash. The
+// first build then decides the bytes, as it does for a shared environment.
+// A file of plain pins alone is left out: its jobs already share a public
+// image, which also belongs to every project.
+func frozenRequirements(requirements string) (frozen, hashed bool) {
+	hashed = true
+	otherIndex, plain := false, true
 	for line := range requirementLines(requirements) {
 		if line[0] == '-' {
+			plain = false
 			at := strings.IndexAny(line, " =\t")
 			if at < 0 {
-				return false
+				return false, false
 			}
 			switch line[:at] {
 			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
-				if networkArtifact(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) != nil {
+				index := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))
+				if networkArtifact(index) != nil {
+					otherIndex = otherIndex || !publicRegistryURL(index)
 					continue
 				}
 			}
-			return false
+			return false, false
 		}
-		if pinnedRequirement.MatchString(line) && strings.Contains(line, "--hash=sha256:") {
+		if pinnedRequirement.MatchString(line) {
+			hashed = hashed && strings.Contains(line, "--hash=sha256:")
 			continue
 		}
+		plain = false
 		m := requirementsDirect.FindStringSubmatch(line)
 		if len(m) == 0 {
-			return false
+			return false, false
 		}
 		if raw, git := strings.CutPrefix(m[1], "git+"); git {
 			u, err := url.Parse(raw)
 			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
-				return false
+				return false, false
 			}
 			at := strings.LastIndex(u.Path, "@")
 			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
-				return false
+				return false, false
 			}
 			continue
 		}
 		u := networkArtifact(m[1])
 		if u == nil {
-			return false
+			return false, false
 		}
 		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
 		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) {
-			return false
+			if !publicRegistryURL(m[1]) || !strings.HasSuffix(u.Path, ".whl") {
+				return false, false
+			}
+			hashed = false
 		}
 	}
-	return true
+	return hashed || !otherIndex && !plain, hashed
 }
 
 func networkArtifact(raw string) *url.URL {
