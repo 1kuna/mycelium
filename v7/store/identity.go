@@ -42,7 +42,9 @@ func (d *DB) identify() error {
 		if _, err = t.insert("INSERT INTO meta(key,value) VALUES('completion_deliveries',1) ON CONFLICT(key) DO NOTHING"); err != nil {
 			return err
 		}
-		return t.Put(Settings, "core.attempt-custody-v1", true)
+		// Not a Put: nothing a subscriber hears about has changed.
+		_, err = t.insert("INSERT INTO settings(id,data) VALUES('core.attempt-custody-v1',?) ON CONFLICT(id) DO NOTHING", []byte("true"))
+		return err
 	})
 	return err
 }
