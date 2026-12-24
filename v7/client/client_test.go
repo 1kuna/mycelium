@@ -199,12 +199,17 @@ func TestUnansweredCallSaysSo(t *testing.T) {
 			mux.HandleFunc("GET /api/jobs/slow", silent)
 			mux.HandleFunc("/api/files/", silent)
 			c := testClient(t, mux)
-			var notice bytes.Buffer
-			c.retryOutput = &notice
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			var err error
-			want := "still waiting"
+			want, times := "still waiting", 3
+			var notice bytes.Buffer
+			c.retryOutput = writerFunc(func(b []byte) (int, error) {
+				if times--; times == 0 {
+					cancel()
+				}
+				return notice.Write(b)
+			})
 			if call == "read" {
 				_, err = c.Job(ctx, "slow", "")
 			} else {
@@ -212,12 +217,12 @@ func TestUnansweredCallSaysSo(t *testing.T) {
 				if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				want = "still trying"
+				want, times = "still trying", 1
 				_, err = c.PutPath(ctx, path)
 			}
 			c.retryMu.Lock()
 			defer c.retryMu.Unlock()
-			if lines := strings.Count(notice.String(), "\n"); !errors.Is(err, context.DeadlineExceeded) || lines == 0 || lines > 8 || !strings.Contains(notice.String(), want) {
+			if !errors.Is(err, context.Canceled) || !strings.Contains(notice.String(), want) || call == "read" && pings.Load() <= 3 {
 				t.Fatalf("%v after %d probes, said %q", err, pings.Load(), notice.String())
 			}
 		})
@@ -656,3 +661,7 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		}
 	}
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }

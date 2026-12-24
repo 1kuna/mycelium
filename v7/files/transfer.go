@@ -336,7 +336,7 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
 			continue
 		}
-		if p.failures == 2 && t.slow != nil {
+		if p.failures == 1 && t.slow != nil {
 			t.slow()
 		}
 		if err := p.wait(ctx, err); err != nil {
