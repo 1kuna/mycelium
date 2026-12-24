@@ -107,6 +107,7 @@ type Queue struct {
 	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep                      sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore                time.Time         // index cutoff of the active sweep
+	dropped                    chan struct{}     // FilesDropped
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -250,7 +251,7 @@ func queueImage(cfg Config) *Queue {
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
-		condemned: map[string]bool{}, fence: map[string]uint64{},
+		condemned: map[string]bool{}, fence: map[string]uint64{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
 }
@@ -939,6 +940,12 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if len(w.drop) > 0 {
+		select {
+		case q.dropped <- struct{}{}:
+		default:
+		}
+	}
 	if w.fleet != nil {
 		q.fleet = *w.fleet
 	}

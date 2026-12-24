@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -194,6 +195,19 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	shows("somerefusedmore")
+	// The job is over, so its copies, which hold its memory, go at once.
+	select {
+	case <-e.q.FilesDropped():
+	default:
+		t.Fatal("nobody hears that its copies can go")
+	}
+	dropped, err := e.q.CondemnFiles(e.ctx, time.Unix(0, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dropped, ref(1)) || !slices.Contains(dropped, ref(101)) {
+		t.Fatalf("only %v can go", dropped)
+	}
 }
 
 // A copy goes only where the processor has all that its program may have found.

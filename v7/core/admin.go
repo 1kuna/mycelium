@@ -462,15 +462,14 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	// A finished job holds its files for the retention after it finished;
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
-		before = time.Time{} // keep everything
+		before = time.Time{} // keep everything that wasn't dropped
 	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
 	}
-	q.sweepBefore = before
-	if before.IsZero() {
-		q.mu.Unlock()
-		return nil, nil
+	if dropped := store.Dropped.Add(1); before.Before(dropped) {
+		before = dropped
 	}
+	q.sweepBefore = before
 	q.named = map[string]bool{}
 	q.mu.Unlock()
 
@@ -537,6 +536,10 @@ func (q *Queue) releaseCondemned() {
 	q.epoch, q.condemned = next, map[string]bool{}
 	q.mu.Unlock()
 }
+
+// FilesDropped tells of files that nobody will want again, such as a finished
+// job's saves, which hold its memory: a sweep of any cutoff removes them.
+func (q *Queue) FilesDropped() <-chan struct{} { return q.dropped }
 
 // FinishFileSweep removes index rows only for files whose bytes were removed.
 // An upload that landed during the sweep can name its digest again, so a
