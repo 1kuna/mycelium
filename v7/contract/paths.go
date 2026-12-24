@@ -1,6 +1,17 @@
 package contract
 
-import "strconv"
+import (
+	"strconv"
+	"strings"
+)
+
+// JobsHolder is the subgroup of the process that keeps a jobs unit alive.
+const JobsHolder = "holder"
+
+// JobsUnit names the systemd unit that holds the jobs of the worker's unit.
+func JobsUnit(worker string) string {
+	return strings.TrimSuffix(worker, ".service") + "-jobs.service"
+}
 
 // HTTP routes. "Consumer" routes are the compatibility surface: same paths,
 // methods, bodies and error codes as r6.77, because the Python client and

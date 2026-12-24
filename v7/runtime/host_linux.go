@@ -211,7 +211,8 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		return nil, custodyError(err)
 	}
 	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
-		if h.slice == "" || !within(h.slice, path) || path == h.slice {
+		inside := func(group string) bool { return group != "" && group != path && within(group, path) }
+		if !inside(h.slice) && !inside(besideUnit(h.slice)) {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
 		return &cgroupGroup{path: path}, nil
