@@ -269,11 +269,23 @@ func ownCgroup() (string, error) {
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
+// newCgroups makes launches take turns: the first may have to make the jobs
+// unit again, and the others need it finished.
+var newCgroups sync.Mutex
+
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
+	newCgroups.Lock()
+	defer newCgroups.Unlock()
 	name := attemptCgroup(p.Ref)
 	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
 	err := os.Mkdir(g.path, 0o755)
-	if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrExist) {
+		// A worker that died while it launched this attempt left its group.
+		// The kernel refuses to remove one that holds a process.
+		os.Remove(filepath.Join(g.path, limitLeaf))
+		os.Remove(g.path)
+		err = os.Mkdir(g.path, 0o755)
+	} else if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
 		// The holder was killed, and the group went with its last job.
 		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
 			err = os.Mkdir(g.path, 0o755)

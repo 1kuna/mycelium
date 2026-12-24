@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"mycelium/v7/runtime"
@@ -156,10 +157,16 @@ func sharedBinaryPS(l Layout, supervisor bool, args []string) []byte {
 	return []byte(out)
 }
 
-func TestUnitLimitsAreTheOnesThatHold(t *testing.T) {
-	got := unitLimits("# unit\n[Service]\nCPUWeight=50\nMemoryMax=8G\nTasksMax=infinity\nDelegate=memory cpu io\n" +
-		"# drop-in\n[Service]\nCPUWeight=\nIOReadBandwidthMax=/dev/sda 10M\nIOWriteBandwidthMax=/dev/sda infinity\n")
-	if want := []string{"IOReadBandwidthMax", "MemoryMax"}; !slices.Equal(got, want) {
-		t.Fatalf("limits %q, want %q", got, want)
+func TestUncoveredLimits(t *testing.T) {
+	const unset = "MemoryMax=infinity\nTasksMax=4000\n"
+	for _, tc := range []struct{ name, worker, jobs, want string }{
+		{"both units covered by service.d", "MemoryMax=8\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have their own", "MemoryMax=1\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have something else", "MemoryMax=1\nTasksMax=4000\n", unset + "Nice=1\n", "MemoryMax"},
+		{"one of two devices", unset + "IOReadBandwidthMax=/dev/a 10\nIOReadBandwidthMax=/dev/b infinity\n", unset, "IOReadBandwidthMax"},
+	} {
+		if got := strings.Join(uncoveredLimits(tc.worker+"\n"+tc.jobs+"\n"+unset), ","); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -206,6 +207,29 @@ KillMode=process
 	if _, err := os.Stat(jobs[1] + ".exit"); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("the other job ended too: %v", err)
 	}
+
+	// Launches that find the jobs unit gone share the one that is made again.
+	h := linuxHost{slice: filepath.Dir((&cgroupGroup{path: groups[jobs[1]]}).attemptPath())}
+	for round := range 5 {
+		if round == 0 {
+			(&cgroupGroup{path: groups[jobs[1]]}).kill()
+			waitFor(t, "the other job's end", func() bool { _, err := os.Stat(jobs[1] + ".exit"); return err == nil })
+		}
+		systemctl("stop", contract.JobsUnit(testUnit))
+		waitFor(t, "no jobs unit", func() bool { _, err := os.Stat(h.slice); return errors.Is(err, fs.ErrNotExist) })
+		var launches sync.WaitGroup
+		for n := range 4 {
+			launches.Go(func() {
+				g, err := h.newCgroup(&plan{Ref: contract.AttemptRef{Job: fmt.Sprint("again-", n), Attempt: round}, MemoryLimit: limit, Share: 1})
+				if err != nil {
+					t.Errorf("launch %d: %v", n, err)
+					return
+				}
+				g.close()
+			})
+		}
+		launches.Wait()
+	}
 }
 
 // A job from before the jobs unit is adopted where it is, with the limits
@@ -261,5 +285,42 @@ func TestAdoptedJobGetsItsLimitsBack(t *testing.T) {
 		if _, err := h.openGroup(contract.Custody{Group: "cgroup:" + group}, &plan{}); err == nil {
 			t.Errorf("adopted %s", group)
 		}
+	}
+}
+
+// The worker died after it made an attempt's group and before it recorded the
+// job. The next one launches the same attempt there, unless something runs in it.
+func TestLaunchTakesOverAnEmptyGroup(t *testing.T) {
+	slice := testSlice()
+	if slice == "" {
+		t.Skip("needs a delegated cgroup v2 slice")
+	}
+	r := &Runner{cfg: Config{Slice: slice}}
+	if err := r.init(); err != nil {
+		t.Fatal(err)
+	}
+	h := r.host.(linuxHost)
+	p := &plan{Ref: contract.AttemptRef{Job: "left-behind", Attempt: 1}, MemoryLimit: 64 << 20, Share: 1}
+	left, err := h.newCgroup(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(left.close)
+	if _, err := h.newCgroup(p); err != nil {
+		t.Fatalf("over an empty group: %v", err)
+	}
+	job := exec.Command("sleep", "60")
+	if err := job.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { job.Process.Kill(); job.Wait() }()
+	if err := moveInto(left.path, strconv.Itoa(job.Process.Pid)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.newCgroup(p); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("over a running job: %v", err)
+	}
+	if pids, _ := left.members(); !slices.Equal(pids, []int{job.Process.Pid}) {
+		t.Fatalf("the running job's group holds %v", pids)
 	}
 }

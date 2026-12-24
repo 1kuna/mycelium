@@ -4,11 +4,9 @@ import (
 	"cmp"
 	"context"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -102,30 +100,44 @@ func WorkerService(n contract.NodeConfig, config, exe string) string {
 	case string(got) != (Setup{Layout: l, Node: n}).UnitText():
 		return "pending: local unit differs from generated unit"
 	}
-	units := filepath.Dir(l.Unit())
-	drop := filepath.Join(units, contract.JobsUnit(filepath.Base(l.Unit()))+".d")
-	if own, _ := filepath.Glob(filepath.Join(drop, "*.conf")); l.OS != "linux" || len(own) > 0 {
+	if l.OS != "linux" {
 		return "current"
 	}
-	text, err := exec.Command("systemctl", "--user", "cat", filepath.Base(l.Unit())).Output()
-	if limits := unitLimits(string(text)); err == nil && len(limits) > 0 {
-		return "current, but its " + strings.Join(limits, ", ") + " no longer covers its jobs: to limit them, set it in " + filepath.Join(drop, "limits.conf")
+	unit := filepath.Base(l.Unit())
+	jobs := contract.JobsUnit(unit)
+	// No unit has the last name, so systemd answers with its defaults.
+	out, err := exec.Command("systemctl", "--user", "show", "--property="+limitProperties, unit, jobs, "myce-no-such-unit.service").Output()
+	if limits := uncoveredLimits(string(out)); err == nil && len(limits) > 0 {
+		return "current, but its " + strings.Join(limits, ", ") + " no longer covers its jobs: to limit them, set it in " + filepath.Join(filepath.Dir(l.Unit()), jobs+".d", "limits.conf")
 	}
 	return "current"
 }
 
-var limitSetting = regexp.MustCompile(`^(?:Startup)?(?:CPUWeight|CPUQuota|Allowed(?:CPUs|MemoryNodes)|Memory(?:Min|Low|High|Max|SwapMax|ZSwapMax)|TasksMax|IO(?:Device)?Weight|IO(?:Read|Write)(?:Bandwidth|IOPS)Max)$`)
+const limitProperties = "CPUWeight,CPUQuotaPerSecUSec,AllowedCPUs,AllowedMemoryNodes,MemoryMin,MemoryLow,MemoryHigh,MemoryMax,MemorySwapMax,MemoryZSwapMax,TasksMax," +
+	"IOWeight,IODeviceWeight,IOReadBandwidthMax,IOWriteBandwidthMax,IOReadIOPSMax,IOWriteIOPSMax"
 
-// unitLimits names the resource limits a unit and its drop-ins end up with.
-func unitLimits(text string) []string {
-	set := map[string]bool{}
-	for _, line := range strings.Split(text, "\n") {
-		key, value, _ := strings.Cut(strings.TrimSpace(line), "=")
-		if key = strings.TrimSpace(key); limitSetting.MatchString(key) {
-			value = strings.TrimSpace(value)
-			set[key] = value != "" && !strings.HasSuffix(value, "infinity")
+// uncoveredLimits names what is set for the worker's unit and left at the
+// default for its jobs. shown describes both units and one with the defaults.
+func uncoveredLimits(shown string) []string {
+	units := strings.Split(strings.TrimSpace(shown), "\n\n")
+	if len(units) != 3 {
+		return nil
+	}
+	values := make([]map[string]string, len(units))
+	for i, unit := range units {
+		values[i] = map[string]string{}
+		for _, line := range strings.Split(unit, "\n") {
+			key, value, _ := strings.Cut(line, "=")
+			values[i][key] += value + "\n" // one line for each device
 		}
 	}
-	maps.DeleteFunc(set, func(_ string, on bool) bool { return !on })
-	return slices.Sorted(maps.Keys(set))
+	worker, jobs, defaults := values[0], values[1], values[2]
+	var limits []string
+	for key := range worker {
+		if worker[key] != jobs[key] && jobs[key] == defaults[key] {
+			limits = append(limits, strings.TrimSuffix(key, "PerSecUSec"))
+		}
+	}
+	slices.Sort(limits)
+	return limits
 }

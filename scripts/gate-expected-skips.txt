@@ -10,6 +10,7 @@ linux TestAnOutputHasItsExactName a disk that takes two names for one file
 linux TestACachedTreeNeedsNoNAS a disk that takes two names for one file
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
+linux TestLaunchTakesOverAnEmptyGroup a delegated cgroup
 linux TestWorkerRestartLeavesItsJobsAlone a systemd user manager
 linux TestEachGPUJobHasItsOwnServer a delegated cgroup
 linux TestBrokenGPUServerHoldsNoJob a delegated cgroup
