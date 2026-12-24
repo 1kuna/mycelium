@@ -673,8 +673,8 @@ func (d *donorFiles) Again(p string) (*body.Listing, error) {
 	return l, d.c.Call("Files.Again", p, l)
 }
 
-func (d *donorFiles) Listens(port string) (there bool, err error) {
-	return there, d.c.Call("Files.Listens", port, &there)
+func (d *donorFiles) InUse(what string) (there bool, err error) {
+	return there, d.c.Call("Files.InUse", what, &there)
 }
 
 func (d *donorFiles) Place(p, sig string) (string, error) {

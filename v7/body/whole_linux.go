@@ -216,7 +216,8 @@ func (w *world) criu(action string, n int, files []*os.File, more ...string) str
 	c := kitDir + "/criu/"
 	// Only its fullest log (-v4) names the signal that kept it from a freeze.
 	argv := append([]string{c + "ld-linux-aarch64.so.1", "--library-path", c, c + "criu", action, "-D", image(n), "-o", action + ".log", "-v4",
-		"--shell-job", "--tcp-established", "--file-locks", "--link-remap", "--ghost-limit", "1G", "--manage-cgroups=ignore"}, more...)
+		"--shell-job", "--tcp-established", "--network-lock", "skip", // both ends of what it has open are in here, and stand still
+		"--file-locks", "--link-remap", "--ghost-limit", "1G", "--manage-cgroups=ignore"}, more...)
 	attr := &os.ProcAttr{Dir: "/", Files: append([]*os.File{nil, nil, nil}, files...)}
 	if w.group != nil && action == "restore" { // what it wakes stays where it is itself
 		attr.Sys = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(w.group.Fd())}
@@ -224,7 +225,12 @@ func (w *world) criu(action string, n int, files []*os.File, more ...string) str
 	attr.Files[1], attr.Files[2] = pw, pw
 	attr.Env = append(os.Environ(), "CRIU_TRACK_FD=3") // what a dump finds there
 	w.mu.Lock()
+	w.net.mu.Lock()
 	p, err := os.StartProcess(argv[0], argv, attr)
+	if err == nil {
+		w.net.freezers[p.Pid] = true
+	}
+	w.net.mu.Unlock()
 	pw.Close()
 	if err != nil {
 		w.mu.Unlock()

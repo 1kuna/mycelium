@@ -3,6 +3,8 @@ package body
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -41,7 +43,7 @@ func (here) List(d string) (*Listing, error) {
 
 func (here) Place(p, _ string) (string, error)  { return p, nil }
 func (h here) Again(d string) (*Listing, error) { return h.List(d) }
-func (here) Listens(port string) (bool, error)  { return Listens(port) }
+func (here) InUse(what string) (bool, error)    { return InUse(what) }
 
 // asRoot says whether this test is root. Where it may become root it runs the
 // test again that way, and passes or fails with it.
@@ -145,6 +147,9 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 	defer uc.Close()
 	_, udp, _ := net.SplitHostPort(uc.LocalAddr().String())
 	for script, reaches := range map[string]string{
+		"cat /proc/net/tcp >l; sleep 1":                                          "/net/tcp",
+		"cat /proc/locks >l":                                                     "/proc/locks",
+		"cat /proc/self/mountinfo /proc/net/dev /proc/cpuinfo >l":                "",
 		"cat " + home + "/there; echo x >f; mkdir d; mv f d; rm -r d":            "",
 		"echo x >/tmp/mine; mkdir /tmp/d; rm -r /tmp/mine /tmp/d":                "",
 		"[ -e " + home + "/none ] || [ -e /dev/none ] || exit 0":                 "",
@@ -187,6 +192,39 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
 		_ = os.Remove(home + "/later")
+	}
+}
+
+// What a file takes on its disk and its extended attributes are home's too.
+func TestAFileLooksAsAtHome(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	home, room := t.TempDir(), t.TempDir()
+	at := home + "/sparse"
+	if err := errors.Join(os.WriteFile(at, []byte("x"), 0o644), os.Truncate(at, 100<<20), os.WriteFile(home+"/plain", nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(unix.Setxattr(at, "user.a", []byte("b"), 0), syscall.Mount("t", room, "tmpfs", 0, "")); err != nil {
+		t.Skip(err)
+	}
+	defer syscall.Unmount(room, syscall.MNT_DETACH)
+	v, err := Mount(room, here{}, nil)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer v.Close(room)
+	var is, was syscall.Stat_t
+	if err := errors.Join(syscall.Lstat(at, &was), syscall.Lstat(room+"/m"+at, &is)); err != nil || is.Blocks != was.Blocks {
+		t.Errorf("it takes %d blocks, at home %d, %v", is.Blocks, was.Blocks, err)
+	}
+	for _, p := range []string{at, home + "/plain", home} {
+		if got, want := attrs(room+"/m"+p), attrs(p); !maps.Equal(got, want) {
+			t.Errorf("%s has %q, at home %q", p, got, want)
+		}
+	}
+	if !maps.Equal(attrs(at), map[string]string{"user.a": "b"}) {
+		t.Errorf("%q", attrs(at))
 	}
 }
 

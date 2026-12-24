@@ -103,11 +103,11 @@ func (f *files) Again(p string, l *body.Listing) error {
 	return err
 }
 
-// Listens reports whether a program on the donor listens on a port.
-func (f *files) Listens(port string, there *bool) error {
+// InUse is body.InUse on the donor.
+func (f *files) InUse(what string, there *bool) error {
 	ctx, cancel := context.WithTimeout(f.s.ctx, 5*time.Second)
 	defer cancel()
-	return f.s.d.call(ctx, routeListens, port, there)
+	return f.s.d.call(ctx, routeInUse, what, there)
 }
 
 func (f *files) Place(q [2]string, name *string) (err error) {
