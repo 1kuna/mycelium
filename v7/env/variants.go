@@ -139,9 +139,14 @@ func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Varian
 	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.Reference) > 0 || s.OnlyPlatform || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" || s.AuthoringOrigin == "pipeline_replica" {
 		return nil // an exact card or GPU maker, or an exact comparison
 	}
+	// A program written for several is rebuilt from the way that covers most:
+	// the layer knows more of NVIDIA's and Intel's calls than Apple has.
 	var from *contract.Variant
 	for i, v := range authored {
-		if (v.Target.Platform == "cuda" || v.Target.Platform == "xpu") && !v.PlatformConflict && from == nil {
+		if v.PlatformConflict || from != nil && from.Target.Platform != "metal" {
+			continue
+		}
+		if p := v.Target.Platform; p == "cuda" || p == "xpu" || p == "metal" && from == nil {
 			from = &authored[i]
 		}
 	}

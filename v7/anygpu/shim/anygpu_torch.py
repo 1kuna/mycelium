@@ -1,9 +1,9 @@
 """Run a PyTorch program written for one maker's GPU on the GPU this machine has, and say so when it can't.
 
-The program keeps seeing the GPU it was written for (its name on tensors and in saved files, its torch.cuda or torch.xpu,
-no other GPU present). Torch underneath gets the real one: cuda, xpu or mps.
+The program keeps seeing the GPU it was written for (its name on tensors and in saved files, its torch.cuda, torch.xpu or
+torch.mps, no other GPU present). Torch underneath gets the real one: cuda, xpu or mps.
 
-ANYGPU_FROM    the GPU the program was written for: cuda (default) or xpu.
+ANYGPU_FROM    the GPU the program was written for: cuda (default), xpu or metal.
 
 ANYGPU=run     translate only.
 ANYGPU=check   also: draw random numbers the same way on every machine, and the first time each kind of operation runs
@@ -17,7 +17,7 @@ import atexit, collections, functools, json, os, sys, threading, time, types
 MODE = os.environ.get("ANYGPU", "run")
 CHECK = MODE == "check"
 JITTER = float(os.environ.get("ANYGPU_JITTER", 0))
-SRC = os.environ.get("ANYGPU_FROM", "cuda")
+SRC = os.environ.get("ANYGPU_FROM", "cuda").replace("metal", "mps")      # PyTorch's name for it
 FAULT = os.environ.get("ANYGPU_FAULT", "")
 LOG = os.environ.get("ANYGPU_LOG")
 R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": 0, "check_skipped": {},
@@ -46,7 +46,7 @@ def install(torch):
     from torch.utils._python_dispatch import TorchDispatchMode
     from torch.utils._pytree import tree_map, tree_flatten
 
-    if os.environ.get("ANYGPU_FROM") == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available(): real = "xpu"
+    if SRC == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available(): real = "xpu"
     elif torch.cuda.is_available():
         real = "cuda"
     elif hasattr(torch, "xpu") and torch.xpu.is_available():
@@ -78,6 +78,7 @@ def install(torch):
     T_DEVICE = Tensor.device.__get__
     T_ISCUDA = getattr(Tensor, "is_" + SRC).__get__
     T_OTHER = {getattr(Tensor, "is_" + real).__get__} if away else set()
+    TO_GPU = getattr(Tensor, SRC, None)                             # Apple's has no such call
     LEGACY = {f"torch.{SRC}.%sTensor" % n: d for n, d in dict(Float=torch.float32, Half=torch.float16, BFloat16=torch.bfloat16,
               Double=torch.float64, Long=torch.int64, Int=torch.int32, Bool=torch.bool, Byte=torch.uint8).items()}
 
@@ -111,7 +112,7 @@ def install(torch):
             kw = kw or {}
             if f == T_DEVICE: return VIRTUAL if getattr(args[0], "_anygpu", False) else virt(f(*args, **kw))
             if f == T_ISCUDA: return getattr(args[0], "_anygpu", False) or T_DEVICE(args[0]).type == real
-            if f is getattr(Tensor, SRC):
+            if f is TO_GPU:
                 d = kw.get("device", args[1] if len(args) > 1 else None)
                 d = Device(SRC, d) if isinstance(d, int) else d
                 f, args, kw = Tensor.to, (args[0], dev(d or VIRTUAL)), {"non_blocking": kw.get("non_blocking", False)}
@@ -352,7 +353,7 @@ def install(torch):
         @functools.wraps(ms)
         def manual_seed(s): seed_all(s); return ms(s)
         torch.manual_seed = torch.random.manual_seed = manual_seed
-        for n in ("manual_seed", "manual_seed_all"): setattr(getattr(torch, SRC), n, seed_all)
+        for n in ("manual_seed", "manual_seed_all"): hasattr(getattr(torch, SRC), n) and setattr(getattr(torch, SRC), n, seed_all)
         F = torch.nn.functional; sdpa = F.scaled_dot_product_attention
         def attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, enable_gqa=False):
             if not dropout_p: return sdpa(q, k, v, attn_mask, 0.0, is_causal, scale=scale, enable_gqa=enable_gqa)
@@ -365,7 +366,7 @@ def install(torch):
         torch.compile = lambda model=None, **k: model if model is not None else (lambda m: m)
         note("torch.compile is ignored: the program runs uncompiled")
     if away:
-        away_patches(torch, real, REAL, dev, virt, T_DEVICE)
+        away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen)
     atexit.register(report, torch, real)
     hook = sys.excepthook
     def excepthook(t, e, tb):
@@ -378,7 +379,7 @@ def install(torch):
     sys.excepthook = excepthook
 
 
-def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
+def away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen):
     backend = getattr(torch, real)
     parse = torch._C._nn._parse_to
     def _parse_to(*a, **k):
@@ -393,7 +394,8 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
             def __instancecheck__(cls, x): return isinstance(x, G)
         torch.Generator = Gen("Generator", (), {})
 
-    def tag(s): return SRC + ":0" if s.device.type == real else None              # files stay readable at home
+    HOME = "mps" if SRC == "mps" else SRC + ":0"                               # the name torch itself writes there
+    def tag(s): return HOME if s.device.type == real else None              # files stay readable at home
     def untag(s, loc): return s.to(device=REAL) if isinstance(loc, str) and loc.startswith(SRC) else None
     torch.serialization.register_package(5, tag, untag)
     load = torch.load
@@ -412,7 +414,9 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
             setattr(torch, n, w)
     ginit = torch.amp.grad_scaler.GradScaler.__init__
     @functools.wraps(ginit)
-    def sinit(self, device="cuda", *a, **k): ginit(self, real if str(device).startswith(SRC) else device, *a, **k)
+    def sinit(self, device="cuda", *a, **k):
+        if SRC == "mps" and str(device).startswith("cuda"): k["enabled"] = False      # its default is NVIDIA, which an Apple program does without
+        ginit(self, real if str(device).startswith(SRC) else device, *a, **k)
     torch.amp.grad_scaler.GradScaler.__init__ = sinit
 
     c = getattr(torch, SRC)
@@ -433,12 +437,19 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
     for n in ("memory_allocated", "max_memory_allocated", "memory_reserved", "max_memory_reserved", "reset_peak_memory_stats", "mem_get_info",
               "get_device_properties", "memory_stats", "synchronize"):
         if here(n): ok[n] = lambda *a, _f=getattr(backend, n), **k: _f()
+    if SRC == "mps":
+        ok.update(current_allocated_memory=mem, driver_allocated_memory=ok["memory_reserved"], recommended_max_memory=lambda: ok["mem_get_info"]()[1],
+                  set_per_process_memory_fraction=lambda fraction: None)
     if not CHECK:
         s = lambda x: was.manual_seed(int(x))
         ok.update(manual_seed=s, manual_seed_all=s, seed=lambda: was.seed(), seed_all=lambda: was.seed(), initial_seed=torch.initial_seed,
                   get_rng_state=lambda *a, **k: was.get_rng_state(), set_rng_state=lambda st, *a, **k: was.set_rng_state(st))
     else:
-        ok.update(manual_seed=c.manual_seed, manual_seed_all=c.manual_seed_all)
+        ok.update({n: getattr(c, n) for n in ("manual_seed", "manual_seed_all") if hasattr(c, n)})
+        ok.update(get_rng_state=lambda *a, **k: cpu_gen.get_state(), set_rng_state=lambda st, *a, **k: cpu_gen.set_state(st) and None)
+    ok.update(get_rng_state_all=lambda: [ok["get_rng_state"]()], set_rng_state_all=lambda states: ok["set_rng_state"](states[0]))
+    for n in ok:
+        if hasattr(getattr(c, "random", None), n): setattr(c.random, n, ok[n])            # some programs call it there
     for n in dir(c):
         v = getattr(c, n)
         if n in ok: setattr(c, n, ok[n])
@@ -447,10 +458,15 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE):
             def gone(*a, _n=n, **k): refuse(f"it calls torch.{SRC}.{_n}, which has no equivalent here")
             setattr(c, n, functools.wraps(v)(gone))
     if SRC == "cuda": torch.version.cuda = torch.version.cuda or "0.0"
-    else: torch.__version__ = type(torch.__version__)(str(torch.__version__).split("+")[0] + "+xpu")   # as Intel's own build says
+    elif SRC == "xpu": torch.__version__ = type(torch.__version__)(str(torch.__version__).split("+")[0] + "+xpu")   # as Intel's own build says
     caller = lambda: sys._getframe(2).f_globals.get("__name__", "").split(".")[0]
     hide = lambda f, answer: functools.wraps(f)(lambda *a, **k: f(*a, **k) if caller() in ("torch", *NATIVE) else answer)
     c.is_available = lambda: caller() not in NATIVE
+    if SRC == "mps":                                                    # a program asks here, not in torch.mps, whether it has a GPU
+        home = torch.backends.mps
+        home.is_available = home.is_built = c.is_available
+        for n, v in dict(is_macos_or_newer=lambda *a: True, is_macos13_or_newer=lambda *a: True, get_name=lambda: f"any-gpu ({real})", get_core_count=lambda: 10).items():
+            if hasattr(home, n): setattr(home, n, v)
     owner = torch.backends.mps if real == "mps" else backend            # as at home: no other maker's GPU here
     owner.is_available = hide(owner.is_available, False)
     if hasattr(torch, "accelerator"):
