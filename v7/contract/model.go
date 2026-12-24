@@ -1171,7 +1171,8 @@ type MachineView struct {
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
-	DiskLeaving  uint64       `json:",omitempty"` // what attempts whose processes are gone still have on disk
+	DiskLeaving  uint64       `json:",omitempty"` // what attempts whose processes are gone still have on disk, and will give back
+	FilesStay    int          `json:",omitempty"` // how many of them have files that their worker can't delete
 	Reserve      uint64       // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
 	AwaitingRAM  bool         // an immediate stop needs a newer memory reading
 	Unsized      []UnsizedRun `json:"-"` // the last jobs of unknown size that ended here

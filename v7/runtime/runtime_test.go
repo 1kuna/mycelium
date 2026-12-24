@@ -459,9 +459,31 @@ func (p *thawProbe) thaw(background bool) error {
 	return nil
 }
 
-func (p *thawProbe) background(background bool) error { return p.thaw(background) }
+func (p *thawProbe) background(on bool, _ float64) error { return p.thaw(on) }
 
 // Adopted processes also use the launch plan saved by the first worker.
+// A job in the background was credited all the time it ran, and one that keeps
+// starting short commands far more than the kernel saw anything of it wait. So
+// a job that hangs never reached its time limit.
+func TestOnlyTimeWithoutAProcessorIsCredited(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		use  usage
+		want time.Duration
+	}{
+		{"it runs most of the time", usage{cpu: 3.72, runnable: 4.01}, 290 * time.Millisecond},
+		{"four threads that take turns with others", usage{cpu: 8, runnable: 16}, 2 * time.Second},
+		{"estimated from commands that ended", usage{cpu: 1, runnable: 3.5, pressed: 450 * time.Millisecond}, 450 * time.Millisecond},
+		{"four that share the one core they may use", usage{cpu: 4, runnable: 16, cores: 1}, 0},
+	} {
+		p, now := &process{}, time.Now()
+		p.wait(usage{}, now)
+		if p.wait(tc.use, now.Add(4*time.Second)); (p.waited - tc.want).Abs() > 20*time.Millisecond {
+			t.Errorf("%s: credited %v, want %v", tc.name, p.waited, tc.want)
+		}
+	}
+}
+
 func TestSharedHostThawPolicy(t *testing.T) {
 	for _, initial := range []bool{true, false} {
 		g := &thawProbe{gaveWay: !initial}
@@ -469,10 +491,10 @@ func TestSharedHostThawPolicy(t *testing.T) {
 		if err := p.Thaw(false); err != nil || g.gaveWay != initial {
 			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.gaveWay, err)
 		}
-		if err := p.Background(true); err != nil || !g.gaveWay {
+		if err := p.Background(true, 0); err != nil || !g.gaveWay {
 			t.Fatalf("initial background=%v, gave way=%v: %v", initial, g.gaveWay, err)
 		}
-		if err := p.Background(false); err != nil || g.gaveWay != initial {
+		if err := p.Background(false, 0); err != nil || g.gaveWay != initial {
 			t.Fatalf("initial background=%v, back to %v: %v", initial, g.gaveWay, err)
 		}
 	}

@@ -532,9 +532,24 @@ func pourEngine(t *testing.T, test func(*testing.T, *rig)) {
 
 // A worker deletes a stopped job's files once its result is delivered, and
 // the next disk reading shows it. Until then the planner stopped another job
-// on almost every plan: up to six for production that needed one.
+// on almost every plan: up to six for production that needed one. And files
+// that couldn't be deleted counted as on their way for ever.
 func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		stay, stops int // the files of how many can't be deleted
+		began       bool
+	}{{0, 1, true}, {1, 2, true}, {3, 2, false}} {
+		t.Run(fmt.Sprint(tc.stay), func(t *testing.T) {
+			stops, began := stopsForDisk(t, tc.stay)
+			if stops != tc.stops || began != tc.began {
+				t.Fatalf("%d stops, production began %t, want %d and %t", stops, began, tc.stops, tc.began)
+			}
+		})
+	}
+}
+
+func stopsForDisk(t *testing.T, stay int) (stops int, began bool) {
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
 	e.reopen()
@@ -545,6 +560,8 @@ func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 		return e.submit(s).ID
 	}
 	type run struct {
+		id     uint64
+		stays  bool
 		ref    contract.AttemptRef
 		disk   uint64
 		phase  contract.AttemptPhase
@@ -553,7 +570,7 @@ func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 	var runs []*run
 	var reading contract.Sample
 	var next string
-	stops, began := 0, false
+	started := uint64(0)
 	inv := inventory
 	inv.LogicalCPUs, inv.RAMBytes = 32, 128<<30
 	step := func() {
@@ -561,10 +578,10 @@ func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 		now := e.clock.Now()
 		if now.Sub(reading.DiskAt) >= 10*time.Second {
 			room, rows := uint64(130), []contract.PendingWrite(nil)
-			for i, r := range runs {
+			for _, r := range runs {
 				room -= r.disk
 				if r.phase == contract.PhaseRunning {
-					rows = append(rows, contract.PendingWrite{ID: uint64(i + 1), Owner: r.ref, Peak: r.disk << 30})
+					rows = append(rows, contract.PendingWrite{ID: r.id, Owner: r.ref, Peak: r.disk << 30})
 				}
 			}
 			reading.DiskAt = now
@@ -579,7 +596,7 @@ func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: r.ref, Phase: r.phase, Started: true, StartedAt: &t0})
+			c.Attempts = append(c.Attempts, contract.AttemptReport{Ref: r.ref, Phase: r.phase, FilesStay: r.stays, Started: true, StartedAt: &t0})
 		}
 		reply, err := e.q.Checkin(e.ctx, c)
 		if err != nil {
@@ -591,12 +608,18 @@ func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 			switch {
 			case d.Action == contract.ActStart && i < 0:
 				began = began || d.Ref.Job == next
-				runs = append(runs, &run{ref: d.Ref, disk: d.Launch.DiskBytes >> 30, phase: contract.PhaseRunning})
+				started++
+				runs = append(runs, &run{id: started, ref: d.Ref, disk: d.Launch.DiskBytes >> 30, phase: contract.PhaseRunning})
 			case d.Action == contract.ActStop && runs[i].phase == contract.PhaseRunning:
 				runs[i].phase, runs[i].exited = contract.PhaseExited, now
 				stops++
 			case d.Action == contract.ActRelease && i >= 0:
-				runs[i].phase = contract.PhaseReleased
+				if !runs[i].stays && stay > 0 {
+					runs[i].stays, stay = true, stay-1
+				}
+				if !runs[i].stays {
+					runs[i].phase = contract.PhaseReleased
+				}
 			}
 		}
 		e.tick()
@@ -611,10 +634,8 @@ func TestOneStopWhileFilesAreDeleted(t *testing.T) {
 		t.Fatalf("%d of 3 run", len(runs))
 	}
 	next = submit("next", "production", 45)
-	for range 30 {
+	for range 60 {
 		step()
 	}
-	if stops != 1 || !began {
-		t.Fatalf("%d stops, production began %t", stops, began)
-	}
+	return stops, began
 }

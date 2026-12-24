@@ -2859,6 +2859,21 @@ func TestProductionGetsTheDiskItNeeds(t *testing.T) {
 	if pl = New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 {
 		t.Fatalf("stops %+v, starts %+v beside files about to go", pl.Stops, pl.Starts)
 	}
+	// Then nothing stops on another machine either.
+	other := job("other", "experiment", 60)
+	other.n, other.on = 1, &contract.RunningAttempt{}
+	*other.on = *low.on
+	other.on.Ref.Job, other.on.Machine = "other", "b"
+	b := box("b", 16, 64, "linux")
+	b.Sample.Disk = slices.Clone(w.machines[0].Sample.Disk)
+	b.Sample.Disk[0].Writes = []contract.PendingWrite{{ID: 1, Owner: other.on.Ref, Peak: 60 * gb}}
+	w.submit(other)
+	w.machines = append(w.machines, b)
+	if pl = New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 {
+		t.Fatalf("stops %+v, starts %+v beside files about to go elsewhere", pl.Stops, pl.Starts)
+	}
+	w.machines = w.machines[:1]
+	other.on, other.v.State = nil, contract.StatePaused
 	w.machines[0].DiskLeaving = 0
 	// Starting small would keep the unused file it reads, which has to go.
 	low.on, low.v.State = nil, contract.StatePaused

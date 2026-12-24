@@ -86,6 +86,7 @@ func (m *machine) allowance() time.Duration {
 type written struct {
 	bytes uint64
 	gone  time.Time // the disk reading that came with the first report without it
+	stays bool      // the worker can't delete them
 }
 
 // noteWritten follows what attempts still have on disk from m's last sample to
@@ -106,9 +107,10 @@ func (m *machine) noteWritten(c contract.Checkin) {
 		}
 	}
 	for ref, on := range m.written {
+		i := slices.IndexFunc(c.Attempts, func(r contract.AttemptReport) bool { return r.Ref == ref && r.Phase != contract.PhaseReleased })
 		switch {
-		case slices.ContainsFunc(c.Attempts, func(r contract.AttemptReport) bool { return r.Ref == ref && r.Phase != contract.PhaseReleased }):
-			on.gone = time.Time{}
+		case i >= 0:
+			on.gone, on.stays = time.Time{}, c.Attempts[i].FilesStay
 		case on.gone.IsZero():
 			on.gone = c.Sample.DiskAt
 		case c.Sample.DiskAt.After(on.gone):
@@ -119,23 +121,26 @@ func (m *machine) noteWritten(c contract.Checkin) {
 	}
 }
 
-// diskLeaving is what attempts whose processes are gone still have on m.
-func (q *Queue) diskLeaving(m *machine) (n uint64) {
+// diskLeaving is what attempts whose processes are gone will give back on m,
+// and how many of them can't.
+func (q *Queue) diskLeaving(m *machine) (n uint64, stay int) {
 	leaves := func(ref contract.AttemptRef) bool {
 		a := q.attempts[store.AttemptID(ref)]
 		return a == nil || a.Phase == contract.PhaseExited
 	}
 	for w := range privateWrites(m.sample) {
-		if leaves(w.Owner) {
+		if leaves(w.Owner) && !m.written[w.Owner].stays {
 			n = contract.AddBytes(n, w.Peak)
 		}
 	}
 	for ref, on := range m.written {
-		if leaves(ref) {
+		if on.stays {
+			stay++
+		} else if leaves(ref) {
 			n = contract.AddBytes(n, on.bytes)
 		}
 	}
-	return n
+	return n, stay
 }
 
 // privateWrites are the reservations for files that go with their attempt.
