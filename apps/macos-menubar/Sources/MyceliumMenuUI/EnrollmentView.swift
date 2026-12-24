@@ -9,17 +9,22 @@ public struct EnrollmentView: View {
     var joining: JoinProgress?
     var busy: Bool
     var error: String?
+    var update: AppUpdate?
+    var installUpdate: () -> Void
     var chooseFolder: () -> Void
     var join: () -> Void
 
     public init(code: Binding<String>, folder: String, fleetNearby: Bool?, joining: JoinProgress?, busy: Bool,
-                error: String?, chooseFolder: @escaping () -> Void, join: @escaping () -> Void) {
+                error: String?, update: AppUpdate? = nil, installUpdate: @escaping () -> Void = {},
+                chooseFolder: @escaping () -> Void, join: @escaping () -> Void) {
         _code = code
         self.folder = folder
         self.fleetNearby = fleetNearby
         self.joining = joining
         self.busy = busy
         self.error = error
+        self.update = update
+        self.installUpdate = installUpdate
         self.chooseFolder = chooseFolder
         self.join = join
     }
@@ -60,6 +65,11 @@ public struct EnrollmentView: View {
             Text("Nothing runs on this Mac until you switch it On.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            // An app too old for its fleet can't join, so the way out is here too.
+            if let update {
+                Rule()
+                UpdateRow(update: update, enabled: !busy, install: installUpdate)
+            }
         }
         .padding(16)
         .frame(width: PopoverView.width)

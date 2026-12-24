@@ -17,10 +17,12 @@ public struct PopoverState: Equatable, Sendable {
     public var statusPage: URL?
     public var error: String?
     public var update: AppUpdate?
+    /// A join or a storage move is under way.
+    public var settingUp: Bool
 
     public init(phase: Phase, laptop: Bool, busy: Bool = false, stoppingNow: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
                 jobs: [LocalJob] = [], now: Date = .now, statusPage: URL? = nil, error: String? = nil,
-                update: AppUpdate? = nil) {
+                update: AppUpdate? = nil, settingUp: Bool = false) {
         self.phase = phase
         self.laptop = laptop
         self.busy = busy
@@ -32,6 +34,7 @@ public struct PopoverState: Equatable, Sendable {
         self.statusPage = statusPage
         self.error = error
         self.update = update
+        self.settingUp = settingUp
     }
 }
 
@@ -96,7 +99,7 @@ public struct PopoverView: View {
 
             if let update = state.update {
                 Rule()
-                UpdateRow(update: update, install: installUpdate)
+                UpdateRow(update: update, enabled: !state.settingUp, install: installUpdate)
             }
 
             Rule()
@@ -298,6 +301,8 @@ struct JobList: View {
 /// A new version, waiting for one click.
 struct UpdateRow: View {
     var update: AppUpdate
+    /// Installing closes the app, which would cut off a join or a storage move.
+    var enabled: Bool
     var install: () -> Void
 
     var body: some View {
@@ -319,6 +324,7 @@ struct UpdateRow: View {
                     .buttonStyle(.borderedProminent)
                     .tint(Palette.green)
                     .controlSize(.small)
+                    .disabled(!enabled)
             }
         }
     }

@@ -93,6 +93,11 @@ struct PopoverSnapshotTests {
                                                  fleetNearby: true, joining: nil, busy: false, error: nil, chooseFolder: {}, join: {}),
                                   dark: dark, name: "join")
         #expect(rep.size.width == PopoverView.width)
+        // An app too old to join its fleet still offers the update.
+        let old = try Self.render(EnrollmentView(code: .constant(""), folder: "~/Library/Application Support/Mycelium Worker Data",
+                                                 fleetNearby: true, joining: nil, busy: false, error: nil, update: .ready(notes: []),
+                                                 chooseFolder: {}, join: {}), dark: dark, name: "join-update")
+        #expect(old.size.height > rep.size.height + 40)
     }
 
     @Test func menuBarRing() {

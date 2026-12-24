@@ -41,6 +41,7 @@ struct MyceliumMenuBarApp: App {
     private var enrollment: some View {
         EnrollmentView(code: $code, folder: dataParent.appending(path: folder).path, fleetNearby: model.fleetNearby,
                        joining: model.joining, busy: model.settingsBusy, error: model.error,
+                       update: model.updateShown, installUpdate: model.installUpdate,
                        chooseFolder: { chooseFolder { dataParent = $0 } }) {
             let typed = code
             let path = dataParent.appending(path: folder).path

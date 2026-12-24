@@ -23,13 +23,18 @@ final class Updates: NSObject, SPUUpdaterDelegate {
     }
 
     private func installNow() {
-        guard let install else { return }
+        guard let install, !model.settingsBusy else { return }
         model.update = .installing
         install()
     }
 
     /// Before joining there is no fleet to match, so the newest release it is.
-    func feedURLString(for updater: SPUUpdater) -> String? { model.fleetRelease?.feed }
+    func feedURLString(for updater: SPUUpdater) -> String? {
+        #if DEBUG
+        if let feed = ProcessInfo.processInfo.environment["MYCE_MENU_TEST_FEED"] { return feed }
+        #endif
+        return model.fleetRelease?.feed
+    }
 
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
                  immediateInstallationBlock install: @escaping () -> Void) -> Bool {
@@ -45,6 +50,9 @@ final class Updates: NSObject, SPUUpdaterDelegate {
         guard code != Int(SUError.noUpdateError.rawValue), code != Int(SUError.appcastError.rawValue),
               code != Int(SUError.downloadError.rawValue) else { return }
         install = nil
-        model.update = .failed(error.localizedDescription)
+        // Sparkle wraps a failed signature check in its installer's errors.
+        let causes = sequence(first: error as NSError) { $0.userInfo[NSUnderlyingErrorKey] as? NSError }
+        let refused = causes.contains { [Int(SUError.signatureError.rawValue), Int(SUError.validationError.rawValue)].contains($0.code) }
+        model.update = .failed(refused ? "The download was damaged or isn't from Mycelium, so it wasn't used." : error.localizedDescription)
     }
 }

@@ -57,8 +57,10 @@ public final class MenuModel {
 
     public var state: PopoverState {
         PopoverState(phase: phase, laptop: laptop, busy: pending != nil || settingsBusy, stoppingNow: stoppingNow, usage: usage, history: history,
-                     jobs: jobs, now: .now, statusPage: statusPage, error: error, update: update ?? (behind ? .behind : nil))
+                     jobs: jobs, now: .now, statusPage: statusPage, error: error, update: updateShown, settingUp: settingsBusy)
     }
+
+    public var updateShown: AppUpdate? { update ?? (behind ? .behind : nil) }
 
     private var behind: Bool {
         guard let release, let fleetRelease else { return false }
