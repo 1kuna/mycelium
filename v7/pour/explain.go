@@ -98,7 +98,11 @@ func (p *pass) lacks(r *route) string {
 	case r.slot && m.slots < 1:
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
-		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.idle))
+		why := fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.idle))
+		if due := m.due(r, nil); due >= 0.05 {
+			why += fmt.Sprintf(", and work there may still want %.1f of them", due)
+		}
+		return why
 	case r.whole:
 		return "needs exclusive use of the " + r.v.Target.Platform + " device"
 	case r.width > 1:

@@ -61,6 +61,15 @@ type truth struct {
 	ended  bool
 	wakes  time.Duration // how long it starts up before it takes any
 	climbs time.Duration // how long it takes to reach ram; zero is at once
+	reads  time.Duration // how long it reads its data before it computes
+}
+
+// uses is the cores t takes after running for ran.
+func (t *truth) uses(ran time.Duration) float64 {
+	if ran < t.reads {
+		return t.cores / 20
+	}
+	return t.cores
 }
 
 // foot is the RAM t holds after running for ran.
@@ -160,8 +169,8 @@ func (w *world) snapshot() contract.Snapshot {
 				pl := &m.Sample.Pools[i]
 				pl.FreeBytes -= min(pl.FreeBytes, foot[pl.Name])
 			}
-			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
-			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
+			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.uses(ran))
+			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.uses(ran), Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
 			if !w.bare {
 				reading.Growth = map[string]float64{"ram": float64(t.foot(ran)-t.foot(ran-w.every)) / max(1, w.every.Seconds())}
 			}
@@ -1961,6 +1970,55 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 	}
 	if elsewhere == 0 {
 		t.Error("none went to the other machine")
+	}
+}
+
+// Jobs that read their data first look idle, but all want their cores in a
+// moment. A machine must not take twice what it can run. What a job has left
+// unused for as long as another would run is that one's to use.
+func TestCoresAreNotGivenTwice(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "linux"))
+	known := func(id string, run time.Duration, cores float64) *truth {
+		j := work(id, run, cores, 1, "linux")
+		w.submit(j)
+		w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: run, Spread: run / 10, Success: 1, Samples: 9, Cores: cores, SaveTime: contract.Unknown}
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+		return j
+	}
+	running := func() (n int) {
+		for _, j := range w.jobs {
+			if j.on != nil {
+				n++
+			}
+		}
+		return n
+	}
+	for i := range 40 {
+		known(fmt.Sprintf("j%02d", i), 20*time.Minute, 1).reads = 2 * time.Minute
+	}
+	for range 30 {
+		w.step(t, 5*time.Second)
+	}
+	if n := running(); n != 16 {
+		t.Errorf("%d one-core jobs on 16 cores", n)
+	}
+
+	w = newWorld(box("a", 16, 64, "linux"))
+	known("wide", 3*time.Hour, 12).cores = 2
+	w.step(t, time.Minute)
+	for i := range 20 {
+		known(fmt.Sprintf("j%02d", i), 5*time.Minute, 1)
+	}
+	w.step(t, 5*time.Second)
+	if n := running(); n > 8 {
+		t.Errorf("%d run a minute after a job that may use 12 cores began", n)
+	}
+	for range 60 {
+		w.step(t, 5*time.Second)
+	}
+	if n := running(); n < 14 {
+		t.Errorf("%d run beside a job that has used 2 of its 12 cores for longer than they take", n)
 	}
 }
 

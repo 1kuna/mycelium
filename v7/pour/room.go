@@ -66,6 +66,7 @@ type hold struct {
 	r      *route                   // nil when its variant is unknown
 	need   map[string]int64
 	cores  float64
+	unused float64 // cores it was granted and has not used so far
 	devs   []string
 	whole  bool // its cards
 	host   bool // the whole machine
@@ -253,6 +254,7 @@ func (p *pass) account(m *machine) {
 			unread += max(0, a.Cores-rd.Cores)
 		}
 		if settled && !a.Paused {
+			h.unused = max(0, a.Cores-h.cores)
 			// Cores a command was lent beyond its charge go to new work.
 			spare := max(0, min(h.cores, float64(a.Threads))-a.Cores)
 			h.cores -= spare
@@ -672,12 +674,12 @@ func (h *hold) guesses() bool {
 // slow work that outranks it. A GPU job is worth its cores: its GPU would
 // otherwise sit still.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	idle, outranked := m.spare(g)-m.due(r, g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
-	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
+	sated := m.sated("cpu") && m.spare(g) <= m.idle // measured with the work that is there now
 	if want <= idle+1e-9 {
 		return r.width > 0 || !sated
 	}
@@ -700,6 +702,21 @@ func (m *machine) below(tier int, g gone) float64 {
 	for _, h := range m.holds {
 		if h.tier > tier && (g == nil || !g(h)) {
 			n += h.cores
+		}
+	}
+	return n
+}
+
+// due is how many of the cores that look idle work that r does not outrank may
+// still want while r runs. Many jobs read their data before they compute, and
+// all that began together want their cores together. So what a job leaves
+// unused is there only for work that is done in the time it has already left
+// it unused.
+func (m *machine) due(r *route, g gone) float64 {
+	n, now := 0.0, later(m.v.Sample.At, m.asOf)
+	for _, h := range m.holds {
+		if h.tier <= r.j.tier && now.Sub(h.start) < r.stays && (g == nil || !g(h)) {
+			n += h.unused
 		}
 	}
 	return n
