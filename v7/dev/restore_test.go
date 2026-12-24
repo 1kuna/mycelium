@@ -175,9 +175,9 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	t.Logf("restored, granted and read %d MiB from the share in %v", (input.SizeBytes+result.SizeBytes)>>20+int64(mibs), time.Since(at).Round(time.Millisecond))
 
 	unnamed := []contract.FileRef{late, later.Files["generation-2/state"]}
-	until("rows for the files stored after the backup", func() bool {
+	until("rows for the files stored after the backup, and a check of the others", func() bool {
 		h := n.cold.Health()
-		return h.Counts != nil && h.Counts.Files == 7 && h.Counts.Unindexed == 0
+		return h.Counts != nil && h.Counts.Files == 7 && h.Counts.Unindexed == 0 && h.Counts.Unchecked == 0
 	})
 	for _, ref := range unnamed {
 		require(get(c, ref))
