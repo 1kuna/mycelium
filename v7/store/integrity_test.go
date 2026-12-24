@@ -210,7 +210,9 @@ func TestReopenWhileProcessesStart(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					exec.Command(os.Args[0], "-test.run=^$").Run()
+					cmd := exec.Command(os.Args[0], "-test.run=^$")
+					testhost.InheritSlot(cmd)
+					cmd.Run()
 				}
 			}
 		})
