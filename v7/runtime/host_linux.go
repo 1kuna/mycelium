@@ -193,11 +193,22 @@ func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, 
 	return deviceUse(p.Devices, pids, cuda)
 }
 
+// setOOMScore gives this process and what it starts their place when memory
+// runs out. With 0 they keep the worker's, unless that is below 0: a login over
+// ssh can have -1000, which the kernel never takes. A tree of such processes at
+// its own memory limit has nobody to give, and the kernel tries without end.
 func setOOMScore(score int) error {
+	const file = "/proc/self/oom_score_adj"
 	if score == 0 {
-		return nil
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if now, err := strconv.Atoi(strings.TrimSpace(string(data))); err != nil || now >= 0 {
+			return err
+		}
 	}
-	return os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
+	return os.WriteFile(file, []byte(strconv.Itoa(score)), 0)
 }
 
 // systemRoots is what sandboxed work reads and executes besides its grants.

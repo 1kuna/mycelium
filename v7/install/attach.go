@@ -765,6 +765,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 		return err
 	}
 	stayOn(ctx, stderr)
+	adviseOOMD(ctx, stderr)
 	for _, d := range inv.Devices {
 		if d.Fault == "driver_unavailable" {
 			fmt.Fprintf(stderr, "Its %s graphics card has no working driver, so it takes only processor work until you install one.\n", gpuMaker(d.Platform))
@@ -831,6 +832,13 @@ func stayOn(ctx context.Context, stderr io.Writer) {
 		if _, err := os.Stat("/var/lib/systemd/linger/" + u.Username); err != nil && Service(ctx, "loginctl", "enable-linger") != nil {
 			fmt.Fprintln(stderr, "It stops when you log out here. To keep it on: sudo loginctl enable-linger "+u.Username)
 		}
+	}
+}
+
+// adviseOOMD prints what only an administrator can change, as stayOn does.
+func adviseOOMD(ctx context.Context, stderr io.Writer) {
+	if advice := contract.OOMDAdvice(probe.OOMD(ctx)); advice != "" {
+		fmt.Fprintln(stderr, advice)
 	}
 }
 

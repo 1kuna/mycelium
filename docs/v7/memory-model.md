@@ -121,3 +121,5 @@ from it.
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
 then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+`systemd-oomd` ignores that preference, so it must
+[leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

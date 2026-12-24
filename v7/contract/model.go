@@ -120,9 +120,20 @@ type Inventory struct {
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
+	OOMD                string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
 
 	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
 	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
+}
+
+// OOMDAdvice says what it means that systemd-oomd watches unit, and how an
+// administrator turns that off there, at once and for good.
+func OOMDAdvice(unit string) string {
+	if unit == "" {
+		return ""
+	}
+	return "systemd-oomd watches " + unit + ", so when memory runs short it can kill any job here, production too, before the worker acts. " +
+		"To turn that off: sudo systemctl set-property " + unit + " ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto"
 }
 
 const NoRetainedData = "no-retained-data"
