@@ -5,12 +5,14 @@
     measure.py pair ... --rank 0 --hosts A:P,B:P     the same, one process on each of two computers
     measure.py link                   cost of adding up over the link, between two processes
 
-MODEL is a Hugging Face name, or moe:N for N layers shaped like Qwen3-30B-A3B with random weights.
+MODEL is a Hugging Face name, or random weights to save the download: moe:N for N layers shaped like
+Qwen3-30B-A3B (moe:N:E with E experts in place of 128), dense:N for N layers shaped like Qwen3-1.7B.
 """
 
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -27,16 +29,19 @@ QUESTION = "Explain, step by step, how a bicycle stays upright while it is movin
 
 
 def load(name):
-    if not name.startswith("moe:"):
+    if ":" not in name:
         from mlx_lm import load as fetch
 
         return fetch(name, lazy=True)[0]
-    from mlx_lm.models import qwen3_moe
+    from mlx_lm.models import qwen3, qwen3_moe
 
     mx.random.seed(7)
-    model = qwen3_moe.Model(qwen3_moe.ModelArgs(
-        model_type="qwen3_moe", hidden_size=2048, num_hidden_layers=int(name[4:]), intermediate_size=6144,
-        num_attention_heads=32, num_experts=128, num_experts_per_tok=8, decoder_sparse_step=1, mlp_only_layers=[],
+    model = qwen3.Model(qwen3.ModelArgs(
+        model_type="qwen3", hidden_size=2048, num_hidden_layers=int(name[6:]), intermediate_size=6144, num_attention_heads=16,
+        rms_norm_eps=1e-6, vocab_size=32000, num_key_value_heads=8, max_position_embeddings=40960, rope_theta=1e6,
+        head_dim=128, tie_word_embeddings=False)) if name.startswith("dense:") else qwen3_moe.Model(qwen3_moe.ModelArgs(
+        model_type="qwen3_moe", hidden_size=2048, num_hidden_layers=int(name.split(":")[1]), intermediate_size=6144,
+        num_attention_heads=32, num_experts=int((name.split(":") + ["128"])[2]), num_experts_per_tok=8, decoder_sparse_step=1, mlp_only_layers=[],
         moe_intermediate_size=768, rms_norm_eps=1e-6, vocab_size=32000, num_key_value_heads=4, head_dim=128,
         rope_theta=1e6, tie_word_embeddings=False, max_position_embeddings=40960, norm_topk_prob=True))
     model.set_dtype(mx.bfloat16)
@@ -123,7 +128,7 @@ def answer(model, tokens, steps):
 
 
 def words(name):
-    if name.startswith("moe:"):
+    if ":" in name:
         mx.random.seed(3)
         return mx.random.randint(0, 30000, (1, 160))
     from huggingface_hub import snapshot_download
@@ -132,11 +137,37 @@ def words(name):
     return mx.array([load_tokenizer(snapshot_download(name, allow_patterns=["*.json", "*.txt", "*.jinja"])).encode(QUESTION)])
 
 
+def meet(a):
+    """Wait until the other computer has got this far too: MLX gives up on one that is still starting."""
+    host, port = a.hosts[0].rsplit(":", 1)
+    end = time.time() + 600
+    if a.rank == 0:
+        with socket.create_server(("", int(port) + 1000)) as s:
+            s.settimeout(600)
+            s.accept()[0].sendall(b"y")
+        return
+    while time.time() < end:
+        try:
+            with socket.create_connection((host, int(port) + 1000), 3) as c:
+                if c.recv(1):
+                    return
+        except OSError:
+            time.sleep(0.2)
+    sys.exit("the other computer never came")
+
+
 def worker(a):
+    if a.hosts:
+        meet(a)
     group = mx.distributed.init(backend=a.backend, strict=True)
     rank, n = group.rank(), group.size()
 
     def add(x):
+        if a.hosts and a.backend == "ring" and a.do != "link":
+            mx.eval(x)  # over a slow network the GPU must not be the one waiting: macOS ends a program whose GPU work takes seconds
+            x = mx.distributed.all_sum(x, group=group)
+            mx.eval(x)
+            return x
         return mx.distributed.all_sum(x, group=group)
 
     if a.do == "link":
@@ -203,8 +234,6 @@ def link(a, group, add):
 
 def pair(a):
     """Start both processes here, unless told which one this is."""
-    import socket
-
     hosts = a.hosts
     if not hosts:
         held = [socket.create_server(("127.0.0.1", 0)) for _ in range(2)]
