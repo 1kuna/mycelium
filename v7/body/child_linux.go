@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -233,6 +234,7 @@ func inside() {
 
 // become turns into the job's program.
 func become() {
+	runtime.LockOSThread() // a login number and lost privileges are one thread's, and the program goes on as the thread that starts it
 	quit := func(code int, err error) {
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "myce:", err)
@@ -246,7 +248,7 @@ func become() {
 	syscall.Umask(s.Umask)
 	quit(126, os.Chdir(s.Cwd))
 	if s.Whole { // calls hears only of processes with a number here
-		quit(126, os.WriteFile("/proc/self/loginuid", []byte(strconv.Itoa(s.UID)), 0))
+		quit(126, os.WriteFile("/proc/thread-self/loginuid", []byte(strconv.Itoa(s.UID)), 0))
 	}
 	quit(126, unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) // as on the machine itself
 	os.Clearenv()
