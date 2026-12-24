@@ -704,6 +704,11 @@ func (e *estimator) Met(input contract.EstimateInput, v contract.Variant, m cont
 	return false
 }
 
+// Refused answers for one form of one kind of work under one translation.
+func (e *estimator) Refused(r contract.RebuiltBy) string {
+	return e.Forms[formKey(r.Program, r.Form, "", r.Version)].Refused
+}
+
 // Estimate answers the one estimate for a route. Each term takes the exact
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.

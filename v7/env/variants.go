@@ -133,9 +133,10 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 // gpuForms are the ways to run a job on GPUs its author never wrote for: the
 // same program in environments rebuilt for that GPU, behind the layer in
 // package anygpu. They follow the authored variants, whose indexes persist.
-// Production runs only where its author put it.
+// Production runs only where its author put it. A pipeline's stages run as
+// written: the results of its items could not say which form made them.
 func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Variant) []contract.Variant {
-	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.Reference) > 0 || s.OnlyPlatform || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" {
+	if s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 || s.Trial != nil || s.VerifiedOnly || len(s.Reference) > 0 || s.OnlyPlatform || len(s.ExtensionCheck) > 0 || s.EffectiveClass() == "production" || s.AuthoringOrigin == "pipeline_replica" {
 		return nil // an exact card or GPU maker, or an exact comparison
 	}
 	var from *contract.Variant
