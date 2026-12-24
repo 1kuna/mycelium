@@ -170,9 +170,9 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 		if !j.State.Terminal() {
 			open = append(open, j.ID)
 		}
-		// Placement advice helps only while the job has no machine, and
+		// Placement advice is for a look at one job that has no machine yet, and
 		// statusLine already printed comparisons in the variant advice.
-		if j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+		if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
 			j.Portability.Comparisons = nil
 			if err := printPortability(s.out, j.Portability); err != nil {
 				return err
