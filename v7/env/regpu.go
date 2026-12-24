@@ -29,7 +29,8 @@ var (
 	requirementName   = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[^\]]*\])?\s*(==|@)\s*(\S+)\s*(;.*)?$`)
 	torchWheelURL     = regexp.MustCompile(`^https://download(-r2)?\.pytorch\.org/whl/.*/[a-zA-Z0-9_]+-([0-9][^-/]*)-[^/]+\.whl`)
 	makerExtensions   = map[string]string{"intel-extension-for-pytorch": "Intel's own PyTorch extension", "oneccl-bind-pt": "Intel's own multi-GPU library",
-		"flash-attn": "compiled NVIDIA kernels", "mamba-ssm": "compiled NVIDIA kernels", "tensorrt": "NVIDIA's own inference engine", "nvidia-dali-cuda": "NVIDIA's own data loader"}
+		"flash-attn": "compiled NVIDIA kernels", "mamba-ssm": "compiled NVIDIA kernels", "tensorrt": "NVIDIA's own inference engine", "nvidia-dali-cuda": "NVIDIA's own data loader",
+		"mlx": "Apple's own machine learning library", "coremltools": "Apple's own model format"}
 )
 
 // usesTorch reports whether a recipe is a Python environment with a pinned
