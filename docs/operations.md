@@ -744,10 +744,12 @@ Linux machines take such jobs over, but make no copies themselves yet.
   while its Mac sends what changed. The next copy waits 50 times as long as that
   pause was, so copies cost about 2% of a job's time, and a lost machine about
   that much work.
+- One machine with room for the job stands by: it fetches each copy as it is made,
+  so little is left to fetch when it takes over.
 - Copies are saves like any other. The queue takes them from the machine that has
   the job, keeps the newest, and keeps its files on two machines.
 - A worker always has a request waiting at the queue. When it doesn't come back
-  with the next one for three seconds, longer on a connection that is often late,
+  with the next one for five seconds, longer on a connection that is often late,
   the queue gives the jobs that were copied within the last 75 seconds to other
   machines. Other jobs wait those 75 seconds as before.
 - Such a guess may be wrong. If the machine is still there, some work was done
