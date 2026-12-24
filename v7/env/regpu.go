@@ -24,12 +24,13 @@ const regpuPins, regpuLock = "translate.in", "translate.txt"
 
 var (
 	// One maker's runtime, which its PyTorch build pulls in by itself.
-	gpuRuntimePackage = regexp.MustCompile(`^(nvidia-(cu|n)[a-z0-9-]*|cuda-[a-z0-9-]+|intel-(cmplr|opencl|openmp|pti|sycl)[a-z0-9-]*|onemkl[a-z0-9-]*|dpcpp[a-z0-9-]*|impi[a-z0-9-]*|oneccl[a-z0-9-]*|mkl|tbb|tcmlib|umf|(pytorch-)?triton-xpu)$`)
+	gpuRuntimePackage = regexp.MustCompile(`^(nvidia-(cu|n)[a-z0-9-]*|cuda-[a-z0-9-]+|intel-(cmplr|opencl|openmp|pti|sycl)[a-z0-9-]*|onemkl[a-z0-9-]*|dpcpp[a-z0-9-]*|impi[a-z0-9-]*|oneccl[a-z0-9-]*|mkl|tbb|tcmlib|umf|(pytorch-)?triton(-xpu)?)$`)
 	torchPackage      = regexp.MustCompile(`^torch(audio|vision|codec|text|data)?$`)
 	requirementName   = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9._-]*)(\[[^\]]*\])?\s*(==|@)\s*(\S+)\s*(;.*)?$`)
 	torchWheelURL     = regexp.MustCompile(`^https://download(-r2)?\.pytorch\.org/whl/.*/[a-zA-Z0-9_]+-([0-9][^-/]*)-[^/]+\.whl`)
 	makerExtensions   = map[string]string{"intel-extension-for-pytorch": "Intel's own PyTorch extension", "oneccl-bind-pt": "Intel's own multi-GPU library",
-		"flash-attn": "compiled NVIDIA kernels", "mamba-ssm": "compiled NVIDIA kernels", "tensorrt": "NVIDIA's own inference engine", "nvidia-dali-cuda": "NVIDIA's own data loader"}
+		"flash-attn": "compiled NVIDIA kernels", "mamba-ssm": "compiled NVIDIA kernels", "tensorrt": "NVIDIA's own inference engine", "nvidia-dali-cuda": "NVIDIA's own data loader",
+		"mlx": "Apple's own machine learning library", "coremltools": "Apple's own model format"}
 )
 
 // usesTorch reports whether a recipe is a Python environment with a pinned
@@ -50,6 +51,40 @@ func usesTorch(r *contract.EnvironmentRecipe) bool {
 }
 
 var uvTorch = regexp.MustCompile(`(?m)^name = "torch"\r?$`)
+
+var (
+	uvSupported = regexp.MustCompile(`(?ms)^supported-markers = \[(.*?)^\]`)
+	quoted      = regexp.MustCompile(`"([^"]*)"`)
+)
+
+// everySystem lifts the limit a uv.lock made for some systems puts on every
+// package, and keeps the conditions the program's own packages set.
+func everySystem(raw string, lock []byte) string {
+	var supported []string
+	if m := uvSupported.FindSubmatch(lock); m != nil {
+		for _, marker := range quoted.FindAllSubmatch(m[1], -1) {
+			supported = append(supported, string(marker[1]))
+		}
+	}
+	if len(supported) == 0 {
+		return raw
+	}
+	slices.Sort(supported)
+	lines := strings.Split(raw, "\n")
+	for i, line := range lines {
+		pin, marker, _ := strings.Cut(line, " ; ")
+		covers := strings.Split(marker, ") or (")
+		if len(covers) > 1 {
+			covers[0] = strings.TrimPrefix(covers[0], "(")
+			covers[len(covers)-1] = strings.TrimSuffix(covers[len(covers)-1], ")")
+		}
+		slices.Sort(covers)
+		if slices.Equal(covers, supported) {
+			lines[i] = pin
+		}
+	}
+	return strings.Join(lines, "\n")
+}
 
 func withoutHashes(line string) string {
 	line, _, _ = strings.Cut(line, " --hash=")
@@ -145,7 +180,7 @@ func retarget(ctx context.Context, r *contract.EnvironmentRecipe, dir string, lo
 		if err != nil {
 			return err
 		}
-		raw = string(b)
+		raw = everySystem(string(b), r.Files["uv.lock"])
 		for name := range r.Files { // uv must not read the project's own indexes and sources again
 			if err := os.Remove(filepath.Join(dir, filepath.FromSlash(name))); err != nil {
 				return err

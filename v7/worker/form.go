@@ -12,9 +12,10 @@ func gpuForm(l *contract.Launch) bool {
 	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
 }
 
-// formDir is inside the attempt's own temporary directory, which every
-// sandbox lets the job read and write.
-func formDir(d contract.AttemptDirs) string { return filepath.Join(d.Tmp, "anygpu") }
+// formDir is inside the attempt's own scratch, which every sandbox lets the
+// job read and write. macOS deletes a job's temporary folder with its account,
+// before the worker reads what the job reported.
+func formDir(d contract.AttemptDirs) string { return filepath.Join(d.Scratch, "anygpu") }
 
 // installForm prepares what a derived form adds to the job's environment.
 func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[string]string), error) {
@@ -35,7 +36,7 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 	case l.Trial == contract.TrialNoise:
 		mode = anygpu.Noise
 	}
-	layer, err := anygpu.Install(formDir(d), l.Variant.Form.From, mode)
+	layer, err := anygpu.Install(formDir(d), l.Variant.Form.From, mode, l.Ref.Job)
 	if err != nil {
 		return nil, err
 	}

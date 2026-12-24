@@ -284,6 +284,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		}
 	}
 	fed := q.forProduction()
+	q.privateJobs, q.privateBefore = nil, q.privateJobs // keeps what the last pass used, and no more
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
@@ -342,7 +343,11 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
-		v.AsWritten = q.asWritten(j, fed)
+		if q.runsRebuilt(j.ID) {
+			v.AsWritten = takenBack(j, fed)
+		} else if len(s.RebuildFor) > 0 && slices.ContainsFunc(v.Variants, func(v contract.Variant) bool { return v.Form != nil }) {
+			v.AsWritten = q.asWritten(j, fed)
+		}
 		if dep := j.Dependency; dep != nil && !v.Ephemeral && (producers[dep.Execution] != nil || len(pieces) > 0) {
 			for name, ref := range dep.Files {
 				m := producers[dep.Execution]

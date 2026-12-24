@@ -29,6 +29,7 @@ type machine struct {
 	queued  map[bool]time.Duration // work waiting for it, on its GPUs or not
 	wanted  map[bool]bool          // work waits for it that nobody can say when it fits
 	block   *contract.Reason       // nothing new may start here now
+	broken  *broken
 	build   build
 	empty   int64                 // RAM there would be with none of this work there
 	short   bool                  // memory is at the reserve
@@ -74,6 +75,8 @@ type hold struct {
 	begins time.Time         // the same, but still what was forecast once that has passed
 	end    time.Time         // best guess; zero for work that never ends by itself
 	sure   time.Time         // when a hard limit ends it; zero without one
+	likely time.Time         // when it is done going by its past runs, for one that is only tried
+	brief  bool              // it is done before the room gathered here is ready
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
@@ -157,6 +160,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block = p.blockOf(m)
+	m.broken = p.brokenSetups(m)
 	m.tally()
 	return m
 }

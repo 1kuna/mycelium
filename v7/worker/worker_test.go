@@ -1908,7 +1908,10 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 				t.Fatalf("the restarted worker dropped the %s attempt", c.phase)
 			}
 			h.until(h.phase(ref1, contract.PhaseRunning), false)
-			if h.freeSetups() != 2 {
+			h.w.mu.Lock()
+			used := h.w.setupUsedLocked()
+			h.w.mu.Unlock()
+			if used != 0 {
 				t.Fatal("attempt retained a setup permit")
 			}
 			if n := h.runner.count(); n != 1 {

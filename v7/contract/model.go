@@ -1311,6 +1311,8 @@ type LaunchFailure struct {
 	Unsupported bool `json:"unsupported,omitempty"`
 	// Cache marks a launch that lacked RAM only because file cache held it.
 	Cache bool `json:"cache,omitempty"`
+	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
+	Setup bool `json:"setup,omitempty"`
 }
 
 // Holds reports whether a machine still shows the evidence the launch failed against.
@@ -1327,8 +1329,20 @@ func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
 		last.Failures = 0
 	}
 	f.Failures = last.Failures + 1
-	until := now.Add(min(EnvironmentRetryDelay<<min(f.Failures-1, 10), maxLaunchRetryDelay))
+	until := now.Add(f.pause())
 	f.Until = &until
+}
+
+func (f LaunchFailure) pause() time.Duration {
+	return min(EnvironmentRetryDelay<<min(max(f.Failures-1, 0), 10), maxLaunchRetryDelay)
+}
+
+// FailedAt is when the launch failed.
+func (f LaunchFailure) FailedAt() time.Time {
+	if f.Until == nil {
+		return time.Time{}
+	}
+	return f.Until.Add(-f.pause())
 }
 
 // Recent reports whether another failure would follow this one in a row.
