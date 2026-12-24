@@ -731,6 +731,8 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 		case h.tier > j.tier || g != nil && g(h):
 		case h.wants != nil:
 			left -= *h.wants
+		case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
+			left -= max(h.cores, h.a.Cores)
 		default:
 			left -= h.cores
 		}
