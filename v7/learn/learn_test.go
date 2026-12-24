@@ -525,14 +525,20 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 }
 
 // Work that got too few cores on crowded machines needs what it used where
-// there was room, also on another kind of machine. Its run time stays each
-// machine's own.
+// there was room, also on another kind of machine, and not what one odd run
+// used. Its run time stays each machine's own.
 func TestCrowdedRunsDoNotTeachLowNeed(t *testing.T) {
-	series := []contract.Observation{obs(0, "room", contract.OutcomeAccepted, time.Hour)}
-	series[0].CPUCores = 1
-	series[0].Variant = "darwin/arm64/cpu/0"
+	var series []contract.Observation
+	for k := range 2 {
+		o := obs(k, "room", contract.OutcomeAccepted, time.Hour)
+		o.CPUCores, o.Variant = 1, "darwin/arm64/cpu/0"
+		series = append(series, o)
+	}
+	odd := obs(2, "odd", contract.OutcomeAccepted, time.Hour) // one run is no pattern
+	odd.CPUCores = 7
+	series = append(series, odd)
 	for k := range 40 {
-		o := obs(k+1, "crowded", contract.OutcomeAccepted, 2*time.Hour)
+		o := obs(k+3, "crowded", contract.OutcomeAccepted, 2*time.Hour)
 		o.CPUCores = 0.6
 		series = append(series, o)
 	}

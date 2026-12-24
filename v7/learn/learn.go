@@ -838,13 +838,17 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	}
 	// On a crowded machine work gets fewer cores than it can use. What it used
 	// there would crowd that machine again, so the machine where it used most
-	// speaks for all.
+	// speaks for all. A single run may have been an odd one, and speaks only
+	// where no machine has seen a second.
 	var room [256]byte
 	if needs := e.needs[string(coresKey(room[:0], work, vk))]; len(needs) > 0 {
-		out.Cores = 0
+		once, again := 0.0, 0.0
 		for _, r := range needs {
-			out.Cores = max(out.Cores, r.Cores.mean())
+			if once = max(once, r.Cores.mean()); r.Cores.W > 1 {
+				again = max(again, r.Cores.mean())
+			}
 		}
+		out.Cores = cmp.Or(again, once)
 	}
 	out.Late = e.late(work, m.Allowance)
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
