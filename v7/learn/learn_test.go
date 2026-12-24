@@ -522,6 +522,41 @@ func TestFoldedStateMatchesRawHistory(t *testing.T) {
 	}
 }
 
+// Work that got too few cores on crowded machines needs what it used where
+// there was room, also on another kind of machine, and not what one odd run
+// used. Its run time stays each machine's own.
+func TestCrowdedRunsDoNotTeachLowNeed(t *testing.T) {
+	var series []contract.Observation
+	for k := range 2 {
+		o := obs(k, "room", contract.OutcomeAccepted, time.Hour)
+		o.CPUCores, o.Variant = 1, "darwin/arm64/cpu/0"
+		series = append(series, o)
+	}
+	odd := obs(2, "odd", contract.OutcomeAccepted, time.Hour) // one run is no pattern
+	odd.CPUCores = 7
+	series = append(series, odd)
+	for k := range 40 {
+		o := obs(k+3, "crowded", contract.OutcomeAccepted, 2*time.Hour)
+		o.CPUCores = 0.6
+		series = append(series, o)
+	}
+	card := obs(50, "room", contract.OutcomeAccepted, time.Hour) // on a GPU it needs other cores
+	card.Variant, card.CPUCores = "linux/amd64/cuda/1", 3
+	raw, err := json.Marshal(func() *State { s := &State{}; s.Fold(append(series, card), nil); return s }())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept State
+	if err := json.Unmarshal(raw, &kept); err != nil {
+		t.Fatal(err)
+	}
+	for name, e := range map[string]contract.Estimator{"seen": Build(nil, append(series, card), t0.Add(24*time.Hour)), "kept": Build(&kept, nil, t0.Add(24*time.Hour))} {
+		if got := e.Estimate(workInput(""), cpuVariant, machine("crowded", "fp1")); got.Cores != 1 || got.Duration.Round(time.Second) != 2*time.Hour {
+			t.Errorf("%s: %v cores for %v, want 1 for 2h", name, got.Cores, got.Duration)
+		}
+	}
+}
+
 func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	m := machine("a", "fp1")
 	m.Inventory.ToolVersions = map[string]string{"cc": "first"}
