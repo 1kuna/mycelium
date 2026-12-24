@@ -92,21 +92,23 @@ type Queue struct {
 	judging      atomic.Bool            // one comparison at a time, outside mu
 	// What private said of jobs others come from, in this pass and the one before.
 	privateJobs, privateBefore map[string]bool
-	learned                    *learn.State // observations folded when their records expired
-	estimator                  contract.Estimator
-	estAt                      int // len(obs) the estimator was built from
-	plan                       contract.Plan
-	portAdvice                 plan.PortAdvice
-	fleet                      contract.FleetRelease
-	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
-	following                  map[string]follower // machines still sending that queue's numbered rounds
-	openedAt                   time.Time
-	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
-	fence                      map[string]uint64 // file -> epoch of its last condemnation change
-	epoch                      uint64            // rises with every CondemnFiles call
-	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep                      sync.Mutex        // serializes changes to the active file sweep
-	sweepBefore                time.Time         // index cutoff of the active sweep
+
+	unfinished  map[string]*recheck // finished job -> what its check still has to run
+	learned     *learn.State        // observations folded when their records expired
+	estimator   contract.Estimator
+	estAt       int // len(obs) the estimator was built from
+	plan        contract.Plan
+	portAdvice  plan.PortAdvice
+	fleet       contract.FleetRelease
+	moved       *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following   map[string]follower // machines still sending that queue's numbered rounds
+	openedAt    time.Time
+	condemned   map[string]bool   // files condemned by the last CondemnFiles call
+	fence       map[string]uint64 // file -> epoch of its last condemnation change
+	epoch       uint64            // rises with every CondemnFiles call
+	named       map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep       sync.Mutex        // serializes changes to the active file sweep
+	sweepBefore time.Time         // index cutoff of the active sweep
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice

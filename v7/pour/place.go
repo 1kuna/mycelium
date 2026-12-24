@@ -1275,6 +1275,18 @@ func (p *pass) try() {
 		}
 	}
 	slices.SortStableFunc(order, func(a, b *job) int { return cmp.Compare(p.lasts(a), p.lasts(b)) })
+	// A check under way needs no later job of its kind to go on. Jobs come
+	// first: one of the same kind can take the next step just as well.
+	only := map[*job]string{}
+	for i := range p.s.Rechecks {
+		r := &p.s.Rechecks[i]
+		j := &job{v: &r.JobView, tier: contract.TrialTier}
+		if own := p.ownTime(j.v); own != contract.Unknown {
+			j.usual = own
+		}
+		only[j] = r.Variant
+		order = append(order, j)
+	}
 	wanted := map[*machine]bool{}
 	for _, m := range p.machines {
 		wanted[m] = slices.ContainsFunc(p.waiting, func(j *job) bool {
@@ -1293,7 +1305,8 @@ func (p *pass) try() {
 		}
 	}
 	for _, j := range order {
-		if again[kind(j)]+seen[kind(j)] < 2 {
+		variant := only[j]
+		if variant == "" && again[kind(j)]+seen[kind(j)] < 2 {
 			continue
 		}
 		var now []choice
@@ -1303,10 +1316,13 @@ func (p *pass) try() {
 			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
 			}
+			if variant != "" && contract.VariantKeyOn(*r.v, r.m.v.Inventory.KindFor(r.v.Target)) != variant {
+				continue
+			}
 			if closed := wanted[r.m] || r.m.block != nil; closed && len(contract.ActiveBuilds(r.m.v.Environments)) == 0 {
 				continue
 			}
-			if r = p.price(j, r.vi, r.m); r.never != "" {
+			if r = p.price(j, r.vi, r.m); r.never != "" || variant != "" && r.missing != nil { // nothing is set up for a job that is gone
 				continue
 			}
 			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {

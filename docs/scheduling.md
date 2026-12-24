@@ -34,8 +34,10 @@ derived variant is never first choice by default: it has to be shown.
    rounding-sized noise, and must stay within three times the movement it causes.
    One noise run can move a single number by almost nothing, so there are at
    least three, each with noise of its own and judged together, and up to five
-   if three don't settle it. Each starts beside a later job of the kind, and
-   the check starts over once its files have expired (72 hours).
+   if three don't settle it. They follow each other on machines nothing waiting
+   can use, without waiting for a later job of the kind, and like any trial
+   they give way at once. If the check's files expire first (72 hours), the next
+   job of the kind starts it over.
    In CSV and TSV tables that includes whole numbers the noise also moves, such
    as an area. Black-and-white masks are judged by the share of pixels that
    flips, with the noise measured over a numbered set of them. Small numbers

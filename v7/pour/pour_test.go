@@ -1026,6 +1026,89 @@ func TestUnprovenFormsAreOnlyTried(t *testing.T) {
 	}
 }
 
+// A check's next noise run comes from a job that has finished. It takes only a
+// machine no waiting job could use, one at a time for a kind of work and only
+// in its own form, and nothing else in the plan can tell it is there.
+func TestARecheckChangesNothingElse(t *testing.T) {
+	t.Parallel()
+	recheck := func() *truth {
+		j := onGPU(work("done", time.Hour, 2, 4, "linux"), "cuda", 8)
+		form := j.v.Variants[0]
+		form.Target = contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}
+		form.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+		j.v.Variants, j.run = append(j.v.Variants, form), append(j.run, 2*time.Hour)
+		return j
+	}
+	add := func(s *contract.Snapshot, variant string) {
+		r := recheck()
+		r.v.Estimates = map[contract.RouteKey]contract.Estimate{}
+		for _, m := range s.Machines {
+			for vi := range r.v.Variants {
+				r.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = noHistory(&r.v.Variants[vi], &machine{v: &m})
+			}
+		}
+		s.Rechecks = append(s.Rechecks, contract.Recheck{JobView: r.v, Variant: variant})
+	}
+	ran := 0
+	for seed := range uint64(300) {
+		r := rand.New(rand.NewPCG(seed, 7))
+		w := randomWorld(r)
+		mac := box("spare", 8, 32, "darwin", gpu("metal:0", "metal", 16))
+		mac.Inventory.Forms = []string{contract.FormGPU}
+		w.machines = append(w.machines, mac)
+		key := contract.VariantKeyOn(recheck().v.Variants[1], mac.Inventory.KindFor(recheck().v.Variants[1].Target))
+		for step := range 12 {
+			w.submit(randomJob(r, fmt.Sprintf("j%02d", step)))
+			alone, s := New().Plan(w.snapshot()), w.snapshot()
+			add(&s, key)
+			add(&s, key)
+			with := New().Plan(s)
+			if len(with.Trials) > 1 {
+				t.Fatalf("seed %d, step %d: two at once: %+v", seed, step, with.Trials)
+			}
+			for _, st := range with.Trials {
+				ran++
+				if st.Job != "done" || st.Variant != 1 {
+					t.Fatalf("seed %d, step %d: %+v", seed, step, st)
+				}
+				for _, j := range s.Jobs {
+					if reason, waits := with.Reasons[j.ID]; waits && reason.Machine == st.Machine && reason.Code == contract.ReasonWaitingForRoom {
+						t.Fatalf("seed %d, step %d: a check runs on %s, where %s waits: %+v", seed, step, st.Machine, j.ID, reason)
+					}
+				}
+			}
+			for _, pl := range []*contract.Plan{&with, &alone} { // what is idle, and what could use it, does change
+				pl.Trials, pl.Idle, pl.DeviceFits, pl.Capacity, pl.Quiet = nil, nil, nil, nil, nil
+				for id, reason := range pl.Reasons {
+					reason.VariantAdvice = nil
+					pl.Reasons[id] = reason
+				}
+			}
+			if !reflect.DeepEqual(with, alone) {
+				t.Fatalf("seed %d, step %d: with a recheck\n%+v\nwithout\n%+v", seed, step, with, alone)
+			}
+			w.step(t, 30*time.Second)
+		}
+		s := newWorld(mac).snapshot()
+		if add(&s, "another form"); len(New().Plan(s).Trials) != 0 {
+			t.Fatal("it ran in a form its check isn't about")
+		}
+		if s.Rechecks[0].Variant = key; len(New().Plan(s).Trials) != 1 {
+			t.Fatal("an idle machine took no noise run")
+		}
+		real := work("real", time.Hour, 2, 4, "darwin")
+		s.Jobs = []contract.JobView{real.v, real.v}
+		s.Jobs[1].ID = "second"
+		s.Machines[0].Inventory.DarwinJobSlots = 1
+		if pl := New().Plan(s); len(pl.Trials) != 0 {
+			t.Fatalf("it ran where a job waits: %+v", pl)
+		}
+	}
+	if ran < 50 {
+		t.Fatalf("only %d noise runs", ran)
+	}
+}
+
 // Nothing about other jobs, tried or real, changes what production gets.
 func TestProductionIsSizedByItself(t *testing.T) {
 	t.Parallel()

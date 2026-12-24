@@ -426,7 +426,8 @@ func TestTrialVerdicts(t *testing.T) {
 }
 
 // A noise run that says too little is followed by another, across restarts,
-// until together they settle it.
+// until together they settle it. No later job of the kind has to come, and a
+// job that wants the machine gets it at once.
 func TestFormTrialAsksForMoreNoise(t *testing.T) {
 	t.Parallel()
 	for name, tc := range map[string]struct {
@@ -438,14 +439,35 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 	} {
 		f := newFormRig(t, 1)
 		mac, zero := f.macs[0], 0
-		f.cfg.Planner = trialPlanner{plan.New()}
+		forms := f.cfg.Variants
+		f.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+			v, err := forms(s, x)
+			if slices.Contains(s.Run.Command, "own.py") { // written for this GPU
+				v = v[1:]
+				v[0].Form = nil
+			}
+			return v, err
+		}
 		f.restart(t)
 		f.home.report(t)
+		mac.report(t)
+		f.job(t)
+		f.job(t)
 		seen := map[string]bool{}
 		for i, out := range append([]string{`{"p": [0.51012, 0.7323]}`}, tc.noise...) {
-			s := spec("python", "a.py", "--seed", "0")
-			s.Outputs = map[string]string{"out.json": "results"}
-			f.queue(t, s)
+			if i == 2 { // a real job for this machine goes first
+				own := spec("python", "own.py")
+				id := f.queue(t, own).ID
+				for range 8 {
+					if f.live[mac] == nil {
+						f.round(t)
+					}
+				}
+				if d := f.live[mac]; d == nil || d.Ref.Job != id {
+					t.Fatalf("%s: a noise run went before a job: %+v", name, d)
+				}
+				f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero})
+			}
 			for range 8 {
 				if f.live[mac] == nil {
 					f.round(t)
@@ -463,14 +485,19 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 			f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(out)})
 			for f.live[f.home] != nil {
 				f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
+				f.round(t)
 			}
 			must(t, f.q.judgeTrials(t.Context()))
-			if left := len(tc.noise) - i; left > 0 && (len(f.q.trials) != 1 || !f.q.trials[0].NeedsNoise || len(f.q.trials[0].Noise) != i) {
+			if left := len(tc.noise) - i; left > 0 && (len(f.q.trials) == 0 || !f.q.trials[0].NeedsNoise || len(f.q.trials[0].Noise) != i) {
 				t.Fatalf("%s: after run %d: %+v", name, i, f.q.trials)
 			}
 			f.restart(t)
 			f.home.report(t)
-			mac.report(t)
+			if d := f.live[mac]; d != nil { // the next one is under way already
+				mac.report(t, running(d.Ref))
+			} else {
+				mac.report(t)
+			}
 		}
 		shown, refused := false, ""
 		for _, o := range f.q.obs {

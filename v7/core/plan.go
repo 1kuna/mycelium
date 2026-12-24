@@ -362,6 +362,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Jobs = append(s.Jobs, v)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
+	s.Rechecks = q.rechecksDue()
 	return s
 }
 
@@ -793,8 +794,15 @@ type unproven struct {
 // fillEstimates asks the estimator about every route. One that a form may not
 // take now is asked about once for its kind: only a trial can use it.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
+	jobs := make([]*contract.JobView, 0, len(s.Jobs)+len(s.Rechecks))
 	for i := range s.Jobs {
-		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{}
+		jobs = append(jobs, &s.Jobs[i])
+	}
+	for i := range s.Rechecks {
+		jobs = append(jobs, &s.Rechecks[i].JobView)
+	}
+	for _, j := range jobs {
+		j.Estimates = map[contract.RouteKey]contract.Estimate{}
 	}
 	using := map[formUse]int{}
 	for i := range s.Jobs {
@@ -805,8 +813,7 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for _, m := range s.Machines {
 		var cached map[string]bool
 		closed := map[unproven]contract.Estimate{}
-		for i := range s.Jobs {
-			j := &s.Jobs[i]
+		for _, j := range jobs {
 			if cached == nil && j.PriceInputs && !j.Ephemeral {
 				cached = m.TransferHints()
 			}

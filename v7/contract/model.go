@@ -1173,9 +1173,17 @@ type Snapshot struct {
 	Now        time.Time
 	Machines   []MachineView
 	Jobs       []JobView // queued, running, stopping and paused jobs
+	Rechecks   []Recheck `json:",omitempty"`
 	Policy     Policy
 	Usage      map[string]float64 // project -> decayed slot-seconds (24 h half-life)
 	BuildTiers map[string]int     `json:",omitempty"` // recipe -> best live job tier
+}
+
+// Recheck is a finished job whose work a form's check has to run once more,
+// with rounding noise. Nobody waits for it, so it only ever becomes a trial.
+type Recheck struct {
+	JobView
+	Variant string // the variant key it has to run in
 }
 
 type MachineView struct {

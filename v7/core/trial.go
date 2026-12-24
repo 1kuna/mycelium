@@ -18,17 +18,68 @@ import (
 // trialsSetting holds the form checks still without a verdict.
 const trialsSetting = "core.trials"
 
+// recheck is a finished job as its check runs it, kept while the check needs
+// noise runs.
+type recheck struct {
+	job      *store.Job // the check's own spec under the finished job's ID
+	source   *store.Job
+	variants []contract.Variant
+}
+
+// rechecksDue lists the checks that need another noise run, so that one can
+// follow the last on idle room without waiting for a later job of the kind.
+// The caller holds q.mu.
+func (q *Queue) rechecksDue() []contract.Recheck {
+	var out []contract.Recheck
+	known := map[string]*recheck{}
+	for _, t := range q.trials {
+		if !t.NeedsNoise || q.jobs[t.Source] != nil || slices.ContainsFunc(q.trials, func(o store.Trial) bool { return o.Check == t.Job }) {
+			continue
+		}
+		r := q.unfinished[t.Source]
+		if r == nil {
+			src := q.storedJob(t.Source)
+			if src == nil {
+				continue
+			}
+			j := &store.Job{ID: src.ID, State: contract.StateQueued, Spec: trialSpec(src, contract.Variant{}), Trial: &store.Trial{Work: t.Work, Program: t.Program}}
+			v, err := q.compileVariants(j.Spec, q.extensionFor(j.Spec))
+			if err != nil {
+				continue // it can no longer run anywhere
+			}
+			r = &recheck{job: j, source: src, variants: v}
+		}
+		if q.expired(r.source) || q.private(r.source) {
+			continue // the next job of the kind starts the check over
+		}
+		known[t.Source] = r
+		v := q.jobView(r.job, nil)
+		v.Variants = r.variants
+		out = append(out, contract.Recheck{JobView: v, Variant: t.Variant})
+	}
+	q.unfinished = known
+	return out
+}
+
 // startTrial runs job st.Job once more in a form not yet shown right. The run
 // is its own job, so nothing it does can reach the job it checks: that job
 // keeps its place, its attempts and its result.
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
-	src := w.view(st.Job)
-	variants := q.variants[st.Job]
+	src, variants := w.view(st.Job), q.variants[st.Job]
+	again := q.unfinished[st.Job]
+	if src == nil && again != nil && !q.expired(again.source) {
+		src, variants = again.source, again.variants
+	} else {
+		again = nil
+	}
 	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
 		return
 	}
 	v := variants[st.Variant]
 	t := store.Trial{Job: newID(), Source: src.ID, Work: q.work(src), Program: q.program(src), Variant: contract.VariantKeyOn(v, q.machines[st.Machine].rec.Inventory.KindFor(v.Target)), Machine: st.Machine, Kind: contract.TrialCheck}
+	if again != nil { // the jobs around it that say what kind it is have gone too
+		t.Work, t.Program = again.job.Trial.Work, again.job.Trial.Program
+	}
 	for _, other := range w.pendingTrials() {
 		if other.Program != t.Program || other.Variant != t.Variant {
 			continue
