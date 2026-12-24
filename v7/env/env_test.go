@@ -466,6 +466,7 @@ esac
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("LD_LIBRARY_PATH", "")
 	c, runner, _ := newCache(t)
 	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json",
 		Files: map[string][]byte{
@@ -486,6 +487,9 @@ esac
 		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
 		act.Env["CONDA_PREFIX"] != prefix {
 		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
+	}
+	if libs := act.Env["LD_LIBRARY_PATH"]; libs != "" {
+		t.Fatalf("a worker without library folders gave the job %q", libs)
 	}
 }
 

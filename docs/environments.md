@@ -269,12 +269,13 @@ Binding sets `MYCE_ENVIRONMENT_DIR` (`ROOT`). uv and binary recipes set
 `VIRTUAL_ENV=ROOT/venv` and prepend `ROOT/venv/bin` and `ROOT/bin` to `PATH`;
 Pixi applies the activation `pixi shell-hook` reported after install: its
 `PATH` entries, `CONDA_PREFIX`, `[activation.env]` and what package activation
-scripts set, such as a toolchain outside `bin/`. On Linux, `PREFIX/lib`,
-`PREFIX/lib64`, `ROOT/lib` and `ROOT/lib64` come before the worker's own
-folders in `LD_LIBRARY_PATH` (`PREFIX` is `ROOT/venv` or Pixi's
-`CONDA_PREFIX`), so a GPU toolkit installed on the worker can't replace a
-library the environment locked. A `LD_LIBRARY_PATH` set in `run.env` comes
-before both, and one in an extension's `env` replaces them. The job also gets
+scripts set, such as a toolchain outside `bin/`. On a Linux worker that has its
+own `LD_LIBRARY_PATH`, such as one with a GPU toolkit, `PREFIX/lib`,
+`PREFIX/lib64`, `ROOT/lib` and `ROOT/lib64` come before the worker's folders
+(`PREFIX` is `ROOT/venv` or Pixi's `CONDA_PREFIX`), so the toolkit can't replace
+a library the environment locked. Elsewhere the variable stays unset. A
+`LD_LIBRARY_PATH` set in `run.env` comes first, and one in an extension's `env`
+replaces the whole path. The job also gets
 `run.env`, device selectors and the `MYCE_*` attempt variables
 ([what a job sees](jobs.md#what-a-job-sees)); activation can't override worker
 controls. Environment builds keep
