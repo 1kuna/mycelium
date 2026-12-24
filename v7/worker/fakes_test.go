@@ -279,6 +279,7 @@ type fakeProc struct {
 	background     bool
 	keep           float64
 	failBackground int // changes of priority that fail first
+	changes        int // and those that worked
 	treeExit       time.Time
 	started        time.Time
 	killHold       <-chan struct{} // test can withhold exact exit after a kill
@@ -333,6 +334,7 @@ func (p *fakeProc) Background(on bool, keep float64) error {
 		return errors.New("process table busy")
 	}
 	p.background, p.keep = on, keep
+	p.changes++
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
