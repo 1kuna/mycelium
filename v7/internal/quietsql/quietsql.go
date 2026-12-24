@@ -5,7 +5,7 @@
 // a query's context ends. That interrupt can land on the transaction's
 // ROLLBACK, or leave a stepped statement unfinalized, and the read
 // transaction then stays open: no checkpoint can pass it. On 12-14 the
-// queue's projection WAL grew to 3.6 GB and every read slowed with it.
+// queue's WAL grew to 3.6 GB and every read slowed with it.
 // Here cancellation is checked before each call instead, so a request
 // still ends at its next statement.
 package quietsql

@@ -46,7 +46,7 @@ func (d *Delivery) ReservePeer(st contract.Start) {
 }
 
 func grantRoute(m *machine, j *job, st *contract.Start) *route {
-	v := j.v.VariantForInventory(j.v.Variants[st.Variant], m.v.Inventory)
+	v := j.v.Variants[st.Variant].ForInventory(m.v.Inventory)
 	r := &route{m: m, j: j, v: &v, width: len(st.Devices), wholeDev: st.Whole,
 		jobSlot: m.usesDarwinJobSlot(j, &v), grant: st, devices: st.Devices}
 	r.sizeHost()
@@ -68,7 +68,7 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 		return false
 	}
 	for _, variant := range j.Variants {
-		v := j.VariantForInventory(variant, m.Inventory)
+		v := variant.ForInventory(m.Inventory)
 		if launchFailure(&j, m, v, d.p.now).Detail != "" {
 			continue
 		}
@@ -105,24 +105,16 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	// A first offer can outlive a queue upgrade. Replan if its saved
 	// reservation falls short, even when the hardware itself is big enough.
 	var cardMinimum uint64
-	if !j.v.LegacyPlan {
-		if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < r.minimumRAM() {
-			return "grant below CPU or RAM minimum", false
-		}
-		if v.MinDeviceBytes > 0 && r.width > 0 {
-			cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
-		}
+	if st.Cores < float64(v.MinCPUCores) || st.Expected["ram"] < r.minimumRAM() {
+		return "grant below CPU or RAM minimum", false
+	}
+	if v.MinDeviceBytes > 0 && r.width > 0 {
+		cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
 	}
 	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v) {
-		if j.v.LegacyPlan {
-			return retry.Reason, true
-		}
 		return contract.CauseDiskHeadroom, true
 	}
 	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		if j.v.LegacyPlan {
-			return retry.Reason, false
-		}
 		return contract.CauseMemoryHeadroom, false
 	}
 	// Grants written before separate peaks were recorded still have

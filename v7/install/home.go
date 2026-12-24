@@ -43,7 +43,7 @@ func custody(identity string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	is, err := memberfs.Custody(root, "queue", name, info)
+	is, err := memberfs.Custody(root, name, info)
 	return pin + " " + is, err
 }
 

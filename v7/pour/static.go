@@ -38,7 +38,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, m *contract.MachineView
 	if float64(max(v.MinCPUCores, v.CPUCores)) > lentCores(m) {
 		lacks = append(lacks, "too few cores")
 	}
-	built := j.VariantForInventory(*v, m.Inventory)
+	built := v.ForInventory(m.Inventory)
 	if room := newDisk(m); len(room.vols) > 0 && !room.fits(writesOf(j, &built, m, nil, 0), true) {
 		lacks = append(lacks, "storage reservation too small")
 	}

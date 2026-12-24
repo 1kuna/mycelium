@@ -376,7 +376,7 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
                                 inventory={k: inv[k] for k in ('binary_sha256', 'worker_service') if k in inv})
         save(intent, target)
         try:
-            run(cli, 'release', 'approve', '--standalone-only', *release_flags, *auth)
+            run(cli, 'release', 'approve', *release_flags, *auth)
         except subprocess.CalledProcessError as exc:
             raise ValueError(f'{version} approval unconfirmed: check authority and rerun this commit') from exc
         approved = t = mark('approve', t)
@@ -398,23 +398,15 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--rehearse-queue-upgrade', type=Path, metavar='COPY_DIR')
     p.add_argument('--prepare-only', action='store_true',
                    help='qualify and publish the signed release without contacting the queue')
     p.add_argument('--outage', action='store_true',
                    help='restore service without proving the release on the spare Macs first')
-    p.add_argument('config', nargs='?', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
+    p.add_argument('config', type=Path, help='private deploy config (JSON; see docs/operations.md#deploy-a-v7-hotfix)')
     p.add_argument('--timeout', type=float, default=300,
                    help='seconds to wait for convergence after approval before printing a partial receipt')
     args = p.parse_args()
     os.environ.update(GOENV='off', GOWORK='off', GOFLAGS='')
-    if args.rehearse_queue_upgrade:
-        if args.config or args.prepare_only:
-            p.error('rehearsal takes only an offline copy directory')
-        return subprocess.call(['go', 'run', './v7/cmd', 'queue', 'upgrade', '--dry-run',
-                                str(args.rehearse_queue_upgrade.resolve())])
-    if not args.config:
-        p.error('a deploy config is required')
     cfg = json.loads(args.config.read_text())
     return deploy(cfg, args.timeout, prepare_only=args.prepare_only, outage=args.outage)
 

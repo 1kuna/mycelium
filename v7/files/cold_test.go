@@ -748,9 +748,6 @@ func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	runCold(t, c, 0)
 	clock.Advance(coldMinAge)
 	runCold(t, c, 2)
-	if err := s.RemoveGuarded(t.Context(), ref, func() (bool, error) { return false, nil }); err != nil {
-		t.Fatal(err)
-	}
 	open := c.open
 	c.open = func() (*os.Root, error) { return nil, fs.ErrNotExist }
 	if err := s.Remove(t.Context(), ref); !errors.Is(err, fs.ErrNotExist) {
@@ -766,7 +763,7 @@ func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, file := range []contract.FileRef{ref, peer} {
 		wg.Go(func() {
-			if err := s.RemoveGuarded(t.Context(), file, func() (bool, error) { return true, nil }); err != nil {
+			if err := s.Remove(t.Context(), file); err != nil {
 				t.Error(err)
 			}
 		})
@@ -841,13 +838,10 @@ func TestStorageQualification(t *testing.T) {
 	}
 }
 
-func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
+func TestExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
 	s, cold, index, _ := coldFixture(t)
 	first := putHot(t, s, index, "failed unlink")
 	second := putHot(t, s, index, "blocked unlink")
-	s.expired = func(_ context.Context, sha string) (bool, error) {
-		return sha == first.SHA256 || sha == second.SHA256, nil
-	}
 	assertGone := func(ref contract.FileRef) {
 		t.Helper()
 		reply := httptest.NewRecorder()
@@ -856,11 +850,9 @@ func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
 			t.Fatalf("expired blob returned %d: %s", reply.Code, reply.Body)
 		}
 	}
-	assertGone(second) // the ordered tombstone is visible before local cleanup
-	current := func() (bool, error) { return true, nil }
 	failure := errors.New("cold volume unavailable")
 	cold.open = func() (*os.Root, error) { return nil, failure }
-	if err := s.RemoveGuarded(t.Context(), first, current); !errors.Is(err, failure) {
+	if err := s.Remove(t.Context(), first); !errors.Is(err, failure) {
 		t.Fatalf("reclaim did not report the NAS failure: %v", err)
 	}
 	if expired, err := s.Expired(t.Context(), first); !expired || err != nil {
@@ -877,7 +869,7 @@ func TestOrderedExpiryRemainsGoneDuringColdReclaim(t *testing.T) {
 	}
 	go func() {
 		defer close(done)
-		_ = s.RemoveGuarded(ctx, second, current)
+		_ = s.Remove(ctx, second)
 	}()
 	select {
 	case <-entered:
@@ -1018,5 +1010,41 @@ func TestLegacyReplacementRejectsSameSizeCorruption(t *testing.T) {
 				t.Fatalf("removed the %s quarantine marker: %v", tier, err)
 			}
 		})
+	}
+}
+
+func TestUploadRestoreRefusal(t *testing.T) {
+	s, cold, _, _ := coldFixture(t)
+	legacy, err := OpenStore(cold.path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := refOf([]byte("partly uploaded"))
+	seedUpload(t, legacy, ref, "part")
+	if err := cold.RestoreUploads(); err != nil {
+		t.Fatal(err)
+	}
+	// Retry the same legacy upload with three different capacity verdicts.
+	for _, want := range []struct {
+		above, reserved, refused uint64
+		remedy                   string
+	}{
+		{10, 0, 0, "Reduce the input or output size to fit above the file-store floor"},
+		{20, 10, 0, "Wait for active uploads to release their reservations"},
+		{20, 0, uint64(ref.SizeBytes), "free"},
+	} {
+		s.disk = func(string) (uint64, uint64, error) { return s.floor, s.floor + want.above, nil }
+		s.inflight = want.reserved
+		told := false
+		OnCapacityRefused(func(stage, remedy string, n uint64) {
+			told = true
+			if stage != "upload_restore" || remedy != want.remedy || n != want.refused {
+				t.Errorf("refusal %q %q %d, want %+v", stage, remedy, n, want)
+			}
+		})(s)
+		var api *contract.APIError
+		if err := cold.restoreUploads(t.Context()); !errors.As(err, &api) || api.Code != contract.CodeFileStoreCapacity || !told {
+			t.Fatalf("restore: %v, told %v", err, told)
+		}
 	}
 }

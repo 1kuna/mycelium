@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -42,36 +41,24 @@ func (a *endedAttempt) fault() string {
 }
 
 func (q *Queue) Reliability(from, through time.Time) (contract.Reliability, error) {
-	return q.local().reliability(from, through)
+	return q.reliability(from, through)
 }
 
 // reliability reads retained attempts, so any period in the retention window
 // can be measured again, including one from before a deploy.
-func (q queueView) reliability(from, through time.Time) (contract.Reliability, error) {
+func (q *Queue) reliability(from, through time.Time) (contract.Reliability, error) {
 	attempts := map[string][]endedAttempt{}
 	add := func(a endedAttempt) { attempts[a.Ref.Job] = append(attempts[a.Ref.Job], a) }
-	var err error
-	if q.pin != nil {
-		err = planRows(q.pin, store.Attempts, func(v *paged.View, n int64) error {
+	err := q.read(func(tx *store.Tx) error {
+		return tx.Scan(store.Attempts, "", nil, func(_ string, data []byte) error {
 			var a endedAttempt
-			if err := readJSON(v, store.Column(store.Attempts, n, "data"), &a); err != nil {
+			if err := json.Unmarshal(data, &a); err != nil {
 				return err
 			}
 			add(a)
 			return nil
 		})
-	} else {
-		err = q.read(func(tx *store.Tx) error {
-			return tx.Scan(store.Attempts, "", nil, func(_ string, data []byte) error {
-				var a endedAttempt
-				if err := json.Unmarshal(data, &a); err != nil {
-					return err
-				}
-				add(a)
-				return nil
-			})
-		})
-	}
+	})
 	if err != nil {
 		return contract.Reliability{}, err
 	}

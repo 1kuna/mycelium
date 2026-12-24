@@ -181,13 +181,13 @@ exact release. Other work keeps using the rest of the host.
 
 A project approves, per work identity, the kinds of machine whose outputs
 matched its reference (MY-19, MY-51). Keep production targets explicit and
-limited to approved kinds. On the standalone and returned queues, production
+limited to approved kinds. Production
 jobs using a registered extension with several variants require an approval
 for the actual execution kind. A missing approval can leave the job queued
 with `parity_required`. Check the project, extension and kind, then record
 the comparison and repeat `myce wait` with the same IDs. Removing approval
 protects future starts while running attempts finish. Single-variant
-extensions, plain commands and legacy replicated placement still rely on
+extensions and plain commands still rely on
 authored target restrictions (#3123).
 
 In v8, `myce spec check --resolve` checks this approval before offering a
