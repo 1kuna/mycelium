@@ -91,6 +91,9 @@ func (c *copies) ask(over <-chan struct{}) {
 		}
 		began = time.Now()
 	}
+	if c.last != nil {
+		c.k.note("no more copies are made: if this machine is lost, the job goes on from the last one and prints again what follows here")
+	}
 	if err := c.k.out.all(); err != nil {
 		c.k.note("its output:", err)
 	}

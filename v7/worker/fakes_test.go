@@ -64,6 +64,7 @@ type fakeAPI struct {
 	// its previous session. Reports under any other session are stale.
 	session           string
 	logsApart         int64         // LogSpan.Apart of the newest span
+	logsTail          string        // what came as LogSpan.Tail
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	logEntered        chan struct{}
 	logsOffline       bool // only log uploads fail; check-ins keep working
@@ -200,6 +201,9 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 			}
 			f.logs, f.logsApart = append(f.logs, string(span.Data)), span.Apart
 			f.logBytes[c.Ref] += span.Count
+			if span.Tail {
+				f.logsTail += string(span.Data)
+			}
 			if f.loseLogReply {
 				f.loseLogReply = false
 				return errOffline

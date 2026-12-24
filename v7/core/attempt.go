@@ -51,6 +51,11 @@ func carriesTo(a *store.Attempt) string {
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
 func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusal *contract.AttemptReport) {
+	// Also when it ended before this: it may have sent more until now.
+	w.drop = append(w.drop, a.Sending...)
+	if a.Released {
+		a.Sending = nil
+	}
 	if a.EndedAt != nil {
 		return
 	}

@@ -15,14 +15,14 @@ import (
 // then removes their bytes outside any lock. A submit that names a condemned
 // file is refused as retryable by the queue, and the client uploads again.
 // Upload sessions idle since the cutoff expire too. retention 0 keeps
-// everything.
+// everything but what the queue has dropped (Tx.DropFiles).
 func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, clock contract.Clock) error {
-	if retention <= 0 {
-		return nil
-	}
-	cutoff := clock.Now().Add(-retention)
-	if s, ok := b.(*Store); ok {
-		s.expireUploads(cutoff)
+	cutoff := time.Unix(0, 2) // just after store.Dropped
+	if retention > 0 {
+		cutoff = clock.Now().Add(-retention)
+		if s, ok := b.(*Store); ok {
+			s.expireUploads(cutoff)
+		}
 	}
 	if ordered, ok := q.(interface {
 		ExpireFiles(context.Context, time.Time) error

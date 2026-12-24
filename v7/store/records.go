@@ -302,6 +302,7 @@ type Attempt struct {
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
+	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
@@ -564,6 +565,7 @@ type LogRow struct {
 	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
 	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
 	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
+	Tail    bool      `json:"tail,omitempty"`  // LogSpan.Tail
 }
 
 func (r LogRow) Contents() string {
