@@ -22,7 +22,7 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -43,7 +43,7 @@ func testGPUPlacement(t *testing.T, returned bool) {
 	}{
 		{"declared", contract.MemoryDeclared, 10, 4},
 		{"measured", contract.MemoryLearned, 10, 4},
-		{"unknown cold", contract.MemoryCapacity, 24, 2},
+		{"unknown cold", contract.MemoryGuess, 24, 2},
 	} {
 		t.Run(memory.name, func(t *testing.T) {
 			const gib = 1 << 30
@@ -68,7 +68,7 @@ func testGPUPlacement(t *testing.T, returned bool) {
 			blobs, err := files.OpenStore(t.TempDir(), 0)
 			must(err)
 			queueConfig := core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Learn: learn.Build, Blobs: blobs,
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Learn: learn.Build, Blobs: blobs,
 				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
 			}
 			cfg := h.config()

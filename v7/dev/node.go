@@ -39,7 +39,7 @@ import (
 // runs, with its own clock, inventory, listener and shutdown policy.
 
 // planners are the ways a queue can decide what runs where.
-var planners = map[string]func() contract.Planner{"": plan.New, "pour": pour.New}
+var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New, "plan": plan.New}
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
@@ -49,7 +49,7 @@ type QueueConfig struct {
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
-	Planner     string        // "pour" for the new planner
+	Planner     string        // "plan" for the old planner
 	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
 	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
@@ -90,14 +90,14 @@ type QueueNode struct {
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	newPlanner := planners[cfg.Planner]
 	if newPlanner == nil {
-		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
+		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
 	}
 	local := filepath.Dir(cfg.DB)
 	var watch func(contract.Snapshot, contract.Plan)
 	if cfg.Shadow != "" {
 		beside := planners[cfg.Shadow]
 		if beside == nil {
-			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
+			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
 		}
 		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
 	}

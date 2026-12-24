@@ -1638,23 +1638,23 @@ independently of the planner's route scoring.
 
 ### Compare or switch the planner
 
-Two planners can decide what runs where. The default is unchanged. The new one,
-`pour`, prices every job on every machine and is off unless the queue host's
-`config.json` names it:
+`pour` decides what runs where: it prices every job on every machine. The old
+planner, `plan`, stays as the way back until `pour` has had a clean week. Two
+settings in the queue host's `config.json` name a planner:
 
-- `"shadow": "pour"` lets it decide beside the default without acting. Where it
+- `"planner": "plan"` puts the old one in charge. Remove the line, or name
+  `pour`, to go back; running work and history are the same for both.
+- `"shadow": "plan"` lets the other one decide beside it without acting. Where it
   would have started or stopped something else, it adds a line to `shadow.jsonl`
   beside the queue database. The file keeps at most two 64 MB parts.
   It decides after the queue has moved on, and skips a pass while it still
   works on the last one.
-- `"planner": "pour"` puts it in charge. Remove the line to go back; running
-  work and history are the same for both.
 
 `"rebuild_for"` names the GPU platforms that jobs written for another maker may
 run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
 `["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
 written. What already runs in a rebuilt form finishes, and proofs are kept. Only
-`pour` uses rebuilt forms: under the default planner jobs have none, proven or
+`pour` uses rebuilt forms: under `plan` jobs have none, proven or
 not, whatever `rebuild_for` says.
 
 A release from before rebuilt forms counts a rebuilt program's crash against
