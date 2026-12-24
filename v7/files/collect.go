@@ -2,6 +2,7 @@ package files
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -51,6 +52,7 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 			groups[i] = append(groups[i], name)
 			pending[name] = true
 		}); scanErr != nil {
+			scanErr = nameOutput(decl, scanErr)
 			groups = groups[:i]
 			break
 		}
@@ -88,7 +90,7 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 			}
 		}
 		if !any {
-			return nil, noOutputMatch(strings.HasSuffix(decls[i], "/"))
+			return nil, nameOutput(decls[i], noOutputMatch(strings.HasSuffix(decls[i], "/")))
 		}
 	}
 	if scanErr != nil {
@@ -241,6 +243,19 @@ func unread(root *os.Root, name string, err error) error {
 		return fail("output_contract", "unreadable", "", err)
 	}
 	return fail("outputs", "host", contract.CauseOutputUnreadable, err)
+}
+
+// nameOutput says which declared output broke the contract, for the job's owner.
+func nameOutput(decl string, err error) error {
+	var broken *contract.CauseError
+	if errors.As(err, &broken) && broken.Cause.Operation == "output_contract" {
+		why := broken.Err.Error()
+		if broken.Cause.Class == "missing" {
+			why = "it does not exist"
+		}
+		broken.Cause.Reason = fmt.Sprintf("the command exited with code 0, but its declared output %q can't be kept: %s", decl, why)
+	}
+	return err
 }
 
 func noOutputMatch(folder bool) error {

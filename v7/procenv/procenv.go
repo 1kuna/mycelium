@@ -163,6 +163,9 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		job[k] = v
 	}
 	env := Base(environ, l.Env, act.Env, job)
+	if own, locked := l.Env["LD_LIBRARY_PATH"], act.Env["LD_LIBRARY_PATH"]; own != "" && locked != "" {
+		env["LD_LIBRARY_PATH"] = own + ":" + locked // what the job set itself comes first
+	}
 	// Reserve the name even without source. Windows treats environment names
 	// case-insensitively, so remove alternate spellings before setting it.
 	for k := range env {
