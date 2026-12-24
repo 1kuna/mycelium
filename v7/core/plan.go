@@ -392,7 +392,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	if v.CanMove, v.StaysWhy = a.CanMove, a.StaysWhy; v.CanMove == contract.MoveProgram {
 		v.Resumable, v.LastSave = true, q.clock.Now() // stopping it loses nothing
 	}
-	v.Guessed = guessed(a)
+	v.SizedFrom(a.MemorySources)
 	if a.Stop != nil {
 		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
@@ -531,8 +531,8 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
-		v.Spare = j.Spec.ReplicaSpare
 	}
+	v.Spare = j.Spec.ReplicaSpare && (v.Replica || j.Priority == "low")
 	return v
 }
 

@@ -65,7 +65,8 @@ class PullRequestSelectorTests(unittest.TestCase):
             "mycelium/v7/core|mycelium/v7/store||",
             "mycelium/v7/worker||mycelium/v7/core|",
             "mycelium/v7/contract/pinned|mycelium/docs/schemas||",
-            "mycelium/v7/dev|||mycelium/v7/contract/pinned",
+            "mycelium/v7/pour|||",
+            "mycelium/v7/dev|mycelium/v7/core mycelium/v7/pour||mycelium/v7/contract/pinned",
         ]
         with patch.object(selector, "output", return_value=packages):
             return selector.pr_suites(paths)
@@ -75,7 +76,9 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_source_changes_follow_transitive_and_test_imports(self):
         self.assertEqual(self.selection("v7/store/store.go"),
-                         ["v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+                         ["@python-client", "v7/core", "v7/dev", "v7/scenario", "v7/store", "v7/worker"])
+        self.assertEqual(self.selection("v7/pour/place.go"),
+                         ["@python-client", "v7/dev", "v7/pour", "v7/scenario"])
 
     def test_prose_and_executable_documents_have_distinct_consumers(self):
         self.assertEqual(self.selection("README.md", "docs/operations.md", "docs/assets/how-it-works.svg"), [])
@@ -91,10 +94,10 @@ class PullRequestSelectorTests(unittest.TestCase):
 
     def test_schemas_follow_imports_and_direct_fixture_readers(self):
         self.assertEqual(self.selection("docs/schemas/job-v2.schema.json"), [
-            "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
+            "@python-client", "docs/schemas", "v7/api", "v7/contract", "v7/contract/pinned", "v7/dev", "v7/scenario",
         ])
         self.assertEqual(self.selection("v7/contract/pinned/examples/r6.77_error-job-unknown.json"),
-                         ["v7/contract/pinned", "v7/dev", "v7/scenario"])
+                         ["@python-client", "v7/contract/pinned", "v7/dev", "v7/scenario"])
         self.assertEqual(self.selection("docs/schemas/examples/error-job-unknown.json"),
                          ["v7/api", "v7/contract", "v7/scenario"])
 

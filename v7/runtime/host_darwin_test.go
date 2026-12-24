@@ -1256,6 +1256,32 @@ func TestDarwinPoolTellsWhatIsLeased(t *testing.T) {
 	}
 }
 
+// Some programs drop the access entry that lets the worker into their files.
+func TestDarwinPoolTakesBackAccountWhoseTempItCannotDelete(t *testing.T) {
+	const uid = 1<<31 - 2 // nobody's
+	root := t.TempDir()
+	private := filepath.Join(root, "tmp", "private")
+	if err := os.MkdirAll(filepath.Join(private, "file"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(private, 0700)
+	pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{uid}}
+	lease := darwinJobLease{Key: "k", Root: root, Temp: "tmp", Worker: 1, WorkerBorn: "gone", Leader: 1, LeaderBorn: "gone"}
+	if err := writeDarwinJobLease(pool.leasePath(uid), lease); err != nil {
+		t.Fatal(err)
+	}
+	reset := 0
+	if err := pool.repair(func(uint32) error { reset++; return nil }); err != nil || reset != 1 {
+		t.Fatalf("repaired with %d resets: %v", reset, err)
+	}
+	if left := append(pool.unavailable(), pool.leased()...); len(left) != 0 {
+		t.Fatalf("still withheld: %v", left)
+	}
+}
+
 func TestDarwinPoolReplacesAccountAndFencesOldCustody(t *testing.T) {
 	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})

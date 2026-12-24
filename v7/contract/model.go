@@ -1283,6 +1283,7 @@ type RunningAttempt struct {
 
 	Known    map[string]uint64 `json:"-"`          // the size a guess has turned out to have, by the plan whose grants are being rechecked
 	Guessed  bool              `json:",omitempty"` // Expected was a guess, so what it has used since replaces it
+	Stated   []string          `json:",omitempty"` // the pools of a guess whose own size was none
 	Trial    bool              `json:",omitempty"` // checks an unproven form; its result is compared, never delivered
 	CanPause bool              `json:",omitempty"` // its processors can stop and restart in place; memory and cards stay held
 	Paused   bool              `json:",omitempty"` // it is stopped in place now
@@ -1887,6 +1888,19 @@ func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Var
 		p.PrewarmTargets[j.ID] = v.Target.On(m.Inventory.KindFor(v.Target))
 	}
 	return b
+}
+
+// SizedFrom records which sizes in a's grant were guesses.
+func (a *RunningAttempt) SizedFrom(sources map[string]MemorySource) {
+	a.Guessed, a.Stated = false, nil
+	for pool := range a.Expected {
+		if sources[pool] == MemoryGuess {
+			a.Guessed = true
+		} else {
+			a.Stated = append(a.Stated, pool)
+		}
+	}
+	slices.Sort(a.Stated)
 }
 
 // MemorySource names the evidence or rule that set a grant's pool charge.
