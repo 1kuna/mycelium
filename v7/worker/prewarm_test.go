@@ -1232,7 +1232,7 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
 				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 			}
-			h.clock.Advance(buildWait)
+			h.clock.Advance(backWait)
 			read(2)
 			if !killed() {
 				t.Fatal("a build that won't stop switched the memory rule off")

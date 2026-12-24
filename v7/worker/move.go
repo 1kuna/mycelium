@@ -29,8 +29,9 @@ type stopReq struct {
 	grace        time.Duration // stop allowance from SIGTERM or the last observed save progress
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
-	reason       string // a memory stop's pool, footprint, E, free and reserve
-	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
+	reason       string    // a memory stop's pool, footprint, E, free and reserve
+	ramAtReserve bool      // the worker's stop was ordered on a measured shortage
+	killAt       time.Time // when it became a kill
 }
 
 // outcome attributes an attempt that ended after a stop. Cancellation wins
@@ -68,7 +69,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 			a.stop.cause, a.stop.wall, a.stop.reading = contract.StopCancel, false, r.reading
 		}
 		if r.kill && !a.stop.kill {
-			a.stop.kill = true
+			a.stop.kill, a.stop.killAt = true, w.clock.Now()
 			if r.reason != "" && a.stop.cause != contract.StopCancel {
 				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
 				a.stop.reading = r.reading
@@ -78,6 +79,9 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 			}
 		}
 		return
+	}
+	if r.kill {
+		r.killAt = w.clock.Now()
 	}
 	a.stop = &r
 	defer w.backgroundRule() // it has to save, and others get its cores
@@ -417,35 +421,81 @@ func (w *worker) offIdle() bool {
 	return true
 }
 
-// memoryRule applies R4 to complete paired readings at the RAM reserve. Room
-// that builds took comes back first: see buildsGiveWay.
+// memoryRule stops jobs one at a time while RAM is at the reserve: of those
+// over their grant, the one furthest over. The next goes only if what the
+// stopped ones still hold won't be enough. Room that builds took comes back
+// before any of them: see buildsGiveWay.
+//
+// A job is stopped only if none runs here that it outranks. Until then the
+// queue's memory stop takes the lowest, so production never goes first.
 func (w *worker) memoryRule(s contract.Sample) bool {
-	stopped, waited := false, false
-	for _, p := range s.Pools {
-		if !p.AtReserve() {
+	i := slices.IndexFunc(s.Pools, contract.Pool.AtReserve)
+	if i < 0 {
+		w.jobsSpared = time.Time{}
+		return false
+	}
+	type job struct {
+		a                *attempt
+		rank             int
+		held, over, grew uint64
+	}
+	var jobs []job                  // the lowest rank first, then the furthest over
+	var coming, asked, grows uint64 // what stopped jobs hold, what Intel GPU jobs told to stop hold, and what the rest took since the last reading
+	p, now := s.Pools[i], w.clock.Now()
+	for _, r := range s.Attempts {
+		a := w.attempts[r.Ref]
+		if a == nil {
 			continue
 		}
-		for _, r := range s.Attempts {
-			a := w.attempts[r.Ref]
-			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.kill {
-				continue
+		last, held := a.reading.Footprint[p.Name], r.Footprint[p.Name]
+		if r.Incomplete {
+			held = last
+		}
+		switch {
+		case a.stop != nil && a.stop.kill:
+			if now.Sub(a.stop.killAt) >= backWait {
+				// It may never end, so what it holds is not on its way.
+			} else if a.xpu {
+				asked += held
+			} else {
+				coming += held
 			}
-			e, ok := a.launch.Expected[p.Name]
-			fp := r.Footprint[p.Name]
-			if !ok || fp <= e {
-				continue
+		case a.live() && a.mainStarted() != nil:
+			j := job{a: a, rank: contract.JobTier(a.launch.Class, "urgent"), held: held}
+			if !r.Incomplete {
+				j.over = a.launch.OverRAM(held)
 			}
-			if waited = w.buildsGiveWay(s); waited {
-				break
+			if a.reading.Ref == a.ref && held > last {
+				j.grew = held - last
 			}
-			stopped = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
-				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
-					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
+			grows += j.grew
+			jobs = append(jobs, j)
 		}
 	}
-	if !waited {
-		w.jobsSpared = time.Time{}
+	slices.SortFunc(jobs, func(a, b job) int {
+		return cmp.Or(cmp.Compare(b.rank, a.rank), cmp.Compare(b.over, a.over), strings.Compare(a.a.ref.Job, b.a.ref.Job))
+	})
+	stopped := false
+	for _, j := range jobs {
+		back := coming
+		if p.FreeBytes > grows {
+			back += asked // only a signal, so it counts while the others can't fill the machine before the next reading
+		}
+		if j.over == 0 || j.rank != jobs[0].rank || back > 0 && p.FreeBytes+back > p.ReserveBytes+grows {
+			break
+		}
+		if !stopped && w.buildsGiveWay(s) {
+			return false
+		}
+		if grows -= j.grew; j.a.xpu {
+			asked += j.held
+		} else {
+			coming += j.held
+		}
+		stopped = true
+		w.haltLocked(j.a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(j.a.ref),
+			reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
+				w.ramPoolName(), gib(j.held), gib(j.a.launch.Expected[p.Name]), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
 	}
 	return stopped
 }

@@ -91,7 +91,7 @@ assigned cards. Individual card readings remain available in attempt history.
 New work starts when its expected peak fits the room defined above. The
 planner, the worker's launch check and background builds use the same sum.
 A stale memory sample or RAM at the reserve holds new starts. The worker can stop an attempt that grows beyond its RAM peak at
-the reserve. The queue can order a memory stop when RAM cannot cover its
+the reserve ([in this order](#who-goes-first)). The queue can order a memory stop when RAM cannot cover its
 commitments. A verified overshoot can raise the reservation for the next
 attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
@@ -119,5 +119,61 @@ room in the queue log, records the memory reading and the room calculated
 from it.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
-stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
-then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+stop path. [MY-59 and MY-60](../DECISIONS.md#my-59)
+
+### Who goes first
+
+Nothing is stopped while there is memory. At the reserve the worker stops one
+job, whole. It takes the next only if what is free, plus what the stopped ones
+still hold, won't cover the reserve and what the rest took since the last
+reading.
+
+1. **The lowest class first.** Production and live models (class
+   `interactive`) stay while a job that they outrank runs. Then the queue's
+   memory stop takes the outranked job, even one within its size. If only
+   production and live models are left, a live model over its size goes before
+   production. Production over its size goes when nothing else is left, and
+   comes back with twice the size.
+2. **Then the job furthest over its size.** The size is the grant's `E`, so for
+   a command that ran before it is what was measured, not what was declared.
+   A job whose size nobody stated or measured counts with all it holds once it
+   outgrows the guess. So a job of known size that is a little over never goes
+   before one of unknown size.
+3. **A stop that doesn't end** counts for five seconds. After that its memory
+   is no longer on its way, and the next job can go.
+4. **An Intel GPU job** gets SIGTERM once and is never killed by the worker.
+   If the others could use up what is free before the next reading, 200 ms
+   later, its memory doesn't count as on its way and the next job goes at once.
+
+What a stop gives back is the job's footprint: its own and shared memory, and
+what the kernel holds for it.
+
+| Memory | In the footprint | After the job is stopped |
+| --- | --- | --- |
+| File cache | No, it already counts as free | The kernel drops it when it needs to |
+| Its processes' memory, shared or not | Yes | Free, within a fraction of a second |
+| Memory it shares with another job | In that of whichever touched it first | Stays while the other job uses it |
+| Files in `/dev/shm` or another tmpfs | Yes | Stays until someone deletes them |
+
+The last two count as on their way until the stop is over. The next reading
+shows what really came back, and the next job goes only if memory is still
+short.
+
+On Linux the kernel can run out before the worker reads again. It takes the
+process with the most memory plus a score set at launch, and its whole job:
+
+| Job | Score (`oom_score_adj`) |
+| --- | --- |
+| Of unknown size | 1000 |
+| Of known size | 999 less its size in thousandths of the machine's RAM, and at least 201 |
+| Production, live model or Intel GPU | 200 |
+| The owner's own programs | Usually 0 |
+
+So a job of known size that keeps to it comes after every job of unknown size.
+The last group comes after both, unless one of them holds most of the RAM by
+itself. 200 is as low as a worker under an ordinary user's systemd may go. The
+kernel kills with SIGKILL, an Intel GPU job too, and nothing in the worker can
+prevent that. The score only puts every other job before it.
+
+`systemd-oomd` ignores this order, so it must
+[leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

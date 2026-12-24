@@ -1848,7 +1848,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
 		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
+		DiskBytes:   attemptDisk(j).Writes(v),
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}
 	if j.Trial != nil {
@@ -1856,9 +1856,6 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
-	}
-	if s.Class == "production" {
-		l.OOMScoreAdj = 500
 	}
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
@@ -1896,6 +1893,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		}
 		l.Interruption = q.interruption(m)
 	}
+	l.SetRAM(a.MemorySources["ram"], mv.Inventory.RAMBytes)
 	return l
 }
 

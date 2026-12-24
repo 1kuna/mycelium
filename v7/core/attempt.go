@@ -352,6 +352,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				refusedRAM = res.RefusedRAM
 			}
 			w.waitForRAM(j, a.Machine, cause, refusedRAM)
+			if a.StartedAt != nil && !o.Peaks["ram"].Killed {
+				q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason) // no larger size keeps it from going the same way
+			}
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:

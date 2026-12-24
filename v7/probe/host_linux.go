@@ -123,6 +123,24 @@ func containment(slice string) string {
 	return "none"
 }
 
+// OOMD names the systemd unit around this user's services that systemd-oomd
+// watches, or "". Under memory pressure it kills whichever group below that
+// unit reclaims most, whatever the worker and the kernel's scores say. Some
+// distributions turn it on for every user.
+func OOMD(ctx context.Context) string {
+	if exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", "systemd-oomd").Run() != nil {
+		return ""
+	}
+	uid := strconv.Itoa(os.Getuid())
+	for _, unit := range []string{"user@" + uid + ".service", "user-" + uid + ".slice", "user.slice", "-.slice"} {
+		out, _ := exec.CommandContext(ctx, "systemctl", "show", "--value", "-p", "ManagedOOMMemoryPressure", "-p", "ManagedOOMSwap", "--", unit).Output()
+		if slices.Contains(strings.Fields(string(out)), "kill") {
+			return unit
+		}
+	}
+	return ""
+}
+
 // allowSleep: Linux gives no sleep announcement to hold.
 func allowSleep() {}
 

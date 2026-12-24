@@ -541,9 +541,10 @@ func (w *worker) checkPreparations(s contract.Sample) {
 // folder, which holds no RAM, can take longer.
 const yieldTime = time.Second
 
-// buildWait bounds how long builds that are giving their RAM back can spare a
-// job from the memory rule, so one that won't stop doesn't switch the rule off.
-const buildWait = 5 * time.Second
+// backWait bounds how long RAM that a build or job was told to give back can
+// spare the next job from the memory rule, so one that won't stop doesn't
+// switch the rule off. One that does is gone well within it.
+const backWait = 5 * time.Second
 
 // buildsGiveWay says whether builds may still give back the RAM that s lacks:
 // one is running or stopping, or the last had yet to exit when s was taken.
@@ -556,7 +557,7 @@ func (w *worker) buildsGiveWay(s contract.Sample) bool {
 	if w.jobsSpared.IsZero() {
 		w.jobsSpared = now
 	}
-	return now.Sub(w.jobsSpared) < buildWait
+	return now.Sub(w.jobsSpared) < backWait
 }
 
 // firstToYield is the least urgent build, and the newest among equals, of
