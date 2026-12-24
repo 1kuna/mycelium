@@ -91,6 +91,7 @@ func setupSlice(slice string) (string, error) {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
 	preferWorker(slice, self)
+	os.Remove(filepath.Join(slice, lidName)) // its limit is out of date; it stays if jobs still run in it
 	return slice, nil
 }
 
@@ -150,8 +151,15 @@ func ownCgroup() (string, error) {
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
-	name := attemptCgroup(p.Ref)
-	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
+	parent := h.slice
+	if p.Lid {
+		lid, err := newLid(h.slice)
+		if err != nil {
+			return nil, err
+		}
+		parent = lid
+	}
+	g := &cgroupGroup{path: filepath.Join(parent, attemptCgroup(p.Ref))}
 	if err := os.Mkdir(g.path, 0o755); err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
 	}
@@ -202,7 +210,11 @@ func (g *cgroupGroup) configure(limit uint64) error {
 // setShare gives a group, a sibling of the others here, its share of the
 // processors and the disk.
 func setShare(group string, share int, cores float64) error {
-	return errors.Join((&cgroupGroup{path: group}).write("cpu.weight", strconv.Itoa(cpuWeight(share, cores))), setDiskWeight(group, max(1, share)))
+	err := errors.Join((&cgroupGroup{path: group}).write("cpu.weight", strconv.Itoa(cpuWeight(share, cores))), setDiskWeight(group, max(1, share)))
+	if underLid(group) {
+		err = errors.Join(err, shareLid(filepath.Dir(group)))
+	}
+	return err
 }
 
 // The file is absent where the I/O controller is unavailable.
@@ -801,5 +813,8 @@ func (g *cgroupGroup) close() {
 	os.Remove(g.path)
 	if outer := g.attemptPath(); outer != g.path {
 		os.Remove(outer)
+	}
+	if outer := g.attemptPath(); underLid(outer) {
+		_ = shareLid(filepath.Dir(outer)) // the next one to start sets it again
 	}
 }

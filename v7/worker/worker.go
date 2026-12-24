@@ -220,6 +220,7 @@ type worker struct {
 	memoryRead        sync.Mutex
 	memoryProbes      int    // a read in progress can supersede the last sample
 	memoryFailed      bool   // the last read did not produce paired evidence
+	lid               lid    // over the memory of work nobody knows the size of
 	memoryGeneration  uint64 // custody paired with the published memory sample
 	diskFailed        bool   // the last full sample failed, so the disk reading predates it
 	hostProbes        int    // full samples in progress, past or before their memory reading
@@ -1664,8 +1665,12 @@ func (w *worker) applyLocked(s contract.Sample) {
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
 	w.markGPUServer(s.Pools)
+	if i := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" }); i >= 0 {
+		s.Pools[i].Lid = w.hasLid() && !w.lid.failed
+	}
 	w.checkPreparations(s)
-	if w.memoryRule(s) {
+	stopped, gives := w.lidRule(s)
+	if stopped || !gives && w.memoryRule(s) {
 		w.poke()
 	}
 	// A relay can still be draining after its supervisor has exited.
@@ -1700,6 +1705,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 				r.Quiet = a.observeQuiet(s.At, r)
 				a.observeCores(s.At, r.CPUSeconds)
 			}
+			r.Lid = a.launch.Lid && w.lid.set > 0
 			a.reading = r
 			if incomplete {
 				// The last good footprint is not paired with today's free
@@ -1710,6 +1716,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 		}
 	}
 	w.backgroundRule()
+	w.lidLocked(s)
 	if paired {
 		w.memoryGeneration = w.probeGeneration
 		w.sample.Sequence++

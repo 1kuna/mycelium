@@ -162,6 +162,7 @@ func (w *world) snapshot() contract.Snapshot {
 			}
 			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
 			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
+			reading.Lid = m.Sample.Pools[0].Lid && a.Guessed && len(a.Devices) == 0 && t.v.Class != "production"
 			if !w.bare {
 				reading.Growth = map[string]float64{"ram": float64(t.foot(ran)-t.foot(ran-w.every)) / max(1, w.every.Seconds())}
 			}
@@ -2787,6 +2788,37 @@ func TestSlowGrowthLeavesTheMachineFull(t *testing.T) {
 		if left > 0 || w.jobs["prod"].on == nil || w.jobs["grower"].on == nil {
 			t.Errorf("beside a job that grows to %d GiB, %d of 60 small jobs are left", ram, left)
 		}
+	}
+}
+
+// Where work of unknown size runs under one memory limit, what a few of them
+// grow to is taken from none but each other, so production beside them is no
+// reason to hold the rest back, nor is their size what the small ones take.
+func TestGrowingWorkUnderALimitHoldsNobodyBack(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 62, "linux"))
+	w.every, w.machines[0].Sample.Pools[0].Lid = 6*time.Second, true
+	w.production("prod", 1, 5*time.Hour, false)
+	w.step(t, w.every)
+	for i := range 4 {
+		j := work(fmt.Sprint("grower", i), 4*time.Hour, 1, 12, "linux")
+		j.climbs = time.Hour
+		w.submit(j)
+	}
+	for i := range 80 {
+		w.submit(work(fmt.Sprint("small", i), 3*time.Minute, 1, 1, "linux"))
+	}
+	for range 30 * time.Minute / w.every { // eleven cores need 22
+		w.step(t, w.every)
+	}
+	left := 0
+	for id, j := range w.jobs {
+		if strings.HasPrefix(id, "small") && !j.ended {
+			left++
+		}
+	}
+	if left > 0 || w.stops > 0 {
+		t.Errorf("%d of 80 small jobs are left and %d attempts were stopped", left, w.stops)
 	}
 }
 

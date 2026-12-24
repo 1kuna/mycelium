@@ -382,6 +382,23 @@ type fakeRunner struct {
 	// recorded, when set, is signalled once a start's custody is on disk;
 	// the start then waits for proceed.
 	recorded, proceed chan struct{}
+	limits            []uint64 // set for unsized work, where that can have one
+	hasLid            bool
+}
+
+func (r *fakeRunner) HasLid() bool { return r.hasLid }
+
+func (r *fakeRunner) SetLid(bytes uint64) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.limits = append(r.limits, bytes)
+	return nil
+}
+
+func (r *fakeRunner) limitsSet() []uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.limits)
 }
 
 func (r *fakeRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.Process, error) {

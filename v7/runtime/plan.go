@@ -28,6 +28,7 @@ type plan struct {
 	Eval        *contract.EvalInputs `json:"eval,omitempty"`
 	OOMScoreAdj int                  `json:"oom_score_adj,omitempty"`
 	MemoryLimit uint64               `json:"memory_limit,omitempty"`
+	Lid         bool                 `json:"lid,omitempty"`
 	Cores       float64              `json:"cores"`
 	Background  bool                 `json:"background,omitempty"`
 	Share       int                  `json:"share,omitempty"`
@@ -201,7 +202,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 		return out
 	}
 
-	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit,
+	p := &plan{Ref: s.Ref, Dirs: s.Dirs, Devices: s.Devices, OOMScoreAdj: s.OOMScoreAdj, MemoryLimit: s.MemoryLimit, Lid: s.Lid,
 		Cores: s.Cores, Background: s.Background, Share: s.Share, StreamLogsOnly: s.StreamLogsOnly, Exe: exe}
 	for _, view := range (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays() {
 		if !filepath.IsAbs(view.Image) || !filepath.IsAbs(view.Root) {

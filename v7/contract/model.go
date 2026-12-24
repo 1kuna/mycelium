@@ -281,6 +281,10 @@ type Pool struct {
 	// NoGPUServerSince is when its tries began to fail.
 	NoGPUServerSince time.Time `json:"no_gpu_server_since,omitzero"`
 
+	// Lid says that the worker holds work of unknown size under one memory
+	// limit, which leaves all other work what it was given.
+	Lid bool `json:"lid,omitempty"`
+
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
@@ -536,6 +540,7 @@ type AttemptReading struct {
 	Cores   float64            `json:"cores,omitempty"`   // cores used over the last interval
 	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
 	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
+	Lid     bool               `json:"lid,omitempty"`     // it is under that limit: see Pool.Lid
 	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure
 	Movable string             `json:"movable,omitempty"` // cheapest safe way off this machine; "" means it must not be stopped
 }

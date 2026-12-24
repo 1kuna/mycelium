@@ -887,6 +887,7 @@ type Launch struct {
 	DiskBytes        uint64                   `json:"disk_bytes,omitempty"` // held for what its command writes, until that ends
 	OOMScoreAdj      int                      `json:"oom_score_adj,omitempty"`
 	MemoryLimit      uint64                   `json:"memory_limit,omitempty"` // opt-in hard cap
+	Lid              bool                     `json:"lid,omitempty"`          // nobody knows its size, so it shares one limit with others like it (Pool.Lid)
 	WallTime         time.Duration            `json:"wall_time,omitempty"`
 	CheckpointGrace  time.Duration            `json:"checkpoint_grace,omitempty"` // owner-supplied cap on a cooperative checkpoint stop
 	Inputs           FileManifest             `json:"inputs,omitempty"`           // uploaded and dependency files, by destination

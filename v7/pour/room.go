@@ -33,6 +33,7 @@ type machine struct {
 	empty   int64                 // RAM there would be with none of this work there
 	short   bool                  // memory is at the reserve
 	under   bool                  // and below it
+	lid     bool                  // work of unknown size runs under one memory limit there
 	noSpare bool                  // it has no GPU server ready for the next job
 	failing time.Time             // since when its worker finds none
 	asOf    time.Time             // when a forecast looks at it, if later than now
@@ -77,6 +78,7 @@ type hold struct {
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	free   bool              // it runs outside the limit there
 	read   bool              // it is measured, and how fast it grows
 	rate   float64           // bytes of RAM it takes each second
 	grows  int64             // RAM it is still expected to take
@@ -129,6 +131,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.pools[pl.Name] = &pool{cap: clamp(pl.Ceiling()), free: clamp(pl.FreeBytes) - clamp(pl.AdmissionReserve()),
 			reclaim: clamp(pl.OthersCache()), cache: clamp(min(pl.ReclaimableBytes, pl.FreeBytes))}
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
+		m.lid = m.lid || pl.Lid
 		if pl.NoGPUServer {
 			m.noSpare, m.failing = true, pl.NoGPUServerSince
 		}
@@ -206,6 +209,7 @@ func (p *pass) account(m *machine) {
 			}
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
+				h.free = !rd.Lid
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
 				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
 					if !answered {
@@ -479,7 +483,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 // outranks goes back, and stopping that beforehand would cost it for nothing.
 func (m *machine) bears(r *route, g gone) bool {
 	left, room := m.free("ram", g)-r.ram, m.lends(g)
-	serves, guess := false, r.guessed
+	serves, guess := false, r.guessed && !m.capped(r.j, r.width)
 	if guess {
 		left -= max(0, m.reach(r.j, room)-r.ram)
 	}
@@ -488,7 +492,7 @@ func (m *machine) bears(r *route, g gone) bool {
 		case g != nil && g(h):
 		case h.serves():
 			serves = true
-		case h.guesses():
+		case h.guesses() && !h.capped(m):
 			guess = true
 			left -= max(0, max(m.reach(h.j, room), m.like(h.j).usual)-h.need["ram"])
 		}
@@ -586,6 +590,7 @@ func alike(j *job, x *contract.UnsizedRun) bool {
 // sizes is what jobs of unknown size there say about another like them.
 type sizes struct {
 	usual int64 // what nearly every one of them took, or is on its way to
+	half  int64 // and what half of them did
 	most  int64 // the most one that runs now is on its way to
 	told  bool  // there are enough to tell nearly every one from the largest
 }
@@ -609,7 +614,7 @@ func (m *machine) like(j *job) sizes {
 			}
 		}
 		if len(took) > 0 {
-			s.usual, s.told = took[ninth(len(took))], ninth(len(took)) < len(took)-1
+			s.half, s.usual, s.told = took[len(took)/2], took[ninth(len(took))], ninth(len(took)) < len(took)-1
 		}
 		m.likes[j] = s
 	}
@@ -660,6 +665,15 @@ func (h *hold) guesses() bool {
 	}
 	return h.r != nil && h.r.guessed
 }
+
+// capped says whether j, if nobody knows its size and it takes this many
+// cards, runs under the limit that keeps such work off what others were given.
+func (m *machine) capped(j *job, cards int) bool {
+	return m.lid && cards == 0 && (j == nil || j.v.Class != "production")
+}
+
+// capped says whether h does. One that an earlier worker started does not.
+func (h *hold) capped(m *machine) bool { return m.capped(h.j, len(h.devs)) && !h.free }
 
 // gains says whether adding r's use of the processors is worth it. While
 // cores sit unused more work raises the machine's output, up to the point

@@ -818,6 +818,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Threads:         l.Threads,
 		OOMScoreAdj:     l.OOMScoreAdj,
 		MemoryLimit:     l.MemoryLimit,
+		Lid:             l.Lid,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
 		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
@@ -1573,6 +1574,9 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		peak.Expected = a.launch.Expected["ram"]
 		peak.Bytes, peak.Killed = max(peak.Bytes, exit.RAMPeak), true
 		peak.OverE = peak.Bytes > peak.Expected
+		// It kept to its size, and others under the same limit filled that.
+		// So it says nothing about what this one needs.
+		peak.Killed = peak.OverE || !a.launch.Lid
 		res.Peaks["ram"] = peak
 	} else if _, read := res.Peaks["ram"]; !read && reading.Ref != a.ref && len(a.launch.Devices) == 0 && stop == nil && exit.RAMPeak > 0 {
 		// It ended before it was ever read. What the kernel counted also

@@ -97,6 +97,21 @@ attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
 
+On Linux with cgroup v2, processor jobs of unknown size share one memory
+limit: production, GPU jobs and jobs of known size are never under it. These are
+the jobs whose peak the planner had to guess, and those that ran out of memory
+before. The worker sets the limit from each memory reading: what they use and
+what is free, less the reserve and what every other job was given and doesn't
+use yet. So however far they grow, they take memory from each other only.
+Shortly before they fill it, or when RAM is at the reserve, the worker stops the
+one over its expected peak that started last. If one grows faster than that, the
+kernel stops the largest of them, which can be a neighbour that kept to its
+peak. That neighbour goes back without spending a retry and without a larger
+peak. Together they get the processor and disk shares they would have side by
+side with the other jobs. macOS and Windows have no such limit. There the
+planner keeps room beside production for what these jobs may still grow to, and
+the worker's stop at the reserve is what remains.
+
 An OS memory warning can also mean no room for new starts. The probe decides
 that once, when it reads the pool:
 

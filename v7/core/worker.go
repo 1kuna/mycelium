@@ -1859,6 +1859,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if s.Class == "production" {
 		l.OOMScoreAdj = 500
+	} else if from := a.MemorySources["ram"]; len(a.Devices) == 0 {
+		// One that ran out of memory is larger than anybody knew.
+		l.Lid = from == contract.MemoryGuess || from == contract.MemoryDoubled
 	}
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars

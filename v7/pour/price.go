@@ -272,7 +272,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
-		r.ram = max(r.ram, min(most, m.like(r.j).usual)) // or what those like it there are on their way to
+		s := m.like(r.j) // or what those like it there are on their way to
+		if m.capped(r.j, v.Cards) {
+			s.usual = s.half // one that takes more is stopped before it takes from others
+		}
+		r.ram = max(r.ram, min(most, s.usual))
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	if least > could {

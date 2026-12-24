@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -218,4 +219,106 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
 	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+}
+
+// Work of unknown size filled the machine, and the stop took every job that was
+// over its size, also one of known size that had hardly moved. Now that work
+// has a limit that leaves the others what they were given, and only one job
+// under it goes: neither the largest, if that kept to its size, nor a neighbour.
+func TestUnsizedWorkRunsOutAlone(t *testing.T) {
+	h := makeHarness(t)
+	h.runner.hasLid = true
+	h.boot()
+	ref := func(id string) contract.AttemptRef { return contract.AttemptRef{Job: id, Attempt: 1} }
+	size := map[string]uint64{"known": 20, "production": 10, "large": 30, "grows": 2}
+	var starts []contract.Directive
+	for id, gib := range size {
+		starts = append(starts, start(ref(id), func(l *contract.Launch) {
+			l.Expected["ram"], l.Lid = gib*memoryGiB, id == "large" || id == "grows"
+			if id == "production" {
+				l.Class = id
+			}
+		}))
+	}
+	const reserve = 4
+	set := func(free uint64, foot map[string]uint64) {
+		h.prober.set(func(s *contract.Sample) {
+			s.Pools, s.Attempts = []contract.Pool{{Name: "ram", CapacityBytes: 100 * memoryGiB, FreeBytes: free * memoryGiB, ReserveBytes: reserve * memoryGiB}}, nil
+			for id, gib := range foot {
+				s.Attempts = append(s.Attempts, ramReading(ref(id), gib*memoryGiB))
+			}
+		})
+		h.clock.Advance(contract.MemoryPeriod)
+		h.w.observe(h.ctx, false)
+	}
+	set(100, nil)
+	for _, d := range starts {
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
+		h.cycle()
+		h.until(h.phase(d.Ref, contract.PhaseRunning), false)
+	}
+	proc := func(id string) *fakeProc {
+		for i := range h.runner.count() {
+			if p := h.runner.proc(i); p.ref == ref(id) {
+				return p
+			}
+		}
+		t.Fatalf("%s did not start", id)
+		return nil
+	}
+	killed := func() (out []string) {
+		for id := range size {
+			if _, kill, _, _ := proc(id).state(); kill > 0 {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		free uint64
+		foot map[string]uint64
+		want uint64 // the limit
+	}{
+		// What it uses and what is free, less the reserve, 15 for the known job and 6 for production.
+		{"room for all", 47, map[string]uint64{"known": 5, "production": 4, "large": 25, "grows": 1}, 26 + 47 - 4 - 15 - 6},
+		{"one grows, which takes nothing from the known job", 37, map[string]uint64{"known": 5, "production": 4, "large": 25, "grows": 11}, 36 + 37 - 4 - 15 - 6},
+		// The known job still lacks 15, which are not there. It never gets them out of what others use.
+		{"short for the known job", 14, map[string]uint64{"known": 5, "production": 10, "large": 28, "grows": 2}, 30},
+		// Production lacks 6 of 2. It was let in because they were there.
+		{"short for production", 6, map[string]uint64{"known": 20, "production": 4, "large": 28, "grows": 2}, 30 + 6 - 4 - 6},
+	} {
+		before := len(h.runner.limitsSet())
+		set(c.free, c.foot)
+		h.until(func() bool { l := h.runner.limitsSet(); return len(l) > 0 && l[len(l)-1] == c.want*memoryGiB }, false)
+		if l := h.runner.limitsSet()[before:]; before > 0 && len(l) > 0 && slices.Max(l) > 48*memoryGiB {
+			t.Fatalf("%s: the limit rose to %v", c.name, l)
+		}
+		if got := killed(); len(got) > 0 {
+			t.Fatalf("%s: stopped %v", c.name, got)
+		}
+	}
+	// It grew over its size to the end of the room, while the known job is a little over its own.
+	set(reserve, map[string]uint64{"known": 21, "production": 10, "large": 30, "grows": 20})
+	h.until(func() bool { return len(killed()) > 0 }, false)
+	set(reserve, map[string]uint64{"known": 21, "production": 10, "large": 30, "grows": 20})
+	if got := killed(); !slices.Equal(got, []string{"grows"}) {
+		t.Fatalf("stopped %v, want the one that grew", got)
+	}
+}
+
+// A job that kept to its size and went because others filled their common
+// limit needs no more than before.
+func TestAKillForANeighbourTeachesNothing(t *testing.T) {
+	for peak, killed := range map[uint64]bool{memoryGiB / 2: false, 2 * memoryGiB: true} {
+		h := newHarness(t)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Lid = true })}})
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		h.runner.proc(0).exit(contract.Exit{Code: 137, Signaled: true, OOM: true, RAMPeak: peak})
+		h.until(func() bool { _, ok := h.api.result(); return ok }, false)
+		if res, _ := h.api.result(); res.Peaks["ram"].Killed != killed || res.Outcome != contract.OutcomeHostFault {
+			t.Errorf("peak %d of 1 GiB: %s, %+v, want it to count: %t", peak, res.Outcome, res.Peaks["ram"], killed)
+		}
+	}
 }
