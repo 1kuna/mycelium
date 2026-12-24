@@ -285,6 +285,52 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	})
 }
 
+// The plan counts a job of unknown size by what it is measured to use. The
+// check that delivers a grant counted what it was granted, so on a machine full
+// of such jobs one job was granted and taken back over 300 times in minutes.
+func TestDeliveryCountsWhatThePlanCounted(t *testing.T) {
+	t.Parallel()
+	pourEngine(t, func(t *testing.T, r *rig) {
+		w := r.station("worker")
+		w.Inventory.RAMBytes, w.Sample.Pools[0].CapacityBytes, w.Sample.Pools[0].FreeBytes = 24<<30, 24<<30, 24<<30
+		w.report(t)
+		exit := 0
+		r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
+		r.plan(t)
+		w.finish(t, contract.AttemptResult{Ref: w.start(t), Released: true, Success: true, ExitCode: &exit, Run: 60e9,
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 12 << 30, Clean: true}}})
+		w.report(t)
+		guess := spec("guess")
+		guess.Needs.CPUCores = 1
+		r.queue(t, guess)
+		r.plan(t)
+		run := running(w.start(t))
+		uses := map[string]uint64{"ram": 1 << 30}
+		w.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: uses, HighWater: uses, Clean: true}}
+		w.Sample.Pools[0].FreeBytes = 23 << 30
+		for range 4 { // it stays level
+			r.clock.Advance(5 * time.Second)
+			w.report(t, run)
+		}
+		next := spec("next")
+		next.Class, next.Needs.CPUCores, next.Needs.HostMemoryGB = "production", 1, 18
+		id := r.queue(t, next).ID
+		live := []contract.AttemptReport{run}
+		for range 3 {
+			r.plan(t)
+			r.clock.Advance(time.Second)
+			for _, d := range w.report(t, live...).Directives {
+				if d.Action == contract.ActStart {
+					live = append(live, running(d.Ref))
+				}
+			}
+		}
+		if j := r.read(t, id); j.State != contract.StateRunning || j.Attempt != 1 {
+			t.Fatalf("after 3 rounds it is %s on attempt %d: %+v", j.State, j.Attempt, j.Reason)
+		}
+	})
+}
+
 // The queue tells the planner how fast each job's memory grows, from two
 // readings of a worker that does not say so itself. Memory a job had before is
 // no growth, nor is a reading that could not measure it.

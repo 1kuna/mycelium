@@ -33,7 +33,6 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 )
@@ -303,7 +302,7 @@ func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
 		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 			return []contract.Variant{{
@@ -771,14 +770,14 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 	held := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "m", Devices: []string{"fake:0"}, Cores: 2,
 		Expected: map[string]uint64{"ram": 4 * gib, "fake:0": 8 * gib}, StartedAt: now.Add(-10 * time.Minute), Class: "experiment"}
 	low.State, low.Running = contract.StateRunning, &held
-	m := contract.MachineView{ID: "m", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
+	m := contract.MachineView{ID: "m", Session: "s", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
 			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
 			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, RoomBytes: 460 * gib, LentBytes: 960 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
-	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
+	p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
 	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
 		t.Fatalf("starts %+v, stops %+v, reasons %+v", p.Starts, p.Stops, p.Reasons)
 	}
@@ -1100,7 +1099,7 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			q, err := core.Open(core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
 			})
 			if err != nil {
@@ -4135,7 +4134,7 @@ func TestDownloadOutageKeepsTheWorkerWorking(t *testing.T) {
 func TestRestartAfterLostRegistrationReply(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
@@ -5770,7 +5769,7 @@ func TestWheelImageInventoryNeedsProvenView(t *testing.T) {
 func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
@@ -5868,7 +5867,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 	const gb = 1 << 30
 	now := w.clock.Now()
 	m := contract.MachineView{
-		ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
+		ID: "a", Session: "s", Role: "node", Fresh: true, Lending: true, Prewarm: true,
 		Inventory: contract.Inventory{
 			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", IsolatedEnvironmentBuilds: "ready",
@@ -5894,7 +5893,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 				host.Inventory.StorageRole = contract.NoRetainedData
 			}
 			host.BuildStaging = w.checkin().BuildStaging
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
+			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
 			if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
 				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
 			}
@@ -5907,7 +5906,7 @@ func TestRegisteredBuilderYieldsWithoutLiveDemand(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
-			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
+			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5989,7 +5988,7 @@ variants:
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
 
 			m.Environments = w.checkin().Environments
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
+			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
 			if prep.ctx.Err() == nil || len(p.Builds[m.ID]) != 1 || len(p.Builds[m.ID][0].Jobs) != 1 {
 				t.Fatalf("unexpected outcome %+v", p)
 			}

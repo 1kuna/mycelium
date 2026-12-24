@@ -112,7 +112,7 @@ func TestSubmitterPortabilityAndProjectHealth(t *testing.T) {
 	}
 	check := func(report contract.HealthReport, active bool) {
 		t.Helper()
-		if report.Project != "alpha" || report.Webhooks != nil || len(report.Machines) != 2 {
+		if report.Project != "alpha" || report.Webhooks != nil || len(report.Machines) != 3 { // also the spare cores beside the busy GPU
 			t.Fatalf("unexpected scoped report %+v", report)
 		}
 		for _, row := range report.Machines {
