@@ -387,7 +387,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		if err == nil {
 			var jobs []ran
 			if jobs, err = runs(ctx, c, j); err == nil {
-				note, err = bringBack(ctx, c, id, jobs, "")
+				note, err = bringBack(ctx, c, id, jobs, "", false)
 			}
 		}
 		if err != nil {

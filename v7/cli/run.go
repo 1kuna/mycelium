@@ -634,7 +634,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
 		return err
 	}
-	note, err := bringBack(ctx, c, id, jobs, out)
+	note, err := bringBack(ctx, c, id, jobs, out, true)
 	if ctx.Err() != nil {
 		return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
 	}
@@ -685,7 +685,7 @@ func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Jo
 		}
 	}
 	if len(failed) > 0 || j.State != contract.StateSucceeded {
-		return fail(max(code, 1), "%s %s: %d of %d trials failed: %s", j.ID, displayState(j.State), len(failed), len(j.Spec.FanOut.Pieces), shortList(failed))
+		return fail(max(code, 1), "%s %s: %d of %d trials failed: %s", j.ID, displayState(j.State), len(failed), len(jobs), shortList(failed))
 	}
 	_, err := fmt.Fprintf(s.err, "%s succeeded: %d trials\n", j.ID, len(jobs))
 	return err

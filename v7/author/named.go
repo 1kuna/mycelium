@@ -242,7 +242,7 @@ func size(bytes int64) string {
 }
 
 // Names that usually hold a secret. A caller who means to send one can say so.
-var likelySecret = regexp.MustCompile(`(?i)(^|/)(\.(ssh|aws|gnupg|kube|docker)/.+|application_default_credentials\.json|client_secrets?[^/]*\.json|credentials(\.[a-z]+)?|secrets?(\.(ya?ml|json|toml|txt|ini))?|([^/]*[._-])?token(\.(txt|json))?|\.pgpass|[^/]+\.env)$`)
+var likelySecret = regexp.MustCompile(`(?i)(^|/)(\.(ssh|aws|gnupg|kube|docker)/.+|application_default_credentials\.json|client_secrets?[^/]*\.json|credentials(\.[a-z]+)?|secrets?(\.(ya?ml|json|toml|txt|ini))?|([^/]*[._-])?(token|passwords?|passwd|api[_-]?keys?)(\.(txt|json|ya?ml|toml|csv))?|[^/]*kubeconfig(\.ya?ml)?|auth\.json|\.htpasswd|service[_-]?account[^/]*\.json|id_(rsa|dsa|ecdsa|ed25519)([_-][^/.]*)?|[^/]+\.(p12|pfx|jks|keystore|kdbx|ppk)|\.pgpass|[^/]+\.env)$`)
 
 type secretError struct {
 	names []string
@@ -660,8 +660,15 @@ func (n *named) mentions() error {
 				}
 			}
 		}
+		var words []string
 		for _, m := range quotedText.FindAllStringSubmatch(string(text), -1) {
-			word := cmp.Or(m[1], m[2])
+			words = append(words, cmp.Or(m[1], m[2]))
+		}
+		if tool := path.Base(scriptTool([]byte(fileHead(abs)))); slices.Contains([]string{"sh", "bash", "zsh", "dash"}, tool) || strings.HasSuffix(script, "sh") && tool == "." {
+			words = append(words, shellWord.FindAllString(string(text), -1)...) // these need no quotes
+		}
+		slices.Sort(words)
+		for _, word := range slices.Compact(words) {
 			if strings.ContainsAny(word, " \t{}%*?<>|:$") || strings.Trim(word, "./") == "" {
 				continue
 			}

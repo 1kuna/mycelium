@@ -528,6 +528,7 @@ func freezeExtension(x extension, archive string) (*contract.Extension, error) {
 // receipt is .mycelium/receipts/DIGEST/receipt.json, the r6.77 form: a
 // repeat finds it by (project, key) and resumes without refreezing.
 type receipt struct {
+	dir               string            // where it is kept
 	asked             time.Time         // when this checkout last sent the command
 	PathDiagnostic    json.RawMessage   `json:"path_diagnostic,omitempty"`
 	ImportFailure     json.RawMessage   `json:"input_import_failure,omitempty"`

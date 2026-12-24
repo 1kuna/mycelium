@@ -40,8 +40,9 @@ func runs(ctx context.Context, c *client.Client, j contract.Job) ([]ran, error) 
 
 // bringBack fetches the files a command wrote, from failed runs too. They
 // land where the command wrote them, or under out. It returns what to tell
-// the caller, and nothing for a job that doesn't return files.
-func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out string) (string, error) {
+// the caller, and nothing for a job that doesn't return files. again puts back
+// files that an earlier call already did.
+func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out string, again bool) (string, error) {
 	tmp, err := os.MkdirTemp("", "myce-files-")
 	if err != nil {
 		return "", err
@@ -70,7 +71,7 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 	}
 	var l author.Landed
 	if out == "" {
-		if l, err = author.Land(ctx, id, archives); err != nil {
+		if l, err = author.Land(ctx, id, archives, again); err != nil {
 			return "", err
 		}
 	} else {
@@ -98,6 +99,12 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 			why = "trials wrote different files under one name, or the copies here have edits of their own or come from a later run"
 		}
 		parts = append(parts, fmt.Sprintf("Kept %s under %s, because %s", shortList(l.Aside), l.Dir, why))
+	}
+	if len(l.Locked) > 0 {
+		parts = append(parts, fmt.Sprintf("Kept %s under %s, because the file or folder here isn't writable", shortList(l.Locked), l.Dir))
+	}
+	if len(l.Earlier) > 0 {
+		parts = append(parts, fmt.Sprintf("%s came back before, so nothing was changed now. For another copy, add --out DIR", shortList(l.Earlier)))
 	}
 	if len(l.Left) > 0 {
 		parts = append(parts, fmt.Sprintf("Stayed on the worker because Git ignores them: %s. To get them, run again with --output %s", shortList(l.Left), strings.TrimSuffix(l.Left[0], "/")))

@@ -4,6 +4,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
 )
 
 func TestOutcomeText(t *testing.T) {
@@ -48,5 +52,24 @@ func TestMissingTools(t *testing.T) {
 	log := "sh: git: command not found\nFileNotFoundError: [Errno 2] No such file or directory: 'sh'\nexec: \"no-such-tool\": executable file not found in $PATH\nprobe_tool_missing:git\n"
 	if got := missingTools(log); !slices.Equal(got, []string{"git", "sh"}) {
 		t.Fatalf("missing %v", got)
+	}
+}
+
+// The queue's reply leaves out what the job was sent, and hears of a short
+// trial's start only with its result.
+func TestTrialOutcomes(t *testing.T) {
+	api, url := newFake(t)
+	c, err := client.New(client.Config{Queue: url, Token: "secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := func(seconds int) *time.Time { t := time.Unix(int64(1000+seconds), 0); return &t }
+	code := 3
+	trial := contract.Job{ID: "trial-1", State: contract.StateFailed, ExitCode: &code, AssignedAt: at(0), WorkerStartedAt: at(1), StartedAt: at(5), FinishedAt: at(5)}
+	api.jobs[trial.ID] = &trial
+	var out strings.Builder
+	err = trialOutcomes(t.Context(), stdio{out: &out, err: &out}, c, contract.Job{ID: "job-1", State: contract.StateFailed}, []ran{{"a", trial}})
+	if exitCode(err) != 3 || !strings.Contains(err.Error(), "1 of 1 trials failed: a") || !strings.Contains(out.String(), "with exit code 3 in 4s") {
+		t.Fatalf("%v\n%s", err, &out)
 	}
 }

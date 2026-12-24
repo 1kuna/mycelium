@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -105,7 +106,7 @@ func TestSnapshotWorktree(t *testing.T) {
 		}
 		os.Remove(filepath.Join(dir, name))
 	}
-	if got := Unsent(ctx, dir, []string{"ignored.log", "edit.py", "missing.log", ".env", "ignored.log"}); !slices.Equal(got, []string{"ignored.log"}) {
+	if got := Unsent(ctx, dir, "", []string{"ignored.log", "edit.py", "missing.log", ".env", "ignored.log"}); !slices.Equal(got, []string{"ignored.log"}) {
 		t.Fatalf("unsent: %v", got)
 	}
 }
@@ -205,7 +206,7 @@ func TestNameFiles(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"data/c.npz": "3", "local-only/try.py": "import lib\nopen('out/log')\nopen('data/c.npz')\n", "local-only/broken.py": "from helper import x\n",
 		"local-only/helper.py": "x = 1\n", "data/a.npz": "1", "data/b.npz": "2", ".env.local": "A=1"})
 	writeFiles(t, other, map[string]string{"scene.json": "{}", "set/one.txt": "1", "set/deep/two.txt": "2", "tool.sh": "#!/usr/bin/env bash\n", "lib.py": "3", "runs/other.json": "1",
-		"home/.ssh/config": "1", "home/api_token.txt": "1", "home/prod.env": "1"})
+		"home/.ssh/config": "1", "home/api_token.txt": "1", "home/prod.env": "1", "home/openai_api_key.txt": "1", "home/id_rsa_work": "1", "home/id_rsa_work.pub": "1"})
 	other, err := filepath.EvalSymlinks(other)
 	if err != nil {
 		t.Fatal(err)
@@ -237,6 +238,10 @@ func TestNameFiles(t *testing.T) {
 	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/c.npz") {
 		t.Fatalf("notes %q", n.notes)
 	}
+	writeFiles(t, dir, map[string]string{"local-only/w.sh": "echo hi > out/log\n"})
+	if n, _, err = name(false, nil, nil, "sh", "local-only/w.sh"); err != nil || !slices.Contains(n.places(nil), "out") {
+		t.Fatalf("unquoted path in a shell script: %v", err)
+	}
 	if _, command, err = name(false, nil, nil, other+"/tool.sh", "x"); err != nil || !slices.Equal(command, []string{"bash", "tool.sh", "x"}) {
 		t.Fatalf("outside program %q %v", command, err)
 	}
@@ -259,6 +264,8 @@ func TestNameFiles(t *testing.T) {
 		{bare: []string{other + "/lib.py"}, command: []string{"true"}, want: "--input NAME="},
 		{bare: []string{other + "/home"}, command: []string{"true"}, want: "add --input home/.ssh/config="},
 		{command: []string{"cat", other + "/home/prod.env"}, want: "--input prod.env="},
+		{command: []string{"cat", other + "/home/openai_api_key.txt"}, want: "credentials stay"},
+		{command: []string{"cat", other + "/home/id_rsa_work"}, want: "credentials stay"},
 		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
 		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},
 	} {
@@ -352,7 +359,7 @@ func TestReturnFiles(t *testing.T) {
 		t.Fatal("receipt")
 	}
 	for range 2 { // a second wait changes nothing
-		l, err := Land(ctx, "job-1", map[string]string{"a": one, "b": two})
+		l, err := Land(ctx, "job-1", map[string]string{"a": one, "b": two}, true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -382,7 +389,7 @@ func TestLandAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent.Homes = map[string]string{"outside-x": other}
-	work := t.TempDir()
+	work, again := t.TempDir(), true
 	run := func(id, text string) Landed {
 		t.Helper()
 		receipts := filepath.Join(".mycelium", "receipts", id)
@@ -397,7 +404,7 @@ func TestLandAgain(t *testing.T) {
 		if out, err := exec.Command("tar", "-C", work, "-cf", archive, leftFile, "out", "outside-x").CombinedOutput(); err != nil {
 			t.Fatalf("%v %s", err, out)
 		}
-		l, err := Land(ctx, id, map[string]string{"": archive})
+		l, err := Land(ctx, id, map[string]string{"": archive}, again)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,5 +425,32 @@ func TestLandAgain(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"out/a.txt": "mine"})
 	if l := run("three", "better"); read() != "mine better" || !slices.Equal(l.Aside, []string{"out/a.txt"}) {
 		t.Fatalf("edit: %q %+v", read(), l)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	// A returned file keeps the mode of the one it replaces, and one that is
+	// write-protected stays as it is.
+	r := filepath.Join(other, "r.json")
+	if err := errors.Join(os.Chmod(r, 0700), os.Remove("out/a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	run("four", "best")
+	if info, err := os.Stat(r); err != nil || info.Mode().Perm() != 0700 || read() != "best best" {
+		t.Fatalf("mode: %v %v %q", info, err, read())
+	}
+	if err := errors.Join(os.Chmod(r, 0400), os.Chmod("out/a.txt", 0400)); err != nil {
+		t.Fatal(err)
+	}
+	if l := run("five", "next"); read() != "best best" || !slices.Equal(l.Locked, []string{"out/a.txt", "outside-x/r.json"}) {
+		t.Fatalf("write-protected: %q %+v", read(), l)
+	}
+	// Waiting again for a finished job doesn't redo what it put back.
+	if err := errors.Join(os.Chmod(r, 0600), os.WriteFile(r, []byte("better"), 0600), os.Chmod("out/a.txt", 0600), os.Remove("out/a.txt")); err != nil {
+		t.Fatal(err)
+	}
+	again = false
+	if l := run("four", "best"); read() != " better" || len(l.Earlier) != 2 || len(l.Files)+len(l.Aside) != 0 {
+		t.Fatalf("second wait: %q %+v", read(), l)
 	}
 }

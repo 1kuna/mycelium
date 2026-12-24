@@ -39,11 +39,12 @@ new `--key`.
   after a failure too. That includes ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
   back. A path outside the project works too, such as `--out /tmp/r.json`. A
-  rerun replaces the result of an earlier run. Your own edits stay: if you
-  edited a file after sending it, or two trials wrote different content under
-  one name, the returned copy goes to `.mycelium/results/JOB_ID` instead.
+  rerun replaces the result of an earlier run. A replaced file keeps its
+  permissions. Your own edits stay: if you edited a file after sending it, it
+  is write-protected, or two trials wrote different content under one name, the
+  returned copy goes to `.mycelium/results/JOB_ID` instead.
   Files the command deletes and links it creates aren't changed here. Use `--out DIR` to collect everything in one folder. After
-  `--detach`, `myce wait JOB_ID` puts the files in place.
+  `--detach`, `myce wait JOB_ID` puts the files in place, once.
 - **Trials.** Each value after `:::` is one run. `{}` marks where it goes,
   otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
   several arguments. The runs share one upload, can use several machines at

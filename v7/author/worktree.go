@@ -173,6 +173,7 @@ func jobReceipt(id string) *receipt {
 			if info, err := os.Stat(name); err == nil {
 				r.asked = info.ModTime()
 			}
+			r.dir = filepath.Dir(name)
 			return &r
 		}
 	}
@@ -193,14 +194,18 @@ func privateKey(name string) bool {
 
 // Unsent lists files a failed command named that exist in this checkout but
 // weren't part of the job, such as an ignored test fixture.
-func Unsent(ctx context.Context, root string, names []string) []string {
+func Unsent(ctx context.Context, root, id string, names []string) []string {
 	var found []string
+	r := jobReceipt(id)
 	for _, name := range names {
 		if !inputName(name) || credentialFile(name) || slices.Contains(found, name) {
 			continue
 		}
 		if info, err := os.Lstat(filepath.Join(root, name)); err != nil || !info.Mode().IsRegular() {
 			continue
+		}
+		if r != nil && r.Spec.Files[name].SHA256 != "" {
+			continue // it was sent
 		}
 		if git(ctx, root, "check-ignore", "-q", "--", name).Run() == nil {
 			found = append(found, name)

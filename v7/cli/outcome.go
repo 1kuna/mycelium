@@ -116,8 +116,13 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	if j.ExitCode != nil && *j.ExitCode != 0 {
 		head += fmt.Sprintf(" with exit code %d", *j.ExitCode)
 	}
-	if j.StartedAt != nil && j.FinishedAt != nil {
-		head += " in " + j.FinishedAt.Sub(*j.StartedAt).Round(time.Second).String()
+	if started := j.StartedAt; started != nil && j.FinishedAt != nil {
+		// The queue hears of a short command's start late, sometimes only with
+		// its result. The worker noted when it really began.
+		if at := j.WorkerStartedAt; at != nil && at.Before(*started) && j.AssignedAt != nil && at.After(*j.AssignedAt) {
+			started = at
+		}
+		head += " in " + j.FinishedAt.Sub(*started).Round(time.Second).String()
 	}
 	if j.Machine != "" {
 		head += " on " + j.Machine
@@ -136,7 +141,11 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit
 	}
 	parts := []string{detail}
 	if root, err := os.Getwd(); err == nil {
-		for _, name := range author.Unsent(ctx, root, fileName.FindAllString(log, -1)) {
+		id := j.ID
+		if j.Batch != nil {
+			id = j.Batch.Parent
+		}
+		for _, name := range author.Unsent(ctx, root, id, fileName.FindAllString(log, -1)) {
 			parts = append(parts, fmt.Sprintf("%s is here but Git ignores it, so it wasn't sent. If the command needs it, add --input %s", name, name))
 		}
 	}
