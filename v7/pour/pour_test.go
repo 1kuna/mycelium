@@ -2329,6 +2329,19 @@ func TestACutOffJobSharesTheCores(t *testing.T) {
 		if got := len(pl.Starts) == 1 && pl.Starts[0].Job == "lost"; got != cut || !cut && len(pl.Starts) > 0 || len(pl.Stops) > 0 {
 			t.Fatalf("beside %s work: starts %+v, stops %+v, reason %+v", class, pl.Starts, pl.Stops, pl.Reasons["lost"])
 		}
+		for i := range s.Machines[0].Running { // work that outranks it has come since
+			s.Machines[0].Running[i].Class = "production"
+		}
+		for i := range s.Jobs {
+			if s.Jobs[i].Running != nil {
+				s.Jobs[i].Class = "production"
+			}
+		}
+		for _, st := range pl.Starts {
+			if lacks, _ := New().(contract.Deliverer).Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs).Check(st); lacks != "" {
+				t.Fatalf("beside %s work: planned, then refused at handover: %s", class, lacks)
+			}
+		}
 	}
 }
 

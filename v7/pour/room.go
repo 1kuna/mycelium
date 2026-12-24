@@ -694,7 +694,7 @@ func (m *machine) gains(r *route, g gone) bool {
 				left -= h.cores
 			}
 		}
-		return left+1e-9 >= max(min(want, 1), min(float64(r.v.MinCPUCores), m.cores))
+		return m.agreed || left+1e-9 >= max(min(want, 1), min(float64(r.v.MinCPUCores), m.cores))
 	}
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
