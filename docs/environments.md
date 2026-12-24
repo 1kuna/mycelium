@@ -45,7 +45,8 @@ bubblewrap on eligible Linux workers.
 
 `myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 Without an environment, the command uses the worker's installed tools; list
-them in `needs.tools`.
+them in `needs.tools`. Mycelium supplies
+`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them.
 
 ## Reuse prebuilt Python wheels
 

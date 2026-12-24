@@ -76,6 +76,9 @@ func LockEntry(ctx context.Context, adapterPath, entry string, o contract.Overri
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
+	if err := p.supplyTools(ctx, root); err != nil {
+		return contract.Submission{}, nil, refusal(64, err.Error())
+	}
 	return lockSelected(ctx, root, p, o, nil)
 }
 
@@ -85,6 +88,9 @@ func PreviewEntry(ctx context.Context, adapterPath, entry string, o contract.Ove
 	p, root, err := readEntry(adapterPath, entry, o.Platform)
 	if err != nil {
 		return contract.Submission{}, err
+	}
+	if err := p.supplyTools(ctx, root); err != nil {
+		return contract.Submission{}, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, o)
 }
