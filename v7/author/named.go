@@ -280,10 +280,11 @@ func (n *named) add(dest, abs string, meant bool) error {
 		return nil
 	}
 	for _, name := range []string{dest, abs, real} {
-		if !meant && likelySecret.MatchString(filepath.ToSlash(name)) && !credentialFile(filepath.ToSlash(name)) {
+		name = filepath.ToSlash(name)
+		if !meant && likelySecret.MatchString(name) && !credentialFile(name) {
 			return &secretError{[]string{n.show(abs)}, dest}
 		}
-		if credentialFile(filepath.ToSlash(name)) {
+		if holdsCredential(name, real) {
 			return fmt.Errorf("nothing was sent: %s looks like a credential, and those stay on this machine", n.show(abs))
 		}
 	}
@@ -664,7 +665,7 @@ func (n *named) mentions() error {
 		for _, m := range quotedText.FindAllStringSubmatch(string(text), -1) {
 			words = append(words, cmp.Or(m[1], m[2]))
 		}
-		if tool := path.Base(scriptTool([]byte(fileHead(abs)))); slices.Contains([]string{"sh", "bash", "zsh", "dash"}, tool) || strings.HasSuffix(script, "sh") && tool == "." {
+		if shellScript(script, string(text)) {
 			words = append(words, shellWord.FindAllString(string(text), -1)...) // these need no quotes
 		}
 		slices.Sort(words)

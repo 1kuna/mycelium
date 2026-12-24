@@ -33,8 +33,9 @@ type stepRunner struct {
 }
 
 type scriptedProc struct {
-	done chan contract.Exit
-	once sync.Once
+	done  chan contract.Exit
+	once  sync.Once
+	stuck bool // a kill doesn't end it yet: the test does
 }
 
 func (p *scriptedProc) end(exit contract.Exit) {
@@ -47,7 +48,9 @@ func (p *scriptedProc) Done() <-chan contract.Exit {
 }
 func (p *scriptedProc) Terminate() error { return nil }
 func (p *scriptedProc) Kill() error {
-	p.end(contract.Exit{Code: 137, Signaled: true})
+	if !p.stuck {
+		p.end(contract.Exit{Code: 137, Signaled: true})
+	}
 	return nil
 }
 func (p *scriptedProc) Freeze() error                  { return nil }

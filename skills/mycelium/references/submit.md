@@ -50,11 +50,12 @@ new `--key`.
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
-  script you run, supplies its tools. Without one, Mycelium finds the tools your
-  source calls by name, such as ffmpeg, Node, Go or uv, and supplies the
-  versions this machine uses. `uv.lock` projects run through `uv run` with
-  their development groups. If a tool is missing, list it in `pixi.toml` and
-  run `pixi lock`.
+  script you run, supplies its tools. Without one, Mycelium supplies the tools
+  the command names, itself or in the shell scripts it runs, such as ffmpeg,
+  Node, Go or uv, at the versions this machine uses. It doesn't search the rest
+  of the source, so a tool that only a test starts must be declared. A failed
+  run names a missing tool and prints the command that declares it. `uv.lock`
+  projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
@@ -112,7 +113,9 @@ new `--key`.
   `--input DEST=PATH` a separate file destination, even on case-insensitive
   workers. Top-level `.myce-` names are reserved. Keep credentials
   outside that archive, lock data and argv. Use Git `export-ignore` to omit
-  private files. Myce refuses common credential files and arguments.
+  private files. Myce refuses common credential files and arguments, and a
+  settings file such as `.npmrc` when it holds a password or token. The refusal
+  names the file.
   It detects locks in the project root. Python commands,
   including `pytest` and `torchrun`, use `uv.lock` or `pixi.lock`, then
   `pylock.toml`, then `requirements.txt`. Node commands, including `npm` and

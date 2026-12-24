@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"mycelium/v7/runtime"
@@ -154,4 +155,18 @@ func sharedBinaryPS(l Layout, supervisor bool, args []string) []byte {
 		out += "102 " + l.Binary() + "\n"
 	}
 	return []byte(out)
+}
+
+func TestUncoveredLimits(t *testing.T) {
+	const unset = "MemoryMax=infinity\nTasksMax=4000\n"
+	for _, tc := range []struct{ name, worker, jobs, want string }{
+		{"both units covered by service.d", "MemoryMax=8\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have their own", "MemoryMax=1\nTasksMax=4000\n", "MemoryMax=8\nTasksMax=4000\n", ""},
+		{"jobs have something else", "MemoryMax=1\nTasksMax=4000\n", unset + "Nice=1\n", "MemoryMax"},
+		{"one of two devices", unset + "IOReadBandwidthMax=/dev/a 10\nIOReadBandwidthMax=/dev/b infinity\n", unset, "IOReadBandwidthMax"},
+	} {
+		if got := strings.Join(uncoveredLimits(tc.worker+"\n"+tc.jobs+"\n"+unset), ","); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
+	}
 }
