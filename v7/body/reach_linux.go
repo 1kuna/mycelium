@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -41,6 +42,10 @@ func (v *View) Reach(why string) {
 }
 
 // --- files ---
+
+// freezers matches what CRIU itself makes for a moment while it freezes or wakes
+// a job. Each name is in its source.
+var freezers = regexp.MustCompile(`/link_remap\.[^/]*$|^/run/criu\.kdat(\.tmp)?$|^/(tmp/)?(\.criu\.(move_mount_set_group|mntns|cgmounts|cgyard)|cr-tmpfs|crtools-put-root)\.[^/]{6}$`)
 
 // outside is the first change in up, the job's own layer, that isn't below one
 // of the folders in own. Folders on the way there are copied whenever something
@@ -74,7 +79,10 @@ func (v *View) outside(up string, own []string) (string, error) {
 				return nil
 			}
 		}
-		if strings.HasPrefix(e.Name(), "link_remap.") || q == "/run/criu.kdat" || q == "/run/criu.kdat.tmp" { // the freezer's
+		if freezers.MatchString(q) {
+			if e.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		at = q

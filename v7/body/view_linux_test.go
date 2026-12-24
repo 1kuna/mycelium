@@ -149,7 +149,9 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		"echo x >/tmp/mine; mkdir /tmp/d; rm -r /tmp/mine /tmp/d":                "",
 		"[ -e " + home + "/none ] || [ -e /dev/none ] || exit 0":                 "",
 		"mkdir " + home + "/__pycache__; echo x >" + home + "/__pycache__/a.pyc": "",
+		"mkdir /tmp/.criu.move_mount_set_group.055nAt; sleep 1":                  "", // the freezer's
 		"echo x >/tmp/left":                                           "/tmp/left",
+		"echo x >/tmp/.criu.left":                                     "/tmp/.criu.left",
 		"mkdir " + home + "/new":                                      home + "/new",
 		"echo y >>" + home + "/there":                                 home + "/there",
 		"rm " + home + "/there":                                       home + "/there",
