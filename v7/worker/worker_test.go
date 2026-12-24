@@ -1328,6 +1328,13 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 			t.Fatalf("owner here %v: stopped %d", here, stopped)
 		}
 	}
+	looks := func() int { p.mu.Lock(); defer p.mu.Unlock(); return p.changes }
+	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = true })
+	before := looks()
+	h.cycle()
+	h.until(func() bool { _, _, _, background := p.state(); return background }, false)
+	h.cycle() // a process that was just starting may have been missed
+	h.until(func() bool { return looks() >= before+2 }, false)
 }
 
 // A production render beside ten busy jobs took twice as long as alone. On a
