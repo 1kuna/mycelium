@@ -33,6 +33,7 @@ mine==1.0+local
 	}
 	for lock, why := range map[string]string{
 		"torch==2.11.0\nmamba-ssm==2.2.0\n": "compiled NVIDIA kernels",
+		"torch==2.11.0\nmlx==0.30.0\n":      "Apple's own",
 		"numpy==2.0.0\n":                    "does not pin PyTorch",
 	} {
 		if _, err := translatedPins(lock); err == nil || !strings.Contains(err.Error(), why) {
@@ -252,7 +253,8 @@ func TestGPUForms(t *testing.T) {
 		"Intel":                {contract.Spec{Needs: on("xpu"), Environment: env(torch)}, []string{"linux//cuda/1/gpu-from-xpu", "darwin/arm64/metal/1/gpu-from-xpu"}},
 		"NVIDIA":               {contract.Spec{Needs: on("cuda"), Environment: env("torch==2.11.0\n")}, []string{"linux/amd64/xpu/1/gpu-from-cuda", "darwin/arm64/metal/1/gpu-from-cuda"}},
 		"already covered":      {contract.Spec{Needs: on("xpu", "cuda"), Environment: env(torch)}, []string{"darwin/arm64/metal/1/gpu-from-xpu"}},
-		"written for Apple":    {contract.Spec{Needs: on("metal"), Environment: env("torch==2.11.0\n")}, nil},
+		"written for Apple":    {contract.Spec{Needs: on("metal"), Environment: env("torch==2.11.0\n")}, []string{"linux//cuda/1/gpu-from-metal", "linux/amd64/xpu/1/gpu-from-metal"}},
+		"Apple and Intel":      {contract.Spec{Needs: on("metal", "xpu"), Environment: env(torch)}, []string{"linux//cuda/1/gpu-from-xpu"}},
 		"no PyTorch":           {contract.Spec{Needs: on("xpu"), Environment: env("numpy==2.0.0\n")}, nil},
 		"one exact card":       {contract.Spec{Needs: pinned, Environment: env(torch)}, nil},
 		"no locked packages":   {contract.Spec{Needs: on("cuda")}, nil},
