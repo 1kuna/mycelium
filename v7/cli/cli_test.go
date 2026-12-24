@@ -2112,7 +2112,7 @@ func TestPortableLockSelection(t *testing.T) {
 				strings.Join(report.Discovery.Observed.UnusedLocks, " ") != tc.unused {
 				t.Fatalf("lock %q, tools %v, unused %v", got.Environment.LockFile, got.Needs.Tools, report.Discovery.Observed.UnusedLocks)
 			}
-			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--portable", "--detach"}, args...)...)
+			_, diagnostic, code = runCLI(t, url, "", append([]string{"run", "--detach"}, args...)...)
 			if code != 0 || strings.Contains(diagnostic, "does not install") != (tc.unused != "") {
 				t.Fatalf("submission: %d %s", code, diagnostic)
 			}

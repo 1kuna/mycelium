@@ -263,7 +263,8 @@ func run(ctx context.Context, s stdio, args []string) error {
 		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
 			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
-			Return: !*resumable && !*qualify && len(references) == 0}
+			// Programs that ask for --portable declare the outputs they want.
+			Return: !isSet(f, "portable") && !*resumable && !*qualify && len(references) == 0}
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
