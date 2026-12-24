@@ -271,7 +271,8 @@ built whole. What package `plan` must do:
    setup (measured build, check and staging), memory expected peaks (exact
    recipe -> sibling command+environment -> declared -> RAM family median ->
    single-pool reach; see [v7 scheduling model](scheduling-model.md)),
-   measured cores, measured save time. Fallbacks for a missing key: same work
+   measured cores once the run has begun to use them, how late work begins to
+   use them, measured save time. Fallbacks for a missing key: same work
    and variant on the same platform, then (RAM memory only) the family median,
    then unknown. A job's own attempts outrank its kind's. No benchmark, probe or
    forecast feeds it (MY-49).

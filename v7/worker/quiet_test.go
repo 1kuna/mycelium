@@ -3,6 +3,8 @@ package worker
 import (
 	"testing"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // A hung gate kept polling at a trickle of CPU for an hour (#1504). Real
@@ -64,16 +66,20 @@ func TestPaceTellsALateStart(t *testing.T) {
 		"reads now and again": {func(s int) float64 { return map[bool]float64{true: 0, false: 1}[s%20 < 10] }, 10 * time.Second},
 	} {
 		var p pace
-		cpu := 0.0
+		started, r := time.Now(), contract.AttemptReading{}
 		for s := range 1800 {
-			cpu += c.cores(s)
-			p.observe(time.Duration(s+1)*time.Second, cpu)
+			r.CPUSeconds += c.cores(s)
+			if s >= 1000 && s < 1600 { // other work has the processors for ten minutes
+				r.Waited += time.Second
+				r.CPUSeconds -= c.cores(s)
+			}
+			p.observe(started, started.Add(time.Duration(s+1)*time.Second), r)
 		}
-		if got := p.late(30*time.Minute, cpu); (got - c.want).Abs() > 2*time.Second {
+		if got := p.late(); (got - c.want).Abs() > 2*time.Second {
 			t.Errorf("%s: %v late, want %v", name, got, c.want)
 		}
-		if len(p) > 200 {
-			t.Errorf("%s: keeps %d readings", name, len(p))
+		if len(p.low) > 200 {
+			t.Errorf("%s: keeps %d readings", name, len(p.low))
 		}
 	}
 }

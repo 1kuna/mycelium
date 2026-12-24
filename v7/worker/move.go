@@ -383,38 +383,51 @@ func (a *attempt) observeCores(at time.Time, cpu float64) {
 	a.cpuAt, a.cpu = at, cpu
 }
 
-// pace keeps the moments at which a command was furthest behind: those that
-// lie under every straight line between two others. It stays small, and only
-// one of them can be the furthest behind whatever average the command ends at.
-type pace []paceAt
+// pace follows how much processor time a command has used over the time it
+// could run. It keeps the moments at which it was furthest behind: those that
+// lie under every straight line between two others. They stay few, and one of
+// them is the furthest behind whatever average the command ends at.
+type pace struct {
+	at     time.Time
+	waited time.Duration
+	ran    float64
+	low    []paceAt
+}
 
 type paceAt struct{ ran, cpu float64 }
 
-func (p *pace) observe(ran time.Duration, cpu float64) {
-	n := paceAt{ran.Seconds(), cpu}
-	s := *p
-	if len(s) > 0 && n.ran <= s[len(s)-1].ran || n.ran <= 0 {
+func (p *pace) observe(started, at time.Time, r contract.AttemptReading) {
+	if p.at.IsZero() {
+		p.at = started
+	}
+	took := at.Sub(p.at) - max(0, r.Waited-p.waited)
+	p.at, p.waited = at, r.Waited
+	if took <= 0 || r.Frozen { // it stood still, but not by itself
 		return
 	}
-	for len(s) > 0 {
+	p.ran += took.Seconds()
+	n := paceAt{p.ran, r.CPUSeconds}
+	for len(p.low) > 0 {
 		var a paceAt // the start
-		if len(s) > 1 {
-			a = s[len(s)-2]
+		if len(p.low) > 1 {
+			a = p.low[len(p.low)-2]
 		}
-		if b := s[len(s)-1]; (b.cpu-a.cpu)*(n.ran-a.ran) < (n.cpu-a.cpu)*(b.ran-a.ran) {
+		if b := p.low[len(p.low)-1]; (b.cpu-a.cpu)*(n.ran-a.ran) < (n.cpu-a.cpu)*(b.ran-a.ran) {
 			break
 		}
-		s = s[:len(s)-1]
+		p.low = p.low[:len(p.low)-1]
 	}
-	*p = append(s, n)
+	p.low = append(p.low, n)
 }
 
 // late is the furthest the command was behind the average it ended at.
-func (p pace) late(run time.Duration, cpu float64) time.Duration {
+func (p *pace) late() time.Duration {
 	most := 0.0
-	if cpu > 0 {
-		for _, x := range p {
-			most = max(most, x.ran-x.cpu*run.Seconds()/cpu)
+	if len(p.low) > 0 {
+		if end := p.low[len(p.low)-1]; end.cpu > 0 {
+			for _, x := range p.low {
+				most = max(most, x.ran-x.cpu*end.ran/end.cpu)
+			}
 		}
 	}
 	return time.Duration(most * float64(time.Second))

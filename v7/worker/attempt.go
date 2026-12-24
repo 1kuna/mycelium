@@ -1604,7 +1604,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
-		res.Late = a.pace.late(res.Run, reading.CPUSeconds)
+		res.Late = a.pace.late()
 	}
 	res.Disk, res.Beside = reading.Disk, beside
 	if !exit.Signaled {

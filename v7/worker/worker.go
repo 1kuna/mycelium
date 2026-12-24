@@ -1735,7 +1735,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
 				a.observeCores(s.At, r.CPUSeconds)
-				a.pace.observe(s.At.Sub(a.rec.StartedAt), r.CPUSeconds)
+				a.pace.observe(a.rec.StartedAt, s.At, r)
 			}
 			a.reading = r
 			if incomplete {
