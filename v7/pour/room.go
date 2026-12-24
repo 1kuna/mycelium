@@ -349,7 +349,7 @@ func (p *pass) describe(m *machine, h *hold) {
 	if a.Stopping {
 		by := a.ReleaseBy
 		if by.IsZero() {
-			by = now.Add(p.grace(a, h.j) + m.v.Allowance)
+			by = now.Add(p.leaves(h) + m.v.Allowance)
 		}
 		h.leaves, h.stuck = !h.stuck && by.After(now), h.stuck || !by.After(now)
 		h.end = by

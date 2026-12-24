@@ -944,15 +944,16 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	if wa == nil || wa.Class == "production" && priorityStop(sp.Cause) {
 		return
 	}
-	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && saves(j, wa), Grace: sp.Grace,
-		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
+	stop := store.StopOrder{Cause: sp.Cause, Save: sp.Save && saves(j, wa), Grace: sp.Grace,
+		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory}
+	w.orderStop(wa, stop)
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
 	} else {
 		if sp.Replacement {
 			// Give a cooperative drain one more check-in after its
 			// release forecast before stopping more work for this job.
-			wa.Replacement = &store.ReplacementStop{For: sp.For, Until: w.now.Add(sp.Grace + 2*q.window(wa.Machine))}
+			wa.Replacement = &store.ReplacementStop{For: sp.For, Until: w.now.Add(q.leaves(wa, stop) + 2*q.window(wa.Machine))}
 		}
 		wa.MemoryAtStop = q.machines[wa.Machine].sample.MemoryAtStop(wa.Ref)
 		w.job(j.ID).State = contract.StateStopping

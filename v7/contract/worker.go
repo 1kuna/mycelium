@@ -298,6 +298,15 @@ type AttemptReport struct {
 // FirstSaveGrace is the existing allowance for a save with no measured duration.
 const FirstSaveGrace = 15 * time.Minute
 
+// FreezeTime is how long a program that holds so much RAM stands still to be
+// put away and brought back: freezing and thawing it, and packing its memory.
+// Both were measured between a Mac and a Linux machine and hardly depend on
+// either. A frozen program gets FirstSaveGrace before it is ended, so that a
+// slow disk costs no work, but after FreezeTime it is late.
+func FreezeTime(ram uint64) time.Duration {
+	return 4*time.Second + time.Duration(float64(ram)/(1<<30)*3*float64(time.Second))
+}
+
 // SaveProgress pairs the last published generation with work on its successor.
 type SaveProgress struct {
 	Generation int64  `json:"generation"`

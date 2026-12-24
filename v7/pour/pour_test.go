@@ -354,7 +354,14 @@ func (w *world) obey(pl contract.Plan) {
 		}
 		j.on.Stopping, j.on.StopFor, j.on.StopTo = true, x.For, x.To
 		j.leaves = w.now.Add(min(x.Grace, j.save))
-		j.on.ReleaseBy = w.now.Add(x.Grace + 5*time.Second)
+		takes := x.Grace
+		if j.on.CanMove == contract.MoveProgram {
+			takes = min(takes, contract.FreezeTime(j.ram))
+		}
+		j.on.ReleaseBy = w.now.Add(takes + 5*time.Second)
+		if x.Replacement {
+			w.jobs[x.For].v.ReplacementUntil = w.now.Add(takes + 10*time.Second)
+		}
 	}
 }
 
@@ -1408,6 +1415,51 @@ func TestDeliveryKeepsThePlansSize(t *testing.T) {
 	}
 	if lacks, _ := New().(contract.Deliverer).Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs).Check(pl.Starts[0]); lacks != "" {
 		t.Fatalf("the check-in refuses the grant: %s", lacks)
+	}
+}
+
+// A job waits for the freeze that makes room for it, and stops nothing else.
+// A freeze that hangs is late soon, although the worker gives it far longer,
+// and then the job has the next machine cleared, one at a time.
+func TestAFreezeIsWaitedForUntilItIsLate(t *testing.T) {
+	t.Parallel()
+	for _, run := range []time.Duration{time.Minute, 5 * time.Minute, 20 * time.Minute, time.Hour} {
+		for _, hang := range []int{0, 1, 2} {
+			w := newWorld(box("a", 8, 16, "linux"), box("b", 8, 16, "linux"), box("c", 8, 16, "linux"))
+			add := func(j *truth) {
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+				for _, m := range w.machines {
+					w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: j.run[0], Spread: j.run[0] / 20, Success: 1, Samples: 9, Cores: 8, SaveTime: contract.Unknown}
+				}
+				w.submit(j)
+			}
+			lows := []*truth{work("low0", 5*time.Hour, 8, 12, "linux"), work("low1", 5*time.Hour, 8, 12, "linux"), work("low2", 5*time.Hour, 8, 12, "linux")}
+			for _, low := range lows {
+				low.v.Priority, low.v.Preemptible, low.save = "low", true, 40*time.Second
+				add(low)
+			}
+			w.step(t, time.Hour)
+			for _, low := range lows {
+				low.on.Resumable, low.on.CanMove = true, contract.MoveProgram
+			}
+			prod := work("prod", run, 8, 12, "linux")
+			prod.v.Class = "production"
+			add(prod)
+			hung := 0
+			for prod.on == nil && w.now.Sub(prod.v.Queued) < 20*time.Minute {
+				w.step(t, 5*time.Second)
+				for _, low := range lows {
+					if low.on != nil && low.on.Stopping && low.save < time.Hour && hung < hang {
+						hung++
+						low.save, low.leaves = time.Hour, w.now.Add(time.Hour)
+					}
+				}
+			}
+			waited := w.now.Sub(prod.v.Queued)
+			if w.stops != 1+hang || prod.on == nil || waited > time.Duration(1+hang)*time.Minute {
+				t.Errorf("a run of %v with %d freezes hanging: %d stops, waited %v", run, hang, w.stops, waited)
+			}
+		}
 	}
 }
 

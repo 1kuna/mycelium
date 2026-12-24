@@ -684,11 +684,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			o.cost += l.cost
 			o.tier = min(o.tier, l.h.tier)
 			if l.h.a != nil {
-				leaves := p.grace(l.h.a, l.h.j)
-				if l.h.a.CanMove == contract.MoveProgram { // its grace is far more than it takes
-					leaves = freezing(l.h)
-				}
-				hold = max(hold, leaves+r.m.v.Allowance)
+				hold = max(hold, p.leaves(l.h)+r.m.v.Allowance)
 			}
 		}
 		o.finish = hold + r.finish(nil, removed)
@@ -850,11 +846,15 @@ func (p *pass) there(h *hold, to choice) time.Duration {
 	return leave + to.r.ready + time.Duration(min(left*longer*float64(to.finish-to.r.ready), float64(contract.Unknown)/4))
 }
 
-// freezing is how long a program stands still to be put away and brought back:
-// freezing and thawing it, and packing its memory. Both were measured between
-// a Mac and a Linux machine and hardly depend on either.
-func freezing(h *hold) time.Duration {
-	return 4*time.Second + time.Duration(float64(max(0, h.need["ram"]))/(1<<30)*3*float64(time.Second))
+func freezing(h *hold) time.Duration { return contract.FreezeTime(uint64(max(0, h.need["ram"]))) }
+
+// leaves is how soon h should be gone once it is told to stop. A program that
+// is frozen has far longer than that before it is ended.
+func (p *pass) leaves(h *hold) time.Duration {
+	if h.a.CanMove == contract.MoveProgram {
+		return freezing(h)
+	}
+	return p.grace(h.a, h.j)
 }
 
 // carrying is how long a frozen program is on its way: freezing it, and
@@ -945,7 +945,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 	if !ok {
 		return false
 	}
-	// Grace is the most a stop may take. It can be over any moment.
+	// That is the most the stop should take. It can be over any moment.
 	p.claim(&claim{j: j, r: r, devs: devs, at: at, due: p.now, soon: true})
 	j.aim = aim{r, devs, at}
 	p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &at, "")
@@ -964,9 +964,9 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	}
 	if to.r != nil {
 		s.To = to.r.m.v.ID
-		to.r.m.add(to.r, to.devs, p.now.Add(grace)) // nobody else takes its place there
+		to.r.m.add(to.r, to.devs, p.now.Add(p.leaves(h))) // nobody else takes its place there
 	}
-	h.leaves, h.end = true, p.now.Add(grace+p.byID[h.a.Machine].v.Allowance)
+	h.leaves, h.end = true, p.now.Add(p.leaves(h)+p.byID[h.a.Machine].v.Allowance)
 	p.out.Stops = append(p.out.Stops, s)
 }
 
