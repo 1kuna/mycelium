@@ -75,7 +75,11 @@ func TestBuildPublicationCopierExitsWhenWorkerDies(t *testing.T) {
 	if err := worker.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := unix.Poll([]unix.PollFd{{Fd: int32(child), Events: unix.POLLIN}}, 5000); err != nil || n != 1 {
+	n, err := unix.Poll([]unix.PollFd{{Fd: int32(child), Events: unix.POLLIN}}, 5000)
+	for err == unix.EINTR { // the worker's exit signals this process too
+		n, err = unix.Poll([]unix.PollFd{{Fd: int32(child), Events: unix.POLLIN}}, 5000)
+	}
+	if err != nil || n != 1 {
 		t.Fatalf("copier still holds the source after its worker died: poll = %d, %v", n, err)
 	}
 }
