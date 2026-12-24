@@ -712,8 +712,11 @@ func causeText(c *contract.Cause) string {
 	return strings.Trim(c.Operation+" "+c.Class+" "+c.Code, " ")
 }
 
-func (w *txn) dropSave(c *store.Checkpoint) {
-	w.drop = append(w.drop, append(refs(c.Files), c.Marker)...)
+// dropSave lets go of a save, but for what a newer one still needs.
+func (w *txn) dropSave(c *store.Checkpoint, newer ...contract.FileRef) {
+	w.drop = append(w.drop, slices.DeleteFunc(append(refs(c.Files), c.Marker), func(r contract.FileRef) bool {
+		return slices.Contains(newer, r)
+	})...)
 }
 
 // requeue returns a job to the queue. A piece of a paused fan-out returns

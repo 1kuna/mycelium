@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -28,48 +27,75 @@ type marker struct {
 	} `json:"myce_checkpoint"`
 }
 
-// savedProgram is the whole job saved in dir, "" without one.
-func savedProgram(dir string) (at string, generation int64, err error) {
+// savedProgram is the whole job saved in dir, as the files it is made of in
+// their order. There are none without a save.
+func savedProgram(dir string) (parts []string, generation int64, err error) {
+	files, generation, err := savedFiles(dir)
+	for i := range len(files) {
+		parts = append(parts, filepath.Join(dir, contract.ProgramPart(generation, i)))
+	}
+	return parts, generation, err
+}
+
+func savedFiles(dir string) (contract.FileManifest, int64, error) {
 	b, err := os.ReadFile(filepath.Join(dir, contract.CheckpointMarker))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", 0, nil
+		return nil, 0, nil
 	}
 	var m marker
 	if err == nil {
 		err = json.Unmarshal(b, &m)
 	}
 	if n := m.Myce.Generation; err != nil || !contract.ProgramCheckpoint(n, m.Myce.Files) {
-		return "", n, err
+		return nil, n, err
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s%d", contract.CheckpointGenerationDir, m.Myce.Generation), contract.CheckpointProgramFile), m.Myce.Generation, nil
+	return m.Myce.Files, m.Myce.Generation, nil
 }
 
-func keep(dir string, disk *os.File, about saved, free []span, asked time.Time) error {
-	_, n, err := savedProgram(dir)
+// keep makes disk the newest save. If only says what changed since the last
+// one, that is all it writes, and the parts of the last one stay part of it
+// for as long as they aren't larger than the whole would be.
+func keep(dir string, disk *os.File, about saved, free, only []span, asked time.Time) error {
+	old, n, err := savedFiles(dir)
 	if err != nil {
 		return err
 	}
-	rel := fmt.Sprintf("%s%d/%s", contract.CheckpointGenerationDir, n+1, contract.CheckpointProgramFile)
-	at := filepath.Join(dir, rel)
-	if err := os.MkdirAll(filepath.Dir(at), 0o700); err != nil {
+	files := contract.FileManifest{}
+	at := filepath.Join(dir, filepath.Dir(contract.ProgramPart(n+1, 0)))
+	if err := errors.Join(os.RemoveAll(at), os.MkdirAll(at, 0o700)); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(at, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	var more int64
+	for i := 1; i < len(old); i++ {
+		more += old[contract.ProgramPart(n, i)].SizeBytes
+	}
+	if only == nil || len(old) == 0 || more > old[contract.ProgramPart(n, 0)].SizeBytes {
+		old, only = nil, nil
+	}
+	for i := range len(old) {
+		was, is := contract.ProgramPart(n, i), contract.ProgramPart(n+1, i)
+		if err := os.Link(filepath.Join(dir, was), filepath.Join(dir, is)); err != nil {
+			return err
+		}
+		files[is] = old[was]
+	}
+	name := contract.ProgramPart(n+1, len(old))
+	f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if err := pack(disk, about, free, io.MultiWriter(f, h)); err != nil {
+	if err := pack(disk, about, free, only, io.MultiWriter(f, h)); err != nil {
 		return err
 	}
 	st, err := f.Stat()
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
+	files[name] = contract.FileRef{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: st.Size()}
 	m := marker{Protocol: contract.CheckpointProtocolFiles}
-	m.Myce.Generation, m.Myce.SaveSeconds = n+1, time.Since(asked).Seconds()
-	m.Myce.Files = contract.FileManifest{rel: {SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: st.Size()}}
+	m.Myce.Generation, m.Myce.SaveSeconds, m.Myce.Files = n+1, time.Since(asked).Seconds(), files
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err

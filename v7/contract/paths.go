@@ -163,9 +163,24 @@ func PortableCheckpoint(generation int64, files FileManifest) bool {
 }
 
 // ProgramCheckpoint reports a whole program frozen in the Linux guest. It resumes in the
-// same guest under any system, on processors of the same kind.
+// same guest under any system, on processors of the same kind. Its files are the
+// guest's disk and then what changed on it since, in order.
 func ProgramCheckpoint(generation int64, files FileManifest) bool {
-	return onlyFile(generation, files, CheckpointProgramFile)
+	for i := range len(files) {
+		if _, ok := files[ProgramPart(generation, i)]; !ok {
+			return false
+		}
+	}
+	return len(files) > 0
+}
+
+// ProgramPart is the name of file i of a whole program's save.
+func ProgramPart(generation int64, i int) string {
+	name := CheckpointGenerationDir + strconv.FormatInt(generation, 10) + "/" + CheckpointProgramFile
+	if i > 0 {
+		name += "." + strconv.Itoa(i)
+	}
+	return name
 }
 
 func onlyFile(generation int64, files FileManifest, name string) bool {

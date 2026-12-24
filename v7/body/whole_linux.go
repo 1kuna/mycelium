@@ -29,6 +29,9 @@ const (
 	firstPID = 20000        // the job's process numbers start here, clear of the guest's own
 	// Freeze is the signal that asks a whole job's world to put it away.
 	Freeze = syscall.SIGPWR
+	// Copy asks for a copy of it, which leaves it held still, and Go lets it go on.
+	Copy = syscall.SIGIO
+	Go   = syscall.SIGCONT
 )
 
 type world struct {
@@ -40,6 +43,8 @@ type world struct {
 	frozen bool
 	waits  map[int]chan syscall.WaitStatus
 	early  map[int]syscall.WaitStatus
+	writes *writes
+	images int // copies so far, each with only what the one before lacks
 }
 
 // whole looks after the job's main process: signals go to it, orphans are
@@ -47,12 +52,17 @@ type world struct {
 func whole(s *Child, spec []byte, group *os.File) {
 	w := &world{s: s, group: group, out: json.NewEncoder(os.NewFile(4, "v")), waits: map[int]chan syscall.WaitStatus{}, early: map[int]syscall.WaitStatus{}}
 	sig := make(chan os.Signal, 8)
-	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGPIPE, Freeze)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGPIPE, Freeze, Copy, Go)
 	if s.Freezer != "" {
 		for from, at := range map[string]string{s.Freezer: "/criu", s.Images: "/img"} {
 			must("freezer", os.MkdirAll(s.Root+kitDir+at, 0o700))
 			must("freezer", unix.Mount(from, s.Root+kitDir+at, "", unix.MS_BIND, ""))
 		}
+		must("freezer", os.MkdirAll(s.Root+kitDir+"/group", 0o700))
+		must("freezer", unix.Mount(s.Group, s.Root+kitDir+"/group", "", unix.MS_BIND, ""))
+		var err error
+		w.writes, err = track()
+		must("freezer", err)
 	}
 	must("root", pivot(s.Root))
 	go w.reap()
@@ -63,17 +73,32 @@ func whole(s *Child, spec []byte, group *os.File) {
 	}
 	w.say(Ending{Up: true})
 	for g := range sig {
-		if g != Freeze {
+		switch g {
+		case Go:
+			if w.s.Freezer != "" {
+				must("go on", hold(kitDir+"/group", false))
+			}
+		case Copy:
+			why := w.freeze("--leave-running")
+			w.say(Ending{NoCopy: why, Held: w.is(why)})
+		case Freeze:
+			why := w.freeze()
+			w.say(Ending{Stays: why, Frozen: w.is(why)})
+			if why == "" {
+				os.Exit(0)
+			}
+		default:
 			_ = syscall.Kill(-w.root, g.(syscall.Signal))
-			continue
 		}
-		if why := w.freeze(); why != "" {
-			w.say(Ending{Stays: why})
-			continue
-		}
-		w.say(Ending{Frozen: &Frozen{Root: w.root, Pipes: pipes()}})
-		os.Exit(0)
 	}
+}
+
+// is what the job was when it was put away or copied, if it was.
+func (w *world) is(why string) *Frozen {
+	if why != "" {
+		return nil
+	}
+	return &Frozen{Root: w.root, Pipes: pipes(), Image: w.images}
 }
 
 func (w *world) say(e Ending) {
@@ -170,7 +195,7 @@ func (w *world) ended(ws syscall.WaitStatus) {
 }
 
 // criu runs the freezer and returns "" or what it had to say.
-func (w *world) criu(action string, files []*os.File, more ...string) string {
+func (w *world) criu(action string, n int, files []*os.File, more ...string) string {
 	r, pw, err := os.Pipe()
 	if err != nil {
 		return err.Error()
@@ -178,13 +203,14 @@ func (w *world) criu(action string, files []*os.File, more ...string) string {
 	defer r.Close()
 	c := kitDir + "/criu/"
 	// Only its fullest log (-v4) names the signal that kept it from a freeze.
-	argv := append([]string{c + "ld-linux-aarch64.so.1", "--library-path", c, c + "criu", action, "-D", kitDir + "/img", "-o", action + ".log", "-v4",
+	argv := append([]string{c + "ld-linux-aarch64.so.1", "--library-path", c, c + "criu", action, "-D", image(n), "-o", action + ".log", "-v4",
 		"--shell-job", "--tcp-established", "--file-locks", "--link-remap", "--ghost-limit", "1G", "--manage-cgroups=ignore"}, more...)
 	attr := &os.ProcAttr{Dir: "/", Files: append([]*os.File{nil, nil, nil}, files...)}
 	if w.group != nil && action == "restore" { // what it wakes stays where it is itself
 		attr.Sys = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(w.group.Fd())}
 	}
 	attr.Files[1], attr.Files[2] = pw, pw
+	attr.Env = append(os.Environ(), "CRIU_TRACK_FD=3") // what a dump finds there
 	w.mu.Lock()
 	p, err := os.StartProcess(argv[0], argv, attr)
 	pw.Close()
@@ -206,7 +232,7 @@ func (w *world) criu(action string, files []*os.File, more ...string) string {
 	}
 	_ = r.SetReadDeadline(time.Now().Add(time.Second))
 	said, _ := io.ReadAll(r)
-	log, _ := os.ReadFile(kitDir + "/img/" + action + ".log")
+	log, _ := os.ReadFile(image(n) + "/" + action + ".log")
 	return "status " + strconv.Itoa(ws.ExitStatus()) + "\n" + string(said) + string(log)
 }
 
@@ -218,7 +244,7 @@ func (w *world) wake() error {
 			more = append(more, "--inherit-fd", fmt.Sprintf("fd[%d]:%s", 3+i, p))
 		}
 	}
-	if log := w.criu("restore", []*os.File{os.Stdout, os.Stderr}, more...); log != "" {
+	if log := w.criu("restore", w.s.Thaw.Image, []*os.File{os.Stdout, os.Stderr}, more...); log != "" {
 		fmt.Println(log[max(0, len(log)-1500):])
 		return errors.New("the saved program did not come back: " + reason(log))
 	}
@@ -247,20 +273,24 @@ func processes() (ps []int) {
 	return ps
 }
 
-// freeze writes the job's memory to the images folder and ends it. If it
-// can't, the job runs on as before and the answer says why.
-func (w *world) freeze() string {
+// freeze writes the job's memory to the images folder and ends it, or with
+// --leave-running leaves it held still. If it can't, the job runs on as before
+// and the answer says why.
+func (w *world) freeze(more ...string) string {
 	if w.s.Freezer == "" {
 		return "this machine has nothing to freeze it with"
 	}
 	w.mu.Lock()
-	w.frozen = true
+	w.frozen = len(more) == 0
 	w.mu.Unlock()
-	why := w.dump()
+	why := w.dump(more)
 	if why == "" {
 		return ""
 	}
-	clear(kitDir + "/img")
+	w.whole()
+	if err := hold(kitDir+"/group", false); err != nil {
+		must("go on", err)
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.frozen = false
@@ -270,7 +300,17 @@ func (w *world) freeze() string {
 	return why
 }
 
-func (w *world) dump() string {
+// whole makes the next copy one that needs no other.
+func (w *world) whole() {
+	w.writes.forget()
+	clear(kitDir + "/img")
+	w.images = 0
+}
+
+func (w *world) dump(more []string) string {
+	if err := hold(kitDir+"/group", true); err != nil {
+		return err.Error()
+	}
 	for _, p := range processes() {
 		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p))
 		s := strings.Fields(string(b[strings.LastIndex(string(b), ")")+1:]))
@@ -279,19 +319,69 @@ func (w *world) dump() string {
 			return "it left a background process running (" + strings.TrimSpace(string(c)) + ")"
 		}
 	}
-	// A signal can reach a process just as the freezer steps in. The freezer
-	// then gives up and lets everything run on, so it can simply try again.
 	var log string
-	for range 3 {
-		if log = w.criu("dump", nil, "-t", strconv.Itoa(w.root)); log == "" {
+	for range 2 { // what went wrong may lie in the copies before
+		args := append([]string{"-t", strconv.Itoa(w.root), "--track-mem", "--auto-dedup", "--freeze-cgroup", kitDir + "/group"}, more...)
+		if w.images > 0 {
+			args = append(args, "--prev-images-dir", "../"+strconv.Itoa(w.images))
+		}
+		if err := os.MkdirAll(image(w.images+1), 0o700); err != nil {
+			return err.Error()
+		}
+		written := make(chan struct{})
+		go sendOut(image(w.images+1), written)
+		log = w.criu("dump", w.images+1, []*os.File{w.writes.theirs}, args...)
+		close(written)
+		if log == "" {
+			w.images++
 			return ""
 		}
-		clear(kitDir + "/img")
-		if !strings.Contains(log, "task interruption") {
+		if w.images == 0 {
 			break
 		}
+		w.whole()
 	}
 	return reason(log)
+}
+
+// sendOut has what a copy writes go to the disk at once and leave the guest's
+// memory, until done. A machine can't have back what its guest once filled.
+func sendOut(dir string, done chan struct{}) {
+	type file struct {
+		*os.File
+		out, gone int64
+	}
+	files := map[string]*file{}
+	for {
+		es, _ := os.ReadDir(dir)
+		for _, e := range es {
+			f := files[e.Name()]
+			if f == nil && strings.HasPrefix(e.Name(), "pages-") {
+				if o, err := os.Open(dir + "/" + e.Name()); err == nil {
+					defer o.Close()
+					f = &file{File: o}
+					files[e.Name()] = f
+				}
+			}
+			if f == nil {
+				continue
+			}
+			st, err := f.Stat()
+			if err != nil || st.Size()-f.out < 4<<20 {
+				continue
+			}
+			fd, end := int(f.Fd()), st.Size()&^4095
+			_ = unix.SyncFileRange(fd, f.out, end-f.out, unix.SYNC_FILE_RANGE_WRITE)
+			_ = unix.SyncFileRange(fd, f.gone, f.out-f.gone, unix.SYNC_FILE_RANGE_WAIT_BEFORE|unix.SYNC_FILE_RANGE_WRITE|unix.SYNC_FILE_RANGE_WAIT_AFTER)
+			_ = unix.Fadvise(fd, f.gone, f.out-f.gone, unix.FADV_DONTNEED)
+			f.gone, f.out = f.out, end
+		}
+		select {
+		case <-done:
+			return
+		case <-time.After(time.Millisecond):
+		}
+	}
 }
 
 var criuError = regexp.MustCompile(`(?m)^.*Error \([^)]*\): (.*)$`)

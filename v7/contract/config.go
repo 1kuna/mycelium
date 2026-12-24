@@ -24,6 +24,7 @@ type NodeConfig struct {
 	Attached      bool          `json:"attached,omitempty"`     // joined with a key of its own, which ends when it leaves
 	LinuxGuests   bool          `json:"linux_guests,omitempty"` // a Mac runs ARM Linux jobs; an ARM Linux machine lends them its tools and environments
 	MovesJobs     bool          `json:"moves_jobs,omitempty"`   // starts jobs that may move to another machine while they run, and carries on ones that did
+	CopiesJobs    bool          `json:"copies_jobs,omitempty"`  // a Mac with MovesJobs also saves copies of such jobs while they run
 	WSLDistro     string        `json:"wsl_distro,omitempty"`
 	PersonalApp   bool          `json:"personal_app,omitempty"`
 	ReserveGB     float64       `json:"reserve_gb,omitempty"`      // ruled owner reserve (MY-48)

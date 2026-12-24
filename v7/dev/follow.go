@@ -83,7 +83,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		sweep.Register(follow.Shelf(l.Cache))
 		l.Start(ctx)
 		lanes := follow.Lanes{l}
-		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes, Moves: n.MovesJobs}
+		return &follow.Runner{Runner: native, Lanes: lanes, Copies: n.CopiesJobs}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes, Moves: n.MovesJobs}
 	}
 	return r, cache, p
 }

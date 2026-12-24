@@ -330,6 +330,7 @@ type Plan struct {
 	Notes   string   // the file it reports progress in
 	Saves   string   // the folder it saves in, which outlives the guest
 	Save    string   // where the whole job may be saved, "" if it may not
+	Copies  bool     // and is, while it runs
 	Disk    string
 	Network bool
 	CPUs    int

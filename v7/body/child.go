@@ -25,6 +25,7 @@ type Child struct {
 
 	Stays   func(why string)           `json:"-"` // it could not be frozen and runs on
 	Emit    func(Out)                  `json:"-"` // its output as it comes
+	Held    func(Frozen, string)       `json:"-"` // it was copied and stands still until Go, or could not be and runs on
 	Started func(func(syscall.Signal)) `json:"-"` // gets a way to signal the job
 }
 
@@ -32,6 +33,7 @@ type Child struct {
 type Frozen struct {
 	Root  int       // its main process
 	Pipes [2]string // its output and its errors, as it knows them
+	Image int       // the last of the copies in Images, which needs those before it
 }
 
 // Out is output in the order it was made.
@@ -51,4 +53,6 @@ type Ending struct {
 	Over   bool    // it ended by itself or by a signal
 	Stays  string  // not an end: it could not be frozen
 	Frozen *Frozen // it did not end, but was put away
+	Held   *Frozen // not an end: it was copied, and all it said until then is out
+	NoCopy string  // not an end: it could not be copied
 }

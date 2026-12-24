@@ -404,7 +404,8 @@ func (e *Environments) Release(keys ...string) {
 // Runner runs the lane's jobs, each as one local process that keeps a guest.
 type Runner struct {
 	*runtime.Runner
-	Lanes Lanes
+	Lanes  Lanes
+	Copies bool // NodeConfig.CopiesJobs
 }
 
 // beside is a file of an attempt that its job can't see and that goes with it.
@@ -433,7 +434,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		p.Known = beside(s.Dirs, "known")
 	}
 	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
-		p.Save = s.Save
+		p.Save, p.Copies = s.Save, r.Copies && s.Save != ""
 	}
 	l.holds(func(all map[string]held) {
 		for k, b := range all {

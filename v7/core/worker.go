@@ -1671,7 +1671,7 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 			Program:     program,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		if j.Checkpoint.Whole() {
-			w.dropSave(j.Checkpoint)
+			w.dropSave(j.Checkpoint, refs(files)...)
 		}
 		if !contract.WrittenKey(a.VariantKey) {
 			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}

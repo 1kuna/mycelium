@@ -47,19 +47,13 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		p[1].Close()
 	}
 	var wg sync.WaitGroup
+	var ls [2]listener
 	for i, p := range outs {
-		wg.Go(func() {
-			b := make([]byte, 64<<10)
-			for {
-				n, err := p[0].Read(b)
-				if n > 0 {
-					c.Emit(Out{uint32(i + 1), b[:n]})
-				}
-				if err != nil {
-					return
-				}
-			}
-		})
+		ls[i] = listener{fd: uint32(i + 1), f: p[0], emit: c.Emit, b: make([]byte, 64<<10)}
+		if c, err := p[0].SyscallConn(); err == nil {
+			_ = c.Control(func(fd uintptr) { ls[i].at = int(fd) })
+		}
+		wg.Go(ls[i].listen)
 	}
 	v.OnDistrust(func() { _ = cmd.Process.Kill() })
 	_ = json.NewEncoder(spec[1]).Encode(c)
@@ -74,6 +68,12 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 			c.Started(func(s syscall.Signal) { _ = cmd.Process.Signal(s) })
 		case m.Stays != "":
 			c.Stays(m.Stays)
+		case m.Held != nil:
+			ls[0].drain()
+			ls[1].drain()
+			c.Held(*m.Held, "")
+		case m.NoCopy != "":
+			c.Held(Frozen{}, m.NoCopy)
 		default:
 			e = m
 		}
@@ -87,6 +87,51 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		e.Why, e.Closed = why, v.Met()
 	}
 	return e
+}
+
+// listener passes on what comes through a pipe.
+type listener struct {
+	sync.Mutex
+	fd   uint32
+	f    *os.File
+	at   int // its descriptor, without waiting
+	emit func(Out)
+	b    []byte
+}
+
+func (l *listener) listen() {
+	c, err := l.f.SyscallConn()
+	for err == nil {
+		over := false
+		err = c.Read(func(uintptr) bool {
+			var some bool
+			some, over = l.pass()
+			return some || over
+		})
+		if over {
+			return
+		}
+	}
+}
+
+// pass passes on one piece of what is there now.
+func (l *listener) pass() (some, over bool) {
+	l.Lock()
+	defer l.Unlock()
+	n, err := unix.Read(l.at, l.b)
+	for err == unix.EINTR {
+		n, err = unix.Read(l.at, l.b)
+	}
+	if n > 0 {
+		l.emit(Out{l.fd, l.b[:n]})
+	}
+	return n > 0, n == 0 || err != nil && err != unix.EAGAIN
+}
+
+// drain returns once all that was written until now has been passed on.
+func (l *listener) drain() {
+	for some := true; some; some, _ = l.pass() {
+	}
 }
 
 const (
