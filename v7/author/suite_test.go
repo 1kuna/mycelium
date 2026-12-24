@@ -130,6 +130,9 @@ func TestWorktreeProject(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if status := CheckoutProject(t.Context()); status != sub.Spec.Project {
+			t.Fatalf("submitted as %q, status looks for %q", sub.Spec.Project, status)
+		}
 		return sub.Spec.Project
 	}
 	if got := project(); got != "my-app" {

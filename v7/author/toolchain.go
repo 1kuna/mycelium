@@ -460,20 +460,25 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 	return s, nil
 }
 
-// adapterProject keeps a plain command under the name the project's saved
-// entries use, so its history, share and policy stay together.
 // CheckoutProject is the project that work sent from the current folder is
-// filed under: the adapter's, else the checkout's own name. It is empty
-// outside a checkout.
+// filed under. It is empty outside a checkout.
 func CheckoutProject(ctx context.Context) string {
 	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return ""
 	}
 	root := strings.TrimRight(string(top), "\r\n")
-	return cmp.Or(adapterProject(root), inferredProject(root))
+	return projectName(root)
 }
 
+// projectName is the name root's adapter declares, else its folder's in
+// lowercase, as projects declare theirs.
+func projectName(root string) string {
+	return cmp.Or(adapterProject(root), strings.ToLower(inferredProject(root)))
+}
+
+// adapterProject keeps a plain command under the name the project's saved
+// entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
 	var a struct {
 		Project string `yaml:"project"`
