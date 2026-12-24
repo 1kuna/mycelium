@@ -522,6 +522,8 @@ and after each worker update. It keeps:
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
 - Spotlight indexing off;
+- every sound output and the startup chime silent. Programs can still play, and
+  the worker silences an output as soon as something turns it up;
 - the job accounts, the worker service and the helper's own release.
 
 It also checks that the worker's NAS share is mounted; the
@@ -539,7 +541,8 @@ Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
-`myce host off --wait` for the Mac, then `myce dedicate --undo` on it.
+`myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
+also restores the sound settings from before.
 
 ### Enable plain macOS jobs
 
