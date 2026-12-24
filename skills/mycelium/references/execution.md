@@ -43,7 +43,7 @@ Claim `resumable: true` only with a real restore. A checkpoint is kept 72
 hours after the job ends; it is not a result. A resume stays on the target
 (OS, architecture, platform) that wrote the newest save unless you declare
 tested `resume_compatibility` across targets. The helper's single-file PyTorch
-save is portable. In v8, put `resume_compatibility` under `advanced` with
+save is portable. Put `resume_compatibility` under `advanced` with
 `checkpoint_format`, `result_contract` and a `targets` list. Include both
 the writer and reader with exact `target` fields (`os`, `arch`, `platform`),
 a named `result_check` and `environment` (`none` for installed tools, the
@@ -148,3 +148,13 @@ Only Ctrl-C cancels a waiting check. If the wait fails for any other reason
 (the queue is unreachable, the connection drops or the client is stopped), the
 check job keeps its queue place and the command exits non-zero with the job ID;
 re-attach with `myce wait JOB_ID`.
+
+## Save, move and resume
+
+For a command that already saves and restores local file checkpoints, use `myce run --resumable -- python train.py` or `client.run_command(["python", "train.py"], resumable=True)`. Use fresh runs for `--reference` comparisons. To keep this setting in the project, use `myce init --resumable --entry train -- python train.py` or follow the [checkpoint recipe](#checkpoints) for an existing adapter.
+
+A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
+
+Some machines can also move an ordinary ARM Linux CPU job that keeps no saves: its memory and files go along and it carries on where it was. Nothing in the job changes. Declare `targets: [{os: linux, arch: arm64, platform: cpu}]` to allow it, and set `network` only when the job needs it, since a job using the network stays. `myce status` says why a job stays. If it turns out to need something only the computer itself has (a file elsewhere on it, a local service, the network), it starts over there by itself, and that isn't counted as a failure. Where a machine's owner turned running copies on, such a job is also copied elsewhere while it runs, and carries on from its last copy if its computer dies. Its output then appears a little later, once the copy that holds it is safe. Such a save holds the job's memory and settings, so mark private work `advanced: {worker_data: ephemeral}`; that and production work are never saved this way.
+
+Test a restore before declaring `resumable`. The Python helper's single-file PyTorch save can resume on any eligible target. Other saves stay on the writer's target by default. [Declare both tested targets](#checkpoints) and their environment in a saved entry to allow a move. A realistic `advanced.wall_time` lets the job backfill room held for higher-ranked work.

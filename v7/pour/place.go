@@ -27,6 +27,7 @@ type claim struct {
 	at   time.Time // when the room is expected now
 	due  time.Time // when it was first expected
 	soon bool      // it is being cleared now, and may be free any moment
+	here bool      // a build's RAM, all of it free already: nothing has to go first
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -529,7 +530,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 	}
 	leaves := p.grace(&contract.RunningAttempt{Machine: r.m.v.ID, Resumable: v.Resumable}, r.j)
 	for _, c := range r.m.claims {
-		if c.soon || leaves > p.bearable(c.r) {
+		if c.soon || leaves > p.bearable(c.r) || c.r.build { // a build can't call it back
 			return false
 		}
 		if c.at.After(p.now) || !r.m.noServer(c.r) {
@@ -587,6 +588,9 @@ func (m *machine) honors(n *hold, g gone) bool {
 
 // out says whether h will have left when c needs its room.
 func (c *claim) out(h *hold) bool {
+	if c.here {
+		return false
+	}
 	if c.soon {
 		return h.leaves
 	}
@@ -1101,10 +1105,13 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	}
 	var near *contract.Reason
 	var there *route
-	var never []string
+	var never, short []string
 	for _, r := range routes {
+		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
+			short = append(short, r.block.Detail)
+		}
 		if best != nil {
-			break
+			continue
 		}
 		if r.never == "" && r.trial {
 			if r = p.price(j, r.vi, r.m); worse(r) {
@@ -1126,6 +1133,11 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	if best == nil {
 		if near != nil {
 			there.m.wanted[there.width > 0], j.aim = true, aim{r: there}
+			if len(short) > 0 && near.Code == contract.ReasonMemoryHeadroom {
+				near.Detail = "no machine can start it now: " + strings.Join(short, "; ")
+			} else if len(short) > 0 {
+				near.Detail += "; " + strings.Join(short, "; ")
+			}
 			return *near, nil
 		}
 		slices.Sort(never)
@@ -1135,7 +1147,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
 		at := later(best.at, p.soon(m).Add(best.r.ready))
-		return p.reason(contract.ReasonPreparing, m.v.ID, &at, "its environment is being built"), best
+		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
 	if len(m.claims) > 0 {
@@ -1215,6 +1227,13 @@ func (p *pass) relieve() {
 		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
 			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
 			continue
+		}
+		building := false
+		for _, e := range m.v.Environments {
+			building = building || e.HeldRAM > 0
+		}
+		if building {
+			continue // its worker has the builds give theirs back first
 		}
 		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
 		causes := func(h *hold) bool { return short || h.over > 0 }

@@ -304,7 +304,6 @@ func (q *Queue) report(c contract.Checkin) contract.Checkin {
 
 // The worker timestamps the free-space reading independently of memory.
 // A retransmission cannot supersede newer receipts in the same session.
-// Pre-timestamp workers keep their scalar checks until upgraded.
 func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 	s := &c.Sample
 	if m := q.machines[c.Machine]; m != nil && m.rec.Session == c.Session && s.DiskAt.Before(m.sample.DiskAt) {
@@ -312,12 +311,6 @@ func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 		return c
 	}
 	if !s.HasVolumeLedger() {
-		return c
-	}
-	if s.DiskAt.IsZero() {
-		stale := s.DiskStale
-		c.Sample = legacyDiskSample(*s)
-		c.Sample.DiskStale = stale
 		return c
 	}
 	var state, cache bool
@@ -338,19 +331,6 @@ func (q *Queue) diskReport(c contract.Checkin) contract.Checkin {
 	return c
 }
 
-func legacyDiskSample(sample contract.Sample) contract.Sample {
-	sample.DiskStale = false
-	if sample.HasVolumeLedger() {
-		sample.Disk = slices.Clone(sample.Disk)
-		for i := range sample.Disk {
-			v := &sample.Disk[i]
-			v.CacheRoot, v.StateRoot, v.WritesUnpaired = false, false, false
-			v.Writes = nil
-		}
-	}
-	return sample
-}
-
 // Reconciliation builds directives in private. Retained acknowledgements
 // are filled in by the transaction when it checks the retained attempt.
 func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract.Checkin, now time.Time, reply *contract.CheckinReply) (bool, error) {
@@ -368,10 +348,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 	reported := map[string]contract.AttemptReport{}
 	for _, r := range c.Attempts {
 		reported[store.AttemptID(r.Ref)] = r
-	}
-	legacyReleases := make(map[contract.AttemptRef]string, len(c.LegacyReleases))
-	for _, r := range c.LegacyReleases {
-		legacyReleases[r.Ref] = r.Session
 	}
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 	if m == nil {
@@ -401,11 +377,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		w.checkinEvidence = c.Sample
 		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
-		for _, proof := range c.LegacyReleases {
-			if q.attempts[store.AttemptID(proof.Ref)] == nil {
-				reply.ReleaseAcks = append(reply.ReleaseAcks, proof.Ref) // a previous acknowledgement may have been lost
-			}
-		}
 		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 			old := q.attempts[id]
 			if old.Machine != c.Machine {
@@ -419,19 +390,12 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 				}
 			}
 			r, present := reported[id]
-			legacyRelease := old.Ledger == "" && old.Session != "" && legacyReleases[old.Ref] == old.Session &&
-				envMachine.Inventory.Kind.OS == "linux" && envMachine.Inventory.Containment == "cgroup-v2"
-			originalLedger := completeLedger(c, old)
-			if !present && old.EndedAt != nil && !old.Unsent && (originalLedger || c.LedgerComplete && c.Ledger != "" && legacyRelease) {
+			if !present && old.EndedAt != nil && !old.Unsent && completeLedger(c, old) {
 				// This is the complete original launch ledger. Settlement
 				// precludes another offer, and cleanup is the only way the
 				// worker can drop an entry it used to launch work.
 				a := w.attempt(id)
 				a.ReleaseSource = "custody_ledger"
-				if legacyRelease {
-					a.ReleaseSource = "verified_legacy_release"
-					reply.ReleaseAcks = append(reply.ReleaseAcks, old.Ref)
-				}
 				q.releaseAttempt(w, a, nil)
 				continue
 			}
@@ -539,6 +503,7 @@ func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, 
 	}
 	demand := q.currentDemand()
 	releasePreparations(c, reply, demand.live)
+	q.shareBuilds(c, reply)
 	if m := q.machines[c.Machine]; m != nil {
 		q.keepRebuilds(m, c, reply)
 	}
@@ -1312,7 +1277,7 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			if sample.HasVolumeLedger() {
 				disk = b.Recipe.BuildDisk(c.BuildStaging)
 			}
-			if sample.FreeCPUs >= 1 && (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
+			if (c.ParallelBuilds || len(contract.ActiveBuilds(c.Environments)) == 0) &&
 				delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, "") {
 				q.offerPreparation(w, rec, c, b, reply)
 			} else if q.canReplace(b, c) && delivery.AdmitPreparation(q.builderOpenings(w, b), b.Recipe.Key, disk, b.Replaces) {

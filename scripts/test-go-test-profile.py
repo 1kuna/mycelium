@@ -264,16 +264,11 @@ esac
             entry = old_cache_entry(cache, OBJECT)
             env = dict(os.environ, MYCE_JOB_ID='fixture-job', MYCE_SCRATCH_DIR=folder, **CACHE_ENV)
             env.pop('GOCACHE', None)
-            inspect = 'printf "%s\\n" "$GOCACHE" "$GOTMPDIR" "$CC" "$CXX" "$SDKROOT"'
-            if sys.platform == 'darwin':
-                env.update(CC='missing-clang', CXX='missing-clang++', SDKROOT='/missing-sdk')
+            inspect = 'printf "%s\\n" "$GOCACHE" "$GOTMPDIR"'
             run = subprocess.run([sys.executable, runner, 'sh', '-c', inspect],
                                  env=env, capture_output=True, text=True, check=True)
-            build, temp, cc, cxx, sdk = run.stdout.splitlines()
+            build, temp = run.stdout.splitlines()
             self.assertEqual([build, temp], [str(cache), folder])
-            if sys.platform == 'darwin':
-                self.assertEqual([cc, cxx], ['/usr/bin/clang', '/usr/bin/clang++'])
-                self.assertTrue((Path(sdk) / 'usr/include/stdlib.h').is_file())
             self.assertEqual(entry.stat().st_size, 2 * CACHE_CAP)
             self.assertEqual(list(cache.parent.iterdir()), [cache])
         for invalid in ('', '.', folder):

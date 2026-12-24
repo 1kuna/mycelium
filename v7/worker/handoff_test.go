@@ -464,7 +464,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	api.drop = 1
 	h.cycle()
 	wantRetry := api.last()
-	if wantRetry.SetupPermits != 4 {
+	if wantRetry.SetupPermits != 8 {
 		t.Fatalf("initial setup window: %d", wantRetry.SetupPermits)
 	}
 	first := api.sent
@@ -475,7 +475,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 		r.Binding.Replayed = true
 		r.Directives = []contract.Directive{start(ref1)}
 	}
-	h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 1 })
+	h.prober.set(func(s *contract.Sample) { s.Disk[0].RoomBytes = 0 })
 	h.cycle()
 	if packet(t, api.last()) != want {
 		t.Fatal("retry changed the outstanding inventory")

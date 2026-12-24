@@ -602,7 +602,7 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 		t.Fatalf("missing RAM reading canceled preparation: %v", err)
 	}
 	w.applyLocked(contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 4 << 30}}})
-	if err := context.Cause(ctx); err != errPreparationPressure {
+	if err := context.Cause(ctx); !errors.Is(err, errPreparationPressure) {
 		t.Fatalf("measured RAM exhaustion did not cancel preparation: %v", err)
 	}
 }
@@ -654,7 +654,7 @@ func TestPreparationPressure(t *testing.T) {
 				}
 			}
 			if tc.yield {
-				if context.Cause(ctx) != errPreparationPressure || !strings.HasPrefix(p.stopEvidence, "reason=ram ") {
+				if !errors.Is(context.Cause(ctx), errPreparationPressure) || !strings.HasPrefix(p.stopEvidence, "reason=ram ") {
 					t.Fatalf("kept the build: %v, %s", context.Cause(ctx), p.stopEvidence)
 				}
 				return
@@ -664,7 +664,7 @@ func TestPreparationPressure(t *testing.T) {
 			}
 			sample.Pools[0].FreeBytes = gib
 			w.applyLocked(sample)
-			if context.Cause(ctx) != errPreparationPressure {
+			if !errors.Is(context.Cause(ctx), errPreparationPressure) {
 				t.Fatal("kept the build after its room was gone")
 			}
 		})
@@ -814,7 +814,7 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 			w.applyLocked(sample)
 			cause := context.Cause(prep.ctx)
 			w.mu.Unlock()
-			if tc.yield && cause != errPreparationPressure || !tc.yield && cause != nil {
+			if tc.yield && !errors.Is(cause, errPreparationPressure) || !tc.yield && cause != nil {
 				t.Fatalf("preparation cancellation = %v, want yield %t", cause, tc.yield)
 			}
 		})
@@ -999,6 +999,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				w.mu.Unlock()
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
 				<-p.done
+				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}}) // the queue names it until it is gone
 				log.SetOutput(previous)
 				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
 				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
@@ -1229,7 +1230,12 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			}
 			h.clock.Advance(yieldTime)
 			read(2)
-			if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+			if older.ctx.Err() == nil || oldest.ctx.Err() != nil || killed() {
+				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
+			}
+			h.clock.Advance(yieldTime)
+			read(2)
+			if oldest.ctx.Err() == nil || killed() {
 				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 			}
 			h.clock.Advance(buildWait)
@@ -1241,10 +1247,14 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			<-newer.done
 			if mode == "all are needed" { // the others grew meanwhile
 				read(2)
-				if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+				if older.ctx.Err() == nil || oldest.ctx.Err() != nil || killed() {
 					t.Fatalf("still short: older build stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 				}
 				<-older.done
+				read(2) // the job needs the last one's room too
+				if oldest.ctx.Err() == nil || killed() {
+					t.Fatalf("still short of one build's room: it stopped %t, job killed %t", oldest.ctx.Err() != nil, killed())
+				}
 				<-oldest.done
 				read(0)
 				if killed() {
@@ -1262,6 +1272,70 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 		close(release)
 		w.stopPreparations()
 		h.stop()
+	}
+}
+
+type weightedTree struct {
+	contract.Process
+	shares chan int
+}
+
+func (p weightedTree) SetShare(share int, _ float64) error { p.shares <- share; return nil }
+func (weightedTree) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{}, nil
+}
+
+// steppedEnvs begins an installer step each time it is told to.
+type steppedEnvs struct {
+	fakeEnvs
+	step  chan contract.Process
+	specs chan contract.ProcessSpec
+}
+
+func (e steppedEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	for {
+		select {
+		case tree := <-e.step:
+			spec := contract.ProcessSpec{Background: true, Share: req.Share}
+			defer req.PrepareStep(&spec)()
+			spec.Observe(tree)
+			e.specs <- spec
+		case <-ctx.Done():
+			return contract.Activation{}, ctx.Err()
+		}
+	}
+}
+
+// Production came to need an environment being built for low-priority work, and
+// the build kept the lowest share to its end.
+func TestBuildTakesTheShareOfItsMostUrgentJob(t *testing.T) {
+	h := newHarness(t)
+	w, envs := h.w, steppedEnvs{step: make(chan contract.Process), specs: make(chan contract.ProcessSpec, 1)}
+	w.cfg.Envs = envs
+	t.Cleanup(w.stopPreparations)
+	h.cycle()
+	low, high := contract.Share("experiment", "low"), contract.Share("production", "normal")
+	w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "same"}, PrepareKey: "same", PrepareID: "low", PrepareDiskWeight: low})
+	tree := weightedTree{shares: make(chan int, 1)}
+	envs.step <- tree
+	if spec := <-envs.specs; spec.Share != low || !spec.Background {
+		t.Fatalf("a low build began with share %d, background %t", spec.Share, spec.Background)
+	}
+	if got := w.checkin().Environments["same"].Share; got != low {
+		t.Fatalf("the worker reports share %d, want %d", got, low)
+	}
+	w.applyPreparation(contract.CheckinReply{BuildShares: map[string]int{"same": high}})
+	select {
+	case got := <-tree.shares:
+		if got != high {
+			t.Fatalf("the step under way got share %d, want %d", got, high)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the step under way kept the low share")
+	}
+	envs.step <- tree
+	if spec := <-envs.specs; spec.Share != high || spec.Background {
+		t.Fatalf("the next step began with share %d, background %t", spec.Share, spec.Background)
 	}
 }
 
@@ -1329,6 +1403,26 @@ func TestBuildCoresCountAsFree(t *testing.T) {
 		}
 		h.clock.Advance(2 * time.Second)
 		tree.seconds = tree.seconds*2 - 88 // 12 seconds more, then 24
+	}
+}
+
+// A build shares the processors, so none waits for a whole idle core. Jobs once
+// kept a machine too busy for any to begin (#4037).
+func TestBuildsBeginBesideBusyJobs(t *testing.T) {
+	h := newHarness(t)
+	entered := make(chan struct{}, 2)
+	h.w.cfg.Envs = stalledEnvs{entered: entered}
+	h.w.inventory.LogicalCPUs = 20
+	h.w.sample = contract.Sample{At: h.clock.Now(), DiskAt: h.clock.Now(), Pools: []contract.Pool{{Name: "ram", FreeBytes: 4 << 30, CapacityBytes: 4 << 30}},
+		Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 200 << 30, FreeBytes: 90 << 30, RoomBytes: 50 << 30, LentBytes: 60 << 30}}}
+	t.Cleanup(h.w.stopPreparations)
+	for _, key := range []string{"one", "two"} {
+		h.w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key}, PrepareKey: key, PrepareID: key})
+		select {
+		case <-entered:
+		case <-time.After(time.Second):
+			t.Fatalf("build %s never began", key)
+		}
 	}
 }
 
@@ -1419,6 +1513,9 @@ func TestPreparationResumesWhenPressureClears(t *testing.T) {
 		t.Fatalf("pressure did not settle the preparation without a timer: %+v", report)
 	}
 
+	w.mu.Lock()
+	w.checkPreparations(w.sample) // the reading after it has gone: something else took the RAM
+	w.mu.Unlock()
 	reply.PrepareID = "next"
 	w.applyPreparation(reply)
 	if len(w.preparations) != 0 {

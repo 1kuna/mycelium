@@ -59,7 +59,6 @@ type Checkin struct {
 	PreviousSession string          `json:"previous_session,omitempty"` // set after a restart that adopted attempts
 	Ledger          string          `json:"ledger,omitempty"`           // identity of the complete on-disk custody inventory
 	LedgerComplete  bool            `json:"ledger_complete,omitempty"`  // inventory can prove omission in this check-in
-	LegacyReleases  []LegacyRelease `json:"legacy_releases,omitempty"`  // separately verified holds from before ledger IDs
 	Version         string          `json:"version"`
 	Inventory       *Inventory      `json:"inventory,omitempty"`      // sent when changed and on the first check-in
 	Sample          Sample          `json:"sample"`                   // taken before Attempts are read: the queue holds a report of no start true as of Sample.At
@@ -121,7 +120,6 @@ type WorkerEvidence struct {
 	Ready          []string                          `json:"ready,omitempty"`
 	Cached         []string                          `json:"cached,omitempty"`
 	Attempts       []AttemptReport                   `json:"attempts"`
-	LegacyReleases []LegacyRelease                   `json:"legacy_releases,omitempty"`
 	Environments   map[string]EnvironmentPreparation `json:"environments,omitempty"`
 	PreparationLog *PreparationLog                   `json:"preparation_log,omitempty"`
 	BuildStaging   map[string]uint64                 `json:"build_staging"`
@@ -146,7 +144,7 @@ type AttemptProgress struct {
 func (c *Checkin) DetachEvidence() WorkerEvidence {
 	bulk := WorkerEvidence{Machine: c.Machine, Session: c.Session, Ledger: c.Ledger,
 		Inventory: c.Inventory, Ready: c.Ready, Cached: c.Cached, Attempts: slices.Clone(c.Attempts),
-		LegacyReleases: c.LegacyReleases, Environments: maps.Clone(c.Environments),
+		Environments:   maps.Clone(c.Environments),
 		PreparationLog: c.PreparationLog, BuildStaging: c.BuildStaging}
 	for i, key := range slices.Sorted(maps.Keys(bulk.Environments)) {
 		env := bulk.Environments[key]
@@ -164,7 +162,7 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 			bulk.Attempts[i].ApplicationProgress = nil
 		}
 	}
-	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = nil, nil, nil, nil, nil
+	c.Inventory, c.Ready, c.Cached, c.Attempts = nil, nil, nil, nil
 	c.Environments, c.PreparationLog, c.BuildStaging = nil, nil, nil
 	return bulk
 }
@@ -175,13 +173,13 @@ func (c *Checkin) DetachEvidence() WorkerEvidence {
 func (c *Checkin) CarryEvidence(prev Checkin) {
 	c.Evidence, c.LedgerComplete, c.Staged = prev.Evidence, prev.LedgerComplete, prev.Staged
 	c.BuildTimes, c.Progress = prev.BuildTimes, prev.Progress
-	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = prev.Inventory, prev.Ready, prev.Cached, prev.Attempts, prev.LegacyReleases
+	c.Inventory, c.Ready, c.Cached, c.Attempts = prev.Inventory, prev.Ready, prev.Cached, prev.Attempts
 	c.Environments, c.BuildStaging = prev.Environments, prev.BuildStaging
 }
 
 func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 	if c.Machine != b.Machine || c.Session != b.Session || c.Ledger != b.Ledger || c.Inventory != nil || c.Ready != nil ||
-		c.Cached != nil || c.Attempts != nil || c.LegacyReleases != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
+		c.Cached != nil || c.Attempts != nil || c.Environments != nil || c.PreparationLog != nil || c.BuildStaging != nil {
 		return errors.New("worker: conflicting evidence")
 	}
 	if len(c.BuildTimes) != 0 {
@@ -214,16 +212,9 @@ func (c *Checkin) AttachEvidence(b WorkerEvidence) error {
 		}
 	}
 	c.BuildTimes, c.Progress = nil, nil
-	c.Inventory, c.Ready, c.Cached, c.Attempts, c.LegacyReleases = b.Inventory, b.Ready, b.Cached, b.Attempts, b.LegacyReleases
+	c.Inventory, c.Ready, c.Cached, c.Attempts = b.Inventory, b.Ready, b.Cached, b.Attempts
 	c.Environments, c.PreparationLog, c.BuildStaging = b.Environments, b.PreparationLog, b.BuildStaging
 	return nil
-}
-
-// LegacyRelease identifies an exact historical grant and its original
-// custodian. The provisioned worker supplies this evidence during conversion.
-type LegacyRelease struct {
-	Ref     AttemptRef `json:"ref"`
-	Session string     `json:"session"`
 }
 
 // AttemptPhase is where a held attempt is.
@@ -560,6 +551,7 @@ type CheckinReply struct {
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
+	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
 }
 
@@ -606,6 +598,9 @@ type EnvironmentPreparation struct {
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
+	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build needs more than. Of one under way, the most it ran short with
+	HeldRAM        uint64         `json:"held_ram,omitempty"`  // by a build under way
+	Share          int            `json:"share,omitempty"`     // of a build under way
 }
 
 // BuildDiskWait records the cache-volume reading at an allocation refusal.
@@ -683,11 +678,14 @@ func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
 	return active
 }
 
-// BuildRAMWait records the failed allocation budget and the sample used
-// to choose that budget, before the installer started.
+// BuildRAMWait records the room that a build which ran short of RAM must have
+// more than, and the sample its try began with.
 type BuildRAMWait struct {
 	At   time.Time `json:"at"`
 	Room uint64    `json:"room"`
+	Once uint64    `json:"once,omitempty"` // what it last ran short with alone, which another try has to confirm
+	Held uint64    `json:"held,omitempty"` // what it was seen to hold of that
+	Most uint64    `json:"most,omitempty"` // the most any try was seen to hold
 }
 
 func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
@@ -1065,9 +1063,6 @@ const SettingQueueMove = "queue.move"
 // Package install writes it; core reads its Targets ("os/arch" -> target)
 // to send each machine its check-in directive.
 const SettingRelease = "fleet.release"
-
-// SettingNotifyDeliveries names the legacy map migrated to per-job records.
-const SettingNotifyDeliveries = "api.notify.deliveries"
 
 type FleetRelease struct {
 	Targets map[string]ReleaseTarget `json:"targets"`

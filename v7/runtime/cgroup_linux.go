@@ -473,33 +473,6 @@ func attemptCgroup(ref contract.AttemptRef) string {
 	return fmt.Sprintf("attempt-%s-%d", unsafeName.ReplaceAllString(ref.Job, "_"), ref.Attempt)
 }
 
-// VerifyLegacyReleases corroborates an operator's evidence of historical
-// containment. The provisioned worker's old, settled references are never
-// sent as starts again. An unidentified preparation tree could belong to
-// any of them, so it prevents a proof until its exit.
-func (r *Runner) VerifyLegacyReleases(ctx context.Context, releases []contract.LegacyRelease) ([]contract.LegacyRelease, error) {
-	if err := r.checkManagedCgroup(); err != nil {
-		return nil, err
-	}
-	return legacyReleasesWithoutTrees(ctx, cgroupRoot, releases)
-}
-
-// LegacyQualificationExited accounts for an old, unjournaled check before
-// its attempt can be replayed or released.
-func (r *Runner) LegacyQualificationExited(ctx context.Context, root string) bool {
-	ref, _, err := legacyQualificationPlan(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return true // Start writes the plan before creating the supervisor
-	}
-	if err != nil || r.checkManagedCgroup() != nil {
-		return false
-	}
-	group := attemptCgroup(ref)
-	groups := map[string]bool{group: true}
-	_, err = scanLegacyCgroups(ctx, cgroupRoot, groups)
-	return err == nil && groups[group]
-}
-
 // PriorBootBuildExited verifies an operator's independent reboot evidence for
 // a torn private journal. An installer can write its own working directory,
 // so neither the plan nor file timestamps establish exit on their own.
@@ -582,7 +555,7 @@ func (r *Runner) priorBuildExited(ctx context.Context, groupsRoot, step string, 
 	}
 	group := attemptCgroup(p.Ref)
 	groups := map[string]bool{group: true}
-	unknown, err := scanLegacyCgroups(ctx, groupsRoot, groups)
+	unknown, err := scanCgroups(ctx, groupsRoot, groups)
 	return err == nil && !unknown && groups[group]
 }
 
@@ -592,34 +565,16 @@ func (r *Runner) checkManagedCgroup() error {
 		return err
 	}
 	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) && workerUnit(r.cfg.Slice, self) == "" {
-		return errors.New("legacy custody requires the managed cgroup worker")
+		return errors.New("proof of an earlier exit requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t
 	if err := unix.Statfs(cgroupRoot, &fs); err != nil || fs.Type != unix.CGROUP2_SUPER_MAGIC {
-		return errors.New("legacy custody requires the unified cgroup hierarchy")
+		return errors.New("proof of an earlier exit requires the unified cgroup hierarchy")
 	}
 	return nil
 }
 
-func legacyReleasesWithoutTrees(ctx context.Context, root string, releases []contract.LegacyRelease) ([]contract.LegacyRelease, error) {
-	groups := make(map[string]bool, len(releases))
-	for _, release := range releases {
-		groups[attemptCgroup(release.Ref)] = true
-	}
-	unknown, err := scanLegacyCgroups(ctx, root, groups)
-	if err != nil || unknown {
-		return nil, err
-	}
-	var verified []contract.LegacyRelease
-	for _, release := range releases {
-		if groups[attemptCgroup(release.Ref)] {
-			verified = append(verified, release)
-		}
-	}
-	return verified, nil
-}
-
-func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool) (bool, error) {
+func scanCgroups(ctx context.Context, root string, groups map[string]bool) (bool, error) {
 	var unknown bool
 	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if ctx.Err() != nil {
@@ -651,7 +606,7 @@ func scanLegacyCgroups(ctx context.Context, root string, groups map[string]bool)
 			delete(groups, name)
 			unknown = unknown || setup
 		case !strings.Contains("\n"+string(events), "\npopulated 0\n"):
-			return errors.New("legacy release: cgroup population is unknown")
+			return errors.New("cgroup population is unknown")
 		}
 		return nil
 	})

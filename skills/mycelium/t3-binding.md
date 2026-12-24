@@ -24,8 +24,10 @@ the acknowledgement was lost, repeat the same submission with the same key.
 
 Run one `myce wait --out DIR ID1 ID2 ...` on the accepted IDs. With several
 IDs it puts each succeeded job's files under `DIR/JOB_ID/`. On success the
-default receipt counts jobs and verified files. Add `--summary` to include
-the destination and explicit failure count. A fan-out puts each
+default receipt counts jobs and verified files. A failed command comes with
+its own error. Without `--out`, up to 8 finished jobs also show what they
+printed, so you need no `status` or `logs` afterwards. `--summary` gives only
+the counts and reasons. A fan-out puts each
 piece's files under its key. Wait on the parent ID to get one outcome after its
 pieces settle. Include dependent job IDs when you need their results too.
 Omit `--out` to collect only statuses, and pass `--verbose` to follow live

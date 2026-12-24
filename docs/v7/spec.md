@@ -522,7 +522,7 @@ less on stderr, never different stdout.
 | `myce spec check [--resolve] [--smoke] [--package-cache DIR] [--inspect-nas] [--files-from DIR] [--entry NAME] [--platform P] [--json] FILE [-- CMD]` | offline check; `--resolve` asks the queue (read-only); `--smoke` stages and runs locally, offline | 0/1 |
 | `myce portability [--adapter PATH] [--entry NAME] [--extension NAME@VER] [--project P] [--json]` | read-only advice | 0/1 |
 | `myce status [JOB] [--json] [--history] [--sections LIST]`, `myce status --project P [--since D]` | default: state, one sentence, next action; `--project`: counts, then what failed or stalled | 0/1 |
-| `myce wait JOB... [--timeout D]` | follows every named job in batches | 0 when all succeeded, 1 failure, 5 a hold to fix or only stalled jobs left |
+| `myce wait JOB... [--timeout D]` | follows every named job in batches, then prints what they printed and why any failed | 0 when all succeeded, 1 failure, 5 a hold to fix or only stalled jobs left |
 | `myce result JOB --out DIR [--attempt N]` | verifies size and SHA-256 | 0; nonzero with the code on stderr (`result_expired`, ...) |
 | `myce logs JOB [--follow]` | | |
 | `myce pause JOB --reason TEXT [--until RFC3339] [--yield --project P [--confirm-restart]]`, `myce resume JOB` | | |
@@ -625,8 +625,7 @@ status codes and error codes. Specifics a writer can miss:
   it. r6.77 kept each report file when the command failed (and parsed its
   JUnit failures into a summary that §3.7 retires); v7 folds each report into
   `keep_on_failure` with its format. The fold runs after the submission key
-  is answered, so a keyed resend matches r6.77's fingerprint of the body as
-  sent, including for imported keys.
+  is answered, so a keyed resend matches the body as sent.
 - The authoring forms (batch YAML and adapter entries) are r6.77's: the top
   fields of `docs/jobs.md` (`name`, `project`, `priority`/`class`,
   `deadline`, `submission_key`, `run.command`, `run.env`, `needs.*`,

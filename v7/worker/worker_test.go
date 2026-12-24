@@ -305,7 +305,7 @@ func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
-		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+		Register: env.Register,
 		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 			return []contract.Variant{{
 				Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1,
@@ -1093,7 +1093,7 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			w := h.w
 			q, err := core.Open(core.Config{
 				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
-				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+				Variants: env.Variants, Register: env.Register,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -2864,9 +2864,8 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		}
 	}
 	h.prober.set(func(s *contract.Sample) {
-		s.FreeCPUs = 1
 		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
-		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
+		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true}} // no room
 	})
 	h.restart()
 	marker := filepath.Join(custodyDir(h.root), ledgerName)
@@ -2890,25 +2889,6 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 	}
 	if h.runner.count() != 2 {
 		t.Fatal("recovery did not start each attempt exactly once")
-	}
-}
-
-func TestLegacyQualificationIgnoresCleanedWork(t *testing.T) {
-	h := newHarness(t)
-	h.w.cfg.Node.CacheRoot = t.TempDir()
-	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", ".check-interrupted")
-	if err := os.MkdirAll(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{Dirs: attemptDirs(h.root, "job-1-1")})
-	if err := h.w.checkLegacyQualification(a); err != nil {
-		t.Fatalf("an empty legacy work directory blocked recovery: %v", err)
-	}
-	if err := os.Mkdir(filepath.Join(root, ".tmp"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.w.checkLegacyQualification(a); err == nil {
-		t.Fatal("a possibly live legacy qualification was treated as cleaned")
 	}
 }
 
@@ -3098,7 +3078,7 @@ func restartPrivateInstall(t *testing.T, stage string) {
 	if err := os.WriteFile(logPath, []byte(private), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true, JournalsQualification: true}
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true}
 	if err := writeRecord(h.root, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -4196,7 +4176,6 @@ func TestRestartAfterLostRegistrationReply(t *testing.T) {
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
-		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5801,7 +5780,6 @@ func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
 	q, err := core.Open(core.Config{
 		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
-		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5936,7 +5914,7 @@ func TestRegisteredBuilderYieldsWithoutLiveDemand(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
-			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
+			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register})
 			if err != nil {
 				t.Fatal(err)
 			}
