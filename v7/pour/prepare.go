@@ -161,7 +161,7 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 		return ""
 	case yields || v.BuildRAM > 0:
 		return "another build has yet to give way"
-	case !short && (m.unclaimed() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))):
+	case !short && (p.unclaimed(m) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))):
 		return "waiting for RAM"
 	case !m.buildsBeside(r.missing.Key) && p.replaces(j, r) == "":
 		return "the machine is setting up as much as it can"
@@ -223,7 +223,7 @@ func (p *pass) claimForBuild(j *job, r *route) bool {
 	if need <= 0 || slices.ContainsFunc(m.claims, func(c *claim) bool { return c.r.build && c.r.missing.Key == key }) {
 		return building // it has its RAM, or that is kept for a more urgent job
 	}
-	free := m.unclaimed()
+	free := p.unclaimed(m)
 	for other, e := range m.v.Environments {
 		if tier, ok := p.s.BuildTiers[other]; other != key && ok && tier <= j.tier {
 			free -= clamp(e.HeldRAM) // it may still grow to twice that
@@ -239,10 +239,11 @@ func (p *pass) claimForBuild(j *job, r *route) bool {
 }
 
 // unclaimed is the RAM there now beside what builds that ran short of it claim.
-func (m *machine) unclaimed() int64 {
+// Until such a claim is due, other builds may use its RAM: they stop for it.
+func (p *pass) unclaimed(m *machine) int64 {
 	n := m.free("ram", nil)
 	for _, c := range m.claims {
-		if c.r.build {
+		if c.r.build && !c.at.After(p.now) {
 			n -= c.r.ram
 		}
 	}
