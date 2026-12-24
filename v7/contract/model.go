@@ -1842,6 +1842,10 @@ type Plan struct {
 	RecordedBuilds
 	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 
+	// Standby is where each running job with a copy would go on if its
+	// machine were lost: job -> machine. Nothing is kept free for it.
+	Standby map[string]string `json:",omitempty"`
+
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
 	Paused map[AttemptRef]string `json:"-"`

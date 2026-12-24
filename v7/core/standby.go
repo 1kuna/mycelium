@@ -1,14 +1,11 @@
 package core
 
 import (
-	"cmp"
 	"maps"
-	"slices"
 	"strconv"
 	"strings"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -53,41 +50,23 @@ func (q *Queue) viewCopies(s *contract.Snapshot) {
 }
 
 // standby has the machine where each copied job would go on fetch its copies
-// as they are made, so that little is left to fetch when it has to. It keeps
-// to the machine that has most of them. A waiting job's inputs go first.
-// It returns that machine for each file.
+// as they are made, so that little is left to fetch when it has to. A waiting
+// job's inputs go first. It returns that machine for each file.
 func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]string) {
-	var room map[string]uint64
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
-		if v.Copy == nil {
-			continue
-		}
-		if room == nil {
-			room, at = map[string]uint64{}, map[string]string{}
-			for i := range s.Machines {
-				if m := &s.Machines[i]; m.Fresh && m.Off == "" {
-					room[m.ID] = plan.Room(m)
-				}
-			}
-			p.Prefetch = maps.Clone(p.Prefetch)
-		}
-		var best string
-		missing, needs := v.Copy.Missing, v.Running.Expected["ram"]
-		for _, m := range slices.Sorted(maps.Keys(missing)) {
-			if r, on := room[m]; on && r >= needs && (best == "" || cmp.Or(cmp.Compare(missing[m], missing[best]), cmp.Compare(room[best], r)) < 0) {
-				best = m
-			}
-		}
+		best := p.Standby[v.ID]
 		if best == "" {
 			continue
 		}
-		room[best] -= needs
+		if at == nil {
+			at, p.Prefetch = map[string]string{}, maps.Clone(p.Prefetch)
+		}
 		save := q.jobs[v.ID].Checkpoint
 		for _, f := range save.Files {
 			at[f.SHA256] = best
 		}
-		if missing[best] > 0 && p.Prefetch[best] == "" {
+		if v.Copy.Missing[best] > 0 && p.Prefetch[best] == "" {
 			if p.Prefetch == nil {
 				p.Prefetch = map[string]string{}
 			}

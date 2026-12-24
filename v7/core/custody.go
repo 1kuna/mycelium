@@ -27,7 +27,11 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		return
 	}
 	a.ExpiredAt = tptr(w.now)
-	q.requeue(w, w.job(j.ID), "worker contact expired")
+	j = w.job(j.ID)
+	if copied(j) {
+		j.CarryTo = q.plan.Standby[j.ID] // it has most of the copy
+	}
+	q.requeue(w, j, "worker contact expired")
 }
 
 func (q *Queue) settleExpiry(w *txn, a *store.Attempt) {
