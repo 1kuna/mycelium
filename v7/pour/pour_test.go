@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -61,6 +62,15 @@ type truth struct {
 	ended  bool
 	wakes  time.Duration // how long it starts up before it takes any
 	climbs time.Duration // how long it takes to reach ram; zero is at once
+	reads  time.Duration // how long it reads its data before it computes
+}
+
+// uses is the cores t takes after running for ran.
+func (t *truth) uses(ran time.Duration) float64 {
+	if ran < t.reads {
+		return t.cores / 20
+	}
+	return t.cores
 }
 
 // foot is the RAM t holds after running for ran.
@@ -160,8 +170,8 @@ func (w *world) snapshot() contract.Snapshot {
 				pl := &m.Sample.Pools[i]
 				pl.FreeBytes -= min(pl.FreeBytes, foot[pl.Name])
 			}
-			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.cores)
-			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.cores, Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
+			m.Sample.FreeCPUs = max(0, m.Sample.FreeCPUs-t.uses(ran))
+			reading := contract.AttemptReading{Ref: a.Ref, Footprint: foot, HighWater: foot, Cores: t.uses(ran), Clean: true, CPUSeconds: t.cores * w.now.Sub(a.StartedAt).Seconds()}
 			if !w.bare {
 				reading.Growth = map[string]float64{"ram": float64(t.foot(ran)-t.foot(ran-w.every)) / max(1, w.every.Seconds())}
 			}
@@ -3340,5 +3350,145 @@ func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
 	}
 	if named < 50 || kept < 50 {
 		t.Fatalf("an engine was named %d times and kept %d times", named, kept)
+	}
+}
+
+// Cores that other work was given and leaves unused are there for the next
+// job, however long either of them runs.
+func TestUnusedCoresAreNotKeptForGood(t *testing.T) {
+	t.Parallel()
+	hour := time.Hour
+	type job struct {
+		class       string
+		run         time.Duration // zero: it never ends
+		cores, uses float64
+		timed       bool
+		on          string
+	}
+	for name, c := range map[string]struct {
+		boxes  []int
+		before []job // there for a minute
+		job
+		n      int
+		within time.Duration
+	}{
+		"small jobs beside a server":              {[]int{16}, []job{{"interactive", 0, 16, 0.05, false, "a"}}, job{"experiment", hour, 1, 1, false, ""}, 10, 15 * time.Second},
+		"wide jobs beside servers":                {[]int{16, 16, 16}, []job{{"interactive", 0, 8, 0.05, false, "a"}, {"interactive", 0, 12, 0.05, false, "b"}, {"interactive", 0, 16, 0.05, false, "c"}}, job{"experiment", hour, 6, 6, false, ""}, 6, 15 * time.Second},
+		"most of a machine beside a service":      {[]int{10}, []job{{"interactive", 0, 4, 0.05, false, "a"}}, job{"experiment", hour, 8, 8, false, ""}, 1, 15 * time.Second},
+		"production beside production":            {[]int{16}, []job{{"production", 0, 16, 0.05, false, "a"}}, job{"production", hour, 8, 8, false, ""}, 1, 5 * time.Second},
+		"timed production beside long production": {[]int{16}, []job{{"production", 10 * hour, 16, 2, true, "a"}}, job{"production", 2 * hour, 4, 4, true, ""}, 1, 5 * time.Second},
+		"two cores beside a server, others timed": {[]int{16}, []job{{"interactive", 0, 16, 0.05, false, "a"}, {"experiment", 5 * hour, 1, 1, true, "a"}}, job{"experiment", hour, 2, 2, false, ""}, 1, 15 * time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var ms []contract.MachineView
+			for i, n := range c.boxes {
+				ms = append(ms, box(string(rune('a'+i)), n, 64, "linux"))
+			}
+			w := newWorld(ms...)
+			add := func(id string, x job) *truth {
+				j := work(id, cmp.Or(x.run, 1000*hour), x.uses, 1, "linux")
+				j.v.Class, j.v.PinHost, j.v.Variants[0].CPUCores = x.class, x.on, int(x.cores)
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+				if x.timed {
+					for _, m := range w.machines {
+						w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: x.run, Spread: x.run / 10, Success: 1, Samples: 9, Cores: x.cores, PeakHost: gb, SaveTime: contract.Unknown}
+					}
+				}
+				w.submit(j)
+				return j
+			}
+			for i, x := range c.before {
+				add(fmt.Sprint("before", i), x)
+			}
+			w.step(t, time.Minute)
+			var js []*truth
+			for i := range c.n {
+				js = append(js, add(fmt.Sprint("j", i), c.job))
+			}
+			for range int(c.within / (5 * time.Second)) {
+				w.step(t, 5*time.Second)
+			}
+			for _, j := range js {
+				if j.begun.IsZero() && j.on == nil {
+					t.Fatalf("%s still waits after %v: %+v", j.v.ID, c.within, New().Plan(w.snapshot()).Reasons[j.v.ID])
+				}
+			}
+		})
+	}
+}
+
+// Jobs that read their data first look idle, but all of one kind want their
+// cores in the same minute. A machine never takes more of them than it can
+// run, whether or not one has finished before.
+func TestSiblingsGetTheirCores(t *testing.T) {
+	t.Parallel()
+	for name, tell := range map[string]func(i int, v *contract.JobView){
+		"same work":    func(_ int, v *contract.JobView) { v.Work, v.MemoryWork = "batch", "batch" },
+		"same program": func(_ int, v *contract.JobView) { v.Program = "batch" },
+		"same work, each its own program": func(i int, v *contract.JobView) {
+			v.Work, v.MemoryWork, v.Program = "batch", "batch", contract.WorkKey(fmt.Sprint("p", i))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(box("a", 16, 64, "linux"), box("b", 4, 64, "linux"))
+			for i := range 60 {
+				j := work(fmt.Sprintf("j%02d", i), 20*time.Minute, 1, 1, "linux")
+				j.reads = 150 * time.Second
+				tell(i, &j.v)
+				w.submit(j)
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+			}
+			most, first := map[string]int{}, 0
+			for i := range 75 * 12 {
+				w.step(t, 5*time.Second)
+				n := map[string]int{}
+				for _, j := range w.jobs {
+					if j.on != nil {
+						n[j.on.Machine]++
+					}
+				}
+				for m, k := range n {
+					most[m] = max(most[m], k)
+				}
+				if i == 2 {
+					first = n["a"]
+				}
+			}
+			if most["a"] != 16 || most["b"] != 4 || first != 16 {
+				t.Errorf("%d at first and %v at most, want 16 on 16 cores and 4 on 4", first, most)
+			}
+			for _, j := range w.jobs {
+				if !j.ended {
+					t.Fatalf("%s has not ended after 75 minutes; three rounds of 20 take 60", j.v.ID)
+				}
+			}
+		})
+	}
+}
+
+// Work that keeps arriving with cores it hardly uses keeps nobody out.
+func TestArrivalsKeepNobodyOut(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "linux"))
+	arrive := func(id, class string, run time.Duration, asks int, uses float64) *truth {
+		j := work(id, run, uses, 1, "linux")
+		j.v.Class, j.v.Variants[0].CPUCores = class, asks
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+		w.submit(j)
+		return j
+	}
+	arrive("prod0", "production", 6*time.Minute, 16, 1)
+	w.step(t, time.Minute)
+	j := arrive("wide", "experiment", time.Hour, 6, 6)
+	for i := range 24 {
+		if i%5 == 4 {
+			arrive(fmt.Sprint("prod", i), "production", 6*time.Minute, 16, 1)
+		}
+		w.step(t, 10*time.Second)
+	}
+	if j.begun.IsZero() {
+		t.Errorf("it waits: %+v", New().Plan(w.snapshot()).Reasons["wide"])
 	}
 }

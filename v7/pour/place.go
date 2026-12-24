@@ -1355,4 +1355,8 @@ func (p *pass) try() {
 // kind is what a form's proof speaks for.
 func kind(j *job) contract.WorkKey { return cmp.Or(j.v.Program, j.v.Work) }
 
+// akin says whether two jobs run the same program, or the same command and
+// environment on other data.
+func akin(a, b *job) bool { return a.v.Work == b.v.Work || kind(a) == kind(b) }
+
 func (p *pass) lasts(j *job) time.Duration { return cmp.Or(j.usual, p.typical.run) }

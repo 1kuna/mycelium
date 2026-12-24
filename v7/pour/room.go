@@ -672,12 +672,12 @@ func (h *hold) guesses() bool {
 // slow work that outranks it. A GPU job is worth its cores: its GPU would
 // otherwise sit still.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	idle, outranked := m.spare(g)-m.siblings(r, g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
-	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
+	sated := m.sated("cpu") && m.spare(g) <= m.idle // measured with the work that is there now
 	if want <= idle+1e-9 {
 		return r.width > 0 || !sated
 	}
@@ -691,6 +691,25 @@ func (m *machine) gains(r *route, g gone) bool {
 	}
 	busy := m.cores - room
 	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)
+}
+
+// siblings is how many more cores than they use now jobs of r's kind there
+// would use if each took what r is charged. Jobs of one kind behave alike, and
+// those that began together read their data together and then want their cores
+// together. So none gets a core that another like it was given and has yet to
+// use. All other work counts at what it uses. Production takes what is unused,
+// and a GPU is worth its cores.
+func (m *machine) siblings(r *route, g gone) float64 {
+	n := 0.0
+	if urgent(r.j) || r.width > 0 {
+		return n
+	}
+	for _, h := range m.holds {
+		if h.j != nil && akin(h.j, r.j) && h.tier <= r.j.tier && (h.a == nil || !h.a.Paused) && (g == nil || !g(h)) {
+			n += max(0, r.cores-h.cores)
+		}
+	}
+	return n
 }
 
 // below is how many cores work ranked under tier uses, once the work g marks
