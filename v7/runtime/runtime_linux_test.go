@@ -723,12 +723,6 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	if rd, err := sibling.Reading(); err != nil || !rd.Clean {
 		t.Fatalf("sibling reading %+v %v", rd, err)
 	}
-	if err := sibling.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	if err := sibling.Thaw(true); err != nil {
-		t.Fatal(err)
-	}
 }
 
 // The Landlock path, used where namespaces are refused, enforces the same

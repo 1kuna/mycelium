@@ -303,10 +303,6 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 				if in.Decode(&o) != nil {
 					return
 				}
-				if o.Now != 0 {
-					ts := unix.NsecToTimeval(o.Now)
-					_ = unix.Settimeofday(&ts)
-				}
 				if o.Freeze {
 					send(body.Freeze)
 				}
