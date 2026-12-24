@@ -628,15 +628,20 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if q.cfg.Blobs == nil {
 		return false, nil
 	}
-	q.mu.Lock()
+	q.mu.RLock()
 	epoch := q.epoch
-	q.mu.Unlock()
+	q.mu.RUnlock()
 	ok, err := q.cfg.Blobs.Stat(ctx, ref)
 	if err != nil || !ok {
 		return false, err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	// A sender asks again when the answer is slow. Committing for each request
+	// it gave up on would make the queue slower still.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}

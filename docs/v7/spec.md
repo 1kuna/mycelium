@@ -546,7 +546,8 @@ Every queue command takes `--config`, `--queue` (env `MYCE_QUEUE`), `--token`
 (prefer env `MYCE_TOKEN` or the installed config) and `--joining-file` (env
 `MYCE_JOINING_FILE`). Calls have no fixed timeout: they fail with
 `queue_stalled` only when `GET /api/ping` shows the queue stopped making
-progress.
+progress. While the queue works but a call goes unanswered, they say so on
+stderr and keep waiting.
 
 `myce status --json` keeps `jobs[].{id,name,project,state,machine,since}` and
 `local.{queue,host}` (the menu-bar app decodes them), and the app runs

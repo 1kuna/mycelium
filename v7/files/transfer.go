@@ -42,6 +42,7 @@ type transfer struct {
 	hc        *http.Client
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
+	slow      func() // Upload
 
 	moved       meter
 	peers       sync.Map // pin → *http.Client trusting only that certificate
@@ -294,8 +295,11 @@ func apiError(res *http.Response) error {
 // Upload is the foreground form of Put. It returns a capacity refusal so
 // the caller can report the space the queue needs. Worker transfers can
 // keep waiting for space while they hold completed work.
-func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File) (contract.FileRef, error) {
-	return newTransfer(base, token, hc).put(ctx, f, false)
+// slow is called when a second try in a row makes no progress.
+func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, slow func()) (contract.FileRef, error) {
+	t := newTransfer(base, token, hc)
+	t.slow = slow
+	return t.put(ctx, f, false)
 }
 
 // Put uploads the open file f, from offset 0, unless the queue already
@@ -331,6 +335,9 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 		if offset > accepted {
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
 			continue
+		}
+		if p.failures == 2 && t.slow != nil {
+			t.slow()
 		}
 		if err := p.wait(ctx, err); err != nil {
 			return ref, err

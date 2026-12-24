@@ -114,10 +114,10 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := submitted.PrepareJob()
-	q.mu.Lock()
+	q.mu.RLock()
 	ext, extErr := q.resolveExtension(&spec)
 	epoch := q.epoch
-	q.mu.Unlock()
+	q.mu.RUnlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
 	var variants []contract.Variant
@@ -132,12 +132,12 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	// Immediate admission checks placement under the commit lock with learned
 	// peaks. A static check here would reject jobs on first-run hints alone.
 	if !r.Replicas && foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
-		q.mu.Lock()
+		q.mu.RLock()
 		feasibleErr = q.checkPossible(spec, variants)
 		if feasibleErr == nil && r.QueueReplicas {
 			feasibleErr = q.checkLoadable(spec, variants)
 		}
-		q.mu.Unlock()
+		q.mu.RUnlock()
 	}
 	files := stored(spec)
 	filesErr := q.statAll(ctx, "files", false, files)
