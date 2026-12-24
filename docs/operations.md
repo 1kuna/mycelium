@@ -695,6 +695,8 @@ any others.
     looks, for inputs, outputs and saves.
   [What a guest doesn't notice](native-isolation.md#jobs-in-a-guest) is short.
 - Guests give way to every other program on the Mac and use what is left.
+  macOS also lets their timers run late: a wait of 100 ms takes 150 to 200 ms there,
+  and one of 10 ms about 25 ms. A job that mostly polls in small steps takes longer.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned
   the environment away, the attempt ends with `donor_lost` and runs again.
