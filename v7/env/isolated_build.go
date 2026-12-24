@@ -854,8 +854,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	if err == nil {
 		var reading contract.AttemptReading
-		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, "-q", "-f", "-j", "0",
-			"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock)
+		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot}, environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 	}
@@ -1159,18 +1158,23 @@ func allocationBytes(size uint64) uint64 {
 }
 
 // Attempts run from views that are thrown away, so an image without bytecode
-// is compiled again at every start. compileImage is python -m compileall,
-// whose workers on Linux otherwise need a socket in a temporary directory too
-// deep for a socket's name. The path it records is neutral: Python replaces it
-// on import, and the files can be shared and moved. A checked hash still
+// is compiled again at every start. compileImage does the work of python -m
+// compileall, whose own workers either start a fresh Python each, slow while the
+// standard library has no bytecode, or need a socket in a temporary directory
+// too deep for a socket's name. The path it records is neutral: Python replaces
+// it on import, and the files can be shared and moved. A checked hash still
 // notices a source file the attempt edits. Files that arrived compiled carry a
 // source time the published copy won't have, so they are compiled again.
 // Packages ship templates that do not compile, and an image works without
 // bytecode, so only a build that has to stop fails on this.
-const compileImage = `import compileall, multiprocessing, sys
-if __name__ == "__main__":
-    multiprocessing.set_start_method("spawn")
-    if not compileall.main():
+const compileImage = `import compileall, multiprocessing, os, py_compile, sys
+from concurrent.futures import ProcessPoolExecutor
+def compiled(name):
+    return compileall.compile_file(name, force=True, quiet=1, stripdir=sys.argv[1], prependdir=sys.argv[2],
+        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
+names = [os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files if f.endswith(".py")]
+with ProcessPoolExecutor(mp_context=multiprocessing.get_context("fork")) as pool:
+    if not all(list(pool.map(compiled, names, chunksize=16))):
         print("the files named above have no bytecode")`
 
 // withBytecode adds the room that the image's compiled files can take.
