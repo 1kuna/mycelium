@@ -402,6 +402,15 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 		// A cold image can replace a cold shared install after its usual admission.
 	}
+	if runner, protects := c.run.(interface{ ProtectsPublicImages() bool }); r.Lent && !image && r.Extension == nil && c.public != nil &&
+		publicWheelFinding(r.Recipe) == "" && (!protects || runner.ProtectsPublicImages()) {
+		// What this machine's own jobs would use: the two may differ in their Python.
+		view := r
+		view.Recipe.Key, view.CacheOnly = publicRecipeKey(r.Recipe), true
+		if act, err := c.public.preparePublic(ctx, view); !errors.Is(err, contract.ErrPublicViewUnavailable) {
+			return act, err
+		}
+	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
 		c = c.privateCache(r.PrivateRoot)
 		r.PrivateRoot = ""

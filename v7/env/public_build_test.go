@@ -738,6 +738,25 @@ func (r overlayViewRunner) PrepareOverlay(_ context.Context, view *contract.Envi
 	return r.probe(*view, isolation)
 }
 
+// A guest's Python has to be the one the lending machine's own jobs get.
+func TestALentEnvironmentIsTheOneTheMachineUses(t *testing.T) {
+	req := uvRecipe(t)
+	req.Isolation, req.Lent = "sandboxed", true
+	cache := newCacheWithClock(t.TempDir(), nil, overlayViewRunner{}, contract.SystemClock{})
+	key := publicRecipeKey(req.Recipe)
+	image := cache.public.envDir(key)
+	stamp, err := json.Marshal(marker{Key: key, Public: true, WheelRecordsChecked: true, Activation: map[string]string{"VIRTUAL_ENV": "venv"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(image, markerFile), stamp, 0600)
+	act, err := cache.Prepare(t.Context(), req)
+	if err != nil || act.Dir != image || act.Key != key {
+		t.Fatalf("lent %+v, %v; the machine's own jobs use %s", act, err, image)
+	}
+	cache.Release(act.Key)
+}
+
 func TestWarmPublicViewSelection(t *testing.T) {
 	mountErr := errors.New("mount environment overlay: invalid argument")
 	for _, tt := range []struct {
