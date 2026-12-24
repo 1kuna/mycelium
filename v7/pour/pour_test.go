@@ -345,8 +345,8 @@ func (w *world) obey(pl contract.Plan) {
 			j.begun = w.now
 		}
 		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: j.n}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
-			Cores: st.Cores, Prepare: st.Prepare, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy,
-			Guessed: st.MemorySources["ram"] == contract.MemoryGuess}
+			Cores: st.Cores, Prepare: st.Prepare, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy}
+		j.on.SizedFrom(st.MemorySources)
 		if j.vain {
 			j.on.LastSave = time.Time{}
 		}
@@ -3413,6 +3413,53 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 			if why := plan.ReservationBlocker(&mv, "", pl.Starts[0].Devices); why != "" {
 				t.Errorf("the worker refuses what was started: %s", why)
 			}
+		}
+	}
+}
+
+// A job that has loaded nothing yet says nothing about what it will use, and a
+// size its author stated is no guess because its RAM is one. Either way nothing
+// that needs most of the card starts beside it.
+func TestACardIsNotFreeBeforeItsJobLoads(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name      string
+		card, ram uint64 // that both jobs state
+		keeps     uint64 // of the card, by its driver
+		after     time.Duration
+		uses      uint64
+	}{
+		{"all stated", 24, 4, 0, 5 * time.Second, 0},
+		{"no RAM stated", 24, 0, 0, 5 * time.Second, 0},
+		{"no RAM stated, on a card whose driver keeps some", 24, 0, 1, 5 * time.Second, 0},
+		{"no RAM stated, loaded a little and stayed level", 24, 0, 0, 10 * time.Minute, 2},
+		{"nothing stated", 0, 0, 0, 5 * time.Second, 0},
+	} {
+		w := newWorld(box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24)))
+		w.machines[0].Sample.Pools[1].FreeBytes -= c.keeps * gb
+		job := func(id string, card uint64) *truth {
+			j := onGPU(work(id, time.Hour, 1, 4, "linux"), "cuda", 24)
+			j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = c.ram*gb, card*gb
+			return j
+		}
+		first := job("first", c.card)
+		w.submit(first)
+		pl := New().Plan(w.snapshot())
+		if len(pl.Starts) != 1 {
+			t.Fatalf("%s: the first didn't start: %+v", c.name, pl.Reasons)
+		}
+		st := pl.Starts[0]
+		first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: st.Devices, Whole: st.Whole, Cores: 1, Class: "experiment",
+			Expected: st.Expected, StartedAt: t0.Add(-c.after)}
+		first.on.SizedFrom(st.MemorySources)
+		w.submit(job("next", 20))
+		s := w.snapshot()
+		m := &s.Machines[0]
+		m.Sample.Pools[1].FreeBytes = (24 - c.keeps - c.uses) * gb
+		used := map[string]uint64{"ram": gb, "cuda:0": c.uses * gb}
+		m.Sample.Attempts = []contract.AttemptReading{{Ref: first.on.Ref, Clean: true, Footprint: used, HighWater: used, Growth: map[string]float64{"ram": 0, "cuda:0": 0}}}
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Errorf("%s: a job that needs most of the card started beside it, sized %v", c.name, st.MemorySources)
 		}
 	}
 }

@@ -392,7 +392,7 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	if v.CanMove, v.StaysWhy = a.CanMove, a.StaysWhy; v.CanMove == contract.MoveProgram {
 		v.Resumable, v.LastSave = true, q.clock.Now() // stopping it loses nothing
 	}
-	v.Guessed = guessed(a)
+	v.SizedFrom(a.MemorySources)
 	if a.Stop != nil {
 		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
