@@ -1627,9 +1627,10 @@ Two planners can decide what runs where. The default is unchanged. The new one,
 `"rebuild_for"` names the GPU platforms that jobs written for another maker may
 run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
 `["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
-written. What already runs in a rebuilt form finishes, and proofs are kept. Only
-`pour` uses rebuilt forms: under the default planner jobs have none, proven or
-not, whatever `rebuild_for` says.
+written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
+any other project's run as written and are never checked. What already runs in a
+rebuilt form finishes, and proofs are kept. Only `pour` uses rebuilt forms:
+under the default planner jobs have none, proven or not, whatever these say.
 
 A release from before rebuilt forms counts a rebuilt program's crash against
 the job itself, which also fails production waiting for it. Before going back
