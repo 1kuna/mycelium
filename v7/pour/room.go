@@ -81,6 +81,7 @@ type hold struct {
 	leaves bool              // its stop is under way and on time
 	stuck  bool              // nobody can say when it will be gone
 	over   int64             // RAM used past what it was granted
+	wants  *float64          // cores it would use now if it never waited for one; nil when nobody knows
 	read   bool              // it is measured, and how fast it grows
 	rate   float64           // bytes of RAM it takes each second
 	grows  int64             // RAM it is still expected to take
@@ -255,9 +256,14 @@ func (p *pass) account(m *machine) {
 		}
 		if settled && !a.Paused {
 			// Cores a command was lent beyond its charge go to new work.
-			spare := max(0, min(h.cores, float64(a.Threads))-a.Cores)
+			beyond := func(n float64) float64 { return max(0, min(n, float64(a.Threads))-a.Cores) }
+			spare := beyond(h.cores)
 			h.cores -= spare
 			lent += spare
+			if rd.Wants != nil {
+				wants := *rd.Wants - beyond(*rd.Wants)
+				h.wants = &wants
+			}
 		}
 		used += h.cores
 		m.holds = append(m.holds, h)
@@ -673,7 +679,7 @@ func (h *hold) guesses() bool {
 // slow work that outranks it. A GPU job is worth its cores: its GPU would
 // otherwise sit still.
 func (m *machine) gains(r *route, g gone) bool {
-	idle, outranked := m.spare(g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
+	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
@@ -686,7 +692,7 @@ func (m *machine) gains(r *route, g gone) bool {
 		return false
 	}
 	below := m.below(r.j.tier, g)
-	room := idle + below // stopping what it outranks would add nothing to this
+	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
 	if r.width > 0 || want <= room+1e-9 {
 		return true
 	}
@@ -704,6 +710,27 @@ func (m *machine) below(tier int, g gone) float64 {
 		}
 	}
 	return n
+}
+
+// gets is how many of n cores j would get if it started once the work g marks
+// is gone. Work there that ranks as high takes the cores it waits for first,
+// so there are no more than if nothing it outranks were there. Nothing waits
+// for a core that is idle now. Work that someone waits on starts all the same.
+func (m *machine) gets(j *job, n float64, g gone) float64 {
+	if urgent(j) {
+		return n
+	}
+	left := m.cores
+	for _, h := range m.holds {
+		switch {
+		case h.tier > j.tier || g != nil && g(h):
+		case h.wants != nil:
+			left -= *h.wants
+		default:
+			left -= h.cores
+		}
+	}
+	return min(n, max(m.idle, left))
 }
 
 // spare is how many cores are unused once the work g marks is gone.

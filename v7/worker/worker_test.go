@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1423,6 +1424,29 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 	h.until(func() bool {
 		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, _, is := procs[id].state(); return is })
 	}, false)
+}
+
+// What a job would use if it never waited for a core follows what it does now,
+// not what it did before, in both directions.
+func TestAJobWantsWhatItWouldUseNow(t *testing.T) {
+	a, at, r := &attempt{}, time.Unix(0, 0), contract.AttemptReading{}
+	if a.observeCores(at, r) != nil {
+		t.Fatal("one reading says nothing yet")
+	}
+	for i, c := range []struct {
+		width, runs float64 // cores while it runs, and the share of the time it does
+	}{{10, 1}, {10, 0.5}, {1, 1}, {1, 0.25}, {10, 0.1}, {0, 1}} {
+		var got float64
+		for range 8 {
+			at = at.Add(2 * time.Second)
+			r.CPUSeconds += 2 * c.width * c.runs
+			r.Waited += time.Duration(2 * (1 - c.runs) * float64(time.Second))
+			got = *a.observeCores(at, r)
+		}
+		if math.Abs(got-c.width) > 0.4 {
+			t.Errorf("step %d: it wants %.2f cores, not %v", i, got, c.width)
+		}
+	}
 }
 
 // The time a job waits for a processor is not its own, also across a restart:

@@ -1737,7 +1737,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 					go keepWaited(a.dirs, r.Waited)
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
-				a.observeCores(s.At, r.CPUSeconds)
+				r.Wants = a.observeCores(s.At, r)
 			}
 			a.reading = r
 			if incomplete {
