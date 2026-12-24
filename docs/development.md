@@ -127,17 +127,13 @@ across the fleet from a commit you haven't pushed. Add
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
 volume. Pull requests split the core suite across four Linux runners. Runs on
-`main` split the native macOS tests across five macOS runners and add the
-largest supported jobs on Linux. A deploy reads those results instead of
+`main` split the native macOS tests across five macOS runners. A deploy reads those results instead of
 testing the commit again, and runs only the tests that need a real Mac.
 
 `main` finishes the run it started and keeps only the newest commit waiting. A
 commit that was replaced while waiting can't be deployed; deploy a newer one.
 
 To run one shard, use `scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
-Before changing planning or job size limits, run the largest jobs yourself with
-`scripts/gate-checks.sh release-envelope NAME`, where `NAME` is `Demand`,
-`DemandSeed`, `Fanout` or `Remaining`. Pull requests don't run them.
 
 Run the full gate before a release batch. For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
