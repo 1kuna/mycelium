@@ -591,9 +591,7 @@ type Process interface {
 	Done() <-chan Exit
 	Terminate() error // SIGTERM the group (save point)
 	Kill() error      // SIGKILL the whole tree, exact
-	Freeze() error    // owner return (MY-65)
-	Thaw(background bool) error
-	// Background changes the priority alone, and resumes nothing. Processes that
+	// Background changes the priority alone. Processes that
 	// keep up to this many cores busy stay as they are, where they can be told
 	// apart.
 	Background(on bool, keep float64) error

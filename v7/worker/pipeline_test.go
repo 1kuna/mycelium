@@ -128,7 +128,7 @@ func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
 	if err := pipelineWrite(root, pipelineDir+"/ready.json", contract.PipelineReady{Protocol: 1, MaxItems: 1}); err != nil {
 		t.Fatal(err)
 	}
-	h.until(func() bool { terminated, _, _, _ := proc.state(); return terminated > 0 }, true)
+	h.until(func() bool { terminated, _, _ := proc.state(); return terminated > 0 }, true)
 	// Model a partial download and a volume unable to create another
 	// journal. The initial lease record is already durable.
 	if err := root.MkdirAll(pipelineStage+"item-1/inputs", 0700); err != nil {

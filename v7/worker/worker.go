@@ -1538,8 +1538,8 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample the owner freeze and thaw (MY-65,
-// MY-72) once the slower host readings finish.
+// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
 		w.checkRecoveredExits()

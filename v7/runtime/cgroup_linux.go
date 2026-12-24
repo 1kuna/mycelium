@@ -699,7 +699,7 @@ func (g *cgroupGroup) pids(file string) ([]int, error) {
 }
 
 // waitEvent waits until cgroup.events shows key at want. The kernel updates
-// it asynchronously after freeze and kill requests.
+// it asynchronously after a kill request.
 func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) error {
 	pause := time.Millisecond
 	for {
@@ -727,19 +727,8 @@ func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) e
 	}
 }
 
-func (g *cgroupGroup) freeze() error {
-	if err := g.write("cgroup.freeze", "1"); err != nil {
-		return err
-	}
-	return g.waitEvent("frozen", 1, nil)
-}
-
-// thaw leaves the share as it is: it ranks the job among the worker's own,
+// background leaves the share as it is: it ranks the job among the worker's own,
 // and the owner's programs run in other groups.
-func (g *cgroupGroup) thaw(bool) error {
-	return g.write("cgroup.freeze", "0")
-}
-
 func (g *cgroupGroup) background(bool, float64) error { return nil }
 
 func (g *cgroupGroup) kill() error {
