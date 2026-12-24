@@ -648,7 +648,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && (stay || !r.m.diskAfter(removed).later(r, true)) {
 				return false
 			}
-			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
+			if now.r != nil && r.width == 0 && r.m.gets(j.tier, r.m.spare(removed), removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
 			c, ok := p.fits(r, removed)
