@@ -872,6 +872,9 @@ work so takes fewer jobs, or none, and takes more again as that work ends.
 Production and interactive jobs still start there, and nothing that runs is
 stopped for it.
 
+A job that only waits for the disk keeps its cores, though they look idle. More
+jobs beside it would make the disk slower for all of them.
+
 macOS has no such shares. There, while jobs that outrank others keep whole
 cores busy, the others that the fast cores can't hold beside them run in the
 background, and return to normal once the cores are free. A job without cores of

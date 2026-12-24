@@ -34,7 +34,7 @@ type stopReq struct {
 	grace        time.Duration // stop allowance from SIGTERM or the last observed save progress
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
-	reason       string // a memory stop's pool, footprint, E, free and reserve
+	reason       string // a memory stop's pool, footprint, E, free and reserve, or the wall time that ran out
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
 }
 
@@ -54,7 +54,7 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
 	case r.wall:
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded", Reason: r.reason}
 	}
 	return contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(r.cause)}
 }

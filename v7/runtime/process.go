@@ -87,9 +87,9 @@ func (r exitRecord) cause() *contract.Cause {
 	}
 	switch r.Fault {
 	case faultSidecar:
-		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault, DetailCode: r.Detail}
+		return &contract.Cause{Operation: "sidecar", Class: "job", Code: r.Fault, DetailCode: r.Detail, Reason: r.Cause}
 	case faultCommand:
-		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault}
+		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault, Reason: r.Cause}
 	case faultLauncher, faultSuper:
 		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}

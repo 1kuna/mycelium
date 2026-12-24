@@ -161,14 +161,15 @@ func extensionList(ctx context.Context, s stdio, a *authority, f *flag.FlagSet, 
 	if platform == "" {
 		return printJSON(s.out, list)
 	}
+	var stateRoot string
 	if cache == "" {
 		cfg, err := client.ReadInstalled(a.config)
 		if err != nil || cfg.CacheRoot == "" {
 			return errors.New("list --gpu reads a worker's environment cache: run it on an installed worker or pass --environment-cache")
 		}
-		cache = filepath.Join(cfg.CacheRoot, "environments")
+		cache, stateRoot = filepath.Join(cfg.CacheRoot, "environments"), cfg.StateRoot
 	}
-	inv, err := probe.CurrentInventory(ctx)
+	inv, err := probe.CurrentInventory(ctx, stateRoot)
 	if err != nil {
 		return err
 	}

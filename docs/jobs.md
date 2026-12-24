@@ -56,7 +56,7 @@ myce spec check --resolve --entry NAME
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
 | `job_priority` | `normal` | `urgent`, `normal` or `low` across projects within a class band. [Change a live job](scheduling.md#job-priority-and-owner-policy). |
-| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
+| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. What kind of work it is. The band comes first, then `job_priority` ([how they combine](scheduling.md#job-priority-and-owner-policy)). |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
@@ -110,7 +110,7 @@ Every other setting sits under `advanced:` and has a good default:
 ```yaml
 name: train
 project: example
-priority: experiment
+class: experiment
 run: {command: [python, train.py]}
 needs: {platform: cuda}
 advanced:

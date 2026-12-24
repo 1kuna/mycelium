@@ -184,6 +184,51 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 	}
 }
 
+// The queue works for others while one read or upload gets no answer. The
+// caller hears about it, a few times and not at every probe.
+func TestUnansweredCallSaysSo(t *testing.T) {
+	for _, call := range []string{"read", "upload"} {
+		t.Run(call, func(t *testing.T) {
+			t.Parallel()
+			var pings atomic.Int64
+			silent := func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"queue_progress":{"releases":%d,"waiting":2,"p99_ms":1}}`, pings.Add(1))
+			})
+			mux.HandleFunc("GET /api/jobs/slow", silent)
+			mux.HandleFunc("/api/files/", silent)
+			c := testClient(t, mux)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var err error
+			want, times := "still waiting", 3
+			var notice bytes.Buffer
+			c.retryOutput = writerFunc(func(b []byte) (int, error) {
+				if times--; times == 0 {
+					cancel()
+				}
+				return notice.Write(b)
+			})
+			if call == "read" {
+				_, err = c.Job(ctx, "slow", "")
+			} else {
+				path := filepath.Join(t.TempDir(), "input")
+				if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				want, times = "still trying", 1
+				_, err = c.PutPath(ctx, path)
+			}
+			c.retryMu.Lock()
+			defer c.retryMu.Unlock()
+			if !errors.Is(err, context.Canceled) || !strings.Contains(notice.String(), want) || call == "read" && pings.Load() <= 3 {
+				t.Fatalf("%v after %d probes, said %q", err, pings.Load(), notice.String())
+			}
+		})
+	}
+}
+
 // A live queue that stops committing trips the progress watch. Wait must
 // keep the same revisions through recovery.
 func TestWaitRecoversAfterStall(t *testing.T) {
@@ -616,3 +661,7 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		}
 	}
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }

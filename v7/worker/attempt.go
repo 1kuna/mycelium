@@ -1153,7 +1153,7 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed, Reason: err.Error()}
 		return &res
 	}
 	fmt.Fprintln(ours{a.spool}, "extension check passed")
@@ -1586,7 +1586,7 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			if left := a.launch.WallTime + a.reading.Waited - w.clock.Now().Sub(a.rec.StartedAt); left > 0 {
 				a.wall = w.clock.After(left)
 			} else {
-				w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+				w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable, reason: fmt.Sprintf("the job was still running at its wall time limit of %v", a.launch.WallTime)})
 			}
 			w.mu.Unlock()
 		case <-w.ctx.Done():
@@ -1919,10 +1919,11 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 	}
 	names, err := w.cfg.Collect(a.dirs.Work, a.launch)
 	if err != nil {
-		if cause, ok := files.CauseOf(err); ok && cause.Class == "host" {
+		cause, ok := files.CauseOf(err)
+		if ok && cause.Class == "host" {
 			return nil, false, &cause, err
 		}
-		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract", Reason: cause.Reason}, err
 	}
 	out := contract.FileManifest{}
 	cached := a.launch.CacheOutputs && len(names) > 0
@@ -1930,7 +1931,8 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		ref, adopted, err := w.putIn(a, a.dirs.Work, name, a.launch.CacheOutputs)
 		switch {
 		case jobsFile(err):
-			return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+			return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract",
+				Reason: fmt.Sprintf("the command exited with code 0, but its output %q was removed or replaced while it was being kept", name)}, err
 		case err != nil:
 			return nil, false, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}

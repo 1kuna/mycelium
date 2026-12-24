@@ -62,7 +62,7 @@ func mayDrop() bool { return unix.Access(dropSocket(os.Getuid()), unix.W_OK) == 
 // CacheAdvice says how an administrator lets this user's worker have file
 // cache dropped, or "" where it can or would never need to.
 func CacheAdvice(ctx context.Context) string {
-	inv, err := CurrentInventory(ctx)
+	inv, err := CurrentInventory(ctx, "")
 	if err != nil || mayDrop() || !slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
 		return ""
 	}

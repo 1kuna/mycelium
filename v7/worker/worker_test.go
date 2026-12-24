@@ -3349,7 +3349,8 @@ func TestOutputFaultsNameWhoseFault(t *testing.T) {
 			h.runner.proc(0).exit(contract.Exit{Code: 0})
 			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 			res, _ := h.api.result()
-			if res.Success || res.Outcome != c.outcome || res.Cause == nil || res.Cause.Class != c.class || res.Cause.Code != c.code {
+			if res.Success || res.Outcome != c.outcome || res.Cause == nil || res.Cause.Class != c.class || res.Cause.Code != c.code ||
+				c.class == "job" && !strings.Contains(res.Cause.Reason, `"r.txt"`) {
 				t.Fatalf("result %+v cause %+v, want %s (%s %s)", res, res.Cause, c.outcome, c.class, c.code)
 			}
 		})
@@ -3942,7 +3943,7 @@ func TestWallTime(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.clock.Advance(time.Hour)
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" {
+	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" || !strings.Contains(res.Cause.Reason, "1h0m0s") {
 		t.Fatalf("result: %+v", res)
 	}
 }
@@ -5540,7 +5541,7 @@ func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
 			}
 			got, delivered := h.api.result()
 			if errors.Is(tc.err, env.ErrQualification) {
-				if !delivered || got.Outcome != contract.OutcomeJobFault || got.Cause == nil || got.Cause.Code != "qualification_failed" {
+				if !delivered || got.Outcome != contract.OutcomeJobFault || got.Cause == nil || got.Cause.Code != "qualification_failed" || got.Cause.Reason != tc.err.Error() {
 					t.Fatalf("genuine check failure lost its verdict: %+v", got)
 				}
 				return

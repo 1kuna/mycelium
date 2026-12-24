@@ -179,6 +179,7 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
+	t.Setenv("LD_LIBRARY_PATH", "/worker/gpu/lib")
 	src := t.TempDir()
 	version := run(t, src, "python3", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
 	os.WriteFile(filepath.Join(src, "pyproject.toml"), []byte("[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">="+version+"\"\ndependencies = []\n"), 0644)
@@ -257,6 +258,11 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
 		t.Fatalf("activation %+v: %v", act, err)
+	}
+	// A GPU toolkit on the worker must not replace a library the lock pinned.
+	if libs := act.Env["LD_LIBRARY_PATH"]; runtime.GOOS == "linux" &&
+		(!strings.HasPrefix(libs, filepath.Join(act.Dir, "venv", "lib")+":") || !strings.HasSuffix(libs, ":/worker/gpu/lib")) {
+		t.Fatalf("library folders %q: want the environment's before the worker's", libs)
 	}
 	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
 		t.Fatalf("wrapper output %q, want 42", got)
@@ -935,6 +941,58 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
 		t.Fatal("failed check qualified")
+	}
+}
+
+// An extension check runs under its own project, so its pass was kept with an
+// image the live project never uses, and the first live job checked again.
+func TestPassCountsForEveryProjectsImage(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	c.project = newCacheAt(ProjectWheelCache(c.root), nil, c.run, c.clock)
+	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
+	qualify := func(project string, change func(*contract.EnvRequest)) (string, int) {
+		t.Helper()
+		recipe := contract.EnvironmentRecipe{Platform: "fake", LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{
+			"requirements.txt": []byte("docopt @ git+https://github.com/docopt/docopt@" + strings.Repeat("a", 40) + "\n")}}
+		selectIsolatedRecipe(&recipe, project)
+		recipe = recipe.SelectImage()
+		if !recipe.IsolatedImage() {
+			t.Fatal("the recipe has no image")
+		}
+		req := contract.EnvRequest{Recipe: recipe, Target: x.Variants[0].Target, Extension: x, Devices: []contract.Device{card},
+			JobEnv: attemptEnv(t, x), ExtensionCache: t.TempDir()}
+		if change != nil {
+			change(&req)
+		}
+		before := len(runner.started())
+		act := contract.Activation{Key: recipe.ImageKey, Dir: t.TempDir(), Env: map[string]string{}}
+		if err := c.qualify(t.Context(), c, req, act, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(c.project.root, imageChecksDir, recipe.ImageKey), len(runner.started()) - before
+	}
+	checked, runs := qualify(contract.ExtensionCheckProject, nil)
+	if runs != 1 {
+		t.Fatalf("first check ran %d times", runs)
+	}
+	live, runs := qualify("live", nil)
+	if live == checked || runs != 0 {
+		t.Fatalf("the live project checked %d times after a pass", runs)
+	}
+	if err := os.RemoveAll(checked); err != nil { // evicted with its image
+		t.Fatal(err)
+	}
+	if _, runs = qualify("live", nil); runs != 0 {
+		t.Fatal("the pass went with the other project's image")
+	}
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Recheck = true }); runs != 1 {
+		t.Fatal("an explicit check reused a pass")
+	}
+	other := card
+	other.Identity = "right"
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Devices = []contract.Device{other} }); runs != 1 {
+		t.Fatal("another card inherited the pass")
 	}
 }
 
