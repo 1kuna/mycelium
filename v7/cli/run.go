@@ -98,7 +98,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	target := notifyFlag(f)
 	var inputArgs []string
-	f.Func("input", "per-submission file DEST=PATH (repeatable; adapter entry or portable command)", func(v string) error {
+	f.Func("input", "also send this local file or folder: PATH, or DEST=PATH to rename it (repeatable; an adapter entry takes DEST=PATH files)", func(v string) error {
 		inputArgs = append(inputArgs, v)
 		return nil
 	})
@@ -108,14 +108,25 @@ func run(ctx context.Context, s stdio, args []string) error {
 	// Checked after parsing: the flag package would turn a refusal from the
 	// flag's own function into an untyped error and lose the usage code.
 	inputs := map[string]string{}
+	var files []string
+	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
 	for _, v := range inputArgs {
 		dest, local, ok := strings.Cut(v, "=")
+		if _, err := os.Stat(v); !useEntry && v != "" && (err == nil || !ok) {
+			files = append(files, v)
+			continue
+		}
 		if _, dup := inputs[dest]; !ok || !cleanName(dest) || local == "" || dup {
 			return fail(exitUsage, "entry_input_invalid: expected a clean, unique DEST=PATH")
 		}
 		inputs[dest] = local
 	}
-	useEntry := *adapter != "" || *entry != "" || f.NArg() == 0
+	command, trials := f.Args(), []string(nil)
+	if i := slices.Index(command, ":::"); i >= 0 {
+		if command, trials = command[:i], command[i+1:]; len(command) == 0 || len(trials) == 0 {
+			return fail(exitUsage, "to run a command once per value: myce run -- COMMAND {} ::: VALUE VALUE")
+		}
+	}
 	// In a checkout a command means the project in front of the caller, and
 	// the caller wants its answer. --portable=false is the one-off without it.
 	alone := isSet(f, "portable") && !*portable
@@ -124,6 +135,16 @@ func run(ctx context.Context, s stdio, args []string) error {
 		*portable = true
 		if !*resolve && !*qualify && !*detach && !*idOnly && !*waitFlag && !isSet(f, "notify") {
 			*summary = true
+		}
+	}
+	if !useEntry && !*portable && !alone {
+		if len(trials) > 0 {
+			*portable = true // refused below with the reason
+		}
+		for _, arg := range command {
+			if author.LocalFile(arg) {
+				return fail(exitUsage, "%s would stay here, because this folder isn't in a Git checkout. Run git init in the script's folder first, no commit needed. If the command doesn't need the file, add --portable=false", arg)
+			}
 		}
 	}
 	waiting := *waitFlag || *outDir != "" || *summary && !*resolve
@@ -217,9 +238,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	switch {
 	case isSet(f, "platform"):
 		return errors.New("--platform requires an adapter entry")
-	case len(inputs) > 0 && !*portable:
+	case len(inputs)+len(files) > 0 && !*portable:
 		return errors.New("--input requires an adapter entry or --portable")
-	case *outDir != "" && len(outputs) == 0 && len(references) == 0:
+	case *outDir != "" && len(outputs) == 0 && len(references) == 0 && !*portable:
 		return fail(exitUsage, "--out requires --output for inline commands: myce run --out DIR --output NAME -- <command>")
 	case isSet(f, "cpu") && *cpu <= 0:
 		return errors.New("cpu must be positive")
@@ -239,9 +260,10 @@ func run(ctx context.Context, s stdio, args []string) error {
 		// With --verified or --out, freeze the final job once. Its trials use
 		// the same bytes and never own the final submission receipt.
 		verifiedRun := *verified || *qualify && *outDir != ""
-		cmd := author.PortableOptions{Name: *name, Command: f.Args(), Lock: *lock, Outputs: outputs, Project: *project, References: references,
+		cmd := author.PortableOptions{Name: *name, Command: command, Trials: trials, Files: files, Lock: *lock, Outputs: outputs, Project: *project, References: references,
 			VerifiedOnly: verifiedRun, Qualify: *qualify && !verifiedRun, Resumable: *resumable,
-			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{}}
+			GPU: *gpu, CPU: *cpu, Needs: *needs, OS: *system, Resolve: *resolve, Discovery: &author.Discovery{},
+			Return: !*resumable && !*qualify && len(references) == 0}
 		var checked contract.WorkKey
 		if *qualify {
 			cmd.BeforePublish = func(sub contract.Submission) error {
@@ -260,6 +282,14 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
+		}
+		if !*resolve {
+			if named := cmd.Discovery.Named; len(named) > 0 {
+				fmt.Fprintln(s.err, "Also sending "+shortList(named))
+			}
+			for _, note := range cmd.Discovery.Notes {
+				fmt.Fprintln(s.err, "note: "+note)
+			}
 		}
 		if supplied := cmd.Discovery.Inferred.Supplied; len(supplied) > 0 && !*resolve {
 			fmt.Fprintln(s.err, "Supplied "+strings.Join(supplied, ", ")+".")
@@ -385,6 +415,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		return err
 	}
 	sub.Spec.JobPriority = job.Spec.JobPriority
+	if job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
+		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its result. To run it again, add --key NAME")
+	}
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
@@ -520,13 +553,16 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	if note := sourceNote(author.JobSource(id)); note != "" {
 		fmt.Fprintln(s.err, id+" ran "+note)
 	}
+	if author.JobReturns(id) {
+		return returned(ctx, s, c, id, last, summary, out)
+	}
 	if summary && out == "" && last.State == contract.StateSucceeded {
 		j, err := c.Job(ctx, last.ID, "")
 		if err != nil {
 			return fail(exitInfra, "%s succeeded, but its details are unavailable: %s", id, err)
 		}
-		_, err = fmt.Fprintln(s.err, commandOutcome(ctx, c, j))
-		return err
+		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
+		return printOutcome(s, head, detail)
 	}
 	if last.State != contract.StateSucceeded {
 		j, err := c.Job(ctx, last.ID, "")
@@ -534,7 +570,8 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 			return fail(exitInfra, "%s\n%s", waitLine(last), err)
 		}
 		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
-			return fail(commandExit(j), "%s", commandOutcome(ctx, c, j))
+			head, detail := commandOutcome(ctx, c, j, outcomeBytes)
+			return fail(commandExit(j), "%s", clauses("\n", head, detail))
 		}
 		if summary {
 			if last.Next == "" && j.State == contract.StateFailed {
@@ -556,6 +593,94 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
 	}
 	_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+	return err
+}
+
+// printOutcome keeps the command's own output on stdout, ready to pipe.
+func printOutcome(s stdio, head, detail string) error {
+	if _, err := fmt.Fprintln(s.err, head); err != nil || detail == "" {
+		return err
+	}
+	_, err := fmt.Fprintln(s.out, detail)
+	return err
+}
+
+// returned ends an attached project command: its answer, and the files it
+// wrote, whether it passed or not.
+func returned(ctx context.Context, s stdio, c *client.Client, id string, last contract.WaitState, summary bool, out string) error {
+	j, err := c.Job(ctx, last.ID, "")
+	if err != nil {
+		return fail(exitInfra, "%s\n%s", waitLine(last), err)
+	}
+	jobs, err := runs(ctx, c, j)
+	if err != nil {
+		return fail(exitInfra, "%s\n%s", waitLine(last), err)
+	}
+	if out != "" && last.State == contract.StateSucceeded {
+		n, err := fetchResult(ctx, c, id, out, 0, true)
+		if ctx.Err() != nil {
+			return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+		}
+		if err != nil {
+			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
+		}
+		_, err = fmt.Fprintf(s.err, "%s succeeded. outputs verified: %d file(s) in %s\n", id, n, out)
+		return err
+	}
+	note, err := bringBack(ctx, c, id, jobs, out)
+	if ctx.Err() != nil {
+		return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+	}
+	if err != nil {
+		return fail(exitInfra, "%s %s, but its files are not here: %s\nTry again with myce wait %s", id, displayState(j.State), err, id)
+	}
+	if note != "" {
+		defer fmt.Fprintln(s.err, note)
+	}
+	if j.FanOut != nil && summary {
+		return trialOutcomes(ctx, s, c, j, jobs)
+	}
+	if last.State == contract.StateSucceeded {
+		if !summary {
+			_, err := fmt.Fprintln(s.err, waitLine(last))
+			return err
+		}
+		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
+		return printOutcome(s, head, detail)
+	}
+	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
+		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
+		return fail(commandExit(j), "%s", clauses("\n", head, detail))
+	}
+	if last.Next == "" && j.State == contract.StateFailed {
+		last.Next = j.FailureAction()
+	}
+	return fail(commandExit(j), "%s", waitFailure(last))
+}
+
+// trialOutcomes prints what each trial said under its name.
+func trialOutcomes(ctx context.Context, s stdio, c *client.Client, j contract.Job, jobs []ran) error {
+	code, failed := 0, []string{}
+	for _, r := range jobs {
+		head, detail := commandOutcome(ctx, c, r.job, outcomeBytes/len(jobs))
+		if r.job.State != contract.StateSucceeded {
+			failed = append(failed, r.key)
+			if code == 0 {
+				code = commandExit(r.job)
+			}
+			if r.job.ExitCode == nil || *r.job.ExitCode <= 0 {
+				reason, _ := jobReason(r.job)
+				detail = clauses("\n", reason, detail)
+			}
+		}
+		if _, err := fmt.Fprintln(s.out, clauses("\n", "== "+r.key+": "+head, detail)); err != nil {
+			return err
+		}
+	}
+	if len(failed) > 0 || j.State != contract.StateSucceeded {
+		return fail(max(code, 1), "%s %s: %d of %d trials failed: %s", j.ID, displayState(j.State), len(failed), len(j.Spec.FanOut.Pieces), shortList(failed))
+	}
+	_, err := fmt.Fprintf(s.err, "%s succeeded: %d trials\n", j.ID, len(jobs))
 	return err
 }
 

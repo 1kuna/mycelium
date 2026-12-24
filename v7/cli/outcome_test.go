@@ -22,7 +22,7 @@ func TestOutcomeText(t *testing.T) {
 		{name: "missing tool", failed: true, log: noise + "run.sh: line 3: deno: command not found\n", want: []string{"deno: command not found"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			counts, failures := outcomeText(tc.log, tc.failed)
+			counts, failures := outcomeText(tc.log, tc.failed, outcomeBytes)
 			if counts != tc.counts || !tc.failed && failures != "" || len(failures) > outcomeBytes+100 {
 				t.Fatalf("counts %q, %d bytes: %q", counts, len(failures), failures)
 			}
@@ -39,7 +39,7 @@ func TestOutcomeText(t *testing.T) {
 		})
 	}
 	many := "=== short test summary info ===\n" + strings.Repeat("FAILED a::b - "+strings.Repeat("x", 100)+"\n", 900)
-	if _, failures := outcomeText(many, true); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
+	if _, failures := outcomeText(many, true, outcomeBytes); len(failures) > outcomeBytes+100 || !strings.Contains(failures, "more lines") {
 		t.Fatalf("unbounded failure: %d bytes", len(failures))
 	}
 }

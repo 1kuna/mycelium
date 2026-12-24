@@ -11,19 +11,39 @@ of the checkout or worktree:
 myce run -- ./scripts/test-all.sh
 myce run -- uv run pytest
 myce run --os macos -- swift test
+myce run -- uv run python local-only/try.py --scene /tmp/scene.json --out out/a.json
+myce run --input local-only/frames -- python local-only/try.py
+myce run -- python local-only/try.py --seed {} --out out/{}.json ::: 1 2 3
 ```
 
-It waits, then prints the exit code, time, machine and totals. A failure adds
-what failed and `myce logs JOB_ID` for the rest. Use `--wait` to stream the log
+It waits, then prints the command's output, or a test suite's totals, on
+stdout. The exit code, time and machine go to stderr. A failure adds what
+failed and `myce logs JOB_ID` for the rest. Use `--wait` to stream the log
 instead, or `--detach` for only the job ID. If the wait is interrupted, repeat
 the command to rejoin the same job. To run identical work again, add a new
 `--key`.
 
 - **Files.** Every tracked file goes with its edits, and so does every new file
-  Git doesn't ignore. Ignored files never go. If a failed command names one that
-  exists here, the result says so. Send it with `--input DEST=PATH` if the
-  command needs it. The job sees a fresh Git repository with one commit, so
+  Git doesn't ignore. A file the command names goes too when Git ignores it or
+  it lies outside the project. An outside file lands in the project's root and
+  its argument is rewritten to match. For a file or folder that only the script
+  names, add `--input PATH`, or `--input DEST=PATH` to choose its place.
+  Mycelium reads the script first. It stops if an import would be missing and
+  notes other files that stay here, with the flags to add. No other ignored
+  file goes, and files that look like credentials never do. Production jobs
+  take code only from commits. The job sees a fresh Git repository with one commit, so
   commands that need the project's history can't run this way yet.
+- **Results.** Files the command writes come back to the same places here,
+  after a failure too. That includes ignored folders the command or its script
+  names, such as `out/`. Others are listed, and `--output PATH` brings them
+  back. If you edited a file after sending it, or two trials wrote different
+  content under one name, the returned copy goes to `.mycelium/results/JOB_ID`
+  instead. Use `--out DIR` to collect everything in one folder. After
+  `--detach`, `myce wait JOB_ID` puts the files in place.
+- **Trials.** Each value after `:::` is one run. `{}` marks where it goes,
+  otherwise it goes last. A value such as `'--seed 1 --rate 0.1'` can hold
+  several arguments. The runs share one upload, can use several machines at
+  once and don't stop each other.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
   script you run, supplies its tools. Without one, Mycelium finds the tools your
   source calls by name, such as ffmpeg, Node, Go or uv, and supplies the

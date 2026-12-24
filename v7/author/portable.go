@@ -72,6 +72,11 @@ type Discovery struct {
 	tool             string
 	detectedLock     string
 	suite            suite
+	trial            []string // the first trial's arguments, inspected with the shared command
+	returns          bool
+	keep             []string
+	Named            []string `json:"named_files,omitempty"` // sent because the command names them
+	Notes            []string `json:"notes,omitempty"`
 	Observed         struct {
 		Sent
 		SourceFiles int      `json:"source_files"`
@@ -359,32 +364,6 @@ func checkCredentialArgs(cmd []string) error {
 	return nil
 }
 
-func checkPortableArgs(cmd []string, inputs map[string]string) error {
-	if err := checkCredentialArgs(cmd); err != nil {
-		return err
-	}
-	for _, arg := range cmd {
-		if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
-			arg = value
-		}
-		if filepath.IsAbs(arg) || arg == ".." || strings.HasPrefix(filepath.Clean(arg), "../") {
-			return errors.New("stage external files with --input DEST=PATH and use their relative destinations")
-		}
-	}
-	for dest, local := range inputs {
-		parent, err := filepath.EvalSymlinks(filepath.Dir(local))
-		if err != nil {
-			return fmt.Errorf("cannot find input directory for %s", dest)
-		}
-		resolved := filepath.Join(parent, filepath.Base(local))
-		if credentialFile(dest) || credentialFile(filepath.ToSlash(local)) || credentialFile(filepath.ToSlash(resolved)) {
-			return errors.New("keep credential files out of --input")
-		}
-		inputs[dest] = resolved
-	}
-	return nil
-}
-
 var pythonImport = regexp.MustCompile(`(?m)^[\t ]*(?:from[\t ]+([.A-Za-z_0-9]+)[\t ]+)?import[\t ]+([^;\r\n#]+)`)
 var pythonName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*`)
 var pythonModule = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$`)
@@ -631,6 +610,8 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 	return "", nil
 }
 
+var errInlineScript = errors.New("uv run cannot verify this script against uv.lock, move inline dependencies into the project and use python SCRIPT")
+
 type uvRun struct{ script, check bool }
 
 // uv run normally ignores an activated environment outside .venv and
@@ -843,8 +824,13 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
-		if uv.script && !files[name] {
-			return fmt.Errorf("uv run script %s missing from frozen source, commit it or use python SCRIPT with --input", name)
+		if input := s.Inputs[name]; uv.script && !files[name] {
+			if input == "" {
+				return fmt.Errorf("uv run script %s is not in the project", name)
+			}
+			if data, err := os.ReadFile(under(pl.root, input)); err != nil || bytes.Contains(data, []byte("# /// script")) {
+				return errInlineScript
+			}
 		}
 		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
 			return errors.New("use a path inside the project or stage the file with --input")
@@ -930,7 +916,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			return err
 		}
 		if uv.script && (h.Typeflag != tar.TypeReg || h.Size > maxDocument || bytes.Contains(data, []byte("# /// script"))) {
-			return errors.New("uv run cannot verify this script against uv.lock, move inline dependencies into the project and use python SCRIPT")
+			return errInlineScript
 		}
 		if direct {
 			span := tree.index[name]
@@ -999,6 +985,16 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if err := pl.checkUVLock(ctx, s.Environment); err != nil {
 			return err
 		}
+	}
+	if n := len(d.trial); n > 0 {
+		shared := len(s.Run.Command) - n
+		if shared < 1 || !slices.Equal(s.Run.Command[shared:], d.trial) {
+			return errors.New("trials must share the program they start. Put it before the part that differs")
+		}
+		s.Run.Command = slices.Clone(s.Run.Command[:shared])
+	}
+	if d.returns {
+		s.Run.Command = returnFiles(s.Run.Command, d.keep)
 	}
 	if d.suite.git {
 		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))

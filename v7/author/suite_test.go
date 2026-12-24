@@ -2,12 +2,14 @@ package author
 
 import (
 	"context"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func checkout(t *testing.T, files map[string]string) (string, func(...string) string) {
@@ -134,7 +136,7 @@ func TestSuiteTools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := suiteEnvironment(ctx, dir, tree, command, "", "")
+		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -172,7 +174,7 @@ func TestLeadingVariables(t *testing.T) {
 	if err != nil || values["PYTHONPATH"] != "src" || len(values) != 2 || !slices.Equal(command, []string{"pytest", "B=1"}) {
 		t.Fatalf("%v %v %v", values, command, err)
 	}
-	for _, refused := range []string{"HF_TOKEN=abc", "DATA=/Users/me/data"} {
+	for _, refused := range []string{"HF_TOKEN=abc"} {
 		if _, _, err := leadingVariables([]string{refused, "pytest"}); err == nil || strings.Contains(err.Error(), "abc") {
 			t.Fatalf("%s: %v", refused, err)
 		}
@@ -191,5 +193,140 @@ func TestGitCheckout(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState.ExitCode() != 7 || string(out) != ".gitignore\n.mycelium/adapter.yaml\na b.py\nSubmitted working tree\ntwo words\n" {
 		t.Fatalf("%v %q", err, out)
+	}
+}
+
+// Naming a file sends it, whether Git ignores it or it lies elsewhere.
+func TestNameFiles(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := checkout(t, map[string]string{".gitignore": "local-only/\nout/\n*.npz\n.env*\n", "lib.py": "1", "data/readme": "1"})
+	other := t.TempDir()
+	writeFiles(t, dir, map[string]string{"local-only/try.py": "import lib\nopen('out/log')\nopen('data/b.npz')\n", "local-only/broken.py": "from helper import x\n",
+		"local-only/helper.py": "x = 1\n", "data/a.npz": "1", "data/b.npz": "2", ".env.local": "A=1"})
+	writeFiles(t, other, map[string]string{"scene.json": "{}", "set/one.txt": "1", "set/deep/two.txt": "2", "tool.sh": "#!/usr/bin/env bash\n", "lib.py": "3"})
+	name := func(production bool, inputs map[string]string, bare []string, command ...string) (*named, []string, error) {
+		t.Helper()
+		tree, _, err := worktree(ctx, dir, source{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commands := [][]string{command}
+		n, err := nameFiles(ctx, dir, tree, commands, nil, inputs, bare, production)
+		return n, commands[0], err
+	}
+	n, command, err := name(false, nil, []string{other + "/set"}, "python", "local-only/try.py", "--scene="+other+"/scene.json", other+"/set/one.txt",
+		dir+"/data/a.npz", "-c", "cat "+other+"/scene.json > out/r.json", "--out", "data/b.npz", "/dev/null")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"python", "local-only/try.py", "--scene=scene.json", "set/one.txt", "data/a.npz", "-c", "cat scene.json > out/r.json", "--out", "data/b.npz", "/dev/null"}; !slices.Equal(command, want) {
+		t.Fatalf("command %q", command)
+	}
+	if got := slices.Sorted(maps.Keys(n.inputs)); !slices.Equal(got, []string{"data/a.npz", "local-only/try.py", "scene.json", "set/deep/two.txt", "set/one.txt"}) {
+		t.Fatalf("inputs %q", got)
+	}
+	if got := n.places([]string{"report/"}); !slices.Equal(got, []string{"data/a.npz", "data/b.npz", "local-only", "out", "report"}) {
+		t.Fatalf("places %q", got)
+	}
+	if len(n.notes) != 1 || !strings.Contains(n.notes[0], "add --input data/b.npz") {
+		t.Fatalf("notes %q", n.notes)
+	}
+	if _, command, err = name(false, nil, nil, other+"/tool.sh", "x"); err != nil || !slices.Equal(command, []string{"bash", "tool.sh", "x"}) {
+		t.Fatalf("outside program %q %v", command, err)
+	}
+	for _, python := range []string{".venv/bin/python", "/opt/any/bin/python"} {
+		if _, command, err = name(false, nil, nil, python, "lib.py"); err != nil || command[0] != "python" {
+			t.Fatalf("%s: %q %v", python, command, err)
+		}
+	}
+	for _, tc := range []struct {
+		production bool
+		inputs     map[string]string
+		bare       []string
+		command    []string
+		want       string
+	}{
+		{command: []string{"python", "local-only/broken.py"}, want: "Add --input local-only/helper.py"},
+		{command: []string{"python", other + "/set"}, want: "add --input " + other + "/set"},
+		{command: []string{"python", "lib.py", other + "/result.json"}, want: "such as result.json"},
+		{command: []string{"cat", ".env.local"}, want: "looks like a credential"},
+		{bare: []string{".env.local"}, command: []string{"true"}, want: "looks like a credential"},
+		{command: []string{"cat", other + "/lib.py"}, want: "--input NAME="},
+		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
+		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},
+	} {
+		if _, _, err := name(tc.production, tc.inputs, tc.bare, tc.command...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%q: %v", tc.command, err)
+		}
+	}
+	if n, _, err = name(true, map[string]string{"scene.json": other + "/scene.json"}, nil, "cat", other+"/scene.json"); err != nil || len(n.inputs) != 1 {
+		t.Fatalf("production data: %v", err)
+	}
+}
+
+func TestTrials(t *testing.T) {
+	commands := trialCommands(t.TempDir(), []string{"python", "try.py", "--out", "r{}.json", "{}"}, []string{"1", "--seed 2", "1"})
+	pieces, err := trialPieces(commands, []string{"1", "--seed 2", "1"})
+	if err != nil || len(pieces) != 3 || pieces[1].Key != "seed-2" || pieces[2].Key != "1-2" || !slices.Equal(pieces[1].Args, []string{"r--seed 2.json", "--seed", "2"}) {
+		t.Fatalf("%+v %v", pieces, err)
+	}
+	if got := trialCommands(t.TempDir(), []string{"echo"}, []string{"a b"}); !slices.Equal(got[0], []string{"echo", "a", "b"}) {
+		t.Fatalf("appended %q", got)
+	}
+	if _, err := trialPieces([][]string{{"a"}, {"b"}}, []string{"a", "b"}); err == nil {
+		t.Fatal("trials with no shared program")
+	}
+}
+
+// The files a command writes come back, from a failure too, and never replace
+// a newer copy here.
+func TestReturnFiles(t *testing.T) {
+	ctx := context.Background()
+	files := map[string]string{".gitignore": "out/\nother/\ncache/\n", "edit.txt": "old", "mine.txt": "old", "still.txt": "same"}
+	dir, _ := checkout(t, files)
+	tree, sent, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := func(script string) string {
+		t.Helper()
+		work := t.TempDir()
+		writeFiles(t, work, files)
+		writeFiles(t, work, map[string]string{"out/before.txt": "1", "cache/CACHEDIR.TAG": ""})
+		time.Sleep(20 * time.Millisecond) // a job's files are in place well before it starts
+		argv := returnFiles([]string{"sh", "-c", script}, []string{"out"})
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.Dir = work
+		if out, err := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 3 || len(out) > 0 {
+			t.Fatalf("%v %s", err, out)
+		}
+		return filepath.Join(work, WrittenFiles)
+	}
+	write := "echo new > edit.txt; echo new > mine.txt; echo r > out/r.txt; mkdir -p 'new dir' other __pycache__; echo n > 'new dir/-n.txt'; echo o > other/o; echo c > cache/c; echo p > __pycache__/p; "
+	one := job(write + "echo $PWD > differs.txt; exit 3")
+	two := job(write + "echo $PWD > differs.txt; exit 3")
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{"mine.txt": "edited since"})
+	r := receipt{JobID: "job-1", Source: sent}
+	if tree != sent.Tree || ownFolder(filepath.Join(".mycelium", "receipts")) != nil || os.Mkdir(filepath.Join(".mycelium", "receipts", "x"), 0700) != nil ||
+		writeJSON(filepath.Join(".mycelium", "receipts", "x", "receipt.json"), r) != nil {
+		t.Fatal("receipt")
+	}
+	for range 2 { // a second wait changes nothing
+		l, err := Land(ctx, "job-1", map[string]string{"a": one, "b": two})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(l.Files, []string{"edit.txt", "new dir/-n.txt", "out/r.txt"}) || !slices.Equal(l.Aside, []string{"a/differs.txt", "b/differs.txt", "a/mine.txt", "b/mine.txt"}) || !slices.Equal(l.Left, []string{"other/"}) {
+			t.Fatalf("%+v", l)
+		}
+	}
+	mine, _ := os.ReadFile("mine.txt")
+	edit, _ := os.ReadFile("edit.txt")
+	if string(mine) != "edited since" || string(edit) != "new\n" {
+		t.Fatalf("mine %q edit %q", mine, edit)
+	}
+	if out, err := exec.Command("git", "status", "--porcelain").Output(); err != nil || strings.Contains(string(out), ".mycelium") {
+		t.Fatalf("%s %v", out, err)
 	}
 }

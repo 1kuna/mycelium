@@ -16,6 +16,7 @@ import (
 // Sent describes how a job's files differ from the last commit, in names
 // only. Left names files the job doesn't get, with the reason.
 type Sent struct {
+	Tree    string   `json:"tree,omitempty"`
 	Base    string   `json:"base_commit,omitempty"` // empty before the first commit
 	Changed []string `json:"changed,omitempty"`
 	Added   []string `json:"added,omitempty"`
@@ -110,6 +111,7 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 	if err != nil {
 		return "", nil, err
 	}
+	sent.Tree = tree
 	base := "HEAD"
 	if sent.Base, err = run("", "rev-parse", "--verify", "-q", "HEAD"); err != nil {
 		if base, err = run("", "hash-object", "-t", "tree", "--stdin"); err != nil {
@@ -141,14 +143,24 @@ func worktree(ctx context.Context, root string, s source, production bool) (stri
 // JobSource finds what this checkout sent for a job, or nil when another
 // checkout submitted it.
 func JobSource(id string) *Sent {
+	if r := jobReceipt(id); r != nil {
+		return r.Source
+	}
+	return nil
+}
+
+// JobReturns reports that this checkout sent the job and gets its files back.
+func JobReturns(id string) bool {
+	r := jobReceipt(id)
+	return r != nil && r.Spec.Outputs[WrittenFiles] != ""
+}
+
+func jobReceipt(id string) *receipt {
 	names, _ := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
 	for _, name := range names {
-		var r struct {
-			JobID  string `json:"job_id"`
-			Source *Sent  `json:"source"`
-		}
-		if readJSON(name, &r) == nil && r.JobID == id {
-			return r.Source
+		var r receipt
+		if readJSON(name, &r) == nil && r.JobID == id && r.Source != nil {
+			return &r
 		}
 	}
 	return nil

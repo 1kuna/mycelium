@@ -1,0 +1,106 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"mycelium/v7/author"
+	"mycelium/v7/client"
+	"mycelium/v7/contract"
+)
+
+// ran is one run of a command: the job itself, or one of its trials.
+type ran struct {
+	key string
+	job contract.Job
+}
+
+func runs(ctx context.Context, c *client.Client, j contract.Job) ([]ran, error) {
+	if j.FanOut == nil {
+		return []ran{{"", j}}, nil
+	}
+	var out []ran
+	for _, id := range j.FanOut.Children {
+		piece, err := c.Job(ctx, id, "")
+		if err != nil {
+			return nil, err
+		}
+		if piece.Batch == nil || len(piece.Batch.Pieces) != 1 {
+			return nil, fmt.Errorf("piece %s reply does not name its key", id)
+		}
+		out = append(out, ran{piece.Batch.Pieces[0].Key, piece})
+	}
+	return out, nil
+}
+
+// bringBack fetches the files a command wrote, from failed runs too. They
+// land where the command wrote them, or under out. It returns what to tell
+// the caller, and nothing for a job that doesn't return files.
+func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out string) (string, error) {
+	tmp, err := os.MkdirTemp("", "myce-files-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(tmp)
+	archives := map[string]string{}
+	for _, r := range jobs {
+		ref, ok := r.job.OutputRefs[author.WrittenFiles]
+		if !ok {
+			last := 0
+			for attempt := range r.job.KeptFiles {
+				last = max(last, attempt)
+			}
+			if ref, ok = r.job.KeptFiles[last][author.WrittenFiles]; !ok {
+				continue
+			}
+		}
+		file := filepath.Join(tmp, fmt.Sprintf("%d.tar", len(archives)))
+		if err := c.Get(ctx, ref, file); err != nil {
+			return "", err
+		}
+		archives[r.key] = file
+	}
+	if len(archives) == 0 {
+		return "", nil
+	}
+	var l author.Landed
+	if out == "" {
+		if l, err = author.Land(ctx, id, archives); err != nil {
+			return "", err
+		}
+	} else {
+		for key, file := range archives {
+			names, left, err := author.Unpack(file, filepath.Join(out, key))
+			if err != nil {
+				return "", err
+			}
+			for _, name := range names {
+				l.Files = append(l.Files, path.Join(filepath.ToSlash(out), key, name))
+			}
+			l.Left = append(l.Left, left...)
+		}
+		slices.Sort(l.Files)
+		slices.Sort(l.Left)
+		l.Left = slices.Compact(l.Left)
+	}
+	var parts []string
+	if len(l.Files) > 0 {
+		parts = append(parts, "Wrote "+shortList(l.Files))
+	}
+	if len(l.Aside) > 0 {
+		why := "this checkout has its own newer copy"
+		if len(jobs) > 1 {
+			why = "trials wrote different files under one name, or this checkout has its own newer copy"
+		}
+		parts = append(parts, fmt.Sprintf("Kept %s under %s, because %s", shortList(l.Aside), l.Dir, why))
+	}
+	if len(l.Left) > 0 {
+		parts = append(parts, fmt.Sprintf("Stayed on the worker because Git ignores them: %s. To get them, run again with --output %s", shortList(l.Left), strings.TrimSuffix(l.Left[0], "/")))
+	}
+	return strings.Join(parts, "\n"), nil
+}

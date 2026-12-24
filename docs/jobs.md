@@ -12,7 +12,11 @@ fields, pieces, stages and control.
 myce run --portable=false -- uname -sm
 myce run --cpu 2 --detach -- ./scripts/task.sh
 myce run --gpu cuda --project demo -- python task.py
+myce run -- python try.py --seed {} --out out/{}.json ::: 1 2 3
 ```
+
+The last line runs the command once per value. Local files the command names
+are sent with it, and the files it writes come back.
 
 Inside a checkout, `--portable=false` runs a quick check in an empty directory,
 as in the first line. Without it the command sends the whole project first.

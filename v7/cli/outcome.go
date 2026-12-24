@@ -33,7 +33,7 @@ var (
 
 // outcomeText reduces a command's log to its totals and, after a failure, what
 // failed and why. Unfamiliar output keeps its last lines.
-func outcomeText(log string, failed bool) (counts, detail string) {
+func outcomeText(log string, failed bool, limit int) (counts, detail string) {
 	log = strings.ReplaceAll(ansi.ReplaceAllString(log, ""), "\r\n", "\n")
 	lines := strings.Split(strings.TrimSpace(log), "\n")
 	var totals []string
@@ -45,6 +45,9 @@ func outcomeText(log string, failed bool) (counts, detail string) {
 	counts = strings.Join(slices.Compact(totals), "; ")
 	if !failed && counts != "" {
 		return counts, ""
+	}
+	if whole := strings.TrimSpace(log); !failed && len(whole) <= limit {
+		return "", whole
 	}
 	pick := map[int]bool{}
 	summary := slices.IndexFunc(lines, func(line string) bool { return strings.Contains(line, "short test summary info") })
@@ -73,7 +76,7 @@ func outcomeText(log string, failed bool) (counts, detail string) {
 		if len(line) > 400 {
 			line = strings.ToValidUTF8(line[:400], "") + "…"
 		}
-		if size += len(line) + 1; size > outcomeBytes {
+		if size += len(line) + 1; size > limit {
 			hidden++
 			continue
 		}
@@ -84,6 +87,9 @@ func outcomeText(log string, failed bool) (counts, detail string) {
 	}
 	return counts, strings.Join(out, "\n")
 }
+
+// What the worker says while it prepares the tools isn't the command's output.
+var setupLine = regexp.MustCompile(`(?m)^environment [0-9a-f]{12}: .*\n`)
 
 // jobLog reads the last attempt's whole log.
 func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
@@ -98,12 +104,13 @@ func jobLog(ctx context.Context, c *client.Client, id string) (string, error) {
 		text.WriteString(l.Text)
 		return nil
 	})
-	return text.String(), err
+	return setupLine.ReplaceAllString(text.String(), ""), err
 }
 
 // commandOutcome is the whole answer to an attached run: the result, where
-// it ran and how long it took, then only what a failure needs.
-func commandOutcome(ctx context.Context, c *client.Client, j contract.Job) string {
+// it ran and how long it took, then the command's own output within limit
+// bytes, or what explains a failure.
+func commandOutcome(ctx context.Context, c *client.Client, j contract.Job, limit int) (string, string) {
 	ok := j.State == contract.StateSucceeded
 	head := j.ID + " " + map[bool]string{true: "succeeded", false: displayState(j.State)}[ok]
 	if j.ExitCode != nil && *j.ExitCode != 0 {
@@ -117,16 +124,20 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job) strin
 	}
 	log, err := jobLog(ctx, c, j.ID)
 	if err != nil {
-		return head + "\nlog unavailable: " + err.Error()
+		return head, "log unavailable: " + err.Error()
 	}
-	counts, detail := outcomeText(log, !ok)
-	parts := []string{clauses(": ", head, counts), detail}
+	counts, detail := outcomeText(log, !ok, limit)
+	head = clauses(": ", head, counts)
 	if ok {
-		return clauses("\n", parts...)
+		if detail != "" && len(strings.TrimSpace(log)) > limit {
+			head += ". Last lines only, full log: myce logs " + j.ID
+		}
+		return head, detail
 	}
+	parts := []string{detail}
 	if root, err := os.Getwd(); err == nil {
 		for _, name := range author.Unsent(ctx, root, fileName.FindAllString(log, -1)) {
-			parts = append(parts, fmt.Sprintf("%s is here but Git ignores it, so it wasn't sent. If the command needs it, add --input %s=%s", name, name, name))
+			parts = append(parts, fmt.Sprintf("%s is here but Git ignores it, so it wasn't sent. If the command needs it, add --input %s", name, name))
 		}
 	}
 	if missing := missingTools(log); len(missing) > 0 {
@@ -136,7 +147,7 @@ func commandOutcome(ctx context.Context, c *client.Client, j contract.Job) strin
 		}
 		parts = append(parts, fmt.Sprintf("On this machine but not on the worker: %s. If a conda package provides it, add it to %s and run pixi lock", strings.Join(missing, ", "), manifest))
 	}
-	return clauses("\n", append(parts, "full log: myce logs "+j.ID)...)
+	return head, clauses("\n", append(parts, "full log: myce logs "+j.ID)...)
 }
 
 // missingTools names programs a failed command couldn't find that this

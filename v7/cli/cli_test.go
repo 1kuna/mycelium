@@ -76,7 +76,7 @@ func TestCLIGolden(t *testing.T) {
 		code      int
 		checkFile [2]string
 	}{
-		{name: "run attached", args: []string{"run", "--", "sh", "-c", "echo hi"}, setup: func(f *fakeAPI) { f.finish = succeed(f, nil) }, stderr: jobID + " succeeded\nhi"},
+		{name: "run attached", args: []string{"run", "--", "sh", "-c", "echo hi"}, setup: func(f *fakeAPI) { f.finish = succeed(f, nil) }, stdout: "hi\n", stderr: jobID + " succeeded"},
 		{name: "run command failure exits with its code", args: []string{"run", "--wait", "--", "false"}, setup: func(f *fakeAPI) {
 			f.finish = func(j *contract.Job) { j.State, j.ExitCode = contract.StateFailed, ptr(3) }
 		}, stdout: "", stderr: "failed", code: 3},
@@ -91,7 +91,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run summary with out keeps logs out of the outcome", args: []string{"run", "--summary", "--out", filepath.Join(dir, "quiet"), "--output", "r.txt", "--", "true"},
 			setup:  func(f *fakeAPI) { f.finish = succeed(f, map[string]string{"r.txt": "hi\n"}) },
 			stderr: jobID + " succeeded. outputs verified: 1 file(s)", checkFile: [2]string{filepath.Join(dir, "quiet", "r.txt"), "hi\n"}},
-		{name: "run out without output", args: []string{"run", "--out", "o", "--", "true"}, stderr: "--out requires --output", code: 64},
+		{name: "run out without output", args: []string{"run", "--portable=false", "--out", "o", "--", "true"}, stderr: "--out requires --output", code: 64},
 		{name: "run wait detach", args: []string{"run", "--wait", "--detach", "--", "true"}, stderr: "require an attached run", code: 64},
 		{name: "run wait explicit notify", args: []string{"run", "--wait", "--notify", "orch-1", "--", "true"}, stderr: "require an attached run", code: 64},
 		{name: "run bad notify", args: []string{"run", "--notify", "no spaces", "--", "true"}, stderr: "registered target name", code: 64},
@@ -1003,6 +1003,11 @@ func standInPixi(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", "")
 }
 
+// program is a project command without the wrapper that returns its files.
+func program(spec *contract.Spec) []string {
+	return spec.Run.Command[slices.Index(spec.Run.Command, "myce-files")+1:]
+}
+
 func TestPortableCommand(t *testing.T) {
 	standInPixi(t)
 	f, url := newFake(t)
@@ -1901,7 +1906,7 @@ await import('https://example.org/private')`,
 		return *r.Spec
 	}
 	for _, args := range [][]string{{"npm", "test"}, {"./report"}} {
-		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(spec.Run.Command, args) {
+		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(program(&spec), args) {
 			t.Fatalf("missing npm recipe for %v: %v", args, spec.Environment)
 		}
 		if args[0] == "./report" && !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {
@@ -1910,7 +1915,7 @@ await import('https://example.org/private')`,
 	}
 	node := []string{"node", "--enable-source-maps", "--require", "node:path", "--"}
 	args := append(slices.Clone(node), "run.mjs", "missing.cjs")
-	if spec := resolve(args...); spec.Environment.Backend != "npm" || !slices.Equal(spec.Run.Command, args) ||
+	if spec := resolve(args...); spec.Environment.Backend != "npm" || !slices.Equal(program(&spec), args) ||
 		!slices.Equal(discovery.Observed.Files, []string{"run.mjs"}) || !discovery.Inferred.Network ||
 		!slices.Equal(discovery.Inferred.Imports, []string{"@scope/pkg", "dotenv", "node:fs", "node:path", "transitive"}) {
 		t.Fatalf("Node module: %+v %+v", spec, discovery)
@@ -1953,7 +1958,7 @@ await import('https://example.org/private')`,
 	}
 	for _, args := range [][]string{{"./count"}, {"./unbuffered"}, {"./versioned"}, {"python3.12", "-u", "count"}} {
 		spec := resolve(args...)
-		if spec.Environment.LockFile != "requirements.txt" || spec.Environment.Python != "3.12" || !slices.Equal(spec.Run.Command, args) ||
+		if spec.Environment.LockFile != "requirements.txt" || spec.Environment.Python != "3.12" || !slices.Equal(program(&spec), args) ||
 			len(spec.Needs.Tools) != 0 || !slices.Equal(discovery.Inferred.Imports, []string{"csv"}) {
 			t.Fatalf("script %v: %+v %+v", args, spec.Environment, discovery)
 		}
@@ -2328,7 +2333,7 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 		var report struct{ Discovery author.Discovery }
 		if code != 0 || json.Unmarshal([]byte(out), &report) != nil ||
 			json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
-			!slices.Equal(req.Spec.Run.Command, want) || req.Spec.Environment.LockFile != "uv.lock" ||
+			!slices.Equal(program(req.Spec), want) || req.Spec.Environment.LockFile != "uv.lock" ||
 			len(req.Spec.Needs.Tools) != 0 || !slices.Contains(report.Discovery.Inferred.Imports, "csv") ||
 			!slices.Contains(report.Discovery.Observed.Files, "report.py") || len(f.keys) != 0 {
 			t.Fatalf("uv run %v: %d %s %s, spec %+v", args, code, diag, out, req.Spec)
@@ -2379,7 +2384,7 @@ for alias in python python3 python3.13; do test ! -e "$first/$alias"; done
 		defer f.mu.Unlock()
 		var req adviceRequest
 		if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &req) != nil || req.Spec == nil ||
-			!slices.Equal(req.Spec.Run.Command, want) || req.Spec.Environment.LockFile != "pixi.lock" || len(req.Spec.Needs.Tools) != 0 ||
+			!slices.Equal(program(req.Spec), want) || req.Spec.Environment.LockFile != "pixi.lock" || len(req.Spec.Needs.Tools) != 0 ||
 			!strings.Contains(string(req.Spec.Environment.Files["pixi.toml"]), "linux-aarch64") {
 			t.Fatalf("native uv %v: %d %s %s, spec %+v", args, code, diag, out, req.Spec)
 		}

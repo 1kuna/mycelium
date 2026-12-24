@@ -101,8 +101,11 @@ type PortableOptions struct {
 	Qualify             bool
 	BeforePublish       func(contract.Submission) error
 	Command, Outputs    []string
-	Name                string // job label, or empty for "command"
-	Lock                string // a root lock file, "none", or empty to detect
+	Trials              []string // run Command once for each of these values
+	Files               []string // local files and folders to send, by path
+	Return              bool     // bring back the files the command writes
+	Name                string   // job label, or empty for "command"
+	Lock                string   // a root lock file, "none", or empty to detect
 	Project, GPU, Needs string
 	OS                  string // macos or linux, with an optional /ARCH
 	CPU                 int
@@ -136,11 +139,8 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		cmd.Project = adapterProject(root)
 	}
 	o.Inputs = maps.Clone(o.Inputs)
-	if err := checkPortableArgs(command, o.Inputs); err != nil {
+	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
-	}
-	if path.IsAbs(filepath.ToSlash(command[0])) || strings.Contains(filepath.ToSlash(command[0]), "venv/bin/") {
-		return contract.Submission{}, nil, refusal(64, "portable command: "+command[0]+" exists only on this machine. Start with uv run, or the tool's plain name, and commit the lock that installs it")
 	}
 	production := o.Class != nil && *o.Class == "production"
 	tree, sent, err := worktree(ctx, root, source{}, production)
@@ -151,6 +151,21 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: cannot read the working tree: "+err.Error())
 	}
+	commands := [][]string{command}
+	if len(cmd.Trials) > 0 {
+		commands = trialCommands(root, command, cmd.Trials)
+	}
+	names, err := nameFiles(ctx, root, tree, commands, variables, o.Inputs, cmd.Files, production)
+	if err != nil {
+		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+	}
+	command, o.Inputs = commands[0], names.inputs
+	var pieces []piece
+	if len(cmd.Trials) > 0 {
+		if pieces, err = trialPieces(commands, cmd.Trials); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
+		}
+	}
 	tool := commandTool(ctx, root, tree, command[0])
 	_, python := commandRuntime(path.Base(tool))
 	lock, unused := cmd.Lock, []string(nil)
@@ -159,7 +174,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
-	suite, err := suiteEnvironment(ctx, root, tree, command, cmd.Lock, lock)
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.carried(), cmd.Lock, lock)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -177,7 +192,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		}
 		return contract.Submission{}, nil, refusal(64, "portable command: "+reason)
 	}
-	e.Run.Env = variables
+	e.Run.Env, e.Pieces = variables, pieces
 	if suite.environment.LockFile != "" {
 		e.Environment = suite.environment
 	}
@@ -198,6 +213,18 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
+	cmd.Discovery.Named, cmd.Discovery.Notes = names.sent, names.notes
+	if len(pieces) > 0 {
+		cmd.Discovery.trial = pieces[0].Args
+	}
+	if cmd.Return {
+		cmd.Discovery.returns, cmd.Discovery.keep = true, names.places(cmd.Outputs)
+		if e.Outputs == nil {
+			e.Outputs = map[string]string{}
+		}
+		e.Outputs[WrittenFiles] = "results"
+		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
+	}
 	cmd.Discovery.Inferred.Supplied, cmd.Discovery.Inferred.Undeclared = suite.supplied, suite.undeclared
 	cmd.Discovery.detectedLock = ""
 	if cmd.Lock == "" {
@@ -326,7 +353,7 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		return contract.Submission{}, nil, refusal(64, "entry_invalid: invalid submission key")
 	}
 	receipts := filepath.Join(root, ".mycelium", "receipts")
-	if err = os.MkdirAll(receipts, 0700); err != nil {
+	if err = ownFolder(receipts); err != nil {
 		return contract.Submission{}, nil, err
 	}
 	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)

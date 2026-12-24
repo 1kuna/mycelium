@@ -40,6 +40,7 @@ var toolNames = strings.Join(slices.Sorted(maps.Keys(packages)), "|")
 
 const pythonAsk = `--python[ =]+["']?(3\.[0-9]+(\.[0-9]+)?)`
 
+var scriptMention = regexp.MustCompile(`(?m)` + toolMention + `|` + pythonAsk)
 var pythonRequest = regexp.MustCompile(pythonAsk)
 var toolName = regexp.MustCompile(`\b(python3\.[0-9]+|` + toolNames + `|git)\b`)
 
@@ -47,7 +48,8 @@ var codeFiles = []string{"*.py", "*.sh", "*.bash", "*.js", "*.mjs", "*.cjs", "*.
 	"package.json", "*Makefile", "*justfile", ":(exclude)*node_modules/*"}
 
 // mentionedTools lists the tools the source calls by name.
-func mentionedTools(ctx context.Context, root, tree string, command []string) (map[string]bool, error) {
+// scripts are files the job gets beside the tree.
+func mentionedTools(ctx context.Context, root, tree string, command, scripts []string) (map[string]bool, error) {
 	args := append([]string{"grep", "-I", "-h", "-o", "-E", "-e", toolMention, "-e", pythonAsk, tree, "--"}, codeFiles...)
 	for _, word := range command { // a script needs no extension
 		if name := path.Clean(filepath.ToSlash(word)); strings.Contains(name, "/") && inputName(name) {
@@ -58,6 +60,15 @@ func mentionedTools(ctx context.Context, root, tree string, command []string) (m
 	var exit *exec.ExitError
 	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) { // 1 is no match
 		return nil, errors.New("cannot search the project for the tools it uses")
+	}
+	for _, script := range scripts {
+		text, err := os.ReadFile(script)
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range scriptMention.FindAll(text, -1) {
+			out = append(append(out, line...), '\n')
+		}
 	}
 	found := map[string]bool{}
 	for _, name := range toolName.FindAllString(string(out), -1) {
@@ -267,9 +278,9 @@ type suite struct {
 	git         bool
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command []string, chosen, lock string) (suite, error) {
+func suiteEnvironment(ctx context.Context, root, tree string, command, scripts []string, chosen, lock string) (suite, error) {
 	s := suite{command: command, lock: lock}
-	tools, err := mentionedTools(ctx, root, tree, command)
+	tools, err := mentionedTools(ctx, root, tree, command, scripts)
 	if err != nil {
 		return s, err
 	}
@@ -401,9 +412,17 @@ func gitCheckout(command, inputs []string) []string {
 	return append([]string{"sh", "-c", fmt.Sprintf(gitCheckoutScript, untracked.String()), "myce-git"}, command...)
 }
 
-const gitCheckoutScript = `export GIT_CONFIG_GLOBAL="${TMPDIR:-/tmp}/myce-gitconfig"
+// /usr/bin/git on a Mac is a launcher that takes seconds to find the real one,
+// once for every job.
+const findGit = `myce_git=git
+for myce_dir in /Library/Developer/CommandLineTools /Applications/Xcode.app/Contents/Developer; do
+	[ ! -x "$myce_dir/usr/bin/git" ] || { myce_git=$myce_dir/usr/bin/git; break; }
+done
+`
+
+const gitCheckoutScript = findGit + `export GIT_CONFIG_GLOBAL="${TMPDIR:-/tmp}/myce-gitconfig"
 printf '[safe]\n\tdirectory = *\n[user]\n\tname = mycelium\n\temail = mycelium@localhost\n[init]\n\tdefaultBranch = main\n' > "$GIT_CONFIG_GLOBAL" &&
-git init -q . && git add -A -f -- . ':(exclude).myce-*'%s && git commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
+"$myce_git" init -q . && "$myce_git" add -A -f -- . ':(exclude).myce-*'%s && "$myce_git" commit -q --allow-empty -m 'Submitted working tree' && exec "$@"`
 
 var variable = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
 var credentialVariable = regexp.MustCompile(`(?i)(token|secret|passw|api_?key|credential)[^=]*=.`)
@@ -416,9 +435,6 @@ func leadingVariables(command []string) (map[string]string, []string, error) {
 		name, value, _ := strings.Cut(command[0], "=")
 		if credentialVariable.MatchString(command[0]) {
 			return nil, nil, fmt.Errorf("%s looks like a credential, and those stay on this machine", name)
-		}
-		if filepath.IsAbs(value) {
-			return nil, nil, fmt.Errorf("%s names a path that exists only on this machine, use a path inside the project", name)
 		}
 		if values == nil {
 			values = map[string]string{}
