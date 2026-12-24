@@ -174,7 +174,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
-	suite, err := suiteEnvironment(ctx, root, tree, command, names.carried(), cmd.Lock, lock)
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}

@@ -156,6 +156,16 @@ func TestSuiteTools(t *testing.T) {
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
 	}
+	// A script sent beside the project counts too, and so does one it starts.
+	tree, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := t.TempDir()
+	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "npm test\n", "c": "ffmpeg\n"})
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", ""); err != nil || !slices.Equal(s.supplied, []string{"nodejs 26"}) {
+		t.Fatalf("sent scripts: %+v, %v", s, err)
+	}
 	// go.mod decides, even where this machine has an older Go. With no way to
 	// supply it, nothing is sent.
 	mod, _ := checkout(t, map[string]string{"go.mod": "module x\n\ngo 1.26.7\n", "tools.sh": "go test ./...\n"})
