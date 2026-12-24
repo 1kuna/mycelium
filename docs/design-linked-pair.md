@@ -211,8 +211,8 @@ has nothing else to do.
 The mini is where the agents live. During this work it had about half its 64 GB in use, 69 GB of disk
 free and more than 100 programs waiting for its 18 cores.
 
-- **Files and parts (steps 1 and 2): little.** Files cost short bursts of processor time and disk. Parts are bounded by the mini's
-  existing small allowance.
+- **Files and parts (steps 1 and 2): little.** Files cost short bursts of processor time and disk. The mini has been closed to shared
+  jobs since December 24, to keep it quick for the agents. Step 2 gains nothing until the owner opens it to a few parts at a time.
 - **A split model (step 3): a lot.** At its share of about a third, a 40 GB model takes 14 GB of the mini's memory for as long as it is loaded, plus
   its part of the conversation. The GPU is busy for every token, so screens and local tools stutter. One processor
   core waits in a loop for the cable.
