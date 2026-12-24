@@ -8,9 +8,9 @@ ANYGPU_FROM    the GPU the program was written for: cuda (default), xpu or metal
 ANYGPU=run     translate only.
 ANYGPU=check   also: draw random numbers the same way on every machine, and the first time each kind of operation runs
                on the GPU, run it on the CPU too and compare. Works on the original CUDA machine as well.
-ANYGPU_JITTER  (check only) add noise the size of this GPU's own measured error, to learn how much the program's answer moves by itself.
+ANYGPU_JITTER  (check only) add noise the size of right rounding on this GPU, to learn how much the program's answer moves by itself.
 ANYGPU_LOG     folder for one JSON report per process.
-ANYGPU_FAULT   (test only) "aten::name": corrupt that operation on the GPU, to prove the check catches it.
+ANYGPU_FAULT   (test only) "name=0.01": make operations with that in their name 1% wrong on the GPU, to prove the check catches it.
 """
 import atexit, collections, functools, json, os, sys, threading, time, types
 
@@ -18,7 +18,8 @@ MODE = os.environ.get("ANYGPU", "run")
 CHECK = MODE == "check"
 JITTER = float(os.environ.get("ANYGPU_JITTER", 0))
 SRC = os.environ.get("ANYGPU_FROM", "cuda").replace("metal", "mps")      # PyTorch's name for it
-FAULT = os.environ.get("ANYGPU_FAULT", "")
+FAULT, _, FAULT_BY = os.environ.get("ANYGPU_FAULT", "").partition("=")
+FAULT_BY = float(FAULT_BY or .05)
 LOG = os.environ.get("ANYGPU_LOG")
 R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": 0, "check_skipped": {},
      "mismatch": [], "cpu64": {}, "random_ops": 0, "notes": [], "errors": [], "gpu_ops": 0}
@@ -160,10 +161,53 @@ def install(torch):
                 "_has_compatible_shallow", "_amp_update")
     NOT_UNIQUE = ("svd", "eigh", "linalg_qr", "lstsq", "geqrf")          # equally right answers differ (signs, order)
     TIES = ("sort", "topk", "argmax", "argmin", "max.dim", "min.dim", "median", "mode", "unique")
-    TOL = {torch.float32: 1e-3, torch.float16: 3e-2, torch.bfloat16: 1e-1, torch.complex64: 1e-3}
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
-    EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8}
-    amp = R.setdefault("noise", {})                                                       # operation: its measured relative error here
+    EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8}     # one rounding step, relative
+    amp = R.setdefault("noise", {})                                                       # operation: the rounding a right one has here, relative
+    def rms(x): return x.square().mean().sqrt().item() if x.numel() else 0.0
+    def outputs(out, args):                                         # what an operation gave: its result, or what it wrote in place
+        return [x for x in tree_flatten(out)[0] if is_t(x)] or [x for x in tree_flatten(args)[0] if is_t(x)]
+    def exact(call, args, kw, step=0, to=torch.float64):
+        """call's outputs from its arguments in a longer number format, as good as exact; with step, every value moved by up to
+        that much first. None where the CPU can't."""
+        memo, gen = {}, torch.Generator().manual_seed(1)
+        longer = {torch.complex64: torch.complex128} | dict.fromkeys(EPS, to)
+        def one(x):
+            y = x.to(longer.get(x.dtype, x.dtype), copy=True)
+            return y * (1 + step * (2 * torch.rand(y.shape, dtype=torch.float64, generator=gen) - 1)) if step and x.dtype in longer else y
+        def once(x):
+            if is_t(x): return memo.setdefault(id(x), one(x)) if id(x) not in memo else memo[id(x)]
+            return longer.get(x, x) if isinstance(x, torch.dtype) else x
+        a, k = tree_map(once, args), tree_map(once, kw)
+        try: return outputs(call(*a, **k), a)
+        except Exception: return None
+    # This GPU measures its own rounding, in steps, on ordinary operations with made-up numbers: the upper quartile, which a few
+    # wrong operations can't move. A new kind of GPU therefore needs nothing.
+    A = torch.ops.aten
+    KNOWN = [(A.mm, (64, 256), (256, 96)), (A.bmm, (4, 32, 64), (4, 64, 32)), (A.addmm, (32, 48), (32, 128), (128, 48)), (A.conv2d, (2, 16, 28, 28), (16, 16, 3, 3)),
+             (A.conv1d, (2, 40, 200), (32, 40, 3)), (A.scaled_dot_product_attention, (2, 4, 32, 32), (2, 4, 32, 32), (2, 4, 32, 32)), (A.softmax, (32, 500), -1),
+             (A.log_softmax, (32, 500), -1), (A.layer_norm, (32, 200), [200]), (A.group_norm, (2, 32, 14, 14), 8), (A.mean, (32, 2000), [1]), (A.sum, (32, 2000), [1]),
+             (A.cumsum, (32, 200), 1), (A.var, (32, 1000), [1]), (A.gelu, (64, 200)), (A.silu, (64, 200)), (A.tanh, (64, 200)), (A.sigmoid, (64, 200)), (A.exp, (64, 200)),
+             (A.sin, (64, 200)), (A.erf, (64, 200)), (A.mul, (64, 200), (64, 200)), (A.add, (64, 200), (64, 200)), (A.div, (64, 200), (64, 200)), (A.mse_loss, (64, 200), (64, 200)),
+             (A.avg_pool2d, (2, 16, 28, 28), [7]), (A.upsample_bilinear2d, (2, 8, 14, 14), [25, 25], False)]
+    level = {}
+    def steps(dtype):
+        """(typical, worst) rounding of a right operation here, in steps: against the size of the whole answer and its largest value."""
+        if dtype in level: return level[dtype]
+        gen, typical, worst = torch.Generator().manual_seed(0), [], []
+        for f, *shape in KNOWN:
+            x = [torch.randn(a, generator=gen).to(dtype) if type(a) is tuple else a for a in shape]
+            try: got = faulty(f._qualified_op_name, f(*(a.to(REAL) if is_t(a) else a for a in x))).cpu()
+            except Exception: continue
+            ref = exact(f, x, {})
+            if ref is None: continue
+            off = got.double() - ref[0]
+            typical.append(rms(off) / rms(ref[0]) / EPS[dtype]); worst.append(off.abs().max().item() / ref[0].abs().max().item() / EPS[dtype])
+        q = lambda xs: sorted(xs)[len(xs) * 3 // 4] if xs else 1.0
+        level[dtype] = q(typical), q(worst)
+        R.setdefault("rounding", {})[str(dtype)[6:]] = [round(x, 3) for x in level[dtype]]
+        return level[dtype]
+    def faulty(name, out): return tree_map(lambda x: x.mul(1 + FAULT_BY) if is_t(x) and x.is_floating_point() else x, out) if FAULT and FAULT in name else out
     def apart(got, ref, insize):
         worst = 0.0
         for g, r in zip(tree_flatten(got)[0], tree_flatten(ref)[0]):
@@ -172,7 +216,7 @@ def install(torch):
             ok = g.isfinite() & r.isfinite(); size = r[ok].square().mean().sqrt().item() if ok.any() else 0
             if size > 1e-3 * insize:                                # an answer that nearly cancels out says nothing about the others
                 worst = max(worst, (g[ok] - r[ok]).square().mean().sqrt().item() / size)
-        return min(worst, max(TOL.values()))
+        return worst
     def home_error(f, name, args, kw, ref, insize):
         """NVIDIA rounds the inputs of convolutions to TF32 unless told not to, and of matrix products when told to. The known-good answer has that error in it."""
         if SRC != "cuda" or not (("conv" in name and torch.backends.cudnn.allow_tf32) or (("mm" in name or "linear" in name or "attention" in name) and (torch.backends.cuda.matmul.allow_tf32 or torch.get_float32_matmul_precision() != "highest"))): return 0
@@ -194,29 +238,45 @@ def install(torch):
             elif isinstance(x, (bool, str)) or x is None: o.append(x)
         return tuple(o)
 
-    def compare(name, got, want, insize):
-        """'' if they agree, else what differs. Errors are judged against the size of the whole result, plus rounding of the
-        inputs (insize), because an answer near zero can come from large numbers cancelling."""
-        g, w = [x for x in tree_flatten(got)[0] if is_t(x)], [x for x in tree_flatten(want)[0] if is_t(x)]
-        for i, (a, b) in enumerate(zip(g, w)):
-            if a.shape != b.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(b.shape)}"
-            if a.numel() == 0: continue
-            if any(t in name for t in TIES) and not b.is_floating_point(): continue
-            a = a.detach().cpu(); b = b.detach()
-            if not (b.is_floating_point() or b.is_complex()):
-                bad = (a != b).sum().item()
-                if bad: return f"output {i}: {bad} of {b.numel()} integers differ"
+    MARGIN = 3                                                      # as for a whole answer: how far past right rounding is too far
+    def compare(name, got, want, ref, moved, insize):
+        """(what differs or '', the relative rounding of a right answer). got is this GPU's answer, want the CPU's in the same number
+        format, ref the exact one, and moved the exact one for inputs a 32-bit step away. A right answer may be off by what this GPU
+        loses on ordinary operations, by what the CPU loses on this one, or by what that step does, whichever is most."""
+        room = 0.0
+        for i, (a, w) in enumerate(zip(got, want)):
+            if a.shape != w.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(w.shape)}", room
+            if a.numel() == 0 or any(t in name for t in TIES) and not w.is_floating_point(): continue
+            kind = a.dtype; a, w = a.detach().cpu(), w.detach()
+            if not (kind.is_floating_point or kind.is_complex):
+                bad = (a != w).sum().item()
+                if bad: return f"output {i}: {bad} of {w.numel()} integers differ", room
                 continue
-            tol = TOL.get(a.dtype, 1e-3)
-            c = torch.complex128 if b.is_complex() else torch.float64
-            a, b = a.to(c), b.to(c)
-            fin = torch.isfinite(b)
-            if (torch.isfinite(a) != fin).any(): return f"output {i}: infinities or NaNs in different places"
+            eps, tiny = EPS.get(kind, 2**-24), torch.finfo(kind).tiny                  # a GPU may turn the smallest numbers into zero
+            typical, worst = steps(kind if kind in EPS else torch.float32)
+            r, m = ref[i].detach() if ref else w, moved[i].detach() if moved else None
+            fin = torch.isfinite(r.to(kind))
+            if (torch.isfinite(a) != fin).any() and (torch.isfinite(a) != torch.isfinite(w)).any(): return f"output {i}: infinities or NaNs in different places", room
+            fin = fin & torch.isfinite(a) & torch.isfinite(w)
             if not fin.any(): continue
-            a, b = a[fin], b[fin]
-            err = (a - b).abs().max().item(); scale = max(b.abs().max().item(), 1e-6)
-            if err > tol * scale + 16 * EPS.get(g[i].dtype, 2**-24) * insize: return f"output {i}: error {err:.3g} against a largest value of {scale:.3g}"
-        return ""
+            a, w, r = (x[fin].to(torch.complex128 if kind.is_complex else torch.float64) for x in (a, w, r))
+            others = [w - r] + ([m[fin].to(r.dtype) - r] if m is not None else [])
+            most = lambda x: x.abs().max().nan_to_num(0, 0).item()
+            size, big, off = rms(r.abs()), most(r), a - r
+            fair = max([typical * eps * size, tiny] + [rms(x.abs().nan_to_num(0, 0)) for x in others]), max([worst * eps * big, tiny] + [most(x) for x in others])
+            if size > 1e-3 * insize: room = max(room, fair[0] / size)                  # an answer that nearly cancels out says nothing about the others
+            had = rms(off.abs()), most(off)
+            seen_off = R.setdefault("off", {}); key = name[6:] + " " + str(kind)[6:]
+            seen_off[key] = max(seen_off.get(key, 0), round(max(had[0] / fair[0], had[1] / fair[1]), 3))
+            if had[0] > MARGIN * fair[0] or had[1] > MARGIN * fair[1]:
+                size, big = max(size, tiny), max(big, tiny)
+                return f"output {i}: off by {had[0] / size:.2g} of its size, {had[1] / big:.2g} at worst; right rounding here is {fair[0] / size:.2g} and {fair[1] / big:.2g}", room
+        return "", room
+
+    def plain(schema, args, kw):                                    # each GPU has its own fused attention; the CPU's plain one is the reference
+        n = dict(zip([a.name for a in schema.arguments], args)) | kw
+        return torch.nn.functional.scaled_dot_product_attention(n["query"], n["key"], n["value"], n.get("attn_mask", n.get("attn_bias")),
+                                                                0.0, n.get("is_causal", False), scale=n.get("scale"))
 
     if JITTER:                      # its own stream: the program's seed must neither repeat the noise nor be used up by it
         noise = torch.Generator(REAL); noise.manual_seed(int(os.environ.get("ANYGPU_NOISE_SEED", 0)))
@@ -255,32 +315,33 @@ def install(torch):
                 return memo.setdefault(id(x), cpu(x))
             cargs, ckw = tree_map(once, args), tree_map(once, kw)
             out = self.go(f, args, kw)
-            if FAULT and name == FAULT: out = tree_map(lambda x: x.mul_(1.05) if is_t(x) and x.is_floating_point() else x, out)
+            fit = (lambda *a, **k: plain(s, a, k)) if att else f
+            brief = sum(x.numel() for x in flat if is_t(x)) * 8 > 2 * MAX      # too much to hold in 64 bits
+            ref = None if brief and any(is_t(x) and x.dtype is torch.float32 for x in flat) else exact(fit, cargs, ckw, to=torch.float32 if brief else torch.float64)
+            moved = exact(fit, cargs, ckw, 2**-24) if ref and not brief else None
             try:
-                if att:                                     # each GPU has its own fused attention; the CPU's plain one is the reference
-                    n = dict(zip([a.name for a in s.arguments], cargs)) | ckw
-                    want = torch.nn.functional.scaled_dot_product_attention(n["query"], n["key"], n["value"], n.get("attn_mask", n.get("attn_bias")),
-                                                                            0.0, n.get("is_causal", False), scale=n.get("scale"))
-                else: want = f(*cargs, **ckw)
+                want = fit(*cargs, **ckw)
             except Exception as e:
                 R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
                 note(f"no CPU version to check {name} ({type(e).__name__})"); return out
-            if att: got, ref = [tree_flatten(out)[0][0]], [want]
-            else: got = [out] if tree_flatten(out)[0] and out is not None else [[a for a in tree_flatten(args)[0] if is_t(a)]]
-            if not att: ref = [want] if tree_flatten(want)[0] and want is not None else [[a for a in tree_flatten(cargs)[0] if is_t(a)]]
+            got, want = ([tree_flatten(out)[0][0]], [want]) if att else (outputs(out, args), outputs(want, cargs))
             insize = max([torch.nan_to_num(x.detach(), 0, 0, 0).abs().max().item() for x in tree_flatten((cargs, ckw))[0] if is_t(x) and x.is_floating_point() and x.numel()] or [0])
             if name == "aten::topk" and dict(zip([a.name for a in s.arguments], args)).get("sorted", kw.get("sorted", True)) is False:
                 d = dict(zip([a.name for a in s.arguments], args)).get("dim", kw.get("dim", -1))   # any order is right: compare the values as a set
-                got, ref = ([tree_flatten(o)[0][0].detach().cpu().sort(d).values] for o in (got, ref))
-            bad = compare(name, got, ref, insize)
+                got, want, ref, moved = ([o[0].detach().cpu().sort(d).values] if o else None for o in (got, want, ref, moved))
+            bad, room = compare(name, got, want, ref, moved, insize)
             R["checked"] += 1
-            if JITTER and not any(n in name for n in TIES): amp[name] = max(amp.get(name, 0), apart(got, ref, insize), home_error(f, name, cargs, ckw, ref, insize))
+            if JITTER and not any(n in name for n in TIES): amp[name] = max(amp.get(name, 0), room, home_error(f, name, cargs, ckw, want, insize))
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
             return self.jit(name, out, s)
 
         def go(self, f, args, kw):
+            out = self.run(f, args, kw)
+            return faulty(f._schema.name, out) if FAULT and not f._schema.is_mutable else out
+
+        def run(self, f, args, kw):
             try:
                 return f(*args, **kw)
             except NotImplementedError as e:
@@ -297,23 +358,14 @@ def install(torch):
                 return tree_map(lambda x: x.to(REAL) if is_t(x) else x, out)
 
         def jit(self, name, out, schema):
-            """Noise the size by which this GPU and the CPU were seen to disagree on this operation, at least half a rounding step."""
-            a = amp.get(name, 0)
-            if not JITTER or not (a or any(n in name for n in NOISY)): return out
-            if a > 2**-24:
-                for x in tree_flatten(out)[0]:
-                    if is_t(x) and x.is_floating_point() and on_gpu(x):
-                        x.detach().mul_((1 + JITTER * a * own_noise(x, torch.randn).clamp_(-3, 3)).to(x.dtype))
-                return out
+            """Noise the size of right rounding for this operation here. What this GPU gave for it plays no part: a wrong operation
+            must not widen its own margin."""
+            if not JITTER or not (name in amp or any(n in name for n in NOISY)): return out
             for x in tree_flatten(out)[0]:
-                if is_t(x) and x.dtype in EPS:
-                    x.detach().mul_(1 + JITTER * EPS[x.dtype] * own_noise(x, torch.randn).clamp_(-3, 3).to(x.dtype)
-                                    if x.dtype is torch.float32 else self.lsb(x))
+                if is_t(x) and x.dtype in EPS and on_gpu(x):
+                    a = JITTER * max(amp.get(name, 0), steps(x.dtype)[0] * EPS[x.dtype])
+                    x.detach().copy_(x.detach().float() * (1 + a * own_noise(x, torch.randn).clamp_(-3, 3)))
             return out
-
-        def lsb(self, x):                     # half types: move about one value in four by one rounding step
-            r = own_noise(x, torch.rand)
-            return (1 + 2 * EPS[x.dtype] * ((r > .875).float() - (r < .125).float())).to(x.dtype)
 
         def random(self, f, args, kw):
             """Drawn on the CPU from one stream, so every machine gets the same numbers."""
