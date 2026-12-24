@@ -118,7 +118,7 @@ approve individual workloads for production or change shared model defaults.
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a><a id="my-74"></a><a id="my-76"></a><a id="my-84"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
@@ -130,7 +130,8 @@ approve individual workloads for production or change shared model defaults.
 - No machine is hard-reserved. Production priority on a GPU host covers only its GPU, not the whole machine. (MY-50)
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
 - Interactive is a job class for live serving and local models for agents. (MY-76)
-- Each job carries its own priority level, set by the submitter and ranked the same across every project: urgent work starts as soon as possible, and low work keeps idle machines busy only while nothing more important waits, yielding at once and resuming later. Machines should almost never sit idle. (MY-78)
+- Each job carries its own priority level, set by the submitter and ranked the same across every project: urgent work starts as soon as possible, and low work keeps idle machines busy only while nothing more important waits. It makes way for that and resumes later, within MY-84. Machines should almost never sit idle. (MY-78)
+- A low-priority job is stopped only to make room for more important work, never at random, and a stop keeps its progress wherever that can be kept. (MY-84) Orchestrator's reading, not the maintainer's words: it makes way at once whenever its progress can be kept, because it has saved or because it can be put away whole, also before its first save. Only one that would have to start over is weighed: it keeps its place while stopping it throws away more time than the waiting job gains. Production and urgent work never wait for either to finish, and a job that only borrows room another one is waiting for always gives it back at once.
 - Follow the [architecture reset](https://github.com/1kuna/mycelium/blob/2b240b2b5318b2ae95638d88efbb8ef84fab8db8/docs/architecture-reset.md). Remove unnecessary mechanisms and use existing libraries wherever they cover the required behavior. (MY-79)
 - The fleet's standard local agent model is Qwen4-35B-A3B with DFlash 2 and 256K context, served in interactive mode as a shared service to every authorized client, never specific to one project. It is the only served model; there is no second model to test. ([2026-12-13](#local-models-2026-12-13))
 - Mycelium runs the models we want in the most optimized way for any request, on any machine they fit on. A client asks for a model and a context length. Mycelium picks the fastest qualified recipe and host from measured performance, memory fit, concurrency, queue time and correctness. New backends join only through qualification. No per-project special cases and no silent model swaps (#3249). ([2026-12-13](#local-models-2026-12-13))
@@ -166,6 +167,8 @@ approve individual workloads for production or change shared model defaults.
 
 - MY-76, direct from Zach, 2026-12-09: “yes add an interactive tier because that could work for spinning up local models for agents”.
 - MY-78, 2026-12-15, relayed by a consumer project's orchestrator: “allow jobs to have priority levels lol. thats like the point. i want some things to run immediately but queue up things that i may want to run when the machines are quiet and nothing important is waiting. because i'd always have the machines running no matter what pretty much.”
+- MY-84, 2026-12-24, relayed by the Mycelium orchestrator, asked whether a low-priority job that would have to start over may keep its place while stopping it costs more than the waiting job gains: “the low priority one i don’t understand. yes? idk why we’d randomly cancel it.”
+- MY-84, 2026-12-24, on that answer: “Going back to the low priority thing, I thought we saved work at every step, and that was how it would continue on other machines. So if we cancel a low priority job or a stop a low priority job for more important work, wouldn't it save no matter what, since the transfer function would have to do the same thing?”
 - MY-79, 2026-12-15: “can you follow the astra plan with some workers to make the changes and refactor so we stop adding to bullshit that just breaks everything? if it's wired badly then make it not wired badly lol”
 - MY-79, 2026-12-17: “your objective is to resolve all the design issues, to get mycelium to reflect my vision, and to simplify the codebase significantly. right now everything is terribly overengineered and we keep fixing bugs that only come up because of our bad design.”
 - MY-79, 2026-12-17: “yeah lets get rid of all this unnecessary bullshit and use existing libraries wherever we can”
@@ -266,7 +269,7 @@ approve individual workloads for production or change shared model defaults.
 - 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### Reliability first
-<a id="my-80"></a><a id="my-82"></a><a id="my-83"></a>
+<a id="my-80"></a><a id="my-82"></a><a id="my-83"></a><a id="my-85"></a>
 
 - Making Mycelium dependable is the top priority. Dependable means stable, and also that every machine able to do waiting work is filled with it. (MY-80)
 - Mycelium decides what runs where, so agents never spend tokens working it out. It should run for anyone, on any mix of computers. (MY-80)
@@ -277,6 +280,7 @@ approve individual workloads for production or change shared model defaults.
 - Tests may run on GitHub-hosted runners while those are free for public repositories. (MY-81)
 - Mycelium is released under the MIT License. (MY-82)
 - Work isn’t tied to the computer it runs on, and no computer repeats finished work. Both are carried through until they fully work ([#3969](https://github.com/1kuna/mycelium/issues/3969), [#3970](https://github.com/1kuna/mycelium/issues/3970)). (MY-83)
+- Features that have been added are turned on, so that they get tested in use. (MY-85) Orchestrator's reading, not the maintainer's words: this covers moving running jobs, copies of running jobs, Linux guests, and GPU jobs rebuilt for another maker's GPU. Each goes on once its known faults are fixed. For guests and copies that is [#4047](https://github.com/1kuna/mycelium/pull/4047), and for rebuilt GPU jobs the correction for 16-bit numbers.
 - Orchestrator's reading, not the maintainer's words: new features wait unless they remove a cause of failure. The proof is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
 
 <details><summary>Sources</summary>
@@ -286,6 +290,7 @@ approve individual workloads for production or change shared model defaults.
 - MY-81, direct from Zach, 2026-12-22, withdrawing a request made the same evening to move every test off GitHub-hosted runners because of their cost: “oh if they don’t charge for public repos then it’s fine to keep them on github my bad”
 - MY-82, 2026-12-23: “go with MIT for the license”.
 - MY-83, 2026-12-23, on the orchestrator’s proposal: “save it so you can make sure we work on that till it’s done and fully functioning”; “yes i’d like you to work on it”.
+- MY-85, 2026-12-24, relayed by the Mycelium orchestrator: “you can enable the features that you added because we need to test them somehow.”
 
 </details>
 

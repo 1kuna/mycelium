@@ -40,7 +40,7 @@ const (
 	routeRelease = "/follow/release"
 	routeRenew   = "/follow/renew"
 	routeList    = "/follow/list"
-	routeListens = "/follow/listens"
+	routeInUse   = "/follow/in-use"
 	routeFetch   = "/follow/fetch"
 	routeMany    = "/follow/many"
 	routeHot     = "/follow/hot"

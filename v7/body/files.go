@@ -23,8 +23,10 @@ type Meta struct {
 	Mode, UID, GID, Nlink uint32
 	Size, Mtime, Ctime    int64
 	Ino                   uint64
+	Blocks                int64 // of 512 bytes, as du counts them
 	Link                  string
-	Kept                  bool // home shows that it is there and keeps what is in it
+	Attrs                 map[string]string // its extended attributes
+	Kept                  bool              // home shows that it is there and keeps what is in it
 }
 
 // Look describes what is at p on this machine, nil when nothing is. An error
@@ -186,7 +188,7 @@ type Home interface {
 	List(dir string) (*Listing, error)
 	Place(path, sig string) (string, error) // where in this guest its contents are, once they are there
 	Again(dir string) (*Listing, error)     // List as it is now
-	Listens(port string) (bool, error)      // whether anyone at home does, on "tcp 80" for instance
+	InUse(what string) (bool, error)        // InUse at home
 }
 
 // Aside reports whether p is in a folder that programs keep only for themselves
@@ -196,30 +198,39 @@ func Aside(p string) bool {
 	return strings.Contains(p+"/", "/__pycache__/") || strings.Contains(p+"/", "/go/telemetry/")
 }
 
-// Listens reports whether some program on this machine listens where port says,
-// as in "tcp 5432".
-func Listens(port string) (bool, error) {
-	kind, n, _ := strings.Cut(port, " ")
-	p, err := strconv.Atoi(n)
-	if err != nil || kind != "tcp" && kind != "udp" {
-		return false, fmt.Errorf("no port: %q", port)
+// InUse reports whether something on this machine has what is named: a program
+// that listens on "tcp 5432" or "udp 53", a socket "unix @name", "process 1234".
+func InUse(what string) (bool, error) {
+	kind, name, _ := strings.Cut(what, " ")
+	n, err := strconv.Atoi(name)
+	switch {
+	case kind == "unix":
+		return has("/proc/net/unix", func(c []string) bool { return len(c) > 7 && c[7] == name })
+	case kind == "process" && err == nil && n != 0:
+		return alive(n)
+	case kind != "tcp" && kind != "udp" || err != nil:
+		return false, fmt.Errorf("nothing to look for: %q", what)
 	}
-	state := map[string]string{"tcp": "0A", "udp": "07"}[kind]
+	state, port := map[string]string{"tcp": "0A", "udp": "07"}[kind], fmt.Sprintf(":%04X", n)
 	for _, f := range []string{"/proc/net/" + kind, "/proc/net/" + kind + "6"} {
-		b, err := os.ReadFile(f)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		for l := range strings.Lines(string(b)) {
-			if c := strings.Fields(l); len(c) > 3 && c[3] == state && strings.HasSuffix(c[1], fmt.Sprintf(":%04X", p)) {
-				return true, nil
-			}
+		if there, err := has(f, func(c []string) bool { return len(c) > 3 && c[3] == state && strings.HasSuffix(c[1], port) }); there || err != nil {
+			return there, err
 		}
 	}
 	return false, nil
+}
+
+func has(file string, line func([]string) bool) (bool, error) {
+	b, err := os.ReadFile(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	for l := range strings.Lines(string(b)) {
+		if line(strings.Fields(l)) {
+			return true, nil
+		}
+	}
+	return false, err
 }
 
 // Chunk is the most of a file that travels in one Blob.

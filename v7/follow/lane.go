@@ -322,6 +322,18 @@ func (ls Lanes) with(own <-chan contract.HostSignal) chan contract.HostSignal {
 	return out
 }
 
+// Lacks is the prober of a machine whose guests can't do all they should.
+type Lacks struct {
+	contract.Prober
+	Why string
+}
+
+func (p *Lacks) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	inv.GuestKernel = p.Why
+	return inv, err
+}
+
 // Mover is the prober of a Linux machine whose jobs can move: it offers a guest
 // for them beside what it does itself.
 type Mover struct {
