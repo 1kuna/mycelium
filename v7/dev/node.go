@@ -190,6 +190,9 @@ func (n *QueueNode) open() error {
 		return err
 	}
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
+	if n.standby != nil {
+		blobs.RequireSecondCopies()
+	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
 	n.backup = &queueBackup{queue: q, stage: filepath.Join(local, "queue-backup.staging"), clock: cfg.Clock, budget: budget, dir: local}
 	if cfg.FileStore.Mount != "" {
@@ -234,6 +237,8 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.QueueBackup = n.backup.health
 	if n.cold != nil {
 		o.FileCopies = n.cold.Health
+	} else if n.standby != nil {
+		o.FileCopies = n.store.CopiesHealth
 	}
 	o.Queue = contract.QueueID(n.Queue.ID())
 	o.FeedbackDir = state.InboxDir(n.cfg.DB)
@@ -288,7 +293,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		defer joined.Done()
 		n.pruneRecords(ctx)
 	}()
-	n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
+	n.store.KeepCopies(ctx, n.host, n.Queue.OwnedFiles)
 	if n.secondCopies != nil {
 		go n.secondCopies(ctx)
 	}

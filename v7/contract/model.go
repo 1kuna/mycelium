@@ -1635,6 +1635,46 @@ type Policy struct {
 	Allow                map[string][]string
 	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
+	StoredOn             map[string][]string            `json:",omitempty"` // projects whose files other machines may not all keep
+}
+
+// Stores reports whether machine may keep a file for longer than its own jobs
+// need it, given everyone the file was stored for. The queue's own file store
+// keeps every file and isn't asked.
+func (p Policy) Stores(owners map[string]int, machine string) bool {
+	for owner := range owners {
+		if owner == ownerPrivate {
+			return false
+		}
+		project, ok := strings.CutPrefix(owner, ownerProject)
+		if on, ruled := p.StoredOn[project]; ok && ruled && !slices.Contains(on, machine) {
+			return false
+		}
+	}
+	return true
+}
+
+// Whose a stored file is. Names from a project carry its prefix.
+const (
+	ownerProject = "project:"
+	ownerPrivate = "private"
+	OwnerFleet   = "fleet" // extensions, which every project may use
+)
+
+// FileOwners says whose this job's files are.
+func (s Spec) FileOwners() map[string]int {
+	owners := map[string]int{ownerProject + s.Project: 1}
+	if s.WorkerData == WorkerDataEphemeral {
+		owners[ownerPrivate] = 1
+	}
+	return owners
+}
+
+// OwnedFile is a stored file and everyone it was stored for. An upload that
+// nothing has named yet has no owner.
+type OwnedFile struct {
+	FileRef
+	For map[string]int `json:"for,omitempty"`
 }
 
 // MachineRestriction explains the first owner policy rule that excludes a host.

@@ -71,7 +71,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget, t)
 	}
-	c.copies.files, c.copies.wake = map[string]*fileCopies{}, make(chan struct{}, 1)
+	c.copies.files, c.copies.wake, c.copies.asked.wake = map[string]*fileCopies{}, make(chan struct{}, 1), make(chan struct{}, 1)
 	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
 	return c
@@ -231,6 +231,9 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	defer c.reportExpiry()
 	if c.restoring.Load() {
 		go c.runUploadRestoration(ctx)
+	}
+	for range askedCopiers {
+		go c.serveAsked(ctx, paused)
 	}
 	for ctx.Err() == nil {
 		c.reportExpiry()
@@ -470,9 +473,13 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 		return nil, err
 	}
 	// The unfinished copy stays in the file's own folder, so no folder can
-	// fail more files than it holds. Only this driver uses this name.
+	// fail more files than it holds. Only this driver uses the plain name.
 	path := file.path()
-	tmp := filepath.Join(filepath.Dir(path), partialCopy)
+	tmp, budget, extra := filepath.Join(filepath.Dir(path), partialCopy), c.budget, io.Discard
+	if rests == nil {
+		tmp += "." + filepath.Base(path)
+		budget, extra = nil, stampWriter{c.clock, &c.copies.asked.moved}
+	}
 	if err := root.Remove(tmp); err != nil && !missing(err) {
 		return nil, err
 	}
@@ -495,7 +502,7 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	turn := newTurn(ctx, c.clock, src, rests)
 	defer turn.end()
 	// Draining keeps the share's own pace in what the turn measures.
-	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h)), c.budget.reader(ctx, turn.reader(coldSource{src, paused})))
+	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h, extra)), budget.reader(ctx, turn.reader(coldSource{src, paused})))
 	if err == nil && (n != file.SizeBytes || hex.EncodeToString(h.Sum(nil)) != file.SHA256) {
 		err = sourceError{ErrIntegrity}
 	}

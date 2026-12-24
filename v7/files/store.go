@@ -47,7 +47,8 @@ type Store struct {
 	pressure   chan struct{}
 	peerToken  string // what holders answer to that report no key of their own
 	index      *index
-	imageMu    sync.Mutex // environment image records, never their archives
+	surviving  atomic.Bool // RequireSecondCopies
+	imageMu    sync.Mutex  // environment image records, never their archives
 
 	mu       sync.Mutex // the upload writer table
 	writers  map[string]*writer

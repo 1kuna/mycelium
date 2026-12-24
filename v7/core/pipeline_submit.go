@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"slices"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -31,6 +32,15 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	if fileStoreUnavailable(filesErr) {
 		return contract.Job{}, filesErr
 	}
+	holder := spec
+	if slices.ContainsFunc(jobs, func(j *store.Job) bool { return j.Spec.WorkerData != "" }) {
+		holder.WorkerData = contract.WorkerDataEphemeral // one private stage keeps them all private
+	}
+	if filesErr == nil {
+		if err := q.protect(ctx, holder, files); err != nil {
+			return contract.Job{}, err
+		}
+	}
 	preflight := contract.ValidationErrors(findings, filesErr)
 	if preflight != nil && notify == "" {
 		return contract.Job{}, preflight
@@ -49,7 +59,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 			return err
 		}
 		parent = q.createJobs(w, jobs)
-		w.see = append(w.see, refs(files)...)
+		w.name(holder, refs(files)...)
 		w.extra = append(w.extra, func(tx *store.Tx) error {
 			if err := enqueueSubmissionDeliveries(tx, parent); err != nil {
 				return err

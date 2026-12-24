@@ -73,6 +73,7 @@ type fileCopies struct {
 	bad    bool // the local copy could not be read back
 	tries  int  // failures since the last scan: after two, or a bad local copy, that waits for the next
 	cold   *coldCopy
+	asked  bool        // a decision waits for the copy
 	rotten fs.FileInfo // the share's file failed its check and needs replacing
 }
 
@@ -102,6 +103,7 @@ type copyList struct {
 	lastCopied time.Time
 
 	proven provenCopies
+	asked  asked
 
 	// The driver's own, used by one goroutine.
 	nextScan, nextMinute time.Time
@@ -418,7 +420,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 			l.hold(file)
 			return cmp.Or(err, errColdPaused)
 		}
-		prepared, err := c.saveOne(ctx, root, file, paused)
+		prepared, err := c.saveOne(ctx, root, file, paused, func() bool { return true })
 		var floor *nasFloorError
 		switch {
 		case prepared:
@@ -436,7 +438,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 	}
 }
 
-func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, paused func() bool) (prepared bool, err error) {
+func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, paused, rests func() bool) (prepared bool, err error) {
 	src, info, err := file.open(c.hot.root)
 	if err != nil {
 		return false, sourceError{err}
@@ -450,7 +452,7 @@ func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, 
 	if err != nil {
 		return false, err
 	}
-	return c.save(ctx, root, src, info, file, current, paused, func() bool { return true })
+	return c.save(ctx, root, src, info, file, current, paused, rests)
 }
 
 // shared looks up file's name on the share.
@@ -794,6 +796,11 @@ func listFiles(root *os.Root, stop func() error) (*fileList, error) {
 				path := filepath.Join(folder, name.Name())
 				if name.Name() == partialCopy {
 					trouble(path, root.Remove(path))
+				} else if strings.HasPrefix(name.Name(), partialCopy) {
+					// Others may be at work on this one.
+					if info, err := root.Lstat(path); err == nil && time.Since(info.ModTime()) > scanEvery {
+						trouble(path, root.Remove(path))
+					}
 				}
 				if !validSHA(name.Name()) {
 					continue
@@ -1116,7 +1123,7 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 type turn struct {
 	ctx     context.Context
 	clock   contract.Clock
-	rests   func() bool  // false while uploads wait for the room this makes
+	rests   func() bool  // false while uploads wait for the room this makes; nil for a copy a decision waits for
 	between func() error // other work to let in after each MiB
 	src     *os.File     // read through the page cache, when set
 	start   time.Time
@@ -1127,7 +1134,11 @@ type turn struct {
 }
 
 func newTurn(ctx context.Context, clock contract.Clock, src *os.File, rests func() bool) *turn {
-	return &turn{ctx: ctx, clock: clock, rests: rests, src: src, start: clock.Now(), restore: localfs.BackgroundIO()}
+	restore := func() {}
+	if rests != nil {
+		restore = localfs.BackgroundIO()
+	}
+	return &turn{ctx: ctx, clock: clock, rests: rests, src: src, start: clock.Now(), restore: restore}
 }
 
 func (t *turn) end() { t.restore() }
@@ -1171,7 +1182,7 @@ func (t *turn) rest() error {
 		dropCached(t.src, t.read, t.bytes)
 	}
 	t.read += t.bytes
-	if rest := 2*t.busy - t.clock.Now().Sub(t.start); rest > 0 && t.rests() {
+	if rest := 2*t.busy - t.clock.Now().Sub(t.start); t.rests != nil && rest > 0 && t.rests() {
 		select {
 		case <-t.ctx.Done():
 			return t.ctx.Err()

@@ -27,6 +27,7 @@ type CopyHolder struct {
 	Keeping   bool     // asked to keep, not yet confirmed
 	Releasing bool     // asked to drop: counts for nothing
 	Going     bool     // about to leave: counts for nothing, and can still be read from
+	Barred    bool     // the file's owner doesn't let it be stored here: counts for nothing
 	Storage   bool     // the operator marked this machine as storage
 	StandsBy  bool     // the job this saves would go on here
 	WantsOut  bool     // a write on it was refused room that kept files occupy
@@ -44,7 +45,9 @@ type CopyDecision struct {
 	Wants   bool // a copy is wanted and no machine can take it
 }
 
-func (h CopyHolder) counts() bool { return h.Present && h.Kept && !h.Releasing && !h.Going }
+func (h CopyHolder) counts() bool {
+	return h.Present && h.Kept && !h.Releasing && !h.Going && !h.Barred
+}
 
 func independent(a, b CopyHolder) bool {
 	return !slices.ContainsFunc(a.Hosts, func(host string) bool { return slices.Contains(b.Hosts, host) })
@@ -113,6 +116,9 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	slices.SortStableFunc(leaving, func(a, b CopyHolder) int { return cmp.Compare(rank(b.WantsOut), rank(a.WantsOut)) })
 	remaining := hs
 	for _, h := range leaving {
+		if h.Barred && h.Present && h.Kept && slices.ContainsFunc(hs, CopyHolder.counts) {
+			d.Drop = append(d.Drop, h.Machine)
+		}
 		if h.counts() && !h.Fixed && safe(without(remaining, h)) {
 			remaining = without(remaining, h)
 			d.Drop = append(d.Drop, h.Machine)
@@ -123,7 +129,7 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	}
 
 	for _, target := range hs {
-		if !target.Present || target.Going || target.Kept || target.Room < size {
+		if !target.Present || target.Going || target.Barred || target.Kept || target.Room < size {
 			continue
 		}
 		added := target
@@ -178,6 +184,10 @@ type copies struct {
 	host      string                            // the queue's own machine; "" while the store keeps no copies
 	own       map[string]int64                  // the store's own files
 	refs      map[string]int64                  // the files the queue's index references, wherever their bytes are
+	owners    map[string]map[string]int         // whose each of those files is
+	naming    naming                            // what the queue said about that since
+	policy    *contract.Policy                  // where owners let their files be stored
+	slow      map[string]time.Time              // files a decision waits for, and since when
 	listing   map[string]struct{}               // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{}               // digests retention removed and nothing stored again
 	dirty     map[string]struct{}               // digests whose holders changed
@@ -281,9 +291,11 @@ func (x *index) removed(sha string, condemned bool) {
 	if x.listing != nil {
 		x.listing[sha] = struct{}{}
 	}
+	delete(x.slow, sha)
 	if condemned {
 		x.condemned[sha] = struct{}{}
 		delete(x.refs, sha)
+		delete(x.owners, sha)
 	}
 	x.touch(sha)
 	x.nudge()
@@ -291,13 +303,16 @@ func (x *index) removed(sha string, condemned bool) {
 
 // referenced replaces the files the queue's index references with a later
 // reading of it. A file the store took while the index was read stays.
-func (x *index) referenced(refs []contract.FileRef) {
+func (x *index) referenced(refs []contract.OwnedFile) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	x.hear()
+	owners := make(map[string]map[string]int, len(refs))
 	now := make(map[string]int64, len(refs))
 	for _, ref := range refs {
 		if _, condemned := x.condemned[ref.SHA256]; !condemned {
 			now[ref.SHA256] = ref.SizeBytes
+			owners[ref.SHA256] = ref.For
 		}
 	}
 	for sha, size := range x.refs {
@@ -315,7 +330,13 @@ func (x *index) referenced(refs []contract.FileRef) {
 			x.touch(sha)
 		}
 	}
-	x.refs = now
+	before := x.owners
+	x.refs, x.owners = now, owners
+	for sha, was := range before { // named while the index was read
+		if _, still := now[sha]; still {
+			x.addOwners(sha, was)
+		}
+	}
 	x.nudge()
 }
 
@@ -632,6 +653,7 @@ func (x *index) file(sha string) (size int64, covered bool) {
 func (x *index) mayDrop(sha, machine string) bool {
 	size, _ := x.file(sha)
 	_, condemned := x.condemned[sha]
+	x.hear()
 	hs := x.holdersOf(sha, size, false, false)
 	for i := range hs {
 		if h := x.machines[hs[i].Machine]; h != nil && h.unlisted {
@@ -643,9 +665,11 @@ func (x *index) mayDrop(sha, machine string) bool {
 
 // holdersOf lists the store and every machine that holds or is fetching
 // sha. With candidates it adds each present machine with room for it;
-// free leaves out the candidates that are busy with another fetch.
+// free leaves out the candidates that are busy with another fetch. A file
+// without an owner stays where it is: who may keep it isn't known yet.
 func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
 	var hs []CopyHolder
+	owners := x.owners[sha]
 	var standby map[string]string
 	if at := x.standby.Load(); at != nil {
 		standby = *at
@@ -664,16 +688,17 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		for _, ref := range h.keeping {
 			room -= ref.SizeBytes
 		}
-		if _, failed := h.failed[sha]; failed {
+		if _, failed := h.failed[sha]; failed || len(owners) == 0 {
 			room = 0
 		}
 		if _, suspect := h.suspect[sha]; suspect || held && h.files[sha] != size {
 			continue // unverified or short bytes are no copy, and no place to put one
 		}
-		if !held && !keeping && (!candidates || !h.present || room < size || free && h.fetching != "") {
+		barred := x.policy != nil && !x.policy.Stores(owners, name)
+		if !held && !keeping && (!candidates || barred || !h.present || room < size || free && h.fetching != "") {
 			continue
 		}
-		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Going: h.going, Cached: held, Keeping: keeping,
+		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Going: h.going, Barred: barred, Cached: held, Keeping: keeping,
 			Storage: h.storage, StandsBy: standby[sha] == name, Room: uint64(max(room, 0))}
 		if _, kept := h.kept[sha]; kept {
 			c.Kept, c.Cached = true, false
@@ -705,6 +730,14 @@ func (x *index) decide(sha string) {
 		}
 	}
 	all := x.holdersOf(sha, size, true, false)
+	for i, c := range all {
+		if c.Barred && c.Keeping { // asked before its owner said no
+			h := x.machines[c.Machine]
+			delete(h.keeping, sha)
+			x.fetched(h, sha)
+			all[i].Keeping = false
+		}
+	}
 	d := PlaceCopies(uint64(size), condemned, all)
 	for _, machine := range d.Drop {
 		if h := x.machines[machine]; h != nil {
@@ -764,6 +797,7 @@ func (x *index) settleBatch(n int) bool {
 		return false
 	}
 	x.look(x.now())
+	x.hear()
 	for sha := range x.dirty {
 		if n--; n < 0 {
 			return true
@@ -960,7 +994,7 @@ func (x *index) protection(now time.Time) contract.Copies {
 	case !room:
 		out.Waiting = "no other machine has room in a storage reservation: set storage_gb on one"
 	default:
-		out.Waiting = "no machine independent of the current holder has room for the remaining files"
+		out.Waiting = "no machine independent of the current holder has room for the remaining files and may keep them"
 	}
 	return out
 }
@@ -984,7 +1018,7 @@ func (s *Store) StandBy(at map[string]string) {
 // until ctx ends. Both are read when the first machine offers room, so a
 // fleet that lends none pays nothing, and nothing is decided before both
 // are complete.
-func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]contract.FileRef, error)) {
+func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]contract.OwnedFile, error)) {
 	s.index.mu.Lock()
 	s.index.host = host
 	s.index.mu.Unlock()

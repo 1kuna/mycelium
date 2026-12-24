@@ -31,6 +31,7 @@ type policyDoc struct {
 			AllowedMachines []string `yaml:"allowed_machines"`
 		} `yaml:"classes,omitempty"`
 		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
+		StoredOn                 []string `yaml:"stored_on,omitempty"`
 		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
 		Weight                   float64  `yaml:"weight"`
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
@@ -75,6 +76,12 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		if len(pp.AllowedMachines) > 0 {
 			p.Allow[name] = pp.AllowedMachines
 		}
+		if pp.StoredOn != nil { // an empty list leaves only the queue's own store
+			if p.StoredOn == nil {
+				p.StoredOn = map[string][]string{}
+			}
+			p.StoredOn[name] = pp.StoredOn
+		}
 		for _, class := range slices.Sorted(maps.Keys(pp.Classes)) {
 			field := "projects." + name + ".classes." + class
 			if !slices.Contains(contract.JobClasses(), class) {
@@ -97,6 +104,13 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		}
 	}
 	return p, nil
+}
+
+func (q *Queue) usePolicy(p contract.Policy) {
+	q.policy = p
+	if b, ok := q.cfg.Blobs.(copyKeeper); ok {
+		b.UsePolicy(p)
+	}
 }
 
 func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
@@ -139,7 +153,8 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 		return contract.Policy{}, err
 	}
 	p.Revision = next.Revision
-	q.policy, q.policyDoc = p, next
+	q.policyDoc = next
+	q.usePolicy(p)
 	q.portAdvice = nil
 	return p, nil
 }
@@ -320,7 +335,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
-		w.see = append(w.see, extensionFiles(e)...)
+		w.nameFor(map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)...)
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, row) })
 		return nil
 	})
@@ -405,14 +420,24 @@ func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
 // the database transaction. The caller decides which copies reside locally.
 func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
-	var refs []contract.FileRef
+	files, err := q.OwnedFiles()
+	refs := make([]contract.FileRef, len(files))
+	for i, f := range files {
+		refs[i] = f.FileRef
+	}
+	return refs, err
+}
+
+// OwnedFiles is OldestFiles with whose they are.
+func (q *Queue) OwnedFiles() ([]contract.OwnedFile, error) {
+	var refs []contract.OwnedFile
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
 			var row store.File
 			if err := json.Unmarshal(data, &row); err != nil {
 				return err
 			}
-			refs = append(refs, row.FileRef)
+			refs = append(refs, row.OwnedFile)
 			return nil
 		})
 	})
@@ -612,7 +637,7 @@ func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
 func (q *Queue) seeFile(ref contract.FileRef) error {
 	return q.tx(func(w *txn) error {
-		w.see = append(w.see, ref)
+		w.nameFor(nil, ref)
 		return nil
 	})
 }

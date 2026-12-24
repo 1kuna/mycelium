@@ -165,6 +165,16 @@ An eligible worker must pass the class list, any nonempty project-wide
 `allowed_machines` list, and the job's authored constraints.
 If these restrictions leave no common host, placement is refused.
 
+Set `projects.PROJECT.stored_on` to a list of machine IDs to say which other
+machines may keep the project's files as second copies. The queue's own file
+store, its disk and its NAS, always keeps them. An empty list, `[]`, leaves only
+that. Leave it out to let any machine that lends storage keep them. Files that
+several projects share go only where all of them allow it, and a kept copy that
+a new rule forbids is dropped once an allowed one exists. Files of jobs with
+`worker_data: ephemeral` are never kept on other machines. The rule doesn't
+change where jobs run: use `allowed_machines` for that. A machine that ran a
+job can still have its files in its cache until the cache needs the room.
+
 Export policy with `myce policy get --yaml` and apply edits with
 `myce policy set POLICY.yaml --if-revision N`.
 The queue applies the current policy to queued jobs, fan-out pieces, retries,

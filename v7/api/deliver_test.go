@@ -209,6 +209,38 @@ func TestCrashBeforeTheRecordResendsTheSameDelivery(t *testing.T) {
 	}
 }
 
+type deposed struct{ *fakeQueue }
+
+func (deposed) Confirm() error { return errors.New("another machine runs the queue") }
+
+// A machine that no longer runs the queue tells nobody anything: the one that
+// does may have decided otherwise.
+func TestNothingIsSentThatTheQueueCannotConfirm(t *testing.T) {
+	f, rcv, clock := newFake(), newReceiver(t), contract.NewFakeClock(t0)
+	f.receivers["p/agent"] = contract.Receiver{URL: rcv.url}
+	j := finished("a", contract.StateSucceeded)
+	j.CompletionTarget = "agent"
+	f.setView(j)
+	f.view.Machines = []contract.MachineView{{ID: "m2", Silent: true, Sample: contract.Sample{At: t0.Add(-time.Hour)}}}
+	ran := filepath.Join(t.TempDir(), "ran")
+	d := &deliverer{q: deposed{f}, dest: parseAllow([]string{"127.0.0.1"}), clock: clock, active: map[receiverKey]string{}, changed: make(chan struct{}, 1)}
+	if _, err := d.pass(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	d.posts.Wait()
+	hook := filepath.Join(filepath.Dir(ran), "hook")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ntouch "+ran+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h := healthDelivery{q: deposed{f}, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
+	if _, err := h.pass(t.Context()); err == nil {
+		t.Error("the health hook had nothing to say")
+	}
+	if _, err := os.Stat(ran); err == nil || len(rcv.events()) != 0 || f.completionOutcome("a") != (contract.WebhookOutcome{}) {
+		t.Errorf("hook %v, posts %v, outcome %+v", err, rcv.events(), f.completionOutcome("a"))
+	}
+}
+
 // Save the first completion before starting the next POST to the same
 // receiver. Shutdown waits for that in-flight POST and saves its outcome.
 func TestEachCompletionIsRecordedBeforeTheNext(t *testing.T) {

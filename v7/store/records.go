@@ -539,7 +539,7 @@ func (m *Machine) SetBuild(p *Preparation) {
 // File is one entry of the file reference index. Seen is the latest time a
 // holder named the file or a holder finished; retention compares it.
 type File struct {
-	contract.FileRef
+	contract.OwnedFile
 	Seen time.Time `json:"seen"`
 }
 
@@ -671,17 +671,29 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
-// SeeFiles records that a holder named refs at time at.
-func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
+// SeeFiles records that holders named refs at time at. A file keeps every
+// owner it was ever named for.
+func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	if !t.write {
 		return errReadOnly
 	}
 	var rows []File
-	named := map[string]bool{"": true}
+	named := map[string]int{}
 	for _, r := range refs {
-		if !named[r.SHA256] {
-			named[r.SHA256] = true
-			rows = append(rows, File{FileRef: r, Seen: at})
+		if r.SHA256 == "" {
+			continue
+		}
+		i, ok := named[r.SHA256]
+		if !ok {
+			named[r.SHA256] = len(rows)
+			rows = append(rows, File{OwnedFile: r, Seen: at})
+		} else if was := rows[i].For; !maps.Equal(was, r.For) {
+			rows[i].For = maps.Clone(r.For)
+			if rows[i].For == nil {
+				rows[i].For = was
+			} else {
+				maps.Copy(rows[i].For, was)
+			}
 		}
 	}
 	if len(rows) == 0 {
@@ -693,7 +705,9 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 	}
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
-		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
+		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
+			THEN json_patch(CAST(files.data AS TEXT), CAST(excluded.data AS TEXT))
+			ELSE json_patch(CAST(excluded.data AS TEXT), CAST(files.data AS TEXT)) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
 }
 
@@ -701,7 +715,7 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 // however recently they were named.
 func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 	for _, r := range refs {
-		if err := t.Put(Files, r.SHA256, File{FileRef: r, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+		if err := t.Put(Files, r.SHA256, File{OwnedFile: contract.OwnedFile{FileRef: r}, Seen: Dropped}, Dropped.UnixNano()); err != nil {
 			return err
 		}
 	}
