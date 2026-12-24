@@ -442,6 +442,7 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 	k.send = func(o order) { _ = out.Encode(o) }
 	for _, o := range k.early {
 		k.send(o)
+		k.asked = &o
 	}
 	k.early = nil
 	k.mu.Unlock()
