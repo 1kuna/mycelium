@@ -55,10 +55,8 @@ type route struct {
 
 // isPrivate says whether everything the attempt touches is deleted after it.
 func isPrivate(j *contract.JobView, v *contract.Variant) bool {
-	return j.Ephemeral || leavesPin(v)
+	return j.Ephemeral || v.LeavesPin()
 }
-
-func leavesPin(v *contract.Variant) bool { return v.Form != nil && v.Form.Private }
 
 func (r *route) open() bool { return r.never == "" && !r.trial && r.block == nil && r.missing == nil }
 
@@ -89,12 +87,12 @@ func (p *pass) unproven(j *job, vi int, m *machine) *route {
 	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
 	case !ok:
-		r.never, _ = p.never(r)
+		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
 		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
 		return r
 	case e.Refused == "" && e.FormLeft <= 0:
 		r.trial = true
-		r.never, _ = p.never(r)
+		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
 		return r
 	}
 	return nil
@@ -162,7 +160,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 		v = &on
 	}
 	r = &route{j: j, m: m, vi: vi, v: v}
-	if r.never, pending = p.never(r); r.never != "" {
+	if r.never, pending = r.j.v.Never(r.v, r.m.v, false); r.never != "" {
 		return r, lane, ""
 	}
 	lane, _ = m.v.Inventory.Lane(v.Target)
@@ -305,7 +303,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	r.whole = v.Exclusive || lane.ExclusiveGPU
 	pin := r.j.v.PinDevice
-	if leavesPin(v) {
+	if v.LeavesPin() {
 		pin = ""
 	}
 	var caps []uint64
@@ -383,7 +381,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if why := r.est.Comparisons.For([]string{r.cards[0].d.ID}).Blocker(r.j.v.VerifiedOnly); why != "" && r.width == 1 {
 		return why
 	}
-	return failedCheck(r.j.v, v)
+	return r.j.v.FailedCheck(v)
 }
 
 // leastMemory is what the job's author says it cannot work below: RAM, and
@@ -467,90 +465,6 @@ func (r *route) allows(ids []string) bool {
 	on := *r.v
 	on.Cards = len(ids)
 	return !slices.Contains(r.m.v.Ready, contract.FailedKey(on)+"/"+contract.CheckDeviceSet(ids))
-}
-
-// never is the short list of things no amount of waiting or work changes.
-// pending names a tool its worker has not looked for yet.
-func (p *pass) never(r *route) (why, pending string) {
-	j, v, m := r.j.v, r.v, r.m.v
-	inv := &m.Inventory
-	lane, ok := inv.Lane(v.Target)
-	switch {
-	case !inv.CanRunForm(*v):
-		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
-	case !ok:
-		return "no form for " + inv.Kind.OS + "/" + inv.Kind.Arch, ""
-	case v.PlatformConflict:
-		return "it asks for a platform this form does not use", ""
-	case lane.From != "" && j.Class == "production":
-		return "production needs its tools on the machine itself", ""
-	case lane.From != "" && j.NoGuest != "":
-		return "a guest can't run it: " + j.NoGuest, ""
-	case j.Frozen && v.Form != nil:
-		return "it was put away while it ran as written", ""
-	case j.Frozen && lane.CantWake(j.Needs) != "":
-		return lane.CantWake(j.Needs), ""
-	case v.Form != nil && v.Form.Check && j.Class == "production":
-		return "production runs only the program its author wrote", ""
-	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
-		return "its worker does not support resident stages", ""
-	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
-		return "its locked packages do not cover this system", ""
-	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
-		return "its worker has no verified wheel images", ""
-	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
-		return "it cannot protect a read-only npm cache", ""
-	case !lane.Allows(*v):
-		return "this guest runs plain commands only", ""
-	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
-		return "no sandbox", ""
-	case slices.Contains(j.Excluded, m.ID):
-		return "its author excluded it", ""
-	case v.MinCPUCores > inv.LogicalCPUs:
-		return fmt.Sprintf("it needs at least %d cores", v.MinCPUCores), ""
-	}
-	// A pin or an allow-list holds, also for work that is deleted after it
-	// ran. Only a form made to leave its pin may, and no queue makes one yet.
-	if !leavesPin(v) {
-		if j.PinHost != "" && j.PinHost != m.ID {
-			return "its author pinned it to " + j.PinHost, ""
-		}
-		if j.Allowed != nil && !slices.Contains(j.Allowed, m.ID) {
-			return "it is not allowed on this machine", ""
-		}
-	}
-	if j.PlacementCost.HostLimit() > 0 {
-		row := j.PlacementCost.Rows[0]
-		if len(j.Variants) != 1 || !v.Exclusive || v.Cards != 1 || j.PinDevice != row.Device || m.ID != row.Machine || inv.Fingerprint != row.Inventory ||
-			!slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == row.Device && d.Fingerprint == row.Fingerprint }) {
-			return "its measured machine or GPU changed", ""
-		}
-	}
-	if !j.Resumes(v, lane.Kind) {
-		return "its checkpoint cannot resume on this system", ""
-	}
-	for _, t := range v.Tools {
-		if slices.Contains(lane.Tools, t) {
-			continue
-		}
-		if slices.Contains(lane.ToolsAsked, t) {
-			return "missing tool " + t, ""
-		}
-		pending = cmp.Or(pending, t)
-	}
-	if pending == "" {
-		if why := inv.ToolBlocker(*v); why != "" {
-			return why, ""
-		}
-	}
-	if !j.Recheck && v.Extension != "" && slices.Contains(m.Ready, contract.FailedKey(*v)) {
-		return failedCheck(j, v), ""
-	}
-	return "", pending
-}
-
-func failedCheck(j *contract.JobView, v *contract.Variant) string {
-	return "the qualification check of extension " + cmp.Or(j.Extension, v.Extension) + " failed on " + contract.VariantKey(*v)
 }
 
 // blocked is what keeps a route from starting now although it could later.
