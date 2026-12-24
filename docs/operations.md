@@ -755,8 +755,9 @@ that has `--moves-jobs` with `myce install --copies-jobs` (`"copies_jobs": true`
 Linux machines take such jobs over, but make no copies themselves yet.
 
 - For a copy the job stands still while its guest saves the memory it wrote since
-  the copy before, about half a second for a program of 600 MB. It then runs on
-  while its Mac sends what changed. The next copy waits 50 times as long as that
+  the copy before, about half a second for a program of 600 MB. The first copy
+  holds all its memory, so a program of 3 GB stands still for about 5 seconds then.
+  It runs on while its Mac sends what changed. The next copy waits 50 times as long as that
   pause was, so copies cost about 2% of a job's time, and a lost machine about
   that much work.
 - One machine with room for the job stands by: it fetches each copy as it is made,
