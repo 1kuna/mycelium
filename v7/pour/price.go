@@ -156,7 +156,7 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.ExecutionLane, pending string) {
 	v := &j.v.Variants[vi]
 	if v.HasEnvironment() {
-		on := j.v.VariantForInventory(*v, m.v.Inventory)
+		on := v.ForInventory(m.v.Inventory)
 		v = &on
 	}
 	r = &route{j: j, m: m, vi: vi, v: v}

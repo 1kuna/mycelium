@@ -189,7 +189,7 @@ func (p *pass) account(m *machine) {
 		a := &v.Running[i]
 		rd := readings[a.Ref]
 		delete(readings, a.Ref)
-		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
+		if a.Exited && !a.Inactive && rd == nil {
 			continue // its processes are gone; only its result is still being settled
 		}
 		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy, disk: m.disk.private[a.Ref]}

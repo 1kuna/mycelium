@@ -2,7 +2,6 @@ package core
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -14,65 +13,54 @@ import (
 	"mycelium/v7/api"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	environment "mycelium/v7/env"
 )
 
 func TestPipeline(t *testing.T) {
 	t.Parallel()
 	for _, failures := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failures=%t", failures), func(t *testing.T) {
-			eachEngine(t, func(t *testing.T, r *rig) { testPipeline(t, r, failures) })
+			testPipeline(t, liveRig(t), failures)
 		})
 	}
 }
 
-func previewSpec(t *testing.T, view contract.View, s contract.Spec) environment.ResolveReport {
-	t.Helper()
-	b, err := json.Marshal(map[string]any{"spec": s})
-	must(t, err)
-	out, err := environment.Resolve(t.Context(), b, view)
-	must(t, err)
-	return out.(environment.ResolveReport)
-}
-
 func TestPipelineProductionRank(t *testing.T) {
 	t.Parallel()
-	eachEngine(t, func(t *testing.T, r *rig) {
-		ctx := t.Context()
-		w := r.station("worker")
-		w.Inventory.ResidentStages = true
-		w.SetupPermits = 1
-		w.report(t)
-		stage := spec("resident")
-		stage.Needs.CPUCores, stage.Needs.MemoryGB = 8, 1
-		pipeline := contract.Spec{Name: "urgent-pipeline", Project: "p", JobPriority: "urgent", SubmissionKey: "rank",
-			Pipeline: &contract.PipelineSpec{
-				Stages: []contract.PipelineStage{{Name: "stage", Job: stage, Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
-				Tasks:  []contract.PipelineTask{{Key: "item"}},
-			}}
-		before, err := r.View(ctx)
-		must(t, err)
-		if got := previewSpec(t, before, pipeline); len(got.Resolved) != 1 || len(got.Findings) != 0 {
-			t.Fatalf("resident on single-writer queue: %+v", got)
-		}
-		parent := r.queue(t, pipeline)
-		production := stage
-		production.Name, production.Class = "production", "production"
-		head := r.queue(t, production)
-		r.plan(t)
-		view, err := r.View(ctx)
-		must(t, err)
-		if len(view.Plan.Ranked) != 2 || view.Plan.Ranked[0] != head.ID {
-			t.Fatalf("expected production followed by a resident: %+v", view.Plan.Ranked)
-		}
-		resident := r.read(t, view.Plan.Ranked[1])
-		if resident.Pipeline == nil || resident.Pipeline.Pipeline != parent.ID || resident.Spec.JobPriority != "urgent" {
-			t.Fatalf("ranked job did not inherit pipeline priority: %+v", resident)
-		}
-		if got := w.start(t); got.Job != head.ID {
-			t.Fatalf("production did not get the only start: %v", got)
-		}
-	})
+	r := liveRig(t)
+	ctx := t.Context()
+	w := r.station("worker")
+	w.Inventory.ResidentStages = true
+	w.SetupPermits = 1
+	w.report(t)
+	stage := spec("resident")
+	stage.Needs.CPUCores, stage.Needs.MemoryGB = 8, 1
+	pipeline := contract.Spec{Name: "urgent-pipeline", Project: "p", JobPriority: "urgent", SubmissionKey: "rank",
+		Pipeline: &contract.PipelineSpec{
+			Stages: []contract.PipelineStage{{Name: "stage", Job: stage, Batch: contract.PipelineBatch{Protocol: 1, MaxItems: 1}}},
+			Tasks:  []contract.PipelineTask{{Key: "item"}},
+		}}
+	before, err := r.View(ctx)
+	must(t, err)
+	if got := previewSpec(t, before, pipeline); len(got.Resolved) != 1 || len(got.Findings) != 0 {
+		t.Fatalf("resident on single-writer queue: %+v", got)
+	}
+	parent := r.queue(t, pipeline)
+	production := stage
+	production.Name, production.Class = "production", "production"
+	head := r.queue(t, production)
+	r.plan(t)
+	view, err := r.View(ctx)
+	must(t, err)
+	if len(view.Plan.Ranked) != 2 || view.Plan.Ranked[0] != head.ID {
+		t.Fatalf("expected production followed by a resident: %+v", view.Plan.Ranked)
+	}
+	resident := r.read(t, view.Plan.Ranked[1])
+	if resident.Pipeline == nil || resident.Pipeline.Pipeline != parent.ID || resident.Spec.JobPriority != "urgent" {
+		t.Fatalf("ranked job did not inherit pipeline priority: %+v", resident)
+	}
+	if got := w.start(t); got.Job != head.ID {
+		t.Fatalf("production did not get the only start: %v", got)
+	}
 }
 
 func testPipeline(t *testing.T, r *rig, failures bool) {
@@ -101,7 +89,7 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 	if failures {
 		project = strings.Repeat("project", 150)
 	}
-	req := contract.SubmitRequest{Spec: contract.Spec{Name: "pipeline", Project: project, SubmissionKey: "returned-pipeline",
+	req := contract.SubmitRequest{Spec: contract.Spec{Name: "pipeline", Project: project, SubmissionKey: "pipeline",
 		Pipeline: &contract.PipelineSpec{Stages: []contract.PipelineStage{
 			{Name: "first", Job: stage, Batch: batch},
 			{Name: "second", Job: stage, Batch: batch, From: map[string]string{"source": "out"}},
@@ -118,7 +106,7 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 		t.Helper()
 		r.plan(t)
 		w.SetupPermits = 1
-		reply := w.exchange(t, live...)
+		reply := w.report(t, live...)
 		d := find(reply, contract.ActStart)
 		if d == nil {
 			view, _ := r.View(ctx)
@@ -128,7 +116,7 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 		if resident.Spec.Project != project {
 			t.Fatalf("resident lost its project label: %q", resident.Spec.Project)
 		}
-		if l := w.launch(t, d); l.Pipeline == nil || l.Pipeline.MaxItems != 3 || l.Ref != d.Ref {
+		if l := d.Launch; l.Pipeline == nil || l.Pipeline.MaxItems != 3 || l.Ref != d.Ref {
 			t.Fatalf("resident launch lost its mailbox settings: %+v", l.Pipeline)
 		}
 		started := running(d.Ref)
@@ -299,7 +287,7 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 	w.report(t, live...)
 	r.plan(t)
 	w.idle(t, live...) // the draining resident's disk refusal holds its replacement
-	r.clock.Advance(memberPlanEvery)
+	r.clock.Advance(5 * time.Second)
 	w.Sample.DiskAt = r.clock.Now()
 	w.Sample.Disk = []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 128 << 30, FreeBytes: 72 << 30, LentBytes: 50 << 30, RoomBytes: 12 << 30}}
 	w.report(t, live...)
@@ -336,9 +324,6 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 		t.Fatalf("whole-tree deletion did not settle the fenced item: %+v", item)
 	}
 	r.clock.Advance(RecordRetention + time.Hour)
-	if m, ok := r.Queue.(*Member); ok {
-		must(t, m.ExpireFiles(ctx, r.clock.Now()))
-	}
 	must(t, r.Queue.(interface{ PruneRecords(context.Context) error }).PruneRecords(ctx))
 	if _, err := r.Job(ctx, failed.ID); code(err) != contract.CodeJobUnknown {
 		t.Fatalf("settled pipeline family did not expire: %v", err)

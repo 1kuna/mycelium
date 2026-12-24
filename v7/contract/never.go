@@ -21,7 +21,7 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	case !ok:
 		want := slices.DeleteFunc([]string{v.Target.OS, v.Target.Arch, v.Target.Platform}, func(part string) bool { return part == "" })
 		return inv.Kind.OS + "/" + inv.Kind.Arch + " can't run " + strings.Join(want, "/"), ""
-	case v.PlatformConflict && !j.LegacyPlan:
+	case v.PlatformConflict:
 		return "needs.platform or its GPU requirement excludes " + v.Target.Platform, ""
 	case lane.From != "" && j.Class == "production":
 		// Approval for this kind of machine was earned on a real one.
