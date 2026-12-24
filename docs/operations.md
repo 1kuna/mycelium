@@ -199,7 +199,7 @@ and has the switch.
 
 | | Mac (Apple silicon) | Windows 11 (x64) |
 | --- | --- | --- |
-| 1. Download | `Mycelium-macOS-arm64.zip` from the newest "personal Mac app" on the [releases page](https://github.com/1kuna/mycelium/releases) | `Mycelium-Windows-amd64.msi` from the newest "Mycelium for Windows" on the [releases page](https://github.com/1kuna/mycelium/releases) |
+| 1. Download | `Mycelium-macOS-arm64.zip` from the newest of the [releases](https://github.com/1kuna/mycelium/releases) | `Mycelium-Windows-amd64.msi` from the same release |
 | 2. Install | Unzip, move Mycelium to Applications, open it | Run it. The MSI is unsigned, so SmartScreen asks: **More info**, **Run anyway**. Then **Finish** opens Mycelium |
 | 3. Get a code | `myce invite --app` on any fleet machine | The same |
 | 4. Join | Type the code, click **Join**, allow Local Network access | Type the code, click **Join fleet**. A PC without WSL2 also asks for approval and one restart, then carries on by itself |
@@ -217,9 +217,12 @@ lending while the owner uses the computer, at lower priority (MY-72). On
 Windows a GPU driver must be installed, and the **Storage drive** list suggests
 the fixed NTFS drive with the most free space.
 
-After deploying a fleet release that changes the apps, publish both with
-`python3 scripts/release-personal-apps.py --version RELEASE --notary-profile PROFILE`.
-They appear on the releases page as pre-releases.
+Every deploy publishes a release
+([public releases](#public-releases)), and the Mac app then updates itself: it
+downloads the version its fleet runs, checks its signature and shows **Update
+ready**. One click swaps the app and reopens it. The worker is a separate
+process that the fleet upgrades, so lending and its jobs carry on. If an update
+is damaged or fails, the installed version stays.
 
 The code never carries the fleet token, pin or ticket. The app proves the code
 to the queue over the TLS connection it reaches, and the queue proves it back
@@ -364,7 +367,7 @@ python3 scripts/v7-deploy.py DEPLOY_CONFIG
 Running attempts keep running. The command performs these steps in order.
 
 1. Builds Linux amd64, Linux arm64 and macOS arm64 in parallel, stamped
-   `v7.0.YYYYMMDDHHMMSS-gCOMMIT`.
+   `v7.0.YYYYMMDDHHMMSS-gCOMMIT` with the commit's own UTC time.
 2. Signs the Mac binary with the Developer ID identity and the identifier
    `io.github.1kuna.mycelium`. It uses `MYCE_DEVELOPER_ID`, or else this Mac's
    Developer ID Application identity in the keychain, and never prints either.
@@ -425,6 +428,27 @@ Finished files keep their separate 72-hour lifetime.
 
 `myce health` reports the pass state and the families detached
 or deferred.
+
+### Public releases
+
+Once the queue runs a version, the deploy publishes it as a GitHub release under
+the same name. `scripts/release-apps.py` reads the fleet's files back from the
+publisher, checks them against their signed manifest and adds:
+
+- the Mac app, built around the same signed `myce-darwin-arm64` and notarized;
+- the Windows installer that `main-quick` built and tested at this commit. CI
+  gives it the same version because both take it from the commit's time;
+- an update feed for each app, checksums, and notes from the commit titles.
+
+It refuses to publish a file naming this Mac, a fleet machine or a private
+address. The release is a draft until every file is up. A failure leaves the
+deploy in place; rerun the same commit to publish.
+
+Set `notary_args` in the deploy configuration to turn this on: the `notarytool`
+credential flags as a list, such as `["--keychain-profile", "PROFILE"]`.
+Updates are signed with an Ed25519 key in the signing Mac's login keychain
+(service `mycelium-app-updates`). The apps carry its public half. Losing the key
+means every app must be reinstalled by hand, so keep the keychain backed up.
 
 ### Deploy configuration
 

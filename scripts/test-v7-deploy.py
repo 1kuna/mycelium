@@ -23,6 +23,12 @@ def fake_publish(cfg, out, version, ledger, target):
 
 
 class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        # These releases use made-up commits, which have no time in git.
+        fixed = patch.object(deploy, "release_version", lambda commit: "v7.0.20261222231500-g" + commit)
+        fixed.start()
+        self.addCleanup(fixed.stop)
+
     def test_resume_after_lost_approval_and_offline_return(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = dict(ledger=tmp, publisher_url="https://example.test")
@@ -284,6 +290,47 @@ esac
         self.assertEqual(status.call_count, len(reads))
         self.assertTrue(receipt["all_converged"])
         self.assertEqual([m["version"] for m in receipt["machines"]], ["new", "new"])
+
+
+class PublicReleaseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("apps", Path(__file__).with_name("release-apps.py"))
+        cls.apps = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.apps)
+
+    def test_commit_time_orders_releases_and_installers(self):
+        first = "v7.0.20261222231500-g55abb5ac2"
+        last, new_year = "v7.0.20261231235959-g600232374", "v7.0.20270101000000-g600232374"
+        numbers = [tuple(map(int, self.apps.build_number(v).split("."))) for v in (first, last, new_year)]
+        self.assertEqual(numbers[0], (26, 12, 22 * 1440 + 23 * 60 + 15))
+        self.assertEqual(numbers, sorted(numbers))
+        self.assertLess(max(n[2] for n in numbers), 65536)  # Windows Installer's limit
+
+    def test_private_names_and_addresses_stop_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "myce"
+            # Joined here: a name the public source holds is not a leak.
+            host, address = "-".join(("queue", "host", "private")), ".".join(("10", "93", "171", "44"))
+            file.write_bytes(b"\0ok 127.0.0.1 v1.2.3\0")
+            self.apps.check_private([file], [host])
+            for leak in (host.encode(), str(Path.home()).encode() + b"/x", address.encode()):
+                file.write_bytes(b"\0" + leak + b"\0")
+                with self.assertRaisesRegex(ValueError, "private"):
+                    self.apps.check_private([file], [host])
+
+    def test_binaries_must_match_the_signed_manifest(self):
+        version = "v7.0.20261222231500-g55abb5ac2"
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.multiple(self.apps, published=lambda _: None, out=lambda *_: "commit"):
+            files = Path(tmp)
+            for name in self.apps.BINARIES:
+                (files / name).write_bytes(name.encode())
+            artifacts = [dict(file=n, sha256=self.apps.sha256(files / n)) for n in self.apps.BINARIES]
+            (files / "release.json").write_text(json.dumps(dict(manifest=dict(version=version, artifacts=artifacts))))
+            (files / "myce-linux-arm64").write_bytes(b"rebuilt")
+            with self.assertRaisesRegex(ValueError, "do not match"):
+                self.apps.release(version, files, None, draft=True)
 
 
 class MacJobPoolInstallTests(unittest.TestCase):

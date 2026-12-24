@@ -204,3 +204,14 @@ struct JoinProgressTests {
         #expect(p.steps[0].detail.contains("no Mycelium fleet"))
     }
 }
+
+@Suite("App release")
+struct AppReleaseTests {
+    @Test func matchesTheFleetByItsTime() throws {
+        let app = try #require(AppRelease("v7.0.20261222231500-g55abb5ac2"))
+        let fleet = try #require(AppRelease("v7.0.20261223020209-g600232374"))
+        #expect(app.isOlder(than: fleet) && !fleet.isOlder(than: app) && !app.isOlder(than: app))
+        #expect(fleet.feed.hasSuffix("/download/v7.0.20261223020209-g600232374/appcast-macos.xml"))
+        #expect(AppRelease("dev") == nil && AppRelease("v7.0.1/../x-g600232374") == nil && AppRelease(nil) == nil)
+    }
+}

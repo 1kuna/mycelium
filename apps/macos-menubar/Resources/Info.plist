@@ -33,6 +33,20 @@
 	<array>
 		<string>_mycelium._tcp</string>
 	</array>
+	<!-- Sparkle downloads a new version by itself and installs nothing the key
+	     below didn't sign. The app asks for the feed of its fleet's version. -->
+	<key>SUPublicEDKey</key>
+	<string>5rKyjuWjZHoNt/HIyrMmGRVKe6Dd2ehBbQgk3yPn6ks=</string>
+	<key>SUFeedURL</key>
+	<string>https://github.com/1kuna/mycelium/releases/latest/download/appcast-macos.xml</string>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>3600</integer>
 	<key>NSHumanReadableCopyright</key>
 	<string>Mycelium</string>
 </dict>

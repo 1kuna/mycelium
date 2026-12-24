@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 IDENTIFIER = 'io.github.1kuna.mycelium'
 REQUIREMENT = ('anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] '
@@ -122,6 +123,12 @@ def status(cli, auth):
         return json.loads(run(cli, 'status', '--sections', 'machines', *auth))
     except (subprocess.CalledProcessError, ValueError):
         return None  # the queue is restarting into the release
+
+
+def release_version(commit) -> str:
+    """The commit's own time, so Windows CI gives its installer the same version."""
+    at = datetime.fromtimestamp(int(run('git', 'show', '-s', '--format=%ct', commit)), timezone.utc)
+    return f'v7.0.{at:%Y%m%d%H%M%S}-g{commit[:9]}'
 
 
 def clean_commit() -> str:
@@ -271,6 +278,18 @@ def convergence(cli, auth, version, expected, start, deadline, *, roster, artifa
     }
 
 
+def publish_apps(cfg, version, artifacts, machines):
+    """Publish the fleet's exact files, read back from the publisher, with both apps."""
+    with tempfile.TemporaryDirectory(prefix='myce-public-') as tmp:
+        for name in [*artifacts, 'release.json']:
+            with (Path(tmp) / name).open('wb') as dst:
+                subprocess.run(shlex.split(cfg['publisher_sh']) + [f"cat {cfg['publisher_dir']}/{shlex.quote(version + '/' + name)}"],
+                               stdout=dst, check=True)
+        private = [urlsplit(cfg['publisher_url']).hostname, *machines]
+        run(sys.executable, 'scripts/release-apps.py', version, '--files', tmp, '--private', json.dumps(private),
+            '--notary-args', json.dumps(cfg['notary_args']), capture=False)
+
+
 def save(path, value):
     tmp = path.with_suffix('.tmp')
     with tmp.open('w') as out:
@@ -312,7 +331,7 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
         if target['publisher'] != publisher:
             raise ValueError('publisher changed for an existing release intent')
     else:
-        target = dict(version=f"v7.0.{datetime.now(timezone.utc):%Y%m%d%H%M%S}-g{commit[:9]}", publisher=publisher)
+        target = dict(version=release_version(commit), publisher=publisher)
         save(intent, target)
     version = target['version']
     auth = ['--config', cfg['myce_config']] if cfg.get('myce_config') else []
@@ -393,6 +412,10 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
               f"in {receipt['total_s']} s", file=sys.stderr, flush=True)
         save(ledger / 'receipt.json', receipt)
         print(json.dumps(receipt, indent=2))
+        # The fleet runs the release now, so the apps may follow. A failure here
+        # leaves the deploy done; rerun the same commit to publish.
+        if cfg.get('notary_args') and receipt['queue']['version'] == version:
+            publish_apps(cfg, version, target['artifacts'], roster)
         return 0 if receipt['all_converged'] else 1
 
 
