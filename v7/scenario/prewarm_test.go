@@ -290,13 +290,18 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 			host.isolatedBuilds, host.sandbox = isolated, []string{"bwrap"}
 			f := newFleet(t, host)
 			m := f.machine("small-gpu-a")
-			experiment, _ := gpuLock("experiment build")
-			f.submit(experiment)
-			f.until("offer the lower build", func() bool { return m.reply.Recipe != nil })
-			lower := m.reply.Recipe.Key
-			m.environments = map[string]contract.EnvironmentPreparation{lower: {State: contract.EnvironmentBuilding}}
+			m.environments = map[string]contract.EnvironmentPreparation{}
+			for i := range 2 { // as many as the machine allows
+				experiment, _ := gpuLock("experiment build")
+				if i > 0 {
+					experiment.Environment.Files["uv.lock"] = []byte("version = 1\n# second\n")
+				}
+				f.submit(experiment)
+				f.until("offer the lower build", func() bool { return m.reply.Recipe != nil })
+				m.environments[m.reply.Recipe.Key] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+				m.checkin()
+			}
 			m.diskFree = 48 * gib
-			m.ownerCPUs = float64(m.k.cpus) // no core for a second build
 			m.checkin()
 			production, _ := gpuLock("needs more disk")
 			production.Class = "production"
@@ -319,7 +324,7 @@ func TestDiskBlockedProductionDoesNotYieldLowerPreparation(t *testing.T) {
 			m.diskFree = 96 * gib
 			m.checkin()
 			f.tick()
-			if r := m.checkin(); r.PrepareInstead != lower || r.Recipe != nil {
+			if r := m.checkin(); m.environments[r.PrepareInstead].State != contract.EnvironmentBuilding || r.Recipe != nil {
 				t.Fatalf("sufficient headroom did not select a yield for the production build: %q", r.PrepareKey)
 			}
 			m.diskFree = 48 * gib
