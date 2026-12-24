@@ -1219,7 +1219,8 @@ blocks (a driver busy with a large allocation) never silences the machine.
 Memory is applied as soon as it is read, one reading at a time, because a
 reading consumes the kernel's stall event. The slower inventory, disk and
 cache readings follow beside it and never replace newer memory evidence.
-While any attempt runs, it also reads memory alone every 200 ms for the
+While any attempt runs, it also reads memory alone every 200 ms, or sooner
+while RAM is going so fast that half of what is free would be gone by then, for the
 RAM stop and per-pool high-water marks in the [v7 memory model](memory-model.md).
 Launch path: stage inputs → prepare the environment (and check, when asked)
 → build the job environment (§3.6 and the secret rules) → `Runner.Start` the
@@ -1289,9 +1290,9 @@ order. Security: the job env never contains `MYCE_TOKEN`, `MYCE_QUEUE`,
 process tree with the attempt's directories, filtered environment, device
 binding (CUDA ordinals in the job's view, XPU and Metal selectors), CPU
 weight and opt-in memory cap. Linux: a cgroup v2 per attempt under the worker
-slice (memory, CPU, freeze), bubblewrap namespaces for sandboxed stages with
-the Landlock-and-seccomp path where namespaces are refused, offline by
-default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
+slice (memory, CPU, freeze), a `/dev/shm` per attempt, bubblewrap namespaces for
+sandboxed stages with the Landlock-and-seccomp path where namespaces are
+refused, offline by default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
 background priority. Exact kill of the whole tree with PID-reuse guards
 (birth identity); custody records and `Adopt` after a worker restart;
 per-attempt readings by memory v2's counting rule (cgroup
