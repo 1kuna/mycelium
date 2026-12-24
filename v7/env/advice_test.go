@@ -911,7 +911,7 @@ func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	}
 	r := out.(ResolveReport)
 	if len(r.Resolved) != 1 || !strings.HasPrefix(r.Resolved[0], v.Machines[0].ID+" ") ||
-		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer") {
+		len(r.Targets) != 2 || r.Targets[1].Eligible || !strings.Contains(r.Targets[1].Reason, "locked Pixi Node layer does not cover") {
 		t.Fatalf("resolve disagreed with the lock platform: %+v", r)
 	}
 }
