@@ -150,7 +150,7 @@ class LoopTests(unittest.TestCase):
         tuner.step()
         client.submit.assert_called_once()
         spec = client.submit.call_args.args[0]
-        self.assertEqual((spec["job_priority"], spec["preemptible"], spec["exclusive_device"]), ("low", True, True))
+        self.assertEqual((spec["job_priority"], spec["preemptible"], spec["replica_spare"], spec["exclusive_device"]), ("low", True, True, True))
         engine, = [t["identity"] for t in tuner.read()["pending"].values()]
         tuner.change(lambda state: state["engines"].update({engine: dict(blank(), steps={"ubatch": 1})}))
         self.assertIn("ENGINE_SETTINGS", str(tuner.configure(job, job)))
@@ -201,14 +201,14 @@ class LoopTests(unittest.TestCase):
         def pending():
             return next(iter(tuner.read()["pending"].values()), None)
 
-        # An urgent job arrives while the first trial is measuring. The trial's turn is
-        # held open, so the job can only finish if the trial is stopped for it.
+        # A real job arrives while the first trial is measuring. The trial's turn is
+        # held open, so the real job can only finish if the trial is stopped for it.
         tuner.step()
         trial = pending()["job"]
         self.assertTrue(gate.measuring.wait(60))
         arrived = time.time()
-        real = client.submit({"name": "real", "project": "fixture", "class": "experiment", "job_priority": "urgent",
-                              "needs": needs, "advanced": {"exclusive": "device"}, "run": {"command": ["true"]}})
+        real = client.submit({"name": "real", "project": "fixture", "class": "experiment", "needs": needs,
+                              "advanced": {"exclusive": "device"}, "run": {"command": ["true"]}})
         self.assertEqual(client.wait(real["id"], timeout=60)["state"], "succeeded")
         print(f"real job finished {time.time() - arrived:.1f}s after it arrived", file=sys.stderr)
         self.assertNotEqual(client.get(trial)["state"], "succeeded")
