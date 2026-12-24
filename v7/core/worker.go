@@ -3,6 +3,7 @@ package core
 import (
 	"cmp"
 	"context"
+	"iter"
 	"maps"
 	"reflect"
 	"slices"
@@ -78,6 +79,81 @@ func (m *machine) allowance() time.Duration {
 		a = max(a, 2*g)
 	}
 	return max(a, contract.SilentPeriods*busyPeriod)
+}
+
+// written is what an attempt had on disk under reservations its worker has
+// ended. The files stay until its result is delivered.
+type written struct {
+	bytes uint64
+	gone  time.Time // the disk reading that came with the first report without it
+	stays bool      // the worker can't delete them
+}
+
+// noteWritten follows what attempts still have on disk from m's last sample to
+// c's. It goes with the first reading taken after they were reported gone.
+func (m *machine) noteWritten(c contract.Checkin) {
+	held := map[uint64]bool{}
+	for w := range privateWrites(c.Sample) {
+		held[w.ID] = true
+	}
+	for w := range privateWrites(m.sample) {
+		if !held[w.ID] {
+			if m.written == nil {
+				m.written = map[contract.AttemptRef]written{}
+			}
+			on := m.written[w.Owner]
+			on.bytes = contract.AddBytes(on.bytes, w.Peak-min(w.Peak, w.Remaining))
+			m.written[w.Owner] = on
+		}
+	}
+	for ref, on := range m.written {
+		i := slices.IndexFunc(c.Attempts, func(r contract.AttemptReport) bool { return r.Ref == ref && r.Phase != contract.PhaseReleased })
+		switch {
+		case i >= 0:
+			on.gone, on.stays = time.Time{}, c.Attempts[i].FilesStay
+		case on.gone.IsZero():
+			on.gone = c.Sample.DiskAt
+		case c.Sample.DiskAt.After(on.gone):
+			delete(m.written, ref)
+			continue
+		}
+		m.written[ref] = on
+	}
+}
+
+// diskLeaving is what attempts whose processes are gone will give back on m,
+// and how many of them can't.
+func (q *Queue) diskLeaving(m *machine) (n uint64, stay int) {
+	leaves := func(ref contract.AttemptRef) bool {
+		a := q.attempts[store.AttemptID(ref)]
+		return a == nil || a.Phase == contract.PhaseExited
+	}
+	for w := range privateWrites(m.sample) {
+		if leaves(w.Owner) && !m.written[w.Owner].stays {
+			n = contract.AddBytes(n, w.Peak)
+		}
+	}
+	for ref, on := range m.written {
+		if on.stays {
+			stay++
+		} else if leaves(ref) {
+			n = contract.AddBytes(n, on.bytes)
+		}
+	}
+	return n, stay
+}
+
+// privateWrites are the reservations for files that go with their attempt.
+func privateWrites(s contract.Sample) iter.Seq[contract.PendingWrite] {
+	return func(yield func(contract.PendingWrite) bool) {
+		for _, v := range s.Disk {
+			for _, w := range v.Writes {
+				if v.StateRoot && w.Content == "" && w.Owner.Job != "" && !yield(w) {
+					return
+				}
+			}
+		}
+	}
 }
 
 type machineContact struct {
@@ -540,6 +616,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	if !q.legacyPlacement {
 		c.Sample = withGrowth(m.sample, c.Sample)
 	}
+	m.noteWritten(c)
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments

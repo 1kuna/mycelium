@@ -70,6 +70,9 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	case r.trial:
 		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, "this form has not matched a known-good result yet")
 	}
+	if why := r.diskShort(); why != "" {
+		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)
+	}
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, &at, p.lacks(r))
 	x.By = nil // it doesn't fit even once all that will end by itself has ended
 	x.Next = "wait, or free that room: Mycelium is not clearing any for it now"
@@ -89,7 +92,7 @@ func (p *pass) lacks(r *route) string {
 	case m.free("ram", nil) < min(r.opening, m.empty):
 		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
-		return "needs more disk: the sweep evicts cache nobody is using"
+		return m.disk.waits(r)
 	case m.setups <= 0:
 		return "the machine is preparing as many launches as it can"
 	case r.slot && m.slots < 1:

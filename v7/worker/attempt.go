@@ -73,6 +73,7 @@ type attempt struct {
 	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
 	killing         bool          // a stop has an outstanding drain
+	filesStay       bool          // see contract.AttemptReport
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
 	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
@@ -135,7 +136,7 @@ func (a *attempt) report() contract.AttemptReport {
 	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
 		r.RefusedSequence = a.refusedSequence
 	}
-	r.PrivateData = a.rec.PrivateData
+	r.PrivateData, r.FilesStay = a.rec.PrivateData, a.filesStay
 	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {

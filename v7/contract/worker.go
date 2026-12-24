@@ -282,6 +282,7 @@ type AttemptReport struct {
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
+	FilesStay       bool               `json:"files_stay,omitempty"` // its files can't be deleted, though the worker keeps trying
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`

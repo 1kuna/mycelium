@@ -2815,6 +2815,87 @@ func TestAFormThatCannotHelpIsNoHope(t *testing.T) {
 	}
 }
 
+// Production waited for lower work to end when only its disk was in the way,
+// and more such work took the disk that came free meanwhile.
+func TestProductionGetsTheDiskItNeeds(t *testing.T) {
+	t.Parallel()
+	m := box("a", 16, 64, "linux")
+	w := newWorld(m)
+	job := func(id, class string, disk uint64) *truth {
+		j := work(id, time.Hour, 1, 1, "linux")
+		j.v.Class, j.v.Preemptible, j.v.PrivateDisk.ScratchBytes = class, class != "production", disk*gb
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+		return j
+	}
+	low, next, small := job("low", "experiment", 60), job("next", "production", 50), job("small", "experiment", 15)
+	low.n = 1
+	low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+		Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+	next.v.Priority = "urgent"
+	w.submit(low, next, small)
+	disk := func(free, idle uint64, on ...contract.PendingWrite) {
+		w.machines[0].Sample.Disk = []contract.DiskVolume{{ID: "v", Roots: []string{"/v"}, StateRoot: true, CacheRoot: true, FreeBytes: 500 * gb, TotalBytes: 1000 * gb, RoomBytes: free * gb, LentBytes: 200 * gb,
+			Idle: &contract.IdleDisk{ForProduction: idle * gb, ForOthers: idle * gb}, Writes: on}}
+	}
+	half := contract.PendingWrite{ID: 1, Owner: low.on.Ref, Peak: 60 * gb, Remaining: 30 * gb} // it has written that much
+	disk(40, 45, half)
+	if pl := New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 || pl.ProductionNeed["a"]["v"] != 50*gb {
+		t.Fatalf("with files to evict: stops %+v, starts %+v, asks for %v", pl.Stops, pl.Starts, pl.ProductionNeed)
+	}
+	disk(40, 5, half)
+	pl := New().Plan(w.snapshot())
+	if len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != "low" || len(pl.Starts) > 0 {
+		t.Fatalf("stops %+v, starts %+v, reasons %+v", pl.Stops, pl.Starts, pl.Reasons)
+	}
+	// The volume is 60 below its floor, so what low wrote would not be enough.
+	disk(0, 0, half)
+	w.machines[0].Sample.Disk[0].OverBytes = 60 * gb
+	if pl = New().Plan(w.snapshot()); len(pl.Stops) > 0 {
+		t.Fatalf("stops %+v although production would still not fit", pl.Stops)
+	}
+	// Something else that ended still has to delete its files.
+	disk(0, 0, half)
+	w.machines[0].DiskLeaving = 80 * gb
+	if pl = New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 {
+		t.Fatalf("stops %+v, starts %+v beside files about to go", pl.Stops, pl.Starts)
+	}
+	// Then nothing stops on another machine either.
+	other := job("other", "experiment", 60)
+	other.n, other.on = 1, &contract.RunningAttempt{}
+	*other.on = *low.on
+	other.on.Ref.Job, other.on.Machine = "other", "b"
+	b := box("b", 16, 64, "linux")
+	b.Sample.Disk = slices.Clone(w.machines[0].Sample.Disk)
+	b.Sample.Disk[0].Writes = []contract.PendingWrite{{ID: 1, Owner: other.on.Ref, Peak: 60 * gb}}
+	w.submit(other)
+	w.machines = append(w.machines, b)
+	if pl = New().Plan(w.snapshot()); len(pl.Stops)+len(pl.Starts) > 0 {
+		t.Fatalf("stops %+v, starts %+v beside files about to go elsewhere", pl.Stops, pl.Starts)
+	}
+	w.machines = w.machines[:1]
+	other.on, other.v.State = nil, contract.StatePaused
+	w.machines[0].DiskLeaving = 0
+	// Starting small would keep the unused file it reads, which has to go.
+	low.on, low.v.State = nil, contract.StatePaused
+	small.v.PrivateDisk, small.v.SetupDisk = contract.DiskNeeds{}, &contract.SetupDisk{Cache: map[string]uint64{"k": 30 * gb}}
+	w.machines[0].Cached = []string{"k"}
+	disk(30, 30)
+	if pl = New().Plan(w.snapshot()); len(pl.Starts) > 0 {
+		t.Fatalf("starts %+v with the file production needs evicted", pl.Starts)
+	}
+	small.v.PrivateDisk, small.v.SetupDisk = contract.DiskNeeds{ScratchBytes: 15 * gb}, nil
+	disk(80, 0)
+	pl = New().Plan(w.snapshot())
+	if len(pl.Starts) != 2 { // 50 and 15 of 80
+		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
+	}
+	disk(60, 0)
+	pl = New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != "next" {
+		t.Fatalf("starts %+v, reasons %+v", pl.Starts, pl.Reasons)
+	}
+}
+
 // Production of unknown size beside other production needs its own room, not
 // that of everything that might still grow.
 func TestUnsizedProductionStopsOnlyWhatIsInItsWay(t *testing.T) {
@@ -2932,7 +3013,8 @@ func TestNoGPUServerStopsWorkOnce(t *testing.T) {
 // Urgent production kept its place on a machine that found no GPU server for
 // three hours, and a healthy one gave its freed room to lower work meanwhile.
 // Then it did so only until it could stop work on the failing one. It also has
-// to get its place there when that recovers in seconds.
+// to get its place there when that recovers in seconds, or when the healthy one
+// has no disk for it: lower work took that place for hours.
 func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 	t.Parallel()
 	card := gpu("cuda:0", "cuda", 121)
@@ -2941,16 +3023,20 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 		name        string
 		spell, busy time.Duration // without a server on a, and with work on b
 		most        time.Duration
+		room        uint64 // of disk on b
 	}{
-		{"a long spell", 3 * time.Hour, 30 * time.Minute, 35 * time.Minute},
-		{"one of twenty minutes", 20 * time.Minute, 10 * time.Minute, 15 * time.Minute},
-		{"a short one", 20 * time.Second, 3 * time.Hour, time.Minute},
+		{"a long spell", 3 * time.Hour, 30 * time.Minute, 35 * time.Minute, 500},
+		{"one of twenty minutes", 20 * time.Minute, 10 * time.Minute, 15 * time.Minute, 500},
+		{"a short one", 20 * time.Second, 3 * time.Hour, time.Minute, 500},
+		{"no disk on the other", time.Hour, 10 * time.Minute, 65 * time.Minute, 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var ms []contract.MachineView
-			for _, id := range []string{"a", "b"} {
+			for i, id := range []string{"a", "b"} {
 				m := box(id, 20, 121, "linux", card)
 				m.Inventory.Kind.MemoryLayout = "unified"
+				room := []uint64{500, tc.room}[i] * gb
+				m.Sample.Disk = []contract.DiskVolume{{ID: "v", Roots: []string{"/v"}, StateRoot: true, CacheRoot: true, FreeBytes: room, TotalBytes: 1000 * gb, RoomBytes: room, LentBytes: 900 * gb, Idle: &contract.IdleDisk{}}}
 				ms = append(ms, m)
 			}
 			w := newWorld(ms...)
@@ -2975,6 +3061,7 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 			low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
 				Expected: map[string]uint64{"ram": low.ram}, StartedAt: t0.Add(-time.Hour)}
 			big := onGPU(job("big", "urgent", time.Hour, 100), "cuda", 0)
+			big.v.PrivateDisk.ScratchBytes = 50 * gb
 			for _, m := range ms {
 				w.seen[w.key(big, 0, m.ID)] = contract.Estimate{Duration: time.Hour, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: contract.Unknown}
 			}
@@ -2987,7 +3074,7 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 				ram := &w.machines[0].Sample.Pools[0]
 				ram.NoGPUServer, ram.NoGPUServerSince = waited < tc.spell, t0
 				for _, stop := range New().Plan(w.snapshot()).Stops {
-					if stop.Ref.Job == "low" && stop.For == "big" && ram.NoGPUServer {
+					if stop.Ref.Job == "low" && stop.For == "big" && ram.NoGPUServer && tc.room == 500 {
 						t.Error("low work was stopped on the machine that finds no server")
 					}
 				}
