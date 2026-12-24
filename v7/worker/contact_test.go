@@ -13,7 +13,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // link is one worker's network path to a real queue.
@@ -91,7 +91,7 @@ func (s heldStager) Stage(ctx context.Context, l contract.Launch, d string) (con
 
 func openContactQueue(t *testing.T, clock contract.Clock) *core.Queue {
 	t.Helper()
-	q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register,
+	q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: func(contract.Spec) string { return "" }})
 	if err != nil {
 		t.Fatal(err)

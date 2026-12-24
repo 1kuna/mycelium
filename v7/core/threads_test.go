@@ -5,7 +5,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // An ordinary command was told one core on every machine, used one, was
@@ -13,7 +13,8 @@ import (
 func TestThreadsFollowSpareCores(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = sizedVariants
 	e.reopen()
 	inv := inventory
 	inv.LogicalCPUs = 10

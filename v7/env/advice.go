@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/contract"
 	planner "mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // The read-only advice behind `myce spec check --resolve` and
@@ -517,7 +518,7 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 	if v.Cards > 0 && slices.ContainsFunc(m.Inventory.Devices, unavailable) {
 		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
-	if _, why := planner.StaticFit(&j, &v, &m); why != "" {
+	if _, why := pour.StaticFit(&j, &v, &m); why != "" {
 		return false, why
 	}
 	switch {

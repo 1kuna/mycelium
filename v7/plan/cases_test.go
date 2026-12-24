@@ -650,7 +650,7 @@ func TestWheelImageProofPendingKeepsRouteEligible(t *testing.T) {
 	m.Inventory.WheelImageProbePending = true
 	j := cpuJob("wheel job", 1, 1)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "wheel image", LockFile: "pylock.toml"}
-	if _, why := StaticFit(&j, &j.Variants[0], &m); why != "" {
+	if why, _ := j.Never(&j.Variants[0], &m, true); why != "" {
 		t.Fatalf("pending proof failed admission: %s", why)
 	}
 	p := planChecked(t, snapshot([]contract.MachineView{m}, j))

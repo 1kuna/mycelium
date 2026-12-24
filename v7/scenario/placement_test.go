@@ -452,7 +452,7 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
-	for _, planner := range []string{"", "pour"} {
+	for _, planner := range []string{"plan", "pour"} {
 		t.Run("a GPU job waits for a GPU server and others don't "+planner, func(t *testing.T) {
 			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
@@ -783,10 +783,14 @@ func (f *fleet) learn(m *machine, s contract.Spec, run time.Duration) {
 func TestRunningJobPriorityChange(t *testing.T) {
 	f := newFleet(t, cpuBox)
 	m := f.machine("cpu-a")
-	spec := sized(command("borrower"), 60)
-	spec.Project, spec.SubmissionKey, spec.Preemptible = "a", "stable", true
+	spec := sized(resumable(command("borrower")), 60)
+	spec.Project, spec.SubmissionKey = "a", "stable"
 	borrower := f.submit(spec)
 	f.until("borrower starts", m.runsAny(borrower.ID))
+	m.checkin()
+	if _, err := m.save(borrower.ID, 1, "s1"); err != nil { // so a stop loses nothing
+		t.Fatal(err)
+	}
 	next := sized(command("next"), 60)
 	next.Project = "b"
 	waiter := f.submit(next)
