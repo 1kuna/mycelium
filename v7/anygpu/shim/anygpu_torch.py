@@ -395,6 +395,7 @@ def install(torch):
         noise = torch.Generator(REAL); noise.manual_seed(int(os.environ.get("ANYGPU_NOISE_SEED", 0)))
     def own_noise(x, draw): return draw(x.shape, dtype=torch.float32, device=x.device, generator=noise)
 
+    def sparse(xs): return any(is_t(x) and x.layout is not torch.strided for x in xs)       # tables that list only what isn't zero
     def skipped(name): R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
 
     class Watch(TorchDispatchMode):
@@ -422,7 +423,7 @@ def install(torch):
             if key is None: return self.jit(name, self.go(f, args, kw), s)
             named = dict(zip([a.name for a in s.arguments], args)) | kw
             if (sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE)
-                    or name == "aten::_unique2" and not named.get("sorted", True)):
+                    or name == "aten::_unique2" and not named.get("sorted", True) or sparse(flat)):
                 skipped(name)
                 return self.go(f, args, kw)
             memo = {}
@@ -436,6 +437,7 @@ def install(torch):
             wrote = [i for i, a in enumerate(s.arguments) if a.alias_info is not None and a.alias_info.is_write
                      or a.name in ("running_mean", "running_var") and "backward" not in name]     # PyTorch doesn't say that these are written
             got = outputs(out, args, kw, wrote, s)
+            if sparse(got): skipped(name); return self.jit(name, out, s)
             run = lambda *a, **k: outputs(fit(*a, **k), a, k, wrote, s)
             ref, want = exact(run, cargs, ckw), exact(run, cargs, ckw, to=None)
             if ref is None:
@@ -465,6 +467,7 @@ def install(torch):
                             inner, hidden = (own.to_real(), SUMS), [size + reach[0].sqrt()] * len(ref)
                             reach = [torch.where(x.sqrt() > 2.1 * flat64(r).abs(), x, 0) for x, r in zip(reach, ref)]
                         if "lerp" in name: reach = [(flat64(cargs[0]).abs() + flat64(cargs[1]).abs()).square()]      # Apple goes from one towards the other, all in the program's own format
+                    elif name == "aten::_log_softmax": hidden = [flat64(cargs[0]).abs() + (flat64(cargs[0]) - flat64(ref[0])).abs()]      # x minus the logarithm of a sum, nearly equal where one is almost certain
                     elif att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
                     bad, room = compare(name, got, want, ref, reach, loss, inner, hidden, single=single)
                     if bad and "conv" in name and inner[1] is SUMS: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, CONVS), hidden)
