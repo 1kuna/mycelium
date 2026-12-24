@@ -254,7 +254,8 @@ def install(torch):
         """(what differs or '', the relative rounding of each right output). got is this GPU's answer, wants the CPU's in the same number
         format, ref the exact one, and moved the exact ones for inputs a step away. A right answer may be off by what this GPU
         loses on ordinary operations, by what the CPU loses on this one, or by what such a step does, whichever is most. Where
-        those two are large, because large numbers nearly cancel, this GPU loses as much more there as on other operations."""
+        that step does much, because large numbers nearly cancel, this GPU loses as much more there as on other operations. What
+        the CPU loses is a whole loss already: over a long list it can be a hundred times the GPU's."""
         room, want = [0.0] * len(got), wants[0]
         for i, (a, w) in enumerate(zip(got, want)):
             if i and not (a.numel() and w.numel()): continue        # room to work in, which only one of them needs
@@ -273,7 +274,7 @@ def install(torch):
             fin = fin & torch.isfinite(a) & torch.isfinite(w)
             if not fin.any(): continue
             a, w, r = (x[fin].to(torch.complex128 if kind.is_complex else torch.float64) for x in (a, w, r))
-            others = [(x[i].detach()[fin].to(r.dtype) - r) * max(1, typical) for x in wants + moved]
+            others = [(x[i].detach()[fin].to(r.dtype) - r) * k for xs, k in ((wants, 1), (moved, max(1, typical))) for x in xs]
             most = lambda x: x.abs().max().nan_to_num(0, 0).item()
             size, big, off = rms(r.abs()), most(r), a - r
             others += [r * (r.abs() < tiny), torch.full_like(r, tiny * eps)]           # a GPU may turn the smallest numbers, and only those, into zero

@@ -233,7 +233,7 @@ func TestOperations(t *testing.T) {
 	if python == "" {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
-	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01"} {
+	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01", "softmax=0.0001"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -270,7 +270,11 @@ func TestOperations(t *testing.T) {
 				return
 			}
 			name, _, _ := strings.Cut(fault, "=")
-			for _, form := range []string{"float32", "torch.float16", "bfloat16"} {
+			inputs := []string{"float32", "torch.float16", "bfloat16"}
+			if fault == "softmax=0.0001" { // over a long list, where the CPU itself loses a hundred times what a GPU does
+				inputs = []string{"32000), 'torch.float32"}
+			}
+			for _, form := range inputs {
 				caught := slices.ContainsFunc(report.Mismatch, func(m struct{ Op, What, Inputs any }) bool {
 					return strings.Contains(fmt.Sprint(m.Op), name) && strings.Contains(fmt.Sprint(m.Inputs), form)
 				})
