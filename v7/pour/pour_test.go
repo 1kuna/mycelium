@@ -1897,6 +1897,73 @@ func TestShortWorkUsesGatheredRoom(t *testing.T) {
 	}
 }
 
+// A machine that cannot set up one job after another is asked with one at a
+// time until that works. The rest go where there is room for them, and
+// production is not held up by what happened to others.
+func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
+	t.Parallel()
+	a, b := box("a", 16, 64, "darwin"), box("b", 16, 64, "darwin")
+	w := newWorld(a, b)
+	full := work("full", 90*time.Second, 16, 60, "darwin")
+	full.v.Variants[0].FirstRunHost, full.v.PinHost = 60*gb, "b"
+	w.submit(full)
+	w.step(t, time.Second)
+	set := func(id string, i int) *truth {
+		j := work(id, 20*time.Minute, 1, 1, "darwin")
+		j.v.Variants[0].FirstRunHost = gb
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i%3)}
+		w.submit(j)
+		return j
+	}
+	for i := range 12 {
+		set(fmt.Sprintf("j%02d", i), i)
+	}
+	failed, elsewhere := 0, 0
+	step := func(broken bool) {
+		w.step(t, 5*time.Second)
+		for _, j := range w.jobs {
+			switch {
+			case j.on == nil || j.v.Variants[0].Environment == nil || j.on.StartedAt.Before(w.now.Add(-5*time.Second)):
+			case j.on.Machine == "b":
+				elsewhere++
+			case broken:
+				key := contract.VariantKey(j.v.Variants[0])
+				f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
+				f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
+				j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+				j.on, j.done, failed = nil, 0, failed+1
+			}
+		}
+	}
+	step(true)
+	if failed != 12 {
+		t.Fatalf("%d first tries, want all 12", failed)
+	}
+	for range 16 {
+		step(true)
+	}
+	if failed > 13 {
+		t.Errorf("%d more tries in 80 s, want one a minute", failed-12)
+	}
+	prod := set("prod", 0)
+	prod.v.Class, prod.v.PinHost = "production", "a"
+	step(false)
+	if prod.on == nil {
+		t.Error("production waits for what happened to other jobs")
+	}
+	for range 8 {
+		step(false)
+	}
+	for id, j := range w.jobs {
+		if j.v.Variants[0].Environment != nil && j.on == nil {
+			t.Errorf("%s still waits after a setup worked and the other machine came free", id)
+		}
+	}
+	if elsewhere == 0 {
+		t.Error("none went to the other machine")
+	}
+}
+
 // A command lent the cores nobody wanted gives them back to new work without
 // being stopped for them.
 func TestLentCoresGoToNewWork(t *testing.T) {
