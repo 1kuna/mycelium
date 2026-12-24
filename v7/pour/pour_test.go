@@ -1404,6 +1404,7 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		move            string // how it could go on elsewhere
 		saved           bool
 		saves           time.Duration // what a job like it took to save
+		spare           bool          // it was submitted for idle time only
 		gives           bool
 	}{
 		"just begun":                           {ran: time.Hour, gives: true},
@@ -1414,6 +1415,8 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		"ten minutes from done":                {ran: 290 * time.Minute},
 		"but it can be frozen in time":         {ran: 290 * time.Minute, move: contract.MoveProgram, gives: true},
 		"but it can be frozen where it stands": {ran: 4 * time.Hour, move: contract.MoveProgram, gives: true},
+		"but it is for idle time only":         {ran: 290 * time.Minute, spare: true, gives: true},
+		"and other low work wants its room":    {ran: 4 * time.Hour, spare: true, priority: "low", gives: true},
 		"but for urgent work":                  {ran: 4 * time.Hour, priority: "urgent", gives: true},
 		"but for production":                   {ran: 4 * time.Hour, class: "production", gives: true},
 	} {
@@ -1424,7 +1427,7 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 			w.submit(j)
 		}
 		low := work("low", 5*time.Hour, 8, 12, "linux")
-		low.v.Priority, low.v.Preemptible, low.v.Resumable = "low", true, c.move == contract.MoveSaves
+		low.v.Priority, low.v.Preemptible, low.v.Resumable, low.v.Spare = "low", true, c.move == contract.MoveSaves, c.spare
 		add(low)
 		if c.saves > 0 {
 			k := w.key(low, 0, "a")

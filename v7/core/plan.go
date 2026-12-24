@@ -531,8 +531,8 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
-		v.Spare = j.Spec.ReplicaSpare
 	}
+	v.Spare = j.Spec.ReplicaSpare && (v.Replica || j.Priority == "low")
 	return v
 }
 

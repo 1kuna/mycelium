@@ -775,11 +775,16 @@ func TestJobPrioritySurvivesRestartAndReplay(t *testing.T) {
 	e := newEnv(t)
 	s := fanOutSpec()
 	s.SubmissionKey = "priority"
+	s.Preemptible, s.ReplicaSpare = true, true
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_spec_invalid" {
+		t.Fatalf("normal work for idle time only: %v", err)
+	}
+	s.Preemptible, s.ReplicaSpare = false, false
 	s.JobPriority = "low"
 	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != "job_priority_invalid" {
 		t.Fatalf("unsafe low: %v", err)
 	}
-	s.Preemptible = true
+	s.Preemptible, s.ReplicaSpare = true, true
 	j := e.submit(s)
 	req := contract.PriorityRequest{Project: "other", Priority: "urgent"}
 	if _, err := e.q.Reprioritize(e.ctx, j.ID, req); code(err) != "job_project_mismatch" {
