@@ -36,6 +36,11 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 		if !other.NeedsNoise || t.Check != "" {
 			return // one at a time
 		}
+		if other.Report == nil || other.Report.Version != q.machineForms(st.Machine) {
+			// This machine has another translation now, so the check starts over.
+			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
+			continue
+		}
 		// The noise run must repeat the same work, whichever job asked.
 		first := cmp.Or(w.view(other.Source), q.storedJob(other.Source))
 		if first == nil || q.storedJob(other.Job) == nil {
@@ -411,7 +416,7 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 		}
 		if err != nil { // a result that can't be read now won't be there later
 			failures = append(failures, err)
-			verdict, noise = contract.FormResult{Unsettled: "its result could not be read: " + err.Error()}, false
+			verdict, noise = contract.FormResult{Version: t.Report.Version, Unsettled: "its result could not be read: " + err.Error()}, false
 		}
 		q.mu.Lock()
 		err = q.tx(func(w *txn) error {
@@ -494,8 +499,8 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	if t.Kind == contract.TrialNoise {
 		moved = candidate
 		check := q.storedJob(t.Check)
-		if check == nil {
-			return contract.FormResult{}, false, nil
+		if check == nil || !slices.EqualFunc(check.RebuiltBy, run.RebuiltBy, contract.RebuiltBy.Same) {
+			return contract.FormResult{}, false, nil // runs of two translations say nothing of either
 		}
 		candidate = q.outputs(ctx, check)
 	}

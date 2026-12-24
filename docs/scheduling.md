@@ -81,8 +81,8 @@ when added. `torch.compile` is ignored in a rebuilt form, in trials and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
-kernels, FlashAttention, Mamba), Pixi and `pylock.toml` environments get no
-derived variant.
+kernels, FlashAttention, Mamba), pipeline stages, Pixi and `pylock.toml`
+environments get no derived variant.
 
 A registered extension gets one when it has a single variant for that maker's
 GPU, a qualification check, no setup command, and PyTorch locked in every
