@@ -66,7 +66,15 @@ func Mount(dir string, home Home, known map[string]*Listing) (*View, error) {
 func (v *View) Dirs() map[string]*Listing {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return maps.Clone(v.dirs)
+	all := maps.Clone(v.dirs)
+	for d, l := range all {
+		if l.Asked != nil {
+			c := *l
+			c.Asked = maps.Clone(l.Asked)
+			all[d] = &c
+		}
+	}
+	return all
 }
 
 // Leave takes the view down once nothing uses it, and keeps what it collected.
@@ -111,10 +119,7 @@ func (v *View) Distrust(why string) {
 // meets ends a job that looks for something home has and doesn't show. Going
 // on as if it weren't there could change the result.
 func (v *View) meets(p string) {
-	v.mu.Lock()
-	v.closed = v.closed || v.why == ""
-	v.mu.Unlock()
-	v.Distrust("it looks for " + p + ", which stays on the machine that has it")
+	v.Reach("it looks for " + p + ", which stays on the machine that has it")
 }
 
 // Met reports whether that is something home keeps to itself.
@@ -149,6 +154,7 @@ func (v *View) list(d string) *Listing {
 		v.Distrust("home: listing " + d + ": " + why)
 		l = &Listing{Err: int(syscall.EIO)}
 	}
+	apart(d, l)
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if o := v.dirs[d]; o != nil {
@@ -156,6 +162,15 @@ func (v *View) list(d string) *Listing {
 	}
 	v.dirs[d] = l
 	return l
+}
+
+// apart leaves out of home's /dev what a guest has there by itself.
+func apart(d string, l *Listing) {
+	if d == "/dev" {
+		own := func(n string) bool { return slices.Contains(ownDevices, n) }
+		l.Closed = slices.DeleteFunc(l.Closed, own)
+		maps.DeleteFunc(l.Ents, func(n string, _ *Meta) bool { return own(n) })
+	}
 }
 
 type node struct {
@@ -180,6 +195,7 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if l.Err != 0 {
 		return nil, syscall.Errno(l.Err)
 	}
+	n.v.asks(l, name)
 	m := l.Ents[name]
 	if m == nil {
 		if slices.Contains(l.Closed, name) {
@@ -188,8 +204,10 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		}
 		return nil, syscall.ENOENT
 	}
-	if m.Mode&syscall.S_IFMT == syscall.S_IFIFO {
-		n.v.Distrust("meets a pipe at home: " + p) // opening it here would wait for nobody
+	switch m.Mode & syscall.S_IFMT {
+	case syscall.S_IFREG, syscall.S_IFDIR, syscall.S_IFLNK:
+	default: // nobody here is at the other end of a pipe or socket, and a device is the machine's
+		n.v.meets(p)
 		return nil, syscall.EIO
 	}
 	id, who := identity(p, m)
@@ -213,6 +231,7 @@ func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 		n.v.meets(n.p)
 		return nil, syscall.EIO
 	}
+	n.v.asks(l, "")
 	var es []fuse.DirEntry
 	for _, k := range slices.Sorted(maps.Keys(l.Ents)) {
 		id, _ := identity(filepath.Join(n.p, k), l.Ents[k])
@@ -241,6 +260,10 @@ func (o *opened) Read(_ context.Context, b []byte, off int64) (fuse.ReadResult, 
 func (o *opened) Release(context.Context) syscall.Errno { o.f.Close(); return 0 }
 
 func (n *node) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if n.m.Kept {
+		n.v.meets(n.p)
+		return nil, 0, syscall.EIO
+	}
 	f, err := n.v.open(n.p, n.m.Sig())
 	if err != nil {
 		n.v.Distrust(err.Error())

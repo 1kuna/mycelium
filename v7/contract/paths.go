@@ -157,6 +157,14 @@ const (
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 
+// LogSentFile, beside an attempt's folders, says how many bytes of its output
+// the queue has.
+const LogSentFile = "log.sent"
+
+// LogApartFile, beside it, has a line for each piece of the output counted in
+// LogSpan.Apart: where it begins and its length, -1 for all that follows.
+const LogApartFile = "log.apart"
+
 // SourceBundle is the Spec.Files name of a frozen source bundle
 // (prepare_source): the worker unpacks it into the work folder.
 const SourceBundle = ".myce-source.tar"
@@ -174,9 +182,41 @@ func PortableCheckpoint(generation int64, files FileManifest) bool {
 }
 
 // ProgramCheckpoint reports a whole program frozen in the Linux guest. It resumes in the
-// same guest under any system, on processors of the same kind.
+// same guest under any system, on processors of the same kind. Its files are the
+// guest's disk and then what changed on it since, in order, and ProgramOutput
+// where what it printed waits for the save.
 func ProgramCheckpoint(generation int64, files FileManifest) bool {
-	return onlyFile(generation, files, CheckpointProgramFile)
+	return ProgramParts(generation, files) > 0
+}
+
+// ProgramParts counts the parts of such a save. Anything else has none.
+func ProgramParts(generation int64, files FileManifest) int {
+	n := len(files)
+	if _, ok := files[ProgramOutput(generation)]; ok {
+		n--
+	}
+	for i := range n {
+		if _, ok := files[ProgramPart(generation, i)]; !ok {
+			return 0
+		}
+	}
+	return n
+}
+
+// ProgramOutput names what the program printed between the save before and
+// this one. It is shown only once the queue has this one, and its machine may
+// be lost just then: whoever carries on shows what is missing.
+func ProgramOutput(generation int64) string {
+	return CheckpointGenerationDir + strconv.FormatInt(generation, 10) + "/output"
+}
+
+// ProgramPart is the name of file i of a whole program's save.
+func ProgramPart(generation int64, i int) string {
+	name := CheckpointGenerationDir + strconv.FormatInt(generation, 10) + "/" + CheckpointProgramFile
+	if i > 0 {
+		name += "." + strconv.Itoa(i)
+	}
+	return name
 }
 
 func onlyFile(generation int64, files FileManifest, name string) bool {

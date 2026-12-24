@@ -239,7 +239,7 @@ func (w *worker) watchSaving(a *attempt) {
 			w.mu.Unlock()
 			return
 		}
-		if why, refused := saveRefused(a.dirs.Checkpoint); refused {
+		if why, refused := saveRefused(a.dirs.Checkpoint); refused && a.launch.SavesWhole { // otherwise the file is the job's own
 			a.stays = why
 			switch a.stop.cause {
 			case contract.StopCancel, contract.StopMemory, contract.StopSplit:

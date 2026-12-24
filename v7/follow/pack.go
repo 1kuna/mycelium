@@ -17,7 +17,8 @@ import (
 // A save is one zstd stream: what the next machine must know, then the guest's
 // disk as its pieces that hold something, each with its place and length. A
 // piece of length zero ends it and gives the disk's size, so a cut-short copy
-// can't pass for a whole one.
+// can't pass for a whole one. A save may have more such streams, each with the
+// parts of the disk that changed since the one before.
 const piece = 64 << 10
 
 // saved is the first of it. It repeats nothing of the job's settings.
@@ -28,14 +29,16 @@ type saved struct {
 	Host     string
 	Seen     []string // the job's folders as it knows them
 	Notes    string
+	Needs    []string `json:"-"` // contract.FileCheckpoint.Needs
 }
 
 // span is a part of a disk.
 type span struct{ Off, Len int64 }
 
 // pack leaves out free, which the disk's file system has no use for but
-// still holds what was deleted there. It must be sorted.
-func pack(f *os.File, about saved, free []span, to io.Writer) error {
+// still holds what was deleted there. With only, it takes no more than those
+// pieces, whatever they hold. Both must be sorted.
+func pack(f *os.File, about saved, free, only []span, to io.Writer) error {
 	size, err := f.Seek(0, io.SeekEnd)
 	if err != nil {
 		return err
@@ -62,15 +65,26 @@ func pack(f *os.File, about saved, free []span, to io.Writer) error {
 		_, err := z.Write(hd[:])
 		return err
 	}
+	whole := only == nil
+	next := func(off int64) (data, end int64, err error) {
+		if !whole {
+			if len(only) == 0 {
+				return 0, 0, syscall.ENXIO
+			}
+			s := only[0]
+			only = only[1:]
+			return s.Off, min(s.Off+s.Len, size), nil
+		}
+		if data, err = f.Seek(off, seekData); err == nil {
+			end, err = f.Seek(data, seekHole)
+		}
+		return
+	}
 	for off := int64(0); off < size; {
-		data, err := f.Seek(off, seekData)
+		data, end, err := next(off)
 		if errors.Is(err, syscall.ENXIO) {
 			break
 		}
-		if err != nil {
-			return err
-		}
-		end, err := f.Seek(data, seekHole)
 		if err != nil {
 			return err
 		}
@@ -85,7 +99,7 @@ func pack(f *os.File, about saved, free []span, to io.Writer) error {
 			if err != nil && !errors.Is(err, io.EOF) {
 				return err
 			}
-			if string(b[:n]) == string(zero[:n]) {
+			if whole && string(b[:n]) == string(zero[:n]) {
 				continue
 			}
 			if err := put(off, n); err != nil {
@@ -102,8 +116,8 @@ func pack(f *os.File, about saved, free []span, to io.Writer) error {
 	return z.Close()
 }
 
-// unpack makes the disk again, or only reads what comes before it when disk is "".
-func unpack(from io.Reader, disk string) (about saved, err error) {
+// unpack puts what a stream holds on the disk.
+func unpack(from io.Reader, f *os.File) (about saved, err error) {
 	z, err := zstd.NewReader(bufio.NewReaderSize(from, 1<<20))
 	if err != nil {
 		return about, err
@@ -116,14 +130,7 @@ func unpack(from io.Reader, disk string) (about saved, err error) {
 	}
 	if err := json.NewDecoder(io.LimitReader(z, int64(binary.LittleEndian.Uint32(b)))).Decode(&about); err != nil {
 		return about, broken(err)
-	} else if disk == "" {
-		return about, nil
 	}
-	f, err := os.OpenFile(disk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return about, err
-	}
-	defer f.Close()
 	var hd [12]byte
 	for {
 		if _, err := io.ReadFull(z, hd[:]); err != nil {
@@ -131,7 +138,7 @@ func unpack(from io.Reader, disk string) (about saved, err error) {
 		}
 		off, n := int64(binary.LittleEndian.Uint64(hd[:])), binary.LittleEndian.Uint32(hd[8:])
 		if n == 0 {
-			return about, errors.Join(f.Truncate(off), f.Close())
+			return about, f.Truncate(off)
 		}
 		if n > piece {
 			return about, badSave{errors.New("the saved program is damaged")}

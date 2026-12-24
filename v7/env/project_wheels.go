@@ -20,6 +20,15 @@ func ProjectWheelCache(root string) string {
 	return filepath.Join(root, "project-wheels")
 }
 
+// InProjectWheels reports whether p is in the project wheels below root, which
+// jobs don't see, and whether it belongs to one environment there. A job that
+// borrows that one sees it by its name.
+func InProjectWheels(root, p string) (in, environment bool) {
+	rest, in := strings.CutPrefix(p+"/", ProjectWheelCache(root)+"/")
+	kind, key, _ := strings.Cut(rest, "/")
+	return in, in && kind == envsDir && strings.Trim(key, "/") != ""
+}
+
 func (c *Cache) prepareLockedWheels(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	r := req.Recipe
 	if err := wheelRecipeFindings(r); err != nil {

@@ -50,11 +50,12 @@ type publisher struct {
 	ref              contract.AttemptRef
 	poll             time.Duration
 
-	mu          sync.Mutex // one publication at a time: Run's and Final's
-	accepted    int64      // newest generation the queue accepted
-	unrecorded  []byte     // accepted's record while the disk can't take it; written on a later poll
-	pruneBefore int64      // durable local acknowledgement; retry incomplete retirement
-	refused     int64      // newest generation found invalid; never retried
+	mu          sync.Mutex                // one publication at a time: Run's and Final's
+	accepted    int64                     // newest generation the queue accepted
+	unrecorded  []byte                    // accepted's record while the disk can't take it; written on a later poll
+	holds       map[contract.FileRef]bool // accepted's files, which the queue has
+	pruneBefore int64                     // durable local acknowledgement; retry incomplete retirement
+	refused     int64                     // newest generation found invalid; never retried
 	seen        os.FileInfo
 }
 
@@ -70,6 +71,8 @@ type marker struct {
 	Body     struct {
 		Generation  int64                       `json:"generation"`
 		SaveSeconds float64                     `json:"save_seconds"`
+		Shown       int64                       `json:"shown,omitempty"`
+		Needs       []string                    `json:"needs,omitempty"`
 		Files       map[string]contract.FileRef `json:"files"`
 	} `json:"myce_checkpoint"`
 }
@@ -199,6 +202,9 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		return errors.New("the checkpoint marker changed while it was read") // rewritten in place: read it again
 	}
 	for name, want := range m.Body.Files {
+		if p.holds[want] {
+			continue
+		}
 		got, err := p.put(ctx, name)
 		if err == nil && got != want {
 			err = errInvalidGeneration
@@ -213,8 +219,11 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
-		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files},
+		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files, Needs: m.Body.Needs},
 	})
+	if err != nil || !ack.Accepted && ack.Generation < gen {
+		p.holds = nil // it may have lost one: the next try sends them all
+	}
 	if err != nil {
 		return err
 	}
@@ -225,7 +234,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	// for the record keeps only a running helper waiting: the next poll
 	// writes it, and after exit nobody needs it.
 	p.seen = info
-	p.acknowledge(gen, markerRef)
+	p.acknowledge(gen, markerRef, m.Body.Files)
 	return nil
 }
 
@@ -241,7 +250,11 @@ func (p *publisher) put(ctx context.Context, name string) (contract.FileRef, err
 
 // acknowledge takes generation gen as accepted, whether or not the disk has
 // room for its record.
-func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef) error {
+func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef, files contract.FileManifest) error {
+	p.holds = map[contract.FileRef]bool{}
+	for _, ref := range files {
+		p.holds[ref] = true
+	}
 	p.accepted, p.unrecorded = gen, acceptedMarker(gen, markerRef)
 	return p.recordAccepted()
 }
@@ -321,7 +334,7 @@ func RestoreDiskBytes(dir string, l contract.Launch) (uint64, error) {
 func restoreMarker(l contract.Launch) ([]byte, contract.FileRef) {
 	var m marker
 	m.Protocol = contract.CheckpointProtocolFiles
-	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds = l.Resume.Generation, l.Resume.Files, l.SaveTime.Seconds()
+	m.Body.Generation, m.Body.Files, m.Body.SaveSeconds, m.Body.Shown = l.Resume.Generation, l.Resume.Files, l.SaveTime.Seconds(), l.Resume.Shown
 	data, _ := json.Marshal(m)
 	return data, contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
 }
@@ -372,7 +385,11 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 				continue
 			}
 		}
-		if err := p.t.Get(ctx, ref, dest); err != nil {
+		get := p.t.Get
+		if cached, ok := p.t.(cachedTransfer); ok && l.WorkerData != contract.WorkerDataEphemeral {
+			get = cached.place
+		}
+		if err := get(ctx, ref, dest); err != nil {
 			var api *contract.APIError
 			if errors.As(err, &api) && (api.Status == 404 || api.Status == 410) || errors.Is(err, ErrIntegrity) {
 				err = nameInput(subject, fail("checkpoint_restore", "not_found", "checkpoint_floor_missing", err))
@@ -387,5 +404,5 @@ func (p *publisher) Restore(ctx context.Context, l contract.Launch) error {
 	if err := writeAtomic(filepath.Join(dir, contract.CheckpointMarker), data); err != nil {
 		return err
 	}
-	return p.acknowledge(cp.Generation, markerRef)
+	return p.acknowledge(cp.Generation, markerRef, cp.Files)
 }

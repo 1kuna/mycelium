@@ -105,6 +105,7 @@ type Inventory struct {
 	ToolsAsked   []string          `json:"tools_asked,omitempty"`   // names this worker has checked on PATH
 	ToolVersions map[string]string `json:"tool_versions,omitempty"` // opaque identities of the executables found
 	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
+	Features     []string          `json:"features,omitempty"`      // ExecutionLane.Features of its own lane
 	Containment  string            `json:"containment"`             // cgroup-v2 | none
 	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
 	StorageRole  string            `json:"storage_role,omitempty"`
@@ -203,6 +204,9 @@ type ExecutionLane struct {
 	PlainCommands   bool              `json:"plain_commands,omitempty"`
 	// From is the machine whose tools and environments follow the job here.
 	From string `json:"from,omitempty"`
+	// Features are what programs in its guests find: what the processor can do,
+	// and whose files.
+	Features []string `json:"features,omitempty"`
 	// GuestRAM is what the system each job gets of its own takes beside the job.
 	GuestRAM uint64 `json:"guest_ram,omitempty"`
 }
@@ -211,7 +215,21 @@ func (i Inventory) ExecutionLanes() []ExecutionLane {
 	if len(i.Lanes) != 0 {
 		return i.Lanes
 	}
-	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox}}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox, Features: i.Features}}
+}
+
+// CantWake says why a job that was put away whole can't go on here, "" if it can.
+// needs is what the program may have found where it ran.
+func (l ExecutionLane) CantWake(needs []string) string {
+	if !slices.Contains(l.Sandbox, SandboxMoves) {
+		return "it was put away while it ran, and this machine can't wake such jobs"
+	}
+	for _, f := range needs {
+		if !slices.Contains(l.Features, f) {
+			return "it ran with " + f + ", which this machine lacks"
+		}
+	}
+	return ""
 }
 
 func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {
@@ -626,6 +644,8 @@ type Observation struct {
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
 	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
+	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of GuestVersion couldn't run Program
+	Guest       int                 `json:"guest,omitempty"`
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
@@ -1106,7 +1126,14 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 		d = &SetupDisk{} // only snapshots without a byte declaration
 	}
 	// The paged manifest contributes one download, not its writable copy.
-	input.MissingBytes = AddBytes(d.RestoreBytes, d.UnkeyedCache-d.modelBytes)
+	restore := d.RestoreBytes
+	for key, size := range d.Restore {
+		if !j.Ephemeral && cached[key] {
+			restore -= min(restore, size)
+			input.CachedBytes = AddBytes(input.CachedBytes, size)
+		}
+	}
+	input.MissingBytes = AddBytes(restore, d.UnkeyedCache-d.modelBytes)
 	var hit, miss bool
 	for _, key := range j.Inputs {
 		warm := !j.Ephemeral && cached[key]
@@ -1144,6 +1171,9 @@ type Estimator interface {
 	Met(input EstimateInput, variant Variant, machine MachineView) bool
 	// Refused is why a rebuilt form was found wrong, "" if it was not.
 	Refused(RebuiltBy) string
+	// Unsuited is why a guest couldn't run this program, "" if none has tried
+	// or it could.
+	Unsuited(program WorkKey) string
 }
 
 // ---- Planner input and output -------------------------------------------
@@ -1379,6 +1409,7 @@ type JobView struct {
 	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere
 	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
 	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
+	Needs         []string                     `json:",omitempty"` // and only where a lane has these Features
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
@@ -1422,7 +1453,8 @@ func (j *JobView) PinnedOff(machine, slot string) bool {
 }
 
 type SetupDisk struct {
-	RestoreBytes uint64            `json:"-"` // checkpoint download is outside the input cache
+	RestoreBytes uint64            `json:"-"` // checkpoint download, unless the cache has some of it
+	Restore      map[string]uint64 `json:"-"` // its files by cache key
 	ArchiveBytes map[string]uint64 `json:"-"` // compressed transfer when the disk reservation includes expansion
 	modelBytes   uint64            // aggregate part of UnkeyedCache without per-snapshot sizes
 	UnkeyedCache uint64

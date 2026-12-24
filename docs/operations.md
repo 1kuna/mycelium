@@ -648,8 +648,8 @@ donor and for each Mac with `myce install --linux-guests` (`"linux_guests": true
 in its configuration), and off again with `--linux-guests=false`.
 
 Give the donor the guest kernel once, then restart its worker. Build it from
-Linux 6.12 with [this configuration](../deploy/guest-kernel.config) and
-`make Image`:
+Linux 6.12.123 with [this patch](../deploy/guest-kernel.patch),
+[this configuration](../deploy/guest-kernel.config) and `make Image`:
 
 ```sh
 install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
@@ -664,17 +664,27 @@ any others.
   few system files while it runs.
 - Not run this way: production, GPU jobs, sidecars, extensions and unsandboxed
   jobs. An approval for ARM Linux doesn't change that for production.
-- The donor lends its system folders, its environments and the folders its
-  policy opens to jobs. Files their owner closed to others and credentials
-  stay there.
-- A job goes to a real machine instead, without counting a failure, when a
-  guest can't give it what it needs: it looks for something only the donor has
-  (such as a folder under `/mnt`, or `docker`), or has files whose names the
-  Mac's disk would merge or can't keep. That disk folds case, accents, `ß` and
-  more, so Mycelium makes each name there and looks, for inputs, outputs and
-  saves. `myce status` says why. A job
-  that reaches a service through its socket alone, without its program, isn't
-  recognised.
+- A job sees the donor's files as its account there would. Only system folders,
+  environments and the folders the donor's policy opens to jobs are lent; the
+  contents of anything else, and of files their owner closed, stay there.
+- A guest never gives a result the donor itself wouldn't. When a job reaches for
+  more than its guest has, its attempt isn't accepted. It starts over on a real
+  machine, without counting a failure, and later jobs that run the same program
+  go straight to one. `myce status` says why. A guest notices when a job:
+  - opens a file that isn't lent, or a socket, pipe or device;
+  - leaves a change outside its own folders (Python's `__pycache__` and Go's
+    usage counters aside, which change no result), or was told something about the
+    donor's files that changed before it ended;
+  - sends anything beyond its own machine, looks up a name, or is refused by a
+    port of its own where a program listens on the donor;
+  - takes a port of its own choice, or listens, where other computers can reach
+    it, locks a file that isn't its own, lists or
+    signals the donor's processes, or uses shared memory or message queues
+    others may have made;
+  - has files whose names the Mac's disk would merge or can't keep. That disk
+    folds case, accents, `ß` and more, so Mycelium makes each name there and
+    looks, for inputs, outputs and saves.
+  [What a guest doesn't notice](native-isolation.md#jobs-in-a-guest) is short.
 - Guests give way to every other program on the Mac and use what is left.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned
@@ -717,8 +727,9 @@ install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
 install -m 755 firecracker STATE_ROOT/follow/firecracker
 ```
 
-- A job stays where it is when it uses the network, `io_uring` or a GPU, runs
-  `unsandboxed`, or leaves processes running in the background. When putting it away fails, it
+- A job stays where it is when it needs more than a guest has (see above), uses
+  `io_uring` or a GPU, runs `unsandboxed`, or leaves processes running in the
+  background. When putting it away fails, it
   runs on, and `myce status` says why it stays.
 - A program only wakes on a processor that has every feature the first one
   showed it. Guests hide the features that only some machines have.
@@ -733,6 +744,38 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - The queue keeps only the newest save, and deletes it after the job ends.
 - If a save can't be used, the job starts from the beginning. If the machine only
   failed to wake it this time, the save stays and is tried again.
+
+### Carry on after a machine is lost
+
+A job that may move can also be copied while it runs, so that it carries on
+elsewhere when its machine loses power or its connection. Turn it on for a Mac
+that has `--moves-jobs` with `myce install --copies-jobs` (`"copies_jobs": true`).
+Linux machines take such jobs over, but make no copies themselves yet.
+
+- For a copy the job stands still while its guest saves the memory it wrote since
+  the copy before, about half a second for a program of 600 MB. It then runs on
+  while its Mac sends what changed. The next copy waits 50 times as long as that
+  pause was, so copies cost about 2% of a job's time, and a lost machine about
+  that much work.
+- One machine with room for the job stands by: it fetches each copy as it is made,
+  so little is left to fetch when it takes over.
+- Guests hide what only some processors have. Each machine also measures what its
+  guests can do, and a copy goes only where the processor has all that its
+  program may have found, and where the files come from the same donor. When no
+  machine here has that, the job starts over and its log says why.
+- Copies are saves like any other. The queue takes them from the machine that has
+  the job, keeps the newest, and keeps its files on two machines.
+- A worker always has a request waiting at the queue. When it doesn't come back
+  with the next one for five seconds, longer on a connection that is often late,
+  the queue gives the jobs that were copied within the last 75 seconds to other
+  machines. Other jobs wait those 75 seconds as before.
+- Such a guess may be wrong. If the machine is still there, some work was done
+  twice. Only the machine that has the job now can deliver its result, saves and
+  output.
+- What a copied job prints appears once the copy that holds it is safe, usually
+  within half a minute. So the machine that takes over never prints a line again.
+- When more than half of the machines go quiet at once, the queue's own connection
+  is the likelier fault, and nothing is given away early.
 
 ### Limit concurrent worker setup
 

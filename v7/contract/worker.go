@@ -255,6 +255,10 @@ const CauseSetupBusy = "setup_busy"
 // has. The queue keeps it out of guests from then on, and counts no failure.
 const CauseGuestUnsuited = "guest_unsuited"
 
+// GuestVersion goes up whenever guests can do more, so that programs they
+// could not run before are tried again.
+const GuestVersion = 5
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"
@@ -477,7 +481,9 @@ type WorkerSession struct {
 	Session string `json:"session"`
 }
 
-const CheckinHintWait = 25 * time.Second
+// CheckinHintWait is short, because a machine that doesn't come back for the
+// next hint is one that is cut off or dead.
+const CheckinHintWait = 2 * time.Second
 
 // CheckinHints is transient, outside both the ledger and frozen replies.
 type CheckinHints interface {
@@ -526,7 +532,7 @@ type CheckinReply struct {
 	Stale          []AttemptRef      `json:"stale,omitempty"`           // reported attempts the queue does not own: stop and clean
 	Needed         map[string]string `json:"needed,omitempty"`          // protected cache key -> highest class or extension
 	NeededVersion  string            `json:"needed_version,omitempty"`  // names Needed, which is left out when the worker already has it
-	Prefetch       string            `json:"prefetch,omitempty"`        // a waiting job expected here: stage its inputs now (#3378)
+	Prefetch       string            `json:"prefetch,omitempty"`        // a waiting job expected here, or a running one and the number of its copy: stage its inputs now (#3378)
 	DiskNeed       map[string]uint64 `json:"disk_need,omitempty"`       // volume ID -> room wanted in the storage reservation
 	ProductionDisk map[string]uint64 `json:"production_disk,omitempty"` // the same, for waiting production: it may take files that production reads
 	Tools          []string          `json:"tools,omitempty"`           // every needs.tools name of live jobs; the worker reports checked and found names in inventory
@@ -1004,6 +1010,10 @@ type LogSpan struct {
 	Offset int64  `json:"offset"`
 	Count  int64  `json:"count"`
 	Data   []byte `json:"data"`
+	// Apart is how much of the stream up to the end of this Mycelium wrote, or
+	// the job once it had started over: nothing a job that goes on from its
+	// save would print. Only told for jobs that are saved whole.
+	Apart int64 `json:"apart,omitempty"`
 }
 
 func (s LogSpan) Valid() bool {

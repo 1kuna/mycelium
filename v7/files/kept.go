@@ -96,6 +96,11 @@ func (k *Keeper) apply(ctx context.Context, reply contract.HoldingsReply) {
 			k.drop(sha)
 		}
 	}
+	// A job's copies replace each other every few seconds, so those it is past
+	// would soon push everything else out of the cache.
+	for _, sha := range reply.Gone {
+		_ = k.s.Remove(ctx, "files/"+sha)
+	}
 	k.schedule(ctx, k.checking, reply.Check, k.check)
 	k.schedule(ctx, k.fetching, reply.Keep, func(ctx context.Context, ref contract.FileRef) {
 		if err := k.fetch(ctx, ref); err != nil {

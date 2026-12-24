@@ -1,0 +1,15 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Lets the guest hide one more processor feature from its programs, so that a
+job copied on one machine can wake on another. Applies to Linux 6.12.123.
+
+--- a/arch/arm64/kernel/pi/idreg-override.c
++++ b/arch/arm64/kernel/pi/idreg-override.c
+@@ -152,6 +152,7 @@
+ 	.name		= "id_aa64isar1",
+ 	.override	= &id_aa64isar1_override,
+ 	.fields		= {
++		FIELD("bf16", ID_AA64ISAR1_EL1_BF16_SHIFT, NULL),
+ 		FIELD("gpi", ID_AA64ISAR1_EL1_GPI_SHIFT, NULL),
+ 		FIELD("gpa", ID_AA64ISAR1_EL1_GPA_SHIFT, NULL),
+ 		FIELD("api", ID_AA64ISAR1_EL1_API_SHIFT, NULL),

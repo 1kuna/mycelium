@@ -207,6 +207,7 @@ type machine struct {
 	delivery uint64 // its number, on the plain queue
 	reported int    // attempts listed by the last check-in
 	lost     bool
+	away     bool // see markAway
 
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
@@ -235,7 +236,9 @@ func newQueue(cfg Config) (*Queue, error) {
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
 	}
-	return queueImage(cfg), nil
+	q := queueImage(cfg)
+	q.checkinHints.now = cfg.Clock.Now
+	return q, nil
 }
 
 func queueImage(cfg Config) *Queue {

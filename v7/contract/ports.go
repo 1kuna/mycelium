@@ -492,6 +492,7 @@ type ProcessSpec struct {
 	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
 	Save         string      // folder where the whole job may be saved, and may be waiting; "" if that isn't allowed
+	LogAt        int64       // what Logs held already
 	Eval         *EvalInputs // private launch evidence for a directly executed eval sidecar
 	// Record, when set, makes the tree's custody durable. Start calls it once
 	// the tree's supervisor exists and before any job process runs; the job
@@ -616,6 +617,7 @@ type Exit struct {
 	MemoryLimitHit bool   // the attempt's own cap caused the kill
 	DiskFull       bool   // supervisor setup could not allocate disk space
 	RAMPeak        uint64 // the kernel's high-water of the tree's RAM charge at exit, page cache included (cgroup memory.peak), or the reading that crossed a cap Mycelium enforces; 0 where neither exists
+	PutAway        bool   // the command didn't end: its worker asked for it to be saved whole, and it is
 	Cause          *Cause // set when Mycelium, not the command, ended the tree (launcher or sidecar failure), or lost its exit
 	At             time.Time
 }
