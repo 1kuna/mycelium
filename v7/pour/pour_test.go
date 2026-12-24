@@ -2359,7 +2359,7 @@ func TestOtherProgramsReduceWhatAComputerOffers(t *testing.T) {
 		w := newWorld(m)
 		for i := range 7 {
 			j := work(fmt.Sprintf("j%d", i), time.Hour, 1, 4, "darwin")
-			j.v.Class = c.class
+			j.v.Class, j.v.Variants[0].FirstRunHost = c.class, j.ram
 			w.submit(j)
 		}
 		s := w.snapshot()
