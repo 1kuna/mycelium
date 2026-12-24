@@ -33,7 +33,11 @@ func TestJournalEventReadsOutsideQueueLock(t *testing.T) {
 	// Reopen with a durable migration pin. Install the probe only after
 	// backup, which also reads the initial custody migration change.
 	// Pause inside the first event read, before delivery to the client.
-	path := filepath.ToSlash(e.cfg.DB)
+	path, err := filepath.EvalSymlinks(e.cfg.DB) // the store opens the real file
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.ToSlash(path)
 	name := "observe_change_" + newID()
 	started, release := make(chan struct{}), make(chan struct{})
 	var armed atomic.Bool // opening checks every row; that is not the read to pause
