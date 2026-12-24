@@ -210,7 +210,9 @@ func TestReopenWhileProcessesStart(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					exec.Command(os.Args[0], "-test.run=^$").Run()
+					cmd := exec.Command(os.Args[0], "-test.run=^$")
+					cmd.Env = append(os.Environ(), "CI=true") // or it waits for a test lane, perhaps this test's own
+					cmd.Run()
 				}
 			}
 		})
