@@ -211,7 +211,7 @@ func (p *pass) takes(r *route) {
 	r.worse = !urgent(r.j) && rebuilt(r.v) && r.run >= cmp.Or(r.j.usual, p.typical.run)
 	r.stays = r.run
 	if !r.known && r.j.usual == 0 {
-		r.stays = p.lasting(r.j)
+		r.stays = p.typical.stays
 	}
 	if v := r.j.v; v.WallTime > 0 && !v.Resumable {
 		r.run, r.stays = min(r.run, v.WallTime), min(r.stays, v.WallTime)

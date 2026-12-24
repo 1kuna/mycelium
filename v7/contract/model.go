@@ -626,6 +626,7 @@ type Observation struct {
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`   // "ram", "card" -> peak
 	Stopped     bool                `json:"stopped,omitempty"` // a started run was asked to end: its peak is a lower bound
 	CPUCores    float64             `json:"cpu_cores"`         // measured average cores used
+	Late        time.Duration       `json:"late,omitempty"`    // furthest it fell behind that average: a job that reads for a minute before it computes is a minute late
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`
@@ -1029,6 +1030,7 @@ type Estimate struct {
 	PeakCard           uint64        `json:"peak_card"` // total balanced device need on discrete cards
 	Cores              float64       `json:"cores"`     // measured cores; declared with no history (MY-61)
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
+	Late               time.Duration `json:"-"`         // how long it may leave its cores unused before it needs them; see Observation.Late
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
 	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried

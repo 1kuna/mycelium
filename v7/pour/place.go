@@ -974,6 +974,9 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		if !h.end.IsZero() {
 			ends = append(ends, h.end)
 		}
+		if t := h.shows(r); h.unused > 0 && t.After(p.now) {
+			ends = append(ends, t)
+		}
 	}
 	slices.SortFunc(ends, time.Time.Compare)
 	defer func() { m.asOf = time.Time{} }()

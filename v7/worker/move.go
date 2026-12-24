@@ -383,6 +383,56 @@ func (a *attempt) observeCores(at time.Time, cpu float64) {
 	a.cpuAt, a.cpu = at, cpu
 }
 
+// pace follows how much processor time a command has used over the time it
+// could run. It keeps the moments at which it was furthest behind: those that
+// lie under every straight line between two others. They stay few, and one of
+// them is the furthest behind whatever average the command ends at.
+type pace struct {
+	at     time.Time
+	waited time.Duration
+	ran    float64
+	low    []paceAt
+}
+
+type paceAt struct{ ran, cpu float64 }
+
+func (p *pace) observe(started, at time.Time, r contract.AttemptReading) {
+	if p.at.IsZero() {
+		p.at = started
+	}
+	took := at.Sub(p.at) - max(0, r.Waited-p.waited)
+	p.at, p.waited = at, r.Waited
+	if took <= 0 || r.Frozen { // it stood still, but not by itself
+		return
+	}
+	p.ran += took.Seconds()
+	n := paceAt{p.ran, r.CPUSeconds}
+	for len(p.low) > 0 {
+		var a paceAt // the start
+		if len(p.low) > 1 {
+			a = p.low[len(p.low)-2]
+		}
+		if b := p.low[len(p.low)-1]; (b.cpu-a.cpu)*(n.ran-a.ran) < (n.cpu-a.cpu)*(b.ran-a.ran) {
+			break
+		}
+		p.low = p.low[:len(p.low)-1]
+	}
+	p.low = append(p.low, n)
+}
+
+// late is the furthest the command was behind the average it ended at.
+func (p *pace) late() time.Duration {
+	most := 0.0
+	if len(p.low) > 0 {
+		if end := p.low[len(p.low)-1]; end.cpu > 0 {
+			for _, x := range p.low {
+				most = max(most, x.ran-x.cpu*end.ran/end.cpu)
+			}
+		}
+	}
+	return time.Duration(most * float64(time.Second))
+}
+
 // outrankedLocked lists the attempts that have to leave the fast cores to
 // others. Linux gives each job its share by rank for good. macOS has no such
 // share: its nice levels change nothing between programs, and a lower class

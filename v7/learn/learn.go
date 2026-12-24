@@ -221,6 +221,7 @@ type State struct {
 	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
 	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
 	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
+	Late     map[contract.WorkKey]float64   `json:"late,omitempty"`    // the latest that work has been lately (Observation.Late), seconds
 	Forms    map[string]contract.FormResult `json:"forms,omitempty"`   // formKey -> the newest verdict
 	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"` // GPU platform -> device faults alone and shared
 	// Readers outside the estimator: the portability report's clean peaks
@@ -230,6 +231,7 @@ type State struct {
 	Folded        int64                          `json:"folded"` // observations folded so far
 
 	needs map[string][]*route // coresKey -> the machine routes in Routes that measured it
+	lates []float64           // Late's values, in order
 }
 
 func (s *State) init() {
@@ -256,6 +258,9 @@ func (s *State) init() {
 	}
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
+	}
+	if s.Late == nil {
+		s.Late = map[contract.WorkKey]float64{}
 	}
 	if s.Forms == nil {
 		s.Forms = map[string]contract.FormResult{}
@@ -327,6 +332,7 @@ func (s *State) Clone() *State {
 			m := *m
 			out.Staged[k] = &m
 		}
+		out.Late = maps.Clone(s.Late)
 		out.Forms = maps.Clone(s.Forms)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
@@ -364,6 +370,7 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 			}
 		}
 	}
+	s.orderLate()
 	if live == nil {
 		return
 	}
@@ -401,10 +408,38 @@ func build(prior *State, obs []contract.Observation, include func(*contract.Obse
 	for _, o := range sorted {
 		e.fold(o)
 	}
+	e.orderLate()
 	return e
 }
 
 type estimator struct{ *State }
+
+// paced is how many times its average a run used once it had begun to use its
+// cores. That, not the average with a late start in it, is what it takes from
+// the work beside it.
+func paced(o *contract.Observation) float64 {
+	if o.Late <= 0 || o.Late >= o.Run {
+		return 1
+	}
+	return float64(o.Run) / float64(o.Run-o.Late)
+}
+
+func (s *State) orderLate() { s.lates = slices.Sorted(maps.Values(s.Late)) }
+
+// late is how long work may leave cores unused before it needs them: as long as
+// nine in ten kinds of work that were late at all, which is to say longer than
+// a machine takes to notice, or as it was itself if that is longer. Work that
+// was seen to begin at once is not late. When it was, one run does not say to
+// the second when the next begins, and all that started together begin together.
+func (s *State) late(work contract.WorkKey, notice time.Duration) time.Duration {
+	own, seen := s.Late[work]
+	i, _ := slices.BinarySearch(s.lates, notice.Seconds())
+	late := s.lates[i:]
+	if len(late) == 0 || seen && own < notice.Seconds() {
+		return 0
+	}
+	return secs(max(own, late[(len(late)*9-1)/10]))
+}
 
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
@@ -568,7 +603,7 @@ func (s *State) fold(o *contract.Observation) {
 				if r == exact && !r.Cores.known() {
 					s.needed(o.Work, o.Variant, r)
 				}
-				r.Cores.add(o.CPUCores)
+				r.Cores.add(o.CPUCores * paced(o))
 			}
 		}
 		if timed {
@@ -577,6 +612,9 @@ func (s *State) fold(o *contract.Observation) {
 		if o.SaveSeconds > 0 {
 			r.Save.add(o.SaveSeconds)
 		}
+	}
+	if accepted && o.CPUCores > 0 {
+		s.Late[o.Work] = max(o.Late.Seconds(), s.Late[o.Work]*decay)
 	}
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
@@ -808,6 +846,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 			out.Cores = max(out.Cores, r.Cores.mean())
 		}
 	}
+	out.Late = e.late(work, m.Allowance)
 	if r := pick(func(r *route) bool { return r.Save.known() }); r != nil {
 		out.SaveTime = secs(r.Save.mean())
 	}

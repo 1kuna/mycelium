@@ -3,6 +3,8 @@ package worker
 import (
 	"testing"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // A hung gate kept polling at a trickle of CPU for an hour (#1504). Real
@@ -48,5 +50,36 @@ func TestQuietTellsPollingFromSlowWork(t *testing.T) {
 				t.Fatalf("still quiet for %v after working again", got)
 			}
 		})
+	}
+}
+
+// A command is as late as the furthest it fell behind the pace it kept.
+func TestPaceTellsALateStart(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		cores func(sec int) float64
+		want  time.Duration
+	}{
+		"steady":              {func(int) float64 { return 0.5 }, 0},
+		"reads first":         {func(s int) float64 { return map[bool]float64{true: 0.05, false: 1}[s < 150] }, 141 * time.Second},
+		"loads, then reads":   {func(s int) float64 { return map[bool]float64{true: 0.05, false: 1}[s >= 5 && s < 155] }, 141 * time.Second},
+		"reads now and again": {func(s int) float64 { return map[bool]float64{true: 0, false: 1}[s%20 < 10] }, 10 * time.Second},
+	} {
+		var p pace
+		started, r := time.Now(), contract.AttemptReading{}
+		for s := range 1800 {
+			r.CPUSeconds += c.cores(s)
+			if s >= 1000 && s < 1600 { // other work has the processors for ten minutes
+				r.Waited += time.Second
+				r.CPUSeconds -= c.cores(s)
+			}
+			p.observe(started, started.Add(time.Duration(s+1)*time.Second), r)
+		}
+		if got := p.late(); (got - c.want).Abs() > 2*time.Second {
+			t.Errorf("%s: %v late, want %v", name, got, c.want)
+		}
+		if len(p.low) > 200 {
+			t.Errorf("%s: keeps %d readings", name, len(p.low))
+		}
 	}
 }
