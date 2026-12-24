@@ -401,18 +401,19 @@ type estimator struct{ *State }
 
 func (s *State) orderLate() { s.lates = slices.Sorted(maps.Values(s.Late)) }
 
-// late is how long work may leave cores unused before it needs them: what it
-// did before, or as long as nine in ten kinds of work that were late at all,
-// which is to say longer than a machine takes to notice.
+// late is how long work may leave cores unused before it needs them: as long as
+// nine in ten kinds of work that were late at all, which is to say longer than
+// a machine takes to notice, or as it was itself if that is longer. Work that
+// was seen to begin at once is not late. When it was, one run does not say to
+// the second when the next begins, and all that started together begin together.
 func (s *State) late(work contract.WorkKey, notice time.Duration) time.Duration {
-	if own, ok := s.Late[work]; ok {
-		return secs(own)
-	}
+	own, seen := s.Late[work]
 	i, _ := slices.BinarySearch(s.lates, notice.Seconds())
-	if late := s.lates[i:]; len(late) > 0 {
-		return secs(late[(len(late)*9-1)/10])
+	late := s.lates[i:]
+	if len(late) == 0 || seen && own < notice.Seconds() {
+		return 0
 	}
-	return 0
+	return secs(max(own, late[(len(late)*9-1)/10]))
 }
 
 func (s *State) route(k string) *route {

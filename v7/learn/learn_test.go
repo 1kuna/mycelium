@@ -550,7 +550,7 @@ func TestLateWork(t *testing.T) {
 	m := machine("a", "fp1")
 	m.Allowance = 5 * time.Second
 	for name, e := range map[string]contract.Estimator{"seen": Build(nil, series, t0.Add(24*time.Hour)), "kept": Build(&kept, nil, t0.Add(24*time.Hour))} {
-		for work, want := range map[contract.WorkKey]time.Duration{"new": 9 * time.Minute, "prompt3": time.Second, "late9": 10 * time.Minute} {
+		for work, want := range map[contract.WorkKey]time.Duration{"new": 9 * time.Minute, "prompt3": 0, "late0": 9 * time.Minute, "late9": 10 * time.Minute} {
 			if got := e.Estimate(contract.EstimateInput{Work: work, MemoryWork: work}, cpuVariant, m).Late; got.Round(time.Second) != want {
 				t.Errorf("%s: %s may be %v late, want %v", name, work, got, want)
 			}
