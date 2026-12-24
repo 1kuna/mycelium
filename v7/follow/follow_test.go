@@ -592,3 +592,21 @@ func TestAPutAwayJobStaysWithItsDonor(t *testing.T) {
 		t.Error("another donor's guest was offered it")
 	}
 }
+
+// An installed Mac worker names a job's temp folder by a link below /tmp, which
+// the job's guest doesn't have.
+func TestAGuestJobHasItsTempFolder(t *testing.T) {
+	d := contract.AttemptDirs{Tmp: filepath.Join(t.TempDir(), "tmp")}
+	if err := os.Mkdir(d.Tmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "short")
+	if err := os.Symlink(filepath.Dir(d.Tmp), link); err != nil {
+		t.Fatal(err)
+	}
+	for tmp, want := range map[string]string{link + "/tmp": d.Tmp, d.Tmp: d.Tmp, "/var/tmp": "/var/tmp"} {
+		if got := translate(map[string]string{"TMPDIR": tmp}, nil, d)["TMPDIR"]; got != want {
+			t.Errorf("TMPDIR %s is %s in the guest, not %s", tmp, got, want)
+		}
+	}
+}

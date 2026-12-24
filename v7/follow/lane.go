@@ -652,8 +652,13 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 			out[k] = v
 		}
 	}
-	if job["TMPDIR"] != "" {
-		out["TMPDIR"] = job["TMPDIR"]
+	if tmp := job["TMPDIR"]; tmp != "" {
+		// A Mac's worker gives a short link to it, which only the Mac has.
+		at, err := os.Stat(tmp)
+		if own, err2 := os.Stat(d.Tmp); err == nil && err2 == nil && os.SameFile(at, own) {
+			tmp = d.Tmp
+		}
+		out["TMPDIR"] = tmp
 	}
 	// The attempt's own folder stays outside; the worker looks here too.
 	out[contract.EnvProgressFile] = filepath.Join(d.Tmp, procenv.ProgressName)
