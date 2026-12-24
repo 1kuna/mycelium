@@ -48,7 +48,7 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
 			continue
 		}
-		t.Kind, t.Check, t.Source, src = contract.TrialNoise, other.Job, other.Source, first
+		t.Kind, t.Check, t.Noise, t.Source, src = contract.TrialNoise, other.Job, other.Noise, other.Source, first
 	}
 	j := &store.Job{ID: t.Job, Spec: trialSpec(src, v), Trial: &t}
 	j.MemoryRecipe = j.Spec.MemoryRecipe()
@@ -425,10 +425,12 @@ func (q *Queue) judgeTrials(ctx context.Context) error {
 			}
 			w.setTrials(func(p store.Trial) (store.Trial, bool) {
 				switch {
-				case p.Job == t.Job && noise:
+				case p.Job == t.Job && noise && t.Check == "":
 					p.NeedsNoise = true
 				case p.Job == t.Job:
 					return p, false
+				case t.Check == p.Job && noise:
+					p.Noise = append(slices.Clone(t.Noise), t.Job)
 				case t.Check == p.Job:
 					return p, verdict == contract.FormResult{} // the ordinary run is settled with its noise run
 				}
@@ -495,16 +497,22 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	if err != nil {
 		return contract.FormResult{}, false, err
 	}
-	var moved anygpu.Files
+	var moved []anygpu.Files
 	if t.Kind == contract.TrialNoise {
-		moved = candidate
 		check := q.storedJob(t.Check)
-		if check == nil || !slices.EqualFunc(check.RebuiltBy, run.RebuiltBy, contract.RebuiltBy.Same) {
-			return contract.FormResult{}, false, nil // runs of two translations say nothing of either
+		for _, id := range append(slices.Clone(t.Noise), t.Job) {
+			n := q.storedJob(id)
+			if n == nil {
+				continue // its records have expired
+			}
+			if check == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
+				return contract.FormResult{}, false, nil // runs of two translations say nothing of either
+			}
+			moved = append(moved, q.outputs(ctx, n))
 		}
 		candidate = q.outputs(ctx, check)
 	}
-	result, why, err := anygpu.Compare(reference, candidate, moved)
+	result, why, err := anygpu.Compare(reference, candidate, moved...)
 	switch {
 	case err != nil:
 		return contract.FormResult{}, false, err
@@ -513,7 +521,7 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	case result == anygpu.Same:
 		verdict.Shown = true
 		return verdict, false, nil
-	case result == anygpu.NeedsNoise:
+	case result == anygpu.NeedsNoise && !(t.Kind == contract.TrialNoise && t.Report.Random):
 		return contract.FormResult{}, true, nil
 	case t.Report.Random:
 		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")")

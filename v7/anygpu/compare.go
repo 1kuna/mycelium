@@ -26,7 +26,7 @@ type Verdict string
 
 const (
 	Same       Verdict = "same"
-	NeedsNoise Verdict = "needs_noise" // not equal: only a noise run can tell how close is close enough
+	NeedsNoise Verdict = "needs_noise" // not equal: only another noise run can tell how close is close enough
 	Unproven   Verdict = "unproven"
 	Differs    Verdict = "differs"
 )
@@ -35,6 +35,11 @@ const (
 // Two independent runs that each move by n differ by about 1.4n on average,
 // and by more than 3n in well under one in a hundred.
 const NoiseFactor = 3
+
+// NoiseRuns is the most noise runs an answer gets. One run moves a single
+// number by next to nothing often enough to refuse half of the right answers;
+// what five move it by, taken together, is steady.
+const NoiseRuns = 5
 
 // chaotic is a relative movement too large for agreement to mean anything: a
 // program that moves this much by itself could hide an error of a few percent.
@@ -46,11 +51,11 @@ const maxNumeric = 256 << 20
 // Files opens one run's outputs by name.
 type Files map[string]func() (io.ReadCloser, error)
 
-// Compare judges candidate against the known-good reference. noise is a
-// second run of the candidate with rounding-sized noise, which measures how
-// much the program's own answer moves; nil means it has not run, and an
-// answer that is not equal then NeedsNoise.
-func Compare(reference, candidate, noise Files) (Verdict, string, error) {
+// Compare judges candidate against the known-good reference. Each of noise is
+// a further run of the candidate with rounding-sized noise of its own, which
+// together measure how much the program's own answer moves. An answer further
+// off than they explain NeedsNoise until there are NoiseRuns of them.
+func Compare(reference, candidate Files, noise ...Files) (Verdict, string, error) {
 	if len(reference) == 0 {
 		return Unproven, "the job leaves no output files to compare", nil
 	}
@@ -60,7 +65,13 @@ func Compare(reference, candidate, noise Files) (Verdict, string, error) {
 	verdict, why := Same, ""
 	masks := map[string]*series{}
 	for _, name := range slices.Sorted(maps.Keys(reference)) {
-		v, reason, err := compareFile(name, reference[name], candidate[name], noise[name], masks)
+		runs := make([]opener, len(noise))
+		for i, n := range noise {
+			if runs[i] = n[name]; runs[i] == nil {
+				return Unproven, "rounding noise alone changes which files it leaves", nil
+			}
+		}
+		v, reason, err := compareFile(name, reference[name], candidate[name], runs, masks)
 		if err != nil {
 			return "", "", fmt.Errorf("compare %s: %w", name, err)
 		}
@@ -73,9 +84,9 @@ func Compare(reference, candidate, noise Files) (Verdict, string, error) {
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(masks)) {
-		if v, reason := masks[name].judge(); v == Differs {
+		if v, reason := masks[name].judge(len(noise)); v == Differs {
 			return v, name + ": " + reason, nil
-		} else if v == Unproven && verdict != Unproven {
+		} else if v == Unproven && verdict != Unproven || v == NeedsNoise && verdict == Same {
 			verdict, why = v, name+": "+reason
 		}
 	}
@@ -91,19 +102,29 @@ type series struct {
 	widest   float64        // the largest share of one mask that noise flipped
 }
 
-func (s *series) judge() (Verdict, string) {
+func (s *series) judge(runs int) (Verdict, string) {
 	if own := s.own.share(); own >= chaotic {
 		return Unproven, fmt.Sprintf("%.2g of the masks flips from rounding noise alone", own)
 	}
 	if off, own := s.off.share(), s.own.share(); off > NoiseFactor*own {
-		return Differs, fmt.Sprintf("%.2g of the masks is different; rounding noise flips %.2g", off, own)
+		return tooFar(off, runs), fmt.Sprintf("%.2g of the masks is different; rounding noise flips %.2g", off, own)
 	}
 	for _, name := range slices.Sorted(maps.Keys(s.files)) {
 		if off := s.files[name].share(); off > NoiseFactor*s.widest {
-			return Differs, fmt.Sprintf("%.2g of %s is different; rounding noise flips at most %.2g of any", off, name, s.widest)
+			return tooFar(off, runs), fmt.Sprintf("%.2g of %s is different; rounding noise flips at most %.2g of any", off, name, s.widest)
 		}
 	}
 	return Same, ""
+}
+
+// tooFar is the verdict on an answer off by more than runs noise runs explain:
+// another run, unless there were enough or no movement that still counts
+// could explain it.
+func tooFar(off float64, runs int) Verdict {
+	if runs >= NoiseRuns || off > NoiseFactor*chaotic {
+		return Differs
+	}
+	return NeedsNoise
 }
 
 var number = regexp.MustCompile(`[0-9]+`)
@@ -195,7 +216,7 @@ func read(open opener) ([]byte, bool, error) {
 	return b, len(b) <= maxNumeric, err
 }
 
-func compareFile(name string, reference, candidate, noise opener, masks map[string]*series) (Verdict, string, error) {
+func compareFile(name string, reference, candidate opener, noise []opener, masks map[string]*series) (Verdict, string, error) {
 	r, whole, err := read(reference)
 	if err != nil {
 		return "", "", err
@@ -208,7 +229,7 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 		return Unproven, "too large to compare by value", nil
 	}
 	equal := bytes.Equal(r, c)
-	if equal && (noise == nil || !picture(name)) {
+	if equal && (len(noise) == 0 || !picture(name)) {
 		return Same, "", nil
 	}
 	want, ok := parse(name, r)
@@ -222,39 +243,40 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 	if !ok {
 		return Differs, "unreadable", nil
 	}
-	var moved *content
-	if noise != nil {
-		n, _, err := read(noise)
+	var moved []content
+	still, masked := true, want.mask && got.mask && len(noise) > 0
+	for _, open := range noise {
+		n, _, err := read(open)
 		if err != nil {
 			return "", "", err
 		}
-		if v, ok := parse(name, n); ok {
-			moved = &v
-		}
+		v, ok := parse(name, n)
+		still, masked = still && ok && got.sameShape(v), masked && v.mask
+		moved = append(moved, v)
 	}
-	if want.mask && got.mask && moved != nil && moved.mask && want.sameShape(got) && got.sameShape(*moved) {
+	if !still {
+		return Unproven, "rounding noise alone changes the words or the layout of the answer", nil
+	}
+	if masked && want.sameShape(got) {
 		key := number.ReplaceAllString(name, "#")
 		s := masks[key]
 		if s == nil {
 			s = &series{files: map[string]gap{}}
 			masks[key] = s
 		}
-		off, own := distance(want.values[pixels], got.values[pixels]), distance(got.values[pixels], moved.values[pixels])
-		s.files[name] = off
-		s.off, s.own, s.widest = s.off.add(off), s.own.add(own), max(s.widest, own.share())
+		off := distance(want.values[pixels], got.values[pixels])
+		s.files[name], s.off = off, s.off.add(off)
+		for _, m := range moved {
+			own := distance(got.values[pixels], m.values[pixels])
+			s.own, s.widest = s.own.add(own), max(s.widest, own.share())
+		}
 		return Same, "", nil
 	}
 	if !want.sameShape(got) {
-		if moved != nil && !got.sameShape(*moved) {
-			return Unproven, "rounding noise alone changes the words or the layout of the answer", nil
-		}
-		if noise == nil {
+		if len(noise) == 0 {
 			return NeedsNoise, "the words or the layout differ", nil
 		}
 		return Differs, "the words or the layout differ, and rounding noise does not change them", nil
-	}
-	if moved != nil && !got.sameShape(*moved) {
-		return Unproven, "rounding noise alone changes the words or the layout of the answer", nil
 	}
 	verdict, why := Same, ""
 	for _, key := range slices.Sorted(maps.Keys(want.values)) {
@@ -262,19 +284,33 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 		if d.zero() {
 			continue
 		}
-		if moved == nil {
+		if len(moved) == 0 {
 			return NeedsNoise, "the numbers differ", nil
 		}
-		own := distance(got.values[key], moved.values[key])
+		var own gap // over the runs, as the root of the mean square
+		var runs [][]float64
+		for _, m := range moved {
+			g := distance(got.values[key], m.values[key])
+			own.rms, own.most = own.rms+g.rms*g.rms, own.most+g.most*g.most
+			runs = append(runs, m.values[key])
+		}
+		own.rms, own.most = math.Sqrt(own.rms/float64(len(moved))), math.Sqrt(own.most/float64(len(moved)))
+		v, reason := Same, ""
 		switch {
 		case max(own.rms, own.most) >= chaotic:
-			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, max(own.rms, own.most))
+			v, reason = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, max(own.rms, own.most))
 		case d.rms > NoiseFactor*own.rms || d.most > NoiseFactor*own.most:
-			return Differs, fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms), nil
+			v, reason = tooFar(max(d.rms, d.most), len(moved)), fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms)
 		default:
-			if why := smallOnes(want.values[key], got.values[key], moved.values[key], own.rms); why != "" {
-				return Differs, key + " " + why, nil
+			if small := smallOnes(want.values[key], got.values[key], runs, own.rms); small != "" {
+				v, reason = tooFar(0, len(moved)), key+" "+small
 			}
+		}
+		if v == Differs {
+			return v, reason, nil
+		}
+		if v == Unproven && verdict != Unproven || v == NeedsNoise && verdict == Same {
+			verdict, why = v, reason
 		}
 	}
 	return verdict, why, nil
@@ -284,7 +320,7 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 // so that a large one can't hide an error in a small one listed beside it.
 // Each size is held to what noise moved there, and at least the share by
 // which noise moved the whole group. It returns what is wrong, or "".
-func smallOnes(want, got, moved []float64, share float64) string {
+func smallOnes(want, got []float64, moved [][]float64, share float64) string {
 	type size struct {
 		n              int
 		off, own, size float64 // squares
@@ -300,8 +336,12 @@ func smallOnes(want, got, moved []float64, share float64) string {
 			s = &size{}
 			sizes[at] = s
 		}
-		off, own := x-got[i], got[i]-moved[i]
-		s.n, s.off, s.own, s.size = s.n+1, s.off+off*off, s.own+own*own, s.size+x*x
+		off := x - got[i]
+		s.n, s.off, s.size = s.n+1, s.off+off*off, s.size+x*x
+		for _, m := range moved {
+			own := got[i] - m[i]
+			s.own += own * own / float64(len(moved))
+		}
 	}
 	if len(sizes) < 2 {
 		return ""

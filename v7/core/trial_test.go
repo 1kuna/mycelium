@@ -420,6 +420,65 @@ func TestTrialVerdicts(t *testing.T) {
 	}
 }
 
+// A noise run that says too little is followed by another, across restarts,
+// until together they settle it.
+func TestFormTrialAsksForMoreNoise(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		noise []string
+		shown bool
+	}{
+		"right": {[]string{`{"p": [0.51012001, 0.7323]}`, `{"p": [0.5101201, 0.7323]}`, `{"p": [0.5104, 0.7323]}`}, true},
+		"wrong": {[]string{`{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012002, 0.7323]}`, `{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012003, 0.7323]}`, `{"p": [0.51012001, 0.7323]}`}, false},
+	} {
+		f := newFormRig(t, 1)
+		mac, zero := f.macs[0], 0
+		f.cfg.Planner = trialPlanner{plan.New()}
+		f.restart(t)
+		f.home.report(t)
+		seen := map[string]bool{}
+		for i, out := range append([]string{`{"p": [0.51012, 0.7323]}`}, tc.noise...) {
+			s := spec("python", "a.py", "--seed", "0")
+			s.Outputs = map[string]string{"out.json": "results"}
+			f.queue(t, s)
+			for range 8 {
+				if f.live[mac] == nil {
+					f.round(t)
+				}
+			}
+			kind := contract.TrialNoise
+			if i == 0 {
+				kind = contract.TrialCheck
+			}
+			d := f.live[mac]
+			if d == nil || d.Launch.Trial != kind || seen[d.Ref.Job] {
+				t.Fatalf("%s: run %d = %+v, trials %+v", name, i, d, f.q.trials)
+			}
+			seen[d.Ref.Job] = true
+			f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(out)})
+			for f.live[f.home] != nil {
+				f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
+			}
+			must(t, f.q.judgeTrials(t.Context()))
+			if left := len(tc.noise) - i; left > 0 && (len(f.q.trials) != 1 || !f.q.trials[0].NeedsNoise || len(f.q.trials[0].Noise) != i) {
+				t.Fatalf("%s: after run %d: %+v", name, i, f.q.trials)
+			}
+			f.restart(t)
+			f.home.report(t)
+			mac.report(t)
+		}
+		shown, refused := false, ""
+		for _, o := range f.q.obs {
+			if o.Form != nil {
+				shown, refused = shown || o.Form.Shown, refused+o.Form.Refused
+			}
+		}
+		if len(f.q.trials) != 0 || shown != tc.shown || (refused != "") == tc.shown {
+			t.Errorf("%s: shown %t, refused %q, pending %+v", name, shown, refused, f.q.trials)
+		}
+	}
+}
+
 // formRig is a queue with the pouring planner, a GPU machine jobs are written
 // for and Macs that could run them rebuilt.
 type formRig struct {

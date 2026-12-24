@@ -28,8 +28,11 @@ derived variant is never first choice by default: it has to be shown.
    run as written can be the known-good side. The first run of each GPU
    operation is also redone on the CPU and compared.
 3. The queue compares the trial's output files with the job's. Text and whole
-   numbers must be equal. Other numbers that differ get a second trial with
+   numbers must be equal. Other numbers that differ get another trial with
    rounding-sized noise, and must stay within three times the movement it causes.
+   One noise run can move a single number by almost nothing, so if the first
+   doesn't settle it there are up to five, each with noise of its own, judged
+   by what they move it by together.
    In CSV and TSV tables that includes whole numbers the noise also moves, such
    as an area. Black-and-white masks are judged by the share of pixels that
    flips, with the noise measured over a numbered set of them. Small numbers
