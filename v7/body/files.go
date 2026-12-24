@@ -7,6 +7,7 @@ package body
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -114,10 +115,19 @@ func (l *Listing) Broken() string {
 }
 
 // List describes a folder on this machine and everything in it that shows
-// picks. What this user may not look at is closed.
-func List(dir string, shows func(p string) bool) *Listing {
+// picks. Closed is what this user may not look at, and what nobody can: a dead
+// mount matters only to a job that asks for it, which then runs where it is.
+// Neither is expected of what is ours, made by Mycelium or a job, or of the way
+// there.
+func List(dir string, ours, shows func(p string) bool) *Listing {
 	l := &Listing{Ents: map[string]*Meta{}}
 	es, err := os.ReadDir(dir)
+	broken := func(p string, err error) bool {
+		return err != nil && ours(p) && !localfs.Gone(err) && !(errors.Is(err, syscall.EACCES) && localfs.Shut(os.Lstat, dir, os.Getuid()))
+	}
+	if broken(dir, err) {
+		return &Listing{Fault: err.Error()}
+	}
 	if l.failed(err) {
 		return l
 	}
@@ -126,12 +136,12 @@ func List(dir string, shows func(p string) bool) *Listing {
 		if !shows(p) {
 			continue
 		}
-		m, err := Look(p)
-		if _, ok := localfs.Answer(err); !ok {
+		switch m, err := Look(p); {
+		case broken(p, err):
 			return &Listing{Fault: err.Error()}
-		} else if err != nil {
+		case err != nil:
 			l.Closed = append(l.Closed, e.Name())
-		} else if m != nil {
+		case m != nil:
 			l.Ents[e.Name()] = m
 		}
 	}

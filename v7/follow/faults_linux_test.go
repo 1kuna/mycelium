@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/rand/v2"
 	"net"
 	"net/rpc"
 	"os"
@@ -39,14 +40,19 @@ func TestMain(m *testing.M) {
 
 // fault breaks one of the operations that everything here asks for.
 type fault struct {
-	mu   sync.Mutex
-	on   bool
-	base string         // where this job is, which is left out of what
-	what string         // the operation, and what it is about
-	nth  int            // which one of those, 0 for none
-	rest bool           // and all after it
-	seen map[string]int // how often each was asked for
-	disk *rpc.Client    // to the process that has the disk
+	mu       sync.Mutex
+	on       bool
+	base     string // where this job is, which is left out of what
+	what     string // the operation, and what it is about
+	nth      int    // which one of those, 0 for none
+	rest     bool   // and all after it
+	kind     string
+	what2    string
+	nth2     int
+	one, big string
+	script   string
+	seen     map[string]int // how often each was asked for
+	disk     *rpc.Client    // to the process that has the disk
 }
 
 func (f *fault) hits(what string) bool {
@@ -57,7 +63,35 @@ func (f *fault) hits(what string) bool {
 	}
 	what = strings.ReplaceAll(what, f.base, "")
 	f.seen[what]++
-	return what == f.what && (f.seen[what] == f.nth || f.rest && f.seen[what] > f.nth)
+	return what == f.what && (f.seen[what] == f.nth || f.rest && f.seen[what] > f.nth) || what == f.what2 && f.seen[what] == f.nth2
+}
+
+// does is what happens at a hit.
+func (f *fault) does(real string) syscall.Errno {
+	switch f.kind {
+	case "eacces":
+		return syscall.EACCES
+	case "enoent":
+		return syscall.ENOENT
+	case "emfile":
+		return syscall.EMFILE
+	case "estale":
+		return syscall.ESTALE
+	case "slow":
+		time.Sleep(2500 * time.Millisecond)
+		return 0
+	case "change":
+		for p, s := range map[string]string{"one": "ONE", "big": strings.Repeat("ZYXWVUTSRQPONML\n", (body.Chunk+100<<10)/16)} {
+			w, err := os.OpenFile(real+"/envs/a/lib/"+p, os.O_WRONLY, 0)
+			if err != nil {
+				panic(err)
+			}
+			_, _ = w.WriteString(s)
+			w.Close()
+		}
+		return 0
+	}
+	return syscall.EIO
 }
 
 // turn starts and ends the counting, here and on the disk.
@@ -83,7 +117,7 @@ type shaky struct {
 
 func (n *shaky) broken(op, name string) syscall.Errno {
 	if n.f.hits(op + " " + filepath.Join(n.Path(nil), name)) {
-		return syscall.EIO
+		return n.f.does(n.RootData.Path)
 	}
 	return 0
 }
@@ -203,7 +237,13 @@ func (f *shakyFile) Read(ctx context.Context, b []byte, off int64) (fuse.ReadRes
 	if e := f.n.broken("read", ""); e != 0 {
 		return nil, e
 	}
-	f.cut = f.cut || f.n.f.hits("cut "+f.n.Path(nil))
+	if f.n.f.hits("cut " + f.n.Path(nil)) {
+		if k := f.n.f.kind; k == "slow" || k == "change" {
+			f.n.f.does(f.n.RootData.Path)
+		} else {
+			f.cut = true
+		}
+	}
 	if f.cut {
 		return fuse.ReadResultData(nil), 0
 	}
@@ -246,7 +286,7 @@ func (f *shakyFile) Release(ctx context.Context) syscall.Errno {
 // open files, and stands still until whoever serves them has answered.
 func serveShaky(args []string) {
 	f := &fault{base: args[2], seen: map[string]int{}}
-	if err := json.Unmarshal([]byte(args[3]), &[]any{&f.what, &f.nth, &f.rest}); err != nil {
+	if err := json.Unmarshal([]byte(args[3]), &[]any{&f.what, &f.nth, &f.rest, &f.kind, &f.what2, &f.nth2}); err != nil {
 		panic(err)
 	}
 	data := &fs.LoopbackRoot{Path: args[0]}
@@ -286,7 +326,7 @@ type stdio struct {
 // shake mounts real at at, with the fault.
 func shake(t *testing.T, real, at string, f *fault) func() {
 	t.Helper()
-	which, err := json.Marshal([]any{f.what, f.nth, f.rest})
+	which, err := json.Marshal([]any{f.what, f.nth, f.rest, f.kind, f.what2, f.nth2})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,8 +379,15 @@ func lines(t *testing.T, f *fault, to string) string {
 				b := make([]byte, 1<<20)
 				for {
 					n, err := from.Read(b)
-					if err != nil || f.hits("line "+way) {
+					if err != nil {
 						return
+					}
+					if f.hits("line " + way) {
+						if f.kind == "slow" {
+							time.Sleep(2500 * time.Millisecond)
+						} else if f.kind != "change" {
+							return
+						}
 					}
 					if _, err := to.Write(b[:n]); err != nil {
 						return
@@ -384,7 +431,17 @@ func (f *fault) job(t *testing.T) (r ran) {
 	defer os.RemoveAll(base)
 	f.base, f.seen = base, map[string]int{}
 	real, at := base+"/real", base+"/at"
-	for p, s := range map[string]string{"/envs/a/lib/one": "one", "/envs/a/lib/big": strings.Repeat("0123456789abcde\n", (body.Chunk+100<<10)/16), "/envs/a/lib/empty": "", "/envs/a/lib/dir/x": "x",
+	one, big, script := "one", strings.Repeat("0123456789abcde\n", (body.Chunk+100<<10)/16), looks
+	if f.one != "" {
+		one = f.one
+	}
+	if f.big != "" {
+		big = f.big
+	}
+	if f.script != "" {
+		script = f.script
+	}
+	for p, s := range map[string]string{"/envs/a/lib/one": one, "/envs/a/lib/big": big, "/envs/a/lib/empty": "", "/envs/a/lib/dir/x": "x",
 		"/work/in.txt": "input", "/work/changed.txt": "was", "/work/same.txt": "same", "/work/sub/a": "a", "/work/sub/b": "b", "/work/made/old": "old", "/save/kept": "from before", "/start/.program": ""} {
 		write(t, real+p, s)
 	}
@@ -432,7 +489,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 	var out strings.Builder
 	var mu sync.Mutex
 	q := begin{Own: []string{at + "/work"}, Bring: slices.Collect(maps.Keys(launch.Outputs)), Saves: "/saves", Theirs: "1",
-		Child: body.Child{Path: "/bin/sh", Argv: []string{"sh", "-c", looks}, Cwd: "/", Umask: 0o022, Host: "h", Env: []string{"PATH=/usr/bin:/bin", "WORK=" + at + "/work", "ENV=" + at + "/envs/a", "SAVE=/saves"}}}
+		Child: body.Child{Path: "/bin/sh", Argv: []string{"sh", "-c", script}, Cwd: "/", Umask: 0o022, Host: "h", Env: []string{"PATH=/usr/bin:/bin", "WORK=" + at + "/work", "ENV=" + at + "/envs/a", "SAVE=/saves"}}}
 	home := &donorFiles{rpc.NewClient(guest), base + "/shared"}
 	in := room{base + "/shared", base + "/disk"}
 	end, _, err := in.run(home, q, gob.NewDecoder(orders), func(m said) {
@@ -532,6 +589,103 @@ func TestAnyFaultLeavesTheRightResultOrNone(t *testing.T) {
 	t.Logf("%d faults: %d right results, %d refused", len(faults), right, none)
 }
 
+// The same with other faults than a disk's: KINDS picks from pairs, for-good, eacces,
+// emfile, estale, slow and change. It takes minutes.
+func TestOtherFaultsLeaveTheRightResultOrNone(t *testing.T) {
+	if os.Getenv("KINDS") == "" {
+		t.Skip("no KINDS")
+	}
+	if !asRoot(t) {
+		return
+	}
+	var wants []ran
+	var seen map[string]int
+	for _, one := range []string{"", "ONE"} {
+		for _, big := range []string{"", strings.Repeat("ZYXWVUTSRQPONML\n", (body.Chunk+100<<10)/16)} {
+			c := &fault{one: one, big: big}
+			w := c.job(t)
+			if w.trouble != nil {
+				t.Fatal(w.trouble)
+			}
+			if seen == nil {
+				seen = maps.Clone(c.seen)
+			}
+			wants = append(wants, w)
+		}
+	}
+	whats := slices.Sorted(maps.Keys(seen))
+	rnd := rand.New(rand.NewPCG(1, 2))
+	pick := func() (string, int) { w := whats[rnd.IntN(len(whats))]; return w, 1 + rnd.IntN(seen[w]) }
+	for _, kind := range strings.Split(os.Getenv("KINDS"), ",") {
+		t.Run(kind, func(t *testing.T) {
+			var faults []*fault
+			switch kind {
+			case "pairs":
+				for range 700 {
+					f := &fault{}
+					f.what, f.nth = pick()
+					f.what2, f.nth2 = pick()
+					faults = append(faults, f)
+				}
+			case "for-good": // and all after it
+				for _, w := range whats {
+					if !strings.HasPrefix(w, "line") {
+						faults = append(faults, &fault{what: w, nth: 1 + rnd.IntN(seen[w]), rest: true})
+					}
+				}
+			default:
+				for _, w := range whats {
+					n := 2
+					if kind == "slow" {
+						n = 1
+					}
+					for range min(n, seen[w]) {
+						faults = append(faults, &fault{kind: kind, what: w, nth: 1 + rnd.IntN(seen[w])})
+					}
+				}
+			}
+			if kind == "slow" {
+				quiet = time.Second
+				defer func() { quiet = 20 * time.Second }()
+			}
+			var mu sync.Mutex
+			right, none := 0, 0
+			slots := make(chan struct{}, 4)
+			var wg sync.WaitGroup
+			for _, f := range faults {
+				slots <- struct{}{}
+				wg.Go(func() {
+					defer func() { <-slots }()
+					done := make(chan ran, 1)
+					go func() { done <- f.job(t) }()
+					var got ran
+					select {
+					case got = <-done:
+					case <-time.After(2 * time.Minute):
+						t.Errorf("%s %d + %s %d: never ends", f.what, f.nth, f.what2, f.nth2)
+						return
+					}
+					mu.Lock()
+					defer mu.Unlock()
+					if got.trouble != nil {
+						none++
+						return
+					}
+					for i, w := range wants {
+						if (i == 0 || kind == "change") && got.out == w.out && maps.Equal(got.left, w.left) {
+							right++
+							return
+						}
+					}
+					t.Errorf("ACCEPTED WRONG %s %d + %s %d: %.300q", f.what, f.nth, f.what2, f.nth2, got.left["seen.txt"])
+				})
+			}
+			wg.Wait()
+			t.Logf("%s: %d faults, %d right, %d refused", kind, len(faults), right, none)
+		})
+	}
+}
+
 // A job's own disk that fails says so to nobody but the kernel. The machine's
 // disk running full under a guest looks the same.
 func TestAFailedDiskIsNoticed(t *testing.T) {
@@ -592,4 +746,95 @@ func asRoot(t *testing.T) bool {
 		t.Fatal("as root: ", err)
 	}
 	return false
+}
+
+// A healthy job, and something normal beside it.
+func TestHealthyJobsAreNotRefused(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	for name, script := range map[string]string{
+		"a link that leads out of the work folder": "ln -s /etc \"$WORK/made-elsewhere\"\n" + looks,
+		"a link to itself":                         "ln -s mad \"$WORK/mad\"\n" + looks,
+	} {
+		if r := (&fault{script: script}).job(t); r.trouble != nil {
+			t.Errorf("%s: %v", name, r.trouble)
+		}
+	}
+}
+
+type gone struct{ fs.Inode }
+
+func (*gone) Getattr(context.Context, fs.FileHandle, *fuse.AttrOut) syscall.Errno {
+	return syscall.ENOTCONN
+}
+
+// One dead mount in / of the lending machine, which no job looks at.
+func TestADeadMountNobodyUses(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	if err := os.MkdirAll("/dead", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srv, err := fs.Mount("/dead", &gone{}, &fs.Options{MountOptions: fuse.MountOptions{DirectMountStrict: true}})
+	if err != nil {
+		t.Skip(err)
+	}
+	defer srv.Unmount()
+	if l := (&donor{}).listing("/"); len(l.Ents) == 0 {
+		t.Errorf("no guest job can start from this machine: %+v", l)
+	}
+}
+
+// A file that only a group may read, which the job's user is in.
+func TestAGroupsFileStaysHome(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	if err := os.WriteFile("/etc/myce-group", []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove("/etc/myce-group")
+	r := (&fault{script: "cat /etc/myce-group; exit 0"}).job(t)
+	t.Logf("as root's group: %v", r.trouble)
+	if r.trouble != nil && !strings.Contains(r.trouble.Error(), "stays on the machine") {
+		t.Errorf("the job is run again for ever instead of going to a real machine: %v", r.trouble)
+	}
+}
+
+// The kernel keeps only so many messages. One that says a disk failed may be
+// gone by the time anyone looks.
+func TestDroppedMessagesAreNoAllClear(t *testing.T) {
+	w, err := os.OpenFile("/dev/kmsg", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer w.Close()
+	const limit = "/proc/sys/kernel/printk_devkmsg" // for messages that come from programs
+	was, _ := os.ReadFile(limit)
+	if err := os.WriteFile(limit, []byte("on\n"), 0); err != nil {
+		t.Skip(err)
+	}
+	defer os.WriteFile(limit, was, 0)
+	k := &kernel{device: "mycedisk"}
+	for why := "earlier runs of this"; why != ""; k.why = "" {
+		why, _ = k.read()
+	}
+	k.err = nil // this machine's may have dropped some long ago
+	_, _ = w.WriteString("<3>I/O error, dev mycedisk, sector 8 op 0x1:(WRITE)\n")
+	if why, err := k.read(); why == "" {
+		t.Fatalf("not seen at all: %v", err)
+	}
+	k.why = ""
+	if why, err := k.read(); why != "" || err != nil {
+		t.Fatalf("nothing more was said: %q, %v", why, err)
+	}
+	_, _ = w.WriteString("<3>I/O error, dev mycedisk, sector 8 op 0x1:(WRITE)\n")
+	for range 20000 {
+		_, _ = w.WriteString("<6>myce: something else " + strings.Repeat("x", 200) + "\n")
+	}
+	if why, err := k.read(); why == "" && err == nil {
+		t.Error("the disk failed, the message was dropped, and the disk passes for one that works")
+	}
 }

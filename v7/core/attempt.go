@@ -91,6 +91,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseGPUServerLost {
 		j.GPUServerLosses++
 	}
+	if outcome == contract.OutcomeHostFault && cause != nil && cause.Code == contract.CauseOutputUnreadable {
+		j.OutputLosses++
+	}
 	if cause != nil {
 		var blocker, refusal string
 		switch cause.Code {
@@ -297,6 +300,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			return
 		}
 		q.finish(w, j, contract.StateFailed, "command_failed", "the command failed")
+	case outcome == contract.OutcomeHostFault && j.OutputLosses > maxOutputLosses && cause != nil && cause.Code == contract.CauseOutputUnreadable:
+		recordLoss(j)
+		j.Cause = cause
+		q.finish(w, j, contract.StateFailed, cause.Code, fmt.Sprintf("its outputs could not be read after any of %d runs: %s", j.OutputLosses, cmp.Or(cause.Reason, causeText(cause))))
 	// Voters keep replaying the original decision until a separate activation.
 	case a.StartedAt == nil && launchWait && (w.custody == nil || w.custody.returned):
 		j.Cause = cause
@@ -562,6 +569,10 @@ func sidecarOutcome(j *store.Job, a *store.Attempt, r *contract.AttemptResult) c
 	r.Cause = &cause
 	return contract.OutcomeHostFault
 }
+
+// maxOutputLosses is how many times a job runs again because its outputs could
+// not be read. After that it is what the job leaves, not the machine.
+const maxOutputLosses = 2
 
 // maxGPUServerLosses is how many GPU servers a job may lose before it starts
 // without one, so a broken server never fails it.

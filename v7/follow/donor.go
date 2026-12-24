@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"golang.org/x/sys/unix"
 
 	"mycelium/v7/body"
 	"mycelium/v7/contract"
@@ -218,8 +219,14 @@ func (d *donor) about(w http.ResponseWriter, r *http.Request) {
 	}
 	d.load()
 	a := about{Version: d.Version, Base: procenv.Base(os.Environ()), UID: os.Getuid(), GID: os.Getgid(), Program: d.program.sha, Kernel: d.kernel.sha}
-	a.Host, _ = os.Hostname()
-	a.Groups, _ = os.Getgroups()
+	var herr, gerr error
+	a.Host, herr = os.Hostname()
+	a.Groups, gerr = os.Getgroups()
+	if err := errors.Join(herr, gerr); err != nil {
+		log.Printf("follow: nothing is lent while this can't be told: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	a.Tools = d.tools.Versions(r.Context(), q)
 	for name := range a.Tools {
 		if p := d.where(name); p == "" || !d.open(p) || slices.Contains(served, name) {
@@ -417,10 +424,12 @@ func (d *donor) listing(p string) *body.Listing {
 	if !d.open(p) && !d.above(p) {
 		return &body.Listing{Err: int(syscall.ENOENT)}
 	}
-	l := body.List(p, func(string) bool { return true })
+	l := body.List(p, func(p string) bool { return d.lent(p) || d.above(p) }, func(string) bool { return true })
 	for name, m := range l.Ents {
 		q := filepath.Join(p, name)
-		if slices.Contains(served, name) && filepath.Base(p) == "bin" || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+		// A file this user may read and not everyone isn't lent. The job runs here if it wants that.
+		kept := m.Regular() && !d.readable(q, m) && unix.Access(q, unix.R_OK) == nil
+		if kept || slices.Contains(served, name) && filepath.Base(p) == "bin" || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
 			delete(l.Ents, name)
 			l.Closed = append(l.Closed, name)
 		}

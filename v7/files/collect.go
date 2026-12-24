@@ -27,7 +27,7 @@ func Collect(dir string, prepared contract.Launch) ([]string, error) {
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil && !localfs.Gone(err) {
-		return nil, unread(err)
+		return nil, fail("outputs", "host", contract.CauseOutputUnreadable, err)
 	}
 	if err != nil {
 		return nil, fail("output_contract", "missing", "", err)
@@ -150,7 +150,7 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 		}
 		switch {
 		case err != nil && !localfs.Gone(err):
-			return unread(err)
+			return unread(root, base, err)
 		case err != nil:
 			return fail("output_contract", "missing", "", err)
 		case info.Mode()&fs.ModeSymlink != 0:
@@ -164,10 +164,10 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 	matches := []string{base}
 	if !folder {
 		var err error
-		if matches, err = localfs.Glob(root, base); errors.Is(err, path.ErrBadPattern) {
+		if matches, err = localfs.Glob(root, base, os.Getuid()); errors.Is(err, path.ErrBadPattern) {
 			return fail("output_contract", "invalid_name", "", err)
 		} else if err != nil {
-			return unread(err)
+			return unread(root, base, err)
 		}
 	}
 	any := false
@@ -177,7 +177,7 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 		}
 		ok, err := has(match)
 		if err != nil {
-			return unread(err)
+			return unread(root, base, err)
 		}
 		if !ok && !folder {
 			continue
@@ -188,7 +188,7 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 		}
 		switch {
 		case err != nil && !localfs.Gone(err):
-			return unread(err)
+			return unread(root, base, err)
 		case err != nil:
 			return fail("output_contract", "missing", "", err)
 		case info.Mode()&fs.ModeSymlink != 0:
@@ -219,7 +219,7 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 				return err
 			}
 			if !localfs.Gone(err) {
-				return unread(err)
+				return unread(root, base, err)
 			}
 			return fail("output_contract", "missing", "", err)
 		}
@@ -230,13 +230,17 @@ func collectOne(root *os.Root, decl string, has func(string) (bool, error), foun
 	return nil
 }
 
-// unread is a folder of the job's that can't be read. Unless the job closed
+// unread is something of the job's that can't be read. Unless the job closed
 // it, that says nothing of the job.
-func unread(err error) error {
-	if _, ok := localfs.Answer(err); ok {
+func unread(root *os.Root, name string, err error) error {
+	var pe *fs.PathError
+	if errors.As(err, &pe) && pe.Path != "" && !path.IsAbs(pe.Path) {
+		name = pe.Path
+	}
+	if errors.Is(err, fs.ErrPermission) && localfs.Shut(root.Lstat, name, os.Getuid()) {
 		return fail("output_contract", "unreadable", "", err)
 	}
-	return fail("outputs", "host", "output_unreadable", err)
+	return fail("outputs", "host", contract.CauseOutputUnreadable, err)
 }
 
 func noOutputMatch(folder bool) error {

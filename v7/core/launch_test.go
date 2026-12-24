@@ -1381,3 +1381,23 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 		}
 	}
 }
+
+// What a job leaves may be unreadable on every machine. It is not run for ever.
+func TestOutputsThatStayUnreadableEndTheJob(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(spec("sh", "-c", "work")).ID
+	for n := range 10 {
+		ref := e.start("a", "s1")
+		if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "a", Session: "s1", Released: true, Run: time.Minute,
+			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "outputs", Class: "host", Code: contract.CauseOutputUnreadable}}); err != nil {
+			t.Fatal(err)
+		}
+		if j := e.stored(id); j.State != contract.StateQueued {
+			if j.State != contract.StateFailed || n != maxOutputLosses {
+				t.Errorf("%s after %d", j.State, n+1)
+			}
+			return
+		}
+	}
+	t.Errorf("run 10 times, and queued again: %d losses", e.stored(id).Losses)
+}

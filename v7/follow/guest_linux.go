@@ -81,6 +81,8 @@ func InGuest(c io.ReadWriteCloser) {
 	var end body.Ending
 	var opened []string
 	var err error
+	disk := &kernel{device: device}
+	go disk.follow(stop)
 	if q.Limit != 0 {
 		q.Child.Group, err = body.Limit(q.Limit)
 	}
@@ -90,7 +92,7 @@ func InGuest(c io.ReadWriteCloser) {
 		}
 	}
 	if err == nil && end.Why == "" {
-		end.Why, err = diskTrouble(device)
+		end.Why, err = disk.trouble()
 	}
 	if err != nil {
 		end = body.Ending{Why: "guest: " + err.Error()}
@@ -116,29 +118,77 @@ func (r room) mount() error {
 	return nil
 }
 
-// diskTrouble is what the kernel has said of a disk that failed. Programs hear
-// little of that: what they wrote is in memory by then, and gets lost later.
-func diskTrouble(device string) (string, error) {
-	unix.Sync()
-	f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	b := make([]byte, 8<<10) // one message each time
+// kernel reads what the kernel says from its first message on. It keeps only
+// so many, so someone has to read them while a job runs. Programs hear little
+// of a disk that fails: what they wrote is in memory by then, and gets lost
+// later.
+type kernel struct {
+	device string
+	mu     sync.Mutex
+	f      *os.File
+	next   uint64 // the number of the message to come
+	why    string // what it said of the disk
+	err    error  // why that isn't known
+}
+
+// follow reads on until over is closed.
+func (k *kernel) follow(over chan struct{}) {
 	for {
-		n, err := unix.Read(int(f.Fd()), b)
-		switch _, m, _ := strings.Cut(string(b[:max(n, 0)]), ";"); {
-		case err == unix.EAGAIN:
-			return "", nil
-		case err == unix.EPIPE || err == unix.EINTR: // older ones were dropped
-		case err != nil:
-			return "", err
-		case strings.Contains(m, "error") && (strings.Contains(m, "dev "+device) || strings.Contains(m, "device "+device)):
-			m, _, _ = strings.Cut(m, "\n")
-			return m, nil
+		_, _ = k.read()
+		select {
+		case <-over:
+			return
+		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// diskTrouble is what the kernel has said of a disk that failed.
+func diskTrouble(device string) (string, error) { return (&kernel{device: device}).trouble() }
+
+func (k *kernel) trouble() (string, error) {
+	unix.Sync()
+	return k.read()
+}
+
+func (k *kernel) read() (string, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.f == nil {
+		f, err := os.OpenFile("/dev/kmsg", os.O_RDONLY|unix.O_NONBLOCK, 0)
+		if err != nil {
+			return "", err
+		}
+		k.f = f
+	}
+	for b := make([]byte, 8<<10); k.why == ""; { // one message each time
+		n, err := unix.Read(int(k.f.Fd()), b)
+		if err == unix.EAGAIN {
+			break
+		}
+		if err == unix.EPIPE || err == unix.EINTR { // the numbers show whether any were dropped
+			continue
+		}
+		if err != nil {
+			k.err = err
+			break
+		}
+		head, m, _ := strings.Cut(string(b[:n]), ";")
+		if f := strings.Split(head, ","); len(f) > 1 {
+			at, err := strconv.ParseUint(f[1], 10, 64)
+			if err != nil || at != k.next {
+				k.err = errors.New("the kernel said more than could be read, so nobody knows whether the disk failed")
+			}
+			k.next = at + 1
+		}
+		if strings.Contains(m, "error") && (strings.Contains(m, "dev "+k.device) || strings.Contains(m, "device "+k.device)) {
+			k.why, _, _ = strings.Cut(m, "\n")
+		}
+	}
+	if k.why != "" {
+		return k.why, nil
+	}
+	return "", k.err
 }
 
 // run is one job from its first look to what it left. Its result counts only
@@ -241,7 +291,7 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 		return end, fmt.Errorf("its last save: %w", err)
 	}
 	if end.Why == "" {
-		err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], r.shared+"/0", q.Bring)
+		err := bring(dir+"/m"+q.Own[0], dir+"/u"+q.Own[0], r.shared+"/0", q.Bring, q.Child.UID)
 		if errors.Is(err, errNames) {
 			return body.Ending{Why: err.Error(), Closed: true}, nil
 		}

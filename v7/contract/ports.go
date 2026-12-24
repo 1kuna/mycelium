@@ -624,6 +624,10 @@ type Exit struct {
 // blame and its attempt files are kept (spec §4.4 step 6).
 const CauseExitUnknown = "exit_unknown"
 
+// CauseOutputUnreadable is the host-class cause of an attempt whose outputs
+// the machine could not read.
+const CauseOutputUnreadable = "output_unreadable"
+
 // CauseGPUServerLost is the host-class cause of an attempt whose GPU server
 // ended first. Its GPU work fails or never returns.
 const CauseGPUServerLost = "gpu_server_lost"
