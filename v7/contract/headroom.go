@@ -296,7 +296,18 @@ type RAMRetry struct {
 	// kept to its size: the opening it had was too small, so the next has to
 	// be larger by what the machine keeps free.
 	Needs uint64 `json:"needs,omitempty"`
+
+	// Held is what the job itself held, if it ran before it failed for memory
+	// and was not killed for its size.
+	Held uint64 `json:"held,omitempty"`
 }
+
+// ownRAMRetry is the wait while a machine has only what the job itself gave
+// back: that is no more room than it had, and without a wait it would start
+// and fail every second. Others may have given back room that no reading
+// showed, so the wait is short: a try every 15 s costs little, and nobody
+// misses 15 s.
+const ownRAMRetry = 15 * time.Second
 
 // RanOut is the retry after a run stopped at the reserve, or false when the
 // reading does not say what room it had.
@@ -331,5 +342,8 @@ func (r RAMRetry) Waiting(sample Sample) bool {
 		return true
 	}
 	current := sample.RAMRetry("")
-	return current.Blocked || current.Usable == 0 || !r.Blocked && current.Usable <= r.Usable
+	if current.Blocked || current.Usable == 0 || !r.Blocked && current.Usable <= r.Usable {
+		return true
+	}
+	return r.Held > 0 && current.Usable <= AddBytes(r.Usable, r.Held) && sample.At.Before(r.At.Add(ownRAMRetry))
 }
