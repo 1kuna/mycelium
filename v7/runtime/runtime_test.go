@@ -803,7 +803,7 @@ func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
 		if err := json.Unmarshal([]byte(tc.record), &record); err != nil {
 			t.Fatal(err)
 		}
-		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code {
+		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code || c.Class == "job" && c.Reason != record.Cause {
 			t.Errorf("record %s gave %+v", tc.record, c)
 		}
 	}
@@ -1278,7 +1278,7 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 			zero := 0
 			s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", tc.command}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: tc.timeout}}}
 			e := waitExitOf(t, start(t, New(Config{}), s))
-			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || e.Cause.Reason != "" {
+			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || !strings.HasPrefix(e.Cause.Reason, "sidecar bad ") {
 				t.Fatalf("exit %+v cause %+v", e, e.Cause)
 			}
 		})
