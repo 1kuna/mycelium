@@ -27,7 +27,7 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 	buildenv "mycelium/v7/env"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -835,7 +835,7 @@ func TestRunningJobGetsItsNewPriority(t *testing.T) {
 func TestYieldPausesAfterExactRelease(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -871,7 +871,7 @@ func TestYieldPausesAfterExactRelease(t *testing.T) {
 func TestFirstSaveDirectiveKeepsLegacyAllowance(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -1571,7 +1571,8 @@ func TestMachineThatCannotMove(t *testing.T) {
 func TestSetupPermitsRecheckedAtDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
+	e.cfg.Variants = sizedVariants
 	e.reopen()
 	inv := inventory
 	c := contract.Checkin{Machine: "worker", Session: "session", Inventory: &inv, SetupPermits: 3,
@@ -1655,9 +1656,9 @@ func TestRecordedDelivery(t *testing.T) {
 	e.submit(spec("first"))
 	e.submit(spec("second"))
 	var reports []contract.Checkin
-	for _, free := range []float64{0, 1, 2} {
+	for _, free := range []uint64{0, 1, 2} {
 		reports = append(reports, contract.Checkin{Machine: "mac", Session: "s", Inventory: &inv, Sample: contract.Sample{
-			At: e.clock.Now(), FreeCPUs: free, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}},
+			At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free << 30}},
 		}})
 	}
 	check := func(c contract.Checkin) []string {
@@ -1697,7 +1698,7 @@ func TestRecordedDelivery(t *testing.T) {
 		check(reports[2])
 		e.tick()
 		var want []string
-		for _, st := range plan.New().Plan(s).Starts {
+		for _, st := range pour.New().Plan(s).Starts {
 			want = append(want, st.Job)
 		}
 		if got := check(reports[i]); len(want) != i || !slices.Equal(got, want) {
@@ -1711,7 +1712,7 @@ func TestRecordedDelivery(t *testing.T) {
 // the recorded plan, independently of the order workers return.
 func TestGrantTransitions(t *testing.T) {
 	t.Parallel()
-	for _, change := range []string{"none", "off-first", "off-second", "cpu-first", "cpu-second", "ram-first", "ineligible-first"} {
+	for _, change := range []string{"none", "off-first", "off-second", "cpu-first", "ram-first", "ineligible-first"} {
 		for _, limit := range []int{1, 2} {
 			for _, first := range []int{0, 1} {
 				for _, restart := range []bool{false, true} {
@@ -1725,7 +1726,7 @@ func TestGrantTransitions(t *testing.T) {
 
 func checkGrantTransition(t *testing.T, change string, limit, first int, restart bool) {
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		vs, err := cpuVariants(s, ext)
 		vs[0].CPUCores = inventory.LogicalCPUs
@@ -1744,7 +1745,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 		recorded = e.q.snapshot()
 		e.q.mu.Unlock()
 	}()
-	grants := plan.New().Plan(recorded).Starts
+	grants := pour.New().Plan(recorded).Starts
 	if len(grants) != 2 || grants[0].Machine == grants[1].Machine {
 		t.Fatalf("expected two grants: %+v", grants)
 	}
@@ -1779,8 +1780,8 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 			sample := contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}
 			short := false
 			switch {
-			case change == "cpu-first" && i == 0, change == "cpu-second" && i == 1:
-				sample.FreeCPUs, short = 7, true
+			case change == "cpu-first" && i == 0:
+				sample.FreeCPUs = 7 // busier processors only slow the start down
 			case change == "ram-first" && i == 0:
 				sample.Pools[0].FreeBytes, short = 0, true
 			case change == "ineligible-first" && i == 0:
@@ -1813,11 +1814,8 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 				page, err := e.q.Ledger(e.ctx, st.Job, 0, -1, 10)
 				must(t, err)
 				last := page.Entries[len(page.Entries)-1]
-				want := "cores: needs"
-				switch change {
-				case "ram-first":
-					want = "RAM is short"
-				case "ineligible-first":
+				want := "RAM is short"
+				if change == "ineligible-first" {
 					want = "can't run linux/amd64/cpu"
 				}
 				if last.Attempt != 1 || !strings.Contains(last.Reason, want) {
@@ -1843,7 +1841,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) contract.CheckinReply) {
 	t.Helper()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, CPUCores: 1, Cards: 1, Exclusive: true, FirstRunDevice: 4 << 30, FirstRunHost: 1 << 30}}, nil
 	}
@@ -1955,7 +1953,7 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 func TestUnsupportedPackagesAreTriedOncePerMachine(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	offer := func(machine string) *contract.Directive {
 		t.Helper()
@@ -2189,7 +2187,7 @@ func TestWaitRecordAcrossSurfaces(t *testing.T) {
 func TestGiveUpUpstreamAndMixedPieceHolds(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	deliver := waitReceiver(t, e)
 	producer := spec("produce")
@@ -2314,9 +2312,9 @@ func TestFanOutHealthMatchesStatusAndWaitWhileOnePieceRuns(t *testing.T) {
 
 func darwinEnv(t *testing.T) *env {
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
-		variants, err := cpuVariants(s, ext)
+		variants, err := sizedVariants(s, ext)
 		variants[0].Target.OS, variants[0].Target.Arch = "darwin", "arm64"
 		return variants, err
 	}
@@ -2374,7 +2372,7 @@ func TestDarwinJobAccountReleasedBeforeResultUploadCompletes(t *testing.T) {
 func TestEnvironmentBuildHostFailureRoutesElsewhere(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	s := spec("x")
 	s.Class = "production"
@@ -2437,7 +2435,7 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 	} {
 		t.Run(cause.Operation+"/"+cause.Code, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.reopen()
 			s := spec("x")
 			s.Class = "production"
@@ -2490,7 +2488,7 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	s := spec("x")
 	s.Class, s.StartWindow = "production", "30s"
@@ -2515,7 +2513,7 @@ func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 func TestDeviceMinimumSurvivesQueueUpgrade(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	// The old compiler offered the CPU at index zero despite the minimum.
 	e.checkin("worker", "session")
@@ -2542,7 +2540,7 @@ func TestNPMGrantReplaysOnlyItsSavedVariantAfterUpgrade(t *testing.T) {
 	for _, osName := range []string{"linux", "darwin"} {
 		t.Run(osName, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
 				var vs []contract.Variant
 				for _, target := range s.Targets {
@@ -2627,7 +2625,7 @@ func TestPreparationDoesNotReplayOfferAgainstRAMRefusal(t *testing.T) {
 func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
 			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
@@ -2676,9 +2674,6 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	quiet := spec("quiet")
-	quiet.Class, quiet.Logs = "production", "none"
-	disabled := e.submit(quiet)
 	e.tick()
 	for _, host := range hosts {
 		check(host)
@@ -2723,6 +2718,10 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 	if r := check(first); r.PrepareID != request {
 		t.Fatalf("resending the request changed its receipt: %+v", r)
 	}
+	e.clock.Advance(time.Second) // so that the first job keeps its place
+	quiet := spec("quiet")       // can only wait for the same build
+	quiet.Class, quiet.Logs, quiet.AllowedMachines = "production", "none", []string{first}
+	disabled := e.submit(quiet)
 	// The receipt survives a queue restart. A standalone queue keeps no plan,
 	// so the result counts against the jobs that the next plan finds waiting on the build.
 	e.reopen()
@@ -2794,7 +2793,7 @@ func TestBackgroundBuildFailureHistorySurvivesQueueRestart(t *testing.T) {
 func TestEnvironmentCacheMissRetriesAfterPublication(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
 			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
@@ -2846,7 +2845,7 @@ func TestEnvironmentCacheMissRetriesAfterPublication(t *testing.T) {
 func TestPreviousWorkerCanStillPrewarmUnchangedRecipe(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
 			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
@@ -2911,7 +2910,7 @@ func TestBackgroundUnsupportedPackagesFailTheJob(t *testing.T) {
 func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, output string) {
 	t.Helper()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
 			Target:   contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"},
@@ -3049,7 +3048,7 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 				target := contract.ExecutionTarget{OS: "darwin", Arch: "arm64"}
 				r := &contract.EnvironmentRecipe{Key: "ordinary", ImageKey: "isolated", StagingEstimate: tc.estimate}
@@ -3774,7 +3773,7 @@ func TestAttemptDiskManifestCopies(t *testing.T) {
 func TestHostProfilePreparation(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{
 			Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1,
@@ -3857,7 +3856,7 @@ func TestHostProfilePreparation(t *testing.T) {
 	if got := e.job(job.ID); got.Losses != 0 || got.InfrastructureRetries != 0 || got.State != contract.StateQueued {
 		t.Fatalf("reservation growth charged %d losses and %d retries, state %s", got.Losses, got.InfrastructureRetries, got.State)
 	}
-	if r := check(); find(r, contract.ActStart) != nil || r.DiskNeed["root"] != 6<<30 {
+	if r := check(); find(r, contract.ActStart) != nil || r.ProductionDisk["root"] != 6<<30 {
 		t.Fatalf("expected a wait for the larger reservation: %+v", r)
 	}
 	req.Sample.Disk[0].RoomBytes = 6 << 30
@@ -3939,7 +3938,7 @@ func TestHostProfilePreparation(t *testing.T) {
 func TestHostProfileAdmission(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.cfg.Variants = func(s contract.Spec, ext *contract.Extension) ([]contract.Variant, error) {
 		v, err := cpuVariants(s, ext)
 		v[0].FirstRunHost = 2 << 30
@@ -3982,7 +3981,7 @@ func TestHostProfileAdmission(t *testing.T) {
 func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	e.checkin("m1", "s1")
 	// Keep the background planner from consuming the job between snapshots.
@@ -4710,7 +4709,7 @@ func TestFanOutStatusExplainsIndividuallyHeldPieces(t *testing.T) {
 func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, plan.New()
+	e.cfg.Variants, e.cfg.Planner = buildenv.Variants, pour.New()
 	e.reopen()
 	s := spec("python")
 	s.Environment = contract.Environment{Backend: "uv", Python: "3.12", LockFile: "pylock.toml", Files: map[string][]byte{
@@ -4720,7 +4719,7 @@ func TestSubmitWheelLockRequiresCapableWorkerOnRoute(t *testing.T) {
 	e.checkin("m1", "s1")
 	e.tick()
 	if job := e.job(early.ID); job.Hold == nil || job.Hold.Kind != contract.ReasonCantRunAnywhere ||
-		!strings.Contains(job.Hold.Detail, "verified wheel image support") {
+		!strings.Contains(job.Hold.Detail, "no verified wheel images") {
 		t.Fatalf("job without wheel image support: %+v", job.Hold)
 	}
 	inv := inventory
@@ -4798,7 +4797,7 @@ func TestJobStatusReportsEnvironmentViewBeforeAndAfterCompletion(t *testing.T) {
 func TestVolumeAdmissionSessionReplacement(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	inv := inventory
 	s := spec("volume")
@@ -4840,7 +4839,7 @@ func TestVolumeAdmissionSessionReplacement(t *testing.T) {
 func TestVolumeAdmissionReclaim(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	inv := inventory
 	s := spec("volume")

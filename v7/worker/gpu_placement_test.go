@@ -16,7 +16,7 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 func TestGPUPlacementThroughCheckins(t *testing.T) {
@@ -28,7 +28,7 @@ func TestGPUPlacementThroughCheckins(t *testing.T) {
 	}{
 		{"declared", contract.MemoryDeclared, 10, 4},
 		{"measured", contract.MemoryLearned, 10, 4},
-		{"unknown cold", contract.MemoryCapacity, 24, 2},
+		{"unknown cold", contract.MemoryGuess, 24, 2},
 	} {
 		t.Run(memory.name, func(t *testing.T) {
 			const gib = 1 << 30
@@ -53,7 +53,7 @@ func TestGPUPlacementThroughCheckins(t *testing.T) {
 			blobs, err := files.OpenStore(t.TempDir(), 0)
 			must(err)
 			queueConfig := core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Learn: learn.Build, Blobs: blobs,
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Learn: learn.Build, Blobs: blobs,
 				Variants: env.Variants, Register: env.Register,
 			}
 			cfg := h.config()

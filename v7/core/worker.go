@@ -230,7 +230,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			q.mu.state.Unlock()
 			return contract.CheckinReply{}, err
 		}
-		if reply, ok := q.heartbeat(q.diskReport(c)); ok {
+		if reply, ok := q.heartbeat(q.report(c)); ok {
 			q.mu.state.Unlock()
 			return reply, nil
 		}
@@ -247,7 +247,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
-	c = q.diskReport(c)
+	c = q.report(c)
 	changed, err := q.reconcileCheckin(q.tx, c, now, &reply)
 	if err != nil {
 		return contract.CheckinReply{}, err
@@ -288,6 +288,17 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	}
 	q.publishCheckin(c, now, false, &reply)
 	return reply, true
+}
+
+// report is c with what the queue adds to its readings. It does so before
+// anything looks at them, so that the check of a grant counts running work
+// just as the plan that made the grant did.
+func (q *Queue) report(c contract.Checkin) contract.Checkin {
+	c = q.diskReport(c)
+	if m := q.machines[c.Machine]; m != nil {
+		c.Sample = withGrowth(m.sample, c.Sample)
+	}
+	return c
 }
 
 // The worker timestamps the free-space reading independently of memory.
@@ -564,7 +575,6 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// cadence even when this report itself writes no custody changes.
 	opened := m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := len(c.Attempts) < m.reported
-	c.Sample = withGrowth(m.sample, c.Sample)
 	m.noteWritten(c)
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
@@ -1746,6 +1756,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		a.RunBeforeReport = elapsed
 	}
 	j := w.job(a.Ref.Job)
+	j.CutOff = false
 	late := j.Starts == 0 && j.StartBy != nil && at.After(*q.startBy(j, w.now))
 	if j.Attempt == a.Ref.Attempt {
 		j.Opening = nil

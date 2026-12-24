@@ -13,7 +13,7 @@ import (
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // rig is one queue under test. Tests drive it through the calls workers and
@@ -34,7 +34,7 @@ func newRig(t *testing.T, e *env) *rig {
 	t.Helper()
 	e.cfg.Learn = learn.Build
 	if e.cfg.Planner == e.planner { // the stand-in only suits tests of one queue
-		e.cfg.Planner = plan.New()
+		e.cfg.Planner = pour.New()
 	}
 	r := &rig{env: e}
 	r.restart(t)

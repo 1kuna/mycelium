@@ -490,6 +490,8 @@ and after each worker update. It keeps:
 - the private networks exempt from the Local Network prompt;
 - macOS from installing updates by itself during a job;
 - Spotlight indexing off;
+- every sound output and the startup chime silent. Programs can still play, and
+  the worker silences an output as soon as something turns it up;
 - the job accounts, the worker service and the helper's own release.
 
 It also checks that the worker's NAS share is mounted; the
@@ -507,7 +509,8 @@ Mac can use it, and its disk isn't encrypted.
 
 The command refuses laptops, personal machines and shared or services hosts,
 and the record it writes works only on that Mac's hardware. To go back, run
-`myce host off --wait` for the Mac, then `myce dedicate --undo` on it.
+`myce host off --wait` for the Mac, then `myce dedicate --undo` on it. That
+also restores the sound settings from before.
 
 ### Enable plain macOS jobs
 
@@ -756,6 +759,11 @@ Linux machines take such jobs over, but make no copies themselves yet.
   with the next one for five seconds, longer on a connection that is often late,
   the queue gives the jobs that were copied within the last 75 seconds to other
   machines. Other jobs wait those 75 seconds as before.
+- A job that lost its machine goes before others of its class and doesn't wait
+  for a free core: it shares those that work of its own rank or lower uses.
+  All jobs that come to a machine this way get at most its number of cores
+  together, and none that work which outranks them uses. The rest go to other
+  machines or wait, as all do for memory.
 - Such a guess may be wrong. If the machine is still there, some work was done
   twice. Only the machine that has the job now can deliver its result, saves and
   output.
@@ -1416,23 +1424,23 @@ roots; derive downtime and recovery expectations from that rehearsal.
 
 ### Compare or switch the planner
 
-Two planners can decide what runs where. The default is unchanged. The new one,
-`pour`, prices every job on every machine and is off unless the queue host's
-`config.json` names it:
+`pour` decides what runs where: it prices every job on every machine. The old
+planner, `plan`, stays as the way back until `pour` has had a clean week. Two
+settings in the queue host's `config.json` name a planner:
 
-- `"shadow": "pour"` lets it decide beside the default without acting. Where it
+- `"planner": "plan"` puts the old one in charge. Remove the line, or name
+  `pour`, to go back; running work and history are the same for both.
+- `"shadow": "plan"` lets the other one decide beside it without acting. Where it
   would have started or stopped something else, it adds a line to `shadow.jsonl`
   beside the queue database. The file keeps at most two 64 MB parts.
   It decides after the queue has moved on, and skips a pass while it still
   works on the last one.
-- `"planner": "pour"` puts it in charge. Remove the line to go back; running
-  work and history are the same for both.
 
 `"rebuild_for"` names the GPU platforms that jobs written for another maker may
 run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
 `["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
 written. What already runs in a rebuilt form finishes, and proofs are kept. Only
-`pour` uses rebuilt forms: under the default planner jobs have none, proven or
+`pour` uses rebuilt forms: under `plan` jobs have none, proven or
 not, whatever `rebuild_for` says.
 
 A release from before rebuilt forms counts a rebuilt program's crash against

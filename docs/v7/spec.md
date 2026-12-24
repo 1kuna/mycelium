@@ -1448,7 +1448,7 @@ verification refuses a bad signature.
 
 ### P9. Wiring (integration owner)
 
-`v7/cmd/main.go` wires `myce queue` through store → core (with `plan.New()`,
+`v7/cmd/main.go` wires `myce queue` through store → core (with `pour.New()`,
 `learn.Build`, `env.Variants`, `files.OpenStore`) → api (with `env.Resolve`,
 `env.Portability`, the install handlers) → the HTTP server. The
 queue role alone owns planning, `Queue.Tick`, startup mutations, retention

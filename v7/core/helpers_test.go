@@ -100,6 +100,14 @@ func cpuVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, er
 	return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, Tools: s.Needs.Tools}}, nil
 }
 
+// sizedVariants says what each command takes, for tests that start several at
+// once: work of unknown size starts a little at a time.
+func sizedVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	vs, err := cpuVariants(s, e)
+	vs[0].FirstRunHost = 1 << 30
+	return vs, err
+}
+
 // fakeBlobs knows a set of digests and the ones retention removed; Stat
 // blocks while block is set.
 type fakeBlobs struct {

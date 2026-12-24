@@ -103,6 +103,7 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
   - Mycelium changes its settings, updates and restarts it without asking.
   - Every program on it may use the local network without asking.
   - Spotlight stops indexing its disks, so searches there find nothing.
+  - It makes no sound, whatever plays on it.
 Use it only on a Mac nobody works on. Undo later with: myce dedicate --undo
 
 %s

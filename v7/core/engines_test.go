@@ -320,8 +320,9 @@ func TestProducerLocality(t *testing.T) {
 }
 
 // A worker that contains processes in a cgroup is charged a job's own RAM
-// limit instead of everything it could use, so more jobs fit. Losing the
-// containment takes that promise back before anything starts.
+// limit. Elsewhere nothing holds the job to it, so it is charged a guess: the
+// memory that comes with its cores. Losing the containment takes the promise
+// back before anything starts.
 func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
@@ -333,8 +334,8 @@ func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 	}{
 		{name: "contained", capped: true, starts: 2, charge: 6 * gib, limit: 6 * gib},
 		{name: "containment withdrawn", capped: true, revoke: true, starts: 2, charge: 6 * gib, limit: 6 * gib},
-		{name: "uncontained", starts: 1, charge: 16 * gib, limit: 6 * gib},
-		{name: "uncapped", capped: true, starts: 1, charge: 16 * gib},
+		{name: "uncontained", starts: 3, charge: 4 * gib, limit: 6 * gib},
+		{name: "uncapped", capped: true, starts: 3, charge: 4 * gib},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := liveRig(t)
@@ -365,7 +366,7 @@ func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 			if len(p.Starts) != tc.starts {
 				t.Fatalf("got %d starts, want %d: %+v; reasons: %+v", len(p.Starts), tc.starts, p.Starts, p.Reasons)
 			}
-			source := contract.MemoryCapacity
+			source := contract.MemoryGuess
 			if tc.charge == 6*gib {
 				source = contract.MemoryHardLimit
 			}
@@ -375,7 +376,7 @@ func TestColdRAMAdmissionWithKernelLimit(t *testing.T) {
 				}
 			}
 			if tc.starts == 2 && !slices.ContainsFunc(slices.Collect(maps.Values(p.Reasons)), func(r contract.Reason) bool {
-				return r.Code == contract.ReasonWaitingForRoom && strings.Contains(r.Detail, "4.0 GiB allocatable RAM")
+				return r.Code == contract.ReasonWaitingForRoom && strings.Contains(r.Detail, "running attempts leave 4.0 GiB")
 			}) {
 				t.Fatalf("third job did not wait for the remaining 4 GiB: %+v", p.Reasons)
 			}

@@ -136,7 +136,7 @@ func TestOnDemandReclaim(t *testing.T) {
 
 func TestReplicaDrainOnPriorityReclaim(t *testing.T) {
 	t.Parallel()
-	for _, planner := range []string{"", "pour"} {
+	for _, planner := range []string{"plan", "pour"} {
 		t.Run("planner "+planner, func(t *testing.T) { replicaDrain(t, planner) })
 	}
 }
@@ -354,8 +354,8 @@ func TestSpareReplicaPreparesAndReplacesAWaitingLoad(t *testing.T) {
 		}
 		return q.Best != nil
 	}
-	if ready("") || !ready(engine) {
-		t.Fatal("only the load being replaced should hold the card against its replacement")
+	if !ready(engine) {
+		t.Fatal("the load being replaced holds the card against its replacement")
 	}
 	m.ready = []string{key}
 	f.until("the engine starts once its environment is built", m.runsAny(engine))

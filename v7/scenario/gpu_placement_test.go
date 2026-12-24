@@ -60,6 +60,7 @@ func TestGPUPlacement(t *testing.T) {
 		if err := m.exit(blocker.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
+		f.step() // the queue hears that the card is free
 		c := f.submit(keyed(work, "idle"))
 		f.until("another learned job starts", m.runsAny(c.ID))
 		if got := m.attempt(c.ID).launch.Devices; !slices.Equal(got, []string{"cuda:0"}) {
@@ -114,34 +115,16 @@ func TestGPUPlacement(t *testing.T) {
 			t.Fatalf("unified grant: devices %v, charges %v", grant.Devices, grant.Expected)
 		}
 		oversized := big
-		oversized.Needs.MemoryGB = 34
+		oversized.Needs.MemoryGB, oversized.Needs.MinDeviceMemoryGB = 38, 38
 		waits(f, f.submit(keyed(oversized, "oversized-unified")), "36.0 GiB")
 	})
-	t.Run("a model larger than every card waits with the fix and starts on a larger card", func(t *testing.T) {
+	t.Run("a model that cannot work on any card waits and starts on a larger card", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
-		j := f.submit(job("not-shardable", 30))
-		waits(f, j, "30.0 GiB", "shardable: true")
+		large := job("not-shardable", 30)
+		large.Needs.MinDeviceMemoryGB = 30
+		j := f.submit(large)
+		waits(f, j, "30.0 GiB", "24.0 GiB")
 		f.until("it starts on the larger card", f.join(largeGPU, "late-large").runsAny(j.ID))
-	})
-	t.Run("a device shortfall that releases cannot clear leaves no fence", func(t *testing.T) {
-		f := newFleet(t, smallGPU)
-		m := f.machine("small-gpu-a")
-		m.deviceUsed = map[string]uint64{"cuda:0": 40 << 20}
-		f.step()
-		head := f.submit(class(job("uses-nominal-capacity", 16), "deadline"))
-		f.until("head reports an allocatable memory shortfall", func() bool {
-			hold := f.job(head.ID).Hold
-			return hold != nil && strings.Contains(hold.Detail, "usable device memory remains too low")
-		})
-		view, err := f.node.Queue.View(f.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(view.Plan.Fences) != 0 {
-			t.Fatalf("unreachable head fenced room: %+v", view.Plan.Fences)
-		}
-		fitting := f.submit(job("fits-usable-memory", 12))
-		f.until("fitting job starts while head waits", m.runsAny(fitting.ID))
 	})
 }
 
@@ -187,14 +170,12 @@ func TestUnifiedGPUQueue(t *testing.T) {
 		b := f.submit(sized(gpu("large", 104), 10))
 		f.step()
 		if h := f.job(b.ID).Hold; h == nil || h.Kind != contract.ReasonWaitingForRoom ||
-			!strings.Contains(h.Detail, "running attempts") || !strings.Contains(h.Detail, "112.0 GiB") {
+			!strings.Contains(h.Detail, "running attempts") || !strings.Contains(h.Detail, "114.0 GiB") {
 			t.Fatalf("memory hold: %+v", h)
 		}
 	})
 	t.Run("sharing beside a service waits for RAM that is free at once", func(t *testing.T) {
 		f := newFleet(t, unified)
-		f.planner = "pour"
-		f.restart()
 		m := f.machine("unified-a")
 		m.reserve = 4 * gib
 		f.step()

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -780,7 +780,7 @@ func (q *Queue) checkLoadable(s contract.Spec, variants []contract.Variant) erro
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)
 		for i := range variants {
-			_, why := plan.StaticFit(&j, &variants[i], &mv)
+			_, why := pour.StaticFit(&j, &variants[i], &mv)
 			if why == "" {
 				return nil
 			}

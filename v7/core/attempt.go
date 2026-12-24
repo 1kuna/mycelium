@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -477,7 +477,7 @@ func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
 			rec = updated
 		}
 		for _, v := range q.variants[j.ID] {
-			if _, why := plan.StaticFit(&jv, &v, &mv); why != "" {
+			if _, why := pour.StaticFit(&jv, &v, &mv); why != "" {
 				continue
 			}
 			f := j.LaunchFailures[id][contract.VariantKeyOn(v, rec.Inventory.KindFor(v.Target))]
@@ -1220,7 +1220,7 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)
 		for i := range variants {
-			if ceil, why := plan.StaticFit(&jv, &variants[i], &mv); why == "" {
+			if ceil, why := pour.StaticFit(&jv, &variants[i], &mv); why == "" {
 				matched = true
 				bestCeil = max(bestCeil, ceil)
 				if ceil > from {

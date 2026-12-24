@@ -204,12 +204,10 @@ func (f FormResult) Then(next FormResult, at time.Time) FormResult {
 
 // FormBlocker says why a planner may not put a job on form v there, given what
 // is known about it; "" means it may.
-func (v Variant) FormBlocker(i Inventory, e Estimate) string {
+func (v Variant) FormBlocker(e Estimate) string {
 	switch {
 	case v.Form == nil:
 		return ""
-	case !i.CanRunForm(v):
-		return "the worker cannot run this form"
 	case e.Refused != "":
 		return e.Refused
 	case v.Form.Check && e.FormLeft <= 0:
