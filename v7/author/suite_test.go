@@ -257,7 +257,7 @@ func TestNameFiles(t *testing.T) {
 		{command: []string{"cat", ".env.local"}, want: "looks like a credential"},
 		{bare: []string{".env.local"}, command: []string{"true"}, want: "looks like a credential"},
 		{bare: []string{other + "/lib.py"}, command: []string{"true"}, want: "--input NAME="},
-		{bare: []string{other + "/home"}, command: []string{"true"}, want: "/home/api_token.txt, "},
+		{bare: []string{other + "/home"}, command: []string{"true"}, want: "add --input home/.ssh/config="},
 		{command: []string{"cat", other + "/home/prod.env"}, want: "--input prod.env="},
 		{production: true, command: []string{"python", "local-only/try.py"}, want: "committed source"},
 		{production: true, command: []string{"cat", other + "/scene.json"}, want: "committed source"},

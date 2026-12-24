@@ -155,6 +155,7 @@ func (n *named) give(dest, local string) error {
 	}
 	var count, bytes int64
 	var secrets, links []string
+	var firstSecret string
 	var walk func(dir, to string, above []string) error
 	walk = func(dir, to string, above []string) error {
 		real, err := filepath.EvalSymlinks(dir)
@@ -200,7 +201,9 @@ func (n *named) give(dest, local string) error {
 			}
 			var secret *secretError
 			if err := n.add(name, file, false); errors.As(err, &secret) {
-				secrets = append(secrets, n.show(file))
+				if secrets = append(secrets, n.show(file)); len(secrets) == 1 {
+					firstSecret = name
+				}
 				continue
 			} else if err != nil {
 				return err
@@ -214,7 +217,7 @@ func (n *named) give(dest, local string) error {
 		return err
 	}
 	if len(secrets) > 0 {
-		return &secretError{secrets}
+		return &secretError{secrets, firstSecret}
 	}
 	if count == 0 && !(in && n.folders[name]) {
 		return fmt.Errorf("--input %s: the folder has no files", local)
@@ -223,7 +226,7 @@ func (n *named) give(dest, local string) error {
 		n.sent = append(n.sent, fmt.Sprintf("%s (%d files, %s)", n.show(abs), count, size(bytes)))
 	}
 	if len(links) > 0 {
-		n.notes = append(n.notes, fmt.Sprintf("%s has %d links to files elsewhere, and what they lead to is sent: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
+		n.notes = append(n.notes, fmt.Sprintf("%s holds links to files elsewhere (%d), and what they lead to is sent: %s", n.show(abs), len(links), strings.Join(links[:min(5, len(links))], ", ")))
 	}
 	return nil
 }
@@ -241,16 +244,18 @@ func size(bytes int64) string {
 // Names that usually hold a secret. A caller who means to send one can say so.
 var likelySecret = regexp.MustCompile(`(?i)(^|/)(\.(ssh|aws|gnupg|kube|docker)/.+|application_default_credentials\.json|client_secrets?[^/]*\.json|credentials(\.[a-z]+)?|secrets?(\.(ya?ml|json|toml|txt|ini))?|([^/]*[._-])?token(\.(txt|json))?|\.pgpass|[^/]+\.env)$`)
 
-type secretError struct{ names []string }
+type secretError struct {
+	names []string
+	dest  string // the first one's name in the job
+}
 
 func (e *secretError) Error() string {
 	more := ""
 	if len(e.names) > 5 {
 		more = fmt.Sprintf(" and %d more", len(e.names)-5)
 	}
-	name := e.names[0]
-	return fmt.Sprintf("nothing was sent: %s%s looks like a credential, and those stay on this machine. If a file isn't one, name it: --input %s=%s",
-		strings.Join(e.names[:min(5, len(e.names))], ", "), more, filepath.Base(name), name)
+	return fmt.Sprintf("nothing was sent, because credentials stay on this machine. By name, this may hold one: %s%s. To send a file anyway, add --input %s=%s",
+		strings.Join(e.names[:min(5, len(e.names))], ", "), more, e.dest, e.names[0])
 }
 
 // show is a path as the caller would write it.
@@ -276,7 +281,7 @@ func (n *named) add(dest, abs string, meant bool) error {
 	}
 	for _, name := range []string{dest, abs, real} {
 		if !meant && likelySecret.MatchString(filepath.ToSlash(name)) && !credentialFile(filepath.ToSlash(name)) {
-			return &secretError{[]string{n.show(abs)}}
+			return &secretError{[]string{n.show(abs)}, dest}
 		}
 		if credentialFile(filepath.ToSlash(name)) {
 			return fmt.Errorf("nothing was sent: %s looks like a credential, and those stay on this machine", n.show(abs))
