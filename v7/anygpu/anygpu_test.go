@@ -3,6 +3,8 @@ package anygpu
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -220,6 +222,63 @@ func TestInstallAndReport(t *testing.T) {
 	r, err := ReadReport(dir)
 	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 {
 		t.Errorf("report = %+v, %v", r, err)
+	}
+}
+
+// Right operations pass the check and wrong ones don't, in 16-bit numbers as in
+// 32, on the GPU of the machine this runs on. It needs one, and a Python with
+// PyTorch: ANYGPU_PYTHON=.../bin/python go test -run Operations ./v7/anygpu
+func TestOperations(t *testing.T) {
+	python := os.Getenv("ANYGPU_PYTHON")
+	if python == "" {
+		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
+	}
+	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			env, err := Install(dir, "cuda", Check, "one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := exec.Command(python, "testdata/operations.py")
+			c.Env = append(os.Environ(), "ANYGPU_FAULT="+fault)
+			for k, v := range env {
+				c.Env = append(c.Env, k+"="+v)
+			}
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			var report struct {
+				Checked  int
+				Mismatch []struct{ Op, What, Inputs any }
+			}
+			names, _ := filepath.Glob(filepath.Join(env["ANYGPU_LOG"], "*.json"))
+			for _, name := range names {
+				b, err := os.ReadFile(name)
+				if err := errors.Join(err, json.Unmarshal(b, &report)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if report.Checked < 100 {
+				t.Fatalf("only %d operations were checked", report.Checked)
+			}
+			if fault == "" {
+				if len(report.Mismatch) != 0 {
+					t.Errorf("right operations were called wrong: %v", report.Mismatch)
+				}
+				return
+			}
+			name, _, _ := strings.Cut(fault, "=")
+			for _, form := range []string{"float32", "torch.float16", "bfloat16"} {
+				caught := slices.ContainsFunc(report.Mismatch, func(m struct{ Op, What, Inputs any }) bool {
+					return strings.Contains(fmt.Sprint(m.Op), name) && strings.Contains(fmt.Sprint(m.Inputs), form)
+				})
+				if !caught {
+					t.Errorf("a wrong %s in %s passed", name, form)
+				}
+			}
+		})
 	}
 }
 

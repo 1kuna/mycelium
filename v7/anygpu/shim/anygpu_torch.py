@@ -12,7 +12,7 @@ ANYGPU_JITTER  (check only) add noise the size of right rounding on this GPU, to
 ANYGPU_LOG     folder for one JSON report per process.
 ANYGPU_FAULT   (test only) "name=0.01": make operations with that in their name 1% wrong on the GPU, to prove the check catches it.
 """
-import atexit, collections, functools, json, math, os, sys, threading, time, types
+import atexit, collections, functools, itertools, json, math, os, sys, threading, time, types
 
 MODE = os.environ.get("ANYGPU", "run")
 CHECK = MODE == "check"
@@ -159,7 +159,7 @@ def install(torch):
         torch._C._set_cudnn_allow_tf32 = torch._C._set_cublas_allow_tf32 = torch._C._set_float32_matmul_precision = ignore
     NO_VALUE = ("empty", "new_empty", "resize", "set_", "record_stream", "_local_scalar_dense", "copy_", "_to_copy", "_pin", "is_pinned", "_unsafe_view",
                 "_has_compatible_shallow", "_amp_update")
-    NOT_UNIQUE = ("svd", "eigh", "linalg_qr", "lstsq", "geqrf", "linalg_solve", "linalg_lu")     # equally right answers differ (signs, order)
+    NOT_UNIQUE = ("svd", "eigh", "linalg_qr", "lstsq", "geqrf", "linalg_lu_factor")     # equally right answers differ (signs, order)
     TIES = ("sort", "topk", "argmax", "argmin", "max.dim", "min.dim", "median", "mode", "unique")
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
     EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8,
@@ -200,13 +200,15 @@ def install(torch):
         """(typical, worst) rounding of a right operation here, in steps: against the size of the whole answer and its largest value."""
         if dtype in level: return level[dtype]
         gen, typical, worst = torch.Generator().manual_seed(0), [], []
-        for f, *shape in KNOWN:
-            x = [torch.randn(a, generator=gen).to(dtype) if type(a) is tuple else a for a in shape]
+        for (f, *shape), far in itertools.product(KNOWN, (0, 10)):  # numbers around zero, and far from it
+            x = [(torch.randn(a, generator=gen) + far).to(dtype) if type(a) is tuple else a for a in shape]
             try: got = faulty(f._qualified_op_name, f(*(a.to(REAL) if is_t(a) else a for a in x))).cpu()
             except Exception: continue
             ref = exact(f, x, {})
             if ref is None: continue
-            off = got.double() - ref[0]
+            fin = got.isfinite() & ref[0].isfinite()
+            off, ref = got.double()[fin] - ref[0][fin], [ref[0][fin]]
+            if not ref[0].any(): continue
             typical.append(rms(off) / rms(ref[0]) / EPS[dtype]); worst.append(off.abs().max().item() / ref[0].abs().max().item() / EPS[dtype])
         def q(xs):
             xs = sorted(xs); low, high = (max(xs[len(xs) * k // 4], .1) for k in (1, 3)) if xs else (1, 1)
@@ -250,7 +252,7 @@ def install(torch):
         """(what differs or '', the relative rounding of a right answer). got is this GPU's answer, wants the CPU's in the same number
         format, ref the exact one, and moved the exact ones for inputs a step away. A right answer may be off by what this GPU
         loses on ordinary operations, by what the CPU loses on this one, or by what such a step does, whichever is most. Where
-        the CPU loses more than usual, because large numbers nearly cancel, this GPU does too, by as much more as on others."""
+        those two are large, because large numbers nearly cancel, this GPU loses as much more there as on other operations."""
         room, want = 0.0, wants[0]
         for i, (a, w) in enumerate(zip(got, want)):
             if i and not (a.numel() and w.numel()): continue        # room to work in, which only one of them needs
@@ -269,8 +271,7 @@ def install(torch):
             fin = fin & torch.isfinite(a) & torch.isfinite(w)
             if not fin.any(): continue
             a, w, r = (x[fin].to(torch.complex128 if kind.is_complex else torch.float64) for x in (a, w, r))
-            off_by = lambda xs, n: [(x[i].detach()[fin].to(r.dtype) - r) * n for x in xs]
-            others = off_by(wants, max(1, typical)) + off_by(moved, 1)
+            others = [(x[i].detach()[fin].to(r.dtype) - r) * max(1, typical) for x in wants + moved]
             most = lambda x: x.abs().max().nan_to_num(0, 0).item()
             size, big, off = rms(r.abs()), most(r), a - r
             fair = max([typical * eps * size, tiny] + [rms(x.abs().nan_to_num(0, 0)) for x in others]), max([worst * eps * big, tiny] + [most(x) for x in others])
@@ -354,6 +355,7 @@ def install(torch):
                 note(f"no CPU version to check {name} ({type(e).__name__})"); return out
             got, want = outputs(out, args), outputs(want, cargs)
             if att: got = got[:len(want)]                           # the rest is working room, or the gradient of a mask
+            if name == "aten::_linalg_solve_ex": got = got[:1]      # the rest is how it got there, which differs
             insize = max([torch.nan_to_num(x.detach(), 0, 0, 0).abs().max().item() for x in tree_flatten((cargs, ckw))[0] if is_t(x) and x.is_floating_point() and x.numel()] or [0])
             if name == "aten::topk" and dict(zip([a.name for a in s.arguments], args)).get("sorted", kw.get("sorted", True)) is False:
                 d = dict(zip([a.name for a in s.arguments], args)).get("dim", kw.get("dim", -1))   # any order is right: compare the values as a set
