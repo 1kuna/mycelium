@@ -922,6 +922,11 @@ func TestAStuckCheckStartsOver(t *testing.T) {
 	if d == nil || d.Launch.Trial != contract.TrialCheck || len(f.q.trials) != 1 || f.q.trials[0].Job != d.Ref.Job {
 		t.Fatalf("no new check: %+v, pending %+v", d, f.q.trials)
 	}
+	// A round starts judging in the background. One that runs late would judge
+	// the result below itself.
+	for f.q.judging.Load() {
+		time.Sleep(time.Millisecond)
+	}
 	before := f.q.usage
 	f.succeed(t, f.macs[0])
 	if len(f.q.usage) != len(before) || f.q.usage[f.q.jobs[first].Spec.Project].Seconds != 0 {

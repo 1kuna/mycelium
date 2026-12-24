@@ -77,7 +77,7 @@ func trialLife(t *testing.T, seed int, seen map[string]int, report func(kind, wh
 	version := map[*station]string{}
 	update := func(s *station) *contract.Directive {
 		version[s] = "v" + fmt.Sprint(1+r.IntN(3))
-		note("%s now %s (%d)", s.Machine, version[s], how(made{form(s), version[s]}))
+		note("%s now %s (%d)", s.Machine, version[s], how(made{form: form(s), version: version[s]}))
 		return find(f.replaceWorker(t, s, version[s]), contract.ActStart)
 	}
 	for _, s := range f.macs {
@@ -106,7 +106,7 @@ func trialLife(t *testing.T, seed int, seen map[string]int, report func(kind, wh
 		f.live[s] = d
 		s.report(t, running(d.Ref))
 		if s != f.home {
-			m := made{form(s), version[s]}
+			m := made{form: form(s), version: version[s]}
 			ran[store.AttemptID(d.Ref)] = m
 			note("start %v %s on %s %s", d.Ref, d.Launch.Trial, s.Machine, version[s])
 			seen["rebuilt start "+d.Launch.Trial]++
@@ -136,7 +136,7 @@ func trialLife(t *testing.T, seed int, seen map[string]int, report func(kind, wh
 			if o.Form == nil {
 				continue
 			}
-			m := made{o.Variant, o.Form.Version}
+			m := made{form: o.Variant, version: o.Form.Version}
 			switch {
 			case o.Form.Shown && how(m) > 1:
 				bad("a wrong translation was shown right", "%v quality %d", m, how(m))
@@ -228,7 +228,7 @@ func trialLife(t *testing.T, seed int, seen map[string]int, report func(kind, wh
 			}
 			got := map[made]bool{}
 			for _, x := range j.RebuiltBy {
-				got[made{x.Form, x.Version}] = true
+				got[made{form: x.Form, version: x.Version}] = true
 			}
 			want := behind(j.ID)
 			if !maps.Equal(got, want) {
