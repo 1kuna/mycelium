@@ -228,6 +228,7 @@ type worker struct {
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
 	ramAt             time.Time
+	ramFalls          float64       // bytes of it lost per second, 0 while it isn't falling
 	memoryWait        time.Duration // how long the next reading can wait
 	memoryFailed      bool          // the last read did not produce paired evidence
 	memoryGeneration  uint64        // custody paired with the published memory sample
@@ -264,6 +265,7 @@ type worker struct {
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
+	buildLeft    *preparation // the last build to run short of RAM, until a reading shows what it left
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -657,10 +659,13 @@ func (w *worker) sampleHost(ctx context.Context) {
 }
 
 // nextMemory is how long the next memory reading can wait, and whether one is
-// due at all, which is while any attempt still has a live tree.
+// due at all, which is while any attempt still has a live tree or a build runs.
 func (w *worker) nextMemory() (time.Duration, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(w.preparations) > 0 {
+		return w.memoryWait, true
+	}
 	for _, a := range w.attempts {
 		if a.live() {
 			return w.memoryWait, true
@@ -679,7 +684,9 @@ func (w *worker) watchFreeRAM(s contract.Sample) {
 		return
 	}
 	free, took := s.Pools[i].FreeBytes, s.At.Sub(w.ramAt)
+	w.ramFalls = 0
 	if free < w.ramFree && took > 0 {
+		w.ramFalls = float64(w.ramFree-free) / took.Seconds()
 		w.memoryWait = min(contract.MemoryPeriod, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
 	}
 	w.ramFree, w.ramAt = free, s.At
@@ -1610,6 +1617,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		w.applyLocked(s)
 	}
+	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
 	var err error
 	if full {
@@ -1634,7 +1642,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	if !full {
 		return
 	}
-	s.BuildCPUs = min(w.buildCPUs(s.At), max(0, float64(inv.LogicalCPUs)-s.FreeCPUs))
+	s.BuildCPUs = min(buildCPUs, max(0, float64(inv.LogicalCPUs)-s.FreeCPUs))
 	s.FreeCPUs += s.BuildCPUs
 	var ready, cached []string
 	var builds map[string]contract.EnvironmentPreparation
@@ -2034,7 +2042,7 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"

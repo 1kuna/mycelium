@@ -3119,21 +3119,20 @@ func (w *world) production(id string, cores float64, run time.Duration, card boo
 }
 
 // Production starts at once and shares cores with the work it outranks. Only
-// memory or a launch it lacks is worth stopping work for, and only as much as
-// lets it start.
+// memory it lacks is worth stopping work for, and only as much as lets it start.
 func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		free          uint64
 		cards         int
-		setup         string // beside the only launch a busy worker has
+		setup         string // beside the only launch its worker allows
 		starts, stops int
 	}{
 		"a short step shares cores":        {free: 12, starts: 1},
 		"two cards share cores":            {free: 30, cards: 2, starts: 2},
 		"memory for the second is cleared": {free: 12, cards: 2, starts: 2, stops: 1},
 		"a setup keeps no launch":          {free: 30, cards: 1, setup: "building", starts: 1},
-		"cores for a launch are cleared":   {free: 30, cards: 1, setup: "stopping", starts: 1, stops: 4},
+		"stopping work frees no launch":    {free: 30, cards: 1, setup: "stopping"},
 	} {
 		w := crowded(c.free)
 		switch c.setup {
@@ -3150,14 +3149,8 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 		}
 		starts, stops := 0, 0
 		for range 8 { // the same few seconds, in which the reading has not caught up
-			busy := 0.0
-			for _, j := range w.jobs {
-				if j.on != nil {
-					busy += j.cores
-				}
-			}
-			if w.machines[0].SetupPermits = 4; c.setup != "" { // as its worker counts them
-				w.machines[0].SetupPermits = max(1, int(16-busy))
+			if w.machines[0].SetupPermits = 4; c.setup != "" {
+				w.machines[0].SetupPermits = 1
 			}
 			pl := New().Plan(w.snapshot())
 			w.obey(pl)

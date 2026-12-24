@@ -466,6 +466,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 		r.launch > 0 && m.launchRoom(r, g) < min(r.launch, m.empty) {
 		return nil, false
 	}
+	if r.build {
+		return nil, true
+	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
 	for _, h := range m.holds {
 		if g != nil && g(h) {
@@ -781,20 +784,15 @@ func (m *machine) spare(g gone) float64 {
 }
 
 // launches is how many more launches its worker would prepare once the work g
-// marks is gone: each of those still launching gives its place back, and a
-// worker prepares one for each core it has free. Cores count as free by what
-// stays there, because a reading lags behind work that has just left.
+// marks is gone: each of those still launching gives its place back.
 func (m *machine) launches(g gone) int {
-	n, idle := m.setups, m.cores
+	n := m.setups
 	for _, h := range m.holds {
-		switch {
-		case !g(h):
-			idle -= h.cores
-		case h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited:
+		if g(h) && (h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited) {
 			n++
 		}
 	}
-	return n + max(0, int(idle)-contract.SetupLimit(m.v.SetupPermits))
+	return n
 }
 
 func (m *machine) sated(limit string) bool {
