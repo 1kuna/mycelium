@@ -1292,6 +1292,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker off or leaving"
 		case a.ComparisonFingerprint != "" && a.ComparisonFingerprint != inv.ComparisonFingerprint(d.Launch.Variant):
 			withdrawn = "worker changed since reference placement"
+		case len(a.RebuiltBy) > 0 && formVersion(a) != formsOf(inv):
+			withdrawn = "worker's GPU translation changed since placement"
 		case rec.InteractiveReserveGB > 0 && !c.SupportsSharedHost:
 			withdrawn = "worker cannot enforce the interactive reserve"
 		case mv.CustodyIncomplete:
@@ -1637,9 +1639,18 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		if !contract.WrittenKey(a.VariantKey) {
-			j.FormSave = &store.FormSave{Checkpoint: c, Form: a.VariantKey, Version: q.machineForms(a.Machine)}
-		} else if j.Checkpoint = &c; j.FormSave != nil && j.FormSave.Generation <= c.Generation {
-			w.dropFormSave(j)
+			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
+			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
+				j.FormSaves = map[string]store.FormSave{}
+			}
+			j.FormSaves[a.VariantKey] = s
+		} else {
+			j.Checkpoint = &c
+			for form, s := range j.FormSaves {
+				if s.Generation <= c.Generation {
+					w.dropFormSave(j, form)
+				}
+			}
 		}
 		w.see = append(w.see, refs(files)...)
 		return nil
@@ -1847,8 +1858,8 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		Sidecars: s.Run.Sidecars, Devices: a.Devices, DeviceIdentities: a.DeviceIdentities, WholeDevices: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
 		Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models, Outputs: s.Outputs, KeepOnFailure: s.KeepOnFailure,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Logs: s.Logs, WorkerData: s.WorkerData,
-		Extension: q.extensionFor(s), Args: s.Args, Variant: v,
-		DiskBytes:   attemptDisk(j).Writes(v),
+		Extension: q.extensionFor(s), Args: s.Args, Variant: v, FormVersion: formVersion(a),
+		OOMScoreAdj: 1000, DiskBytes: attemptDisk(j).Writes(v),
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses,
 	}
 	if j.Trial != nil {
@@ -1856,6 +1867,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if pipelineResident(j) {
 		l.Pipeline, l.Outputs = j.Pipeline.Launch, nil
+	}
+	if s.Class == "production" {
+		l.OOMScoreAdj = 500
 	}
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
@@ -1893,7 +1907,10 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		}
 		l.Interruption = q.interruption(m)
 	}
-	l.SetRAM(a.MemorySources["ram"], mv.Inventory.RAMBytes)
+	switch a.MemorySources["ram"] {
+	case contract.MemoryMedian, contract.MemoryCapacity, contract.MemoryGuess:
+		l.UnknownRAM = !q.legacyPlacement
+	}
 	return l
 }
 

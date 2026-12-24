@@ -1384,14 +1384,17 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 }
 
 // A job that starts, then fails for memory without being killed for it, has
-// nothing to learn a size from. It must not start again every second.
+// nothing to learn a size from. It must not start again every second, nor wait
+// long once the machine has room.
 func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
 			e.cfg.Planner, e.cfg.Learn = planner, learn.Build
 			e.reopen()
-			j := e.submit(spec("x"))
+			s := spec("x")
+			s.Class = "production"
+			e.submit(s)
 			say := func(free uint64, reports ...contract.AttemptReport) contract.CheckinReply {
 				inv := inventory
 				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
@@ -1399,55 +1402,34 @@ func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 				must(t, err)
 				return r
 			}
-			tries := 0
-			for range 200 {
-				e.clock.Advance(time.Second)
-				say(30 << 30)
-				e.tick()
-				d := find(say(30<<30), contract.ActStart)
-				if d == nil {
-					continue
-				}
-				tries++
-				say(30<<30-300<<20, running(d.Ref)) // what it held comes back, so there is room again
+			fails := func(d *contract.Directive) {
+				say(20<<30-300<<20, running(d.Ref)) // what it holds comes back, and is no more room than it had
 				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Second,
 					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"},
 					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}}))
 			}
-			if got := e.job(j.ID); tries < 2 || tries > 5 || got.State.Terminal() {
-				t.Fatalf("started %d times in 200 s, now %s", tries, got.State)
+			next := func(free uint64) *contract.Directive {
+				e.clock.Advance(time.Second)
+				say(free)
+				e.tick()
+				return find(say(free), contract.ActStart)
+			}
+			tries := 0
+			for range 200 {
+				if d := next(20 << 30); d != nil {
+					tries++
+					fails(d)
+				}
+			}
+			if tries < 10 || tries > 15 {
+				t.Fatalf("started %d times in 200 s", tries)
+			}
+			for next(20<<30) == nil { // the last try, which fails too
+			}
+			fails(find(say(20<<30), contract.ActStart))
+			if next(21<<30) == nil {
+				t.Fatal("it waits although the machine has more room than when it failed")
 			}
 		})
-	}
-}
-
-// The score and the kernel's own count of what a job holds decide who goes
-// when memory runs out: every job of unknown size before one that keeps to
-// its size, then production, live models and Intel GPU jobs.
-func TestKernelTakesJobsOfUnknownSizeFirst(t *testing.T) {
-	const machine = 10 << 30
-	score := func(source contract.MemorySource, class, platform string, expected uint64) int {
-		l := contract.Launch{Class: class, Expected: map[string]uint64{"ram": expected}, Variant: contract.Variant{Target: contract.ExecutionTarget{Platform: platform}}}
-		l.SetRAM(source, machine)
-		if last := class != "experiment" || platform == "xpu"; last != (l.OOMScoreAdj == 200) {
-			t.Fatalf("%s %s on %s: score %d", source, class, platform, l.OOMScoreAdj)
-		}
-		return l.OOMScoreAdj
-	}
-	for _, source := range []contract.MemorySource{contract.MemoryMedian, contract.MemoryCapacity, contract.MemoryGuess} {
-		if got := score(source, "experiment", "cpu", 1<<30); got != 1000 {
-			t.Fatalf("%s: score %d", source, got)
-		}
-	}
-	for _, size := range []uint64{0, 1 << 20, 3 << 30, 7 << 30} {
-		// The kernel's count of a job that holds all it was granted.
-		if got := score(contract.MemoryDeclared, "experiment", "cpu", size) + int(size*1000/machine); got > 999 || got < 900 {
-			t.Fatalf("%d bytes of known size: the kernel counts %d", size, got)
-		}
-	}
-	for _, source := range []contract.MemorySource{contract.MemoryLearned, contract.MemoryMedian} {
-		score(source, "production", "cpu", 1<<30)
-		score(source, "interactive", "cuda", 1<<30)
-		score(source, "experiment", "xpu", 1<<30)
 	}
 }

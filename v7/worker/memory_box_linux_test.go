@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -103,6 +104,10 @@ type boxProber struct {
 	slice string
 }
 
+func (p *boxProber) Inventory(context.Context) (contract.Inventory, error) {
+	return contract.Inventory{Kind: contract.MachineKind{OS: "linux", Platforms: []string{"cpu"}}, LogicalCPUs: 4, RAMBytes: boxRead("memory.max", "")}, nil
+}
+
 func boxRead(file, key string) uint64 {
 	data, _ := os.ReadFile("/sys/fs/cgroup/" + file)
 	for l := range strings.Lines(string(data)) {
@@ -200,7 +205,10 @@ func TestMemoryBox(t *testing.T) {
 					for _, a := range args {
 						l.Command = append(l.Command, fmt.Sprint(a))
 					}
-					l.SetRAM(source, boxRead("memory.max", ""))
+					l.UnknownRAM = source == contract.MemoryMedian
+					if l.OOMScoreAdj = 1000; class == "production" { // as the queue sends them
+						l.OOMScoreAdj = 500
+					}
 				})
 				for names = append(names, name); ; time.Sleep(50 * time.Millisecond) {
 					w.mu.Lock()
@@ -224,14 +232,26 @@ func TestMemoryBox(t *testing.T) {
 					add(name, class, mib, source, "hold", first, more, at)
 				}
 			}
-			hold("production", "production", 950, contract.MemoryLearned, 800, 100)
 			hold("model", "interactive", 850, contract.MemoryLearned, 800, 0)
+			hold("production", "production", 950, contract.MemoryLearned, 800, 100) // after the model, which has to make way
 			hold("known", "experiment", 600, contract.MemoryLearned, 500, 120) // over its size in the end
 			hold("small", "experiment", 200, contract.MemoryMedian, 100, 0)
 			for i := range c.grows.n {
 				growers = append(growers, fmt.Sprint("grows", i+1))
 				add(growers[i], "experiment", c.grows.size, c.grows.source, c.grows.args...)
 			}
+			time.Sleep(time.Second)
+			scores := ""
+			w.mu.Lock()
+			for _, a := range w.attempts {
+				got, _ := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", a.proc.Custody().Leader))
+				scores += fmt.Sprintf(" %s %s", a.ref.Job, bytes.TrimSpace(got))
+				if a.live() && strings.TrimSpace(string(got)) != fmt.Sprint(a.score) {
+					t.Errorf("the kernel has %s for %s, not %d", got, a.ref.Job, a.score)
+				}
+			}
+			w.mu.Unlock()
+			t.Log("scores:" + scores)
 			lost := map[string]string{}
 			for done, late := 0, time.Now().Add(boxTime+10*time.Second); done < len(names) && time.Now().Before(late); time.Sleep(50 * time.Millisecond) {
 				h.api.mu.Lock()

@@ -877,6 +877,7 @@ type Launch struct {
 	Env              map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
 	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
 	Variant          Variant                  `json:"variant"`
+	FormVersion      string                   `json:"form_version,omitempty"` // the GPU translation a rebuilt form was granted under, and must run under
 	Devices          []string                 `json:"devices,omitempty"`
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)
@@ -924,28 +925,6 @@ func (l *Launch) OverRAM(held uint64) uint64 {
 		return held
 	}
 	return held - e
-}
-
-// SetRAM records what the grant's RAM rests on, and in what order the Linux
-// kernel takes jobs if memory runs out before the worker can act. The kernel
-// adds to each score the thousandths of the machine's RAM that a process holds.
-// So a job of known size that keeps to it comes after every one of unknown
-// size. Production, live models and Intel GPU jobs come last, at the lowest
-// score that a worker under an ordinary user's systemd may give. The owner's
-// programs, at 0, come after them.
-func (l *Launch) SetRAM(source MemorySource, machine uint64) {
-	switch source {
-	case MemoryMedian, MemoryCapacity, MemoryGuess:
-		l.UnknownRAM = true
-	}
-	switch {
-	case l.Class == "production", l.Class == "interactive", l.Variant.Target.Platform == "xpu":
-		l.OOMScoreAdj = 200
-	case l.UnknownRAM || machine == 0:
-		l.OOMScoreAdj = 1000
-	default:
-		l.OOMScoreAdj = 999 - int(min(798, l.Expected["ram"]*1000/machine))
-	}
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

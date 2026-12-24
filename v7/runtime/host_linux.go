@@ -197,11 +197,7 @@ func setOOMScore(score int) error {
 	if score == 0 {
 		return nil
 	}
-	err := os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
-	if os.IsPermission(err) {
-		return nil // whoever started the worker gave it a higher one, which only root may lower
-	}
-	return err
+	return os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
 }
 
 // systemRoots is what sandboxed work reads and executes besides its grants.

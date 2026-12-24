@@ -426,8 +426,8 @@ func (w *worker) offIdle() bool {
 // stopped ones still hold won't be enough. Room that builds took comes back
 // before any of them: see buildsGiveWay.
 //
-// A job is stopped only if none runs here that it outranks. Until then the
-// queue's memory stop takes the lowest, so production never goes first.
+// Among them the lowest class goes first, so a live model goes only when no
+// ordinary job is over, and production last.
 func (w *worker) memoryRule(s contract.Sample) bool {
 	i := slices.IndexFunc(s.Pools, contract.Pool.AtReserve)
 	if i < 0 {
@@ -439,37 +439,33 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 		rank             int
 		held, over, grew uint64
 	}
-	var jobs []job                  // the lowest rank first, then the furthest over
-	var coming, asked, grows uint64 // what stopped jobs hold, what Intel GPU jobs told to stop hold, and what the rest took since the last reading
+	var jobs []job                   // those over: the lowest rank first, then the furthest over
+	var coming, leaves, grows uint64 // held by jobs killed just now and by those told to stop earlier, and what the rest took since the last reading
 	p, now := s.Pools[i], w.clock.Now()
 	for _, r := range s.Attempts {
 		a := w.attempts[r.Ref]
 		if a == nil {
 			continue
 		}
-		last, held := a.reading.Footprint[p.Name], r.Footprint[p.Name]
+		last, known := a.reading.Footprint[p.Name]
+		held := r.Footprint[p.Name]
 		if r.Incomplete {
 			held = last
 		}
 		switch {
 		case a.stop != nil && a.stop.kill:
-			if now.Sub(a.stop.killAt) >= backWait {
-				// It may never end, so what it holds is not on its way.
-			} else if a.xpu {
-				asked += held
-			} else {
-				coming += held
+			if now.Sub(a.stop.killAt) < backWait { // after that it may never end
+				leaves += held
 			}
 		case a.live() && a.mainStarted() != nil:
 			j := job{a: a, rank: contract.JobTier(a.launch.Class, "urgent"), held: held}
-			if !r.Incomplete {
-				j.over = a.launch.OverRAM(held)
-			}
-			if a.reading.Ref == a.ref && held > last {
+			if known && held > last {
 				j.grew = held - last
 			}
 			grows += j.grew
-			jobs = append(jobs, j)
+			if j.over = a.launch.OverRAM(held); j.over > 0 && !r.Incomplete {
+				jobs = append(jobs, j)
+			}
 		}
 	}
 	slices.SortFunc(jobs, func(a, b job) int {
@@ -479,16 +475,16 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 	for _, j := range jobs {
 		back := coming
 		if p.FreeBytes > grows {
-			back += asked // only a signal, so it counts while the others can't fill the machine before the next reading
+			back += leaves // it can hang, so it counts only while the rest can't fill the machine before the next reading
 		}
-		if j.over == 0 || j.rank != jobs[0].rank || back > 0 && p.FreeBytes+back > p.ReserveBytes+grows {
+		if back > 0 && p.FreeBytes+back > p.ReserveBytes+grows {
 			break
 		}
 		if !stopped && w.buildsGiveWay(s) {
 			return false
 		}
 		if grows -= j.grew; j.a.xpu {
-			asked += j.held
+			leaves += j.held // only asked
 		} else {
 			coming += j.held
 		}
@@ -498,6 +494,58 @@ func (w *worker) memoryRule(s contract.Sample) bool {
 				w.ramPoolName(), gib(j.held), gib(j.a.launch.Expected[p.Name]), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
 	}
 	return stopped
+}
+
+// oomScoreLocked is a's part in the Linux kernel's choice when memory runs out
+// before the worker can act. The kernel takes the process with the most
+// thousandths of the RAM plus this score, and its whole job.
+//
+// Production has 500. No other job has less than 500 plus production's own
+// thousandths, so each of its processes, however small, comes before
+// production. Above that, a live model comes last, then jobs of known size,
+// the larger the later since they may hold more, and then those of unknown
+// size. Caller holds w.mu.
+func (w *worker) oomScoreLocked(a *attempt) int {
+	const production, most = 500, 1000
+	if a.launch.Class == "production" {
+		return production
+	}
+	if a.launch.UnknownRAM && a.launch.Class != "interactive" || w.inventory.RAMBytes == 0 {
+		return most
+	}
+	share := func(bytes uint64) int { return int(min(most, bytes*1000/w.inventory.RAMBytes)) }
+	least := production
+	for _, b := range w.attempts {
+		if b.launch.Class == "production" && b.phase != contract.PhaseExited && b.phase != contract.PhaseReleased && b.phase != contract.PhaseRefused {
+			least = max(least, min(most, production+1+share(max(b.launch.Expected["ram"], b.reading.HighWater["ram"]))))
+		}
+	}
+	if a.launch.Class == "interactive" {
+		return least
+	}
+	return max(least, most-1-share(a.launch.Expected["ram"]))
+}
+
+// scoreRule tells the kernel of a changed order: production came, grew or
+// went. Caller holds w.mu.
+func (w *worker) scoreRule() {
+	for _, a := range w.attempts {
+		proc, ok := a.proc.(interface{ SetOOMScore(was, score int) error })
+		score := w.oomScoreLocked(a)
+		if !ok || !a.live() || a.score == score || a.scoring {
+			continue
+		}
+		was := a.score
+		a.score, a.scoring = score, true
+		go func() {
+			err := proc.SetOOMScore(was, score)
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if a.scoring = false; err != nil && a.live() {
+				log.Printf("worker: %v: tell the kernel its place when memory runs out: %v", a.ref, err)
+			}
+		}()
+	}
 }
 
 func (w *worker) ramPoolName() string {

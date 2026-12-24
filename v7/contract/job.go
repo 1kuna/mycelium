@@ -117,6 +117,7 @@ type Job struct {
 	Beside          *Load            `json:"beside,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
+	RebuiltBy       []RebuiltBy      `json:"rebuilt_by,omitempty"` // the rebuilt forms its result came through; none for one made only by programs run as written
 	FilesExpired    bool             `json:"files_expired,omitempty"`
 	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
 	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it
@@ -341,7 +342,7 @@ type DependencyState struct {
 	ReadyAt   *time.Time   `json:"ready_at,omitempty"` // queue binding time, absent on older records
 	Execution AttemptRef   `json:"execution"`
 	Files     FileManifest `json:"files,omitempty"`
-	Rebuilt   string       `json:"rebuilt,omitempty"` // the form (variant key) some of these files were made in, directly or further up
+	RebuiltBy []RebuiltBy  `json:"rebuilt_by,omitempty"` // the rebuilt forms these files came through, directly or further up
 }
 
 // FanOutState is a fan-out parent's pieces. Next counts the pieces
@@ -635,6 +636,7 @@ type CompactJob struct {
 	Next          string      `json:"next,omitempty"`
 	VariantAdvice []string    `json:"variant_advice,omitempty"`
 	Stall         *Stall      `json:"stall,omitempty"`
+	RebuiltBy     []RebuiltBy `json:"rebuilt_by,omitempty"`
 }
 
 type CompactMachine struct {

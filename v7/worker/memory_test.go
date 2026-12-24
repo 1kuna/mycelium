@@ -1,6 +1,8 @@
 package worker
 
 import (
+	"fmt"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
@@ -258,8 +260,14 @@ func TestShortRAMStopsFurthestOverFirst(t *testing.T) {
 			[]reading{{soon, 4, []uint64{40, 9}, ""}, {soon, 4, []uint64{40, 11}, "known"}}},
 		{"an Intel GPU job", []job{{"xpu", 1, xpu, false}, {"next", 1, nil, false}},
 			[]reading{{soon, 4, []uint64{9, 2}, "xpu"}, {soon, 3, []uint64{9, 3}, "xpu"}, {soon, 1, []uint64{9, 5}, "xpu next"}}},
-		{"production over its size beside others", []job{{"production", 1, class("production"), false}, {"model", 5, class("interactive"), false}, {"batch", 5, nil, false}},
-			[]reading{{soon, 4, []uint64{9, 5, 5}, ""}, {soon, 4, []uint64{9, 6, 5}, ""}, {soon, 4, []uint64{9, 6, 6}, "batch"}, {backWait, 4, []uint64{9, 6, 6}, "batch model"}, {backWait, 4, []uint64{9, 6, 6}, "batch model production"}}},
+		{"a stop that hangs while another grows", []job{{"stuck", 1, unknown, false}, {"grows", 1, unknown, false}},
+			[]reading{{soon, 5, []uint64{49, 4}, ""}, {soon, 4, []uint64{50, 4}, "stuck"}, {soon, 3, []uint64{50, 5}, "stuck"}, {soon, 1, []uint64{50, 7}, "stuck grows"}}},
+		{"the first reading after a restart", []job{{"far", 1, nil, false}, {"near", 1, nil, false}},
+			[]reading{{soon, 4, []uint64{30, 20}, "far"}}},
+		{"a live model that outgrew its size beside a job that didn't", []job{{"model", 5, class("interactive"), false}, {"batch", 5, nil, false}},
+			[]reading{{soon, 4, []uint64{40, 5}, "model"}}},
+		{"the lowest class first", []job{{"production", 1, class("production"), false}, {"model", 5, class("interactive"), false}, {"batch", 5, nil, false}},
+			[]reading{{soon, 4, []uint64{9, 7, 6}, "batch"}, {backWait, 4, []uint64{9, 7, 6}, "batch model"}, {backWait, 4, []uint64{9, 7, 6}, "batch model production"}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -309,5 +317,58 @@ func TestShortRAMStopsFurthestOverFirst(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Whatever processes the jobs consist of, the kernel takes production only
+// where it would if every other job had the highest score, and a live model
+// only where it would beside others at the same score.
+func TestKernelOrderNeverCostsProductionOrAModel(t *testing.T) {
+	const ram = 1000 << 20 // so a MiB is a thousandth
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 20000 {
+		w := &worker{inventory: contract.Inventory{RAMBytes: ram}, attempts: map[contract.AttemptRef]*attempt{}}
+		type proc struct {
+			a    *attempt
+			held int
+		}
+		var procs []proc
+		left := 1000
+		for i := range 2 + r.IntN(5) {
+			held := r.IntN(left + 1)
+			left -= held
+			class := []string{"production", "interactive", "batch", "experiment"}[r.IntN(4)]
+			grant := held + r.IntN(200)
+			if class != "production" && r.IntN(3) == 0 {
+				grant = r.IntN(held + 1) // it outgrew it, and the worker has yet to see that
+			}
+			ref := contract.AttemptRef{Job: fmt.Sprint(i), Attempt: 1}
+			a := &attempt{ref: ref, launch: contract.Launch{Ref: ref, Class: class, UnknownRAM: r.IntN(3) == 0, Expected: map[string]uint64{"ram": uint64(grant) << 20}}}
+			w.attempts[ref] = a
+			for n := 1 + r.IntN(40); n > 0; n-- {
+				part := held / n
+				held -= part
+				procs = append(procs, proc{a, part})
+			}
+		}
+		victim := func(score func(*attempt) int) string {
+			best, class := -1, ""
+			for _, p := range procs {
+				if s := score(p.a) + p.held; s > best {
+					best, class = s, p.a.launch.Class
+				}
+			}
+			return class
+		}
+		now := victim(w.oomScoreLocked)
+		flat := victim(func(a *attempt) int {
+			if a.launch.Class == "production" {
+				return 500
+			}
+			return 1000
+		})
+		if now != flat && (now == "production" || now == "interactive" && flat != "production") {
+			t.Fatalf("the kernel takes %s, where equal scores give %s", now, flat)
+		}
 	}
 }

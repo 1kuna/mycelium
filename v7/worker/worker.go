@@ -1710,6 +1710,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 		}
 	}
 	w.backgroundRule()
+	w.scoreRule()
 	if paired {
 		w.memoryGeneration = w.probeGeneration
 		w.sample.Sequence++

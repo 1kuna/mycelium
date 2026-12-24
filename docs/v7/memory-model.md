@@ -124,26 +124,24 @@ stop path. [MY-59 and MY-60](../DECISIONS.md#my-59)
 ### Who goes first
 
 Nothing is stopped while there is memory. At the reserve the worker stops one
-job, whole. It takes the next only if what is free, plus what the stopped ones
-still hold, won't cover the reserve and what the rest took since the last
-reading.
+job that is over its size, whole. It takes the next only if what is free, plus
+what the stopped ones still hold, won't cover the reserve and what the rest
+took since the last reading.
 
-1. **The lowest class first.** Production and live models (class
-   `interactive`) stay while a job that they outrank runs. Then the queue's
-   memory stop takes the outranked job, even one within its size. If only
-   production and live models are left, a live model over its size goes before
-   production. Production over its size goes when nothing else is left, and
-   comes back with twice the size.
+1. **The lowest class first.** Among the jobs over their size, ordinary ones go
+   before a live model (class `interactive`), and production goes last. A job
+   that keeps to its size is never stopped here, so one that doesn't can't hide
+   behind it. If nobody is over, only the queue can make room.
 2. **Then the job furthest over its size.** The size is the grant's `E`, so for
    a command that ran before it is what was measured, not what was declared.
    A job whose size nobody stated or measured counts with all it holds once it
    outgrows the guess. So a job of known size that is a little over never goes
    before one of unknown size.
-3. **A stop that doesn't end** counts for five seconds. After that its memory
-   is no longer on its way, and the next job can go.
-4. **An Intel GPU job** gets SIGTERM once and is never killed by the worker.
-   If the others could use up what is free before the next reading, 200 ms
-   later, its memory doesn't count as on its way and the next job goes at once.
+3. **A stop can hang.** From the next reading on, 200 ms later, the memory of a
+   stopped job counts as on its way only while the others can't use up what is
+   free before the reading after that, and for five seconds at most.
+4. **An Intel GPU job** gets SIGTERM once and is never killed by the worker. It
+   can take its time, so rule 3 holds for it from the start.
 
 What a stop gives back is the job's footprint: its own and shared memory, and
 what the kernel holds for it.
@@ -160,20 +158,24 @@ shows what really came back, and the next job goes only if memory is still
 short.
 
 On Linux the kernel can run out before the worker reads again. It takes the
-process with the most memory plus a score set at launch, and its whole job:
+process with the highest score, and its whole job. The score is the share of
+the machine's RAM that the process holds, in thousandths, plus a number that
+the worker sets (`oom_score_adj`):
 
-| Job | Score (`oom_score_adj`) |
+| Job | Number |
 | --- | --- |
-| Of unknown size | 1000 |
-| Of known size | 999 less its size in thousandths of the machine's RAM, and at least 201 |
-| Production, live model or Intel GPU | 200 |
-| The owner's own programs | Usually 0 |
+| Production | 500 |
+| Live model | 501 plus the share of the largest production job here, at most 1000 |
+| Known size | 999 less its own share, at least the live model's number |
+| Unknown size | 1000 |
 
-So a job of known size that keeps to it comes after every job of unknown size.
-The last group comes after both, unless one of them holds most of the RAM by
-itself. 200 is as low as a worker under an ordinary user's systemd may go. The
-kernel kills with SIGKILL, an Intel GPU job too, and nothing in the worker can
-prevent that. The score only puts every other job before it.
+The kernel compares processes, not jobs, and a job can consist of many small
+ones. That is why no job has less than 500 plus production's share: its
+smallest process still comes before production. Beside equal numbers for all but
+production, neither production nor a live model is ever worse off. The worker
+updates the numbers of running jobs when production starts, grows or ends.
+Intel GPU jobs have the same numbers as others, and the kernel kills with
+SIGKILL, which nothing in the worker can prevent.
 
 `systemd-oomd` ignores this order, so it must
 [leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

@@ -124,7 +124,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	updated.Fault = fault
 	w.machine(m.ID).SetBuild(&updated)
 	if p.Form != nil {
-		w.rebuildFailed(m.ID, p.Form, failure) // before the next plan, or it asks again
+		w.rebuildFailed(m.ID, p.Form, failure, w.q.machineForms(m.ID)) // before the next plan, or it asks again
 	}
 }
 

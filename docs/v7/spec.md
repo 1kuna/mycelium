@@ -1229,7 +1229,8 @@ collect outputs, upload, `Complete` → on `release`, clean. The move path
 where safe, publish the final checkpoint after exact exit, owner freeze and thaw
 (MY-65, MY-72), the sleep notice, leave. When RAM is at or below its reserve,
 the worker stops the started attempt that is furthest over its RAM E, and the
-next only if that won't be enough. Production and live models go last.
+next only if that won't be enough. Of those over, live models and then
+production go last.
 Environment builds give their RAM back first, within five seconds.
 An OS memory warning holds new starts where the probe says it means no room
 ([memory model](memory-model.md#pressure-and-custody)). Wall time. On recovery, reconcile durable

@@ -76,6 +76,8 @@ type attempt struct {
 	filesStay       bool          // see contract.AttemptReport
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
 	keeps           float64       // cores that its processes may still use as before
+	score           int           // the kernel's order when memory runs out: see oomScoreLocked
+	scoring         bool          // it is being told
 	changing        bool          // it is on its way there, or back
 	unsure          bool          // the last change failed, or an earlier worker made it
 	waitedBefore    time.Duration // for a processor, under earlier workers
@@ -698,7 +700,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	form, err := installForm(l, a.dirs)
 	if err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err), nil
+		cause := &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}
+		var changed *contract.CauseError
+		if errors.As(err, &changed) {
+			cause = &changed.Cause
+		}
+		return w.refuse(a, cause, err), nil
 	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
@@ -803,6 +810,10 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	if act.Command != nil {
 		command, sidecars = act.Command, act.Sidecars
 	}
+	w.mu.Lock()
+	a.score = w.oomScoreLocked(a)
+	score := a.score
+	w.mu.Unlock()
 	spec := contract.ProcessSpec{
 		Target:          l.Variant.Target,
 		Ref:             a.ref,
@@ -816,7 +827,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		GPUServer:       !l.NoGPUServer && w.sharedCUDA(a) && contract.UsesGPUServer(l.Class, l.WholeDevices),
 		Cores:           l.Cores,
 		Threads:         l.Threads,
-		OOMScoreAdj:     l.OOMScoreAdj,
+		OOMScoreAdj:     score,
 		MemoryLimit:     l.MemoryLimit,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,

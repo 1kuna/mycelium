@@ -796,12 +796,22 @@ bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
 		{ID: "bad1", Name: "gate", State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs bad1"},
 		{ID: "bad2", Name: "gate", State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs bad2"},
 		{ID: "piece", Parent: "bad1", Name: "gate", State: contract.StateFailed, Reason: "exit status 2"},
+		{ID: "wrong", Name: "fit", State: contract.StateSucceeded, Reason: "its result was found wrong", Next: "run it again",
+			RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "fan", Name: "sweep", State: contract.StateCancelled, RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "used", Parent: "fan", Name: "sweep", State: contract.StateSucceeded, Reason: "its result was found wrong", Next: "run it again", RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "whole", Name: "sweep", State: contract.StateFailed, Reason: "b failed. Also, the result of a was found wrong", RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "named", Parent: "whole", Name: "sweep", State: contract.StateSucceeded, Reason: "its result was found wrong", RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "right", Name: "fit", State: contract.StateSucceeded, RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda"}}},
 		{ID: "hung", Name: "gate", State: contract.StateRunning, Stall: stall}}}
 	f.mu.Unlock()
 	out, diagnostic, code = runCLI(t, url, "", "status", "--project", "p", "--since", "24h")
-	want = `p: 2 succeeded, 2 failed, 1 stalled
+	want = `p: 4 succeeded, 3 failed, 1 stalled, 1 cancelled
 bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
 hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+used sweep must not be used: its result was found wrong; next: run it again
+whole sweep failed. b failed. Also, the result of a was found wrong; next: check myce status whole
+wrong fit must not be used: its result was found wrong; next: run it again
 `
 	if code != 0 || diagnostic != "" || out != want {
 		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)

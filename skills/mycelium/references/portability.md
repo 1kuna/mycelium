@@ -104,6 +104,7 @@ To let a form be shown, write the answer to output files as JSON, NumPy,
 safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
 make runs repeatable. `{"done": true}` proves nothing: the files need at least a few measured figures or a sentence of text. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
 Declare your own variant when you have one: it is used instead. Production jobs, and jobs compared against a `reference`, never use a derived variant.
+If a later check finds a form wrong, `myce status --project PROJECT` lists the finished jobs that `must not be used` and how to run each again as written.
 
 An extension's derived variants must pass its own `checks.qualification` and baseline on each card first. To make that possible:
 

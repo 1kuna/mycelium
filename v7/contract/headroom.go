@@ -296,6 +296,18 @@ type RAMRetry struct {
 	// kept to its size: the opening it had was too small, so the next has to
 	// be larger by what the machine keeps free.
 	Needs uint64 `json:"needs,omitempty"`
+
+	// Until ends the wait in any case, for a job that ran before it failed.
+	Until time.Time `json:"until,omitzero"`
+}
+
+// Ran is the wait of a job that started, failed for memory and was not killed
+// for its size. What it held comes back, and is no more room than it had, or
+// it would start and fail every second. The machine can have room again
+// without a reading that shows more than then, so the wait is short: a try
+// every 15 s costs little, and nobody misses 15 s.
+func (r *RAMRetry) Ran(held uint64) {
+	r.Usable, r.Until = AddBytes(r.Usable, held), r.At.Add(15*time.Second)
 }
 
 // RanOut is the retry after a run stopped at the reserve, or false when the
@@ -329,6 +341,9 @@ func (r RAMRetry) Waiting(sample Sample) bool {
 	}
 	if sample.MemoryStale || !sample.At.After(r.At) {
 		return true
+	}
+	if !r.Until.IsZero() && !sample.At.Before(r.Until) {
+		return false
 	}
 	current := sample.RAMRetry("")
 	return current.Blocked || current.Usable == 0 || !r.Blocked && current.Usable <= r.Usable

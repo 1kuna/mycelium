@@ -909,8 +909,9 @@ func TestQualificationRechecksOldPass(t *testing.T) {
 	// Old receipts did not record the comparison revision.
 	key := contract.VariantKey(contract.Variant{Target: v.Target})
 	devices := map[string]string{}
-	old, _ := json.Marshal(check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()})
-	file := filepath.Join(pass.Dir, ".myce-checks", checkID(ext.Digest, key, devices, "")+".json")
+	earlier := check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()}
+	old, _ := json.Marshal(earlier)
+	file := filepath.Join(pass.Dir, ".myce-checks", earlier.id()+".json")
 	if err = os.WriteFile(file, old, 0600); err != nil {
 		t.Fatal(err)
 	}

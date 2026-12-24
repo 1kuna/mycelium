@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
@@ -132,6 +133,9 @@ type check struct {
 	Host      string            `json:"host,omitempty"`     // host fingerprint at check time
 	At        time.Time         `json:"at"`
 	Failed    string            `json:"failed,omitempty"` // a failed check's finding (failedDir)
+	// Translation is the version of package anygpu that a rebuilt variant was
+	// checked under. The check says nothing about another.
+	Translation string `json:"translation,omitempty"`
 }
 
 var _ contract.Environments = (*Cache)(nil)
@@ -1582,7 +1586,11 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	for _, d := range r.Devices {
 		devices[d.ID] = checkFingerprint(d)
 	}
-	id := checkID(x.Digest, key, devices, r.HostFingerprint)
+	base := check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint}
+	if r.Form != nil {
+		base.Translation = anygpu.Version()
+	}
+	id := base.id()
 	// Activations have separate pass files but share this route's failure.
 	// Serialize decisions for the same fingerprint across those activations.
 	unlock, err := routes.lockKeyContext(ctx, "check/"+id)
@@ -1632,7 +1640,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
 			if r.AttemptOnly {
-				routes.attemptFailures.Store(id, check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint})
+				routes.attemptFailures.Store(id, base)
 				return err
 			}
 			// Private diagnostics can include paths or command output.
@@ -1640,7 +1648,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			if c == routes && r.PrivateRoot == "" {
 				reason = err.Error()
 			}
-			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: reason})
+			verdict := base
+			verdict.At, verdict.Failed = time.Now().UTC(), reason
+			rec, _ := json.Marshal(verdict)
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
 			}
@@ -1708,7 +1718,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
 		return fail(fmt.Errorf("qualification check: %w", err))
 	}
-	rec, _ := json.Marshal(check{Revision: checkRevision, Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
+	pass := base
+	pass.Revision, pass.At = checkRevision, time.Now().UTC()
+	rec, _ := json.Marshal(pass)
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
@@ -1739,14 +1751,16 @@ func readPass(file string) (check, bool) {
 	if err != nil || json.Unmarshal(data, &ch) != nil || ch.Revision != checkRevision || ch.Failed != "" {
 		return check{}, false
 	}
-	return ch, filepath.Base(file) == checkID(ch.Extension, ch.Variant, ch.Devices, ch.Host)+".json"
+	return ch, filepath.Base(file) == ch.id()+".json"
 }
 
-func checkID(digest, variant string, devices map[string]string, host string) string {
+// id names what was checked and against what, whatever came of it.
+func (ch check) id() string {
 	return hash(struct {
 		Extension, Variant, Host string
 		Devices                  map[string]string
-	}{digest, variant, host, devices})[:32]
+		Translation              string `json:",omitempty"`
+	}{ch.Extension, ch.Variant, ch.Host, ch.Devices, ch.Translation})[:32]
 }
 
 // changedDevices names the devices whose fingerprint differs from an earlier
@@ -1874,7 +1888,7 @@ func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
 	var out []string
 	c.attemptFailures.Range(func(_, value any) bool {
 		ch := value.(check)
-		if fingerprintsMatch(ch, inv) {
+		if ch.current(inv) {
 			out = append(out, ch.readyKey("check_failed:"))
 		}
 		return true
@@ -1894,7 +1908,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
-		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
+		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && ch.current(inv) {
 			out = append(out, ch.readyKey("check_failed:"))
 			// Also suppress a host-wide warm hint from another cache.
 			blocked[ch.readyKey("qualified:")] = true
@@ -1919,7 +1933,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 		files = append(files, imageChecks...)
 		for _, f := range files {
 			ch, ok := readPass(f)
-			if !ok || !fingerprintsMatch(ch, inv) {
+			if !ok || !ch.current(inv) {
 				continue
 			}
 			out = append(out, ch.readyKey("qualified:"))
@@ -1968,7 +1982,12 @@ func (ch check) readyKey(prefix string) string {
 	return key
 }
 
-func fingerprintsMatch(ch check, inv contract.Inventory) bool {
+// current reports a check made on this machine as it is now, by this worker's
+// translation if the variant is rebuilt.
+func (ch check) current(inv contract.Inventory) bool {
+	if !contract.WrittenKey(ch.Variant) && ch.Translation != anygpu.Version() {
+		return false
+	}
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
 		return false
 	}
