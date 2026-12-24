@@ -711,7 +711,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 			d.Files = nil
 			row.Dependency = &d
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil {
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && !row.Checkpoint.Whole() {
 			cp := *row.Checkpoint
 			cp.Files = nil
 			row.Checkpoint = &cp

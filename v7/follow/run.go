@@ -165,6 +165,7 @@ type keeper struct {
 	last  use
 	send  func(order) // to the job, nil until it runs
 	early []order
+	asked *order           // the last stop passed on
 	pause func(bool) error // holds the job still
 	yield func(bool) error // lets the owner's programs go first
 }
@@ -184,6 +185,7 @@ func (k *keeper) order(o order) {
 	defer k.mu.Unlock()
 	if k.send != nil {
 		k.send(o)
+		k.asked = &o
 	} else {
 		k.early = append(k.early, o)
 	}
@@ -215,7 +217,14 @@ func Main(args []string) int {
 		}
 	}
 	code, up, err := k.run(thaw)
-	if err != nil && thaw != "" && !up {
+	// Anything else that kept it from waking may be over the next time.
+	if bad := new(badSave); thaw != "" && !up && errors.As(err, bad) {
+		k.mu.Lock()
+		asked := k.asked
+		k.mu.Unlock()
+		if asked != nil { // the guest that got it is gone
+			k.leave(*asked)
+		}
 		fmt.Fprintf(os.Stderr, "myce: its save can't be used (%v), so it starts again\n", err)
 		code, _, err = k.run("")
 	}
@@ -253,15 +262,25 @@ func (k *keeper) hear(sig chan os.Signal) {
 			k.order(o)
 			continue
 		}
-		// Nothing has run yet, so there is nothing to lose: an earlier save stands.
-		_ = os.Remove(k.p.Disk)
-		if o.Freeze {
-			k.tell(func(u *use) { u.Over = true })
-			os.Exit(Moved)
-		}
-		os.Exit(128 + o.Signal)
+		k.leave(o)
 	}
 }
+
+// leave ends on a stop while nothing of the job runs, so that there is nothing
+// to lose: an earlier save stands.
+func (k *keeper) leave(o order) {
+	_ = os.Remove(k.p.Disk)
+	if o.Freeze {
+		k.tell(func(u *use) { u.Over = true })
+		os.Exit(Moved)
+	}
+	os.Exit(128 + o.Signal)
+}
+
+// badSave is why a save can't be used here, however often it is tried.
+type badSave struct{ error }
+
+func (e badSave) Unwrap() error { return e.error }
 
 // pauses holds the guest and lets others go first, while the worker asks
 // for that. Its processors are not this process's, so doing it to this one
@@ -306,9 +325,9 @@ func wake(p *Plan, thaw string) error {
 	case err != nil:
 		return err
 	case was.Donor != p.Donor.Machine:
-		return errors.New("the machine its files come from is not here")
+		return badSave{errors.New("the machine its files come from is not here")}
 	case len(was.Seen) != len(p.Folders):
-		return errors.New("its folders are not the same")
+		return badSave{errors.New("its folders are not the same")}
 	}
 	p.Folders = slices.Clone(p.Folders)
 	for i := range p.Folders {
@@ -460,7 +479,13 @@ func (k *keeper) run(thaw string) (code int, up bool, err error) {
 		case m.End != nil && m.End.Closed:
 			return 0, up, cause(contract.CauseGuestUnsuited, m.End.Why)
 		case m.End != nil && m.End.Why != "":
-			return 0, up, errors.New(m.End.Why)
+			err := errors.New(m.End.Why)
+			if cerr := context.Cause(ctx); cerr != nil {
+				err = cerr
+			} else if thaw != "" && !up {
+				err = badSave{err}
+			}
+			return 0, up, err
 		case m.End != nil && m.End.Frozen != nil:
 			asked := time.Now()
 			g.Close()

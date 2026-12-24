@@ -713,6 +713,7 @@ func (p fakePublisher) Final(context.Context) error {
 
 // harness is one worker over fakes, driven a check-in at a time.
 type harness struct {
+	moves   bool // this machine may put its jobs away whole
 	t       *testing.T
 	ctx     context.Context
 	stop    context.CancelFunc
@@ -772,7 +773,7 @@ func (h *harness) bootWith(cfg Config) {
 // config is the worker config over the harness's fakes.
 func (h *harness) config() Config {
 	cfg := Config{
-		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root, MovesJobs: true},
+		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root},
 		API:      h.api,
 		Runner:   h.runner,
 		Prober:   h.prober,

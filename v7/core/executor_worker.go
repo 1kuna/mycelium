@@ -1299,14 +1299,6 @@ func (s *custodyStep) decide() error {
 			if err := q.fenced("checkpoint", s.f.Generation, files); err != nil {
 				return err
 			}
-			// The save it replaces keeps its file list on a page of its own.
-			if j := q.jobs[report.Ref.Job]; j.Checkpoint.Whole() {
-				old := *j.Checkpoint
-				if old.Files, err = readFileRange(s.v, paged.Key{Space: paged.Checkpoint, Owner: jobs[j.ID].CheckpointRef}); err != nil {
-					return err
-				}
-				j.Checkpoint = &old
-			}
 			result, err = d.acceptCheckpoint(report, files)
 			if err != nil {
 				return err
@@ -1374,7 +1366,8 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 				return err
 			}
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil && len(row.Checkpoint.Files) > 0 {
+		// A whole program is one file, kept on the row so whatever drops the save can name it.
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && !row.Checkpoint.Whole() && len(row.Checkpoint.Files) > 0 {
 			checkpoint := *row.Checkpoint
 			checkpoint.Files = nil
 			row.Checkpoint = &checkpoint

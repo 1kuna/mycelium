@@ -110,12 +110,14 @@ func unpack(from io.Reader, disk string) (about saved, err error) {
 	}
 	defer z.Close()
 	b := make([]byte, piece)
-	broken := func(err error) error { return errors.Join(errors.New("the saved program is incomplete"), err) }
+	broken := func(err error) error { return badSave{errors.Join(errors.New("the saved program is incomplete"), err)} }
 	if _, err := io.ReadFull(z, b[:4]); err != nil {
 		return about, broken(err)
 	}
-	if err := json.NewDecoder(io.LimitReader(z, int64(binary.LittleEndian.Uint32(b)))).Decode(&about); err != nil || disk == "" {
-		return about, err
+	if err := json.NewDecoder(io.LimitReader(z, int64(binary.LittleEndian.Uint32(b)))).Decode(&about); err != nil {
+		return about, broken(err)
+	} else if disk == "" {
+		return about, nil
 	}
 	f, err := os.OpenFile(disk, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -132,7 +134,7 @@ func unpack(from io.Reader, disk string) (about saved, err error) {
 			return about, errors.Join(f.Truncate(off), f.Close())
 		}
 		if n > piece {
-			return about, errors.New("the saved program is damaged")
+			return about, badSave{errors.New("the saved program is damaged")}
 		}
 		if _, err := io.ReadFull(z, b[:n]); err != nil {
 			return about, broken(err)

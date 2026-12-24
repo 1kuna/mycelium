@@ -1531,7 +1531,9 @@ func (q decision) complete(r contract.AttemptResult, epoch uint64, files contrac
 			r.Success, r.Outputs = false, nil
 		case r.Success:
 			outcome = contract.OutcomeAccepted
-		case a.Stop != nil && outcome != contract.OutcomeJobFault:
+		case a.Stop != nil && (outcome != contract.OutcomeJobFault || r.Cause != nil && r.Cause.Class == "command_exit"):
+			// A command that ends once it was told to stop did as it was told,
+			// even if a worker that started since took that for its own end.
 			outcome = q.stopOutcome(a)
 		case outcome == "" || outcome == contract.OutcomeAccepted:
 			outcome = contract.OutcomeJobFault
@@ -1659,8 +1661,10 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 }
 
 func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
-	program := contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
-	if s := q.jobs[p.Ref.Job].Spec; program && !s.Resumable && !s.SavesWhole() {
+	s := q.jobs[p.Ref.Job].Spec
+	// A job that keeps its own saves may call its files what it likes.
+	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
+	if program && !s.SavesWhole() {
 		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
 	}
 	err := q.change(func(w *txn) error {
@@ -1938,7 +1942,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
 		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxMoves) {
-			l.SavesWhole = s.SavesWhole() && !ephemeral && j.NoGuest == "" && v.Form == nil
+			l.SavesWhole = s.SavesWhole() && v.Isolation != "unsandboxed" && !ephemeral && j.NoGuest == "" && v.Form == nil
 		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target

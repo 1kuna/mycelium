@@ -717,8 +717,8 @@ install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
 install -m 755 firecracker STATE_ROOT/follow/firecracker
 ```
 
-- A job stays where it is when it uses the network, `io_uring` or a GPU, or
-  leaves processes running in the background. When putting it away fails, it
+- A job stays where it is when it uses the network, `io_uring` or a GPU, runs
+  `unsandboxed`, or leaves processes running in the background. When putting it away fails, it
   runs on, and `myce status` says why it stays.
 - A program only wakes on a processor that has every feature the first one
   showed it. Guests hide the features that only some machines have.
@@ -731,7 +731,8 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
   dropped, since starting from the save before is quicker. So a job of a few
   seconds starts over rather than moves.
 - The queue keeps only the newest save, and deletes it after the job ends.
-- If a save can't be used, the job starts from the beginning.
+- If a save can't be used, the job starts from the beginning. If the machine only
+  failed to wake it this time, the save stays and is tried again.
 
 ### Limit concurrent worker setup
 

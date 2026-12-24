@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"mycelium/v7/body"
+	"mycelium/v7/contract"
+	"mycelium/v7/runtime"
 )
 
 // Only what is collected comes back, looking as the job left it.
@@ -76,5 +78,23 @@ func TestWhatAJobClosesStaysClosed(t *testing.T) {
 	}
 	if m := body.Lstat(back + "/all/shut"); m == nil || m.Mode&0o777 != 0 || body.Lstat(back+"/all/shut/out") != nil {
 		t.Errorf("a closed folder came back open: %+v", m)
+	}
+}
+
+// A guest throws away what a job writes outside its own folders, so one that asked to run
+// unsandboxed belongs on the machine itself.
+func TestAnUnsandboxedJobStaysOnTheMachine(t *testing.T) {
+	r := &Runner{Runner: &runtime.Runner{}, Lanes: Lanes{&Lane{Arch: "arm64"}}}
+	lent := cause("donor_lost", "no attached machine has the tools of this system now").Error()
+	for _, isolation := range []string{"", "unsandboxed"} {
+		err := func() (err error) {
+			defer func() { _ = recover() }() // the bare runner has nothing to start it with
+			_, err = r.Start(t.Context(), contract.ProcessSpec{Command: []string{"true"}, Isolation: isolation, Save: t.TempDir(),
+				Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}})
+			return err
+		}()
+		if guest := err != nil && err.Error() == lent; guest != (isolation == "") {
+			t.Errorf("isolation %q: in a guest: %v (%v)", isolation, guest, err)
+		}
 	}
 }

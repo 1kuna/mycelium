@@ -413,7 +413,7 @@ func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	native := goruntime.GOOS == "linux"
-	if l == nil || native && (s.Save == "" || s.Network || len(s.Sidecars)+len(s.Devices) != 0) {
+	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices) != 0) {
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
