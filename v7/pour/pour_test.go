@@ -2,6 +2,7 @@ package pour
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"reflect"
@@ -299,6 +300,14 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 			w.seen[k] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 20, Cores: j.cores, SaveTime: contract.Unknown}
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[j.on.Variant]))] = [2]uint64{j.ram, j.card}
 			w.ran(j, false)
+			if env := j.v.Variants[j.on.Variant].Environment; env != nil {
+				m := &w.machines[slices.IndexFunc(w.machines, func(m contract.MachineView) bool { return m.ID == j.on.Machine })]
+				up := maps.Clone(m.SetUp)
+				if up == nil {
+					up = map[string]time.Time{}
+				}
+				up[env.Key], m.SetUp = j.on.StartedAt, up
+			}
 			j.ended, j.on = true, nil
 		case j.on.Stopping && !w.now.Before(j.leaves):
 			w.ran(j, true)
@@ -1961,6 +1970,32 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 	}
 	if elsewhere == 0 {
 		t.Error("none went to the other machine")
+	}
+}
+
+// Jobs so short that no plan sees them run show all the same that a machine can
+// set jobs up again.
+func TestShortJobsShowThatSetupsWork(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "darwin"))
+	until := w.now.Add(time.Minute)
+	for i := range 100 {
+		j := work(fmt.Sprintf("j%02d", i), 3*time.Second, 1, 1, "darwin")
+		j.v.Variants[0].FirstRunHost = gb
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i)}
+		if i < 12 {
+			j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {contract.VariantKey(j.v.Variants[0]): {
+				Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true, Failures: 1, Until: &until}}}
+		}
+		w.submit(j)
+	}
+	for range 24 {
+		w.step(t, 5*time.Second)
+	}
+	for id, j := range w.jobs {
+		if !j.ended {
+			t.Fatalf("%s has not run after 2 minutes; one tries after the first, and 16 at a time the rest take 35 s", id)
+		}
 	}
 }
 

@@ -463,6 +463,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		Unsized:           m.unsized,
+		SetUp:             m.setUp,
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
 		Preparing:         m.rec.Receipts(m.environments, m.offered),

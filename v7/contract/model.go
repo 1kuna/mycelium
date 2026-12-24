@@ -1197,11 +1197,12 @@ type MachineView struct {
 	Cached       []string          // input cache keys present
 	RecentInputs map[string]bool   `json:"-"` // transfer hints only, never volume evidence
 	Running      []RunningAttempt
-	DiskLeaving  uint64       `json:",omitempty"` // what attempts whose processes are gone still have on disk, and will give back
-	FilesStay    int          `json:",omitempty"` // how many of them have files that their worker can't delete
-	Reserve      uint64       // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
-	AwaitingRAM  bool         // an immediate stop needs a newer memory reading
-	Unsized      []UnsizedRun `json:"-"` // the last jobs of unknown size that ended here
+	DiskLeaving  uint64               `json:",omitempty"` // what attempts whose processes are gone still have on disk, and will give back
+	FilesStay    int                  `json:",omitempty"` // how many of them have files that their worker can't delete
+	Reserve      uint64               // ruled owner reserve on RAM (MY-48), already reflected in Pool.ReserveBytes
+	AwaitingRAM  bool                 // an immediate stop needs a newer memory reading
+	Unsized      []UnsizedRun         `json:"-"` // the last jobs of unknown size that ended here
+	SetUp        map[string]time.Time `json:"-"` // environment recipe -> when a command last began in it here
 
 	CustodyIncomplete bool // worker cannot verify its local launch ledger
 
@@ -1314,6 +1315,10 @@ func (f LaunchFailure) FailedAt() time.Time {
 	}
 	return f.Until.Add(-f.pause())
 }
+
+// SetupDisproves is how long a command that began can still speak against an
+// earlier failure: none before it is Recent after that.
+const SetupDisproves = 2 * maxLaunchRetryDelay
 
 // Recent reports whether another failure would follow this one in a row.
 func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {

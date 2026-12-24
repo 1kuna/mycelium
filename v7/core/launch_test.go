@@ -625,6 +625,14 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	if retry == nil || retry.Ref.Job != j.ID {
 		t.Fatalf("fresh proof should make the route eligible without waiting: %+v", retry)
 	}
+	// The first word of its start is that it has ended. The planner still learns
+	// that this machine can set such jobs up.
+	at := e.clock.Now()
+	must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: retry.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: new(int),
+		Outcome: contract.OutcomeAccepted, StartedAt: &at, Released: true, Run: time.Second}))
+	if up := e.q.snapshot().Machines[0].SetUp; !up["image"].Equal(at) {
+		t.Fatalf("a job that ran there left no trace of its setup: %v", up)
+	}
 }
 
 // Another machine's environment is built after the grant. When that fails, the

@@ -209,6 +209,7 @@ type machine struct {
 	lost     bool
 
 	unsized []contract.UnsizedRun // see contract.MachineView
+	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
@@ -1027,6 +1028,22 @@ func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKe
 	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)
 	// A new slice each time: a plan may still read the old one.
 	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
+}
+
+// noteSetUp remembers that a command began in the environment of v here, which
+// shows that this machine can set it up. A short job ends before any plan sees it.
+func (m *machine) noteSetUp(v *contract.Variant, now time.Time) {
+	if v.Environment == nil {
+		return
+	}
+	// A new map each time: a plan may still read the old one.
+	kept := map[string]time.Time{v.Environment.Key: now}
+	for key, at := range m.setUp {
+		if key != v.Environment.Key && now.Sub(at) < contract.SetupDisproves {
+			kept[key] = at
+		}
+	}
+	m.setUp = kept
 }
 
 // guessed says whether nobody knew how much memory a would take.
