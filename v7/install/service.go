@@ -5,7 +5,10 @@ import (
 	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -97,5 +100,44 @@ func WorkerService(n contract.NodeConfig, config, exe string) string {
 	case string(got) != (Setup{Layout: l, Node: n}).UnitText():
 		return "pending: local unit differs from generated unit"
 	}
+	if l.OS != "linux" {
+		return "current"
+	}
+	unit := filepath.Base(l.Unit())
+	jobs := contract.JobsUnit(unit)
+	// No unit has the last name, so systemd answers with its defaults.
+	out, err := exec.Command("systemctl", "--user", "show", "--property="+limitProperties, unit, jobs, "myce-no-such-unit.service").Output()
+	if limits := uncoveredLimits(string(out)); err == nil && len(limits) > 0 {
+		return "current, but its limits (" + strings.Join(limits, ", ") + ") no longer cover its jobs: to limit those, set them in " + filepath.Join(filepath.Dir(l.Unit()), jobs+".d", "limits.conf")
+	}
 	return "current"
+}
+
+const limitProperties = "CPUWeight,CPUQuotaPerSecUSec,AllowedCPUs,AllowedMemoryNodes,MemoryMin,MemoryLow,MemoryHigh,MemoryMax,MemorySwapMax,MemoryZSwapMax,TasksMax," +
+	"IOWeight,IODeviceWeight,IOReadBandwidthMax,IOWriteBandwidthMax,IOReadIOPSMax,IOWriteIOPSMax"
+
+// uncoveredLimits names what is set for the worker's unit and left at the
+// default for its jobs. shown describes both units and one with the defaults.
+func uncoveredLimits(shown string) []string {
+	units := strings.Split(strings.TrimSpace(shown), "\n\n")
+	if len(units) != 3 {
+		return nil
+	}
+	values := make([]map[string]string, len(units))
+	for i, unit := range units {
+		values[i] = map[string]string{}
+		for _, line := range strings.Split(unit, "\n") {
+			key, value, _ := strings.Cut(line, "=")
+			values[i][key] += value + "\n" // one line for each device
+		}
+	}
+	worker, jobs, defaults := values[0], values[1], values[2]
+	var limits []string
+	for key := range worker {
+		if worker[key] != jobs[key] && jobs[key] == defaults[key] {
+			limits = append(limits, strings.TrimSuffix(key, "PerSecUSec"))
+		}
+	}
+	slices.Sort(limits)
+	return limits
 }

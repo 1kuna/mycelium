@@ -88,7 +88,6 @@ type Discovery struct {
 	} `json:"observed"`
 	Inferred struct {
 		Supplied      []string            `json:"supplied_tools,omitempty"`
-		Undeclared    []string            `json:"undeclared_tools,omitempty"`
 		Tools         []string            `json:"tools,omitempty"`
 		Imports       []string            `json:"imports,omitempty"`
 		UnstagedReads []string            `json:"unstaged_reads,omitempty"`
@@ -115,7 +114,7 @@ func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string
 	if rootErr != nil || fileErr != nil {
 		return errors.New("cannot identify reference")
 	}
-	if credentialFile(filepath.ToSlash(file)) {
+	if holdsCredential(filepath.ToSlash(file), file) {
 		return errors.New("keep credentials local, choose a different reference")
 	}
 	if rel, err := filepath.Rel(project, file); err == nil && filepath.IsLocal(rel) {
@@ -339,17 +338,53 @@ func npmBin(data []byte, tool string) bool {
 	return false
 }
 
+// credentialFile reports a name that says the file is a credential.
 func credentialFile(name string) bool {
 	name = strings.ToLower(name)
 	base := path.Base(name)
 	switch base {
-	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
+	case ".env", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
 		return true
 	}
-	if myceConfig(name) || strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
+	if myceConfig(name) || strings.HasSuffix(name, ".aws/credentials") {
 		return true
 	}
 	return strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample"
+}
+
+// These hold settings, and sometimes a secret among them.
+var settingsFile = regexp.MustCompile(`(?i)(^|/)(\.npmrc|\.pypirc|\.netrc|auth\.json|\.kube/config|\.docker/config\.json)$`)
+
+var secretValue = regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
+var notSecret = regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
+
+// secretSetting finds a password or token that is written out, not one taken
+// from a variable.
+func secretSetting(data []byte) bool {
+	for _, m := range secretValue.FindAllSubmatch(data, -1) {
+		if !notSecret.Match(bytes.Join(m[1:], nil)) {
+			return true
+		}
+	}
+	return bytes.Contains(data, []byte("PRIVATE KEY-----"))
+}
+
+// holdsCredential reports a local file that must stay here, by its name in
+// the project or its content.
+func holdsCredential(name, file string) bool {
+	if credentialFile(name) {
+		return true
+	}
+	if !settingsFile.MatchString(name) {
+		return false
+	}
+	f, err := openRegular(file)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDocument))
+	return err != nil || secretSetting(data)
 }
 
 var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
@@ -864,8 +899,17 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if err != nil {
 			return err
 		}
-		if credentialFile(h.Name) {
-			return errors.New("credential file in frozen source, exclude it with export-ignore in .gitattributes")
+		why := "looks like a credential"
+		stop := credentialFile(h.Name)
+		if !stop && settingsFile.MatchString(h.Name) && h.Typeflag == tar.TypeReg {
+			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
+			if err != nil {
+				return err
+			}
+			stop, why = secretSetting(data), "holds a password or token"
+		}
+		if stop {
+			return fmt.Errorf("nothing was sent: %s %s, and those stay on this machine. Take it out of Git, or add this line to .gitattributes to leave it out of jobs: /%s export-ignore", h.Name, why, h.Name)
 		}
 		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")

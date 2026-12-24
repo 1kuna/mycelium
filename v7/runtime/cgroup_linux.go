@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	goruntime "runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -54,13 +55,10 @@ type taskTime struct{ ran, waited int64 }
 // leaf when it lives in the slice (cgroup v2 forbids processes beside
 // enabled controllers), then enables the controllers attempts use.
 func setupSlice(slice string) (string, error) {
-	if strings.HasSuffix(slice, ".service") && !strings.Contains(slice, "/") {
-		// The installed worker's own unit: systemd delegates its cgroup and
-		// runs the worker in the "worker" subgroup (DelegateSubgroup).
-		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", slice).Output()
-		group := strings.TrimSpace(string(out))
-		if err != nil || group == "" {
-			return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", slice, err)
+	if isUnit(slice) {
+		group, err := jobsGroup(slice)
+		if err != nil {
+			return "", err
 		}
 		slice = group
 	}
@@ -74,24 +72,126 @@ func setupSlice(slice string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := keepOldJobs(slice, self); err != nil {
+		log.Printf("worker: jobs of an earlier release: %v", err)
+	}
+	return slice, prepare(slice, self)
+}
+
+// prepare makes room for jobs in slice, where self is the worker's cgroup.
+func prepare(slice, self string) error {
 	if self == slice {
 		self = filepath.Join(slice, workerLeaf)
-		if err := os.MkdirAll(self, 0o755); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(filepath.Join(self, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0); err != nil {
-			return "", fmt.Errorf("runtime: move worker into its leaf: %w", err)
+		if err := moveInto(self, strconv.Itoa(os.Getpid())); err != nil {
+			return fmt.Errorf("runtime: move worker into its leaf: %w", err)
 		}
 	}
-	controllers := "+cpu +memory"
-	if available, err := os.ReadFile(filepath.Join(slice, "cgroup.controllers")); err == nil && slices.Contains(strings.Fields(string(available)), "io") {
-		controllers += " +io" // the service manager delegates io only where asked (Delegate=)
-	}
-	if err := os.WriteFile(filepath.Join(slice, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
-		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
+	if err := enableControllers(slice); err != nil {
+		return err
 	}
 	preferWorker(slice, self)
-	return slice, nil
+	return nil
+}
+
+// keepOldJobs prepares the worker's own unit too while jobs of a release that
+// kept them there still run in it. Without that, a worker which systemd started
+// anew would have no more of the processors than one of those jobs.
+//
+// Delete it, and besideUnit's callers, once no job runs in a worker's unit.
+func keepOldJobs(slice, self string) error {
+	unit := workerUnit(slice, self)
+	if unit == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(unit)
+	if err != nil || !slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() != workerLeaf }) {
+		return err
+	}
+	return prepare(unit, self)
+}
+
+func moveInto(group string, pids ...string) error {
+	if err := os.MkdirAll(group, 0o755); err != nil {
+		return err
+	}
+	for _, pid := range pids {
+		if err := os.WriteFile(filepath.Join(group, "cgroup.procs"), []byte(pid), 0); err != nil && !errors.Is(err, syscall.ESRCH) {
+			return err
+		}
+	}
+	return nil
+}
+
+func enableControllers(group string) error {
+	controllers := "+cpu +memory"
+	if lists(filepath.Join(group, "cgroup.controllers"), "io") {
+		controllers += " +io" // the service manager delegates io only where asked (Delegate=)
+	}
+	if err := os.WriteFile(filepath.Join(group, "cgroup.subtree_control"), []byte(controllers), 0); err != nil {
+		return fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, group, err)
+	}
+	return nil
+}
+
+func lists(file, controller string) bool {
+	data, err := os.ReadFile(file)
+	return err == nil && slices.Contains(strings.Fields(string(data)), controller)
+}
+
+func isUnit(slice string) bool {
+	return strings.HasSuffix(slice, ".service") && !strings.Contains(slice, "/")
+}
+
+// jobsGroup is the cgroup that holds the installed worker's jobs: a unit of
+// its own beside the worker's, which nothing restarts.
+//
+// Jobs outlive the worker, so they can't live in its unit. Since version 258
+// systemd starts a service's process in the unit's own cgroup, which the
+// kernel refuses while the jobs' controllers are on there: the worker stays
+// down. Later releases first turn those controllers off, and the jobs lose
+// their limits. A holder keeps the unit alive while no job runs.
+func jobsGroup(unit string) (string, error) {
+	out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", unit).Output()
+	worker := strings.TrimSpace(string(out))
+	if err != nil || worker == "" {
+		return "", fmt.Errorf("runtime: the cgroup of %s is unknown: %v", unit, err)
+	}
+	parent, jobs := filepath.Dir(worker), contract.JobsUnit(unit)
+	group := filepath.Join(cgroupRoot, parent, jobs)
+	// Jobs can outlive the holder too. Their group then serves as it is.
+	if _, err := os.Stat(group); err == nil {
+		return group, settleHolder(group)
+	}
+	if out, err := exec.Command("systemd-run", "--user", "--quiet", "--collect", "--unit="+jobs, "--slice="+filepath.Base(parent),
+		"--description=Mycelium jobs, which outlive their worker",
+		"--property=Type=exec", // it is in its cgroup once this returns
+		"--property=Delegate=memory cpu io", "--property=KillMode=process",
+		"sleep", "infinity").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("runtime: start %s: %w: %s", jobs, err, strings.TrimSpace(string(out)))
+	}
+	return group, settleHolder(group)
+}
+
+// settleHolder moves the holder out of the way of the jobs' controllers.
+// systemd can do it (DelegateSubgroup=), but only from version 254 on.
+func settleHolder(group string) error {
+	pids, err := os.ReadFile(filepath.Join(group, "cgroup.procs"))
+	if err == nil {
+		err = moveInto(filepath.Join(group, contract.JobsHolder), strings.Fields(string(pids))...)
+	}
+	if err != nil {
+		return fmt.Errorf("runtime: the holder of %s: %w", group, err)
+	}
+	return nil
+}
+
+// workerUnit is the cgroup of the worker's own unit when slice is the jobs
+// unit beside it, else "".
+func workerUnit(slice, self string) string {
+	if unit := besideUnit(slice); unit != "" && within(unit, self) {
+		return unit
+	}
+	return ""
 }
 
 // besideUnit is the other of the two cgroups that can hold an installed
@@ -110,6 +210,13 @@ func besideUnit(group string) string {
 
 // preferWorker keeps the worker answering whatever its jobs ask for.
 func preferWorker(slice, self string) {
+	if unit := workerUnit(slice, self); unit != "" {
+		// The units divide the processors evenly, so all the jobs together
+		// leave the worker what it needs.
+		if err := setQueueDiskWeight(unit, filepath.Base(unit)); err != nil {
+			log.Printf("worker: set control I/O weight: %v", err)
+		}
+	}
 	if self == filepath.Join(slice, workerLeaf) {
 		if err := (&cgroupGroup{path: self}).write("cpu.weight", strconv.Itoa(mostWeight)); err != nil {
 			log.Printf("worker: set its processor share: %v", err)
@@ -163,10 +270,29 @@ func ownCgroup() (string, error) {
 
 var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 
+// newCgroups makes launches take turns: the first may have to make the jobs
+// unit again, and the others need it finished.
+var newCgroups sync.Mutex
+
 func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
+	newCgroups.Lock()
+	defer newCgroups.Unlock()
 	name := attemptCgroup(p.Ref)
 	g := &cgroupGroup{path: filepath.Join(h.slice, name)}
-	if err := os.Mkdir(g.path, 0o755); err != nil {
+	err := os.Mkdir(g.path, 0o755)
+	if errors.Is(err, fs.ErrExist) {
+		// A worker that died while it launched this attempt left its group.
+		// The kernel refuses to remove one that holds a process.
+		os.Remove(filepath.Join(g.path, limitLeaf))
+		os.Remove(g.path)
+		err = os.Mkdir(g.path, 0o755)
+	} else if unit, ok := strings.CutSuffix(h.slice, contract.JobsUnit("")); ok && errors.Is(err, fs.ErrNotExist) {
+		// The holder was killed, and the group went with its last job.
+		if _, err = setupSlice(filepath.Base(unit) + ".service"); err == nil {
+			err = os.Mkdir(g.path, 0o755)
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("runtime: attempt cgroup: %w", err)
 	}
 	if err := g.configure(p.MemoryLimit); err != nil {
@@ -193,18 +319,37 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 const limitLeaf = "limit"
 
 func (g *cgroupGroup) configure(limit uint64) error {
-	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
-		return err
-	}
-	if err := g.write("cgroup.subtree_control", "+memory"); err != nil {
-		return err
+	if limit == 0 {
+		return g.limit(0)
 	}
 	leaf := filepath.Join(g.path, limitLeaf)
 	if err := os.Mkdir(leaf, 0o755); err != nil {
 		return fmt.Errorf("runtime: attempt memory cgroup: %w", err)
 	}
 	g.path = leaf
-	if err := g.write("memory.oom.group", "1"); err != nil {
+	return g.limit(limit)
+}
+
+// restore gives a running attempt back the accounting and limits that
+// something else took. Memory it was charged for meanwhile stays charged to
+// the group around it.
+func (g *cgroupGroup) restore(limit uint64) error {
+	if _, err := os.Stat(g.path); errors.Is(err, fs.ErrNotExist) {
+		return nil // it has ended
+	}
+	if err := enableControllers(filepath.Dir(g.attemptPath())); err != nil {
+		return err
+	}
+	return g.limit(limit)
+}
+
+func (g *cgroupGroup) limit(limit uint64) error {
+	if outer := (&cgroupGroup{path: g.attemptPath()}); outer.path != g.path {
+		if err := errors.Join(outer.write("memory.oom.group", "1"), outer.write("cgroup.subtree_control", "+memory")); err != nil {
+			return err
+		}
+	}
+	if err := g.write("memory.oom.group", "1"); err != nil || limit == 0 {
 		return err
 	}
 	if err := g.write("memory.max", strconv.FormatUint(limit, 10)); err != nil {
@@ -256,10 +401,8 @@ func (r *Runner) configureBuildIO(cmd *exec.Cmd, share int) (*os.File, error) {
 	if slice == "" {
 		return nil, nil
 	}
-	if _, err := os.Stat(filepath.Join(slice, workerLeaf, "io.weight")); errors.Is(err, fs.ErrNotExist) {
+	if !lists(filepath.Join(slice, "cgroup.subtree_control"), "io") {
 		return nil, nil
-	} else if err != nil {
-		return nil, err
 	}
 	share = max(1, share)
 	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(share))
@@ -417,7 +560,7 @@ func (r *Runner) checkManagedCgroup() error {
 	if err != nil {
 		return err
 	}
-	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) {
+	if r.cfg.Slice == "" || r.cfg.Slice == cgroupRoot || !within(r.cfg.Slice, self) && workerUnit(r.cfg.Slice, self) == "" {
 		return errors.New("legacy custody requires the managed cgroup worker")
 	}
 	var fs unix.Statfs_t
@@ -488,12 +631,16 @@ const mostWeight = 10000 // the kernel's limit
 
 // cpuWeight is the share, for each core the work uses: one core where nothing
 // says. All work that someone waits on counts the same here: a model that
-// answers a person needs little, but at once.
+// answers a person needs little, but at once. Production on every core of the
+// host gets the most there is. The kernel takes whole numbers only, and at a
+// smaller scale two ranks of work that uses part of a core would get the same.
 func cpuWeight(share int, cores float64) int {
+	top := contract.Share("production", "low")
 	if share >= contract.Share("interactive", "low") {
-		share = contract.Share("production", "low")
+		share = top
 	}
-	return max(1, min(mostWeight, int(float64(max(1, share))*cmp.Or(cores, 1)+0.5)))
+	part := float64(max(1, share)) / float64(top) * cmp.Or(cores, 1) / float64(goruntime.NumCPU())
+	return max(1, min(mostWeight, int(part*mostWeight+0.5)))
 }
 
 func (g *cgroupGroup) write(file, value string) error {

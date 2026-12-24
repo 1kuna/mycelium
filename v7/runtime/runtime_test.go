@@ -33,6 +33,8 @@ import (
 	"mycelium/v7/internal/testhost"
 )
 
+var serviceRole func() // a Linux worker under systemd
+
 // The test binary doubles as the attempt supervisor and launcher (RunChild),
 // as a sidecar HTTP server, and as a worker process that starts an attempt
 // and exits (the restart test).
@@ -65,6 +67,8 @@ func TestMain(m *testing.M) {
 			os.Exit(3)
 		}
 		http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	case "service":
+		serviceRole()
 	case "worker":
 		var s contract.ProcessSpec
 		json.Unmarshal([]byte(os.Getenv("RUNTIME_TEST_SPEC")), &s)

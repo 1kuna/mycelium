@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 func checkout(t *testing.T, files map[string]string) (string, func(...string) string) {
@@ -144,23 +146,39 @@ func TestSuiteTools(t *testing.T) {
 		}
 		return s
 	}
-	// A test that skips without ffmpeg must find it. Prose and a tool this
-	// machine lacks add nothing.
-	dir, _ := checkout(t, map[string]string{"run.sh": "set -e\nnpm test\n", "tests/test_a.py": "shutil.which('ffmpeg')\nshutil.which('deno')\n", "README.md": "'jq'"})
+	// The script and what it starts count. Other code, and a tool this machine
+	// lacks, add nothing.
+	dir, _ := checkout(t, map[string]string{"run.sh": "set -e\nnpm test\n\"$root/setup.py\" # go\n", "setup.py": "shutil.which('ffmpeg')\nshutil.which('deno')\nx = 'jq'\n", "tests/test_a.py": "FileNotFoundError('uv')\nshutil.which('uv')\n"})
+	if s := suiteFor(dir, "python3", "-c", "pass"); s.supplied != nil || s.environment.LockFile != "" {
+		t.Fatalf("guessed: %+v", s)
+	}
 	s := suiteFor(dir, "bash", "run.sh")
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
 	}
+	// A tool that can't be locked doesn't stop the command.
+	if err := errors.Join(os.Rename(filepath.Join(bin, "pixi"), filepath.Join(bin, "pixi-ok")), os.WriteFile(filepath.Join(bin, "pixi"), []byte("#!/bin/sh\necho no solution\nexit 1\n"), 0755)); err != nil {
+		t.Fatal(err)
+	}
+	if s = suiteFor(dir, "npm", "test"); s.environment.LockFile != "" || !strings.HasPrefix(s.note, "npm can't be supplied") || !strings.Contains(s.note, "no solution") {
+		t.Fatalf("unsolvable: %+v", s)
+	}
+	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
+		t.Fatal(err)
+	}
 	// A script without an extension names an exact Python.
-	dir, _ = checkout(t, map[string]string{"tools/run": "uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
+	dir, _ = checkout(t, map[string]string{"tools/run": "#!/bin/sh\nexec uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
 	if s = suiteFor(dir, "tools/run", "pytest"); !slices.Equal(s.supplied, []string{"python 3.12.15", "uv 0.9"}) {
 		t.Fatalf("exact Python: %+v", s.supplied)
+	}
+	if s = suiteFor(dir, "uv", "run", "--python", "3.11.2", "python", "a.py"); !slices.Equal(s.supplied, []string{"python 3.11.2", "uv 0.9"}) {
+		t.Fatalf("Python named by the command: %+v", s.supplied)
 	}
 	// The lock beside the script wins over another one in the repository.
 	pixi := "[workspace]\nplatforms = ['linux-64', 'osx-arm64']\n"
 	dir, _ = checkout(t, map[string]string{"ci/pixi.lock": "a", "ci/pixi.toml": pixi, "qa/env/pixi.lock": "b", "qa/env/pixi.toml": pixi, "qa/run.sh": "git status\nffmpeg -version\n"})
 	s = suiteFor(dir, "bash", "qa/run.sh")
-	if s.environment.LockFile != "qa/env/pixi.lock" || !slices.Equal(s.targets, []target{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}) || !s.git || !slices.Equal(s.undeclared, []string{"ffmpeg (package ffmpeg)"}) {
+	if s.environment.LockFile != "qa/env/pixi.lock" || !slices.Equal(s.targets, []target{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}) || !s.git {
 		t.Fatalf("declared: %+v", s)
 	}
 	if mac, err := narrowTargets(s.targets, "macos"); err != nil || !slices.Equal(mac, []target{{OS: "darwin", Arch: "arm64"}}) {
@@ -168,6 +186,48 @@ func TestSuiteTools(t *testing.T) {
 	}
 	if _, err := narrowTargets(s.targets, "linux/arm64"); err == nil {
 		t.Fatal("accepted a system the project's lock doesn't cover")
+	}
+}
+
+// A settings file stops a job only when it holds a secret. The tests' secrets
+// are made up.
+func TestSecretSetting(t *testing.T) {
+	for text, want := range map[string]bool{
+		"fund=false\naudit=false\ncache=.npm-cache\nalways-auth=true\n; token helper\n": false,
+		"//registry.example/:_authToken=${NPM_TOKEN}\n_password=\nemail=a@b.c\n":        false,
+		"//registry.example/:_authToken=abc123\n":                                       true,
+		"_auth = YTpi\n": true,
+		"[pypi]\nusername = __token__\nrepository = https://example.org/simple\n": false,
+		"[pypi]\nusername = __token__\npassword = pypi-abc\n":                     true,
+		"index = https://me:pw@example.org/simple\n":                              true,
+		"machine example.org login me\n":                                          false,
+		"machine example.org login me password pw\n":                              true,
+		`{"auths":{"example.org":{"auth":"YTpi"}}}`:                               true,
+		`{"credsStore":"desktop","auths":{"example.org":{}}}`:                     false,
+		`{"tokens":{"access_token":"abc"}}`:                                       true,
+		"users:\n- user:\n    client-key-data: YWJj\n":                            true,
+	} {
+		if got := secretSetting([]byte(text)); got != want {
+			t.Errorf("%v for %q", got, text)
+		}
+	}
+	ctx := context.Background()
+	dir, _ := checkout(t, map[string]string{"web/.npmrc": "fund=false\n", "a.py": "1"})
+	t.Chdir(dir)
+	resolve := func() error {
+		_, _, err := Portable(ctx, PortableOptions{Command: []string{"python3", "a.py"}, Resolve: true}, contract.Overrides{})
+		return err
+	}
+	if err := resolve(); err != nil {
+		t.Fatal(err)
+	}
+	writeFiles(t, dir, map[string]string{"web/.npmrc": "_authToken=abc\n"})
+	if err := resolve(); err == nil || !strings.Contains(err.Error(), "web/.npmrc holds a password or token") || !strings.Contains(err.Error(), "/web/.npmrc export-ignore") || strings.Contains(err.Error(), "abc") {
+		t.Fatalf("%v", err)
+	}
+	writeFiles(t, dir, map[string]string{".gitattributes": "/web/.npmrc export-ignore\n"})
+	if err := resolve(); err != nil {
+		t.Fatalf("the remedy: %v", err)
 	}
 }
 
