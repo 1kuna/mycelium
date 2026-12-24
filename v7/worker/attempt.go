@@ -174,6 +174,14 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
+// inGuest is whether a machine that may save jobs whole runs this one in a
+// guest. A queue from before Spec.Stays set SavesWhole for all of these too, and
+// a job it launched can start again from its record. Go by SavesWhole alone once
+// no such queue is left.
+func inGuest(l *contract.Launch, devices []contract.Device) bool {
+	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
+}
+
 // moves reports a job that runs whole in a guest, which can freeze it.
 func (a *attempt) moves() bool {
 	p, ok := a.proc.(interface{ Moves() bool })
@@ -782,7 +790,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			Lent:           l.SavesWhole, // a frozen job knows it by the name it had when lent
+			Lent:           inGuest(l, devices), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
@@ -884,7 +892,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
-	if l.SavesWhole {
+	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
