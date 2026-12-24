@@ -4,7 +4,6 @@ any TestIndexedCheckinLoad a deliberate load measurement
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing
-linux TestMemoryBox a container of its own that it may fill
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
 linux TestEachGPUJobHasItsOwnServer a delegated cgroup

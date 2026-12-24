@@ -91,7 +91,7 @@ assigned cards. Individual card readings remain available in attempt history.
 New work starts when its expected peak fits the room defined above. The
 planner, the worker's launch check and background builds use the same sum.
 A stale memory sample or RAM at the reserve holds new starts. The worker can stop an attempt that grows beyond its RAM peak at
-the reserve ([in this order](#who-goes-first)). The queue can order a memory stop when RAM cannot cover its
+the reserve. The queue can order a memory stop when RAM cannot cover its
 commitments. A verified overshoot can raise the reservation for the next
 attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
@@ -119,49 +119,7 @@ room in the queue log, records the memory reading and the room calculated
 from it.
 
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
-stop path. [MY-59 and MY-60](../DECISIONS.md#my-59)
-
-### Who goes first
-
-Nothing is stopped while there is memory. At the reserve the worker stops one
-job that is over its size, whole. It takes the next only if what is free, plus
-what the stopped ones still hold, won't cover the reserve and what the rest
-took since the last reading.
-
-1. **The lowest class first.** Among the jobs over their size, ordinary ones go
-   before a live model (class `interactive`), and production goes last. A job
-   that keeps to its size is never stopped here, so one that doesn't can't hide
-   behind it. If nobody is over, only the queue can make room.
-2. **Then the job furthest over its size.** The size is the grant's `E`, so for
-   a command that ran before it is what was measured, not what was declared.
-   A job whose size nobody stated or measured counts with all it holds once it
-   outgrows the guess. So a job of known size that is a little over never goes
-   before one of unknown size.
-3. **A stop can hang.** From the next reading on, 200 ms later, the memory of a
-   stopped job counts as on its way only while the others can't use up what is
-   free before the reading after that, and for five seconds at most.
-4. **An Intel GPU job** gets SIGTERM once and is never killed by the worker. It
-   can take its time, so rule 3 holds for it from the start.
-
-What a stop gives back is the job's footprint: its own and shared memory, and
-what the kernel holds for it.
-
-| Memory | In the footprint | After the job is stopped |
-| --- | --- | --- |
-| File cache | No, it already counts as free | The kernel drops it when it needs to |
-| Its processes' memory, shared or not | Yes | Free, within a fraction of a second |
-| Memory it shares with another job | In that of whichever touched it first | Stays while the other job uses it |
-| Files in `/dev/shm` or another tmpfs | Yes | Stays until someone deletes them |
-
-The last two count as on their way until the stop is over. The next reading
-shows what really came back, and the next job goes only if memory is still
-short.
-
-On Linux the kernel can run out before the worker reads again. Then it takes the
-process that holds the most, and its whole job. Only production has a better
-score there (`oom_score_adj` 500, all other jobs 1000), so the kernel can take a
-live model or a job within its size before the one that grew (#4004). It kills
-with SIGKILL, Intel GPU jobs too, which nothing in the worker can prevent.
-
-`systemd-oomd` follows neither order, so it must
+stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
+then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+`systemd-oomd` ignores that preference, so it must
 [leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).
