@@ -1853,6 +1853,50 @@ func TestALoanIsOwedToItsLender(t *testing.T) {
 	}
 }
 
+// Room gathered for a big job is of use until it is ready: a job known to be
+// done by then starts, though nothing could stop it. One that would still be
+// there, or whose time nobody knows, does not.
+func TestShortWorkUsesGatheredRoom(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 4, 64, "linux", contract.Device{ID: "c0", Platform: "cuda", MemoryBytes: 64 * gb, Unified: true}))
+	known := func(id string, run time.Duration, cores float64, ram uint64) *truth {
+		j := onGPU(work(id, run, cores, ram, "linux"), "cuda", 0)
+		w.submit(j)
+		w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: run, Spread: run / 10, Success: 1, Samples: 9, Cores: cores, SaveTime: contract.Unknown}
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		return j
+	}
+	known("first", time.Hour, 2, 40)
+	w.step(t, time.Minute)
+	big := known("big", time.Hour, 4, 40)
+	w.step(t, time.Minute)
+	if big.v.Opening == nil {
+		t.Fatal("the big job gathers nothing")
+	}
+	since := big.v.Opening.Since
+	short, long := known("short", 6*time.Second, 1, 1), known("long", 3*time.Hour, 1, 1)
+	unknown := onGPU(work("unknown", 6*time.Second, 1, 1, "linux"), "cuda", 0)
+	unknown.v.Variants[0].FirstRunHost = gb
+	w.submit(unknown)
+	w.step(t, time.Minute)
+	if short.begun.IsZero() || !long.begun.IsZero() || !unknown.begun.IsZero() {
+		t.Fatalf("started: short %t, long %t, unknown %t; want only the short one", !short.begun.IsZero(), !long.begun.IsZero(), !unknown.begun.IsZero())
+	}
+	w.machines[0].Fresh, w.machines[0].Silent = false, true
+	w.step(t, 5*time.Second)
+	w.machines[0].Fresh, w.machines[0].Silent = true, false
+	w.step(t, time.Minute)
+	if o := big.v.Opening; o == nil || !o.Since.Equal(since) {
+		t.Errorf("after a late check-in it gathers %+v, want it since %v", o, since)
+	}
+	for range 120 {
+		w.step(t, time.Minute)
+	}
+	if late := big.begun.Sub(t0); big.begun.IsZero() || late > 63*time.Minute {
+		t.Errorf("the big job started after %v, want as soon as the first ends", late)
+	}
+}
+
 // A command lent the cores nobody wanted gives them back to new work without
 // being stopped for them.
 func TestLentCoresGoToNewWork(t *testing.T) {
