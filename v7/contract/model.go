@@ -1178,7 +1178,7 @@ type Opening struct {
 	GroupLimit int `json:",omitempty"` // immutable fan-out limit on the selected piece
 	PeakCard   uint64
 	CardSource MemorySource
-	Since      time.Time
+	Since      time.Time // when it began on this machine
 	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
 	Generation uint64
 	Machine    string

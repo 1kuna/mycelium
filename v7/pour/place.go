@@ -249,7 +249,18 @@ func urgent(j *job) bool {
 
 // lent says whether h only borrows room that j is gathering.
 func (j *job) lent(h *hold) bool {
-	return h.back && h.a != nil && h.j != nil && compareRank(j, h.j) < 0 && j.v.Opening != nil && j.v.Opening.Machine == h.a.Machine
+	return h.a != nil && j.v.Opening != nil && j.v.Opening.Machine == h.a.Machine && h.owes(j)
+}
+
+// owes says whether h gives its room back when j wants it. Among work of one
+// tier only a job that was gathering there before h started lent it that room.
+// Another would stop it for work that is worth no more.
+func (h *hold) owes(j *job) bool {
+	if !h.back || h.j == nil || compareRank(j, h.j) >= 0 {
+		return false
+	}
+	o := j.v.Opening
+	return j.tier < h.tier || h.a == nil || o != nil && o.Machine == h.a.Machine && !o.Since.After(h.a.StartedAt)
 }
 
 // atOnce says whether h's work gives way to j whatever it loses. Urgent work
@@ -471,7 +482,7 @@ func (m *machine) honors(n *hold, g gone) bool {
 		at := *c.r
 		at.cards = slices.DeleteFunc(slices.Clone(c.r.cards), func(k *card) bool { return !slices.Contains(c.devs, k.d.ID) })
 		out := func(h *hold) bool {
-			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || h.back && c.outranks(h))
+			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || h.owes(c.j))
 		}
 		m.asOf = c.at
 		devs, ok := m.fit(&at, out)
@@ -504,8 +515,6 @@ func (c *claim) out(h *hold) bool {
 	}
 	return by(c.at)(h)
 }
-
-func (c *claim) outranks(h *hold) bool { return h.j != nil && compareRank(c.j, h.j) < 0 }
 
 func (p *pass) begin(j *job, c choice) *hold {
 	m := c.r.m
@@ -939,7 +948,7 @@ func (p *pass) opening(r *route, back bool) (time.Time, []string, bool) {
 		}
 		g := by(t)
 		m.asOf = t
-		out := func(h *hold) bool { return g(h) || back && h.back && h.j != nil && compareRank(r.j, h.j) < 0 }
+		out := func(h *hold) bool { return g(h) || back && h.owes(r.j) }
 		if devs, ok := m.fit(r, out); ok && (m.disk.later(r, false) || m.diskAfter(out).later(r, false)) && (urgent(r.j) || !m.noServer(r)) {
 			return t, devs, true
 		}
@@ -1027,7 +1036,9 @@ func (j *job) gathers(r *route) bool {
 func (p *pass) claim(c *claim) {
 	open := &contract.Opening{Since: p.now, By: c.due, Machine: c.r.m.v.ID, Variant: c.r.vi, Devices: c.devs}
 	if o := c.j.v.Opening; o != nil {
-		open.Since = o.Since
+		if o.Machine == open.Machine {
+			open.Since = o.Since
+		}
 		if !o.By.IsZero() && o.By.Before(open.By) {
 			open.By = o.By
 		}
