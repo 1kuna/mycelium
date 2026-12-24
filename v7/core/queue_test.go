@@ -3237,6 +3237,7 @@ func TestIsolatedPreparationAdmissionUsesRecipeAndMeasuredDisk(t *testing.T) {
 			if got.Losses != 0 || got.EnvironmentPreparation == nil || got.EnvironmentPreparation.Detail != want {
 				t.Fatalf("expected byte counts and no infrastructure loss, got %+v", got)
 			}
+			req.Sample.Disk = slices.Clone(req.Sample.Disk)
 			req.Sample.Disk[0].RoomBytes = 10 * gib
 			check()
 			e.tick()
@@ -3907,6 +3908,7 @@ func TestHostProfilePreparation(t *testing.T) {
 		t.Helper()
 		c := req
 		c.Sample.Pools = slices.Clone(req.Sample.Pools)
+		c.Sample.Disk, c.Environments = slices.Clone(req.Sample.Disk), maps.Clone(req.Environments)
 		r, err := e.q.Checkin(e.ctx, c)
 		if err != nil || r.Recipe != nil || r.PrepareKey != "" {
 			t.Fatalf("check-in: %+v %v", r, err)
