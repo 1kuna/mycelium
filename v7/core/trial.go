@@ -289,7 +289,7 @@ func (q *Queue) dropFormSaves(w *txn) {
 		if fed == nil {
 			fed = q.forProduction()
 		}
-		all := q.asWritten(j, fed) != ""
+		all := takenBack(j, fed) != ""
 		for form, s := range j.FormSaves {
 			if all || q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, s.Target.Platform) {
 				w.dropFormSave(w.job(id), form)
@@ -322,15 +322,25 @@ func (q *Queue) runsRebuilt(id string) bool {
 	return a != nil && a.EndedAt == nil && !contract.WrittenKey(a.VariantKey)
 }
 
-// asWritten says why a job may run in no rebuilt form; "" means it may.
+// asWritten says why a job may start in no rebuilt form; "" means it may.
 func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
+	if why := takenBack(j, fed); why != "" {
+		return why
+	}
+	if q.private(j) {
+		return "it is production's, uses its results or keeps no data on workers, so it runs as written"
+	}
+	return ""
+}
+
+// takenBack says why even what a rebuilt form already did for a job doesn't
+// count; "" means it does.
+func takenBack(j *store.Job, fed map[string]bool) string {
 	switch {
 	case j.FormFailed != "":
 		return "this job failed in a rebuilt form, so it runs as written"
 	case fed[j.ID] || fed[j.Parent]:
 		return "a production job takes its result, so it runs as written"
-	case q.private(j):
-		return "it is production's, uses its results or keeps no data on workers, so it runs as written"
 	}
 	return ""
 }
@@ -338,7 +348,8 @@ func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
 // private is work no form is ever checked with, since a check runs it once
 // more on another machine: production's own, work that uses production's
 // results, directly or through others, and work that asks for its data not to
-// stay on workers. The caller holds q.mu.
+// stay on workers. Where the records behind it are gone it may be, so nothing
+// new starts, but what already ran stands. The caller holds q.mu.
 func (q *Queue) private(j *store.Job) bool {
 	if j.Spec.WorkerData == contract.WorkerDataEphemeral || j.Spec.EffectiveClass() == "production" {
 		return true
@@ -349,16 +360,19 @@ func (q *Queue) private(j *store.Job) bool {
 		}
 		known, ok := q.privateJobs[id]
 		if !ok {
+			known, ok = q.privateBefore[id]
+		}
+		if !ok {
 			from := q.jobs[id]
 			if from == nil {
 				from = q.storedJob(id)
 			}
-			known = from == nil || q.private(from) // records that are gone can't clear it
-			if q.privateJobs == nil || len(q.privateJobs) > 2*len(q.jobs)+1000 {
-				q.privateJobs = map[string]bool{}
-			}
-			q.privateJobs[id] = known
+			known = from == nil || q.private(from)
 		}
+		if q.privateJobs == nil {
+			q.privateJobs = map[string]bool{}
+		}
+		q.privateJobs[id] = known
 		if known {
 			return true
 		}
@@ -399,7 +413,7 @@ func (q *Queue) forProduction() map[string]bool {
 // was refused, or production came to wait for it.
 func (q *Queue) formWithdrawn(j *store.Job, a *store.Attempt) bool {
 	return j.Trial == nil && !contract.WrittenKey(a.VariantKey) &&
-		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || q.asWritten(j, q.forProduction()) != "")
+		(a.FormRefused || a.Stop != nil && a.Stop.Cause == contract.StopForm || takenBack(j, q.forProduction()) != "")
 }
 
 // stopForProduction sends back work that was already running rebuilt when a

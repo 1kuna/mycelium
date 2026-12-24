@@ -1174,6 +1174,57 @@ func (f *formRig) rebuiltRun(t *testing.T) string {
 	return id
 }
 
+// Records expire after a week. Work whose origin is no longer on record starts
+// in no rebuilt form, but a result one already made for it stands.
+func TestARebuiltResultOutlivesItsOriginsRecord(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	at := f.clock.Now()
+	from := func(id string) *contract.PieceDependency {
+		return &contract.PieceDependency{Job: id, Outputs: map[string]string{"in.json": "out.json"}}
+	}
+	_, err := f.q.db.Write(func(tx *store.Tx) error {
+		for _, j := range []*store.Job{{ID: "first"}, {ID: "second", Spec: contract.Spec{After: from("first")}}} {
+			j.Spec.Project, j.Spec.Outputs = spec("x").Project, map[string]string{"out.json": "results"}
+			j.State, j.FinishedAt, j.Outputs = contract.StateSucceeded, &at, f.blobs.keep(`{"p": [0.5]}`)
+			if err := tx.PutJob(j); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	f.know(t, metalForm, contract.FormResult{Shown: true})
+	f.occupyHome(t)
+	next := func() string {
+		s := spec("python", "a.py", "--seed", "0")
+		s.Outputs, s.After = map[string]string{"out.json": "results"}, from("second")
+		return f.queue(t, s).ID
+	}
+	id, mac := next(), f.macs[0]
+	f.round(t)
+	if d := f.live[mac]; d == nil || d.Ref.Job != id || d.Launch.Trial != "" {
+		t.Fatalf("setup: %+v", d)
+	}
+	_, err = f.q.db.Write(func(tx *store.Tx) error { return tx.Delete(store.Jobs, "first") })
+	must(t, err)
+	f.restart(t)
+	f.home.report(t, running(f.live[f.home].Ref))
+	mac.report(t, running(f.live[mac].Ref))
+	f.round(t)
+	f.succeed(t, mac)
+	if got := f.read(t, id); got.State != contract.StateSucceeded || len(got.RebuiltBy) != 1 {
+		t.Fatalf("its result was thrown away: %s, %+v", got.State, got.RebuiltBy)
+	}
+	next()
+	for range 3 {
+		f.round(t)
+		if d := f.live[mac]; d != nil {
+			t.Fatalf("started rebuilt: %+v", d.Launch.Variant)
+		}
+	}
+}
+
 func forProductionAfter(job, piece string) contract.Spec {
 	s := spec("python", "last.py")
 	s.Class = "production"
