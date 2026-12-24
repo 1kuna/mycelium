@@ -267,6 +267,7 @@ func startGPUServer(ctx context.Context, tool, slice, root string) (_ *gpuServer
 	if err := os.Mkdir(s.group.path, 0o755); err != nil {
 		return nil, err
 	}
+	protect(s.group.path)
 	fd, err := os.Open(s.group.path)
 	if err != nil {
 		return nil, err

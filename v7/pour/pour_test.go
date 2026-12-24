@@ -1815,6 +1815,155 @@ func TestLentRoomComesBackInTime(t *testing.T) {
 	}
 }
 
+// Work that borrowed the room of a gathering owes it to that job. When the job
+// goes away, its room is free, and another of the same rank waits its turn.
+func TestALoanIsOwedToItsLender(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "linux"))
+	known := func(id string, run time.Duration, ram uint64) *truth {
+		j := work(id, run, 1, ram, "linux")
+		j.v.Resumable = true
+		w.submit(j)
+		w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: run / 12, Spread: time.Minute, Success: 1, Samples: 9, Cores: 1, SaveTime: 4 * time.Second} // all take far longer
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		return j
+	}
+	known("first", 2*time.Hour, 40).v.Resumable = false
+	w.step(t, time.Minute)
+	big := known("big", time.Hour, 60)
+	w.step(t, time.Minute)
+	for i := range 12 {
+		known(fmt.Sprint("small", i), 3*time.Hour, 4)
+	}
+	w.step(t, 10*time.Minute)
+	lent := 0
+	for _, j := range w.jobs {
+		if j.on != nil && j.on.Backfill {
+			lent++
+		}
+	}
+	if big.v.Opening == nil || lent == 0 {
+		t.Fatalf("gathering %+v, %d on loan: want some beside a gathering", big.v.Opening, lent)
+	}
+	big.v.Ready = false
+	for range 30 {
+		if pl := w.step(t, time.Minute); len(pl.Stops) != 0 {
+			t.Fatalf("stopped %+v for work of the same rank", pl.Stops)
+		}
+	}
+}
+
+// Room gathered for a big job is of use until it is ready: a job known to be
+// done by then starts, though nothing could stop it. One that would still be
+// there, or whose time nobody knows, does not.
+func TestShortWorkUsesGatheredRoom(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 4, 64, "linux", contract.Device{ID: "c0", Platform: "cuda", MemoryBytes: 64 * gb, Unified: true}))
+	known := func(id string, run time.Duration, cores float64, ram uint64) *truth {
+		j := onGPU(work(id, run, cores, ram, "linux"), "cuda", 0)
+		w.submit(j)
+		w.seen[w.key(j, 0, "a")] = contract.Estimate{Duration: run, Spread: run / 10, Success: 1, Samples: 9, Cores: cores, SaveTime: contract.Unknown}
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		return j
+	}
+	known("first", time.Hour, 2, 40)
+	w.step(t, time.Minute)
+	big := known("big", time.Hour, 4, 40)
+	w.step(t, time.Minute)
+	if big.v.Opening == nil {
+		t.Fatal("the big job gathers nothing")
+	}
+	since := big.v.Opening.Since
+	short, long := known("short", 6*time.Second, 1, 1), known("long", 3*time.Hour, 1, 1)
+	unknown := onGPU(work("unknown", 6*time.Second, 1, 1, "linux"), "cuda", 0)
+	unknown.v.Variants[0].FirstRunHost = gb
+	w.submit(unknown)
+	w.step(t, time.Minute)
+	if short.begun.IsZero() || !long.begun.IsZero() || !unknown.begun.IsZero() {
+		t.Fatalf("started: short %t, long %t, unknown %t; want only the short one", !short.begun.IsZero(), !long.begun.IsZero(), !unknown.begun.IsZero())
+	}
+	w.machines[0].Fresh, w.machines[0].Silent = false, true
+	w.step(t, 5*time.Second)
+	w.machines[0].Fresh, w.machines[0].Silent = true, false
+	w.step(t, time.Minute)
+	if o := big.v.Opening; o == nil || !o.Since.Equal(since) {
+		t.Errorf("after a late check-in it gathers %+v, want it since %v", o, since)
+	}
+	for range 120 {
+		w.step(t, time.Minute)
+	}
+	if late := big.begun.Sub(t0); big.begun.IsZero() || late > 63*time.Minute {
+		t.Errorf("the big job started after %v, want as soon as the first ends", late)
+	}
+}
+
+// A machine that cannot set up one job after another is asked with one at a
+// time until that works. The rest go where there is room for them, and
+// production is not held up by what happened to others.
+func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
+	t.Parallel()
+	a, b := box("a", 16, 64, "darwin"), box("b", 16, 64, "darwin")
+	w := newWorld(a, b)
+	full := work("full", 90*time.Second, 16, 60, "darwin")
+	full.v.Variants[0].FirstRunHost, full.v.PinHost = 60*gb, "b"
+	w.submit(full)
+	w.step(t, time.Second)
+	set := func(id string, i int) *truth {
+		j := work(id, 20*time.Minute, 1, 1, "darwin")
+		j.v.Variants[0].FirstRunHost = gb
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i%3)}
+		w.submit(j)
+		return j
+	}
+	for i := range 12 {
+		set(fmt.Sprintf("j%02d", i), i)
+	}
+	failed, elsewhere := 0, 0
+	step := func(broken bool) {
+		w.step(t, 5*time.Second)
+		for _, j := range w.jobs {
+			switch {
+			case j.on == nil || j.v.Variants[0].Environment == nil || j.on.StartedAt.Before(w.now.Add(-5*time.Second)):
+			case j.on.Machine == "b":
+				elsewhere++
+			case broken:
+				key := contract.VariantKey(j.v.Variants[0])
+				f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
+				f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
+				j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+				j.on, j.done, failed = nil, 0, failed+1
+			}
+		}
+	}
+	step(true)
+	if failed != 12 {
+		t.Fatalf("%d first tries, want all 12", failed)
+	}
+	for range 16 {
+		step(true)
+	}
+	if failed > 13 {
+		t.Errorf("%d more tries in 80 s, want one a minute", failed-12)
+	}
+	prod := set("prod", 0)
+	prod.v.Class, prod.v.PinHost = "production", "a"
+	step(false)
+	if prod.on == nil {
+		t.Error("production waits for what happened to other jobs")
+	}
+	for range 8 {
+		step(false)
+	}
+	for id, j := range w.jobs {
+		if j.v.Variants[0].Environment != nil && j.on == nil {
+			t.Errorf("%s still waits after a setup worked and the other machine came free", id)
+		}
+	}
+	if elsewhere == 0 {
+		t.Error("none went to the other machine")
+	}
+}
+
 // A command lent the cores nobody wanted gives them back to new work without
 // being stopped for them.
 func TestLentCoresGoToNewWork(t *testing.T) {
@@ -3088,5 +3237,112 @@ func TestUrgentWorkWaitsWhereItCanStart(t *testing.T) {
 				t.Errorf("waited %v, want at most %v", waited, tc.most)
 			}
 		})
+	}
+}
+
+// One card is taken for hours by work nobody can time and the other by an idle
+// chat model that has it to itself, so a small job waits for nothing but the
+// model. The queue names it at the first ask, and only if the job would start
+// and gains more than loading the model again takes.
+func TestAnIdleModelMakesWay(t *testing.T) {
+	t.Parallel()
+	const reload = 1235 * 1000
+	for _, c := range []struct {
+		name    string
+		ram     uint64
+		offered bool
+		reload  int64
+		want    string
+	}{
+		{"it fits the model's card", 10, true, reload, "chat"},
+		{"the model is in use", 10, false, reload, ""},
+		{"loading it again takes longer than the wait", 10, true, 100 * 3600 * 1000, ""},
+		{"RAM would still be short", 60, true, reload, ""},
+	} {
+		w := newWorld(box("b", 16, 62, "linux", gpu("xpu:0", "xpu", 32), gpu("xpu:1", "xpu", 32)))
+		long := onGPU(work("long", 40*time.Hour, 1, 4, "linux"), "xpu", 20)
+		w.submit(long)
+		w.step(t, 5*time.Second)
+		chat := onGPU(work("chat", 1000*time.Hour, 1, 7, "linux"), "xpu", 25)
+		chat.v.Class, chat.v.Preemptible, chat.v.Replica, chat.v.ReplicaDrain, chat.v.Group = "interactive", true, true, 30*time.Minute, "chats"
+		chat.v.Variants[0].Exclusive, chat.v.Variants[0].FirstRunHost, chat.v.Variants[0].FirstRunDevice = true, 7*gb, 29*gb
+		w.submit(chat)
+		w.step(t, 5*time.Second)
+		if long.on == nil || chat.on == nil || !chat.on.Whole {
+			t.Fatalf("%s: they don't hold the cards: %+v, %+v", c.name, long.on, chat.on)
+		}
+		w.now = w.now.Add(4 * time.Hour)
+		small := onGPU(work("small", 20*time.Minute, 2, c.ram, "linux"), "xpu", 12)
+		small.v.Variants[0].FirstRunHost, small.v.Variants[0].FirstRunDevice = c.ram*gb, 12*gb
+		w.submit(small)
+		why := w.step(t, 5*time.Second).Reasons["small"]
+		var idle []contract.IdleEngine
+		if c.offered {
+			idle = append(idle, contract.IdleEngine{AttemptRef: chat.on.Ref, ReloadMS: c.reload})
+		}
+		got := New().(contract.IdleReleaser).IdleRelease(w.snapshot(), idle, func() bool { return true })
+		if c.want == "" {
+			if got.Head != "" || len(got.Engines) > 0 {
+				t.Errorf("%s: %+v", c.name, got)
+			}
+			continue
+		}
+		if want := (contract.IdleRelease{Head: "small", Engines: []contract.AttemptRef{chat.on.Ref}, DeviceOnly: true}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: got %+v, want %+v; it waits because %+v", c.name, got, want, why)
+		}
+		if d := why.Detail; !strings.Contains(d, "xpu:0 is expected first, after long") || !strings.Contains(d, "xpu:1 sooner if the model chat is idle") {
+			t.Errorf("%s: the reason is %q", c.name, d)
+		}
+		chat.on, chat.ended = nil, true
+		if w.step(t, 5*time.Second); small.on == nil || !slices.Equal(small.on.Devices, []string{"xpu:1"}) {
+			t.Errorf("%s: the model left, and the job runs as %+v", c.name, small.on)
+		}
+	}
+}
+
+// Whatever else runs, an idle engine is named just when a job would start once
+// it had left, and would otherwise wait longer than loading it takes.
+func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
+	t.Parallel()
+	named, kept := 0, 0
+	for seed := range uint64(150) {
+		r := rand.New(rand.NewPCG(seed, 51))
+		w := randomWorld(r)
+		engine := randomJob(r, "engine")
+		engine.v.Class, engine.v.Preemptible, engine.v.Replica, engine.v.ReplicaDrain, engine.run = "interactive", true, true, time.Minute, []time.Duration{1000 * time.Hour}
+		engine.v.Variants, engine.v.WallTime = engine.v.Variants[:1], 0
+		w.submit(engine)
+		for step := range 30 {
+			if step%3 == 0 {
+				w.submit(randomJob(r, fmt.Sprintf("j%02d", step)))
+			}
+			if on := engine.on; on != nil && !on.Stopping {
+				s := w.snapshot()
+				with := New().Plan(s)
+				got := New().(contract.IdleReleaser).IdleRelease(s, []contract.IdleEngine{{AttemptRef: on.Ref, ReloadMS: 1000}}, func() bool { return true })
+				engine.on, engine.ended = nil, true
+				alone := New().Plan(w.snapshot())
+				engine.on, engine.ended = on, false
+				starts := func(pl contract.Plan, id string) bool {
+					return slices.ContainsFunc(pl.Starts, func(s contract.Start) bool { return s.Job == id })
+				}
+				if got.Head != "" {
+					if named++; !starts(alone, got.Head) || starts(with, got.Head) {
+						t.Fatalf("seed %d, step %d: %+v, but without the engine it starts: %t, with it: %t", seed, step, got, starts(alone, got.Head), starts(with, got.Head))
+					}
+				} else {
+					kept++
+					for _, st := range alone.Starts {
+						if why := with.Reasons[st.Job]; !starts(with, st.Job) && !w.jobs[st.Job].v.Spare && why.Code == contract.ReasonWaitingForRoom && why.By == nil {
+							t.Fatalf("seed %d, step %d: %s would start without the engine, which isn't named: %+v", seed, step, st.Job, why)
+						}
+					}
+				}
+			}
+			w.step(t, 30*time.Second)
+		}
+	}
+	if named < 50 || kept < 50 {
+		t.Fatalf("an engine was named %d times and kept %d times", named, kept)
 	}
 }

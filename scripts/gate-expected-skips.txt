@@ -11,6 +11,7 @@ linux TestACachedTreeNeedsNoNAS a disk that takes two names for one file
 linux TestBuildVolumeCommandStartsInWeightedGroup a delegated cgroup with io
 linux TestCgroupCapKillsOnlyItsAttempt a delegated cgroup
 linux TestFreeCacheLeavesRunningJobsAlone a delegated cgroup
+linux TestUnprotectedNeighbourKeepsItsGroupOut a delegated cgroup
 linux TestEachGPUJobHasItsOwnServer a delegated cgroup
 linux TestBrokenGPUServerHoldsNoJob a delegated cgroup
 linux TestGPUServerGoneWithItsMachine a delegated cgroup

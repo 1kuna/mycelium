@@ -713,6 +713,7 @@ func (p fakePublisher) Final(context.Context) error {
 
 // harness is one worker over fakes, driven a check-in at a time.
 type harness struct {
+	moves   bool // this machine may put its jobs away whole
 	t       *testing.T
 	ctx     context.Context
 	stop    context.CancelFunc

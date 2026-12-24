@@ -14,6 +14,6 @@ func FileCache(string) (uint64, string) { return 0, "" }
 func CacheAdvice() string { return "" }
 
 // AllowCache is for Linux workers.
-func AllowCache(context.Context, int) error {
+func AllowCache(context.Context, int, bool) error {
 	return errors.New("only a Linux worker needs this permission")
 }

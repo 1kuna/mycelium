@@ -33,11 +33,36 @@ mine==1.0+local
 	}
 	for lock, why := range map[string]string{
 		"torch==2.11.0\nmamba-ssm==2.2.0\n": "compiled NVIDIA kernels",
+		"torch==2.11.0\nmlx==0.30.0\n":      "Apple's own",
 		"numpy==2.0.0\n":                    "does not pin PyTorch",
 	} {
 		if _, err := translatedPins(lock); err == nil || !strings.Contains(err.Error(), why) {
 			t.Errorf("translatedPins(%q) = %v; want %q", lock, err, why)
 		}
+	}
+}
+
+// A lock made for some systems limits every package to them. Another system
+// needs those packages too, but not the ones its program wants only elsewhere.
+func TestLimitedLockKeepsItsPackages(t *testing.T) {
+	one := "sys_platform == 'linux'"
+	arm, intel := "platform_machine == 'aarch64' and "+one, "platform_machine == 'x86_64' and "+one
+	for name, tc := range map[string]struct {
+		supported []string
+		all       string
+	}{
+		"one system":  {[]string{one}, one},
+		"two systems": {[]string{intel, arm}, "(" + arm + ") or (" + intel + ")"},
+	} {
+		lock := "version = 1\nsupported-markers = [\n    \"" + strings.Join(tc.supported, "\",\n    \"") + "\",\n]\n"
+		raw := "numpy==2.3.4 ; " + tc.all + "\ntorch==2.11.0+cu130 ; " + tc.all + "\ntriton==3.6.0 ; " + tc.all + "\nuvloop==0.21.0 ; " + intel + " and extra == 'fast'\n"
+		got, err := translatedPins(everySystem(raw, []byte(lock)))
+		if want := "numpy==2.3.4\ntorch==2.11.0\nuvloop==0.21.0 ; " + intel + " and extra == 'fast'\n"; err != nil || got != want {
+			t.Errorf("%s: pins = %q, %v; want %q", name, got, err, want)
+		}
+	}
+	if raw := "numpy==2.3.4 ; " + one + "\n"; everySystem(raw, []byte("version = 1\n")) != raw {
+		t.Error("a lock for every system lost a condition of the program's own")
 	}
 }
 
@@ -228,7 +253,8 @@ func TestGPUForms(t *testing.T) {
 		"Intel":                {contract.Spec{Needs: on("xpu"), Environment: env(torch)}, []string{"linux//cuda/1/gpu-from-xpu", "darwin/arm64/metal/1/gpu-from-xpu"}},
 		"NVIDIA":               {contract.Spec{Needs: on("cuda"), Environment: env("torch==2.11.0\n")}, []string{"linux/amd64/xpu/1/gpu-from-cuda", "darwin/arm64/metal/1/gpu-from-cuda"}},
 		"already covered":      {contract.Spec{Needs: on("xpu", "cuda"), Environment: env(torch)}, []string{"darwin/arm64/metal/1/gpu-from-xpu"}},
-		"written for Apple":    {contract.Spec{Needs: on("metal"), Environment: env("torch==2.11.0\n")}, nil},
+		"written for Apple":    {contract.Spec{Needs: on("metal"), Environment: env("torch==2.11.0\n")}, []string{"linux//cuda/1/gpu-from-metal", "linux/amd64/xpu/1/gpu-from-metal"}},
+		"Apple and Intel":      {contract.Spec{Needs: on("metal", "xpu"), Environment: env(torch)}, []string{"linux//cuda/1/gpu-from-xpu"}},
 		"no PyTorch":           {contract.Spec{Needs: on("xpu"), Environment: env("numpy==2.0.0\n")}, nil},
 		"one exact card":       {contract.Spec{Needs: pinned, Environment: env(torch)}, nil},
 		"no locked packages":   {contract.Spec{Needs: on("cuda")}, nil},

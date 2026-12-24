@@ -91,7 +91,9 @@ func setupSlice(slice string) (string, error) {
 		return "", fmt.Errorf("runtime: enable %s controllers in %s: %w", controllers, slice, err)
 	}
 	preferWorker(slice, self)
-	clearShields(slice)
+	if self == filepath.Join(slice, workerLeaf) {
+		protect(self)
+	}
 	return slice, nil
 }
 
@@ -164,6 +166,7 @@ func (h linuxHost) newCgroup(p *plan) (*cgroupGroup, error) {
 		g.close()
 		return nil, err
 	}
+	protect(g.attemptPath())
 	fd, err := os.Open(g.path)
 	if err != nil {
 		g.close()
@@ -250,7 +253,9 @@ func (r *Runner) configureBuildIO(cmd *exec.Cmd, share int) (*os.File, error) {
 	}
 	share = max(1, share)
 	group := filepath.Join(slice, "env-volume-io-"+strconv.Itoa(share))
-	if err := os.MkdirAll(group, 0755); err != nil {
+	if err := os.Mkdir(group, 0755); err == nil {
+		protect(group)
+	} else if !errors.Is(err, fs.ErrExist) {
 		return nil, err
 	}
 	if err := setShare(group, share, 1); err != nil {
@@ -799,8 +804,12 @@ func (g *cgroupGroup) attemptPath() string {
 
 func (g *cgroupGroup) close() {
 	g.started(0, "")
+	outer := g.attemptPath()
+	// The kernel would keep protecting what the job left for a moment after
+	// its group is gone, and refuse it to the next launch.
+	_ = (&cgroupGroup{path: outer}).write("memory.min", "0")
 	os.Remove(g.path)
-	if outer := g.attemptPath(); outer != g.path {
+	if outer != g.path {
 		os.Remove(outer)
 	}
 }

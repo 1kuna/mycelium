@@ -12,6 +12,14 @@ import (
 
 const WorkerDataEphemeral = "ephemeral"
 
+// SavesWhole reports whether a job that keeps no saves may be saved whole by
+// the machine it runs on. Such a save holds its memory, its settings and the
+// files it opened, so production and private work is never saved that way. Nor
+// is an unsandboxed job, whose files are the machine's own.
+func (s *Spec) SavesWhole() bool {
+	return !s.Resumable && s.EffectiveClass() != "production" && s.WorkerData == "" && s.Isolation != "unsandboxed"
+}
+
 // TrialIdentity lets a retry find a pending or failed qualification.
 // Neither value is evidence about what the worker actually ran.
 type TrialIdentity struct {

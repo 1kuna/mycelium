@@ -23,7 +23,7 @@ func TestFormReportDecides(t *testing.T) {
 		"a job without a new form": {plain: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			a := &attempt{dirs: contract.AttemptDirs{Tmp: t.TempDir()}}
+			a := &attempt{dirs: contract.AttemptDirs{Tmp: t.TempDir(), Scratch: t.TempDir()}}
 			a.launch.Trial = contract.TrialCheck
 			if !tc.plain {
 				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
@@ -45,6 +45,10 @@ func TestFormReportDecides(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.json"), []byte(tc.report), 0o600); err != nil {
 					t.Fatal(err)
 				}
+			}
+			// macOS deletes an ended job's temp folder with its account.
+			if err := os.RemoveAll(a.dirs.Tmp); err != nil {
+				t.Fatal(err)
 			}
 			res := contract.AttemptResult{Success: true, Outcome: contract.OutcomeAccepted, Outputs: map[string]contract.FileRef{"r.json": {}}}
 			(&worker{}).formResult(a, &res)

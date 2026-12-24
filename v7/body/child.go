@@ -18,8 +18,20 @@ type Child struct {
 	Root      string      // set by Run
 	Group     string      // the control group it runs in, if any
 
+	// Freezer is where the guest keeps what can freeze a job, "" when it has
+	// nothing. Images is where a frozen one goes, and Thaw what it was.
+	Freezer, Images string
+	Thaw            *Frozen
+
+	Stays   func(why string)           `json:"-"` // it could not be frozen and runs on
 	Emit    func(Out)                  `json:"-"` // its output as it comes
 	Started func(func(syscall.Signal)) `json:"-"` // gets a way to signal the job
+}
+
+// Frozen is what a guest must know about a job in Images to wake it.
+type Frozen struct {
+	Root  int       // its main process
+	Pipes [2]string // its output and its errors, as it knows them
 }
 
 // Out is output in the order it was made.
@@ -34,7 +46,9 @@ type Ending struct {
 	Code   int
 	Signal int // what killed it
 	Why    string
-	Closed bool // Why is something home has and doesn't show
-	Up     bool // not an end: it is running
-	Over   bool // it ended by itself or by a signal
+	Closed bool    // Why is something home has and doesn't show
+	Up     bool    // not an end: it is running
+	Over   bool    // it ended by itself or by a signal
+	Stays  string  // not an end: it could not be frozen
+	Frozen *Frozen // it did not end, but was put away
 }

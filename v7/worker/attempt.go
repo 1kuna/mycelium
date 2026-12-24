@@ -72,6 +72,8 @@ type attempt struct {
 	refusedRAM      *contract.RAMRetry
 	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
+	mayMove         bool          // NodeConfig.MovesJobs
+	stays           string        // why its last save failed for good: it can't leave this machine
 	killing         bool          // a stop has an outstanding drain
 	filesStay       bool          // see contract.AttemptReport
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
@@ -110,6 +112,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 		released: make(chan struct{}),
 		rec:      rec,
 		phase:    contract.PhaseStaging,
+		mayMove:  w.cfg.Node.MovesJobs,
 	}
 	a.ctx, a.cancel = context.WithCancel(w.ctx)
 	launchCtx := files.WithWriteOwner(a.ctx, a.ref)
@@ -124,6 +127,7 @@ func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+	r.CanMove, r.StaysWhy = a.leaving()
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
@@ -162,6 +166,36 @@ func (a *attempt) mainStarted() *time.Time {
 // live reports whether the attempt still holds a process tree the worker controls.
 func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
+}
+
+// moves reports a job that runs whole in a guest, which can freeze it.
+func (a *attempt) moves() bool {
+	p, ok := a.proc.(interface{ Moves() bool })
+	return ok && p.Moves()
+}
+
+// savesSomething reports an attempt that may leave a save behind.
+func (a *attempt) savesSomething() bool { return a.launch.Resumable || a.launch.SavesWhole }
+
+// leaving says how this attempt's work can leave this machine, and if it can't, why.
+func (a *attempt) leaving() (move, why string) {
+	switch {
+	case !a.live() || !a.mayMove:
+		return "", ""
+	case a.stays != "":
+		return "", a.stays
+	case a.moves():
+		return contract.MoveProgram, ""
+	case a.launch.Resumable:
+		return contract.MoveSaves, ""
+	case a.launch.NoRetainedData:
+		return "", "this machine keeps nothing of its jobs"
+	case len(a.launch.Devices) != 0:
+		return "", "a program on a GPU can't be frozen whole, and it keeps no saves"
+	case a.launch.SavesWhole && a.launch.Variant.Network:
+		return "", "it uses the network, and would have another address where it carries on"
+	}
+	return "", "it runs directly on this machine and keeps no saves"
 }
 
 // stuck reports a killed setup step that only the kernel still holds.
@@ -624,7 +658,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	w.mu.Unlock()
 	var staged uint64
 	var findings []error
-	if l.Resumable {
+	if a.savesSomething() {
 		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		n, err := w.restore(a)
 		if err != nil {
@@ -737,6 +771,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
+			Lent:           l.Resume != nil && !l.Resumable && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {
@@ -836,6 +871,9 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
+	}
+	if l.SavesWhole {
+		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
 	// before any payload has had a chance to change its files or environment.
@@ -1451,7 +1489,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 // beside it, and applies the job's own wall time. It returns false at
 // worker shutdown when the next worker will adopt the tree.
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
-	if a.launch.Resumable {
+	if a.savesSomething() {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
 			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
 		}
@@ -1649,7 +1687,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if stop == nil {
 		w.formResult(a, &res)
 	}
-	if a.pubDone != nil && !w.publishFinal(a, res.Outcome) {
+	if a.pubDone != nil && !w.publishFinal(a, res.Outcome, res.Run) {
 		return nil
 	}
 	if res.Outcome == contract.OutcomeJobFault {
@@ -1700,15 +1738,27 @@ func (w *worker) recordStop(a *attempt) {
 // until the save is accepted or proven invalid. A result that ends the job
 // (success, the job's own failure) needs no save, so a local failure costs
 // only the save.
-func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
+//
+// A whole program that saved itself is as large as its memory, however little
+// it had done. Fetching it takes about as long as sending it, so once sending
+// has taken half as long as the job ran here, starting from the last accepted
+// save again is the quicker way, and this one is dropped.
+func (w *worker) publishFinal(a *attempt, outcome contract.Outcome, ran time.Duration) bool {
 	if !w.awaitBound(a.ctx) {
 		return false
 	}
 	requeues := outcome == contract.OutcomePlanned || outcome == contract.OutcomeHostFault
 	for {
-		err := w.retry(a, func() error { return a.pub.Final(a.ctx) })
+		err := w.retry(a, func() error {
+			if a.launch.Resumable {
+				return a.pub.Final(a.ctx)
+			}
+			return w.finalWithin(a, max(ran/2, w.currentPeriod()))
+		})
 		switch {
 		case err == nil:
+		case errors.Is(err, errNotWorthSending):
+			log.Printf("worker: %v: sending its save takes longer than the %v it ran here; it goes on from the save before", a.ref, ran.Round(time.Second))
 		case a.ctx.Err() != nil || refused(err):
 			w.giveUp(a, "final checkpoint", err)
 			return false
@@ -1734,6 +1784,34 @@ func (w *worker) publishFinal(a *attempt, outcome contract.Outcome) bool {
 		w.mu.Unlock()
 		return true
 	}
+}
+
+var errNotWorthSending = errors.New("the save is not worth sending")
+
+// finalWithin gives the final save this long. A queue that didn't answer
+// meanwhile says nothing of the save, so then there is more time.
+func (w *worker) finalWithin(a *attempt, limit time.Duration) error {
+	ctx, cancel := context.WithCancelCause(a.ctx)
+	defer cancel(nil)
+	go func() {
+		for {
+			began := w.clock.Now()
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.clock.After(limit):
+			}
+			if w.answered.Load() > began.UnixNano() {
+				cancel(errNotWorthSending)
+				return
+			}
+		}
+	}()
+	err := a.pub.Final(ctx)
+	if err != nil && errors.Is(context.Cause(ctx), errNotWorthSending) {
+		return errNotWorthSending
+	}
+	return err
 }
 
 // causePublishPending: the attempt exited with a save the worker hasn't
@@ -1964,7 +2042,7 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) {
 		return false
 	}
 	var api *contract.APIError

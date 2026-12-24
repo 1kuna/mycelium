@@ -136,9 +136,9 @@ func OOMDAdvice(unit string) string {
 		"To turn that off: sudo systemctl set-property " + unit + " ManagedOOMMemoryPressure=auto ManagedOOMSwap=auto"
 }
 
-// What lets a worker free more of the file cache other programs left behind.
+// What lets a worker free more of the file cache that ended programs left.
 const (
-	CacheNeedsPermission = `let the worker free file cache that other programs left behind: run sudo "$(command -v myce)" allow-cache there once`
+	CacheNeedsPermission = `let the worker free file cache that ended login sessions left behind: run sudo "$(command -v myce)" allow-cache there once`
 	CacheNeedsKernel     = "update the Linux kernel there: this one can't free file cache without touching programs' memory"
 )
 
@@ -248,6 +248,10 @@ func (i Inventory) EnforcesColdRAMLimit(v Variant) bool {
 
 // SandboxGuest marks a lane that runs each job in a guest of its own.
 const SandboxGuest = "guest"
+
+// SandboxMoves marks a lane whose guests can put a running job away whole, and
+// wake one that was put away elsewhere (NodeConfig.MovesJobs).
+const SandboxMoves = "moves"
 
 // SupportsReadOnlyCache reports whether the lane can deny job writes
 // to a shared package tree even for unsandboxed commands.
@@ -709,7 +713,7 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 	// Eviction alone only changes the cost of preparing it again.
 	if r := v.Environment; r != nil && r.ImageKey != "" {
 		key := r.Key
-		if i.IsolatedEnvironmentBuilds == "ready" {
+		if i.IsolatedEnvironmentBuilds == "ready" && !i.lent(v) {
 			key = r.ImageKey
 		} else if r.IsolatedImage() {
 			return "" // capability disappeared after delivery
@@ -865,8 +869,15 @@ func (v Variant) ForInventory(inv Inventory) Variant {
 	return v.forInventory(inv, false)
 }
 
+// lent reports that inv's machine runs v in a guest. Its environment then
+// comes from another machine, so what this one can build doesn't count.
+func (inv Inventory) lent(v Variant) bool {
+	l, ok := inv.Lane(v.Target)
+	return ok && l.From != ""
+}
+
 func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" {
+	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv, legacy)
@@ -878,7 +889,7 @@ func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
 // ForPrewarmStage persists the estimate for this worker while leaving
 // recipe selection to delivery's fresh inventory check.
 func (v Variant) ForPrewarmStage(inv Inventory) Variant {
-	if !inv.SupportsTargetedStaging() {
+	if !inv.SupportsTargetedStaging() || inv.lent(v) {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv, false)
@@ -1145,7 +1156,7 @@ type Opening struct {
 	GroupLimit int `json:",omitempty"` // immutable fan-out limit on the selected piece
 	PeakCard   uint64
 	CardSource MemorySource
-	Since      time.Time
+	Since      time.Time // when it began on this machine
 	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
 	Generation uint64
 	Machine    string
@@ -1278,6 +1289,8 @@ type LaunchFailure struct {
 	Unsupported bool `json:"unsupported,omitempty"`
 	// Cache marks a launch that lacked RAM only because file cache held it.
 	Cache bool `json:"cache,omitempty"`
+	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
+	Setup bool `json:"setup,omitempty"`
 }
 
 // Holds reports whether a machine still shows the evidence the launch failed against.
@@ -1294,8 +1307,20 @@ func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
 		last.Failures = 0
 	}
 	f.Failures = last.Failures + 1
-	until := now.Add(min(EnvironmentRetryDelay<<min(f.Failures-1, 10), maxLaunchRetryDelay))
+	until := now.Add(f.pause())
 	f.Until = &until
+}
+
+func (f LaunchFailure) pause() time.Duration {
+	return min(EnvironmentRetryDelay<<min(max(f.Failures-1, 0), 10), maxLaunchRetryDelay)
+}
+
+// FailedAt is when the launch failed.
+func (f LaunchFailure) FailedAt() time.Time {
+	if f.Until == nil {
+		return time.Time{}
+	}
+	return f.Until.Add(-f.pause())
 }
 
 // Recent reports whether another failure would follow this one in a row.
@@ -1349,6 +1374,7 @@ type JobView struct {
 	WallTime      time.Duration                // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere
 	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
+	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
@@ -1980,6 +2006,12 @@ type Deliverer interface {
 // would meet, without placing them.
 type Previewer interface {
 	PreviewReplicas(s Snapshot, count int) []ReplicaQuote
+}
+
+// IdleReleaser is a planner that can say which idle engines should make way
+// for a waiting job, and names none once current is false.
+type IdleReleaser interface {
+	IdleRelease(s Snapshot, idle []IdleEngine, current func() bool) IdleRelease
 }
 
 // Delivery tests planned starts and builds, in grant order, against the

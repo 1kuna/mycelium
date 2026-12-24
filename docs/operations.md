@@ -694,6 +694,46 @@ that has just started. The worker logs it and lends nothing if it was built
 otherwise. Sign a Mac build with `deploy/guest.entitlements`, as the deploy
 script does, or that Mac runs no Linux jobs.
 
+### Move jobs while they run
+
+An ordinary ARM Linux CPU job can leave its machine without starting over. The
+queue has the whole program put away, with its memory and files, and it carries
+on where it was on another machine. The program needs no change. It happens when
+a machine is told to stop lending with `myce leave --now`, or when the planner
+needs its room for work that ranks higher.
+
+It is off until a machine is told to take part, with `myce install --moves-jobs`
+(`"moves_jobs": true`) beside `--linux-guests`. Such a machine runs these jobs in
+a guest from the start, on Linux too.
+
+Give the donor two more files and restart its worker. Macs fetch the first from
+it. Build `criu.cpio` with [this script](../deploy/guest-freezer.sh), and take
+`firecracker` 1.19 for ARM Linux from its
+[releases](https://github.com/firecracker-microvm/firecracker/releases). The
+donor's worker account needs access to `/dev/kvm`.
+
+```sh
+install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
+install -m 755 firecracker STATE_ROOT/follow/firecracker
+```
+
+- A job stays where it is when it uses the network, `io_uring` or a GPU, runs
+  `unsandboxed`, or leaves processes running in the background. When putting it away fails, it
+  runs on, and `myce status` says why it stays.
+- A program only wakes on a processor that has every feature the first one
+  showed it. Guests hide the features that only some machines have.
+- A save holds the program's memory, its environment variables and the files it
+  opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are
+  never saved this way. Mark private work with one of those.
+- A machine with an owner's memory reserve (`myce host profile`) keeps nothing
+  of its jobs, so they stay there.
+- A save that takes more than half as long to send as the job ran there is
+  dropped, since starting from the save before is quicker. So a job of a few
+  seconds starts over rather than moves.
+- The queue keeps only the newest save, and deletes it after the job ends.
+- If a save can't be used, the job starts from the beginning. If the machine only
+  failed to wake it this time, the save stays and is tried again.
+
 ### Limit concurrent worker setup
 
 Workers size the setup window from sampled spare CPU cores, within the CPU
@@ -818,24 +858,32 @@ starts, so the line stays until its next start.
 Copies, builds and backups leave their files in RAM. On a Linux machine whose
 Nvidia GPU shares that RAM, a second GPU job can start only in RAM that is
 wholly free, so the worker frees as much of that cache as the job needs. It
-leaves running jobs, programs' memory and swap alone, and takes the cache that
-has gone unused longest first.
+frees only its own cache and what ended programs left behind. It asks the
+kernel only where every running program is protected, and never touches
+programs' memory or swap.
 
-It can always do this for its own cache and for what finished jobs and the
-user's stopped services left behind. Cache left by login sessions (SSH, a terminal) and by system
-services belongs to root. Installing or attaching a worker prints the command
-that lets the worker free that too, and a job that waits only for this names it:
+It can always do this for itself and for finished jobs. Cache left by ended
+login sessions (SSH, a terminal) belongs to root. Installing or attaching a
+worker prints the command that lets the worker free that too, and a job that
+waits only for this names it:
 
 ```sh
 sudo "$(command -v myce)" allow-cache
 ```
 
 Run it once as the worker's user. It takes effect at once, survives a reboot
-and restarts nothing. Cache the kernel charges to no service or session
-stays, because the kernel can't take it without touching running jobs, and the
-worker doesn't count it. The command hands that user three kernel files, through
-`/etc/systemd/system/user@UID.service.d/50-mycelium-cache.conf`. To go back,
-delete that file and restart the machine.
+and restarts nothing. It lets that user's worker ask for the cache in the
+user's own slice (`user-UID.slice`), and has systemd protect that user's
+services and every login session from such requests, in two
+`50-mycelium-cache.conf` files under `/etc/systemd/system`. The protection
+changes nothing when the machine itself runs short of memory. Take it all back
+with `sudo "$(command -v myce)" allow-cache --undo`.
+
+Cache of system services stays, and so does cache from the user's other stopped
+services. The worker doesn't count either as available. A file an ended session
+read counts as left behind even if a running program still uses it. The worker
+leaves an eighth of what it finds, because the kernel takes such files last, but
+that program may still have to read parts of one from disk again.
 
 ### Qualify a fleet storage layout
 

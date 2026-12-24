@@ -485,6 +485,8 @@ func (p *pass) never(r *route) (why, pending string) {
 		return "production needs its tools on the machine itself", ""
 	case lane.From != "" && j.NoGuest != "":
 		return "a guest can't run it: " + j.NoGuest, ""
+	case j.Frozen && (v.Form != nil || !slices.Contains(lane.Sandbox, contract.SandboxMoves)):
+		return "it was put away while it ran, and this machine can't wake such jobs", ""
 	case v.Form != nil && v.Form.Check && j.Class == "production":
 		return "production runs only the program its author wrote", ""
 	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
@@ -565,6 +567,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
+	}
+	if b := m.breaks(r); b != nil {
+		if until := b.last.Add(contract.EnvironmentRetryDelay); b.trying || until.After(p.now) {
+			until = later(until, soon)
+			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
+		}
 	}
 	key := contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
 	failures := []contract.LaunchFailure{j.LaunchFailures[m.v.ID][key]}

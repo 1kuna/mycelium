@@ -711,7 +711,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 			d.Files = nil
 			row.Dependency = &d
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil {
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && !row.Checkpoint.Whole() {
 			cp := *row.Checkpoint
 			cp.Files = nil
 			row.Checkpoint = &cp
@@ -765,6 +765,10 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	if n < len(w.see) {
 		step := jobStep{tx: t, v: t.Batch().View(), now: w.now, f: f}
 		return false, step.see(w.see[n])
+	}
+	n -= len(w.see)
+	if n < len(w.drop) {
+		return false, dropFile(t, w.drop[n], f.Clock)
 	}
 	c.After = paged.Key{}
 	return true, nil

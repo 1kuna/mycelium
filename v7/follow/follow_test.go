@@ -252,7 +252,7 @@ func TestTranslate(t *testing.T) {
 func TestOwnFoldersAreSeen(t *testing.T) {
 	work := filepath.Clean(t.TempDir()) // the temporary folder may be given with a doubled slash
 	write(t, work+"/sub/in.txt", "x")
-	p := Plan{Folders: []folder{{Path: work, Own: true}}, About: about{UID: 1000, GID: 1000}}
+	p := Plan{Folders: []folder{{Path: work, Seen: work, Own: true}}, About: about{UID: 1000, GID: 1000}}
 	l := &body.Listing{Err: 2}
 	p.lead(filepath.Dir(work), l)
 	if m := l.Ents[filepath.Base(work)]; l.Err != 0 || m == nil || !m.Dir() || m.UID != 1000 {
@@ -362,7 +362,7 @@ func TestALoanEndsOnce(t *testing.T) {
 // A donor that restarted holds the environment again as soon as a job asks.
 // Once it is cleaned away, no answer says that a file in it never was.
 func TestARestartedDonorKeepsItsLoans(t *testing.T) {
-	root := t.TempDir()
+	root := filepath.Clean(t.TempDir())
 	write(t, root+"/a", "a")
 	envs := &lent{held: map[string]int{}}
 	loans := []Loan{{"one", "env"}}
@@ -484,7 +484,7 @@ func TestAFailedLookIsNoAnswer(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root may look at everything")
 	}
-	root := t.TempDir()
+	root := filepath.Clean(t.TempDir())
 	write(t, root+"/in/data", "x")
 	if err := os.Chmod(root+"/in", 0o444); err != nil { // names can be read, the files not looked at
 		t.Fatal(err)
@@ -502,7 +502,7 @@ func TestAFailedLookIsNoAnswer(t *testing.T) {
 
 // A donor out of file handles has no answer; the job is told an error instead.
 func TestADonorOutOfHandlesIsNoAnswer(t *testing.T) {
-	root := t.TempDir()
+	root := filepath.Clean(t.TempDir())
 	write(t, root+"/data", "x")
 	d := &donor{Lend: Lend{Open: []string{root}}}
 	var was syscall.Rlimit

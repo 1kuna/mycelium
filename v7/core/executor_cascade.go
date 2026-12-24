@@ -429,8 +429,21 @@ func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
 			return err
 		}
 	}
+	save := paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}
+	if save.Owner != 0 && j.Checkpoint.Whole() {
+		files, err := readFileRange(s.v, save)
+		if err != nil {
+			return err
+		}
+		for _, ref := range append(refs(files), j.Checkpoint.Marker) {
+			if err := dropFile(s.tx, ref, s.f.Clock); err != nil {
+				return err
+			}
+		}
+		save.Owner = 0
+	}
 	for _, key := range [...]paged.Key{
-		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
+		save,
 		{Space: paged.Output, Owner: j.outputOwner()},
 		{Space: paged.Dependency, Owner: j.DependencyRef},
 	} {

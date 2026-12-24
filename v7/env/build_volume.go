@@ -96,6 +96,10 @@ func (c *Cache) buildCapacity(staging uint64) (uint64, error) {
 	if runtime.GOOS != "darwin" {
 		return capacity, nil
 	}
+	// The private cache of a job that leaves nothing behind doesn't exist yet.
+	if err := os.MkdirAll(c.root, 0700); err != nil {
+		return 0, err
+	}
 	free, total, err := localfs.Usage(c.root)
 	if err != nil {
 		return 0, err

@@ -18,10 +18,11 @@ import (
 
 // lend makes this worker part of package follow, if its machine was told to:
 // an ARM Linux machine serves its tools and environments, and a Mac runs Linux
-// jobs with them.
+// jobs with them. With NodeConfig.MovesJobs an ARM Linux machine also starts its
+// own jobs in guests, and both let them move while they run.
 func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contract.Environments, p contract.Prober, sweep contract.Sweeper) (contract.Runner, contract.Environments, contract.Prober) {
 	n := cfg.Node
-	if !n.LinuxGuests || goruntime.GOARCH != "arm64" {
+	if !n.LinuxGuests && !n.MovesJobs || goruntime.GOARCH != "arm64" {
 		return r, cache, p
 	}
 	api, ok := cfg.API.(interface {
@@ -40,17 +41,33 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		home, _ := os.UserHomeDir()
 		hidden, credentials := hiddenPaths(home, n)
 		tree := filepath.Join(n.CacheRoot, "environments")
+		exe, err := os.Executable()
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
 		open := append(append([]string{tree}, n.ReadRoots...), n.ExecRoots...)
 		go func() {
 			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,
 				Hidden: append(append(credentials, env.ProjectWheelCache(tree)), outside(hidden, tree)...),
 				Report: func(ctx context.Context, b contract.Body) error {
+					if n.MovesJobs {
+						if err := l.Own(ctx, b); err != nil {
+							log.Printf("worker: no job can move from here: %v", err)
+						}
+					}
 					return api.Call(ctx, "POST", contract.RouteBody[len("POST "):], b, nil)
 				}})
 			if err != nil && ctx.Err() == nil {
 				log.Printf("worker: its tools are not lent: %v", err)
 			}
 		}()
+		native, ok := r.(*runtime.Runner)
+		if !n.MovesJobs || !ok || err != nil {
+			break
+		}
+		if why := body.CanGuest(state); why != "" {
+			log.Printf("worker: no job can move from here: %s", why)
+			break
+		}
+		return &follow.Runner{Runner: native, Lanes: follow.Lanes{l}}, cache, &follow.Mover{Prober: p, Lane: l}
 	case "darwin":
 		exe, err := os.Executable()
 		native, ok := r.(*runtime.Runner)
@@ -66,7 +83,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		sweep.Register(follow.Shelf(l.Cache))
 		l.Start(ctx)
 		lanes := follow.Lanes{l}
-		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
+		return &follow.Runner{Runner: native, Lanes: lanes}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes, Moves: n.MovesJobs}
 	}
 	return r, cache, p
 }

@@ -87,11 +87,16 @@ func (s *shelf) ask(route string, in, out any) error {
 func (s *shelf) own(p string) int {
 	best := -1
 	for i, f := range s.job.Folders {
-		if body.Under(p, f.Path) && (best < 0 || len(f.Path) > len(s.job.Folders[best].Path)) {
+		if body.Under(p, f.Seen) && (best < 0 || len(f.Seen) > len(s.job.Folders[best].Seen)) {
 			best = i
 		}
 	}
 	return best
+}
+
+// here is where a path in folder i really is.
+func (p Plan) here(i int, seen string) string {
+	return p.Folders[i].Path + strings.TrimPrefix(seen, p.Folders[i].Seen)
 }
 
 // listing shows a folder of the job's here as the job's user would have it.
@@ -100,6 +105,11 @@ func (p Plan) listing(i int, dir string) *body.Listing {
 	for _, m := range l.Ents {
 		m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 		m.Ino ^= 1 << 62 // the donor may use the same number
+		for _, f := range p.Folders {
+			if f.Path != f.Seen && body.Under(m.Link, f.Path) {
+				m.Link = f.Seen + strings.TrimPrefix(m.Link, f.Path)
+			}
+		}
 	}
 	return l
 }
@@ -112,7 +122,7 @@ func made(m *body.Meta) bool { return m != nil && m.Ino&leads != 0 }
 // lead adds the way to the job's folders, which the donor doesn't have.
 func (p Plan) lead(dir string, l *body.Listing) {
 	for _, f := range p.Folders {
-		o := f.Path
+		o := f.Seen
 		if !body.Under(o, dir) {
 			continue
 		}
@@ -155,7 +165,7 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 		return l, nil
 	}
 	if i := s.own(p); i >= 0 {
-		l = s.job.listing(i, p)
+		l = s.job.listing(i, s.job.here(i, p))
 	} else if only {
 		l = &body.Listing{Err: 2}
 		s.job.lead(p, l)
@@ -455,6 +465,9 @@ func fetch(ctx context.Context, d *Donor, p Plan) error {
 	if err := common(ctx, d, p); err != nil {
 		return err
 	}
+	if p.Known == "" { // its guest asks for what it opens, one by one
+		return nil
+	}
 	return foresee(ctx, d, p)
 }
 
@@ -474,7 +487,9 @@ func common(ctx context.Context, d *Donor, p Plan) error {
 		}
 		for _, o := range old { // a running guest has its program in memory
 			_ = os.Remove(o)
-			_ = os.Remove(strings.TrimSuffix(o, ".program") + ".initrd")
+			for _, i := range glob(strings.TrimSuffix(o, ".program") + "*.initrd") {
+				_ = os.Remove(i)
+			}
 		}
 	}
 	return firstDisk(ctx, d, p.Dir)
@@ -561,13 +576,15 @@ func (s *shelf) missed(opened []string) usedAsk {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	foreseen := func(p string) bool {
-		return s.own(p) >= 0 || slices.ContainsFunc(s.job.Folders, func(f folder) bool { return body.Under(f.Path, p) }) || slices.ContainsFunc(s.job.Roots, func(r string) bool { return body.Under(p, r) })
+		return s.own(p) >= 0 || slices.ContainsFunc(s.job.Folders, func(f folder) bool { return body.Under(f.Seen, p) }) || slices.ContainsFunc(s.job.Roots, func(r string) bool { return body.Under(p, r) })
 	}
 	u := usedAsk{Kind: s.job.Kind}
 	u.Used.Files = slices.DeleteFunc(slices.Clone(opened), foreseen)
 	u.Used.Dirs = slices.DeleteFunc(slices.Sorted(maps.Keys(s.asked)), foreseen)
 	return u
 }
+
+func glob(p string) []string { found, _ := filepath.Glob(p); return found }
 
 const (
 	blank    = "scratch.disk"

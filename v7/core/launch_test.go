@@ -1393,7 +1393,7 @@ func TestOutputsThatStayUnreadableEndTheJob(t *testing.T) {
 			Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "outputs", Class: "host", Code: contract.CauseOutputUnreadable}}); err != nil {
 			t.Fatal(err)
 		}
-		if j := e.stored(id); j.State != contract.StateQueued {
+		if j := e.stored(id); j.State.Terminal() { // else it is queued, or already granted again
 			if j.State != contract.StateFailed || n != maxOutputLosses {
 				t.Errorf("%s after %d", j.State, n+1)
 			}

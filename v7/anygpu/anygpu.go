@@ -22,7 +22,7 @@ var shim embed.FS
 
 // Rebuild names the rules by which package env rebuilds an environment for
 // another GPU. Change it with them: what they refused may work now.
-const Rebuild = "retarget-v1"
+const Rebuild = "retarget-v3"
 
 // Version identifies the translation, environment and program both. A proof
 // or a refusal belongs to it.
@@ -47,7 +47,7 @@ const (
 )
 
 // Install writes the layer under dir and returns the variables that load it
-// into every Python process of a job written for from ("cuda" or "xpu").
+// into every Python process of a job written for from ("cuda", "xpu" or "metal").
 func Install(dir, from string, mode Mode) (map[string]string, error) {
 	code, reports := filepath.Join(dir, "shim"), filepath.Join(dir, "reports")
 	for _, d := range []string{code, reports} {

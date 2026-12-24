@@ -697,6 +697,9 @@ func (w *worker) recover(ctx context.Context) error {
 		w.attempts[rec.Ref] = a
 		if a.proc != nil {
 			w.beginDeviceUse(a, false)
+			if r, ok := stopBefore(a.dirs); ok {
+				w.haltLocked(a, r)
+			}
 		}
 		w.wg.Add(1)
 		go func() {
