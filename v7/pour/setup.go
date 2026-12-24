@@ -53,16 +53,21 @@ func (p *pass) brokenSetups(m *machine) *broken {
 	if worst == nil || worst.jobs < 2 {
 		return nil
 	}
+	for recipe, at := range m.v.SetUp {
+		if at.After(worst.last) && (worst.recipe == "" || worst.recipe == recipe) {
+			return nil // it works again
+		}
+	}
 	for i := range m.v.Running {
 		a := &m.v.Running[i]
 		j := p.jobs[a.Ref.Job]
-		if j == nil || a.Variant < 0 || a.Variant >= len(j.v.Variants) || !worst.covers(&j.v.Variants[a.Variant]) {
+		if j == nil || !a.Prepare || a.Variant < 0 || a.Variant >= len(j.v.Variants) || !worst.covers(&j.v.Variants[a.Variant]) {
 			continue
 		}
 		if a.Launching {
 			worst.trying = worst.trying || !a.Exited
-		} else if a.StartedAt.After(worst.last) {
-			return nil // it works again
+		} else if a.StartedAt.Add(-a.RunBeforeReport).After(worst.last) {
+			return nil // it does, though the queue has restarted since
 		}
 	}
 	return worst

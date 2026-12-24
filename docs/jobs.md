@@ -1,16 +1,25 @@
 # Jobs
 
-Run `myce run -- CMD` for one installed command. For project work, start with
-[an adapter entry](adapter.md). This page is the job reference: commands, spec
+Run `myce run -- CMD` from the root of a Git checkout to run the project as it is
+on disk, [uncommitted changes included](../skills/mycelium/references/submit.md#run-a-project-command).
+Outside a checkout it runs one installed command in an empty directory. For
+reusable work with outputs, start with [an adapter entry](adapter.md). This page is the job reference: commands, spec
 fields, pieces, stages and control.
 
 ## One-line commands
 
 ```sh
-myce run -- echo hello
+myce run --portable=false -- uname -sm
+myce run --cpu 2 --detach -- ./scripts/task.sh
 myce run --gpu cuda --project demo -- python task.py
-myce run --cpu 2 --detach -- python task.py
+myce run -- python try.py --seed {} --out out/{}.json ::: 1 2 3
 ```
+
+The last line runs the command once per value. Local files the command names
+are sent with it, and the files it writes come back.
+
+Inside a checkout, `--portable=false` runs a quick check in an empty directory,
+as in the first line. Without it the command sends the whole project first.
 
 Arguments pass literally; use `sh -c '...'` for shell syntax. Defaults: CPU,
 one core, project `default`, class `experiment`, not resumable. Mycelium

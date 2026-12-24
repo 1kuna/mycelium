@@ -648,7 +648,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && (stay || !r.m.diskAfter(removed).later(r, true)) {
 				return false
 			}
-			if now.r != nil && r.width == 0 && r.m.spare(removed)+1e-9 < min(r.cores, r.m.cores) {
+			if now.r != nil && r.width == 0 && r.m.gets(j, r.m.spare(removed), removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
 			c, ok := p.fits(r, removed)
@@ -1061,7 +1061,9 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		best.due = best.at
 		p.claim(best)
 	}
-	return p.reason(contract.ReasonWaitingForRoom, m.v.ID, &at, p.lacks(best.r)+p.frees(best, routes)), best
+	x := p.waitsForRoom(best.r, &at)
+	x.Detail += p.frees(best, routes)
+	return x, best
 }
 
 // gathers says whether j was gathering room for r's form there last time.

@@ -366,25 +366,45 @@ func (a *attempt) busy() float64 {
 }
 
 // observeCores follows the cores a uses, over a second at least. A pause for
-// input or output shows only once it lasts.
-func (a *attempt) observeCores(at time.Time, cpu float64) {
+// input or output shows only once it lasts. It returns how many a would use now
+// if it never waited for one, going by the last few readings; nil before the
+// second.
+func (a *attempt) observeCores(at time.Time, r contract.AttemptReading) *float64 {
 	took := at.Sub(a.cpuAt).Seconds()
 	switch {
 	case a.cpuAt.IsZero():
-	case took < 1:
-		return
-	default:
-		now := max(0, cpu-a.cpu) / took
+		a.cpuAt, a.cpu, a.waited = at, r.CPUSeconds, r.Waited
+	case took >= 1:
+		used := max(0, r.CPUSeconds-a.cpu)
+		a.did, a.ran = a.did/2+used, a.ran/2+max(0, took-max(0, r.Waited-a.waited).Seconds())
+		now := used / took
 		if a.coresAt.IsZero() {
 			a.cores = now
 		}
 		a.cores, a.coresAt = max(now, (a.cores+now)/2), at
+		a.cpuAt, a.cpu, a.waited = at, r.CPUSeconds, r.Waited
 	}
-	a.cpuAt, a.cpu = at, cpu
+	if a.ran <= 0 {
+		return nil
+	}
+	wants := a.did / a.ran
+	return &wants
+}
+
+// rankLocked has a's tree served by priority from now on: on Linux by its
+// share, on a Mac by the next look at who outranks whom.
+func (a *attempt) rankLocked(priority string) {
+	if p, ok := a.proc.(interface{ SetShare(int) error }); ok {
+		if err := p.SetShare(contract.Share(a.launch.Class, priority)); err != nil {
+			log.Printf("worker: %v: share: %v", a.ref, err)
+			return // the queue sees the old one in the next report
+		}
+	}
+	a.priority = priority
 }
 
 // outrankedLocked lists the attempts that have to leave the fast cores to
-// others. Linux gives each job its share by rank for good. macOS has no such
+// others. Linux gives each job its share by rank. macOS has no such
 // share: its nice levels change nothing between programs, and a lower class
 // costs a job a quarter of its speed even alone. So a job runs as usual until
 // what outranks it keeps whole cores busy, and also then if the fast cores
@@ -406,7 +426,7 @@ func (w *worker) outrankedLocked() map[*attempt]float64 {
 		}
 	}
 	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
-		return max(contract.JobTier(a.launch.Class, a.launch.Priority), contract.JobTier("interactive", "low"))
+		return max(contract.JobTier(a.launch.Class, a.priority), contract.JobTier("interactive", "low"))
 	}
 	slices.SortFunc(line, func(a, b *attempt) int {
 		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))

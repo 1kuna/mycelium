@@ -1,11 +1,42 @@
 ---
 name: mycelium
-description: "Run commands, project jobs and GPU work on your shared computers with the `myce` CLI, or send agent prompts to a shared local model. Use when submitting, waiting for, fetching, prioritizing or troubleshooting a Mycelium job, creating or changing a `.mycelium/adapter.yaml` entry, or making work portable across machines."
+description: "Run a script, trials with different arguments, a test suite or any command from a project on your shared computers with `myce run -- COMMAND`, without a commit or setup. Also project jobs and GPU work, or agent prompts to a shared local model. Use before running anything heavy on your own machine, and when submitting, waiting for, fetching, prioritizing or troubleshooting a Mycelium job, creating or changing a `.mycelium/adapter.yaml` entry, or making work portable across machines."
 ---
 
 # Mycelium
 
 Give Mycelium a command and its real requirements. Mycelium chooses the machine, devices and start time.
+
+```sh
+myce run -- uv run python local-only/try.py --data /tmp/scene.json --out /tmp/result.json
+myce run -- uv run python local-only/try.py --seed {} --out out/{}.json ::: 1 2 3
+```
+
+Run these from a project's root. The script and data can be uncommitted, ignored by Git or outside the project.
+
+## Submit and get the result
+
+| Work | Command |
+| --- | --- |
+| Anything you would run in a project: a scratch script, a trial, its full test suite | `myce run -- COMMAND ARGS` from the root of the Git checkout or worktree. No commit, entry or setup |
+| The same command with different values | `myce run -- python try.py --seed {} --out out/{}.json ::: 1 2 3` |
+| One-off that needs no project files, such as `uname -a` | `myce run --portable=false -- COMMAND ARGS`. It runs in an empty directory with the worker’s own tools. Without the flag, a command inside a checkout sends the whole project first |
+| See where a command could run without submitting it | `myce run --resolve -- COMMAND ARGS` |
+| Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
+| Job file | `myce spec check --resolve job.yaml` then `myce submit job.yaml`. Set `environment.lock_file` relative to the job file. For local inputs add `--files-from DIR` to both commands |
+| Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
+
+Use this before running anything heavy on your own machine. A project command runs the files as they are on disk with the project's locked tools, on whatever machine is free. It prints the command's output, returns its exit code, and puts the files the command wrote back where a local run would leave them, after a failure too. The result names the commit your uncommitted changes were on top of. Later edits don't reach a running job, and your index, branch and stash stay as they are. A file the command names is sent even if Git ignores it or it lies outside the project, such as `python local-only/try.py /tmp/scene.json`. Add `--input PATH` for another file or folder the script reads. It says how much it sends. Other ignored files are never sent. A new file that looks like a credential stops the submission, so add it to `.gitignore`. Write environment settings first, as in `myce run -- PYTHONPATH=src pytest`. Production jobs need committed source. [Files, trials, tools and systems](references/submit.md#run-a-project-command)
+
+Commands are CPU-only by default. Use an entry for outputs, checks or arguments you reuse. Entries send the same on-disk files with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
+
+- **One job.** Use `myce run --summary --out DIR --entry NAME` for one outcome with verified outputs. Omit `--out` when you only need the exit code. Use `--wait` in place of `--summary` when you need live logs. For inline files, add `--output NAME` for each file. `--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`.
+- **Same command on independent inputs.** Put the values after `:::` as above. In an entry use [pieces](references/submit.md#pieces-and-stages) with per-piece arguments and inputs. Wait once on the parent. Later pieces can use earlier pieces’ measured runtimes.
+- **Several accepted jobs.** Submit with `myce run --id-only --entry NAME` or `myce run --id-only --key KEY -- COMMAND ARGS`. Check each exit and save each printed ID. Run one `myce wait --out DIR ID1 ID2 ...` in your local background command runner and request one report on exit. It waits through ordinary queue changes and reconnects, fetches verified outputs for succeeded jobs, and gives the next action for failures. It returns early for a hold you need to fix, or when only stalled jobs remain. If you lost the wait or the IDs, run `myce status --project PROJECT --since 24h` once for the counts and what failed or stalled. [Batch waits and optional webhooks](t3-binding.md)
+- **Add a completion wake.** For an accepted job without a receiver, run `myce notify attach JOB_ID TARGET` using a registered name in its project. Repeating it returns the same delivery ID. [Completion wakes](t3-binding.md)
+- **Fetch separately if needed.** Run `myce result JOB_ID --out DIR` within 72 hours by default. Mycelium checks each file's size and SHA-256. Check the content for the task. [Results and retention](references/results.md)
+- **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](references/submit.md#source-and-keys)
+- **Many items with a shared model load.** On a single-writer v7 queue, upload immutable model and item files, then use `myce submit PIPELINE.yaml` with mailbox-aware stage commands. Use `myce wait --out DIR ID` once for the batch. Keep waiting on that ID if maintenance drains a resident between batches. On failure, read the grouped task/stage causes and inspect the indicated resident logs. Find individual IDs for results or cancellation in `pipeline_tasks` under `myce status ID --json`. [Pipeline YAML and resident protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
 
 ## Ask a shared local model
 
@@ -26,26 +57,6 @@ During a drain keep the scope and model name. An unpinned turn can move to anoth
 While a scope is open, use `await asyncio.to_thread(client.run_command, command, **options)` for blocking project work so lease renewal continues. Keep gateway and queue credentials on the coordinator.
 
 If a job waits on a `qualified host sharing limit`, the model has reached the number of neighboring jobs tested on that host. Leave placement open to other eligible hosts. Independent requests to the same model can still share its slots.
-
-## Submit and get the result
-
-| Work | Command |
-| --- | --- |
-| One-off using tools already on the workers | `myce run --wait -- COMMAND ARGS` |
-| v8 preview, clean Git project without an adapter | `myce run --portable --wait -- COMMAND ARGS` sends committed source and detects project locks and native builds. Preview requirements, Python or Node imports and live targets with `myce run --resolve -- COMMAND ARGS` |
-| Existing project, from its root | `myce run --wait` for its default or sole entry, or `myce run --wait --entry NAME` to select an entry |
-| Job file | `myce spec check --resolve job.yaml` then `myce submit job.yaml`. Set `environment.lock_file` relative to the job file. For local inputs add `--files-from DIR` to both commands |
-| Project or script without an entry | [Create one with `myce init`](setup-project.md#try-a-fresh-project-on-a-laptop) |
-
-A one-off runs in an empty job directory and is CPU-only by default. Use an entry for project files or dependencies. Entries normally send committed Git `HEAD` with the project's lock and output declarations. [Runnable examples](references/quickstart.md) · [Inputs, arguments and pieces](references/submit.md)
-
-- **One job.** Use `myce run --summary --out DIR --entry NAME` for one outcome with verified outputs. Omit `--out` when you only need the exit code. Use `--wait` in place of `--summary` when you need live logs. For inline files, add `--output NAME` for each file. `--wait`, `--summary` and `--out` clear inherited `MYCE_NOTIFY`.
-- **Same command on independent inputs.** Use [pieces](references/submit.md#pieces-and-stages) with per-piece arguments and inputs. Wait once on the parent. Later pieces can use earlier pieces’ measured runtimes.
-- **Several accepted jobs.** Submit with `myce run --id-only --entry NAME` or `myce run --id-only --key KEY -- COMMAND ARGS`. Check each exit and save each printed ID. Run one `myce wait --out DIR ID1 ID2 ...` in your local background command runner and request one report on exit. It waits through ordinary queue changes and reconnects, fetches verified outputs for succeeded jobs, and gives the next action for failures. It returns early for a hold you need to fix, or when only stalled jobs remain. If you lost the wait or the IDs, run `myce status --project PROJECT --since 24h` once for the counts and what failed or stalled. [Batch waits and optional webhooks](t3-binding.md)
-- **Add a completion wake.** For an accepted job without a receiver, run `myce notify attach JOB_ID TARGET` using a registered name in its project. Repeating it returns the same delivery ID. [Completion wakes](t3-binding.md)
-- **Fetch separately if needed.** Run `myce result JOB_ID --out DIR` within 72 hours by default. Mycelium checks each file's size and SHA-256. Check the content for the task. [Results and retention](references/results.md)
-- **Recover an interrupted submission.** Keep the job ID and key. Repeat the same command with the same key and receiver if the reply was lost. Entries derive a key from the work and adopt the same job on repeat. For a deliberate rerun of identical work use a new `--key`. [Submission identity](references/submit.md#source-and-keys)
-- **Many items with a shared model load.** On a single-writer v7 queue, upload immutable model and item files, then use `myce submit PIPELINE.yaml` with mailbox-aware stage commands. Use `myce wait --out DIR ID` once for the batch. Keep waiting on that ID if maintenance drains a resident between batches. On failure, read the grouped task/stage causes and inspect the indicated resident logs. Find individual IDs for results or cancellation in `pipeline_tasks` under `myce status ID --json`. [Pipeline YAML and resident protocol](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md)
 
 ## Report workflow friction
 
@@ -95,13 +106,13 @@ Size inference from the nearest measured job with comparable model, precision, c
 
 ## Set priority when needed
 
-Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
+Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. A long suite loses its progress each time, so leave it at `normal`. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services. [Classes and preemption](references/waiting.md#classes-and-preemption)
 
 In v8 Python, pass the same scheduling options to `run_command` or `run_entry` for preview and submission. Use `priority="low", preemptible=True` for safe restarts on spare capacity. Use `class_="deadline", deadline=...` with an owner-set RFC3339 time. A wait timeout only detaches the caller.
 
 ## Save progress
 
-For a command that already saves and restores local file checkpoints, use `myce run --portable --resumable -- python train.py` or `client.run_command(["python", "train.py"], resumable=True)`. Use fresh runs for `--reference` comparisons. To keep this setting in the project, use `myce init --resumable --entry train -- python train.py` or follow the [checkpoint recipe](references/execution.md#checkpoints) for an existing adapter.
+For a command that already saves and restores local file checkpoints, use `myce run --resumable -- python train.py` or `client.run_command(["python", "train.py"], resumable=True)`. Use fresh runs for `--reference` comparisons. To keep this setting in the project, use `myce init --resumable --entry train -- python train.py` or follow the [checkpoint recipe](references/execution.md#checkpoints) for an existing adapter.
 
 A move or interruption restarts work from the last accepted save, or from scratch. Restore before working and check `checkpoint.due()` and `StopSignal` between bounded units. Save and exit on a stop. New checkpoint writes and hashing extend the save allowance. The worker can end an inactive save after its allowance expires and keeps custody through exact exit. Set `checkpoint_grace` only when the job needs a hard time cap after SIGTERM. XPU saves remain cooperative.
 

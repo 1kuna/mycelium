@@ -71,7 +71,14 @@ type Discovery struct {
 	localReferences  []string
 	tool             string
 	detectedLock     string
+	suite            suite
+	trial            []string // the first trial's arguments, inspected with the shared command
+	returns          bool
+	keep, makes      []string
+	Named            []string `json:"-"` // sent because the command names them
+	Notes            []string `json:"-"`
 	Observed         struct {
+		Sent
 		SourceFiles int      `json:"source_files"`
 		Files       []string `json:"command_files,omitempty"`
 		Inputs      []string `json:"inputs,omitempty"`
@@ -80,6 +87,7 @@ type Discovery struct {
 		Tools       []string `json:"declared_tools,omitempty"`
 	} `json:"observed"`
 	Inferred struct {
+		Supplied      []string            `json:"supplied_tools,omitempty"`
 		Tools         []string            `json:"tools,omitempty"`
 		Imports       []string            `json:"imports,omitempty"`
 		UnstagedReads []string            `json:"unstaged_reads,omitempty"`
@@ -106,7 +114,7 @@ func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string
 	if rootErr != nil || fileErr != nil {
 		return errors.New("cannot identify reference")
 	}
-	if credentialFile(filepath.ToSlash(file)) {
+	if holdsCredential(filepath.ToSlash(file), file) {
 		return errors.New("keep credentials local, choose a different reference")
 	}
 	if rel, err := filepath.Rel(project, file); err == nil && filepath.IsLocal(rel) {
@@ -118,7 +126,7 @@ func (d *Discovery) keepLocal(root, local, dest string, inputs map[string]string
 // Locks participate in the submission key, before the full archive exists.
 // Read only a committed header, without following a checkout symlink. The
 // archive check below also covers an export substitution or a moving HEAD.
-func commandTool(ctx context.Context, root, command string) string {
+func commandTool(ctx context.Context, root, tree, command string) string {
 	if !strings.Contains(command, "/") {
 		return command
 	}
@@ -126,7 +134,7 @@ func commandTool(ctx context.Context, root, command string) string {
 	if !inputName(name) || credentialFile(name) {
 		return ""
 	}
-	cmd := git(offline(ctx), root, "cat-file", "blob", "HEAD:"+name)
+	cmd := git(offline(ctx), root, "cat-file", "blob", tree+":"+name)
 	out, err := cmd.StdoutPipe()
 	if err != nil || cmd.Start() != nil {
 		return ""
@@ -187,14 +195,14 @@ var launchers = []string{"sh", "bash", "dash", "zsh", "ksh", "env", "make", "jus
 
 // commandLock picks the project lock for a command. A tool with no known
 // language keeps to uv.lock or pixi.lock, and unused lists the rest.
-func commandLock(ctx context.Context, root, tool string) (lock string, unused []string, err error) {
+func commandLock(ctx context.Context, root, tree, tool string) (lock string, unused []string, err error) {
 	exists := func(file string) bool {
 		_, err := os.Lstat(filepath.Join(root, file))
 		return err == nil
 	}
-	// Only committed files can reach the job. An ignored lock must not
+	// Only files Git tracks or would add can reach the job. An ignored lock must not
 	// block a command that ran without it. Interpreters still refuse one.
-	names, err := git(offline(ctx), root, "ls-tree", "--name-only", "HEAD", "--",
+	names, err := git(offline(ctx), root, "ls-tree", "--name-only", tree, "--",
 		"package-lock.json", "pylock.toml", "requirements.txt").Output()
 	if err != nil {
 		return "", nil, errors.New("cannot read the committed files, commit the project first")
@@ -330,17 +338,53 @@ func npmBin(data []byte, tool string) bool {
 	return false
 }
 
+// credentialFile reports a name that says the file is a credential.
 func credentialFile(name string) bool {
 	name = strings.ToLower(name)
 	base := path.Base(name)
 	switch base {
-	case ".env", ".netrc", ".npmrc", ".pypirc", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
+	case ".env", "id_rsa", "id_ed25519", "id_ecdsa", ".git-credentials", "credentials.json":
 		return true
 	}
-	if myceConfig(name) || strings.HasSuffix(name, ".aws/credentials") || strings.HasSuffix(name, ".kube/config") {
+	if myceConfig(name) || strings.HasSuffix(name, ".aws/credentials") {
 		return true
 	}
 	return strings.HasPrefix(base, ".env.") && base != ".env.example" && base != ".env.sample"
+}
+
+// These hold settings, and sometimes a secret among them.
+var settingsFile = regexp.MustCompile(`(?i)(^|/)(\.npmrc|\.pypirc|\.netrc|auth\.json|\.kube/config|\.docker/config\.json)$`)
+
+var secretValue = regexp.MustCompile(`(?i)(?:_auth|"auth"|"key"|"access"|"refresh"|auth_?token|token|passw(?:or)?d|secret|api[-_]?key|key-data|private_?key)["']?[ \t]*[=:][ \t]*["']?([^\s"',}]+)|\bpassword[ \t]+([^\s=:]+)|://[^/\s:@]*:([^/\s@]+)@`)
+var notSecret = regexp.MustCompile(`^(\$\{?\w+\??\}?|[{\[].*|true|false|null)$`)
+
+// secretSetting finds a password or token that is written out, not one taken
+// from a variable.
+func secretSetting(data []byte) bool {
+	for _, m := range secretValue.FindAllSubmatch(data, -1) {
+		if !notSecret.Match(bytes.Join(m[1:], nil)) {
+			return true
+		}
+	}
+	return bytes.Contains(data, []byte("PRIVATE KEY-----"))
+}
+
+// holdsCredential reports a local file that must stay here, by its name in
+// the project or its content.
+func holdsCredential(name, file string) bool {
+	if credentialFile(name) {
+		return true
+	}
+	if !settingsFile.MatchString(name) {
+		return false
+	}
+	f, err := openRegular(file)
+	if err != nil {
+		return true
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxDocument))
+	return err != nil || secretSetting(data)
 }
 
 var credentialArg = regexp.MustCompile(`(?i)(^|[[:space:]])--?(password|token|api[-_]key|access[-_]token|secret)(=|[[:space:]]|$)|://[^/[:space:]]+@|[?&](signature|token|key|x-amz-signature)=|authorization:\s*(bearer|basic)\s`)
@@ -351,32 +395,6 @@ func checkCredentialArgs(cmd []string) error {
 		if credentialArg.MatchString(arg) || token != "" && strings.Contains(arg, token) {
 			return errors.New("keep credentials local, use a project service or stage the authorized data with --input")
 		}
-	}
-	return nil
-}
-
-func checkPortableArgs(cmd []string, inputs map[string]string) error {
-	if err := checkCredentialArgs(cmd); err != nil {
-		return err
-	}
-	for _, arg := range cmd {
-		if _, value, ok := strings.Cut(arg, "="); ok && strings.HasPrefix(arg, "-") {
-			arg = value
-		}
-		if filepath.IsAbs(arg) || arg == ".." || strings.HasPrefix(filepath.Clean(arg), "../") {
-			return errors.New("stage external files with --input DEST=PATH and use their relative destinations")
-		}
-	}
-	for dest, local := range inputs {
-		parent, err := filepath.EvalSymlinks(filepath.Dir(local))
-		if err != nil {
-			return fmt.Errorf("cannot find input directory for %s", dest)
-		}
-		resolved := filepath.Join(parent, filepath.Base(local))
-		if credentialFile(dest) || credentialFile(filepath.ToSlash(local)) || credentialFile(filepath.ToSlash(resolved)) {
-			return errors.New("keep credential files out of --input")
-		}
-		inputs[dest] = resolved
 	}
 	return nil
 }
@@ -627,6 +645,8 @@ func (pl *plan) pythonSource(ctx context.Context, args []string, tree *scriptTre
 	return "", nil
 }
 
+var errInlineScript = errors.New("uv run cannot verify this script against uv.lock, move inline dependencies into the project and use python SCRIPT")
+
 type uvRun struct{ script, check bool }
 
 // uv run normally ignores an activated environment outside .venv and
@@ -643,9 +663,8 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 		return mode, errors.New("uv run uses uv.toml outside the locked pair, move its settings into [tool.uv] in pyproject.toml or use an adapter")
 	}
 	args = args[2:]
-	var noDev, frozen, locked bool
+	var frozen, locked bool
 	for len(args) > 0 && (args[0] == "--no-dev" || args[0] == "--frozen" || args[0] == "--locked") {
-		noDev = noDev || args[0] == "--no-dev"
 		frozen = frozen || args[0] == "--frozen"
 		locked = locked || args[0] == "--locked"
 		args = args[1:]
@@ -660,7 +679,6 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 	var lock struct {
 		Package []struct {
 			Source struct{ Virtual string }
-			Groups struct{ Dev []struct{} } `toml:"dev-dependencies"`
 		}
 	}
 	if toml.Unmarshal(s.Environment.Files["uv.lock"], &lock) != nil {
@@ -669,9 +687,6 @@ func (pl *plan) prepareUV(s *spec, files map[string]bool) (mode uvRun, err error
 	for _, p := range lock.Package {
 		if p.Source.Virtual != "." {
 			continue
-		}
-		if !noDev && len(p.Groups.Dev) != 0 {
-			return mode, errors.New("uv run would include development dependencies, use uv run --no-dev or add required packages to project.dependencies")
 		}
 		if len(args) == 0 {
 			return mode, errors.New("uv run needs a Python command")
@@ -844,8 +859,13 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 	}
 	if name != "" {
 		name = path.Clean(strings.ReplaceAll(name, "\\", "/"))
-		if uv.script && !files[name] {
-			return fmt.Errorf("uv run script %s missing from frozen source, commit it or use python SCRIPT with --input", name)
+		if input := s.Inputs[name]; uv.script && !files[name] {
+			if input == "" {
+				return fmt.Errorf("uv run script %s is not in the project", name)
+			}
+			if data, err := os.ReadFile(under(pl.root, input)); err != nil || bytes.Contains(data, []byte("# /// script")) {
+				return errInlineScript
+			}
 		}
 		if !portable(name) || direct && cmd[0] != name && cmd[0] != "./"+name {
 			return errors.New("use a path inside the project or stage the file with --input")
@@ -879,8 +899,17 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if err != nil {
 			return err
 		}
-		if credentialFile(h.Name) {
-			return errors.New("credential file in frozen source, exclude it with export-ignore in .gitattributes")
+		why := "looks like a credential"
+		stop := credentialFile(h.Name)
+		if !stop && settingsFile.MatchString(h.Name) && h.Typeflag == tar.TypeReg {
+			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
+			if err != nil {
+				return err
+			}
+			stop, why = secretSetting(data), "holds a password or token"
+		}
+		if stop {
+			return fmt.Errorf("nothing was sent: %s %s, and those stay on this machine. Take it out of Git, or add this line to .gitattributes to leave it out of jobs: /%s export-ignore", h.Name, why, h.Name)
 		}
 		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")
@@ -900,7 +929,8 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		if h.Name == name || args[h.Name] {
 			d.Observed.Files = append(d.Observed.Files, h.Name)
 		}
-		if lock, ok := s.Environment.Files[h.Name]; ok {
+		dir, file := path.Split(h.Name)
+		if lock, ok := s.Environment.Files[file]; ok && dir == lockDir(s.Environment) && d.suite.supplied == nil {
 			data, err := io.ReadAll(io.LimitReader(tr, maxDocument+1))
 			if err != nil || h.Typeflag != tar.TypeReg || !bytes.Equal(data, lock) {
 				return fmt.Errorf("environment file %s differs from frozen source, commit the lock and check Git export rules", h.Name)
@@ -930,7 +960,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 			return err
 		}
 		if uv.script && (h.Typeflag != tar.TypeReg || h.Size > maxDocument || bytes.Contains(data, []byte("# /// script"))) {
-			return errors.New("uv run cannot verify this script against uv.lock, move inline dependencies into the project and use python SCRIPT")
+			return errInlineScript
 		}
 		if direct {
 			span := tree.index[name]
@@ -970,7 +1000,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		slices.Sort(d.Observed.Files)
 		d.Observed.Files = slices.Compact(d.Observed.Files)
 	}
-	if len(d.Observed.Locks) != len(s.Environment.Files) {
+	if d.suite.supplied == nil && len(d.Observed.Locks) != len(s.Environment.Files) {
 		return errors.New("environment files missing from frozen source, commit them and check Git export rules")
 	}
 	if _, input := s.Inputs[name]; name != "" && !found && (direct || !input) {
@@ -996,9 +1026,29 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 		return d.lockError(err)
 	}
 	if uv.check {
-		return pl.checkUVLock(ctx, s.Environment)
+		if err := pl.checkUVLock(ctx, s.Environment); err != nil {
+			return err
+		}
+	}
+	if n := len(d.trial); n > 0 {
+		shared := len(s.Run.Command) - n
+		if shared < 1 || !slices.Equal(s.Run.Command[shared:], d.trial) {
+			return errors.New("trials must share the program they start. Put it before the part that differs")
+		}
+		s.Run.Command = slices.Clone(s.Run.Command[:shared])
+	}
+	if d.returns {
+		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes)
+	}
+	if d.suite.git {
+		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))
 	}
 	return nil
+}
+
+func lockDir(e environment) string {
+	dir, _ := path.Split(filepath.ToSlash(e.LockFile))
+	return dir
 }
 
 func requireTool(s *spec, name string) {

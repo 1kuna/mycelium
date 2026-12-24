@@ -187,9 +187,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		}
 		unifiedCUDA := slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA)
 		if !unifiedCUDA {
-			ram.ReclaimableBytes = 0
-		} else {
-			ram.ReleasableBytes = min(ram.ReclaimableBytes, runtime.WorkerCache(p.cfg.Slice))
+			ram.ReclaimableBytes, ram.ReleasableBytes, ram.CacheAdvice = 0, 0, ""
 		}
 		p.mu.Lock()
 		ram.OSWarning = p.pressure.read(s.At)

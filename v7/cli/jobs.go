@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -374,6 +375,27 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
+	for _, id := range f.Args() {
+		if note := sourceNote(author.JobSource(id)); note != "" {
+			fmt.Fprintln(s.err, id+" ran "+note)
+		}
+		if *outDir != "" || !author.JobReturns(id) {
+			continue
+		}
+		var note string
+		j, err := c.Job(ctx, id, "")
+		if err == nil {
+			var jobs []ran
+			if jobs, err = runs(ctx, c, j); err == nil {
+				note, err = bringBack(ctx, c, id, jobs, "", false)
+			}
+		}
+		if err != nil {
+			downloadErrors = append(downloadErrors, fmt.Sprintf("%s: its files are not here: %s", id, err))
+		} else if note != "" {
+			fmt.Fprintln(s.err, note)
+		}
+	}
 	switch {
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", outcome, strings.Join(append(failures, downloadErrors...), "\n"))
@@ -623,6 +645,18 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			if info, err := os.Lstat(p); err == nil && !info.IsDir() {
 				return verified, failed("result_invalid", errors.New("result parent must be a directory"))
 			}
+		}
+		if path.Base(name) == author.WrittenFiles {
+			archive := dest + ".part"
+			if err := c.Get(ctx, files[name], archive); err != nil {
+				return verified, failed("", err)
+			}
+			names, _, err := author.Unpack(archive, filepath.Dir(dest))
+			if err = errors.Join(err, os.Remove(archive)); err != nil {
+				return verified, failed("", err)
+			}
+			verified += len(names)
+			continue
 		}
 		if err := c.Get(ctx, files[name], dest); err != nil {
 			return verified, failed("", err)

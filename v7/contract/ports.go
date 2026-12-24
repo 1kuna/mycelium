@@ -200,8 +200,8 @@ const ControlDiskWeight = 1000
 
 // Share is what a job gets of a processor or disk that several jobs want at
 // once, by JobTier. Work nobody else wants to do gets all it can use whatever
-// its share. So a job keeps its share for its whole run, and what outranks it
-// takes first only while both are running.
+// its share. So a job keeps its share for as long as it has its priority, and
+// what outranks it takes first only while both are running.
 func Share(class, priority string) int {
 	shares := [...]int{120, 110, 100, 60, 40, 20, 3, 2, 1}
 	return shares[JobTier(class, priority)]
@@ -659,6 +659,9 @@ type Prober interface {
 	// AllowSleep lets an announced sleep proceed once the worker has sent
 	// its notice (macOS holds sleep up to 30 s for it).
 	AllowSleep()
+	// DropCache drops the clean file cache that a sample's ReleasableBytes
+	// counts. It is part of the port so that a wrapper can't lose it.
+	DropCache(ctx context.Context) error
 }
 
 type HostSignal string

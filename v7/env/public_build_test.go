@@ -128,11 +128,15 @@ func TestPublicBuildRecoveryAndCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustWrite(t, filepath.Join(stage, stepFile), b, 0600)
-	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1)}
+	run.orphan = &scriptedProc{done: make(chan contract.Exit, 1), stuck: true}
 	reopened := newCacheWithClock(cache.root, nil, run, contract.SystemClock{})
 	if reopened.RecoverBuilds(t.Context()); reopened.public.buildStage(req.Recipe.Key) == stage {
 		t.Fatal("a new build would use a folder that is still being cleared")
 	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("the folder went before its installer exited: %v", err)
+	}
+	run.orphan.end(contract.Exit{Code: 137, Signaled: true})
 	for deadline := time.Now().Add(10 * time.Second); reopened.public.buildStage(req.Recipe.Key) != stage && time.Now().Before(deadline); {
 		time.Sleep(time.Millisecond)
 	}

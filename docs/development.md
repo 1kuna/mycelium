@@ -212,7 +212,7 @@ directory survives Actions job cleanup. Keep the receipts private and remove
 the directory when diagnosis is complete. Receipt storage errors are reported
 separately from the cancellation outcome.
 
-Source modes: **`source-only`** sends committed HEAD without `.git`;
+Source modes: **`source-only`** sends the checkout without `.git`;
 **`full-history`** needs `fetch-depth: 0` and an entry command of
 `[bash, .ci-restore.sh, restore, bash, scripts/ci.sh]`, which restores the commit
 and its ancestors from a bundle before running the suite.

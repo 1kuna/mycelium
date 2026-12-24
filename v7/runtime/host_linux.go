@@ -59,15 +59,14 @@ func newHost(cfg Config) (host, error) {
 }
 
 // WorkerSlice resolves the configured slice once, so the runner and the
-// probe see the same cgroup: the installed unit's name becomes the cgroup
-// systemd delegated to it, and a path systemd prints becomes one under
+// probe see the same cgroup: the installed unit's name becomes the cgroup of
+// the jobs unit beside it, and a path systemd prints becomes one under
 // /sys/fs/cgroup. Left unresolved, the probe read the unit name as a path
 // and reported the worker's memory as uncontained.
 func WorkerSlice(configured string) string {
-	if strings.HasSuffix(configured, ".service") && !strings.Contains(configured, "/") {
-		out, err := exec.Command("systemctl", "--user", "show", "--property=ControlGroup", "--value", configured).Output()
-		group := strings.TrimSpace(string(out))
-		if err != nil || group == "" {
+	if isUnit(configured) {
+		group, err := jobsGroup(configured)
+		if err != nil {
 			return configured // the runner reports why it can't use it
 		}
 		configured = group
@@ -211,7 +210,8 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		return nil, custodyError(err)
 	}
 	if path, ok := strings.CutPrefix(c.Group, "cgroup:"); ok {
-		if h.slice == "" || !within(h.slice, path) || path == h.slice {
+		inside := func(group string) bool { return group != "" && group != path && within(group, path) }
+		if !inside(h.slice) && !inside(besideUnit(h.slice)) {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
 		return &cgroupGroup{path: path}, nil

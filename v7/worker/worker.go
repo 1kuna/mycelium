@@ -144,6 +144,9 @@ func Run(ctx context.Context, cfg Config) error {
 
 type worker struct {
 	stopLogs          context.CancelFunc // ends sendLogs
+	dropping          sync.Mutex         // held while file cache is dropped for a launch
+	droppedAt         uint64             // the reading after the last drop: only a later plan may cause another
+	noDropsUntil      time.Time          // set when a drop didn't let its launch start
 	stopBuildProbe    func()             // cancels and joins the isolated volume probe
 	cfg               Config
 	clock             contract.Clock
@@ -1703,7 +1706,7 @@ func (w *worker) markGPUServer(pools []contract.Pool) {
 func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
-	s.Pools, s.Attempts = slices.Clone(s.Pools), slices.Clone(s.Attempts)
+	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
@@ -1740,7 +1743,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 					go keepWaited(a.dirs, r.Waited)
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
-				a.observeCores(s.At, r.CPUSeconds)
+				r.Wants = a.observeCores(s.At, r)
 			}
 			a.reading = r
 			if incomplete {
@@ -2231,6 +2234,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				continue
 			}
 			w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+		case contract.ActRank:
+			if a != nil && a.live() && a.stop == nil { // one asked to leave already comes first
+				a.rankLocked(d.Priority)
+			}
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned

@@ -67,30 +67,6 @@ func identifySource(ctx context.Context, root string, s source) (source, string,
 	}
 	switch {
 	case s.Git != "":
-		if s.Git == "HEAD" && !s.AllowDirty {
-			paths := []string{"."}
-			if len(s.Paths) > 0 {
-				var err error
-				if paths, err = cleanPaths(s.Paths); err != nil {
-					return s, "", err
-				}
-				for i := range paths {
-					paths[i] = ":(literal)" + paths[i]
-				}
-			}
-			args := append([]string{"status", "--porcelain", "--untracked-files=normal", "--"}, paths...)
-			args = append(args, ":(exclude).mycelium/receipts")
-			if s.AdapterFile != "" {
-				args = append(args, ":(exclude,literal)"+s.AdapterFile)
-			}
-			dirty, err := git(ctx, root, args...).Output()
-			if err != nil {
-				return s, "", err
-			}
-			if len(dirty) != 0 {
-				return s, "", errors.New("git HEAD source is dirty; commit it or explicitly allow_dirty")
-			}
-		}
 		tree, err := git(ctx, root, "rev-parse", "--verify", "--end-of-options", s.Git+"^{tree}").Output()
 		s.Git = strings.TrimSpace(string(tree))
 		if err != nil {
@@ -213,7 +189,7 @@ func gitEntries(ctx context.Context, root string, s source) ([]gitEntry, error) 
 	}
 	for _, p := range paths {
 		if !slices.ContainsFunc(entries, func(e gitEntry) bool { return e.Name == p || strings.HasPrefix(e.Name, p+"/") }) {
-			return nil, errors.New("source path missing from committed tree")
+			return nil, errors.New("source.paths names " + p + ", which isn't in the project or is ignored by Git")
 		}
 	}
 	return entries, nil

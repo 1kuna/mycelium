@@ -105,6 +105,11 @@ func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string)
 			return nil
 		}
 		name := d.Name()
+		if name == contract.JobsUnit(unit) {
+			if err := probeJobsIdle(path); err != nil {
+				return err
+			}
+		}
 		if name == unit || name == priorSlice ||
 			strings.HasPrefix(name, "myce-worker@") && strings.HasSuffix(name, ".service") ||
 			strings.HasPrefix(name, "myce-attempt-") && strings.HasSuffix(name, ".scope") {
@@ -122,6 +127,22 @@ func (p workerProbe) linuxIdle(ctx context.Context, l Layout, priorSlice string)
 		}
 	}
 	return p.executableIdle(ctx, l, "exe")
+}
+
+// probeJobsIdle leaves out the holder, which outlives every job.
+func probeJobsIdle(path string) error {
+	entries, err := os.ReadDir(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	for _, e := range entries {
+		if e.IsDir() && e.Name() != contract.JobsHolder {
+			if err := probeCgroupIdle(filepath.Join(path, e.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func probeCgroupIdle(path string) error {
