@@ -19,7 +19,8 @@ type build struct {
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
-	var waits *claim // where no machine can build it now, the first that can try it again
+	var waits *claim   // where no machine can build it now, the first that can try it again
+	var tight []*route // and all it can be tried on, with the least RAM worth a try
 	only := j.v.Replica && c != nil && c.r.missing != nil && c.r.m.v.Prewarm && c.r.m.v.Environments[c.r.missing.Key].Cause == nil
 	var short []*route
 	building := slices.ContainsFunc(routes, func(r *route) bool {
@@ -59,8 +60,13 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 				best = r
 			}
 		} else if state := r.m.v.Environments[r.missing.Key]; state.ShortRAM > 0 && state.RetryRAM != nil {
-			if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || again.at.Before(waits.at)) {
-				waits = again
+			if again, _ := p.tryAgain(j, r); again != nil {
+				if waits == nil || again.at.Before(waits.at) {
+					waits = again
+				}
+				least := *again.r
+				least.ram = again.least
+				tight = append(tight, &least)
 			}
 		}
 	}
@@ -71,7 +77,10 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		state := waits.r.m.v.Environments[waits.r.missing.Key]
 		state.Machine = waits.r.m.v.ID
 		p.out.Environments[j.v.ID] = state
-		p.claimToBuild(waits)
+		kept := slices.ContainsFunc(p.machines, func(m *machine) bool { return m.keepsFor(waits.r.missing.Key) })
+		if kept || j.v.Spare || !waits.at.After(p.now) || !p.clear(j, tight, choice{}) {
+			p.claimToBuild(waits)
+		}
 		return
 	}
 	if only && best == nil {
@@ -110,9 +119,14 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 
 // claimToBuild keeps the RAM for another try of a build, once for all its jobs.
 func (p *pass) claimToBuild(c *claim) {
-	if c.r.ram > 0 && !slices.ContainsFunc(c.r.m.claims, func(o *claim) bool { return o.r.build && o.r.missing.Key == c.r.missing.Key }) {
+	if c.r.ram > 0 && !c.r.m.keepsFor(c.r.missing.Key) {
 		p.claim(c)
 	}
+}
+
+// keepsFor says whether m keeps RAM for that build already.
+func (m *machine) keepsFor(key string) bool {
+	return slices.ContainsFunc(m.claims, func(c *claim) bool { return c.r.build && c.r.missing.Key == key })
 }
 
 // build asks r's machine for the environment r lacks. One for a trial is
@@ -238,9 +252,9 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	if room < b.ram { // what is about to go counts only if there is too little without
 		room, here = m.free("ram", by(at)), false
 	}
-	need := min(2*had, room+held) - clamp(state.HeldRAM)
+	least, need := b.ram, min(2*had, room+held)-clamp(state.HeldRAM)
 	b.ram = min(need, room)
-	return &claim{j: j, r: b, at: at, due: at, here: here}, need <= free
+	return &claim{j: j, r: b, at: at, due: at, here: here, least: least}, need <= free
 }
 
 // givenUp blocks r where the build of its environment ran short of RAM and m

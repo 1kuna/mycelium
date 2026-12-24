@@ -797,11 +797,14 @@ claims that RAM as a job of its rank does, so nothing less urgent takes it.
 A build that runs short twice with no other build beside it, and no job there
 starting or ending meanwhile, needs more than it had. Both tries must have held
 the same part of that RAM, because another program that takes RAM can stop a
-build too. It then waits for jobs there to end, unless another machine can build
-it now. That wait lasts as long as those jobs do, and jobs that would still run
-when its RAM is due can't start in it. If not even the end of every job there
-would give it more, the build is given up on that machine: it keeps no RAM
-there, and its job goes to another machine.
+build too. Unless another machine can build it now, it then takes the RAM of
+lower-ranked jobs that would also give way to its own job: low-priority ones
+first, then those that lose least, and no more than makes another try worth it.
+It never takes that of a job of its own rank or higher, or of a service, and
+waits for those to end. That wait lasts as long as those jobs do, and jobs that
+would still run when its RAM is due can't start in it. If not even the end of
+every job there would give it more, the build is given up on that machine: it
+keeps no RAM there, and its job goes to another machine.
 `myce status` then names the machine and the RAM the build ran short with. If no
 machine can build it, the job waits with the reason `memory_headroom`. The build
 is tried again once the machine can give it more: end a service or another

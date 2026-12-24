@@ -248,3 +248,51 @@ func TestBuildGivesItsRAMBackBeforeAJobIsStopped(t *testing.T) {
 		}
 	}
 }
+
+// A production build waited half an hour for its RAM beside work that its own
+// job could have stopped to start.
+func TestBuildTakesRoomFromLowerRankedJobs(t *testing.T) {
+	type running struct {
+		id, class, priority string
+		ram                 uint64 // GiB
+		saved, service      bool
+	}
+	for _, tc := range []struct {
+		name   string
+		ran    uint64 // GiB, that the build ran short with
+		build  string // its job's class
+		beside []running
+		stops  string
+	}{
+		{"the low one first", 5, "production", []running{{"normal", "experiment", "normal", 2, false, false}, {"low", "experiment", "low", 2, false, false}}, "low"},
+		{"the one that has saved first", 5, "production", []running{{"unsaved", "experiment", "low", 2, false, false}, {"saved", "experiment", "low", 2, true, false}}, "saved"},
+		{"no more than it takes", 5, "production", []running{{"little", "experiment", "low", 1, false, false}, {"enough", "experiment", "normal", 3, false, false}}, "enough"},
+		{"equals", 5, "production", []running{{"equal", "production", "normal", 4, false, false}}, ""},
+		{"a service", 5, "production", []running{{"service", "experiment", "normal", 2, false, true}, {"equal", "production", "normal", 2, false, false}}, ""},
+		{"higher", 5, "experiment", []running{{"higher", "production", "low", 2, false, false}, {"equal", "experiment", "normal", 2, true, false}}, ""},
+		{"a low one that has saved, for a normal one", 7, "experiment", []running{{"low", "experiment", "low", 2, true, false}}, "low"},
+	} {
+		m := box("a", 16, 8, "linux", gpu("cuda:0", "cuda", 24))
+		m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"large": {State: contract.EnvironmentFailed, ShortRAM: tc.ran * gb, RetryRAM: &contract.BuildRAMWait{Room: tc.ran * gb}}}
+		w := newWorld(m)
+		for _, r := range tc.beside {
+			j := work(r.id, 10*time.Hour, 1, r.ram, "linux")
+			j.v.Class, j.v.Priority, j.v.Replica, j.v.Resumable = r.class, r.priority, r.service, r.saved
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: r.id, Attempt: 1}, Class: r.class, Machine: "a", StartedAt: t0.Add(-time.Hour), Cores: 1, Resumable: r.saved, Expected: map[string]uint64{"ram": r.ram * gb}}
+			if r.saved {
+				j.on.LastSave = t0.Add(-time.Minute)
+			}
+			w.submit(j)
+		}
+		j := onGPU(work("large", time.Minute, 1, 1, "linux"), "cuda", 1)
+		j.v.Class, j.v.Variants[0].FirstRunHost, j.v.Variants[0].Environment = tc.build, gb/4, &contract.EnvironmentRecipe{Key: "large", StagingEstimate: gb}
+		w.submit(j)
+		var stops []string
+		for _, s := range New().Plan(w.snapshot()).Stops {
+			stops = append(stops, s.Ref.Job)
+		}
+		if got := strings.Join(stops, " "); got != tc.stops {
+			t.Errorf("%s: it stops %q, want %q", tc.name, got, tc.stops)
+		}
+	}
+}

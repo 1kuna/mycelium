@@ -21,13 +21,14 @@ const serverTries = time.Minute
 // work there has gone. Others may use it only if they are out by the time it
 // was first due, so work that runs over cannot let more work in behind it.
 type claim struct {
-	j    *job
-	r    *route
-	devs []string
-	at   time.Time // when the room is expected now
-	due  time.Time // when it was first expected
-	soon bool      // it is being cleared now, and may be free any moment
-	here bool      // a build's RAM, all of it free already: nothing has to go first
+	j     *job
+	r     *route
+	devs  []string
+	at    time.Time // when the room is expected now
+	due   time.Time // when it was first expected
+	soon  bool      // it is being cleared now, and may be free any moment
+	here  bool      // a build's RAM, all of it free already: nothing has to go first
+	least int64     // of a build's RAM, what makes a try worth it
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -670,7 +671,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait, coming := contract.Unknown, contract.Unknown // coming is when j is done where its disk is on its way already
 	for _, r := range routes {
-		if !r.open() || r.m.breaks(r) != nil {
+		if !r.build && !r.open() || r.m.breaks(r) != nil {
 			continue // nothing is stopped only to see whether a setup works again
 		}
 		if at, _, ok := p.opening(r, false); ok {
@@ -804,6 +805,9 @@ func (p *pass) leavers(j *job, r *route) []leave {
 		if l, ok := p.canLeave(j, h); ok {
 			out = append(out, l)
 		}
+	}
+	if r.build { // its job can't start yet, so only what ranks lower goes for it, and no service
+		out = slices.DeleteFunc(out, func(l leave) bool { return l.h.a == nil || l.h.tier <= j.tier || l.h.j != nil && serves(l.h.j.v) })
 	}
 	slices.SortStableFunc(out, func(a, b leave) int {
 		return cmp.Or(falseFirst(!a.free, !b.free), falseFirst(!j.lent(a.h), !j.lent(b.h)), cmp.Compare(b.h.tier, a.h.tier), cmp.Compare(a.cost, b.cost), strings.Compare(a.h.id(), b.h.id()))
