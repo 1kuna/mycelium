@@ -834,9 +834,18 @@ then by age. A job that states its cores owns that many. One that gets none has
 `cpu.idle` set to 1 and runs only while no other job wants the processor. That
 changes as jobs come and go.
 
+Programs that Mycelium doesn't run come first, on any computer. The cores they
+used over the last fifteen seconds are not offered to jobs, so a dip of a second
+or two doesn't let more in. Neither is the RAM they hold, nor what they have
+compressed or swapped out beyond the memory reserve. A computer busy with other
+work so takes fewer jobs, or none, and takes more again as that work ends.
+Production and interactive jobs still start there, and nothing that runs is
+stopped for it.
+
 macOS has no such shares. There, while jobs that outrank others keep whole
 cores busy, the others that the fast cores can't hold beside them run in the
-background, and return to normal once the cores are free. Jobs that use the
+background, and return to normal once the cores are free. A job without cores of
+its own ranks behind those of its rank that have some. Jobs that use the
 GPU stay as they are. The disk is not divided.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in

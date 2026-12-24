@@ -332,6 +332,7 @@ type Pool struct {
 	CapacityBytes uint64 `json:"capacity_bytes"`
 	FreeBytes     uint64 `json:"free_bytes"`           // raw available memory
 	ReserveBytes  uint64 `json:"reserve_bytes"`        // ruled RAM reserve
+	AwayBytes     uint64 `json:"away_bytes,omitempty"` // what programs hold beyond RAM: compressed or swapped out, less the RAM that takes
 	Pressure      bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
 	OSWarning     bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
 }
@@ -427,6 +428,8 @@ type Sample struct {
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
+	OutsideCPUs    float64         `json:"outside_cpus,omitempty"`          // cores that programs which are no job here kept busy lately, see worker/cores.go
+	OwnCPUSeconds  float64         `json:"-"`                               // the worker process itself, since it started
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host

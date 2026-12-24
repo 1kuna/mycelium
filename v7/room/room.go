@@ -20,6 +20,10 @@ type Pool struct {
 	Cache   int64  // part of Free that is any file cache
 	Reclaim int64  // part of Free that is file cache its worker can't free
 	Advice  string // what lets its worker free that
+	// Owed is what other programs hold beyond the machine's RAM and the reserve
+	// does not cover. They take it back as soon as they go on, so only work that
+	// someone waits on may start in it. Nothing is stopped for it.
+	Owed int64
 }
 
 // AtOnce is what is free, or what the worker can free, before a launch. A CUDA
@@ -106,7 +110,7 @@ func Pools(m *contract.MachineView, counts []Count) map[string]*Pool {
 		if pl.Name == "ram" { // a canceled installer, which no reading shows
 			total, held = total+clamp(m.BuildRAM), held+clamp(m.BuildRAM)
 		}
-		p := &Pool{Cap: clamp(pl.Ceiling()), Advice: pl.CacheAdvice}
+		p := &Pool{Cap: clamp(pl.Ceiling()), Advice: pl.CacheAdvice, Owed: max(0, clamp(pl.AwayBytes)-clamp(pl.AdmissionReserve()))}
 		p.Free = min(free-held, p.Cap-total)
 		if most, ok := m.Sample.Fill.Room[pl.Name]; ok {
 			p.Free = min(p.Free, clamp(most)-unlisted)

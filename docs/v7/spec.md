@@ -296,10 +296,15 @@ on every machine.
     builds. A job counts for its grant or for what it has used, whichever is
     more, and one whose size was a guess for what it uses plus the growth its
     rate predicts. Every check-in tells the worker what its jobs count for. The
-    worker still stops a job for memory by its grant alone. What a job may use
+    worker still stops a job for memory by its grant alone. Programs that are no
+    job here count for what they hold in RAM and, past the reserve, for what they
+    have compressed or swapped out: only work that someone waits on starts in
+    the room they will take back. What a job may use
     is in the [v7 memory model](memory-model.md).
 12. **Cores are used by whoever can use them, and come back at once.** A job
-    counts for the cores it uses (MY-61), so quiet work makes room for more. The
+    counts for the cores it uses (MY-61), so quiet work makes room for more.
+    So do the programs that are no job here, for what they used over the last
+    fifteen seconds, which is as long as a job's own use takes to settle. The
     jobs on a machine may then ask for more cores than it has. By rank, and
     within a rank GPU work first, then jobs that state their cores, then by age,
     each gets cores of its own while there are any. A job that states its cores

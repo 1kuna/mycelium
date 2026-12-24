@@ -206,8 +206,9 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
-	hostAt            time.Time  // when the last host reading was taken
-	diskBytes         uint64     // moved by then
+	hostAt            time.Time // when the last host reading was taken
+	diskBytes         uint64    // moved by then
+	outside           outsideLog
 	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
@@ -1798,6 +1799,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if dt := s.At.Sub(w.hostAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.hostAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
+	s.OutsideCPUs = w.outside.now(s, w.inventory.LogicalCPUs, w.jobCoresLocked(s))
 	w.freeGoneLocked(&s)
 	w.hostAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {

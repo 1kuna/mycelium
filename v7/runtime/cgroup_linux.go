@@ -763,6 +763,7 @@ func (g *cgroupGroup) waitEvent(key string, want uint64, stalled func() error) e
 func (g *cgroupGroup) background(bool, float64) error { return nil }
 
 func (g *cgroupGroup) kill() error {
+	_ = g.hurry(1) // one that only borrows cores would give its memory back when nobody else wants them
 	err := g.write("cgroup.kill", "1")
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENODEV) {
 		return nil // removed already, which the kernel allows only once it is empty

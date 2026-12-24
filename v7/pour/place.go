@@ -409,7 +409,7 @@ func pick(now []choice) choice {
 
 func prefer(a, b *choice) int {
 	x, y := a.r, b.r
-	busy := func(c *choice) float64 { return -c.r.m.idle / max(1, c.r.m.cores) }
+	busy := func(c *choice) float64 { return -c.r.m.rests(c.r.j) / max(1, c.r.m.cores) }
 	return cmp.Or(
 		falseFirst(a.back, b.back),
 		falseFirst(x.m.v.Role == "interactive", y.m.v.Role == "interactive"), // someone may be using it

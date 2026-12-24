@@ -440,10 +440,7 @@ func (w *worker) ownCoresLocked() map[*attempt]float64 {
 			line, claims = append(line, a), append(claims, a.claim())
 		}
 	}
-	cores := float64(w.inventory.LogicalCPUs)
-	if w.inventory.Role == "interactive" && w.inventory.SliceCores > 0 {
-		cores = min(cores, w.inventory.SliceCores)
-	}
+	_, cores := room.Cores(&w.inventory, w.sample.OutsideCPUs)
 	own := map[*attempt]float64{}
 	for i, a := range line {
 		own[a] = room.Own(cores, claims[i], claims)

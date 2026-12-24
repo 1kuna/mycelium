@@ -8,6 +8,17 @@ import (
 	"mycelium/v7/contract"
 )
 
+// Cores is how many cores a machine lends, and how many of those the programs
+// outside Mycelium leave.
+func Cores(inv *contract.Inventory, outside float64) (lends, left float64) {
+	all := float64(inv.LogicalCPUs)
+	lends = all
+	if inv.Role == "interactive" && inv.SliceCores > 0 {
+		lends = min(lends, inv.SliceCores)
+	}
+	return lends, max(0, min(lends, all-outside))
+}
+
 // Claim is what a job that is there can ask of the processors.
 type Claim struct {
 	Tier   int  // JobTier
@@ -46,10 +57,10 @@ func (c Claim) before(o Claim) bool {
 
 // Own is how many of a machine's cores c gets whenever it wants them, beside
 // the others there. They are handed out by rank, and within a rank to work on a
-// GPU first, then to work that states its cores, then by age. A quiet job's cores go to anyone who can
-// use them, so jobs may well ask for more than there is. Each then keeps its
-// own, and the rest give back what they borrowed. Work that someone waits on
-// always has all of its cores.
+// GPU first, then to work that states its cores, then by age. A quiet job's
+// cores go to anyone who can use them, so jobs may well ask for more than there
+// is. Each then keeps its own, and the rest give back what they borrowed. Work
+// that someone waits on always has all of its cores.
 func Own(cores float64, c Claim, others []Claim) float64 {
 	if c.awaited() {
 		return c.Cores

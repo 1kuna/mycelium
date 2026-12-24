@@ -57,7 +57,8 @@ func hostMemory() (contract.Pool, error) {
 	// MemAvailable includes cache the CUDA allocator may not be able
 	// to reclaim. Keep both readings from the same /proc snapshot.
 	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
-		ReclaimableBytes: avail - min(avail, m["MemFree"])}
+		ReclaimableBytes: avail - min(avail, m["MemFree"]),
+		AwayBytes:        m["SwapTotal"] - min(m["SwapTotal"], m["SwapFree"]+m["SwapCached"])}
 	if mayDrop() {
 		pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(cleanCache(m), time.Now()))
 	} else {

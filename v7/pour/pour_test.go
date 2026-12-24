@@ -2332,6 +2332,43 @@ func TestAJobPrefersCoresOfItsOwn(t *testing.T) {
 	}
 }
 
+// Other programs on a computer keep the cores they use from one moment to the
+// next, and the memory they have swapped out. Work someone waits on starts all
+// the same.
+func TestOtherProgramsReduceWhatAComputerOffers(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name          string
+		outside, away float64
+		class         string
+		starts        int
+	}{
+		{"a quiet computer", 0, 0, "test", 7},
+		{"its processors are busy but for a moment", 15, 0, "test", 1},
+		{"no core is left for longer than a moment", 16, 0, "test", 0},
+		{"no core is left", 16, 0, "production", 7},
+		{"the reserve covers what is swapped out", 0, 12, "test", 7},
+		{"it does not", 0, 28, "test", 3},
+		{"far from it", 0, 40, "test", 0},
+		{"far from it", 0, 40, "production", 7},
+	} {
+		m := box("a", 16, 64, "darwin")
+		m.Sample.Pools[0].ReserveBytes = 12 * gb
+		w := newWorld(m)
+		for i := range 7 {
+			j := work(fmt.Sprintf("j%d", i), time.Hour, 1, 4, "darwin")
+			j.v.Class = c.class
+			w.submit(j)
+		}
+		s := w.snapshot()
+		s.Machines[0].Sample.FreeCPUs, s.Machines[0].Sample.OutsideCPUs = 7, c.outside
+		s.Machines[0].Sample.Pools[0].FreeBytes, s.Machines[0].Sample.Pools[0].AwayBytes = 40*gb, uint64(c.away)*gb
+		if pl := New().Plan(s); len(pl.Starts) != c.starts {
+			t.Errorf("%s, %s: %d started, want %d: %+v", c.name, c.class, len(pl.Starts), c.starts, pl.Reasons)
+		}
+	}
+}
+
 // A job whose machine went silent goes on beside work that uses every core,
 // ahead of what waits there, but not where work that outranks it uses them all.
 func TestACutOffJobSharesTheCores(t *testing.T) {

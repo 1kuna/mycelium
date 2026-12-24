@@ -20,6 +20,8 @@ type machine struct {
 	pools   map[string]*room.Pool
 	cards   []*card
 	cores   float64 // most it lends
+	left    float64 // of cores, what the programs outside Mycelium leave
+	passing float64 // of idle, what they leave only for a moment
 	idle    float64 // cores nothing uses, and those lent; negative once more is asked than it has
 	lent    float64 // of idle, what work there uses beyond its charge
 	slots   int     // plain macOS job accounts left
@@ -119,16 +121,9 @@ func (h *hold) serves() bool {
 
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
-func lentCores(m *contract.MachineView) float64 {
-	n := float64(m.Inventory.LogicalCPUs)
-	if m.Role == "interactive" && m.Inventory.SliceCores > 0 {
-		n = min(n, m.Inventory.SliceCores)
-	}
-	return n
-}
-
 func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
-	m := &machine{v: v, i: i, large: p.typical.large, pools: map[string]*room.Pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}, cores: lentCores(v)}
+	m := &machine{v: v, i: i, large: p.typical.large, pools: map[string]*room.Pool{}, queued: map[bool]time.Duration{}, wanted: map[bool]bool{}}
+	m.cores, m.left = room.Cores(&v.Inventory, v.Sample.OutsideCPUs)
 	m.tight = v.Sample.Fill.Verdict == contract.FillLess
 	for _, pl := range v.Sample.Pools {
 		m.short, m.under = m.short || pl.AtReserve(), m.under || pl.AtReserve() && pl.FreeBytes < pl.AdmissionReserve()
@@ -253,6 +248,7 @@ func (p *pass) account(m *machine) {
 	if len(m.holds) == 0 && m.cores == 1 && v.Sample.FreeCPUs > 0 {
 		m.idle = 1 // one core is never measured wholly free
 	}
+	m.passing = max(0, m.idle-max(0, m.left-used))
 	// Work on its way here holds its place until it lands.
 	for _, o := range p.s.Machines {
 		for i := range o.Running {
@@ -408,12 +404,30 @@ func (m *machine) free(name string, g gone) int64 {
 	return n
 }
 
+// offers is the RAM there is for j once the work g marks has left.
+func (m *machine) offers(j *job, g gone) int64 {
+	n := m.free("ram", g)
+	if ram := m.pools["ram"]; ram != nil && !urgent(j) {
+		n -= ram.Owed
+	}
+	return n
+}
+
+// rests is how many cores j may take for idle: those that other programs
+// leave for longer than a moment, unless someone waits on j.
+func (m *machine) rests(j *job) float64 {
+	if urgent(j) {
+		return m.idle
+	}
+	return m.idle - m.passing
+}
+
 // fit says whether r has room on its machine once the work g marks has left,
 // and on which cards. Memory is a cliff, so it has to fit. Cores are not: see
 // gains.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	ram := m.pools["ram"]
-	if ram == nil || m.free("ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
+	if ram == nil || m.offers(r.j, g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
 		return nil, false
 	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
@@ -449,7 +463,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 // such work starts whatever others may take: should memory run short, what it
 // outranks goes back, and stopping that beforehand would cost it for nothing.
 func (m *machine) bears(r *route, g gone) bool {
-	left, room := m.free("ram", g)-r.ram, m.lends(g)
+	left, room := m.offers(r.j, g)-r.ram, m.lends(g)
 	serves, guess := false, r.guessed
 	if guess {
 		left -= max(0, m.reach(r.j, room)-r.ram)
@@ -482,7 +496,7 @@ func (m *machine) widens(r *route, g gone) bool {
 	if !r.guessed || urgent(r.j) {
 		return true
 	}
-	left, there, now := m.free("ram", g)-r.ram, 0, later(m.v.Sample.At, m.asOf)
+	left, there, now := m.offers(r.j, g)-r.ram, 0, later(m.v.Sample.At, m.asOf)
 	serves := false
 	var oldest, last time.Time
 	starts, unheard, late := now.Add(r.ready), 0, 0
@@ -515,7 +529,7 @@ func (m *machine) widens(r *route, g gone) bool {
 	if there == 0 {
 		return true
 	}
-	climb := takes > max(0, float64(m.free("ram", g)-r.ram))
+	climb := takes > max(0, float64(m.offers(r.j, g)-r.ram))
 	ended, next := 0, oldest
 	for i := len(m.v.Unsized) - 1; i >= 0; i-- {
 		x := &m.v.Unsized[i]
@@ -657,7 +671,7 @@ func (m *machine) gains(r *route, g gone) bool {
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
-	sated := m.sated("cpu") && idle <= m.idle // measured with the work that is there now
+	sated := m.sated("cpu") && idle <= m.rests(r.j) // measured with the work that is there now
 	if want <= idle+1e-9 {
 		return r.width > 0 || !sated
 	}
@@ -694,13 +708,13 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 	if urgent(j) {
 		return n
 	}
-	left := m.cores
+	left := m.left
 	for _, h := range m.holds {
 		if h.tier <= j.tier && (g == nil || !g(h)) {
 			left -= h.asks()
 		}
 	}
-	return min(n, max(m.idle-m.lent, left))
+	return min(n-m.passing, max(m.rests(j)-m.lent, left))
 }
 
 // borrows says whether r would get no more than what others there leave of some
@@ -714,7 +728,7 @@ func (p *pass) borrows(r *route, g gone) bool {
 			others = append(others, h.claim())
 		}
 	}
-	return room.Own(r.m.cores, c, others) < c.Cores
+	return room.Own(r.m.left, c, others) < c.Cores
 }
 
 func (h *hold) claim() room.Claim {
@@ -761,7 +775,7 @@ func (m *machine) spare(g gone) float64 {
 // worker prepares one for each core it has free. Cores count as free by what
 // stays there, because a reading lags behind work that has just left.
 func (m *machine) launches(g gone) int {
-	n, idle := m.setups, m.cores
+	n, idle := m.setups, m.left
 	for _, h := range m.holds {
 		switch {
 		case !g(h):

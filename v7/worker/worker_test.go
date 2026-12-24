@@ -1716,6 +1716,32 @@ func TestCoresNow(t *testing.T) {
 	}
 }
 
+// Other programs that use a computer in bursts leave it no cores between two of
+// them. Once they have ended, theirs are free within the time a job's use takes
+// to settle. What jobs and the worker itself use is not theirs.
+func TestOtherProgramsUseIsAveraged(t *testing.T) {
+	const cpus, jobs, own = 16, 4.0, 1.0
+	start, l, spent := time.Unix(1e9, 0), outsideLog{}, 0.0
+	for s := range 120 {
+		others := 11.0
+		if s%4 == 3 {
+			others = 3 // a dip
+		}
+		if s >= 60 {
+			others = 0
+		}
+		spent += own
+		from, to := start.Add(time.Duration(s)*time.Second), start.Add(time.Duration(s+1)*time.Second)
+		got := l.now(contract.Sample{At: to, CPUFrom: from, CPUTo: to, FreeCPUs: cpus - others - jobs - own, OwnCPUSeconds: spent}, cpus, jobs)
+		if again := l.now(contract.Sample{At: to, CPUFrom: from, CPUTo: to, OwnCPUSeconds: spent}, cpus, jobs); again != got {
+			t.Fatalf("after %d s the same reading counted twice: %.1f, then %.1f", s+1, got, again)
+		}
+		if s >= 15 && s < 60 && math.Abs(got-9) > 1 || s >= 60+15 && got > 0.01 {
+			t.Errorf("after %d s others are said to use %.1f cores", s+1, got)
+		}
+	}
+}
+
 // Idle cores are an average over the last stretch that was measured. A job that
 // has just ended must not count there, or the one waiting for its room seems not
 // to fit, other work gets in, and that is stopped a moment later. Nor does it

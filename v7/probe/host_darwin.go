@@ -17,7 +17,9 @@ package probe
 // mixes idle application pages with file cache, and more cache sits on the
 // active list, so free plus inactive can be gigabytes off in either
 // direction. free_count and external_page_count both include speculative pages.
-static int myce_memory(unsigned long long *avail) {
+// The compressor counts the pages it took in as they were, also those it has
+// since written to the swap file.
+static int myce_memory(unsigned long long *avail, unsigned long long *away) {
 	mach_port_t host = mach_host_self();
 	vm_size_t page = 0;
 	vm_statistics64_data_t vm;
@@ -27,6 +29,8 @@ static int myce_memory(unsigned long long *avail) {
 	mach_port_deallocate(mach_task_self(), host);
 	if (r != KERN_SUCCESS) return -1;
 	*avail = ((unsigned long long)vm.free_count - vm.speculative_count + vm.external_page_count) * page;
+	unsigned long long held = vm.compressor_page_count, was = vm.total_uncompressed_pages_in_compressor;
+	*away = was > held ? (was - held) * page : 0;
 	return 0;
 }
 
@@ -182,11 +186,11 @@ func hostMemory() (contract.Pool, error) {
 	if err != nil {
 		return contract.Pool{}, err
 	}
-	var avail C.ulonglong
-	if C.myce_memory(&avail) != 0 {
+	var avail, away C.ulonglong
+	if C.myce_memory(&avail, &away) != 0 {
 		return contract.Pool{}, errors.New("probe: host_statistics64 failed")
 	}
-	return contract.Pool{CapacityBytes: total, FreeBytes: uint64(avail)}, nil
+	return contract.Pool{CapacityBytes: total, FreeBytes: uint64(avail), AwayBytes: uint64(away)}, nil
 }
 
 func readCPU() (uint64, uint64, error) {
