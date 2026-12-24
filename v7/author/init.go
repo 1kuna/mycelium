@@ -130,7 +130,7 @@ var errPythonVersion = errors.New("init: cannot tell the Python version from .py
 
 // inferredProject names a project after its folder.
 func inferredProject(dir string) string {
-	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(strings.ToLower(filepath.Base(mainCheckout(dir))), "-"), "-"), "project")
+	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(filepath.Base(mainCheckout(dir)), "-"), "-"), "project")
 }
 
 // detectLock finds the project's default lock (or the one named), or nil.

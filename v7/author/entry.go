@@ -209,7 +209,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, err.Error())
 	}
 	if cmd.Project == "" {
-		cmd.Project = inferred
+		cmd.Project = strings.ToLower(inferred) // projects declare theirs in lowercase
 	}
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}
