@@ -1,6 +1,7 @@
 package pour
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -3423,5 +3424,145 @@ func TestIdleReleaseAgreesWithThePlan(t *testing.T) {
 	}
 	if named < 50 || kept < 50 {
 		t.Fatalf("an engine was named %d times and kept %d times", named, kept)
+	}
+}
+
+// A job starts on cores that are free now, or within minutes where other work
+// fills the machine, whatever that work was given, asked for or may still want.
+// Three designs that kept such cores for others each left a job of these two
+// tests waiting without end.
+func TestNoJobWaitsWithoutEnd(t *testing.T) {
+	t.Parallel()
+	const never = 1000 * time.Hour
+	type jobs struct {
+		n                     int
+		kind, class, priority string
+		project               string
+		run                   time.Duration
+		asks                  int
+		uses                  float64
+		learned               bool
+		on                    string
+		gpu                   bool
+	}
+	sibling := func(n int) jobs { return jobs{n: n, kind: "copy", run: never, asks: 4, uses: 1} }
+	quiet := func(class string, asks int, on string) jobs {
+		return jobs{n: 1, kind: "quiet " + on, class: class, run: never, asks: asks, uses: 0.05, on: on}
+	}
+	one := jobs{n: 1, kind: "copy", run: time.Hour, asks: 4, uses: 1}
+	low := jobs{kind: "low", priority: "low", project: "other", run: 15 * time.Minute, asks: 1, uses: 1, learned: true}
+	for name, c := range map[string]struct {
+		boxes  []int
+		before []jobs
+		flow   jobs // ten of these always wait
+		then   []jobs
+		within time.Duration // zero: at once
+	}{
+		"small jobs beside a server": {before: []jobs{quiet("interactive", 16, "a")}, then: []jobs{{n: 10, run: time.Hour, asks: 1, uses: 1}}},
+		"wide jobs beside servers": {boxes: []int{16, 16, 16}, before: []jobs{quiet("interactive", 8, "a"), quiet("interactive", 12, "b"), quiet("interactive", 16, "c")},
+			then: []jobs{{n: 6, run: time.Hour, asks: 6, uses: 6}}},
+		"most of a machine beside a service": {boxes: []int{10}, before: []jobs{quiet("interactive", 4, "a")}, then: []jobs{{n: 1, run: time.Hour, asks: 8, uses: 8}}},
+		"production beside production":       {before: []jobs{quiet("production", 16, "a")}, then: []jobs{{n: 1, class: "production", run: time.Hour, asks: 8, uses: 8}}},
+		"timed production beside long production": {before: []jobs{{n: 1, class: "production", run: 10 * time.Hour, asks: 16, uses: 2, learned: true}},
+			then: []jobs{{n: 1, class: "production", run: 2 * time.Hour, asks: 4, uses: 4, learned: true}}},
+		"two cores beside a server, others timed": {before: []jobs{quiet("interactive", 16, "a"), {n: 1, run: 5 * time.Hour, asks: 1, uses: 1, learned: true}},
+			then: []jobs{{n: 1, run: time.Hour, asks: 2, uses: 2}}},
+		"a fifth copy, and others behind it": {before: []jobs{sibling(4)},
+			then: []jobs{one, {n: 1, kind: "narrow", run: time.Hour, asks: 1, uses: 1}, {n: 1, kind: "gpu", run: time.Hour, asks: 1, uses: 1, gpu: true}}},
+		"a wide job beside narrow ones of its kind": {before: []jobs{{n: 3, kind: "copy", run: never, asks: 1, uses: 1, learned: true}},
+			then: []jobs{{n: 1, kind: "copy", run: time.Hour, asks: 8, uses: 8}}},
+		"low work keeps coming beside a server and a copy":      {before: []jobs{quiet("interactive", 1, "a"), sibling(1)}, flow: low, then: []jobs{one}, within: 15 * time.Minute},
+		"low work keeps coming beside a server and two":         {before: []jobs{quiet("interactive", 1, "a"), sibling(2)}, flow: low, then: []jobs{one}, within: 15 * time.Minute},
+		"low work keeps coming beside a production one, a copy": {before: []jobs{quiet("production", 1, "a"), sibling(1)}, flow: low, then: []jobs{one}, within: 15 * time.Minute},
+		"an older backlog of another project": {before: []jobs{sibling(1), {n: 400, kind: "backlog", project: "other", run: 20 * time.Minute, asks: 1, uses: 1}},
+			then: []jobs{one}, within: 45 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if c.boxes == nil {
+				c.boxes = []int{16}
+			}
+			var ms []contract.MachineView
+			for i, n := range c.boxes {
+				ms = append(ms, box(string(rune('a'+i)), n, 64, "linux", gpu("g", "cuda", 24)))
+			}
+			w := newWorld(ms...)
+			var flow []*truth
+			add := func(x jobs, n int) (out []*truth) {
+				for range n {
+					j := work(fmt.Sprintf("j%04d", len(w.order)), x.run, x.uses, 1, "linux")
+					if x.gpu {
+						onGPU(j, "cuda", 4)
+					}
+					j.v.Class, j.v.Priority, j.v.PinHost, j.v.Variants[0].CPUCores = cmp.Or(x.class, "experiment"), x.priority, x.on, x.asks
+					j.v.Project, j.v.Program = cmp.Or(x.project, "p"), contract.WorkKey(cmp.Or(x.kind, j.v.ID))
+					w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, j.card}
+					for _, m := range w.machines {
+						if x.learned {
+							w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: x.run, Spread: x.run / 10, Success: 1, Samples: 9, Cores: float64(x.uses), PeakHost: gb, SaveTime: contract.Unknown}
+						}
+					}
+					w.submit(j)
+					out = append(out, j)
+				}
+				return out
+			}
+			step := func(d time.Duration) {
+				waits := 0
+				for _, j := range flow {
+					if j.on == nil && !j.ended {
+						waits++
+					}
+				}
+				if c.flow.run > 0 {
+					flow = append(flow, add(c.flow, 10-waits)...)
+				}
+				w.step(t, d)
+			}
+			for _, x := range c.before {
+				add(x, x.n)
+			}
+			step(time.Minute)
+			for range 20 * min(1, int(c.within)) {
+				step(time.Minute)
+			}
+			var js []*truth
+			for _, x := range c.then {
+				js = append(js, add(x, x.n)...)
+			}
+			for range max(2, c.within/(30*time.Second)) {
+				step(max(5*time.Second, min(c.within, 30*time.Second)))
+			}
+			for _, j := range js {
+				if j.begun.IsZero() {
+					t.Errorf("%s still waits after %v: %+v", j.v.ID, w.now.Sub(j.v.Queued), New().Plan(w.snapshot()).Reasons[j.v.ID])
+				}
+			}
+		})
+	}
+}
+
+// Work that keeps arriving and asks for far more than it uses keeps nobody out.
+func TestArrivalsKeepNobodyOut(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "linux"))
+	arrive := func(id, class string, run time.Duration, asks int, uses float64) *truth {
+		j := work(id, run, uses, 1, "linux")
+		j.v.Class, j.v.Variants[0].CPUCores = class, asks
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+		w.submit(j)
+		return j
+	}
+	arrive("prod0", "production", 6*time.Minute, 16, 1)
+	w.step(t, time.Minute)
+	j := arrive("wide", "experiment", time.Hour, 6, 6)
+	for i := range 24 {
+		if i%5 == 4 {
+			arrive(fmt.Sprint("prod", i), "production", 6*time.Minute, 16, 1)
+		}
+		w.step(t, 10*time.Second)
+	}
+	if j.begun.IsZero() {
+		t.Errorf("it waits: %+v", New().Plan(w.snapshot()).Reasons["wide"])
 	}
 }
