@@ -164,19 +164,43 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	return ""
 }
 
+// keepForBuild gathers the RAM that the build of r's environment may still take,
+// if it once ran short, as for a job of j's rank: or work that ranks below it
+// could take that RAM each time some comes free. One that ran short with all
+// that this machine has gets none.
+func (p *pass) keepForBuild(j *job, r *route) {
+	m, state := r.m, r.m.v.Environments[r.missing.Key]
+	if state.NeedsRAM == 0 || j.v.Spare || len(m.claims) > 0 || state.RetryRAM != nil && clamp(state.RetryRAM.Room) >= m.empty {
+		return
+	}
+	b := *r
+	b.ram, b.opening, b.cores, b.width, b.cards, b.slot, b.host, b.guessed, b.squeezed = min(clamp(state.NeedsRAM), m.empty), 0, 0, 0, nil, false, false, false, false
+	if at, _, ok := p.opening(&b, false); ok {
+		p.claim(&claim{j: j, r: &b, at: at, due: at})
+	}
+}
+
 // preparing says how far along r's environment is.
 func (p *pass) preparing(j *job, r *route) string {
 	state := p.out.Environments[j.v.ID]
-	on := ""
+	on, next := "", false
 	if state.Machine != "" && state.Machine != r.m.v.ID {
 		on = " on " + state.Machine
+	}
+	for _, b := range p.out.Builds[state.Machine] {
+		if next = slices.Contains(b.Jobs, j.v.ID); next {
+			break
+		}
+		if e := p.byID[state.Machine].v.Environments[b.Recipe.Key]; e.RetryRAM != nil && state.State != contract.EnvironmentBuilding {
+			return "its environment is not being built: a more urgent build that ran short of RAM goes first" + on
+		}
 	}
 	switch {
 	case state.State == contract.EnvironmentBuilding && state.RegistryWait && state.Detail != "":
 		return state.Detail
 	case state.State == contract.EnvironmentBuilding:
 		return "its environment is being built" + on
-	case slices.ContainsFunc(p.out.Builds[state.Machine], func(b *contract.Build) bool { return slices.Contains(b.Jobs, j.v.ID) }):
+	case next:
 		return "its environment is next to be built" + on
 	case len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false):
 		return "its environment is not being built: " + r.m.disk.short(r.writes)

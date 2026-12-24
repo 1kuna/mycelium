@@ -1988,7 +1988,6 @@ func (w *worker) checkin() contract.Checkin {
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = w.stoppingLocked() > 0
 	c.Environments = maps.Clone(w.prepReports)
-	w.buildWaitsLocked(c.Environments)
 	maps.DeleteFunc(c.Environments, func(key string, r contract.EnvironmentPreparation) bool {
 		return r.State == contract.EnvironmentReady && (!retain || !slices.Contains(ready, key))
 	})
@@ -2039,6 +2038,7 @@ func (w *worker) checkin() contract.Checkin {
 		}
 		c.Environments[prep.key] = report
 	}
+	w.buildNeedsLocked(c.Environments)
 	c.Sample.DarwinJobsUnavailable = unavailable
 	if len(unavailable) > 0 {
 		c.Sample.DarwinRepair.RetryAt = w.darwinRepair.RetryAt

@@ -226,6 +226,23 @@ func TestBuildsBeginOnABusyMachine(t *testing.T) {
 	m.checkin()
 	f.tick()
 	says(a.ID, "its environment is not being built: waiting for more RAM for the environment build")
+
+	// Once both could go on, the more urgent one is offered until its worker takes it.
+	second := m.reply.Recipe
+	if second == nil {
+		t.Fatal("the second build is no longer offered")
+	}
+	for _, key := range []string{first, second.Key} {
+		m.environments[key] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed, Detail: "it stopped", NeedsRAM: gib, RetryRAM: &contract.BuildRAMWait{At: f.clock.Now()}}
+	}
+	f.step()
+	for range 5 {
+		f.step()
+		if r := m.reply.Recipe; r == nil || r.Key != second.Key {
+			t.Fatalf("the queue offers %+v while a more urgent build waits for its worker", r)
+		}
+	}
+	says(a.ID, "its environment is not being built: a more urgent build that ran short of RAM goes first")
 }
 
 func TestProductionPreparationTakesLowerClassPermit(t *testing.T) {

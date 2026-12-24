@@ -201,7 +201,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		return
 	}
 	ram := w.preparationRAM(w.sample)
-	if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) || !w.takesBackLocked(r.Key, ram) {
+	if ram == 0 || report.WaitingForBuildRAM(w.sample, ram) || !w.takesBackLocked(r.Key, reply.PrepareDiskWeight, ram) {
 		return
 	}
 	ctx, cancel := context.WithCancelCause(w.ctx)
@@ -492,37 +492,44 @@ func (w *worker) heldRAMLocked(p *preparation) uint64 {
 	return max(p.usedRAM, w.buildStops[p.key])
 }
 
-// takesBackLocked says whether the build of key may begin again if it was stopped for
-// RAM: with room to grow to twice what it held after those under way do the
-// same, or with no other under way. Until then the queue, which offers one build
-// at a time and the most urgent first, keeps offering it, so none less urgent
-// begins in its place. The caller holds w.mu.
-func (w *worker) takesBackLocked(key string, room uint64) bool {
+// takesBackLocked says whether the build of key may begin again, for a job of
+// that share, if it was stopped for RAM: with room to grow to twice what it held
+// after those under way do the same, or with none under way. Less urgent ones
+// don't count, because they stop first. Until then the queue, which offers one
+// build at a time and the most urgent first, keeps offering it, so none less
+// urgent begins in its place. The caller holds w.mu.
+func (w *worker) takesBackLocked(key string, share int, room uint64) bool {
 	used, stopped := w.buildStops[key]
-	if !stopped || len(w.preparations) == 0 {
-		return true
-	}
-	need := contract.AddBytes(used, used)
+	need, alone := contract.AddBytes(used, used), true
 	for _, p := range w.preparations {
-		held := w.heldRAMLocked(p)
-		need = contract.AddBytes(need, contract.AddBytes(held, held)-p.usedRAM)
+		if p.share >= share {
+			held := w.heldRAMLocked(p)
+			need, alone = contract.AddBytes(need, contract.AddBytes(held, held)-p.usedRAM), false
+		}
 	}
-	return need <= room
+	return !stopped || alone || need <= room
 }
 
-// buildWaitsLocked puts in reports how much RAM must be free for a stopped build
-// to get further than it did, once those under way have given theirs back. The
-// caller holds w.mu.
-func (w *worker) buildWaitsLocked(reports map[string]contract.EnvironmentPreparation) {
+// buildNeedsLocked puts in reports what each build that ran short of RAM may
+// still take, and how much must be free for one that waits to get further than it
+// did, once those under way have given theirs back. The caller holds w.mu.
+func (w *worker) buildNeedsLocked(reports map[string]contract.EnvironmentPreparation) {
 	var held uint64
 	for _, p := range w.preparations {
 		held = contract.AddBytes(held, p.usedRAM)
 	}
 	for key, used := range w.buildStops {
-		if r := reports[key]; r.RetryRAM != nil {
+		r, has := reports[key], held
+		if p := w.preparations[key]; p != nil {
+			has = p.usedRAM
+		} else if r.RetryRAM == nil {
+			continue
+		} else {
 			r.RetryRAM = &contract.BuildRAMWait{At: r.RetryRAM.At, Room: used - min(used, held)}
-			reports[key] = r
 		}
+		need := contract.AddBytes(used, used)
+		r.NeedsRAM = need - min(need, has)
+		reports[key] = r
 	}
 }
 

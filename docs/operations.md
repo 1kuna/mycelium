@@ -749,9 +749,11 @@ environment is built while other jobs keep the machine busy, and `myce status`
 says whether it is being built, is next, or what it waits for.
 
 When builds together run short of RAM, the least urgent and newest stop first
-and the most urgent goes on. Each stopped one comes back once there is room for
-twice what it held, or when no other build runs. If a build runs short even
-alone, `myce status` says so with the RAM it had used, and the others go first.
+and the most urgent goes on. A stopped build begins again once there is room
+for twice what it held, or when no build as urgent runs. Until then nothing
+less urgent begins to build or takes that RAM, unless the build could get no
+further even with all of it. `myce status` says how much it held when RAM ran
+short, and which jobs' builds wait behind a more urgent one.
 
 Each launch still needs room on the
 volumes it uses. Setup already admitted can finish, and canceled installers

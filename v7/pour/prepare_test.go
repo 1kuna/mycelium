@@ -106,3 +106,41 @@ func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
 		t.Fatalf("builds %v", p.Builds)
 	}
 }
+
+// A production build that had run short of RAM waited for good: each time some
+// came free, jobs that ranked below it took it, or a smaller build did.
+func TestStoppedBuildKeepsItsRAM(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		state  contract.EnvironmentPreparation
+		starts int
+	}{
+		{"waits", contract.EnvironmentPreparation{State: contract.EnvironmentFailed, NeedsRAM: 5 * gb, RetryRAM: &contract.BuildRAMWait{Room: 5 * gb / 2}}, 1},
+		{"under way again", contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, NeedsRAM: 5 * gb}, 1},
+		{"never fits", contract.EnvironmentPreparation{State: contract.EnvironmentFailed, NeedsRAM: 20 * gb, RetryRAM: &contract.BuildRAMWait{Room: 10 * gb}}, 4},
+	} {
+		m := box("a", 8, 8, "linux", gpu("cuda:0", "cuda", 24))
+		m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"large": tc.state}
+		w := newWorld(m)
+		urgent := onGPU(work("urgent", time.Minute, 1, 1, "linux"), "cuda", 1)
+		urgent.v.Class, urgent.v.Variants[0].FirstRunHost = "production", gb
+		urgent.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "large", StagingEstimate: gb}
+		w.submit(urgent)
+		for i := range 4 {
+			low := work(fmt.Sprint("low-", i), time.Hour, 1, 2, "linux")
+			low.v.Priority, low.v.Variants[0].FirstRunHost = "low", 2*gb
+			w.submit(low)
+		}
+		build := onGPU(work("build", time.Minute, 1, 1, "linux"), "cuda", 1)
+		build.v.Priority, build.v.Variants[0].FirstRunHost = "low", gb
+		build.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "small", StagingEstimate: gb}
+		w.submit(build)
+		p := New().Plan(w.snapshot())
+		if len(p.Starts) != tc.starts {
+			t.Errorf("%s: %d jobs of 2 GiB start on 8 GiB, want %d", tc.name, len(p.Starts), tc.starts)
+		}
+		if says := p.Reasons["build"].Detail; tc.name == "waits" && says != "its environment is not being built: a more urgent build that ran short of RAM goes first" {
+			t.Errorf("%s: the status of a build behind it says %q", tc.name, says)
+		}
+	}
+}
