@@ -303,6 +303,10 @@ func (c *Cache) acquirePublic(ctx context.Context, req contract.EnvRequest, logs
 	// A hashed recipe names its image before any install, so a machine of
 	// the same kind may already have built and published it.
 	if resolved.document == nil {
+		if m, ok := c.linkTwin(ctx, req, logs); ok {
+			c.hold(m.Key)
+			return m, false, nil
+		}
 		if m, ok := c.fetchImage(ctx, req, logs); ok {
 			c.hold(m.Key)
 			return m, false, nil

@@ -311,3 +311,67 @@ func TestImagesStoreSharedFilesOnce(t *testing.T) {
 		t.Fatalf("after evicting the other image: %q, %v", b, err)
 	}
 }
+
+// Projects that lock the same recipe each have their own image key. The
+// second links the first's files instead of installing them again, and keeps
+// working when the first is evicted.
+func TestSecondProjectLinksTheFirstProjectsImage(t *testing.T) {
+	recipe := contract.EnvironmentRecipe{Platform: "cpu", LockFile: "requirements.txt", Python: "3.12",
+		Files: map[string][]byte{"requirements.txt": []byte("pkg @ https://example.invalid/pkg-1.0-py3-none-any.whl#sha256=" + strings.Repeat("a", 64) + "\n")}}
+	image := func(project string) contract.EnvironmentRecipe {
+		r := recipe
+		r.ImageKey = isolatedImageKey(r, project)
+		r.Key = r.ImageKey
+		return r
+	}
+	setup := func(t *testing.T) (*Cache, *stepRunner, contract.EnvironmentRecipe, contract.EnvironmentRecipe) {
+		run := &stepRunner{fail: true}
+		c := newCacheWithClock(t.TempDir(), nil, run, contract.SystemClock{}).public
+		first, second := image("one"), image("two")
+		m := writeFixtureImage(t, c, first)
+		m.Public, m.IsolatedBuild, m.RecipeKey = false, true, RecipeKey(first)
+		b, _ := json.Marshal(m)
+		mustWrite(t, filepath.Join(c.envDir(first.Key), markerFile), b, 0600)
+		return c, run, first, second
+	}
+
+	c, run, first, second := setup(t)
+	before, err := packImage(t.Context(), c.envDir(first.Key), c.envDir(first.Key), io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &bytes.Buffer{}
+	m, ready, err := c.acquirePublic(t.Context(), contract.EnvRequest{Recipe: second, Logs: logs}, logs)
+	if err != nil || ready || m.Key != second.Key || len(run.record()) != 0 {
+		t.Fatalf("acquire = %+v, %v, %v after steps %v\n%s", m, ready, err, run.record(), logs)
+	}
+	if c.inUse[first.Key] != 0 || c.inUse[second.Key] != 1 {
+		t.Fatalf("held %v", c.inUse)
+	}
+	from, to := c.envDir(first.Key), c.envDir(second.Key)
+	module := filepath.Join("venv", "lib", "python3.12", "site-packages", "pkg", "__init__.py")
+	a, errA := os.Stat(filepath.Join(from, module))
+	b, errB := os.Stat(filepath.Join(to, module))
+	if errA != nil || errB != nil || !os.SameFile(a, b) {
+		t.Fatalf("package file stored twice: %v, %v", errA, errB)
+	}
+	if after, err := packImage(t.Context(), from, from, io.Discard); err != nil || after != before {
+		t.Fatalf("linking changed the first image: %s, %v, want %s", after, err, before)
+	}
+	if err := os.RemoveAll(from); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkWheelRecords(t.Context(), to, m); err != nil {
+		t.Fatal(err)
+	}
+	// The same image as the first, at its own path.
+	if again, err := packImage(t.Context(), to, to, io.Discard); err != nil || again != before {
+		t.Fatalf("second image packs to %s, %v, want %s", again, err, before)
+	}
+
+	c, run, first, second = setup(t)
+	mustWrite(t, filepath.Join(c.envDir(first.Key), "venv", "share", "paths.txt"), []byte("prefix="+c.envDir(first.Key)+"\n"), 0644)
+	if _, ok := c.linkTwin(t.Context(), contract.EnvRequest{Recipe: second}, io.Discard); ok || exists(c.envDir(second.Key)) {
+		t.Fatal("linked an image whose data names its own path")
+	}
+}

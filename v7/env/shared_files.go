@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -57,6 +58,12 @@ func (c *Cache) linkSharedFiles(ctx context.Context, image string) (uint64, erro
 		info, err := entry.Info()
 		if err != nil || info.Size() == 0 {
 			return err
+		}
+		if slices.ContainsFunc(published, func(dir string) bool {
+			o, err := os.Lstat(filepath.Join(dir, rel))
+			return err == nil && os.SameFile(o, info)
+		}) {
+			return nil // linked from its twin
 		}
 		for _, dir := range published {
 			other := filepath.Join(dir, rel)
