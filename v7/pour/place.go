@@ -94,6 +94,11 @@ func (p *pass) place(j *job) {
 	}
 	why, c := p.gather(j, routes)
 	p.out.Reasons[v.ID] = why
+	if o := v.Opening; o != nil && p.out.Openings[v.ID] == nil {
+		if m := p.byID[o.Machine]; m != nil && (m.v.Silent || !m.v.Fresh) {
+			p.keep(v.ID, o) // one late check-in must not cost it its place
+		}
+	}
 	s := stuck{j: j, why: why}
 	if c != nil {
 		s.r, s.opens = c.r, c.at
@@ -318,6 +323,7 @@ type choice struct {
 	devs   []string
 	finish time.Duration
 	back   bool // may be put back when the job gathering room there is ready
+	brief  bool // done before the room gathered there is ready
 }
 
 // best picks among the routes that can start now: the soonest result, and
@@ -420,6 +426,13 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if m.honors(h, g) {
 		return c, true // there is room for all of them, or it is out by then
 	}
+	if p.brief(r, c.finish) {
+		if h.likely = p.now.Add(c.finish + r.spread); m.honors(h, g) {
+			c.brief = true
+			return c, true
+		}
+		h.likely = time.Time{}
+	}
 	// It would be in the way, so it only borrows that room, and has to be
 	// quick to put back.
 	h.end, h.back, c.back = p.now, true, p.worthBack(r, c.finish)
@@ -433,6 +446,22 @@ func (p *pass) hardEnd(h *hold) time.Time {
 		return time.Time{}
 	}
 	return later(p.now, h.start).Add(max(0, v.WallTime-max(0, p.now.Sub(h.start))))
+}
+
+// brief says whether r's job may use gathered room until that is ready, going
+// by how long it has taken before. If it takes longer the gathering waits for
+// it, but only once: when nothing is in the way any more but what came after
+// the gathering began, nothing else gets in. What someone waits on, or ranks
+// higher, bears less.
+func (p *pass) brief(r *route, finish time.Duration) bool {
+	return r.known && !slices.ContainsFunc(r.m.claims, func(c *claim) bool {
+		if (urgent(c.j) || c.j.tier < r.j.tier) && finish+r.spread > p.bearable(c) {
+			return true
+		}
+		since := p.out.Openings[c.j.v.ID].Since
+		_, only := r.m.fit(c.r, func(h *hold) bool { return h.leaves || h.a == nil || !h.a.StartedAt.Before(since) })
+		return only
+	})
 }
 
 // worthBack says whether r's job gains from room it may have to give back
@@ -511,7 +540,7 @@ func (c *claim) out(h *hold) bool {
 		// It starts beside the gathering, or did, as work there is room for
 		// with everything the gathering takes. Unless a hard limit says it is
 		// gone by then it counts as staying, or two of those would not fit.
-		return !h.sure.IsZero() && !h.sure.After(c.due)
+		return !h.sure.IsZero() && !h.sure.After(c.due) || !h.likely.IsZero() && !h.likely.After(c.at)
 	}
 	return by(c.at)(h)
 }
@@ -519,9 +548,9 @@ func (c *claim) out(h *hold) bool {
 func (p *pass) begin(j *job, c choice) *hold {
 	m := c.r.m
 	h := m.add(c.r, c.devs, p.now.Add(c.r.ready))
-	h.back = c.back
+	h.back, h.brief = c.back, c.brief
 	h.end, h.sure = p.endOf(h), p.hardEnd(h)
-	if !h.back && len(m.claims) > 0 {
+	if !h.back && !c.brief && len(m.claims) > 0 {
 		h.beside = m.claims[0].j.v.ID
 	}
 	m.disk, h.disk = m.disk.spend(c.r.writes), c.r.writes.state
@@ -857,7 +886,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 	// keeps its own and j waits; nothing has been stopped yet.
 	for _, l := range outs {
 		if h := l.h; h.a == nil {
-			was := choice{r: h.r, devs: h.devs, back: h.back}
+			was := choice{r: h.r, devs: h.devs, back: h.back, brief: h.brief}
 			to := p.elsewhere(h)
 			p.undo(h)
 			if to.r == nil {
@@ -1044,11 +1073,15 @@ func (p *pass) claim(c *claim) {
 		}
 	}
 	c.due = open.By
+	p.keep(c.j.v.ID, open)
+	c.r.m.claims = append(c.r.m.claims, c)
+}
+
+func (p *pass) keep(id string, o *contract.Opening) {
 	if p.out.Openings == nil {
 		p.out.Openings = map[string]*contract.Opening{}
 	}
-	p.out.Openings[c.j.v.ID] = open
-	c.r.m.claims = append(c.r.m.claims, c)
+	p.out.Openings[id] = o
 }
 
 // move carries running work to where it would clearly finish sooner, once
