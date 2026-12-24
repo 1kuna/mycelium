@@ -885,7 +885,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
+		Expected: st.Expected, Aside: st.Aside, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, GrantedAt: w.now,
 	}
@@ -930,9 +930,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 			w.job(parent.ID).PiecesRan = true
 		}
 	}
-	if w.replicated() {
-		a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
-	}
+	a.PlannedOn = contract.PlanSample{Session: m.rec.Session, Sequence: m.sample.Sequence}
 	w.attempts[store.AttemptID(a.Ref)] = a
 	wj.State = contract.StateRunning
 	w.note(wj.ID, "granted: "+st.Why)

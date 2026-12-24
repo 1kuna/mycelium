@@ -29,6 +29,52 @@ func movable() contract.Spec {
 	return s
 }
 
+// A grant names the reading it was planned on. A worker that has dropped file cache since
+// takes a launch without one to be served by that, so it would never drop any again.
+func TestAGrantNamesItsReading(t *testing.T) {
+	e := newEnv(t)
+	e.submit(movable())
+	in := contract.Checkin{Machine: "a", Session: "s1", Inventory: &inventory, SupportsSharedHost: true,
+		Sample: contract.Sample{Sequence: 7, At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: 30 << 30}}}}
+	if _, err := e.q.Checkin(e.ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
+	in.Sample.Sequence, in.Sample.At = 8, e.clock.Now()
+	r, err := e.q.Checkin(e.ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := find(r, contract.ActStart); d == nil || d.Launch.PlannedOn != (contract.PlanSample{Session: "s1", Sequence: 7}) {
+		t.Fatalf("granted %+v", d)
+	}
+}
+
+// A launch the worker refuses for want of RAM waits for that much more room than the plan
+// had counted, and only until it starts there.
+func TestARefusedLaunchWaitsForWhatItLacked(t *testing.T) {
+	const gib = 1 << 30
+	for _, tc := range []struct{ short, want uint64 }{{7 * gib, 38 * gib}, {0, 0}} {
+		e := newEnv(t)
+		id := e.submit(movable()).ID
+		e.checkin("a", "s1")
+		e.planner.mu.Lock()
+		e.planner.aside = 12 * gib
+		e.planner.mu.Unlock()
+		e.tick()
+		d := find(e.checkin("a", "s1"), contract.ActStart)
+		if d == nil {
+			t.Fatal("not granted")
+		}
+		cause := contract.ErrLaunchRAM.Cause
+		e.checkin("a", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseRefused, Cause: &cause, RefusedSequence: 1,
+			RefusedRAM: &contract.RAMRetry{At: e.clock.Now(), Usable: 43 * gib, Short: tc.short}})
+		if v := e.viewOf(id); v.State != contract.StateQueued || v.RAMRetries["a"].Launch != tc.want {
+			t.Fatalf("%d short: %s, %+v", tc.short, v.State, v.RAMRetries)
+		}
+	}
+}
+
 // A move the worker finds impossible is taken back: the attempt runs on, nothing orders it
 // again, and the planner is told why it stays.
 func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {

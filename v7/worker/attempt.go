@@ -1264,7 +1264,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
-	a.refusedRAM = refusedRAM
+	if refusedRAM != nil {
+		a.refusedRAM = refusedRAM
+	}
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its
@@ -1348,6 +1350,16 @@ func (w *worker) admitStart(a *attempt) error {
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
 	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], ramEvidence(&mv))
+		// What dropping cache still gives is no lack: the next launch has it dropped.
+		short, atOnce := plan.Shortfall(&mv, a.launch.Devices)
+		for _, pl := range w.sample.Pools {
+			if pl.Name == "ram" {
+				if atOnce {
+					short -= min(short, pl.ReleasableBytes)
+				}
+				a.refusedRAM = &contract.RAMRetry{At: w.sample.At, Usable: pl.Launches(atOnce), Short: short}
+			}
+		}
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
