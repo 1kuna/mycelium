@@ -602,7 +602,7 @@ func TestDiskRefusalKeepsReadingAcrossRecovery(t *testing.T) {
 func TestRefusedLaunchReportsCause(t *testing.T) {
 	h := newHarness(t)
 	h.w.cfg.Stager = fakeStager{err: errors.New("disk full")}
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRefused), false)
 	if h.freeSetups() != 2 {
@@ -618,6 +618,8 @@ func TestRefusedLaunchReportsCause(t *testing.T) {
 	}
 	if logs := strings.Join(h.api.logs, ""); !strings.Contains(logs, "launch refused (staging_failed): disk full") {
 		t.Fatalf("the owner's logs do not say why the launch was refused: %q", logs)
+	} else if h.api.logsApart != int64(len(logs)) {
+		t.Fatalf("%d of its %d bytes are told apart from what the job prints", h.api.logsApart, len(logs))
 	}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease}}})
 	h.cycle()

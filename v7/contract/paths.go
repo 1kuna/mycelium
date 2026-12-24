@@ -150,6 +150,10 @@ const (
 // the queue has.
 const LogSentFile = "log.sent"
 
+// LogApartFile, beside it, has a line for each piece of the output counted in
+// LogSpan.Apart: where it begins and its length, -1 for all that follows.
+const LogApartFile = "log.apart"
+
 // SourceBundle is the Spec.Files name of a frozen source bundle
 // (prepare_source): the worker unpacks it into the work folder.
 const SourceBundle = ".myce-source.tar"

@@ -1,10 +1,12 @@
 package core
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/store"
 )
 
 func TestAMachineThatStopsAskingIsAway(t *testing.T) {
@@ -159,5 +161,68 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	next := find(in("b", nil), contract.ActStart)
 	if next == nil || next.Launch.Resume == nil || next.Launch.Resume.Shown != 4 {
 		t.Fatalf("b goes on with %+v", next)
+	}
+	// What b says itself, having refused the job, is nothing the job printed.
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "b", Session: "s1", Chunks: []contract.LogChunk{
+		{Ref: next.Ref, Span: &contract.LogSpan{Stream: "combined", Count: 7, Data: []byte("refused"), Apart: 7}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.q.shownSince(at, 3); n != 4 {
+		t.Fatalf("%d bytes shown", n)
+	}
+}
+
+// A copy goes only where the processor has all that its program may have found.
+// With no such machine here the job starts over, and its log says why.
+func TestACopyNeedsItsProcessor(t *testing.T) {
+	e := newEnv(t)
+	in := func(m string, features []string, reports ...contract.AttemptReport) contract.CheckinReply {
+		t.Helper()
+		inv := inventory
+		inv.Sandbox, inv.Features = append([]string{contract.SandboxMoves}, inv.Sandbox...), features
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: m, Session: "s1", Ledger: "l", LedgerComplete: true, Inventory: &inv, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	more := []string{"fp", "ebf16"}
+	id := e.submit(spec("sh", "-c", "work")).ID
+	in("z", more)
+	e.tick()
+	at := find(in("z", more), contract.ActStart).Ref
+	r := running(at)
+	r.CanMove = contract.MoveProgram
+	in("z", more, r)
+	e.blobs.add(ref(1), ref(2))
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "z", Session: "s1", Marker: ref(2),
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Needs: more, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	in("b", []string{"fp"})
+	in("c", more)
+	e.tick()
+	if b, c := in("b", []string{"fp"}).Prefetch, in("c", more).Prefetch; b != "" || c != id+"@1" {
+		t.Fatalf("b fetches %q, c %q", b, c)
+	}
+	var d *contract.Directive
+	for range 80 { // z is lost, and c before the job is its
+		e.clock.Advance(2 * time.Second)
+		if d = find(in("b", []string{"fp"}), contract.ActStart); d != nil {
+			break
+		}
+		e.tick()
+	}
+	if d == nil || d.Launch.Resume != nil {
+		t.Fatalf("b was given %+v", d)
+	}
+	var said bool
+	if err := e.q.db.Read(func(tx *store.Tx) error {
+		last, err := lastLog(tx, at)
+		said = last != nil && strings.Contains(last.Text, "starts over") && strings.Contains(last.Text, "ebf16")
+		return err
+	}); err != nil || !said {
+		t.Fatalf("its log doesn't say that it starts over: %v", err)
 	}
 }

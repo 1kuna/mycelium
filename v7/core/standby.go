@@ -48,7 +48,7 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 		for i := range s.Machines {
 			m := &s.Machines[i]
 			lane, runs := m.Inventory.Lane(a.Target)
-			if m.ID == a.Machine || !m.Fresh || m.Off != "" || !runs || !slices.Contains(lane.Sandbox, contract.SandboxMoves) || !m.Inventory.RetainsData(0) ||
+			if m.ID == a.Machine || !m.Fresh || m.Off != "" || !runs || lane.CantWake(j.Checkpoint.Needs) != "" || !m.Inventory.RetainsData(0) ||
 				!q.policyAllows(j.Spec, m.ID) || room[m.ID] < a.Expected["ram"] ||
 				slices.ContainsFunc(s.Jobs, func(v contract.JobView) bool { return v.ID == j.ID && v.PinnedOff(m.ID, "") }) {
 				continue

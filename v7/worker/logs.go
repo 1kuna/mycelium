@@ -26,13 +26,14 @@ type spool struct {
 	f    *os.File
 	size int64
 
-	send sync.Mutex // one sender at a time, so chunks arrive in order
-	sent int64      // guarded by send
-	base int64      // bytes of private output excluded from the stream
+	send  sync.Mutex // one sender at a time, so chunks arrive in order
+	sent  int64      // guarded by send
+	base  int64      // bytes of private output excluded from the stream
+	apart string     // contract.LogApartFile
 }
 
 func openSpool(root string) (*spool, error) {
-	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile)}
+	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), apart: filepath.Join(root, contract.LogApartFile)}
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
@@ -80,6 +81,26 @@ func (s *spool) Write(p []byte) (int, error) {
 	n, err := s.f.Write(p)
 	s.size += int64(n)
 	return n, err
+}
+
+// ours writes what is Mycelium's own beside a job's output.
+type ours struct{ *spool }
+
+func (o ours) Write(p []byte) (int, error) {
+	if err := contract.AppendApart(o.apart, o.length()-o.base, int64(len(p))); err != nil {
+		return 0, err
+	}
+	return o.spool.Write(p)
+}
+
+// apartBefore is LogSpan.Apart for the stream up to end, of which the first
+// began bytes came before the job.
+func (s *spool) apartBefore(began, end int64) (int64, error) {
+	b, err := os.ReadFile(s.apart)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return 0, err
+	}
+	return contract.ApartBefore(b, min(began, end), end)
 }
 
 // length is the bytes the spool holds.
@@ -199,6 +220,18 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 			return err
 		}
 		span := &contract.LogSpan{Stream: "combined", Offset: s.sent - s.base, Count: int64(len(chunk)), Data: chunk}
+		if a.launch.SavesWhole {
+			end := span.Offset + span.Count
+			began := end // nothing of the job has run
+			w.mu.Lock()
+			if a.rec.Custody != nil {
+				began = a.rec.LogBase - s.base
+			}
+			w.mu.Unlock()
+			if span.Apart, err = s.apartBefore(began, end); err != nil {
+				return err
+			}
+		}
 		entry := contract.LogChunk{Ref: a.ref, Span: span}
 		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session, Chunks: []contract.LogChunk{entry}}
 		next := s.sent + int64(len(chunk))

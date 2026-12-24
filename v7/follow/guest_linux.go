@@ -57,6 +57,11 @@ func InGuest(c io.ReadWriteCloser) {
 	out := gob.NewEncoder(c)
 	var mu sync.Mutex
 	say := func(m said) { mu.Lock(); defer mu.Unlock(); _ = out.Encode(m) }
+	can, err := features()
+	say(said{Can: can})
+	if h.Look {
+		return
+	}
 	var q begin
 	if err := in.Decode(&q); err != nil {
 		say(said{End: &body.Ending{Why: "guest: " + err.Error()}})
@@ -86,10 +91,12 @@ func InGuest(c io.ReadWriteCloser) {
 	last := said{}
 	var end body.Ending
 	var opened []string
-	var err error
 	disk := &kernel{device: device}
 	go disk.follow(stop)
-	if q.Child.Group, err = body.Limit(q.Limit); err == nil {
+	if err == nil {
+		q.Child.Group, err = body.Limit(q.Limit)
+	}
+	if err == nil {
 		if err = r.mount(q.Bare); err == nil {
 			end, opened, err = r.run(home, q, in, say, &last)
 		}

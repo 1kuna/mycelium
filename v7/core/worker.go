@@ -1676,7 +1676,7 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		a.LastSave = w.now
 		j := w.job(p.Ref.Job)
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
-			Program:     program,
+			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		if j.Checkpoint.Whole() {
 			w.dropSave(j.Checkpoint, refs(files)...)
@@ -1753,6 +1753,7 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			}
 		}
 		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
+		row.Apart = c.Span.Apart
 		if !utf8.ValidString(row.Text) {
 			row.Text, row.Raw = "", c.Span.Data
 		}
@@ -1973,13 +1974,16 @@ func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
 		return 0
 	}
 	err := q.db.Read(func(tx *store.Tx) error {
-		for ; from.Attempt < before; from.Attempt++ {
-			last, err := lastLog(tx, from)
+		for at := from; at.Attempt < before; at.Attempt++ {
+			last, err := lastLog(tx, at)
 			if err != nil {
 				return err
 			}
 			if last != nil {
 				n += last.End
+				if at != from {
+					n -= last.Apart
+				}
 			}
 		}
 		return nil

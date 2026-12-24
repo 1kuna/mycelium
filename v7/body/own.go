@@ -47,7 +47,7 @@ const Firecracker = "firecracker"
 
 // options hide from guests what only some machines' processors have and a
 // program could not do without once it had found it.
-const options = "arm64.nopauth arm64.nosve arm64.nosme arm64.nomte random.trust_cpu=on"
+const options = "id_aa64isar1.bf16=1 arm64.nopauth arm64.nosve arm64.nosme arm64.nomte random.trust_cpu=on"
 
 // Machine is what a guest gets of the machine it runs on.
 type Machine struct {

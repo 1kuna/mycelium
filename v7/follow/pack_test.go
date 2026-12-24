@@ -86,11 +86,24 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 	for i := range 3000 {
 		want = append(want, fmt.Sprintf("line %d\n", i)...)
 	}
-	real := os.Stdout
-	defer func() { os.Stdout = real }()
+	out, notes := os.Stdout, os.Stderr
+	defer func() { os.Stdout, os.Stderr = out, notes }()
 	for range 40 {
 		var got []byte // what the queue has
 		from, shown, save := 0, int64(0), ""
+		// lost adds what the queue has of a run's output when its machine goes.
+		// '#' stands for what Mycelium says, '@' for a job that started over.
+		lost := func(b []byte, began int, own string, saved bool) {
+			got = append(got, b...)
+			pieces, _ := os.ReadFile(own)
+			apart, err := contract.ApartBefore(pieces, int64(min(began, len(b))), int64(len(b)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if shown += int64(len(b)); !saved {
+				shown -= apart
+			}
+		}
 		for run := 0; from < len(want) || save != ""; run++ {
 			if run > 60 {
 				t.Fatal("it never ends")
@@ -99,8 +112,12 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			os.Stdout = seen
-			o, has := &outputs{log: filepath.Join(t.TempDir(), "sent")}, 0
+			os.Stdout, os.Stderr = seen, seen
+			if save != "" && r.Intn(4) == 0 {
+				lost([]byte("###"), 3, "", false)
+			}
+			first := bytes.Repeat([]byte("#"), r.Intn(30)) // what its environment took
+			o, has := &outputs{log: filepath.Join(t.TempDir(), "sent"), own: filepath.Join(t.TempDir(), "apart"), sent: int64(len(first))}, 0
 			if err := o.hold(filepath.Join(t.TempDir(), "held")); err != nil {
 				t.Fatal(err)
 			}
@@ -114,6 +131,15 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 				if err := errors.Join(os.WriteFile(filepath.Join(save, contract.CheckpointMarker), b, 0o600), o.catchUp(save)); err != nil {
 					t.Fatal(err)
 				}
+				if r.Intn(6) == 0 { // its save can't be used
+					err := errors.Join(o.anew(), o.all(), o.write(1, []byte("@@@@@@@@")))
+					b, err2 := os.ReadFile(seen.Name())
+					if err := errors.Join(err, err2); err != nil {
+						t.Fatal(err)
+					}
+					lost(append(first, b[:r.Intn(len(b)+1)]...), len(first), o.own, false)
+					continue
+				}
 			}
 			at, new := from, save
 			for range r.Intn(4) { // copies the queue takes
@@ -123,6 +149,11 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 						t.Fatal(err)
 					}
 					at += n
+				}
+				if r.Intn(3) == 0 {
+					if err := o.write(noted, []byte("#####")); err != nil {
+						t.Fatal(err)
+					}
 				}
 				dir := t.TempDir()
 				files := contract.FileManifest{contract.ProgramPart(1, 0): {}}
@@ -142,7 +173,7 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 				new, from, shown = dir, at, 0
 				b, _ = os.ReadFile(seen.Name())
 				has = max(has, r.Intn(len(b)+1)) // the queue is behind
-				if err := errors.Join(o.show(mark), os.WriteFile(o.log, []byte(strconv.Itoa(has)), 0o600), o.tidy()); err != nil {
+				if err := errors.Join(o.show(mark), os.WriteFile(o.log, []byte(strconv.Itoa(len(first)+has)), 0o600), o.tidy()); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -157,9 +188,10 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 			b, _ := os.ReadFile(seen.Name())
 			seen.Close()
 			had := has + r.Intn(len(b)-has+1) // the machine is lost with some of it not sent
-			got = append(got, b[:had]...)
-			shown, save = shown+int64(had), new
+			lost(append(first, b[:had]...), len(first), o.own, new != save)
+			save = new
 		}
+		got = bytes.ReplaceAll(bytes.ReplaceAll(got, []byte("#"), nil), []byte("@"), nil)
 		if !bytes.Equal(got, want) {
 			t.Fatalf("shown %d bytes of %d", len(got), len(want))
 		}

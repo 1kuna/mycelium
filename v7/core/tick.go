@@ -182,10 +182,54 @@ func (q *Queue) tickJobs(w *txn) {
 			expired := w.job(id)
 			expired.LastHold = q.waitState(j).Hold
 			q.finish(w, expired, contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
+		case j.State == contract.StateQueued && j.Checkpoint.Whole() && q.nothingWakes(w, j) != "":
+			q.startOver(w, w.job(id), "myce: it starts over, as no machine here now can go on from its copy: "+q.nothingWakes(w, j))
 		case q.startMissed(w, j):
 			q.finish(w, w.job(id), contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
 		}
 	}
+}
+
+// nothingWakes says why no machine that is here can go on from the whole of j
+// that was saved. It is "" when one can, however busy it is, and when none here
+// takes such jobs at all.
+func (q *Queue) nothingWakes(w *txn, j *store.Job) (why string) {
+	if w.now.Sub(q.openedAt) < machineLossGrace { // not all have come back yet
+		return ""
+	}
+	allowed := q.policy.AllowedMachines(j.Spec)
+	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
+		m := q.machines[id]
+		lane, ok := admissionInventory(&m.rec).Lane(j.Checkpoint.Target)
+		if m.lost || m.rec.Off != "" || !ok || !slices.Contains(lane.Sandbox, contract.SandboxMoves) || !q.policyAllows(j.Spec, id) ||
+			allowed != nil && !slices.Contains(allowed, id) || slices.Contains(j.Spec.ExcludedMachines, id) {
+			continue
+		}
+		if why = lane.CantWake(j.Checkpoint.Needs); why == "" {
+			return ""
+		}
+	}
+	return why
+}
+
+// startOver has a queued job go on without its save, and says why in its log.
+func (q *Queue) startOver(w *txn, j *store.Job, why string) {
+	at := contract.AttemptRef{Job: j.ID, Attempt: j.Checkpoint.Attempt}
+	w.dropSave(j.Checkpoint)
+	j.Checkpoint = nil
+	w.note(j.ID, why)
+	w.extra = append(w.extra, func(tx *store.Tx) error {
+		row, err := lastLog(tx, at)
+		if err != nil {
+			return err
+		}
+		if row == nil {
+			row = &store.LogRow{Job: at.Job, Attempt: at.Attempt}
+		}
+		row.At, row.Text, row.Raw = w.now, why+"\n", nil // End stays: it is not of the attempt's own output
+		_, err = tx.Append(store.Logs, *row, at.Job, w.now.UnixNano())
+		return err
+	})
 }
 
 // startMissed reports a production job whose command cannot have started

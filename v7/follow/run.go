@@ -34,7 +34,10 @@ const Command = "follow-run"
 
 // hello opens each of the two connections to a guest: one on which the guest
 // asks for files, and one for the job itself.
-type hello struct{ Files bool }
+type hello struct {
+	Files bool
+	Look  bool // it asks only what programs find the processor can do
+}
 
 type begin struct {
 	Child  body.Child
@@ -71,8 +74,9 @@ type said struct {
 	Notes  []byte // the progress file
 	Opened []string
 	OOM    bool
-	Free   []span // of the disk of a job that was put away or copied
-	Limit  bool   // it was the job's own that it ran into
+	Free   []span   // of the disk of a job that was put away or copied
+	Limit  bool     // it was the job's own that it ran into
+	Can    []string // features, before the job runs
 }
 
 // files answers a guest from the shelf.
@@ -198,7 +202,7 @@ func (k *keeper) order(o order) {
 
 // note says something of its own among what the job prints.
 func (k *keeper) note(what ...any) {
-	_ = k.out.write(2, []byte("myce: "+fmt.Sprintln(what...)))
+	_ = k.out.write(noted, []byte("myce: "+fmt.Sprintln(what...)))
 }
 
 // Main runs one job in a guest of its own and ends as the job ended.
@@ -218,7 +222,10 @@ func Main(args []string) int {
 	}
 	_ = os.Remove(args[0])
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
-	k.out.sent, k.out.log = k.p.LogAt, filepath.Join(filepath.Dir(k.p.Save), contract.LogSentFile)
+	if k.out.sent = k.p.LogAt; k.p.Save != "" {
+		beside := filepath.Dir(k.p.Save)
+		k.out.log, k.out.own = filepath.Join(beside, contract.LogSentFile), filepath.Join(beside, contract.LogApartFile)
+	}
 	go k.hear(sig)
 	go k.pauses()
 	var thaw []string
@@ -230,6 +237,9 @@ func Main(args []string) int {
 	code, up, err := k.run(thaw)
 	if err != nil && thaw != nil && !up {
 		k.note("its save can't be used, so it starts again:", err)
+		if err := k.out.anew(); err != nil {
+			return k.fail(err)
+		}
 		code, _, err = k.run(nil)
 	}
 	if err != nil {
@@ -482,6 +492,8 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 			return 0, up, err
 		}
 		switch {
+		case m.Can != nil:
+			cs.about.Needs = m.Can
 		case m.Up:
 			up = true
 			if p.Copies {

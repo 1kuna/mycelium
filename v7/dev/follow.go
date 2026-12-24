@@ -42,7 +42,7 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 		hidden, credentials := hiddenPaths(home, n)
 		tree := filepath.Join(n.CacheRoot, "environments")
 		exe, err := os.Executable()
-		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Moves: n.MovesJobs, Call: api.Call}
 		open := append(append([]string{tree}, n.ReadRoots...), n.ExecRoots...)
 		go func() {
 			err := follow.Serve(ctx, follow.Lend{Machine: n.Host, State: state, Open: open, Envs: environments, Version: cfg.Version,
@@ -79,11 +79,11 @@ func lend(ctx context.Context, cfg WorkerConfig, r contract.Runner, cache contra
 			log.Printf("worker: no Linux jobs here: this program was not signed with deploy/guest.entitlements")
 			return r, cache, p
 		}
-		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Call: api.Call}
+		l := &follow.Lane{Machine: n.Host, Arch: goruntime.GOARCH, State: state, Cache: filepath.Join(n.CacheRoot, "follow"), Exe: exe, Moves: n.MovesJobs, Call: api.Call}
 		sweep.Register(follow.Shelf(l.Cache))
 		l.Start(ctx)
 		lanes := follow.Lanes{l}
-		return &follow.Runner{Runner: native, Lanes: lanes, Copies: n.CopiesJobs}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes, Moves: n.MovesJobs}
+		return &follow.Runner{Runner: native, Lanes: lanes, Copies: n.CopiesJobs}, &follow.Environments{Cache: environments, Lanes: lanes}, &follow.Prober{Prober: p, Lanes: lanes}
 	}
 	return r, cache, p
 }

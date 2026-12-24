@@ -716,7 +716,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 		return w.refuseViewFallback(a, "the worker could not verify that the previous environment view is idle", err)
 	}
-	fmt.Fprintf(a.spool, "environment: %s; retrying launch preparation\n", reason)
+	fmt.Fprintf(ours{a.spool}, "environment: %s; retrying launch preparation\n", reason)
 	result, _ = w.prepareAndStart(a, st, staged, staging, wd, devices, reason)
 	return result
 }
@@ -1092,7 +1092,7 @@ func (w *worker) startSupervisor(ctx context.Context, a *attempt, spec contract.
 			return nil, nil, err
 		}
 		if !reported {
-			fmt.Fprintln(a.spool, failure.Cause.Reason)
+			fmt.Fprintln(ours{a.spool}, failure.Cause.Reason)
 			reported = true
 		}
 		select {
@@ -1128,11 +1128,11 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	w.mu.Unlock()
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
-		fmt.Fprintf(a.spool, "extension check failed: %v\n", err)
+		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
 		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
 		return &res
 	}
-	fmt.Fprintln(a.spool, "extension check passed")
+	fmt.Fprintln(ours{a.spool}, "extension check passed")
 	res.Outcome, res.Success = contract.OutcomeAccepted, true
 	return &res
 }
@@ -1224,13 +1224,13 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if a.spool != nil && a.launch.Logs != "none" && len(refusalLog) == 0 {
 		if err != nil {
 			if _, tail := env.InstallerEvidence(err); tail != "" {
-				fmt.Fprintln(a.spool, tail)
+				fmt.Fprintln(ours{a.spool}, tail)
 			}
 			var typed *contract.CauseError
 			if cause.Operation == "environment" || pressure != nil || errors.As(err, &typed) {
-				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cmp.Or(cause.Reason, cause.Operation))
+				fmt.Fprintf(ours{a.spool}, "mycelium: launch refused (%s): %s\n", cmp.Or(cause.DetailCode, cause.Code), cmp.Or(cause.Reason, cause.Operation))
 			} else {
-				fmt.Fprintf(a.spool, "mycelium: launch refused (%s): %v\n", cause.Code, err)
+				fmt.Fprintf(ours{a.spool}, "mycelium: launch refused (%s): %v\n", cause.Code, err)
 			}
 		}
 		if w.awaitBound(a.ctx) {

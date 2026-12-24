@@ -72,6 +72,7 @@ type marker struct {
 		Generation  int64                       `json:"generation"`
 		SaveSeconds float64                     `json:"save_seconds"`
 		Shown       int64                       `json:"shown,omitempty"`
+		Needs       []string                    `json:"needs,omitempty"`
 		Files       map[string]contract.FileRef `json:"files"`
 	} `json:"myce_checkpoint"`
 }
@@ -218,7 +219,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,
-		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files},
+		Checkpoint: contract.FileCheckpoint{Generation: gen, Files: m.Body.Files, Needs: m.Body.Needs},
 	})
 	if err != nil {
 		return err

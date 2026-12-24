@@ -63,6 +63,7 @@ type fakeAPI struct {
 	// core does: a new session takes over only when it names this one as
 	// its previous session. Reports under any other session are stale.
 	session           string
+	logsApart         int64         // LogSpan.Apart of the newest span
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	logEntered        chan struct{}
 	logsOffline       bool // only log uploads fail; check-ins keep working
@@ -197,7 +198,7 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 			if c.Text != "" || span.Count != int64(len(span.Data)) || span.Stream != "combined" {
 				return errors.New("invalid combined log span")
 			}
-			f.logs = append(f.logs, string(span.Data))
+			f.logs, f.logsApart = append(f.logs, string(span.Data)), span.Apart
 			f.logBytes[c.Ref] += span.Count
 			if f.loseLogReply {
 				f.loseLogReply = false

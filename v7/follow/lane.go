@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/gob"
 	"encoding/json"
 	"errors"
 	"io"
@@ -36,6 +37,7 @@ type Lane struct {
 	State   string // what guests start from
 	Cache   string // the donor's files
 	Exe     string
+	Moves   bool // NodeConfig.MovesJobs
 	Call    func(ctx context.Context, method, path string, in, out any) error
 
 	mu      sync.Mutex
@@ -44,6 +46,8 @@ type Lane struct {
 	why     string          // why there is no donor
 	held    map[string]held // environments held for jobs here, by key
 	signals chan contract.HostSignal
+	can     []string // what programs in guests here find the processor can do
+	canOf   string   // the kernel and program that said so
 }
 
 // held is an environment that its machine keeps for jobs here. A return that
@@ -136,6 +140,9 @@ func (l *Lane) look(ctx context.Context) bool {
 		if a, err = d.about(ctx, env.ToolCheck{}); err == nil {
 			err = l.bring(d, a)
 		}
+		if err == nil {
+			err = l.measure(d, a)
+		}
 		if err != nil {
 			d = nil
 		}
@@ -179,6 +186,51 @@ func (l *Lane) bring(d *Donor, a about) error {
 	return nil
 }
 
+// measure asks a guest what this processor can do. Only a machine with all that
+// a program may have found where it ran can wake that program.
+func (l *Lane) measure(d *Donor, a about) error {
+	of := a.Kernel + a.Program
+	l.mu.Lock()
+	known := l.canOf == of
+	l.mu.Unlock()
+	if !l.Moves || a.Freezer == "" || known {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	done, err := turn(ctx, l.State)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if err := guestProgram(ctx, d, l.State, a.Program); err != nil {
+		return err
+	}
+	program, err := os.ReadFile(programPath(l.State, a.Program))
+	if err != nil {
+		return err
+	}
+	g, err := body.Boot(l.State, program, body.Machine{CPUs: 1, Memory: 1 << 29})
+	if err != nil {
+		return err
+	}
+	defer g.Close()
+	c, err := dial(g, hello{Look: true})
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	defer context.AfterFunc(ctx, func() { c.Close() })()
+	var m said
+	if err := gob.NewDecoder(c).Decode(&m); err != nil || m.Can == nil {
+		return errors.Join(errors.New("a guest can't say what this processor can do"), err)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.can, l.canOf = m.Can, of
+	return nil
+}
+
 // Own makes this machine its own donor, so that its jobs can run in guests
 // that see its files, and those of its jobs that left can come back.
 func (l *Lane) Own(ctx context.Context, b contract.Body) error {
@@ -188,6 +240,9 @@ func (l *Lane) Own(ctx context.Context, b contract.Body) error {
 	b.URL = net.JoinHostPort("127.0.0.1", strconv.Itoa(b.Port))
 	d := Open(b)
 	a, err := d.about(ctx, env.ToolCheck{})
+	if err == nil {
+		err = l.measure(d, a)
+	}
 	if err == nil {
 		l.mu.Lock()
 		l.donor, l.about = d, a
@@ -201,6 +256,12 @@ func (l *Lane) now() (*Donor, about) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.donor, l.about
+}
+
+func (l *Lane) features() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.can
 }
 
 // Lanes are the systems a machine offers beside its own.
@@ -226,7 +287,6 @@ const guestRAM = 512 << 20
 type Prober struct {
 	contract.Prober
 	Lanes  Lanes
-	Moves  bool // NodeConfig.MovesJobs
 	native env.ToolProbe
 	once   sync.Once
 	out    chan contract.HostSignal
@@ -272,6 +332,7 @@ func (p *Mover) Inventory(ctx context.Context) (contract.Inventory, error) {
 	inv, err := p.Prober.Inventory(ctx)
 	if d, _ := p.Lane.now(); err == nil && d != nil {
 		inv.Sandbox = append(slices.Clone(inv.Sandbox), contract.SandboxMoves)
+		inv.Features = p.Lane.features()
 	}
 	return inv, err
 }
@@ -285,10 +346,10 @@ func (p *Prober) Inventory(ctx context.Context) (contract.Inventory, error) {
 	for _, l := range p.Lanes {
 		if d, a := l.now(); d != nil {
 			sandbox := []string{contract.SandboxGuest}
-			if p.Moves && a.Freezer != "" {
+			if l.Moves && a.Freezer != "" {
 				sandbox = append(sandbox, contract.SandboxMoves)
 			}
-			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, GuestRAM: guestRAM, Sandbox: sandbox,
+			inv.Lanes = append(inv.Lanes, contract.ExecutionLane{From: d.Body.Machine, GuestRAM: guestRAM, Sandbox: sandbox, Features: l.features(),
 				Kind: contract.MachineKind{OS: "linux", Arch: l.Arch, Platforms: []string{"cpu"}, MemoryLayout: "discrete"}})
 		}
 	}

@@ -25,6 +25,7 @@ type outputs struct {
 	mu   sync.Mutex
 	held *os.File // nil while no copies are made
 	log  string   // says how much of the output the queue has
+	own  string   // contract.LogApartFile
 
 	kept, shown, end int64 // in held: before kept the queue has it, before shown it is let out
 	keptAt, sent     int64 // the same two, in all this attempt's output
@@ -51,6 +52,25 @@ func (o *outputs) write(fd int, b []byte) error {
 	n, err := o.held.WriteAt(rec, o.end)
 	o.end += int64(n)
 	return err
+}
+
+// noted marks the stream of what is Mycelium's own, beside 1 and 2.
+const noted = 4
+
+// anew says that from here on the job prints what its save has too.
+func (o *outputs) anew() error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.apart(-1)
+}
+
+// apart says that the next n bytes let out are nothing a job that goes on from
+// its save would print.
+func (o *outputs) apart(n int64) error {
+	if o.own == "" {
+		return nil
+	}
+	return contract.AppendApart(o.own, o.sent, n)
 }
 
 func (o *outputs) at() int64 {
@@ -139,8 +159,13 @@ func (o *outputs) all() error {
 
 func (o *outputs) stream(fd int, b []byte) error {
 	w := os.Stdout
-	if fd == 2 {
+	if fd != 1 {
 		w = os.Stderr
+	}
+	if fd == noted {
+		if err := o.apart(int64(len(b))); err != nil {
+			return err
+		}
 	}
 	n, err := w.Write(b)
 	o.sent += int64(n)

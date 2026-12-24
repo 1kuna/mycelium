@@ -478,11 +478,19 @@ func common(ctx context.Context, d *Donor, p Plan) error {
 		return err
 	}
 	defer done()
-	at := programPath(p.Dir, p.About.Program)
+	if err := guestProgram(ctx, d, p.Dir, p.About.Program); err != nil {
+		return err
+	}
+	return firstDisk(ctx, d, p.Dir)
+}
+
+// guestProgram brings the program that a guest consists of.
+func guestProgram(ctx context.Context, d *Donor, dir, sha string) error {
+	at := programPath(dir, sha)
 	var have file
-	if have.read(at); p.About.Program != "" && have.sha != p.About.Program {
-		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
-		if err := d.bring(ctx, routeProgram, p.About.Program, at); err != nil {
+	if have.read(at); sha != "" && have.sha != sha {
+		old, _ := filepath.Glob(filepath.Join(dir, "*.program"))
+		if err := d.bring(ctx, routeProgram, sha, at); err != nil {
 			return err
 		}
 		for _, o := range old { // a running guest has its program in memory
@@ -492,7 +500,7 @@ func common(ctx context.Context, d *Donor, p Plan) error {
 			}
 		}
 	}
-	return firstDisk(ctx, d, p.Dir)
+	return nil
 }
 
 // hot asks what a job is expected to open.

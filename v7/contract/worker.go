@@ -1000,6 +1000,10 @@ type LogSpan struct {
 	Offset int64  `json:"offset"`
 	Count  int64  `json:"count"`
 	Data   []byte `json:"data"`
+	// Apart is how much of the stream up to the end of this Mycelium wrote, or
+	// the job once it had started over: nothing a job that goes on from its
+	// save would print. Only told for jobs that are saved whole.
+	Apart int64 `json:"apart,omitempty"`
 }
 
 func (s LogSpan) Valid() bool {

@@ -27,6 +27,7 @@ type save struct {
 	Generation  int64                 `json:"generation"`
 	SaveSeconds float64               `json:"save_seconds"`
 	Shown       int64                 `json:"shown,omitempty"`
+	Needs       []string              `json:"needs,omitempty"`
 	Files       contract.FileManifest `json:"files"`
 }
 
@@ -115,6 +116,7 @@ func keep(dir string, disk *os.File, about saved, free, only []span, printed fun
 	}
 	m := marker{Protocol: contract.CheckpointProtocolFiles}
 	m.Myce.Generation, m.Myce.SaveSeconds, m.Myce.Files = n+1, time.Since(asked).Seconds(), files
+	m.Myce.Needs = about.Needs
 	b, err := json.Marshal(m)
 	if err != nil {
 		return err

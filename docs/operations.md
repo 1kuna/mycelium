@@ -648,8 +648,8 @@ donor and for each Mac with `myce install --linux-guests` (`"linux_guests": true
 in its configuration), and off again with `--linux-guests=false`.
 
 Give the donor the guest kernel once, then restart its worker. Build it from
-Linux 6.12 with [this configuration](../deploy/guest-kernel.config) and
-`make Image`:
+Linux 6.12.123 with [this patch](../deploy/guest-kernel.patch),
+[this configuration](../deploy/guest-kernel.config) and `make Image`:
 
 ```sh
 install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
@@ -747,6 +747,10 @@ Linux machines take such jobs over, but make no copies themselves yet.
   that much work.
 - One machine with room for the job stands by: it fetches each copy as it is made,
   so little is left to fetch when it takes over.
+- Guests hide what only some processors have. Each machine also measures what its
+  guests can do, and a copy goes only where the processor has all that its
+  program may have found. When no machine here has it, the job starts over and
+  its log says why.
 - Copies are saves like any other. The queue takes them from the machine that has
   the job, keeps the newest, and keeps its files on two machines.
 - A worker always has a request waiting at the queue. When it doesn't come back

@@ -29,6 +29,7 @@ type saved struct {
 	Host     string
 	Seen     []string // the job's folders as it knows them
 	Notes    string
+	Needs    []string `json:"-"` // contract.FileCheckpoint.Needs
 }
 
 // span is a part of a disk.

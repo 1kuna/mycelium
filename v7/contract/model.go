@@ -105,6 +105,7 @@ type Inventory struct {
 	ToolsAsked   []string          `json:"tools_asked,omitempty"`   // names this worker has checked on PATH
 	ToolVersions map[string]string `json:"tool_versions,omitempty"` // opaque identities of the executables found
 	Sandbox      []string          `json:"sandbox,omitempty"`       // bwrap | landlock | seatbelt
+	Features     []string          `json:"features,omitempty"`      // ExecutionLane.Features of its own lane
 	Containment  string            `json:"containment"`             // cgroup-v2 | none
 	Role         string            `json:"role,omitempty"`          // installed role: node | services | interactive (MY-45, MY-62)
 	StorageRole  string            `json:"storage_role,omitempty"`
@@ -200,6 +201,8 @@ type ExecutionLane struct {
 	PlainCommands   bool              `json:"plain_commands,omitempty"`
 	// From is the machine whose tools and environments follow the job here.
 	From string `json:"from,omitempty"`
+	// Features are what programs in its guests find that the processor can do.
+	Features []string `json:"features,omitempty"`
 	// GuestRAM is what the system each job gets of its own takes beside the job.
 	GuestRAM uint64 `json:"guest_ram,omitempty"`
 }
@@ -208,7 +211,21 @@ func (i Inventory) ExecutionLanes() []ExecutionLane {
 	if len(i.Lanes) != 0 {
 		return i.Lanes
 	}
-	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox}}
+	return []ExecutionLane{{Kind: i.Kind, Tools: i.Tools, ToolsAsked: i.ToolsAsked, ToolVersions: i.ToolVersions, Sandbox: i.Sandbox, Features: i.Features}}
+}
+
+// CantWake says why a job that was put away whole can't go on here, "" if it can.
+// needs is what the program may have found the processor can do.
+func (l ExecutionLane) CantWake(needs []string) string {
+	if !slices.Contains(l.Sandbox, SandboxMoves) {
+		return "it was put away while it ran, and this machine can't wake such jobs"
+	}
+	for _, f := range needs {
+		if !slices.Contains(l.Features, f) {
+			return "it was copied on a processor with " + f + ", which this machine's lacks"
+		}
+	}
+	return ""
 }
 
 func (i Inventory) Lane(t ExecutionTarget) (ExecutionLane, bool) {
@@ -1360,6 +1377,7 @@ type JobView struct {
 	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere
 	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
 	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
+	Needs         []string                     `json:",omitempty"` // and only on a processor with these features
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
