@@ -253,6 +253,7 @@ type Attempt struct {
 
 	DiskRoom      map[string]uint64                `json:"disk_room,omitempty"` // volume -> free room at the grant, after a disk refusal there
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
+	Aside         int64                            `json:"aside,omitempty"` // contract.Start.Aside
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`

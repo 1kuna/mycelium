@@ -3272,6 +3272,65 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 	}
 }
 
+// A launch that its worker refused is not sent back while there is no more room
+// than the worker found, and is once there is, whatever took that room. Nor does
+// it wait for more than the machine can have.
+func TestARefusedLaunchWaitsForMoreRoom(t *testing.T) {
+	t.Parallel()
+	card := gpu("cuda:0", "cuda", 121)
+	card.Unified = true
+	m := box("a", 20, 121, "linux", card)
+	m.Inventory.Kind.MemoryLayout = "unified"
+	m.Sample.Pools[0].ReserveBytes, m.Sample.Pools[0].ReclaimableBytes, m.Sample.Pools[0].ReleasableBytes = 4*gb, 50*gb, 30*gb
+	w := newWorld(m)
+	guess := onGPU(work("guess", time.Hour, 1, 5, "linux"), "cuda", 0)
+	next := onGPU(work("next", time.Hour, 1, 40, "linux"), "cuda", 0)
+	w.peaks[fmt.Sprint(next.v.Work, "/", contract.VariantKey(next.v.Variants[0]))] = [2]uint64{40 * gb, 0}
+	w.submit(next)
+	w.submit(guess)
+	guess.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "guess", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
+		Expected: map[string]uint64{"ram": 20 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
+	ram := &w.machines[0].Sample.Pools[0]
+	starts := func(taken uint64) []contract.Start {
+		s := w.snapshot()
+		s.Machines[0].Sample.Pools[0].FreeBytes -= taken * gb
+		pl := New().Plan(s)
+		mustHold(t, s, pl)
+		return pl.Starts
+	}
+	first := starts(0)
+	if len(first) != 1 {
+		t.Fatal("no start")
+	}
+	for _, hidden := range []uint64{0, 40} { // what the worker sets aside and the planner does not know of
+		const taken = 50 // by another program, a moment later
+		seen := w.snapshot().Machines[0]
+		pool := &seen.Sample.Pools[0]
+		pool.FreeBytes -= taken * gb
+		usable, can := pool.Launches(true), pool.ReleasableBytes
+		pool.ReleasableBytes = 0
+		seen.Running = append(slices.Clone(seen.Running), contract.RunningAttempt{Ref: contract.AttemptRef{Job: "next", Attempt: 1}, Expected: first[0].Expected, Devices: first[0].Devices})
+		short, atOnce := plan.Shortfall(&seen, first[0].Devices)
+		if !atOnce || short <= can {
+			t.Fatalf("the worker would start it: %d GiB short, %t", short/gb, atOnce)
+		}
+		short += hidden*gb - can
+		next.v.RAMRetries = map[string]contract.RAMRetry{"a": {Launch: uint64(int64(usable+short) - first[0].Aside)}}
+		if n := len(starts(taken)); n != 0 {
+			t.Errorf("%d hidden: sent back with the room it was refused with", hidden)
+		}
+		if n := len(starts(0)); n != map[uint64]int{0: 1, 40: 0}[hidden] {
+			t.Errorf("%d hidden: %d starts once the other program had ended", hidden, n)
+		}
+	}
+	ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes = 121*gb, 0, 0
+	guess.on, guess.ended = nil, true
+	next.v.RAMRetries = map[string]contract.RAMRetry{"a": {Launch: 500 * gb}}
+	if len(starts(0)) != 1 {
+		t.Error("it waits for more than there is")
+	}
+}
+
 // A job that keeps growing holds others back only by what it may take while
 // they run, however long it has grown. There is room for all of them here.
 func TestSlowGrowthLeavesTheMachineFull(t *testing.T) {

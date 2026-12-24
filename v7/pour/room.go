@@ -457,7 +457,8 @@ func (m *machine) free(name string, g gone) int64 {
 // gains.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	ram := m.pools["ram"]
-	if ram == nil || m.free("ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
+	if ram == nil || m.free("ram", g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram ||
+		r.launch > 0 && m.launchRoom(r, g) < min(r.launch, m.empty) {
 		return nil, false
 	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
@@ -841,6 +842,31 @@ func (m *machine) atOnce(g gone) int64 {
 		return 0
 	}
 	return m.free("ram", g) - ram.reclaim - m.ungrown(g)
+}
+
+// launchRoom is the RAM that r could launch into, counted as the worker does
+// when it checks the launch.
+func (m *machine) launchRoom(r *route, g gone) int64 {
+	if m.atOnceFor(r, g) {
+		return m.atOnce(g)
+	}
+	return m.free("ram", g) - m.ungrown(g)
+}
+
+// atOnceFor says whether r's RAM has to be free at once: others are on its card.
+func (m *machine) atOnceFor(r *route, g gone) bool {
+	return slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, g) > 0 })
+}
+
+// aside is the usable RAM here that is not room for h's launch.
+func (m *machine) aside(h *hold) int64 {
+	itself := func(o *hold) bool { return o == h }
+	for _, pl := range m.v.Sample.Pools {
+		if pl.Name == "ram" {
+			return clamp(pl.Launches(m.atOnceFor(h.r, itself))) - m.launchRoom(h.r, itself)
+		}
+	}
+	return 0
 }
 
 func (m *machine) peers(c *card, g gone) int {

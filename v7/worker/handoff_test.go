@@ -864,6 +864,11 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
 					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
 				}
+				if tt.name == "would not fit anyway" { // 59 of 72 GiB is cache, 30 of that its own to drop: 43 for 46 and the reserve
+					if r := a.refusedRAM; r == nil || r.Usable != 43*gib || r.Short != 7*gib {
+						t.Errorf("the queue is told %+v", r)
+					}
+				}
 			}
 			if n := prober.drops.Load(); n != tt.drops {
 				t.Errorf("%d drops, want %d", n, tt.drops)

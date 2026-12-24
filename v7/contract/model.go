@@ -361,6 +361,15 @@ func (p Pool) OthersCache() uint64 {
 	return cache - min(cache, p.ReleasableBytes)
 }
 
+// Launches is the RAM that is there for a launch. Beside others on a unified
+// CUDA device it has to be free at once.
+func (p Pool) Launches(atOnce bool) uint64 {
+	if atOnce {
+		return p.FreeBytes - p.OthersCache()
+	}
+	return p.FreeBytes
+}
+
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
 	return !p.LegacyDiscount && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
@@ -1965,6 +1974,7 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
+	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now
