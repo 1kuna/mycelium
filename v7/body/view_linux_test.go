@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -518,9 +519,10 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 		if err != nil {
 			t.Skip(err)
 		}
+		var mu sync.Mutex // its output and its errors come side by side
 		var out string
 		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", c.script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: "/", Umask: 0o022, Host: "h",
-			Emit: func(o Out) { out += string(o.Data) }, Started: func(func(syscall.Signal)) {}})
+			Emit: func(o Out) { mu.Lock(); defer mu.Unlock(); out += string(o.Data) }, Started: func(func(syscall.Signal)) {}})
 		if e.Why == "" && e.Code == 0 {
 			t.Errorf("%s: accepted, having printed %q", name, out)
 		} else {
