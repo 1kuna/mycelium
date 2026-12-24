@@ -23,6 +23,20 @@ func workRecipe(j, parent *store.Job) contract.WorkKey {
 	return j.Spec.SiblingRecipe()
 }
 
+// program is the kind of work: whose sizes and form proofs j can go by.
+func (q *Queue) program(j *store.Job) contract.WorkKey {
+	if j.Trial != nil {
+		return j.Trial.Program
+	}
+	if j.Program != "" {
+		return j.Program
+	}
+	if parent := q.jobs[j.Parent]; parent != nil {
+		return q.program(parent)
+	}
+	return j.Spec.ProgramRecipe()
+}
+
 func isWorkRecipe(k contract.WorkKey) bool {
 	s := string(k)
 	return strings.HasPrefix(s, "sibling:") || strings.HasPrefix(s, "extension-check:")

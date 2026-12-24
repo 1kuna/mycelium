@@ -57,6 +57,56 @@ func (m *Member) OldestFiles() ([]contract.FileRef, error) {
 	return refs, nil
 }
 
+// LiveCheckpoints reads the files unfinished jobs would resume from.
+func (m *Member) LiveCheckpoints() ([]contract.FileRef, error) {
+	var out []contract.FileRef
+	err := m.bulkRead(context.Background(), func(v *paged.View) error {
+		for after := (paged.Key{}); ; {
+			next, data, err := store.NextLiveJob(v, after)
+			if err == io.EOF {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			after = next
+			if data == (paged.Key{}) {
+				continue
+			}
+			var j pagedJob
+			if err := readJSON(v, data, &j); err != nil {
+				return err
+			}
+			if j.Checkpoint == nil {
+				continue
+			}
+			files := j.Checkpoint.Files
+			if j.CheckpointRef != 0 {
+				if files, err = readFileRange(v, paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}); err != nil {
+					return err
+				}
+			}
+			out = append(append(out, refs(files)...), j.Checkpoint.Marker)
+		}
+	})
+	return out, err
+}
+
+// ReclaimPending reports whether sha expired and its removal is still owed.
+func (m *Member) ReclaimPending(sha string) (bool, error) {
+	var pending bool
+	err := m.read(context.Background(), func(v *paged.View) error {
+		var target SweepTarget
+		err := readJSON(v, fileKey(fileCleanup, sha), &target)
+		if errors.Is(err, paged.ErrMissing) {
+			return nil
+		}
+		pending = err == nil
+		return err
+	})
+	return pending, err
+}
+
 func (m *Member) RecordStoreRefusal(machine, stage, remedy string, bytes uint64) error {
 	return m.request(context.Background(), command.Request{Op: command.RecordStoreRefusal, First: machine, Second: stage, Third: remedy, RefusedBytes: bytes}, nil, 0, true, nil)
 }
@@ -219,7 +269,7 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 	}
 	f.Term = term
 	check := func(q *Queue, p *planExecution) (bool, error) {
-		a := &adminCommand{op: command.Tick, planning: p, returned: m.exec.returned}
+		a := &adminCommand{op: command.Tick, planning: p, returned: m.exec.returned, places: m.exec.places}
 		if err := a.prepareTick(q, f); err != nil {
 			return false, err
 		}
@@ -239,6 +289,21 @@ func (m *Member) timersDue(ctx context.Context, term uint64) (bool, error) {
 		return err
 	})
 	return due, err
+}
+
+// show passes on the committed queue as it stands. A member plans only when
+// something changed, so its plans alone would leave an idle queue's readings
+// old. It reads the published projection, outside every lock and turn.
+func (m *Member) show(f command.Facts, contact *Queue) {
+	state := m.exec.planner()
+	if m.config.Show == nil || state == nil || state.term != f.Term {
+		return
+	}
+	q, _, history := m.exec.controlPlanImage(state, f)
+	q.heardFrom(contact)
+	p := history.Plan
+	p.Starts = nil // committed with the plan: they are attempts now
+	m.config.Show(q.snapshot(), p, state.runs)
 }
 
 func restoreMachineRound(v *paged.View, host *machine) error {
@@ -268,7 +333,7 @@ func (m *Member) Tick(ctx context.Context) error {
 		return nil // placement awaits a complete opening projection
 	}
 	term := m.LeaderTerm()
-	_, err := m.choices(term, 0)
+	f, err := m.choices(term, 0)
 	if err != nil {
 		return err
 	}
@@ -279,6 +344,8 @@ func (m *Member) Tick(ctx context.Context) error {
 	if q == nil || current != term {
 		return shared.ErrUnavailable
 	}
+	f.Term = term
+	m.show(f, q)
 	machines := map[string]*machine{}
 	rows := map[string]uint64{}
 	if state := m.exec.planner(); state != nil && state.term == term {

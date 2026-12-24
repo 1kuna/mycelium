@@ -73,16 +73,18 @@ type capacitySlot struct{ machine, slot string }
 
 type projectSlot struct {
 	capacitySlot
-	project string
+	project string // empty for the whole slot's idle time
+	cause   string // set only without a project
 }
 
 func (s projectSlot) spell(since, through time.Time) contract.CapacityMiss {
-	return contract.CapacityMiss{Machine: s.machine, Project: s.project, Slot: s.slot, Since: since, At: through}
+	return contract.CapacityMiss{Machine: s.machine, Project: s.project, Slot: s.slot, Cause: s.cause, Since: since, At: through}
 }
 
 // Reuse the fleet idle ledger's classified slots and the planner's per-job
 // evidence. One slot can be useful to several projects at once. Within a
 // project it counts only once even when several jobs or changes could use it.
+// The slot itself also runs one spell for the reason it stayed idle.
 func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[projectSlot]time.Time {
 	idle := map[capacitySlot]bool{}
 	for _, s := range p.Idle {
@@ -91,6 +93,12 @@ func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[p
 		}
 	}
 	next := map[projectSlot]time.Time{}
+	keep := func(key projectSlot) { next[key] = cmp.Or(previous[key], p.At) }
+	for _, d := range p.DeviceFits {
+		if d.Reason != "" {
+			keep(projectSlot{capacitySlot: capacitySlot{d.Machine, d.Slot}, cause: d.Reason})
+		}
+	}
 	for _, a := range p.Capacity {
 		if a.Project == "" || a.Cause != contract.CapacityVariant && a.Cause != contract.CapacityPin {
 			continue
@@ -100,12 +108,7 @@ func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[p
 			if !idle[s] {
 				continue
 			}
-			key := projectSlot{s, a.Project}
-			since := previous[key]
-			if since.IsZero() {
-				since = p.At
-			}
-			next[key] = since
+			keep(projectSlot{capacitySlot: s, project: a.Project})
 		}
 	}
 	return next
@@ -114,14 +117,19 @@ func projectIdleSlots(p contract.Plan, previous map[projectSlot]time.Time) map[p
 func orderedSlots(previous map[projectSlot]time.Time) []projectSlot {
 	keys := slices.Collect(maps.Keys(previous))
 	slices.SortFunc(keys, func(a, b projectSlot) int {
-		return cmp.Or(cmp.Compare(a.machine, b.machine), cmp.Compare(a.slot, b.slot), cmp.Compare(a.project, b.project))
+		return cmp.Or(cmp.Compare(a.machine, b.machine), cmp.Compare(a.slot, b.slot), cmp.Compare(a.project, b.project), cmp.Compare(a.cause, b.cause))
 	})
 	return keys
 }
 
-func recordClosedCapacitySpells(w *txn, through time.Time, previous, next map[projectSlot]time.Time) {
+// A project's opportunity is known only up to the last plan that saw it. A
+// slot stays idle for its reason until the next plan changes that.
+func recordClosedCapacitySpells(w *txn, last, now time.Time, previous, next map[projectSlot]time.Time) {
 	for _, slot := range orderedSlots(previous) {
-		since := previous[slot]
+		since, through := previous[slot], last
+		if slot.cause != "" {
+			through = now
+		}
 		if _, open := next[slot]; !open && through.After(since) {
 			w.recordCapacity(slot.spell(since, through))
 		}

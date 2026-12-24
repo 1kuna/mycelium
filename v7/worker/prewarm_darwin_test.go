@@ -56,10 +56,10 @@ printf 'rebuilt\n' > bin/payload
 		reply.PrepareID = id
 		w.applyPreparation(reply)
 		w.mu.Lock()
-		started := w.preparation != nil || w.prepReports[recipe.Key].PrepareID != p.id
+		started := len(w.preparations) != 0 || w.prepReports[recipe.Key].PrepareID != p.id
 		w.mu.Unlock()
 		if started {
-			w.stopPreparation()
+			w.stopPreparations()
 			t.Fatal("started on unrecovered or replayed evidence")
 		}
 	}
@@ -85,16 +85,13 @@ printf 'rebuilt\n' > bin/payload
 
 	reply.PrepareID = "next"
 	w.applyPreparation(reply)
-	defer w.stopPreparation()
+	defer w.stopPreparations()
 	w.mu.Lock()
-	active := w.preparation
+	active := onlyBuild(w)
 	w.mu.Unlock()
 	if active != nil {
-		select {
-		case <-active.done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("native build did not exit")
-		}
+		// A background build runs only when the machine has time for it.
+		<-active.done
 	}
 	act, err := cache.Prepare(t.Context(), contract.EnvRequest{Recipe: *recipe, CacheOnly: true})
 	if err != nil {

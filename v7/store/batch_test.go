@@ -40,7 +40,11 @@ func prepare(t *testing.T, d *DB, id string, fn func(*Tx) error) []byte {
 // Read independently of the batch's column list and encoding.
 func tableRows(t *testing.T, d *DB, table string) [][]any {
 	t.Helper()
-	rows, err := d.r.Query("SELECT rowid, * FROM " + table + " ORDER BY rowid")
+	where := ""
+	if table == "meta" {
+		where = " WHERE key<>'queue'" // each database has its own ID
+	}
+	rows, err := d.r.Query("SELECT rowid, * FROM " + table + where + " ORDER BY rowid")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +98,13 @@ func TestBatchReplay(t *testing.T) {
 			}
 			for _, table := range []string{"meta", "changes", "sqlite_sequence", Files, Submissions, Extensions, Jobs, Attempts, Logs, Receivers, CompletionDeliveries, SubmissionDeliveries} {
 				want, got := tableRows(t, ordinary, table), tableRows(t, d, table)
+				if table == "changes" { // only the batch's log copies whole rows
+					for _, rows := range [][][]any{want, got} {
+						for i := range rows {
+							rows[i] = rows[i][:len(rows[i])-2] // data and sum
+						}
+					}
+				}
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("%s: %s rows differ\ngot  %#v\nwant %#v", id, table, got, want)
 				}

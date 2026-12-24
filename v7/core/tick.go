@@ -23,6 +23,7 @@ func (q *Queue) Tick(ctx context.Context) error {
 		return err
 	}
 	logLosses(lost)
+	q.startJudging(ctx)
 	return q.planPass()
 }
 
@@ -58,6 +59,9 @@ type machineLoss struct {
 
 // lossDeadlines takes one transport snapshot. A majority outage gets one
 // extra recovery window, for both expiry and an unrelated session's bind.
+// A machine already overdue while another overdue one still reported left on
+// its own, so it isn't part of the outage: counting it would double the wait
+// for every later loss in a fleet that machines join and leave.
 func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()
@@ -66,18 +70,27 @@ func (q *Queue) lossDeadlines(now time.Time) map[string]machineLoss {
 
 func (q *Queue) lossDeadlinesLocked(now time.Time) map[string]machineLoss {
 	deadlines := make(map[string]machineLoss, len(q.machines))
-	past := 0
+	var newest time.Time // the last word of any overdue machine
 	for id, m := range q.machines {
 		arrived := q.contacts[id].arrived
-		deadline := maxTime(q.openedAt, m.lastSeen, arrived).Add(machineLossGrace)
-		deadlines[id] = machineLoss{id, m.lastSeen, arrived, deadline}
-		if !now.Before(deadline) {
-			past++
+		heard := maxTime(q.openedAt, m.lastSeen, arrived)
+		deadlines[id] = machineLoss{id, m.lastSeen, arrived, heard.Add(machineLossGrace)}
+		if !now.Before(heard.Add(machineLossGrace)) && heard.After(newest) {
+			newest = heard
 		}
 	}
-	if len(deadlines) >= 2 && 2*past > len(deadlines) {
-		for id, l := range deadlines {
+	past, all := 0, 0
+	for _, l := range deadlines {
+		if l.deadline.After(newest) {
+			all++
 			if !now.Before(l.deadline) {
+				past++
+			}
+		}
+	}
+	if all >= 2 && 2*past > all {
+		for id, l := range deadlines {
+			if !now.Before(l.deadline) && l.deadline.After(newest) {
 				l.deadline = l.deadline.Add(machineLossGrace)
 				deadlines[id] = l
 			}
@@ -202,15 +215,6 @@ func (q *Queue) startMissed(w *txn, j *store.Job) bool {
 	}
 	m := q.machines[a.Machine]
 	return m == nil || m.sample.At.After(cutoff)
-}
-
-// prune removes records past retention (retention.go). It touches no
-// in-memory queue state except under q.mu, and every statement reads only
-// the rows it deletes through an index, in short transactions: after
-// downtime the backlog is large, and every check-in's commit waits for the
-// writer.
-func (q *Queue) prune() error {
-	return q.pruneWith(q.maintenance())
 }
 
 // Reserve one writer turn per maintenance batch, just like a queue

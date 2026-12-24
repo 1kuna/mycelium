@@ -261,6 +261,22 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	}
 	if info, err := os.Stat(work + "/train.py"); err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("source not unpacked with its mode: %v", err)
+	} else if age := time.Since(info.ModTime()); age < time.Second || age > time.Hour {
+		t.Fatalf("a file packed without a time was dated %s ago, want just before the command", age)
+	}
+	tool := q.storeBytes(t, []byte("#!/bin/sh"))
+	tool.Executable = true
+	if _, err := s.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"tool": tool}}, work); err != nil {
+		t.Fatal(err)
+	}
+	back := filepath.Join(t.TempDir(), "tool")
+	if err := q.t.Get(ctx, tool, back); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{filepath.Join(work, "tool"), back} {
+		if info, err := os.Stat(name); err != nil || info.Mode().Perm()&0o100 == 0 {
+			t.Fatalf("%s lost its executable bit: %v", name, err)
+		}
 	}
 	// The job's copy is its own.
 	if err := os.WriteFile(work+"/cfg.json", []byte("changed"), 0o644); err != nil {
@@ -455,7 +471,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			result := make(chan error, 1)
 			work := t.TempDir()
 			go func() {
-				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work)
+				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
 				result <- err
 			}()
 			select {
@@ -683,7 +699,7 @@ func TestConcurrentStageRepairsCorruptShard(t *testing.T) {
 			})
 		}
 		group.Wait()
-		if got := q.store.index.served.Load() - before; got != want {
+		if got := q.store.index.served.Load() - before; !carried(got, want) {
 			t.Fatalf("served %d bytes, want %d", got, want)
 		}
 	}

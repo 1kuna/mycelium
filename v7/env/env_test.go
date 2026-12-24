@@ -72,14 +72,15 @@ func (r *execRunner) started() []contract.ProcessSpec {
 	return slices.Clone(r.specs)
 }
 
-func (p *execProcess) Ref() contract.AttemptRef   { return p.ref }
-func (p *execProcess) Custody() contract.Custody  { return contract.Custody{} }
-func (p *execProcess) Done() <-chan contract.Exit { return p.done }
-func (p *execProcess) Terminate() error           { return p.cmd.Process.Signal(os.Interrupt) }
-func (p *execProcess) Kill() error                { return p.cmd.Process.Kill() }
-func (p *execProcess) Freeze() error              { return nil }
-func (p *execProcess) Thaw(bool) error            { return nil }
-func (p *execProcess) Started() (time.Time, bool) { return time.Time{}, false }
+func (p *execProcess) Ref() contract.AttemptRef       { return p.ref }
+func (p *execProcess) Custody() contract.Custody      { return contract.Custody{} }
+func (p *execProcess) Done() <-chan contract.Exit     { return p.done }
+func (p *execProcess) Terminate() error               { return p.cmd.Process.Signal(os.Interrupt) }
+func (p *execProcess) Kill() error                    { return p.cmd.Process.Kill() }
+func (p *execProcess) Freeze() error                  { return nil }
+func (p *execProcess) Thaw(bool) error                { return nil }
+func (p *execProcess) Background(bool, float64) error { return nil }
+func (p *execProcess) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }
@@ -908,8 +909,9 @@ func TestQualificationRechecksOldPass(t *testing.T) {
 	// Old receipts did not record the comparison revision.
 	key := contract.VariantKey(contract.Variant{Target: v.Target})
 	devices := map[string]string{}
-	old, _ := json.Marshal(check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()})
-	file := filepath.Join(pass.Dir, ".myce-checks", checkID(ext.Digest, key, devices, "")+".json")
+	earlier := check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()}
+	old, _ := json.Marshal(earlier)
+	file := filepath.Join(pass.Dir, ".myce-checks", earlier.id()+".json")
 	if err = os.WriteFile(file, old, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -991,7 +993,7 @@ func TestQualificationAcrossActivations(t *testing.T) {
 	}
 	recheck := req
 	recheck.Recheck = true
-	c.run = refusedCheck{runner, contract.ErrLaunchRAM}
+	c.run = refusedCheck{Runner: runner, err: contract.ErrLaunchRAM}
 	if _, err := c.Prepare(t.Context(), recheck); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("expected RAM refusal: %v", err)
 	}
@@ -1084,12 +1086,18 @@ func TestQualificationAcrossActivations(t *testing.T) {
 
 type refusedCheck struct {
 	contract.Runner
-	err error
+	err  error
+	exit *contract.Exit // the check starts and ends like this instead
 }
 
 func (r refusedCheck) Start(ctx context.Context, spec contract.ProcessSpec) (contract.Process, error) {
 	if spec.Env[contract.EnvCheckOutput] != "" {
-		return nil, r.err
+		if r.exit == nil {
+			return nil, r.err
+		}
+		p := &execProcess{ref: spec.Ref, done: make(chan contract.Exit, 1)}
+		p.done <- *r.exit
+		return p, nil
 	}
 	return r.Runner.Start(ctx, spec)
 }
@@ -1102,7 +1110,7 @@ func TestQualificationRecoversAfterHostRefusal(t *testing.T) {
 			c, runner, _ := newCache(t)
 			req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
 			refusal := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: code}}
-			c.run = refusedCheck{runner, refusal}
+			c.run = refusedCheck{Runner: runner, err: refusal}
 			if _, err := c.Prepare(t.Context(), req); !errors.Is(err, refusal) || errors.Is(err, ErrQualification) {
 				t.Errorf("check-only job would receive a verdict for a host refusal: %v", err)
 			}
@@ -1116,12 +1124,34 @@ func TestQualificationRecoversAfterHostRefusal(t *testing.T) {
 	}
 }
 
+// A check that the machine ended says nothing about the extension there.
+func TestLostCheckIsNoVerdict(t *testing.T) {
+	for _, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown} {
+		x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+		v := x.Variants[0]
+		c, runner, _ := newCache(t)
+		req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
+		c.run = refusedCheck{Runner: runner, exit: &contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}}
+		_, err := c.Prepare(t.Context(), req)
+		var lost *contract.CauseError
+		if !errors.As(err, &lost) || lost.Cause.Code != code || lost.Cause.Class != "host" || errors.Is(err, ErrQualification) {
+			t.Errorf("%s: %v", code, err)
+		}
+		c.run = runner
+		act, err := c.Prepare(t.Context(), req)
+		if err != nil {
+			t.Fatalf("%s kept the extension off this machine: %v", code, err)
+		}
+		c.Release(append(act.SidecarKeys, act.Key)...)
+	}
+}
+
 func TestQualificationCanRetryAfterViewAttachmentFailure(t *testing.T) {
 	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 	v := x.Variants[0]
 	c, runner, _ := newCache(t)
 	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-	c.run = refusedCheck{runner, contract.ErrPublicViewUnavailable}
+	c.run = refusedCheck{Runner: runner, err: contract.ErrPublicViewUnavailable}
 	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
 		t.Fatalf("lost typed view failure: %v", err)
 	}

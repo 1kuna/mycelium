@@ -32,7 +32,7 @@ func checkDarwinJobIdentity(*plan) error { return fmt.Errorf("Darwin job identit
 
 func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
 
-func darwinJobProcesses(string, string) error {
+func darwinJobProcesses(string, string, []string) error {
 	return fmt.Errorf("Darwin job identities require macOS")
 }
 
@@ -100,6 +100,41 @@ func probeBubblewrap(bwrap string) error {
 	return cmd.Run()
 }
 
+const shm = "/dev/shm"
+
+// ownShm is what gives a plain job its own /dev/shm. Files there are RAM, and
+// in the machine's they would outlive the job, charged to nobody (#4001). This
+// one ends with the last process that sees it. A new tmpfs may hold half the
+// RAM, which is also the usual size of the machine's. The job gets more where
+// that has more, which needs bubblewrap 0.7.
+//
+// It is nil where the job has to use the machine's: this bubblewrap can't do
+// it, or the job needs something that the worker keeps there. Both can change
+// while the worker runs, so each launch tries it, in a few milliseconds.
+func (h linuxHost) ownShm(p *plan) []string {
+	uses := slices.Concat([]string{p.Exe, p.Dirs.Root}, p.Policy.Write, p.Policy.Read, p.Policy.ReadOnly, p.Policy.InputPaths, p.Policy.ImageCopies)
+	for _, view := range p.overlays() {
+		uses = append(uses, view.Image, view.Root)
+	}
+	if slices.ContainsFunc(canonicalAll(uses), func(path string) bool { return within(canonical(shm), path) }) {
+		return nil
+	}
+	view := []string{"--tmpfs", shm}
+	var fs unix.Statfs_t
+	var ram unix.Sysinfo_t
+	if unix.Statfs(shm, &fs) == nil && unix.Sysinfo(&ram) == nil {
+		if size := fs.Blocks * uint64(fs.Bsize); size > uint64(ram.Totalram)*uint64(ram.Unit)/2 {
+			view = append([]string{"--size", strconv.FormatUint(size, 10)}, view...)
+		}
+	}
+	cmd := exec.Command(h.tool, slices.Concat([]string{"--unshare-user", "--die-with-parent", "--dev-bind", "/", "/"}, view, []string{"--", "/bin/sh", "-c", "test -w " + shm})...)
+	cmd.Env = []string{}
+	if cmd.Run() != nil {
+		return nil
+	}
+	return view
+}
+
 func detectSandboxes() []string {
 	if m := sandboxMode(); m.enforcer != "" {
 		return []string{m.enforcer}
@@ -150,6 +185,8 @@ func (h linuxHost) admit(p *plan) error {
 				return containedIn(p.Policy.Hide, path)
 			})
 		}
+	} else if h.enforcer == "bwrap" {
+		p.Policy.Shm = h.ownShm(p)
 	}
 	return nil
 }
@@ -177,7 +214,7 @@ func (h linuxHost) openGroup(c contract.Custody, p *plan) (group, error) {
 		if h.slice == "" || !within(h.slice, path) || path == h.slice {
 			return nil, fmt.Errorf("runtime: custody cgroup %q is outside the worker slice", path)
 		}
-		return &cgroupGroup{path: path, weight: cpuWeight(p.Cores)}, nil
+		return &cgroupGroup{path: path}, nil
 	}
 	sid, ok := strings.CutPrefix(c.Group, "session:")
 	n, err := strconv.Atoi(sid)
@@ -193,11 +230,22 @@ func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, 
 	return deviceUse(p.Devices, pids, cuda)
 }
 
+// setOOMScore gives this process and what it starts their place when memory
+// runs out. With 0 they keep the worker's, unless that is below 0: a login over
+// ssh can have -1000, which the kernel never takes. A tree of such processes at
+// its own memory limit has nobody to give, and the kernel tries without end.
 func setOOMScore(score int) error {
+	const file = "/proc/self/oom_score_adj"
 	if score == 0 {
-		return nil
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if now, err := strconv.Atoi(strings.TrimSpace(string(data))); err != nil || now >= 0 {
+			return err
+		}
 	}
-	return os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
+	return os.WriteFile(file, []byte(strconv.Itoa(score)), 0)
 }
 
 // systemRoots is what sandboxed work reads and executes besides its grants.
@@ -272,6 +320,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
+		a = append(a, pol.Shm...)
 		for _, root := range pol.ReadOnly {
 			a = append(a, "--ro-bind", root, root)
 		}

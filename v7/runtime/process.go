@@ -3,14 +3,17 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"sync"
 	"syscall"
@@ -34,6 +37,11 @@ type usage struct {
 	ram  uint64            // footprint by the counting rule
 	cpu  float64           // seconds
 	disk *contract.DiskUse // nil without a kernel counter
+
+	waited   time.Duration // it stood still because others had the processors
+	pressed  time.Duration // some of it did, where the kernel counts that
+	runnable float64       // seconds its threads ran or could have; 0 when not read this time
+	cores    int           // those threads may use, if not all
 }
 
 // group is an attempt's whole tree: a cgroup, or a session plus every
@@ -44,7 +52,8 @@ type group interface {
 	members() ([]int, error)
 	freeze() error
 	thaw(background bool) error
-	kill() error // success proves no member remains
+	background(on bool, keep float64) error // the same without resuming anything
+	kill() error                            // success proves no member remains
 	usage() (usage, error)
 	peak() uint64    // the kernel's high-water of the tree's RAM charge; 0 where it keeps none
 	contained() bool // the kernel enforces the attempt's memory cap
@@ -107,7 +116,11 @@ type process struct {
 	clean      bool
 	cleanupErr error
 	capRAM     uint64 // the reading that crossed the cap
+	readAt     time.Time
+	read       usage         // the last reading, taken then
+	waited     time.Duration // for a processor, up to then
 	started    time.Time
+	serverLost bool // its GPU server ended while its supervisor lived
 }
 
 func newProcess(h host, p *plan, g group, leader int, birth string) *process {
@@ -163,6 +176,11 @@ func (p *process) Terminate() error {
 		return nil
 	default:
 	}
+	if g, ok := p.g.(interface{ hurry(float64) error }); ok {
+		if err := g.hurry(p.plan.Cores); err != nil {
+			log.Printf("worker: %v: share while it leaves: %v", p.plan.Ref, err)
+		}
+	}
 	if p.g.contained() {
 		return custodyError(signalMember(p.g, p.leader, p.birth, syscall.SIGTERM))
 	}
@@ -199,6 +217,15 @@ func (p *process) Freeze() error { return custodyError(p.g.freeze()) }
 
 func (p *process) Thaw(background bool) error {
 	return custodyError(p.g.thaw(background || p.plan.Background))
+}
+
+// Background changes the priority alone: what the job itself has paused stays
+// so.
+func (p *process) Background(on bool, keep float64) error {
+	if p.plan.Background {
+		on, keep = true, 0
+	}
+	return custodyError(p.g.background(on, keep))
 }
 
 // Reading is the attempt's footprint by memory v2's counting rule: RAM as
@@ -273,6 +300,10 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 	if p.cleanupErr != nil {
 		err = p.cleanupErr
 	}
+	if err == nil && use.runnable > 0 {
+		p.wait(use, time.Now())
+	}
+	use.waited = p.waited
 	complete := err == nil && perr == nil && derr == nil
 	p.clean = p.clean && complete
 	high := map[string]uint64{}
@@ -282,7 +313,7 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 			high[k] = p.high[k]
 		}
 	}
-	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Clean: p.clean,
+	r := contract.AttemptReading{Ref: p.plan.Ref, Footprint: foot, HighWater: high, CPUSeconds: use.cpu, Disk: use.disk, Waited: use.waited, Clean: p.clean,
 		DeviceWork: dev.work, Metered: use.disk != nil && (len(p.plan.Devices) == 0 || dev.metered)}
 	if err == nil {
 		err = perr
@@ -291,6 +322,23 @@ func (p *process) reading(cuda computeMemory) (contract.AttemptReading, error) {
 		err = derr
 	}
 	return r, err
+}
+
+// wait adds the time since the last reading in which the tree stood still for
+// want of a processor. Of n threads that could run at once, each one's wait
+// holds up only its own part, and more threads than there are processors wait
+// for each other. Threads that end between two readings are estimated, so it
+// is never more than the kernel says that any of them waited.
+func (p *process) wait(use usage, now time.Time) {
+	if took := now.Sub(p.readAt).Seconds(); !p.readAt.IsZero() && took > 0 {
+		ready, most := max(0, use.runnable-p.read.runnable), float64(cmp.Or(use.cores, runtime.NumCPU()))*took
+		short := (min(ready, most) - (use.cpu - p.read.cpu)) / max(1, min(ready, most)/took)
+		if short = max(short, (use.waited - p.read.waited).Seconds()); use.pressed > 0 {
+			short = min(short, (use.pressed - p.read.pressed).Seconds())
+		}
+		p.waited += time.Duration(min(short, took) * float64(time.Second))
+	}
+	p.readAt, p.read = now, use
 }
 
 // tail follows the supervisor's log file into logs from offset from, for an
@@ -398,12 +446,30 @@ func (p *process) watch(wait func() error) {
 	if p.plan.MemoryLimit > 0 && !p.g.contained() {
 		go p.enforceCap()
 	}
+	ended := make(chan struct{})
+	// A tree that had ended before a worker adopted it may have gone with the
+	// machine. That says nothing about its server.
+	watched := p.plan.GPUServer != "" && (p.exits != nil || p.LiveTree())
+	if watched {
+		go p.watchGPUServer(ended)
+	}
 	var exited *exec.ExitError
-	if err := wait(); err != nil && !errors.As(err, &exited) {
+	err := wait()
+	close(ended) // before the cleanup below takes the server too
+	if err != nil && !errors.As(err, &exited) {
 		p.retain(err)
 		return
 	}
 	exit := p.recordedExit()
+	p.mu.Lock()
+	lost := p.serverLost
+	p.mu.Unlock()
+	// Without a record of the exit the supervisor went too, unless the watcher
+	// ended it.
+	if lost || watched && exit.Cause == nil && (exit.Code != 0 || exit.Signaled) && lostGPUServer(p.plan.GPUServer) {
+		exit.Cause = &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost,
+			Reason: "the GPU server this attempt ran on ended before it did"}
+	}
 	cleanup := p.g.kill
 	if p.plan.hasDevice("xpu") {
 		cleanup = func() error { return waitForDeviceExit(p.g) }
@@ -434,6 +500,9 @@ func (p *process) watch(wait func() error) {
 		exit.At = time.Now()
 	}
 	p.g.close()
+	if p.plan.GPUServer != "" {
+		os.RemoveAll(p.plan.GPUServer) // the server went with the tree
+	}
 	p.exit = exit
 	close(p.gone)
 	if p.drained != nil {
@@ -540,6 +609,28 @@ func (p *process) enforceCap() {
 			p.mu.Lock()
 			p.capRAM = use.ram
 			p.mu.Unlock()
+			if err := p.Kill(); err != nil {
+				p.retain(err)
+			}
+			return
+		}
+	}
+}
+
+// watchGPUServer ends an attempt whose GPU server has ended. Its GPU work can
+// wait for that server for good, holding the GPU's memory.
+func (p *process) watchGPUServer(ended <-chan struct{}) {
+	for {
+		select {
+		case <-ended:
+			return
+		case <-time.After(time.Second):
+		}
+		if lostGPUServer(p.plan.GPUServer) && p.LiveTree() {
+			p.mu.Lock()
+			p.serverLost = true
+			p.mu.Unlock()
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %v: its GPU server ended, so the attempt is ended too\n", p.plan.Ref)
 			if err := p.Kill(); err != nil {
 				p.retain(err)
 			}

@@ -41,7 +41,7 @@ func Handles(args []string) bool {
 		return false
 	}
 	switch args[0] {
-	case "install", "uninstall", "invite", "leave", "release", "personal":
+	case "install", "uninstall", "upgrade", "invite", "leave", "release", "personal", "dedicate", "attach", "detach":
 		return true
 	case "join":
 		for _, a := range args[1:] {
@@ -60,13 +60,16 @@ func Main(args []string, stdout, stderr io.Writer) int {
 
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if !Handles(args) {
-		fmt.Fprintln(stderr, "usage: myce install|uninstall|invite|join|leave|release")
+		fmt.Fprintln(stderr, "usage: myce install|uninstall|attach|detach|upgrade|invite|join|leave|dedicate|release")
 		return 2
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	commands := map[string]func(context.Context, []string, io.Writer, io.Writer) error{
-		"install": installCmd, "uninstall": uninstallCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd,
+		"install": installCmd, "uninstall": uninstallCmd, "upgrade": upgradeCmd, "invite": inviteCmd, "join": joinCmd, "leave": leaveCmd, "release": releaseCmd, "dedicate": dedicateCmd, "detach": detachCmd,
+	}
+	commands["attach"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
+		return attachCmd(ctx, args, stdin, out, errOut)
 	}
 	commands["personal"] = func(ctx context.Context, args []string, out, errOut io.Writer) error {
 		return personalCmd(ctx, args, stdin, out, errOut)
@@ -74,6 +77,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	err := commands[args[0]](ctx, args[1:], stdout, stderr)
 	if err == nil || errors.Is(err, flag.ErrHelp) {
 		return 0
+	}
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		fmt.Fprintln(stderr, "Stopped.")
+		return 130
 	}
 	msg := err.Error()
 	if t := os.Getenv(contract.EnvToken); t != "" {
@@ -106,7 +113,16 @@ func (l Layout) base() string {
 }
 
 func (l Layout) Config() string { return filepath.Join(l.base(), "config.json") }
-func (l Layout) Binary() string { return filepath.Join(l.base(), "myce") }
+
+// Binary is the one myce on a machine, shared by its roles and its CLI. It
+// stays in the worker's folder because macOS remembers a Mac's Local Network
+// approval by path.
+func (l Layout) Binary() string {
+	return filepath.Join(l.Root, l.Home, ".local", "share", "mycelium", "worker", "myce")
+}
+
+// Command is the link to Binary on the owner's PATH.
+func (l Layout) Command() string { return filepath.Join(l.Root, l.Home, ".local", "bin", "myce") }
 
 // Credentials and JoiningFile are the paths read by installed clients.
 func (l Layout) Credentials() string { return filepath.Join(l.base(), "credentials.json") }
@@ -192,10 +208,12 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			f.Float64Var(&n.StorageGB, "storage-gb", n.StorageGB, storageUsage)
 			f.StringVar(&n.StorageDisk, "storage-disk", n.StorageDisk, "an existing folder on another disk or a mounted share, lent only to keep the fleet's files (a NAS joins this way)")
 			f.Float64Var(&n.StorageDiskGB, "storage-disk-gb", n.StorageDiskGB, "how much of the storage disk to lend, in GB")
-			f.IntVar(&n.SetupPermits, "setup-permits", n.SetupPermits, "maximum concurrent staging, installs and background builds (default: automatic)")
+			f.IntVar(&n.SetupPermits, "setup-permits", n.SetupPermits, "maximum concurrent staging and installs; background builds use what these leave (default: automatic)")
 			f.Float64Var(&n.SliceCores, "slice-cores", n.SliceCores, "interactive host: the CPU cores it lends")
 			f.StringVar(&n.Slice, "cgroup-slice", n.Slice, "Linux: the worker's delegated cgroup v2 slice")
 			f.BoolVar(&n.Personal, "personal", n.Personal, "the owner's own machine (detected from a laptop chassis)")
+			f.BoolVar(&n.LinuxGuests, "linux-guests", n.LinuxGuests, "Mac: run ARM Linux jobs in guests; ARM Linux: lend this machine's tools and environments to them")
+			f.BoolVar(&n.MovesJobs, "moves-jobs", n.MovesJobs, "ARM Linux or Mac: start ordinary jobs so that they can move to another machine while they run, and carry on ones that did")
 			list(&n.ReadRoots, "native-read-root", "folder native jobs may read (repeat)")
 			list(&n.ExecRoots, "native-exec-root", "folder native jobs may read and execute (repeat)")
 		}
@@ -278,14 +296,14 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		}
 	}
 	if token == "" {
-		return errors.New("install needs the hub's token in MYCE_TOKEN (or join with an invite line from myce invite)")
+		return errors.New("this computer isn't connected to a hub yet. To add it to yours, run myce attach on the hub. To make this one the hub, run myce install queue first")
 	}
 	if role == "queue" {
 		queue, pin = "http://"+n.Listen, ""
 	}
 	queue = cmpOr(queue, prev.Queue)
 	if queue == "" {
-		return errors.New("install worker needs --queue or MYCE_QUEUE (or join with an invite line from myce invite)")
+		return errors.New("install worker needs --queue or MYCE_QUEUE. To add this computer to a hub you have, run myce attach on the hub")
 	}
 	if !strings.HasPrefix(queue, "https://") {
 		pin = ""
@@ -316,6 +334,12 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	}
 	if err := s.Apply(ctx); err != nil {
 		return err
+	}
+	if l.Root == "" {
+		stayOn(ctx, stderr)
+		if role == "worker" {
+			adviseOOMD(ctx, stderr)
+		}
 	}
 	_, err = fmt.Fprint(stdout, s.Describe())
 	return err
@@ -461,6 +485,12 @@ func (s Setup) Apply(ctx context.Context) error {
 			return err
 		}
 	}
+	if err := ensureSelf(ctx, s.Binary()); err != nil {
+		return err
+	}
+	if err := s.linkCommand(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(s.State(), 0o700); err != nil {
 		return err
 	}
@@ -472,9 +502,6 @@ func (s Setup) Apply(ctx context.Context) error {
 	if err := s.writeAuthority(); err != nil {
 		return err
 	}
-	if err := copyBinary(s.Binary()); err != nil {
-		return err
-	}
 	if err := writeJSON(s.Config(), s.Node); err != nil {
 		return err
 	}
@@ -483,6 +510,9 @@ func (s Setup) Apply(ctx context.Context) error {
 
 func (s Setup) applyUnit(ctx context.Context) error {
 	if err := writeFile(s.Unit(), []byte(s.UnitText()), 0o644); err != nil {
+		return err
+	}
+	if _, err := s.writeKeepRunning(); err != nil {
 		return err
 	}
 	return s.start(ctx)
@@ -519,7 +549,9 @@ func (s Setup) placeIdentity() error {
 	if errors.Is(err, os.ErrNotExist) {
 		// The previous install never served its joining endpoint, so no
 		// client holds a pin for it.
-		_, err = newIdentity(dst)
+		if _, err = newIdentity(dst); err == nil {
+			claim(dst) // a disk that can't tell copies apart is no reason to fail; the hub's log says so
+		}
 		return err
 	}
 	if err != nil {
@@ -528,26 +560,30 @@ func (s Setup) placeIdentity() error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return err
 	}
-	return writeFile(dst, data, 0o600)
+	if err := writeFile(dst, data, 0o600); err != nil {
+		return err
+	}
+	if IsOriginal(s.Identity) { // the hub's folder moves here
+		claim(dst)
+	}
+	return nil
 }
 
-// copyBinary puts this executable at dest, replacing it atomically.
-func copyBinary(dest string) error {
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if same, _ := filepath.EvalSymlinks(self); same == dest {
+// linkCommand puts myce on the owner's PATH. It leaves a file it did not
+// make there alone.
+func (l Layout) linkCommand() error {
+	if st, err := os.Lstat(l.Command()); err == nil && st.Mode()&os.ModeSymlink == 0 {
 		return nil
 	}
-	if err := keepSigningIdentifier(dest, self); err != nil {
+	if err := os.MkdirAll(filepath.Dir(l.Command()), 0o755); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(self)
-	if err != nil {
+	next := l.Command() + ".next"
+	os.Remove(next)
+	if err := os.Symlink(l.Binary(), next); err != nil {
 		return err
 	}
-	return writeFile(dest, data, 0o755)
+	return os.Rename(next, l.Command())
 }
 
 func (s Setup) command() string {
@@ -656,7 +692,7 @@ func (l Layout) stop(ctx context.Context) error {
 func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	f := flag.NewFlagSet("uninstall", flag.ContinueOnError)
 	f.SetOutput(stderr)
-	now := f.Bool("now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
+	now := f.Bool("now", false, "don't wait: restart non-resumable jobs elsewhere, and go without copying the files only this computer keeps")
 	root := f.String("root", "", "the root an install used")
 	role := f.String("role", "worker", "worker or queue")
 	if err := f.Parse(args); err != nil {
@@ -673,19 +709,89 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if *role == "worker" {
 		c, err := client.FromInstalled(l.Config())
 		if err == nil {
-			err = drain(ctx, c, cfg.Host, *now, stdout)
+			err = drain(ctx, c, cfg, *now, stdout)
 		}
 		if err != nil {
 			return fmt.Errorf("leave before uninstall: %w", err)
 		}
 	}
+	if err := l.end(ctx); err != nil {
+		return err
+	}
+	if cfg.Attached {
+		// The worker has stopped, so its credential has no more use.
+		if err := l.takeBack(ctx); err != nil {
+			fmt.Fprintln(stderr, detachHint(cfg.Host, err))
+		}
+	}
+	if err := l.remove(cfg, true); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
+	return err
+}
+
+var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker first, or wait for its jobs to finish and stop the worker")
+
+// end stops the role's service for good, with whatever a worker still runs. A
+// plain stop leaves jobs running for the next worker, and here none follows.
+// A computer lent only while a command ran never had a service.
+func (l Layout) end(ctx context.Context) error {
+	if _, err := os.Stat(l.Unit()); errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if l.Role != "worker" {
+		return l.stop(ctx)
+	}
+	if err := writeFile(ending(l.Config()), nil, 0o600); err != nil {
+		return err
+	}
+	defer os.Remove(ending(l.Config()))
 	if err := l.stop(ctx); err != nil {
 		return err
 	}
-	// Remove what install wrote, never r6.77's state beside it (its
-	// database stays for rollback, MY-28).
+	s := Setup{Layout: l}
+	for started := time.Now(); ; {
+		err := s.checkWorkerIdle(ctx)
+		if !errors.Is(err, errWorkerBusy) {
+			return err
+		}
+		if time.Since(started) > 4*goodbye { // twice what the worker allows itself to say goodbye and end its jobs
+			return errors.New("a job here hasn't stopped yet. Run this again in a moment")
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+}
+
+func ending(config string) string { return config + ".ending" }
+
+// Ending reports that the installed worker with this config is being taken out.
+func Ending(config string) bool {
+	_, err := os.Stat(ending(config))
+	return err == nil
+}
+
+// Started clears what a removal that was cut short left behind: this worker is
+// staying, so its jobs outlive it again.
+func Started(config string) { os.Remove(ending(config)) }
+
+// remove deletes what install wrote, never r6.77's state beside it (its
+// database stays for rollback, MY-28). binary: the shared myce goes too,
+// unless the other role uses it.
+func (l Layout) remove(cfg contract.NodeConfig, binary bool) error {
 	var errs []error
-	for _, path := range []string{l.Unit(), l.Binary(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")} {
+	installed := []string{l.keepRunningFile(), l.Unit(), l.Config(), cfg.Credentials, cfg.JoiningFile, filepath.Join(filepath.Dir(l.Config()), "service.log")}
+	other := l
+	other.Role = map[string]string{"worker": "queue", "queue": "worker"}[l.Role]
+	if _, err := os.Stat(other.Unit()); binary && errors.Is(err, os.ErrNotExist) {
+		installed = append(installed, l.Binary(), l.Binary()+".lock", filepath.Join(filepath.Dir(l.Binary()), "install.lock"))
+		if dest, err := os.Readlink(l.Command()); err == nil && dest == l.Binary() {
+			installed = append(installed, l.Command())
+		}
+	}
+	for _, path := range installed {
 		if err := os.Remove(path); path != "" && err != nil && !errors.Is(err, os.ErrNotExist) {
 			errs = append(errs, err)
 		}
@@ -694,36 +800,105 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-	os.Remove(l.base()) // only when nothing else is left in it
-	_, err = fmt.Fprintf(stdout, "uninstalled %s %s\n", *role, cfg.Host)
-	return err
+	for _, dir := range []string{filepath.Dir(l.keepRunningFile()), filepath.Dir(l.Binary()), l.base(), filepath.Dir(l.base())} {
+		os.Remove(dir) // only when nothing else is left in it
+	}
+	return nil
 }
 
-// drain leaves and waits until the queue holds no attempt from this
-// machine: every result and checkpoint it ran is accepted and released, so
-// removing its state loses nothing.
-func drain(ctx context.Context, c *client.Client, host string, now bool, stdout io.Writer) error {
-	waiting, err := c.Leave(ctx, host, now)
-	if err != nil {
+const waitingForJob = "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)"
+
+// drain waits until no file this machine keeps is the only copy (unless now),
+// then leaves and waits until the queue holds no attempt from it: removing its state then
+// loses nothing. The files go first, since a worker that has left stops.
+func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now bool, stdout io.Writer) error {
+	// A computer its owner detached, or the queue has forgotten, has already left.
+	ended := func(err error) bool {
+		var api *contract.APIError
+		return cfg.Attached && removed(err) || errors.As(err, &api) && api.Code == contract.CodeMachineUnknown
+	}
+	// quick is for someone who won't wait for a queue that doesn't answer.
+	quick := func() (context.Context, context.CancelFunc) {
+		if now {
+			return context.WithTimeout(ctx, goodbye)
+		}
+		return context.WithCancel(ctx)
+	}
+	kept := keeps(cfg)
+	leaving := func() (left contract.LeavingReply, err error) {
+		if kept != "" {
+			asked, cancel := quick()
+			defer cancel()
+			err = c.Call(asked, http.MethodPost, "/api/files/leaving", contract.Leaving{Machine: cfg.Host}, &left)
+		}
+		return left, err
+	}
+	started, said := time.Now(), false
+	for kept != "" && !now {
+		left, err := leaving()
+		if ended(err) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("can't tell whether the only copy of a file is here: %w. To go without those files: myce uninstall --now", err)
+		}
+		if left.Known && left.Only == 0 {
+			break
+		}
+		if left.Known && !left.Present || !left.Known && time.Since(started) > 4*contract.IdlePeriod {
+			return fmt.Errorf("files here may be the only copy, and this computer's worker isn't running to hand them over. Start it and run this again. To go without them: myce uninstall --now")
+		}
+		if left.Known && !said {
+			said = true
+			fmt.Fprintln(stdout, onlyCopies(left.Only)+" (myce uninstall --now doesn't wait)")
+		}
+		if err := pause(ctx); err != nil {
+			return err
+		}
+	}
+	asked, cancel := quick()
+	defer cancel()
+	waiting, err := c.Leave(asked, cfg.Host, now)
+	var api *contract.APIError
+	switch {
+	case ended(err):
+		return nil
+	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
+		return nil // the queue is out of reach: it moves the work itself once this computer is silent
+	case err != nil:
 		return err
 	}
 	if waiting {
-		fmt.Fprintln(stdout, "waiting for the running non-resumable job to finish (uninstall --now stops it and restarts it elsewhere)")
+		fmt.Fprintln(stdout, waitingForJob)
 	}
 	for {
 		var st contract.HostState
-		if err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(host)+"/maintenance", nil, &st); err != nil {
+		if err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(cfg.Host)+"/maintenance", nil, &st); ended(err) {
+			return nil
+		} else if err != nil {
 			return err
 		}
 		if len(st.Running) == 0 {
 			return nil
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
+		if _, err := leaving(); err != nil && !ended(err) { // or its copies would count again
+			return err
+		}
+		if err := pause(ctx); err != nil {
+			return err
 		}
 	}
+}
+
+// keeps is a folder where this machine keeps files for the queue, or ""
+// while it keeps none.
+func keeps(cfg contract.NodeConfig) string {
+	for _, root := range []string{filepath.Join(cfg.CacheRoot, "inputs"), cfg.StorageDisk} {
+		dir := filepath.Join(root, "kept")
+		if found, err := os.ReadDir(dir); root != "" && err == nil && len(found) > 0 {
+			return dir
+		}
+	}
+	return ""
 }
 
 // leaveCmd stops new work on a machine and moves its running work.

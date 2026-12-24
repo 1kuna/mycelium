@@ -294,7 +294,7 @@ func (q decision) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, e
 		return nil, fieldErr("job_pause_invalid", "until", "until must be a future absolute time")
 	case j.State != contract.StateQueued && !(r.Yield && (j.State == contract.StateRunning || j.State == contract.StateStopping)):
 		return nil, apiErr(409, "job_pause_conflict", "only queued jobs can pause; use --yield to stop a running job")
-	case j.State != contract.StateQueued && !j.Spec.Resumable && !r.ConfirmRestart:
+	case j.State != contract.StateQueued && !saves(j, q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]) && !r.ConfirmRestart:
 		return nil, apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
 	}
 	pause := contract.JobPause{Reason: r.Reason, Until: r.Until}
@@ -337,12 +337,12 @@ func (q *Queue) pausePiece(w *txn, j *store.Job, id string) {
 // Resume resumes a directly paused job at its current pause revision, or
 // reopens a job that failed on infrastructure with a retained checkpoint.
 func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
-	q.mu.Lock()
+	q.lockForPlan() // it needs every verdict there is
 	return q.local().readJob(q.local().resumeJob(id, r))
 }
 
 func recoverableCheckpoint(j *store.Job) bool {
-	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.Checkpoint != nil && j.CancelledAt == nil
+	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.NewestSave() != nil && !j.NewestSave().Whole() && j.CancelledAt == nil
 }
 
 func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
@@ -365,8 +365,16 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 			if out := q.pieces[j.Parent]; out.done[j.ID] {
 				w.pieces[j.Parent] = out.reopen(j)
 			}
-			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries = nil, "", "", 0, 0
+			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries, j.OutputLosses = nil, "", "", 0, 0, 0
 			j.PauseRevision++
+			// A refusal drops the saves of live jobs. This one was not.
+			if est := q.estimatesAt(w.now); est != nil {
+				for form, s := range j.FormSaves {
+					if slices.ContainsFunc(s.RebuiltBy, func(r contract.RebuiltBy) bool { return est.Refused(r) != "" }) {
+						w.dropFormSave(j, form)
+					}
+				}
+			}
 			q.requeue(w, j, "reopened")
 			return nil
 		}
@@ -395,14 +403,24 @@ func (q *Queue) resumePiece(w *txn, j *store.Job, id string) {
 
 // grace is the stop allowance sent to the worker and used to forecast
 // release. Exact release still comes from the worker.
-func (q *Queue) grace(j *store.Job, machine string) time.Duration {
-	if !j.Spec.Resumable {
+func (q *Queue) grace(j *store.Job, a *store.Attempt) time.Duration {
+	machine := a.Machine
+	if !saves(j, a) {
 		return q.window(machine)
 	}
-	if c := j.Checkpoint; c != nil && c.SaveSeconds > 0 {
+	if !j.Spec.Resumable {
+		return contract.FirstSaveGrace // it saves its memory now, whatever an earlier save took
+	}
+	if c := j.NewestSave(); c != nil && c.SaveSeconds > 0 {
 		return time.Duration(c.SaveSeconds*float64(time.Second)) + q.window(machine)
 	}
 	return contract.FirstSaveGrace
+}
+
+// saves reports whether stopping a keeps what it has done: the job saves
+// itself, or its machine can save it whole.
+func saves(j *store.Job, a *store.Attempt) bool {
+	return j.Spec.Resumable || a != nil && a.CanMove == contract.MoveProgram && j.Spec.SavesWhole()
 }
 
 // Leave stops new work on a machine at once and moves its running work.
@@ -454,7 +472,7 @@ func (q *Queue) departed(machine string) bool {
 		return false
 	}
 	for _, a := range q.attempts {
-		if a.Machine == machine && (!m.lost || !a.PeerOffered) {
+		if a.Machine == machine && a.EndedAt == nil && (!m.lost || !a.PeerOffered) {
 			return false
 		}
 	}
@@ -482,7 +500,7 @@ func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopC
 		if !now && !a.Unsent && cause == contract.StopOff {
 			continue
 		}
-		if !now && !a.Unsent && !j.Spec.Resumable {
+		if !now && !a.Unsent && (!saves(j, a) || a.StaysWhy != "") {
 			waiting = true
 			continue
 		}
@@ -494,7 +512,7 @@ func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopC
 // stop commits a move-path stop for one attempt.
 func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 	j := w.job(a.Ref.Job)
-	w.orderStop(a, store.StopOrder{Cause: cause, Save: j.Spec.Resumable, Grace: q.grace(j, a.Machine)})
+	w.orderStop(a, store.StopOrder{Cause: cause, Save: saves(j, a), Grace: q.grace(j, a)})
 	if a.Unsent {
 		q.releaseAttempt(w, a, nil)
 		return
@@ -584,7 +602,7 @@ func (q decision) setHostProfile(r contract.HostOff) (contract.HostState, error)
 		if sample.MemoryStale || !slices.ContainsFunc(sample.Pools, func(p contract.Pool) bool {
 			return p.Name == "ram" && p.Ceiling() > 0
 		}) {
-			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the owner peak and reserves")
+			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the reserves")
 		}
 	}
 	if err := q.change(func(w *txn) error {

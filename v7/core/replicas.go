@@ -105,6 +105,7 @@ func (q *Queue) replicaViews(parent, child *store.Job, variants []contract.Varia
 	v.Replica = true // the new parent is not in q.jobs until commit
 	v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 	v.ReplicaDrain = time.Duration(child.Spec.ReplicaDrainSeconds) * time.Second
+	v.Spare = child.Spec.ReplicaSpare
 	views := make([]contract.JobView, len(parent.Children))
 	for i, id := range parent.Children {
 		v.ID = id
@@ -166,6 +167,14 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 	if est != nil {
 		fillEstimates(&base, est)
 	}
+	limit := unplaceable
+	if request.Sets[0].ReplicaSpare {
+		limit = waiting // an added engine is only worth an opening
+	}
+	held := q.standing(&base, request.Replaces, request.Sets[0].ReplicaSpare)
+	if limit = min(limit, held); limit == starting {
+		return out, nil
+	}
 	// Only the proposed children change between alternatives. Project them
 	// on a private image and reuse the immutable prefix and its estimates.
 	image := queueImage(Config{Clock: contract.NewFakeClock(base.Now)})
@@ -188,9 +197,99 @@ func (q *Queue) previewReplicas(ctx context.Context, request contract.ReplicaPre
 		}
 		n := len(s.Jobs)
 		s.Jobs = append(slices.Clip(base.Jobs), s.Jobs...)
-		out.Sets = append(out.Sets, plan.PreviewReplicas(s, n))
+		out.Sets = append(out.Sets, q.quoteReplicas(s, n))
 	}
+	choose(&out, request.LoadMS, limit)
 	return out, nil
+}
+
+// quoteReplicas asks the planner in charge, so a preview says what a
+// submission would meet.
+func (q *Queue) quoteReplicas(s contract.Snapshot, count int) []contract.ReplicaQuote {
+	if p, ok := q.cfg.Planner.(contract.Previewer); ok {
+		return p.PreviewReplicas(s, count)
+	}
+	return plan.PreviewReplicas(s, count)
+}
+
+// How close a load is to serving, nearest first.
+const (
+	starting = iota
+	opening  // a machine is being cleared or prepared for it
+	waiting
+	withheld // until someone acts
+	unplaceable
+)
+
+func nearness(q contract.ReplicaQuote) int {
+	switch r := q.Reason; {
+	case q.Ready:
+		return starting
+	case r.Code == contract.ReasonReleasing || r.Code == contract.ReasonPreparing:
+		return opening
+	case r.Code == contract.ReasonCantRunAnywhere:
+		return unplaceable
+	case r.Owner != contract.OwnerMycelium:
+		return withheld
+	}
+	return waiting
+}
+
+// standing takes the replaced replicas out of the queue and returns how near
+// the best of them is.
+func (q *Queue) standing(s *contract.Snapshot, ids []string, spare bool) int {
+	best := unplaceable
+	var queued []contract.JobView
+	s.Jobs = slices.DeleteFunc(s.Jobs, func(j contract.JobView) bool {
+		if !slices.Contains(ids, j.ID) {
+			return false
+		}
+		if j.Running != nil {
+			near := starting
+			if slices.ContainsFunc(s.Machines, func(m contract.MachineView) bool { return m.Silent && m.ID == j.Running.Machine }) {
+				near = waiting // it may never come back
+			}
+			best = min(best, near)
+			return false
+		}
+		if spare || !j.Spare { // an added engine is behind all other work
+			queued = append(queued, j)
+		}
+		return true
+	})
+	if len(queued) > 0 && best > starting {
+		now := *s
+		now.Jobs = append(slices.Clip(s.Jobs), queued...)
+		for _, quote := range q.quoteReplicas(now, len(queued)) {
+			best = min(best, nearness(quote))
+		}
+	}
+	return best
+}
+
+// choose names the set that should serve first, if it is nearer than limit.
+func choose(out *contract.ReplicaPreview, loadMS []int64, limit int) {
+	best, near, wait := 0, unplaceable+1, 0.0
+	for i, set := range out.Sets {
+		n, w := nearness(set[0]), 0.0
+		if us := set[0].WaitUS; n == waiting && us == nil {
+			w = math.Inf(1) // no known opening
+		} else if n == waiting {
+			w = float64(*us) / 1000
+		}
+		if i < len(loadMS) {
+			w += float64(loadMS[i])
+		}
+		if n < near || n == near && w < wait {
+			best, near, wait = i, n, w
+		}
+	}
+	if near < limit {
+		out.Best = &best
+	}
+	if reason := out.Sets[best][0].Reason; near >= waiting && limit > opening {
+		out.Blocked = cmp.Or(reason.Detail, reason.Clears, reason.Code)
+	}
 }
 
 // grantReplicas runs normal placement with the proposed children in the
@@ -205,7 +304,10 @@ func (q *Queue) grantReplicas(w *txn, jobs []*store.Job, variants []contract.Var
 	if q.estimator != nil {
 		fillEstimates(&s, q.estimator)
 	}
-	p := q.cfg.Planner.Plan(s)
+	p := q.decide(s)
+	if p.Failed != nil {
+		return apiErr(503, contract.AlertPlannerFailed, "the planner crashed, so nothing can be placed: "+p.Failed.Text)
+	}
 	for order, st := range p.Starts {
 		if child := w.jobs[st.Job]; child != nil && child.Parent == parent.ID {
 			w.grant(st, order, child, variants[st.Variant])

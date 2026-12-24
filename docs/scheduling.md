@@ -13,7 +13,100 @@ then deadlines, age and stable ID break ties.
 A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
+### GPU forms
+
+A PyTorch job written for one maker's GPU also gets a derived variant for each
+other maker (`.../gpu-from-cuda`, `.../gpu-from-xpu`). The worker keeps the
+locked package versions but takes the builds for its own GPU, then runs the
+unedited program behind a layer that gives it the GPU it was written for. A
+derived variant is never first choice by default: it has to be shown.
+
+1. Once a kind of work comes round again, the planner prepares the new form's
+   environment on a machine nothing waiting can use, behind every other
+   setup. A failure there never counts against a job.
+2. It then repeats a job's work there as a separate internal trial, never the
+   work of production, of a job that uses production's results, directly or
+   through others, or of one with `worker_data: ephemeral`. Only a job
+   run as written can be the known-good side. The first run of each GPU
+   operation is also redone on the CPU and compared.
+3. The queue compares the trial's output files with the job's. Text and whole
+   numbers must be equal. Other numbers that differ get another trial with
+   rounding-sized noise, and must stay within three times the movement it causes.
+   One noise run can move a single number by almost nothing, so there are at
+   least three, each with noise of its own and judged together, and up to five
+   if three don't settle it. Each starts beside a later job of the kind, and
+   the check starts over once its files have expired (72 hours).
+   In CSV and TSV tables that includes whole numbers the noise also moves, such
+   as an area. Black-and-white masks are judged by the share of pixels that
+   flips, with the noise measured over a numbered set of them. Small numbers
+   are judged apart from large ones beside them. An answer that says next to
+   nothing, or a trial that ran nothing on the GPU, settles nothing: the form
+   is tried again later, after a wait that doubles.
+4. An agreeing form is shown: later jobs of the same project and kind of work
+   may run in it on that kind of GPU, priced from its measured setup and run
+   times. A disagreeing one is refused, and so is one whose answer
+   can't be judged: noise alone moves it by 1% or more, or it differs and the
+   job draws random numbers.
+
+A kind of work is one program with its words, option values, precision,
+settings files, environment and models. Plain numbers, such as a seed or a
+count, and data files may differ. Pieces of one run that do different work are
+different kinds. The first match lets two results through before the form
+is tried again, and every later one four, counting jobs still running. One
+mismatch refuses the form for the whole kind, and jobs still running in it go
+back to run as written. Proofs belong to the version of the translation that
+ran: a new version starts again. A job runs under the version it was placed for;
+if its worker is updated before it starts, it is placed again.
+
+A trial's output is never delivered. Trials do not count against a project's
+share. A job that fails in a rebuilt form for any reason runs again as written,
+never in another form, and the form is refused if that succeeds. Running out of
+time or memory says nothing about its answers, so then the form only rests for
+a while. Work whose result a production job is waiting for runs as written, and
+is sent back if it had started rebuilt, even if it finishes before it hears.
+A checkpoint belongs to the form that wrote it. A rebuilt run may go on from one
+written as written, and saves its own beside it, but a run as written goes on only
+from its own last save, or starts over. Each rebuilt form keeps its own save, so a
+job that moves from Apple to NVIDIA and back goes on from where Apple left it. A
+rebuilt save is dropped when its form is refused, also while the job lies failed,
+when production comes to wait for the job, or when it has got as far as written.
+
+When a form is refused after jobs have finished in it, those results are marked.
+`myce status --project PROJECT` lists them, `myce status JOB_ID` says why, and both
+say how to run the job again as written. Jobs that took such a result are listed too.
+Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
+expire, and the marks go with them.
+
+Production never gets a result that was made in a rebuilt form or a trial, or
+from one: submitting it `after` such a job fails with `result_rebuilt`, and the
+message says to run that job again with `--platform` and a new `--key`. Each
+piece of a fan-out is judged alone. Services and other work without an end
+get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
+The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
+when added. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
+runs alike, so both run the same code.
+Production jobs, jobs with a pinned card, a `reference` or
+`verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
+kernels, FlashAttention, Mamba), pipeline stages, Pixi and `pylock.toml`
+environments get no derived variant.
+
+A registered extension gets one when it has a single variant for that maker's
+GPU, a qualification check, no setup command, and PyTorch locked in every
+environment it uses, sidecars included. All of them are rebuilt. Its own check
+and recorded baseline decide, on each card, as they do for the variant its
+author wrote: the trial runs that check first, and a pass shows the form. Files
+the extension expects on the machine but does not declare are not moved, so its
+check fails where they are missing. Production still runs only the authored variants, on
+the kinds in `myce parity list`.
+
 Placement learns duration and peak memory from comparable jobs per target.
+The `pour` planner sizes a job nobody has measured by what others of its kind
+have needed, and after one is stopped for memory, by twice what that one had.
+Each later success of the kind halves that raise; for a rebuilt program only
+its own successes do. A rebuilt program gets at least what others of its kind
+needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt
+program is not tried on a machine that lends less than it has needed, or no
+more than it ran out at.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the
 lower estimated time to a result, including setup. Equal estimates favor
@@ -147,9 +240,17 @@ comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.
 
 When two jobs share a unified CUDA device, the worker needs enough RAM
-immediately free at launch. The planner keeps that room available while a
+immediately free at launch. File cache the worker filled itself counts,
+because on Linux the worker gives it back and reads memory again before it
+starts the command. Other programs' cache doesn't count. If the room still isn't
+there, the job waits a minute or more before that computer tries again, and
+loses no attempt. The planner keeps that room available while a
 shared launch is pending. Even a CPU job can briefly wait for this reason.
 Once the commands start, CPU jobs can again use reclaimable file cache.
+
+While programs on such a machine stall on memory, a CPU job starts only if it
+fits in RAM nothing uses, not even file cache. GPU jobs wait until the
+stall has passed. At the RAM reserve nothing new starts.
 
 ## Usage and idle time
 

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
@@ -46,6 +47,9 @@ func RecipeKey(r contract.EnvironmentRecipe) string {
 	if r.PublicPackages {
 		// A verified reuse key must never activate an earlier source build.
 		return hash("public-packages-v2:" + key)
+	}
+	if r.Retarget {
+		return hash(anygpu.Rebuild + ":" + r.Platform + ":" + key)
 	}
 	return key
 }
@@ -400,6 +404,29 @@ func variantFor(x *contract.Extension, t contract.ExecutionTarget) (contract.Ext
 		return contract.ExtensionVariant{Target: t, Check: x.Check, Baselines: x.Baselines}, true
 	}
 	return contract.ExtensionVariant{}, false
+}
+
+// writtenFor is the one variant a form for another GPU is made from.
+func writtenFor(x *contract.Extension, platform string) (contract.ExtensionVariant, bool) {
+	var found []contract.ExtensionVariant
+	for _, v := range x.Variants {
+		if v.Target.Platform == platform {
+			found = append(found, v)
+		}
+	}
+	if len(found) != 1 {
+		return contract.ExtensionVariant{}, false
+	}
+	return found[0], true
+}
+
+// requestVariant is what the extension's author wrote for this request: the
+// exact target's variant, or the one its form was rebuilt from.
+func requestVariant(r contract.EnvRequest) (contract.ExtensionVariant, bool) {
+	if r.Form != nil && r.Form.From != "" {
+		return writtenFor(r.Extension, r.Form.From)
+	}
+	return variantFor(r.Extension, r.Target)
 }
 
 // RestoreExtensionFiles reattaches the bundle stored once per registration.

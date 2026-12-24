@@ -3,6 +3,8 @@ package dev
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,8 +25,10 @@ import (
 	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/paged"
+	"mycelium/v7/internal/startup"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -34,14 +38,20 @@ import (
 // all build from these, so a dev session runs exactly the pieces the fleet
 // runs, with its own clock, inventory, listener and shutdown policy.
 
+// planners are the ways a queue can decide what runs where.
+var planners = map[string]func() contract.Planner{"": plan.New, "pour": pour.New}
+
 // QueueConfig is one queue node.
 type QueueConfig struct {
 	DB          string // the queue database
 	FileStore   FileStoreConfig
 	Clock       contract.Clock
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
-	NASRoot     string        // accepted checkpoints are mirrored here, when set
+	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
+	Planner     string        // "pour" for the new planner
+	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
+	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
 }
@@ -58,49 +68,39 @@ type Authority interface {
 // QueueNode is a running queue authority and its HTTP surface.
 type QueueNode struct {
 	// Converge runs once a new leader has a quorum for release reads.
-	Converge func(context.Context)
-	routes   *memberRoutes
-	inputs   func(context.Context, contract.Spec) []error
-	cluster  *contract.QueueCluster
-	Queue    Authority
-	data     *paged.Store
-	Blobs    contract.Blobs
-	Handler  http.Handler
-	cfg      QueueConfig
-	mirror   mirror // nil without a NAS root
-	backup   *queueBackup
-	pressure <-chan struct{}
-	cold     *files.ColdTier
-	store    *files.Store
-	host     string // this machine, as its worker reports its holdings
+	Converge     func(context.Context)
+	routes       *memberRoutes
+	inputs       func(context.Context, contract.Spec) []error
+	cluster      *contract.QueueCluster
+	Queue        Authority
+	data         *paged.Store
+	Blobs        contract.Blobs
+	Handler      http.Handler
+	cfg          QueueConfig
+	backup       *queueBackup
+	pressure     <-chan struct{}
+	cold         *files.ColdTier
+	secondCopies func(context.Context) // drives cold; nil without a NAS
+	pictures     *api.Watch            // what the web page draws
+	store        *files.Store
+	host         string // this machine, as its worker reports its holdings
 }
-
-// mirror is the checkpoint mirror as the node drives it (*files.Mirror).
-type mirror interface {
-	Run(ctx context.Context, q contract.Queue) error
-	Alerts(now time.Time) []contract.Alert
-}
-
-// withHealth is the queue as status and health delivery read it: core's
-// view plus the node's own alerts (the checkpoint mirror's).
-type withHealth struct {
-	contract.Queue
-	mirror mirror
-}
-
-func (h withHealth) View(ctx context.Context) (contract.View, error) {
-	v, err := h.Queue.View(ctx)
-	if err == nil && h.mirror != nil {
-		v.Alerts = append(v.Alerts, h.mirror.Alerts(v.At)...)
-	}
-	return v, err
-}
-
-func (n *QueueNode) health() contract.Queue { return withHealth{n.Queue, n.mirror} }
 
 // NewQueue opens the queue database and its configured file store.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
+	newPlanner := planners[cfg.Planner]
+	if newPlanner == nil {
+		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
+	}
 	local := filepath.Dir(cfg.DB)
+	var watch func(contract.Snapshot, contract.Plan)
+	if cfg.Shadow != "" {
+		beside := planners[cfg.Shadow]
+		if beside == nil {
+			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
+		}
+		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
+	}
 	if err := cfg.FileStore.validate(local); err != nil {
 		return nil, err
 	}
@@ -114,7 +114,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			root = cfg.FileStore.Root
 		}
 	}
-	n := &QueueNode{cfg: cfg}
+	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}}
 	host := "queue"
 	if cfg.API.Local != nil && cfg.API.Local.Host != "" {
 		host = cfg.API.Local.Host
@@ -176,7 +176,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 			return findings
 		},
-		Planner: plan.New(), Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		LegacyFingerprint: author.LegacyFingerprint,
 		FileRetention:     cfg.Retention,
 		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
@@ -203,19 +203,19 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			}
 		}
 	}
+	if n.cold != nil {
+		pause := filepath.Join(local, "file-store.pause")
+		n.secondCopies = func(ctx context.Context) {
+			n.cold.Run(ctx, func() bool {
+				_, err := os.Stat(pause)
+				return !errors.Is(err, os.ErrNotExist)
+			})
+		}
+	}
 	if member, ok := q.(*core.Member); ok {
 		if err := member.UpgradeLegacyFileSweep(ctx); err != nil {
 			return nil, errors.Join(err, n.Close())
 		}
-	}
-	if cfg.NASRoot != "" {
-		checkpoints := files.NewMirror(blobs, cfg.NASRoot, cfg.Clock, budget)
-		if mount := cfg.FileStore.Mount; mount != "" {
-			if rel, err := filepath.Rel(mount, cfg.NASRoot); err == nil && filepath.IsLocal(rel) {
-				n.cold.GuardMirror(checkpoints)
-			}
-		}
-		n.mirror = checkpoints
 	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil
@@ -226,20 +226,31 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 // add the install handlers, which need the open queue.
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
+	o.Watch = n.pictures
 	if n.backup != nil {
 		o.QueueBackup = n.backup.health
 	}
+	if n.cold != nil {
+		o.FileCopies = n.cold.Health
+	}
 	if member, ok := n.Queue.(*core.Member); ok {
 		o.WorkerTransfer = member
-		o.RecordRetention = member.RecordRetentionHealth
 		o.Cluster = n.cluster
+	}
+	if q, ok := n.Queue.(*core.Queue); ok {
+		o.Queue = contract.QueueID(q.ID())
 	}
 	if n.routes == nil || !n.routes.remoteStore() {
 		o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	}
+	if q, ok := n.Queue.(interface {
+		RecordRetentionHealth() contract.RecordRetentionHealth
+	}); ok {
+		o.RecordRetention = q.RecordRetentionHealth
+	}
 	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
 	o.CheckinHints, _ = n.Queue.(contract.CheckinHints)
-	h := api.Handler(n.health(), n.Blobs, o)
+	h := api.Handler(n.Queue, n.Blobs, o)
 	if n.routes != nil {
 		return n.routes.handler(n, h)
 	}
@@ -256,7 +267,7 @@ const tickEvery = time.Second
 const sweepEvery = time.Hour
 
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
-// and checkpoint mirror beside it, and completion and health delivery.
+// and the second copies beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
 	m, ok := n.Queue.(*core.Member)
 	if !ok {
@@ -268,7 +279,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 				log.Printf("queue: online enrollment stopped: %v", err)
 			}
 		}()
-		err := n.run(ctx, n.health())
+		err := n.run(ctx, n.Queue)
 		cancel()
 		<-done
 		return err
@@ -310,9 +321,9 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Shutdown joins delivery and logical retention. Physical cleanup,
-	// legacy repair and the mirror can block in the kernel on a hung mount.
+	// legacy repair and the cold tier can block in the kernel on a hung mount.
 	// Joined results have separate slots so cancellation cannot mix them up.
-	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
+	failed := make(chan error, 2) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
 	loop := func(dst *error, run func() error) {
@@ -347,19 +358,8 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	if n.routes == nil || !n.routes.remoteStore() {
 		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
 	}
-	if n.cold != nil {
-		pause := filepath.Join(filepath.Dir(n.cfg.DB), "file-store.pause")
-		go n.cold.Run(ctx, func() bool {
-			_, err := os.Stat(pause)
-			return !errors.Is(err, os.ErrNotExist)
-		})
-	}
-	if n.mirror != nil {
-		go func() {
-			if err := n.mirror.Run(ctx, n.Queue); err != nil {
-				failed <- wrapLoop("checkpoint mirror", err)
-			}
-		}()
+	if n.secondCopies != nil {
+		go n.secondCopies(ctx)
 	}
 	if n.backup != nil {
 		go n.backup.run(ctx)
@@ -504,6 +504,9 @@ func (n *QueueNode) StartServing() {
 	}
 }
 
+// Leaving hears that machine is about to leave the fleet (files.Store.Leaving).
+func (n *QueueNode) Leaving(machine string) contract.LeavingReply { return n.store.Leaving(machine) }
+
 // WorkerConfig is one machine's worker.
 type WorkerConfig struct {
 	Cluster        string
@@ -525,7 +528,10 @@ type WorkerConfig struct {
 	BinarySHA256  string
 	WorkerService string
 	Upgrade       func(ctx context.Context, t contract.ReleaseTarget) error
+	Replaced      func() bool
+	OnDisk        func(context.Context) (string, error)
 	Restart       func() error
+	Ends, Final   func() bool
 
 	disposable bool // only the temporary workers created by myce dev
 }
@@ -534,15 +540,12 @@ type WorkerConfig struct {
 // machine and runs its worker loop until ctx ends.
 func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	n := cfg.Node
-	for _, dir := range []string{n.StateRoot, n.CacheRoot} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
-	}
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
 	projectWheels := env.ProjectWheelCache(environments)
-	if err := os.MkdirAll(projectWheels, 0700); err != nil {
+	if err := startup.Wait(ctx, "the worker's folders", func() error {
+		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700))
+	}); err != nil {
 		return err
 	}
 	runner := cfg.Runner
@@ -579,7 +582,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		// keep none only report what they move.
 		share := files.Sharing{Machine: n.Host, CacheRoot: inputs, Storage: n.StorageRole == contract.StorageMachine,
 			Serve: n.StorageRole != contract.NoRetainedData && n.Role != "interactive" && !n.Personal}
-		if share.Serve {
+		if share.Serve && !n.Here { // here only for now: it lends its cache, and keeps nothing for later
 			share.Keeper = stager.Keep(files.LentBytes(n.StorageGB))
 		}
 		sharer.Share(ctx, share)
@@ -587,9 +590,11 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	if lender, ok := cfg.Transfer.(interface {
 		LendDisk(context.Context, string, string, uint64) error
 	}); ok && n.StorageDisk != "" {
-		if err := lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB)); err != nil {
-			log.Printf("worker: storage disk is not lent: %v", err)
-		}
+		go func() { // the disk can be mounted late
+			_ = startup.WaitAny(ctx, "the storage disk it lends", func() error {
+				return lender.LendDisk(ctx, n.Host, n.StorageDisk, files.LentBytes(n.StorageDiskGB))
+			})
+		}()
 	}
 	var images env.ImageShare
 	if records, ok := cfg.Transfer.(env.ImageRecords); ok {
@@ -606,20 +611,29 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 			}
 		}
 	}
+	runner, environ, prober := lend(ctx, cfg, runner, cache, cfg.Prober, sweeper)
 	wc := worker.Config{
-		Node: n, API: cfg.API, Runner: runner, Prober: cfg.Prober, Disposable: cfg.disposable,
-		Envs:     cache,
-		Stager:   stager,
-		Transfer: cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
+		Node: n, API: cfg.API, Runner: runner, Prober: prober, Disposable: cfg.disposable,
+		FastCores: runtime.FastCores(),
+		Envs:      environ,
+		Stager:    stager,
+		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
 			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
 		},
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
-		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Restart: cfg.Restart, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
+		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Ends: cfg.Ends, Final: cfg.Final, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,
 	}
 	if cfg.Installed {
-		profile, err := worker.PinnedCluster(n.StateRoot)
-		if err != nil {
+		if goruntime.GOOS == "darwin" {
+			sum := sha256.Sum256([]byte(n.StateRoot))
+			wc.TempLink = "/tmp/myce-" + hex.EncodeToString(sum[:4])
+		}
+		var profile *contract.QueueCluster
+		if err := startup.Wait(ctx, "the record of this worker's queue", func() (err error) {
+			profile, err = worker.PinnedCluster(n.StateRoot)
+			return err
+		}); err != nil {
 			return err
 		}
 		if profile != nil {

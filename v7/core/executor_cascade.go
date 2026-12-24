@@ -429,8 +429,21 @@ func (s *jobStep) beginRenew(j *pagedJob, row int64) error {
 			return err
 		}
 	}
+	save := paged.Key{Space: paged.Checkpoint, Owner: j.CheckpointRef}
+	if save.Owner != 0 && j.Checkpoint.Whole() {
+		files, err := readFileRange(s.v, save)
+		if err != nil {
+			return err
+		}
+		for _, ref := range append(refs(files), j.Checkpoint.Marker) {
+			if err := dropFile(s.tx, ref, s.f.Clock); err != nil {
+				return err
+			}
+		}
+		save.Owner = 0
+	}
 	for _, key := range [...]paged.Key{
-		{Space: paged.Checkpoint, Owner: j.CheckpointRef},
+		save,
 		{Space: paged.Output, Owner: j.outputOwner()},
 		{Space: paged.Dependency, Owner: j.DependencyRef},
 	} {
@@ -820,7 +833,7 @@ func (s *jobStep) transition(task jobTask) error {
 	}
 	q := s.local(j)
 	if row.BuildUntil != nil && j.StartBuildWait != nil {
-		q.machines[j.StartBuildWait.Machine] = &machine{rec: store.Machine{Preparation: &store.Preparation{ID: j.StartBuildWait.Receipt, ProgressUntil: *row.BuildUntil}}}
+		q.machines[j.StartBuildWait.Machine] = &machine{rec: store.Machine{Preparations: []*store.Preparation{{ID: j.StartBuildWait.Receipt, ProgressUntil: *row.BuildUntil}}}}
 	}
 	var parent *pagedJob
 	if j.Parent != "" {
@@ -1075,6 +1088,7 @@ func (s *jobStep) stopGrant(task jobTask, row *pagedJob) error {
 	}
 	j := &row.Job
 	q := s.local(j)
+	q.legacyPlacement = !s.req.returned
 	id := store.AttemptID(a.Ref)
 	s.grantContext(q, a)
 	// Releasing an unsent grant can immediately settle its job. Supply

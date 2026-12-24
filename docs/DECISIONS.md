@@ -77,7 +77,7 @@ approve individual workloads for production or change shared model defaults.
 - An agent throws a job in the queue with at most light preconfiguration; Mycelium puts it on the machine that makes the most sense and runs it. No heavy user preconfiguration. (MY-01)
 - Mycelium creates no work of its own. It is a queue that keeps submitted work running; agents choose priorities, and results go back to the submitting agent. The goal is a fully loaded queue running jobs on the machines effectively 24/7. (MY-52)
 - Progress is measured by three numbers: idle hours while runnable work waited (about zero); jobs that name a machine without a real software reason (zero); and the share of the non-production week the GPUs are busy (rising). (MY-52)
-- A queue that places whole jobs and pieces is the right shape, with no external scheduler. More machines speed up divisible work, not one indivisible job. Mycelium does not translate software from one accelerator to another.
+- A queue that places whole jobs and pieces is the right shape, with no external scheduler. More machines speed up divisible work, not one indivisible job.
 - Public docs and the public repository describe generic machines and job kinds. Deployment-specific production windows, host roles and project holds live in the local queue's policy or database, never hardcoded here. (MY-01, MY-29)
 - Installation and normal operation need no Docker. (MY-13)
 - Keep the web status page and npm environments.
@@ -265,7 +265,7 @@ approve individual workloads for production or change shared model defaults.
 - 2026-12-09, relayed by the Mycelium orchestrator: “i guess end the rollback period? i never really wanted one so sure. and yes you can delete the old version records”. Finalization retired r6.77's state and cutover archives on every machine ([#2962](https://github.com/1kuna/mycelium/issues/2962)).
 
 ### Reliability first
-<a id="my-80"></a>
+<a id="my-80"></a><a id="my-82"></a><a id="my-83"></a>
 
 - Making Mycelium dependable is the top priority. Dependable means stable, and also that every machine able to do waiting work is filled with it. (MY-80)
 - Mycelium decides what runs where, so agents never spend tokens working it out. It should run for anyone, on any mix of computers. (MY-80)
@@ -274,6 +274,8 @@ approve individual workloads for production or change shared model defaults.
 - Experimental work is proven before it merges, and the repository is kept clean and organized as the public project it is. (MY-80)
 - A project can run its uncommitted changes. (MY-80)
 - Tests may run on GitHub-hosted runners while those are free for public repositories. (MY-81)
+- Mycelium is released under the MIT License. (MY-82)
+- Work isn’t tied to the computer it runs on, and no computer repeats finished work. Both are carried through until they fully work ([#3969](https://github.com/1kuna/mycelium/issues/3969), [#3970](https://github.com/1kuna/mycelium/issues/3970)). (MY-83)
 - Orchestrator's reading, not the maintainer's words: new features wait unless they remove a cause of failure. The proof is short and automatic, so MY-66 (no massive release tests) and MY-33 (no holds before production mornings) still stand, and an outage fix never waits for it. Production jobs still run committed source.
 
 <details><summary>Sources</summary>
@@ -281,6 +283,8 @@ approve individual workloads for production or change shared model defaults.
 - MY-80, 2026-12-22: “primarily just getting it like actually functional because we've been kind of churning on it for a couple months and it's just not that good. not that reliable. And that's the main thing I'm concerned with”; “the way we test experimental stuff, it gets proven in a way before it's merged. And like, we start treating this as a public repo as the public repo that it is. So like making things cleaner, making them more organized”; “mycelium should be able to run everything”, on uncommitted changes.
 - MY-80, later the same day: “what I mean by reliability is, yes, the stability, but also like actually filling up machines that are capable of doing the work”; “the purpose is to not have agents talking to each other and wasting tokens figuring out what should go where, just make a piece of software that's intelligent enough to figure it out”; on a local decision model, “maybe it could be … a toggleable option … It's just ideas that I had. You can do the research and figure it out”; “I don't really care about the Windows thing right now”.
 - MY-81, direct from Zach, 2026-12-22, withdrawing a request made the same evening to move every test off GitHub-hosted runners because of their cost: “oh if they don’t charge for public repos then it’s fine to keep them on github my bad”
+- MY-82, 2026-12-23: “go with MIT for the license”.
+- MY-83, 2026-12-23, on the orchestrator’s proposal: “save it so you can make sure we work on that till it’s done and fully functioning”; “yes i’d like you to work on it”.
 
 </details>
 

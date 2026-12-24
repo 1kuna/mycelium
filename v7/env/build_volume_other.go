@@ -5,9 +5,7 @@ package env
 import (
 	"context"
 	"errors"
-	"os/exec"
-
-	"mycelium/v7/contract"
+	"os"
 )
 
 var errBuildVolumeUnsupported = errors.New("worker has no bounded build volume support")
@@ -16,8 +14,13 @@ const buildVolumeBacking = "staging"
 
 func buildVolumeDependencyProblem() string { return errBuildVolumeUnsupported.Error() }
 
-func createBuildVolume(context.Context, string, string, uint64, contract.DiskReservation, func(*exec.Cmd) error) error {
-	return errBuildVolumeUnsupported
-}
+const ballastChunk = 1
+const ballastSplits = false
+
+func allocatedBytes(string) (uint64, error)                 { return 0, errBuildVolumeUnsupported }
+func allocateBallast(string, uint64) (*os.File, error)      { return nil, errBuildVolumeUnsupported }
+func (v *buildVolume) create(context.Context, uint64) error { return errBuildVolumeUnsupported }
 
 func unmountBuildVolume(context.Context, string) error { return errBuildVolumeUnsupported }
+
+func abortBuildVolume(string) error { return nil }

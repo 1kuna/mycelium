@@ -795,8 +795,8 @@ func TestReturnedPrewarmDeliversTargetStagingFromWorkerPlan(t *testing.T) {
 	must(t, e.data.Read(t.Context(), func(v *paged.View) error {
 		return readJSON(v, workerKey(workerPlan, c.Machine), &persisted)
 	}))
-	recipe := persisted.Plan.Prewarm[c.Machine]
-	stage := persisted.Plan.PrewarmDemand[c.Machine].Stage
+	recipe := buildOn(persisted.Plan, c.Machine)
+	stage := persisted.Plan.Builds[c.Machine][0].Stage
 	if recipe == nil || stage == nil || recipe.BuildDisk(nil) != 2*gib {
 		t.Fatalf("planner did not select a 2 GiB build: %+v", persisted.Plan)
 	}
@@ -953,7 +953,7 @@ func TestCommandPlanActiveHistory(t *testing.T) {
 			e.cfg = e.q.cfg
 			e.reopen()
 			e.q.mu.Lock()
-			e.q.planning = true
+			e.q.planning, e.q.legacyPlacement = true, true
 			e.q.mu.Unlock()
 			peer := workerRound(1)
 			peer.Machine = "peer"
@@ -1135,7 +1135,7 @@ func TestCommandPlanningDevices(t *testing.T) {
 						t.Fatal("spell count")
 					}
 					for _, m := range h.Spells {
-						if m.Since != e.q.capacitySpells[projectSlot{capacitySlot{m.Machine, m.Slot}, m.Project}] {
+						if m.Since != e.q.capacitySpells[projectSlot{capacitySlot{m.Machine, m.Slot}, m.Project, m.Cause}] {
 							t.Fatal("spell start")
 						}
 					}
@@ -1181,7 +1181,11 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			r, j, _ := migrateCommands(t, e)
 			must(t, j.Close())
 			c := workerRound(1)
-			c.Prewarm, c.PrewarmReceipts = true, true
+			c.Prewarm, c.PrewarmReceipts, c.ParallelBuilds = true, true, true
+			c.SetupPermits = 1 // no room beside the active build
+			if class == "" {
+				c.SetupPermits = 3 // room for both builds and the grant
+			}
 			c.Inventory.Sandbox = []string{"bwrap"}
 			c.SupportsSharedHost = true
 			c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
@@ -1281,6 +1285,15 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			if class == "production" {
 				return
 			}
+			if class == "" {
+				if local.PrepareInstead != "" || remote.PrepareInstead != "" || remote.Recipe == nil {
+					t.Fatalf("a build with room beside another stopped it: %+v", remote)
+				}
+				return
+			}
+			if local.PrepareInstead != active || remote.PrepareInstead != active || remote.Recipe != nil {
+				t.Fatalf("the urgent build did not take over from the active one: %+v", remote)
+			}
 			// Once the released builder exits, the selected recipe must actually
 			// receive a new receipt, even with no demand download or echo.
 			c.Round++
@@ -1289,7 +1302,7 @@ func TestCommandPrewarmPriority(t *testing.T) {
 			if local.Recipe == nil || remote.Recipe == nil || local.Recipe.Key != target || remote.Recipe.Key != target || remote.PrepareID == "" || local.PrepareID == "" {
 				t.Fatal("missing replacement build")
 			}
-			if want := contract.DiskWeight("production", "urgent"); local.PrepareDiskWeight != want || remote.PrepareDiskWeight != want {
+			if want := contract.Share("production", "urgent"); local.PrepareDiskWeight != want || remote.PrepareDiskWeight != want {
 				t.Fatalf("production build weight: local %d, replicated %d, want %d", local.PrepareDiskWeight, remote.PrepareDiskWeight, want)
 			}
 		})
@@ -1405,8 +1418,8 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		}
 		check()
 		p := replayPlan(t, r, 2)
-		if d := p.PrewarmDemand[c.Machine]; p.Prewarm[c.Machine] == nil || p.Prewarm[c.Machine].Key != key || d.Lead == "" || !slices.Contains(p.Ranked, d.Lead) {
-			t.Fatalf("plan selected no build for the waiting jobs: %+v", p.PrewarmDemand)
+		if d := p.Build(c.Machine, key); d == nil || d.Lead == "" || !slices.Contains(p.Ranked, d.Lead) {
+			t.Fatalf("plan selected no build for the waiting jobs: %+v", p.Builds)
 		}
 		offer := check()
 		if offer.Recipe == nil || offer.PrepareKey != key || offer.PrepareID == "" || !offer.PrepareLogs {
@@ -1414,7 +1427,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		}
 		elapsed := time.Duration(0)
 		c.Environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, PrepareID: offer.PrepareID, BuildElapsed: &elapsed}}
-		if again := check(); again.PrepareKey != key {
+		if again := check(); again.PrepareInstead != "" || len(again.ReleasePreparations) != 0 || again.Period != busyPeriod {
 			t.Fatalf("building worker lost its recipe: %+v", again)
 		}
 		replayPlan(t, r, 2)
@@ -1427,7 +1440,7 @@ func TestCommandCheckinInputIgnoresWaitingBuildJobs(t *testing.T) {
 		wait := c.Environments[key]
 		wait.RegistryWait = true
 		c.Environments[key] = wait
-		if again := check(); again.PrepareKey != key {
+		if again := check(); again.PrepareInstead != "" || len(again.ReleasePreparations) != 0 {
 			t.Fatalf("registry wait dropped the preparation: %+v", again)
 		}
 		replayPlan(t, r, 2)
@@ -1685,6 +1698,30 @@ func TestClosedIdleSpellKeepsLastObservationTime(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("expected one closed spell in %+v", history)
+	}
+}
+
+func TestIdleReasonSpellRunsUntilThePlanThatChangesIt(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	for _, step := range []struct {
+		after  time.Duration
+		reason string
+	}{{0, contract.CapacityMemory}, {3 * time.Second, contract.CapacityMemory}, {4 * time.Second, contract.IdleCores}, {9 * time.Second, ""}} {
+		e.clock.Advance(t0.Add(step.after).Sub(e.clock.Now()))
+		e.q.mu.Lock()
+		publish, err := e.q.local().apply(contract.Plan{At: t0.Add(step.after), DeviceFits: []contract.DeviceFit{{Machine: "worker", Slot: "cpu", Reason: step.reason}}})
+		must(t, err)
+		publish()
+		e.q.mu.Unlock()
+	}
+	end := t0.Add(9 * time.Second)
+	history, err := e.q.CapacityHistory(t0, end)
+	must(t, err)
+	v := contract.View{At: end, CapacityHistory: history}
+	want := []contract.IdleReason{{Slot: "cpu", Reason: contract.IdleCores, Hours: 5.0 / 3600}, {Slot: "cpu", Reason: contract.CapacityMemory, Hours: 4.0 / 3600}}
+	if got := v.IdleBy(t0, end)["worker"]; !slices.Equal(got, want) {
+		t.Fatalf("idle hours %+v, want %+v", got, want)
 	}
 }
 

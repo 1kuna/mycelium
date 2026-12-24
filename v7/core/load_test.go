@@ -249,16 +249,18 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 		}
 		return e.q.FinishFileSweep(e.ctx, got)
 	})
-	checkinsDuring(e, "prune", e.q.prune)
+	checkinsDuring(e, "prune", func() error { return e.q.PruneRecords(e.ctx) })
 }
 
-// checkinsDuring checks machines in while work runs and fails when any
-// check-in waited more than 100 ms for the queue lock.
+// checkinsDuring checks machines in while work runs, by turns with an idle
+// queue in the same process. A busy machine delays both. It fails when work
+// alone made a check-in wait 100 ms longer for the queue lock.
 func checkinsDuring(e *env, what string, work func() error) {
 	e.t.Helper()
+	idle := newEnv(e.t)
 	done := make(chan error, 1)
 	go func() { done <- work() }()
-	var slowest time.Duration
+	var slowest, control time.Duration
 	for n := 0; ; n++ {
 		select {
 		case err := <-done:
@@ -266,18 +268,20 @@ func checkinsDuring(e *env, what string, work func() error) {
 				e.t.Fatalf("%s: %v", what, err)
 			}
 			if testing.Verbose() {
-				e.t.Logf("%s: slowest check-in %s", what, slowest)
+				e.t.Logf("%s: slowest check-in %s, on an idle queue %s", what, slowest, control)
 			}
-			if slowest > 100*time.Millisecond {
-				e.t.Fatalf("%s: a check-in waited %s", what, slowest)
+			if slowest-control > 100*time.Millisecond {
+				e.t.Fatalf("%s: a check-in waited %s, and %s on an idle queue", what, slowest, control)
 			}
 			return
 		default:
 		}
-		start := time.Now()
-		e.checkin(fmt.Sprintf("m%d", n%4), "s")
-		slowest = max(slowest, time.Since(start))
-		e.clock.Advance(time.Millisecond)
+		for q, wait := range map[*env]*time.Duration{e: &slowest, idle: &control} {
+			start := time.Now()
+			q.checkin(fmt.Sprintf("m%d", n%4), "s")
+			*wait = max(*wait, time.Since(start))
+			q.clock.Advance(time.Millisecond)
+		}
 	}
 }
 

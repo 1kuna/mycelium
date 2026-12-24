@@ -36,17 +36,24 @@ func (q queueView) find(id string) (*store.Job, error) {
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
 	var matched string
-	var row []byte
+	var found *store.Job
 	var ambiguous bool
+	var invalid error // the row was read, and isn't a job
 	err := q.read(func(tx *store.Tx) error {
-		return tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
+		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
 			if matched == "" {
-				matched, row = jid, data
+				matched = jid
 			} else {
 				ambiguous = matched != id
 			}
 			return nil
-		})
+		}); err != nil || matched == "" || ambiguous {
+			return err
+		}
+		if found, invalid = tx.Job(matched); errors.Is(invalid, store.ErrCorrupt) {
+			return invalid
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, apiErr(503, "status_unavailable", "the queue could not read the job, retry with the same ID")
@@ -59,10 +66,10 @@ func (q queueView) find(id string) (*store.Job, error) {
 	}
 	j := q.jobs[matched]
 	if j == nil {
-		j = new(store.Job)
-		if err := json.Unmarshal(row, j); err != nil {
-			return nil, err
+		if invalid != nil {
+			return nil, invalid
 		}
+		j = found
 	}
 	if j.ID != matched {
 		return nil, errors.New("stored job ID does not match its row")
@@ -91,7 +98,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		q.mu.Unlock()
 		return contract.Job{}, err
 	}
-	out := q.project(j)
+	out, est := q.project(j), q.estimatesAt(q.clock.Now())
 	ports := q.portAdvice
 	fam := q.livePieces(j)
 	lastGranted := max(j.Attempt, j.LastGranted)
@@ -113,6 +120,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 		variants, ext = q.variants[j.ID], q.extensionFor(j.Spec)
 	}
 	q.mu.Unlock()
+	markRefused(&out, est)
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
 	}
@@ -152,7 +160,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			if est != nil {
 				fillEstimates(&snap, est)
 			}
-			ports = plan.ComparePorts(snap, plan.New().Plan(snap))
+			ports = plan.ComparePorts(snap, q.cfg.Planner, q.cfg.Planner.Plan(snap))
 		}
 	}
 	if ports != nil && !out.State.Terminal() {
@@ -162,7 +170,7 @@ func (q queueView) readJob(j *store.Job, err error) (contract.Job, error) {
 			out.Portability.Comparisons = lines
 		}
 	}
-	out, err = q.history(out, j.Checkpoint, lastGranted)
+	out, err = q.history(out, j.NewestSave(), lastGranted)
 	if err != nil {
 		return contract.Job{}, err
 	}
@@ -331,7 +339,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if a.Ref.Attempt == j.Attempt {
 			cur = a
 		} else {
-			out.Copies = append(out.Copies, attemptCopy(j.Checkpoint, a))
+			out.Copies = append(out.Copies, attemptCopy(j.NewestSave(), a))
 		}
 	}
 	if pipelineTask(j) && j.Attempt > 0 {
@@ -343,7 +351,7 @@ func (q *Queue) project(j *store.Job) contract.Job {
 		if pipelineResident(j) {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
-		current(&out, j.Checkpoint, cur)
+		current(&out, j.NewestSave(), cur)
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
@@ -351,7 +359,8 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.ApplicationProgress = applicationProgress(cur, q.clock.Now())
 		}
 		if j.State == contract.StateRunning {
-			out.QuietSeconds = q.quiet(cur).Seconds()
+			r := q.reading(cur)
+			out.QuietSeconds, out.WaitedSeconds = r.Quiet.Seconds(), r.Waited.Seconds()
 		}
 	}
 	return out
@@ -598,6 +607,11 @@ func (q *Queue) idleRelease(ctx context.Context, engines []contract.IdleEngine, 
 	if est != nil {
 		fillEstimates(&s, est)
 	}
+	if p, ok := q.cfg.Planner.(contract.IdleReleaser); ok {
+		// It answers from this snapshot in a few passes. A busy fleet reports
+		// more often than that, so waiting for a quiet moment would answer nobody.
+		return p.IdleRelease(s, engines, func() bool { return ctx.Err() == nil && (current == nil || current()) })
+	}
 	return plan.IdleRelease(s, engines, func() bool {
 		return ctx.Err() == nil && q.placementVersion.Load() == version && (current == nil || current())
 	})
@@ -643,6 +657,7 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, e := range q.exts {
 		v.Extensions = append(v.Extensions, e)
 	}
+	v.Alerts = q.moveAlerts()
 	return v, live
 }
 
@@ -685,17 +700,20 @@ func (q queueView) view(now time.Time, seq uint64) (contract.View, error) {
 		}
 		return nil
 	})
+	for i := range v.Jobs {
+		markRefused(&v.Jobs[i], v.Estimator)
+	}
 	return v, err
 }
 
-// Standalone views share raw history so each caller gets its own decoded
-// values. Writers mark IDs under evmu and never wait for a scan.
+// Standalone views share finished jobs, which nobody may change. Writers
+// mark IDs under evmu and never wait for a scan.
 type retainedJobs struct {
 	dirty map[string]bool // under evmu, nil forces a fresh snapshot
 
 	mu     sync.Mutex
 	cutoff int64
-	rows   map[string][]byte
+	rows   map[string]*store.Job
 }
 
 func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
@@ -720,11 +738,16 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 	if cache.rows == nil || len(dirty) != 0 {
 		err := q.read(func(tx *store.Tx) error {
 			save := func(id string, data []byte) error {
-				cache.rows[id] = data
-				return nil
+				j := new(store.Job)
+				err := json.Unmarshal(data, j)
+				// Views read names, projects, classes and checkpoints, never a
+				// finished job's input files, which are most of its bytes.
+				j.Spec.Files = nil
+				cache.rows[id] = j
+				return err
 			}
 			if cache.rows == nil {
-				cache.rows = make(map[string][]byte)
+				cache.rows = make(map[string]*store.Job)
 				return tx.Scan(store.Jobs, where, []any{cutoff}, save)
 			}
 			for id := range dirty {
@@ -740,26 +763,14 @@ func (q queueView) retainedJobs(cutoff int64, visit func(*store.Job) error) erro
 			return err
 		}
 	}
-	var retainedBytes int
-	for id, data := range cache.rows {
-		var j store.Job
-		if err := json.Unmarshal(data, &j); err != nil {
-			cache.rows = nil
-			return err
-		}
+	for id, j := range cache.rows {
 		if j.FinishedAt == nil || j.FinishedAt.UnixNano() < cutoff {
 			delete(cache.rows, id)
 			continue
 		}
-		retainedBytes += len(data)
-		if err := visit(&j); err != nil {
+		if err := visit(j); err != nil {
 			return err
 		}
-	}
-	// Large manifests can dwarf the rest of a queue. Don't pin an
-	// arbitrarily large history in memory between reads.
-	if retainedBytes > 128<<20 {
-		cache.rows = nil
 	}
 	return nil
 }
@@ -776,6 +787,9 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		Pause: j.Pause, PauseRevision: j.PauseRevision, Reason: j.Reason,
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
+	if j.Trial == nil { // nobody uses what a trial makes
+		out.RebuiltBy = j.MadeRebuilt()
+	}
 	out.PipelineTasks = j.PipelineTasks
 	if j.Pipeline != nil {
 		member := j.Pipeline.PipelineJob
@@ -785,7 +799,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	if j.State.Terminal() {
 		out.FilesExpired = q.expired(j)
 	}
-	if c := j.Checkpoint; c != nil {
+	if c := j.NewestSave(); c != nil {
 		out.ResumeFiles = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
 		out.Progress = c.Generation
 	}
@@ -804,7 +818,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 	}
 	if j.Diagnostic == "give_up_at_reached" || len(j.PieceHolds) > 0 ||
 		j.State == contract.StateFailed && (pipelineTask(j) || len(j.PipelineTasks) != 0) ||
-		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired {
+		j.Diagnostic == "upstream_failed" || j.Diagnostic == "upstream_cancelled" || j.Diagnostic == contract.CodeResultExpired || j.Diagnostic == contract.CodeResultRebuilt {
 		out.Next = out.FailureAction()
 	}
 	return out

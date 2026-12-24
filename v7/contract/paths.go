@@ -24,6 +24,7 @@ const (
 	RouteStatus       = "GET /api/status"            // CompactStatus; ?sections=..&jobs=..&detail=full
 	RouteHealth       = "GET /api/health"
 	RouteStatusPage   = "GET /{$}"               // web status page (MY-01 keep)
+	RouteWatch        = "GET /api/watch"         // what the page draws, from the newest plan
 	RouteFeedback     = "POST /api/feedback"     // private storage-host inbox
 	RouteIdleRelease  = "POST /api/idle-release" // advisory, no queue mutation
 	RouteResolve      = "POST /api/resolve"      // read-only: which targets could run this
@@ -32,12 +33,14 @@ const (
 	RouteExtensionGet = "GET /api/extensions/{digest}"
 	RouteExtensions   = "GET /api/extensions" // -> []Extension, files left out
 	RouteReceiver     = "PUT /api/notify/receivers/{project}/{name}"
-	RouteUploads      = "/api/files/uploads/"          // tus 1.0: POST create, HEAD offset, PATCH append
-	RouteBlob         = "GET /api/files/blobs/{hash}"  // also HEAD; ETag "\"sha256\"", Content-Length exact
-	RouteInputClaim   = "POST /api/files/input-claims" // {project,class,file} -> {id,...}; any claim is good
-	RoutePreflight    = "POST /api/files/preflight"    // FileManifest -> {ok}; 507 file_store_capacity
+	RouteUploads      = "/api/files/uploads/"                // tus 1.0: POST create, HEAD offset, PATCH append
+	RouteBlob         = "GET /api/files/blobs/{hash}"        // also HEAD; ETag "\"sha256\"", Content-Length exact
+	RouteBlobChunks   = "GET /api/files/blobs/{hash}/chunks" // its content-defined chunks after ?from=OFFSET, a stretch at a time: 32-byte SHA-256, 4-byte big-endian length
+	RouteInputClaim   = "POST /api/files/input-claims"       // {project,class,file} -> {id,...}; any claim is good
+	RoutePreflight    = "POST /api/files/preflight"          // FileManifest -> {ok}; 507 file_store_capacity
 	RouteResumeFile   = "GET /api/files/checkpoint/resume/{hash}"
 	RouteHoldings     = "POST /api/files/holdings"       // Holdings -> HoldingsReply; GET -> HoldingsSummary
+	RouteLeaving      = "POST /api/files/leaving"        // Leaving -> LeavingReply
 	RouteHolders      = "GET /api/files/holders/{hash}"  // -> FileHolders: machines serving the file to peers
 	RouteSuspects     = "POST /api/files/holders/{hash}" // FileSuspects: holders whose bytes failed the digest
 
@@ -134,9 +137,12 @@ const (
 	CheckpointMarker        = "generation.json"     // written last, atomically
 	CheckpointGenerationDir = "generation-"         // + N, strictly rising
 	CheckpointPortableFile  = "myce-torch.pt"       // the Python helper's PyTorch save
+	CheckpointProgramFile   = "program.zst"         // a whole frozen program (package follow)
 	CheckpointAccepted      = ".myce-accepted.json" // worker writes after the queue accepts
 	CheckpointSending       = ".myce-sending.json"  // worker writes the marker it is sending
 	CheckpointAwaiting      = ".myce-awaiting.json" // helper's request for acknowledgement
+	CheckpointRefused       = ".myce-refused"       // helper: this run can't be saved, and why
+	CheckpointWanted        = ".myce-wanted"        // worker: the stop that follows asks for a save, where a signal alone could mean either
 	CheckpointWriterLock    = ".myce-writer.lock"
 )
 
@@ -153,6 +159,16 @@ var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPD
 // marker. It holds a state dictionary, not replay a target's code needs, so
 // it resumes on any target (spec §3.5).
 func PortableCheckpoint(generation int64, files FileManifest) bool {
-	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+CheckpointPortableFile]
+	return onlyFile(generation, files, CheckpointPortableFile)
+}
+
+// ProgramCheckpoint reports a whole program frozen in the Linux guest. It resumes in the
+// same guest under any system, on processors of the same kind.
+func ProgramCheckpoint(generation int64, files FileManifest) bool {
+	return onlyFile(generation, files, CheckpointProgramFile)
+}
+
+func onlyFile(generation int64, files FileManifest, name string) bool {
+	_, ok := files[CheckpointGenerationDir+strconv.FormatInt(generation, 10)+"/"+name]
 	return ok && len(files) == 1
 }

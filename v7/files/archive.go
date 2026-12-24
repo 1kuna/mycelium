@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"mycelium/v7/localfs"
 )
@@ -31,6 +32,10 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 	}
 	defer root.Close()
 	var written int64
+	// Files packed without a time share one, just before now. A command then
+	// never sees a file as newer than itself, or one source file as newer
+	// than another, and earlier build output still counts as older.
+	unpacked := time.Now().Add(-2 * time.Second).Truncate(time.Second)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -73,6 +78,13 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 				err = cerr
 			}
 			if err != nil {
+				return err
+			}
+			modified := unpacked
+			if h.ModTime.Unix() > 0 {
+				modified = h.ModTime
+			}
+			if err := root.Chtimes(filepath.FromSlash(name), modified, modified); err != nil {
 				return err
 			}
 		case tar.TypeSymlink:
@@ -148,7 +160,7 @@ func archiveDiskBytes(ctx context.Context, archive, volume string, gz bool, limi
 // placeCopy gives dst its own copy of the cached file src: a copy-on-write
 // clone where the filesystem offers one, else a byte copy. The job may
 // change its copy; the cache stays as verified.
-func placeCopy(src, dst string) error {
+func placeCopy(src, dst string, mode os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -156,14 +168,14 @@ func placeCopy(src, dst string) error {
 		return err
 	}
 	if cloneFile(src, dst) == nil {
-		return os.Chmod(dst, 0o644)
+		return os.Chmod(dst, mode)
 	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 	if err != nil {
 		return err
 	}

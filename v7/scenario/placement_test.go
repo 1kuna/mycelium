@@ -271,7 +271,9 @@ func TestPlacement(t *testing.T) {
 		holder := f.join(cpuBox, "holder")
 		holder.cached = []string{contract.SharedInputKey(corpus)}
 		f.step()
-		first, second := f.submit(spec()), f.submit(spec())
+		first := f.submit(spec())
+		f.clock.Advance(time.Millisecond) // jobs from one instant have no first
+		second := f.submit(spec())
 		f.until("the first starts", func() bool { return holder.runs(first.ID) || far.runs(first.ID) })
 		if !holder.runs(first.ID) {
 			t.Fatal("the first job fetched 600 GiB while the holder was free")
@@ -295,13 +297,19 @@ func TestPlacement(t *testing.T) {
 // Never stuck (spec §2.4 items 8-10, §7.2).
 func TestNeverStuck(t *testing.T) {
 	t.Parallel()
-	t.Run("a route that failed reruns on the only machine with no timer", func(t *testing.T) {
+	t.Run("a route that failed reruns on the only machine after its retry delay", func(t *testing.T) {
 		f := newFleet(t, cpuBox)
 		m := f.machine("cpu-a")
 		m.refuse = &contract.Cause{Operation: "staging", Class: "host", Code: "staging_failed"}
 		j := f.submit(command("retry-here"))
 		f.until("refused once", func() bool { return m.starts >= 1 })
 		m.refuse = nil
+		f.step()
+		f.step()
+		if m.starts != 1 {
+			t.Fatalf("the failed start was repeated at once: %d starts", m.starts)
+		}
+		f.clock.Advance(contract.EnvironmentRetryDelay)
 		f.until("it reruns on the same machine", m.runsAny(j.ID))
 		if got := f.job(j.ID); got.InfrastructureRetries != 0 || got.State != contract.StateRunning {
 			t.Fatalf("after a refused launch: %+v", got)
@@ -355,9 +363,6 @@ func TestNeverStuck(t *testing.T) {
 		f.step()
 		if h := f.job(j.ID).Hold; h == nil || h.Kind != contract.ReasonCantRunAnywhere || h.Scope != "" {
 			t.Fatalf("hold %+v", h)
-		}
-		if _, err := f.c.Submit(f.ctx, s, ""); err == nil || !strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) {
-			t.Fatalf("submit on non-empty fleet: %v, want %s", err, contract.CodeNoQualifiedTarget)
 		}
 	})
 }
@@ -447,6 +452,46 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("replacement grant used attempt %d", got)
 		}
 	})
+	for _, planner := range []string{"", "pour"} {
+		t.Run("a GPU job waits for a GPU server and others don't "+planner, func(t *testing.T) {
+			unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
+				devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}
+			f := newFleet(t, unified)
+			f.planner = planner
+			f.restart()
+			m := f.machine("unified-a")
+			m.noGPUServer = true
+			m.checkin()
+			card, plain := f.submit(gpu("card", 20)), f.submit(sized(command("plain"), 1))
+			f.until("the plain command starts", m.runsAny(plain.ID))
+			for range 8 {
+				f.step()
+			}
+			if j := f.job(card.ID); j.Attempt != 0 || j.State != contract.StateQueued || j.Hold == nil || !strings.Contains(j.Hold.Detail, contract.NoGPUServerDetail) {
+				t.Fatalf("GPU job: attempt %d, state %s, hold %+v", j.Attempt, j.State, j.Hold)
+			}
+			m.noGPUServer = false
+			f.until("the GPU job starts", m.runsAny(card.ID))
+
+			// After losing two servers it doesn't wait for a third.
+			for losses := range 2 {
+				a := m.attempt(card.ID)
+				err := m.c.Complete(f.ctx, contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, Released: true, StartedAt: a.began,
+					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: contract.CauseGPUServerLost}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.mu.Lock()
+				a.phase = contract.PhaseExited
+				m.mu.Unlock()
+				m.noGPUServer = losses == 1
+				f.until("the GPU job starts again", m.runsAny(card.ID))
+			}
+			if got := f.job(card.ID).Attempt; got != 3 {
+				t.Fatalf("attempt %d", got)
+			}
+		})
+	}
 	t.Run("unified RAM pressure cannot cycle a fitting load", func(t *testing.T) {
 		unified := kind{name: "unified", os: "linux", arch: "arm64", cpus: 16, ramGB: 121, unified: true,
 			devices: []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 121 * gib, Unified: true}}}

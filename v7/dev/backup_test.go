@@ -37,65 +37,43 @@ func TestTerminalBackupRestoreDuringCheckins(t *testing.T) {
 	const jobID = "1234567890123456"
 	const generation = "backup-fixture"
 	at := time.Now().UTC().Truncate(time.Second)
-	base, recovery := t.TempDir(), t.TempDir()
-	member, recoveredMember := filepath.Join(base, "member"), filepath.Join(recovery, "member")
-	projection := filepath.Join(member, "projection")
-	require(os.MkdirAll(projection, 0700))
-	require(os.Mkdir(recoveredMember, 0700))
-	cluster := [16]byte{42}
-	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
-	seed, err := paged.Open(projection, cluster, limits)
-	require(err)
-	require(seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(b *paged.Batch) error { return nil }))
-	origin := seed.Current()
-	require(seed.RetireWriter(ctx, origin))
-	require(seed.Close())
-	writer, err := store.OpenPagedStandalone(ctx, projection, limits, origin, paged.Format)
-	require(err)
 	attempt := store.PagedAttempt{Attempt: store.Attempt{
 		Ref: contract.AttemptRef{Job: jobID, Attempt: 1}, Machine: "former-worker", Session: "finished",
 		GrantedAt: at, StartedAt: &at, EndedAt: &at, Released: true,
 	}}
 	fill := make([]byte, paged.PageSize)
-	require(writer.Write(ctx, at.UnixNano(), func(tx *store.PagedTx) error {
-		job := &store.PagedJob{Job: store.Job{ID: jobID, State: contract.StateSucceeded, Queued: at,
-			FinishedAt: &at, Attempt: 1, Starts: 1, Revision: 2, Spec: contract.Spec{Project: "backup-test"}}}
-		if err := tx.PutJob(job); err != nil {
-			return err
-		}
-		if err := tx.PutAttempt(&attempt); err != nil {
-			return err
-		}
-		if err := tx.Ledger(job, contract.LedgerEntry{At: at, Attempt: 1, Kind: "completed", State: string(job.State)}, 0); err != nil {
-			return err
-		}
-		for i := range 384 {
-			fill[0], fill[1] = byte(i), byte(i>>8)
-			if err := tx.Batch().Put(paged.Key{Space: paged.Fact, Owner: uint64(i + 1)}, 0, int64(len(fill)), bytes.NewReader(fill)); err != nil {
+	base, recovery := returnedMember(t, generation, func(writer *store.PagedStandalone) {
+		require(writer.Write(ctx, at.UnixNano(), func(tx *store.PagedTx) error {
+			job := &store.PagedJob{Job: store.Job{ID: jobID, State: contract.StateSucceeded, Queued: at,
+				FinishedAt: &at, Attempt: 1, Starts: 1, Revision: 2, Spec: contract.Spec{Project: "backup-test"}}}
+			if err := tx.PutJob(job); err != nil {
 				return err
 			}
-		}
-		return nil
-	}))
-	require(writer.Write(ctx, at.UnixNano(), func(tx *store.PagedTx) error {
-		for i := range 256 {
-			if err := tx.Batch().Delete(paged.Key{Space: paged.Fact, Owner: uint64(i + 1)}); err != nil {
+			if err := tx.PutAttempt(&attempt); err != nil {
 				return err
 			}
-		}
-		return nil
-	}))
-	require(writer.Close())
-	pub, sign, err := ed25519.GenerateKey(rand.Reader)
-	require(err)
-	clusterName := hex.EncodeToString(cluster[:])
-	g := contract.TerminalGeneration{Cluster: clusterName, Generation: generation, Term: origin.Term, Index: origin.Index, Sequence: origin.Sequence, Root: origin.Digest}
-	cfg := memberConfig{StoreMember: 1, SealKey: pub, Seed: origin, Limits: limits, Identity: store.ReplicaID{Cluster: clusterName, Member: 1, Generation: generation}}
-	record := returnRecord{Root: origin, Seal: contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(sign, g.SigningBytes())}}
-	for _, dir := range []string{member, recoveredMember} {
-		require(saveDecision(filepath.Join(dir, "member.json"), cfg))
-		require(saveDecision(filepath.Join(dir, "retired.json"), record))
-	}
+			if err := tx.Ledger(job, contract.LedgerEntry{At: at, Attempt: 1, Kind: "completed", State: string(job.State)}, 0); err != nil {
+				return err
+			}
+			for i := range 384 {
+				fill[0], fill[1] = byte(i), byte(i>>8)
+				if err := tx.Batch().Put(paged.Key{Space: paged.Fact, Owner: uint64(i + 1)}, 0, int64(len(fill)), bytes.NewReader(fill)); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		require(writer.Write(ctx, at.UnixNano(), func(tx *store.PagedTx) error {
+			for i := range 256 {
+				if err := tx.Batch().Delete(paged.Key{Space: paged.Fact, Owner: uint64(i + 1)}); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+	})
+	member, recoveredMember := filepath.Join(base, "member"), filepath.Join(recovery, "member")
+	projection := filepath.Join(member, "projection")
 
 	config := func(dir string) QueueConfig {
 		return QueueConfig{DB: filepath.Join(dir, "queue.db"), Clock: contract.SystemClock{}, API: api.Options{Token: "test"}}
@@ -312,4 +290,45 @@ func (c pausedBackupClock) After(time.Duration) <-chan time.Time {
 		close(c.waiting)
 	}
 	return c.resume
+}
+
+// returnedMember makes the directories of one queue: base holds its
+// database, with what fill wrote, and recovery only its identity.
+func returnedMember(t *testing.T, generation string, fill func(*store.PagedStandalone)) (base, recovery string) {
+	t.Helper()
+	require := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	base, recovery = t.TempDir(), t.TempDir()
+	member, recoveredMember := filepath.Join(base, "member"), filepath.Join(recovery, "member")
+	projection := filepath.Join(member, "projection")
+	require(os.MkdirAll(projection, 0700))
+	require(os.Mkdir(recoveredMember, 0700))
+	cluster := [16]byte{42}
+	limits := paged.Limits{DiskBytes: 8 << 30, SnapshotBytes: 2 << 30, PinnedBytes: 2 << 30, Lifetime: time.Minute}
+	seed, err := paged.Open(projection, cluster, limits)
+	require(err)
+	require(seed.Update(t.Context(), seed.Current(), paged.Position{Index: 1, Term: 1}, func(b *paged.Batch) error { return nil }))
+	origin := seed.Current()
+	require(seed.RetireWriter(t.Context(), origin))
+	require(seed.Close())
+	writer, err := store.OpenPagedStandalone(t.Context(), projection, limits, origin, paged.Format)
+	require(err)
+	fill(writer)
+	require(writer.Close())
+	pub, sign, err := ed25519.GenerateKey(rand.Reader)
+	require(err)
+	clusterName := hex.EncodeToString(cluster[:])
+	g := contract.TerminalGeneration{Cluster: clusterName, Generation: generation, Term: origin.Term, Index: origin.Index, Sequence: origin.Sequence, Root: origin.Digest}
+	cfg := memberConfig{StoreMember: 1, SealKey: pub, Seed: origin, Limits: limits, Identity: store.ReplicaID{Cluster: clusterName, Member: 1, Generation: generation}}
+	record := returnRecord{Root: origin, Seal: contract.TerminalSeal{TerminalGeneration: g, Signature: ed25519.Sign(sign, g.SigningBytes())}}
+	require(os.WriteFile(filepath.Join(member, "return.key"), sign.Seed(), 0600))
+	for _, dir := range []string{member, recoveredMember} {
+		require(saveDecision(filepath.Join(dir, "member.json"), cfg))
+		require(saveDecision(filepath.Join(dir, "retired.json"), record))
+	}
+	return base, recovery
 }

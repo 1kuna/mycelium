@@ -145,7 +145,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	id := make([]byte, 16)
 	rand.Read(id)
 	mark := hex.EncodeToString(id)
-	job, err := newJob(jobPrefix+mark, s.MemoryLimit, s.Cores)
+	job, err := newJob(jobPrefix+mark, s.MemoryLimit, max(s.Cores, float64(s.Threads)))
 	if err != nil {
 		return nil, fmt.Errorf("create Windows Job Object: %w", err)
 	}
@@ -215,7 +215,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return abort(fmt.Errorf("resume Windows launcher: %w", err))
 	}
 	output, err := sendWindowsLaunch(ctx, proc.Process, listener, windowsLaunch{
-		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer,
+		Argv: append([]string{exe}, s.Command[1:]...), Env: vars, Dir: dir, Status: writer, startDeadline: s.StartDeadline,
 	}, func() error {
 		return s.ReleaseSupervisor(p.custody, nil)
 	})
@@ -380,8 +380,9 @@ func (p *windowsProcess) Kill() error {
 	return terminateJob(p.job)
 }
 
-func (p *windowsProcess) Freeze() error   { return windows.ERROR_NOT_SUPPORTED }
-func (p *windowsProcess) Thaw(bool) error { return nil } // every job already runs below normal priority
+func (p *windowsProcess) Freeze() error                  { return windows.ERROR_NOT_SUPPORTED }
+func (p *windowsProcess) Thaw(bool) error                { return nil } // every job already runs below normal priority
+func (p *windowsProcess) Background(bool, float64) error { return nil }
 
 func (p *windowsProcess) Reading() (contract.AttemptReading, error) {
 	p.mu.Lock()
@@ -492,3 +493,6 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 	}
 	return out
 }
+
+// FastCores is 0: every job already runs below the owner's programs.
+func FastCores() float64 { return 0 }

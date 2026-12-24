@@ -18,7 +18,6 @@ import (
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -161,7 +160,7 @@ func (e *executor) preparePlan(v *paged.View, a *adminCommand, f command.Facts) 
 		p.hints = hints
 		p.mergeResidents(residents)
 		h.remember(q.plan)
-		if e.returned && (len(q.plan.Prewarm) != 0 || len(q.plan.Prefetch) != 0) {
+		if e.returned && (len(q.plan.Builds) != 0 || len(q.plan.Prefetch) != 0) {
 			p.parityGeneration, err = readParityGeneration(v)
 			if err != nil {
 				return err
@@ -543,7 +542,13 @@ func (cache planManifests) load(v *paged.View, j *pagedJob) (contract.FileManife
 func planFiles(v *paged.View, owner, piece uint64, visit func(store.ManifestFile)) error {
 	it := fileCursor{key: paged.Key{Space: paged.Manifest, Owner: owner, Seq: piece}}
 	for {
-		if err := v.ReadStep(it.advance); err != nil {
+		from := it.key
+		err := v.ReadStep(it.advance)
+		if errors.Is(err, paged.ErrBase) { // a name too long for one step
+			it.key = from
+			err = it.advance(v)
+		}
+		if err != nil {
 			return err
 		}
 		if !it.valid {
@@ -632,25 +637,38 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 	c.After.Ordinal++
 	if n < len(p.workers) {
 		id := p.workers[n]
-		plan := contract.Plan{Prewarm: map[string]*contract.EnvironmentRecipe{id: p.plan.Prewarm[id]}, Tools: p.plan.Tools}
-		demand, ok := p.plan.PrewarmDemand[id]
-		if ok {
-			plan.PrewarmDemand = map[string]contract.PrewarmDemand{id: demand}
+		plan := contract.Plan{Tools: p.plan.Tools}
+		plan.Prewarm = map[string]json.RawMessage{id: nil}
+		leads := map[string]bool{}
+		if builds := p.plan.Builds[id]; len(builds) > 0 {
+			plan.Builds = map[string][]*contract.Build{id: builds}
+			for _, b := range builds {
+				leads[b.Lead] = true
+			}
 		}
-		// The lead marks where openings stop constraining this worker's build.
+		// Each lead marks where openings stop constraining its build.
 		for _, head := range p.plan.Ranked {
-			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && ok && head == demand.Lead {
+			if p.plan.Openings[head] != nil || len(p.plan.Openings) > 0 && leads[head] {
 				plan.Ranked = append(plan.Ranked, head)
 			}
 		}
 		if job := p.plan.Prefetch[id]; job != "" {
 			plan.Prefetch = map[string]string{id: job}
 		}
+		if key, ok := p.plan.Yields[id]; ok {
+			plan.Yields = map[string]string{id: key}
+		}
 		if need, ok := p.plan.DiskNeed[id]; ok {
 			plan.DiskNeed = map[string]uint64{id: need}
 		}
+		if need, ok := p.plan.VolumeNeed[id]; ok {
+			plan.VolumeNeed = map[string]map[string]uint64{id: need}
+		}
+		if need, ok := p.plan.ProductionNeed[id]; ok {
+			plan.ProductionNeed = map[string]map[string]uint64{id: need}
+		}
 		worker := planHistory{Term: f.Term, Plan: plan, PolicyRevision: p.historyState.PolicyRevision}
-		if plan.Prewarm[id] != nil || plan.Prefetch[id] != "" {
+		if plan.Builds[id] != nil || plan.Prefetch[id] != "" {
 			worker.ParityGeneration = p.parityGeneration
 		}
 		return false, putJSON(t.Batch(), workerKey(workerPlan, id), worker)
@@ -693,7 +711,7 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 			d.Files = nil
 			row.Dependency = &d
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil {
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && !row.Checkpoint.Whole() {
 			cp := *row.Checkpoint
 			cp.Files = nil
 			row.Checkpoint = &cp
@@ -748,12 +766,16 @@ func (p *planExecution) apply(t *store.PagedTx, c *paged.Cursor, f command.Facts
 		step := jobStep{tx: t, v: t.Batch().View(), now: w.now, f: f}
 		return false, step.see(w.see[n])
 	}
+	n -= len(w.see)
+	if n < len(w.drop) {
+		return false, dropFile(t, w.drop[n], f.Clock)
+	}
 	c.After = paged.Key{}
 	return true, nil
 }
 
-func newPlanQueue(f command.Facts) *Queue {
-	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: plan.New(), Learn: learn.Build, FileRetention: DefaultFileRetention})
+func newPlanQueue(f command.Facts, places contract.Planner) *Queue {
+	q := queueImage(Config{Clock: contract.NewFakeClock(time.Unix(0, f.Clock).UTC()), Variants: environment.Variants, Planner: places, Learn: learn.Build, FileRetention: DefaultFileRetention})
 	q.openedAt = time.Unix(0, f.OpenedAt).UTC()
 	return q
 }
@@ -762,12 +784,13 @@ func loadPlanHistory(q *Queue, h planHistory) {
 	q.plan, q.planPolicyRevision = h.Plan, h.PolicyRevision
 	q.capacitySpells = map[projectSlot]time.Time{}
 	for _, spell := range h.Spells {
-		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project}] = spell.Since
+		q.capacitySpells[projectSlot{capacitySlot{spell.Machine, spell.Slot}, spell.Project, spell.Cause}] = spell.Since
 	}
 }
 
 func (e *executor) controlPlanImage(state *plannerState, f command.Facts) (*Queue, *planExecution, planHistory) {
-	q := newPlanQueue(f)
+	q := newPlanQueue(f, e.places)
+	q.cfg.Watch = e.watch
 	q.legacyPlacement = !e.returned
 	p, h := state.image(q), state.history
 	loadPlanHistory(q, h)
@@ -788,7 +811,7 @@ func (e *executor) plannerAt(v *paged.View, term uint64, placement bool) (*plann
 		return nil, err
 	}
 	state.observationCount = int(q.learned.Folded) + len(q.obs)
-	state.estimate = observations.estimate(&q)
+	state.estimate, state.runs = observations.estimate(&q), q.obs
 	return state, nil
 }
 

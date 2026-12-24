@@ -115,19 +115,13 @@ func TestGPUPlacement(t *testing.T) {
 		}
 		oversized := big
 		oversized.Needs.MemoryGB = 34
-		if _, err := f.c.Submit(f.ctx, keyed(oversized, "oversized-unified"), ""); err == nil ||
-			!strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) ||
-			!strings.Contains(err.Error(), "one cuda card uses unified RAM") || !strings.Contains(err.Error(), "36.0 GiB") {
-			t.Fatalf("oversized unified submit: %v", err)
-		}
+		waits(f, f.submit(keyed(oversized, "oversized-unified")), "36.0 GiB")
 	})
-	t.Run("non-shardable model fails at submit with actionable fix", func(t *testing.T) {
+	t.Run("a model larger than every card waits with the fix and starts on a larger card", func(t *testing.T) {
 		f := newFleet(t, twoGPU)
-		if _, err := f.c.Submit(f.ctx, job("not-shardable", 30), ""); err == nil ||
-			!strings.Contains(err.Error(), contract.CodeNoQualifiedTarget) ||
-			!strings.Contains(err.Error(), "30.0 GiB") || !strings.Contains(err.Error(), "shardable: true") {
-			t.Fatalf("non-shardable submit: %v", err)
-		}
+		j := f.submit(job("not-shardable", 30))
+		waits(f, j, "30.0 GiB", "shardable: true")
+		f.until("it starts on the larger card", f.join(largeGPU, "late-large").runsAny(j.ID))
 	})
 	t.Run("a device shortfall that releases cannot clear leaves no fence", func(t *testing.T) {
 		f := newFleet(t, smallGPU)
@@ -197,6 +191,32 @@ func TestUnifiedGPUQueue(t *testing.T) {
 			t.Fatalf("memory hold: %+v", h)
 		}
 	})
+	t.Run("sharing beside a service waits for RAM that is free at once", func(t *testing.T) {
+		f := newFleet(t, unified)
+		f.planner = "pour"
+		f.restart()
+		m := f.machine("unified-a")
+		m.reserve = 4 * gib
+		f.step()
+		a := f.submit(class(sized(gpu("service", 23), 24), "interactive"))
+		f.until("the service runs", m.runsAny(a.ID))
+		m.attempt(a.ID).foot = 47 * gib
+		m.othersCache = 61 * gib
+		f.step()
+		b := f.submit(sized(gpu("second", 28), 20))
+		f.step()
+		h := f.job(b.ID).Hold
+		if h == nil || h.Kind != contract.ReasonWaitingForRoom || h.By != nil {
+			t.Fatalf("hold: %+v", h)
+		}
+		for _, text := range []string{"48.0 GiB of RAM free at once", "9.0 GiB is free", "61.0 GiB more is file cache", a.ID} {
+			if !strings.Contains(h.Detail, text) {
+				t.Errorf("%q does not say %q", h.Detail, text)
+			}
+		}
+		m.othersCache = 0
+		f.until("it shares the card once the cache is gone", m.runsAny(b.ID))
+	})
 	t.Run("idle accelerator advice precedes CPU advice", func(t *testing.T) {
 		f := newFleet(t, unified, xpuHost, macGPU)
 		m := f.machine("unified-a")
@@ -215,4 +235,19 @@ func TestUnifiedGPUQueue(t *testing.T) {
 			t.Fatalf("wait: %+v, variant advice: %v", got.Hold, got.VariantAdvice)
 		}
 	})
+}
+
+// waits checks that no machine here can run the job and that it says why.
+func waits(f *fleet, j contract.Job, why ...string) {
+	f.t.Helper()
+	f.step()
+	h := f.job(j.ID).Hold
+	if h == nil || h.Kind != contract.ReasonCantRunAnywhere {
+		f.t.Fatalf("hold %+v, want %s", h, contract.ReasonCantRunAnywhere)
+	}
+	for _, text := range why {
+		if !strings.Contains(h.Detail, text) {
+			f.t.Fatalf("hold %+v does not say %q", h, text)
+		}
+	}
 }

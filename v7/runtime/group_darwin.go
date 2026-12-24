@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -28,6 +30,7 @@ type darwinUIDGroup struct {
 	uid       uint32
 	empty     bool
 	used      usageLedger
+	split     split
 }
 
 func newDarwinUIDGroup(leader int, p *plan) *darwinUIDGroup {
@@ -154,12 +157,12 @@ func signalProcess(pid int, birth string, sig syscall.Signal) error {
 	return err
 }
 
-func (g *darwinUIDGroup) changeMembers(action string) error {
+func (g *darwinUIDGroup) changeMembers(action string, keep ...string) error {
 	u, err := darwinJobAccount(g.uid)
 	if err != nil || g.user != u.Username {
 		return errors.New("plain job process control no longer matches its UID")
 	}
-	return darwinSudo("#"+u.Uid, g.exe, childArg, "darwin-job-processes", action, u.Uid).Run()
+	return darwinSudo("#"+u.Uid, append([]string{g.exe, childArg, "darwin-job-processes", action, u.Uid}, keep...)...).Run()
 }
 
 func (g *darwinUIDGroup) freeze() error {
@@ -186,8 +189,27 @@ func (g *darwinUIDGroup) thaw(background bool) error {
 	if background {
 		action = "thaw-background"
 	}
+	g.split = split{}
 	return g.own(func(string, darwinJobLease) error {
 		return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
+	})
+}
+
+func (g *darwinUIDGroup) background(on bool, keep float64) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.empty {
+		return nil
+	}
+	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
+		action, pids := "foreground", []string(nil)
+		if on {
+			action = "background"
+		}
+		for pid := range stay {
+			pids = append(pids, strconv.Itoa(pid))
+		}
+		return g.own(func(string, darwinJobLease) error { return g.changeMembers(action, pids...) })
 	})
 }
 
@@ -289,6 +311,8 @@ type darwinUsage struct {
 	RAM  uint64
 	CPU  float64
 	Disk *contract.DiskUse `json:",omitempty"` // nil from an older installed helper
+
+	Runnable float64
 }
 
 func (g *darwinUIDGroup) usage() (usage, error) {
@@ -319,12 +343,14 @@ func (g *darwinUIDGroup) usageOwned() (usage, error) {
 	}
 	now := make(map[int]usage, len(readings))
 	for _, r := range readings {
-		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk}
+		now[r.PID] = usage{ram: r.RAM, cpu: r.CPU, disk: r.Disk, runnable: r.Runnable}
 	}
 	return g.used.total(now), nil
 }
 
-func darwinJobProcesses(action, rawUID string) error {
+// darwinJobProcesses reads or changes the processes of a job account. keep
+// lists those that stay out of the background.
+func darwinJobProcesses(action, rawUID string, keep []string) error {
 	uid, err := parseDarwinJobUID(rawUID)
 	if err != nil {
 		return err
@@ -369,7 +395,7 @@ func darwinJobProcesses(action, rawUID string) error {
 			if err != nil {
 				return err
 			}
-			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk})
+			usage = append(usage, darwinUsage{PID: pid, RAM: u.ram, CPU: u.cpu, Disk: u.disk, Runnable: u.runnable})
 		}
 		return json.NewEncoder(os.Stdout).Encode(usage)
 	}
@@ -384,8 +410,24 @@ func darwinJobProcesses(action, rawUID string) error {
 		sig = syscall.SIGKILL
 	case "freeze":
 		sig = syscall.SIGSTOP
-	case "thaw", "thaw-background":
-		sig = syscall.SIGCONT
+	case "thaw", "thaw-background", "background", "foreground":
+		stay := map[int]bool{}
+		for _, k := range keep {
+			pid, err := strconv.Atoi(k)
+			if err != nil {
+				return err
+			}
+			stay[pid] = true
+		}
+		return setTreeBackground(strings.HasSuffix(action, "background"), stay, func() ([]int, error) {
+			pids, _, err := darwinJobMembers(uid)
+			return slices.DeleteFunc(pids, func(pid int) bool { return pid == os.Getpid() }), err
+		}, func(pid int) error {
+			if strings.HasPrefix(action, "thaw") {
+				return syscall.Kill(pid, syscall.SIGCONT)
+			}
+			return nil
+		})
 	default:
 		return errors.New("invalid Darwin job process action")
 	}
@@ -408,9 +450,6 @@ func darwinJobProcesses(action, rawUID string) error {
 				return err
 			}
 			seen[pid], changed = true, true
-			if sig == syscall.SIGCONT {
-				_ = setBackground(pid, action == "thaw-background")
-			}
 			if err := syscall.Kill(pid, sig); err != nil && err != syscall.ESRCH {
 				return err
 			}

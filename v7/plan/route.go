@@ -252,18 +252,18 @@ func (r *route) sizeHost() {
 	if minimum > r.est.PeakHost && !r.j.v.LegacyPlan {
 		r.est.HostSource = contract.MemoryMinimum
 	}
-	r.host = clampBytes(max(minimum, r.est.PeakHost))
+	lane, _ := r.m.v.Inventory.Lane(v.Target)
+	r.host = clampBytes(contract.AddBytes(max(minimum, r.est.PeakHost), lane.GuestRAM))
 	r.cores = max(r.est.Cores, float64(v.MinCPUCores))
 	if r.cores <= 0 {
 		r.cores = float64(v.CPUCores)
 	}
 	r.scratch = clampBytes(r.j.v.DiskDemand(*v, r.m.v, true))
 	if r.m.volumes.space != nil {
-		r.writes = setupDemand(r.j.v, *v, r.m.v, nil, 0)
+		r.writes = r.m.volumes.atLeast(setupDemand(r.j.v, *v, r.m.v, nil, 0), r.j.v.DiskRetries[r.m.v.ID].Missing(r.m.v))
 		r.scratch = clampBytes(r.writes.state)
 	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
-	lane, _ := r.m.v.Inventory.Lane(v.Target)
 	r.guestRAM = lane.RAMPool
 }
 
@@ -284,17 +284,21 @@ func (p *pass) fitRoute(r *route) *route {
 	return r
 }
 
-// Retry a failed route after new worker evidence, not on another report of
-// the same session, software and execution environment. A failure with a
-// retry time also clears then.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) string {
+// A failure keeps its route closed until its retry time or new worker
+// evidence, not on another report of the same session, software and
+// execution environment.
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) contract.LaunchFailure {
 	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
-	failure := j.LaunchFailures[m.ID][key]
-	if failure.Session == m.Session && failure.Version == m.Version && failure.Fingerprint == m.Inventory.Fingerprint &&
-		(failure.Until == nil || now.Before(*failure.Until)) {
-		return failure.Detail
+	failures := []contract.LaunchFailure{j.LaunchFailures[m.ID][key]}
+	if j.Replica { // an earlier load of the same recipe may have failed here
+		failures = append(failures, m.LoadFailures[j.Work][key])
 	}
-	return ""
+	for _, failure := range failures {
+		if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
+			return failure
+		}
+	}
+	return contract.LaunchFailure{}
 }
 
 // admit applies the checks that change as this pass places work.
@@ -303,10 +307,35 @@ func (p *pass) admit(template route) *route {
 	if r.ruled == "" && !r.diskPossible() {
 		r.ruled, r.staticShortage, r.block, r.missing = "storage reservation too small", true, nil, nil
 	}
+	retry, refused := r.j.v.DiskRetries[m.v.ID]
+	why := ""
+	if refused && retry.Waiting(m.v) {
+		why = retry.Reason
+	}
+	why = cmp.Or(r.diskShort(), why)
+	refused = why != "" && r.ruled == "" && r.block == nil
+	if refused {
+		r.missing = nil
+	}
 	if !r.open() {
 		return r
 	}
 	r.cands = m.uncontestedFirst(r.j, r.cands)
+	if refused {
+		b := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, why)
+		b.Clears = "a fresh worker sample shows more disk room"
+		b.Next = "wait for the worker to free idle files, or free room on its volume"
+		r.block, r.diskBlocked = &b, true
+		return r
+	}
+	if r.j.v.Spare {
+		if waiter := p.leaveRoom(r); waiter != "" {
+			by := p.soon(m)
+			b := p.reason(contract.ReasonWaitingForRoom, m.v.ID, &by, "its room is kept for "+waiter)
+			r.block = &b
+			return r
+		}
+	}
 	if deficit := r.startDeficit(); deficit != "" {
 		r.diskBlocked = deficit == diskDeficit
 		by := p.soon(m)
@@ -314,6 +343,65 @@ func (p *pass) admit(template route) *route {
 		r.block = &b
 	}
 	return r
+}
+
+// leaveRoom keeps a spare replica from delaying a waiting job. The replica may
+// stay for good and nothing says which work ends first, so it must fit beside
+// current work and every waiting job that could run here, each on all the cards
+// it could use. Then whatever ends, those jobs have the room they would have had
+// alone. It names the first job without enough. A job that can't start here until
+// a person acts keeps no room.
+func (p *pass) leaveRoom(r *route) string {
+	m := r.m
+	if _, ok := m.fit(r, nil); !ok {
+		return ""
+	}
+	var waiting []*job
+	for _, j := range p.order {
+		if !j.v.Spare && j.started == nil && !p.jobNeedsPerson(j) {
+			waiting = append(waiting, j)
+		}
+	}
+	var spent []placement
+	defer func() { p.restore(spent...) }()
+	for _, j := range waiting {
+		for vi := range j.v.Variants {
+			w := p.template(j, vi, m)
+			if w.ruled != "" || w.block != nil && needsPerson(*w.block) {
+				continue
+			}
+			cards := slices.DeleteFunc(slices.Clone(w.cands), func(d *device) bool { return d.off != "" })
+			if j.v.Variants[vi].Cards > 0 && !w.hasCardSet(cards) {
+				continue
+			}
+			spent = append(spent, p.hold(w, cardIDs(cards), &holder{}, false))
+		}
+		if _, ok := m.fit(r, nil); !ok || !r.diskFits() {
+			return j.v.ID
+		}
+	}
+	r.cands = m.freeCards(r, nil)
+	return ""
+}
+
+func needsPerson(r contract.Reason) bool {
+	if r.Code == contract.ReasonMemoryHeadroom || r.Code == contract.ReasonDiskHeadroom {
+		return false // the worker's next reading can clear these
+	}
+	return r.Owner != contract.OwnerMycelium
+}
+
+// jobNeedsPerson reports a job no machine can start until a person acts on it
+// or on the work it waits for. A project limit of zero is such a wait.
+func (p *pass) jobNeedsPerson(j *job) bool {
+	if j.v.Reason != nil && needsPerson(*j.v.Reason) || p.slotLimit(j, 0, 0) != "" {
+		return true
+	}
+	if j.v.Ready {
+		return false
+	}
+	producer := p.jobs[j.v.Upstream]
+	return producer != nil && producer.v.Running == nil && p.jobNeedsPerson(producer)
 }
 
 // routeTemplate resolves worker-specific needs and eligibility.
@@ -326,6 +414,9 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
 	var pending string
 	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
+	if r.ruled == "" {
+		r.ruled = v.FormBlocker(m.v.Inventory, e)
+	}
 	if r.ruled == "" && v.Cards == 0 {
 		r.ruled = e.Comparisons.For(nil).Blocker(j.v.VerifiedOnly)
 	}
@@ -366,19 +457,21 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if detail := launchFailure(j.v, m.v, *v, p.now); detail != "" {
-		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, detail)
-		if j.v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))].Until != nil {
+	if failure := launchFailure(j.v, m.v, *v, p.now); failure.Detail != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, failure.Detail)
+		switch {
+		case failure.Unsupported:
+			reason.Clears = "another machine that can install the packages has room"
+			reason.Next = "wait for that machine, or resubmit with packages that support this platform"
+		case failure.Until != nil:
+			detail := failure.Detail
+			if failure.Failures > 1 {
+				detail = fmt.Sprintf("failed %d times in a row. %s", failure.Failures, detail)
+			}
+			reason = p.reason(contract.ReasonRetrying, m.v.ID, failure.Until, detail)
 			reason.Clears = "the retry delay passes, or the worker restarts"
-			reason.Next = "restore the storage this input comes from"
+			reason.Next = "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"
 		}
-		r.block = &reason
-		return r
-	}
-	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
-		reason := p.reason(contract.ReasonDiskHeadroom, m.v.ID, nil, retry.Reason)
-		reason.Clears = "a fresh worker sample shows more disk room"
-		reason.Next = "free room on the worker volume or wait for the sweep"
 		r.block = &reason
 		return r
 	}
@@ -386,12 +479,6 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		reason := p.reason(contract.ReasonMemoryHeadroom, m.v.ID, nil, retry.Reason)
 		reason.Clears = "a fresh worker sample shows more usable RAM or that memory pressure cleared"
 		reason.Next = "free RAM on the worker or wait for its memory pressure to clear"
-		r.block = &reason
-		return r
-	}
-	if v.UsesLockedNPM() && !m.v.Inventory.ProjectNPM {
-		by := p.soon(m)
-		reason := p.reason(contract.ReasonPreparing, m.v.ID, &by, "waiting for a worker that supports the locked npm cache")
 		r.block = &reason
 		return r
 	}
@@ -917,7 +1004,7 @@ func requirements(jv *contract.JobView, v *contract.Variant, m *machine, allowPe
 	if why := hardwareRule(jv, v, m.v); why != "" {
 		return why, ""
 	}
-	if jv.ResumeTargets != nil && !slices.ContainsFunc(jv.ResumeTargets, func(t contract.ExecutionTarget) bool { return t.On(lane.Kind) == v.Target.On(lane.Kind) }) {
+	if !jv.Resumes(v, lane.Kind) {
 		return "its checkpoint can't resume on this target", ""
 	}
 	for _, t := range v.Tools {
@@ -964,7 +1051,14 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 	case jv.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
 		return "worker does not support resident stages on this target"
 	case !ok:
-		return "no variant for " + inv.Kind.OS + "/" + inv.Kind.Arch
+		t := []string{v.Target.OS, v.Target.Arch, v.Target.Platform}
+		t = slices.DeleteFunc(t, func(part string) bool { return part == "" })
+		return inv.Kind.OS + "/" + inv.Kind.Arch + " can't run " + strings.Join(t, "/")
+	case lane.From != "" && jv.Class == "production":
+		// Approval for this kind of machine was earned on a real one.
+		return "production needs its tools on the machine itself"
+	case lane.From != "" && jv.NoGuest != "":
+		return "a guest can't run it: " + jv.NoGuest
 	case !jv.LegacyPlan && v.PlatformConflict:
 		if v.Cards == 0 {
 			return "CPU cannot satisfy the platform or device requirement"
@@ -988,6 +1082,8 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 		return "too little memory"
 	case v.MinCPUCores > inv.LogicalCPUs:
 		return "too few cores"
+	case jv.Frozen && (v.Form != nil || !slices.Contains(lane.Sandbox, contract.SandboxMoves)):
+		return "it was put away while it ran, and this machine can't wake such jobs"
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox"
 	}
@@ -998,6 +1094,9 @@ func hardwareRule(jv *contract.JobView, v *contract.Variant, m *contract.Machine
 // against registered capacity. It excludes mutable health, workloads and
 // qualification, and returns the RAM ceiling for memory-stop diagnosis.
 func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineView) (uint64, string) {
+	if v.Form != nil && v.Form.Check {
+		return 0, "it was not written for this GPU" // rebuilt for it, it may run there, but nobody can count on that
+	}
 	if why := hardwareRule(j, v, mv); why != "" {
 		return 0, why
 	}
@@ -1007,7 +1106,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, mv *contract.MachineVie
 	ram := mv.Inventory.RAMBytes
 	for _, pool := range mv.Sample.Pools {
 		if pool.CapacityBytes != 0 && (pool.Name == "ram" || pool.Name == lane.RAMPool) {
-			ram = min(ram, pool.AdmissionCapacity())
+			ram = min(ram, pool.Ceiling())
 		}
 	}
 	var findings []string

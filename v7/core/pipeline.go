@@ -74,7 +74,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		// Replicas share the same stage input requirements. A new
 		// physical job ID must not bypass an outstanding volume refusal.
 		for host, retry := range j.DiskRetries {
-			if m := q.machines[host]; m != nil && !retry.Waiting(m.sample) {
+			if m := q.machines[host]; m != nil && !retry.Waiting(&contract.MachineView{Sample: m.sample, Ready: m.ready, Cached: m.cached}) {
 				continue
 			}
 			if d.disk == nil {
@@ -479,6 +479,9 @@ func (d decision) settlePipeline(r contract.PipelineSettlement) error {
 		j := w.job(r.Ref.Job)
 		lease := &editPipeline(j).Attempts[r.Ref.Attempt-1]
 		lease.DeletedAt, lease.Timing = &r.DeletedAt, r.Timing
+		if q.attempts[store.AttemptID(r.Replica)] != nil {
+			w.attempt(store.AttemptID(r.Replica)).PipelineSettledAt = tptr(w.now)
+		}
 		if !activePipelineItem(j) || j.Attempt != r.Ref.Attempt {
 			return nil
 		}
@@ -554,6 +557,15 @@ func (q *Queue) tickPipelineItems(w *txn) {
 		}
 	}
 	slices.Sort(items)
+	// Stopping a resident sends every item it holds back to the queue to run
+	// again. Only a resident with nothing left to finish can be stopped for
+	// being slow to give up a cancelled or overdue item.
+	working := map[contract.AttemptRef]bool{}
+	for _, id := range items {
+		if j := w.jobOr(id); activePipelineItem(j) && !pipelineItemCancelled(j, w.now) {
+			working[j.Pipeline.Attempts[j.Attempt-1].Replica] = true
+		}
+	}
 	for _, id := range items {
 		j := w.jobOr(id)
 		if activePipelineItem(j) {
@@ -564,7 +576,11 @@ func (q *Queue) tickPipelineItems(w *txn) {
 				if cutoff == nil {
 					cutoff = j.Spec.Deadline
 				}
-				if pipelineServing(a) && cutoff != nil && !w.now.Before(cutoff.Add(q.window(a.Machine))) {
+				// It may have reached this item only after finishing the others.
+				if last := a.PipelineSettledAt; cutoff != nil && last != nil && last.After(*cutoff) {
+					cutoff = last
+				}
+				if pipelineServing(a) && !working[a.Ref] && cutoff != nil && !w.now.Before(cutoff.Add(q.window(a.Machine))) {
 					q.stop(w, w.attempt(store.AttemptID(a.Ref)), contract.StopPipeline)
 				}
 				continue

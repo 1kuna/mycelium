@@ -38,7 +38,7 @@ Before merging, run the [quick gate and merge checks](#local-merge-proof).
 
 ## Laptop test gates
 
-With Go 1.25.6+, a C compiler, Python 3 and Python 3.11 for client checks:
+With Go 1.26.7+, a C compiler, Python 3 and Python 3.11 for client checks:
 
 ```sh
 ./scripts/gate.sh quick
@@ -87,7 +87,9 @@ A new package whose tests write files needs the same `TestMain` as its
 neighbours.
 
 `myce dev --workers 1 --fake-unified-memory` exercises unified-memory GPU
-placement with ordinary commands. Give any ignored evidence folder containing
+placement with ordinary commands. `--fake-cards N` gives each worker more
+cards, and `POST /api/dev/workers/fake-1/lose` ends a worker and its commands
+without telling the queue. Give any ignored evidence folder containing
 Go files its own `go.mod` (or a name starting with `.` or `_`) so `./...`
 skips it.
 
@@ -125,11 +127,19 @@ across the fleet from a commit you haven't pushed. Add
 `build-volume` job runs the FUSE tests on a native Linux runner with
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
-volume. Pull requests split the core suite across four Linux runners. Each push
-to `main` splits the native macOS tests across five macOS runners and runs the
+volume. Pull requests split the core suite across four Linux runners. Runs on
+`main` split the native macOS tests across five macOS runners and add the
 largest supported jobs on Linux. A deploy reads those results instead of
-testing the commit again, and runs only the tests that need a real Mac. To run one shard, use
-`scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
+testing the commit again, and runs only the tests that need a real Mac.
+
+`main` finishes the run it started and keeps only the newest commit waiting. A
+commit that was replaced while waiting can't be deployed; deploy a newer one.
+
+To run one shard, use `scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
+Before changing planning or job size limits, run the largest jobs yourself with
+`scripts/gate-checks.sh release-envelope NAME`, where `NAME` is `Demand`,
+`DemandSeed`, `Fanout` or `Remaining`. Pull requests don't run them.
+
 Run the full gate before a release batch. For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
 

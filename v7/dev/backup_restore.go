@@ -20,11 +20,22 @@ import (
 )
 
 // RestoreQueueBackup reconstructs a terminal owner's projection in a private
-// member directory. The operator supplies the independently preserved member
+// member directory. A plain queue's backup instead restores
+// queue.db into an empty state directory. The operator supplies the independently preserved member
 // identity and retirement receipt. An existing projection fences restore.
 func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Writer) error {
+	if in, err := os.Open(backup); err != nil {
+		return err
+	} else if h, err := readPlainHeader(in); err == nil {
+		return errors.Join(restorePlain(ctx, in, h, member, out), in.Close())
+	} else {
+		in.Close()
+	}
 	file, record, err := readBackupOwner(member)
 	if err != nil {
+		return err
+	}
+	if err := checkNotMoved(member); err != nil {
 		return err
 	}
 	lock, err := os.OpenFile(filepath.Join(member, "restore.lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -82,6 +93,17 @@ func RestoreQueueBackup(ctx context.Context, backup, member string, out io.Write
 		return err
 	}
 	fmt.Fprintf(out, "Restored queue projection at sequence %d.\n", head.Sequence)
+	return nil
+}
+
+// checkNotMoved refuses to bring back a queue that moved to a plain database,
+// from its own folder or from beside the folder the move left.
+func checkNotMoved(member string) error {
+	for _, dir := range []string{member, filepath.Join(filepath.Dir(filepath.Clean(member)), moveEnded)} {
+		if _, err := os.Lstat(filepath.Join(dir, "moved.json")); !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(fmt.Errorf("this queue moved to a plain database, as %s says: use that database, or restore its own backup", filepath.Join(dir, "moved.json")), err)
+		}
+	}
 	return nil
 }
 

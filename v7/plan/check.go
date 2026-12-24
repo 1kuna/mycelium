@@ -152,34 +152,30 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		p.take(r, st.Devices)
 		return
 	}
-	if m := p.byID[pl.Environments[id].Machine]; m != nil && slices.Contains(pl.PrewarmJobs[m.v.ID], id) {
-		if !m.preparationHeld && m.setupFree <= 0 {
-			fail("prewarm on %s overcommits setup permits", m.v.ID)
+	for _, build := range pl.Builds[pl.Environments[id].Machine] {
+		if !slices.Contains(build.Jobs, id) {
+			continue
 		}
-		if recipe := pl.Prewarm[m.v.ID]; recipe != nil {
-			for _, r := range routes {
-				if r.m == m && r.missing != nil && r.missing.Key == recipe.Key {
-					if deficit := p.admitPreparation(m, recipe.Key, r.preparationDisk(), true); deficit != "" {
-						fail("prewarm on %s failed admission: %s", m.v.ID, deficit)
-					}
-					break
+		m := p.byID[pl.Environments[id].Machine]
+		for _, r := range routes {
+			if r.m == m && r.missing != nil && r.missing.Key == build.Recipe.Key {
+				if deficit := p.admitPreparation(m, build.Recipe.Key, r.preparationDisk(), build.Replaces, true); deficit != "" {
+					fail("prewarm on %s failed admission: %s", m.v.ID, deficit)
 				}
+				break
 			}
-		} else {
-			fail("prewarm on %s has no recipe", m.v.ID)
 		}
 	}
 	if rsn.Code != contract.ReasonFasterElsewhere && rsn.Code != contract.ReasonProjectLimit {
 		prep := pl.Environments[id]
-		offer := pl.Prewarm[prep.Machine]
 		var preparing []*route
 		for _, r := range routes {
 			if r.m.v.ID != prep.Machine || r.missing == nil || !p.canPrepare(r) {
 				continue
 			}
 			key := r.missing.Key
-			if r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
-				offer != nil && offer.Key == key && slices.Contains(pl.PrewarmJobs[prep.Machine], id) {
+			if offer := pl.Build(prep.Machine, key); r.m.v.Environments[key].State == contract.EnvironmentBuilding ||
+				offer != nil && slices.Contains(offer.Jobs, id) {
 				preparing = append(preparing, r)
 			}
 		}

@@ -1118,6 +1118,13 @@ func TestSupersededCompletionRetryWindow(t *testing.T) {
 
 func TestPartialDelivery(t *testing.T) {
 	t.Parallel()
+	for _, plain := range []bool{true, false} {
+		t.Run(fmt.Sprintf("plain=%t", plain), func(t *testing.T) { testPartialDelivery(t, plain) })
+	}
+}
+
+func testPartialDelivery(t *testing.T, plain bool) {
+	t.Parallel()
 	env := newEnv(t)
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		old := t0.Add(-2 * RecordRetention)
@@ -1145,9 +1152,21 @@ func TestPartialDelivery(t *testing.T) {
 		return tx.PutJob(&store.Job{ID: "pending", Spec: fresh, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Notify: "done", Outputs: contract.FileManifest{"out": ref(2)}, Revision: 2})
 	})
 	must(t, err)
-	e, _, _ := migrateCommands(t, env)
-	applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
-	m := readMember(t, env, e)
+	var m interface {
+		CompletionHeads(context.Context, time.Time) ([]contract.CompletionDelivery, time.Time, error)
+		RecordCompletionDelivery(context.Context, string, contract.WebhookOutcome) error
+		FailedCompletions(context.Context, time.Time) (contract.WebhookRetries, error)
+		View(context.Context) (contract.View, error)
+	} = env.q
+	if plain {
+		env.reopen()
+		m = env.q
+		must(t, env.q.PruneRecords(t.Context()))
+	} else {
+		e, _, _ := migrateCommands(t, env)
+		applyEvent(t, e, command.Event{Op: command.Prune, Phase: pruneDetached, Cutoff: t0.Add(-RecordRetention).UnixNano()}, workerChoices(e, 2))
+		m = readMember(t, env, e)
+	}
 	var meter paged.ReadMeter
 	heads, _, err := m.CompletionHeads(meter.Context(t.Context()), t0)
 	must(t, err)
@@ -1161,7 +1180,9 @@ func TestPartialDelivery(t *testing.T) {
 		t.Fatalf("heads: %+v", heads)
 	}
 	for _, head := range heads {
-		must(t, m.RecordCompletionDelivery(t.Context(), head.Payload.JobID, contract.WebhookOutcome{Fence: head.Outcome.Fence, Error: "receiver_unreachable"}))
+		result := head.Outcome.AfterPost(t0, "", "receiver_unreachable", time.Time{})
+		result.Fence = head.Outcome.Fence
+		must(t, m.RecordCompletionDelivery(t.Context(), head.Payload.JobID, result))
 	}
 	causes, err := m.FailedCompletions(t.Context(), t0)
 	must(t, err)
@@ -1362,7 +1383,7 @@ func TestWaitBuildProgress(t *testing.T) {
 				return err
 			}
 		}
-		return tx.PutMachine(&store.Machine{ID: "builder", Preparation: &store.Preparation{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}})
+		return tx.PutMachine(&store.Machine{ID: "builder", Preparations: []*store.Preparation{{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}}})
 	})
 	must(t, err)
 	env.clock.Advance(20 * time.Minute)
@@ -1551,5 +1572,34 @@ func TestPruneSubmissionOwnership(t *testing.T) {
 	must(t, err)
 	if len(heads) != 0 || oldest != nil {
 		t.Fatal("settled delivery remains")
+	}
+}
+
+// Replicated history holds cleanup events without a cutoff. They must keep
+// removing what they removed when they were committed.
+func TestCapacityCleanupReplaysItsCommittedCutoff(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		window time.Duration // zero: an event committed without a cutoff
+		left   int
+	}{{0, 0}, {contract.CapacityWindow, 1}} {
+		env := newEnv(t)
+		must(t, env.q.RecordStoreRefusal("m", "upload", "free space", 1))
+		env.clock.Advance(25 * time.Hour)
+		e, _, _ := migrateCommands(t, env)
+		f := testChoices(e)
+		f.Clock = env.clock.Now().UnixNano()
+		event := command.Event{Op: command.Prune, Phase: pruneMisses}
+		if c.window != 0 {
+			event.Cutoff = f.Clock - int64(c.window)
+		}
+		applyEvent(t, e, event, f)
+		n := 0
+		must(t, e.data.Read(t.Context(), func(v *paged.View) error {
+			return planRows(v, store.CapacityMisses, func(*paged.View, int64) error { n++; return nil })
+		}))
+		if n != c.left {
+			t.Errorf("window %s left %d of 1 record, want %d", c.window, n, c.left)
+		}
 	}
 }

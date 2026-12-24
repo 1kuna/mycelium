@@ -388,6 +388,7 @@ func (p *selected) narrow(want string) error {
 	if !slices.Contains(allowed, want) {
 		return &PlatformError{want, allowed}
 	}
+	p.OnlyPlatform = true
 	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t target) bool { return t.Platform != "" && t.Platform != want })
 	if p.Native != nil {
 		x := *p.Native

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -19,8 +20,6 @@ import (
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
 )
-
-var errWorkerBusy = errors.New("worker_install_busy: drain or leave the worker first, or wait for its jobs to finish and stop the worker")
 
 // Hold through service activation so two installers cannot both pass the
 // idle check and replace the same files.
@@ -170,8 +169,8 @@ func (p workerProbe) macIdle(ctx context.Context, l Layout) error {
 	return err
 }
 
-// The installed executable also runs manually started workers and attempt
-// supervisors. Inspect its path without reading arguments or environment.
+// The installed executable is also every other role on the machine and its
+// CLI. Only a worker or an attempt's supervisor makes the worker busy.
 func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string) error {
 	out, err := p.output(ctx, "/bin/ps", "-xww", "-U", strconv.Itoa(os.Getuid()), "-o", "pid=,"+column+"=")
 	if err != nil {
@@ -180,7 +179,15 @@ func (p workerProbe) executableIdle(ctx context.Context, l Layout, column string
 	self := strconv.Itoa(os.Getpid())
 	for _, line := range strings.Split(string(out), "\n") {
 		pid, executable, _ := strings.Cut(strings.TrimSpace(line), " ")
-		if pid != self && strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") == l.Binary() {
+		if pid == self || strings.TrimSuffix(strings.TrimSpace(executable), " (deleted)") != l.Binary() {
+			continue
+		}
+		args, err := p.output(ctx, "/bin/ps", "-ww", "-p", pid, "-o", "args=")
+		if err != nil {
+			return err
+		}
+		words := strings.Fields(string(args))
+		if slices.Contains(words, "join") || slices.Contains(words, runtime.ChildArg) {
 			return errWorkerBusy
 		}
 	}

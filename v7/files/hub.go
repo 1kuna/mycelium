@@ -60,7 +60,7 @@ func (b *hubBody) Close() error {
 // model stages one exact model snapshot revision as a cached tree. The tree
 // is keyed by repository, revision and file selection, so a cached snapshot
 // needs no hub at all.
-func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string) (string, uint64, error) {
+func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string, guest bool) (string, uint64, error) {
 	if err := validateModel(m); err != nil {
 		return "", 0, err
 	}
@@ -76,11 +76,20 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 			}
 		}
 		if public {
-			return s.public.model(ctx, m, dir)
+			return s.public.model(ctx, m, dir, guest)
 		}
 	}
 	return s.tree(ctx, key, dir, 0, func(tmp string, reserve func(uint64) error) (uint64, error) {
-		return s.hub.snapshot(ctx, m, tmp, reserve)
+		return s.hub.snapshot(ctx, m, tmp, func(files []sibling) error {
+			return s.apart(guest, tmp, func(a *apart) error {
+				for _, f := range files {
+					if err := a.add(f.Name); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		}, reserve)
 	})
 }
 
@@ -135,9 +144,9 @@ type sibling struct {
 
 // snapshot fetches the revision's selected files into dest. Large (LFS)
 // files are verified by the SHA-256 the hub lists; small files by their Git
-// blob SHA-1. need asks the sweep for the snapshot's room once its size is
-// known.
-func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string, need func(uint64) error) (uint64, error) {
+// blob SHA-1. keeps says whether the disk tells their names apart, and need
+// asks the sweep for the snapshot's room once its size is known.
+func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string, keeps func([]sibling) error, need func(uint64) error) (uint64, error) {
 	res, err := h.get(ctx, h.url("api", "models", m.Repo, "revision", m.Revision)+"?blobs=true")
 	if err != nil {
 		return 0, err
@@ -193,6 +202,9 @@ func (h hub) snapshot(ctx context.Context, m contract.ModelSnapshot, dest string
 	}
 	if len(picked) == 0 {
 		return 0, nameInput("revision contains no files", mismatch(nil))
+	}
+	if err := keeps(picked); err != nil {
+		return 0, err
 	}
 	if err := need(budget.Bytes); err != nil {
 		return 0, err

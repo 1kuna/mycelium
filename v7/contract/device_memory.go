@@ -25,6 +25,20 @@ func DeviceWidth(capacities []uint64, total uint64, shardable bool) (width int, 
 	return 0, 0
 }
 
+// OnTarget is v as its author would first declare it for another kind of
+// machine: the same width, and without a GPU its bytes come out of RAM.
+func (v Variant) OnTarget(t ExecutionTarget) Variant {
+	v.Target = t
+	if t.Platform == "cpu" {
+		v.FirstRunHost = AddBytes(v.FirstRunHost, max(v.FirstRunDevice, v.MinDeviceBytes))
+		v.Exclusive = v.Exclusive && v.Cards == 0
+		v.Cards, v.MinDeviceBytes, v.FirstRunDevice = 0, 0, 0
+	} else {
+		v.Cards = max(1, v.Cards)
+	}
+	return v
+}
+
 // DeclaredMemory gives the first-run charge before learned evidence. A
 // unified accelerator and its host allocate from the same RAM pool.
 func (v Variant) DeclaredMemory(layout string) (host, device uint64) {

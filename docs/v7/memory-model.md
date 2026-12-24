@@ -27,9 +27,8 @@ lanes that require exclusive access hold their assigned cards whole.
 For each pool, an attempt starts with expected peak `E`, commits
 `c = max(E, footprint, high_water)` and holds `h = c − footprint`. A missing
 footprint leaves the full commitment held. Available slack is
-`min(free − R − Σh, capacity − R − P − Σc)`. `R` is the RAM reserve and
-`P` is the largest observed owner footprint in the last 24 hours,
-measured only when the worker has no attempts. A pool admits an attempt
+`min(free − R − Σh, capacity − R − Σc)`. `R` is the RAM reserve. Memory other
+programs use counts while they use it, through `free`. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
 For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
@@ -63,7 +62,7 @@ platform family.
 | Evidence | Expected peak |
 | --- | --- |
 | Proven memory failure | Twice the larger of the peak and grant, capped when the machine can provide an increase |
-| Clean exact-recipe history | Maximum of the last 20 accepted peaks for the frozen command, environment and inputs |
+| Clean exact-recipe history | Maximum of the last 20 learned peaks for the frozen command, environment and inputs |
 | Clean sibling history | Maximum of the last 20 accepted peaks for the base recipe, shared by its pieces |
 | Declared first-run size | Host and device values charged to their respective pools, with hard minimums applied |
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
@@ -74,6 +73,11 @@ bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
 commands on a worker that enforces the cap with cgroup v2. The queue
 rechecks containment before granting the start. Live RAM, the owner
 reserve, and the job's hard minimum still apply.
+
+An accepted run teaches its clean peak. An attempt that was stopped might
+still have grown, so its peak counts only when it passed the job's charge. It
+can raise the next charge, never lower it. A model engine is no exception: one
+released before it did much work peaks below what the next one will need.
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
 OOM kill, a verified RAM shortage stop over the grant, or a failed card
@@ -114,6 +118,16 @@ Every launch refusal and build stop in the worker log, and each new wait for
 room in the queue log, records the memory reading and the room calculated
 from it.
 
+The worker reads memory every 200 ms while jobs run. When RAM goes faster than
+that allows, the next reading comes once half of what is free would be gone. The
+kernel can still be first, for one, when many threads take memory at once.
+
+A job's footprint counts what it wrote to `/dev/shm`, which is
+[its own](../native-isolation.md#shared-memory) and ends with it. Files in
+another tmpfs count too, but stay until someone deletes them.
+
 Cards have no RAM-style pressure stop. XPU attempts use the SIGTERM-only
 stop path. Linux's OOM preference remains lower-tier Mycelium attempts,
 then production attempts, before host programs. [MY-59 and MY-60](../DECISIONS.md#my-59)
+`systemd-oomd` ignores that preference, so it must
+[leave the worker's user alone](../operations.md#keep-systemd-oomd-off-the-workers-jobs).

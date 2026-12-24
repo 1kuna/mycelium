@@ -50,9 +50,10 @@ func (p *scriptedProc) Kill() error {
 	p.end(contract.Exit{Code: 137, Signaled: true})
 	return nil
 }
-func (p *scriptedProc) Freeze() error              { return nil }
-func (p *scriptedProc) Thaw(bool) error            { return nil }
-func (p *scriptedProc) Started() (time.Time, bool) { return time.Time{}, false }
+func (p *scriptedProc) Freeze() error                  { return nil }
+func (p *scriptedProc) Thaw(bool) error                { return nil }
+func (p *scriptedProc) Background(bool, float64) error { return nil }
+func (p *scriptedProc) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *scriptedProc) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }

@@ -814,14 +814,23 @@ class Client:
             wait = max(RECOVERY_PERIOD, min(window / 4, window - quiet))
         return True
 
-    def preview_replicas(self, jobs, *, replicas=1, queue_replicas=False):
-        """Compare alternative replica sets on one snapshot, without binding a key."""
+    def preview_replicas(self, jobs, *, replicas=1, queue_replicas=False, load_ms=(), replaces=()):
+        """Compare alternative replica sets on one snapshot, without binding a key.
+
+        "best" in the reply is the index of the set to submit, given how long each
+        takes to load. It is None while the replicas in replaces, which would be
+        withdrawn for it, stand as well.
+        """
         if type(replicas) is not int or not 1 <= replicas <= 256:
             raise ValueError("replicas requires an integer from 1 to 256")
         pieces = [{"key": str(i)} for i in range(replicas)]
         sets = [dict(_normalize(job), submission_key="preview", fan_out={"pieces": pieces}) for job in jobs]
-        return self._call("POST", "/api/resolve?replica_preview=1",
-                          dict(sets=sets, queued=queue_replicas), replay_safe=True)
+        request = dict(sets=sets, queued=queue_replicas)
+        if load_ms:
+            request["load_ms"] = list(load_ms)
+        if replaces:
+            request["replaces"] = list(replaces)
+        return self._call("POST", "/api/resolve?replica_preview=1", request, replay_safe=True)
 
     def submit(self, job: Mapping[str, Any] | str | Path, *, timeout: float | None = None,
                notify: str | None = None, replicas: int | None = None,
@@ -1432,6 +1441,8 @@ class Client:
                     raise ValueError("artifact identity mismatch")
                 stream.flush()
                 os.fsync(stream.fileno())
+            if ref.get("executable"):
+                temporary.chmod(0o700)
             os.replace(temporary, destination)
             return destination
         finally:

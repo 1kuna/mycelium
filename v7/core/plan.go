@@ -2,8 +2,11 @@ package core
 
 import (
 	"cmp"
+	"fmt"
 	"log"
 	"maps"
+	"reflect"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -73,12 +76,91 @@ func (q *Queue) planPass() error {
 	return err
 }
 
+// decide asks the planner in charge. One that crashes costs this pass and
+// raises an alert: the last plan stands, with nothing in it left to do.
+func (q *Queue) decide(s contract.Snapshot) (p contract.Plan) {
+	defer func() {
+		if r := recover(); r != nil {
+			since := s.Now
+			if f := q.plan.Failed; f != nil {
+				since = f.Since
+			}
+			log.Printf("queue: ALERT: the planner crashed: %v\n%s", r, debug.Stack())
+			p = q.plan
+			p.At, p.Starts, p.Stops, p.Trials, p.Fences = s.Now, nil, nil, nil, nil
+			p.Failed = &contract.PlanFailure{Since: since, Text: fmt.Sprint(r)}
+		}
+	}()
+	return q.cfg.Planner.Plan(s)
+}
+
+// rechecks is the planner's own check of its grants at delivery. If that
+// crashes, the grants left are withdrawn, and their jobs planned again.
+type rechecks struct{ contract.Delivery }
+
+func (q *Queue) rechecks(now time.Time, m contract.MachineView, jobs []contract.JobView) *rechecks {
+	d := &rechecks{}
+	d.guard(func() {
+		if own, ok := q.cfg.Planner.(contract.Deliverer); ok {
+			d.Delivery = own.Delivery(now, q.policy, m, jobs)
+		} else {
+			d.Delivery = plan.NewDelivery(now, q.policy, m, jobs)
+		}
+	})
+	return d
+}
+
+func (d *rechecks) guard(f func()) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("queue: ALERT: the planner crashed checking a grant: %v\n%s", r, debug.Stack())
+			d.Delivery = nil
+		}
+	}()
+	f()
+}
+
+func (d *rechecks) ask(f func(contract.Delivery)) {
+	if d.Delivery != nil {
+		d.guard(func() { f(d.Delivery) })
+	}
+}
+
+func (d *rechecks) IncludePeer(m contract.MachineView) {
+	d.ask(func(to contract.Delivery) { to.IncludePeer(m) })
+}
+
+func (d *rechecks) ReservePeer(s contract.Start) {
+	d.ask(func(to contract.Delivery) { to.ReservePeer(s) })
+}
+
+func (d *rechecks) Check(s contract.Start) (lacks string, disk bool) {
+	lacks = "the planner crashed checking it"
+	d.ask(func(to contract.Delivery) { lacks, disk = to.Check(s) })
+	return lacks, disk
+}
+
+func (d *rechecks) ResendFits(expected map[string]uint64, whole bool, devices []string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.ResendFits(expected, whole, devices) })
+	return ok
+}
+
+func (d *rechecks) CanStage(j contract.JobView, recipe string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.CanStage(j, recipe) })
+	return ok
+}
+
+func (d *rechecks) AdmitPreparation(openings []string, recipe string, disk uint64, replaces string) (ok bool) {
+	d.ask(func(to contract.Delivery) { ok = to.AdmitPreparation(openings, recipe, disk, replaces) })
+	return ok
+}
+
 func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	snap := q.snapshot()
 	if q.estimator != nil {
 		fillEstimates(&snap, q.estimator)
 	}
-	p := q.cfg.Planner.Plan(snap)
+	p := q.decide(snap)
 
 	publish, err := q.apply(p)
 	if err != nil {
@@ -88,8 +170,7 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	// selection, never for a repeated plan while the worker is preparing.
 	var hints []contract.WorkerSession
 	for _, m := range snap.Machines {
-		before, after := q.plan.Prewarm[m.ID], p.Prewarm[m.ID]
-		if after != nil && (before == nil || before.Key != after.Key) ||
+		if slices.ContainsFunc(p.Builds[m.ID], func(b *contract.Build) bool { return q.plan.Build(m.ID, b.Recipe.Key) == nil }) ||
 			p.Prefetch[m.ID] != "" && p.Prefetch[m.ID] != q.plan.Prefetch[m.ID] {
 			hints = append(hints, contract.WorkerSession{Machine: m.ID, Session: m.Session})
 		}
@@ -97,7 +178,13 @@ func (q decision) stagePlan() (func(), []contract.WorkerSession, error) {
 	return func() {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
-		q.portAdvice = plan.ComparePorts(snap, p)
+		q.portAdvice = plan.ComparePorts(snap, q.cfg.Planner, p)
+		if q.cfg.Watch != nil {
+			q.cfg.Watch(snap, p)
+		}
+		if q.cfg.Show != nil {
+			q.cfg.Show(snap, p, q.obs)
+		}
 	}, hints, nil
 }
 
@@ -126,6 +213,12 @@ type pendingEstimator struct {
 
 func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) contract.Estimate {
 	return p.build().Estimate(input, variant, machine)
+}
+
+func (p *pendingEstimator) Refused(r contract.RebuiltBy) string { return p.build().Refused(r) }
+
+func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
+	return p.build().Met(input, variant, machine)
 }
 
 // The caller holds q.mu. Retention replaces both the prefix and its slice.
@@ -170,10 +263,20 @@ func gatheredOutput(parent, output string) outputSource {
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
-	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers()}
+	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers(), RebuildFor: q.rebuildFor()}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
+	for _, t := range q.trials {
+		if !t.NeedsNoise {
+			if s.Checking == nil {
+				s.Checking = map[string]bool{}
+			}
+			s.Checking[string(t.Program)+"\x00"+t.Variant] = true
+		}
+	}
+	fed := q.forProduction()
+	q.privateJobs, q.privateBefore = nil, q.privateJobs // keeps what the last pass used, and no more
 	running := map[string][]contract.RunningAttempt{}
 	current := map[string]*contract.RunningAttempt{}
 	replacementUntil := map[string]time.Time{}
@@ -232,6 +335,11 @@ func (q *Queue) snapshot() contract.Snapshot {
 			continue // logical work runs only through physical jobs
 		}
 		v := q.jobView(j, current[j.ID])
+		if q.runsRebuilt(j.ID) {
+			v.AsWritten = takenBack(j, fed)
+		} else if len(s.RebuildFor) > 0 && slices.ContainsFunc(v.Variants, func(v contract.Variant) bool { return v.Form != nil }) {
+			v.AsWritten = q.asWritten(j, fed)
+		}
 		if dep := j.Dependency; dep != nil && !v.Ephemeral && (producers[dep.Execution] != nil || len(pieces) > 0) {
 			for name, ref := range dep.Files {
 				m := producers[dep.Execution]
@@ -263,12 +371,15 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	inactive := !a.Executable()
 	v := contract.RunningAttempt{
 		LaunchProofSHA256: a.LaunchProofSHA256,
-		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected,
-		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited,
+		Ref:               a.Ref, Variant: a.Variant, Machine: a.Machine, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Threads: a.Threads, Expected: a.Expected,
+		StartedAt: a.GrantedAt, Launching: a.StartedAt == nil, Exited: a.Phase == contract.PhaseExited, ExitedAt: a.ExitedAt,
 		HoldExitedCompute: q.legacyPlacement && a.Phase == contract.PhaseExited,
 		Stopping:          a.Stop != nil || inactive || !a.WorkerStopAt.IsZero(), Inactive: inactive,
 		UnconfirmedCustody: inactive && !q.machines[a.Machine].succeeds(a.Session),
-		Resumable:          a.Resumable, Backfill: a.Backfill, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
+		Resumable:          a.Resumable && a.StaysWhy == "", Backfill: a.Backfill, LetInBy: a.LetInBy, LastSave: a.LastSave, Class: a.Class, ReleaseBy: a.ReleaseBy,
+	}
+	if j := q.jobs[a.Ref.Job]; j != nil {
+		v.Trial = j.Trial != nil
 	}
 	if a.StartedAt != nil {
 		v.StartedAt = *a.StartedAt
@@ -278,7 +389,12 @@ func (q *Queue) attemptView(a *store.Attempt) contract.RunningAttempt {
 	} else {
 		v.ForecastStart = a.ForecastStart
 	}
+	if v.CanMove, v.StaysWhy = a.CanMove, a.StaysWhy; v.CanMove == contract.MoveProgram {
+		v.Resumable, v.LastSave = true, q.clock.Now() // stopping it loses nothing
+	}
+	v.Guessed = guessed(a)
 	if a.Stop != nil {
+		v.StopTo = a.Stop.To
 		v.StopAt = a.Stop.At
 		v.StopFor = a.Stop.For
 	} else {
@@ -343,19 +459,18 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
+		Unsized:           m.unsized,
 		CustodyIncomplete: m.custodyIncomplete,
 		SetupPermits:      m.setupPermits,
-		PreparationHeld:   m.preparing,
+		Preparing:         m.rec.Receipts(m.environments, m.offered),
 		Prewarm:           m.prewarm,
 		BuildCleanup:      m.buildCleanupHold(),
 		BuildRAM:          m.buildRAM, PublicEnvironments: m.publicEnvironments, Environments: m.environments, BuildStaging: m.buildStaging,
 	}
-	if p := m.rec.Preparation; p != nil && m.preparing {
-		v.PreparationKey, v.PreparationBytes = p.Key, p.DiskBytes
-	}
+	v.DiskLeaving, v.FilesStay = q.diskLeaving(m)
 	if !inv.RetainsData(0) {
 		v.Prewarm, v.PublicEnvironments = false, false
 		v.Ready, v.Cached = nil, nil
@@ -389,7 +504,8 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
-		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures}
+		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures,
+		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses}
 	s := j.Spec
 	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
 	v.PinHost, v.PinDevice = pinsOf(s)
@@ -403,19 +519,26 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	}
 	v.DiskRetries = j.DiskRetries
 	v.RAMRetries = j.RAMRetries
-	v.ResumeTargets = q.resumeTargets(j, v.Variants)
+	v.ResumeTargets = q.resumeTargets(j, j.Checkpoint, v.Variants)
+	for form, s := range j.FormSaves {
+		if v.FormSaves == nil {
+			v.FormSaves = map[string][]contract.ExecutionTarget{}
+		}
+		v.FormSaves[form] = q.resumeTargets(j, &s.Checkpoint, v.Variants)
+	}
+	v.Frozen, v.NoGuest = j.Checkpoint.Whole(), j.NoGuest
 	if parent != nil && parent.Spec.FanOut != nil {
 		v.Group, v.GroupLimit = parent.ID, parent.Spec.FanOut.MaxConcurrency
 		v.Replica = replicaSet(parent)
 		v.ReplicaDrain = time.Duration(j.Spec.ReplicaDrainSeconds) * time.Second
+		v.Spare = j.Spec.ReplicaSpare
 	}
 	return v
 }
 
 // Older submissions can predate restore validation. A nonportable save
 // stays on its writer unless both ends were tested with the frozen recipe.
-func (q *Queue) resumeTargets(j *store.Job, variants []contract.Variant) []contract.ExecutionTarget {
-	c := j.Checkpoint
+func (q *Queue) resumeTargets(j *store.Job, c *store.Checkpoint, variants []contract.Variant) []contract.ExecutionTarget {
 	if c == nil || contract.PortableCheckpoint(c.Generation, c.Files) {
 		return nil
 	}
@@ -458,7 +581,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 		v.MemoryWork, v.Inputs = memoryWork(j), inputKeys(j)
 	}
 	v.PriceInputs = !q.legacyPlacement && (len(s.ModelSnapshots) != 0 || j.PagedFileBytes != 0 ||
-		v.SetupDisk != nil && (len(v.Inputs) > 0 || j.Checkpoint != nil))
+		v.SetupDisk != nil && (len(v.Inputs) > 0 || j.NewestSave() != nil))
 	v.Entry, v.PortField = s.Name, "needs.platform"
 	if s.Execution != nil || s.Extension != "" || s.ExtensionDigest != "" {
 		v.PortField = "target-specific variant"
@@ -474,9 +597,10 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.StartBy = q.startBy(j, q.clock.Now())
 	v.GiveUpAt = s.GiveUpAt
 	v.Work = q.work(j)
+	v.Program = q.program(j)
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Logs = s.Logs != "none"
-	v.YieldTo = j.YieldTo
+	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
 	if s.WallTime != "" {
@@ -538,12 +662,25 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 	if j.Dependency != nil {
 		deps = j.Dependency.Files
 	}
-	d := j.Spec.StagingDisk(j.PagedFileBytes, deps, setup)
-	if j.Checkpoint != nil {
-		restore := j.PagedCheckpointBytes
-		for _, f := range j.Checkpoint.Files {
-			restore = contract.AddBytes(restore, uint64(max(0, f.SizeBytes)))
+	spec := j.Spec
+	shared, files := ownFiles(j)
+	spec.Files = files
+	d := spec.StagingDisk(j.PagedFileBytes, shared, deps, setup)
+	if j.NewestSave() != nil {
+		size := func(c *store.Checkpoint) (n uint64) {
+			for _, f := range c.Files {
+				n = contract.AddBytes(n, uint64(max(0, f.SizeBytes)))
+			}
+			return n
 		}
+		var restore uint64 // of whichever the next run goes on from
+		if j.Checkpoint != nil {
+			restore = size(j.Checkpoint)
+		}
+		for _, s := range j.FormSaves {
+			restore = max(restore, size(&s.Checkpoint))
+		}
+		restore = contract.AddBytes(restore, j.PagedCheckpointBytes)
 		d.InputBytes = contract.AddBytes(d.InputBytes, restore)
 		if setup != nil {
 			setup.RestoreBytes = restore
@@ -556,7 +693,7 @@ func diskEstimate(j *store.Job, setup *contract.SetupDisk) contract.DiskNeeds {
 // inputKeys are the input cache keys a job's attempt stages (its uploaded
 // and dependency files, shared inputs and model snapshots).
 func inputKeys(j *store.Job) []string {
-	files := j.Spec.Files
+	shared, files := ownFiles(j)
 	if j.Dependency != nil && len(j.Dependency.Files) > 0 {
 		files = maps.Clone(files)
 		if files == nil {
@@ -564,7 +701,40 @@ func inputKeys(j *store.Job) []string {
 		}
 		maps.Copy(files, j.Dependency.Files)
 	}
-	return contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	keys := contract.InputKeys(files, j.Spec.SharedInputs, j.Spec.ModelSnapshots)
+	if shared == nil {
+		return keys
+	}
+	if len(keys) == 0 {
+		return shared.Keys()
+	}
+	all := slices.Clone(shared.Keys())
+	for _, key := range keys {
+		if i, ok := slices.BinarySearch(all, key); !ok {
+			all = slices.Insert(all, i, key)
+		}
+	}
+	return all
+}
+
+// ownFiles are the files a job adds to the list it shares with its
+// fan-out, or all its files when one of them takes a shared file's place.
+func ownFiles(j *store.Job) (*contract.SharedFiles, contract.FileManifest) {
+	if j.Common == nil {
+		return nil, j.Spec.Files
+	}
+	replaced := func(files contract.FileManifest) bool {
+		for name := range files {
+			if _, ok := j.Common.Files[name]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	if replaced(j.OwnInputs) || j.Dependency != nil && replaced(j.Dependency.Files) {
+		return nil, j.Spec.Files
+	}
+	return j.Common, j.OwnInputs
 }
 
 // coreReason describes an explicit pause or a pause already recorded by an
@@ -588,13 +758,53 @@ func coreReason(j *store.Job) *contract.Reason {
 	return nil
 }
 
-// fillEstimates asks the estimator about every route.
+// formUse is one rebuilt form of one kind of work.
+type formUse struct {
+	program contract.WorkKey
+	variant string // VariantKeyOn the machine
+}
+
+// formInUse is the form j runs in now, if its result will count against what
+// the form's last check let through. An extension checks itself every time.
+func formInUse(s *contract.Snapshot, j *contract.JobView) (formUse, bool) {
+	a := j.Running
+	if a == nil || a.Trial || j.Extension != "" || a.Variant < 0 || a.Variant >= len(j.Variants) {
+		return formUse{}, false
+	}
+	v := j.Variants[a.Variant]
+	i := slices.IndexFunc(s.Machines, func(m contract.MachineView) bool { return m.ID == a.Machine })
+	if v.Form == nil || !v.Form.Check || i < 0 {
+		return formUse{}, false
+	}
+	return formUse{j.Program, contract.VariantKeyOn(v, s.Machines[i].Inventory.KindFor(v.Target))}, true
+}
+
+// unproven is what the estimate of a form with no results left to give rests
+// on, for a job unlike any that has run in it: its kind of work and the size
+// its job declares.
+type unproven struct {
+	machine, platform      string
+	kind                   contract.WorkKey
+	cores                  int
+	host, card             uint64
+	leastHost, leastDevice uint64
+}
+
+// fillEstimates asks the estimator about every route. One that a form may not
+// take now is asked about once for its kind: only a trial can use it.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
 		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{}
 	}
+	using := map[formUse]int{}
+	for i := range s.Jobs {
+		if use, ok := formInUse(s, &s.Jobs[i]); ok {
+			using[use]++
+		}
+	}
 	for _, m := range s.Machines {
 		var cached map[string]bool
+		closed := map[unproven]contract.Estimate{}
 		for i := range s.Jobs {
 			j := &s.Jobs[i]
 			if cached == nil && j.PriceInputs && !j.Ephemeral {
@@ -602,10 +812,39 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 			}
 			input := j.EstimateInput(cached)
 			for vi, v := range j.Variants {
+				rebuilt := v.Form != nil && v.Form.Check
+				var kind unproven
+				own := false
+				if rebuilt {
+					if _, ok := m.Inventory.Lane(v.Target); !ok || !slices.Contains(s.RebuildFor, v.Target.Platform) {
+						continue // the planner has no use for it here
+					}
+					kind = unproven{m.ID, v.Target.Platform, cmp.Or(j.Program, j.Work), v.CPUCores, v.FirstRunHost, v.FirstRunDevice, v.MinHostBytes, v.MinDeviceBytes}
+					own = j.Running != nil || est.Met(input, v, m)
+					if e, ok := closed[kind]; ok && !own {
+						e.Refused = cmp.Or(j.AsWritten, e.Refused)
+						j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
+						continue
+					}
+				}
 				if !j.LegacyPlan && v.HasEnvironment() {
 					v = v.ForInventory(m.Inventory)
 				}
-				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = est.Estimate(input, v, m)
+				e := est.Estimate(input, v, m)
+				if rebuilt {
+					use := formUse{j.Program, contract.VariantKeyOn(j.Variants[vi], m.Inventory.KindFor(v.Target))}
+					others := using[use]
+					if own, ok := formInUse(s, j); ok && own == use {
+						others--
+					}
+					e.FormLeft = max(0, e.FormLeft-others)
+					e.Checking = s.Checking[string(use.program)+"\x00"+use.variant]
+					if e.FormLeft == 0 && !own {
+						closed[kind] = e
+					}
+					e.Refused = cmp.Or(j.AsWritten, e.Refused)
+				}
+				j.Estimates[contract.RouteKey{Variant: vi, Machine: m.ID}] = e
 			}
 		}
 	}
@@ -614,15 +853,25 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
-	wj.YieldTo = ""
+	carried := wj.CarryTo == st.Machine
+	wj.YieldTo, wj.CarryTo = "", ""
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
-		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Unsent: true, Backfill: st.Backfill,
-		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, GrantedAt: w.now,
+		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
+		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, GrantedAt: w.now,
+	}
+	if !contract.WrittenKey(a.VariantKey) {
+		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}
+		if s, ok := wj.FormSaves[a.VariantKey]; ok {
+			a.RebuiltBy = contract.AddRebuilt(a.RebuiltBy, s.RebuiltBy...)
+		}
+	}
+	if _, refused := wj.DiskRetries[st.Machine]; refused {
+		a.DiskRoom = m.sample.FreeRoom()
 	}
 	if len(wj.Spec.Reference) > 0 {
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
@@ -671,8 +920,8 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	if wa == nil || wa.Class == "production" && priorityStop(sp.Cause) {
 		return
 	}
-	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && j.Spec.Resumable, Grace: sp.Grace,
-		For: sp.For, RAMAtReserve: sp.Cause == contract.StopMemory})
+	w.orderStop(wa, store.StopOrder{Cause: sp.Cause, Save: sp.Save && saves(j, wa), Grace: sp.Grace,
+		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory})
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
 	} else {
@@ -727,27 +976,36 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	spells := projectIdleSlots(p, q.capacitySpells)
 	err := q.change(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
-		recordClosedCapacitySpells(w, q.plan.At, q.capacitySpells, spells)
+		recordClosedCapacitySpells(w, q.plan.At, p.At, q.capacitySpells, spells)
 		q.settleBuilds(w)
 		var wanted map[outputSource]bool
 		if !q.legacyPlacement && len(p.Starts) != 0 {
 			wanted = q.wantedOutputs()
 		}
+		var granted []*store.Attempt
+		left := map[formUse]int{}
 		for order, st := range p.Starts {
 			// A failed build can end a job this plan was about to start.
-			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued {
+			if j := w.jobOr(st.Job); j != nil && j.State == contract.StateQueued && q.takesForm(j, st, left) {
 				a := w.grant(st, order, w.job(st.Job), q.variants[st.Job][st.Variant])
 				a.CacheOutputs = j.Spec.WorkerData != contract.WorkerDataEphemeral &&
 					(wanted[outputSource{job: st.Job}] || wanted[outputSource{j.Parent, j.Piece}])
+				granted = append(granted, a)
 			}
+		}
+		q.setThreads(w, granted)
+		for i, st := range p.Trials {
+			q.startTrial(w, st, len(p.Starts)+i)
 		}
 		for _, sp := range p.Stops {
 			q.applyStop(w, sp)
 		}
+		q.stopForProduction(w)
+		q.dropFormSaves(w)
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
 			// a confirmed start or loss of eligibility ends it.
-			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && j.Opening != p.Openings[id] {
+			if current := w.jobOr(id); current != nil && current.State == contract.StateQueued && !reflect.DeepEqual(j.Opening, p.Openings[id]) {
 				w.job(id).Opening = p.Openings[id]
 			}
 			if r := j.ReplacementRelease; r != nil && !q.awaitingReplacementSample(r, w.now) {
@@ -768,6 +1026,34 @@ func (q decision) apply(p contract.Plan) (func(), error) {
 	}, err
 }
 
+// takesForm spends one of the results a form's last check let through. A plan
+// can start more jobs at once than that: the rest are placed again next pass,
+// with these counted.
+func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int) bool {
+	v, m := q.variants[j.ID][st.Variant], q.machines[st.Machine]
+	if v.Form == nil || !v.Form.Check {
+		return true
+	}
+	if !slices.Contains(q.rebuildFor(), v.Target.Platform) || q.asWritten(j, q.forProduction()) != "" {
+		return false
+	}
+	if j.Spec.Extension != "" || q.estimator == nil || m == nil {
+		return true
+	}
+	use := formUse{q.program(j), contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target))}
+	if _, ok := left[use]; !ok {
+		n := q.estimator.Estimate(contract.EstimateInput{Work: q.work(j), Program: use.program}, v, contract.MachineView{ID: st.Machine, Inventory: m.rec.Inventory}).FormLeft
+		for _, a := range q.attempts {
+			if o := q.jobs[a.Ref.Job]; o != nil && o.Trial == nil && a.EndedAt == nil && a.VariantKey == use.variant && q.program(o) == use.program {
+				n--
+			}
+		}
+		left[use] = n
+	}
+	left[use]--
+	return left[use] >= 0
+}
+
 func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
@@ -780,7 +1066,10 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
 		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
 	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
-	if j.StartWait != nil && (!wait || !sameBuild) {
+	// The release before this one can't read a build's receipt, so going back to
+	// it would lose the pause. Move the saved deadline on before much is at stake.
+	save := j.StartWait != nil && build != nil && w.now.Sub(*j.StartWait) >= min(time.Minute, j.StartBy.Sub(*j.StartWait)/2)
+	if j.StartWait != nil && (!wait || !sameBuild || save) {
 		j = w.job(j.ID)
 		q.endStartWait(j, w.now)
 	}
@@ -797,14 +1086,26 @@ func (q *Queue) producer(j *store.Job) string {
 	if a == nil {
 		return ""
 	}
-	if p := q.jobs[a.Job]; p != nil && a.Piece != "" {
-		for _, id := range p.Children {
-			if c := q.jobs[id]; c != nil && c.Piece == a.Piece {
+	p := q.jobs[a.Job]
+	if p == nil {
+		return a.Job
+	}
+	last := ""
+	for _, id := range p.Children {
+		switch c := q.jobs[id]; {
+		case c == nil:
+		case a.Piece != "":
+			if c.Piece == a.Piece {
 				return id
 			}
+		case !c.State.Terminal():
+			if last != "" || q.legacyPlacement {
+				return a.Job
+			}
+			last = id
 		}
 	}
-	return a.Job
+	return cmp.Or(last, a.Job)
 }
 
 func needsInputs(state contract.JobState) bool {
@@ -831,6 +1132,30 @@ func demandRank(class string) int {
 	return len(demandClasses)
 }
 
+// demand is every cache key live work needs, kept until a job or an
+// extension changes. Its maps are never edited once published, and a
+// version names one set of keys for this queue process.
+type demand struct {
+	version string
+	live    map[string]string // what jobs need
+	needed  map[string]string // live, and what registered extensions keep
+	stale   bool
+}
+
+func (q *Queue) currentDemand() demand {
+	if q.demand.version != "" && !q.demand.stale {
+		return q.demand
+	}
+	var live map[string]string
+	needed := q.collectDemand(true, func(jobs map[string]string) { live = maps.Clone(jobs) })
+	version := q.demand.version
+	if version == "" || !maps.Equal(needed, q.demand.needed) {
+		version = newID()
+	}
+	q.demand = demand{version: version, live: live, needed: needed}
+	return q.demand
+}
+
 func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]string)) map[string]string {
 	out := map[string]string{}
 	need := func(key, class string) {
@@ -844,12 +1169,26 @@ func (q *Queue) collectDemand(protectRegistered bool, onLive func(map[string]str
 			protected[digest] = true
 		}
 	}
+	type group struct{ inputs, class string }
+	walked := map[group]bool{} // pieces share a manifest and a class
 	for _, j := range q.jobs {
 		if !needsInputs(j.State) {
 			continue
 		}
 		if protectRegistered && j.Spec.ExtensionDigest != "" {
 			protected[j.Spec.ExtensionDigest] = true
+		}
+		if j.Inputs != "" {
+			g := group{j.Inputs, j.Spec.Class}
+			if !walked[g] {
+				walked[g] = true
+				for _, k := range j.Common.Keys() {
+					need(k, j.Spec.Class)
+				}
+			}
+			own := *j
+			own.Common, own.Spec.Files = nil, j.OwnInputs
+			j = &own
 		}
 		for _, k := range inputKeys(j) {
 			need(k, j.Spec.Class)
@@ -874,10 +1213,16 @@ func (q *Queue) recipeTiers() map[string]int {
 		if !needsInputs(j.State) {
 			continue
 		}
-		tier := contract.JobTier(j.Spec.Class, j.Priority)
-		variantDemand(q.variants[j.ID], j.Spec.Class, func(key, _ string) {
-			recordRecipeTier(tiers, key, tier)
-		})
+		tier := contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority)
+		for _, v := range q.variants[j.ID] {
+			tier := tier
+			if v.Form != nil && v.Form.Check {
+				tier = contract.TrialTier // it was rebuilt for a trial, and yields to any job's own
+			}
+			variantDemand([]contract.Variant{v}, j.Spec.Class, func(key, _ string) {
+				recordRecipeTier(tiers, key, tier)
+			})
+		}
 	}
 	return tiers
 }

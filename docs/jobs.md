@@ -57,7 +57,7 @@ myce spec check --resolve --entry NAME
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
-| `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
+| `needs.cpu_cores` | 1 charged | Threads the job is told to run. Omitted, an experiment is told its charge plus a share of the cores its machine has spare. Admission uses measured use when known |
 | `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums. A positive `min_device_memory_gb` requires that much total device memory and excludes CPU even on a mixed platform list. |
 | `needs.memory_gb` | Auto | Total first-run device memory for GPU work, or RAM for CPU work |
 | `needs.gpu.shardable` | `false` | The command can partition across the assigned cards when its model outgrows one card |
@@ -118,7 +118,7 @@ advanced:
 |---|---|---|
 | `resumable` | `false` | The command implements the [checkpoint contract](files.md#resumable-jobs) |
 | `checkpoint` | Configured mode | `local_files` for the Python checkpoint helper |
-| `wall_time` | Unlimited | Per-attempt limit (Go duration) |
+| `wall_time` | Unlimited | Per-attempt limit (Go duration), without the time other work kept it from a processor |
 | `allow_cpu_fallback` | `false` | GPU work may run on CPU with `MYCE_DEVICE=cpu` when no GPU fits. Incompatible with a device pin or device memory minimum. |
 | `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |
@@ -226,6 +226,10 @@ producer, map its output names directly. Status shows `dependency.state`
 (`blocked`, then `ready`). A failed producer fails waiting consumers
 (`upstream_failed`). Cancelling the producer cancels waiting consumers
 (`upstream_cancelled`). Expired producer outputs give `result_expired`.
+Production that asks for a result made in a [rebuilt form](scheduling.md#gpu-forms)
+or a trial gets `result_rebuilt`: run the producer again with `--platform` and a
+new key, and submit `after` that job. Of a fan-out, only the pieces it takes
+files from matter.
 
 ## Keyed submission and cancellation
 

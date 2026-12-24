@@ -171,6 +171,7 @@ type placementSample struct {
 	LastSeen  time.Time
 	Period    time.Duration
 	Preparing bool
+	Offered   string `json:",omitempty"`
 	BuildRAM  uint64
 	ReplanRAM bool
 }
@@ -219,7 +220,7 @@ func (m *machine) restoreSampleFrom(v *paged.View, term uint64, planning bool, i
 	m.sample, m.ready, m.cached, m.reported = c.Sample, c.Ready, c.Cached, len(c.Attempts)
 	m.period, m.lastSeen, m.gaps = row.Period, row.LastSeen, row.Gaps
 	m.custodyIncomplete, m.inFlight = !c.LedgerComplete, c.Incomplete
-	m.preparing, m.buildRAM, m.replanRAM = row.Preparing, row.BuildRAM, row.ReplanRAM
+	m.preparing, m.offered, m.buildRAM, m.replanRAM = row.Preparing, row.Offered, row.BuildRAM, row.ReplanRAM
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments, m.buildStaging = c.Prewarm, c.Environments, c.BuildStaging
 	m.supportsSharedHost, m.publicEnvironments = c.SupportsSharedHost, c.PublicEnvironments
@@ -497,6 +498,7 @@ type custodyEdit struct {
 	Observation   *contract.Observation `json:",omitempty"`
 	Miss          *capacityRow          `json:",omitempty"`
 	File          *contract.FileRef     `json:",omitempty"`
+	Drop          *contract.FileRef     `json:",omitempty"`
 	Log           *store.LogRow         `json:",omitempty"`
 }
 
@@ -1118,7 +1120,7 @@ func (s *custodyStep) image(q *Queue, jobs map[string]pagedJob, grants map[strin
 }
 
 func (s *custodyStep) decide() error {
-	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, FileRetention: DefaultFileRetention})
+	q := queueImage(Config{Clock: contract.NewFakeClock(s.now), Variants: environment.Variants, Planner: s.req.places, FileRetention: DefaultFileRetention})
 	q.legacyPlacement = !s.req.returned
 	q.legacyResume = q.legacyPlacement && s.f.Placement == 0
 	q.openedAt = time.Unix(0, s.f.OpenedAt).UTC()
@@ -1166,6 +1168,13 @@ func (s *custodyStep) decide() error {
 		}
 		result = state
 	case contract.SleepNotice:
+		var last placementSample
+		if err := readWorkerJSON(s.v, workerKey(workerSample, s.machine), &last); err != nil && !errors.Is(err, paged.ErrMissing) {
+			return err
+		}
+		if report.Round != 0 && last.Report.Session == report.Session && report.Round < last.Report.Round {
+			return contract.ErrStale
+		}
 		if err := d.sleep(report); err != nil {
 			return err
 		}
@@ -1249,7 +1258,7 @@ func (s *custodyStep) decide() error {
 		}
 		q.publishContact(placed, arrived, changed, &reply)
 		m = q.machines[s.machine]
-		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
+		sample := placementSample{Term: s.f.Term, Report: small, LastSeen: arrived, Gaps: m.gaps, Period: m.period, Preparing: m.preparing, Offered: m.offered, BuildRAM: m.buildRAM, ReplanRAM: m.replanRAM}
 		if err := s.stageWrite(workerKey(workerSample, s.machine), sample); err != nil {
 			return err
 		}
@@ -1357,7 +1366,8 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 				return err
 			}
 		}
-		if row.CheckpointRef != 0 && row.Checkpoint != nil && len(row.Checkpoint.Files) > 0 {
+		// A whole program is one file, kept on the row so whatever drops the save can name it.
+		if row.CheckpointRef != 0 && row.Checkpoint != nil && !row.Checkpoint.Whole() && len(row.Checkpoint.Files) > 0 {
 			checkpoint := *row.Checkpoint
 			checkpoint.Files = nil
 			row.Checkpoint = &checkpoint
@@ -1426,6 +1436,11 @@ func (s *custodyStep) changes(w *txn, jobs map[string]pagedJob, grants map[strin
 	}
 	for _, ref := range w.see {
 		if err := s.enqueueEdit(custodyEdit{File: &ref}); err != nil {
+			return err
+		}
+	}
+	for _, ref := range w.drop {
+		if err := s.enqueueEdit(custodyEdit{Drop: &ref}); err != nil {
 			return err
 		}
 	}
@@ -1630,6 +1645,8 @@ func (s *custodyStep) persistEdit() error {
 		return putJSON(s.tx.Batch(), paged.Key{Space: paged.Work, Owner: dirtyUsage, Seq: uint64(row)}, true)
 	case edit.File != nil:
 		return s.see(*edit.File)
+	case edit.Drop != nil:
+		return dropFile(s.tx, *edit.Drop, s.f.Clock)
 	case edit.Observation != nil:
 		return appendPaged(s.tx, store.Observations, edit.Observation, edit.Observation.At.UnixNano())
 	case edit.Miss != nil:
@@ -1711,7 +1728,7 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 	if bound.FitsControl() {
 		return nil
 	}
-	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, Tools: r.Tools, Recipe: r.Recipe}
+	details := contract.WorkerDetails{ReleasePreparations: r.ReleasePreparations, Machine: c.Machine, Session: c.Session, Ledger: c.Ledger, DiskNeed: r.DiskNeed, ProductionDisk: r.ProductionDisk, Tools: r.Tools, Recipe: r.Recipe}
 	if details.Recipe != nil {
 		details.PolicyRevision = base.planPolicyRevision
 		details.ParityGeneration = base.parityGeneration
@@ -1725,7 +1742,7 @@ func budgetReply(put func(paged.Key, any) error, c contract.Checkin, r *contract
 	}
 	version := contract.VersionOf(data)
 	bound.ReleasePreparations = nil
-	bound.DiskNeed, bound.Tools, bound.Recipe = nil, nil, nil
+	bound.DiskNeed, bound.ProductionDisk, bound.Tools, bound.Recipe = nil, nil, nil, nil
 	bound.Details = &version
 	if !bound.FitsControl() {
 		return command.ErrLimit
@@ -2264,7 +2281,7 @@ func readPolicy(v *paged.View, q *Queue) error {
 	return nil
 }
 
-// Only recipes can occupy the serial builder. Walk the live sources of
+// Only recipes can occupy a builder. Walk the live sources of
 // the demand reducer, skipping manifests and all registration claims.
 func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim func(string, int)) (paged.Key, error) {
 	r, err := v.Next(after)
@@ -2284,7 +2301,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 			return after, paged.ErrCorrupt
 		}
 		for _, key := range entry.staging {
-			claim(key, contract.JobTier(src.Class, entry.job.Priority))
+			claim(key, contract.BuildTier(entry.job.Spec.ReplicaSpare, src.Class, entry.job.Priority))
 		}
 		return r.Key, nil
 	}
@@ -2299,7 +2316,7 @@ func nextRecipeSource(v *paged.View, after paged.Key, state *plannerState, claim
 	if err != nil {
 		return after, err
 	}
-	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.JobTier(class, j.Priority)) })
+	liveRecipes(j, ext, src.Class, func(key, class string) { claim(key, contract.BuildTier(j.Spec.ReplicaSpare, class, j.Priority)) })
 	return r.Key, nil
 }
 
@@ -2326,13 +2343,13 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			return err
 		}
 		b.plan, b.planPolicyRevision = h.Plan, h.PolicyRevision
-		if returned && (b.plan.Prewarm[b.machine] != nil || b.plan.Prefetch[b.machine] != "") {
+		if returned && (b.plan.Builds[b.machine] != nil || b.plan.Prefetch[b.machine] != "") {
 			generation, err := readParityGeneration(v)
 			if err != nil {
 				return err
 			}
 			if generation != h.ParityGeneration {
-				b.plan.Prewarm = nil
+				b.plan.Builds = nil
 				b.plan.Prefetch = nil
 			}
 			b.parityGeneration = h.ParityGeneration
@@ -2352,12 +2369,16 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 				return err
 			}
 		}
-		r := b.plan.Prewarm[b.machine]
-		if r == nil {
-			return nil
+		wanted := map[string]bool{}
+		for _, build := range b.plan.Builds[b.machine] {
+			if build.Replaces != "" {
+				wanted[build.Recipe.Key], wanted[build.Replaces] = true, true
+			}
 		}
-		active := contract.OtherPreparation(b.report.Environments, r.Key)
-		if active == "" {
+		if key := b.plan.Yields[b.machine]; key != "" {
+			wanted[key] = true
+		}
+		if len(wanted) == 0 {
 			return nil
 		}
 		if state != nil {
@@ -2370,7 +2391,7 @@ func (b *custodyBase) bindPreparation(ctx context.Context, data *paged.Store, ro
 			err = v.ReadStep(func(step *paged.View) error {
 				var err error
 				after, err = nextRecipeSource(step, after, nil, func(key string, tier int) {
-					if key == active || key == r.Key {
+					if wanted[key] {
 						recordRecipeTier(b.buildTiers, key, tier)
 					}
 				})

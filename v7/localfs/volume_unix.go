@@ -79,3 +79,24 @@ func VolumeUsage(file *os.File) (id string, free, total uint64, err error) {
 	id = fmt.Sprintf("%x:%x", st.Fsid.Val[0], st.Fsid.Val[1])
 	return id, uint64(st.Bavail) * uint64(st.Bsize), uint64(st.Blocks) * uint64(st.Bsize), nil
 }
+
+// Writable reports why names in dir can't be added or removed, if they can't.
+func Writable(dir string) error {
+	if err := unix.Access(dir, unix.W_OK|unix.X_OK); err != nil {
+		return &os.PathError{Op: "write", Path: dir, Err: err}
+	}
+	return nil
+}
+
+// LinkedInode identifies a file that has other names. It is nil for any other.
+func LinkedInode(info os.FileInfo) any {
+	if st := info.Sys().(*syscall.Stat_t); st.Nlink > 1 {
+		return [2]uint64{uint64(st.Dev), st.Ino}
+	}
+	return nil
+}
+
+// Allocated is the disk a file occupies, which can be less than its length.
+func Allocated(info os.FileInfo) uint64 {
+	return uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
+}

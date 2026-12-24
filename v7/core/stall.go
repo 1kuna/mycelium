@@ -45,8 +45,8 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 		j.Pipeline != nil || j.Spec.EffectiveClass() == "interactive" {
 		return nil
 	}
-	quiet := q.quiet(a)
-	if quiet == 0 {
+	r := q.reading(a)
+	if r.Quiet == 0 && r.Waited == 0 {
 		return nil
 	}
 	var longest time.Duration
@@ -57,10 +57,18 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 			longest, runs = max(longest, o.Run), runs+1
 		}
 	}
-	if runs == 0 || quiet.Seconds() <= longest.Seconds()*max(2, 20/float64(runs)) {
+	limit := longest.Seconds() * max(2, 20/float64(runs))
+	s := &contract.Stall{QuietSeconds: r.Quiet.Seconds(), LongestRunSeconds: longest.Seconds(), Runs: runs, Machine: a.Machine}
+	switch {
+	case runs == 0:
 		return nil
+	case s.QuietSeconds > limit:
+		return s
+	case r.Waited.Seconds() > limit:
+		s.WaitedSeconds = r.Waited.Seconds()
+		return s
 	}
-	return &contract.Stall{QuietSeconds: quiet.Seconds(), LongestRunSeconds: longest.Seconds(), Runs: runs, Machine: a.Machine}
+	return nil
 }
 
 // pieceStall is a fan-out whose every unfinished piece has stalled. Until
@@ -86,19 +94,18 @@ func (q *Queue) pieceStall(j *store.Job) *contract.Stall {
 	return out
 }
 
-// quiet is how long the worker's latest check-in says a has shown no sign
-// of work.
-func (q *Queue) quiet(a *store.Attempt) time.Duration {
+// reading is what the worker's latest check-in says of a.
+func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 	m := q.machines[a.Machine]
 	if m == nil || m.rec.Session != a.Session {
-		return 0
+		return contract.AttemptReading{}
 	}
 	for _, r := range m.sample.Attempts {
 		if r.Ref == a.Ref {
-			return r.Quiet
+			return r
 		}
 	}
-	return 0
+	return contract.AttemptReading{}
 }
 
 func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }

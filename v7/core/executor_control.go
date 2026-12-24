@@ -39,6 +39,7 @@ type plannerState struct {
 	learned          *learn.State
 	obs              map[int64]contract.Observation
 	estimate         contract.Estimator
+	runs             []contract.Observation // what estimate learned from, in row order
 	observationCount int
 	staging          stagingPages
 	ordered          []contract.WorkerSession // workers this publication gave a new order
@@ -251,7 +252,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 		for _, row := range slices.Sorted(maps.Keys(next.obs)) {
 			rows = append(rows, next.obs[row])
 		}
-		next.estimate = learn.BuildCommitted(next.learned, rows)
+		next.estimate, next.runs = learn.BuildCommitted(next.learned, rows), rows
 		next.observationCount = int(next.learned.Folded) + len(next.obs)
 	}
 	if len(attempts) > 0 {
@@ -341,7 +342,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 			for _, key := range entry.staging {
 				keys[key] = true
 				if needsInputs(j.State) {
-					recordRecipeTier(next.tiers, key, contract.JobTier(j.Spec.Class, j.Priority))
+					recordRecipeTier(next.tiers, key, contract.BuildTier(j.Spec.ReplicaSpare, j.Spec.Class, j.Priority))
 				}
 			}
 		}
@@ -386,7 +387,7 @@ func (p *plannerState) update(v *paged.View, keys []paged.Key, term uint64, open
 				}
 			}
 			reloadStaging = reloadStaging || stagingVersion(m) != stagingVersion(p.hosts[row])
-			if prior := p.hosts[row]; prior != nil && (prior.preparing && !m.preparing || prior.setupPermits < m.setupPermits) {
+			if prior := p.hosts[row]; prior != nil && ((prior.preparing && !m.preparing || len(contract.ActiveBuilds(prior.environments)) > len(contract.ActiveBuilds(m.environments))) || prior.setupPermits < m.setupPermits) {
 				next.replan = true
 			}
 			next.hosts[row] = m
@@ -536,25 +537,26 @@ func readPlannerJob(v *paged.View, row int64, prior *liveJob, manifests planMani
 	}, nil
 }
 
-// A released attempt can still fence the scarce host for the job it yielded to.
+// A released attempt can still fence the scarce host for the job it yielded to, and
+// knows where it meant its work to carry on.
 func (entry *liveJob) withYield(v *paged.View) (*liveJob, error) {
 	j := entry.job
-	if j.PlannedStops == 0 || j.Attempt == 0 {
+	if j.PlannedStops == 0 && j.Checkpoint == nil || j.Attempt == 0 {
 		return entry, nil
 	}
 	a, ok, err := readCustodyAttempt(v, contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 	if err != nil {
 		return nil, err
 	}
-	var target string
+	var target, carry string
 	if ok {
-		target = yieldedTo(&a.Attempt)
+		target, carry = yieldedTo(&a.Attempt), carriesTo(&a.Attempt)
 	}
-	if target == j.YieldTo {
+	if target == j.YieldTo && carry == j.CarryTo {
 		return entry, nil
 	}
 	job, clone := *j, *entry
-	job.YieldTo, clone.job = target, &job
+	job.YieldTo, job.CarryTo, clone.job = target, carry, &job
 	return &clone, nil
 }
 

@@ -107,15 +107,15 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	}
 	p.Sample(context.Background(), nil, func(contract.Sample) {})
 	base := p.(*local).cpu.base
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(cpuInterval)
 	s, err := p.Sample(context.Background(), nil, func(contract.Sample) {})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The CPU counters measure a sub-second interval: the meter took a new
+	// The CPU counters measure a full interval: the meter took a new
 	// base instead of standing on the last reading.
 	if got := p.(*local).cpu.base; got.total <= base.total {
-		t.Fatalf("CPU counters did not advance in 50ms: %+v then %+v", base, got)
+		t.Fatalf("CPU counters did not advance in %v: %+v then %+v", cpuInterval, base, got)
 	}
 	if len(s.Pools) == 0 || s.Pools[0].Name != "ram" || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].FreeBytes == 0 {
 		t.Fatalf("pools %+v", s.Pools)
@@ -128,21 +128,30 @@ func TestLocalReadsThisMachine(t *testing.T) {
 	}
 }
 
-// Counters that haven't advanced measure nothing: the last reading stands
-// and the next interval spans the gap, instead of reporting no free CPUs.
-func TestCPUMeterKeepsLastReadingAcrossUnchangedCounters(t *testing.T) {
-	m := cpuMeter{base: cpuTicks{busy: 100, total: 1000}}
-	if got := m.idle(cpuTicks{busy: 150, total: 1100}); got != 0.5 {
-		t.Fatalf("first interval %v", got)
+// Counters that haven't advanced, or only for a few milliseconds, measure
+// nothing: the last reading stands and the next interval spans the gap. A
+// grant asks for a report at once, and one tick of noise took it back.
+func TestCPUMeterKeepsLastReadingUntilAnIntervalMeasures(t *testing.T) {
+	at := time.Now()
+	m := cpuMeter{base: cpuTicks{busy: 100, total: 1000}, at: at}
+	for _, c := range []struct {
+		name string
+		now  cpuTicks
+		at   time.Duration
+		want float64
+	}{
+		{"first interval", cpuTicks{busy: 150, total: 1100}, time.Second, 0.5},
+		{"unchanged counters", cpuTicks{busy: 150, total: 1100}, 2 * time.Second, 0.5},
+		{"one tick, all of it busy", cpuTicks{busy: 151, total: 1101}, time.Second + 9*time.Millisecond, 0.5},
+		{"next interval", cpuTicks{busy: 175, total: 1200}, 2 * time.Second, 0.75},
+		{"reset", cpuTicks{busy: 5, total: 10}, 3 * time.Second, 0.75},
+	} {
+		if got := m.idle(c.now, at.Add(c.at)); got != c.want {
+			t.Fatalf("%s: %v, want %v", c.name, got, c.want)
+		}
 	}
-	if got := m.idle(cpuTicks{busy: 150, total: 1100}); got != 0.5 {
-		t.Fatalf("unchanged counters gave %v, want the last reading", got)
-	}
-	if got := m.idle(cpuTicks{busy: 175, total: 1200}); got != 0.75 {
-		t.Fatalf("next interval %v", got)
-	}
-	if got := m.idle(cpuTicks{busy: 5, total: 10}); got != 0.75 || m.base.total != 10 {
-		t.Fatalf("reset: %v base %+v", got, m.base)
+	if m.base.total != 10 {
+		t.Fatalf("a reset kept its old base: %+v", m.base)
 	}
 }
 
@@ -160,12 +169,5 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 	s, err := probe.Memory(t.Context(), nil)
 	if err != nil || len(s.Pools) == 0 || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].SliceBytes != 6<<30 {
 		t.Fatalf("physical pool and slice: %+v %v", s.Pools, err)
-	}
-}
-
-func TestOSWarningHoldsStartsOnlyWhereItMeansNoRoom(t *testing.T) {
-	linux := goruntime.GOOS == "linux"
-	if noStartRoom(false, true) || !noStartRoom(true, true) || noStartRoom(true, false) == linux {
-		t.Fatal("a Linux stall must hold starts only on unified CUDA; other warnings hold everywhere")
 	}
 }

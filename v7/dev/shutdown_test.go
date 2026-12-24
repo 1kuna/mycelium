@@ -16,13 +16,6 @@ import (
 	"mycelium/v7/store"
 )
 
-// hungMirror is a NAS mount that never answers: its pass ignores
-// cancellation, as a write blocked in the kernel does.
-type hungMirror struct{ never chan struct{} }
-
-func (m hungMirror) Run(context.Context, contract.Queue) error { <-m.never; return nil }
-func (hungMirror) Alerts(time.Time) []contract.Alert           { return nil }
-
 // busyClock fires the tick loop's period at once, so the loop is busy when
 // shutdown comes and the other loops' completions race its select.
 type busyClock struct{ contract.SystemClock }
@@ -36,9 +29,9 @@ func (c busyClock) After(d time.Duration) <-chan time.Time {
 	return ch
 }
 
-// Shutdown never waits on the mirror: a hung NAS write must not hold the
-// queue open, however the other loops' completions race the cancellation.
-func TestShutdownNeverWaitsOnAHungMirror(t *testing.T) {
+// Shutdown never waits on the second copies: a write blocked in the kernel by
+// a hung NAS ignores cancellation, and must not hold the queue open, however the other loops' completions race the cancellation.
+func TestShutdownNeverWaitsOnAHungNAS(t *testing.T) {
 	n, err := NewQueue(QueueConfig{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: busyClock{}})
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +39,7 @@ func TestShutdownNeverWaitsOnAHungMirror(t *testing.T) {
 	defer n.Close()
 	never := make(chan struct{})
 	defer close(never)
-	n.mirror = hungMirror{never}
+	n.secondCopies = func(context.Context) { <-never }
 	for i := range 200 {
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
@@ -56,7 +49,7 @@ func TestShutdownNeverWaitsOnAHungMirror(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Fatalf("run %d: shutdown waited on the hung mirror", i)
+			t.Fatalf("run %d: shutdown waited on the hung NAS", i)
 		}
 	}
 }
@@ -82,10 +75,6 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if err := n.Close(); err != nil { // moves the row from the WAL into the database
 		t.Fatal(err)
 	}
-	n = open()
-	done := make(chan error, 1)
-	go func() { done <- n.Run(t.Context()) }()
-
 	raw, err := os.ReadFile(cfg.DB)
 	if err != nil {
 		t.Fatal(err)
@@ -94,8 +83,7 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
-	damaged := 0 // the row, and the change log's copy of it
+	damaged := 0 // the row
 	for at := range raw {
 		if bytes.HasPrefix(raw[at:], []byte("INTACT-A")) {
 			if _, err := file.WriteAt([]byte("B"), int64(at+len("INTACT-"))); err != nil {
@@ -107,12 +95,20 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	if damaged == 0 {
 		t.Fatal("the row is not in the database file")
 	}
-	// A commit makes readers drop their cached pages.
-	if err := n.Queue.SetSetting(t.Context(), "other", []byte("1")); err != nil {
+	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := n.Queue.Setting(t.Context(), "subject"); !errors.Is(err, store.ErrCorrupt) {
-		t.Fatalf("read of the damaged row: %v", err)
+	if err := os.Remove(cfg.DB + ".checked"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	// Nothing reads the row: the check beside the queue finds it, at the
+	// earliest while the queue is still opening.
+	done := make(chan error, 1)
+	n, err = NewQueue(cfg)
+	if err != nil {
+		done <- err
+	} else {
+		go func() { done <- n.Run(t.Context()) }()
 	}
 	select {
 	case err := <-done:
@@ -122,8 +118,10 @@ func TestDamagedRowStopsTheQueueProcess(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("the damaged queue kept running")
 	}
-	if err := n.Close(); err != nil {
-		t.Fatal(err)
+	if n != nil {
+		if err := n.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n, err := NewQueue(cfg); !errors.Is(err, store.ErrCorrupt) {
 		if err == nil {

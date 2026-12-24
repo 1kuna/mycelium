@@ -208,7 +208,7 @@ def _select(rows, model, context):
                          f"This session requests {context}.")
     # A stopping replica cannot serve a pinned turn. An on-demand gateway
     # can still admit a fresh turn on a different qualified device.
-    if row.get("state") == "draining" and (row.get("on_demand") is not True or row.get("reload_held")):
+    if row.get("state") == "draining" and row.get("on_demand") is not True:
         raise web.HTTPServiceUnavailable()
     return row
 

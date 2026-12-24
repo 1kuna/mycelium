@@ -62,7 +62,10 @@ route costs only staging and a cold route has unknown setup time.
 When only one machine can fit a waiting job, portable work there can
 yield if it fits on another eligible machine once room frees. Both checks
 include the CPU cores the machine lends, host memory and whether the model
-fits on a compatible card or a supported set of cards. After exact release,
+fits on a compatible card or a supported set of cards. A job that would
+restart from scratch yields only when the waiter saves more time than the
+restart loses: the run it discards, its setup, and its wait for room on
+another machine. After exact release,
 the displaced job leaves room for the job it yielded to, even if the
 displaced job queued first. Both start when they fit together. The queue
 recovers the waiter from the last stop order after a restart.
@@ -72,9 +75,16 @@ recovers the waiter from the last stop order after a restart.
 
 For a GPU job that shares its environment cache, the worker builds missing
 main and sidecar recipes by environment key before the job can get a grant.
-The ranked plan picks a compatible worker. The worker builds one recipe at
-a time at background priority using uncommitted host RAM and the normal
-disk floor and cache protections. While the recipe builds, the job has no
+The ranked plan picks a compatible worker. A worker builds as many recipes
+side by side as it has free cores, uncommitted host RAM and disk room for,
+at background priority, so running jobs keep their speed. Jobs that need the
+same recipe share its build. If RAM or disk gets tight, the least
+urgent build stops first, reports why and waits for more room. If RAM
+is still short after that, all the others stop together. A job over
+its RAM estimate is stopped only if builds have not given back enough
+within five seconds. When a more urgent job lacks only disk that builds have
+reserved, as many of them stop as it needs. An isolated build that fills its
+volume gets a larger one and keeps what it installed. While the recipe builds, the job has no
 attempt, device charge or fence and cannot ask a running job to yield. A
 grant only opens cached recipes. If one has disappeared, the worker returns
 the grant so placement can try again.

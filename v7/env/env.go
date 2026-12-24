@@ -36,6 +36,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
@@ -77,8 +78,9 @@ type Cache struct {
 	usersChanged chan struct{}
 	recovered    int // adopted commands can still open paths from either cache layout
 	keyLock      map[string]chan struct{}
-	buildTools   *Cache // worker-owned pinned tools for scoped builds
-	measurements *Cache // attempt-only builds keep size estimates outside the attempt
+	leftovers    map[string]*Leftover // build folders an unfinished installer still owns
+	buildTools   *Cache               // worker-owned pinned tools for scoped builds
+	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
@@ -131,6 +133,9 @@ type check struct {
 	Host      string            `json:"host,omitempty"`     // host fingerprint at check time
 	At        time.Time         `json:"at"`
 	Failed    string            `json:"failed,omitempty"` // a failed check's finding (failedDir)
+	// Translation is the version of package anygpu that a rebuilt variant was
+	// checked under. The check says nothing about another.
+	Translation string `json:"translation,omitempty"`
 }
 
 var _ contract.Environments = (*Cache)(nil)
@@ -356,6 +361,9 @@ func (c *Cache) attemptCache(root string) *Cache {
 // for req.Target on req.Devices. The environment is held until Release,
 // including on a view attachment error so the caller can retry from that image.
 func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Activation, error) {
+	if r.Recipe.Retarget {
+		r.ViewRoot = "" // a shared wheel image is keyed by the author's lock
+	}
 	ctx = procenv.WithBackground(ctx, r.SharedHost)
 	routes := c
 	if r.AttemptOnly {
@@ -469,7 +477,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 		var v contract.ExtensionVariant
 		var ok bool
 		if r.Extension != nil && recipe.Key == "" {
-			v, ok = variantFor(r.Extension, r.Target)
+			v, ok = requestVariant(r)
 		}
 		if !ok || v.Execution.Main.Environment != "" {
 			return contract.Activation{}, invalidRecipe(invalid("job_environment_invalid", "recipe requires either a lock file or a binary/build"))
@@ -527,7 +535,7 @@ func (c *Cache) isolatedImageCache(recipe contract.EnvironmentRecipe) (*Cache, e
 // only the exact target's variant, never a fallback).
 func (c *Cache) command(ctx context.Context, r contract.EnvRequest, act *contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return invalidRecipe(invalid("extension_variant_missing",
 			fmt.Sprintf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)))
@@ -642,7 +650,7 @@ func requestExtensionCache(r contract.EnvRequest, act contract.Activation) strin
 // leaves no record and runs again on the next launch.
 func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return nil // command reports the missing variant
 	}
@@ -901,6 +909,27 @@ func (c *Cache) hold(key string) {
 	c.touch(key)
 }
 
+// Hold holds an environment that is ready here for someone who already uses
+// it, and reports whether there is one.
+func (c *Cache) Hold(key string) bool {
+	for _, c := range []*Cache{c, c.project, c.public} {
+		if c == nil {
+			continue
+		}
+		c.mu.Lock()
+		m, err := readMarker(c.envDir(key))
+		there := err == nil && m.Key == key
+		if there {
+			c.inUse[key]++
+		}
+		c.mu.Unlock()
+		if there {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Cache) touch(key string) {
 	now := c.clock.Now()
 	_ = os.Chtimes(filepath.Join(c.envDir(key), markerFile), now, now)
@@ -1088,10 +1117,6 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
-	steps, err := plan(r, dir, c.root)
-	if err != nil {
-		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
-	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))
 		if err = os.MkdirAll(filepath.Dir(p), 0700); err == nil {
@@ -1114,6 +1139,35 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if r.PublicPackages {
 		env["UV_CACHE_DIR"] = filepath.Join(c.root, publicUVDownloadsKey)
+	}
+	if r.Retarget {
+		uv, err := c.tool(ctx, "uv", env["PATH"])
+		if err != nil {
+			return marker{}, installerFailure(r.Key, err, installerOutput{}, installerLock{}, nil)
+		}
+		if err := retarget(ctx, &r, dir, logs, func(args ...string) error {
+			argv := append([]string{uv}, args...)
+			_, output, err := runInstaller(ctx, req, true, "", env, func(output *installerOutput, stepEnv map[string]string) (contract.AttemptReading, error) {
+				return c.exec(ctx, argv, dir, stepEnv, nil, nil, true, req, req.BackgroundRAM, output, filepath.Join(dir, stepFile), nil, "", contract.OverlayMain)
+			})
+			if err != nil && noResolution(output.tail) {
+				return errNoResolution
+			}
+			if err != nil {
+				return installerFailure(r.Key, err, output, installerLock{}, nil)
+			}
+			return nil
+		}); err != nil {
+			if req.BackgroundRAM == 0 && ctx.Err() == nil {
+				os.RemoveAll(dir)
+			}
+			return marker{}, err
+		}
+		env["UV_INDEX_STRATEGY"], env["UV_PRERELEASE"] = "unsafe-best-match", "allow"
+	}
+	steps, err := plan(r, dir, c.root)
+	if err != nil {
+		return marker{}, invalidRecipe(invalid("job_environment_invalid", err.Error()))
 	}
 	for _, step := range steps {
 		argv := step.argv
@@ -1302,11 +1356,12 @@ func (c *Cache) exec(ctx context.Context, argv []string, dir string, env map[str
 	spec := contract.ProcessSpec{Ref: contract.AttemptRef{Job: "env-" + rand.Text()[:12]},
 		Dirs: contract.AttemptDirs{Root: root, Work: dir, Tmp: tmp, Scratch: tmp}, Command: argv, Workdir: dir,
 		Env: env, Devices: devices, Sidecars: sidecars, Network: network, OOMScoreAdj: req.OOMScoreAdj, Logs: logs,
-		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, DiskWeight: req.DiskWeight}
+		Background: backgroundRAM > 0, MemoryLimit: backgroundRAM, StreamLogsOnly: installer, Share: req.Share}
 	if spec.Background {
 		spec.Env["ONEAPI_DEVICE_SELECTOR"] = "*:cpu"
 		spec.Env["HIP_VISIBLE_DEVICES"] = ""
 	}
+	spec.GPUServer = !spec.Background && !req.NoGPUServer && slices.ContainsFunc(devices, contract.Device.UnifiedCUDA)
 	if act != nil && viewRoot != "" {
 		spec.EnvOverlay, spec.SidecarOverlays = act.Overlay, act.SidecarOverlays
 		spec.ImageCopies = act.ImageCopies
@@ -1385,6 +1440,22 @@ type BuildCleanupPending struct {
 	Exited       <-chan contract.Exit
 	stopErr      error // published by KillReturned
 	cleanup      func(context.Context) error
+}
+
+// Stuck reports that the kernel took the kill and every thread left is inside
+// a system call it can't leave yet. The installer runs no more of its code and
+// asks for no more memory. It still owns its folder and volume.
+func (p *BuildCleanupPending) Stuck() bool {
+	_, err := p.StopResult()
+	return stuckReason(err) != ""
+}
+
+func stuckReason(err error) string {
+	var failure *contract.CauseError
+	if errors.As(err, &failure) && failure.Cause.Code == "custody_unresolved" {
+		return failure.Cause.Reason
+	}
+	return ""
 }
 
 // FinishStage binds cleanup to the worker lifetime, before the pending
@@ -1506,7 +1577,13 @@ func IsInstallerExit(err error) bool {
 	return errors.As(err, &exit) && completedInstallerFailure(exit.exit)
 }
 
+// qualificationFailure says whether err is a verdict on the extension. A check
+// that the machine ended is none.
 func qualificationFailure(err error) bool {
+	var exit *buildStepExit
+	if errors.As(err, &exit) && exit.exit.Cause != nil && exit.exit.Cause.Class == "host" {
+		return false
+	}
 	return !errors.Is(err, contract.ErrPublicViewUnavailable) &&
 		!errors.Is(err, contract.ErrImageCopyUnavailable) && preparationHeadroom(err) == nil
 }
@@ -1515,7 +1592,7 @@ func qualificationFailure(err error) bool {
 // req.Devices, unless a passed check already matches their fingerprints.
 func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvRequest, act contract.Activation, logs io.Writer) error {
 	x := r.Extension
-	v, ok := variantFor(x, r.Target)
+	v, ok := requestVariant(r)
 	if !ok {
 		return fmt.Errorf("extension %s@%s has no variant for %s/%s/%s", x.Name, x.Version, r.Target.OS, r.Target.Arch, r.Target.Platform)
 	}
@@ -1525,12 +1602,16 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		}
 		return nil
 	}
-	key := contract.VariantKey(contract.Variant{Target: v.Target, Cards: len(r.Devices)})
+	key := contract.VariantKey(contract.Variant{Target: r.Target, Form: r.Form, Cards: len(r.Devices)})
 	devices := map[string]string{}
 	for _, d := range r.Devices {
 		devices[d.ID] = checkFingerprint(d)
 	}
-	id := checkID(x.Digest, key, devices, r.HostFingerprint)
+	base := check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint}
+	if r.Form != nil {
+		base.Translation = anygpu.Version()
+	}
+	id := base.id()
 	// Activations have separate pass files but share this route's failure.
 	// Serialize decisions for the same fingerprint across those activations.
 	unlock, err := routes.lockKeyContext(ctx, "check/"+id)
@@ -1580,7 +1661,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
 			if r.AttemptOnly {
-				routes.attemptFailures.Store(id, check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint})
+				routes.attemptFailures.Store(id, base)
 				return err
 			}
 			// Private diagnostics can include paths or command output.
@@ -1588,7 +1669,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			if c == routes && r.PrivateRoot == "" {
 				reason = err.Error()
 			}
-			rec, _ := json.Marshal(check{Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC(), Failed: reason})
+			verdict := base
+			verdict.At, verdict.Failed = time.Now().UTC(), reason
+			rec, _ := json.Marshal(verdict)
 			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
 				_ = writeFile(failed, rec)
 			}
@@ -1642,6 +1725,11 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		defer cancel()
 	}
 	if _, err = c.exec(ctx, argv, work, env, r.Devices, act.Sidecars, false, r, 0, logs, custody, &act, r.ViewRoot, contract.OverlayQualification); err != nil {
+		var exit *buildStepExit
+		if !qualificationFailure(err) && errors.As(err, &exit) && exit.exit.Cause != nil && preparationHeadroom(err) == nil {
+			return &contract.CauseError{Cause: contract.Cause{Operation: "qualification", Class: "host", Code: exit.exit.Cause.Code,
+				Reason: "this machine ended the extension check before it had a result"}, Err: err}
+		}
 		return fail(fmt.Errorf("qualification check failed: %w", err))
 	}
 	actual, err := os.ReadFile(env[contract.EnvCheckOutput])
@@ -1651,7 +1739,9 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	if err = compareOutput(actual, x.Files[b.Output], b); err != nil {
 		return fail(fmt.Errorf("qualification check: %w", err))
 	}
-	rec, _ := json.Marshal(check{Revision: checkRevision, Extension: x.Digest, Variant: key, Devices: devices, Host: r.HostFingerprint, At: time.Now().UTC()})
+	pass := base
+	pass.Revision, pass.At = checkRevision, time.Now().UTC()
+	rec, _ := json.Marshal(pass)
 	if err = os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
 		return err
 	}
@@ -1682,14 +1772,16 @@ func readPass(file string) (check, bool) {
 	if err != nil || json.Unmarshal(data, &ch) != nil || ch.Revision != checkRevision || ch.Failed != "" {
 		return check{}, false
 	}
-	return ch, filepath.Base(file) == checkID(ch.Extension, ch.Variant, ch.Devices, ch.Host)+".json"
+	return ch, filepath.Base(file) == ch.id()+".json"
 }
 
-func checkID(digest, variant string, devices map[string]string, host string) string {
+// id names what was checked and against what, whatever came of it.
+func (ch check) id() string {
 	return hash(struct {
 		Extension, Variant, Host string
 		Devices                  map[string]string
-	}{digest, variant, host, devices})[:32]
+		Translation              string `json:",omitempty"`
+	}{ch.Extension, ch.Variant, ch.Host, ch.Devices, ch.Translation})[:32]
 }
 
 // changedDevices names the devices whose fingerprint differs from an earlier
@@ -1817,7 +1909,7 @@ func (c *Cache) AttemptFailures(inv contract.Inventory) []string {
 	var out []string
 	c.attemptFailures.Range(func(_, value any) bool {
 		ch := value.(check)
-		if fingerprintsMatch(ch, inv) {
+		if ch.current(inv) {
 			out = append(out, ch.readyKey("check_failed:"))
 		}
 		return true
@@ -1837,7 +1929,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 	failures, _ := filepath.Glob(filepath.Join(c.root, failedDir, "*.json"))
 	for _, f := range failures {
 		var ch check
-		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && fingerprintsMatch(ch, inv) {
+		if b, err := os.ReadFile(f); err == nil && json.Unmarshal(b, &ch) == nil && ch.current(inv) {
 			out = append(out, ch.readyKey("check_failed:"))
 			// Also suppress a host-wide warm hint from another cache.
 			blocked[ch.readyKey("qualified:")] = true
@@ -1862,7 +1954,7 @@ func (c *Cache) collectReady(inv contract.Inventory, blocked map[string]bool, bu
 		files = append(files, imageChecks...)
 		for _, f := range files {
 			ch, ok := readPass(f)
-			if !ok || !fingerprintsMatch(ch, inv) {
+			if !ok || !ch.current(inv) {
 				continue
 			}
 			out = append(out, ch.readyKey("qualified:"))
@@ -1911,7 +2003,12 @@ func (ch check) readyKey(prefix string) string {
 	return key
 }
 
-func fingerprintsMatch(ch check, inv contract.Inventory) bool {
+// current reports a check made on this machine as it is now, by this worker's
+// translation if the variant is rebuilt.
+func (ch check) current(inv contract.Inventory) bool {
+	if !contract.WrittenKey(ch.Variant) && ch.Translation != anygpu.Version() {
+		return false
+	}
 	if ch.Host != "" && ch.Host != inv.Fingerprint {
 		return false
 	}

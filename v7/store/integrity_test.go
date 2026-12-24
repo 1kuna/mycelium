@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -48,7 +49,14 @@ func flip(t *testing.T, path, old, new string) {
 }
 
 func TestFlippedByteStopsTheQueue(t *testing.T) {
+	inputs, err := ShareInputs(contract.FileManifest{"INPUT-A": {SizeBytes: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	fill := func(tx *Tx) error {
+		if err := tx.PutInputs(inputs); err != nil {
+			return err
+		}
 		if err := tx.Put(Settings, "machine", "MACHINE-A"); err != nil {
 			return err
 		}
@@ -62,6 +70,7 @@ func TestFlippedByteStopsTheQueue(t *testing.T) {
 		{"data", "MACHINE-A", "MACHINE-B"},
 		{"append-only data", "LOGLINE-A", "LOGLINE-B"},
 		{"index column", "OWNER-A", "OWNER-B"}, // both the row and its index: SQLite sees nothing wrong
+		{"shared inputs", "INPUT-A", "INPUT-B"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "queue.db")
@@ -71,40 +80,88 @@ func TestFlippedByteStopsTheQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 			flip(t, path, c.old, c.new)
-			_, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0)))
+			// Nothing reads the row: the check beside the queue finds it, at
+			// the earliest while the queue is still opening.
+			longAgo := time.Now().Add(-2 * checkEvery)
+			if err := os.Chtimes(path+checkedSuffix, longAgo, longAgo); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+			d, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0)))
+			if err == nil {
+				select {
+				case <-d.Damaged():
+				case <-time.After(20 * time.Second):
+					t.Error("the damage was not found")
+				}
+				err = errors.Join(d.Err(), d.Close())
+			}
 			if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), "row") {
+				t.Fatalf("damage: %v", err)
+			}
+			// It does not serve again until the database is sound.
+			if _, err := Open(path, contract.NewFakeClock(time.Unix(1000, 0))); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("opened a damaged database: %v", err)
+			}
+			flip(t, path, c.new, c.old)
+			for range 2 {
+				d = openTest(t, path)
+				if err := d.Verify(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := os.Stat(path + damagedSuffix); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("the damage record is still there: %v", err)
 			}
 		})
 	}
 
 	// A row damaged while the queue runs stops it at the read that meets it.
-	path := filepath.Join(t.TempDir(), "queue.db")
-	d := openTest(t, path)
-	write(t, d, fill)
-	if err := d.Close(); err != nil {
-		t.Fatal(err)
-	}
-	d = openTest(t, path)
-	defer d.Close()
-	flip(t, path, "MACHINE-A", "MACHINE-B")
-	d.r.SetMaxIdleConns(0) // the next read has no page cache
-	d.r.SetMaxIdleConns(2)
-	var v string
-	err := d.Read(func(tx *Tx) error { _, err := tx.Get(Settings, "machine", &v); return err })
-	if !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), `settings row "machine"`) || v != "" {
-		t.Fatalf("read %q, %v", v, err)
-	}
-	select {
-	case <-d.Damaged():
-	default:
-		t.Fatal("damage was not announced")
-	}
-	if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "other", 1) }); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("a damaged queue accepted a write: %v", err)
-	}
-	if err := d.Read(func(*Tx) error { return nil }); !errors.Is(err, ErrCorrupt) {
-		t.Fatalf("a damaged queue served a read: %v", err)
+	for _, c := range []struct {
+		row, old, new string
+		read          func(*Tx) error
+	}{
+		{`settings row "machine"`, "MACHINE-A", "MACHINE-B", func(tx *Tx) error {
+			var v string
+			_, err := tx.Get(Settings, "machine", &v)
+			return err
+		}},
+		{"manifests row", "INPUT-A", "INPUT-B", func(tx *Tx) error { _, err := tx.inputs(inputs.ID); return err }},
+	} {
+		t.Run("running, "+c.row, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "queue.db")
+			d := openTest(t, path)
+			write(t, d, fill)
+			if err := d.Close(); err != nil {
+				t.Fatal(err)
+			}
+			// This record moves the full check before serving, so only the
+			// read is left to find the damage.
+			if err := os.WriteFile(path+damagedSuffix, []byte("test"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			d = openTest(t, path)
+			defer d.Close()
+			flip(t, path, c.old, c.new)
+			d.r.SetMaxIdleConns(0) // the next read has no page cache
+			d.r.SetMaxIdleConns(2)
+			if err := d.Read(c.read); !errors.Is(err, ErrCorrupt) || !strings.Contains(err.Error(), c.row) {
+				t.Fatalf("read a damaged row: %v", err)
+			}
+			select {
+			case <-d.Damaged():
+			default:
+				t.Fatal("damage was not announced")
+			}
+			if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "other", 1) }); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("a damaged queue accepted a write: %v", err)
+			}
+			if err := d.Read(func(*Tx) error { return nil }); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("a damaged queue served a read: %v", err)
+			}
+		})
 	}
 }
 
@@ -137,6 +194,37 @@ func TestSecondProcessRefused(t *testing.T) {
 	}
 	if err := openTest(t, path).Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A process being started holds a copy of every open file until it runs its
+// own program. That copy must not keep a closed queue locked.
+func TestReopenWhileProcessesStart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "queue.db")
+	stop := make(chan struct{})
+	var starting sync.WaitGroup
+	for range 4 {
+		starting.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					exec.Command(os.Args[0], "-test.run=^$").Run()
+				}
+			}
+		})
+	}
+	defer starting.Wait()
+	defer close(stop)
+	for n := range 200 {
+		lock, err := lockDatabase(path)
+		if err != nil {
+			t.Fatalf("after %d reopens: %v", n, err)
+		}
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

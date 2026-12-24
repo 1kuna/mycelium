@@ -8,6 +8,7 @@
 package core
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
@@ -38,8 +40,11 @@ type Config struct {
 	Blobs       contract.Blobs                               // Stat outside the lock only
 	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
 	Planner     contract.Planner
+	Watch       func(contract.Snapshot, contract.Plan)                         // sees each committed plan, under the lock; optional
+	Show        func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants    contract.VariantCompiler
+	RebuildFor  []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
 	Portability contract.JobPortabilityFunc
 	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
 	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
@@ -58,6 +63,7 @@ const DefaultFileRetention = 72 * time.Hour
 // Queue is the queue authority.
 type Queue struct {
 	checkinHints
+	retentionHealth
 	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
 	legacyResume    bool           // only unversioned replicated grants and delivery
 	buildTiers      map[string]int // current competing recipes on a private check-in image
@@ -76,24 +82,31 @@ type Queue struct {
 	machines     map[string]*machine
 	exts         map[string]contract.Extension // by digest
 	latestExt    map[string]string             // extension name -> most recently registered digest
+	demand       demand
 	approvals    []contract.ParityApproval
 	policy       contract.Policy
 	policyDoc    store.PolicyDoc
 	usage        map[string]store.Use
 	obs          []contract.Observation // retained observations, oldest first
-	learned      *learn.State           // observations folded when their records expired
-	estimator    contract.Estimator
-	estAt        int // len(obs) the estimator was built from
-	plan         contract.Plan
-	portAdvice   plan.PortAdvice
-	fleet        contract.FleetRelease
-	openedAt     time.Time
-	condemned    map[string]bool   // files condemned by the last CondemnFiles call
-	fence        map[string]uint64 // file -> epoch of its last condemnation change
-	epoch        uint64            // rises with every CondemnFiles call
-	named        map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep        sync.Mutex        // serializes changes to the active file sweep
-	sweepBefore  time.Time         // index cutoff of the active sweep
+	trials       []store.Trial          // form checks without a verdict yet
+	judging      atomic.Bool            // one comparison at a time, outside mu
+	// What private said of jobs others come from, in this pass and the one before.
+	privateJobs, privateBefore map[string]bool
+	learned                    *learn.State // observations folded when their records expired
+	estimator                  contract.Estimator
+	estAt                      int // len(obs) the estimator was built from
+	plan                       contract.Plan
+	portAdvice                 plan.PortAdvice
+	fleet                      contract.FleetRelease
+	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening
+	following                  map[string]follower // machines still sending that queue's numbered rounds
+	openedAt                   time.Time
+	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
+	fence                      map[string]uint64 // file -> epoch of its last condemnation change
+	epoch                      uint64            // rises with every CondemnFiles call
+	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep                      sync.Mutex        // serializes changes to the active file sweep
+	sweepBefore                time.Time         // index cutoff of the active sweep
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -190,8 +203,13 @@ type machine struct {
 	ready    []string
 	cached   []string
 	round    uint64 // committed worker receipt
+	sender   string // the worker process whose check-in was applied last
+	delivery uint64 // its number, on the plain queue
 	reported int    // attempts listed by the last check-in
 	lost     bool
+
+	unsized []contract.UnsizedRun // see contract.MachineView
+	written map[contract.AttemptRef]written
 
 	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
@@ -200,7 +218,8 @@ type machine struct {
 	setupPermits       int
 	prewarm            bool
 	supportsSharedHost bool
-	preparing          bool // offered or still held, including cancellation
+	preparing          bool   // offered or still held, including cancellation
+	offered            string // recipe in the last reply, until the next report says what became of it
 	buildRAM           uint64
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
@@ -219,6 +238,9 @@ func newQueue(cfg Config) (*Queue, error) {
 }
 
 func queueImage(cfg Config) *Queue {
+	if cfg.Planner == nil {
+		cfg.Planner = plan.New()
+	}
 	return &Queue{
 		cfg: cfg, clock: cfg.Clock,
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
@@ -251,6 +273,10 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := q.checkImport(); err != nil {
+		db.Close()
+		return nil, err
+	}
 	q.lastSeq = db.Seq()
 	db.SubscribeStream(q.publish)
 	if err := q.resolveOpened(); err != nil {
@@ -266,12 +292,23 @@ func Open(cfg Config) (*Queue, error) {
 func (q *Queue) Damaged() <-chan struct{} { return q.db.Damaged() }
 func (q *Queue) DamageErr() error         { return q.db.Err() }
 
+// ID names this queue: a move to it is signed for this number.
+func (q *Queue) ID() uint64 { return q.db.ID() }
+
+// Generation tells this queue from copies restored from its backups.
+func (q *Queue) Generation() uint64 { return q.db.Generation() }
+
 // StartServing starts the restart grace after preparing the listeners and
 // release, so startup I/O cannot spend a worker's opportunity to report.
 func (q *Queue) StartServing() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.openedAt = q.clock.Now()
+}
+
+// Backup copies one committed state to a new local file and checks it.
+func (q *Queue) Backup(ctx context.Context, path string) (uint64, error) {
+	return q.db.Backup(ctx, path)
 }
 
 // resolveOpened decides every waiting consumer as the queue opens. A stage
@@ -328,8 +365,12 @@ func claimStateRoot(dir, dbName string) error {
 		name := e.Name()
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
-			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: "state root is not empty and has no .myce-format marker"}
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
+			message := "state root has no .myce-format marker, and it already holds " + name
+			if name == "queue-backup.json" {
+				message += "; move that file out, start the queue once, then put it back"
+			}
+			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: message}
 		}
 	}
 	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
@@ -344,16 +385,17 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	parents := map[string]*store.Job{}
+	programs := map[string]contract.WorkKey{}
 	for _, j := range q.jobs {
 		// Released attempts leave the live ledger. Restore a pending
 		// handoff once, while loading the queue, from the last grant.
-		if j.PlannedStops > 0 && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+		if (j.PlannedStops > 0 || j.Checkpoint != nil) && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
 			var a store.Attempt
 			id := store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})
 			if _, err := tx.Get(store.Attempts, id, &a); err != nil {
 				return err
 			}
-			j.YieldTo = yieldedTo(&a)
+			j.YieldTo, j.CarryTo = yieldedTo(&a), carriesTo(&a)
 		}
 		var parent *store.Job
 		if j.Parent != "" {
@@ -372,6 +414,20 @@ func (q *Queue) load(tx *store.Tx) error {
 			}
 		}
 		j.WorkRecipe = workRecipe(j, parent)
+		if j.Trial != nil {
+			continue
+		}
+		root := cmp.Or(j.Parent, j.ID)
+		if _, ok := programs[root]; !ok {
+			spec := j.Spec
+			if parent != nil {
+				spec = parent.Spec
+			}
+			programs[root] = spec.ProgramRecipe()
+		}
+		if j.Program = programs[root]; parent != nil {
+			j.Program = j.Spec.PieceProgram(programs[root], pieceArgs(j.Spec, parent.Spec), j.OwnInputs)
+		}
 	}
 	for id, j := range q.jobs {
 		if len(j.Children) == 0 {
@@ -420,6 +476,7 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	if err := tx.ExtensionsInRegistrationOrder(func(e contract.Extension) {
+		environment.RestoreExtensionFiles(&e) // older registrations stored them once
 		q.exts[e.Digest] = e
 		q.latestExt[e.Name] = e.Digest
 	}); err != nil {
@@ -435,6 +492,9 @@ func (q *Queue) load(tx *store.Tx) error {
 		return err
 	}
 	if _, err := tx.Get(store.Settings, learnedSetting, &q.learned); err != nil {
+		return err
+	}
+	if _, err := tx.Get(store.Settings, trialsSetting, &q.trials); err != nil {
 		return err
 	}
 	if err := q.loadObservations(tx); err != nil {
@@ -455,6 +515,9 @@ func (q *Queue) load(tx *store.Tx) error {
 	}
 	p.Revision = doc.Revision
 	q.policy, q.policyDoc = p, doc
+	if err := q.loadMove(tx); err != nil {
+		return err
+	}
 	if _, err := tx.Get(store.Settings, contract.SettingRelease, &q.fleet); err != nil {
 		return err
 	}
@@ -473,6 +536,9 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	v, err := q.compileVariants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
+	}
+	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
+		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	}
 	q.variants[id] = v
 	delete(q.specRefusals, id)
@@ -556,12 +622,14 @@ type txn struct {
 	before          map[string]jobVersion
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
-	order           []string // job IDs in first-touch order
+	trials          []store.Trial // replaces q.trials when set
+	order           []string      // job IDs in first-touch order
 	extra           []func(*store.Tx) error
 	usage           map[string]store.Use
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
 	see             []contract.FileRef
+	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
@@ -727,7 +795,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 && w.trials == nil && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -848,6 +916,14 @@ func (w *txn) persist(tx *store.Tx) error {
 	if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
+	if err := tx.DropFiles(w.drop...); err != nil {
+		return err
+	}
+	if w.trials != nil {
+		if err := tx.Put(store.Settings, trialsSetting, w.trials); err != nil {
+			return err
+		}
+	}
 	for _, fn := range w.extra {
 		if err := fn(tx); err != nil {
 			return err
@@ -870,6 +946,7 @@ func (w *txn) install() {
 	for id, out := range w.pieces {
 		q.pieces[id] = out
 	}
+	q.demand.stale = q.demand.stale || len(w.jobs) > 0
 	for id, j := range w.jobs {
 		if j.State.Terminal() {
 			delete(q.jobs, id)
@@ -886,6 +963,18 @@ func (w *txn) install() {
 	for id, a := range w.attempts {
 		if newOrder(q.attempts[id], a) {
 			q.WakeCheckin(contract.WorkerSession{Machine: a.Machine, Session: a.Session})
+		}
+		if m := q.machines[a.Machine]; m != nil {
+			m.noteUnsized(q.attempts[id], a, func() contract.WorkKey {
+				j := w.jobs[a.Ref.Job]
+				if j == nil {
+					j = q.jobs[a.Ref.Job]
+				}
+				if j == nil {
+					return ""
+				}
+				return q.work(j)
+			})
 		}
 		if a.Live() {
 			q.attempts[id] = a
@@ -910,10 +999,44 @@ func (w *txn) install() {
 	for project, usage := range w.usage {
 		q.usage[project] = usage
 	}
+	if w.trials != nil {
+		q.trials = w.trials
+	}
 	q.obs = append(q.obs, w.obs...)
 	if w.kick || len(w.jobs)+len(w.attempts) > 0 {
 		q.kickLocked()
 	}
+}
+
+// unsizedKept is how many ended jobs of unknown size a machine remembers: more
+// than any runs side by side, which is all the planner compares them with.
+const unsizedKept = 256
+
+// noteUnsized remembers how a job of unknown size that ended here did.
+func (m *machine) noteUnsized(was, a *store.Attempt, work func() contract.WorkKey) {
+	if !guessed(a) || was == nil || was.EndedAt != nil || a.EndedAt == nil || a.StartedAt == nil {
+		return
+	}
+	code := ""
+	if a.Cause != nil {
+		code = a.Cause.Code
+	}
+	run := contract.UnsizedRun{Work: work(), Start: *a.StartedAt, End: *a.EndedAt, RAM: max(a.PeakSamples["ram"], a.Peaks["ram"].Bytes),
+		Over: a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory ||
+			code == "memory_killed" || code == contract.CauseMemoryOverExpected || code == contract.CauseMemoryHeadroom}
+	run.Well = !run.Over && (a.Outcome == contract.OutcomeAccepted || a.Outcome == contract.OutcomeJobFault)
+	// A new slice each time: a plan may still read the old one.
+	m.unsized = append(slices.Clone(m.unsized[max(0, len(m.unsized)+1-unsizedKept):]), run)
+}
+
+// guessed says whether nobody knew how much memory a would take.
+func guessed(a *store.Attempt) bool {
+	for _, source := range a.MemorySources {
+		if source == contract.MemoryGuess {
+			return true
+		}
+	}
+	return false
 }
 
 // storedJob reads one job row; nil when unknown.

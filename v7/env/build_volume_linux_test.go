@@ -2,13 +2,17 @@ package env
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
@@ -43,7 +47,8 @@ func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
 	stage := t.TempDir()
 	image := filepath.Join(stage, buildVolumeBacking)
 	stop := errors.New("stop after the first helper")
-	err := createBuildVolume(t.Context(), stage, "", 1<<20, nil, func(cmd *exec.Cmd) error {
+	v := &buildVolume{image: image}
+	v.run = func(cmd *exec.Cmd) error {
 		if _, err := os.Stat(image); !errors.Is(err, fs.ErrNotExist) {
 			t.Errorf("the worker created the image before %v: %v", cmd.Args, err)
 		}
@@ -52,8 +57,8 @@ func TestBuildVolumeImageCreatedByHelper(t *testing.T) {
 		}
 		_, err := os.Stat(image)
 		return errors.Join(err, stop)
-	})
-	if !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
+	}
+	if err := v.create(t.Context(), 1<<20); !errors.Is(err, stop) || errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("first helper did not create the image: %v", err)
 	}
 }
@@ -73,7 +78,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, nil, 0)
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +96,7 @@ func TestIsolatedBuildGitLockExcludesSecondOpen(t *testing.T) {
 		flock -n -E 42 "$dir/repo" true || status=$?
 		test "$status" = 42
 	`
-	work := filepath.Join(volume, "build")
+	work := filepath.Join(volume.work, "build")
 	c := &Cache{run: run}
 	_, err = c.runIsolatedBuildStep(t.Context(), stage, work, "/bin/sh", []string{"/bin/sh", "-c", script},
 		buildEnv(work, work), contract.EnvRequest{}, installerLock{})
@@ -119,7 +124,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	work, err := c.mountBuildVolume(t.Context(), stage, 96<<20, nil, contract.DiskWeight("experiment", "normal"))
+	v, err := c.mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, contract.Share("experiment", "normal"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +142,7 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			t.Fatalf("FUSE cgroup member = %q, %v", comm, err)
 		}
 	}
-	name := filepath.Join(work, "tmp_pack")
+	name := filepath.Join(v.work, "tmp_pack")
 	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0444)
 	if err != nil {
 		t.Fatal(err)
@@ -151,6 +156,62 @@ func TestBuildVolumeAllowsGitPackCreation(t *testing.T) {
 			f.Close()
 		}
 		t.Fatalf("a new write open must respect the file mode: %v", err)
+	}
+}
+
+// A stopped fuse2fs answers nothing, and a call waiting on it can't be killed.
+func TestBuildVolumeAbortFreesAStalledCall(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(stage, buildVolumeBacking)
+	var helper int
+	procs, _ := filepath.Glob("/proc/[0-9]*/cmdline")
+	for _, p := range procs {
+		if raw, err := os.ReadFile(p); err == nil && strings.HasPrefix(string(raw), "fuse2fs\x00") && strings.Contains(string(raw), image) {
+			helper, _ = strconv.Atoi(filepath.Base(filepath.Dir(p)))
+		}
+	}
+	if helper == 0 {
+		t.Fatal("no fuse2fs serves the volume")
+	}
+	if err := syscall.Kill(helper, syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Kill(helper, syscall.SIGKILL)
+	// It can still answer until the kernel has stopped each of its threads.
+	for stopped := false; !stopped; time.Sleep(time.Millisecond) {
+		stopped = true
+		tasks, _ := filepath.Glob(fmt.Sprintf("/proc/%d/task/*/stat", helper))
+		for _, task := range tasks {
+			raw, _ := os.ReadFile(task)
+			_, state, _ := strings.Cut(string(raw), ") ")
+			stopped = stopped && strings.HasPrefix(state, "T")
+		}
+	}
+	stalled := make(chan error, 1)
+	go func() { stalled <- os.WriteFile(filepath.Join(volume.work, "file"), []byte("x"), 0o600) }()
+	select {
+	case err := <-stalled:
+		t.Fatalf("a stopped helper answered: %v", err)
+	case <-time.After(time.Second):
+	}
+	if err := abortBuildVolume(stage); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-stalled:
+		if err == nil {
+			t.Fatal("a write to an aborted volume succeeded")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the call is still waiting on the stopped helper")
+	}
+	if err := removeBuildStage(t.Context(), stage); err != nil {
+		t.Fatal(err)
 	}
 }
 

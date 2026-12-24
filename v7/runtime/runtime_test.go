@@ -265,36 +265,37 @@ func start(t *testing.T, r contract.Runner, s contract.ProcessSpec) contract.Pro
 	return proc
 }
 
-func waitExitOf(t *testing.T, proc contract.Process, within time.Duration) contract.Exit {
+func waitExitOf(t *testing.T, proc contract.Process) contract.Exit {
 	t.Helper()
 	select {
 	case e := <-proc.Done():
 		return e
-	case <-time.After(within):
+	case <-testhost.LastCall(t):
 		if p, ok := proc.(*process); ok {
 			if p.TreeExitAt().IsZero() {
-				t.Fatalf("tree exit unconfirmed after %s (supervisor live: %t)", within, p.LiveTree())
+				t.Fatalf("tree exit unconfirmed (supervisor live: %t)", p.LiveTree())
 			}
 			select {
 			case <-p.finished:
-				t.Fatalf("exit delivery pending after %s", within)
+				t.Fatal("exit delivery pending")
 			default:
-				t.Fatalf("tree exited, log drain pending after %s", within)
+				t.Fatal("tree exited, log drain pending")
 			}
 		}
-		t.Fatalf("attempt exit unconfirmed after %s", within)
+		t.Fatal("attempt exit unconfirmed")
 	}
 	return contract.Exit{}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if cond() {
-			return
+	for last := testhost.LastCall(t); !cond(); {
+		select {
+		case <-last:
+			t.Fatalf("still waiting for %s", what)
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
-	t.Fatalf("timed out waiting for %s", what)
 }
 
 func alive(pid int) bool {
@@ -318,7 +319,7 @@ func TestExitCodeAndLogs(t *testing.T) {
 	s := spec(t, `echo "token=${MYCE_TOKEN:-none} queue=${MYCE_QUEUE:-none} tmp=$TMPDIR"; exit 3`)
 	s.Logs = &logs
 	s.Dirs.Checkpoint = "" // as an environment build runs: no checkpoint directory
-	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	e := waitExitOf(t, start(t, New(Config{}), s))
 	if e.Code != 3 || e.Signaled {
 		t.Fatalf("exit %+v", e)
 	}
@@ -343,7 +344,7 @@ func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
 		if proc.TreeExitAt().IsZero() {
 			t.Fatal("missing exit time")
 		}
-	case <-time.After(10 * time.Second):
+	case <-testhost.LastCall(t):
 		t.Fatal("blocked log relay hid process exit")
 	}
 	select {
@@ -355,7 +356,7 @@ func TestTreeExitPrecedesBlockedLogRelay(t *testing.T) {
 	if _, err := io.ReadFull(reader, buf); err != nil || string(buf) != "finished\n" {
 		t.Fatalf("relay returned %q: %v", buf, err)
 	}
-	if exit := waitExitOf(t, proc, 10*time.Second); !exit.At.Equal(proc.TreeExitAt()) {
+	if exit := waitExitOf(t, proc); !exit.At.Equal(proc.TreeExitAt()) {
 		t.Fatalf("exit time changed during log drain: %v", exit.At)
 	}
 }
@@ -364,7 +365,7 @@ func TestInstallerLogsAreStreamedWithoutSpool(t *testing.T) {
 	var logs logBuf
 	s := spec(t, "echo private-installer-output >&2; exit 3")
 	s.Logs, s.StreamLogsOnly = &logs, true
-	if exit := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second); exit.Code != 3 {
+	if exit := waitExitOf(t, start(t, New(Config{}), s)); exit.Code != 3 {
 		t.Fatalf("exit %+v", exit)
 	}
 	if !strings.Contains(logs.String(), "private-installer-output") {
@@ -392,7 +393,7 @@ wait`)
 	if err := proc.Kill(); err != nil {
 		t.Fatal(err)
 	}
-	e := waitExitOf(t, proc, 10*time.Second)
+	e := waitExitOf(t, proc)
 	if !e.Signaled {
 		t.Fatalf("exit %+v", e)
 	}
@@ -417,7 +418,7 @@ func TestKillDuringForks(t *testing.T) {
 		if err := proc.Kill(); err != nil {
 			t.Fatalf("round %d: kill during fork: %v (cause: %v)", i, err, errors.Unwrap(err))
 		}
-		waitExitOf(t, proc, 10*time.Second)
+		waitExitOf(t, proc)
 		time.Sleep(100 * time.Millisecond) // a missed child becomes visible once scheduled
 		if out, _ := exec.Command("pgrep", "-f", tag).Output(); len(bytes.TrimSpace(out)) > 0 {
 			t.Errorf("round %d: daemons survived the kill: %s", i, out)
@@ -433,7 +434,7 @@ sleep 300 & echo $! > bg
 perl -e 'use POSIX; if (fork()==0) { POSIX::setsid(); open F, ">>bg"; print F "$$\n"; close F; sleep 12 }'
 while [ "$(wc -l < bg)" -lt 2 ]; do sleep 0.01; done
 exit 4`)
-	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	e := waitExitOf(t, start(t, New(Config{}), s))
 	if e.Code != 4 {
 		t.Fatalf("exit %+v", e)
 	}
@@ -450,21 +451,51 @@ exit 4`)
 
 type thawProbe struct {
 	group
-	background bool
+	gaveWay bool
 }
 
 func (p *thawProbe) thaw(background bool) error {
-	p.background = background
+	p.gaveWay = background
 	return nil
 }
 
+func (p *thawProbe) background(on bool, _ float64) error { return p.thaw(on) }
+
 // Adopted processes also use the launch plan saved by the first worker.
+// A job in the background was credited all the time it ran, and one that keeps
+// starting short commands far more than the kernel saw anything of it wait. So
+// a job that hangs never reached its time limit.
+func TestOnlyTimeWithoutAProcessorIsCredited(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		use  usage
+		want time.Duration
+	}{
+		{"it runs most of the time", usage{cpu: 3.72, runnable: 4.01}, 290 * time.Millisecond},
+		{"four threads that take turns with others", usage{cpu: 8, runnable: 16}, 2 * time.Second},
+		{"estimated from commands that ended", usage{cpu: 1, runnable: 3.5, pressed: 450 * time.Millisecond}, 450 * time.Millisecond},
+		{"four that share the one core they may use", usage{cpu: 4, runnable: 16, cores: 1}, 0},
+	} {
+		p, now := &process{}, time.Now()
+		p.wait(usage{}, now)
+		if p.wait(tc.use, now.Add(4*time.Second)); (p.waited - tc.want).Abs() > 20*time.Millisecond {
+			t.Errorf("%s: credited %v, want %v", tc.name, p.waited, tc.want)
+		}
+	}
+}
+
 func TestSharedHostThawPolicy(t *testing.T) {
 	for _, initial := range []bool{true, false} {
-		g := &thawProbe{background: !initial}
+		g := &thawProbe{gaveWay: !initial}
 		p := &process{g: g, plan: &plan{Background: initial}}
-		if err := p.Thaw(false); err != nil || g.background != initial {
-			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.background, err)
+		if err := p.Thaw(false); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(true, 0); err != nil || !g.gaveWay {
+			t.Fatalf("initial background=%v, gave way=%v: %v", initial, g.gaveWay, err)
+		}
+		if err := p.Background(false, 0); err != nil || g.gaveWay != initial {
+			t.Fatalf("initial background=%v, back to %v: %v", initial, g.gaveWay, err)
 		}
 	}
 }
@@ -499,7 +530,7 @@ func TestTerminateReachesMain(t *testing.T) {
 	if err := proc.Terminate(); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 7 {
+	if e := waitExitOf(t, proc); e.Code != 7 {
 		t.Fatalf("exit %+v", e)
 	}
 }
@@ -543,7 +574,7 @@ func testAdoptAfterWorkerRestart(t *testing.T, root string, plainDarwin bool) {
 	if err := proc.Terminate(); err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 9 {
+	if e := waitExitOf(t, proc); e.Code != 9 {
 		t.Fatalf("exit %+v", e)
 	}
 	waitFor(t, "adopted output reaches the new worker's logs", func() bool { return strings.Contains(logs.String(), "adopted-output") })
@@ -565,13 +596,13 @@ func (s *slowLog) Write(p []byte) (int, error) {
 func TestAdoptedFastExitDeliversTheWholeLog(t *testing.T) {
 	s := spec(t, `i=0; while [ $i -lt 4000 ]; do echo "line $i of the tail"; i=$((i+1)); done; echo last-line`)
 	proc := start(t, New(Config{}), s)
-	waitExitOf(t, proc, 20*time.Second)
+	waitExitOf(t, proc)
 	var logs slowLog
 	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitExitOf(t, adopted, 20*time.Second)
+	waitExitOf(t, adopted)
 	got := logs.String() // read at the exit, as the worker's final flush does
 	want, _ := os.ReadFile(logPath(s.Dirs.Root))
 	if got != string(want) || !strings.HasSuffix(got, "last-line\n") {
@@ -608,17 +639,17 @@ func TestAdoptBeforeTheLogExistsForwardsItsOutput(t *testing.T) {
 
 func TestAdoptReplaysOnlyItsOwnTreesOutput(t *testing.T) {
 	first := spec(t, `echo first-step`)
-	waitExitOf(t, start(t, New(Config{}), first), 20*time.Second)
+	waitExitOf(t, start(t, New(Config{}), first))
 	second := spec(t, `echo second-step`)
 	second.Dirs = first.Dirs
 	proc := start(t, New(Config{}), second)
-	waitExitOf(t, proc, 20*time.Second)
+	waitExitOf(t, proc)
 	var logs syncBuffer
 	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), &logs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	waitExitOf(t, adopted, 20*time.Second)
+	waitExitOf(t, adopted)
 	if got := logs.String(); got != "second-step\n" {
 		t.Fatalf("adopted log %q", got)
 	}
@@ -647,7 +678,7 @@ func TestJobWaitsForRecordedCustody(t *testing.T) {
 		}
 		return nil
 	}
-	if e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second); e.Code != 0 || !ran() {
+	if e := waitExitOf(t, start(t, New(Config{}), s)); e.Code != 0 || !ran() {
 		t.Fatalf("exit %+v, ran %v", e, ran())
 	}
 
@@ -668,6 +699,56 @@ func TestJobWaitsForRecordedCustody(t *testing.T) {
 	waitFor(t, "the held supervisor ends", func() bool { return !alive(leader) })
 	if ran() {
 		t.Fatal("the job ran although its custody was never recorded")
+	}
+}
+
+// The worker's last contact check can be long past when a paused supervisor
+// resumes, so the launcher checks again right before the command.
+func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			s := spec(t, "touch ran")
+			limit := 10 * time.Second
+			if late {
+				limit = 200 * time.Millisecond
+			}
+			before := contract.SinceBoot(contract.SystemClock{}) + limit
+			s.StartBefore = func() *time.Duration { return &before }
+			s.Record = func(c contract.Custody) error { return syscall.Kill(c.Leader, syscall.SIGSTOP) }
+			proc := start(t, New(Config{}), s)
+			if late {
+				time.Sleep(limit)
+			}
+			if err := syscall.Kill(proc.Custody().Leader, syscall.SIGCONT); err != nil {
+				t.Fatal(err)
+			}
+			e := waitExitOf(t, proc)
+			_, err := os.Stat(filepath.Join(s.Dirs.Work, "ran"))
+			if ran := err == nil; ran == late {
+				t.Errorf("ran %t: %+v", ran, e)
+			}
+			if lost := e.Cause != nil && e.Cause.Code == contract.CauseContactLost && e.Cause.Class == "host"; lost != late {
+				t.Errorf("exit %+v, cause %+v", e, e.Cause)
+			}
+		})
+	}
+}
+
+func TestStartLine(t *testing.T) {
+	for _, line := range []string{goAhead, goLine(nil)} {
+		if got, ok := parseGo(line); !ok || got != nil {
+			t.Errorf("%q gave %v, %t", line, got, ok)
+		}
+	}
+	for _, want := range []time.Duration{-5, 0, 5} {
+		if got, ok := parseGo(goLine(&want)); !ok || got == nil || *got != want {
+			t.Errorf("%d gave %v, %t", want, got, ok)
+		}
+	}
+	for _, line := range []string{"", "go", "go \n", "go x\n", attachAhead} {
+		if _, ok := parseGo(line); ok {
+			t.Errorf("%q authorized a start", line)
+		}
 	}
 }
 
@@ -857,7 +938,7 @@ func TestAdoptRefusesReusedPID(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+	if e := waitExitOf(t, proc); !lostExit(e) {
 		t.Fatalf("exit %+v", e)
 	}
 }
@@ -880,7 +961,7 @@ func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(s.Dirs.Work, "go"), nil, 0o600)
-	if e := waitExitOf(t, proc, 10*time.Second); e.Code != 0 || e.Signaled || e.Cause != nil {
+	if e := waitExitOf(t, proc); e.Code != 0 || e.Signaled || e.Cause != nil {
 		t.Fatalf("exit %+v", e)
 	}
 }
@@ -894,7 +975,7 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(exitPath(s.Dirs.Root), "x"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	e := waitExitOf(t, start(t, New(Config{}), s), 10*time.Second)
+	e := waitExitOf(t, start(t, New(Config{}), s))
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
 	}
@@ -1078,14 +1159,14 @@ func TestKilledSupervisorLeavesTheExitUnknown(t *testing.T) {
 	proc := start(t, New(Config{}), s)
 	waitFor(t, "attempt running", func() bool { _, err := os.Stat(filepath.Join(s.Dirs.Work, "ready")); return err == nil })
 	syscall.Kill(proc.Custody().Leader, syscall.SIGKILL)
-	if e := waitExitOf(t, proc, 10*time.Second); !lostExit(e) {
+	if e := waitExitOf(t, proc); !lostExit(e) {
 		t.Fatalf("exit %+v", e)
 	}
 	adopted, err := New(Config{}).Adopt(context.Background(), proc.Custody(), nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e := waitExitOf(t, adopted, 10*time.Second); !lostExit(e) {
+	if e := waitExitOf(t, adopted); !lostExit(e) {
 		t.Fatalf("adopted exit %+v", e)
 	}
 }
@@ -1099,7 +1180,7 @@ func (fullLog) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
 func TestFullLogNeverStallsTheJob(t *testing.T) {
 	s := spec(t, `i=0; while [ $i -lt 5000 ]; do echo "line $i of output, more than a pipe holds"; i=$((i+1)); done`)
 	s.Logs = fullLog{}
-	if e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second); e.Code != 0 || e.Cause != nil {
+	if e := waitExitOf(t, start(t, New(Config{}), s)); e.Code != 0 || e.Cause != nil {
 		t.Fatalf("exit %+v", e)
 	}
 }
@@ -1148,7 +1229,7 @@ func TestFleetCredentialsUnreadable(t *testing.T) {
 			s.ReadRoots = []string{base}
 			var logs logBuf
 			s.Isolation, s.Logs = isolation, &logs
-			e := waitExitOf(t, start(t, r, s), 20*time.Second)
+			e := waitExitOf(t, start(t, r, s))
 			out := logs.String()
 			if strings.Contains(out, "secret") || !strings.Contains(out, "done") || !strings.Contains(out, "data-ok") || isolation == "unsandboxed" && !strings.Contains(out, "tool-ok") {
 				t.Fatalf("exit %+v, output %q", e, out)
@@ -1174,7 +1255,7 @@ func TestSidecarReadiness(t *testing.T) {
 	if _, ok := p.Started(); ok {
 		t.Fatal("the command counted as started before its sidecar was ready")
 	}
-	e := waitExitOf(t, p, 20*time.Second)
+	e := waitExitOf(t, p)
 	if e.Code != 0 || !strings.Contains(logs.String(), "ok main-ok") {
 		t.Fatalf("exit %+v, output %q", e, logs.String())
 	}
@@ -1192,7 +1273,7 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 			s := spec(t, "exit 0")
 			zero := 0
 			s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", tc.command}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: tc.timeout}}}
-			e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+			e := waitExitOf(t, start(t, New(Config{}), s))
 			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || e.Cause.Reason != "" {
 				t.Fatalf("exit %+v cause %+v", e, e.Cause)
 			}
@@ -1212,7 +1293,28 @@ func TestSidecarSlowReadinessResponse(t *testing.T) {
 	}))
 	defer server.Close()
 	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if _, cause := awaitReady(m, nil, nil, nil); cause != "" {
+	if _, cause := awaitReady(m, noWait, nil, nil, nil); cause != "" {
+		t.Fatal(cause)
+	}
+}
+
+func noWait() time.Duration { return 0 }
+
+// A sidecar that outranked work kept from a processor gets its time all the
+// same; one that had the processors does not.
+func TestSidecarReadinessLeavesOutWaitingForAProcessor(t *testing.T) {
+	began := time.Now()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if time.Since(began) < 400*time.Millisecond {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer server.Close()
+	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 100 * time.Millisecond}
+	if detail, _ := awaitReady(m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
+		t.Fatalf("not ready in time, but got %q", detail)
+	}
+	if _, cause := awaitReady(m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
 		t.Fatal(cause)
 	}
 }
@@ -1228,7 +1330,7 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, nil, nil, terms)
+		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
 		result <- cause
 	}()
 	<-started
@@ -1295,13 +1397,11 @@ func TestSidecarEvalReceipt(t *testing.T) {
 			proc := start(t, New(Config{StateRoot: s.Dirs.Root}), s)
 			var release int64
 			if barrier != nil {
-				barrier.SetDeadline(time.Now().Add(10 * time.Second))
 				conn, err := barrier.Accept()
 				if err != nil {
 					t.Fatal(err)
 				}
 				defer conn.Close()
-				conn.SetDeadline(time.Now().Add(10 * time.Second))
 				var b [1]byte
 				if _, err = io.ReadFull(conn, b[:]); err != nil || b[0] != 'G' {
 					t.Fatalf("gate: %v %v", b, err)
@@ -1325,7 +1425,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 					}
 				}
 			}
-			exit := waitExitOf(t, proc, 20*time.Second)
+			exit := waitExitOf(t, proc)
 			if (exit.Code == 0) != (mode != "main failed to start") {
 				t.Fatalf("unexpected exit %+v", exit)
 			}
@@ -1351,7 +1451,7 @@ func TestSidecarEvalReceipt(t *testing.T) {
 func TestMemoryCapKillsAsOOM(t *testing.T) {
 	s := spec(t, `perl -e '$x = "a" x (64*1024*1024); sleep 30'`)
 	s.MemoryLimit = 16 << 20
-	e := waitExitOf(t, start(t, New(Config{}), s), 20*time.Second)
+	e := waitExitOf(t, start(t, New(Config{}), s))
 	if !e.OOM || !e.MemoryLimitHit || e.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("exit %+v", e)
 	}

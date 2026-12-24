@@ -25,7 +25,7 @@ func (s spec) contract() contract.Spec {
 		Reference: s.Reference.contract(), VerifiedOnly: s.VerifiedOnly,
 		Resumable: s.Resumable, CheckpointPolicy: s.CheckpointPolicy, Preemptible: s.Preemptible, WallTime: s.WallTime, CheckpointGrace: s.CheckpointGrace,
 		GiveUpAt: s.GiveUpAt, StartBy: s.StartBy, StartWindow: s.StartWindow, ExpectedMinutes: s.ExpectedMinutes,
-		Isolation: s.Isolation, Reason: s.Reason, RequirementReasons: s.RequirementReasons, RequireTarget: s.RequireTarget,
+		Isolation: s.Isolation, Reason: s.Reason, RequirementReasons: s.RequirementReasons, RequireTarget: s.RequireTarget, OnlyPlatform: s.OnlyPlatform,
 		AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, SizeHint: contract.SizeHint(s.SizeHint),
 		MemoryLimitGB: s.MemoryLimitGB, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, ExclusiveDevice: s.ExclusiveDevice,
 		AuthoringOrigin: s.AuthoringOrigin, PrepareSource: s.PrepareSource, ProfileMemory: s.ProfileMemory,
@@ -131,7 +131,7 @@ func (m manifest) contract() contract.FileManifest {
 	}
 	out := contract.FileManifest{}
 	for k, v := range m {
-		out[k] = contract.FileRef(v)
+		out[k] = contract.FileRef{SHA256: v.SHA256, SizeBytes: v.SizeBytes}
 	}
 	return out
 }

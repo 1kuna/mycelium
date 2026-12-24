@@ -3,6 +3,30 @@
 `myce status` shows current work, machines, holds and health. For one job:
 `myce status JOB_ID`, `myce wait JOB_ID`, `myce logs JOB_ID`.
 
+<a id="watching-it-work"></a>
+
+## Watching it work
+
+`myce watch` opens a live picture of every computer as one body. Each cell is a
+computer, sized by its processor cores and filled to how busy they are, with a
+ring for memory and a small cell for graphics. Every dot inside a cell is a job.
+You see work arrive, get a place, move and finish, and the whole grow or heal
+as computers come and go. Below it the same facts are plain lists, with why
+anything waits. It only looks: it can't change anything.
+
+- `--phone` lets a phone on your network open it too. Anyone with the printed
+  address can look while the command runs.
+- `--no-open` prints the address without opening a browser.
+- Names start hidden, since they can say whose work it is. **Show names** on the
+  page turns them on until you close it.
+
+This is the queue's web page: it is served at `/` (user `myce`, password the
+fleet token) and draws `/api/watch`. The queue notes its state for it at least
+once a second, so looking never takes the queue's lock.
+A reading nobody takes is shown as not measured, never guessed. The comparison
+with one computer uses finished runs only, and credits the quickest computer
+with the most jobs it ever ran at once. Its history starts when the queue does.
+
 <a id="reading-myce-status"></a>
 
 ## Reading `myce status`
@@ -17,8 +41,6 @@ waiting or being served. Each engine ID opens with `myce status JOB_ID`.
 - The first two lines summarize the fleet. The first is the state (`ok` or `attention`),
   the counts of running, waiting and paused jobs and available hyphae, and
   the first thing that needs someone; the second is `next:` and its action.
-  The queue's web page at `/` shows each machine and job from the same
-  document, plus seven-day usage charts when opened with `?sections=usage`.
 - Waiting reasons come from one published fleet plan, the plan that makes
   offers, solved for the last committed state. Default, filtered and detailed
   status, `myce wait`, run and history print the same reason and next action.
@@ -95,7 +117,8 @@ percent. `stall` means a running job has shown no sign of work for far longer
 than finished runs of the same project and name took. The job
 keeps running ([how it is judged](../skills/mycelium/references/waiting.md#stalled-or-slow)).
 `myce status --project PROJECT --since 24h` counts a project's jobs and lists
-what failed or stalled.
+what failed or stalled, and the results whose [rebuilt form](scheduling.md#gpu-forms)
+was found wrong later.
 
 ## Host status
 
@@ -134,26 +157,36 @@ action, `next` points to the job's status. `idle.devices` diagnoses
 unoccupied cards and CPU pools with free cores. A card in use can also appear
 in `idle.slots` when its remaining share can fit more work.
 
-`myce health` labels the fleet's `idle_slot_hours` as current-plan
-estimates. JSON identifies their scope as `idle_slot_hours_scope: current_plan`.
-The separate 24-hour `idle_opportunities_observed` list gives the first and last
-recorded observations in the window for each card or CPU pool on a machine.
-The same slot appears once even when several projects could use it. A slot
-can still appear after demand clears. Project and job identities are omitted
-from these observations. Project-scoped `idle_slot_hours.opportunity`
-continues to summarize that project's recorded spans in the last 24 hours.
+`myce health` adds up idle hours from the queue's records. An hour counts
+when a CPU pool had a whole core free, or a device had no job, while ready
+work waited. A device in use with room to share is left out. `--since` sets
+the length of the period (24 hours by default) and `--until` its end, so two
+calls compare the time before and after a change. Records are kept for 7 days.
+JSON reports the period as `from` and `through`.
 
-The retained planner spells cover opportunities that an author could open
-by adding a compatible variant or relaxing a restrictive pin. They store
-the first and last plans that saw the opportunity. The last timestamp is
-the final observation before a spell closes. The queue also retains job-level block
-observations and attempt times. These records cannot establish continuous
-usable capacity between observations, which decisions missed a feasible
-start, or how much time slots spent busy, held, idle without demand, or
-unobserved. An empty observation list means the queue has no evidence for
-that machine in the window. Historical fleet idle hours require collection
-of slot fit and classification over time, with explicit coverage across
-missing samples and restarts.
+Several jobs can wait for different reasons. Each hour is charged to one, the
+reason nearest to being solved: something Mycelium can clear, then a shortage,
+then a limit or requirement of the job, then a pin, a missing variant and
+finally a job that needs another GPU type. `idle_hours_by_reason` lists them
+for each machine and slot. `seemed_to_fit` means the planner found no reason
+at all, which points at a fault in Mycelium.
+
+For the same period, `myce health` counts the jobs Mycelium delayed or broke,
+out of the jobs that had an attempt end. `reliability` in the JSON groups them
+by cause. A job counts when an attempt ended in a host fault, when a worker
+turned it back, or when the queue lost contact with the machine. It counts
+even if a later attempt succeeded. `jobs_interrupted` are those whose command
+had already started. A failure that Mycelium recorded as the job's own is not
+counted, so the figure can be too low.
+
+`scarce_yields` are stops that gave a scarce machine to a job that needs it.
+They follow policy and are not faults. If that job never ran on the machine,
+the stop is counted as the fault `unused_scarce_yield`.
+
+`myce health --project PROJECT` reports `project_opportunity_hours`: the
+hours a compatible variant or a relaxed pin would have opened for that
+project. Projects can share an opportunity, so these do not add up to the
+fleet's idle hours.
 
 ## Attempt publication timings
 

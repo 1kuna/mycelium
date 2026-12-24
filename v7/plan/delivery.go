@@ -61,7 +61,7 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	if m.Sample.DiskStale {
 		return false
 	}
-	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m.Sample) {
+	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m) {
 		return false
 	}
 	if retry, ok := j.RAMRetries[m.ID]; ok && retry.Waiting(m.Sample) {
@@ -69,11 +69,11 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	}
 	for _, variant := range j.Variants {
 		v := j.VariantForInventory(variant, m.Inventory)
-		if launchFailure(&j, m, v, d.p.now) != "" {
+		if launchFailure(&j, m, v, d.p.now).Detail != "" {
 			continue
 		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
-			d.m.volumes.fits(setupDemand(&j, v, m, nil, 0), false) {
+			d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.DiskRetries[m.ID].Missing(m)), false) {
 			return true
 		}
 	}
@@ -82,10 +82,10 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 
 // AdmitPreparation tests the same eligible openings on the worker report
 // used for the builder offer, including starts admitted in this round.
-func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64) bool {
+func (d *Delivery) AdmitPreparation(ids []string, key string, disk uint64, replaces string) bool {
 	d.restoreOpenings(ids)
 	defer func() { d.p.claims = nil }()
-	return d.p.admitPreparation(d.m, key, disk, true) == ""
+	return d.p.admitPreparation(d.m, key, disk, replaces, true) == ""
 }
 
 // Check charges only feasible first offers. The queue withdraws a refused
@@ -96,7 +96,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
-	if detail := launchFailure(j.v, m.v, v, d.p.now); detail != "" {
+	if launchFailure(j.v, m.v, v, d.p.now).Detail != "" {
 		return contract.ReasonLaunchFailure, false
 	}
 	if why := ruleOut(j.v, &v, m); why != "" {
@@ -113,7 +113,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 			cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
 		}
 	}
-	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v) {
 		if j.v.LegacyPlan {
 			return retry.Reason, true
 		}

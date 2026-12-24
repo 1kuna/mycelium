@@ -168,8 +168,9 @@ head, or a paused job and its owner.
 
 - A Mycelium-owned reason also carries `by`, the time it should have cleared,
   derived from measurements: a release grace, the next check-in, a build's
-  expected time, a head's expected start. A reason Mycelium can't bound isn't
-  allowed. It is either a constraint someone else owns, with their next action,
+  expected time, a head's expected start. Waiting for room is the exception: it
+  has no `by` when the room is held by work that never ends by itself, because
+  any time would be made up. No other reason Mycelium can't bound is allowed. It is either a constraint someone else owns, with their next action,
   or a defect.
 - A job says "can't run anywhere" only when every machine rules it out.
   Otherwise its reason is the one on the machine where it is nearest to starting.
@@ -440,7 +441,7 @@ and [status](status.md).
 
 - **With or without a NAS.** The queue stores SHA-256-identified files and serves
   resumable transfers. Explicit NAS roots stay supported for model snapshots,
-  shared files and checkpoint mirrors. One store is not a backup.
+  shared files and the queue's second copies. One store is not a backup.
 - **Inputs are processed from local disk** (MY-36). Every input is copied to the
   executing machine first, whatever its size; shared read-only inputs are cached
   and verified per machine.
@@ -522,8 +523,9 @@ Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades).
 
 ## Status, health and efficiency
 
-`myce status` and the web status page show every machine, job and the reason
-each waiting job waits. Default output stays small; heavy history is shown on
+`myce status` shows every machine, job and the reason each waiting job waits.
+The web status page, opened with `myce watch`, shows the same work live as one
+picture. Default output stays small; heavy history is shown on
 request (MY-43). Agents wait on many jobs with one batched call. The queue
 derives health alerts from check-ins, maintenance and attempt outcomes and can
 deliver them to a local hook, never with the fleet token. See [status](status.md)

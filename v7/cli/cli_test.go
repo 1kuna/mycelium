@@ -799,12 +799,22 @@ bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
 		{ID: "bad1", Name: "gate", State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs bad1"},
 		{ID: "bad2", Name: "gate", State: contract.StateFailed, Reason: "exit status 2", Next: "read myce logs bad2"},
 		{ID: "piece", Parent: "bad1", Name: "gate", State: contract.StateFailed, Reason: "exit status 2"},
+		{ID: "wrong", Name: "fit", State: contract.StateSucceeded, Reason: "its result was found wrong", Next: "run it again",
+			RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "fan", Name: "sweep", State: contract.StateCancelled, RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "used", Parent: "fan", Name: "sweep", State: contract.StateSucceeded, Reason: "its result was found wrong", Next: "run it again", RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "whole", Name: "sweep", State: contract.StateFailed, Reason: "b failed. Also, the result of a was found wrong", RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "named", Parent: "whole", Name: "sweep", State: contract.StateSucceeded, Reason: "its result was found wrong", RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Refused: "different"}}},
+		{ID: "right", Name: "fit", State: contract.StateSucceeded, RebuiltBy: []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda"}}},
 		{ID: "hung", Name: "gate", State: contract.StateRunning, Stall: stall}}}
 	f.mu.Unlock()
 	out, diagnostic, code = runCLI(t, url, "", "status", "--project", "p", "--since", "24h")
-	want = `p: 2 succeeded, 2 failed, 1 stalled
+	want = `p: 4 succeeded, 3 failed, 1 stalled, 1 cancelled
 bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
 hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+used sweep must not be used: its result was found wrong; next: run it again
+whole sweep failed. b failed. Also, the result of a was found wrong; next: check myce status whole
+wrong fit must not be used: its result was found wrong; next: run it again
 `
 	if code != 0 || diagnostic != "" || out != want {
 		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)
@@ -849,6 +859,45 @@ func TestHealthPrintsRetryingWebhooks(t *testing.T) {
 	for _, want := range []string{"2 submission (receiver_unreachable)", "DNS", "1 completion (receiver_http_503)", "3 completion (receiver_http_409)", "delivery_id", "2xx"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing %s in %q", want, out.String())
+		}
+	}
+}
+
+func TestHealthSaysWhatIsWrongWithAWorker(t *testing.T) {
+	var out bytes.Buffer
+	now := time.Date(2026, 12, 23, 15, 42, 0, 0, time.UTC)
+	report := contract.HealthReport{Now: now, Machines: []contract.MachineHealth{
+		{ID: "away", Down: true, LastSeen: now.Add(-200 * time.Second)},
+		{ID: "clearing", Leftover: &contract.BuildCleanupHold{Cause: contract.Cause{Reason: "an installer is waiting for the kernel"}}},
+		{ID: "watched", OOMD: "user@1000.service"},
+	}}
+	if err := printHealth(&out, report, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"away\n  DOWN: its worker has not checked in for 3m20s.",
+		"clearing\n  Clearing a stopped environment setup: an installer is waiting for the kernel. It keeps only its own folder and memory",
+		"watched\n  systemd-oomd watches user@1000.service", "sudo systemctl set-property user@1000.service ManagedOOMMemoryPressure=auto"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %q", want, out.String())
+		}
+	}
+}
+
+func TestHealthPrintsReliability(t *testing.T) {
+	var out bytes.Buffer
+	report := contract.HealthReport{Reliability: &contract.Reliability{Ran: 200, Affected: 3, Interrupted: 1,
+		Faults: []contract.AttemptTally{{Cause: "contact_expired", Jobs: 1, Attempts: 2, Hours: 1.5}},
+		Yields: &contract.AttemptTally{Cause: "scarce_yield", Jobs: 4, Attempts: 9, Hours: 6}}}
+	if err := printHealth(&out, report, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"Mycelium delayed or broke 3 of 200 jobs that ran (1.5%), 1 of them after the command had started.",
+		"contact expired: 1 job, 2 attempts, 1.5 h.",
+		"Policy stops, not faults: 4 jobs gave up a scarce machine in 9 stops, 6.0 h.",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q in %q", want, out.String())
 		}
 	}
 }

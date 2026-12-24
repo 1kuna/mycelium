@@ -66,25 +66,51 @@ func TestCgroupKillReportsBlockedDrain(t *testing.T) {
 			write(events, "populated 1\n")
 			write(filepath.Join(g.path, "cgroup.threads"), "42\n")
 			var scans int
+			began := time.Now()
 			err := g.waitKilled(func(tid int) ([]string, error) {
 				if tid != 42 {
 					t.Fatalf("unexpected cgroup thread %d", tid)
 				}
 				scans++
-				if scans == 3 {
+				if scans == 3 && state == "R" {
 					write(events, "populated 0\n")
 				}
 				fields := make([]string, 20)
 				fields[0], fields[19] = state, "123"
 				return fields, nil
 			})
-			if state == "D" && (!errors.Is(err, errDrainBlocked) || scans != 2) {
+			if state == "D" && (!errors.Is(err, errDrainBlocked) || time.Since(began) < drainPatience) {
 				t.Fatalf("unchanged blocked threads: %d scans, error %v", scans, err)
 			}
 			if state == "R" && (err != nil || scans != 3) {
 				t.Fatalf("runnable thread should reach actual exit: %d scans, error %v", scans, err)
 			}
 		})
+	}
+}
+
+// A stop reads every process of a tree while they exit. One that exits
+// between the open and the read must count as gone, or the stop gives up with
+// the rest of the tree suspended.
+func TestStatOfProcessThatExitsBeforeTheRead(t *testing.T) {
+	cmd := exec.Command("sleep", "300")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stat, err := os.Open(fmt.Sprintf("/proc/%d/stat", cmd.Process.Pid))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stat.Close()
+	// This path opens the same file even after the process is gone.
+	path := fmt.Sprintf("/proc/self/fd/%d", stat.Fd())
+	if _, err := readStat(path); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Process.Kill()
+	cmd.Wait()
+	if _, err := readStat(path); err != syscall.ESRCH {
+		t.Fatalf("a process that exited before the read: %v", err)
 	}
 }
 
@@ -172,7 +198,7 @@ func TestBusyExecutableIsAHostFailure(t *testing.T) {
 			p := start(t, r, s)
 			check := func(p contract.Process, output *logBuf) {
 				t.Helper()
-				exit := waitExitOf(t, p, 10*time.Second)
+				exit := waitExitOf(t, p)
 				c := exit.Cause
 				if c == nil || c.Class != "host" || c.Code != "launch_busy" ||
 					!strings.Contains(c.Reason, syscall.ETXTBSY.Error()) || strings.Contains(c.Reason, path) {
@@ -413,17 +439,30 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 }
 
 func TestAttemptInheritsOOMScore(t *testing.T) {
-	for _, score := range []int{500, 1000} {
+	const own = "/proc/self/oom_score_adj"
+	before, err := os.ReadFile(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, score := range []int{500, 1000, 0} {
 		t.Run(strconv.Itoa(score), func(t *testing.T) {
+			want := strconv.Itoa(score)
+			if score == 0 { // the worker's, but never the -1000 of a login over ssh, which only root or such a login can take
+				if os.WriteFile(own, []byte("-1000"), 0) == nil {
+					defer os.WriteFile(own, before, 0)
+				} else {
+					want = strings.TrimSpace(string(before))
+				}
+			}
 			var logs logBuf
 			s := spec(t, "cat /proc/self/oom_score_adj")
 			s.OOMScoreAdj, s.Logs = score, &logs
 			p := start(t, New(Config{}), s)
-			if exit := waitExitOf(t, p, 5*time.Second); exit.Code != 0 || exit.Signaled {
+			if exit := waitExitOf(t, p); exit.Code != 0 || exit.Signaled {
 				t.Fatalf("attempt exited %+v", exit)
 			}
-			if got := strings.TrimSpace(logs.String()); got != strconv.Itoa(score) {
-				t.Fatalf("command inherited oom_score_adj %q, want %d", got, score)
+			if got := strings.TrimSpace(logs.String()); got != want {
+				t.Fatalf("command inherited oom_score_adj %q, want %s", got, want)
 			}
 		})
 	}
@@ -500,7 +539,7 @@ func oomFixture(t *testing.T, p *plan, adopted bool) *cgroupGroup {
 	return g
 }
 
-func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
+func TestSharesStayOnTheirCgroup(t *testing.T) {
 	slice := t.TempDir()
 	queue := filepath.Join(slice, "myce-queue.service")
 	worker := filepath.Join(slice, workerLeaf)
@@ -515,6 +554,9 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(group, "io.weight"), []byte(initial), 0600); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(group, "cpu.weight"), []byte("100"), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := setQueueDiskWeight(queue, filepath.Base(queue)); err != nil {
 		t.Fatal(err)
@@ -522,12 +564,13 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 	if err := setQueueDiskWeight(slice, filepath.Base(queue)); err != nil {
 		t.Fatal(err)
 	}
-	setWorkerDiskWeight(slice, worker)
-	setWorkerDiskWeight(slice, install)
-	if err := (&cgroupGroup{path: leaf}).setDiskWeight(contract.DiskWeight("production", "urgent")); err != nil {
+	preferWorker(slice, worker)
+	preferWorker(slice, install)
+	p := &process{g: &cgroupGroup{path: leaf}, plan: &plan{Cores: 2}}
+	if err := p.SetShare(contract.Share("production", "urgent")); err != nil {
 		t.Fatal(err)
 	}
-	if err := (&cgroupGroup{path: install}).setDiskWeight(contract.DiskWeight("experiment", "normal")); err != nil {
+	if err := setShare(install, contract.Share("experiment", "normal"), 0); err != nil {
 		t.Fatal(err)
 	}
 	for group, want := range map[string]string{
@@ -538,8 +581,16 @@ func TestDiskWeightsStayOnTheirCgroup(t *testing.T) {
 			t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
 		}
 	}
+	for group, want := range map[string]int{
+		slice: 100, queue: 100, worker: mostWeight, production: 200, leaf: 100, install: 2,
+	} {
+		got, _ := os.ReadFile(filepath.Join(group, "cpu.weight"))
+		if n, _ := strconv.Atoi(string(got)); n != want {
+			t.Errorf("cpu.weight of %s = %q, want %d", group, got, want)
+		}
+	}
 	withoutIO := t.TempDir()
-	if err := (&cgroupGroup{path: withoutIO}).setDiskWeight(2); err != nil {
+	if err := setDiskWeight(withoutIO, 2); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(withoutIO, "io.weight")); !errors.Is(err, fs.ErrNotExist) {
@@ -565,7 +616,7 @@ func TestBuildVolumeCommandStartsInWeightedGroup(t *testing.T) {
 	var out bytes.Buffer
 	cmd := exec.CommandContext(t.Context(), "cat", "/proc/self/cgroup")
 	cmd.Stdout = &out
-	if err := r.RunBuildVolumeCommand(cmd, contract.DiskWeight("experiment", "normal")); err != nil {
+	if err := r.RunBuildVolumeCommand(cmd, contract.Share("experiment", "normal")); err != nil {
 		t.Fatal(err)
 	}
 	group := filepath.Join(slice, "env-volume-io-2")
@@ -591,9 +642,9 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 		t.Fatalf("custody group %q", c.Group)
 	}
 	urgent := spec(t, "sleep 30")
-	urgent.DiskWeight = contract.DiskWeight("test", "urgent")
+	urgent.Share = contract.Share("test", "urgent")
 	prod := spec(t, "sleep 30")
-	prod.DiskWeight, prod.Background = contract.DiskWeight("production", "low"), true
+	prod.Share, prod.Background = contract.Share("production", "low"), true
 	for p, want := range map[contract.Process]string{
 		sibling: "default 1", start(t, r, urgent): "default 3", start(t, r, prod): "default 100",
 	} {
@@ -608,7 +659,7 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)
 	hog.MemoryLimit = 64 << 20
 	// The kill lands between samples; memory.peak still shows the charge.
-	if e := waitExitOf(t, start(t, r, hog), 20*time.Second); !e.OOM || !e.MemoryLimitHit || e.RAMPeak < hog.MemoryLimit/2 {
+	if e := waitExitOf(t, start(t, r, hog)); !e.OOM || !e.MemoryLimitHit || e.RAMPeak < hog.MemoryLimit/2 {
 		t.Fatalf("exit %+v", e)
 	}
 	select {
@@ -652,7 +703,7 @@ func TestLandlockConfinement(t *testing.T) {
 			var logs logBuf
 			s := spec(t, script)
 			s.Isolation, s.Logs, s.ReadRoots = c.isolation, &logs, []string{secretDir}
-			waitExitOf(t, start(t, r, s), 20*time.Second)
+			waitExitOf(t, start(t, r, s))
 			out := logs.String()
 			if strings.Contains(out, "fleet-secret") || !strings.Contains(out, "data-ok") || !strings.Contains(out, c.want) || !strings.Contains(out, "moved-between-folders") || !strings.Contains(out, "done") || c.refuse != "" && strings.Contains(out, c.refuse) {
 				t.Fatalf("output %q", out)
@@ -698,9 +749,89 @@ func TestBwrapConfinement(t *testing.T) {
 	var logs logBuf
 	s := spec(t, `cat `+token+`; python3 -c 'print("python-ok")'; echo done`)
 	s.Isolation, s.Logs, s.ReadRoots = "sandboxed", &logs, []string{secretDir}
-	waitExitOf(t, start(t, r, s), 20*time.Second)
+	waitExitOf(t, start(t, r, s))
 	if out := logs.String(); strings.Contains(out, "fleet-secret") || !strings.Contains(out, "python-ok") || !strings.Contains(out, "done") {
 		t.Fatalf("output %q", out)
+	}
+}
+
+// A job and its sidecars share one /dev/shm. Nobody else sees it, so its files
+// end with them. A plain job's is as large as the machine's.
+func TestBwrapJobHasItsOwnShm(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs("/dev/shm", &fs); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := os.CreateTemp("/dev/shm", "shm-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs.Close()
+	defer os.Remove(theirs.Name())
+	mine := theirs.Name() + "-job"
+	exe, _ := os.Executable()
+	host := linuxHost{enforcer: "bwrap", tool: sandboxMode().tool}
+	if host.ownShm(&plan{}) == nil {
+		t.Skip("this bubblewrap cannot give a plain job a /dev/shm as large as the machine's")
+	}
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, host })
+	for _, isolation := range []string{"unsandboxed", "sandboxed"} {
+		var logs logBuf
+		s := spec(t, `until [ -s `+mine+` ]; do sleep 0.05; done; cat `+mine+`; ls -d `+theirs.Name()+` 2>/dev/null; echo $(($(stat -fc '%b * %S' /dev/shm)))`)
+		s.Isolation, s.Logs = isolation, &logs
+		s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "echo from-sidecar >" + mine + "; sleep 60"}}}
+		p := start(t, r, s)
+		exit := waitExitOf(t, p)
+		out := strings.Fields(logs.String())
+		if exit.Code != 0 || len(out) != 2 || out[0] != "from-sidecar" {
+			t.Fatalf("%s: %+v, output %q", isolation, exit, out)
+		}
+		if size, _ := strconv.ParseUint(out[1], 10, 64); isolation == "unsandboxed" && size < fs.Blocks*uint64(fs.Bsize) {
+			t.Errorf("%s: %d bytes of room, the machine's has %d", isolation, size, fs.Blocks*uint64(fs.Bsize))
+		}
+		if _, err := os.Stat(mine); !os.IsNotExist(err) {
+			os.Remove(mine)
+			t.Errorf("%s: the job's file is in the machine's /dev/shm: %v", isolation, err)
+		}
+	}
+}
+
+// Where a job can't have its own /dev/shm it runs in the machine's, as it
+// would without bubblewrap: an older one refuses it, or the job's folder is there.
+func TestPlainJobFallsBackToTheMachinesShm(t *testing.T) {
+	tool := sandboxMode().tool
+	if tool == "" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	old := filepath.Join(t.TempDir(), "bwrap")
+	if err := os.WriteFile(old, []byte("#!/bin/sh\ncase \"$*\" in *'--tmpfs /dev/shm'*) exit 1;; esac\nexec "+tool+" \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	there, err := os.MkdirTemp("/dev/shm", "shm-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(there)
+	exe, _ := os.Executable()
+	for name, c := range map[string]struct{ tool, root string }{"older bubblewrap": {old, t.TempDir()}, "folder in /dev/shm": {tool, filepath.Join(there, "attempt")}} {
+		if err := os.MkdirAll(c.root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r := &Runner{}
+		r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: c.tool} })
+		left := filepath.Join(there, "left")
+		s := specIn(t, c.root, "echo x >"+left)
+		s.Isolation = "unsandboxed"
+		if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
+			t.Errorf("%s: %+v", name, exit)
+		}
+		if err := os.Remove(left); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }
 
@@ -790,7 +921,7 @@ ctypes.CDLL(None).pthread_exit(None)
 	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "go"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	exit := waitExitOf(t, p, 10*time.Second)
+	exit := waitExitOf(t, p)
 	pids := readPids(t, path)
 	if len(pids) != 2 || !exit.MemoryLimitHit || !exit.OOM || exit.RAMPeak <= s.MemoryLimit {
 		t.Fatalf("surviving thread exceeded the memory cap: pids %v, exit %+v", pids, exit)
@@ -880,7 +1011,7 @@ func TestKillWaitsForForkingSessionToDrain(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("Kill did not return after the session stopped forking")
 	}
-	waitExitOf(t, p, 10*time.Second)
+	waitExitOf(t, p)
 	if generations < 2 {
 		t.Errorf("only %d generations forked", generations)
 	}

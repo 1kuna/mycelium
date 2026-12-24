@@ -122,31 +122,9 @@ func (f *readerAudit) readRecords(v *paged.View, now time.Time) error {
 	}); err != nil {
 		return err
 	}
-	detached := make(map[string]bool)
-	fence, err := store.ReadDetachingRows(v)
+	detached, err := detachedJobs(v)
 	if err != nil {
 		return err
-	}
-	for _, row := range fence.Jobs[fence.Next:] {
-		id, err := deliveryColumn(v, store.Jobs, row, "id")
-		if err != nil {
-			return err
-		}
-		detached[id] = true
-	}
-	cursor := store.DetachedJob(0)
-	for rec, err := v.Seek(cursor); ; rec, err = v.Next(rec.Key) {
-		if err == io.EOF || err == nil && (rec.Space != cursor.Space || rec.Owner != cursor.Owner) {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		var job detachedJob
-		if err := readJSON(v, rec.Key, &job); err != nil {
-			return err
-		}
-		detached[job.ID] = true
 	}
 	if err := f.rows(v, store.Attempts, "CustodyAttempt", func(v *paged.View, row int64) error {
 		a, err := attemptRow(v, row)

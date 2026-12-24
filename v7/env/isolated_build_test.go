@@ -393,6 +393,13 @@ func TestIsolatedInstallerDiagnostic(t *testing.T) {
 	if got := installerFailure("fixture", refused, installerOutput{}, installerLock{}, nil); got != refused {
 		t.Fatalf("installer setup changed a typed disk refusal into a build verdict: %v", got)
 	}
+	lost := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}}
+	for _, got := range []error{installerFailure("fixture", lost, installerOutput{}, installerLock{}, nil),
+		isolatedInstallerFailure("fixture", lost, installerOutput{}, installerLock{})} {
+		if got != lost {
+			t.Errorf("lost contact became a build or isolation verdict: %v", got)
+		}
+	}
 }
 
 func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
@@ -406,6 +413,7 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 		{"Git operation failed\nfatal: cannot create directory: No\n      space left on device", contract.BuildDiagnosticDiskLimit},
 		{"Failed to build fixture: Disk quota\r\n    exceeded", contract.BuildDiagnosticDiskLimit},
 		{"Failed to download and build fixture\nGit operation failed", contract.BuildDiagnosticGit},
+		{"  × No solution found when resolving dependencies:\n  ╰─▶ Because example==1 has no wheels with a matching platform tag\n      (e.g., `macosx_27_0_arm64`) and you require example==1, we\n      can conclude that your requirements are unsatisfiable.", contract.BuildDiagnosticPlatform},
 		{"opaque-customer-token-fixture", contract.BuildDiagnosticInstaller},
 	} {
 		err := isolatedInstallerFailure("fixture", &buildStepExit{exit: contract.Exit{Code: 1}}, installerOutput{tail: []byte(tc.output)}, installerLock{})

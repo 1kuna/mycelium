@@ -1,0 +1,256 @@
+package pour
+
+import (
+	"cmp"
+	"maps"
+	"slices"
+
+	"mycelium/v7/contract"
+)
+
+// build is what a machine is setting up.
+type build struct {
+	active []string // recipes under way or offered, in the permits starts leave
+	key    string   // the last recipe this pass chose
+}
+
+// prepare asks for the environment j needs where it would start soonest, so
+// getting ready happens while it waits. It also asks for the disk it lacks.
+func (p *pass) prepare(j *job, routes []*route, c *claim) {
+	var best, full *route
+	var short []*route
+	for _, r := range routes {
+		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
+			state := r.m.v.Environments[r.missing.Key]
+			state.Machine = r.m.v.ID
+			p.out.Environments[j.v.ID] = state
+			return
+		}
+		refused := r.block != nil && r.block.Code == contract.ReasonDiskHeadroom
+		if r.never != "" || r.trial || r.block != nil && !refused && r.block.Code != contract.ReasonWaitingForRoom {
+			continue
+		}
+		if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+			p.wantDisk(r)
+			short = append(short, r)
+			if full == nil && r.missing != nil {
+				full = r
+			}
+			continue
+		}
+		if refused {
+			p.wantDisk(r)
+			continue
+		}
+		if r.missing != nil && p.canBuild(j, r) && (best == nil || c != nil && c.r == r || c != nil && c.r != best && r.ready+r.run < best.ready+best.run) {
+			best = r
+		}
+	}
+	if c != nil && c.r.missing == nil && c.r.v.PreparesBeforeGrant(isPrivate(j.v, c.r.v), c.r.m.v) {
+		p.out.Environments[j.v.ID] = contract.EnvironmentPreparation{Machine: c.r.m.v.ID, State: contract.EnvironmentReady}
+	}
+	if j.v.Replica && c != nil && c.r != best && c.r.missing != nil && c.r.m.v.Prewarm && c.r.m.v.Environments[c.r.missing.Key].Cause == nil {
+		// Only the machine with room can start this copy, and it can soon build.
+		state := c.r.m.v.Environments[c.r.missing.Key]
+		state.State, state.Machine = cmp.Or(state.State, contract.EnvironmentPending), c.r.m.v.ID
+		p.out.Environments[j.v.ID] = state
+		return
+	}
+	if best == nil {
+		for _, r := range short {
+			if p.yieldDisk(j, r) {
+				break
+			}
+		}
+		if full != nil {
+			state := full.m.v.Environments[full.missing.Key]
+			state.State, state.Machine, state.Detail = cmp.Or(state.State, contract.EnvironmentPending), full.m.v.ID, full.m.disk.short(full.writes)
+			p.out.Environments[j.v.ID] = state
+		}
+		return
+	}
+	v := best.m.v
+	state, ok := v.Environments[best.missing.Key]
+	if !ok {
+		state.State = contract.EnvironmentPending
+	}
+	state.Machine = v.ID
+	p.out.Environments[j.v.ID] = state
+	p.build(j, best, state)
+}
+
+// build asks r's machine for the environment r lacks. One for a trial is
+// charged to no job, and goes behind every start.
+func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation) {
+	m, v, trial := best.m, best.m.v, j.tier == contract.TrialTier
+	replaces := p.replaces(j, best)
+	if p.out.Build(v.ID, best.missing.Key) == nil {
+		if !trial {
+			m.build.key = best.missing.Key
+		}
+		if state.State != contract.EnvironmentBuilding {
+			if replaces == "" {
+				m.idle--
+				if !slices.Contains(m.build.active, best.missing.Key) {
+					m.build.active = append(m.build.active, best.missing.Key)
+				}
+			}
+			m.disk = m.disk.spend(writes{shared: map[string]uint64{"env/" + best.missing.Key: best.missing.BuildDisk(v.BuildStaging)}})
+		}
+	}
+	b := p.out.AddBuild(v, best.missing, j.v, best.v)
+	b.Replaces = cmp.Or(b.Replaces, replaces)
+	if rebuilt(best.v) {
+		b.Form = &contract.FormBuild{Job: j.v.ID, Work: j.v.Work, Program: kind(j), Variant: contract.VariantKeyOn(*best.v, v.Inventory.KindFor(best.v.Target))}
+	}
+	if trial {
+		if b.Jobs = b.Jobs[:len(b.Jobs)-1]; len(b.Jobs) == 0 {
+			b.DiskWeight = 1
+		}
+	}
+}
+
+// prepareToo adds j to what is being prepared for a job of the same shape.
+func (p *pass) prepareToo(j, first *job) {
+	state, ok := p.out.Environments[first.v.ID]
+	if !ok {
+		return
+	}
+	p.out.Environments[j.v.ID] = state
+	for _, b := range p.out.Builds[state.Machine] {
+		if slices.Contains(b.Jobs, first.v.ID) {
+			b.Jobs = append(b.Jobs, j.v.ID)
+		}
+	}
+	if t, ok := p.out.PrewarmTargets[first.v.ID]; ok {
+		p.out.PrewarmTargets[j.v.ID] = t
+	}
+}
+
+// canBuild says whether m can build r's environment beside all it is doing,
+// or in place of less urgent setup.
+func (p *pass) canBuild(j *job, r *route) bool {
+	m, v := r.m, r.m.v
+	if p.out.Build(v.ID, r.missing.Key) != nil {
+		return true
+	}
+	state := v.Environments[r.missing.Key]
+	_, yields := p.out.Yields[v.ID]
+	switch {
+	case !v.Prewarm || m.block != nil || state.WaitingToRetry(p.now, v.Sample) || state.Cause.BuildRepairDetail() != "":
+		return false
+	case state.State == contract.EnvironmentBuilding:
+		return true
+	case yields || v.BuildRAM > 0 || m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
+		return false
+	}
+	return m.buildsBeside(r.missing.Key) || p.replaces(j, r) != ""
+}
+
+// buildsBeside says whether m has a permit and a core for one more build. A
+// start never waits for a build's permit: the build yields to it.
+func (m *machine) buildsBeside(key string) bool {
+	return slices.Contains(m.build.active, key) || m.setups > len(m.build.active) && (m.idle >= 1 || len(m.build.active) == 0)
+}
+
+// replaces is the build that must yield before r's can begin, or "" when
+// there is room for both. Each machine replaces one build at a time.
+func (p *pass) replaces(j *job, r *route) string {
+	id := r.m.v.ID
+	if p.out.Build(id, r.missing.Key) != nil || r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding || r.m.buildsBeside(r.missing.Key) ||
+		slices.ContainsFunc(p.out.Builds[id], func(b *contract.Build) bool { return b.Replaces != "" }) {
+		return ""
+	}
+	return contract.ReplaceableBuild(j.tier, p.s.BuildTiers, contract.ActiveBuilds(r.m.v.Environments))
+}
+
+// keep leaves bytes on a volume to waiting production for the rest of the pass.
+func (m *machine) keep(on contract.DiskVolume, bytes uint64) {
+	reach := on.RoomBytes
+	if on.Idle != nil {
+		reach = on.Reach(true)
+	}
+	all := maps.Clone(m.disk.kept)
+	if all == nil {
+		all = map[string]kept{}
+	}
+	all[on.ID] = kept{bytes, reach}
+	m.disk.kept, m.base.kept = all, all
+}
+
+// wantDisk tells the machine's sweep how much room a waiting job needs.
+func (p *pass) wantDisk(r *route) {
+	id := r.m.v.ID
+	retry := r.j.v.DiskRetries[id]
+	production := r.j.v.Class == "production" && retry.Presses(p.now)
+	delayed := production && retry.OnlyDelayed(r.m.v)
+	for _, on := range r.m.v.Sample.Disk {
+		v := r.m.disk.vols[on.ID]
+		added := r.m.disk.added(r.writes, on.ID)
+		need := contract.AddBytes(v.spent, added)
+		if !r.m.disk.lacks(on.ID, added, !production) && !(delayed && added > 0) {
+			continue
+		}
+		if production {
+			need -= v.landing // the worker would keep that room from the work it was granted to
+		}
+		p.out.WantDisk(id, on, need, production)
+		if production {
+			r.m.keep(on, p.out.ProductionNeed[id][on.ID])
+		}
+	}
+}
+
+// yieldDisk has less urgent builds on r's machine give up their disk when it
+// is all j lacks there.
+func (p *pass) yieldDisk(j *job, r *route) bool {
+	m, id := r.m, r.m.v.ID
+	if _, taken := p.out.Yields[id]; taken || !j.v.DiskRetries[id].Presses(p.now) || m.tight || m.noServer(r) || len(m.claims) > 0 {
+		return false
+	}
+	if _, fits := m.fit(r, nil); !fits {
+		return false
+	}
+	key, ok := m.v.YieldForDisk(j.tier, p.s.BuildTiers, func(freed map[string]uint64) bool {
+		on := m.disk
+		on.vols = maps.Clone(on.vols)
+		for name, bytes := range freed {
+			v := on.vols[name]
+			v.free = contract.AddBytes(v.free, bytes)
+			on.vols[name] = v
+		}
+		return on.fits(r.writes, false)
+	})
+	if ok {
+		if p.out.Yields == nil {
+			p.out.Yields = map[string]string{}
+		}
+		p.out.Yields[id] = key
+	}
+	return ok
+}
+
+// prefetch sends each machine the inputs of the first job expected there, so
+// it starts with nothing left to fetch.
+func (p *pass) prefetch() {
+	for _, j := range p.waiting {
+		m := p.byID[p.out.Reasons[j.v.ID].Machine]
+		if m == nil || j.start != nil || j.v.Ephemeral || j.v.SetupDisk == nil || p.out.Prefetch[m.v.ID] != "" || !m.v.Inventory.RetainsData(0) ||
+			p.s.Policy.MachineRestriction(j.v.Project, j.v.Class, m.v.ID) != "" ||
+			!slices.ContainsFunc(j.v.Variants, func(v contract.Variant) bool {
+				lane, ok := m.v.Inventory.Lane(v.Target)
+				return ok && !isPrivate(j.v, &v) && (j.v.ParityKinds == nil || v.Target.On(lane.Kind).ApprovedBy(j.v.ParityKinds))
+			}) {
+			continue
+		}
+		for key := range j.v.SetupDisk.Cache {
+			if !m.disk.have[key] {
+				if p.out.Prefetch == nil {
+					p.out.Prefetch = map[string]string{}
+				}
+				p.out.Prefetch[m.v.ID] = j.v.ID
+				break
+			}
+		}
+	}
+}

@@ -11,12 +11,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,6 +62,41 @@ func noService(t *testing.T) {
 		return nil
 	}
 	t.Cleanup(func() { Service = old })
+}
+
+// A role that starts from an older install gives its service the restart rule
+// that never gives up, once.
+func TestRunningInstallGainsTheRestartRule(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("launchd never gives up on a job")
+	}
+	t.Setenv("HOME", t.TempDir())
+	var calls []string
+	old := Service
+	Service = func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		return nil
+	}
+	t.Cleanup(func() { Service = old })
+	l, err := localLayout("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := KeepRunning(t.Context(), "worker", l.Config(), l.Binary()); err != nil || len(calls) != 0 {
+		t.Fatalf("changed a computer with no service: %v %v", calls, err)
+	}
+	if err := writeFile(l.Unit(), []byte("[Service]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := KeepRunning(t.Context(), "worker", "", l.Binary()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rule, err := os.ReadFile(l.keepRunningFile())
+	if err != nil || !strings.Contains(string(rule), "StartLimitIntervalSec=0\n") || !slices.Equal(calls, []string{"systemctl --user daemon-reload"}) {
+		t.Fatalf("rule %q, calls %v, %v", rule, calls, err)
+	}
 }
 
 // Install writes binary, 0600 credentials, config and unit under the root
@@ -347,7 +384,7 @@ func TestInviteRedeemJoin(t *testing.T) {
 // replaces the binary at the same path.
 func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	pub, keyFile := publisherKeys(t)
-	binary := []byte("#!/bin/sh\necho new\n")
+	binary := fakeRelease("v7.1.0")
 	m := manifest("v7.1.0")
 	for i := range m.Artifacts {
 		m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
@@ -369,23 +406,34 @@ func TestUpgradeReplacesVerifiedBinary(t *testing.T) {
 	valid := signed
 	signed = bytes.Replace(signed, []byte(m.Version), []byte("v7.9.9"), 1)
 	target := contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}
-	if _, err := Upgrade(context.Background(), c, target, exe); err == nil || !strings.Contains(err.Error(), "signature") {
+	if err := Upgrade(context.Background(), c, target, exe); err == nil || !strings.Contains(err.Error(), "signature") {
 		t.Fatalf("tampered manifest: %v", err)
 	}
 	signed = valid
 	serve = []byte("#!/bin/sh\necho bad\n")
-	if _, err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err == nil {
+	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err == nil {
 		t.Fatal("an unverified artifact was installed")
 	}
 	if b, _ := os.ReadFile(exe); string(b) != "old" {
 		t.Fatal("a failed upgrade touched the binary")
 	}
 	serve = binary
-	if v, err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err != nil || v != "v7.1.0" {
-		t.Fatalf("%s %v", v, err)
+	if err := Upgrade(context.Background(), c, contract.ReleaseTarget{Version: m.Version, SHA256: digest(binary)}, exe); err != nil {
+		t.Fatal(err)
 	}
 	if b, _ := os.ReadFile(exe); !bytes.Equal(b, binary) {
 		t.Fatalf("binary %q", b)
+	}
+
+	// The CLI of a machine without a role upgrades itself, only once the queue
+	// runs the release.
+	cli := func() (int, string) {
+		var out, errOut bytes.Buffer
+		code := Main([]string{"upgrade", "--queue", srv.URL, "--token", fleetToken, "--joining-file", ""}, &out, &errOut)
+		return code, errOut.String()
+	}
+	if code, msg := cli(); code == 0 || !strings.Contains(msg, "has not finished installing") {
+		t.Fatalf("upgrade before the queue runs the release: %d %s", code, msg)
 	}
 }
 
@@ -393,7 +441,7 @@ func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
 	for _, mode := range []string{"publisher supports range", "publisher serves whole files"} {
 		t.Run(mode, func(t *testing.T) {
 			pub, keyFile := publisherKeys(t)
-			binary := []byte("#!/bin/sh\necho v7.1.0\n")
+			binary := fakeRelease("v7.1.0")
 			m := manifest("v7.1.0")
 			for i := range m.Artifacts {
 				m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
@@ -452,8 +500,8 @@ func TestUpgradeResumesInterruptedArtifact(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			if version, err := Upgrade(ctx, c, *r.Target(goruntime.GOOS, goruntime.GOARCH), exe); err != nil || version != m.Version {
-				t.Fatalf("upgrade = %q, %v", version, err)
+			if err := Upgrade(ctx, c, *r.Target(goruntime.GOOS, goruntime.GOARCH), exe); err != nil {
+				t.Fatal(err)
 			}
 			if got, err := os.ReadFile(exe); err != nil || !bytes.Equal(got, binary) {
 				t.Fatalf("installed binary = %q, %v", got, err)
@@ -484,7 +532,7 @@ func TestInviteLineAndBuildTargets(t *testing.T) {
 // Workers are sent the release only once the queue runs it (Converge).
 func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	pub, keyFile := publisherKeys(t)
-	binary := []byte("#!/bin/sh\necho v7.1.0\n")
+	binary := fakeRelease("v7.1.0")
 	m := manifest("v7.1.0")
 	for i := range m.Artifacts {
 		m.Artifacts[i].SHA256, m.Artifacts[i].Size = digest(binary), int64(len(binary))
@@ -574,11 +622,94 @@ func TestApprovalUpgradesQueueFirst(t *testing.T) {
 	if restart, err := self.Converge(context.Background(), q); !restart || err != nil {
 		t.Fatalf("converge from an older binary: %v %v", restart, err)
 	}
-	// A binary that is the artifact but reports another version would only
-	// restart into itself again.
-	if restart, err := self.Converge(context.Background(), q); restart || err == nil {
-		t.Fatalf("converge into a misreported binary: %v %v", restart, err)
+	if len(targets()) != 0 {
+		t.Fatal("workers were left a release this queue does not run")
 	}
+	// A release can be named to workers and still fail to serve. A newer build
+	// installed to recover the queue is neither replaced nor restarted, and no
+	// machine is sent the older release, before or after another restart.
+	self.Running = "v7.1.0"
+	if restart, err := self.Converge(context.Background(), q); restart || err != nil || len(targets()) == 0 {
+		t.Fatalf("workers not sent the running release: %v %v", restart, err)
+	}
+	recovered := fakeRelease("v7.2.0")
+	os.WriteFile(exe, recovered, 0o755)
+	self.Running = "v7.2.0"
+	if restart, err := self.Converge(context.Background(), q); restart || err != nil {
+		t.Fatalf("converge from a recovered queue: %v %v", restart, err)
+	}
+	if restart, err := self.Converge(context.Background(), q); restart || err != nil || len(targets()) != 0 {
+		t.Fatalf("recovered queue sends the release it replaced: %v %v %+v", restart, err, targets())
+	}
+	resp, err := http.Get(queue.URL + "/api/fleet/artifact?os=" + goruntime.GOOS + "&arch=" + goruntime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 404 {
+		t.Fatalf("recovered queue serves the release it replaced: %d", resp.StatusCode)
+	}
+	join, _ := Handlers(q, "PIN", "", self)
+	invite := httptest.NewRecorder()
+	join.ServeHTTP(invite, httptest.NewRequest("POST", "/api/invites", strings.NewReader(`{"expires_seconds":60}`)))
+	var inv Invitation
+	if err := json.Unmarshal(invite.Body.Bytes(), &inv); err != nil || invite.Code != 200 || inv.Release != nil {
+		t.Fatalf("invited machines get the release it replaced: %d %s", invite.Code, invite.Body)
+	}
+	self.Running = "v7.0.0"
+	if restart, err := self.Converge(context.Background(), q); restart || !errors.Is(err, errNewerInstalled) {
+		t.Fatalf("an older release replaced a newer one: %v %v", restart, err)
+	}
+	if b, _ := os.ReadFile(exe); !bytes.Equal(b, recovered) {
+		t.Fatalf("recovered binary became %q", b)
+	}
+}
+
+// Versions order by date, so approving one from a clock that ran ahead would
+// refuse every release after it.
+func TestApprovalRefusesFutureVersion(t *testing.T) {
+	pub, keyFile := publisherKeys(t)
+	for _, c := range []struct {
+		at   time.Time
+		code int
+	}{{time.Now().Add(-time.Minute), 200}, {time.Now().Add(time.Hour), 409}} {
+		signed, err := Sign(manifest("v7.0."+c.at.UTC().Format("20060102150405")+"-g0123456"), keyFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, _ := json.Marshal(Approval{Signed: signed, Key: pub, Origin: "https://r.example", Provision: true})
+		q := &settings{m: map[string][]byte{}}
+		rec := httptest.NewRecorder()
+		fleetHandler(q, nil).ServeHTTP(rec, httptest.NewRequest("POST", "/api/fleet/release", bytes.NewReader(body)))
+		if rec.Code != c.code || (len(q.m) == 1) != (c.code == 200) {
+			t.Errorf("dated %v: %d %s", c.at, rec.Code, rec.Body)
+		}
+	}
+}
+
+// A release that reports another version would be restarted into forever, so
+// it is refused before the approval is stored.
+func TestEnsureRefusesMisreportedRelease(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "myce")
+	os.WriteFile(exe, []byte("old"), 0o755)
+	wrong := fakeRelease("v7.0.9")
+	b := Build{Version: "v7.1.0", SHA256: digest(wrong), Fetch: func(_ context.Context, path string) error { return os.WriteFile(path, wrong, 0o755) }}
+	committed := func() error { t.Error("committed a misreported release"); return nil }
+	if err := Ensure(t.Context(), exe, b, committed); err == nil {
+		t.Fatal("installed a misreported release")
+	}
+	if got, _ := os.ReadFile(exe); string(got) != "old" {
+		t.Fatalf("refused release replaced the binary: %q", got)
+	}
+	// The same file already installed is no safer to restart into.
+	os.WriteFile(exe, wrong, 0o755)
+	if err := Ensure(t.Context(), exe, b, committed); err == nil {
+		t.Fatal("accepted an installed misreported release")
+	}
+}
+
+func fakeRelease(version string) []byte {
+	return []byte("#!/bin/sh\necho '{\"version\":\"" + version + "\"}'\n")
 }
 
 func runtimeTarget() string { return goruntime.GOOS + "/" + goruntime.GOARCH }

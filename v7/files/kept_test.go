@@ -60,7 +60,7 @@ func (f *fleet) join(machine string, lent uint64, storage bool) *fleetWorker {
 func (f *fleet) start(machine string) {
 	f.t.Helper()
 	w := f.workers[machine]
-	p, err := ServePeers(w.cache, "secret-token", w.r.moved)
+	p, err := ServePeers(w.cache, w.r.moved)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -293,7 +293,7 @@ func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
 		defer w.keeper.mu.Unlock()
 		return len(w.keeper.fetching) == 0
 	})
-	if sent := f.q.store.index.served.Load() - served; sent != ref.SizeBytes {
+	if sent := f.q.store.index.served.Load() - served; !carried(sent, ref.SizeBytes) {
 		t.Fatalf("origin served %d bytes for a %d byte file", sent, ref.SizeBytes)
 	}
 	cached, err := os.Stat(path)
@@ -536,7 +536,7 @@ func TestALentDiskIsReachedThroughItsMachine(t *testing.T) {
 	}
 	tr := a.stager.t.(*transfer)
 	moved := &meter{}
-	peers, err := ServePeers(disk, "secret-token", moved)
+	peers, err := ServePeers(disk, moved)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -606,7 +606,7 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 			t.Fatalf("the queue no longer vouches for the file: %v %v", ok, err)
 		}
 		dest := filepath.Join(t.TempDir(), "got")
-		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false); err != nil {
+		if err := f.q.t.(*transfer).get(context.Background(), blobsPath+ref.SHA256, ref, dest, false, nil, false); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
@@ -614,8 +614,95 @@ func TestTheStoreHandsFilesOffWhenItsDiskIsShort(t *testing.T) {
 		}
 	}
 	through()
+	// Workers from before peers had keys of their own answer to the fleet
+	// token, and are read through the queue and directly while they update.
+	f.q.store.peerToken = "secret-token"
+	for _, w := range f.workers {
+		w.peers.key, w.r.report.Peer.Key = "secret-token", ""
+	}
+	f.settle(nil)
+	through()
+	before := f.q.store.index.served.Load()
+	f.read(ref, data)
+	if direct := f.q.t.(*transfer).moved.peer.Load(); direct == 0 || f.q.store.index.served.Load() != before {
+		t.Fatalf("read %d bytes from the holders themselves", direct)
+	}
 	// A cold tier that never had the file does not stand in the way.
 	index := coldInventory{ref}
 	f.q.store.WithColdTier(t.TempDir(), "", 100, &index, contract.NewFakeClock(time.Now()), nil)
 	through()
+}
+
+// Once every machine that kept a file the store handed off is gone, a sender
+// that still has the bytes stores them again.
+func TestALostFileCanBeStoredAgain(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	f.join("b", lent, false)
+	data := pattern(1 << 20)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	f.handOff()
+	f.want(ref.SHA256, "a", "b")
+	f.kill("a")
+	f.kill("b")
+	// A queue that has just started has heard from nobody and read no index.
+	started := newIndex()
+	started.host = "queue-host"
+	if _, known := started.elsewhere(ref.SHA256, -1); !known {
+		t.Fatal("a queue that just started says the file never existed")
+	}
+	started.now = func() time.Time { return time.Now().Add(time.Minute) }
+	if _, known := started.elsewhere(ref.SHA256, -1); known {
+		t.Fatal("no machine keeps files, and an unknown one is still expected")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "again")
+	writeFile(t, path, data)
+	if _, err := putPath(ctx, f.q.t, path); err != nil {
+		t.Fatal(err)
+	}
+	f.want(ref.SHA256, "queue-host")
+}
+
+// A machine about to leave stops counting at once: what it keeps is copied
+// to another, nothing new is put on it, and nobody drops a copy against it.
+// Changing its mind counts it again.
+func TestALeavingMachineHandsOverItsCopies(t *testing.T) {
+	f := newFleet(t)
+	f.join("a", lent, false)
+	ref := f.publish("a", pattern(1<<20))
+	f.settle(nil)
+	f.want(ref.SHA256, "a", "queue-host")
+	x := f.q.store.index
+	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 0 {
+		t.Fatalf("the store has it: %+v", out)
+	}
+	if err := f.q.store.removeStored(ref.SHA256); err != nil { // now only a has it
+		t.Fatal(err)
+	}
+	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 1 {
+		t.Fatalf("only a keeps it: %+v", out)
+	}
+	if out := f.q.store.Leaving("stranger"); out.Known {
+		t.Fatalf("a machine that never reported: %+v", out)
+	}
+	f.join("b", lent, false)
+	f.settle(nil)
+	if out := f.q.store.Leaving("a"); !out.Known || out.Only != 0 {
+		t.Fatalf("b should keep it now: %+v", out)
+	}
+	f.kill("b")
+	f.kill("a")
+	if out := f.q.store.Leaving("a"); !out.Known || out.Present || out.Only != 1 {
+		t.Fatalf("a has gone with the only copy: %+v", out)
+	}
+	f.start("a")
+	f.start("b")
+	f.settle(nil)
+	if x.mayDrop(ref.SHA256, "b") {
+		t.Fatal("b could drop the last copy against a leaving machine")
+	}
+	f.want(ref.SHA256, "a", "b")
 }

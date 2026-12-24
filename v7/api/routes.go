@@ -36,6 +36,7 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteStatus, s.status)
 	m.HandleFunc(contract.RouteHealth, s.health)
 	m.HandleFunc(contract.RouteStatusPage, s.page)
+	m.HandleFunc(contract.RouteWatch, s.picture)
 	m.HandleFunc(contract.RouteIdleRelease, func(w http.ResponseWriter, r *http.Request) {
 		var engines []contract.IdleEngine
 		if decode(w, r, &engines) {
@@ -70,6 +71,8 @@ func (s *server) routes() {
 	m.HandleFunc(contract.RouteLogBatch, s.logBatch)
 	m.HandleFunc(contract.RouteSleep, s.sleep)
 	m.HandleFunc(contract.RouteLeave, s.leave)
+	m.HandleFunc(contract.RouteBody, s.body)
+	m.HandleFunc(contract.RouteDonor, s.donor)
 
 	m.HandleFunc(contract.RouteHostOff, s.hostOff)
 	m.HandleFunc(contract.RouteHostState, s.hostState)
@@ -85,6 +88,14 @@ func (s *server) routes() {
 	}
 	if s.o.Fleet != nil {
 		m.Handle("/api/fleet/", s.o.Fleet)
+	}
+	if s.o.Attach != nil {
+		m.Handle("/api/attach/", s.o.Attach)
+	}
+	if s.o.Line != nil {
+		m.Handle("GET /attach", s.o.Line)
+		m.Handle("GET /attach/myce", s.o.Line)
+		m.Handle("GET /api/attach/door", s.o.Line)
 	}
 	if s.o.Dev != nil {
 		m.Handle("/api/dev/", s.o.Dev)
@@ -518,6 +529,7 @@ func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	out.QueueRelease, out.QueueReplaced = s.o.Release, s.o.Replaced != nil && s.o.Replaced()
 	s.checkTools(c.Machine, &out)
 	reply(w, out)
 }

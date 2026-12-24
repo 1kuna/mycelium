@@ -289,7 +289,9 @@ Memory is learned per frozen recipe: command, arguments, working directory,
 environment, lock or extension, sidecars and input identities. Size
 declarations, keys and job IDs aren't part of it. A revised recipe starts
 from its declaration again; a clean run of a recipe clears an earlier memory
-raise for it.
+raise for it. A preempted or cancelled attempt that used more than its charge
+raises the next one. One that used less changes nothing, because it might still
+have grown.
 
 ## Environments
 
@@ -325,7 +327,7 @@ A stale lock, or one from an older Pixi, is refused with
 `job_environment_invalid`: run `pixi lock` with 0.81.0 or later and commit.
 npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 
-An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
+An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
 
 Mycelium doesn't run container images. Lock the image's Python stack instead,
 declare weights as `model_snapshots`, and run a server as a native sidecar
@@ -389,8 +391,11 @@ can be shared. Use `advanced: {worker_data: ephemeral}` to request an
 
 Leave sizes out unless you know the real peak; Mycelium measures every run.
 A command with no `needs` runs on CPU. `cpu_cores` sets the thread count the
-job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). GPU and memory
-declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
+job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar). Leave it out and an
+experiment gets one thread plus a share of the cores its machine has spare when
+it starts, so read `MYCE_CPUS` instead of the machine's core count. Production
+and `--reference` runs get no extra threads, because a thread count can change
+the last digits of a result. GPU and memory declarations are covered in [the guide](../SKILL.md#declare-gpu-and-memory-needs).
 
 Set a hard minimum only when the job cannot run below it, with the reason:
 

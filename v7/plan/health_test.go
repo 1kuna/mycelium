@@ -14,7 +14,6 @@ func TestCapacityActionsUseOtherwiseRunnableRoutes(t *testing.T) {
 	memory.Sample.Owner.Personal = true
 	memory.Sample.Pools[0].FreeBytes = 3 * gb
 	memory.Sample.Pools[0].ReserveBytes = 2 * gb
-	memory.Sample.Pools[0].OwnersPeakBytes = 20 * gb
 	disk := node("disk", 8, 32)
 	disk.Sample.Disk[0].RoomBytes = 2 * gb
 	port := node("port", 8, 32, card{"xpu:0", "xpu", 24})
@@ -182,6 +181,39 @@ func TestIdleDeviceSeparatesPolicyAndDependenciesFromMissingBackends(t *testing.
 	}
 }
 
+func TestIdleSlotReasonIsTheNearestToSolved(t *testing.T) {
+	big := cpuJob("big", 2, 60)
+	pinned := cpuJob("pinned", 1, 1)
+	pinned.Allowed = []string{"other"}
+	mac := cpuJob("mac", 1, 1)
+	mac.Variants[0].Target.OS, mac.Variants[0].Target.Arch = "darwin", "arm64"
+	anySystem := cpuJob("any-system", 20, 1)
+	anySystem.Variants[0].Target.OS, anySystem.Variants[0].Target.Arch = "", ""
+	other := cardJob("other-gpu", "cuda", 1, 1, 1, 4)
+	blocked := cpuJob("blocked", 1, 1)
+	blocked.Ready = false
+	for _, c := range []struct {
+		name     string
+		jobs     []contract.JobView
+		cpu, gpu string
+	}{
+		{"nothing ready", []contract.JobView{blocked}, "", ""},
+		{"another GPU type", []contract.JobView{other}, "", contract.IdleOtherGPU},
+		{"another system", []contract.JobView{mac}, contract.CapacityVariant, ""},
+		{"any system, too few cores", []contract.JobView{anySystem}, contract.IdleRequirement, ""},
+		{"pin before variant", []contract.JobView{mac, pinned}, contract.CapacityPin, ""},
+		{"memory before pin", []contract.JobView{mac, pinned, big, other}, contract.CapacityMemory, contract.IdleOtherGPU},
+	} {
+		m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24})
+		holder := cpuJob("holder", 2, 10)
+		run(&m, &holder, t0.Add(-time.Minute))
+		p := planChecked(t, snapshot([]contract.MachineView{m}, append([]contract.JobView{holder}, c.jobs...)...))
+		if got := p.DeviceFits; len(got) != 2 || got[0].Reason != c.cpu || got[1].Reason != c.gpu {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+}
+
 func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 	m := node("gpu", 8, 64, card{"xpu:0", "xpu", 24}, card{"xpu:1", "xpu", 24})
 	holder := cardJob("holder", "xpu", 1, 1, 2, 4)
@@ -202,6 +234,9 @@ func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 		card.Obstacles[1].Kind != contract.DeviceDefect || card.Obstacles[1].Job != high.ID {
 		t.Fatalf("omitted start should name the highest-ranked feasible job: %+v", card)
 	}
+	if card.Reason != contract.IdleSeemedToFit {
+		t.Errorf("a missed start was charged to %q", card.Reason)
+	}
 	if len(ledger) != 2 {
 		t.Fatalf("expected idle and shareable slots: %+v", ledger)
 	}
@@ -216,8 +251,18 @@ func TestIdleDeviceNamesFirstFeasibleMissedStart(t *testing.T) {
 	}
 	p = newPass(&s)
 	p.place(p.jobs[limited.ID])
-	legacy, _ := p.idle(nil)
+	legacy, reports := p.idle(nil)
 	if len(legacy) != 2 || legacy[0].Job != limited.ID || legacy[1].Job != limited.ID {
 		t.Fatalf("legacy replay changed the first fitting wait: %+v", legacy)
+	}
+	for _, slot := range reports {
+		if slot.Reason != "" {
+			t.Errorf("a replicated plan gained a reason its committed bytes lack: %+v", slot)
+		}
+	}
+	s.Machines[0].Sample.Pools = nil
+	p = newPass(&s)
+	if _, reports = p.idle(nil); len(reports) != 0 {
+		t.Errorf("a replicated plan reported a machine without a memory reading: %+v", reports)
 	}
 }

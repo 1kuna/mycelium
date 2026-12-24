@@ -67,13 +67,32 @@ or remove the worker account's access to the runtime socket. The worker caches
 the namespace probe for its service lifetime, so restart it after a launcher
 or namespace policy change.
 
+### Shared memory
+
+Files in `/dev/shm` are RAM. On Linux each job has its own, which its command
+and sidecars share. It counts towards the job's memory and ends with the job's
+last process. A plain job's is as large as the machine's, and a sandboxed job's
+is half the RAM. So a job finds nothing there
+from an earlier one, and can't share files there with another job or with
+programs on the machine. Pass files between jobs as outputs and inputs, and
+keep what a resumed job needs in its checkpoint.
+
+Plain jobs use the machine's `/dev/shm` instead where they can't have their own.
+What they leave there holds memory until someone deletes it. That is so
+
+- without bubblewrap, for Landlock has no private folders (`myce attach` says so)
+- where `/dev/shm` is larger than half the RAM and bubblewrap is older than 0.7
+- where the worker keeps its own folders under `/dev/shm`
+
+The worker finds out at each launch. It never costs a machine its sandbox.
+
 ### Platform details
 
 - **Linux namespaces:** private user, mount, PID, IPC and network namespaces
   with a read-only host view and Landlock content grants; only reserved
   sidecar loopback ports. Linux does not yet offer outbound network to
   sandboxed jobs, so declare `needs.network: true` only where a host qualifies
-  it; otherwise submission is refused with `no_qualified_target`.
+  it; otherwise the job waits as `cant_run_anywhere`.
 - **Linux fallback (Landlock and seccomp):** content limited to granted paths,
   but file metadata (`stat`, `chmod`) is not isolated, and reserved sidecar
   ports are reachable on any address.
@@ -142,6 +161,10 @@ Declare downloads or external APIs the payload makes at run time. Environment
 and input preparation happen outside the payload and keep network access.
 
 ## Optional administrator action: per-host AppArmor user namespaces
+
+Install bubblewrap with the system's package manager first (`sudo apt-get
+install bubblewrap` on Debian and Ubuntu). Restart the worker service after
+any change here, since it checks once when it starts.
 
 On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, v7 can
 use bubblewrap when the installed `bwrap` binary has a scoped AppArmor

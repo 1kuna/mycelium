@@ -17,6 +17,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
+	"mycelium/v7/internal/startup"
 	"mycelium/v7/localfs"
 )
 
@@ -39,6 +40,7 @@ type record struct {
 	Setup                 time.Duration             `json:"setup"`
 	Staging               time.Duration             `json:"staging"`
 	Staged                uint64                    `json:"staged_bytes"`
+	DiskBase              uint64                    `json:"disk_base,omitempty"`   // in the attempt's folders when its command started
 	Released              bool                      `json:"released,omitempty"`    // exact exit proof waiting for acknowledgement
 	Preserved             bool                      `json:"preserved,omitempty"`   // keep the attempt folder during release
 	DeleteTree            bool                      `json:"delete_tree,omitempty"` // release alone does not authorize removal
@@ -54,6 +56,18 @@ type record struct {
 	LogBase     int64                   `json:"log_base,omitempty"`
 	Result      *contract.AttemptResult `json:"result,omitempty"`       // set once settled, before delivery
 	ExitReceipt string                  `json:"exit_receipt,omitempty"` // runtime record to collect after journaling Result
+	// Stopped is set at exit when Mycelium had stopped the tree. The runtime
+	// keeps the exit but not why, and the result can wait on the queue past
+	// this worker's end.
+	Stopped *stopped `json:"stopped,omitempty"`
+}
+
+// stopped is what a stop makes of the attempt it ended.
+type stopped struct {
+	Kind    contract.StopCause          `json:"kind"`
+	Outcome contract.Outcome            `json:"outcome"`
+	Cause   *contract.Cause             `json:"cause"`
+	Memory  *contract.MemoryStopReading `json:"memory,omitempty"`
 }
 
 func custodyDir(stateRoot string) string { return filepath.Join(stateRoot, "custody") }
@@ -65,7 +79,7 @@ func custodyLockPath(stateRoot string) string { return filepath.Join(stateRoot, 
 
 // Only one worker may take a complete inventory or start from this ledger.
 // The descriptor closes on exec; the successor inventories before check-in.
-func lockCustody(stateRoot string) (*os.File, error) {
+func lockCustody(stateRoot string) (*localfs.HeldLock, error) {
 	if err := os.MkdirAll(custodyDir(stateRoot), 0o700); err != nil {
 		return nil, err
 	}
@@ -77,7 +91,7 @@ func lockCustody(stateRoot string) (*os.File, error) {
 		f.Close()
 		return nil, fmt.Errorf("worker: lock custody: %w", err)
 	}
-	return f, nil
+	return &localfs.HeldLock{File: f}, nil
 }
 
 func readLedger(dir string) (string, error) {
@@ -223,6 +237,22 @@ func attemptDirs(stateRoot, name string) contract.AttemptDirs {
 		Checkpoint: filepath.Join(root, "checkpoint"),
 		Scratch:    filepath.Join(root, "scratch"),
 	}
+}
+
+// shortTemp is a job's temp folder by its short path. macOS empties /tmp,
+// so each launch checks the link, and a job keeps the long path without it.
+func (w *worker) shortTemp(tmp string) string {
+	link, attempts := w.cfg.TempLink, attemptsDir(w.cfg.Node.StateRoot)
+	rel, err := filepath.Rel(attempts, tmp)
+	if link == "" || err != nil || !filepath.IsLocal(rel) {
+		return tmp
+	}
+	if err := os.Symlink(attempts, link); err != nil {
+		if target, err := os.Readlink(link); err != nil || target != attempts {
+			return tmp
+		}
+	}
+	return filepath.Join(link, rel)
 }
 
 func qualificationRoot(d contract.AttemptDirs) string {
@@ -502,14 +532,15 @@ func readRecords(stateRoot string) ([]record, error) {
 // session the queue holds them under until a check-in rebinds them, so a
 // second restart before that still names it.
 func (w *worker) recover(ctx context.Context) error {
-	recs, err := readRecords(w.cfg.Node.StateRoot)
+	var recs []record
+	err := startup.Wait(ctx, "the records of earlier jobs", func() (err error) {
+		if recs, err = readRecords(w.cfg.Node.StateRoot); err == nil && w.cfg.Cluster != "" {
+			err = discardUnownedPins(w.cfg.Node.StateRoot, recs)
+		}
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	if w.cfg.Cluster != "" {
-		if err := discardUnownedPins(w.cfg.Node.StateRoot, recs); err != nil {
-			return err
-		}
 	}
 	w.reportOrphans(recs)
 	holds := map[contract.AttemptRef]func(){}
@@ -613,6 +644,7 @@ func (w *worker) recover(ctx context.Context) error {
 			a := w.newAttempt(rec.Launch, rec)
 			a.phase, a.recoveredHold = contract.PhaseRecovering, holds[rec.Ref]
 			w.attempts[rec.Ref] = a
+			w.resumePromise(a, !rec.Launch.NoRetainedData) // its tree may still be writing
 			w.wg.Go(func() { w.releaseRecoveredAttempt(a) })
 			continue
 		}
@@ -622,7 +654,15 @@ func (w *worker) recover(ctx context.Context) error {
 			a.mainAt = rec.Result.StartedAt
 		}
 		if a.spool = sp; sp == nil {
-			if a.spool, err = openAttemptSpool(rec); err != nil {
+			w.mu.Unlock()
+			err = startup.WaitAny(ctx, "the log of finished job "+rec.Ref.Job, func() (err error) {
+				if err = os.MkdirAll(rec.Dirs.Root, 0o700); err == nil {
+					a.spool, err = openAttemptSpool(rec)
+				}
+				return err
+			})
+			w.mu.Lock()
+			if err != nil {
 				return err
 			}
 		}
@@ -632,19 +672,18 @@ func (w *worker) recover(ctx context.Context) error {
 			custody := proc.Custody()
 			a.rec.Custody, a.proc, a.phase = &custody, proc, contract.PhaseRunning
 			log.Printf("worker: %v: adopted attempt custody (leader %d)", a.ref, custody.Leader)
-			if weighted, ok := proc.(interface{ SetDiskWeight(int) error }); ok {
-				if err := weighted.SetDiskWeight(contract.DiskWeight(rec.Launch.Class, rec.Launch.Priority)); err != nil {
-					log.Printf("worker: %v: disk weight after adopt: %v", rec.Ref, err)
+			if weighted, ok := proc.(interface{ SetShare(int) error }); ok {
+				if err := weighted.SetShare(contract.Share(rec.Launch.Class, rec.Launch.Priority)); err != nil {
+					log.Printf("worker: %v: share after adopt: %v", rec.Ref, err)
 				}
 			}
+			w.resumePromise(a, false)
 			a.reading.Ref = a.ref // pre-restart peaks are unavailable; this run cannot teach
-			// A tree frozen for an owner who has since left would stay stopped:
-			// thaw it, and the next sample freezes it again if they are here.
-			if err := proc.Thaw(false); err != nil {
-				log.Printf("worker: %v: thaw after adopt: %v", rec.Ref, err)
-			}
+			a.unsure = true       // backgroundRule sets its priority again, without this lock
+			a.waitedBefore = waitedBefore(rec.Dirs)
+			a.reading.Waited, a.waitedKept = a.waitedBefore, a.waitedBefore
 			if rec.Launch.WallTime > 0 {
-				a.wall = w.clock.After(rec.Launch.WallTime - w.clock.Now().Sub(rec.StartedAt))
+				a.wall = w.clock.After(rec.Launch.WallTime + a.waitedBefore - w.clock.Now().Sub(rec.StartedAt))
 			}
 		}
 		// The record on disk already names this attempt; rewriting it only
@@ -658,6 +697,9 @@ func (w *worker) recover(ctx context.Context) error {
 		w.attempts[rec.Ref] = a
 		if a.proc != nil {
 			w.beginDeviceUse(a, false)
+			if r, ok := stopBefore(a.dirs); ok {
+				w.haltLocked(a, r)
+			}
 		}
 		w.wg.Add(1)
 		go func() {
@@ -705,6 +747,7 @@ func (w *worker) releaseRecoveredAttempt(a *attempt) {
 		return
 	case <-a.exited:
 	}
+	a.endPromise()
 	if a.launch.NoRetainedData {
 		// Exact exit is known, but the supervisor lost the exit status.
 		// Use the normal lost-exit result and wait for queue settlement.

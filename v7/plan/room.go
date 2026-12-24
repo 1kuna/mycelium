@@ -46,14 +46,14 @@ type machineRoom struct {
 	disk            int64     // smallest room in the storage reservation over its volumes
 	holders         []*holder // known ends first, earliest first; unknown ends last
 	setupFree       int
-	preparationHeld bool
-	preparationKey  string
-	preparationDisk int64
+	builds          []string         // recipes that hold a setup permit: under way, offered or chosen by this pass
+	preparationKey  string           // the last recipe this pass chose
+	preparationDisk map[string]int64 // charged by this pass where volumes report no ledger, by recipe
 }
 
 type pool struct {
 	ceil, slack int64
-	reclaimable int64 // part of slack that requires RAM reclaim
+	reclaimable int64 // part of slack that is file cache the worker can't free
 	reach       int64 // usable bytes after releasing all holders in the snapshot
 }
 
@@ -118,6 +118,16 @@ func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []str
 	return ""
 }
 
+// LaunchShortfall is how much more RAM has to be free at once before a
+// launch already held on devices may share a unified CUDA device.
+func LaunchShortfall(mv *contract.MachineView, devices []string) uint64 {
+	m := accountMemory(mv)
+	if m.pools["ram"] == nil || m.heldCUDAFits(devices) {
+		return 0
+	}
+	return uint64(-m.cudaSlack(nil))
+}
+
 // Room is the host RAM left for one more reservation once every held grant
 // has its full commitment. Placement, launches and builds share its sums.
 func Room(mv *contract.MachineView) uint64 {
@@ -134,7 +144,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 		m.pools[pl.Name] = &pool{
 			ceil:        clampBytes(pl.Ceiling()),
 			slack:       clampBytes(pl.FreeBytes) - clampBytes(pl.AdmissionReserve()),
-			reclaimable: clampBytes(min(pl.ReclaimableBytes, pl.FreeBytes)),
+			reclaimable: clampBytes(pl.OthersCache()),
 		}
 		m.startHeld = m.startHeld || pl.BlocksStart()
 		m.atReserve = m.atReserve || pl.AtReserve()
@@ -145,7 +155,7 @@ func accountMemory(mv *contract.MachineView) *machine {
 	}
 	// Release removes the commitment. Only a new pool reading can establish
 	// how many bytes the allocator recovered.
-	charged, unlisted := 0.0, 0.0
+	charged, unlisted, lent := 0.0, 0.0, 0.0
 	commits := map[string]int64{}
 	for i := range mv.Running {
 		a := &mv.Running[i]
@@ -185,6 +195,11 @@ func accountMemory(mv *contract.MachineView) *machine {
 		charged += a.Cores
 		if reading == nil {
 			unlisted += a.Cores
+		} else {
+			// Cores a command was lent beyond its charge go to new work.
+			if ran := mv.Sample.At.Sub(a.StartedAt).Seconds(); a.Threads > 0 && !a.Launching && ran > 0 {
+				lent += max(0, min(reading.CPUSeconds/ran, float64(a.Threads))-a.Cores)
+			}
 		}
 		m.holders = append(m.holders, h)
 	}
@@ -202,17 +217,22 @@ func accountMemory(mv *contract.MachineView) *machine {
 		pl.reclaimable = max(0, pl.slack-immediate)
 		pl.reach = max(0, pl.slack+commits[name])
 	}
-	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs-unlisted)
+	m.cpu = min(cpuCapacity(mv)-charged, mv.Sample.FreeCPUs+lent-unlisted)
+	if charged == 0 && mv.Inventory.LogicalCPUs == 1 && mv.Sample.FreeCPUs > 0 {
+		// CPU is shared, not used up, and a one-core machine is never
+		// measured wholly free: without this it would never get any work.
+		m.cpu = 1
+	}
 	return m
 }
 
 func (p *pass) newMachine(mv *contract.MachineView) *machine {
 	m := accountMemory(mv)
 	m.volumes = newDiskRoom(mv)
+	m.builds = mv.ActiveBuilds()
 	m.setupFree = contract.SetupLimit(mv.SetupPermits)
-	m.preparationHeld = mv.PreparationHeld || mv.BuildRAM > 0 || contract.OtherPreparation(mv.Environments, "") != ""
-	if m.preparationHeld {
-		m.setupFree--
+	if mv.BuildRAM > 0 {
+		m.setupFree-- // a canceled installer keeps its permit until it exits
 	}
 	m.unified = mv.Inventory.Kind.MemoryLayout == "unified"
 	m.jobSlots = max(0, mv.Inventory.DarwinJobSlots-len(mv.Sample.DarwinJobsUnavailable))
@@ -551,7 +571,7 @@ func every(*holder) bool { return true }
 func (m *machine) ramCapacity() int64 {
 	for _, p := range m.v.Sample.Pools {
 		if p.Name == "ram" {
-			return clampBytes(p.AdmissionCapacity())
+			return clampBytes(p.Ceiling())
 		}
 	}
 	return clampBytes(m.v.Inventory.RAMBytes)
@@ -570,7 +590,7 @@ func (m *machine) slack(name string, g gone) int64 {
 			}
 		}
 	}
-	// The worker sizes its builder from residual RAM. Preserve its strict
+	// The worker sizes its builders from residual RAM. Preserve its strict
 	// positive-slack condition for later placements. Explicit BuildRAM
 	// was already charged in accountMemory.
 	if name == "ram" && m.preparationKey != "" && m.v.BuildRAM == 0 && s > 0 {
@@ -601,6 +621,11 @@ func (m *machine) cores(g gone) float64 {
 }
 
 func (m *machine) usesDarwinJobSlot(j *job, v *contract.Variant) bool {
+	if v != nil {
+		if lane, _ := m.v.Inventory.Lane(v.Target); lane.From != "" {
+			return false // it runs in a guest, not as one of this Mac's job users
+		}
+	}
 	return m.v.Inventory.DarwinJobSlots > 0 && (j == nil || j.v.Extension == "") &&
 		(v == nil || v.Isolation == "" || v.Isolation == "unsandboxed")
 }
@@ -815,6 +840,12 @@ func (m *machine) crowdsCUDALaunch(r *route, g gone) bool {
 	return false
 }
 
+// noServer says whether r would find no GPU server to start on at d.
+func (m *machine) noServer(d *device, r *route) bool {
+	return d.d.UnifiedCUDA() && !r.j.v.NoGPUServer && contract.UsesGPUServer(r.j.v.Class, r.wholeDev) &&
+		slices.ContainsFunc(m.v.Sample.Pools, func(p contract.Pool) bool { return p.NoGPUServer })
+}
+
 // A resend or local launch is already in holders and charged to slack.
 func (m *machine) heldCUDAFits(devices []string) bool {
 	if len(devices) == 0 || m.cudaSlack(nil) >= 0 {
@@ -832,6 +863,9 @@ func (m *machine) heldCUDAFits(devices []string) bool {
 }
 
 func (m *machine) cardFree(d *device, r *route, g gone) bool {
+	if m.noServer(d, r) {
+		return false
+	}
 	for _, h := range m.holders {
 		if (g == nil || !g(h)) && slices.Contains(h.devices, d.d.ID) {
 			if !contract.SharesDevice(h.wholeDev, r.wholeDev) || d.d.UnifiedCUDA() && m.cudaSlack(g) < r.host {

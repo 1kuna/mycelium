@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 )
 
 // A stall is silence well past any finished run of the same work. It is
@@ -13,6 +14,7 @@ import (
 func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	ctx := t.Context()
 	e := newEnv(t)
+	e.cfg.Planner = plan.New()
 	open, generation := returnedMemberFixture(t, e.cfg)
 	q, _ := open()
 	report := workerRound(1)
@@ -136,6 +138,15 @@ func TestStallJudgedAgainstFinishedRuns(t *testing.T) {
 	if got[2] != nil {
 		t.Fatalf("a quiet service stalled: %+v", got[2])
 	}
+	// Other work had the processors for as long: it is not silent, but its
+	// owner hears of it all the same.
+	report.Sample.Attempts[0].Quiet, report.Sample.Attempts[0].Waited = 0, 101*time.Second
+	check()
+	want = contract.Stall{WaitedSeconds: 101, LongestRunSeconds: 10, Runs: 2, Machine: "worker"}
+	if got := stalls(hung.ID); got[0] == nil || *got[0] != want {
+		t.Fatalf("kept from the processors: %+v, want %+v", got[0], want)
+	}
+	quiet(101*time.Second, refs...)
 	if len(reply.Directives) != 0 {
 		t.Fatalf("a stall reached the worker: %+v", reply.Directives)
 	}

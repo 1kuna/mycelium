@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -27,12 +28,14 @@ var t0 = time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 type fakePlanner struct {
 	mu    sync.Mutex
 	stops []contract.Stop
+	idle  bool // starts nothing
 }
 
 func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 	p.mu.Lock()
 	stops := p.stops
 	p.stops = nil
+	idle := p.idle
 	p.mu.Unlock()
 	out := contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}, Stops: stops}
 	busy := map[string]bool{}
@@ -58,7 +61,7 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 		}
 		placed := false
 		for _, m := range s.Machines {
-			if !m.Fresh || m.Off != "" || busy[m.ID] || len(j.Variants) == 0 {
+			if idle || !m.Fresh || m.Off != "" || busy[m.ID] || len(j.Variants) == 0 {
 				continue
 			}
 			if len(j.Allowed) > 0 && j.Allowed[0] != m.ID {
@@ -78,6 +81,12 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 		}
 	}
 	return out
+}
+
+func (p *fakePlanner) rest(idle bool) {
+	p.mu.Lock()
+	p.idle = idle
+	p.mu.Unlock()
 }
 
 func (p *fakePlanner) stop(s contract.Stop) {
@@ -151,6 +160,7 @@ func (b *fakeBlobs) Remove(context.Context, contract.FileRef) error         { re
 func (b *fakeBlobs) Handler() http.Handler                                  { return http.NotFoundHandler() }
 
 type env struct {
+	cached  []string // what ledgerQueue's machine reports holding
 	t       *testing.T
 	q       *Queue
 	clock   *contract.FakeClock
@@ -314,4 +324,19 @@ func register(e contract.Extension) (contract.Extension, error) {
 	sum := sha256.Sum256(data)
 	e.Digest = hex.EncodeToString(sum[:])
 	return e, nil
+}
+
+// pieceFiles is what one piece of a fan-out receives.
+func pieceFiles(files contract.FileManifest, key string) contract.FileManifest {
+	common, own := splitFiles(files)
+	maps.Copy(common, own[key])
+	return common
+}
+
+// buildOn is the recipe p would have machine set up first, or nil.
+func buildOn(p contract.Plan, machine string) *contract.EnvironmentRecipe {
+	if builds := p.Builds[machine]; len(builds) > 0 {
+		return builds[0].Recipe
+	}
+	return nil
 }

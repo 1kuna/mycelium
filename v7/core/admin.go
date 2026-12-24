@@ -199,8 +199,14 @@ func (q *Queue) SetParity(ctx context.Context, p contract.ParityApproval, remove
 	})
 	if remove {
 		// A worker can check in before the next plan is published.
-		// Retain the recipe and its claimants for failure settlement.
-		q.plan.PrewarmDemand = nil
+		// Retain each recipe and its claimants for failure settlement.
+		builds := make(map[string][]*contract.Build, len(q.plan.Builds))
+		for id, bs := range q.plan.Builds {
+			for _, b := range bs {
+				builds[id] = append(builds[id], &contract.Build{Recipe: b.Recipe, Jobs: b.Jobs})
+			}
+		}
+		q.plan.Builds = builds
 		q.plan.Prefetch = nil
 	} else {
 		q.approvals = append(q.approvals, p)
@@ -327,6 +333,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	q.exts[e.Digest] = e
 	q.latestExt[e.Name] = e.Digest
+	q.demand.stale = true
 	return contract.ExtensionRegistration{OK: true}, nil
 }
 
@@ -423,6 +430,23 @@ func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	})
 	return refs, err
 }
+
+// LiveCheckpoints are the files unfinished jobs would resume from.
+func (q *Queue) LiveCheckpoints() ([]contract.FileRef, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []contract.FileRef
+	for _, j := range q.jobs {
+		if !j.State.Terminal() {
+			out = append(out, j.SavedFiles()...)
+		}
+	}
+	return out, nil
+}
+
+// ReclaimPending is always false here: a condemned file keeps its index row
+// until its bytes are gone.
+func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
 
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
@@ -566,14 +590,16 @@ func (q *Queue) held() map[string]bool {
 		}
 	}
 	for _, j := range q.jobs {
-		hold(refs(stored(j.Spec)))
+		if inputsHeld(j, q.jobs[j.Parent]) {
+			hold(refs(j.OwnInputs))
+		} else {
+			hold(refs(stored(j.Spec)))
+		}
 		hold(refs(j.Outputs))
 		if j.Dependency != nil {
 			hold(refs(j.Dependency.Files))
 		}
-		if c := j.Checkpoint; c != nil {
-			hold(append(refs(c.Files), c.Marker))
-		}
+		hold(j.SavedFiles())
 	}
 	for _, out := range q.pieces {
 		hold(refs(out.files))

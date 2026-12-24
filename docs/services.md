@@ -91,7 +91,7 @@ private path for a new origin. Both launchers remember that path under
 `~/.local/state/mycelium/serving/origins` and lock the origin and file.
 Changing the configuration filename keeps the same recovery path. Before
 switching between job files and a qualified config, drain the previous
-gateway, finish releases and let outstanding leases and holds end.
+gateway, finish releases and let outstanding leases end.
 Rehearse on private copies offline. Preserve the old journals for rollback.
 Legacy jobs lack the qualified launch evidence and must be replaced.
 The gateway refuses a switch with outstanding work in the other journals.
@@ -107,7 +107,7 @@ journal until the queue confirms physical release.
 For rollback to a binary predating these checks, **first** stop new
 requests, drain all engines with the current launcher, and verify each
 cancelled job's `cancellation.release` is `confirmed` or `not_applicable`.
-Let leases and holds expire, stop the current launcher, and explicitly
+Let leases expire, stop the current launcher, and explicitly
 pass the same absolute `--state-file` to the older binary. Older launchers
 know only the file lock and cannot enforce the origin check.
 
@@ -334,10 +334,9 @@ Every engine has the same idle window, two hours by default. Set it with
 finishes. At expiry the gateway rechecks demand and starts releasing an
 unused engine. The worker still needs time to unload it. An open turn
 keeps the whole engine resident through prefill and the end of streaming.
-Higher-ranked work that can run nowhere
-else can reclaim an idle engine sooner, but only once its last turn is at
-least ten minutes old, or its measured reload time if longer: an agent
-between turns is still using it. The next ordinary chat can reload it.
+A waiting job can get an idle engine's room sooner, but only once its last
+turn is at least ten minutes old, or its measured reload time if longer: an
+agent between turns is still using it. The next ordinary chat can reload it.
 
 ### Configure a caller once
 
@@ -444,6 +443,18 @@ every eligible device for this turn. Close any finished scopes you own
 and retry once a device is available. For two workflows sharing an engine,
 request the largest required window and feature set up front.
 
+### Find idle machines and blocked loads
+
+Each model's row in `GET /v1/deployments` also reports:
+
+- `unoffered_machines`: lent machines that served these exact weights
+  before, but that no configured recipe can run on now. Each entry has the
+  `last_recipe` that worked, when it `last_served` and whether the machine
+  is `idle`. The gateway checks every ten minutes and logs each new one. Its
+  own state file holds the record, so it outlasts the queue's history. Add
+  the recipe back with `--extra-job`, or leave the machine out on purpose.
+- `blocked`: while turns wait, why the queue has no room for another engine.
+
 ### Drain one engine
 
 Read the authenticated `GET /status` or `GET /v1/deployments`. Each model’s
@@ -457,20 +468,16 @@ acknowledgement. The planner waits for physical handback before reusing
 memory. A subsequent ordinary turn can request another load.
 
 For voluntary reclaim, send `only_if_idle: true` on the drain. HTTP 409
-`engine_not_idle` leaves an active engine serving. To protect a scheduler
-turn, include its unique `hold_id` and `hold_until` (Unix time in seconds).
-The gateway journals the hold with the drain. HTTP 409 `capacity_changing`
-means another load or drain needs to settle first. While `reload_held` is
-true, other resident engines can serve, and growth gets HTTP 503. After
-handoff, send `POST /v1/resume` with `model` and that `hold_id`. The hold
-also expires at the supplied deadline. Neither event starts an engine.
+`engine_not_idle` leaves an active engine serving. HTTP 409
+`capacity_changing` means another load or drain needs to settle first.
 
-The operator hold applies to the whole model. When the queue asks for an
-idle engine's memory automatically, the qualified gateway pauses new loads
-on that card, or on that host if the waiting job needs host memory too.
-The pause ends when the job receives its grant or leaves the queue, with
-a two-minute limit. Existing engines keep serving. Use the same model name
-to reach a qualified peer during the handback.
+You don't need to drain an engine to make room for a job. Submit the job
+and let the queue decide. The gateway releases an idle engine when a waiting
+job would start without it and would otherwise wait longer than the engine
+takes to load again. Other engines keep serving. The job's reason names the
+card it expects first, and an engine that would make room sooner. The
+qualified gateway also pauses new loads on that card, or on that host if the
+job needs host memory too, until the job starts or leaves the queue.
 
 ### Resident-only turns
 
@@ -723,7 +730,15 @@ the previous configuration.
 
 Use the origin plus `/v1` as the OpenAI base URL and the caller token as
 the API key. `GET /v1/models` lists the alias. The first chat request starts
-one copy. Set `--idle-seconds` once on the gateway to change the idle window
+one copy. The gateway adds a second when turns have waited, with every ready
+engine full, for as long as loading one takes. A burst that clears sooner
+loads nothing. Each further engine needs another wait that long. An added
+engine ranks below all other work and stops none of it. It must fit beside
+current work and every waiting job that could start on that machine without a
+person acting first, with room left on each card such a job could use. Jobs
+waiting for another job, a project limit or a launch retry count too. The queue builds the engine's Python
+environment first if the machine lacks it. The gateway withdraws the engine if the burst ends before it
+starts. It counts as idle like any other engine. Set `--idle-seconds` once on the gateway to change the idle window
 for every alias. Clients share the loaded engine automatically.
 
 The planner applies normal priority rules. For a ranked reclaim, the relay
@@ -738,7 +753,16 @@ at the same origin. Set this to the configured engine's verified native
 context per request. Its job supplies the project, supported `targets`, Python
 3.12 environment with aiohttp, and pinned `model_snapshots.chat` selection.
 Repeat `--extra-job FILE` for additional qualified backends
-for the same project, alias, weights and context. Give the gateway exclusive
+for the same project, alias, weights and context. List every backend you have
+tested and leave it listed. The gateway gives the queue the whole list and
+submits the one the queue names: the soonest to serve, counting the wait for
+room and the measured load. While a load is waiting, refused at launch or on a
+machine that stopped answering, later requests ask again. A machine that refused
+to launch a recipe is offered it again after a minute, then twice as long after
+each refusal in a row, up to 32 minutes. If the queue names a
+sooner place, the gateway submits that and then drops the stuck load. It leaves
+out a backend whose load failed for as long as a load takes, doubling with
+each failure in a row, unless no other is left. Give the gateway exclusive
 use of the state file, its `.extra` journal and the adjacent `.models` directory.
 Keep the same primary job, origin, certificate and state file when
 enabling deployment on an existing service.

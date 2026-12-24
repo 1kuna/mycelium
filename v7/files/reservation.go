@@ -16,11 +16,12 @@ var errReservationOverlap = errors.New("disk reservations overlap")
 var errReservationTargetExists = errors.New("disk reservation target must be new")
 
 type diskReservation struct {
-	admissionRoom uint64
-	writes        []reservationWrite
-	receipt       contract.PendingWrite
-	finished      bool
-	noEvict       bool
+	writes   []reservationWrite
+	receipt  contract.PendingWrite
+	finished bool
+	noEvict  bool
+	counting chan struct{} // open until a resumed hold's bytes on disk are first counted
+	stored   bool          // what its writer has on disk is also a store entry
 }
 
 type reservationWrite struct {
@@ -101,4 +102,17 @@ func (r *diskReservation) overlaps(other *diskReservation) bool {
 func pathsOverlap(a, b string) bool {
 	return a == b || strings.HasPrefix(a, b+string(filepath.Separator)) ||
 		strings.HasPrefix(b, a+string(filepath.Separator))
+}
+
+// ownedBy says whether r is what an attempt holds for itself, not for a cache.
+func (r *diskReservation) ownedBy(owner contract.AttemptRef) bool {
+	return owner.Job != "" && r.receipt.Owner == owner && r.receipt.Content == ""
+}
+
+// countedLocked ends the wait for a resumed hold's first count.
+func (r *diskReservation) countedLocked() {
+	if r.counting != nil {
+		close(r.counting)
+		r.counting = nil
+	}
 }

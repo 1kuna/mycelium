@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/localfs"
 
 	_ "modernc.org/sqlite"
 )
@@ -77,6 +79,7 @@ var appended = map[string][]string{
 func schema() []string {
 	out := []string{
 		tableSchema("meta"),
+		tableSchema(manifests),
 		`CREATE TABLE IF NOT EXISTS receipts(id TEXT PRIMARY KEY, data BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_journal(seq INTEGER PRIMARY KEY, batch BLOB NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS migration_pins(id TEXT PRIMARY KEY, applied INTEGER NOT NULL)`,
@@ -94,6 +97,7 @@ func schema() []string {
 		out = append(out, tableSchema(table))
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
+	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }
@@ -114,7 +118,9 @@ func tableSchema(table string) string {
 	return "CREATE TABLE IF NOT EXISTS " + table + "(" + cols + sumColumn(table) + end + ")"
 }
 
-// Change is one row change inside a commit. Op is put, delete or append.
+// Change is one row change inside a commit. Op is put, delete or append. Data
+// is what the row's event says and not the row: a parent job is hundreds of
+// kilobytes and changes with each of its pieces.
 type Change struct {
 	Table string          `json:"table"`
 	ID    string          `json:"id"`
@@ -136,48 +142,136 @@ type DB struct {
 	clock contract.Clock
 	role  databaseRole
 	seed  *seedFile
-	lock  *os.File // held until Close: one process owns a standalone queue
+	lock  *localfs.HeldLock // held until Close: one process owns a standalone queue
 
+	path    string // of a standalone queue
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
 
-	wmu      sync.Mutex // serializes writes and publication
-	seq      uint64
-	subs     []func(Commit)
-	streams  []func(Commit)
-	advanced chan struct{}
+	committed  chan struct{}   // wakes the checkpoint after a commit
+	background sync.WaitGroup  // the checkpoint loop and the full check
+	ctx        context.Context // of background work, ended by Close
+	stop       context.CancelFunc
+
+	wmu        sync.Mutex // serializes writes and publication
+	seq        uint64
+	id         uint64
+	generation uint64
+	subs       []func(Commit)
+	streams    []func(Commit)
+	advanced   chan struct{}
 
 	migration sync.RWMutex // drains seed copies before ownership changes
 	owner     *Journal
 }
 
 // Open opens or creates the database at path. It refuses a database another
-// process has open, and one whose contents are damaged.
+// process has open. Every read checks the rows it meets. A full check takes
+// seconds for each GiB, so it runs beside the queue, unless it or a backup's
+// check passed lately, and closes Damaged if it finds something. Only after a
+// crash, or once damage was found, does a check come before serving. A file that
+// failed one is refused without another until it changes or an hour has passed.
 func Open(path string, clock contract.Clock) (*DB, error) {
+	// SQLite keeps its files beside the real database, and a rebuild replaces
+	// it: neither may meet a symlink instead.
+	real, err := filepath.EvalSymlinks(path)
+	if err == nil {
+		path = real
+	} else if link, _ := exists(path); link || !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
 	lock, err := lockDatabase(path)
 	if err != nil {
 		return nil, err
 	}
-	path, err = sqlitePath(path)
-	if err != nil {
+	if err := refuseAgain(path); err != nil {
 		lock.Close()
 		return nil, err
 	}
-	d, err := openDatabase(path, nil, clock, standalone)
-	if err != nil {
+	d, err := openLocked(path, clock)
+	if err = corrupt(err); err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			err = errors.Join(err, recordRefusal(path, err))
+		}
 		lock.Close()
 		return nil, err
 	}
 	d.lock = lock
-	if err := d.Verify(context.Background()); err != nil {
+	return d, nil
+}
+
+// openLocked is Open while the caller holds the lock and keeps it on failure.
+func openLocked(path string, clock contract.Clock) (*DB, error) {
+	name, err := sqlitePath(path)
+	if err != nil {
+		return nil, err
+	}
+	// SQLite would let everyone read a database it creates.
+	if err := createPrivate(path); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, err
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	suspect, err := pendingWAL(path)
+	if err == nil && suspect {
+		err = recordCrash(path)
+	} else if err == nil {
+		suspect, err = exists(path + uncleanSuffix) // no check has passed since
+	}
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	_, unproven := shrink(ctx, path)
+	if err := unproven; err != nil {
+		log.Printf("queue: the database keeps its size: %v", err)
+		if errors.Is(err, ErrCorrupt) {
+			if failed := recordDamage(path, err); failed != nil {
+				stop()
+				return nil, errors.Join(err, failed)
+			}
+		}
+	}
+	d, err := openDatabase(name, nil, clock, standalone)
+	if err != nil {
+		stop()
+		return nil, err
+	}
+	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
+	d.background.Add(1)
+	go d.checkpoint(ctx, name)
+	checked, err := d.checkOpened(ctx, suspect)
+	if err != nil {
 		d.Close()
 		return nil, err
+	}
+	replaced, err := exists(path + keptSuffix)
+	if err != nil {
+		d.Close()
+		return nil, err
+	}
+	if checked {
+		d.markChecked()
+	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
+		d.background.Add(1)
+		go d.verify(ctx)
 	}
 	if _, err := d.Write(func(t *Tx) error { return t.migrateCompletions(clock.Now()) }); err != nil {
 		d.Close()
 		return nil, fmt.Errorf("store completion migration: %w", err)
 	}
+	if err := d.identify(); err != nil {
+		d.Close()
+		return nil, err
+	}
 	return d, nil
+}
+
+func createPrivate(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 type databaseRole int
@@ -233,7 +327,16 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 	if file != nil {
 		pool = func(query string) (*sql.DB, error) { return file.pool(path, query) }
 	}
-	w, err := pool("mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)")
+	query := "mode=" + mode + "&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
+	if role == standalone {
+		query += "&_pragma=wal_autocheckpoint(0)" // see DB.checkpoint
+		// Any connection that reads while a commit lands can take SQLite's
+		// writer lock for a moment, to read the WAL's index again. SQLite
+		// waits for it only at the start of a transaction: one that has read
+		// before its first write fails at once.
+		query += "&_txlock=immediate"
+	}
+	w, err := pool(query)
 	if err != nil {
 		return nil, err
 	}
@@ -276,8 +379,12 @@ func openDatabase(path string, file *seedFile, clock contract.Clock, role databa
 }
 
 func (d *DB) Close() error {
+	if d.stop != nil {
+		d.stop() // first: a backup holds migration
+	}
 	d.migration.Lock()
 	defer d.migration.Unlock()
+	d.background.Wait()
 	err := errors.Join(d.r.Close(), d.w.Close())
 	if d.seed != nil {
 		err = errors.Join(err, d.seed.Close())
@@ -350,7 +457,7 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer d.rollback(tx)
 	t := &Tx{db: d, tx: tx, write: true}
 	journal, err := d.journaling(tx)
 	if err != nil {
@@ -366,7 +473,11 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	if len(t.changes) == 0 && (!journal || !t.stream.changed) {
-		return d.seq, tx.Commit()
+		err := tx.Commit()
+		if err != nil {
+			d.renewWriter()
+		}
+		return d.seq, err
 	}
 	c := Commit{Seq: d.seq + 1, At: d.clock.Now().UTC(), Changes: t.changes}
 	if journal {
@@ -380,9 +491,15 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		if err = d.settle(c.Seq, err); err != nil {
+			return 0, err
+		}
 	}
 	d.publish(c, journal)
+	select {
+	case d.committed <- struct{}{}:
+	default: // the checkpoint already has work
+	}
 	return c.Seq, nil
 }
 
@@ -526,6 +643,8 @@ type Tx struct {
 	changes []Change
 	batch   *writeBatch
 	stream  *journalCapture
+
+	manifests map[string]*contract.SharedFiles
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -552,7 +671,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 			return err
 		}
 		if n != 0 {
-			return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
+			return t.change(Change{Table: table, ID: id, Op: "put", Data: t.changeData(v, data)})
 		}
 	}
 	set := "data=excluded.data"
@@ -565,7 +684,28 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if _, err := t.insert(table, q, append([]any{id, data}, cols...)...); err != nil {
 		return err
 	}
-	return t.change(Change{Table: table, ID: id, Op: "put", Data: data})
+	return t.change(Change{Table: table, ID: id, Op: "put", Data: t.changeData(v, data)})
+}
+
+// changeData is what the change log keeps of a row: what its event says. The
+// paged queue's log holds whole rows, so a move to it copies them.
+func (t *Tx) changeData(v any, row []byte) json.RawMessage {
+	if t.stream != nil || t.batch != nil {
+		return row
+	}
+	var said any
+	switch v := v.(type) {
+	case Job:
+		return t.changeData(&v, row)
+	case *Job:
+		said = map[string]any{"id": v.ID, "state": v.State, "revision": v.Revision}
+	case contract.SubmissionDelivery:
+		said = map[string]any{"outcome": map[string]int{"failures": v.Outcome.Failures}}
+	default:
+		return nil
+	}
+	data, _ := json.Marshal(said) // strings and numbers always encode
+	return data
 }
 
 // Delete removes the row id of table, recorded as an explicit delete.
@@ -604,7 +744,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: data})
+	return n, t.change(Change{Table: table, ID: fmt.Sprint(n), Op: "append", Data: t.changeData(v, data)})
 }
 
 // Exec runs a bulk statement on an append-only table (retention pruning).
@@ -622,7 +762,7 @@ func (t *Tx) Exec(table, where string, args ...any) (int64, error) {
 	}
 	if n > 0 {
 		data, _ := json.Marshal(map[string]any{"where": where, "args": args})
-		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: data})
+		return n, t.change(Change{Table: table, ID: "*", Op: "delete", Data: t.changeData(nil, data)})
 	}
 	return n, nil
 }
