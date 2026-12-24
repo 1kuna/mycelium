@@ -687,10 +687,23 @@ func (h *hold) guesses() bool {
 // where it would take more from the work already there than it adds. Work it
 // outranks shares its cores with it, which only slows that work. It may never
 // slow work that outranks it. A GPU job is worth its cores: its GPU would
-// otherwise sit still.
+// otherwise sit still. A job that lost its machine doesn't wait for a core: it
+// shares those that work of its own rank or lower uses, but not with others
+// that came this way, or one machine could get all that another had.
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
+	if r.j.v.CutOff {
+		left := m.cores
+		for _, h := range m.holds {
+			if (h.tier < r.j.tier || h.cutOff()) && (g == nil || !g(h)) {
+				left -= h.asks()
+			}
+		}
+		if want <= left+1e-9 {
+			return true
+		}
+	}
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
@@ -733,17 +746,27 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 	}
 	left := m.cores
 	for _, h := range m.holds {
-		switch {
-		case h.tier > j.tier || g != nil && g(h):
-		case h.wants != nil:
-			left -= *h.wants
-		case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
-			left -= max(h.cores, h.a.Cores)
-		default:
-			left -= h.cores
+		if h.tier <= j.tier && (g == nil || !g(h)) {
+			left -= h.asks()
 		}
 	}
 	return min(n, max(m.idle-m.lent, left))
+}
+
+// asks is how many cores h uses, or would if it didn't have to wait for them.
+func (h *hold) asks() float64 {
+	switch {
+	case h.wants != nil:
+		return *h.wants
+	case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
+		return max(h.cores, h.a.Cores)
+	}
+	return h.cores
+}
+
+// cutOff says whether h's job came here because its machine went silent.
+func (h *hold) cutOff() bool {
+	return h.a != nil && h.a.CutOff || h.a == nil && h.j != nil && h.j.v.CutOff
 }
 
 // spare is how many cores are unused once the work g marks is gone.

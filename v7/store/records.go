@@ -52,6 +52,7 @@ type Job struct {
 	CarryTo         string    `json:"-"`                  // where its last attempt meant it to carry on, until a grant is delivered
 	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
+	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`
@@ -295,6 +296,7 @@ type Attempt struct {
 	CanMove           string                       `json:"can_move,omitempty"`
 	StaysWhy          string                       `json:"stays_why,omitempty"`
 	Carried           bool                         `json:"carried,omitempty"`   // granted where the last stop meant the work to carry on
+	CutOff            bool                         `json:"cut_off,omitempty"`   // granted because the machine before went silent
 	ReleaseBy         time.Time                    `json:"release_by,omitzero"` // deadline of the first observed or ordered stop
 	Outcome           contract.Outcome             `json:"outcome,omitempty"`
 	Cause             *contract.Cause              `json:"cause,omitempty"`
