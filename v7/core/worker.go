@@ -1760,7 +1760,7 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			}
 		}
 		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
-		row.Apart = c.Span.Apart
+		row.Apart, row.Tail = c.Span.Apart, c.Span.Tail
 		if !utf8.ValidString(row.Text) {
 			row.Text, row.Raw = "", c.Span.Data
 		}
@@ -1982,7 +1982,7 @@ func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
 	}
 	err := q.db.Read(func(tx *store.Tx) error {
 		for at := from; at.Attempt < before; at.Attempt++ {
-			last, err := lastLog(tx, at)
+			last, err := lastShown(tx, at)
 			if err != nil {
 				return err
 			}

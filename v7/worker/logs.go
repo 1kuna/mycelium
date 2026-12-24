@@ -30,10 +30,11 @@ type spool struct {
 	sent  int64      // guarded by send
 	base  int64      // bytes of private output excluded from the stream
 	apart string     // contract.LogApartFile
+	tail  string     // contract.LogTailFile
 }
 
 func openSpool(root string) (*spool, error) {
-	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), apart: filepath.Join(root, contract.LogApartFile)}
+	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), apart: filepath.Join(root, contract.LogApartFile), tail: filepath.Join(root, contract.LogTailFile)}
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
@@ -101,6 +102,19 @@ func (s *spool) apartBefore(began, end int64) (int64, error) {
 		return 0, err
 	}
 	return contract.ApartBefore(b, min(began, end), end)
+}
+
+// tailFrom is where LogSpan.Tail begins, once the job has ended.
+func (s *spool) tailFrom() (int64, bool, error) {
+	b, err := os.ReadFile(s.tail)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	n, err := strconv.ParseInt(string(b), 10, 64)
+	return n, err == nil, err
 }
 
 // length is the bytes the spool holds.
@@ -221,6 +235,13 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 		}
 		span := &contract.LogSpan{Stream: "combined", Offset: s.sent - s.base, Count: int64(len(chunk)), Data: chunk}
 		if a.launch.SavesWhole {
+			// It is written before what it is about, so it is there by now.
+			if tail, ok, err := s.tailFrom(); err != nil {
+				return err
+			} else if span.Tail = ok && tail <= span.Offset; ok && !span.Tail && tail < span.Offset+span.Count {
+				chunk = chunk[:tail-span.Offset]
+				span.Count, span.Data = int64(len(chunk)), chunk
+			}
 			end := span.Offset + span.Count
 			began := end // nothing of the job has run
 			w.mu.Lock()

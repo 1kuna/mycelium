@@ -1011,6 +1011,10 @@ type LogSpan struct {
 	// the job once it had started over: nothing a job that goes on from its
 	// save would print. Only told for jobs that are saved whole.
 	Apart int64 `json:"apart,omitempty"`
+	// Tail: the job printed this after its last copy and then ended. Until its
+	// result is in, losing the machine means that it is printed again elsewhere,
+	// so nobody is shown it before.
+	Tail bool `json:"tail,omitempty"`
 }
 
 func (s LogSpan) Valid() bool {

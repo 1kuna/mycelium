@@ -3503,6 +3503,21 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 		if strings.Join(logs.logs, "") != first+more || a.spool.sent != a.spool.length() {
 			t.Fatal("private prefix, missing bytes or duplicate log after rebind")
 		}
+		// A copied job ended: what no copy holds goes apart from what one does.
+		a.launch.SavesWhole = true
+		tail := fmt.Sprint(a.spool.length() - a.spool.base + 6)
+		if err := os.WriteFile(filepath.Join(root, contract.LogTailFile), []byte(tail), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.spool.Write([]byte("copiednot copied")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.flushAttempt(t.Context(), a, true); err != nil {
+			t.Fatal(err)
+		}
+		if logs.logsTail != "not copied" || !strings.HasSuffix(strings.Join(logs.logs, "|"), "|copied|not copied") {
+			t.Fatalf("its tail came as %q", logs.logsTail)
+		}
 	})
 	h := newHarness(t)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})

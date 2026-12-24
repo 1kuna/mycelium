@@ -773,7 +773,10 @@ Linux machines take such jobs over, but make no copies themselves yet.
   twice. Only the machine that has the job now can deliver its result, saves and
   output.
 - What a copied job prints appears once the copy that holds it is safe, usually
-  within half a minute. So the machine that takes over never prints a line again.
+  within half a minute. What it prints after its last copy appears once its result
+  is accepted. So a machine that takes over never shows a line again.
+- After three copies in a row fail, no more are made. The log says so, and that
+  the lines from there on are printed again if the machine is lost.
 - When more than half of the machines go quiet at once, the queue's own connection
   is the likelier fault, and nothing is given away early.
 

@@ -564,6 +564,7 @@ type LogRow struct {
 	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
 	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
 	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
+	Tail    bool      `json:"tail,omitempty"`  // LogSpan.Tail
 }
 
 func (r LogRow) Contents() string {

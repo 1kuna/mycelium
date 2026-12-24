@@ -147,9 +147,22 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	// Whoever goes on learns how much of the output is shown.
 	e.q.checkinHints.now = e.clock.Now
 	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "a", Session: "s1", Chunks: []contract.LogChunk{
-		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("some")}}}}); err != nil {
+		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("some")}},
+		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Offset: 4, Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
 		t.Fatal(err)
 	}
+	shows := func(want string) {
+		t.Helper()
+		var got string
+		ls, err := e.q.Logs(e.ctx, id, 0)
+		for _, l := range ls {
+			got += l.Text
+		}
+		if err != nil || got != want {
+			t.Fatalf("its log is %q, %v, want %q", got, err, want)
+		}
+	}
+	shows("some")                                 // it ended after its last copy, and its result isn't in
 	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
 	in("a", nil, r)
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
@@ -172,6 +185,15 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	if n := e.q.shownSince(at, 3); n != 4 {
 		t.Fatalf("%d bytes shown", n)
 	}
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "b", Session: "s1", Chunks: []contract.LogChunk{
+		{Ref: next.Ref, Span: &contract.LogSpan{Stream: "combined", Offset: 7, Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	shows("somerefused")
+	if err := e.complete("b", "s1", next.Ref, true, contract.OutcomeAccepted, nil); err != nil {
+		t.Fatal(err)
+	}
+	shows("somerefusedmore")
 }
 
 // A copy goes only where the processor has all that its program may have found.
