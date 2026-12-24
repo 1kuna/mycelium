@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
 # Builds criu.cpio, which lets a Linux job move between machines while it runs: CRIU and
 # its libraries, added to the job's guest. guest-freezer-track.c is our addition to it.
 # Run it on ARM Linux in a disposable container:
