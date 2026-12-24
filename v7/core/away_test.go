@@ -82,6 +82,11 @@ func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {
 	if err := e.q.AppendLogs(e.ctx, line); code(err) != code(contract.ErrStale) {
 		t.Fatalf("late output: %v", err)
 	}
+	e.blobs.add(ref(7), ref(8))
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: old, Machine: "a", Session: "s1", Marker: ref(8),
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(7)}}}); err == nil {
+		t.Fatal("the old machine's copy was accepted")
+	}
 	if err := e.complete("a", "s1", old, true, contract.OutcomeAccepted, nil); err == nil {
 		t.Fatal("the old machine's result was accepted")
 	}
