@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -21,10 +22,8 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if code != 0 || out != "demo paused · attempt 3. paused: checking inputs; next: myce resume demo\n" {
 		t.Fatalf("status exit %d: %s %s", code, out, diagnostic)
 	}
-	at, _, ok := strings.Cut(strings.TrimPrefix(diagnostic, "client time "), " · ")
-	observed, err := time.Parse(time.RFC3339, at)
-	if !ok || err != nil || diagnostic != "client time "+at+" · starts 0 · owner consumer\n" {
-		t.Fatalf("missing observation or owner action: %s", diagnostic)
+	if diagnostic != "To hear when it ends, run this once in the background: myce wait demo\n" {
+		t.Fatalf("missing the way to be told: %s", diagnostic)
 	}
 	if line := waitLine(contract.WaitState{ID: j.ID, State: j.State, Hold: j.Hold}); !strings.Contains(line, "myce resume demo") {
 		t.Fatalf("paused wait: %s", line)
@@ -32,10 +31,55 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if _, diagnostic, code := runCLI(t, url, "", "status", j.ID, "--json"); code != 0 || diagnostic != "" {
 		t.Fatalf("structured status exit %d: %s", code, diagnostic)
 	}
-	j.State = contract.StateQueued
-	j.Hold = &contract.Hold{Kind: contract.ReasonWaitingForRoom, Owner: contract.OwnerMycelium}
-	if got := jobGuidance(j, observed); got != "client time "+at+" · starts 0 · owner mycelium" {
+	j.State, j.Queued, j.Starts = contract.StateQueued, time.Now().Add(-90*time.Minute), 1
+	if got := statusLine(j); !strings.HasPrefix(got, "queued for 1h30m, started 1 time · attempt 3. ") {
 		t.Fatalf("placement wait: %s", got)
+	}
+}
+
+// Agents asked status, then logs, then status again. One status names every
+// job, how long it has been so, and why a command failed.
+func TestStatusAnswersForSeveralJobs(t *testing.T) {
+	f, url := newFake(t)
+	started, ended := time.Now().Add(-12*time.Minute), time.Now().Add(-2*time.Minute)
+	f.add(contract.Job{ID: "going", State: contract.StateRunning, Attempt: 1, Machine: "m1", StartedAt: &started})
+	f.add(contract.Job{ID: "broke", State: contract.StateFailed, Attempt: 1, Machine: "m2", StartedAt: &started, FinishedAt: &ended,
+		ExitCode: ptr(3), Reason: "the command exited with code 3"})
+	f.logs["broke"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "KeyError: rate\n"}}
+	out, diagnostic, code := runCLI(t, url, "", "status", "going", "broke")
+	for _, want := range []string{"going running for 12m · attempt 1 on m1\n", "broke failed with exit code 3 after 10m, 2m0s ago", "KeyError: rate"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %s", want, out)
+		}
+	}
+	if code != 0 || !strings.HasSuffix(diagnostic, "myce wait going\n") {
+		t.Fatalf("exit %d: %s", code, diagnostic)
+	}
+	out, _, code = runCLI(t, url, "", "status", "--json", "going", "broke")
+	if code != 0 || strings.Count(out, "\n") != 2 {
+		t.Fatalf("one document per line, exit %d: %s", code, out)
+	}
+	out, diagnostic, code = runCLI(t, url, "", "status", "gone", "going")
+	if code != 1 || !strings.Contains(out, "going running") || !strings.Contains(diagnostic, "gone: ") {
+		t.Fatalf("one unknown job hid the other, exit %d: %s %s", code, out, diagnostic)
+	}
+	out, diagnostic, code = runCLI(t, url, "", "wait", "broke")
+	if code != 1 || !strings.Contains(out+diagnostic, "KeyError: rate") || strings.Contains(diagnostic, "myce status") {
+		t.Fatalf("a failed wait must say why, exit %d: %s %s", code, out, diagnostic)
+	}
+}
+
+func TestStatusSaysASharedHoldOnce(t *testing.T) {
+	var rows []outcome
+	for i := range 40 {
+		rows = append(rows, outcome{fmt.Sprint("j", i), "queued. same reason"})
+	}
+	for i := range 20 {
+		rows = append(rows, outcome{fmt.Sprint("k", i), fmt.Sprint("queued. reason ", i)})
+	}
+	lines := heldLines(rows)
+	if len(lines) != 13 || lines[0] != "j0 j1 j2 j3 j4 and 35 more queued. same reason" || !strings.HasPrefix(lines[12], "9 more ") {
+		t.Fatalf("%q", lines)
 	}
 }
 

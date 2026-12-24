@@ -581,7 +581,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 			}
 			return fail(commandExit(j), "%s", waitFailure(last))
 		}
-		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j, time.Now())))
+		return fail(commandExit(j), "%s %s", j.ID, clauses(". ", statusLine(j), jobGuidance(j)))
 	}
 	if out == "" {
 		_, err := fmt.Fprintln(s.err, waitLine(last))

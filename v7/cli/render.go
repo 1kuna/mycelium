@@ -19,7 +19,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 var idleWords = map[contract.JobState]string{
 	contract.StateQueued:   "waiting for a hypha to take this job",
-	contract.StateRunning:  "running now",
+	contract.StateRunning:  "the worker has not reported the command's start yet",
 	contract.StateStopping: "waiting for this attempt to stop",
 }
 
@@ -62,7 +62,10 @@ func statusLine(j contract.Job) string {
 	if j.Attempt > 0 {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
-	head := clauses(" on ", clauses(" · ", displayState(j.State), attempt), j.Machine)
+	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), elapsed(j)), attempt), j.Machine)
+	if j.State == contract.StateRunning && j.StartedAt != nil && reason == idleWords[j.State] {
+		reason = ""
+	}
 	environment := ""
 	if p := j.EnvironmentPreparation; p != nil {
 		environment = fmt.Sprintf("Environment %s on %s", p.State, p.Machine)
@@ -81,10 +84,13 @@ func statusLine(j contract.Job) string {
 			environment = clauses(". ", environment, fmt.Sprintf("Environment failure%s (%s): %s", c.BuildTiming(), c.DetailCode, oneLine(c.Reason)))
 		}
 	}
-	if j.Spec.JobPriority != "" {
+	if j.Spec.JobPriority != "" && j.Spec.JobPriority != "normal" {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
+		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
+	}
 	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
 	}
@@ -108,20 +114,108 @@ func waitLine(s contract.WaitState) string {
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 
-// Delay reports need the time of this read and the number of actual starts.
-// An attempt can be granted and refused before the command starts.
-func jobGuidance(j contract.Job, observed time.Time) string {
-	switch j.State {
-	case contract.StateFailed:
-		return "next: " + j.FailureAction()
-	case contract.StatePaused, contract.StateQueued:
-		line := fmt.Sprintf("client time %s · starts %d", observed.Format(time.RFC3339), j.Starts)
-		if h := j.Hold; h != nil && h.Owner != "" {
-			line += " · owner " + string(h.Owner)
+// span is a duration to the precision a reader uses.
+func span(d time.Duration) string {
+	if d < 10*time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return strings.TrimSuffix(d.Round(time.Minute).String(), "0s")
+}
+
+// elapsed is how long the job has been in this state, or how it ended. An
+// attempt can be granted and refused before the command starts, so a job
+// that waits also says how often its command really started.
+func elapsed(j contract.Job) string {
+	switch {
+	case j.State == contract.StateQueued || j.State == contract.StatePaused:
+		since := j.WaitingSince
+		if since.IsZero() {
+			since = j.Queued
 		}
-		return line
+		if since.IsZero() {
+			return "" // a wait reply carries neither times nor starts
+		}
+		starts := "never started"
+		if j.Starts > 0 {
+			starts = fmt.Sprintf("started %d %s", j.Starts, plural(j.Starts, "time"))
+		}
+		return "for " + span(time.Since(since)) + ", " + starts
+	case j.State == contract.StateRunning && j.StartedAt != nil:
+		return "for " + span(time.Since(*j.StartedAt))
+	case j.State == contract.StateRunning && j.AssignedAt != nil:
+		return "since a worker took it " + span(time.Since(*j.AssignedAt)) + " ago"
+	case j.State.Terminal() && j.FinishedAt != nil:
+		took, code := "", ""
+		if j.StartedAt != nil {
+			took = "after " + span(j.FinishedAt.Sub(*j.StartedAt))
+		}
+		if j.ExitCode != nil && *j.ExitCode != 0 {
+			code = fmt.Sprintf("with exit code %d", *j.ExitCode)
+		}
+		return clauses(", ", clauses(" ", code, took), span(time.Since(*j.FinishedAt))+" ago")
 	}
 	return ""
+}
+
+func jobGuidance(j contract.Job) string {
+	if j.State == contract.StateFailed {
+		return "next: " + j.FailureAction()
+	}
+	return ""
+}
+
+// machineLines names the workers' release once when they all agree.
+func machineLines(machines []contract.CompactMachine) string {
+	var out strings.Builder
+	groups, order := map[string][]string{}, []string{}
+	for _, m := range machines {
+		if m.Version != "" || m.WorkerService != "" {
+			text := fmt.Sprintf("reported binary %s · worker service %s", cmpOr(oneLine(m.Version), "unknown"), cmpOr(oneLine(m.WorkerService), "unknown"))
+			if groups[text] == nil {
+				order = append(order, text)
+			}
+			groups[text] = append(groups[text], m.ID)
+		}
+		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
+			fmt.Fprintf(&out, "%s wheel images unavailable: %s\n", m.ID, reason)
+		}
+	}
+	for _, text := range order {
+		fmt.Fprintf(&out, "%s %s\n", strings.Join(groups[text], ", "), text)
+	}
+	return out.String()
+}
+
+// heldLines says each reason once with its jobs, and keeps a long queue to
+// one screen. The jobs section has every row.
+func heldLines(rows []outcome) []string {
+	const groups, ids = 12, 5
+	jobs := map[string][]string{}
+	var order []string
+	for _, r := range rows {
+		if jobs[r.text] == nil {
+			order = append(order, r.text)
+		}
+		jobs[r.text] = append(jobs[r.text], r.id)
+	}
+	var lines []string
+	left := 0
+	for i, text := range order {
+		if i >= groups {
+			left += len(jobs[text])
+			continue
+		}
+		names := jobs[text]
+		who := strings.Join(names[:min(ids, len(names))], " ")
+		if len(names) > ids {
+			who += fmt.Sprintf(" and %d more", len(names)-ids)
+		}
+		lines = append(lines, who+" "+text)
+	}
+	if left > 0 {
+		lines = append(lines, fmt.Sprintf("%d more waiting for other reasons: myce status --sections jobs", left))
+	}
+	return lines
 }
 
 func printPortability(out io.Writer, p *contract.JobPortability) error {
