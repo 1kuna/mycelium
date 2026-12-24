@@ -1,10 +1,6 @@
 package worker
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,22 +15,11 @@ import (
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/internal/command"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
-	"mycelium/v7/store"
 )
 
 func TestGPUPlacementThroughCheckins(t *testing.T) {
-	for _, authority := range []string{"standalone", "returned"} {
-		t.Run(authority, func(t *testing.T) {
-			testGPUPlacement(t, authority == "returned")
-		})
-	}
-}
-
-func testGPUPlacement(t *testing.T, returned bool) {
 	for _, memory := range []struct {
 		name    string
 		source  contract.MemorySource
@@ -79,17 +64,9 @@ func testGPUPlacement(t *testing.T, returned bool) {
 			}
 			const token = "gpu-placement-fixture"
 			options := api.Options{Token: token}
-			var q contract.Queue
-			if returned {
-				member := openReturnedGPUQueue(t, queueConfig, &cfg)
-				q, options.WorkerTransfer = member, member
-				options.Cluster = &contract.QueueCluster{Cluster: cfg.Cluster, SealKey: cfg.SealKey}
-			} else {
-				standalone, err := core.Open(queueConfig)
-				must(err)
-				t.Cleanup(func() { must(standalone.Close()) })
-				q = standalone
-			}
+			q, err := core.Open(queueConfig)
+			must(err)
+			t.Cleanup(func() { must(q.Close()) })
 			var holdCompletion atomic.Bool
 			deliver := make(chan struct{})
 			releaseCompletion := func() {
@@ -113,10 +90,6 @@ func testGPUPlacement(t *testing.T, returned bool) {
 			c, err := client.New(client.Config{Queue: server.URL, Token: token, HTTP: server.Client()})
 			must(err)
 			cfg.API = c
-			if returned {
-				cfg.FetchLaunch, cfg.PublishEvidence, cfg.FetchDetails = c.FetchLaunch, c.PublishEvidence, c.FetchDetails
-				cfg.FetchDemand, cfg.ConfirmDemand = c.FetchDemand, c.ConfirmDemand
-			}
 			h.bootWith(cfg)
 			w := h.w
 			// Report actual fixture footprints against the devices the worker
@@ -322,41 +295,4 @@ func testGPUPlacement(t *testing.T, returned bool) {
 			}
 		})
 	}
-}
-
-func openReturnedGPUQueue(t *testing.T, config core.Config, worker *Config) *core.Member {
-	t.Helper()
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	ctx := t.Context()
-	dir := t.TempDir()
-	cluster := [16]byte{42}
-	limits := paged.Limits{DiskBytes: 512 << 20, SnapshotBytes: 128 << 20, PinnedBytes: 128 << 20, Lifetime: time.Minute}
-	seed, err := paged.Open(dir, cluster, limits)
-	must(err)
-	must(seed.Update(ctx, seed.Current(), paged.Position{Index: 1, Term: 1}, func(*paged.Batch) error { return nil }))
-	root := seed.Current()
-	must(seed.RetireWriter(ctx, root))
-	must(seed.Close())
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	must(err)
-	profile := contract.QueueCluster{Cluster: hex.EncodeToString(cluster[:]), SealKey: pub}
-	generation := contract.TerminalGeneration{
-		Cluster: profile.Cluster, Generation: "returned-gpu-placement", Term: root.Term, Index: root.Index,
-		Sequence: root.Sequence, Root: root.Digest,
-	}
-	seal := contract.TerminalSeal{TerminalGeneration: generation, Signature: ed25519.Sign(priv, generation.SigningBytes())}
-	member, data, err := core.OpenReturnedMember(ctx, store.ReplicaID{Member: 1}, root, seal, profile, dir, t.TempDir(), limits, config, api.Alerts,
-		func(command.Op, []byte, command.Facts, func(string, any) (bool, error)) (string, any, json.RawMessage, error) {
-			return "", nil, nil, nil
-		})
-	must(err)
-	t.Cleanup(func() { must(member.Close()); must(data.Close()) })
-	member.StartServing()
-	worker.Cluster, worker.SealKey = profile.Cluster, profile.SealKey
-	return member
 }

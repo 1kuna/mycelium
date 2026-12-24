@@ -50,10 +50,6 @@ A current sample without that attempt's footprint makes its compute room
 available. The attempt still owns its result and concurrency slots until
 settlement.
 
-Standalone and returned queues use this exit evidence. Replicated queues
-retain the earlier compute charge through settlement so replay of their
-committed plans, check-ins and admissions produces the original roots.
-
 ## Learning
 
 The first available evidence establishes the peak for each pool on a
@@ -68,7 +64,7 @@ platform family.
 | RAM family median | Median first accepted peak per recipe, capped by the route's live reach |
 | Unmeasured and undeclared | Live RAM reach and, on a discrete GPU route, the selected card's own live reach |
 
-On standalone and returned queues, an opted-in `memory_limit_gb` can also
+An opted-in `memory_limit_gb` can also
 bound the cold RAM fallback for native, bubblewrap-sandboxed Linux CPU
 commands on a worker that enforces the cap with cgroup v2. The queue
 rechecks containment before granting the start. Live RAM, the owner

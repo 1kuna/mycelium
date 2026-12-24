@@ -369,7 +369,7 @@ func TestPlacementPricesMissingInputs(t *testing.T) {
 	j := contract.JobView{ID: "job", Project: "p", Work: "model", Ready: true, State: contract.StateQueued,
 		Class: "experiment", Queued: t0, Variants: []contract.Variant{v}, Inputs: inputKeys(source), PriceInputs: true}
 	setDisk(&j, source)
-	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerRound(1).Sample, Fresh: true, Lending: true, Role: "node"}
+	a := contract.MachineView{ID: "a", Inventory: inventory, Sample: workerReport().Sample, Fresh: true, Lending: true, Role: "node"}
 	b := a
 	b.ID = "b"
 	a.Cached = []string{contract.FileKey(small), contract.FileKey(other)}
@@ -486,7 +486,7 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 	source.Spec.ModelSnapshots = map[string]contract.ModelSnapshot{"a": {Repo: "a"}, "b": {Repo: "b"}}
 	keys := contract.InputKeys(nil, nil, source.Spec.ModelSnapshots)
 	v := contract.Variant{Target: contract.ExecutionTarget{Platform: "cpu"}, CPUCores: 1, FirstRunHost: 1 << 30}
-	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerRound(1).Sample}
+	m := contract.MachineView{ID: "worker", Inventory: inventory, Fresh: true, Lending: true, Role: "node", Sample: workerReport().Sample}
 	rate := contract.Observation{Work: "other", Machine: m.ID, Platform: inventory.Kind,
 		Variant: contract.VariantKeyOn(v, inventory.Kind), Outcome: contract.OutcomeAccepted, At: t0,
 		Setup: time.Second, Staging: time.Second, StagedBytes: mb}
@@ -534,15 +534,9 @@ func TestPlacementPricesSnapshotTransfers(t *testing.T) {
 	estimate(nil, 22*mb, 22*time.Second)
 	estimate(keys, 2*mb, 2*time.Second)
 	estimate(keys[:1], 2*mb, contract.Unknown)
-	source.PagedFileBytes = 3 * mb
-	estimate(nil, 19*mb, 19*time.Second)
-	estimate(keys, 5*mb, 5*time.Second)
-	source.PagedFileBytes = 0
 	source.Spec.Files, source.Spec.Disk = nil, nil
 	estimate(nil, 0, contract.Unknown)
 	estimate(keys, 0, 0)
-	source.Spec.ModelSnapshots, source.PagedFileBytes = nil, 7*mb
-	estimate(nil, 7*mb, 7*time.Second)
 }
 
 func TestArchiveTransferKeepsPrewarmHistoryStable(t *testing.T) {
@@ -880,7 +874,7 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	e.q.mu.Lock()
 	e.q.planning = true
 	e.q.mu.Unlock()
-	c := workerRound(1)
+	c := workerReport()
 	c.Inventory.Kind.Platforms = []string{"cpu", "cuda"}
 	c.Inventory.Kind.MemoryLayout = "discrete"
 	c.Inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", MemoryBytes: 8 << 30}}
@@ -889,7 +883,6 @@ func TestOpeningBuilderDelivery(t *testing.T) {
 	check := func() contract.CheckinReply {
 		t.Helper()
 		c.Sample.At = e.clock.Now()
-		c.Round++
 		reply, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
 		return reply

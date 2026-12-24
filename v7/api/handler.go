@@ -35,8 +35,6 @@ type Options struct {
 	FeedbackDir     string // private inbox on the storage authority
 	Pipeline        contract.PipelineControl
 	CheckinHints    contract.CheckinHints
-	Cluster         *contract.QueueCluster
-	WorkerTransfer  contract.WorkerTransfer
 	Token           string
 	Fingerprint     string // pinned joining identity, echoed by /api/ping
 	Resolve         contract.AdviceFunc

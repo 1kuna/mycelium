@@ -328,30 +328,12 @@ type Pool struct {
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
-	Name           string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes  uint64 `json:"capacity_bytes"`
-	FreeBytes      uint64 `json:"free_bytes"`           // raw available memory
-	ReserveBytes   uint64 `json:"reserve_bytes"`        // ruled RAM reserve
-	Pressure       bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
-	OSWarning      bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
-	LegacyDiscount bool   `json:"-" yaml:"-"`           // pre-upgrade free was already discounted
-}
-
-// UnmarshalJSON recognises the discounted free reading sent by workers
-// still on the previous release. It can reserve room conservatively until
-// upgrade, but a discounted zero does not establish a real shortage.
-func (p *Pool) UnmarshalJSON(data []byte) error {
-	type pool Pool
-	decoded := struct {
-		pool
-		Discount json.RawMessage `json:"keep_bytes"`
-	}{}
-	if err := json.Unmarshal(data, &decoded); err != nil {
-		return err
-	}
-	*p = Pool(decoded.pool)
-	p.LegacyDiscount = decoded.Discount != nil
-	return nil
+	Name          string `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes uint64 `json:"capacity_bytes"`
+	FreeBytes     uint64 `json:"free_bytes"`           // raw available memory
+	ReserveBytes  uint64 `json:"reserve_bytes"`        // ruled RAM reserve
+	Pressure      bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning     bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
 }
 
 // OthersCache is the part of FreeBytes that is file cache the worker cannot
@@ -372,7 +354,7 @@ func (p Pool) Launches(atOnce bool) uint64 {
 
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
-	return !p.LegacyDiscount && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
+	return p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
 }
 
 // WithInteractiveReserve raises the admission floor on a private copy.
@@ -414,7 +396,7 @@ func (p Pool) AtAdmissionReserve() bool {
 // BlocksStart holds new starts. Work that already holds a grant keeps its
 // room through Pressure and answers only to AtAdmissionReserve.
 func (p Pool) BlocksStart() bool {
-	return p.AtAdmissionReserve() || !p.LegacyDiscount && p.Name == "ram" && p.Pressure
+	return p.AtAdmissionReserve() || p.Name == "ram" && p.Pressure
 }
 
 // Ceiling is the most this pool ever lends: all of it but the reserve, or its slice.
@@ -899,7 +881,13 @@ func (v Variant) SharedGPUEnvironment() bool {
 // ForInventory selects the isolated image and its cold staging estimate
 // only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
-	return v.forInventory(inv, false)
+	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
+		return v
+	}
+	target := v.isolatedBuildTarget(inv)
+	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+		return r.SelectImage().withTargetStaging(target)
+	})
 }
 
 // lent reports that inv's machine runs v in a guest. Its environment then
@@ -909,23 +897,13 @@ func (inv Inventory) lent(v Variant) bool {
 	return ok && l.From != ""
 }
 
-func (v Variant) forInventory(inv Inventory, legacy bool) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
-		return v
-	}
-	target := v.isolatedBuildTarget(inv, legacy)
-	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
-		return r.SelectImage().withTargetStaging(target)
-	})
-}
-
 // ForPrewarmStage persists the estimate for this worker while leaving
 // recipe selection to delivery's fresh inventory check.
 func (v Variant) ForPrewarmStage(inv Inventory) Variant {
 	if !inv.SupportsTargetedStaging() || inv.lent(v) {
 		return v
 	}
-	target := v.isolatedBuildTarget(inv, false)
+	target := v.isolatedBuildTarget(inv)
 	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
 		if estimate, ok := r.TargetStaging[target]; ok {
 			r.StagingHint = &TargetStagingEstimate{Target: target, Bytes: estimate}
@@ -946,8 +924,8 @@ func (v Variant) mapRecipes(fn func(EnvironmentRecipe) EnvironmentRecipe) Varian
 	return v
 }
 
-func (v Variant) isolatedBuildTarget(inv Inventory, legacy bool) ExecutionTarget {
-	if legacy || !inv.SupportsTargetedStaging() {
+func (v Variant) isolatedBuildTarget(inv Inventory) ExecutionTarget {
+	if !inv.SupportsTargetedStaging() {
 		return ExecutionTarget{}
 	}
 	kind := inv.KindFor(v.Target)
@@ -1112,7 +1090,6 @@ type EstimateInput struct {
 	CompleteSizes             bool
 	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
 	Ephemeral                 bool
-	LegacyPlan                bool
 }
 
 // TransferHints combines the reported cache and recent producer outputs
@@ -1132,7 +1109,7 @@ func (m *MachineView) TransferHints() map[string]bool {
 // EstimateInput prices known files even if a model has no declared size.
 // Private staging downloads every key, regardless of shared cache contents.
 func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
-	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.PrivateSetup(), LegacyPlan: j.LegacyPlan}
+	input := EstimateInput{Job: j.ID, Work: j.Work, MemoryWork: j.MemoryWork, Program: j.Program, Ephemeral: j.Ephemeral}
 	d := j.SetupDisk
 	if !j.PriceInputs {
 		return input
@@ -1140,7 +1117,7 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	if d == nil {
 		d = &SetupDisk{} // only snapshots without a byte declaration
 	}
-	// The paged manifest contributes one download, not its writable copy.
+	// A restore contributes one download, not its writable copy.
 	restore := d.RestoreBytes
 	for key, size := range d.Restore {
 		if !j.Ephemeral && cached[key] {
@@ -1291,7 +1268,6 @@ type RunningAttempt struct {
 	Prepare            bool              `json:",omitempty"` // its environment was not ready when it was granted
 	Exited             bool              `json:",omitempty"` // the worker has reported that the process tree is gone
 	ExitedAt           time.Time         `json:",omitzero"`  // when it reported that; its result is accepted a moment later
-	HoldExitedCompute  bool              `json:",omitempty"` // legacy replicated decisions hold compute through settlement
 	Stopping           bool
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
@@ -1405,8 +1381,7 @@ type JobView struct {
 	RAMLimit      uint64  `json:"-"` // the opted-in cap, usable only on an enforcing route
 	Variants      []Variant
 	ParityKinds   []string      // nil when approval is unnecessary, empty when none is approved
-	LegacyPlan    bool          `json:"-"`          // preserve committed replicated placement decisions
-	PriceInputs   bool          `json:",omitempty"` // false during replay of legacy placement decisions
+	PriceInputs   bool          `json:",omitempty"` // what it would download is worth pricing
 	Inputs        []string      // input cache keys (InputKeys): the warm-cache tie
 	Group         string        // fan-out parent: its pieces share GroupLimit
 	GroupLimit    int           // the parent's max_concurrency, 0 = none
@@ -1482,15 +1457,12 @@ type SetupDisk struct {
 // preflight and queue admission. Only known content can share a download.
 // Pass a fresh setup to request the per-volume breakdown. Files in shared
 // add to those in the spec.
-func (s *Spec) StagingDisk(pagedBytes uint64, shared *SharedFiles, dependencies FileManifest, setup *SetupDisk) DiskNeeds {
+func (s *Spec) StagingDisk(shared *SharedFiles, dependencies FileManifest, setup *SetupDisk) DiskNeeds {
 	var d DiskNeeds
 	if s.Disk != nil {
 		d = *s.Disk
 	}
-	inputs := AddBytes(pagedBytes, pagedBytes)
-	if setup != nil {
-		setup.Copies, setup.UnkeyedCache = pagedBytes, pagedBytes
-	}
+	var inputs uint64
 	borrowed := false
 	if shared != nil {
 		copies, sizes := shared.disk()
@@ -1561,16 +1533,8 @@ func (s *Spec) StagingDisk(pagedBytes uint64, shared *SharedFiles, dependencies 
 	return d
 }
 
-// Old plan records used the worker's entire ready list for setup credit.
-func (j *JobView) PrivateSetup() bool { return j.Ephemeral && !j.LegacyPlan }
-
-// VariantForInventory preserves the all-platform estimate during legacy replay.
-func (j *JobView) VariantForInventory(v Variant, inv Inventory) Variant {
-	return v.forInventory(inv, j.LegacyPlan)
-}
-
 func (j *JobView) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
-	return j.PrivateDisk.diskDemand(v, m, launching, j.LegacyPlan)
+	return j.PrivateDisk.DiskDemand(v, m, launching)
 }
 
 // AddBytes caps independent file estimates at the representable maximum.
@@ -1599,10 +1563,6 @@ func (d DiskNeeds) Writes(v Variant) uint64 {
 // every byte per attempt. Once started, the free-space sample already pays
 // for the installed environment and inputs. Keep room for job writes.
 func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 {
-	return d.diskDemand(v, m, launching, false)
-}
-
-func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool) uint64 {
 	if m.Inventory.RetainsData(0) {
 		return v.MinScratch
 	}
@@ -1610,7 +1570,7 @@ func (d DiskNeeds) diskDemand(v Variant, m *MachineView, launching, legacy bool)
 	add := func(n uint64) { need += min(n, math.MaxUint64-need) }
 	if launching {
 		add(d.InputBytes)
-		target := v.isolatedBuildTarget(m.Inventory, legacy)
+		target := v.isolatedBuildTarget(m.Inventory)
 		build := func(recipe *EnvironmentRecipe) {
 			if recipe == nil {
 				return
@@ -1838,10 +1798,9 @@ type Plan struct {
 	Prefetch       map[string]string            `json:",omitempty"` // worker -> waiting job whose inputs stage there while it waits (#3378)
 	Yields         map[string]string            `json:",omitempty"` // worker -> build to stop for a job that lacks only its disk, or "" while one is stopping. No other build begins there
 
-	PrewarmTargets map[string]ExecutionTarget `json:",omitempty"` // approval-gated job -> selected build lane
-	Builds         map[string][]*Build        `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
-	RecordedBuilds
-	Environments map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
+	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
+	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
 
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
@@ -1861,18 +1820,6 @@ type Plan struct {
 type PlanFailure struct {
 	Since time.Time
 	Text  string
-}
-
-// RecordedBuilds holds the names a plan had when a machine built one
-// environment at a time. A replicated queue replays its log by digest, so a
-// decision without builds must keep the bytes it was recorded with.
-type RecordedBuilds struct {
-	PrewarmJobs, PrewarmDemand, Prewarm map[string]json.RawMessage
-}
-
-func NoRecordedBuilds() RecordedBuilds {
-	none := map[string]json.RawMessage{}
-	return RecordedBuilds{none, none, none}
 }
 
 // Build is one environment a machine should prepare, and what the jobs
@@ -1913,8 +1860,8 @@ func (p *Plan) Build(machine, key string) *Build {
 func (p *Plan) AddBuild(m *MachineView, r *EnvironmentRecipe, j *JobView, v *Variant) *Build {
 	b := p.Build(m.ID, r.Key)
 	if b == nil {
-		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral, LegacyPlan: j.LegacyPlan}
-		if !j.LegacyPlan && m.Inventory.SupportsTargetedStaging() {
+		stage := &JobView{ID: j.ID, Variants: j.Variants, SetupDisk: j.SetupDisk, PrivateDisk: j.PrivateDisk, Ephemeral: j.Ephemeral}
+		if m.Inventory.SupportsTargetedStaging() {
 			stage.Variants = slices.Clone(j.Variants)
 			for i, v := range stage.Variants {
 				stage.Variants[i] = v.ForPrewarmStage(m.Inventory)

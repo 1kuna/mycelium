@@ -16,9 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 const publicBuilds = "builds"

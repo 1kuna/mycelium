@@ -20,8 +20,8 @@ import (
 // WAL cannot be reused until the copy ends. Close ends a backup and waits for
 // it. The copy is not synced.
 func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
-	d.migration.RLock()
-	defer d.migration.RUnlock()
+	d.copying.RLock()
+	defer d.copying.RUnlock()
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	defer context.AfterFunc(d.ctx, stop)()

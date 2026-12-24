@@ -133,11 +133,8 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		printRetryCauses(&text, "completion", w.CompletionCauses)
 	}
 	if r := report.RecordRetention; r != nil {
-		fmt.Fprintf(&text, "Record retention %s, %d families detached, %d jobs left to scan, %d families deferred",
-			r.State, r.FamiliesDetached, r.UnscannedJobs, r.FamiliesDeferred)
-		if r.ConversionUnverified {
-			fmt.Fprint(&text, ", conversion history awaiting verification")
-		}
+		fmt.Fprintf(&text, "Record retention %s, %d families detached, %d families deferred",
+			r.State, r.FamiliesDetached, r.FamiliesDeferred)
 		fmt.Fprintln(&text, ".")
 	}
 	if b := report.QueueBackup; b != nil {

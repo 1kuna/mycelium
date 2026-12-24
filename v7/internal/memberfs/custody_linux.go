@@ -64,7 +64,7 @@ func birthTime(dir *os.File, name string, actual *syscall.Stat_t) (int64, int64,
 		return 0, 0, ErrBirthTime
 	}
 	if st.Ino != actual.Ino || unix.Mkdev(st.Dev_major, st.Dev_minor) != actual.Dev {
-		return 0, 0, ErrMemberCopy
+		return 0, 0, ErrCopy
 	}
 	return st.Btime.Sec, int64(st.Btime.Nsec), nil
 }

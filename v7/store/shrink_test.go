@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -63,7 +64,7 @@ func TestStartShrinksABloatedDatabase(t *testing.T) {
 	shrinkAbove = 1 << 40
 	d := openTest(t, path)
 	was := map[string][][]any{}
-	tables := append(PagedTables(), manifests, "receipts", "sqlite_sequence", "sqlite_schema")
+	tables := append(rowTables(), manifests, "sqlite_sequence", "sqlite_schema")
 	for _, table := range tables {
 		was[table] = tableRows(t, d, table)
 	}
@@ -347,7 +348,7 @@ func TestCrashIsRememberedUntilACheckPasses(t *testing.T) {
 	d.stop()
 	d.background.Wait()
 	// The first start fails after it has opened the database.
-	if _, err := d.w.Exec(fmt.Sprintf("PRAGMA application_id=%d", seedAppID)); err != nil {
+	if _, err := d.w.Exec("DROP TABLE logs; CREATE VIEW logs AS SELECT 1 AS job"); err != nil {
 		t.Fatal(err)
 	}
 	crashed := crashedCopy(t, path)
@@ -359,7 +360,7 @@ func TestCrashIsRememberedUntilACheckPasses(t *testing.T) {
 	}
 	if d, err := Open(crashed, contract.SystemClock{}); err == nil {
 		d.Close()
-		t.Fatal("opened a database marked as a seed")
+		t.Fatal("opened a database whose schema cannot be completed")
 	}
 	if pending, err := pendingWAL(crashed); err != nil || pending {
 		t.Fatalf("the first start left the WAL: %v", err)
@@ -367,7 +368,7 @@ func TestCrashIsRememberedUntilACheckPasses(t *testing.T) {
 	if _, err := os.Stat(crashed + checkedSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a check from before the crash still counts: %v", err)
 	}
-	direct(t, crashed, "PRAGMA application_id=0")
+	direct(t, crashed, "DROP VIEW logs")
 	d = openTest(t, crashed)
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
@@ -505,7 +506,7 @@ func TestShrinkKeepsForeignTables(t *testing.T) {
 
 func TestShrinkRefusesAMissingTable(t *testing.T) {
 	path := bloated(t)
-	direct(t, path, "DROP TABLE receipts")
+	direct(t, path, "DROP TABLE settings")
 	if done, err := shrink(t.Context(), path); done || err == nil {
 		t.Fatalf("shrink: %v %v", done, err)
 	}
@@ -619,4 +620,43 @@ func TestStartsDoNotRepeatLongWork(t *testing.T) {
 	if found, err := exists(path + triedSuffix); err != nil || found {
 		t.Fatalf("the mark stayed after a rebuild: %v", err)
 	}
+}
+
+// tableRows reads a table with its SQLite types and rowids.
+func tableRows(t *testing.T, d *DB, table string) [][]any {
+	t.Helper()
+	where := ""
+	if table == "meta" {
+		where = " WHERE key<>'queue'" // each database has its own ID
+	}
+	rows, err := d.r.Query("SELECT rowid, * FROM " + table + where + " ORDER BY rowid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	fields, err := rows.Columns()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]any
+	for rows.Next() {
+		values := make([]any, len(fields))
+		args := make([]any, len(fields))
+		for i := range values {
+			args[i] = &values[i]
+		}
+		if err := rows.Scan(args...); err != nil {
+			t.Fatal(err)
+		}
+		for i, v := range values {
+			if f, ok := v.(float64); ok {
+				values[i] = math.Float64bits(f)
+			}
+		}
+		out = append(out, values)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
 }
