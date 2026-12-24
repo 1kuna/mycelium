@@ -613,7 +613,7 @@ func (s *State) fold(o *contract.Observation) {
 			r.Save.add(o.SaveSeconds)
 		}
 	}
-	if accepted && o.CPUCores > 0 {
+	if accepted && o.Late > 0 {
 		s.Late[o.Work] = max(o.Late.Seconds(), s.Late[o.Work]*decay)
 	}
 	// Attaching a prepared environment and starting sidecars still cost time.

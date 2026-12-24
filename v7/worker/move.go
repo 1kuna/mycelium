@@ -420,17 +420,18 @@ func (p *pace) observe(started, at time.Time, r contract.AttemptReading) {
 	p.low = append(p.low, n)
 }
 
-// late is the furthest the command was behind the average it ended at.
+// late is the furthest the command was behind the average it ended at; 0 when
+// nothing was read of it. One that never was behind is a hair late.
 func (p *pace) late() time.Duration {
-	most := 0.0
-	if len(p.low) > 0 {
-		if end := p.low[len(p.low)-1]; end.cpu > 0 {
-			for _, x := range p.low {
-				most = max(most, x.ran-x.cpu*end.ran/end.cpu)
-			}
-		}
+	most := 1e-9
+	if len(p.low) == 0 || p.low[len(p.low)-1].cpu <= 0 {
+		return 0
 	}
-	return time.Duration(most * float64(time.Second))
+	end := p.low[len(p.low)-1]
+	for _, x := range p.low {
+		most = max(most, x.ran-x.cpu*end.ran/end.cpu)
+	}
+	return time.Duration(math.Ceil(most * float64(time.Second)))
 }
 
 // outrankedLocked lists the attempts that have to leave the fast cores to

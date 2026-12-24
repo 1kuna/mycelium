@@ -75,7 +75,7 @@ func TestPaceTellsALateStart(t *testing.T) {
 			}
 			p.observe(started, started.Add(time.Duration(s+1)*time.Second), r)
 		}
-		if got := p.late(); (got - c.want).Abs() > 2*time.Second {
+		if got := p.late(); got == 0 || (got-c.want).Abs() > 2*time.Second {
 			t.Errorf("%s: %v late, want %v", name, got, c.want)
 		}
 		if len(p.low) > 200 {

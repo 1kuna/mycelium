@@ -626,7 +626,7 @@ type Observation struct {
 	Peaks       map[string]PoolPeak `json:"peaks,omitempty"`   // "ram", "card" -> peak
 	Stopped     bool                `json:"stopped,omitempty"` // a started run was asked to end: its peak is a lower bound
 	CPUCores    float64             `json:"cpu_cores"`         // measured average cores used
-	Late        time.Duration       `json:"late,omitempty"`    // furthest it fell behind that average: a job that reads for a minute before it computes is a minute late
+	Late        time.Duration       `json:"late,omitempty"`    // furthest it fell behind that average: a job that reads for a minute before it computes is a minute late; 0 = not measured
 	Disk        *DiskUse            `json:"disk,omitempty"`
 	Beside      *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	SaveSeconds float64             `json:"save_seconds,omitempty"`

@@ -573,6 +573,9 @@ func TestLateWork(t *testing.T) {
 		o.Work, o.Late = contract.WorkKey(fmt.Sprint("late", k)), time.Duration(k+1)*time.Minute
 		series = append(series, o)
 	}
+	old := obs(300, "a", contract.OutcomeAccepted, time.Hour) // from before this was measured
+	old.Work = "old"
+	series = append(series, old)
 	s := &State{}
 	s.Fold(series, nil)
 	raw, err := json.Marshal(s)
@@ -586,7 +589,7 @@ func TestLateWork(t *testing.T) {
 	m := machine("a", "fp1")
 	m.Allowance = 5 * time.Second
 	for name, e := range map[string]contract.Estimator{"seen": Build(nil, series, t0.Add(24*time.Hour)), "kept": Build(&kept, nil, t0.Add(24*time.Hour))} {
-		for work, want := range map[contract.WorkKey]time.Duration{"new": 9 * time.Minute, "prompt3": 0, "late0": 9 * time.Minute, "late9": 10 * time.Minute} {
+		for work, want := range map[contract.WorkKey]time.Duration{"new": 9 * time.Minute, "old": 9 * time.Minute, "prompt3": 0, "late0": 9 * time.Minute, "late9": 10 * time.Minute} {
 			if got := e.Estimate(contract.EstimateInput{Work: work, MemoryWork: work}, cpuVariant, m).Late; got.Round(time.Second) != want {
 				t.Errorf("%s: %s may be %v late, want %v", name, work, got, want)
 			}
