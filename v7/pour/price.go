@@ -254,6 +254,10 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.cap)
 	}
+	size := most // that a guess goes by
+	if m.used() {
+		size = could // someone's programs come and go, and say nothing about it
+	}
 	// What others of its kind needed in this very form: a job new to it learns
 	// from them, however much less it uses as written.
 	var kindHost, kindCard int64
@@ -271,7 +275,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
-		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(could)*min(1, r.cores/max(1, m.cores)))
+		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(size)*min(1, r.cores/max(1, m.cores)))
 		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
@@ -281,7 +285,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
-		r.ram = max(r.ram, min(could, m.like(r.j).usual)) // or what those like it there are on their way to
+		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	least += clamp(lane.GuestRAM)
