@@ -1267,7 +1267,7 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		w.prefetchHint = ""
 		return
 	}
-	if job == w.prefetchActive {
+	if job == w.prefetchActive || sameJob(job, w.prefetchActive) { // a newer copy shares most of the one being fetched
 		return
 	}
 	evictions := stager.Evictions()
@@ -1302,6 +1302,12 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 			log.Printf("worker: prefetch %s: %v", job, err)
 		}
 	})
+}
+
+func sameJob(a, b string) bool {
+	a, _, copied := strings.Cut(a, "@")
+	b, _, _ = strings.Cut(b, "@")
+	return copied && a == b
 }
 
 // lend applies a changed storage reservation from the installed config

@@ -102,6 +102,7 @@ func (p Plan) here(i int, seen string) string {
 // listing shows a folder of the job's here as the job's user would have it.
 func (p Plan) listing(i int, dir string) *body.Listing {
 	l := body.List(dir, func(string) bool { return true }, p.Folders[i].shows)
+	l.Still = true
 	for _, m := range l.Ents {
 		m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 		m.Ino ^= 1 << 62 // the donor may use the same number
@@ -119,11 +120,15 @@ const leads = 1 << 63
 
 func made(m *body.Meta) bool { return m != nil && m.Ino&leads != 0 }
 
-// lead adds the way to the job's folders, which the donor doesn't have.
+// lead adds the way to the job's folders, which the donor doesn't have, and to
+// the environment it borrowed, which the donor may only have by its name.
 func (p Plan) lead(dir string, l *body.Listing) {
+	ways := slices.Clone(p.Roots)
 	for _, f := range p.Folders {
-		o := f.Seen
-		if !body.Under(o, dir) {
+		ways = append(ways, f.Seen)
+	}
+	for i, o := range ways {
+		if !body.Under(o, dir) || i < len(p.Roots) && o == dir {
 			continue
 		}
 		rest := strings.TrimPrefix(strings.TrimPrefix(o, dir), "/")
@@ -132,7 +137,7 @@ func (p Plan) lead(dir string, l *body.Listing) {
 			return
 		}
 		if l.Err != 0 {
-			*l = body.Listing{}
+			*l = body.Listing{Still: true}
 		}
 		if l.Ents == nil {
 			l.Ents = map[string]*body.Meta{}
@@ -140,6 +145,9 @@ func (p Plan) lead(dir string, l *body.Listing) {
 		if l.Ents[name] == nil {
 			sum := sha256.Sum256([]byte(filepath.Join(dir, name)))
 			m := &body.Meta{Mode: 0o40755, Nlink: 2, Ino: binary.LittleEndian.Uint64(sum[:]) | leads}
+			if name == rest && i < len(p.Roots) { // from here on the donor answers
+				m.Mode, m.Ino = 0o40700, m.Ino&^leads
+			}
 			if name == rest {
 				m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 			}
@@ -167,7 +175,7 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 	if i := s.own(p); i >= 0 {
 		l = s.job.listing(i, s.job.here(i, p))
 	} else if only {
-		l = &body.Listing{Err: 2}
+		l = &body.Listing{Err: 2, Still: true}
 		s.job.lead(p, l)
 	} else {
 		l = &body.Listing{}
@@ -185,6 +193,19 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 		return o, nil
 	}
 	s.dirs[p] = l
+	return l, nil
+}
+
+// again is a folder of the donor's as it is now. A donor that is gone answers
+// nothing, and the job goes on: it needs it for something else or not at all.
+func (s *shelf) again(p string) (*body.Listing, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	l := &body.Listing{}
+	if err := s.d.call(ctx, routeList, p, l); err != nil {
+		return nil, err
+	}
+	s.job.lead(p, l)
 	return l, nil
 }
 
@@ -478,11 +499,19 @@ func common(ctx context.Context, d *Donor, p Plan) error {
 		return err
 	}
 	defer done()
-	at := programPath(p.Dir, p.About.Program)
+	if err := guestProgram(ctx, d, p.Dir, p.About.Program); err != nil {
+		return err
+	}
+	return firstDisk(ctx, d, p.Dir)
+}
+
+// guestProgram brings the program that a guest consists of.
+func guestProgram(ctx context.Context, d *Donor, dir, sha string) error {
+	at := programPath(dir, sha)
 	var have file
-	if have.read(at); p.About.Program != "" && have.sha != p.About.Program {
-		old, _ := filepath.Glob(filepath.Join(p.Dir, "*.program"))
-		if err := d.bring(ctx, routeProgram, p.About.Program, at); err != nil {
+	if have.read(at); sha != "" && have.sha != sha {
+		old, _ := filepath.Glob(filepath.Join(dir, "*.program"))
+		if err := d.bring(ctx, routeProgram, sha, at); err != nil {
 			return err
 		}
 		for _, o := range old { // a running guest has its program in memory
@@ -492,7 +521,7 @@ func common(ctx context.Context, d *Donor, p Plan) error {
 			}
 		}
 	}
-	return firstDisk(ctx, d, p.Dir)
+	return nil
 }
 
 // hot asks what a job is expected to open.
@@ -621,10 +650,12 @@ func firstDisk(ctx context.Context, d *Donor, dir string) error {
 }
 
 // shelved is the shelf as the machine's cleanup sees it: what was last wanted
-// in the same hour goes together, oldest first, but what a running job has
+// within the same few minutes goes together, oldest first, but what a running job has
 // opened stays. Only what is just arriving, or was brought for a job that is
 // about to start, has to stay.
 type shelved struct{ dir string }
+
+const shelfSpan = 10 * time.Minute
 
 // Shelf lets the machine's cleanup take back what jobs elsewhere left in dir.
 func Shelf(dir string) contract.Evictable { return shelved{dir} }
@@ -689,7 +720,7 @@ func inUse(cache string) (map[string]bool, error) {
 	return out, nil
 }
 
-func (s shelved) each(f func(at string, hour int64, m *body.Meta)) error {
+func (s shelved) each(f func(at string, span int64, m *body.Meta)) error {
 	used, err := inUse(s.dir)
 	if err != nil {
 		return err
@@ -701,7 +732,7 @@ func (s shelved) each(f func(at string, hour int64, m *body.Meta)) error {
 		}
 		at := filepath.Join(s.dir, e.Name())
 		if m := body.Lstat(at); m.Regular() {
-			f(at, m.Ctime/int64(time.Hour), m)
+			f(at, m.Ctime/int64(shelfSpan), m)
 		}
 	}
 	if localfs.Gone(err) {
@@ -710,20 +741,20 @@ func (s shelved) each(f func(at string, hour int64, m *body.Meta)) error {
 	return err
 }
 
-func fresh(hour int64) bool {
-	return hour >= time.Now().Add(-10*time.Minute).UnixNano()/int64(time.Hour)
+func fresh(span int64) bool {
+	return span >= time.Now().Add(-shelfSpan).UnixNano()/int64(shelfSpan)
 }
 
-func shelfKey(hour int64) string { return fmt.Sprintf("linux-files-%d", hour) }
+func shelfKey(span int64) string { return fmt.Sprintf("linux-files-%d", span) }
 
 func (s shelved) Entries() (out []contract.CacheEntry) {
 	all := map[int64]uint64{}
-	if err := s.each(func(_ string, hour int64, m *body.Meta) { all[hour] += uint64(m.Size) }); err != nil {
+	if err := s.each(func(_ string, span int64, m *body.Meta) { all[span] += uint64(m.Size) }); err != nil {
 		log.Printf("follow: nothing on the shelf can be cleaned: %v", err)
 		return nil
 	}
-	for hour, size := range all {
-		out = append(out, contract.CacheEntry{Key: shelfKey(hour), Volume: s.dir, Bytes: size, LastUsed: time.Unix(0, hour*int64(time.Hour)), InUse: fresh(hour)})
+	for span, size := range all {
+		out = append(out, contract.CacheEntry{Key: shelfKey(span), Volume: s.dir, Bytes: size, LastUsed: time.Unix(0, span*int64(shelfSpan)), InUse: fresh(span)})
 	}
 	return out
 }
@@ -734,8 +765,8 @@ func (s shelved) Remove(ctx context.Context, key string) (err error) {
 }
 
 func (s shelved) remove(ctx context.Context, key string) (err error) {
-	looked := s.each(func(at string, hour int64, _ *body.Meta) {
-		if shelfKey(hour) == key && !fresh(hour) && ctx.Err() == nil {
+	looked := s.each(func(at string, span int64, _ *body.Meta) {
+		if shelfKey(span) == key && !fresh(span) && ctx.Err() == nil {
 			if rerr := os.Remove(at); !errors.Is(rerr, fs.ErrNotExist) {
 				err = errors.Join(err, rerr)
 			}

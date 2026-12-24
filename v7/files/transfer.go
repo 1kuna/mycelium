@@ -463,7 +463,8 @@ func (t *transfer) Get(ctx context.Context, ref contract.FileRef, dest string) e
 type sources struct {
 	looked   bool
 	holders  []contract.FileHolder
-	excluded map[string]bool   // peer URLs this download stopped using
+	excluded map[string]bool   // peer URLs this download stopped using, until it looks again
+	corrupt  map[string]bool   // peer URLs whose bytes were wrong
 	used     map[string]string // URL → machine whose bytes are still in the partial file
 }
 
@@ -494,7 +495,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			}
 		}()
 	}
-	from := sources{excluded: map[string]bool{}, used: map[string]string{}}
+	from := sources{excluded: map[string]bool{}, corrupt: map[string]bool{}, used: map[string]string{}}
 	for {
 		src := t.queue()
 		if peers {
@@ -538,7 +539,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			var suspects contract.FileSuspects
 			for url, machine := range from.used {
 				suspects.Machines = append(suspects.Machines, machine)
-				from.excluded[url] = true
+				from.corrupt[url] = true
 			}
 			t.suspect(ctx, ref, suspects)
 		}
@@ -577,6 +578,8 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if err := p.wait(ctx, err); err != nil {
 			return err
 		}
+		// Another machine may hold it by now, or be back.
+		from.looked = false
 	}
 }
 
@@ -601,10 +604,11 @@ func (t *transfer) suspect(ctx context.Context, ref contract.FileRef, suspects c
 func (t *transfer) nearest(ctx context.Context, ref contract.FileRef, from *sources) source {
 	if !from.looked {
 		from.looked, from.holders = true, t.holders(ctx, ref)
+		clear(from.excluded)
 	}
 	var asked []contract.FileHolder
 	for _, h := range from.holders {
-		if !t.down(h.URL) && !from.excluded[h.URL] {
+		if !t.down(h.URL) && !from.excluded[h.URL] && !from.corrupt[h.URL] {
 			asked = append(asked, h)
 		}
 	}

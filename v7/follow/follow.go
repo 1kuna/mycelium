@@ -40,6 +40,7 @@ const (
 	routeRelease = "/follow/release"
 	routeRenew   = "/follow/renew"
 	routeList    = "/follow/list"
+	routeListens = "/follow/listens"
 	routeFetch   = "/follow/fetch"
 	routeMany    = "/follow/many"
 	routeHot     = "/follow/hot"
@@ -330,6 +331,8 @@ type Plan struct {
 	Notes   string   // the file it reports progress in
 	Saves   string   // the folder it saves in, which outlives the guest
 	Save    string   // where the whole job may be saved, "" if it may not
+	Copies  bool     // and is, while it runs
+	LogAt   int64    // how much output it had before it began
 	Disk    string
 	Network bool
 	CPUs    int

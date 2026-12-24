@@ -619,7 +619,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		Stager:    stager,
 		Transfer:  cfg.Transfer, Sweeper: sweeper, Collect: files.Collect,
 		Publish: func(ref contract.AttemptRef, dir, session string) worker.Publisher {
-			return files.NewPublisher(cfg.Transfer, cfg.API, n.Host, session, dir, ref)
+			return files.NewPublisher(stager.WithCache(), cfg.API, n.Host, session, dir, ref)
 		},
 		BinarySHA256: cfg.BinarySHA256, WorkerService: cfg.WorkerService,
 		Clock: cfg.Clock, Version: cfg.Version, Upgrade: cfg.Upgrade, Replaced: cfg.Replaced, OnDisk: cfg.OnDisk, Restart: cfg.Restart, Ends: cfg.Ends, Final: cfg.Final, Bound: cfg.Bound, DiskTrim: cfg.DiskTrim, Off: cfg.Off, Storage: cfg.Storage,

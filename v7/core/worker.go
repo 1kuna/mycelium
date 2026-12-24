@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"iter"
+	"log"
 	"maps"
 	"reflect"
 	"slices"
@@ -17,12 +18,18 @@ import (
 
 // Only an outstanding wait holds memory. Missing a hint costs at most
 // the usual check-in interval. A late disconnect cannot remove a new wait.
-type checkinHints struct{ waits sync.Map }
+type checkinHints struct {
+	waits   sync.Map
+	mu      sync.Mutex
+	present map[string]*presence // by machine
+	now     func() time.Time     // the system's when nil
+}
 
 func (h *checkinHints) WatchCheckin(id contract.WorkerSession) (<-chan struct{}, func()) {
 	c := make(chan struct{}, 1)
 	h.waits.Store(id, c)
-	return c, func() { h.waits.CompareAndDelete(id, c) }
+	h.came(id)
+	return c, func() { h.waits.CompareAndDelete(id, c); h.went(id) }
 }
 
 func (h *checkinHints) WakeCheckin(id contract.WorkerSession) {
@@ -585,6 +592,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		reply.Prefetch = q.plan.Prefetch[c.Machine]
 	}
 	m := q.machines[c.Machine]
+	q.checkinHints.heard(c.Machine, c.Session, now)
 	custodyIncomplete := c.Ledger != "" && !c.LedgerComplete
 
 	var offered string
@@ -1675,10 +1683,10 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		a.LastSave = w.now
 		j := w.job(p.Ref.Job)
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
-			Program:     program,
+			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		if j.Checkpoint.Whole() {
-			w.dropSave(j.Checkpoint)
+			w.dropSave(j.Checkpoint, refs(files)...)
 		}
 		if !contract.WrittenKey(a.VariantKey) {
 			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
@@ -1711,7 +1719,7 @@ func (q *Queue) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 	defer q.mu.Unlock()
 	for _, c := range b.Chunks {
 		a := q.attempts[store.AttemptID(c.Ref)]
-		if a == nil || a.Machine != b.Machine || a.Session != b.Session {
+		if a == nil || a.Machine != b.Machine || a.Session != b.Session || a.ExpiredAt != nil && a.EndedAt != nil { // another took over, and writes that again
 			return contract.ErrStale
 		}
 		if c.Span != nil && (c.Text != "" || !c.Span.Valid()) {
@@ -1752,6 +1760,7 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			}
 		}
 		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
+		row.Apart = c.Span.Apart
 		if !utf8.ValidString(row.Text) {
 			row.Text, row.Raw = "", c.Span.Data
 		}
@@ -1855,12 +1864,18 @@ func (q *Queue) prefetchable(j *store.Job, machine string) bool {
 // FetchPrefetch snapshots the selected job. Copy its manifest outside the queue lock.
 func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (contract.PrefetchInputs, error) {
 	q.mu.Lock()
-	m, j := q.machines[r.Machine], q.jobs[r.Job]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || !q.prefetchable(j, r.Machine) {
+	id, standing := standbyJob(r.Job)
+	m, j := q.machines[r.Machine], q.jobs[id]
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !copied(j)) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
 	spec, dep := j.Spec, j.Dependency
+	if standing {
+		inputs := standbyInputs(j)
+		q.mu.Unlock()
+		return inputs, nil
+	}
 	q.mu.Unlock()
 	return launchInputs(spec, dep), nil
 }
@@ -1940,6 +1955,9 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if c := j.SaveFor(a.VariantKey); c != nil {
 		l.Resume = &contract.FileCheckpoint{Generation: c.Generation, Files: c.Files}
+		if c.Whole() {
+			l.Resume.Shown = q.shownSince(contract.AttemptRef{Job: j.ID, Attempt: c.Attempt}, a.Ref.Attempt)
+		}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
 	if m := q.machines[a.Machine]; m != nil {
@@ -1953,6 +1971,35 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		l.Interruption = q.interruption(m)
 	}
 	return l
+}
+
+// shownSince counts the output the queue has of a job's attempts from the one
+// that made its save up to before. Those after it have only shown more of
+// what that save says was printed. A read that fails shows some of it twice.
+func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
+	if q.db == nil {
+		return 0
+	}
+	err := q.db.Read(func(tx *store.Tx) error {
+		for at := from; at.Attempt < before; at.Attempt++ {
+			last, err := lastLog(tx, at)
+			if err != nil {
+				return err
+			}
+			if last != nil {
+				n += last.End
+				if at != from {
+					n -= last.Apart
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		log.Printf("queue: %v: how much of its output is shown: %v", from, err)
+		return 0
+	}
+	return n
 }
 
 // interruption is the machine's measured mean time between interruptions:

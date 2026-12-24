@@ -1378,6 +1378,7 @@ func TestRefusedInputArrives(t *testing.T) {
 func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 	for _, started := range []bool{true, false} {
 		e := newEnv(t)
+		e.q.cfg.Learn = learn.Build
 		id := e.submit(spec("sh", "-c", "work")).ID
 		why := &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "it looks for /mnt/data"}
 		if started {
@@ -1400,6 +1401,14 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 		j := e.stored(id)
 		if j.State.Terminal() || j.Losses != 0 || j.NoGuest != why.Reason || len(j.LaunchFailures) != 0 || len(j.Refused) != 0 {
 			t.Errorf("started %t: %s, %d losses, %q, %v", started, j.State, j.Losses, j.NoGuest, j.LaunchFailures)
+		}
+		// Nor does the next one with the same program try a guest.
+		if _, err := e.q.Cancel(e.ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		next := e.submit(spec("sh", "-c", "work")).ID
+		if ref := e.start("a", "s1"); ref.Job != next || e.stored(next).NoGuest != why.Reason {
+			t.Errorf("started %t: %s starts, and %s knows %q", started, ref.Job, next, e.stored(next).NoGuest)
 		}
 	}
 }
