@@ -773,8 +773,11 @@ Linux machines take such jobs over, but make no copies themselves yet.
   It runs on while its Mac sends what changed. The next copy waits 50 times as long as that
   pause was, so copies cost about 2% of a job's time, and a lost machine about
   that much work.
-- One machine with room for the job stands by: it fetches each copy as it is made,
-  so little is left to fetch when it takes over.
+- One machine stands by for the job: it fetches each copy as it is made, so little
+  is left to fetch when it takes over. The planner picks it by the rules for a real
+  start: a machine with room, or else one where lower-ranked work can leave in time.
+  No room is kept free for it. When work of the same rank fills every machine, the
+  job waits its turn like any other.
 - Guests hide what only some processors have. Each machine also measures what its
   guests can do, and a copy goes only where the processor has all that its
   program may have found, and where the files come from the same donor. When no
