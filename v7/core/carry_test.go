@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -247,11 +246,9 @@ func TestAJobsOwnSaveMayHaveAnyName(t *testing.T) {
 			}
 			e.clock.Advance(time.Hour)
 			e.checkin("a", "s1")
-			e.q.mu.Lock()
-			snap := e.q.snapshot()
-			e.q.mu.Unlock()
-			if out := plan.New().Plan(snap); len(out.Starts) != 1 {
-				t.Errorf("the job never starts again: %+v", out.Reasons[id])
+			e.tick()
+			if got := e.stored(id); got.State != contract.StateRunning {
+				t.Errorf("the job never starts again: %s, %+v", got.State, got.LastHold)
 			}
 		})
 	}
