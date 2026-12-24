@@ -771,7 +771,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			QualificationRoot: qualificationRoot(a.dirs), SidecarRecipes: l.Variant.SidecarEnvironments,
 			ViewLeaseRoot:  a.dirs.Root,
 			ForceImageCopy: fallbackReason != "",
-			Lent:           l.Resume != nil && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
+			Lent:           l.Resume != nil && !l.Resumable && contract.ProgramCheckpoint(l.Resume.Generation, l.Resume.Files), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
 		if a.rec.PrivateData && !l.RetainEnvironment {

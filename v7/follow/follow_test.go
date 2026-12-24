@@ -544,3 +544,19 @@ func TestCleaningWithoutTheListRemovesNothing(t *testing.T) {
 		t.Errorf("a file that a running job has open may be removed: %+v", es)
 	}
 }
+
+// A program that was put away has its donor's files open, so another donor's
+// guests can't wake it, and the queue has to know that before it sends it there.
+func TestAPutAwayJobStaysWithItsDonor(t *testing.T) {
+	at := func(donor string) contract.ExecutionLane {
+		l := &Lane{donor: &Donor{Body: contract.Body{Machine: donor}}, can: []string{"aes"}}
+		return contract.ExecutionLane{Sandbox: []string{contract.SandboxMoves}, Features: l.features()}
+	}
+	needs := at("a").Features
+	if why := at("a").CantWake(needs); why != "" {
+		t.Error("with the same donor:", why)
+	}
+	if at("b").CantWake(needs) == "" {
+		t.Error("another donor's guest was offered it")
+	}
+}

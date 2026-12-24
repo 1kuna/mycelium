@@ -305,3 +305,34 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
 	}
 }
+
+// The process around a guest closes it and ends, as follow.Main does when a job
+// ends by itself. A stand-in for firecracker is enough: only the folder counts.
+func TestAGuestsFolderGoesWithIt(t *testing.T) {
+	if kit := os.Getenv("TEST_GUEST_KIT"); kit != "" {
+		g, err := startGuest(filepath.Join(kit, Kernel), "none", Machine{CPUs: 1, Memory: 1 << 30}, os.Stderr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(50 * time.Millisecond)
+		g.close()
+		os.Exit(0)
+	}
+	kit, tmp := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(kit, Firecracker), []byte("#!/bin/sh\nexec sleep 20\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const n = 20
+	for range n {
+		c := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+		c.Env = append(os.Environ(), "TEST_GUEST_KIT="+kit, "TMPDIR="+tmp)
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	time.Sleep(200 * time.Millisecond)
+	left, _ := filepath.Glob(tmp + "/g*")
+	if len(left) != 0 {
+		t.Errorf("%d of %d guests left their folder behind", len(left), n)
+	}
+}

@@ -3,6 +3,7 @@ package worker
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math"
@@ -68,6 +69,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 	case a.stop != nil:
 		if r.cause == contract.StopCancel {
 			a.stop.cause, a.stop.wall, a.stop.reading = contract.StopCancel, false, r.reading
+			a.stop.keep(a.dirs)
 		}
 		if r.kill && !a.stop.kill {
 			a.stop.kill = true
@@ -75,6 +77,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
 				a.stop.reading = r.reading
 			}
+			a.stop.keep(a.dirs)
 			if a.proc != nil && !a.xpu {
 				w.killTreeLocked(a)
 			}
@@ -87,10 +90,46 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		a.stopLaunch() // still staging or preparing: nothing runs yet
 		return
 	}
+	a.stop.keep(a.dirs)
 	w.stopTreeLocked(a, r)
 	if r.save && !r.kill {
 		a.phase = contract.PhaseSaving
 	}
+}
+
+// keep leaves the next worker what this one asked of a running tree, which may
+// end between the two. Without it that end would look like the job's own.
+func (r *stopReq) keep(dirs contract.AttemptDirs) {
+	data, err := json.Marshal(stopping{r.cause, r.save, r.kill, r.grace, r.wall, r.reading, r.reason, r.ramAtReserve})
+	if err == nil {
+		err = writeAtomic(stopFile(dirs), data)
+	}
+	if err != nil {
+		log.Printf("worker: %s: keep its stop for the next worker: %v", dirs.Root, err)
+	}
+}
+
+// stopBefore is what an earlier worker asked of the tree, if anything.
+func stopBefore(dirs contract.AttemptDirs) (r stopReq, ok bool) {
+	data, err := os.ReadFile(stopFile(dirs))
+	var s stopping
+	if err != nil || json.Unmarshal(data, &s) != nil {
+		return r, false
+	}
+	return stopReq{s.Cause, s.Save, s.Kill, s.Grace, s.Wall, s.Reading, s.Reason, s.RAMAtReserve}, true
+}
+
+func stopFile(dirs contract.AttemptDirs) string { return filepath.Join(dirs.Root, "stopping") }
+
+// stopping is a stopReq on disk.
+type stopping struct {
+	Cause        contract.StopCause
+	Save, Kill   bool
+	Grace        time.Duration
+	Wall         bool
+	Reading      *contract.MemoryStopReading
+	Reason       string
+	RAMAtReserve bool
 }
 
 // stopTreeLocked is the one way the worker ends a running tree, for a stop
@@ -212,6 +251,7 @@ func (w *worker) watchSaving(a *attempt) {
 				}
 				log.Printf("worker: %v: stays here: %s", a.ref, why)
 				a.stop, a.phase, a.saveAdvancedAt = nil, contract.PhaseRunning, time.Time{}
+				_ = os.Remove(stopFile(a.dirs))
 				w.poke()
 			}
 			w.mu.Unlock()

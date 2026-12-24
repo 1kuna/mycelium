@@ -103,4 +103,9 @@ func (g *vm) memory() uint64   { return 0 } // it counts as the job's own
 
 func (g *vm) yield(bool) error { return nil } // it is one of the job's own processes, whose priority the worker changes
 func (g *vm) wait()            { <-g.over }
-func (g *vm) close()           { g.stop.Do(func() { _ = g.c.Process.Kill() }) }
+
+// close waits until its folder is gone: the caller may end right after.
+func (g *vm) close() {
+	g.stop.Do(func() { _ = g.c.Process.Kill() })
+	<-g.over
+}

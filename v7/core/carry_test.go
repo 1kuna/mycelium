@@ -2,10 +2,12 @@ package core
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
 
@@ -222,4 +224,116 @@ func TestAFailedGuestRestsItsRoute(t *testing.T) {
 			t.Fatalf("held until %v", h.Until)
 		}
 	}
+}
+
+// No machine moves jobs here. A job that keeps its own saves happens to call its
+// one file program.zst, and must go on from it as it does from any other name.
+func TestAJobsOwnSaveMayHaveAnyName(t *testing.T) {
+	for _, name := range []string{"state.zst", "program.zst"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("sh", "-c", "work")
+			s.Resumable, s.CheckpointPolicy = true, "local_files"
+			id := e.submit(s).ID
+			at := e.start("a", "s1")
+			p := contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(101),
+				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/" + name: ref(1)}}}
+			e.blobs.add(refs(checkpointFiles(p))...)
+			if ack, err := e.q.PublishCheckpoint(e.ctx, p); err != nil || !ack.Accepted {
+				t.Fatal(ack, err)
+			}
+			if err := e.complete("a", "s1", at, false, contract.OutcomeHostFault, nil); err != nil {
+				t.Fatal(err)
+			}
+			e.clock.Advance(time.Hour)
+			e.checkin("a", "s1")
+			e.q.mu.Lock()
+			snap := e.q.snapshot()
+			e.q.mu.Unlock()
+			if out := plan.New().Plan(snap); len(out.Starts) != 1 {
+				t.Errorf("the job never starts again: %+v", out.Reasons[id])
+			}
+		})
+	}
+}
+
+// A job woken from a whole save then meets something a guest can't give it. Its
+// save is dropped, and nothing of it may stay for the ordinary retention.
+func TestAnUnsuitedJobsWholeSaveGoesAtOnce(t *testing.T) {
+	eachEngine(t, func(t *testing.T, r *rig) {
+		w := r.station("worker")
+		w.report(t)
+		r.queue(t, spec("sh", "-c", "plain"))
+		r.plan(t)
+		at := w.start(t)
+		w.report(t, running(at))
+		p := contract.CheckpointPublication{Ref: at, Machine: w.Machine, Session: w.Session, Marker: ref(101),
+			Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/program.zst": ref(1)}}}
+		r.blobs.add(refs(checkpointFiles(p))...)
+		_, err := r.Queue.PublishCheckpoint(t.Context(), p)
+		must(t, err)
+		w.finish(t, contract.AttemptResult{Ref: at, Released: true, Outcome: contract.OutcomeHostFault,
+			Cause: &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "closed"}})
+		got := map[contract.FileRef]bool{}
+		if m, ok := r.Queue.(*Member); ok {
+			must(t, m.ExpireFiles(t.Context(), r.clock.Now()))
+			must(t, m.ReclaimFiles(t.Context(), func(_ context.Context, f SweepTarget) error { got[f.Ref] = true; return nil }))
+		} else {
+			files, err := r.Queue.(contract.FileSweep).CondemnFiles(t.Context(), r.clock.Now())
+			must(t, err)
+			for _, f := range files {
+				got[f] = true
+			}
+		}
+		if !got[ref(1)] || !got[ref(101)] {
+			t.Errorf("after the drop: memory image swept %v, marker swept %v", got[ref(1)], got[ref(101)])
+		}
+	})
+}
+
+// A worker that started while a job was being put away may take the end it was told
+// to come to for the job's own.
+func TestAJobPutAwayWhileItsWorkerRestartsIsQueued(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(spec("sh", "-c", "work")).ID
+	at := e.start("a", "s1")
+	r := running(at)
+	r.CanMove = contract.MoveProgram
+	e.checkin("a", "s1", r)
+	if _, err := e.q.Leave(e.ctx, "a", true); err != nil {
+		t.Fatal(err)
+	}
+	if d := find(e.checkin("a", "s1", r), contract.ActStop); d == nil || !d.Save {
+		t.Fatalf("stop %+v", d)
+	}
+	exit := 75
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{Machine: "a", Session: "s1", Ref: at, Released: true, ExitCode: &exit, Run: time.Minute,
+		Outcome: contract.OutcomeJobFault, Cause: &contract.Cause{Operation: "command", Class: "command_exit", ExitCode: &exit}}); err != nil {
+		t.Fatal(err)
+	}
+	if j := e.job(id); j.State != contract.StateQueued {
+		t.Errorf("a job that was put away is %s", j.State)
+	}
+}
+
+// Saving a job whole takes a guest, which would lose what it writes on the machine.
+func TestAnUnsandboxedJobIsNotSavedWhole(t *testing.T) {
+	eachEngine(t, func(t *testing.T, r *rig) {
+		w := r.station("worker")
+		inv := *w.Inventory
+		inv.Sandbox = append(slices.Clone(inv.Sandbox), contract.SandboxMoves)
+		w.Inventory = &inv
+		w.report(t)
+		s := spec("sh", "-c", "work")
+		s.Isolation, s.Reason = "unsandboxed", "writes to the machine's own folders"
+		r.queue(t, s)
+		r.plan(t)
+		d := find(w.exchange(t), contract.ActStart)
+		if d == nil {
+			t.Fatal("no start")
+		}
+		if l := w.launch(t, d); l.SavesWhole {
+			t.Errorf("isolation %q, and it may be saved whole", l.Variant.Isolation)
+		}
+	})
 }
