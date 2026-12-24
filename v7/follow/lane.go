@@ -3,6 +3,7 @@
 package follow
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -40,6 +41,7 @@ type Lane struct {
 	mu      sync.Mutex
 	donor   *Donor
 	about   about
+	why     string          // why there is no donor
 	held    map[string]held // environments held for jobs here, by key
 	signals chan contract.HostSignal
 }
@@ -138,8 +140,16 @@ func (l *Lane) look(ctx context.Context) bool {
 			d = nil
 		}
 	}
+	why := ""
+	if err != nil {
+		why = "no Linux jobs here now: " + err.Error()
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if why != l.why {
+		log.Printf("worker: %s", cmp.Or(why, "Linux jobs can run here again"))
+	}
+	l.why = why
 	changed := (d == nil) != (l.donor == nil) || d != nil && d.Body.Machine != l.donor.Body.Machine
 	l.donor, l.about = d, a
 	return changed
