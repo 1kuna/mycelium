@@ -40,22 +40,6 @@ const NoiseFactor = 3
 // program that moves this much by itself could hide an error of a few percent.
 const chaotic = 0.01
 
-// close is how far apart two makers' GPUs may put a program's few final
-// numbers with both right. For one small training with six seeds, run as
-// written for each maker, they were up to 0.27 % apart, while a noise run
-// moved the same number by as little as a fortieth of its gap: rounding
-// differs the same way at every step, which noise does not imitate.
-const close = 0.005
-
-// closest is what a few measured numbers may be off by, whatever noise shows.
-// Whole numbers may be ids or counts, and long lists measure their own noise.
-func closest(values []float64) float64 {
-	if len(values) >= 8 || !slices.ContainsFunc(values, func(x float64) bool { return x != math.Trunc(x) }) {
-		return 0
-	}
-	return close
-}
-
 // maxNumeric bounds the files read into memory. Larger ones must be equal.
 const maxNumeric = 256 << 20
 
@@ -281,11 +265,11 @@ func compareFile(name string, reference, candidate, noise opener, masks map[stri
 		if moved == nil {
 			return NeedsNoise, "the numbers differ", nil
 		}
-		own, near := distance(got.values[key], moved.values[key]), closest(want.values[key])
+		own := distance(got.values[key], moved.values[key])
 		switch {
 		case max(own.rms, own.most) >= chaotic:
 			verdict, why = Unproven, fmt.Sprintf("%s moves by %.2g of its size from rounding noise alone", key, max(own.rms, own.most))
-		case d.rms > max(near, NoiseFactor*own.rms) || d.most > max(near, NoiseFactor*own.most):
+		case d.rms > NoiseFactor*own.rms || d.most > NoiseFactor*own.most:
 			return Differs, fmt.Sprintf("%s is off by %.2g of its size; rounding noise moves it by %.2g", key, d.rms, own.rms), nil
 		default:
 			if why := smallOnes(want.values[key], got.values[key], moved.values[key], own.rms); why != "" {
