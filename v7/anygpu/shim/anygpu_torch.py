@@ -164,7 +164,7 @@ def install(torch):
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
     EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8,
            torch.complex64: 2**-24, torch.complex32: 2**-11}                              # one rounding step, relative
-    amp = R.setdefault("noise", {})                                                       # operation: the rounding a right one has here, relative
+    amp = R.setdefault("noise", {})                                                       # operation: the rounding each output of a right one has here, relative
     def rms(x): return x.square().mean().sqrt().item() if x.numel() else 0.0
     def outputs(out, args):                                         # what an operation gave: its result, or what it wrote in place
         return [x for x in tree_flatten(out)[0] if is_t(x)] or [x for x in tree_flatten(args)[0] if is_t(x)]
@@ -249,11 +249,11 @@ def install(torch):
 
     MARGIN = 3                                                      # as for a whole answer: how far past right rounding is too far
     def compare(name, got, wants, ref, moved, insize):
-        """(what differs or '', the relative rounding of a right answer). got is this GPU's answer, wants the CPU's in the same number
+        """(what differs or '', the relative rounding of each right output). got is this GPU's answer, wants the CPU's in the same number
         format, ref the exact one, and moved the exact ones for inputs a step away. A right answer may be off by what this GPU
         loses on ordinary operations, by what the CPU loses on this one, or by what such a step does, whichever is most. Where
         those two are large, because large numbers nearly cancel, this GPU loses as much more there as on other operations."""
-        room, want = 0.0, wants[0]
+        room, want = [0.0] * len(got), wants[0]
         for i, (a, w) in enumerate(zip(got, want)):
             if i and not (a.numel() and w.numel()): continue        # room to work in, which only one of them needs
             if a.shape != w.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(w.shape)}", room
@@ -263,7 +263,7 @@ def install(torch):
                 bad = (a != w).sum().item()
                 if bad: return f"output {i}: {bad} of {w.numel()} integers differ", room
                 continue
-            eps, tiny = EPS.get(kind, 2**-24), torch.finfo(kind).tiny                  # a GPU may turn the smallest numbers into zero
+            eps, tiny = EPS.get(kind, 2**-24), torch.finfo(kind).tiny
             typical, worst = steps(kind.to_real() if kind in EPS else torch.float32)
             r = ref[i].detach() if ref else w
             fin = torch.isfinite(r.to(kind))
@@ -274,8 +274,9 @@ def install(torch):
             others = [(x[i].detach()[fin].to(r.dtype) - r) * max(1, typical) for x in wants + moved]
             most = lambda x: x.abs().max().nan_to_num(0, 0).item()
             size, big, off = rms(r.abs()), most(r), a - r
-            fair = max([typical * eps * size, tiny] + [rms(x.abs().nan_to_num(0, 0)) for x in others]), max([worst * eps * big, tiny] + [most(x) for x in others])
-            if size > 1e-3 * insize: room = max(room, fair[0] / size)                  # an answer that nearly cancels out says nothing about the others
+            others += [r * (r.abs() < tiny), torch.full_like(r, tiny * eps)]           # a GPU may turn the smallest numbers, and only those, into zero
+            fair = max([typical * eps * size] + [rms(x.abs().nan_to_num(0, 0)) for x in others]), max([worst * eps * big] + [most(x) for x in others])
+            if size > 1e-3 * insize: room[i] = fair[0] / size                          # an answer that nearly cancels out says nothing about the others
             had = rms(off.abs()), most(off)
             seen_off = R.setdefault("off", {}); key = name[6:] + " " + str(kind)[6:]
             seen_off[key] = max(seen_off.get(key, 0), round(max(had[0] / fair[0], had[1] / fair[1]), 3))
@@ -367,7 +368,9 @@ def install(torch):
                 got, want, ref, moved, again = order(got), order(want), order(ref), [order(m) for m in moved], [order(m) for m in again]
             bad, room = compare(name, got, [want] + again, ref, moved, insize)
             R["checked"] += 1
-            if JITTER and not any(n in name for n in TIES): amp[name] = max(amp.get(name, 0), room, home_error(f, name, cargs, ckw, want, insize))
+            if JITTER and not any(n in name for n in TIES):
+                least = home_error(f, name, cargs, ckw, want, insize)
+                amp[name] = [max(x, y, least) for x, y in itertools.zip_longest(amp.get(name, []), room, fillvalue=0)]
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
@@ -397,9 +400,9 @@ def install(torch):
             """Noise the size of right rounding for this operation here. What this GPU gave for it plays no part: a wrong operation
             must not widen its own margin."""
             if not JITTER or not (name in amp or any(n in name for n in NOISY)): return out
-            for x in tree_flatten(out)[0]:
+            for x, known in itertools.zip_longest([x for x in tree_flatten(out)[0] if is_t(x)], amp.get(name, []), fillvalue=0):
                 if is_t(x) and x.is_floating_point() and x.dtype in EPS and on_gpu(x):
-                    a = JITTER * max(amp.get(name, 0), steps(x.dtype)[0] * EPS[x.dtype])
+                    a = JITTER * max(known, steps(x.dtype)[0] * EPS[x.dtype])
                     x.detach().copy_(x.detach().float() * (1 + a * own_noise(x, torch.randn).clamp_(-3, 3)))
             return out
 
