@@ -62,6 +62,7 @@ new `--key`.
   run names a missing tool and prints the command that declares it. `uv.lock`
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
+- **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
 
