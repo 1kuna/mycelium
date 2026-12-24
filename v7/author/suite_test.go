@@ -497,6 +497,7 @@ func TestReturnFiles(t *testing.T) {
 // A rerun replaces what an earlier run left, here or outside the project. An
 // older run collected late doesn't, and an edit always stays.
 func TestLandAgain(t *testing.T) {
+	t.Setenv("COPYFILE_DISABLE", "1") // Keep macOS extended attributes out of the fixture.
 	ctx := context.Background()
 	dir, _ := checkout(t, map[string]string{".gitignore": "out/\n"})
 	other := t.TempDir()
