@@ -84,6 +84,7 @@ type policy struct {
 	Enforcer  string   `json:"enforcer,omitempty"`   // seatbelt | bwrap | landlock
 	Tool      string   `json:"tool,omitempty"`       // the confiner's absolute path, never looked up on the job's PATH
 	Nodes     []string `json:"nodes,omitempty"`      // sandbox: the attempt's device nodes
+	Shm       []string `json:"shm,omitempty"`        // bwrap, plain commands: what gives them their own /dev/shm; none: the machine's
 	Mark      string   `json:"mark,omitempty"`       // seatbelt: the global name only this attempt's profile denies
 	Home      string   `json:"home,omitempty"`       // Seatbelt sandbox: the worker user's home, which the supervisor's empty environment does not name
 	StateRoot string   `json:"state_root,omitempty"` // protect eval receipts even for disposable workers outside the home directory

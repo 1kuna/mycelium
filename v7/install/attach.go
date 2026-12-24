@@ -774,7 +774,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	}
 	if runtime.GOOS == "linux" {
 		if !slices.Contains(inv.Sandbox, "bwrap") {
-			fmt.Fprintf(stderr, "Jobs that bring their own Python packages go to other computers until you set up bubblewrap here: %s\n", bubblewrapHelp)
+			fmt.Fprintf(stderr, "Until you set up bubblewrap here, jobs that bring their own Python packages go to other computers, and files that jobs leave in /dev/shm keep holding memory: %s\n", bubblewrapHelp)
 		}
 	}
 	if err := s.firstWork(ctx, stdout); err != nil {
