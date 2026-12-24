@@ -567,8 +567,9 @@ type calls struct {
 	own  []string
 	busy *os.File // when the freezer last called the kernel from inside the job
 	over atomic.Bool
-	mu   sync.Mutex // one question at a time
-	told chan error // everything until the last question was heard, or why not
+	mu   sync.Mutex     // one question at a time
+	told chan error     // everything until the last question was heard, or why not
+	ask  sync.WaitGroup // what the job's machine still has to answer
 }
 
 const equal, unequal = unix.AUDIT_EQUAL, unix.AUDIT_NOT_EQUAL
@@ -673,6 +674,7 @@ func (c *calls) heard() error {
 	}
 	select {
 	case err := <-c.told:
+		c.ask.Wait()
 		return err
 	case <-time.After(10 * time.Second):
 		return errors.New("the kernel doesn't say what it did")
@@ -735,8 +737,20 @@ func (c *calls) record(open map[string]*event, kind int, text string) {
 	}
 	if kind == unix.AUDIT_EOE {
 		delete(open, id)
-		if why := c.reach(e); why != "" && !c.freezers(id) {
+		if c.freezers(id) {
+			return
+		}
+		// Its machine may take a while to answer, and what is yet to be heard
+		// says less with every moment: its programs end, and close files.
+		why, asks := c.reach(e)
+		if why != "" {
 			c.v.Reach(why)
+		} else if asks != nil {
+			c.ask.Go(func() {
+				if why := asks(); why != "" {
+					c.v.Reach(why)
+				}
+			})
 		}
 		return
 	}
@@ -792,27 +806,31 @@ func (c *calls) freezers(id string) bool {
 }
 
 // reach is what a call shows the job to need, "" when a guest has it.
-func (c *calls) reach(e *event) string {
+// Asks finds out from its machine when that decides it.
+func (c *calls) reach(e *event) (why string, asks func() string) {
 	switch e.call {
 	case unix.SYS_CONNECT, unix.SYS_SENDTO, unix.SYS_SENDMSG:
 		if len(e.saddr) > 2 && binary.NativeEndian.Uint16(e.saddr) == unix.AF_UNIX && e.saddr[2] == 0 {
-			return fmt.Sprintf("it talks to %q on its machine", "@"+strings.TrimRight(string(e.saddr[3:]), "\x00"))
+			return fmt.Sprintf("it talks to %q on its machine", "@"+strings.TrimRight(string(e.saddr[3:]), "\x00")), nil
 		}
 	case unix.SYS_BIND:
 		if e.exit != 0 {
-			return "it uses an address of its machine"
+			return "it uses an address of its machine", nil
 		}
 		if at := waits(e.saddr); at != "" {
-			return "it can be reached from the network at " + at
+			return "it can be reached from the network at " + at, nil
 		}
-		for _, at := range takes(e.saddr) {
-			if c.there(at, true) {
-				return "it takes what a program on its machine has (" + at + ")"
+		return "", func() string {
+			for _, at := range takes(e.saddr) {
+				if c.there(at, true) {
+					return "it takes what a program on its machine has (" + at + ")"
+				}
 			}
+			return ""
 		}
 	case unix.SYS_LISTEN:
 		if at := listening(e.pid); at != "" {
-			return "it can be reached from the network at " + at
+			return "it can be reached from the network at " + at, nil
 		}
 	case unix.SYS_FLOCK, unix.SYS_FCNTL:
 		p, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/%d", e.pid, int32(e.args[0])))
@@ -820,21 +838,21 @@ func (c *calls) reach(e *event) string {
 			p = c.v.shared(c.own) // it is closed by now, so it may be any of them
 		}
 		if strings.HasPrefix(p, "/") && !c.mine(p) {
-			return "it locks " + p
+			return "it locks " + p, nil
 		}
 	case unix.SYS_SHMGET, unix.SYS_SEMGET, unix.SYS_MSGGET, unix.SYS_MQ_OPEN:
-		return "it looks for memory it shares with others on its machine"
+		return "it looks for memory it shares with others on its machine", nil
 	case unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY:
-		return "it uses the keys kept by its machine's kernel"
+		return "it uses the keys kept by its machine's kernel", nil
 	case unix.SYS_PERF_EVENT_OPEN, unix.SYS_BPF:
-		return "it measures its machine"
+		return "it measures its machine", nil
 	case unix.SYS_INOTIFY_ADD_WATCH, unix.SYS_FANOTIFY_MARK:
 		for _, p := range e.paths {
 			if !filepath.IsAbs(p) {
 				p = filepath.Join(e.cwd, p)
 			}
 			if !c.mine(p) && !c.v.still(p) {
-				return "it waits for changes to " + p
+				return "it waits for changes to " + p, nil
 			}
 		}
 	case unix.SYS_OPENAT, unix.SYS_OPENAT2:
@@ -842,26 +860,28 @@ func (c *calls) reach(e *event) string {
 			p = filepath.Clean(p)
 			return p == "/proc" || p == "." && e.cwd == "/proc" || p == "proc" && e.cwd == "/"
 		}) {
-			return "it lists the programs that run on its machine"
+			return "it lists the programs that run on its machine", nil
 		}
 	case unix.SYS_PTRACE, unix.SYS_GETPRIORITY, unix.SYS_SETPRIORITY, unix.SYS_IOPRIO_GET, unix.SYS_IOPRIO_SET:
-		return c.process(int32(e.args[1]))
+		return "", c.process(int32(e.args[1]))
 	case unix.SYS_SOCKET:
-		return fmt.Sprintf("it opens a kind of socket a guest doesn't have (%d, %d)", e.args[0], e.args[2])
+		return fmt.Sprintf("it opens a kind of socket a guest doesn't have (%d, %d)", e.args[0], e.args[2]), nil
 	}
 	if slices.Contains(byProcess, e.call) {
-		return c.process(int32(e.args[0]))
+		return "", c.process(int32(e.args[0]))
 	}
-	return ""
+	return "", nil
 }
 
 // process is what it means that the job found no process n here: nothing when
 // its machine has none either. When that can't answer, one of its own has ended.
-func (c *calls) process(n int32) string {
-	if n != 0 && c.there(fmt.Sprintf("process %d", n), max(n, -n) < firstPID) {
-		return fmt.Sprintf("it looks for process %d of its machine", max(n, -n))
+func (c *calls) process(n int32) func() string {
+	return func() string {
+		if n != 0 && c.there(fmt.Sprintf("process %d", n), max(n, -n) < firstPID) {
+			return fmt.Sprintf("it looks for process %d of its machine", max(n, -n))
+		}
+		return ""
 	}
-	return ""
 }
 
 // there reports whether the job's machine has something in use, or what else to
