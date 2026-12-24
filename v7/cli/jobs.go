@@ -78,11 +78,11 @@ func status(ctx context.Context, s stdio, args []string) error {
 	}
 	// Whoever asks from a project wants its jobs and what they need. Everyone
 	// else's are a count.
-	project := author.CheckoutProject(ctx)
-	mine := func(j contract.CompactJob) bool { return j.Project == project }
+	home := author.CheckoutProject(ctx)
+	mine := func(j contract.CompactJob) bool { return j.Project == home }
 	jobs, own := append(slices.Clone(view.Jobs), view.Paused...), ""
 	if slices.ContainsFunc(jobs, mine) {
-		own = projectLines(project, jobs)
+		own = projectLines(home, jobs)
 		other := func(j contract.CompactJob) bool { return !mine(j) }
 		jobs = slices.DeleteFunc(jobs, other)
 		view.Jobs, view.Paused = slices.DeleteFunc(view.Jobs, other), slices.DeleteFunc(view.Paused, other)
@@ -443,10 +443,10 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
+	for _, line := range sourceLines(f.Args()) {
+		fmt.Fprintln(s.err, line)
+	}
 	for _, id := range f.Args() {
-		if note := sourceNote(author.JobSource(id)); note != "" {
-			fmt.Fprintln(s.err, id+" ran "+note)
-		}
 		if *outDir != "" || !author.JobReturns(id) {
 			continue
 		}
@@ -484,6 +484,17 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, err}
 	}
 	return nil
+}
+
+// sourceLines says which edits the jobs ran with, once for jobs sent together.
+func sourceLines(ids []string) []string {
+	var rows []outcome
+	for _, id := range ids {
+		if note := sourceNote(author.JobSource(id)); note != "" {
+			rows = append(rows, outcome{id, "ran " + note})
+		}
+	}
+	return outcomeLines(rows)
 }
 
 func failureNext(w contract.WaitState) string {
