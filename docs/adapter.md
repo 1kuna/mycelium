@@ -78,8 +78,9 @@ Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 
-`needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). If the command uses only installed tools and
+`needs.tools` checks that executables exist. `xcodebuild` and the other tools
+that need a full Xcode count only on a Mac that has one, and the job gets its
+`DEVELOPER_DIR` even where the Command Line Tools are selected. If the command uses only installed tools and
 bundled scripts, omit the environment. For a library, SDK or rendering path,
 give the variant a qualification check and a recorded baseline. A worker
 where the check fails stays unqualified for that variant.
