@@ -2,6 +2,7 @@ package pour
 
 import (
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"os"
 	"reflect"
@@ -299,6 +300,14 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 			w.seen[k] = contract.Estimate{Duration: took, Spread: took / 20, Success: 1, Samples: 20, Cores: j.cores, SaveTime: contract.Unknown}
 			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[j.on.Variant]))] = [2]uint64{j.ram, j.card}
 			w.ran(j, false)
+			if env := j.v.Variants[j.on.Variant].Environment; env != nil && j.on.Prepare {
+				m := &w.machines[slices.IndexFunc(w.machines, func(m contract.MachineView) bool { return m.ID == j.on.Machine })]
+				up := maps.Clone(m.SetUp)
+				if up == nil {
+					up = map[string]time.Time{}
+				}
+				up[env.Key], m.SetUp = j.on.StartedAt, up
+			}
 			j.ended, j.on = true, nil
 		case j.on.Stopping && !w.now.Before(j.leaves):
 			w.ran(j, true)
@@ -330,7 +339,7 @@ func (w *world) obey(pl contract.Plan) {
 			j.begun = w.now
 		}
 		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: j.n}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
-			Cores: st.Cores, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy,
+			Cores: st.Cores, Prepare: st.Prepare, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy,
 			Guessed: st.MemorySources["ram"] == contract.MemoryGuess}
 	}
 	for _, x := range pl.Stops {
@@ -1961,6 +1970,76 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 	}
 	if elsewhere == 0 {
 		t.Error("none went to the other machine")
+	}
+}
+
+// A job whose environment was there already shows nothing about setting one up.
+func TestReadyEnvironmentsDoNotShowThatSetupsWork(t *testing.T) {
+	t.Parallel()
+	for _, run := range []time.Duration{3 * time.Second, 12 * time.Second} {
+		m := box("a", 16, 64, "darwin")
+		m.Ready = []string{"ready"}
+		w := newWorld(m)
+		add := func(id, env string, run time.Duration) {
+			j := work(id, run, 1, 1, "darwin")
+			j.v.Variants[0].FirstRunHost = gb
+			j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: env}
+			w.submit(j)
+		}
+		for i := range 12 {
+			add(fmt.Sprintf("j%02d", i), fmt.Sprint("env", i%3), 20*time.Minute)
+		}
+		failed, ran := 0, 0
+		for i := range 120 {
+			add(fmt.Sprintf("r%03d", i), "ready", run)
+			w.step(t, 5*time.Second)
+			for _, j := range w.jobs {
+				if j.on != nil && j.on.Prepare {
+					key := contract.VariantKey(j.v.Variants[0])
+					f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
+					f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
+					j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+					j.on, j.done, failed = nil, 0, failed+1
+				}
+			}
+		}
+		for _, j := range w.jobs {
+			if j.ended {
+				ran++
+			}
+		}
+		if failed > 12+10 {
+			t.Errorf("%d setups failed in 10 minutes beside jobs of %v, want 12 and then one a minute", failed, run)
+		}
+		if ran < 110 {
+			t.Errorf("only %d of 120 jobs whose environment was ready ran", ran)
+		}
+	}
+}
+
+// Jobs so short that no plan sees them run show all the same that a machine can
+// set jobs up again.
+func TestShortJobsShowThatSetupsWork(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 16, 64, "darwin"))
+	until := w.now.Add(time.Minute)
+	for i := range 100 {
+		j := work(fmt.Sprintf("j%02d", i), 3*time.Second, 1, 1, "darwin")
+		j.v.Variants[0].FirstRunHost = gb
+		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i)}
+		if i < 12 {
+			j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {contract.VariantKey(j.v.Variants[0]): {
+				Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true, Failures: 1, Until: &until}}}
+		}
+		w.submit(j)
+	}
+	for range 24 {
+		w.step(t, 5*time.Second)
+	}
+	for id, j := range w.jobs {
+		if !j.ended {
+			t.Fatalf("%s has not run after 2 minutes; one tries after the first, and 16 at a time the rest take 35 s", id)
+		}
 	}
 }
 
