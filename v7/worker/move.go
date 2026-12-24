@@ -366,29 +366,21 @@ func (a *attempt) busy() float64 {
 }
 
 // observeCores follows the cores a uses, over a second at least. A pause for
-// input or output shows only once it lasts. It returns how many a would use now
-// if it never waited for one, going by the last few readings; nil before the
-// second.
-func (a *attempt) observeCores(at time.Time, r contract.AttemptReading) *float64 {
+// input or output shows only once it lasts.
+func (a *attempt) observeCores(at time.Time, cpu float64) {
 	took := at.Sub(a.cpuAt).Seconds()
 	switch {
 	case a.cpuAt.IsZero():
-		a.cpuAt, a.cpu, a.waited = at, r.CPUSeconds, r.Waited
-	case took >= 1:
-		used := max(0, r.CPUSeconds-a.cpu)
-		a.did, a.ran = a.did/2+used, a.ran/2+max(0, took-max(0, r.Waited-a.waited).Seconds())
-		now := used / took
+	case took < 1:
+		return
+	default:
+		now := max(0, cpu-a.cpu) / took
 		if a.coresAt.IsZero() {
 			a.cores = now
 		}
 		a.cores, a.coresAt = max(now, (a.cores+now)/2), at
-		a.cpuAt, a.cpu, a.waited = at, r.CPUSeconds, r.Waited
 	}
-	if a.ran <= 0 {
-		return nil
-	}
-	wants := a.did / a.ran
-	return &wants
+	a.cpuAt, a.cpu = at, cpu
 }
 
 // outrankedLocked lists the attempts that have to leave the fast cores to

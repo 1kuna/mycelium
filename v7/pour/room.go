@@ -245,14 +245,12 @@ func (p *pass) account(m *machine) {
 		switch {
 		case a.Paused:
 			h.cores = 0
-		case settled && rd.Cores > 0:
+		case settled && (rd.Cores > 0 || rd.Wants != nil):
 			h.cores = rd.Cores
 		case settled && rd.CPUSeconds > 0:
 			h.cores = rd.CPUSeconds / ran.Seconds()
 		case rd == nil && !a.Exited:
 			unread += a.Cores
-		case rd != nil && rd.Cores > 0: // still getting going: part of it is not in the reading yet
-			unread += max(0, a.Cores-rd.Cores)
 		}
 		if settled && !a.Paused {
 			// Cores a command was lent beyond its charge go to new work.
