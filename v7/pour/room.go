@@ -703,6 +703,32 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 	return min(n, max(m.idle-m.lent, left))
 }
 
+// borrows says whether r would get no more than what others there leave of some
+// of its cores, once the work g marks is gone.
+func (p *pass) borrows(r *route, g gone) bool {
+	c := room.ClaimOf(r.v, r.cores, r.j.tier, r.width > 0, p.now, r.j.v.ID)
+	c.Cores = min(c.Cores, r.m.cores)
+	var others []room.Claim
+	for _, h := range r.m.holds {
+		if g == nil || !g(h) {
+			others = append(others, h.claim())
+		}
+	}
+	return room.Own(r.m.cores, c, others) < c.Cores
+}
+
+func (h *hold) claim() room.Claim {
+	switch {
+	case h.a == nil && h.r != nil:
+		return room.ClaimOf(h.r.v, h.cores, h.tier, len(h.devs) > 0, h.start, h.id())
+	case h.a == nil:
+		return room.ClaimOf(nil, h.cores, h.tier, len(h.devs) > 0, h.start, h.id())
+	case h.j != nil && h.a.Variant >= 0 && h.a.Variant < len(h.j.v.Variants):
+		return room.ClaimOf(&h.j.v.Variants[h.a.Variant], h.a.Cores, h.tier, len(h.devs) > 0, h.start, h.id())
+	}
+	return room.ClaimOf(nil, h.a.Cores, h.tier, len(h.devs) > 0, h.start, h.id())
+}
+
 // asks is how many cores h uses, or would if it didn't have to wait for them.
 func (h *hold) asks() float64 {
 	switch {

@@ -117,11 +117,12 @@ type computeMemory struct {
 func readComputeMemory(ctx context.Context) computeMemory {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // a wedged driver must not hang the sampler
 	defer cancel()
+	work := cudaWork.read(ctx) // first: it takes longer than the memory reading, which has to be fresh
 	raw, err := exec.CommandContext(ctx, "nvidia-smi", "--query-compute-apps=pid,gpu_bus_id,used_memory", "--format=csv,noheader,nounits").Output()
 	if err != nil {
 		return computeMemory{err: fmt.Errorf("nvidia-smi: %w", err)}
 	}
-	out := computeMemory{byPID: map[int]map[string]gpuReading{}}
+	out := computeMemory{byPID: map[int]map[string]gpuReading{}, work: work}
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		f := strings.Split(line, ",")
 		if len(f) != 3 {
@@ -143,7 +144,6 @@ func readComputeMemory(ctx context.Context) computeMemory {
 		}
 		out.byPID[pid][pci] = r
 	}
-	out.work = cudaWork.read(ctx)
 	return out
 }
 

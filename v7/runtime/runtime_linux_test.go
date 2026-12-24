@@ -620,7 +620,7 @@ func TestSharesStayOnTheirCgroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &process{g: &cgroupGroup{path: leaf}, plan: &plan{Cores: 2}}
-	if err := p.SetShare(contract.Share("production", "urgent")); err != nil {
+	if err := p.SetShare(contract.Share("production", "urgent"), 2); err != nil {
 		t.Fatal(err)
 	}
 	if err := setShare(install, contract.Share("experiment", "normal"), 0); err != nil {
@@ -707,6 +707,18 @@ func TestCgroupCapKillsOnlyItsAttempt(t *testing.T) {
 		}
 		if first, _, _ := strings.Cut(string(weight), "\n"); err != nil || first != want {
 			t.Fatalf("io.weight %q, %v; want %q", weight, err, want)
+		}
+	}
+	// With no cores of its own it only gets what nobody else wants.
+	group := (&cgroupGroup{path: strings.TrimPrefix(sibling.Custody().Group, "cgroup:")}).attemptPath()
+	for own, want := range map[float64][2]string{0: {"1", "0"}, 1: {"0", strconv.Itoa(cpuWeight(1, 1))}} {
+		if err := sibling.(*process).SetShare(1, own); err != nil {
+			t.Fatal(err)
+		}
+		for i, file := range []string{"cpu.idle", "cpu.weight"} {
+			if got, err := os.ReadFile(filepath.Join(group, file)); err != nil || strings.TrimSpace(string(got)) != want[i] {
+				t.Fatalf("with %g cores of its own %s is %q, %v; want %s", own, file, got, err, want[i])
+			}
 		}
 	}
 	hog := spec(t, `perl -e '$x = "a" x (256*1024*1024); sleep 30'`)

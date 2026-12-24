@@ -2306,6 +2306,32 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	}
 }
 
+// A quiet job's cores are free to use, but it can want them back, so a job goes
+// where it has cores of its own if it may choose. Otherwise it borrows them.
+func TestAJobPrefersCoresOfItsOwn(t *testing.T) {
+	t.Parallel()
+	for _, other := range []bool{true, false} {
+		w := newWorld(box("quiet", 16, 64, "linux"), box("used", 16, 64, "linux"))
+		for i, m := range []string{"quiet", "used"} {
+			stated := []float64{16, 8}[i]
+			j := work(m, time.Hour, stated, 4, "linux")
+			j.cores = []float64{1, 8}[i]
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: m, Attempt: 1}, Machine: m, Class: "test", Cores: stated,
+				Expected: map[string]uint64{"ram": 4 * gb}, StartedAt: t0.Add(-time.Minute), LastSave: t0.Add(-time.Minute)}
+			j.n = 1
+			w.submit(j)
+		}
+		next, want := work("next", time.Minute, 4, 1, "linux"), "used"
+		if !other {
+			next.v.PinHost, want = "quiet", "quiet"
+		}
+		w.submit(next)
+		if pl := New().Plan(w.snapshot()); len(pl.Starts) != 1 || pl.Starts[0].Machine != want || len(pl.Stops) != 0 {
+			t.Errorf("another machine %t: starts %+v, stops %+v, want it on %s", other, pl.Starts, pl.Stops, want)
+		}
+	}
+}
+
 // A job whose machine went silent goes on beside work that uses every core,
 // ahead of what waits there, but not where work that outranks it uses them all.
 func TestACutOffJobSharesTheCores(t *testing.T) {
@@ -2633,8 +2659,12 @@ func TestUnknownWorkWaitsOnlyForNews(t *testing.T) {
 			if serves {
 				want = c.beside
 			}
-			if pl := New().Plan(w.snapshot()); len(pl.Starts) != want {
+			pl := New().Plan(w.snapshot())
+			if len(pl.Starts) != want {
 				t.Errorf("%s, beside production %t: %d start, want %d", name, serves, len(pl.Starts), want)
+			}
+			if why := pl.Reasons["new"].Detail; len(pl.Starts) == 0 && !strings.Contains(why, "nobody knows how much memory") {
+				t.Errorf("%s, beside production %t: it says %q", name, serves, why)
 			}
 		}
 	}

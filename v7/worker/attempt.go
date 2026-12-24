@@ -36,6 +36,8 @@ type attempt struct {
 	ref           contract.AttemptRef
 	launch        contract.Launch
 	priority      string // the job's, as its tree is served now
+	share         share
+	shareFailed   bool
 	dirs          contract.AttemptDirs
 	xpu           bool // cooperative: never killed for a planned stop, never frozen
 
@@ -1031,6 +1033,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	w.mu.Lock()
 	a.proc, a.phase = proc, contract.PhaseRunning
+	a.share = share{contract.Share(l.Class, l.Priority), l.Cores} // it started with this
 	w.beginDeviceUse(a, true)
 	w.backgroundRule()
 	defer untrack()

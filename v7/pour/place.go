@@ -340,6 +340,7 @@ type choice struct {
 	finish time.Duration
 	back   bool // may be put back when the job gathering room there is ready
 	brief  bool // done before the room gathered there is ready
+	lends  bool // the cores it wants are others' there, who don't use them now
 }
 
 // best picks among the routes that can start now: the soonest result, and
@@ -420,6 +421,7 @@ func prefer(a, b *choice) int {
 		cmp.Compare(x.est.MissingBytes, y.est.MissingBytes),
 		falseFirst(x.j.v.Spare && len(x.m.queued) > 0, y.j.v.Spare && len(y.m.queued) > 0),
 		falseFirst(x.width == 0 && len(x.m.cards) > 0, y.width == 0 && len(y.m.cards) > 0), // leave GPU machines to GPU work
+		falseFirst(a.lends, b.lends),
 		cmp.Compare(a.crowd(), b.crowd()),
 		cmp.Compare(busy(a), busy(b)),
 		cmp.Compare(a.finish, b.finish),
@@ -461,7 +463,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if !ok {
 		return choice{}, false
 	}
-	c := choice{r: r, devs: devs, finish: r.finish(devs, g)}
+	c := choice{r: r, devs: devs, finish: r.finish(devs, g), lends: p.borrows(r, g)}
 	if len(m.claims) == 0 {
 		return c, true
 	}

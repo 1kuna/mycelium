@@ -243,89 +243,72 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
 
 ### 2.4 Placement: never stuck, one estimate, one objective
 
-The scheduler is the design's
-[never-stuck section](../design-proposal.md#measured-work-and-completion-aware-placement),
-built whole. What package `plan` must do:
+Package `pour` decides what runs where. (`plan`, the planner before it, is
+only [the way back](../operations.md#compare-or-switch-the-planner). Its rules are in
+[v7 scheduling model](scheduling-model.md).) Nothing is refused, it is priced:
+getting ready, running and the chance of failing, for every way a job could run
+on every machine.
 
-1. **Rank is a hard order.** Heads are taken by class band, job priority and
-   fair share (least recent project use, 24-hour half-life). Within a project
-   later stages of started pipelines come first, followed by deadline, age
-   and stable ID. A lower-ranked job never starts ahead of a higher-ranked one
-   unless there is spare concurrent room and no higher-ranked job is waiting
-   for it (MY-70).
-2. **Hard facts veto; everything else is cost.** Vetoes: no variant for the
-   machine's OS/arch/backend; a device or host too small for the job's
-   expected peak (memory v2 R1); an isolation, network or tool requirement
-   the host can't meet; a pin, allow-list or exclusion; machine or device
-   off; a silent machine; the disk floor; a ruled slice (MY-45, MY-48,
-   MY-62); lending off on a personal machine; a checkpoint whose target can't
-   resume there. That is the whole list.
-3. **One estimate per (work, variant, machine)** from package `learn`:
-   duration (decayed mean and spread), success (accepted ÷ attributed ends),
-   setup (measured build, check and staging), memory expected peaks (exact
-   recipe -> sibling command+environment -> declared -> RAM family median ->
-   single-pool reach; see [v7 scheduling model](scheduling-model.md)),
-   measured cores, measured save time. Fallbacks for a missing key: same work
-   and variant on the same platform, then (RAM memory only) the family median,
-   then unknown. A job's own attempts outrank its kind's. No benchmark, probe or
-   forecast feeds it (MY-49).
-4. **One objective.** Within rank order, each head takes the route with the
-   least `T = wait + setup + duration ÷ success` (`contract.Estimate.T`).
-   Routes whose `T` differ by less than their combined spread tie, and the tie
-   order breaks the tie: starts now, fewer jobs whose only opening is there,
-   least scarce machine (MY-18), CPU work off card machines, fewer cards (one
-   card before sharded), warm cache, existing environment, smaller machine,
-   an idle card before sharing one, pack occupied machines tightly before
-   empty ones, then ID. With no
-   history every spread is unbounded, so the objective starts as the tie order
-   and departs only on clear evidence.
-5. **A slower machine takes the job** unless faster routes are expected to
-   finish it, and the comparable backlog behind it, first; then the job waits
-   as `faster_elsewhere` with `By` = that start.
-6. **Fences and backfill.** A head that fits a pool's reach but not its free
-   room fences that room until its earliest start `t*` (memory v2 R3).
-   Lower-ranked work may start past a fence when it leaves the head's room free,
-   when its wall limit plus known setup and save time fits before `t*`,
-   or when it is movable (`resumable` or `preemptible`) and another attempt
-   still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
-   blocks further movable backfill while releasing, preventing starvation
-   ([scheduling-model.md](scheduling-model.md)).
-7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78, MY-84). A higher
-   class band or job priority can reclaim the room it needs on one host
-   when the releases would make it fit (memory v2 R2). Prefer idle capacity
-   and keep disjoint work running. A move retains the old reservation until
-   exact release. Running production keeps its room. Interactive attempts get
-   their full stop grace when preempted. Equal priority permits a portable
-   job to move off a scarce route when it can fit elsewhere and the added
-   wait exceeds its move cost. The move costs save time plus setup at the
-   destination. Fair share orders admissions only.
-8. **Every waiting job has one reason** (`contract.Reason`) with owner,
-   clearing condition, and `By` when Mycelium owns it. "Can't run anywhere"
-   only when every machine rules the job out; otherwise the reason is the one
-   on the machine where it is nearest to starting.
-9. **Idle while waiting is a defect.** Every pass lists slots with room beside
-   a ready job that could use them (`contract.IdleSlot`), legitimate only
-   under another owner's reason or a Mycelium reason inside its `By`. Status
-   shows the split live as MY-52's first number; a defect that survives a pass
-   after the machine's next fresh check-in raises a health alert.
-10. **Preparation is part of the attempt.** A route that needs an environment
-    build, qualification check or input staging starts as an attempt whose
-    first phases are `staging` and `preparing`; setup holds its assigned cards
-    unless its recipe asks for the host (#2832). A build that fails on one
-    machine lowers that route's success; when every compatible builder fails
-    deterministically, the job fails with one finding and one action.
-11. **Memory** follows the [v7 memory model](memory-model.md) and
-    [v7 scheduling model](scheduling-model.md), applying memory v2 (MY-60) with
-    one ruled RAM reserve, sibling memory learning, and
-    memory-based card placement
-    ([December 9 ruling](../DECISIONS.md#gpu-placement-2026-12-09)). Each
-    attempt has an expected peak E in each pool it uses. The planner applies
-    R1–R3 and the queue's RAM move. The worker applies the immediate short-RAM
-    stop. Learning applies R5. CPU is charged measured cores (MY-61).
-    The threads a command is told are fixed at grant, apart from that charge:
-    its declared `cpu_cores`, or its charge plus a share of the machine's
-    spare cores. Production and compared runs are told their charge. Cores
-    lent this way count as free to new work and are not learned as a need.
+1. **Rank is a hard order.** Class band, then job priority. Among equals: later
+   steps of started pipelines, fair share (least recent project use, 24-hour
+   half-life), deadline, age and stable ID. Lower-ranked work starts ahead of a
+   waiting job only where that job loses nothing by it (MY-70).
+2. **Only facts rule a machine out.** No variant for its OS, processor or
+   backend. A computer or card too small for what the job needs. Isolation, a
+   tool or network it can't give. A pin, an allow-list or an exclusion. The
+   machine or card is off, silent or not lending. That is the whole list.
+   Everything else is a cost or a wait.
+3. **One estimate per (work, variant, machine)** from package `learn`: duration,
+   success, getting ready, memory, cores used and save time. What a job took
+   itself outranks what its kind took, and measured outranks stated. Work that
+   nobody has sized starts at a guess, one at a time until it shows what it
+   takes. No benchmark, probe or forecast feeds it (MY-49).
+4. **One objective: the soonest result.** A job goes where it would finish first.
+   Where no evidence tells two machines apart, it takes the one that leaves the
+   most for work with fewer options, that already has its files and environment,
+   and where the cores it uses are nobody else's.
+5. **It never waits where it could start,** unless another machine would finish
+   it clearly sooner, even behind the work already waiting there. A computer that
+   someone works on is the last choice.
+6. **A job without room gets some in one of two ways.** Room is *cleared* when
+   the job gains more than the work that has to leave loses, so every stop pays
+   for itself and none can go back and forth. Low work that keeps its progress
+   and work that only borrows room leave at once. Running production stays.
+   Otherwise room is *gathered*: the job takes the soonest opening, on one
+   machine, and smaller work can't keep slipping in ahead of it. Work that will
+   be out in time, or that can give the room back, still uses it meanwhile. That
+   is why a large job is never stuck behind small ones, and nothing sits idle
+   for it.
+7. **Running work moves only when that pays:** it would finish clearly sooner
+   elsewhere, counting the stop, getting ready again and what it loses.
+8. **Every waiting job has one reason** (`contract.Reason`): what it is short of
+   on the machine where it is nearest to starting, who holds that, and when it
+   should clear. "Can't run anywhere" only when every machine is ruled out.
+9. **Idle while waiting is a defect.** Every pass lists slots with room beside a
+   ready job that could use them (`contract.IdleSlot`), each with its reason.
+   Status shows the split live as MY-52's first number.
+10. **Preparation is part of the attempt.** Its first phases are `staging` and
+    `preparing`. A build that fails on one machine makes that route costlier.
+    When every builder that could make it fails the same way, the job fails with
+    one finding and one action.
+11. **One answer to "is there room?"** Package `room` counts it, for the planner,
+    the check that delivers a grant, the worker's check before a launch and its
+    builds. A job counts for its grant or for what it has used, whichever is
+    more, and one whose size was a guess for what it uses plus the growth its
+    rate predicts. Every check-in tells the worker what its jobs count for. The
+    worker still stops a job for memory by its grant alone. What a job may use
+    is in the [v7 memory model](memory-model.md).
+12. **Cores are used by whoever can use them, and come back at once.** A job
+    counts for the cores it uses (MY-61), so quiet work makes room for more. The
+    jobs on a machine may then ask for more cores than it has. By rank, and
+    within a rank GPU work first, then jobs that state their cores, then by age,
+    each gets cores of its own while there are any. A job that states its cores
+    owns that many, whatever it was measured to use. The rest only borrow: on
+    Linux the kernel runs them when no other job wants the processor
+    (`cpu.idle`), and on a Mac they go to the slower cores while the others are
+    busy. The threads a command is told are fixed at its grant: its declared
+    `cpu_cores`, or what it is charged plus a share of the spare cores.
+    Production and compared runs are told their charge.
 
 The planner is a pure function over a `contract.Snapshot`. One pass fills
 every free slot it can; a check-in hands a machine all of its planned starts.

@@ -827,6 +827,13 @@ share of urgent production, since someone waits for its room.
 A share divides the disk or processors only while others want them, so
 yielding work can still use all of an idle machine.
 
+Jobs may ask for more cores than the host has, because a quiet job's cores go to
+others. The worker then gives each job cores of its own while there are any: by
+rank, and within a rank first to GPU jobs, then to jobs that state `cpu_cores`,
+then by age. A job that states its cores owns that many. One that gets none has
+`cpu.idle` set to 1 and runs only while no other job wants the processor. That
+changes as jobs come and go.
+
 macOS has no such shares. There, while jobs that outrank others keep whole
 cores busy, the others that the fast cores can't hold beside them run in the
 background, and return to normal once the cores are free. Jobs that use the

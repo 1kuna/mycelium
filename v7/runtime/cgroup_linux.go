@@ -361,7 +361,32 @@ func (g *cgroupGroup) limit(limit uint64) error {
 // setShare gives a group, a sibling of the others here, its share of the
 // processors and the disk.
 func setShare(group string, share int, cores float64) error {
-	return errors.Join((&cgroupGroup{path: group}).write("cpu.weight", strconv.Itoa(cpuWeight(share, cores))), setDiskWeight(group, max(1, share)))
+	err := setIdle(group, "0") // it can't have a weight otherwise
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return errors.Join(err, (&cgroupGroup{path: group}).write("cpu.weight", strconv.Itoa(cpuWeight(share, cores))), setDiskWeight(group, max(1, share)))
+}
+
+// setBorrowing lets a group have only processors that no other work wants. A
+// low weight doesn't do that: eight busy jobs of the least weight still took a
+// sixth of what a job that had two of four cores to itself got.
+func setBorrowing(group string, share int) error {
+	err := setIdle(group, "1")
+	if errors.Is(err, fs.ErrNotExist) {
+		err = (&cgroupGroup{path: group}).write("cpu.weight", "1")
+	}
+	return errors.Join(err, setDiskWeight(group, max(1, share)))
+}
+
+// setIdle fails with fs.ErrNotExist on a kernel before 5.15.
+func setIdle(group, on string) error {
+	f, err := os.OpenFile(filepath.Join(group, "cpu.idle"), os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return fmt.Errorf("runtime: %w", err)
+	}
+	_, err = f.WriteString(on)
+	return errors.Join(err, f.Close())
 }
 
 // The file is absent where the I/O controller is unavailable.
@@ -424,12 +449,18 @@ func (r *Runner) configureBuildIO(cmd *exec.Cmd, share int) (*os.File, error) {
 	return fd, nil
 }
 
-// SetShare also covers adopted trees that an older worker started.
-func (p *process) SetShare(share int) error {
-	if g, ok := p.g.(*cgroupGroup); ok {
-		return setShare(g.attemptPath(), share, p.plan.Cores)
+// SetShare gives the tree its share, for the cores that are its own. With none
+// it only borrows what others leave. It also covers adopted trees that an older
+// worker started.
+func (p *process) SetShare(share int, own float64) error {
+	g, ok := p.g.(*cgroupGroup)
+	switch {
+	case !ok:
+		return nil
+	case own > 0:
+		return setShare(g.attemptPath(), share, own)
 	}
-	return nil
+	return setBorrowing(g.attemptPath(), share)
 }
 
 // hurry gives a job that was asked to leave the highest share: whatever its

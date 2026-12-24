@@ -120,6 +120,8 @@ func (p *pass) lacks(r *route) string {
 		return "plain macOS job accounts are in use"
 	case !m.gains(r, nil):
 		return fmt.Sprintf("the processors are busy: it uses %.1f cores, %.1f are idle", r.cores, max(0, m.idle))
+	case p.keptFor(r) != "":
+		return "the room is kept for " + p.keptFor(r) + ", which needs more of it"
 	case r.whole:
 		return "needs exclusive use of the " + r.v.Target.Platform + " device"
 	case r.width > 1:
@@ -131,6 +133,14 @@ func (p *pass) lacks(r *route) string {
 			gib(r.ram), gib(max(0, m.atOnce(nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))
 	case !m.bears(r, nil):
 		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
+	case !m.widens(r, nil):
+		return "nobody knows how much memory it needs, so it waits until the last job like that here has shown how much it takes"
+	case r.host:
+		return "needs the machine to itself"
+	case r.squeezed && slices.ContainsFunc(m.holds, (*hold).serves):
+		return "it would get less memory than it asks for, and that is only tried where nobody waits for other work"
+	case slices.ContainsFunc(m.holds, func(h *hold) bool { return h.host }):
+		return "a running attempt has the machine to itself"
 	case r.width > 0 && r.cards[0].pool == nil:
 		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
 	case r.width > 0 && !r.rest:
@@ -138,7 +148,19 @@ func (p *pass) lacks(r *route) string {
 	case r.width > 0:
 		return "needs a " + r.v.Target.Platform + " card to itself until its size is known"
 	}
-	return "needs the machine to itself"
+	return "a job there may not have this much work beside it"
+}
+
+// keptFor is the job that room r would fit in is kept for, or "".
+func (p *pass) keptFor(r *route) string {
+	i := slices.IndexFunc(r.m.claims, func(c *claim) bool { return c.j != r.j })
+	if i < 0 {
+		return ""
+	}
+	if _, ok := r.m.fit(r, nil); !ok {
+		return ""
+	}
+	return r.m.claims[i].j.v.ID
 }
 
 // frees names the cards c waits for and what has to end there, and a model
