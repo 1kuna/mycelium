@@ -19,3 +19,4 @@ for form in (torch.float32, torch.float16, torch.bfloat16):
         try: y = f(*x)
         except RuntimeError: continue                              # not in this number format
         (y.float() * torch.linspace(-1, 1, y.numel(), device=y.device).view_as(y)).sum().backward()
+torch.nn.LSTM(20, 30, 2).cuda()(r(12, 4, 20).cuda())[0].square().mean().backward()    # NVIDIA has it as one operation, and the CPU does not

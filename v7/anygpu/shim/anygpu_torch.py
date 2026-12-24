@@ -305,6 +305,8 @@ def install(torch):
         noise = torch.Generator(REAL); noise.manual_seed(int(os.environ.get("ANYGPU_NOISE_SEED", 0)))
     def own_noise(x, draw): return draw(x.shape, dtype=torch.float32, device=x.device, generator=noise)
 
+    def skipped(name): R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
+
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
             with torch._C.DisableTorchFunction():          # in here devices are the real ones
@@ -330,7 +332,7 @@ def install(torch):
             if key is None: return self.jit(name, self.go(f, args, kw), s)
             size = sum(x.numel() * x.element_size() for x in flat if is_t(x))
             if size > MAX or any(n in name for n in NOT_UNIQUE):
-                R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
+                skipped(name)
                 return self.go(f, args, kw)
             memo = {}
             def once(x):                      # keep "same tensor twice" the same on the CPU
@@ -348,12 +350,14 @@ def install(torch):
             tries = range(0 if not ref or brief else 1 if ref[0].numel() > 64 else 4)
             moved = [m for m in (exact(fit, cargs, ckw, step, seed=k) for k in tries) if m]
             again = [m for m in (exact(fit, cargs, ckw, 2**-24, None, k) for k in tries) if m]
+            got = outputs(out, args)
             try:
-                want = fit(*cargs, **ckw)
+                want = outputs(fit(*cargs, **ckw), cargs)
             except Exception as e:
-                R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
-                note(f"no CPU version to check {name} ({type(e).__name__})"); return out
-            got, want = outputs(out, args), outputs(want, cargs)
+                if not ref:
+                    skipped(name)
+                    note(f"no CPU version to check {name} ({type(e).__name__})"); return out
+                want = [r.to(g.dtype) for g, r in zip(got, ref)]    # only in a longer format, as for layer norm's 16-bit gradient
             if att: got = got[:len(want)]                           # the rest is working room, or the gradient of a mask
             if name == "aten::_linalg_solve_ex": got = got[:1]      # the rest is how it got there, which differs
             insize = max([torch.nan_to_num(x.detach(), 0, 0, 0).abs().max().item() for x in tree_flatten((cargs, ckw))[0] if is_t(x) and x.is_floating_point() and x.numel()] or [0])
@@ -410,6 +414,8 @@ def install(torch):
             if "generator" not in kw2: old = torch.get_rng_state(); torch.set_rng_state(cpu_gen.get_state())
             try:
                 out = f(*tree_map(cpu, args), **tree_map(cpu, kw2))
+            except NotImplementedError:                     # one maker's own, such as NVIDIA's LSTM: random only because it can take dropout
+                skipped(f._schema.name); return self.go(f, args, kw)
             finally:
                 if old is not None: cpu_gen.set_state(torch.get_rng_state()); torch.set_rng_state(old)
             if write:
