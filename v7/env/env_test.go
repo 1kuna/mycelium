@@ -72,15 +72,15 @@ func (r *execRunner) started() []contract.ProcessSpec {
 	return slices.Clone(r.specs)
 }
 
-func (p *execProcess) Ref() contract.AttemptRef   { return p.ref }
-func (p *execProcess) Custody() contract.Custody  { return contract.Custody{} }
-func (p *execProcess) Done() <-chan contract.Exit { return p.done }
-func (p *execProcess) Terminate() error           { return p.cmd.Process.Signal(os.Interrupt) }
-func (p *execProcess) Kill() error                { return p.cmd.Process.Kill() }
-func (p *execProcess) Freeze() error              { return nil }
-func (p *execProcess) Thaw(bool) error            { return nil }
-func (p *execProcess) Background(bool) error      { return nil }
-func (p *execProcess) Started() (time.Time, bool) { return time.Time{}, false }
+func (p *execProcess) Ref() contract.AttemptRef       { return p.ref }
+func (p *execProcess) Custody() contract.Custody      { return contract.Custody{} }
+func (p *execProcess) Done() <-chan contract.Exit     { return p.done }
+func (p *execProcess) Terminate() error               { return p.cmd.Process.Signal(os.Interrupt) }
+func (p *execProcess) Kill() error                    { return p.cmd.Process.Kill() }
+func (p *execProcess) Freeze() error                  { return nil }
+func (p *execProcess) Thaw(bool) error                { return nil }
+func (p *execProcess) Background(bool, float64) error { return nil }
+func (p *execProcess) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }

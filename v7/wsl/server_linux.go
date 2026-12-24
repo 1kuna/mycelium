@@ -388,7 +388,7 @@ func (b *Server) Control(c Control, _ *bool) error {
 	case "thaw":
 		return p.Thaw(c.Background)
 	case "background":
-		return p.Background(c.Background)
+		return p.Background(c.Background, 0)
 	}
 	return errors.New("unknown guest process control")
 }
