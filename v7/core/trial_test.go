@@ -441,14 +441,11 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 		f.cfg.Planner = trialPlanner{plan.New()}
 		f.restart(t)
 		f.home.report(t)
-		seen, needs := map[string]bool{}, map[string]bool{}
+		seen := map[string]bool{}
 		for i, out := range append([]string{`{"p": [0.51012, 0.7323]}`}, tc.noise...) {
 			s := spec("python", "a.py", "--seed", "0")
-			s.Outputs, s.Files = map[string]string{"out.json": "results"}, f.blobs.keep("the job's input")
+			s.Outputs = map[string]string{"out.json": "results"}
 			f.queue(t, s)
-			for _, made := range []string{"the job's input", out, `{"p": [0.51000, 0.7323]}`} {
-				needs[f.blobs.keep(made)["out.json"].SHA256] = true
-			}
 			for range 8 {
 				if f.live[mac] == nil {
 					f.round(t)
@@ -474,25 +471,6 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 			f.restart(t)
 			f.home.report(t)
 			mac.report(t)
-			// The kind comes back only every four days. What the check needs
-			// stays, and goes when it ends.
-			f.clock.Advance(4 * 24 * time.Hour)
-			must(t, f.q.PruneRecords(t.Context()))
-			gone, err := f.q.CondemnFiles(t.Context(), f.clock.Now())
-			must(t, err)
-			let := 0
-			for _, x := range gone {
-				if needs[x.SHA256] {
-					let++
-				}
-			}
-			if want := map[bool]int{true: len(needs)}[i == len(tc.noise)]; let != want {
-				t.Errorf("%s: after run %d %d of %d files let go, want %d", name, i, let, len(needs), want)
-			}
-			_, err = f.q.CondemnFiles(t.Context(), time.Time{})
-			must(t, err)
-			f.home.report(t)
-			mac.report(t)
 		}
 		shown, refused := false, ""
 		for _, o := range f.q.obs {
@@ -506,37 +484,105 @@ func TestFormTrialAsksForMoreNoise(t *testing.T) {
 	}
 }
 
-// A check whose kind of work never comes back ends, and lets its files go.
-func TestFormTrialEndsWhenItsWorkIsGone(t *testing.T) {
+// A check whose files expired before its next noise run ends without a word,
+// and the next job of the kind starts it over.
+func TestFormTrialStartsOverOnceItsFilesExpire(t *testing.T) {
 	t.Parallel()
 	f := newFormRig(t, 1)
-	zero := 0
-	f.job(t)
-	f.job(t)
-	for i := 0; i < 8 && f.live[f.macs[0]] == nil; i++ {
-		f.round(t)
-	}
-	f.end(t, f.macs[0], contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51012, 0.7323]}`)})
-	for range 4 {
-		if f.live[f.home] != nil {
-			f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
+	mac, zero := f.macs[0], 0
+	f.cfg.Planner = trialPlanner{plan.New()}
+	f.restart(t)
+	f.home.report(t)
+	for i, kind := range []string{contract.TrialCheck, contract.TrialNoise, contract.TrialCheck} {
+		f.job(t)
+		for range 8 {
+			if f.live[mac] == nil {
+				f.round(t)
+			}
 		}
+		if d := f.live[mac]; d == nil || d.Launch.Trial != kind {
+			t.Fatalf("run %d = %+v, trials %+v", i, d, f.q.trials)
+		}
+		if i == 1 { // the check's files go while its noise run is under way
+			f.clock.Advance(DefaultFileRetention + time.Hour)
+			mac.report(t, running(f.live[mac].Ref))
+			f.home.report(t, running(f.live[f.home].Ref))
+		}
+		f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51012, 0.7323]}`)})
+		f.end(t, f.home, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.51000, 0.7323]}`)})
 		must(t, f.q.judgeTrials(t.Context()))
-		if len(f.q.trials) == 1 && f.q.trials[0].NeedsNoise {
-			break
+		for _, o := range f.q.obs {
+			if o.Form != nil {
+				t.Fatalf("after run %d a verdict: %+v", i, *o.Form)
+			}
 		}
-		f.round(t)
 	}
-	for _, tc := range []struct {
-		after   time.Duration
-		pending int
-	}{{RecordRetention - time.Hour, 1}, {2 * time.Hour, 0}} {
-		f.clock.Advance(tc.after)
-		must(t, f.q.PruneRecords(t.Context()))
-		gone, err := f.q.CondemnFiles(t.Context(), f.clock.Now())
-		must(t, err)
-		if len(f.q.trials) != tc.pending || (len(gone) == 0) != (tc.pending == 1) {
-			t.Fatalf("after %v: pending %+v, %d files let go", tc.after, f.q.trials, len(gone))
+}
+
+// A check runs a job once more on another machine. Production's data, and data
+// a project keeps off workers, are never copied there for that, nor run
+// rebuilt.
+func TestPrivateWorkIsNeverChecked(t *testing.T) {
+	t.Parallel()
+	after := func(id, out string) *contract.PieceDependency {
+		return &contract.PieceDependency{Job: id, Outputs: map[string]string{"in.json": out}}
+	}
+	for name, private := range map[string]func(f *formRig, s *contract.Spec) bool{
+		"ordinary": func(*formRig, *contract.Spec) bool { return false },
+		"ephemeral": func(_ *formRig, s *contract.Spec) bool {
+			s.WorkerData = contract.WorkerDataEphemeral
+			return true
+		},
+		"uses production's result": func(f *formRig, s *contract.Spec) bool {
+			s.After = after("made", "out.json")
+			return true
+		},
+		"uses it through another job": func(f *formRig, s *contract.Spec) bool {
+			s.After = after("between", "out.json")
+			return true
+		},
+		"pieces that use it": func(f *formRig, s *contract.Spec) bool {
+			s.After, s.FanOut = after("made", "out.json"), &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}, {Key: "b"}}}
+			return true
+		},
+		"uses an ordinary result": func(f *formRig, s *contract.Spec) bool {
+			s.After = after("plain", "out.json")
+			return false
+		},
+	} {
+		for _, shown := range []bool{false, true} {
+			f := newFormRig(t, 1)
+			_, err := f.q.db.Write(func(tx *store.Tx) error {
+				at := f.clock.Now()
+				for _, j := range []*store.Job{{ID: "made", Spec: contract.Spec{Class: "production"}}, {ID: "between", Spec: contract.Spec{After: after("made", "out.json")}}, {ID: "plain"}} {
+					j.Spec.Project, j.Spec.Outputs = spec("x").Project, map[string]string{"out.json": "results"}
+					j.State, j.FinishedAt, j.Outputs = contract.StateSucceeded, &at, f.blobs.keep(`{"p": [0.5]}`)
+					if err := tx.PutJob(j); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			must(t, err)
+			if shown {
+				f.know(t, metalForm, contract.FormResult{Shown: true})
+			}
+			want := false
+			for range 3 {
+				f.seed++
+				s := spec("python", "a.py", "--seed", strconv.Itoa(f.seed))
+				s.Outputs = map[string]string{"out.json": "results"}
+				want = !private(f, &s)
+				f.queue(t, s)
+			}
+			started := false
+			for range 6 {
+				f.round(t)
+				started = started || f.live[f.macs[0]] != nil
+			}
+			if started != want {
+				t.Errorf("%s, form shown %t: ran on the other GPU %t, want %t", name, shown, started, want)
+			}
 		}
 	}
 }

@@ -24,7 +24,9 @@ derived variant is never first choice by default: it has to be shown.
 1. Once a kind of work comes round again, the planner prepares the new form's
    environment on a machine nothing waiting can use, behind every other
    setup. A failure there never counts against a job.
-2. It then repeats a job's work there as a separate internal trial. Only a job
+2. It then repeats a job's work there as a separate internal trial, never the
+   work of production, of a job that uses production's results, directly or
+   through others, or of one with `worker_data: ephemeral`. Only a job
    run as written can be the known-good side. The first run of each GPU
    operation is also redone on the CPU and compared.
 3. The queue compares the trial's output files with the job's. Text and whole
@@ -32,9 +34,8 @@ derived variant is never first choice by default: it has to be shown.
    rounding-sized noise, and must stay within three times the movement it causes.
    One noise run can move a single number by almost nothing, so there are at
    least three, each with noise of its own and judged together, and up to five
-   if three don't settle it. Each starts beside a later job of the kind. The
-   check holds the files it needs until it ends, or until no job of the kind
-   has come back for seven days.
+   if three don't settle it. Each starts beside a later job of the kind, and
+   the check starts over once its files have expired (72 hours).
    In CSV and TSV tables that includes whole numbers the noise also moves, such
    as an area. Black-and-white masks are judged by the share of pixels that
    flips, with the noise measured over a numbered set of them. Small numbers

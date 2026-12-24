@@ -205,11 +205,8 @@ func (q *Queue) foldObservations(db pruningStore, cutoff time.Time) error {
 func (q *Queue) expireJobs(db pruningStore, status *contract.RecordRetentionHealth) error {
 	cutoff := status.Cutoff
 	status.State = "retiring"
-	if err := q.dropStaleTrials(cutoff); err != nil {
-		return err
-	}
 	q.mu.Lock()
-	named := trialJobs(q.trials)
+	named := map[string]bool{}
 	for _, j := range q.jobs {
 		namedByLive(j, named)
 	}
@@ -272,11 +269,7 @@ func expireSQLiteFamily(db pruningStore, id string, cutoff time.Time) (removed i
 			}
 			family = append(family, child)
 		}
-		var trials []store.Trial
-		if _, err := tx.Get(store.Settings, trialsSetting, &trials); err != nil {
-			return err
-		}
-		named := trialJobs(trials)
+		named := map[string]bool{}
 		if err := tx.Jobs("live=1", nil, func(j *store.Job) error {
 			namedByLive(j, named)
 			return nil
