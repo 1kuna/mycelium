@@ -40,6 +40,9 @@ func TestCommandProducers(t *testing.T) {
 		// Join-code claims consume their invite through the queue's
 		// SetSetting, which orders the write like any other setting.
 		contract.RouteClaim,
+		// Asking for a check submits an ordinary job, and withdrawing records a
+		// verdict; asked again, it answers with the check under way.
+		contract.RouteCheck,
 		contract.RouteBlob, contract.RouteResumeFile, contract.RoutePreflight, contract.RouteUploads, wheelRoute,
 		// Read-only routes and submux mounts.
 		contract.RouteLaunch, contract.RoutePrefetch, contract.RouteDetails, contract.RouteDemand, contract.RouteConfirmDemand,
