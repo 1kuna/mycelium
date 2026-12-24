@@ -200,6 +200,8 @@ type ExecutionLane struct {
 	PlainCommands   bool              `json:"plain_commands,omitempty"`
 	// From is the machine whose tools and environments follow the job here.
 	From string `json:"from,omitempty"`
+	// GuestRAM is what the system each job gets of its own takes beside the job.
+	GuestRAM uint64 `json:"guest_ram,omitempty"`
 }
 
 func (i Inventory) ExecutionLanes() []ExecutionLane {

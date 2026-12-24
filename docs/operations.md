@@ -669,20 +669,25 @@ any others.
   stay there.
 - A job goes to a real machine instead, without counting a failure, when a
   guest can't give it what it needs: it looks for something only the donor has
-  (such as a folder under `/mnt`, or `docker`), or has files whose names differ
-  only in case, which a Mac's disk would merge. `myce status` says why. A job
+  (such as a folder under `/mnt`, or `docker`), or has files whose names the
+  Mac's disk would merge or can't keep. That disk folds case, accents, `ß` and
+  more, so Mycelium makes each name there and looks, for inputs, outputs and
+  saves. `myce status` says why. A job
   that reaches a service through its socket alone, without its program, isn't
   recognised.
 - Guests give way to every other program on the Mac and use what is left.
 - A job that still needs a file waits while its donor restarts. When the donor
-  stays away longer than the job has run (at least a minute), the attempt ends
-  with `donor_lost` and runs again.
+  stays away longer than the job has run (at least a minute), or has cleaned
+  the environment away, the attempt ends with `donor_lost` and runs again.
 - The job's folders are on a scratch disk that disappears with the guest. Only
   declared outputs, `keep_on_failure` files and checkpoints come back.
+- `memory_limit_gb` limits the job alone. The guest's own system comes on top,
+  and the planner counts 0.5 GB for it.
 - A guest takes memory only as its job touches it, and gives it all back at the
   end. It keeps few file contents itself, since macOS caches its disk and can
   drop that cache when the Mac's owner needs the memory. Files fetched from the
-  donor count as the worker's cache and are removed with it, oldest first.
+  donor count as the worker's cache and are removed with it, oldest first,
+  except those a running job has opened.
 
 Build the Linux `myce` with `CGO_ENABLED=0`: it is the whole system of a guest
 that has just started. The worker logs it and lends nothing if it was built

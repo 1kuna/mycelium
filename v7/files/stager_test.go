@@ -471,7 +471,7 @@ func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 			result := make(chan error, 1)
 			work := t.TempDir()
 			go func() {
-				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work)
+				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
 				result <- err
 			}()
 			select {

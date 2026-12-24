@@ -5,6 +5,7 @@ package follow
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"maps"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,8 +34,21 @@ func write(t *testing.T, p, s string) {
 	}
 }
 
+// emptyDisk stands for the disk that guests start from.
+func emptyDisk(t *testing.T, dir string) {
+	t.Helper()
+	write(t, filepath.Join(dir, blank), "")
+	if err := os.Truncate(filepath.Join(dir, blank), diskSize); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func serve(t *testing.T, l Lend) *Donor {
 	t.Helper()
+	return serveFor(t.Context(), l)
+}
+
+func serveFor(ctx context.Context, l Lend) *Donor {
 	told := make(chan contract.Body, 1)
 	l.Report = func(_ context.Context, b contract.Body) error {
 		select {
@@ -42,7 +57,7 @@ func serve(t *testing.T, l Lend) *Donor {
 		}
 		return nil
 	}
-	go func() { _ = Serve(t.Context(), l) }()
+	go func() { _ = Serve(ctx, l) }()
 	b := <-told
 	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
 	return Open(b)
@@ -79,6 +94,10 @@ func TestEverythingIsHereFirst(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // the donor can't be asked any more
 	s := newShelf(ctx, d, p)
+	if s.uses, err = opens(p.Cache); err != nil {
+		t.Fatal(err)
+	}
+	defer s.uses.Close()
 	if err := s.remember(p.Known); err != nil {
 		t.Fatal(err)
 	}
@@ -88,10 +107,13 @@ func TestEverythingIsHereFirst(t *testing.T) {
 			t.Fatalf("%s: %v", f, err)
 		}
 		n, err := s.place(root+f, l.Ents[filepath.Base(f)].Sig())
-		got, _ := os.ReadFile(filepath.Join(p.Cache, n))
+		got, _ := os.ReadFile(filepath.Join(s.dir, n))
 		if err != nil || string(got) != want {
 			t.Errorf("%s: %d of %d bytes, %v", f, len(got), len(want), err)
 		}
+	}
+	if used, err := inUse(p.Cache); err != nil || len(used) != 5 {
+		t.Errorf("cleaning leaves %d files alone, not the 5 a running job has opened: %v", len(used), err)
 	}
 	if es, _ := os.ReadDir(p.Cache); len(es) != 5 {
 		t.Errorf("%d files came, not just the 5 it needs", len(es))
@@ -152,7 +174,7 @@ func TestASilentConnectionIsGivenUp(t *testing.T) {
 	d.Body.URL = way.Addr().String()
 	p := Plan{Dir: t.TempDir(), Cache: t.TempDir(), Known: t.TempDir() + "/known", Roots: []string{root + "/envs/a"}}
 	write(t, programPath(p.Dir, ""), "")
-	write(t, filepath.Join(p.Dir, blank), "")
+	emptyDisk(t, p.Dir)
 	if err := fetchAll(t.Context(), d, p); err != nil {
 		t.Fatal(err)
 	}
@@ -278,6 +300,7 @@ type lent struct {
 	contract.Environments
 	mu   sync.Mutex
 	held map[string]int
+	gone bool // cleaned away
 }
 
 func (l *lent) uses() int { l.mu.Lock(); defer l.mu.Unlock(); return l.held["env"] }
@@ -287,6 +310,15 @@ func (l *lent) Prepare(context.Context, contract.EnvRequest) (contract.Activatio
 	defer l.mu.Unlock()
 	l.held["env"]++
 	return contract.Activation{Key: "env"}, nil
+}
+
+func (l *lent) Hold(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.gone {
+		l.held[key]++
+	}
+	return !l.gone
 }
 
 func (l *lent) Release(keys ...string) {
@@ -327,6 +359,32 @@ func TestALoanEndsOnce(t *testing.T) {
 	}
 }
 
+// A donor that restarted holds the environment again as soon as a job asks.
+// Once it is cleaned away, no answer says that a file in it never was.
+func TestARestartedDonorKeepsItsLoans(t *testing.T) {
+	root := t.TempDir()
+	write(t, root+"/a", "a")
+	envs := &lent{held: map[string]int{}}
+	loans := []Loan{{"one", "env"}}
+	d := serve(t, Lend{State: t.TempDir(), Open: []string{root}, Envs: envs}).of(loans)
+	var l body.Listing
+	if err := d.call(t.Context(), routeList, root, &l); err != nil || l.Ents["a"] == nil || envs.uses() != 1 {
+		t.Fatalf("%v, %v, %d uses", err, l.Ents, envs.uses())
+	}
+	giveBack(d.of(nil), loans)
+	envs.gone = true
+	s := newShelf(t.Context(), d, Plan{Cache: t.TempDir()})
+	var lost error
+	s.lost = func(err error) { lost = err }
+	l2, err := s.list(root)
+	if known := (*contract.CauseError)(nil); err == nil || !errors.As(lost, &known) || !strings.Contains(known.Cause.Reason, "cleaned it away") {
+		t.Errorf("%+v, %v, %v", l2, err, lost)
+	}
+	if err := fetch(t.Context(), d, Plan{Kind: "k", Roots: []string{root}, Dir: t.TempDir(), Cache: t.TempDir(), Known: t.TempDir() + "/known"}); err == nil {
+		t.Error("an environment that is gone was brought")
+	}
+}
+
 // A donor that is gone for good ends the job as lost, never as an answer.
 func TestLostDonorEndsTheJob(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
@@ -336,5 +394,153 @@ func TestLostDonorEndsTheJob(t *testing.T) {
 	s.lost = func(err error) { lost = err }
 	if _, err := s.list("/usr"); err == nil || lost == nil || !strings.Contains(lost.Error(), "donor_lost") {
 		t.Errorf("%v, %v", err, lost)
+	}
+}
+
+// Runner.Start renews a job's loans once and then fetches its environment. A
+// fetch that takes longer than a loan lasts must still arrive.
+func TestALongFetchKeepsItsLoan(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func(was time.Duration) { unsaid = was }(unsaid)
+	unsaid = 5 * time.Second
+	junk := make([]byte, body.Chunk)
+	_, _ = rand.Read(junk)
+	write(t, root+"/envs/a/big", string(junk))
+	envs := &lent{held: map[string]int{}}
+	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/envs"}, Envs: envs})
+	way, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer way.Close()
+	real := d.Body.URL
+	go func() { // a slow network: it takes about 10 s
+		for {
+			c, err := way.Accept()
+			if err != nil {
+				return
+			}
+			on, err := net.Dial("tcp", real)
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(on, c); on.Close() }()
+			go func() {
+				defer c.Close()
+				for {
+					if _, err := io.CopyN(c, on, 40<<10); err != nil {
+						return
+					}
+					time.Sleep(100 * time.Millisecond)
+				}
+			}()
+		}
+	}()
+	d.Body.URL = way.Addr().String()
+	p := Plan{Dir: t.TempDir(), Cache: t.TempDir(), Known: t.TempDir() + "/known", Roots: []string{root + "/envs/a"}, Loans: []Loan{{"job", "env"}}}
+	write(t, programPath(p.Dir, ""), "")
+	emptyDisk(t, p.Dir)
+	began := time.Now()
+	if err := d.renew(t.Context(), p.Loans); err != nil {
+		t.Fatal(err)
+	}
+	if err := fetchAll(t.Context(), d.of(p.Loans), p); err != nil {
+		es, _ := os.ReadDir(p.Cache)
+		t.Fatalf("after %v: %v; %d files arrived", time.Since(began).Round(time.Second), err, len(es))
+	}
+	t.Logf("took %v", time.Since(began))
+}
+
+// A Mac that loses power can keep a file's name without all of its contents.
+func TestAShortFileOnTheShelfIsNotUsed(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, root+"/a", "all of it")
+	d := serve(t, Lend{State: t.TempDir(), Open: []string{root}})
+	sig, cache := body.Lstat(root+"/a").Sig(), t.TempDir()
+	n, err := newShelf(t.Context(), d, Plan{Cache: cache}).place(root+"/a", sig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(filepath.Join(cache, n), 3); err != nil {
+		_ = os.Chmod(filepath.Join(cache, n), 0o600)
+		if err := os.Truncate(filepath.Join(cache, n), 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err = newShelf(t.Context(), d, Plan{Cache: cache}).place(root+"/a", sig) // the next job
+	if b, _ := os.ReadFile(filepath.Join(cache, n)); err == nil && string(b) != "all of it" {
+		t.Errorf("a job is given %q for %q", b, "all of it")
+	}
+}
+
+// What the donor or this machine can't look at is not told as absent.
+func TestAFailedLookIsNoAnswer(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root may look at everything")
+	}
+	root := t.TempDir()
+	write(t, root+"/in/data", "x")
+	if err := os.Chmod(root+"/in", 0o444); err != nil { // names can be read, the files not looked at
+		t.Fatal(err)
+	}
+	defer os.Chmod(root+"/in", 0o755)
+	d := serve(t, Lend{State: t.TempDir(), Open: []string{root}})
+	if l, err := newShelf(t.Context(), d, Plan{Cache: t.TempDir()}).list(root + "/in"); err == nil && l.Err == 0 && l.Ents["data"] == nil && len(l.Closed) == 0 {
+		t.Error("donor: a file whose lstat failed looks like one that never was")
+	}
+	p := Plan{Folders: []folder{{Path: root + "/in"}}}
+	if l, err := newShelf(t.Context(), nil, p).list(root + "/in"); err == nil && l.Err == 0 && l.Ents["data"] == nil && len(l.Closed) == 0 {
+		t.Error("this machine: an input whose lstat failed looks like one that never was")
+	}
+}
+
+// A donor out of file handles has no answer; the job is told an error instead.
+func TestADonorOutOfHandlesIsNoAnswer(t *testing.T) {
+	root := t.TempDir()
+	write(t, root+"/data", "x")
+	d := &donor{Lend: Lend{Open: []string{root}}}
+	var was syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &was); err != nil {
+		t.Fatal(err)
+	}
+	low := was
+	low.Cur = 3
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &low); err != nil {
+		t.Fatal(err)
+	}
+	l := d.listing(root)
+	_ = syscall.Setrlimit(syscall.RLIMIT_NOFILE, &was)
+	if l.Err != 0 || l.Broken() == "" {
+		t.Errorf("the job's program is told %+v as if it were the folder's own", l)
+	}
+}
+
+// Cleaning that can't read what a job has open must not take it away.
+func TestCleaningWithoutTheListRemovesNothing(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads everything")
+	}
+	cache := filepath.Join(t.TempDir(), "follow")
+	write(t, cache+"/used", "x")
+	uses, err := opens(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uses.Close()
+	_, _ = uses.WriteString("used\n")
+	if es := Shelf(cache).Entries(); len(es) != 0 {
+		t.Fatalf("%+v", es)
+	}
+	if err := os.Chmod(uses.Name(), 0); err != nil {
+		t.Fatal(err)
+	}
+	if es := Shelf(cache).Entries(); len(es) != 0 {
+		t.Errorf("a file that a running job has open may be removed: %+v", es)
 	}
 }

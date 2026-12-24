@@ -365,7 +365,7 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 			if out := q.pieces[j.Parent]; out.done[j.ID] {
 				w.pieces[j.Parent] = out.reopen(j)
 			}
-			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries = nil, "", "", 0, 0
+			j.FinishedAt, j.Diagnostic, j.Reason, j.Losses, j.InfraRetries, j.OutputLosses = nil, "", "", 0, 0, 0
 			j.PauseRevision++
 			// A refusal drops the saves of live jobs. This one was not.
 			if est := q.estimatesAt(w.now); est != nil {

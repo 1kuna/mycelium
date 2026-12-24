@@ -56,7 +56,7 @@ func Boot(dir string, program []byte, m Machine) (*Own, error) {
 	sum := sha256.Sum256(program)
 	id := hex.EncodeToString(sum[:])
 	initrd := filepath.Join(dir, id+".initrd")
-	if _, err := os.Stat(initrd); err != nil {
+	if st, err := os.Stat(initrd); err != nil || st.Size() != int64(len(cpio("init", nil))+(len(program)+3)&^3) {
 		if err := saveInit(initrd, program); err != nil {
 			return nil, err
 		}
@@ -156,7 +156,7 @@ func saveInit(to string, program []byte) error {
 	}
 	defer os.Remove(f.Name())
 	_, err = f.Write(cpio("init", program))
-	if err = errors.Join(err, f.Close()); err != nil {
+	if err = errors.Join(err, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), to)

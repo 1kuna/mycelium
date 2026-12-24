@@ -3,6 +3,8 @@ package follow
 import (
 	"os"
 	"testing"
+
+	"mycelium/v7/body"
 )
 
 // Only what is collected comes back, looking as the job left it.
@@ -19,7 +21,7 @@ func TestBring(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", work+"/link"); err != nil {
 		t.Fatal(err)
 	}
-	if err := bring(work, work, back, []string{"out.txt", "in.txt", "gone.txt", "dir/", "link", "*.none"}); err != nil {
+	if err := bring(work, work, back, []string{"out.txt", "in.txt", "gone.txt", "dir/", "link", "*.none"}, os.Getuid()); err != nil {
 		t.Fatal(err)
 	}
 	for p, want := range map[string]string{"/out.txt": "result", "/in.txt": "changed", "/dir/a": "a", "/dir/deep/b": "b"} {
@@ -35,8 +37,44 @@ func TestBring(t *testing.T) {
 	if l, err := os.Readlink(back + "/link"); err != nil || l != "/etc/passwd" {
 		t.Errorf("a link must stay one, so the worker refuses it: %q, %v", l, err)
 	}
-	write(t, work+"/Out.txt", "other")
-	if err := bring(work, work, back, []string{"*.txt"}); err == nil {
-		t.Error("two names this disk may not tell apart were brought back as one")
+	write(t, work+"/Out.txt", "other") // this disk tells them apart, so both come
+	if err := bring(work, work, back, []string{"*.txt"}, os.Getuid()); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]string{"/out.txt": "result", "/Out.txt": "other"} {
+		if b, err := os.ReadFile(back + p); err != nil || string(b) != want {
+			t.Errorf("%s: %q, %v", p, b, err)
+		}
+	}
+}
+
+// The guest looks as root into what the job closed to itself. The worker has
+// to find that as closed as it would be without a guest.
+func TestWhatAJobClosesStaysClosed(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	work, back := t.TempDir(), t.TempDir()
+	write(t, work+"/run1/out", "a")
+	write(t, work+"/shut/out", "b")
+	write(t, work+"/all/shut/out", "b")
+	for _, p := range []string{"/shut", "/all/shut"} {
+		if err := os.Chmod(work+p, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range []string{"", "/run1", "/shut", "/all", "/all/shut"} {
+		if err := os.Chown(work+p, 1000, 1000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := bring(work, work, back, []string{"*/out", "all/"}, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if body.Lstat(back+"/run1/out") == nil || body.Lstat(back+"/shut") != nil {
+		t.Error("a glob looked into a closed folder")
+	}
+	if m := body.Lstat(back + "/all/shut"); m == nil || m.Mode&0o777 != 0 || body.Lstat(back+"/all/shut/out") != nil {
+		t.Errorf("a closed folder came back open: %+v", m)
 	}
 }

@@ -1,4 +1,6 @@
 package body
 
-// Lstat describes what is at p; a Windows machine serves nobody its files.
-func Lstat(string) *Meta { return nil }
+import "io/fs"
+
+// A Windows machine serves nobody its files.
+func lstat(string) (*Meta, error) { return nil, fs.ErrNotExist }

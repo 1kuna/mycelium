@@ -235,6 +235,12 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	tried := func(s contract.MemorySource) bool {
 		return s == contract.MemoryCapacity || s == contract.MemoryMedian || s == contract.MemoryDeclared || s == contract.MemoryMinimum || s == ""
 	}
+	beside := func(n uint64) int64 { // with what the guest's own system takes
+		if n == 0 {
+			return 0
+		}
+		return clamp(contract.AddBytes(n, lane.GuestRAM))
+	}
 	ram := m.pools["ram"]
 	most, could := clamp(m.v.Inventory.RAMBytes), clamp(m.v.Inventory.RAMBytes)
 	if ram != nil {
@@ -250,15 +256,16 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	// from them, however much less it uses as written.
 	var kindHost, kindCard int64
 	if v.Form != nil && tried(r.est.HostSource) {
-		if kindHost = clamp(r.est.KindHost); tried(r.est.CardSource) && !v.Exclusive {
+		if kindHost = beside(r.est.KindHost); tried(r.est.CardSource) && !v.Exclusive {
 			kindCard = clamp(r.est.KindCard)
 		}
 		p.sizeLike(r, lane)
 	}
-	r.ram = clamp(r.est.PeakHost)
+	kind := beside(r.est.KindHost)
+	r.ram = beside(r.est.PeakHost)
 	written := r.ram
-	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; r.est.KindHost > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && clamp(r.est.KindHost) > r.ram) {
-		r.guessed, r.ram = true, clamp(r.est.KindHost) // others of its kind have needed this much
+	if unknown := r.est.HostSource == contract.MemoryCapacity || r.ram == 0; kind > 0 && (unknown || r.est.HostSource == contract.MemoryMedian || v.Form != nil && tried(r.est.HostSource) && kind > r.ram) {
+		r.guessed, r.ram = true, kind // others of its kind have needed this much
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
@@ -275,6 +282,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		r.ram = max(r.ram, min(most, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
+	least += clamp(lane.GuestRAM)
 	if least > could {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}

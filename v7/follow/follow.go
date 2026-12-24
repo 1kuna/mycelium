@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"mycelium/v7/body"
@@ -62,6 +63,14 @@ type prepared struct {
 	Err           string
 	Cause         *contract.Cause
 }
+
+// Loan is one use of an environment that the machine which has it keeps for a
+// job elsewhere, for as long as it is told now and then that it is needed.
+type Loan struct{ Name, Key string }
+
+const loansHeader = "Myce-Loans"
+
+var errGone = errors.New("the environment is not kept for this job any more")
 
 // about is the donor as a job finds it.
 type about struct {
@@ -109,8 +118,30 @@ type usedAsk struct {
 
 // Donor is a connection to one donor.
 type Donor struct {
-	Body contract.Body
-	http *http.Client
+	Body  contract.Body
+	http  *http.Client
+	loans []Loan // what the job this one asks for uses
+}
+
+// of is the donor as one job asks it, which uses these loans.
+func (d Donor) of(loans []Loan) *Donor {
+	d.loans = loans
+	return &d
+}
+
+// renew says that loans are still in use. Without them the job can't go on.
+func (d *Donor) renew(ctx context.Context, loans []Loan) error {
+	var there bool
+	if len(loans) == 0 {
+		return nil
+	}
+	if err := d.of(nil).call(ctx, routeRenew, loans, &there); err != nil {
+		return err
+	}
+	if !there {
+		return cause("donor_lost", "the machine its environment comes from has cleaned it away")
+	}
+	return nil
 }
 
 func Open(b contract.Body) *Donor {
@@ -130,14 +161,29 @@ var quiet = 20 * time.Second
 
 var errQuiet = errors.New("it stopped sending")
 
-func (d *Donor) post(ctx context.Context, route string, in io.Reader) (*http.Response, error) {
+func (d *Donor) post(ctx context.Context, route string, in []byte) (*http.Response, error) {
+	resp, err := d.once(ctx, route, in)
+	if errors.Is(err, errGone) { // it may have restarted, and forgot
+		if err = d.renew(ctx, d.loans); err == nil {
+			resp, err = d.once(ctx, route, in)
+		}
+	}
+	return resp, err
+}
+
+func (d *Donor) once(ctx context.Context, route string, in []byte) (*http.Response, error) {
 	ctx, end := context.WithCancelCause(ctx)
-	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+d.Body.URL+route, in)
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+d.Body.URL+route, bytes.NewReader(in))
 	if err != nil {
 		end(nil)
 		return nil, err
 	}
 	r.Header.Set("Authorization", "Bearer "+d.Body.Key)
+	var names []string
+	for _, l := range d.loans {
+		names = append(names, l.Name)
+	}
+	r.Header.Set(loansHeader, strings.Join(names, ","))
 	a := &answered{ctx: ctx, end: end, late: time.AfterFunc(quiet, func() { end(errQuiet) })}
 	if route == routePrepare {
 		a.late.Stop()
@@ -150,6 +196,9 @@ func (d *Donor) post(ctx context.Context, route string, in io.Reader) (*http.Res
 	a.ReadCloser, resp.Body = resp.Body, a
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusGone {
+			return nil, errGone
+		}
 		return nil, fmt.Errorf("donor answered %s", resp.Status)
 	}
 	return resp, nil
@@ -187,7 +236,7 @@ func (d *Donor) call(ctx context.Context, route string, in, out any) error {
 	if err := gob.NewEncoder(&b).Encode(in); err != nil {
 		return err
 	}
-	resp, err := d.post(ctx, route, &b)
+	resp, err := d.post(ctx, route, b.Bytes())
 	if err != nil {
 		return err
 	}
@@ -230,7 +279,8 @@ func (d *Donor) bring(ctx context.Context, route, sha, p string) error {
 func (d *Donor) patient(ctx context.Context, route string, in, out any) error {
 	for wait := 100 * time.Millisecond; ; wait = min(wait*2, 5*time.Second) {
 		err := d.call(ctx, route, in, out)
-		if err == nil || errors.Is(err, contract.ErrIdentity) {
+		var known *contract.CauseError
+		if err == nil || errors.Is(err, contract.ErrIdentity) || errors.As(err, &known) {
 			return err
 		}
 		select {
@@ -245,22 +295,37 @@ func cause(code, reason string) error {
 	return &contract.CauseError{Cause: contract.Cause{Operation: "follow", Class: "host", Code: code, Reason: reason}}
 }
 
+// giveBack ends loans. Without it they end by themselves, only later.
+func giveBack(d *Donor, loans []Loan) {
+	if len(loans) == 0 {
+		return
+	}
+	var names []string
+	for _, l := range loans {
+		names = append(names, l.Name)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = d.call(ctx, routeRelease, names, nil)
+}
+
 // Plan is what the process that runs one job needs to know.
 type Plan struct {
 	Donor   contract.Body
 	About   about
 	Kind    string   // jobs that open the same files
 	Roots   []string // environments, which are here whole
+	Loans   []Loan   // this job's own use of them
 	Known   string   // a file of the donor's folders as they were found
 	Dir     string   // kernel and guest programs
 	Cache   string
 	Command []string
 	Env     map[string]string
 	Workdir string
-	Folders []folder     // the first is its work folder
-	Collect []string     // what comes back from there
-	Notes   string       // the file it reports progress in
-	Shares  []body.Share // folders it has with this machine for real
+	Folders []folder // the first is its work folder
+	Collect []string // what comes back from there
+	Notes   string   // the file it reports progress in
+	Saves   string   // the folder it saves in, which outlives the guest
 	Disk    string
 	Network bool
 	CPUs    int

@@ -356,6 +356,9 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	if got, _ := os.ReadFile(dest); !bytes.Equal(got, data) {
 		t.Fatal("resumed download differs")
 	}
+	if err := q.t.Get(t.Context(), ref, filepath.Join(t.TempDir(), strings.Repeat("x", 255))); err != nil {
+		t.Errorf("the longest name there can be: %v", err)
+	}
 	// Whole 128 KiB blocks of the cut reply are kept.
 	if want := []string{"bytes=393216-1048575"}; !slices.Equal(cut.ranges, want) {
 		t.Fatalf("ranges %v", cut.ranges)
