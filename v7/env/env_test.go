@@ -77,8 +77,6 @@ func (p *execProcess) Custody() contract.Custody      { return contract.Custody{
 func (p *execProcess) Done() <-chan contract.Exit     { return p.done }
 func (p *execProcess) Terminate() error               { return p.cmd.Process.Signal(os.Interrupt) }
 func (p *execProcess) Kill() error                    { return p.cmd.Process.Kill() }
-func (p *execProcess) Freeze() error                  { return nil }
-func (p *execProcess) Thaw(bool) error                { return nil }
 func (p *execProcess) Background(bool, float64) error { return nil }
 func (p *execProcess) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
@@ -181,6 +179,7 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
+	t.Setenv("LD_LIBRARY_PATH", "/worker/gpu/lib")
 	src := t.TempDir()
 	version := run(t, src, "python3", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
 	os.WriteFile(filepath.Join(src, "pyproject.toml"), []byte("[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">="+version+"\"\ndependencies = []\n"), 0644)
@@ -259,6 +258,11 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
 		t.Fatalf("activation %+v: %v", act, err)
+	}
+	// A GPU toolkit on the worker must not replace a library the lock pinned.
+	if libs := act.Env["LD_LIBRARY_PATH"]; runtime.GOOS == "linux" &&
+		(!strings.HasPrefix(libs, filepath.Join(act.Dir, "venv", "lib")+":") || !strings.HasSuffix(libs, ":/worker/gpu/lib")) {
+		t.Fatalf("library folders %q: want the environment's before the worker's", libs)
 	}
 	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
 		t.Fatalf("wrapper output %q, want 42", got)

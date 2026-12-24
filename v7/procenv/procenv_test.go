@@ -60,6 +60,11 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 			t.Errorf("%s=%q, want %q", k, env[k], v)
 		}
 	}
+	// The job's own library folders stay ahead of its environment's.
+	act.Env["LD_LIBRARY_PATH"], l.Env["LD_LIBRARY_PATH"] = "/env/lib:/opt/lib", "/own"
+	if got := Attempt(environ, l, dirs, act, inputs, devices, "node-a")["LD_LIBRARY_PATH"]; got != "/own:/env/lib:/opt/lib" {
+		t.Errorf("LD_LIBRARY_PATH=%q", got)
+	}
 }
 
 // A program running in a form still sees the GPU it was written for.

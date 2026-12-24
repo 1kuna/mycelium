@@ -21,6 +21,13 @@ import (
 // log stays one command away.
 const outcomeBytes = 6000
 
+// statusBytes is what the failures in one status reply may cost.
+const statusBytes = 3000
+
+// readBack is how many ended jobs one wait looks into. A larger batch keeps
+// its counts and causes, and the rest stays one command away.
+const readBack = 8
+
 var (
 	ansi = regexp.MustCompile(`\x1b\[[0-9;?]*[A-Za-z]`)
 	// How test tools print totals: pytest, node, jest, vitest, cargo, swift, unittest.
@@ -211,4 +218,59 @@ func shortList(names []string) string {
 		return strings.Join(names[:5], ", ") + fmt.Sprintf(" and %d more", len(names)-5)
 	}
 	return strings.Join(names, ", ")
+}
+
+// explain is why a job's command failed, in its own words.
+func explain(ctx context.Context, c *client.Client, j contract.Job, limit int) string {
+	_, detail := commandOutcome(ctx, c, j, limit)
+	return detail
+}
+
+// explainAll gives each failed command's own explanation, so its reader need
+// not ask status and then logs. Reading back is a courtesy: a job that can't
+// be read keeps the wait's reason.
+func explainAll(ctx context.Context, c *client.Client, ended []outcome) []outcome {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	out := slices.Clone(ended)
+	n := min(len(out), readBack)
+	for i := range out[:n] {
+		j, err := c.Job(ctx, out[i].id, "")
+		if err != nil || j.State != contract.StateFailed || j.ExitCode == nil || *j.ExitCode <= 0 {
+			continue
+		}
+		head, detail := commandOutcome(ctx, c, j, outcomeBytes/n)
+		if len(out) > 1 { // leave out times, so one shared cause is said once
+			head = fmt.Sprintf("%s failed with exit code %d", j.ID, *j.ExitCode)
+		}
+		next := ""
+		if j.Next != "" {
+			next = "next: " + oneLine(j.Next)
+		}
+		out[i].text = clauses("\n", strings.TrimPrefix(head, j.ID+" "), detail, next)
+	}
+	return out
+}
+
+// withOutput adds what a few finished commands printed to a wait's outcome.
+func withOutput(ctx context.Context, c *client.Client, outcome string, ids []string, alone bool) string {
+	if len(ids) == 0 || len(ids) > readBack {
+		return outcome
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for _, id := range ids {
+		j, err := c.Job(ctx, id, "")
+		if err != nil || j.FanOut != nil || j.State != contract.StateSucceeded {
+			continue
+		}
+		head, detail := commandOutcome(ctx, c, j, outcomeBytes/len(ids))
+		switch {
+		case alone:
+			outcome = clauses("\n", head, detail)
+		case detail != "" || j.FinishedAt != nil:
+			outcome = clauses("\n", outcome, "== "+head, detail)
+		}
+	}
+	return outcome
 }

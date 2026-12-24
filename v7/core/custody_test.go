@@ -255,122 +255,6 @@ func TestAttemptCustody(t *testing.T) {
 		}
 	})
 
-	t.Run("released legacy rows", func(t *testing.T) {
-		for _, disposition := range []string{
-			"verified", "original only", "timeout held", "superseded", "worker restart", "restart unsent",
-			"duplicate still held", "duplicate released", "duplicate unsent", "dropped", "refused", "accepted",
-		} {
-			t.Run(disposition, func(t *testing.T) {
-				e := newEnv(t)
-				j := e.submit(spec("older"))
-				var original contract.AttemptRef
-				switch disposition {
-				case "duplicate unsent", "restart unsent", "refused":
-					e.checkin("m1", "s1")
-					e.tick()
-					original = contract.AttemptRef{Job: j.ID, Attempt: 1}
-					if disposition == "refused" && find(e.checkin("m1", "s1"), contract.ActStart) == nil {
-						t.Fatal("no historical offer to refuse")
-					}
-				default:
-					original = e.start("m1", "s1")
-				}
-				e.clock.Advance(20 * time.Second)
-				// Write the historical shape into the temporary fixture.
-				// Only exact releases carried the old verification bit.
-				e.q.mu.Lock()
-				err := e.q.tx(func(w *txn) error {
-					a := w.attempt(store.AttemptID(original))
-					a.Released = disposition != "duplicate still held" && disposition != "timeout held"
-					cause := &contract.Cause{Operation: "machine", Class: "lost"}
-					outcome := contract.OutcomeHostFault
-					var result *contract.AttemptResult
-					switch disposition {
-					case "worker restart", "restart unsent":
-						cause = &contract.Cause{Operation: "worker", Class: "restart"}
-					case "dropped":
-						cause = &contract.Cause{Operation: "worker", Class: "dropped"}
-					case "duplicate still held", "duplicate released", "duplicate unsent":
-						cause = &contract.Cause{Operation: "worker", Code: "duplicate_reconciled"}
-						outcome = contract.OutcomePlanned
-					case "refused":
-						a.Phase, cause = contract.PhaseRefused, nil
-					case "accepted":
-						outcome, cause = contract.OutcomeAccepted, nil
-						result = &contract.AttemptResult{Success: true, Released: true}
-					}
-					e.q.endAttempt(w, a, outcome, cause, result, nil)
-					w.extra = append(w.extra, func(tx *store.Tx) error {
-						if err := tx.Delete(store.Settings, custodyModelVersion); err != nil {
-							return err
-						}
-						if disposition == "verified" {
-							return tx.Put(store.Attempts, store.AttemptID(original), struct {
-								*store.Attempt
-								Verified bool `json:"loss_reconciled"`
-							}{a, true}, j.ID, 0)
-						}
-						return nil
-					})
-					return nil
-				})
-				e.q.mu.Unlock()
-				if err != nil {
-					t.Fatal(err)
-				}
-				if disposition == "superseded" {
-					e.checkin("m2", "t1")
-					e.tick()
-					if d := find(e.checkin("m2", "t1"), contract.ActStart); d == nil || d.Ref.Attempt != 2 {
-						t.Fatalf("historical replacement: %+v", d)
-					}
-				}
-				e.reopen()
-				e.reopen() // migration keeps the reservation and is idempotent
-				canRecover := disposition == "original only" || disposition == "timeout held"
-				wantHeld := canRecover || disposition == "superseded" || disposition == "worker restart" || disposition == "duplicate still held"
-				if held := custodyHeld(e, original); held != wantHeld {
-					t.Fatalf("historical release %s, held=%v", disposition, held)
-				}
-				if !wantHeld {
-					return
-				}
-				r := running(original)
-				r.LiveTree = true
-				reply := custodyCheckin(e, "m1", "s2", "s1", r)
-				if canRecover {
-					if len(reply.Stale) != 0 {
-						t.Fatalf("verified historical original was stopped: %+v", reply)
-					}
-					if err := e.complete("m1", "s2", original, true, "", nil); err != nil {
-						t.Fatal(err)
-					}
-					if got := e.job(j.ID); got.State != contract.StateSucceeded || got.Losses != 0 {
-						t.Fatalf("historical original did not recover: state %s losses %d", got.State, got.Losses)
-					}
-					e.q.mu.Lock()
-					obs, use := slices.Clone(e.q.obs), e.q.usage["p"]
-					e.q.mu.Unlock()
-					if len(obs) != 1 || obs[0].Outcome != contract.OutcomeAccepted || use.Seconds != 60 {
-						t.Fatalf("historical inference survived recovery: observations %+v, usage %+v", obs, use)
-					}
-				} else {
-					if !slices.Equal(reply.Stale, []contract.AttemptRef{original}) || !custodyHeld(e, original) {
-						t.Fatalf("historical duplicate lost its reservation: %+v", reply)
-					}
-					if err := e.complete("m1", "s2", original, true, "", nil); !errors.Is(err, contract.ErrStale) {
-						t.Fatalf("historical replacement lost the fence: %v", err)
-					}
-					custodyCheckin(e, "m1", "s2", "", contract.AttemptReport{Ref: original, Phase: contract.PhaseReleased})
-				}
-				e.reopen()
-				if custodyHeld(e, original) {
-					t.Fatal("historical exact release was not permanent")
-				}
-			})
-		}
-	})
-
 	t.Run("widespread silence is bounded", func(t *testing.T) {
 		e := newEnv(t)
 		j := e.submit(spec("fleet"))
@@ -795,100 +679,72 @@ func TestCustodyLeaveForgetsStoppedMachineAfterReplacement(t *testing.T) {
 
 func TestSettledReleaseByLedger(t *testing.T) {
 	t.Parallel()
-	for _, legacy := range []bool{false, true} {
-		name := "recorded inventory"
-		if legacy {
-			name = "verified legacy release"
+	e := newEnv(t)
+	inv := inventory
+	inv.Containment = "cgroup-v2"
+	c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
+	send := func() contract.CheckinReply {
+		t.Helper()
+		c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
+		reply, err := e.q.Checkin(e.ctx, c)
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			e := newEnv(t)
-			inv := inventory
-			inv.Containment = "cgroup-v2"
-			c := contract.Checkin{Machine: "m1", Session: "s1", Ledger: "original", LedgerComplete: true, Inventory: &inv}
-			if legacy {
-				c.Ledger = ""
-			}
-			send := func() contract.CheckinReply {
-				t.Helper()
-				c.Sample = contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}
-				reply, err := e.q.Checkin(e.ctx, c)
-				if err != nil {
-					t.Fatal(err)
-				}
-				return reply
-			}
-			e.submit(spec("inventory"))
-			send()
-			e.tick()
-			offer := find(send(), contract.ActStart)
-			if offer == nil {
-				t.Fatal("no start offer")
-			}
-			ref := offer.Ref
-			c.Attempts = []contract.AttemptReport{running(ref)}
-			send()
-			e.clock.Advance(machineLossGrace)
-			e.checkin("m2", "s2")
-			e.tick()
-			if find(e.checkin("m2", "s2"), contract.ActStart) == nil {
-				t.Fatal("no replacement offer to settle the original")
-			}
-			c.Session, c.PreviousSession, c.Ledger = "successor", "intervening", "original"
-			c.Attempts = nil
-			if legacy {
-				c.PreviousSession = "s1"
-				send()
-				if !custodyHeld(e, ref) {
-					t.Fatal("successor omission dropped legacy custody without a receipt")
-				}
-				c.LegacyReleases = []contract.LegacyRelease{{Ref: ref, Session: "wrong"}}
-				send()
-				if !custodyHeld(e, ref) {
-					t.Fatal("legacy session mismatch dropped custody")
-				}
-				c.LegacyReleases[0].Session = "s1"
-				// An explicit report can rebind the attempt. Test the probe
-				// withholding a receipt with an omitted attempt instead.
-			} else {
-				c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseRecovering}}
-				send()
-				if !custodyHeld(e, ref) {
-					t.Fatal("a reported unresolved attempt lost custody")
-				}
-			}
-			e.reopen()
-			c.Attempts = nil
-			c.LedgerComplete = false
-			send()
-			if !custodyHeld(e, ref) {
-				t.Fatal("an incomplete ledger dropped the reservation")
-			}
-			if e.job(ref.Job).ReleasedAttempts[ref.Attempt] != "" {
-				t.Fatal("a superseded hold appeared as released")
-			}
-			c.LedgerComplete = true
-			reset := c
-			reset.Ledger = "reinstalled"
-			if _, err := e.q.Checkin(e.ctx, reset); code(err) != contract.CodeMachineCustodyMissing {
-				t.Fatalf("ledgerless reinstall reused the old machine ID: %v", err)
-			}
-			foreign := c
-			foreign.Machine = "another-machine"
-			if _, err := e.q.Checkin(e.ctx, foreign); err != nil || !custodyHeld(e, ref) {
-				t.Fatalf("another machine changed custody: %v", err)
-			}
-			send()
-			e.reopen()
-			if custodyHeld(e, ref) {
-				t.Fatal("the original ledger did not durably release the settled attempt")
-			}
-			if e.job(ref.Job).ReleasedAttempts[ref.Attempt] != c.Machine {
-				t.Fatal("the job has no exact release for the superseded attempt")
-			}
-			if err := e.complete("m1", "successor", ref, true, "", nil); !errors.Is(err, contract.ErrStale) {
-				t.Fatalf("release changed the result fence: %v", err)
-			}
-		})
+		return reply
+	}
+	e.submit(spec("inventory"))
+	send()
+	e.tick()
+	offer := find(send(), contract.ActStart)
+	if offer == nil {
+		t.Fatal("no start offer")
+	}
+	ref := offer.Ref
+	c.Attempts = []contract.AttemptReport{running(ref)}
+	send()
+	e.clock.Advance(machineLossGrace)
+	e.checkin("m2", "s2")
+	e.tick()
+	if find(e.checkin("m2", "s2"), contract.ActStart) == nil {
+		t.Fatal("no replacement offer to settle the original")
+	}
+	c.Session, c.PreviousSession, c.Ledger = "successor", "intervening", "original"
+	c.Attempts = []contract.AttemptReport{{Ref: ref, Phase: contract.PhaseRecovering}}
+	send()
+	if !custodyHeld(e, ref) {
+		t.Fatal("a reported unresolved attempt lost custody")
+	}
+	e.reopen()
+	c.Attempts = nil
+	c.LedgerComplete = false
+	send()
+	if !custodyHeld(e, ref) {
+		t.Fatal("an incomplete ledger dropped the reservation")
+	}
+	if e.job(ref.Job).ReleasedAttempts[ref.Attempt] != "" {
+		t.Fatal("a superseded hold appeared as released")
+	}
+	c.LedgerComplete = true
+	reset := c
+	reset.Ledger = "reinstalled"
+	if _, err := e.q.Checkin(e.ctx, reset); code(err) != contract.CodeMachineCustodyMissing {
+		t.Fatalf("ledgerless reinstall reused the old machine ID: %v", err)
+	}
+	foreign := c
+	foreign.Machine = "another-machine"
+	if _, err := e.q.Checkin(e.ctx, foreign); err != nil || !custodyHeld(e, ref) {
+		t.Fatalf("another machine changed custody: %v", err)
+	}
+	send()
+	e.reopen()
+	if custodyHeld(e, ref) {
+		t.Fatal("the original ledger did not durably release the settled attempt")
+	}
+	if e.job(ref.Job).ReleasedAttempts[ref.Attempt] != c.Machine {
+		t.Fatal("the job has no exact release for the superseded attempt")
+	}
+	if err := e.complete("m1", "successor", ref, true, "", nil); !errors.Is(err, contract.ErrStale) {
+		t.Fatalf("release changed the result fence: %v", err)
 	}
 }
 

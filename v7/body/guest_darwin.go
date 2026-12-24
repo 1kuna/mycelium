@@ -149,25 +149,6 @@ static void myce_guest_wait(void *p) {
 	dispatch_semaphore_signal(g.over);
 }
 
-static char *myce_guest_pause(void *p, int on) {
-	@autoreleasepool {
-		MyceGuest *g = (__bridge MyceGuest *)p;
-		dispatch_semaphore_t done = dispatch_semaphore_create(0);
-		__block char *failed = NULL;
-		void (^over)(NSError *) = ^(NSError *e) {
-			if (e) failed = myce_text(e);
-			dispatch_semaphore_signal(done);
-		};
-		dispatch_async(g.q, ^{
-			if (on && g.vm.canPause) [g.vm pauseWithCompletionHandler:over];
-			else if (!on && g.vm.canResume) [g.vm resumeWithCompletionHandler:over];
-			else dispatch_semaphore_signal(done);
-		});
-		dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-		return failed;
-	}
-}
-
 static void myce_guest_stop(void *p) {
 	MyceGuest *g = (__bridge MyceGuest *)p;
 	dispatch_async(g.q, ^{
@@ -260,10 +241,6 @@ func (g *vz) dial(port uint32) (*os.File, error) {
 	syscall.CloseOnExec(int(fd))
 	_ = syscall.SetNonblock(int(fd), true)
 	return os.NewFile(uintptr(fd), "guest"), nil
-}
-
-func (g *vz) pause(on bool) error {
-	return cError(C.myce_guest_pause(g.p, flag(on)))
 }
 
 func (g *vz) yield(on bool) error {

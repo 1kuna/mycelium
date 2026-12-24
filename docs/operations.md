@@ -779,9 +779,38 @@ Linux machines take such jobs over, but make no copies themselves yet.
 
 ### Limit concurrent worker setup
 
-Workers size the setup window from sampled spare CPU cores, within the CPU
-slice of an interactive host. RAM pressure or no headroom on the attempt
-volume shrinks the automatic window. Each launch still needs room on the
+A worker sets up at most one launch or environment for each of its CPU cores,
+busy or not, within the CPU slice of an interactive host. RAM pressure or no
+headroom on the attempt volume shrinks this automatic window. A launch still
+needs the cores its job uses. An environment build needs no idle core: it
+shares the processors. On Linux with cgroups it does so at the priority of the
+job it is for, and takes a more urgent job's at once. Elsewhere a build for
+production runs like any job, and any other in the background band (macOS) or
+at the lowest priority (Linux without cgroups); a change applies from the
+build's next step. So a waiting job's
+environment is built while other jobs keep the machine busy, and `myce status`
+says whether it is being built, is next, or what it waits for.
+
+When builds together run short of RAM, the least urgent and newest stop first
+and the most urgent goes on. A stopped build tries again with the RAM that is
+free now, on any machine that has more than the build was seen to need. It
+claims that RAM as a job of its rank does, so nothing less urgent takes it.
+
+A build that runs short twice with no other build beside it, and no job there
+starting or ending meanwhile, needs more than it had. Both tries must have held
+the same part of that RAM, because another program that takes RAM can stop a
+build too. It then waits for jobs there to end, unless another machine can build
+it now. That wait lasts as long as those jobs do, and jobs that would still run
+when its RAM is due can't start in it. If not even the end of every job there
+would give it more, the build is given up on that machine: it keeps no RAM
+there, and its job goes to another machine.
+`myce status` then names the machine and the RAM the build ran short with. If no
+machine can build it, the job waits with the reason `memory_headroom`. The build
+is tried again once the machine can give it more: end a service or another
+program there, or attach a machine with more RAM. A restarted worker tries it
+again too.
+
+Each launch still needs room on the
 volumes it uses. Setup already admitted can finish, and canceled installers
 hold their permits until the stop returns and process-tree exit is confirmed.
 Outstanding grants, staging, foreground installs and prewarm share the
@@ -1671,29 +1700,6 @@ exact attempts before resuming. Keep the verified recovery generation privately
 under the recovery policy and remove only verified rebuildable staging. Keep the
 source service disabled. A cold restore still requires positive source fencing;
 backup age defines possible data loss, not a promise of seamless failover.
-
-## Reconcile a pre-ledger Linux grant
-
-The normal release path can reconcile a settled grant after the worker
-session that accepted it is gone. A grant offered before ledger identities
-requires the original machine and session from a read-only queue snapshot
-and independent host records proving that the grant used the managed v7
-Linux cgroup runtime. Verify that the original launcher can no longer start
-it and the original attempt has no outstanding local custody record.
-Inspect preserved folders for unresolved custody. Keep the reservation if
-the installation history or physical custody is uncertain. A newly created
-ledger after reinstall provides no evidence about earlier grants.
-
-Publish an owner-only JSON array atomically at
-`<worker-state>/custody/verified-legacy-releases`. Each entry contains
-`ref` with `id` and `attempt`, and `session` with that grant's original
-session from the snapshot. Use the in-service upgrade to load the file. The
-worker checks the host cgroup hierarchy for the exact attempt and defers
-proof while a preparation tree cannot be attributed. The queue checks the
-machine, attempt and original session and commits the exact release only
-for a settled grant the worker no longer reports. Verify the release in
-the queue before removing the file. This procedure never needs to signal an
-attempt or change the queue database directly.
 
 ## Recover an empty private installer journal after a Linux reboot
 
