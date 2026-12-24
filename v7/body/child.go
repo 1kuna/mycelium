@@ -15,6 +15,8 @@ type Child struct {
 	Host      string      // what the system it sees is called
 	Net       bool        // uses the guest's own network
 	Bind      [][2]string // folders of the guest, and where the child finds them
+	Own       []string    // where it may change files; elsewhere that is a reach beyond the guest
+	Whole     bool        // the guest is there for this job alone, so its kernel may be asked about it
 	Root      string      // set by Run
 	Group     string      // the control group it runs in, if any
 
@@ -55,4 +57,7 @@ type Ending struct {
 	Frozen *Frozen // it did not end, but was put away
 	Held   *Frozen // not an end: it was copied, and all it said until then is out
 	NoCopy string  // not an end: it could not be copied
+	Reach  string  // not an end yet: it needs what a guest doesn't have
+	// Refused is a port that nobody here listens on. At home somebody may.
+	Refused string
 }

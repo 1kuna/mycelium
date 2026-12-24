@@ -256,13 +256,13 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 		c.Thaw = &k.Frozen
 	}
 	c.Stays = func(why string) { say(said{Stays: why}) }
-	for i, d := range []string{"/tmp", "/var/tmp", "/dev/shm", "/run"} {
-		at := fmt.Sprintf("%s/tmp%d", r.disk, i)
-		if err := errors.Join(os.MkdirAll(at, 0o777), os.Chmod(at, 0o777|os.ModeSticky)); err != nil {
-			return end, err
-		}
-		c.Bind = append(c.Bind, [2]string{at, d})
+	// Each job has its own of these on the machine itself too.
+	shm := r.disk + "/shm"
+	if err := errors.Join(os.MkdirAll(shm, 0o777), os.Chmod(shm, 0o777|os.ModeSticky)); err != nil {
+		return end, err
 	}
+	c.Bind = append(c.Bind, [2]string{shm, "/dev/shm"})
+	c.Own, c.Whole = slices.Clone(q.Own), true
 	c.Held = func(f body.Frozen, why string) {
 		if why != "" {
 			say(said{NoCopy: why})
@@ -330,6 +330,7 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 		if err := resolver(dir + "/m/etc/resolv.conf"); err != nil {
 			return end, err
 		}
+		c.Own = append(c.Own, "/etc/resolv.conf")
 	}
 	notes, at := dir+"/m", q.Notes
 	for i, o := range q.Own[1:] { // nothing in it: no need for a view
@@ -665,6 +666,15 @@ type arrival struct {
 func (d *donorFiles) List(p string) (*body.Listing, error) {
 	l := &body.Listing{}
 	return l, d.c.Call("Files.List", p, l)
+}
+
+func (d *donorFiles) Again(p string) (*body.Listing, error) {
+	l := &body.Listing{}
+	return l, d.c.Call("Files.Again", p, l)
+}
+
+func (d *donorFiles) Listens(port string) (there bool, err error) {
+	return there, d.c.Call("Files.Listens", port, &there)
 }
 
 func (d *donorFiles) Place(p, sig string) (string, error) {

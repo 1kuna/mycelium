@@ -2,10 +2,13 @@ package body
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -17,6 +20,33 @@ import (
 // home, and nothing of this guest but its devices and the folders in c.Bind.
 func (v *View) Run(dir string, c Child) (e Ending) {
 	c.Root = dir + "/m"
+	own := append(slices.Clone(c.Own), "/dev", "/proc", "/sys")
+	for _, b := range c.Bind {
+		own = append(own, b[1])
+	}
+	fd, err := unix.MemfdCreate("busy", unix.MFD_CLOEXEC)
+	if err != nil {
+		return Ending{Why: "here: " + err.Error()}
+	}
+	busy := os.NewFile(uintptr(fd), "busy")
+	defer busy.Close()
+	var heard *calls
+	if c.Whole {
+		var err error
+		if heard, err = v.audit(own, busy); err != nil {
+			return Ending{Why: "here: what it does can't be followed: " + err.Error()}
+		}
+	}
+	// settled is whether all it did until now needed no more than a guest.
+	settled := func() bool {
+		if err := heard.heard(); err != nil {
+			v.Distrust("here: " + err.Error())
+		} else if p, err := v.outside(dir+"/u", own); err != nil || p != "" {
+			v.changes(dir+"/u", own, nil)
+		}
+		_, why := v.Seen()
+		return why == ""
+	}
 	cmd := exec.Command("/proc/self/exe")
 	cmd.Args, cmd.Env = []string{insideName}, []string{}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Cloneflags: syscall.CLONE_NEWPID | syscall.CLONE_NEWNS | syscall.CLONE_NEWUTS | syscall.CLONE_NEWIPC}
@@ -34,7 +64,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		ps[i] = [2]*os.File{r, w}
 	}
 	spec, verdict, outs := ps[0], ps[1], ps[2:]
-	cmd.ExtraFiles = []*os.File{spec[0], verdict[1]}
+	cmd.ExtraFiles = []*os.File{spec[0], verdict[1], busy}
 	cmd.Stdout, cmd.Stderr = outs[0][1], outs[1][1]
 	for _, p := range outs {
 		_ = p[1].Chown(c.UID, c.GID) // it may open its own output by name
@@ -58,6 +88,10 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	v.OnDistrust(func() { _ = cmd.Process.Kill() })
 	_ = json.NewEncoder(spec[1]).Encode(c)
 	spec[1].Close()
+	over := make(chan struct{})
+	defer close(over)
+	go v.changes(dir+"/u", own, over)
+	go v.follows(over)
 	for in := json.NewDecoder(verdict[0]); ; {
 		var m Ending
 		if in.Decode(&m) != nil {
@@ -68,6 +102,13 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 			c.Started(func(s syscall.Signal) { _ = cmd.Process.Signal(s) })
 		case m.Stays != "":
 			c.Stays(m.Stays)
+		case m.Reach != "":
+			v.Reach(m.Reach)
+		case m.Refused != "":
+			if there, err := v.home.Listens(m.Refused); err == nil && there { // it isn't told anything there without home either
+				v.Reach("it talks to a program on its machine (" + m.Refused + ")")
+			}
+		case (m.Held != nil || m.Frozen != nil) && !settled():
 		case m.Held != nil:
 			ls[0].drain()
 			ls[1].drain()
@@ -80,6 +121,9 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	}
 	wg.Wait()
 	_ = cmd.Wait()
+	if e.Over && settled() {
+		v.staleNow()
+	}
 	if e.Why == "" && !e.Over && e.Frozen == nil {
 		e.Why = "stopped without a verdict"
 	}
@@ -181,8 +225,9 @@ func inside() {
 		must("folder "+b[1], unix.Mount(b[0], s.Root+b[1], "", unix.MS_BIND, ""))
 	}
 	_ = unix.Sethostname([]byte(s.Host))
-	loUp()
-	whole(&s, spec, group)
+	net, err := plug(!s.Net, s.Root+"/proc")
+	must("network", err)
+	whole(&s, spec, group, net)
 }
 
 // become turns into the job's program.
@@ -199,6 +244,10 @@ func become() {
 	unix.CloseOnExec(3)
 	syscall.Umask(s.Umask)
 	quit(126, os.Chdir(s.Cwd))
+	if s.Whole { // calls hears only of processes with a number here
+		quit(126, os.WriteFile("/proc/self/loginuid", []byte(strconv.Itoa(s.UID)), 0))
+	}
+	quit(126, unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) // as on the machine itself
 	os.Clearenv()
 	for _, e := range s.Env {
 		k, val, _ := strings.Cut(e, "=")
@@ -209,12 +258,15 @@ func become() {
 	quit(126, fmt.Errorf("%s: %w", p, syscall.Exec(p, s.Argv, s.Env)))
 }
 
-// devices gives a child the devices every program may expect and no others.
+// ownDevices are what a guest has in /dev by itself.
+var ownDevices = []string{"null", "zero", "full", "random", "urandom", "tty", "fd", "stdin", "stdout", "stderr", "ptmx", "pts", "shm", "net"}
+
+// devices gives a child the devices every program may expect. All others are home's.
 func devices(at string) error {
-	if err := unix.Mount("dev", at, "tmpfs", unix.MS_NOSUID, "mode=755,size=64k"); err != nil {
+	if err := os.MkdirAll(at+"/net", 0o755); err != nil {
 		return err
 	}
-	for _, d := range []string{"null", "zero", "full", "random", "urandom", "tty"} {
+	for _, d := range []string{"null", "zero", "full", "random", "urandom", "tty", "net/tun"} { // the freezer looks for the last one
 		f, err := os.Create(at + "/" + d)
 		if err != nil {
 			return err
@@ -225,12 +277,12 @@ func devices(at string) error {
 		}
 	}
 	for n, t := range map[string]string{"fd": "/proc/self/fd", "stdin": "/proc/self/fd/0", "stdout": "/proc/self/fd/1", "stderr": "/proc/self/fd/2", "ptmx": "pts/ptmx"} {
-		if err := os.Symlink(t, at+"/"+n); err != nil {
+		if err := os.Symlink(t, at+"/"+n); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
 	}
 	for n, fs := range map[string][2]string{"shm": {"tmpfs", "mode=1777"}, "pts": {"devpts", "newinstance,ptmxmode=0666,mode=620"}} {
-		if err := os.Mkdir(at+"/"+n, 0o755); err != nil {
+		if err := os.MkdirAll(at+"/"+n, 0o755); err != nil {
 			return err
 		}
 		if err := unix.Mount(n, at+"/"+n, fs[0], unix.MS_NOSUID, fs[1]); err != nil {

@@ -664,17 +664,26 @@ any others.
   few system files while it runs.
 - Not run this way: production, GPU jobs, sidecars, extensions and unsandboxed
   jobs. An approval for ARM Linux doesn't change that for production.
-- The donor lends its system folders, its environments and the folders its
-  policy opens to jobs. Files their owner closed to others and credentials
-  stay there.
-- A job goes to a real machine instead, without counting a failure, when a
-  guest can't give it what it needs: it looks for something only the donor has
-  (such as a folder under `/mnt`, or `docker`), or has files whose names the
-  Mac's disk would merge or can't keep. That disk folds case, accents, `ß` and
-  more, so Mycelium makes each name there and looks, for inputs, outputs and
-  saves. `myce status` says why. A job
-  that reaches a service through its socket alone, without its program, isn't
-  recognised.
+- A job sees the donor's files as its account there would. Only system folders,
+  environments and the folders the donor's policy opens to jobs are lent; the
+  contents of anything else, and of files their owner closed, stay there.
+- A guest never gives a result the donor itself wouldn't. When a job reaches for
+  more than its guest has, its attempt isn't accepted. It starts over on a real
+  machine, without counting a failure, and later jobs that run the same program
+  go straight to one. `myce status` says why. A guest notices when a job:
+  - opens a file that isn't lent, or a socket, pipe or device;
+  - leaves a change outside its own folders, or was told something about the
+    donor's files that changed before it ended;
+  - sends anything beyond its own machine, looks up a name, or is refused by a
+    port of its own where a program listens on the donor;
+  - listens where others can reach it, locks a file that isn't its own, lists or
+    signals the donor's processes, or uses shared memory or message queues
+    others may have made;
+  - has files whose names the Mac's disk would merge or can't keep. That disk
+    folds case, accents, `ß` and more, so Mycelium makes each name there and
+    looks, for inputs, outputs and saves.
+- What differs between any two machines isn't noticed: the size of the memory,
+  the version of the kernel, the names of network cards, readings below `/sys`.
 - Guests give way to every other program on the Mac and use what is left.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned
@@ -717,8 +726,9 @@ install -m 600 criu.cpio STATE_ROOT/follow/criu.cpio
 install -m 755 firecracker STATE_ROOT/follow/firecracker
 ```
 
-- A job stays where it is when it uses the network, `io_uring` or a GPU, runs
-  `unsandboxed`, or leaves processes running in the background. When putting it away fails, it
+- A job stays where it is when it needs more than a guest has (see above), uses
+  `io_uring` or a GPU, runs `unsandboxed`, or leaves processes running in the
+  background. When putting it away fails, it
   runs on, and `myce status` says why it stays.
 - A program only wakes on a processor that has every feature the first one
   showed it. Guests hide the features that only some machines have.

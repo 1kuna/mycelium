@@ -90,9 +90,10 @@ func (f *file) ServeHTTP(w http.ResponseWriter, r *http.Request) { http.ServeFil
 // belongs there, and what its owner closed to others stays closed.
 var system = []string{"/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/var/lib", "/var/cache"}
 
-// empty folders exist everywhere, and what this machine has in them is its
-// own business: a guest has its own processes, devices and temporary files.
-var empty = []string{"/proc", "/sys", "/dev", "/tmp", "/run", "/var/tmp", "/home", "/root", "/mnt"}
+// closed folders show nothing: a guest has its own processes, and what is a
+// device or another machine's here can't be had elsewhere. A job that looks for
+// something in them runs here.
+var closed = []string{"/proc", "/sys", "/dev", "/mnt", "/media"}
 
 // Serve answers for this machine's tools and environments until ctx ends.
 func Serve(ctx context.Context, l Lend) error {
@@ -111,6 +112,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeRelease, d.release)
 	m.HandleFunc(routeRenew, d.renew)
 	m.HandleFunc(routeList, d.list)
+	m.HandleFunc(routeListens, d.listens)
 	m.HandleFunc(routeFetch, d.fetch)
 	m.HandleFunc(routeMany, d.many)
 	m.HandleFunc(routeHot, d.hot)
@@ -388,10 +390,16 @@ func (d *donor) renew(w http.ResponseWriter, r *http.Request) {
 	answer(w, all)
 }
 
-// open reports whether p may be read from elsewhere. Someone on their way to
-// an open folder may pass through the ones above it.
+// open reports whether p may be read from elsewhere.
 func (d *donor) open(p string) bool {
-	return !d.hidden(p) && (d.lent(p) || slices.ContainsFunc(system, func(s string) bool { return body.Under(p, s) }))
+	return !d.hidden(p) && (d.lent(p) || p == nameServers() || slices.ContainsFunc(system, func(s string) bool { return body.Under(p, s) }))
+}
+
+// nameServers is where this machine keeps which server knows the network's names. It is
+// public, and any program that looks up a name reads it, even for this machine's own.
+func nameServers() string {
+	p, _ := filepath.EvalSymlinks("/etc/resolv.conf")
+	return p
 }
 
 // hidden reports whether no job sees p on this machine either.
@@ -399,9 +407,9 @@ func (d *donor) hidden(p string) bool {
 	return slices.ContainsFunc(d.Hidden, func(h string) bool { return body.Under(p, h) })
 }
 
-// bare reports whether a folder is shown with nothing in it.
-func (d *donor) bare(p string) bool {
-	return slices.Contains(empty, p) && !d.above(p)
+// shut reports whether only the names in a folder are told.
+func (d *donor) shut(p string) bool {
+	return slices.ContainsFunc(closed, func(c string) bool { return body.Under(p, c) }) && !d.lent(p) && !d.above(p)
 }
 
 func (d *donor) lent(p string) bool {
@@ -419,26 +427,29 @@ func (d *donor) list(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// listing is what a job may know of a folder: everything in it that this user
+// could see, so that no program is told that something isn't there when it is.
+// What is in a file goes elsewhere only from open folders.
 func (d *donor) listing(p string) *body.Listing {
 	p = filepath.Clean(p)
 	seen := func(q string) bool { return !d.hidden(q) }
-	if d.bare(p) {
+	if d.hidden(p) {
+		return &body.Listing{Err: int(syscall.ENOENT), Still: true}
+	}
+	if d.shut(p) {
 		return body.Names(p, seen)
 	}
-	if !d.open(p) && !d.above(p) {
-		return &body.Listing{Err: int(syscall.ENOENT)}
-	}
-	l := body.List(p, func(p string) bool { return d.lent(p) || d.above(p) }, func(string) bool { return true })
+	l := body.List(p, func(p string) bool { return d.lent(p) || d.above(p) }, seen)
+	l.Still = d.open(p) || p == "/"
 	for name, m := range l.Ents {
 		q := filepath.Join(p, name)
-		// A file this user may read and not everyone isn't lent. The job runs here if it wants that.
-		kept := m.Regular() && !d.readable(q, m) && unix.Access(q, unix.R_OK) == nil
-		if kept || slices.Contains(served, name) && filepath.Base(p) == "bin" || !d.open(q) && !d.above(q) && m.Link == "" && !slices.Contains(empty, q) {
+		if slices.Contains(served, name) && filepath.Base(p) == "bin" {
 			delete(l.Ents, name)
 			l.Closed = append(l.Closed, name)
 		}
+		// Nor does a file of an open folder that this user may read and not everyone.
+		m.Kept = m.Regular() && !d.readable(q, m) && unix.Access(q, unix.R_OK) == nil
 	}
-	l.Closed = slices.DeleteFunc(l.Closed, func(name string) bool { return d.hidden(filepath.Join(p, name)) })
 	return l
 }
 
@@ -446,6 +457,21 @@ func (d *donor) listing(p string) *body.Listing {
 // worker made itself.
 func (d *donor) readable(p string, m *body.Meta) bool {
 	return m != nil && m.Regular() && d.open(p) && (d.lent(p) || m.Mode&0o004 != 0)
+}
+
+// listens answers whether a program here listens on a port.
+func (d *donor) listens(w http.ResponseWriter, r *http.Request) {
+	var port string
+	if !ask(w, r, &port) {
+		return
+	}
+	there, err := body.Listens(port)
+	if err != nil {
+		log.Printf("follow: %v", err)
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	answer(w, there)
 }
 
 func (d *donor) fetch(w http.ResponseWriter, r *http.Request) {

@@ -1,10 +1,12 @@
 package body
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -38,19 +40,22 @@ type world struct {
 	s      *Child
 	group  *os.File // what the job runs in, if anything; this process stays outside, to say how it ended
 	out    *json.Encoder
+	saying sync.Mutex
+	net    *wire
 	mu     sync.Mutex
 	root   int
 	frozen bool
 	waits  map[int]chan syscall.WaitStatus
 	early  map[int]syscall.WaitStatus
 	writes *writes
-	images int // copies so far, each with only what the one before lacks
+	busy   *os.File // when the freezer last worked in the job's place, for whoever hears what the job does
+	images int      // copies so far, each with only what the one before lacks
 }
 
 // whole looks after the job's main process: signals go to it, orphans are
 // reaped, and when it ends so does everything it left behind.
-func whole(s *Child, spec []byte, group *os.File) {
-	w := &world{s: s, group: group, out: json.NewEncoder(os.NewFile(4, "v")), waits: map[int]chan syscall.WaitStatus{}, early: map[int]syscall.WaitStatus{}}
+func whole(s *Child, spec []byte, group *os.File, net *wire) {
+	w := &world{s: s, group: group, net: net, out: json.NewEncoder(os.NewFile(4, "v")), busy: os.NewFile(5, "busy"), waits: map[int]chan syscall.WaitStatus{}, early: map[int]syscall.WaitStatus{}}
 	sig := make(chan os.Signal, 8)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGQUIT, syscall.SIGPIPE, Freeze, Copy, Go)
 	if s.Freezer != "" {
@@ -72,11 +77,12 @@ func whole(s *Child, spec []byte, group *os.File) {
 		must("start", w.start(spec))
 	}
 	w.say(Ending{Up: true})
+	go net.watch(w.say)
 	for g := range sig {
 		switch g {
 		case Go:
 			if w.s.Freezer != "" {
-				must("go on", hold(kitDir+"/group", false))
+				must("go on", w.release())
 			}
 		case Copy:
 			why := w.freeze("--leave-running")
@@ -98,12 +104,13 @@ func (w *world) is(why string) *Frozen {
 	if why != "" {
 		return nil
 	}
+	w.net.seen(w.say)
 	return &Frozen{Root: w.root, Pipes: pipes(), Image: w.images}
 }
 
 func (w *world) say(e Ending) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
+	w.saying.Lock()
+	defer w.saying.Unlock()
 	_ = w.out.Encode(e)
 }
 
@@ -190,6 +197,11 @@ func (w *world) ended(ws syscall.WaitStatus) {
 	if ws.Signaled() {
 		e.Code, e.Signal = 128+int(ws.Signal()), int(ws.Signal())
 	}
+	w.net.seen(w.say)
+	if why := left("/proc"); why != "" {
+		w.say(Ending{Reach: why})
+	}
+	w.saying.Lock()
 	must("verdict", w.out.Encode(e))
 	os.Exit(0)
 }
@@ -288,9 +300,7 @@ func (w *world) freeze(more ...string) string {
 		return ""
 	}
 	w.whole()
-	if err := hold(kitDir+"/group", false); err != nil {
-		must("go on", err)
-	}
+	must("go on", w.release())
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.frozen = false
@@ -307,10 +317,36 @@ func (w *world) whole() {
 	w.images = 0
 }
 
+// release lets the job go on after the freezer.
+func (w *world) release() error {
+	at := tick()
+	_, _ = w.busy.WriteAt(binary.NativeEndian.AppendUint64(nil, uint64(at)), 8)
+	return hold(kitDir+"/group", false)
+}
+
+// tick waits for the kernel's clock to go on and returns the millisecond before
+// that: all that happened until now is no later, and what follows is.
+func tick() int64 {
+	for at := millis(); ; time.Sleep(500 * time.Microsecond) {
+		if millis() > at {
+			return at
+		}
+	}
+}
+
+func millis() int64 {
+	var t unix.Timespec
+	_ = unix.ClockGettime(unix.CLOCK_REALTIME_COARSE, &t)
+	return t.Nano() / 1e6
+}
+
 func (w *world) dump(more []string) string {
 	if err := hold(kitDir+"/group", true); err != nil {
 		return err.Error()
 	}
+	// From here until release it is the freezer that calls the kernel from
+	// inside the job's processes.
+	_, _ = w.busy.WriteAt(binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, uint64(tick())), math.MaxInt64), 0)
 	for _, p := range processes() {
 		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p))
 		s := strings.Fields(string(b[strings.LastIndex(string(b), ")")+1:]))

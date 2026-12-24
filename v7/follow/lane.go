@@ -595,9 +595,6 @@ func (r *Runner) keep(ctx context.Context, s contract.ProcessSpec, p Plan, exe s
 	s.Command = []string{exe, Command, plan, beside(s.Dirs, "use")}
 	s.Isolation, s.Network, s.PlainPayload, s.MemoryLimit = "unsandboxed", true, false, 0
 	s.Env = map[string]string{"PATH": "/usr/bin:/bin", "HOME": s.Dirs.Tmp, "TMPDIR": s.Dirs.Tmp}
-	if goruntime.GOOS == "linux" {
-		s.Env["TMPDIR"] = "/tmp" // a socket's name has to be short
-	}
 	s.Workdir, s.ReadOnly, s.EnvOverlay, s.SidecarOverlays, s.ImageCopies = s.Dirs.Root, nil, nil, nil, nil
 	proc, err := r.Runner.Start(ctx, s)
 	if err != nil {
@@ -640,9 +637,6 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 			out[k] = v
 		}
 	}
-	if job["HOME"] == os.Getenv("HOME") {
-		out["HOME"] = d.Tmp
-	}
 	if job["TMPDIR"] != "" {
 		out["TMPDIR"] = job["TMPDIR"]
 	}
@@ -658,6 +652,7 @@ type use struct {
 	OOM   bool
 	Limit bool // what it ran out of was its own limit
 	Moves bool // it can be put away whole and carry on elsewhere
+	Away  bool // and that is how this ended
 	Late  late // what it had to wait for
 	Cause *contract.Cause
 	// Over says that the job ended as this process did and that everything it
@@ -694,6 +689,7 @@ func follow(p contract.Process, file string) contract.Process {
 			if !u.Over && e.Cause == nil {
 				e.Cause = &contract.Cause{Operation: "follow", Class: "host", Code: "guest_failed", Reason: "nothing says how its guest ended"}
 			}
+			e.PutAway = u.Over && u.Away
 			if u.OOM {
 				e.OOM, e.MemoryLimitHit, e.RAMPeak = true, u.Limit, max(e.RAMPeak, u.RAM)
 			}

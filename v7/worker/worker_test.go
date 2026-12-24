@@ -6045,15 +6045,72 @@ func TestAJobPutAwayWhileItsWorkerRestartsIsNoFailure(t *testing.T) {
 			h.runner.mu.Unlock()
 			h.stop()
 			h.w.wg.Wait()
-			proc.exit(contract.Exit{Code: 75})
+			proc.exit(contract.Exit{Code: 75, PutAway: true})
 			h.boot()
 		} else {
-			proc.exit(contract.Exit{Code: 75})
+			proc.exit(contract.Exit{Code: 75, PutAway: true})
 		}
 		h.until(func() bool { return results() == 1 }, true)
 		r := h.api.results[0]
 		if r.Outcome != contract.OutcomePlanned {
 			t.Errorf("restart=%v: a job that was put away was reported as %s (%+v)", restart, r.Outcome, r.Cause)
 		}
+	}
+}
+
+// It asks again after the restart. The guest refuses the first time, so the stop
+// is taken back, and then the second request, which was already waiting, works.
+func TestAFreezeAfterARefusalIsNoFailure(t *testing.T) {
+	h := makeHarness(t)
+	h.moves = true
+	h.boot()
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.clock.Advance(time.Minute)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { n, _, _, _ := proc.state(); return n == 1 }, false)
+	h.runner.mu.Lock()
+	h.runner.adopt[ref1] = proc
+	h.runner.mu.Unlock()
+	h.restart()
+	h.until(func() bool { n, _, _, _ := proc.state(); return n == 2 }, false)
+	if err := os.WriteFile(filepath.Join(proc.dirs.Checkpoint, contract.CheckpointRefused), []byte("it left a background process running (x)"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.until(func() bool {
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		return h.w.attempts[ref1].stop == nil
+	}, true)
+	proc.exit(contract.Exit{Code: 75, PutAway: true})
+	results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
+	h.until(func() bool { return results() == 1 }, true)
+	if r := h.api.results[0]; r.Outcome != contract.OutcomePlanned {
+		t.Errorf("reported as %s (%+v)", r.Outcome, r.Cause)
+	}
+}
+
+// Only the process around a guest says that a job can't be put away. A job that
+// makes its own saves may have a file of that name.
+func TestAJobsOwnFileIsNoRefusal(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Resumable = true })}})
+	h.until(func() bool { return h.runner.count() == 1 }, false)
+	proc := h.runner.proc(0)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
+	h.until(func() bool { n, _, _, _ := proc.state(); return n == 1 }, false)
+	if err := os.WriteFile(filepath.Join(proc.dirs.Checkpoint, contract.CheckpointRefused), []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		h.cycle()
+		h.clock.Advance(time.Second)
+		time.Sleep(5 * time.Millisecond)
+	}
+	h.w.mu.Lock()
+	defer h.w.mu.Unlock()
+	if h.w.attempts[ref1].stop == nil {
+		t.Error("the stop was dropped")
 	}
 }

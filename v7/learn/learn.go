@@ -12,6 +12,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -221,8 +222,9 @@ type State struct {
 	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
 	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
 	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
-	Forms    map[string]contract.FormResult `json:"forms,omitempty"`   // formKey -> the newest verdict
-	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"` // GPU platform -> device faults alone and shared
+	Forms    map[string]contract.FormResult `json:"forms,omitempty"`    // formKey -> the newest verdict
+	NoGuest  map[string]string              `json:"no_guest,omitempty"` // guestKey -> why a guest couldn't run it
+	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"`  // GPU platform -> device faults alone and shared
 	// Readers outside the estimator: the portability report's clean peaks
 	// and each machine's interruption count (host faults and planned ends).
 	CleanPeaks    map[contract.WorkKey]PoolPeaks `json:"clean_peaks,omitempty"`
@@ -254,6 +256,9 @@ func (s *State) init() {
 	}
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
+	}
+	if s.NoGuest == nil {
+		s.NoGuest = map[string]string{}
 	}
 	if s.Forms == nil {
 		s.Forms = map[string]contract.FormResult{}
@@ -312,6 +317,7 @@ func (s *State) Clone() *State {
 			out.Staged[k] = &m
 		}
 		out.Forms = maps.Clone(s.Forms)
+		out.NoGuest = maps.Clone(s.NoGuest)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
 		out.Interruptions = maps.Clone(s.Interruptions)
 	}
@@ -496,6 +502,9 @@ func (s *State) fold(o *contract.Observation) {
 	if f := o.Form; f != nil {
 		key := formKey(f.Program, o.Variant, f.From, f.Version)
 		s.Forms[key] = s.Forms[key].Then(*f, o.At)
+	}
+	if o.NoGuest != "" {
+		s.NoGuest[guestKey(o.Program, o.Guest)] = o.NoGuest
 	}
 	if o.BuildRecipe != "" {
 		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
@@ -707,6 +716,15 @@ func (e *estimator) Met(input contract.EstimateInput, v contract.Variant, m cont
 // Refused answers for one form of one kind of work under one translation.
 func (e *estimator) Refused(r contract.RebuiltBy) string {
 	return e.Forms[formKey(r.Program, r.Form, "", r.Version)].Refused
+}
+
+// Unsuited answers for a program, whose code is part of what it is known by.
+func (e *estimator) Unsuited(program contract.WorkKey) string {
+	return e.NoGuest[guestKey(program, contract.GuestVersion)]
+}
+
+func guestKey(program contract.WorkKey, version int) string {
+	return string(program) + "\x00" + strconv.Itoa(version)
 }
 
 // Estimate answers the one estimate for a route. Each term takes the exact

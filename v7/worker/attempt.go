@@ -1554,6 +1554,9 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // custody before delivery so a restart still sends it.
 func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
 	w.mu.Lock()
+	if exit.PutAway && a.stop == nil { // the stop that asked for it was taken back before it was done
+		a.stop = &stopReq{cause: contract.StopLeave, save: true}
+	}
 	end := exit.At
 	if end.IsZero() {
 		end = w.clock.Now()

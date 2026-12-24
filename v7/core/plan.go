@@ -221,6 +221,10 @@ func (p *pendingEstimator) Estimate(input contract.EstimateInput, variant contra
 
 func (p *pendingEstimator) Refused(r contract.RebuiltBy) string { return p.build().Refused(r) }
 
+func (p *pendingEstimator) Unsuited(program contract.WorkKey) string {
+	return p.build().Unsuited(program)
+}
+
 func (p *pendingEstimator) Met(input contract.EstimateInput, variant contract.Variant, machine contract.MachineView) bool {
 	return p.build().Met(input, variant, machine)
 }
@@ -801,7 +805,11 @@ type unproven struct {
 // take now is asked about once for its kind: only a trial can use it.
 func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	for i := range s.Jobs {
-		s.Jobs[i].Estimates = map[contract.RouteKey]contract.Estimate{}
+		j := &s.Jobs[i]
+		j.Estimates = map[contract.RouteKey]contract.Estimate{}
+		if j.NoGuest == "" && !j.Frozen { // what is frozen ran in one
+			j.NoGuest = est.Unsuited(j.Program)
+		}
 	}
 	using := map[formUse]int{}
 	for i := range s.Jobs {
@@ -862,6 +870,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	wj.ReplacementRelease = nil
 	carried := wj.CarryTo == st.Machine
 	wj.YieldTo, wj.CarryTo = "", ""
+	if est := w.q.estimator; est != nil && wj.NoGuest == "" && !wj.Checkpoint.Whole() {
+		wj.NoGuest = est.Unsuited(w.q.program(wj)) // as the plan had it
+	}
 	wj.Attempt = max(wj.Attempt, wj.LastGranted) + 1
 	kind := m.rec.Inventory.KindFor(v.Target)
 	a := &store.Attempt{

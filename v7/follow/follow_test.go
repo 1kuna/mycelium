@@ -220,9 +220,11 @@ func TestDonorLendsOnlyWhatIsOpen(t *testing.T) {
 	if m := (&body.Meta{Mode: 0o100600}); (&donor{}).readable("/etc/closed", m) {
 		t.Error("a system file its owner closed was lent")
 	}
-	if err := d.call(ctx, routeList, root, &l); err != nil || !slices.Contains(l.Closed, "private") {
+	l = body.Listing{}
+	if err := d.call(ctx, routeList, root+"/private", &l); err != nil || l.Ents["key"] == nil || !l.Ents["key"].Kept || l.Still {
 		t.Errorf("nobody is told that something is kept back: %+v, %v", l, err)
 	}
+	l = body.Listing{}
 	if err := d.call(ctx, routeList, root+"/open/bin", &l); err != nil || !slices.Contains(l.Closed, "docker") {
 		t.Errorf("docker looks usable: %+v, %v", l, err)
 	}
@@ -240,7 +242,7 @@ func TestTranslate(t *testing.T) {
 	base := map[string]string{"PATH": "/usr/bin", "HOME": "/home/me", "LANG": "C.UTF-8"}
 	d := contract.AttemptDirs{Tmp: "/a/tmp"}
 	got := translate(map[string]string{"PATH": "/mac/bin", "HOME": "/Users/me", "MINE": "1"}, base, d)
-	if got["PATH"] != "/usr/bin" || got["HOME"] != "/a/tmp" || got["MINE"] != "1" || got["LANG"] != "C.UTF-8" {
+	if got["PATH"] != "/usr/bin" || got["HOME"] != "/home/me" || got["MINE"] != "1" || got["LANG"] != "C.UTF-8" {
 		t.Errorf("%v", got)
 	}
 	if got := translate(map[string]string{"PATH": "/env/bin:/usr/bin"}, base, d); got["PATH"] != "/env/bin:/usr/bin" {

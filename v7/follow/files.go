@@ -102,6 +102,7 @@ func (p Plan) here(i int, seen string) string {
 // listing shows a folder of the job's here as the job's user would have it.
 func (p Plan) listing(i int, dir string) *body.Listing {
 	l := body.List(dir, func(string) bool { return true }, p.Folders[i].shows)
+	l.Still = true
 	for _, m := range l.Ents {
 		m.UID, m.GID = uint32(p.About.UID), uint32(p.About.GID)
 		m.Ino ^= 1 << 62 // the donor may use the same number
@@ -132,7 +133,7 @@ func (p Plan) lead(dir string, l *body.Listing) {
 			return
 		}
 		if l.Err != 0 {
-			*l = body.Listing{}
+			*l = body.Listing{Still: true}
 		}
 		if l.Ents == nil {
 			l.Ents = map[string]*body.Meta{}
@@ -167,7 +168,7 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 	if i := s.own(p); i >= 0 {
 		l = s.job.listing(i, s.job.here(i, p))
 	} else if only {
-		l = &body.Listing{Err: 2}
+		l = &body.Listing{Err: 2, Still: true}
 		s.job.lead(p, l)
 	} else {
 		l = &body.Listing{}
@@ -185,6 +186,19 @@ func (s *shelf) list(p string) (*body.Listing, error) {
 		return o, nil
 	}
 	s.dirs[p] = l
+	return l, nil
+}
+
+// again is a folder of the donor's as it is now. A donor that is gone answers
+// nothing, and the job goes on: it needs it for something else or not at all.
+func (s *shelf) again(p string) (*body.Listing, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, 5*time.Second)
+	defer cancel()
+	l := &body.Listing{}
+	if err := s.d.call(ctx, routeList, p, l); err != nil {
+		return nil, err
+	}
+	s.job.lead(p, l)
 	return l, nil
 }
 

@@ -774,7 +774,7 @@ func (h *harness) bootWith(cfg Config) {
 // config is the worker config over the harness's fakes.
 func (h *harness) config() Config {
 	cfg := Config{
-		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root},
+		Node:     contract.NodeConfig{Host: "node-a", StateRoot: h.root, MovesJobs: h.moves},
 		API:      h.api,
 		Runner:   h.runner,
 		Prober:   h.prober,

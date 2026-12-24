@@ -638,6 +638,8 @@ type Observation struct {
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
 	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
+	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of GuestVersion couldn't run Program
+	Guest       int                 `json:"guest,omitempty"`
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
 	StagedBytes uint64              `json:"staged_bytes"`
@@ -1163,6 +1165,9 @@ type Estimator interface {
 	Met(input EstimateInput, variant Variant, machine MachineView) bool
 	// Refused is why a rebuilt form was found wrong, "" if it was not.
 	Refused(RebuiltBy) string
+	// Unsuited is why a guest couldn't run this program, "" if none has tried
+	// or it could.
+	Unsuited(program WorkKey) string
 }
 
 // ---- Planner input and output -------------------------------------------

@@ -94,6 +94,22 @@ func (f *files) List(p string, l *body.Listing) error {
 	return err
 }
 
+// Again is List as it is now.
+func (f *files) Again(p string, l *body.Listing) error {
+	got, err := f.s.again(p)
+	if err == nil {
+		*l = *got
+	}
+	return err
+}
+
+// Listens reports whether a program on the donor listens on a port.
+func (f *files) Listens(port string, there *bool) error {
+	ctx, cancel := context.WithTimeout(f.s.ctx, 5*time.Second)
+	defer cancel()
+	return f.s.d.call(ctx, routeListens, port, there)
+}
+
 func (f *files) Place(q [2]string, name *string) (err error) {
 	if i := f.s.own(q[0]); i >= 0 {
 		*name = strconv.Itoa(i) + strings.TrimPrefix(q[0], f.s.job.Folders[i].Seen)
@@ -295,7 +311,7 @@ func (k *keeper) hear(sig chan os.Signal) {
 func (k *keeper) leave(o order) {
 	_ = os.Remove(k.p.Disk)
 	if o.Freeze {
-		k.tell(func(u *use) { u.Over = true })
+		k.tell(func(u *use) { u.Over, u.Away = true, true })
 		os.Exit(Moved)
 	}
 	os.Exit(128 + o.Signal)
@@ -556,7 +572,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 			if err := cs.write(disk, m.Free, k.out.at()); err != nil {
 				return 0, up, err
 			}
-			k.tell(func(u *use) { u.Over = true })
+			k.tell(func(u *use) { u.Over, u.Away = true, true })
 			return Moved, up, nil
 		case m.End != nil:
 			k.ended(shelf, d, m)

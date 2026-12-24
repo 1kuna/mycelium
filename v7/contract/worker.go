@@ -255,6 +255,10 @@ const CauseSetupBusy = "setup_busy"
 // has. The queue keeps it out of guests from then on, and counts no failure.
 const CauseGuestUnsuited = "guest_unsuited"
 
+// GuestVersion goes up whenever guests can do more, so that programs they
+// could not run before are tried again.
+const GuestVersion = 1
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"
