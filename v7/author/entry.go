@@ -285,6 +285,12 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: Git ignores "+strings.Join(files, " or ")+", so the job would not get it. Track it"+without)
 		}
 	}
+	if e.Environment.Backend == "npm" && suite.generated != nil {
+		if err := attachLock(&e.Environment, root); err != nil {
+			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
+		}
+		maps.Copy(e.Environment.Files, suite.generated)
+	}
 	if !strings.ContainsAny(command[0], "/\\") {
 		locked := e.Environment
 		if err := attachLock(&locked, root); err != nil {

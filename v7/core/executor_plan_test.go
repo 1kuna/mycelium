@@ -689,7 +689,6 @@ func TestCommandImmediateReplicas(t *testing.T) {
 			if !ok || want == nil || a.PlannedOn != (contract.PlanSample{Session: want.Session, Sequence: e.q.machines[want.Machine].sample.Sequence}) {
 				t.Fatal("lost fence")
 			}
-			a.PlannedOn = contract.PlanSample{}
 			gotJSON, err := json.Marshal(a.Attempt)
 			if err != nil {
 				return err

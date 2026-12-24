@@ -206,8 +206,9 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
-	diskAt            time.Time // previous host reading, for the disk rate
-	diskBytes         uint64
+	hostAt            time.Time  // when the last host reading was taken
+	diskBytes         uint64     // moved by then
+	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
@@ -734,7 +735,7 @@ func (w *worker) start(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	inv.BinarySHA256, inv.WorkerService = w.cfg.BinarySHA256, w.cfg.WorkerService
+	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
 	inv.WheelImages = false
 	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
@@ -1780,10 +1781,11 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 			a.beside.observe(s, r, w.inventory.LogicalCPUs)
 		}
 	}
-	if dt := s.At.Sub(w.diskAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.diskAt.IsZero() {
+	if dt := s.At.Sub(w.hostAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.hostAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
-	w.diskAt, w.diskBytes = s.At, s.DiskBytes
+	w.freeGoneLocked(&s)
+	w.hostAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
@@ -2294,7 +2296,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.mu.Lock()
 	// PATH checks refresh independently of hardware.
 	inv.ToolVersions = w.inventory.ToolVersions
-	inv.BinarySHA256, inv.WorkerService = w.inventory.BinarySHA256, w.inventory.WorkerService
+	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.inventory.BinarySHA256, w.inventory.WorkerService, w.inventory.MovesJobs
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement

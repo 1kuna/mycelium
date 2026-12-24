@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"slices"
 	"time"
 
 	"mycelium/v7/contract"
@@ -90,4 +91,51 @@ func (l *coreLog) now(start, at time.Time, r contract.AttemptReading) *coreUse {
 		use = coreUse{min(max(use.cores, least.cores), most.cores), min(max(use.wants, least.wants), most.wants)}
 	}
 	return &use
+}
+
+// coreSpan is a command that has ended, and the cores it used.
+type coreSpan struct {
+	start, end time.Time
+	cores      float64
+}
+
+// during is how many cores it adds to an average from from to to.
+func (g coreSpan) during(from, to time.Time) float64 {
+	start, end := g.start, g.end
+	if start.Before(from) {
+		start = from
+	}
+	if end.After(to) {
+		end = to
+	}
+	if from.IsZero() || !end.After(start) {
+		return 0
+	}
+	return g.cores * float64(end.Sub(start)) / float64(to.Sub(from))
+}
+
+// freeCoresLocked frees the cores of a's command, which ended at end. How many
+// cores are idle is an average over the last reading, so it still counts
+// there. A job waiting for that room would seem not to fit yet, and other work
+// would get in only to be stopped for it a moment later.
+func (w *worker) freeCoresLocked(a *attempt, end time.Time) {
+	g := coreSpan{a.rec.StartedAt, end, a.beside.used}
+	if ran := end.Sub(g.start).Seconds(); a.beside.seconds == 0 && ran > 0 { // it ended before its second reading
+		g.cores = a.reading.CPUSeconds / ran
+	}
+	w.gone = append(w.gone, g)
+	w.sample.FreeCPUs = min(float64(w.inventory.LogicalCPUs), w.sample.FreeCPUs+g.during(w.sample.CPUFrom, w.sample.CPUTo))
+}
+
+// freeGoneLocked does the same in a new reading, for the commands that ended
+// since it began. What they used in their last moments was never read, and they
+// may have gone quiet first. The last reading has them freed already, so they
+// free no more than that here.
+func (w *worker) freeGoneLocked(s *contract.Sample) {
+	free := s.FreeCPUs
+	w.gone = slices.DeleteFunc(w.gone, func(g coreSpan) bool {
+		free += g.during(s.CPUFrom, s.CPUTo)
+		return s.CPUFrom.IsZero() || !g.end.After(s.CPUFrom)
+	})
+	s.FreeCPUs = max(s.FreeCPUs, min(free, w.sample.FreeCPUs))
 }

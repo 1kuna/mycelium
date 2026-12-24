@@ -41,7 +41,7 @@ import (
 	"mycelium/v7/internal/memberfs"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/internal/testhost"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/shared"
 	"mycelium/v7/store"
 )
@@ -4630,7 +4630,7 @@ func TestCheckinLargeOffers(t *testing.T) {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			e := newEnv(t)
 			e.q.cfg.Variants = environment.Variants
-			e.q.cfg.Planner = plan.New()
+			e.q.cfg.Planner = pour.New()
 			c := workerRound(1)
 			c.ControlBytes = contract.ControlBytes
 			c.SetupPermits = count

@@ -21,7 +21,7 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/internal/command"
 	"mycelium/v7/internal/paged"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -115,7 +115,7 @@ func openContactQueue(t *testing.T, clock contract.Clock, replicated bool) (cont
 			t.Fatal(err)
 		}
 	}
-	cfg := core.Config{Clock: clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register,
+	cfg := core.Config{Clock: clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: func(contract.Spec) string { return "" }}
 	if !replicated {
 		cfg.DB = filepath.Join(t.TempDir(), "queue.db")

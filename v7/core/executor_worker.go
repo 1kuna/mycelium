@@ -1199,7 +1199,7 @@ func (s *custodyStep) decide() error {
 		if report.Retry {
 			report.Sample.MemoryStale = true
 		}
-		small := q.diskReport(report)
+		small := q.report(report)
 		report = s.req.custodyBase.report
 		if s.req.custodyBase.stagingRoot != nil {
 			report.BuildStaging = s.sizes

@@ -60,6 +60,8 @@ type Job struct {
 	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
+	// Thrown is what stops for other work cost it since its last save.
+	Thrown time.Duration `json:"thrown,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
 	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
 	OutputLosses    int                           `json:"output_losses,omitempty"` // attempts whose outputs could not be read
@@ -253,6 +255,7 @@ type Attempt struct {
 
 	DiskRoom      map[string]uint64                `json:"disk_room,omitempty"` // volume -> free room at the grant, after a disk refusal there
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
+	Aside         int64                            `json:"aside,omitempty"` // contract.Start.Aside
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`
@@ -302,6 +305,7 @@ type Attempt struct {
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
+	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
@@ -564,6 +568,7 @@ type LogRow struct {
 	Raw     []byte    `json:"raw,omitempty"`   // preserve non-UTF-8 and split code points
 	End     int64     `json:"end,omitempty"`   // worker's stream offset after this chunk
 	Apart   int64     `json:"apart,omitempty"` // LogSpan.Apart
+	Tail    bool      `json:"tail,omitempty"`  // LogSpan.Tail
 }
 
 func (r LogRow) Contents() string {

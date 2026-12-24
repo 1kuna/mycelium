@@ -103,11 +103,11 @@ func (f *files) Again(p string, l *body.Listing) error {
 	return err
 }
 
-// Listens reports whether a program on the donor listens on a port.
-func (f *files) Listens(port string, there *bool) error {
+// InUse is body.InUse on the donor.
+func (f *files) InUse(what string, there *bool) error {
 	ctx, cancel := context.WithTimeout(f.s.ctx, 5*time.Second)
 	defer cancel()
-	return f.s.d.call(ctx, routeListens, port, there)
+	return f.s.d.call(ctx, routeInUse, what, there)
 }
 
 func (f *files) Place(q [2]string, name *string) (err error) {
@@ -242,7 +242,7 @@ func Main(args []string) int {
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
 	if k.out.sent = k.p.LogAt; k.p.Save != "" {
 		beside := filepath.Dir(k.p.Save)
-		k.out.log, k.out.own = filepath.Join(beside, contract.LogSentFile), filepath.Join(beside, contract.LogApartFile)
+		k.out.log, k.out.own, k.out.tail = filepath.Join(beside, contract.LogSentFile), filepath.Join(beside, contract.LogApartFile), filepath.Join(beside, contract.LogTailFile)
 	}
 	go k.hear(sig)
 	go k.pauses()
@@ -460,7 +460,13 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		if err := k.out.hold(p.Disk + ".out"); err != nil {
 			return 0, false, err
 		}
-		defer func() { err = errors.Join(err, k.out.all()) }()
+		defer func() {
+			if up {
+				err = errors.Join(err, k.out.over())
+			} else {
+				err = errors.Join(err, k.out.all())
+			}
+		}()
 	}
 	if thaw != nil {
 		if err := k.out.catchUp(p.Save); err != nil {

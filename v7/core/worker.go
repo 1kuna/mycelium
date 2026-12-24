@@ -238,7 +238,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 			q.mu.state.Unlock()
 			return contract.CheckinReply{}, err
 		}
-		if reply, ok := q.heartbeat(q.diskReport(c)); ok {
+		if reply, ok := q.heartbeat(q.report(c)); ok {
 			q.mu.state.Unlock()
 			return reply, nil
 		}
@@ -255,7 +255,7 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	}
 	now := q.clock.Now()
 	var reply contract.CheckinReply
-	c = q.diskReport(c)
+	c = q.report(c)
 	changed, err := q.local().reconcileCheckin(c, now, &reply)
 	if err != nil {
 		return contract.CheckinReply{}, err
@@ -298,6 +298,17 @@ func (q *Queue) heartbeat(c contract.Checkin) (contract.CheckinReply, bool) {
 	}
 	q.publishCheckin(c, now, false, &reply)
 	return reply, true
+}
+
+// report is c with what the queue adds to its readings. It does so before
+// anything looks at them, so that the check of a grant counts running work
+// just as the plan that made the grant did.
+func (q *Queue) report(c contract.Checkin) contract.Checkin {
+	c = q.diskReport(c)
+	if m := q.machines[c.Machine]; m != nil && !q.legacyPlacement {
+		c.Sample = withGrowth(m.sample, c.Sample)
+	}
+	return c
 }
 
 // The worker timestamps the free-space reading independently of memory.
@@ -621,9 +632,6 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	// cadence even when this report itself writes no custody changes.
 	opened := !q.legacyPlacement && m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := !q.legacyPlacement && len(c.Attempts) < m.reported
-	if !q.legacyPlacement {
-		c.Sample = withGrowth(m.sample, c.Sample)
-	}
 	m.noteWritten(c)
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
@@ -866,7 +874,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 			wa.WorkerStopAt = w.now
 			if r.Phase == contract.PhaseSaving && r.StopKind != contract.StopMemory {
 				wa.WorkerStopGrace = q.window(wa.Machine)
-				if j := w.jobOr(a.Ref.Job); j != nil {
+				if wa.CanMove == contract.MoveProgram {
+					wa.WorkerStopGrace += q.freezing(wa)
+				} else if j := w.jobOr(a.Ref.Job); j != nil {
 					if c := j.SaveFor(a.VariantKey); c != nil && c.SaveSeconds > 0 {
 						wa.WorkerStopGrace += time.Duration(c.SaveSeconds * float64(time.Second))
 					}
@@ -1651,6 +1661,9 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 }
 
 func checkpointFiles(p contract.CheckpointPublication) contract.FileManifest {
+	if p.Sending != nil {
+		return nil // none is here yet
+	}
 	files := contract.FileManifest{contract.CheckpointMarker: p.Marker}
 	maps.Copy(files, p.Checkpoint.Files)
 	return files
@@ -1673,6 +1686,14 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 
 func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
 	s := q.jobs[p.Ref.Job].Spec
+	if p.Sending != nil {
+		return contract.CheckpointAck{}, q.change(func(w *txn) error {
+			a := w.attempt(store.AttemptID(p.Ref))
+			w.drop = append(w.drop, slices.DeleteFunc(slices.Clone(a.Sending), func(r contract.FileRef) bool { return slices.Contains(p.Sending, r) })...)
+			a.Sending = p.Sending
+			return nil
+		})
+	}
 	// A job that keeps its own saves may call its files what it likes.
 	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
 	if program && !s.SavesWhole() {
@@ -1680,8 +1701,9 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 	}
 	err := q.change(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
-		a.LastSave = w.now
+		a.LastSave, a.Sending = w.now, nil
 		j := w.job(p.Ref.Job)
+		j.Thrown = 0
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
@@ -1760,7 +1782,7 @@ func appendLog(tx *store.Tx, c contract.LogChunk, now time.Time) error {
 			}
 		}
 		row.Text, row.End = string(c.Span.Data), c.Span.Offset+c.Span.Count
-		row.Apart = c.Span.Apart
+		row.Apart, row.Tail = c.Span.Apart, c.Span.Tail
 		if !utf8.ValidString(row.Text) {
 			row.Text, row.Raw = "", c.Span.Data
 		}
@@ -1982,7 +2004,7 @@ func (q *Queue) shownSince(from contract.AttemptRef, before int) (n int64) {
 	}
 	err := q.db.Read(func(tx *store.Tx) error {
 		for at := from; at.Attempt < before; at.Attempt++ {
-			last, err := lastLog(tx, at)
+			last, err := lastShown(tx, at)
 			if err != nil {
 				return err
 			}

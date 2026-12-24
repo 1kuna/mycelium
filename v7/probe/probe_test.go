@@ -150,6 +150,9 @@ func TestCPUMeterKeepsLastReadingUntilAnIntervalMeasures(t *testing.T) {
 			t.Fatalf("%s: %v, want %v", c.name, got, c.want)
 		}
 	}
+	if m.from != at.Add(time.Second) || m.to != at.Add(2*time.Second) {
+		t.Fatalf("the last measured interval is %v to %v", m.from.Sub(at), m.to.Sub(at))
+	}
 	if m.base.total != 10 {
 		t.Fatalf("a reset kept its old base: %+v", m.base)
 	}

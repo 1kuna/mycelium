@@ -303,14 +303,19 @@ type besideUse struct {
 	at             time.Time
 	cpu            float64
 	own, host      uint64
+	used           float64 // cores the tree itself used between the last two readings
 	seconds, cores float64 // observed time, and busy core-seconds of the others
 	bytes          float64
 }
 
 func (b *besideUse) observe(s contract.Sample, r contract.AttemptReading, cpus int) {
+	if !s.CPUTo.IsZero() && !s.CPUTo.After(b.at) {
+		return // the processors have not been measured again since
+	}
 	next := *b
 	next.at, next.cpu, next.own, next.host = s.At, r.CPUSeconds, r.Disk.Bytes(), s.DiskBytes
 	if dt := s.At.Sub(b.at).Seconds(); !b.at.IsZero() && dt > 0 && next.host >= b.host {
+		next.used = max(0, next.cpu-b.cpu) / dt
 		next.seconds += dt
 		next.cores += max(0, (float64(cpus)-s.FreeCPUs+s.BuildCPUs)*dt-(next.cpu-b.cpu))
 		next.bytes += max(0, float64(next.host-b.host)-float64(next.own-min(next.own, b.own)))
@@ -1259,7 +1264,9 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	}
 	w.mu.Lock()
 	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
-	a.refusedRAM = refusedRAM
+	if refusedRAM != nil {
+		a.refusedRAM = refusedRAM
+	}
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its
@@ -1343,6 +1350,16 @@ func (w *worker) admitStart(a *attempt) error {
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
 	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], ramEvidence(&mv))
+		// What dropping cache still gives is no lack: the next launch has it dropped.
+		short, atOnce := plan.Shortfall(&mv, a.launch.Devices)
+		for _, pl := range w.sample.Pools {
+			if pl.Name == "ram" {
+				if atOnce {
+					short -= min(short, pl.ReleasableBytes)
+				}
+				a.refusedRAM = &contract.RAMRetry{At: w.sample.At, Usable: pl.Launches(atOnce), Short: short}
+			}
+		}
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
@@ -1622,6 +1639,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	w.mu.Lock()
 	a.phase = contract.PhaseExited
+	w.freeCoresLocked(a, end)
 	w.backgroundRule()
 	// Sample again with the exited tree out of the process list.
 	w.requestSample()

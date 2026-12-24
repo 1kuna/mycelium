@@ -655,6 +655,14 @@ Linux 6.12.123 with [this patch](../deploy/guest-kernel.patch),
 install -m 600 arch/arm64/boot/Image STATE_ROOT/follow/kernel-arm64
 ```
 
+Test another version before using it, with the package tests in `v7/body` on that
+kernel. On 7.0 no program started from the donor's files, as the kernel refuses
+`security.capability` there without asking Mycelium.
+
+Without the patch, every job that locks a file goes to a real machine, since the
+guest can't tell which file it was. `myce status` says so at the donor, and at any
+machine that moves its own jobs.
+
 The donor also needs `mkfs.ext4` (e2fsprogs). Macs fetch the kernel from the
 donor and find a new donor by themselves. `myce status` shows these jobs like
 any others.
@@ -678,14 +686,18 @@ any others.
   - sends anything beyond its own machine, looks up a name, or is refused by a
     port of its own where a program listens on the donor;
   - takes a port of its own choice, or listens, where other computers can reach
-    it, locks a file that isn't its own, lists or
-    signals the donor's processes, or uses shared memory or message queues
-    others may have made;
+    it, or one that a program of the donor has already;
+  - locks a file that isn't its own, in any of Linux's ways, or uses shared memory
+    or message queues others may have made;
+  - lists the donor's processes, signals or asks about one by its number, or reads
+    the lists of the donor's connections, locks or keys below `/proc`;
   - has files whose names the Mac's disk would merge or can't keep. That disk
     folds case, accents, `ß` and more, so Mycelium makes each name there and
     looks, for inputs, outputs and saves.
   [What a guest doesn't notice](native-isolation.md#jobs-in-a-guest) is short.
 - Guests give way to every other program on the Mac and use what is left.
+  macOS also lets their timers run late: a wait of 100 ms takes 150 to 200 ms there,
+  and one of 10 ms about 25 ms. A job that mostly polls in small steps takes longer.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned
   the environment away, the attempt ends with `donor_lost` and runs again.
@@ -744,6 +756,9 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - The queue keeps only the newest save, and deletes it after the job ends.
 - If a save can't be used, the job starts from the beginning. If the machine only
   failed to wake it this time, the save stays and is tried again.
+- Turned off again (`myce install --moves-jobs=false`), a machine lets the jobs it
+  runs end there. Once none that a job may use is set to move jobs, one that was put
+  away starts over, and its log says why. While such a machine isn't ready, it waits.
 
 ### Carry on after a machine is lost
 
@@ -753,8 +768,9 @@ that has `--moves-jobs` with `myce install --copies-jobs` (`"copies_jobs": true`
 Linux machines take such jobs over, but make no copies themselves yet.
 
 - For a copy the job stands still while its guest saves the memory it wrote since
-  the copy before, about half a second for a program of 600 MB. It then runs on
-  while its Mac sends what changed. The next copy waits 50 times as long as that
+  the copy before, about half a second for a program of 600 MB. The first copy
+  holds all its memory, so a program of 3 GB stands still for about 5 seconds then.
+  It runs on while its Mac sends what changed. The next copy waits 50 times as long as that
   pause was, so copies cost about 2% of a job's time, and a lost machine about
   that much work.
 - One machine with room for the job stands by: it fetches each copy as it is made,
@@ -765,6 +781,9 @@ Linux machines take such jobs over, but make no copies themselves yet.
   machine here has that, the job starts over and its log says why.
 - Copies are saves like any other. The queue takes them from the machine that has
   the job, keeps the newest, and keeps its files on two machines.
+  All of a job's copies go within minutes of its end, also one that was still
+  being sent. A machine that never comes back keeps what is on its own disk: its
+  running jobs' folders and copies, which hold their memory.
 - A worker always has a request waiting at the queue. When it doesn't come back
   with the next one for five seconds, longer on a connection that is often late,
   the queue gives the jobs that were copied within the last 75 seconds to other
@@ -773,7 +792,10 @@ Linux machines take such jobs over, but make no copies themselves yet.
   twice. Only the machine that has the job now can deliver its result, saves and
   output.
 - What a copied job prints appears once the copy that holds it is safe, usually
-  within half a minute. So the machine that takes over never prints a line again.
+  within half a minute. What it prints after its last copy appears once its result
+  is accepted. So a machine that takes over never shows a line again.
+- After three copies in a row fail, no more are made. The log says so, and that
+  the lines from there on are printed again if the machine is lost.
 - When more than half of the machines go quiet at once, the queue's own connection
   is the likelier fault, and nothing is given away early.
 
@@ -1612,17 +1634,17 @@ independently of the planner's route scoring.
 
 ### Compare or switch the planner
 
-Two planners can decide what runs where. The default is unchanged. The new one,
-`pour`, prices every job on every machine and is off unless the queue host's
-`config.json` names it:
+`pour` decides what runs where: it prices every job on every machine. The old
+planner, `plan`, stays as the way back until `pour` has had a clean week. Two
+settings in the queue host's `config.json` name a planner:
 
-- `"shadow": "pour"` lets it decide beside the default without acting. Where it
+- `"planner": "plan"` puts the old one in charge. Remove the line, or name
+  `pour`, to go back; running work and history are the same for both.
+- `"shadow": "plan"` lets the other one decide beside it without acting. Where it
   would have started or stopped something else, it adds a line to `shadow.jsonl`
   beside the queue database. The file keeps at most two 64 MB parts.
   It decides after the queue has moved on, and skips a pass while it still
   works on the last one.
-- `"planner": "pour"` puts it in charge. Remove the line to go back; running
-  work and history are the same for both.
 
 `"rebuild_for"` names the GPU platforms that jobs written for another maker may
 run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
@@ -1632,7 +1654,7 @@ any other project's run as written and are never checked, and `[]` means none.
 While the file has a setting this release doesn't know, such as a misspelled one,
 nothing is rebuilt and the queue's log names it. What already runs in a
 rebuilt form finishes, and proofs are kept. Only `pour` uses rebuilt forms:
-under the default planner jobs have none, proven or not, whatever these say.
+under `plan` jobs have none, proven or not, whatever these say.
 
 A release from before rebuilt forms counts a rebuilt program's crash against
 the job itself, which also fails production waiting for it. Before going back
@@ -2194,7 +2216,11 @@ environment build offer. Check `interactive_reserve_gb` before resuming
 lending. To remove the override, use `myce host profile HOST --shared=false`
 in the same sequence. The installed role and slice still apply.
 
-The queue prefers ordinary hosts that can start the work. On shared hosts
+A shared host is the last choice, because jobs there slow down whoever works on
+it. A job goes there only when no other host can start it about as soon: within
+a few seconds, or a tenth of the job's own run if that is longer, counted from
+when it was queued. Production and interactive work still go where they are done
+first, and work that fits nowhere else runs there as before. On shared hosts
 macOS runs the supervisor and its descendants at background priority, including
 installers, extension setup and checks, sidecars and the main command. Build
 volume helpers, macOS cache and job permission tools, and Linux overlay

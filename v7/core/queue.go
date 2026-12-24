@@ -28,6 +28,7 @@ import (
 	environment "mycelium/v7/env"
 	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -108,6 +109,7 @@ type Queue struct {
 	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep                      sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore                time.Time         // index cutoff of the active sweep
+	dropped                    chan struct{}     // FilesDropped
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -251,7 +253,7 @@ func queueImage(cfg Config) *Queue {
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
-		condemned: map[string]bool{}, fence: map[string]uint64{},
+		condemned: map[string]bool{}, fence: map[string]uint64{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
 }
@@ -353,7 +355,8 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03).
+// refuses a non-empty root without it (MY-03). The marker is synced before it
+// gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
 	if data, err := os.ReadFile(marker); err == nil {
@@ -368,6 +371,9 @@ func claimStateRoot(dir, dbName string) error {
 	}
 	for _, e := range entries {
 		name := e.Name()
+		if strings.HasPrefix(name, ".myce-format.tmp-") {
+			continue // a power cut came before the marker was in place
+		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
 		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
@@ -378,7 +384,7 @@ func claimStateRoot(dir, dbName string) error {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: message}
 		}
 	}
-	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
+	return localfs.WriteDurable(marker, []byte(contract.StateFormat))
 }
 
 func (q *Queue) load(tx *store.Tx) error {
@@ -940,6 +946,12 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if len(w.drop) > 0 {
+		select {
+		case q.dropped <- struct{}{}:
+		default:
+		}
+	}
 	if w.fleet != nil {
 		q.fleet = *w.fleet
 	}

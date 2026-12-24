@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/v7/contract"
 )
 
 const slotName = "mycelium-test-slot"
@@ -57,8 +59,9 @@ func openSlot() (*os.File, error) {
 		return nil, err
 	}
 	dir := filepath.Join(account.HomeDir, "Library", "Caches")
-	if slots := os.Getenv("GATE_DARWIN_SLOT_DIR"); slots != "" && account.HomeDir == "/var/empty" {
-		dir = slots
+	// A Mycelium job's account has no home to write to.
+	if scratch := os.Getenv(contract.EnvScratch); scratch != "" && account.HomeDir == "/var/empty" {
+		dir = scratch
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err

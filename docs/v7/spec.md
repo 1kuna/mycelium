@@ -296,7 +296,7 @@ built whole. What package `plan` must do:
    still holds the head's room. Once those blockers finish, the head reclaims remaining backfill immediately and
    blocks further movable backfill while releasing, preventing starvation
    ([scheduling-model.md](scheduling-model.md)).
-7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78). A higher
+7. **Making room** (MY-56, MY-70, MY-26, MY-18, MY-76, MY-78, MY-84). A higher
    class band or job priority can reclaim the room it needs on one host
    when the releases would make it fit (memory v2 R2). Prefer idle capacity
    and keep disjoint work running. A move retains the old reservation until
@@ -1488,7 +1488,7 @@ verification refuses a bad signature.
 
 ### P9. Wiring (integration owner)
 
-`v7/cmd/main.go` wires `myce queue` through store → core (with `plan.New()`,
+`v7/cmd/main.go` wires `myce queue` through store → core (with `pour.New()`,
 `learn.Build`, `env.Variants`, `files.OpenStore`) → api (with `env.Resolve`,
 `env.Portability`, the install handlers) → the HTTP server. A cluster
 root always starts through P10. Each member runs transport, Raft, durable

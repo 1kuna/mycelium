@@ -123,6 +123,10 @@ type Inventory struct {
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
 	OOMD                string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
 
+	GuestKernel string `json:"guest_kernel,omitempty"` // what the kernel that this machine gives guests lacks
+
+	MovesJobs bool `json:"moves_jobs,omitempty"` // it is set to (NodeConfig.MovesJobs), ready for it now or not
+
 	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
 	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
 }
@@ -357,6 +361,15 @@ func (p Pool) OthersCache() uint64 {
 	return cache - min(cache, p.ReleasableBytes)
 }
 
+// Launches is the RAM that is there for a launch. Beside others on a unified
+// CUDA device it has to be free at once.
+func (p Pool) Launches(atOnce bool) uint64 {
+	if atOnce {
+		return p.FreeBytes - p.OthersCache()
+	}
+	return p.FreeBytes
+}
+
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
 	return !p.LegacyDiscount && p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
@@ -431,6 +444,7 @@ type Sample struct {
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
+	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
@@ -1405,6 +1419,7 @@ type JobView struct {
 	PinDevice     string
 	CheckIdentity string
 	Resumable     bool
+	Thrown        time.Duration `json:",omitempty"` // what it ran for nothing since its last save, as it was stopped for other work
 	Preemptible   bool
 	WallTime      time.Duration                // declared execution upper bound; 0 = unbounded
 	ResumeTargets []ExecutionTarget            // where its last save as written may resume (resume_compatibility); nil: anywhere
@@ -1961,6 +1976,7 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
+	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now

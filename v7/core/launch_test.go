@@ -28,7 +28,7 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 	for _, errno := range []error{nil, syscall.ENOSPC, syscall.EDQUOT} {
 		t.Run(fmt.Sprint(errno), func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.reopen()
 			j := e.submit(spec("x"))
 			const room = 12 << 30
@@ -86,7 +86,7 @@ func TestStorageRefusalAlwaysCarriesHeadroom(t *testing.T) {
 func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	s := spec("true")
 	s.Disk = &contract.DiskNeeds{MinScratchBytes: 4 << 30}
@@ -149,7 +149,7 @@ func TestLaunchFailureDecision(t *testing.T) {
 		for _, code := range []string{"launch_unavailable", "launcher_failed", "supervisor_failed", contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
 			t.Run(via+"/"+code, func(t *testing.T) {
 				e := newEnv(t)
-				e.cfg.Planner = plan.New()
+				e.cfg.Planner = pour.New()
 				e.reopen()
 				s := spec("x")
 				s.Class = "production"
@@ -214,7 +214,7 @@ func TestLaunchFailureDecision(t *testing.T) {
 func TestStandaloneSupersededReservationWaitsForNewSample(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	j := e.submit(spec("x"))
 	checkin := func(sequence uint64, reports ...contract.AttemptReport) contract.CheckinReply {
@@ -316,7 +316,7 @@ func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
 		"staging_failed", contract.CauseEnvironmentBuildFailed} {
 		t.Run(code, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.reopen()
 			j := e.submit(spec("x"))
 			session := "s1"
@@ -383,7 +383,7 @@ func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
 	for _, peer := range []bool{false, true} {
 		t.Run(fmt.Sprintf("peer=%t", peer), func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.reopen()
 			j := e.submit(spec("x"))
 			e.checkin("m1", "s1")
@@ -429,7 +429,7 @@ func TestLaunchBusyRetriesThroughPlacement(t *testing.T) {
 
 func TestRoomHoldLogsItsReadingOnce(t *testing.T) {
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	var logged bytes.Buffer
 	previous := log.Writer()
@@ -454,7 +454,7 @@ func TestRoomHoldLogsItsReadingOnce(t *testing.T) {
 func TestRAMAllocationWaitsForRecovery(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	j := e.submit(spec("x"))
 	const free = 30 << 30
@@ -523,7 +523,7 @@ func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
 	for _, via := range []string{"refusal", "exit"} {
 		t.Run(via, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.reopen()
 			j := e.submit(spec("x"))
 			inv := inventory
@@ -577,7 +577,7 @@ func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
 func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	recipe := contract.EnvironmentRecipe{Key: "image", Backend: "uv", LockFile: "pylock.toml"}
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, Environment: &recipe}}, nil
@@ -652,7 +652,7 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 // retry is paced instead of being offered again at every check-in.
 func TestFailedBorrowedEnvironmentWaits(t *testing.T) {
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	borrowed := inventory
 	borrowed.Lanes = []contract.ExecutionLane{{Kind: inventory.Kind, Sandbox: inventory.Sandbox, Tools: inventory.Tools, From: "donor"}}
@@ -685,7 +685,7 @@ func TestFailedBorrowedEnvironmentWaits(t *testing.T) {
 func TestRefusedStagingHoldsTheMachine(t *testing.T) {
 	refuse := func(t *testing.T) (*env, contract.Job) {
 		e := newEnv(t)
-		e.cfg.Planner = plan.New()
+		e.cfg.Planner = pour.New()
 		e.reopen()
 		j := e.submit(spec("x"))
 		e.checkin("m1", "s1")
@@ -756,7 +756,7 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 func TestLostGPUServerTriesAgain(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	e.cfg.Planner = plan.New()
+	e.cfg.Planner = pour.New()
 	e.reopen()
 	j := e.submit(spec("x"))
 	for i, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown, contract.CauseGPUServerLost, contract.CauseExitUnknown} {
@@ -790,7 +790,7 @@ func TestSidecarNotReadyTriesAgain(t *testing.T) {
 	for _, detail := range []string{"sidecar_readiness_timeout", "sidecar_exited_before_ready"} {
 		t.Run(detail, func(t *testing.T) {
 			e := newEnv(t)
-			e.cfg.Planner = plan.New()
+			e.cfg.Planner = pour.New()
 			e.reopen()
 			s := spec("x")
 			s.Class = "production"
@@ -867,7 +867,7 @@ func (s *storeEntries) Remove(_ context.Context, key string) error {
 func TestRefusedLaunchAsksForRoom(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e, sweep, root, start := ledgerQueue(t, planner)
 			store := &storeEntries{}
@@ -947,7 +947,7 @@ func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract
 func TestDiskThatCantBeFreed(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e, sweep, root, checkin := ledgerQueue(t, planner)
 			store := &storeEntries{entries: []contract.CacheEntry{
@@ -989,7 +989,7 @@ func TestDiskThatCantBeFreed(t *testing.T) {
 func TestHeldDiskCountsOnce(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e, sweep, root, checkin := ledgerQueue(t, planner)
 			checkin()
@@ -1026,7 +1026,7 @@ func TestHeldDiskCountsOnce(t *testing.T) {
 func TestFreedDiskGoesToWaitingProduction(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e, sweep, root, checkin := ledgerQueue(t, planner)
 			running, err := sweep.Need(e.ctx, root, 5*gib)
@@ -1073,7 +1073,7 @@ func TestFreedDiskGoesToWaitingProduction(t *testing.T) {
 func TestRepeatedRefusalsSlowDown(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]func() contract.Planner{"default": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
+	for name, planner := range map[string]func() contract.Planner{"plan": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
 		for need, most := range map[string]int{"both": 1, "unknown": 8} {
 			t.Run(name+"/"+need, func(t *testing.T) {
 				e, sweep, root, checkin := ledgerQueue(t, planner())
@@ -1125,7 +1125,7 @@ func refusedDisk(ref contract.AttemptRef, retry contract.DiskRetry) contract.Att
 func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e, sweep, root, checkin := ledgerQueue(t, planner)
 			checkin()
@@ -1173,7 +1173,7 @@ func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		t.Run(name, func(t *testing.T) {
 			e, sweep, root, checkin := ledgerQueue(t, planner)
 			checkin()
@@ -1235,7 +1235,7 @@ func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
 func TestRefusalsCostOtherWorkLittle(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]func() contract.Planner{"default": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
+	for name, planner := range map[string]func() contract.Planner{"plan": func() contract.Planner { return plan.New() }, "pour": func() contract.Planner { return pour.New() }} {
 		for _, c := range []struct {
 			name             string
 			cores            int
@@ -1333,7 +1333,7 @@ func TestRefusalsCostOtherWorkLittle(t *testing.T) {
 func TestRefusedInputArrives(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30
-	for name, planner := range map[string]contract.Planner{"default": plan.New(), "pour": pour.New()} {
+	for name, planner := range map[string]contract.Planner{"plan": plan.New(), "pour": pour.New()} {
 		for _, inUse := range []bool{true, false} {
 			t.Run(fmt.Sprint(name, "/in use ", inUse), func(t *testing.T) {
 				e, sweep, root, checkin := ledgerQueue(t, planner)

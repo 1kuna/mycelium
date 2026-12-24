@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
 
@@ -51,6 +51,11 @@ func carriesTo(a *store.Attempt) string {
 // endAttempt records how an attempt ended and settles its job. res carries
 // the worker's measurements when it reported a result.
 func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, cause *contract.Cause, res *contract.AttemptResult, refusal *contract.AttemptReport) {
+	// Also when it ended before this: it may have sent more until now.
+	w.drop = append(w.drop, a.Sending...)
+	if a.Released {
+		a.Sending = nil
+	}
 	if a.EndedAt != nil {
 		return
 	}
@@ -345,6 +350,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false)
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+			if refusal != nil && refusal.RefusedRAM != nil && refusal.RefusedRAM.Short > 0 && !q.legacyPlacement {
+				w.waitForLaunchRoom(j, a, *refusal.RefusedRAM, cause.Reason)
+			}
 			// Only retiring a live grant earns an immediate pass. Alternating
 			// readings may invalidate its replacement too. Let the regular
 			// scheduler handle that case until the next busy heartbeat.
@@ -393,6 +401,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Stop != nil && priorityStop(a.Stop.Cause) {
 			j.PlannedStops++
 			j.LastPlannedStop = w.now
+			if a.StartedAt != nil && a.LastSave.IsZero() {
+				j.Thrown += max(0, w.now.Sub(*a.StartedAt))
+			}
 			if a.Stop.Cause == contract.StopPreempt {
 				j.Preemptions++
 			}
@@ -481,7 +492,7 @@ func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
 			rec = updated
 		}
 		for _, v := range q.variants[j.ID] {
-			if _, why := plan.StaticFit(&jv, &v, &mv); why != "" {
+			if _, why := pour.StaticFit(&jv, &v, &mv); why != "" {
 				continue
 			}
 			f := j.LaunchFailures[id][contract.VariantKeyOn(v, rec.Inventory.KindFor(v.Target))]
@@ -661,6 +672,18 @@ func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause, re
 	retry := *refused
 	retry.Reason = reason
 	j.RAMRetries[machine] = retry
+}
+
+// waitForLaunchRoom keeps a job off a machine whose worker found less room for
+// it than the plan did, until the plan finds more by what was missing. Without
+// that the same grant would go out again at every reading.
+func (w *txn) waitForLaunchRoom(j *store.Job, a *store.Attempt, refused contract.RAMRetry, reason string) {
+	refused.Reason, refused.Needs = reason, j.RAMRetries[a.Machine].Needs
+	refused.Launch = uint64(max(1, int64(contract.AddBytes(refused.Usable, refused.Short))-a.Aside))
+	if j.RAMRetries = maps.Clone(j.RAMRetries); j.RAMRetries == nil {
+		j.RAMRetries = map[string]contract.RAMRetry{}
+	}
+	j.RAMRetries[a.Machine] = refused
 }
 
 func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause, refused *contract.DiskRetry) {
@@ -1233,7 +1256,7 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	for _, m := range q.machines {
 		mv := q.staticMachine(m)
 		for i := range variants {
-			if ceil, why := plan.StaticFit(&jv, &variants[i], &mv); why == "" {
+			if ceil, why := pour.StaticFit(&jv, &variants[i], &mv); why == "" {
 				matched = true
 				bestCeil = max(bestCeil, ceil)
 				if ceil > from {
@@ -1381,8 +1404,30 @@ func (w *txn) orderStop(a *store.Attempt, stop store.StopOrder) {
 	stop.At = w.now
 	a.Stop = &stop
 	if a.ReleaseBy.IsZero() {
-		a.ReleaseBy = w.now.Add(stop.Grace + w.q.window(a.Machine))
+		a.ReleaseBy = w.now.Add(w.q.leaves(a, stop) + w.q.window(a.Machine))
 	}
+}
+
+// leaves is how soon a stopped attempt should be gone. Later than that it is
+// late, and what waits for its room looks elsewhere. For a program that is
+// frozen that is long before its grace ends.
+func (q *Queue) leaves(a *store.Attempt, stop store.StopOrder) time.Duration {
+	if !stop.Save || a.CanMove != contract.MoveProgram {
+		return stop.Grace
+	}
+	return min(stop.Grace, q.freezing(a))
+}
+
+func (q *Queue) freezing(a *store.Attempt) time.Duration {
+	ram := a.Expected["ram"]
+	if m := q.machines[a.Machine]; m != nil {
+		for _, r := range m.sample.Attempts {
+			if r.Ref == a.Ref {
+				ram = max(ram, r.Footprint["ram"], r.HighWater["ram"])
+			}
+		}
+	}
+	return contract.FreezeTime(ram)
 }
 
 // window is one control window for a machine: its measured check-in

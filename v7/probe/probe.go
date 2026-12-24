@@ -147,6 +147,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	p.lastAt = s.At
 	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
+	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
@@ -239,6 +240,8 @@ type cpuMeter struct {
 	base cpuTicks  // the reading the next interval is measured from
 	at   time.Time // when base was read
 	last float64   // idle fraction of the last measured interval
+
+	from, to time.Time // that interval
 }
 
 // idle folds in a reading. Until an interval is long enough to measure, the
@@ -250,6 +253,7 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 		m.base, m.at = now, at
 	case now.total > m.base.total && (at.Sub(m.at) >= cpuInterval || at.Before(m.at)):
 		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
+		m.from, m.to = m.at, at
 		m.base, m.at = now, at
 	}
 	return m.last

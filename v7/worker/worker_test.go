@@ -33,7 +33,6 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 )
@@ -303,7 +302,7 @@ func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
 		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 			return []contract.Variant{{
@@ -771,14 +770,14 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 	held := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "m", Devices: []string{"fake:0"}, Cores: 2,
 		Expected: map[string]uint64{"ram": 4 * gib, "fake:0": 8 * gib}, StartedAt: now.Add(-10 * time.Minute), Class: "experiment"}
 	low.State, low.Running = contract.StateRunning, &held
-	m := contract.MachineView{ID: "m", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
+	m := contract.MachineView{ID: "m", Session: "s", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
 			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
 			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, RoomBytes: 460 * gib, LentBytes: 960 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
-	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
+	p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
 	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
 		t.Fatalf("starts %+v, stops %+v, reasons %+v", p.Starts, p.Stops, p.Reasons)
 	}
@@ -1100,7 +1099,7 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			q, err := core.Open(core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
 			})
 			if err != nil {
@@ -1627,7 +1626,7 @@ func (w wideWorld) run(class string, n, cores int, planned func(at time.Duration
 					asked += wants[i]
 				}
 			}
-			share := min(1, left/max(1e-9, asked))
+			share := max(0.01, min(1, left/max(1e-9, asked))) // the kernel lets nothing starve altogether
 			for i := range used {
 				if tiers[i] == tier && wants[i] > 0 {
 					used[i].CPUSeconds += wants[i] * share
@@ -1714,6 +1713,75 @@ func TestCoresNow(t *testing.T) {
 				break
 			}
 		}
+	}
+}
+
+// Idle cores are an average over the last stretch that was measured. A job that
+// has just ended must not count there, or the one waiting for its room seems not
+// to fit, other work gets in, and that is stopped a moment later. Nor does it
+// free more than it had, though it went quiet before it ended.
+func TestEndedJobLeavesItsCoresAtOnce(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		cores float64         // of 8, used by the job
+		rest  float64         // used by everything else
+		quiet time.Duration   // before it ends
+		reads []time.Duration // when the readings after its end are taken, since the last one before it
+	}{
+		{name: "a second into a reading", cores: 6, rest: 1, reads: []time.Duration{5 * time.Second, 9 * time.Second}},
+		{name: "quiet first", cores: 4, rest: 4, quiet: 900 * time.Millisecond, reads: []time.Duration{1100 * time.Millisecond, 2 * time.Second}},
+		{name: "readings too soon to measure", cores: 6, rest: 1, reads: []time.Duration{1100 * time.Millisecond, 1300 * time.Millisecond, 2300 * time.Millisecond, 3300 * time.Millisecond}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			begun := h.clock.Now()
+			ended := begun.Add(time.Hour)
+			used := func(at time.Time) float64 { // CPU seconds by then
+				if last := ended.Add(-c.quiet); at.After(last) {
+					at = last
+				}
+				return c.cores * at.Sub(begun).Seconds()
+			}
+			var from, to time.Time
+			raw := 0.0
+			read := func(at time.Time) {
+				h.clock.Advance(at.Sub(h.clock.Now()))
+				if to.IsZero() || at.Sub(to) >= 500*time.Millisecond { // as the meter does
+					if from, to = to, at; !from.IsZero() {
+						raw = 8 - c.rest - (used(to)-used(from))/to.Sub(from).Seconds()
+					}
+				}
+				h.prober.set(func(s *contract.Sample) {
+					s.FreeCPUs, s.CPUFrom, s.CPUTo, s.Attempts = raw, from, to, nil
+					if at.Before(ended) {
+						s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: used(at), Clean: true}}
+					}
+				})
+				h.w.observe(h.ctx, true)
+			}
+			free := func(when string, want float64) {
+				t.Helper()
+				if s := h.w.checkin().Sample; math.Abs(s.FreeCPUs-want) > 1e-9 {
+					t.Errorf("%s: %.2f cores are free, want %.2f", when, s.FreeCPUs, want)
+				}
+			}
+			read(begun.Add(4 * time.Second))
+			last := begun.Add(8 * time.Second)
+			read(last)
+			free("while it runs", 8-c.rest-c.cores)
+			ended = last.Add(max(c.quiet, time.Second))
+			h.clock.Advance(ended.Sub(last))
+			h.runner.proc(0).exit(contract.Exit{At: ended})
+			h.wait(h.phase(ref1, contract.PhaseExited), false, func() {})
+			free("at its end", 8-c.rest)
+			for _, at := range c.reads {
+				read(last.Add(at))
+				free(fmt.Sprintf("%v later", at), 8-c.rest)
+			}
+		})
 	}
 }
 
@@ -3503,6 +3571,21 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 		if strings.Join(logs.logs, "") != first+more || a.spool.sent != a.spool.length() {
 			t.Fatal("private prefix, missing bytes or duplicate log after rebind")
 		}
+		// A copied job ended: what no copy holds goes apart from what one does.
+		a.launch.SavesWhole = true
+		tail := fmt.Sprint(a.spool.length() - a.spool.base + 6)
+		if err := os.WriteFile(filepath.Join(root, contract.LogTailFile), []byte(tail), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.spool.Write([]byte("copiednot copied")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.flushAttempt(t.Context(), a, true); err != nil {
+			t.Fatal(err)
+		}
+		if logs.logsTail != "not copied" || !strings.HasSuffix(strings.Join(logs.logs, "|"), "|copied|not copied") {
+			t.Fatalf("its tail came as %q", logs.logsTail)
+		}
 	})
 	h := newHarness(t)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
@@ -4052,7 +4135,7 @@ func TestDownloadOutageKeepsTheWorkerWorking(t *testing.T) {
 func TestRestartAfterLostRegistrationReply(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
@@ -5687,7 +5770,7 @@ func TestWheelImageInventoryNeedsProvenView(t *testing.T) {
 func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
 		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
@@ -5785,7 +5868,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 	const gb = 1 << 30
 	now := w.clock.Now()
 	m := contract.MachineView{
-		ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
+		ID: "a", Session: "s", Role: "node", Fresh: true, Lending: true, Prewarm: true,
 		Inventory: contract.Inventory{
 			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", IsolatedEnvironmentBuilds: "ready",
@@ -5811,7 +5894,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 				host.Inventory.StorageRole = contract.NoRetainedData
 			}
 			host.BuildStaging = w.checkin().BuildStaging
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
+			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
 			if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
 				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
 			}
@@ -5824,7 +5907,7 @@ func TestRegisteredBuilderYieldsWithoutLiveDemand(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
-			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
+			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5906,7 +5989,7 @@ variants:
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
 
 			m.Environments = w.checkin().Environments
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
+			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
 			if prep.ctx.Err() == nil || len(p.Builds[m.ID]) != 1 || len(p.Builds[m.ID][0].Jobs) != 1 {
 				t.Fatalf("unexpected outcome %+v", p)
 			}

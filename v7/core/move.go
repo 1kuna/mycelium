@@ -63,8 +63,17 @@ func (q *Queue) checkImport() error {
 	return err
 }
 
-func lastLog(tx *store.Tx, ref contract.AttemptRef) (last *store.LogRow, err error) {
-	err = tx.Scan(store.Logs, "job=? AND json_extract(data,'$.attempt')=? ORDER BY n DESC LIMIT 1", []any{ref.Job, ref.Attempt},
+func lastLog(tx *store.Tx, ref contract.AttemptRef) (*store.LogRow, error) {
+	return lastLogWhere(tx, ref, "")
+}
+
+// lastShown leaves out the tail of a job whose result never came.
+func lastShown(tx *store.Tx, ref contract.AttemptRef) (*store.LogRow, error) {
+	return lastLogWhere(tx, ref, " AND json_extract(data,'$.tail') IS NULL")
+}
+
+func lastLogWhere(tx *store.Tx, ref contract.AttemptRef, and string) (last *store.LogRow, err error) {
+	err = tx.Scan(store.Logs, "job=? AND json_extract(data,'$.attempt')=?"+and+" ORDER BY n DESC LIMIT 1", []any{ref.Job, ref.Attempt},
 		func(_ string, data []byte) error { return unmarshal(data, &last) })
 	return last, err
 }

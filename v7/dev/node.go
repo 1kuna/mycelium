@@ -39,7 +39,7 @@ import (
 // runs, with its own clock, inventory, listener and shutdown policy.
 
 // planners are the ways a queue can decide what runs where.
-var planners = map[string]func() contract.Planner{"": plan.New, "pour": pour.New}
+var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New, "plan": plan.New}
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
@@ -49,7 +49,7 @@ type QueueConfig struct {
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
-	Planner     string        // "pour" for the new planner
+	Planner     string        // "plan" for the old planner
 	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
 	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // a planner that decides too, and acts on nothing
@@ -91,14 +91,14 @@ type QueueNode struct {
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	newPlanner := planners[cfg.Planner]
 	if newPlanner == nil {
-		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
+		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
 	}
 	local := filepath.Dir(cfg.DB)
 	var watch func(contract.Snapshot, contract.Plan)
 	if cfg.Shadow != "" {
 		beside := planners[cfg.Shadow]
 		if beside == nil {
-			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
+			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
 		}
 		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
 	}
@@ -267,6 +267,10 @@ const tickEvery = time.Second
 // their bytes up to an hour late costs nothing.
 const sweepEvery = time.Hour
 
+// droppedEvery is how soon files go that nobody will want again. Those of a
+// copied job hold its memory, and new ones come all the time.
+const droppedEvery = time.Minute
+
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and the second copies beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
@@ -402,15 +406,28 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 	if _, member := n.Queue.(*core.Member); member {
 		first = sweepEvery
 	}
+	var dropped <-chan struct{}
+	if q, ok := n.Queue.(*core.Queue); ok {
+		dropped = q.FilesDropped()
+	}
+	var soon <-chan time.Time
 	for next := n.cfg.Clock.After(first); ; {
+		retention := n.cfg.Retention
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-next:
 			next = n.cfg.Clock.After(sweepEvery)
 		case <-n.pressure:
+		case <-dropped:
+			if soon == nil { // more will follow while a copied job runs
+				soon = n.cfg.Clock.After(droppedEvery)
+			}
+			continue
+		case <-soon:
+			soon, retention = nil, 0
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil {
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, retention, n.cfg.Clock); err != nil {
 			if ctx.Err() == nil {
 				log.Printf("queue: file retention: %v", err)
 			}

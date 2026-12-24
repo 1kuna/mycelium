@@ -109,15 +109,10 @@ func TestLongGPUEnvironmentBuildLeavesCardAvailable(t *testing.T) {
 		m.checkin()
 	}
 	reportBuild()
-	// An unsized first run claims the entire host RAM pool. That would
-	// cancel the builder on its next reading. The same card remains
-	// available to work with a host bound that leaves the builder room.
-	full := f.submit(gpu("whole host RAM", 8))
-	f.step()
-	if j := f.job(full.ID); j.Attempt != 0 || j.Hold == nil || j.Hold.Kind != contract.ReasonWaitingForRoom || !strings.Contains(j.Hold.Detail, "RAM") {
-		t.Fatalf("expected a RAM wait beside the production build, got attempt %d, hold %+v", j.Attempt, j.Hold)
-	}
-	if _, err := f.c.Cancel(f.ctx, full.ID); err != nil {
+	// The card stays available meanwhile, also to work of unknown RAM size.
+	unsized := f.submit(gpu("unsized", 8))
+	f.until("unsized work runs during the build", m.runsAny(unsized.ID))
+	if err := m.exit(unsized.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	quick := f.submit(sized(gpu("independent GPU work", 8), 2))
