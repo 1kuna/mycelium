@@ -204,6 +204,16 @@ func TestBuildsBeginOnABusyMachine(t *testing.T) {
 	f.tick()
 	says(a.ID, "its environment is being built")
 
+	urgent, _ := gpuLock("production needs the same one")
+	urgent.Class = "production"
+	b := f.submit(urgent)
+	m.environments[first] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: m.environments[first].PrepareID, Share: contract.Share("experiment", "low")}
+	f.step()
+	if want := contract.Share("production", "normal"); m.reply.BuildShares[first] != want {
+		t.Fatalf("the build kept the low priority: %v, want %d", m.reply.BuildShares, want)
+	}
+	f.c.Cancel(f.ctx, b.ID)
+
 	normal, _ := gpuLock("normal priority")
 	normal.Environment.Files["uv.lock"] = []byte("version = 1\n# another\n")
 	f.submit(normal)

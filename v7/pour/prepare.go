@@ -154,6 +154,9 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	case v.BuildRAM > 0:
 		return "a stopped build has yet to exit"
 	case m.free("ram", nil) <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil))):
+		if state.RetryRAM != nil && state.Detail != "" {
+			return state.Detail
+		}
 		return "waiting for RAM"
 	case !m.buildsBeside(r.missing.Key) && p.replaces(j, r) == "":
 		return "the machine is setting up as much as it can"

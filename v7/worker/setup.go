@@ -8,8 +8,7 @@ import (
 
 // setupLimitLocked is how many starts and builds can be in setup together: one
 // for each core, busy or not. The planner and launch path still reserve each
-// attempt's actual CPU, RAM and disk demand, and a build shares the processors
-// at the priority of the job it is for.
+// attempt's actual CPU, RAM and disk demand. A build takes no core from it.
 func (w *worker) setupLimitLocked() int {
 	if cap := w.cfg.Node.SetupPermits; cap > 0 {
 		return cap

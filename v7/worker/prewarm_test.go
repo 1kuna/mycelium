@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log"
@@ -602,7 +603,7 @@ func TestPreparationSurvivesMissingRAMReading(t *testing.T) {
 		t.Fatalf("missing RAM reading canceled preparation: %v", err)
 	}
 	w.applyLocked(contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 4 << 30}}})
-	if err := context.Cause(ctx); err != errPreparationPressure {
+	if err := context.Cause(ctx); !errors.Is(err, errPreparationPressure) {
 		t.Fatalf("measured RAM exhaustion did not cancel preparation: %v", err)
 	}
 }
@@ -654,7 +655,7 @@ func TestPreparationPressure(t *testing.T) {
 				}
 			}
 			if tc.yield {
-				if context.Cause(ctx) != errPreparationPressure || !strings.HasPrefix(p.stopEvidence, "reason=ram ") {
+				if !errors.Is(context.Cause(ctx), errPreparationPressure) || !strings.HasPrefix(p.stopEvidence, "reason=ram ") {
 					t.Fatalf("kept the build: %v, %s", context.Cause(ctx), p.stopEvidence)
 				}
 				return
@@ -664,7 +665,7 @@ func TestPreparationPressure(t *testing.T) {
 			}
 			sample.Pools[0].FreeBytes = gib
 			w.applyLocked(sample)
-			if context.Cause(ctx) != errPreparationPressure {
+			if !errors.Is(context.Cause(ctx), errPreparationPressure) {
 				t.Fatal("kept the build after its room was gone")
 			}
 		})
@@ -814,7 +815,7 @@ func TestPreparationDoesNotYieldToUnpairedCommitments(t *testing.T) {
 			w.applyLocked(sample)
 			cause := context.Cause(prep.ctx)
 			w.mu.Unlock()
-			if tc.yield && cause != errPreparationPressure || !tc.yield && cause != nil {
+			if tc.yield && !errors.Is(cause, errPreparationPressure) || !tc.yield && cause != nil {
 				t.Fatalf("preparation cancellation = %v, want yield %t", cause, tc.yield)
 			}
 		})
@@ -999,6 +1000,7 @@ func TestPreparationCleanupHold(t *testing.T) {
 				w.mu.Unlock()
 				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}})
 				<-p.done
+				w.applyPreparation(contract.CheckinReply{ReleasePreparations: map[string]string{"env": "build"}}) // the queue names it until it is gone
 				log.SetOutput(previous)
 				want := fmt.Sprintf("reason=ram phase=publish admitted_bytes=%d free_bytes=0 reclaimable_bytes=0 releasable_bytes=0 reserve_bytes=0 room_bytes=0 pressure=true", reserved)
 				if !strings.Contains(logged.String(), want) || !strings.Contains(logged.String(), "cleanup_pending=true") {
@@ -1229,7 +1231,12 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			}
 			h.clock.Advance(yieldTime)
 			read(2)
-			if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+			if older.ctx.Err() == nil || oldest.ctx.Err() != nil || killed() {
+				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
+			}
+			h.clock.Advance(yieldTime)
+			read(2)
+			if oldest.ctx.Err() == nil || killed() {
 				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 			}
 			h.clock.Advance(buildWait)
@@ -1241,10 +1248,14 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			<-newer.done
 			if mode == "all are needed" { // the others grew meanwhile
 				read(2)
-				if older.ctx.Err() == nil || oldest.ctx.Err() == nil || killed() {
+				if older.ctx.Err() == nil || oldest.ctx.Err() != nil || killed() {
 					t.Fatalf("still short: older build stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 				}
 				<-older.done
+				read(2) // the job needs the last one's room too
+				if oldest.ctx.Err() == nil || killed() {
+					t.Fatalf("still short of one build's room: it stopped %t, job killed %t", oldest.ctx.Err() != nil, killed())
+				}
 				<-oldest.done
 				read(0)
 				if killed() {
@@ -1262,6 +1273,250 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 		close(release)
 		w.stopPreparations()
 		h.stop()
+	}
+}
+
+type weightedTree struct {
+	contract.Process
+	shares chan int
+}
+
+func (p weightedTree) SetShare(share int) error { p.shares <- share; return nil }
+func (weightedTree) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{}, nil
+}
+
+// steppedEnvs begins an installer step each time it is told to.
+type steppedEnvs struct {
+	fakeEnvs
+	step  chan contract.Process
+	specs chan contract.ProcessSpec
+}
+
+func (e steppedEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	for {
+		select {
+		case tree := <-e.step:
+			spec := contract.ProcessSpec{Background: true, Share: req.Share}
+			defer req.PrepareStep(&spec)()
+			spec.Observe(tree)
+			e.specs <- spec
+		case <-ctx.Done():
+			return contract.Activation{}, ctx.Err()
+		}
+	}
+}
+
+// Production came to need an environment being built for low-priority work, and
+// the build kept the lowest share to its end.
+func TestBuildTakesTheShareOfItsMostUrgentJob(t *testing.T) {
+	h := newHarness(t)
+	w, envs := h.w, steppedEnvs{step: make(chan contract.Process), specs: make(chan contract.ProcessSpec, 1)}
+	w.cfg.Envs = envs
+	t.Cleanup(w.stopPreparations)
+	h.cycle()
+	low, high := contract.Share("experiment", "low"), contract.Share("production", "normal")
+	w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: "same"}, PrepareKey: "same", PrepareID: "low", PrepareDiskWeight: low})
+	tree := weightedTree{shares: make(chan int, 1)}
+	envs.step <- tree
+	if spec := <-envs.specs; spec.Share != low || !spec.Background {
+		t.Fatalf("a low build began with share %d, background %t", spec.Share, spec.Background)
+	}
+	if got := w.checkin().Environments["same"].Share; got != low {
+		t.Fatalf("the worker reports share %d, want %d", got, low)
+	}
+	w.applyPreparation(contract.CheckinReply{BuildShares: map[string]int{"same": high}})
+	select {
+	case got := <-tree.shares:
+		if got != high {
+			t.Fatalf("the step under way got share %d, want %d", got, high)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the step under way kept the low share")
+	}
+	envs.step <- tree
+	if spec := <-envs.specs; spec.Share != high || spec.Background {
+		t.Fatalf("the next step began with share %d, background %t", spec.Share, spec.Background)
+	}
+}
+
+// growingEnvs builds take RAM until they hold peak, and end when told to.
+type growingEnvs struct {
+	fakeEnvs
+	mu    sync.Mutex
+	trees map[string]*growingTree
+}
+
+type growingTree struct {
+	contract.Process
+	began time.Time
+	ended time.Time // when it was seen to be stopped
+	held  atomic.Uint64
+	done  chan struct{} // it finished
+	gone  chan struct{} // it exited after a stop
+}
+
+func (g *growingTree) Reading() (contract.AttemptReading, error) {
+	return contract.AttemptReading{Footprint: map[string]uint64{"ram": g.held.Load()}}, nil
+}
+
+func (e *growingEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	tree := &growingTree{done: make(chan struct{}), gone: make(chan struct{})}
+	var spec contract.ProcessSpec
+	defer req.PrepareStep(&spec)()
+	spec.Observe(tree)
+	req.BuildRunning(true)
+	defer req.BuildRunning(false)
+	e.mu.Lock()
+	e.trees[req.Recipe.Key] = tree
+	e.mu.Unlock()
+	defer func() { e.mu.Lock(); delete(e.trees, req.Recipe.Key); e.mu.Unlock() }()
+	select {
+	case <-tree.done:
+		return contract.Activation{Key: req.Recipe.Key, Build: time.Minute}, nil
+	case <-ctx.Done():
+		<-tree.gone
+		return contract.Activation{}, ctx.Err()
+	}
+}
+
+// More builds than the RAM holds stopped each other over and over: once short,
+// all of them stopped, and all of them began again (#4037). Each takes a minute
+// and keeps its peak to the end.
+func TestBuildsShortOfRAMGetDone(t *testing.T) {
+	const mib = uint64(1 << 20)
+	same := func(n int, peak uint64) []uint64 { return slices.Repeat([]uint64{peak * mib}, n) }
+	for _, tc := range []struct {
+		name    string
+		exits   time.Duration // how long a stopped build keeps its RAM
+		grows   time.Duration // to its peak
+		reserve uint64        // MiB
+		peaks   []uint64      // the most urgent first
+		tooBig  bool          // the first doesn't fit even alone until RAM comes free
+		minutes int
+	}{
+		{"eight of 1 GiB", 600 * time.Millisecond, 30 * time.Second, 1024, same(8, 1024), false, 10},
+		{"no reserve", 600 * time.Millisecond, 12 * time.Second, 0, same(8, 1024), false, 10},
+		{"ten of 3 GiB", 600 * time.Millisecond, 3 * time.Second, 4096, same(10, 3072), false, 20},
+		{"slow to exit", 3 * time.Second, 12 * time.Second, 4096, same(8, 1024), false, 10},
+		{"one too large for the machine", 600 * time.Millisecond, 30 * time.Second, 1024, append(same(1, 6144), same(6, 1024)...), true, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			w, envs := h.w, &growingEnvs{trees: map[string]*growingTree{}}
+			w.cfg.Envs, w.cfg.Node.SetupPermits = envs, 10
+			t.Cleanup(func() {
+				envs.mu.Lock()
+				for _, tree := range envs.trees {
+					if tree.ended.IsZero() || h.clock.Now().Sub(tree.ended) < tc.exits {
+						close(tree.gone)
+					}
+				}
+				envs.mu.Unlock()
+				w.stopPreparations()
+			})
+			free, ready, stops := 4096*mib, map[string]bool{}, 0
+			key := func(i int) string { return fmt.Sprintf("build-%02d", i) }
+			settle := func() {
+				w.mu.Lock()
+				var ending []chan struct{}
+				for _, p := range w.preparations {
+					envs.mu.Lock()
+					tree := envs.trees[p.key]
+					envs.mu.Unlock()
+					if p.ctx.Err() != nil {
+						if tree.ended.IsZero() {
+							tree.ended = h.clock.Now()
+							stops++
+						}
+						if h.clock.Now().Sub(tree.ended) >= tc.exits {
+							close(tree.gone)
+							ending = append(ending, p.done)
+						}
+					} else if tree != nil && h.clock.Now().Sub(tree.began) >= time.Minute {
+						ready[p.key] = true
+						close(tree.done)
+						ending = append(ending, p.done)
+					}
+				}
+				w.mu.Unlock()
+				for _, done := range ending {
+					<-done
+				}
+			}
+			run := func(limit time.Duration, until func() bool) bool {
+				for end, tick := h.clock.Now().Add(limit), 0; h.clock.Now().Before(end); tick++ {
+					var held uint64
+					envs.mu.Lock()
+					for i, peak := range tc.peaks {
+						if tree := envs.trees[key(i)]; tree != nil {
+							tree.held.Store(min(peak, uint64(float64(peak)*h.clock.Now().Sub(tree.began).Seconds()/tc.grows.Seconds())))
+							held += tree.held.Load()
+						}
+					}
+					envs.mu.Unlock()
+					physical := tc.reserve*mib + free + uint64(tick%7)*20*mib
+					if held >= physical {
+						t.Fatalf("the builds took all the RAM there was: %d of %d MiB", held/mib, physical/mib)
+					}
+					h.prober.set(func(s *contract.Sample) {
+						s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: physical - held, ReserveBytes: tc.reserve * mib}}
+					})
+					w.observe(h.ctx, tick%5 == 0)
+					settle()
+					if until() {
+						return true
+					}
+					if tick%5 == 0 { // a check-in: the first that could begin is offered
+						c := w.checkin()
+						for i := range tc.peaks {
+							r := c.Environments[key(i)]
+							if ready[key(i)] || r.State == contract.EnvironmentBuilding || r.WaitingToRetry(h.clock.Now(), c.Sample) {
+								continue
+							}
+							w.applyPreparation(contract.CheckinReply{Recipe: &contract.EnvironmentRecipe{Key: key(i)}, PrepareKey: key(i), PrepareID: rand.Text(), PrepareDiskWeight: 60 - i})
+							w.mu.Lock()
+							began := w.preparations[key(i)] != nil
+							w.mu.Unlock()
+							for began {
+								envs.mu.Lock()
+								tree := envs.trees[key(i)]
+								if tree != nil {
+									tree.began = h.clock.Now()
+								}
+								envs.mu.Unlock()
+								if tree != nil {
+									break
+								}
+								runtime.Gosched()
+							}
+							break
+						}
+					}
+					h.clock.Advance(contract.MemoryPeriod)
+				}
+				return false
+			}
+			start, want := h.clock.Now(), len(tc.peaks)
+			if tc.tooBig {
+				want--
+			}
+			if !run(time.Duration(tc.minutes)*time.Minute, func() bool { return len(ready) == want }) {
+				t.Fatalf("%d of %d built in %d minutes, %d stops", len(ready), want, tc.minutes, stops)
+			}
+			t.Logf("%d built in %s, %d stops", want, h.clock.Now().Sub(start), stops)
+			if !tc.tooBig {
+				return
+			}
+			run(5*time.Minute, func() bool { return false })
+			if r := w.checkin().Environments[key(0)]; ready[key(0)] || !strings.Contains(r.Detail, "even with no other build") {
+				t.Fatalf("the status hides that the build doesn't fit: %+v", r)
+			}
+			free = 8192 * mib
+			if !run(3*time.Minute, func() bool { return ready[key(0)] }) {
+				t.Fatal("the large build didn't begin when its RAM came free")
+			}
+		})
 	}
 }
 

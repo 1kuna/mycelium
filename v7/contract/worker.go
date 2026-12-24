@@ -543,6 +543,7 @@ type CheckinReply struct {
 	PrepareID           string             `json:"prepare_id,omitempty"`          // durable request which the worker echoes
 	PrepareLogs         bool               `json:"prepare_logs,omitempty"`        // a job on this receipt accepts logs
 	PrepareDiskWeight   int                `json:"prepare_disk_weight,omitempty"` // the selected job's Share
+	BuildShares         map[string]int     `json:"build_shares,omitempty"`        // builds under way whose lead job now has another Share
 	Recipe              *EnvironmentRecipe `json:"recipe,omitempty"`              // omitted when the worker already holds PrepareKey
 }
 
@@ -589,6 +590,7 @@ type EnvironmentPreparation struct {
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
+	Share          int            `json:"share,omitempty"` // of a build under way
 }
 
 // BuildDiskWait records the cache-volume reading at an allocation refusal.
@@ -666,8 +668,8 @@ func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
 	return active
 }
 
-// BuildRAMWait records the failed allocation budget and the sample used
-// to choose that budget, before the installer started.
+// BuildRAMWait records the room that a build which ran short of RAM must have
+// more than, and the sample its try began with.
 type BuildRAMWait struct {
 	At   time.Time `json:"at"`
 	Room uint64    `json:"room"`

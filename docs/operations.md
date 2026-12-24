@@ -740,9 +740,20 @@ A worker sets up at most one launch or environment for each of its CPU cores,
 busy or not, within the CPU slice of an interactive host. RAM pressure or no
 headroom on the attempt volume shrinks this automatic window. A launch still
 needs the cores its job uses. An environment build needs no idle core: it
-shares the processors at the priority of the job it is for. So a waiting job's
+shares the processors. On Linux with cgroups it does so at the priority of the
+job it is for, and takes a more urgent job's at once. Elsewhere a build for
+production runs like any job, and any other in the background band (macOS) or
+at the lowest priority (Linux without cgroups); a change applies from the
+build's next step. So a waiting job's
 environment is built while other jobs keep the machine busy, and `myce status`
-says whether it is being built, is next, or what it waits for. Each launch still needs room on the
+says whether it is being built, is next, or what it waits for.
+
+When builds together run short of RAM, the least urgent and newest stop first
+and the most urgent goes on. Each stopped one comes back once there is room for
+twice what it held, or when no other build runs. If a build runs short even
+alone, `myce status` says so with the RAM it had used, and the others go first.
+
+Each launch still needs room on the
 volumes it uses. Setup already admitted can finish, and canceled installers
 hold their permits until the stop returns and process-tree exit is confirmed.
 Outstanding grants, staging, foreground installs and prewarm share the

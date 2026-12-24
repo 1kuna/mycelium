@@ -259,6 +259,19 @@ func (q *Queue) keepRebuilds(m *machine, c contract.Checkin, reply *contract.Che
 	}
 }
 
+// shareBuilds tells a worker which builds under way are now for a job of another
+// share than the one they have. An older worker reports none.
+func (q *Queue) shareBuilds(c contract.Checkin, reply *contract.CheckinReply) {
+	for _, b := range q.plan.Builds[c.Machine] {
+		if r := c.Environments[b.Recipe.Key]; b.Lead != "" && r.State == contract.EnvironmentBuilding && r.Share > 0 && r.Share != b.DiskWeight {
+			if reply.BuildShares == nil {
+				reply.BuildShares = map[string]int{}
+			}
+			reply.BuildShares[b.Recipe.Key] = b.DiskWeight
+		}
+	}
+}
+
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {

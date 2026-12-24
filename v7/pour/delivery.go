@@ -134,7 +134,7 @@ func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
 }
 
 // AdmitPreparation charges a build of recipe if there is room for it now. One
-// that replaces another takes over its permit and core.
+// that replaces another takes over its permit.
 func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) bool {
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
