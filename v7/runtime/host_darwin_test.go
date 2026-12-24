@@ -1497,6 +1497,27 @@ func TestProcessesThatFitStayOutOfTheBackground(t *testing.T) {
 	}
 }
 
+// A process that stayed and kept starting others made every change fail: there
+// was always a new one outside the background. The worker tried again at each
+// reading, and held the job's lock for a third of the time.
+func TestAProcessThatStaysMayStartOthers(t *testing.T) {
+	s := spec(t, `while :; do n=0; while [ $n -lt 300 ]; do n=$((n+1)); done; sleep 0.02 & done`)
+	p := start(t, New(Config{}), s).(*process)
+	for range 3 {
+		if _, err := p.Reading(); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(1100 * time.Millisecond)
+	}
+	p.Reading()
+	if err := p.Background(true, 1); err != nil {
+		t.Fatal(err)
+	}
+	if stay := p.g.(*sessionGroup).split.stay; len(stay) != 1 {
+		t.Fatalf("%d processes stay, want the one that starts the others", len(stay))
+	}
+}
+
 // A job may put a process in the background itself (taskpolicy -b), and nobody
 // else can take that back: the worker once tried for ever, holding the lock
 // that stopping the job needs. A process the job has paused stays paused.
