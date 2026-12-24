@@ -67,6 +67,19 @@ or remove the worker account's access to the runtime socket. The worker caches
 the namespace probe for its service lifetime, so restart it after a launcher
 or namespace policy change.
 
+### Shared memory
+
+Files in `/dev/shm` are RAM. On Linux each job has its own, which its command
+and sidecars share. It counts towards the job's memory, is as large as the
+machine's, and ends with the job's last process. So a job finds nothing there
+from an earlier one, and can't share files there with another job or with
+programs on the machine. Pass files between jobs as outputs and inputs, and
+keep what a resumed job needs in its checkpoint.
+
+A worker without bubblewrap can't do this, for Landlock has no private folders.
+Its plain jobs use the machine's `/dev/shm`, and what they leave there holds
+memory until someone deletes it. `myce attach` says so.
+
 ### Platform details
 
 - **Linux namespaces:** private user, mount, PID, IPC and network namespaces

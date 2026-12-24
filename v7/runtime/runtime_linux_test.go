@@ -439,8 +439,21 @@ func TestPriorBootBuildRequiresEmptyKernelGroup(t *testing.T) {
 }
 
 func TestAttemptInheritsOOMScore(t *testing.T) {
-	for _, score := range []int{500, 1000} {
+	const own = "/proc/self/oom_score_adj"
+	before, err := os.ReadFile(own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, score := range []int{500, 1000, 0} {
 		t.Run(strconv.Itoa(score), func(t *testing.T) {
+			want := strconv.Itoa(score)
+			if score == 0 { // the worker's, but never the -1000 of a login over ssh, which only root or such a login can take
+				if os.WriteFile(own, []byte("-1000"), 0) == nil {
+					defer os.WriteFile(own, before, 0)
+				} else {
+					want = strings.TrimSpace(string(before))
+				}
+			}
 			var logs logBuf
 			s := spec(t, "cat /proc/self/oom_score_adj")
 			s.OOMScoreAdj, s.Logs = score, &logs
@@ -448,8 +461,8 @@ func TestAttemptInheritsOOMScore(t *testing.T) {
 			if exit := waitExitOf(t, p); exit.Code != 0 || exit.Signaled {
 				t.Fatalf("attempt exited %+v", exit)
 			}
-			if got := strings.TrimSpace(logs.String()); got != strconv.Itoa(score) {
-				t.Fatalf("command inherited oom_score_adj %q, want %d", got, score)
+			if got := strings.TrimSpace(logs.String()); got != want {
+				t.Fatalf("command inherited oom_score_adj %q, want %s", got, want)
 			}
 		})
 	}
@@ -739,6 +752,47 @@ func TestBwrapConfinement(t *testing.T) {
 	waitExitOf(t, start(t, r, s))
 	if out := logs.String(); strings.Contains(out, "fleet-secret") || !strings.Contains(out, "python-ok") || !strings.Contains(out, "done") {
 		t.Fatalf("output %q", out)
+	}
+}
+
+// A job and its sidecars share one /dev/shm as large as the machine's. Nobody
+// else sees it, so its files end with them.
+func TestBwrapJobHasItsOwnShm(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("bubblewrap cannot create namespaces here")
+	}
+	var fs unix.Statfs_t
+	if err := unix.Statfs("/dev/shm", &fs); err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := os.CreateTemp("/dev/shm", "shm-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs.Close()
+	defer os.Remove(theirs.Name())
+	mine := theirs.Name() + "-job"
+	exe, _ := os.Executable()
+	r := &Runner{}
+	r.once.Do(func() { r.exe, r.host = exe, linuxHost{enforcer: "bwrap", tool: sandboxMode().tool} })
+	for _, isolation := range []string{"unsandboxed", "sandboxed"} {
+		var logs logBuf
+		s := spec(t, `until [ -s `+mine+` ]; do sleep 0.05; done; cat `+mine+`; ls -d `+theirs.Name()+` 2>/dev/null; echo $(($(stat -fc '%b * %S' /dev/shm)))`)
+		s.Isolation, s.Logs = isolation, &logs
+		s.Sidecars = []contract.Sidecar{{Name: "helper", Command: []string{"/bin/sh", "-c", "echo from-sidecar >" + mine + "; sleep 60"}}}
+		p := start(t, r, s)
+		exit := waitExitOf(t, p)
+		out := strings.Fields(logs.String())
+		if exit.Code != 0 || len(out) != 2 || out[0] != "from-sidecar" {
+			t.Fatalf("%s: %+v, output %q", isolation, exit, out)
+		}
+		if size, _ := strconv.ParseUint(out[1], 10, 64); size < fs.Blocks*uint64(fs.Bsize) {
+			t.Errorf("%s: %d bytes of room, the machine's has %d", isolation, size, fs.Blocks*uint64(fs.Bsize))
+		}
+		if _, err := os.Stat(mine); !os.IsNotExist(err) {
+			os.Remove(mine)
+			t.Errorf("%s: the job's file is in the machine's /dev/shm: %v", isolation, err)
+		}
 	}
 }
 

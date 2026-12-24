@@ -95,9 +95,34 @@ var sandboxMode = sync.OnceValue(func() mode {
 })
 
 func probeBubblewrap(bwrap string) error {
-	cmd := exec.Command(bwrap, "--unshare-user", "--unshare-pid", "--unshare-net", "--die-with-parent", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "/bin/true")
-	cmd.Env = []string{}
-	return cmd.Run()
+	for _, view := range [][]string{ // of sandboxed work, and of the rest
+		{"--unshare-pid", "--unshare-net", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"},
+		append([]string{"--dev-bind", "/", "/"}, ownShm()...),
+	} {
+		cmd := exec.Command(bwrap, append(append([]string{"--unshare-user", "--die-with-parent"}, view...), "--", "/bin/true")...)
+		cmd.Env = []string{}
+		if err := cmd.Run(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ownShm gives a job its own /dev/shm. Files there are RAM, and in the
+// machine's they would outlive the job, charged to nobody (#4001). This one
+// ends with the last process that sees it. A new tmpfs may hold half the RAM,
+// which is also the usual size of the machine's. The job gets more where that
+// has more, which needs bubblewrap 0.7.
+func ownShm() []string {
+	var a []string
+	var fs unix.Statfs_t
+	var ram unix.Sysinfo_t
+	if unix.Statfs("/dev/shm", &fs) == nil && unix.Sysinfo(&ram) == nil {
+		if size := fs.Blocks * uint64(fs.Bsize); size > uint64(ram.Totalram)*uint64(ram.Unit)/2 {
+			a = append(a, "--size", strconv.FormatUint(size, 10))
+		}
+	}
+	return append(a, "--perms", "1777", "--tmpfs", "/dev/shm")
 }
 
 func detectSandboxes() []string {
@@ -193,11 +218,22 @@ func (linuxHost) devices(p *plan, pids []int, cuda computeMemory) (deviceUsage, 
 	return deviceUse(p.Devices, pids, cuda)
 }
 
+// setOOMScore gives this process and what it starts their place when memory
+// runs out. With 0 they keep the worker's, unless that is below 0: a login over
+// ssh can have -1000, which the kernel never takes. A tree of such processes at
+// its own memory limit has nobody to give, and the kernel tries without end.
 func setOOMScore(score int) error {
+	const file = "/proc/self/oom_score_adj"
 	if score == 0 {
-		return nil
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if now, err := strconv.Atoi(strings.TrimSpace(string(data))); err != nil || now >= 0 {
+			return err
+		}
 	}
-	return os.WriteFile("/proc/self/oom_score_adj", []byte(strconv.Itoa(score)), 0)
+	return os.WriteFile(file, []byte(strconv.Itoa(score)), 0)
 }
 
 // systemRoots is what sandboxed work reads and executes besides its grants.
@@ -272,6 +308,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 	} else {
 		a = append(a, "--dev-bind", "/", "/")
+		a = append(a, ownShm()...)
 		for _, root := range pol.ReadOnly {
 			a = append(a, "--ro-bind", root, root)
 		}

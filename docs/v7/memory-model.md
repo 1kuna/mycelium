@@ -151,11 +151,12 @@ what the kernel holds for it.
 | File cache | No, it already counts as free | The kernel drops it when it needs to |
 | Its processes' memory, shared or not | Yes | Free, within a fraction of a second |
 | Memory it shares with another job | In that of whichever touched it first | Stays while the other job uses it |
-| Files in `/dev/shm` or another tmpfs | Yes | Stays until someone deletes them |
+| Files in `/dev/shm` | Yes | Free, for a job has [its own](../native-isolation.md#shared-memory) |
+| Files in another tmpfs | Yes | Stays until someone deletes them |
 
-The last two count as on their way until the stop is over. The next reading
-shows what really came back, and the next job goes only if memory is still
-short.
+Shared memory and files in another tmpfs count as on their way until the stop
+is over. The next reading shows what really came back, and the next job goes
+only if memory is still short.
 
 On Linux the kernel can run out before the worker reads again. Then it takes the
 process that holds the most, and its whole job. Only production has a better

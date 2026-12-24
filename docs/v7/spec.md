@@ -1291,9 +1291,9 @@ order. Security: the job env never contains `MYCE_TOKEN`, `MYCE_QUEUE`,
 process tree with the attempt's directories, filtered environment, device
 binding (CUDA ordinals in the job's view, XPU and Metal selectors), CPU
 weight and opt-in memory cap. Linux: a cgroup v2 per attempt under the worker
-slice (memory, CPU, freeze), bubblewrap namespaces for sandboxed stages with
-the Landlock-and-seccomp path where namespaces are refused, offline by
-default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
+slice (memory, CPU, freeze), a `/dev/shm` per attempt, bubblewrap namespaces for
+sandboxed stages with the Landlock-and-seccomp path where namespaces are
+refused, offline by default. macOS: process groups, Seatbelt profiles, SIGSTOP/SIGCONT freeze,
 background priority. Exact kill of the whole tree with PID-reuse guards
 (birth identity); custody records and `Adopt` after a worker restart;
 per-attempt readings by memory v2's counting rule (cgroup

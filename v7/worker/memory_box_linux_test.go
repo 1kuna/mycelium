@@ -148,8 +148,9 @@ func (p *boxProber) Sample(ctx context.Context, procs []contract.Process, memory
 // size must outlast the ones that grow. Opt-in, since it fills its machine:
 //
 //	CGO_ENABLED=0 GOOS=linux go test -c -o /tmp/box/worker.test ./v7/worker
+//	printf 'FROM debian:stable-slim\nRUN apt-get update && apt-get install -y bubblewrap\n' | docker build -t memory-box -
 //	docker run --rm --privileged --cgroupns private --cpuset-cpus 0-3 -m 3584m --memory-swap 3584m --shm-size 4g \
-//	  -v /tmp/box:/box:ro -e MYCE_TEST_MEMORY_BOX=1 debian:stable-slim sh -c '
+//	  -v /tmp/box:/box:ro -e MYCE_TEST_MEMORY_BOX=1 memory-box sh -c '
 //	    cd /sys/fs/cgroup && mkdir init worker && for p in $(cat cgroup.procs); do echo $p > init/cgroup.procs; done
 //	    echo "+cpu +memory +io +pids" > cgroup.subtree_control && echo $$ > worker/cgroup.procs
 //	    cd /tmp && exec /box/worker.test -test.run "^TestMemoryBox$" -test.v'
@@ -263,9 +264,8 @@ func TestMemoryBox(t *testing.T) {
 			if len(lost) == 0 && c.lost != "none" {
 				t.Error("nobody was stopped, so the machine never filled")
 			}
-			left, _ := filepath.Glob("/dev/shm/memory-box-*")
 			disk, _ := filepath.Glob(filepath.Join(os.TempDir(), "memory-box-*"))
-			for _, f := range append(left, disk...) {
+			for _, f := range disk {
 				os.Remove(f)
 			}
 		})
