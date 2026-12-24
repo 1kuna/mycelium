@@ -676,14 +676,14 @@ any others.
     donor's files that changed before it ended;
   - sends anything beyond its own machine, looks up a name, or is refused by a
     port of its own where a program listens on the donor;
-  - listens where others can reach it, locks a file that isn't its own, lists or
+  - takes a port of its own choice, or listens, where other computers can reach
+    it, locks a file that isn't its own, lists or
     signals the donor's processes, or uses shared memory or message queues
     others may have made;
   - has files whose names the Mac's disk would merge or can't keep. That disk
     folds case, accents, `ß` and more, so Mycelium makes each name there and
     looks, for inputs, outputs and saves.
-- What differs between any two machines isn't noticed: the size of the memory,
-  the version of the kernel, the names of network cards, readings below `/sys`.
+  [What a guest doesn't notice](native-isolation.md#jobs-in-a-guest) is short.
 - Guests give way to every other program on the Mac and use what is left.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned

@@ -2,7 +2,9 @@ package body
 
 import (
 	"context"
+	"encoding/binary"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestMain(m *testing.M) {
@@ -180,6 +184,25 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
 		_ = os.Remove(home + "/later")
+	}
+}
+
+// A port that a program chose itself, where others can reach it, is a reach. One
+// that the kernel picks, as for any client, is not.
+func TestAChosenPortIsAReach(t *testing.T) {
+	for at, want := range map[string]string{
+		"0.0.0.0:8000": "port 8000", "[::]:8000": "port 8000", "10.0.2.15:53": "port 53", "[::ffff:10.0.2.15]:53": "port 53",
+		"0.0.0.0:0": "", "[::]:0": "", "127.0.0.1:8000": "", "127.0.0.5:8000": "", "[::1]:8000": "", "[::ffff:127.0.0.1]:8000": "",
+	} {
+		a := netip.MustParseAddrPort(at)
+		b := binary.NativeEndian.AppendUint16(nil, map[bool]uint16{true: unix.AF_INET, false: unix.AF_INET6}[a.Addr().Is4()])
+		b = binary.BigEndian.AppendUint16(b, a.Port())
+		if a.Addr().Is6() {
+			b = append(b, 0, 0, 0, 0) // the flow
+		}
+		if got := waits(append(append(b, a.Addr().AsSlice()...), make([]byte, 8)...)); got != want {
+			t.Errorf("%s: %q, want %q", at, got, want)
+		}
 	}
 }
 

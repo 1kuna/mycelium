@@ -105,7 +105,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 		case m.Reach != "":
 			v.Reach(m.Reach)
 		case m.Refused != "":
-			if there, err := v.home.Listens(m.Refused); err == nil && there { // it isn't told anything there without home either
+			if there, err := v.home.Listens(m.Refused); there || err != nil { // unanswered, somebody may
 				v.Reach("it talks to a program on its machine (" + m.Refused + ")")
 			}
 		case (m.Held != nil || m.Frozen != nil) && !settled():

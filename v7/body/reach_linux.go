@@ -544,7 +544,7 @@ func rules() (out [][]byte) {
 	return [][]byte{
 		rule([]int{unix.SYS_CONNECT, unix.SYS_SENDTO, unix.SYS_SENDMSG}, exit(syscall.ECONNREFUSED)),
 		rule([]int{unix.SYS_BIND}, exit(syscall.EADDRNOTAVAIL)),
-		rule([]int{unix.SYS_LISTEN}, exit(0)),
+		rule([]int{unix.SYS_BIND, unix.SYS_LISTEN}, exit(0)),
 		rule([]int{unix.SYS_FLOCK}, exit(0)),
 		rule([]int{unix.SYS_KILL, unix.SYS_TKILL, unix.SYS_TGKILL, unix.SYS_PIDFD_OPEN, unix.SYS_RT_SIGQUEUEINFO}, exit(syscall.ESRCH)),
 		rule([]int{unix.SYS_SHMGET, unix.SYS_SEMGET, unix.SYS_MSGGET}, exit(syscall.ENOENT)),
@@ -718,7 +718,12 @@ func (c *calls) reach(e *event) string {
 			return fmt.Sprintf("it talks to %q on its machine", "@"+strings.TrimRight(string(e.saddr[3:]), "\x00"))
 		}
 	case unix.SYS_BIND:
-		return "it uses an address of its machine"
+		if e.exit != 0 {
+			return "it uses an address of its machine"
+		}
+		if at := waits(e.saddr); at != "" {
+			return "it can be reached from the network at " + at
+		}
 	case unix.SYS_LISTEN:
 		if at := listening(e.pid); at != "" {
 			return "it can be reached from the network at " + at
@@ -793,13 +798,33 @@ func (v *View) still(p string) bool {
 	}
 }
 
+// waits is the port that a program chose itself to be reached at from outside,
+// by the address it took, "" for a port the kernel picked or one that only its
+// own machine reaches.
+func waits(saddr []byte) string {
+	var at netip.Addr
+	switch {
+	case len(saddr) >= 8 && binary.NativeEndian.Uint16(saddr) == unix.AF_INET:
+		at = netip.AddrFrom4([4]byte(saddr[4:8]))
+	case len(saddr) >= 24 && binary.NativeEndian.Uint16(saddr) == unix.AF_INET6:
+		at = netip.AddrFrom16([16]byte(saddr[8:24])).Unmap()
+	default:
+		return ""
+	}
+	port := binary.BigEndian.Uint16(saddr[2:])
+	if port == 0 || at.IsLoopback() {
+		return ""
+	}
+	return "port " + strconv.Itoa(int(port))
+}
+
 // listening is an address where a process can be reached from outside, "" when
 // only its own machine reaches it.
 func listening(pid int) string {
 	for _, f := range []string{"tcp", "tcp6"} {
 		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/net/%s", pid, f))
 		if err != nil {
-			return ""
+			return "a port, by a program that has ended" // which one can no longer be told
 		}
 		for l := range strings.Lines(string(b)) {
 			c := strings.Fields(l)
