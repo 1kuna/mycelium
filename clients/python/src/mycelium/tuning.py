@@ -1,9 +1,9 @@
 """Find faster settings for regularly used models, using only time nobody else wants.
 
 Each trial is an ordinary low-priority, preemptible job, so the queue decides
-when it runs. Urgent and production work stops it at once, other work when it
-gains more than the trial loses. There is no idle detector here. At most one
-trial waits per device, and results live in the qualification store.
+when it runs and stops it the moment other work needs the room. There is no
+idle detector here. At most one trial waits per device, and results live in
+the qualification store.
 
 Settings are steps away from the engine command's own flags. Evidence and
 settings belong to one identity: the exact weights, engine, environment,
@@ -365,7 +365,7 @@ def trial_job(job, row, change):
     for name in ("allowed_machines", "excluded_machines"):
         advanced.pop(name, None)
     reason = "architecture: measure this exact machine and device"
-    spec.update({"name": "tune-" + job["name"], "class": "experiment", "job_priority": "low", "preemptible": True,
+    spec.update({"name": "tune-" + job["name"], "class": "experiment", "job_priority": "low", "preemptible": True, "replica_spare": True,
                  "allowed_machines": [row["machine"]], "requirement_reasons": {**reasons, "host": reason},
                  "files": {name: ref for name, ref in job["files"].items() if not name.startswith("relay.")},
                  "outputs": {"report.json": "results"},
