@@ -3404,8 +3404,12 @@ func TestLostExitIsTheHostsFaultAndKeepsFiles(t *testing.T) {
 			t.Fatalf("unconfirmed custody was not escalated: %s, %v", note, err)
 		}
 	}
+	// An empty guest disk left by a machine that died is long but takes no room.
+	if f, err := os.Create(filepath.Join(spec.Dirs.Root, "follow.disk")); err != nil || runtime.GOOS != "windows" && f.Truncate(1<<40) != nil || f.Close() != nil {
+		t.Fatal(err)
+	}
 	entries := preservedAttempts{h.root}.Entries()
-	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 {
+	if len(entries) != 1 || !entries[0].InUse || entries[0].Bytes < 3 || entries[0].Bytes > 1<<30 {
 		t.Fatalf("retained files were not charged as pinned storage: %+v", entries)
 	}
 	sweep := files.NewSweeper(3)
