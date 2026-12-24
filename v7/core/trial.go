@@ -9,7 +9,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"time"
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
@@ -25,7 +24,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || src.Spec.Class == "production" || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
+	if w.replicated() || src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
 		return
 	}
 	v := variants[st.Variant]
@@ -44,8 +43,9 @@ func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 		}
 		// The noise run must repeat the same work, whichever job asked.
 		first := cmp.Or(w.view(other.Source), q.storedJob(other.Source))
-		if first == nil || q.storedJob(other.Job) == nil {
-			// Its records have expired, so there is nothing left to finish.
+		if run := q.storedJob(other.Job); first == nil || run == nil || q.expired(first) || q.expired(run) || q.private(first) {
+			// Its files have expired, or it may no longer be run again, so
+			// there is nothing left to finish.
 			w.setTrials(func(p store.Trial) (store.Trial, bool) { return p, p.Job != other.Job })
 			continue
 		}
@@ -329,8 +329,48 @@ func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
 		return "this job failed in a rebuilt form, so it runs as written"
 	case fed[j.ID] || fed[j.Parent]:
 		return "a production job takes its result, so it runs as written"
+	case q.private(j):
+		return "it is production's, uses its results or keeps no data on workers, so it runs as written"
 	}
 	return ""
+}
+
+// private is work no form is ever checked with, since a check runs it once
+// more on another machine: production's own, work that uses production's
+// results, directly or through others, and work that asks for its data not to
+// stay on workers. The caller holds q.mu.
+func (q *Queue) private(j *store.Job) bool {
+	if j.Spec.WorkerData == contract.WorkerDataEphemeral || j.Spec.EffectiveClass() == "production" {
+		return true
+	}
+	for _, id := range []string{j.Parent, afterJob(j)} {
+		if id == "" {
+			continue
+		}
+		known, ok := q.privateJobs[id]
+		if !ok {
+			from := q.jobs[id]
+			if from == nil {
+				from = q.storedJob(id)
+			}
+			known = from == nil || q.private(from) // records that are gone can't clear it
+			if q.privateJobs == nil || len(q.privateJobs) > 2*len(q.jobs)+1000 {
+				q.privateJobs = map[string]bool{}
+			}
+			q.privateJobs[id] = known
+		}
+		if known {
+			return true
+		}
+	}
+	return false
+}
+
+func afterJob(j *store.Job) string {
+	if j.Spec.After == nil {
+		return ""
+	}
+	return j.Spec.After.Job
 }
 
 // forProduction is the work whose results a production job is waiting for,
@@ -469,7 +509,7 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		return refuse(t.Report.Refused)
 	}
 	src := q.storedJob(t.Source)
-	if src == nil || src.State != contract.StateSucceeded {
+	if src == nil || src.State != contract.StateSucceeded || q.expired(src) {
 		return contract.FormResult{}, false, nil
 	}
 	if t.Failed != "" {
@@ -501,9 +541,12 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 	var moved []anygpu.Files
 	if t.Kind == contract.TrialNoise {
 		check := q.storedJob(t.Check)
+		if check == nil || q.expired(check) {
+			return contract.FormResult{}, false, nil // too late: the next job of the kind starts the check over
+		}
 		for _, id := range append(slices.Clone(t.Noise), t.Job) {
 			n := q.storedJob(id)
-			if check == nil || n == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
+			if n == nil || !slices.EqualFunc(check.RebuiltBy, n.RebuiltBy, contract.RebuiltBy.Same) {
 				return contract.FormResult{}, false, nil // runs of two translations say nothing of either
 			}
 			moved = append(moved, q.outputs(ctx, n))
@@ -527,75 +570,6 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		return refuse("its answer can't be checked: " + why)
 	}
 	return refuse("it gives a different answer there: " + why)
-}
-
-// trialJobs are the jobs whose records and files the pending checks still
-// need: a check may wait days for the next job of its kind.
-func trialJobs(trials []store.Trial) map[string]bool {
-	named := map[string]bool{}
-	for _, t := range trials {
-		for _, id := range append([]string{t.Job, t.Source, t.Check}, t.Noise...) {
-			named[id] = true
-		}
-	}
-	return named
-}
-
-// trialFiles are the files of those jobs: the results to compare, and what
-// the next noise run starts from. Reads records, so not under q.mu.
-func (q *Queue) trialFiles(trials []store.Trial) (map[string]bool, error) {
-	held := map[string]bool{}
-	err := q.db.Read(func(tx *store.Tx) error {
-		for id := range trialJobs(trials) {
-			j, err := tx.Job(id)
-			if err != nil {
-				return err
-			}
-			if j == nil {
-				continue
-			}
-			files := []contract.FileManifest{j.Outputs, j.OwnInputs, stored(j.Spec)}
-			if j.Dependency != nil {
-				files = append(files, j.Dependency.Files)
-			}
-			for _, m := range files {
-				for _, f := range m {
-					held[f.SHA256] = true
-				}
-			}
-		}
-		return nil
-	})
-	return held, err
-}
-
-// dropStaleTrials ends the checks none of whose runs finished after cutoff:
-// work that has not come back for as long as records are kept. What they held
-// can then go.
-func (q *Queue) dropStaleTrials(cutoff time.Time) error {
-	q.mu.Lock()
-	pending := slices.Clone(q.trials)
-	q.mu.Unlock()
-	stale := map[string]bool{}
-	for _, t := range pending {
-		if !t.NeedsNoise || slices.ContainsFunc(pending, func(n store.Trial) bool { return n.Check == t.Job }) {
-			continue
-		}
-		last := q.storedJob(append([]string{t.Job}, t.Noise...)[len(t.Noise)])
-		stale[t.Job] = last == nil || pastJobRetention(last, cutoff)
-	}
-	if !slices.Contains(slices.Collect(maps.Values(stale)), true) {
-		return nil
-	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return q.tx(func(w *txn) error {
-		w.setTrials(func(t store.Trial) (store.Trial, bool) {
-			next := slices.ContainsFunc(w.pendingTrials(), func(n store.Trial) bool { return n.Check == t.Job })
-			return t, !stale[t.Job] || next
-		})
-		return nil
-	})
 }
 
 func (q *Queue) outputs(ctx context.Context, j *store.Job) anygpu.Files {

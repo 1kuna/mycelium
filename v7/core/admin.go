@@ -472,25 +472,19 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 		return nil, nil
 	}
 	q.named = map[string]bool{}
-	trials := slices.Clone(q.trials)
 	q.mu.Unlock()
 
-	// A check that starts from here on has its jobs live, and what they make
-	// is named when they finish.
 	var found []contract.FileRef
-	checks, err := q.trialFiles(trials)
-	if err == nil {
-		err = q.db.Read(func(tx *store.Tx) error {
-			return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
-				var f store.File
-				if err := json.Unmarshal(data, &f); err != nil {
-					return err
-				}
-				found = append(found, f.FileRef)
-				return nil
-			})
+	err := q.db.Read(func(tx *store.Tx) error {
+		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
+			var f store.File
+			if err := json.Unmarshal(data, &f); err != nil {
+				return err
+			}
+			found = append(found, f.FileRef)
+			return nil
 		})
-	}
+	})
 	if err != nil {
 		q.mu.Lock()
 		q.named = nil
@@ -504,7 +498,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	q.mu.Unlock()
 	condemned := make(map[string]bool, len(found))
 	for _, f := range found {
-		if !held[f.SHA256] && !named[f.SHA256] && !checks[f.SHA256] {
+		if !held[f.SHA256] && !named[f.SHA256] {
 			condemned[f.SHA256] = true
 		}
 	}

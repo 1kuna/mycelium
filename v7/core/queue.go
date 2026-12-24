@@ -90,6 +90,7 @@ type Queue struct {
 	obs          []contract.Observation // retained observations, oldest first
 	trials       []store.Trial          // form checks without a verdict yet
 	judging      atomic.Bool            // one comparison at a time, outside mu
+	privateJobs  map[string]bool        // what private said of jobs others come from
 	learned      *learn.State           // observations folded when their records expired
 	estimator    contract.Estimator
 	estAt        int // len(obs) the estimator was built from
