@@ -9,7 +9,9 @@ examples without fleet credentials, start a shell with `myce dev -- sh`.
 myce run --wait -- sh -c 'echo "hello from $(uname -sm)"'
 ```
 
-The command runs with the worker's installed tools in an empty directory.
+Outside a Git checkout, the command runs with the worker's installed tools in
+an empty directory. In a checkout, it runs the project as it is on disk. Add
+`--portable=false` for the empty directory there too.
 The CLI streams its logs and returns its exit code, even with `MYCE_NOTIFY`
 set. Use `myce run --id-only -- COMMAND ARGS` to save an ID for a
 [single wait on several jobs](../t3-binding.md#wait-once-for-a-set-of-jobs).
@@ -43,8 +45,8 @@ entries:
     outputs: {result.txt: results}
 ```
 
-The entry sends your committed `HEAD`. Ignore the fetched files and local
-receipts before committing and running it.
+The entry sends the files on disk. Ignore the fetched files and local receipts
+before running it.
 
 ```sh
 printf 'accepted/\n.mycelium/receipts/\n' >> .gitignore
