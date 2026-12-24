@@ -5,6 +5,8 @@ import SwiftUI
 /// Everything the popover shows, as a plain value.
 public struct PopoverState: Equatable, Sendable {
     public var phase: Phase
+    /// Counts while On.
+    public var link: FleetLink
     public var laptop: Bool
     /// The control is waiting for the last choice to take effect.
     public var busy: Bool
@@ -20,10 +22,11 @@ public struct PopoverState: Equatable, Sendable {
     /// A join or a storage move is under way.
     public var settingUp: Bool
 
-    public init(phase: Phase, laptop: Bool, busy: Bool = false, stoppingNow: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
+    public init(phase: Phase, link: FleetLink = .ready, laptop: Bool, busy: Bool = false, stoppingNow: Bool = false, usage: Usage = .zero, history: ShareHistory = .init(),
                 jobs: [LocalJob] = [], now: Date = .now, statusPage: URL? = nil, error: String? = nil,
                 update: AppUpdate? = nil, settingUp: Bool = false) {
         self.phase = phase
+        self.link = link
         self.laptop = laptop
         self.busy = busy
         self.stoppingNow = stoppingNow
@@ -87,19 +90,24 @@ public struct PopoverView: View {
             }
 
             if state.phase == .lending {
-                HistoryChart(history: state.history, now: state.now)
-                    .padding(.top, 14)
-                Rule()
-                UsageRow(usage: state.usage)
+                // An hour without work has no story to draw.
+                if state.history.points.contains(where: { $0.share >= 0.01 }) {
+                    HistoryChart(history: state.history, now: state.now)
+                        .padding(.top, 14)
+                }
                 if !state.jobs.isEmpty {
                     Rule()
-                    JobList(jobs: Array(state.jobs.prefix(Self.maxJobs)), more: max(0, state.jobs.count - Self.maxJobs), now: state.now)
+                    UsageRow(usage: state.usage)
                 }
+            }
+            if !state.jobs.isEmpty, state.phase == .lending || state.phase == .stopping {
+                Rule()
+                JobList(jobs: Array(state.jobs.prefix(Self.maxJobs)), more: max(0, state.jobs.count - Self.maxJobs), now: state.now)
             }
 
             if let update = state.update {
                 Rule()
-                UpdateRow(update: update, enabled: !state.settingUp, install: installUpdate)
+                UpdateRow(update: update, working: state.phase == .lending && !state.jobs.isEmpty, enabled: !state.settingUp, install: installUpdate)
             }
 
             Rule()
@@ -111,7 +119,7 @@ public struct PopoverView: View {
                     FooterButton(title: "Storage", action: changeStorage)
                 }
                 Spacer()
-                FooterButton(title: "Quit", action: quit)
+                FooterButton(title: Words.quit(state.phase), action: quit)
             }
         }
         .padding(16)
@@ -119,9 +127,19 @@ public struct PopoverView: View {
     }
 
     @ViewBuilder private var figure: some View {
-        if state.phase == .lending {
+        let jobs = state.jobs.count
+        if state.phase == .lending, let word = Words.headline(state.link, jobs: jobs) {
+            let trouble = state.link == .unreachable || state.link == .paused
+            Text(word)
+                .font(.system(size: 40, weight: .bold))
+                .foregroundStyle(trouble ? AnyShapeStyle(.orange) : state.link == .ready ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
+            Text(Words.sentence(state.link, jobs: jobs))
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if state.phase == .lending {
             HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(Words.percent(state.usage.share))
+                Text(Words.lent(state.usage.share))
                     .font(.system(size: 46, weight: .bold))
                     .monospacedDigit()
                 Text("%")
@@ -129,7 +147,7 @@ public struct PopoverView: View {
                     .foregroundStyle(.secondary)
             }
             .accessibilityElement(children: .combine)
-            Text(Words.sentence(state.phase))
+            Text(Words.sentence(state.link, jobs: jobs))
                 .font(.system(size: 13))
                 .foregroundStyle(.secondary)
         } else {
@@ -301,30 +319,32 @@ struct JobList: View {
 /// A new version, waiting for one click.
 struct UpdateRow: View {
     var update: AppUpdate
+    /// Jobs run here now.
+    var working = false
     /// Installing closes the app, which would cut off a join or a storage move.
     var enabled: Bool
     var install: () -> Void
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
                 Text(Words.updateTitle(update))
                     .font(.system(size: 13, weight: .semibold))
-                ForEach(Words.updateLines(update), id: \.self) { line in
-                    Text(line)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                if case .ready = update {
+                    Button("Update", action: install)
+                        .buttonStyle(.borderedProminent)
+                        .tint(Palette.green)
+                        .controlSize(.small)
+                        .disabled(!enabled)
                 }
             }
-            Spacer(minLength: 0)
-            if case .ready = update {
-                Button("Update", action: install)
-                    .buttonStyle(.borderedProminent)
-                    .tint(Palette.green)
-                    .controlSize(.small)
-                    .disabled(!enabled)
+            ForEach(Words.updateLines(update, working: working), id: \.self) { line in
+                Text(line)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

@@ -7,6 +7,11 @@ the personal launch agent. Off signals the worker directly, so it works when
 the fleet is out of reach. The app shows Stopping while jobs save, and **Stop
 now** ends those too. Quit switches Off first.
 
+In the menu bar an empty ring is Off and a filled one is ready for work. While
+jobs run, the ring and number show the share lent. A broken ring is changing. An
+exclamation mark means the fleet can't be reached or has set this Mac aside. A
+corner dot means an update is ready.
+
 Worker data can live on a chosen volume. Storage changes are available while
 Off. The installed worker executable and credentials keep their system paths.
 Lid-closed lending is tracked in [#2682](https://github.com/1kuna/mycelium/issues/2682).

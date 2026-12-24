@@ -13,6 +13,7 @@ public final class MenuModel {
     public private(set) var usage = Usage.zero
     public private(set) var history = ShareHistory()
     public private(set) var jobs: [LocalJob] = []
+    public private(set) var link = FleetLink.connecting
     public private(set) var statusPage: URL?
     public private(set) var error: String?
     public private(set) var settingsBusy = false
@@ -35,6 +36,8 @@ public final class MenuModel {
     private var loop: Task<Void, Never>?
     private var refreshing = false
     private var statusAt = Date.distantPast
+    private var asking = false
+    private var misses = 0
     private let laptop = UsageReader.isLaptop
 
     public var menuOpen = false {
@@ -56,11 +59,15 @@ public final class MenuModel {
     public var phase: Phase { Phase.of(reading, pending: pending) }
 
     public var state: PopoverState {
-        PopoverState(phase: phase, laptop: laptop, busy: pending != nil || settingsBusy, stoppingNow: stoppingNow, usage: usage, history: history,
+        PopoverState(phase: phase, link: link, laptop: laptop, busy: pending != nil || settingsBusy, stoppingNow: stoppingNow, usage: usage, history: history,
                      jobs: jobs, now: .now, statusPage: statusPage, error: error, update: updateShown, settingUp: settingsBusy)
     }
 
     public var updateShown: AppUpdate? { update ?? (behind ? .behind : nil) }
+
+    public var updateReady: Bool {
+        if case .ready = update { true } else { false }
+    }
 
     private var behind: Bool {
         guard let release, let fleetRelease else { return false }
@@ -155,23 +162,36 @@ public final class MenuModel {
         if pending == nil, before == .lending, phase == .off {
             error = "Mycelium's worker stopped."
         }
+        if before != .lending, phase == .lending { link = .connecting }
+        if phase == .off || phase == .notSetUp { jobs = [] }
         await sample()
         // While Off and closed, an occasional read still notices a new fleet version.
         if phase == .lending || phase == .stopping || menuOpen || phase == .off && statusAt.timeIntervalSinceNow < -1800 {
-            statusAt = .now
-            if let status = await service.status() {
-                jobs = phase == .off ? [] : status.localJobs()
-                statusPage = status.statusPage
-                let known = fleetRelease
-                fleetRelease = AppRelease(status.queueRelease) ?? known
-                if fleetRelease != known && behind { lookForUpdate() }
-            } else {
-                jobs = []
-                statusPage = nil
-            }
-        } else {
-            jobs = []
+            Task { await askFleet() }
         }
+    }
+
+    /// Apart from the readings above, so a slow or missing fleet never delays
+    /// what the switch shows.
+    private func askFleet() async {
+        guard !asking else { return }
+        asking = true
+        defer { asking = false }
+        statusAt = .now
+        guard let status = await service.status() else {
+            // One miss can be a hiccup. The jobs last seen here still run.
+            misses += 1
+            if misses > 1 { link = .unreachable }
+            return
+        }
+        misses = 0
+        let on = phase == .lending || phase == .stopping
+        jobs = on ? status.localJobs() : []
+        link = status.link
+        statusPage = status.statusPage
+        let known = fleetRelease
+        fleetRelease = AppRelease(status.queueRelease) ?? known
+        if fleetRelease != known && behind { lookForUpdate() }
     }
 
     private func sample() async {

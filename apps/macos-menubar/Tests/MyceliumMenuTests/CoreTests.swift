@@ -99,6 +99,27 @@ struct StatusTests {
     }
 }
 
+@Suite("On says whether the fleet can use this Mac")
+struct FleetLinkTests {
+    func link(_ state: String?, _ detail: String? = nil) -> FleetLink {
+        FleetStatus(machines: [.init(id: "mac", state: state, detail: detail), .init(id: "other", state: "idle")],
+                    local: .init(host: "mac")).link
+    }
+
+    @Test func followsTheFleetsView() {
+        #expect(link("idle") == .ready && link("busy") == .ready)
+        #expect(link("off", "off: leaving") == .connecting) // Until the first check-in after On.
+        #expect(link("off", "off: maintenance") == .paused)
+        #expect(link("silent") == .connecting && link(nil) == .connecting)
+        #expect(FleetStatus(local: .init(host: "mac")).link == .connecting)
+    }
+
+    @Test func wordsMatchWhatHappens() {
+        #expect(Words.lent(0.002) == "<1" && Words.lent(0.38) == "38")
+        #expect(Words.quit(.lending) != Words.quit(.off))
+    }
+}
+
 @Suite("Usage from OS counters")
 struct UsageTests {
     let gb: UInt64 = 1 << 30
