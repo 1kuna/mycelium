@@ -754,8 +754,8 @@ func ProjectKey(owner uint64, quoted bool) paged.Key {
 
 func (j *PagedJob) Restore(source Job) {
 	j.PipelineTasks = source.PipelineTasks
-	j.Trial, j.FormFailed, j.FormWhy, j.FormBy, j.Rebuilt = source.Trial, source.FormFailed, source.FormWhy, source.FormBy, source.Rebuilt // this engine starts no trials
-	j.FormSave, j.RebuiltPieces = source.FormSave, source.RebuiltPieces
+	j.Trial, j.FormFailed, j.FormWhy, j.FormBy = source.Trial, source.FormFailed, source.FormWhy, source.FormBy // this engine starts no trials
+	j.FormSaves, j.RebuiltBy = source.FormSaves, source.RebuiltBy
 	if !j.WorkerUpdated {
 		if j.OriginalOpening {
 			j.Opening = source.Opening

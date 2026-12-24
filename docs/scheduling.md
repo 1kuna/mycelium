@@ -49,7 +49,8 @@ different kinds. The first match lets two results through before the form
 is tried again, and every later one four, counting jobs still running. One
 mismatch refuses the form for the whole kind, and jobs still running in it go
 back to run as written. Proofs belong to the version of the translation that
-ran: a new version starts again.
+ran: a new version starts again. A job runs under the version it was placed for;
+if its worker is updated before it starts, it is placed again.
 
 A trial's output is never delivered. Trials do not count against a project's
 share. A job that fails in a rebuilt form for any reason runs again as written,
@@ -59,9 +60,17 @@ a while. Work whose result a production job is waiting for runs as written, and
 is sent back if it had started rebuilt, even if it finishes before it hears.
 A checkpoint belongs to the form that wrote it. A rebuilt run may go on from one
 written as written, and saves its own beside it, but a run as written goes on only
-from its own last save, or starts over. Rebuilt saves are dropped when the form is
-refused, when production comes to wait for the job, or when it has got as far as
-written.
+from its own last save, or starts over. Each rebuilt form keeps its own save, so a
+job that moves from Apple to NVIDIA and back goes on from where Apple left it. A
+rebuilt save is dropped when its form is refused, also while the job lies failed,
+when production comes to wait for the job, or when it has got as far as written.
+
+When a form is refused after jobs have finished in it, those results are marked.
+`myce status --project PROJECT` lists them, `myce status JOB_ID` says why, and both
+say how to run the job again as written. Jobs that took such a result are listed too.
+Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
+expire, and the marks go with them.
+
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each
@@ -72,8 +81,8 @@ when added. `torch.compile` is ignored in a rebuilt form, in trials and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
-kernels, FlashAttention, Mamba), Pixi and `pylock.toml` environments get no
-derived variant.
+kernels, FlashAttention, Mamba), pipeline stages, Pixi and `pylock.toml`
+environments get no derived variant.
 
 A registered extension gets one when it has a single variant for that maker's
 GPU, a qualification check, no setup command, and PyTorch locked in every

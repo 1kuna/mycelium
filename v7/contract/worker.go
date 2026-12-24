@@ -282,6 +282,7 @@ type AttemptReport struct {
 	Checkpoint      *FileCheckpoint    `json:"checkpoint,omitempty"`   // newest local generation not yet accepted
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
+	FilesStay       bool               `json:"files_stay,omitempty"` // its files can't be deleted, though the worker keeps trying
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
@@ -876,6 +877,7 @@ type Launch struct {
 	Env              map[string]string        `json:"env,omitempty"` // run.env only; the worker adds MYCE_* and filters
 	Sidecars         []Sidecar                `json:"sidecars,omitempty"`
 	Variant          Variant                  `json:"variant"`
+	FormVersion      string                   `json:"form_version,omitempty"` // the GPU translation a rebuilt form was granted under, and must run under
 	Devices          []string                 `json:"devices,omitempty"`
 	DeviceIdentities map[string]string        `json:"device_identities,omitempty"`
 	WholeDevices     bool                     `json:"whole_devices,omitempty"` // no other attempt shares its devices (SharesDevice)

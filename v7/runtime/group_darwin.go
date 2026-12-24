@@ -30,6 +30,7 @@ type darwinUIDGroup struct {
 	uid       uint32
 	empty     bool
 	used      usageLedger
+	split     split
 }
 
 func newDarwinUIDGroup(leader int, p *plan) *darwinUIDGroup {
@@ -156,12 +157,12 @@ func signalProcess(pid int, birth string, sig syscall.Signal) error {
 	return err
 }
 
-func (g *darwinUIDGroup) changeMembers(action string) error {
+func (g *darwinUIDGroup) changeMembers(action string, keep ...string) error {
 	u, err := darwinJobAccount(g.uid)
 	if err != nil || g.user != u.Username {
 		return errors.New("plain job process control no longer matches its UID")
 	}
-	return darwinSudo("#"+u.Uid, g.exe, childArg, "darwin-job-processes", action, u.Uid).Run()
+	return darwinSudo("#"+u.Uid, append([]string{g.exe, childArg, "darwin-job-processes", action, u.Uid}, keep...)...).Run()
 }
 
 func (g *darwinUIDGroup) freeze() error {
@@ -188,22 +189,28 @@ func (g *darwinUIDGroup) thaw(background bool) error {
 	if background {
 		action = "thaw-background"
 	}
+	g.split = split{}
 	return g.own(func(string, darwinJobLease) error {
 		return errors.Join(g.changeMembers(action), g.changeMonitor(syscall.SIGCONT), g.changeLeader(syscall.SIGCONT))
 	})
 }
 
-func (g *darwinUIDGroup) background(background bool) error {
+func (g *darwinUIDGroup) background(on bool, keep float64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.empty {
 		return nil
 	}
-	action := "foreground"
-	if background {
-		action = "background"
-	}
-	return g.own(func(string, darwinJobLease) error { return g.changeMembers(action) })
+	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
+		action, pids := "foreground", []string(nil)
+		if on {
+			action = "background"
+		}
+		for pid := range stay {
+			pids = append(pids, strconv.Itoa(pid))
+		}
+		return g.own(func(string, darwinJobLease) error { return g.changeMembers(action, pids...) })
+	})
 }
 
 func (g *darwinUIDGroup) kill() error {
@@ -341,7 +348,9 @@ func (g *darwinUIDGroup) usageOwned() (usage, error) {
 	return g.used.total(now), nil
 }
 
-func darwinJobProcesses(action, rawUID string) error {
+// darwinJobProcesses reads or changes the processes of a job account. keep
+// lists those that stay out of the background.
+func darwinJobProcesses(action, rawUID string, keep []string) error {
 	uid, err := parseDarwinJobUID(rawUID)
 	if err != nil {
 		return err
@@ -402,7 +411,15 @@ func darwinJobProcesses(action, rawUID string) error {
 	case "freeze":
 		sig = syscall.SIGSTOP
 	case "thaw", "thaw-background", "background", "foreground":
-		return setTreeBackground(strings.HasSuffix(action, "background"), func() ([]int, error) {
+		stay := map[int]bool{}
+		for _, k := range keep {
+			pid, err := strconv.Atoi(k)
+			if err != nil {
+				return err
+			}
+			stay[pid] = true
+		}
+		return setTreeBackground(strings.HasSuffix(action, "background"), stay, func() ([]int, error) {
 			pids, _, err := darwinJobMembers(uid)
 			return slices.DeleteFunc(pids, func(pid int) bool { return pid == os.Getpid() }), err
 		}, func(pid int) error {

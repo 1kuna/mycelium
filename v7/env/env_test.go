@@ -72,15 +72,15 @@ func (r *execRunner) started() []contract.ProcessSpec {
 	return slices.Clone(r.specs)
 }
 
-func (p *execProcess) Ref() contract.AttemptRef   { return p.ref }
-func (p *execProcess) Custody() contract.Custody  { return contract.Custody{} }
-func (p *execProcess) Done() <-chan contract.Exit { return p.done }
-func (p *execProcess) Terminate() error           { return p.cmd.Process.Signal(os.Interrupt) }
-func (p *execProcess) Kill() error                { return p.cmd.Process.Kill() }
-func (p *execProcess) Freeze() error              { return nil }
-func (p *execProcess) Thaw(bool) error            { return nil }
-func (p *execProcess) Background(bool) error      { return nil }
-func (p *execProcess) Started() (time.Time, bool) { return time.Time{}, false }
+func (p *execProcess) Ref() contract.AttemptRef       { return p.ref }
+func (p *execProcess) Custody() contract.Custody      { return contract.Custody{} }
+func (p *execProcess) Done() <-chan contract.Exit     { return p.done }
+func (p *execProcess) Terminate() error               { return p.cmd.Process.Signal(os.Interrupt) }
+func (p *execProcess) Kill() error                    { return p.cmd.Process.Kill() }
+func (p *execProcess) Freeze() error                  { return nil }
+func (p *execProcess) Thaw(bool) error                { return nil }
+func (p *execProcess) Background(bool, float64) error { return nil }
+func (p *execProcess) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }
@@ -909,8 +909,9 @@ func TestQualificationRechecksOldPass(t *testing.T) {
 	// Old receipts did not record the comparison revision.
 	key := contract.VariantKey(contract.Variant{Target: v.Target})
 	devices := map[string]string{}
-	old, _ := json.Marshal(check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()})
-	file := filepath.Join(pass.Dir, ".myce-checks", checkID(ext.Digest, key, devices, "")+".json")
+	earlier := check{Extension: ext.Digest, Variant: key, Devices: devices, At: time.Now()}
+	old, _ := json.Marshal(earlier)
+	file := filepath.Join(pass.Dir, ".myce-checks", earlier.id()+".json")
 	if err = os.WriteFile(file, old, 0600); err != nil {
 		t.Fatal(err)
 	}

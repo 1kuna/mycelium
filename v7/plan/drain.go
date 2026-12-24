@@ -43,7 +43,7 @@ func (p *pass) considerDrain(j *job, routes []*route) {
 		if !d.current() {
 			return
 		}
-		if !(r.open() || r.residentBlock) || r.prepare || r.missing != nil || r.fence != nil {
+		if !(r.open() || r.residentBlock) || r.prepare || r.missing != nil || r.fence != nil || !j.v.DiskRetries[r.m.v.ID].Presses(p.now) {
 			continue
 		}
 		leaving, ok := p.openingReleases(r, p.releasesFor(r))

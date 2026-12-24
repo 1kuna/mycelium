@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -165,6 +166,51 @@ func TestExtensionForms(t *testing.T) {
 	}
 }
 
+// An extension's own check is what proves a rebuilt form of it, so it runs
+// again under another translation, whichever way the last one's went.
+func TestEachTranslationIsCheckedItself(t *testing.T) {
+	version := anygpu.Version
+	t.Cleanup(func() { anygpu.Version = version })
+	for name, works := range map[string]string{"the first passes, the next is broken": "one", "the first is broken, the next passes": "two"} {
+		t.Run(name, func(t *testing.T) {
+			x := fixtureExtension(t, `if [ "$TRANSLATION" = `+works+` ]; then cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"; else echo wrong > "$MYCE_CHECK_OUTPUT"; fi`)
+			cache, r, _ := newCache(t)
+			base := attemptEnv(t, x)
+			target := x.Variants[0].Target
+			target.Platform = "metal"
+			req := contract.EnvRequest{Recipe: x.Variants[0].Environments["tools"], Target: target, Form: &contract.Form{Kind: contract.FormGPU, From: "fake", Check: true}, Extension: x, Check: true,
+				JobEnv: func(a contract.Activation) map[string]string { // the layer a worker installs is its own
+					out := base(a)
+					out["TRANSLATION"] = anygpu.Version()
+					return out
+				}}
+			reported := func() bool {
+				return slices.ContainsFunc(cache.Ready(contract.Inventory{}), func(key string) bool {
+					return strings.HasPrefix(key, "qualified:") || strings.HasPrefix(key, "check_failed:")
+				})
+			}
+			for i, v := range []string{"one", "two", "two"} {
+				anygpu.Version = func() string { return v }
+				if got, want := reported(), i == 2; got != want {
+					t.Errorf("run %d: a check under %s reported: %t, want %t", i, v, got, want)
+				}
+				if _, err := cache.Prepare(t.Context(), req); (err == nil) != (v == works) {
+					t.Errorf("under %s: %v", v, err)
+				}
+				checks := 0
+				for _, s := range r.started() {
+					if strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+						checks++
+					}
+				}
+				if want := []int{1, 2, 2}[i]; checks != want {
+					t.Errorf("run %d, under %s: %d checks, want %d", i, v, checks, want)
+				}
+			}
+		})
+	}
+}
+
 func TestGPUForms(t *testing.T) {
 	env := func(lock string) contract.Environment {
 		return contract.Environment{LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{"requirements.txt": []byte(lock)}}
@@ -190,6 +236,7 @@ func TestGPUForms(t *testing.T) {
 		"compared with files":  {contract.Spec{Needs: on("xpu"), Environment: env(torch), Reference: contract.FileManifest{"r.json": {}}}, nil},
 		"a chosen platform":    {contract.Spec{Needs: on("xpu"), Environment: env(torch), OnlyPlatform: true}, nil},
 		"production":           {contract.Spec{Needs: on("xpu"), Environment: env(torch), Class: "production"}, nil},
+		"a pipeline's stage":   {contract.Spec{Needs: on("xpu"), Environment: env(torch), AuthoringOrigin: "pipeline_replica"}, nil},
 		"processor work alone": {contract.Spec{Environment: env(torch)}, nil},
 	} {
 		t.Run(name, func(t *testing.T) {

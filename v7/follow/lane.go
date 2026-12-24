@@ -587,8 +587,8 @@ func (f *followed) Thaw(background bool) error {
 	return errors.Join(err, f.yield(background), f.Process.Thaw(background))
 }
 
-func (f *followed) Background(on bool) error {
-	return errors.Join(f.yield(on), f.Process.Background(on))
+func (f *followed) Background(on bool, keep float64) error {
+	return errors.Join(f.yield(on), f.Process.Background(on, keep))
 }
 
 func (f *followed) yield(on bool) error {

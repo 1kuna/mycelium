@@ -73,7 +73,9 @@ type attempt struct {
 	freedCache      bool // the worker gave back file cache for this launch
 	stop            *stopReq
 	killing         bool          // a stop has an outstanding drain
+	filesStay       bool          // see contract.AttemptReport
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
+	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
 	unsure          bool          // the last change failed, or an earlier worker made it
 	waitedBefore    time.Duration // for a processor, under earlier workers
@@ -134,7 +136,7 @@ func (a *attempt) report() contract.AttemptReport {
 	if a.phase == contract.PhaseRefused && a.cause.ReservationSuperseded() {
 		r.RefusedSequence = a.refusedSequence
 	}
-	r.PrivateData = a.rec.PrivateData
+	r.PrivateData, r.FilesStay = a.rec.PrivateData, a.filesStay
 	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
@@ -696,7 +698,12 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	// it (#2909): procenv.Attempt around whichever activation each runs in.
 	form, err := installForm(l, a.dirs)
 	if err != nil {
-		return w.refuse(a, &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}, err), nil
+		cause := &contract.Cause{Operation: "staging", Class: "host", Code: "attempt_dirs"}
+		var changed *contract.CauseError
+		if errors.As(err, &changed) {
+			cause = &changed.Cause
+		}
+		return w.refuse(a, cause, err), nil
 	}
 	attemptEnv := func(act contract.Activation, inputs map[string]string) map[string]string {
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
@@ -1126,6 +1133,13 @@ func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
 	reading := sample.DiskRetry("")
 	reading.Need = files.RefusedNeed(err)
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
+	if !files.KeptRoom(err) { // the sample may be from before others wrote
+		for id := range reading.Need {
+			if room, ok := reading.Tried[id]; ok {
+				reading.Tried[id] = files.ReservationRoom(err, room)
+			}
+		}
+	}
 	return &reading
 }
 
