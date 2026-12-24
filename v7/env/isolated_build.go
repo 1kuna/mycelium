@@ -835,6 +835,36 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	phase("compile")
+	// An image that has no room for its bytecode is published without it.
+	copies, need := uint64(0), uint64(0) // reserved for the published copy, and what it takes with bytecode
+	if mounted != nil {
+		copies = staging
+		if need, _, err = isolatedPublishBytes(ctx, image, nil); err != nil {
+			return marker{}, err
+		}
+	}
+	if need, err = withBytecode(ctx, image, need); err != nil {
+		return marker{}, err
+	}
+	if need > copies {
+		if err = files.Grow(write, hold, map[string]uint64{publish: need - copies}); err == nil {
+			copies = need
+		}
+	}
+	if err == nil {
+		var reading contract.AttemptReading
+		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, "-q", "-f", "-j", "0",
+			"--invalidation-mode", "checked-hash", "-s", image, "-p", imageRoot, image}, environ, req, lock)
+		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+		m.CPUSeconds += reading.CPUSeconds
+	}
+	if err != nil {
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || hostRefusal(err) && !errors.Is(err, files.ErrNoRoom) {
+			return marker{}, err
+		}
+		fmt.Fprintf(logs, "environment %s: compiling stopped, so some files have no bytecode: %v\n", short(r.Key), err)
+	}
 	phase("verify")
 	var used uint64
 	if mounted != nil {
@@ -906,7 +936,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		c.recordBytes(r.Key, max(measured, copyBytes))
 		return m, nil
 	}
-	if copyBytes > staging && files.Grow(write, hold, map[string]uint64{publish: copyBytes - staging}) != nil {
+	if copyBytes > copies && files.Grow(write, hold, map[string]uint64{publish: copyBytes - copies}) != nil {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
 		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
@@ -1126,6 +1156,36 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 func allocationBytes(size uint64) uint64 {
 	const block = 16 << 10
 	return contract.AddBytes(contract.AddBytes(size, block-1)/block*block, block)
+}
+
+// Attempts run from views that are thrown away, so an image without bytecode
+// is compiled again at every start. compileImage is python -m compileall,
+// whose workers on Linux otherwise need a socket in a temporary directory too
+// deep for a socket's name. The path it records is neutral: Python replaces it
+// on import, and the files can be shared and moved. A checked hash still
+// notices a source file the attempt edits. Files that arrived compiled carry a
+// source time the published copy won't have, so they are compiled again.
+// Packages ship templates that do not compile, and an image works without
+// bytecode, so only a build that has to stop fails on this.
+const compileImage = `import compileall, multiprocessing, sys
+if __name__ == "__main__":
+    multiprocessing.set_start_method("spawn")
+    if not compileall.main():
+        print("the files named above have no bytecode")`
+
+// withBytecode adds the room that the image's compiled files can take.
+func withBytecode(ctx context.Context, image string, bytes uint64) (uint64, error) {
+	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+		if err := errors.Join(err, ctx.Err()); err != nil || !entry.Type().IsRegular() || filepath.Ext(name) != ".py" {
+			return err
+		}
+		info, err := entry.Info()
+		if err == nil {
+			bytes = contract.AddBytes(bytes, allocationBytes(uint64(info.Size())))
+		}
+		return err
+	})
+	return bytes, err
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {
