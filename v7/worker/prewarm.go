@@ -50,6 +50,11 @@ type preparation struct {
 	done         chan struct{}
 }
 
+// reckoned is how much RAM p may come to hold: twice what it has held.
+func (p *preparation) reckoned() uint64 {
+	return max(p.needRAM, contract.AddBytes(p.usedRAM, p.usedRAM))
+}
+
 // Capture the first stop request under w.mu. Later probes and cleanup can
 // change both the active phase and the pressure evidence before Prepare returns.
 func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, reason string, cause error) {
@@ -500,16 +505,16 @@ type buildStop struct {
 }
 
 // paceBuildsLocked sets how much RAM each build that was stopped for it waits
-// for: room to grow to twice what it held, after what those that began again
-// are reckoned to need yet. So they come back as RAM comes free, and each stop
-// at least doubles what one is reckoned to need. While no build runs, one that
+// for: room to grow to twice what it held, after room for those under way to do
+// the same. So they come back as RAM comes free, not into what the others are
+// about to take, and each stop at least doubles what one is reckoned to need. While no build runs, one that
 // could get further than last time has its turn: the most urgent, but one that
 // ran short even alone goes behind the others, or it would keep stopping them.
 // The caller holds w.mu.
 func (w *worker) paceBuildsLocked(room uint64) {
 	var owed uint64
 	for _, p := range w.preparations {
-		owed = contract.AddBytes(owed, p.needRAM-min(p.needRAM, p.usedRAM))
+		owed = contract.AddBytes(owed, p.reckoned()-p.usedRAM)
 	}
 	turn := ""
 	if len(w.preparations) == 0 {
@@ -582,10 +587,11 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 
 // checkPreparations has a build give up its room when resources get tight,
 // the least urgent first and the newest among equals, because it loses least.
-// If that wasn't enough all but the most urgent stop together: builds can take
-// RAM faster than they exit one by one. That one stops only if it is still
-// short with the others gone, so whenever a build fits, one gets done. The
-// caller holds w.mu.
+// While RAM goes so fast that it would be gone before that build gave its own
+// back, as many stop as leave the others room to grow. If that wasn't enough
+// all but the most urgent stop. That one stops only if it is still short with
+// the others gone, so whenever a build fits, one gets done. The caller holds
+// w.mu.
 func (w *worker) checkPreparations(s contract.Sample) {
 	i := slices.IndexFunc(s.Pools, func(pool contract.Pool) bool { return pool.Name == "ram" })
 	if i < 0 || s.At.Before(w.buildStopped) {
@@ -599,18 +605,16 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	// already holds its room, so an OS hold on new starts doesn't stop it.
 	mv := w.memoryViewLocked(s)
 	first, now, running := w.ramYield.IsZero(), w.clock.Now(), 0
+	var held, reckoned uint64
 	for _, p := range w.preparations {
 		if p.ctx.Err() == nil {
 			running++
+			held, reckoned = contract.AddBytes(held, p.usedRAM), contract.AddBytes(reckoned, p.reckoned())
 		}
 	}
-	short := s.Pools[i].AtAdmissionReserve()
-	if !short && !s.MemoryStale {
-		room := plan.Room(&mv)
-		// Beside others a build stops while there is time to get its RAM back.
-		short = room == 0 || running > 1 && float64(room) <= w.ramFalls*yieldTime.Seconds()
-	}
-	if !short {
+	short, room := s.Pools[i].AtAdmissionReserve(), plan.Room(&mv)
+	soon := !short && !s.MemoryStale && room > 0 && running > 1 && float64(room) <= w.ramFalls*yieldTime.Seconds()
+	if !short && !soon && (s.MemoryStale || room > 0) {
 		w.ramYield = time.Time{}
 		return
 	}
@@ -620,14 +624,15 @@ func (w *worker) checkPreparations(s contract.Sample) {
 	if running == 0 {
 		return
 	}
-	stop := 1
-	if !first {
-		stop = max(1, running-1)
-	}
-	for range stop {
-		w.interruptPreparation(w.firstToYield(func(*preparation) bool { return true }), s, "ram", errBuildRAM)
-	}
 	w.ramYield = now
+	for {
+		p := w.firstToYield(func(*preparation) bool { return true })
+		w.interruptPreparation(p, s, "ram", errBuildRAM)
+		reckoned, running = reckoned-p.reckoned(), running-1
+		if running <= 1 || first && (!soon || reckoned <= contract.AddBytes(held, room)) {
+			return
+		}
+	}
 }
 
 // yieldTime is long enough for a stopped build's processes to end. Clearing its

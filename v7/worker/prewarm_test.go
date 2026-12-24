@@ -1354,6 +1354,7 @@ type growingTree struct {
 	held  atomic.Uint64
 	done  chan struct{} // it finished
 	gone  chan struct{} // it exited after a stop
+	exit  func()        // closes gone
 }
 
 func (g *growingTree) Reading() (contract.AttemptReading, error) {
@@ -1362,6 +1363,7 @@ func (g *growingTree) Reading() (contract.AttemptReading, error) {
 
 func (e *growingEnvs) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
 	tree := &growingTree{done: make(chan struct{}), gone: make(chan struct{})}
+	tree.exit = sync.OnceFunc(func() { close(tree.gone) })
 	var spec contract.ProcessSpec
 	defer req.PrepareStep(&spec)()
 	spec.Observe(tree)
@@ -1389,17 +1391,19 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		exits   time.Duration // how long a stopped build keeps its RAM
+		quiet   time.Duration // before it takes any, as while it downloads
 		grows   time.Duration // to its peak
 		reserve uint64        // MiB
 		peaks   []uint64      // the most urgent first
 		tooBig  bool          // the first doesn't fit even alone until RAM comes free
 		minutes int
 	}{
-		{"eight of 1 GiB", 600 * time.Millisecond, 30 * time.Second, 1024, same(8, 1024), false, 10},
-		{"no reserve", 600 * time.Millisecond, 12 * time.Second, 0, same(8, 1024), false, 10},
-		{"ten of 3 GiB", 600 * time.Millisecond, 3 * time.Second, 4096, same(10, 3072), false, 20},
-		{"slow to exit", 3 * time.Second, 12 * time.Second, 4096, same(8, 1024), false, 10},
-		{"one too large for the machine", 600 * time.Millisecond, 30 * time.Second, 1024, append(same(1, 6144), same(6, 1024)...), true, 10},
+		{"eight of 1 GiB", 600 * time.Millisecond, 0, 30 * time.Second, 1024, same(8, 1024), false, 10},
+		{"no reserve", 600 * time.Millisecond, 0, 12 * time.Second, 0, same(8, 1024), false, 10},
+		{"after a download", 600 * time.Millisecond, 20 * time.Second, 12 * time.Second, 0, same(8, 1024), false, 10},
+		{"ten of 3 GiB", 600 * time.Millisecond, 0, 3 * time.Second, 4096, same(10, 3072), false, 20},
+		{"slow to exit", 3 * time.Second, 0, 12 * time.Second, 4096, same(8, 1024), false, 10},
+		{"one too large for the machine", 600 * time.Millisecond, 0, 30 * time.Second, 1024, append(same(1, 6144), same(6, 1024)...), true, 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)
@@ -1408,9 +1412,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 			t.Cleanup(func() {
 				envs.mu.Lock()
 				for _, tree := range envs.trees {
-					if tree.ended.IsZero() || h.clock.Now().Sub(tree.ended) < tc.exits {
-						close(tree.gone)
-					}
+					tree.exit()
 				}
 				envs.mu.Unlock()
 				w.stopPreparations()
@@ -1430,7 +1432,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 							stops++
 						}
 						if h.clock.Now().Sub(tree.ended) >= tc.exits {
-							close(tree.gone)
+							tree.exit()
 							ending = append(ending, p.done)
 						}
 					} else if tree != nil && h.clock.Now().Sub(tree.began) >= time.Minute {
@@ -1450,7 +1452,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 					envs.mu.Lock()
 					for i, peak := range tc.peaks {
 						if tree := envs.trees[key(i)]; tree != nil {
-							tree.held.Store(min(peak, uint64(float64(peak)*h.clock.Now().Sub(tree.began).Seconds()/tc.grows.Seconds())))
+							tree.held.Store(min(peak, uint64(float64(peak)*max(0, h.clock.Now().Sub(tree.began)-tc.quiet).Seconds()/tc.grows.Seconds())))
 							held += tree.held.Load()
 						}
 					}
