@@ -364,3 +364,30 @@ func TestAnUnsandboxedJobIsNotSavedWhole(t *testing.T) {
 		}
 	})
 }
+
+// What a job loses to stops for other work adds up until it saves.
+func TestWhatStopsThrowAwayAddsUp(t *testing.T) {
+	e := newEnv(t)
+	id := e.submit(movable()).ID
+	e.blobs.add(ref(7), ref(8))
+	for n, want := range []time.Duration{time.Hour, 2 * time.Hour, 0} {
+		at := e.start("a", "s1")
+		e.checkin("a", "s1", running(at))
+		e.clock.Advance(time.Hour)
+		if n == 2 {
+			if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(8),
+				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state": ref(7)}}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		e.checkin("a", "s1", running(at))
+		e.planner.stop(contract.Stop{Ref: at, Cause: contract.StopRank, Save: true})
+		e.tick()
+		if err := e.complete("a", "s1", at, false, contract.OutcomePlanned, nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := e.viewOf(id).Thrown; (got - want).Abs() > time.Minute {
+			t.Fatalf("after stop %d: %v thrown away, want %v", n+1, got, want)
+		}
+	}
+}

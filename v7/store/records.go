@@ -60,6 +60,8 @@ type Job struct {
 	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
+	// Thrown is what stops for other work cost it since its last save.
+	Thrown time.Duration `json:"thrown,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
 	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
 	OutputLosses    int                           `json:"output_losses,omitempty"` // attempts whose outputs could not be read

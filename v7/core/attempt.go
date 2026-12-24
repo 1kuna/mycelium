@@ -398,6 +398,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Stop != nil && priorityStop(a.Stop.Cause) {
 			j.PlannedStops++
 			j.LastPlannedStop = w.now
+			if a.StartedAt != nil && a.LastSave.IsZero() {
+				j.Thrown += max(0, w.now.Sub(*a.StartedAt))
+			}
 			if a.Stop.Cause == contract.StopPreempt {
 				j.Preemptions++
 			}

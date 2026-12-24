@@ -1695,6 +1695,7 @@ func (q decision) acceptCheckpoint(p contract.CheckpointPublication, files contr
 		a := w.attempt(store.AttemptID(p.Ref))
 		a.LastSave, a.Sending = w.now, nil
 		j := w.job(p.Ref.Job)
+		j.Thrown = 0
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
