@@ -399,6 +399,16 @@ func build(prior *State, obs []contract.Observation, include func(*contract.Obse
 
 type estimator struct{ *State }
 
+// paced is how many times its average a run used once it had begun to use its
+// cores. That, not the average with a late start in it, is what it takes from
+// the work beside it.
+func paced(o *contract.Observation) float64 {
+	if o.Late <= 0 || o.Late >= o.Run {
+		return 1
+	}
+	return float64(o.Run) / float64(o.Run-o.Late)
+}
+
 func (s *State) orderLate() { s.lates = slices.Sorted(maps.Values(s.Late)) }
 
 // late is how long work may leave cores unused before it needs them: as long as
@@ -559,7 +569,7 @@ func (s *State) fold(o *contract.Observation) {
 		if accepted {
 			r.OK++
 			if o.CPUCores > 0 {
-				r.Cores.add(o.CPUCores)
+				r.Cores.add(o.CPUCores * paced(o))
 			}
 		}
 		if timed {

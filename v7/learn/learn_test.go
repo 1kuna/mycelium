@@ -556,6 +556,9 @@ func TestLateWork(t *testing.T) {
 			}
 		}
 	}
+	if got := Build(nil, series, t0.Add(24*time.Hour)).Estimate(contract.EstimateInput{Work: "late9"}, cpuVariant, m).Cores; got != 3.6 {
+		t.Errorf("needs %v cores, want the 3.6 it used in the 50 minutes after it began", got)
+	}
 	if got := Build(nil, nil, t0).Estimate(workInput(""), cpuVariant, m).Late; got != 0 {
 		t.Errorf("%v late with no history", got)
 	}
