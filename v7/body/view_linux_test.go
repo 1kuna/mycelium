@@ -468,7 +468,14 @@ func (b *bad) Getattr(_ context.Context, _ fs.FileHandle, o *fuse.AttrOut) sysca
 	o.Mode, o.Size = 0o444, 2<<20
 	return 0
 }
-func (b *bad) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) { return nil, 0, 0 }
+
+// Open spares this file the question that closing it asks. The view can leave
+// it open, and whatever this process starts next closes its copy. It would wait
+// for an answer from here, while this process may be waiting for it to start.
+func (b *bad) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	return nil, fuse.FOPEN_NOFLUSH, 0
+}
+
 func (b *bad) Read(_ context.Context, _ fs.FileHandle, d []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	if off+int64(len(d)) > 1<<20 {
 		return nil, syscall.EIO
