@@ -404,13 +404,21 @@ func (m *machine) free(name string, g gone) int64 {
 	return n
 }
 
-// offers is the RAM there is for j once the work g marks has left.
-func (m *machine) offers(j *job, g gone) int64 {
+// offers is the RAM there is for r once the work g marks has left.
+func (m *machine) offers(r *route, g gone) int64 {
 	n := m.free("ram", g)
-	if ram := m.pools["ram"]; ram != nil && !urgent(j) {
-		n -= ram.Owed
+	if ram := m.pools["ram"]; ram != nil && !urgent(r.j) {
+		n -= ram.Owed(r.stays)
 	}
 	return n
+}
+
+// holdsRAM says whether r's grant, not charged yet, can still begin: see
+// room.Pool.Holds.
+func (m *machine) holdsRAM(r *route) bool {
+	ram := *m.pools["ram"]
+	ram.Free -= r.ram
+	return ram.Holds(r.ram)
 }
 
 // rests is how many cores j may take for idle: those that other programs
@@ -427,7 +435,7 @@ func (m *machine) rests(j *job) float64 {
 // gains.
 func (m *machine) fit(r *route, g gone) ([]string, bool) {
 	ram := m.pools["ram"]
-	if ram == nil || m.offers(r.j, g) < max(r.ram, min(r.opening, m.empty)) || r.guest != "" && m.free(r.guest, g) < r.ram {
+	if ram == nil || !m.agreed && m.offers(r, g) < max(r.ram, min(r.opening, m.empty)) || m.agreed && !m.holdsRAM(r) || r.guest != "" && m.free(r.guest, g) < r.ram {
 		return nil, false
 	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
@@ -463,7 +471,7 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 // such work starts whatever others may take: should memory run short, what it
 // outranks goes back, and stopping that beforehand would cost it for nothing.
 func (m *machine) bears(r *route, g gone) bool {
-	left, room := m.offers(r.j, g)-r.ram, m.lends(g)
+	left, room := m.offers(r, g)-r.ram, m.lends(g)
 	serves, guess := false, r.guessed
 	if guess {
 		left -= max(0, m.reach(r.j, room)-r.ram)
@@ -496,7 +504,7 @@ func (m *machine) widens(r *route, g gone) bool {
 	if !r.guessed || urgent(r.j) {
 		return true
 	}
-	left, there, now := m.offers(r.j, g)-r.ram, 0, later(m.v.Sample.At, m.asOf)
+	left, there, now := m.offers(r, g)-r.ram, 0, later(m.v.Sample.At, m.asOf)
 	serves := false
 	var oldest, last time.Time
 	starts, unheard, late := now.Add(r.ready), 0, 0
@@ -529,7 +537,7 @@ func (m *machine) widens(r *route, g gone) bool {
 	if there == 0 {
 		return true
 	}
-	climb := takes > max(0, float64(m.offers(r.j, g)-r.ram))
+	climb := takes > max(0, float64(m.offers(r, g)-r.ram))
 	ended, next := 0, oldest
 	for i := len(m.v.Unsized) - 1; i >= 0; i-- {
 		x := &m.v.Unsized[i]

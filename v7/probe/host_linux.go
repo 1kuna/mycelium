@@ -40,6 +40,18 @@ func meminfo() (map[string]uint64, error) {
 	return out, sc.Err()
 }
 
+// swappedIn is what came back from swap since boot. Jobs here never swap.
+func swappedIn() uint64 {
+	data, _ := os.ReadFile("/proc/vmstat")
+	for line := range strings.Lines(string(data)) {
+		if n, ok := strings.CutPrefix(line, "pswpin "); ok {
+			pages, _ := strconv.ParseUint(strings.TrimSpace(n), 10, 64)
+			return pages * uint64(os.Getpagesize())
+		}
+	}
+	return 0
+}
+
 func totalRAM() (uint64, error) {
 	m, err := meminfo()
 	return m["MemTotal"], err
@@ -58,7 +70,8 @@ func hostMemory() (contract.Pool, error) {
 	// to reclaim. Keep both readings from the same /proc snapshot.
 	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
 		ReclaimableBytes: avail - min(avail, m["MemFree"]),
-		AwayBytes:        m["SwapTotal"] - min(m["SwapTotal"], m["SwapFree"]+m["SwapCached"])}
+		AwayBytes:        m["SwapTotal"] - min(m["SwapTotal"], m["SwapFree"]+m["SwapCached"]),
+		BackBytes:        swappedIn()}
 	if mayDrop() {
 		pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(cleanCache(m), time.Now()))
 	} else {

@@ -328,13 +328,15 @@ type Pool struct {
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
-	Name          string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes uint64 `json:"capacity_bytes"`
-	FreeBytes     uint64 `json:"free_bytes"`           // raw available memory
-	ReserveBytes  uint64 `json:"reserve_bytes"`        // ruled RAM reserve
-	AwayBytes     uint64 `json:"away_bytes,omitempty"` // what programs hold beyond RAM: compressed or swapped out, less the RAM that takes
-	Pressure      bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
-	OSWarning     bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	Name          string  `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes uint64  `json:"capacity_bytes"`
+	FreeBytes     uint64  `json:"free_bytes"`           // raw available memory
+	ReserveBytes  uint64  `json:"reserve_bytes"`        // ruled RAM reserve
+	AwayBytes     uint64  `json:"away_bytes,omitempty"` // what programs hold beyond RAM: compressed or swapped out, less the RAM that takes
+	BackRate      float64 `json:"back_rate,omitempty"`  // bytes of that they take back each second
+	BackBytes     uint64  `json:"-"`                    // what they have taken back since boot
+	Pressure      bool    `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning     bool    `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
 }
 
 // OthersCache is the part of FreeBytes that is file cache the worker cannot

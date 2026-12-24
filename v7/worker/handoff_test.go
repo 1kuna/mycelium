@@ -973,18 +973,22 @@ func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
-	builder.Launch.Expected["ram"] = 2 << 30
+	builder.Launch.Expected["ram"] = 5 << 30
 	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
 	d := start(ref1)
 	d.Launch.InteractiveReserveGB = 12
 	d.Launch.Expected["ram"] = 4 << 30
 	a := &attempt{ref: ref1, launch: *d.Launch, launchCtx: t.Context()}
 	w.attempts[ref1] = a
-	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 18 << 30}}}
+	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 21 << 30}}}
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("exact fit: %v", err)
 	}
 	w.sample.Pools[0].FreeBytes -= 1 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("a wobble of the free memory cost a grant: %v", err)
+	}
+	w.sample.Pools[0].FreeBytes -= 4 << 30
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job after owner burst: %v", err)
 	}
@@ -997,15 +1001,15 @@ func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	// A canceled background install has no attempt to charge. It keeps
 	// its own reservation until both stop and exit have been confirmed.
 	killed, exited := make(chan struct{}), make(chan contract.Exit, 1)
-	w.buildCleanup = []preparationCleanup{{ram: 2 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
+	w.buildCleanup = []preparationCleanup{{ram: 5 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
 		t.Fatalf("ignored background installer cleanup: %v", err)
 	}
-	w.sample.Pools[0].FreeBytes += 1 << 30
+	w.sample.Pools[0].FreeBytes += 5 << 30
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("charged background cleanup twice: %v", err)
 	}
-	w.sample.Pools[0].FreeBytes -= 1 << 30
+	w.sample.Pools[0].FreeBytes -= 5 << 30
 	exited <- contract.Exit{Signaled: true}
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released cleanup RAM before stop returned: %v", err)

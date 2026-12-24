@@ -209,6 +209,7 @@ type worker struct {
 	hostAt            time.Time // when the last host reading was taken
 	diskBytes         uint64    // moved by then
 	outside           outsideLog
+	back              backLog
 	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
@@ -1723,6 +1724,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
+	w.back.rate(&s)
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)

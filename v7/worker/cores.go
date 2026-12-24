@@ -152,6 +152,33 @@ func (l *outsideLog) now(s contract.Sample, cpus int, jobs float64) float64 {
 	return max(0, spent/took) // one reading can credit a job with what it used just before
 }
 
+type backMark struct {
+	at    time.Time
+	bytes uint64
+}
+
+// backLog tells how fast programs take back memory they had compressed or
+// swapped out, over as long.
+type backLog []backMark
+
+func (l *backLog) rate(s *contract.Sample) {
+	i := slices.IndexFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
+	if i < 0 {
+		return
+	}
+	ram := &s.Pools[i]
+	if n := len(*l); n > 0 && ((*l)[n-1].bytes > ram.BackBytes || s.At.Sub((*l)[n-1].at) >= contract.SilentPeriods*contract.IdlePeriod) {
+		*l = nil // a restart, or nothing was read for that long
+	}
+	*l = append(*l, backMark{s.At, ram.BackBytes})
+	for len(*l) > 2 && s.At.Sub((*l)[1].at) >= contract.SilentPeriods*contract.IdlePeriod {
+		*l = (*l)[1:]
+	}
+	if took := s.At.Sub((*l)[0].at).Seconds(); took > 0 {
+		ram.BackRate = float64(ram.BackBytes-(*l)[0].bytes) / took
+	}
+}
+
 // jobCoresLocked is how many cores the jobs' commands used in s's stretch.
 func (w *worker) jobCoresLocked(s contract.Sample) (cores float64) {
 	for _, r := range s.Attempts {

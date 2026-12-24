@@ -171,7 +171,7 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 		a := &host.Running[1]
 		next := job
 		next.State, next.Running = contract.StateRunning, a
-		if why := room.Refuses(&host, "", st.Devices, t0); why != "" {
+		if why := room.Refuses(&host, a.Ref, "", st.Devices, t0); why != "" {
 			t.Fatalf("worker cannot accept the protected grant: %s", why)
 		}
 		if why := ResourceWait(&contract.View{At: t0}, host, cpu, cpu.Variants[0], contract.Estimate{}); !strings.Contains(why, "immediately free") {

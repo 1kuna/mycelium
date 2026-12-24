@@ -20,10 +20,10 @@ type Pool struct {
 	Cache   int64  // part of Free that is any file cache
 	Reclaim int64  // part of Free that is file cache its worker can't free
 	Advice  string // what lets its worker free that
-	// Owed is what other programs hold beyond the machine's RAM and the reserve
-	// does not cover. They take it back as soon as they go on, so only work that
-	// someone waits on may start in it. Nothing is stopped for it.
-	Owed int64
+	Now     int64  // what the reading shows free above the reserve, whatever jobs may still take
+
+	away, reserve int64 // see Owed
+	back          float64
 }
 
 // AtOnce is what is free, or what the worker can free, before a launch. A CUDA
@@ -42,6 +42,19 @@ type Count struct {
 	Grows int64            // RAM it is still expected to take
 	Over  int64            // RAM used past what it was granted
 }
+
+// Owed is what programs will take back within d of what they have compressed or
+// swapped out, past what the reserve covers. Only work that someone waits on may
+// start in that. Nothing is stopped for it.
+func (p *Pool) Owed(d time.Duration) int64 {
+	return max(0, int64(min(float64(p.away), p.back*d.Seconds()))-p.reserve)
+}
+
+// Holds says whether a grant of need, which Free has charged already, can still
+// begin. Others may have taken a little more since it was planned, and free
+// memory always wobbles, so it goes ahead while they alone fit and what it needs
+// is there.
+func (p *Pool) Holds(need int64) bool { return p.Free+need >= 0 && p.Now >= need }
 
 func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 
@@ -110,7 +123,7 @@ func Pools(m *contract.MachineView, counts []Count) map[string]*Pool {
 		if pl.Name == "ram" { // a canceled installer, which no reading shows
 			total, held = total+clamp(m.BuildRAM), held+clamp(m.BuildRAM)
 		}
-		p := &Pool{Cap: clamp(pl.Ceiling()), Advice: pl.CacheAdvice, Owed: max(0, clamp(pl.AwayBytes)-clamp(pl.AdmissionReserve()))}
+		p := &Pool{Cap: clamp(pl.Ceiling()), Advice: pl.CacheAdvice, Now: free, away: clamp(pl.AwayBytes), reserve: clamp(pl.AdmissionReserve()), back: pl.BackRate}
 		p.Free = min(free-held, p.Cap-total)
 		if most, ok := m.Sample.Fill.Room[pl.Name]; ok {
 			p.Free = min(p.Free, clamp(most)-unlisted)
@@ -149,9 +162,15 @@ func Crowds(m *contract.MachineView, devices []string) bool {
 	})
 }
 
-// Refuses says why a launch on devices, which m.Running has too, can't go
-// ahead now, or "". An OS warning only holds back new grants.
-func Refuses(m *contract.MachineView, guestRAM string, devices []string, now time.Time) string {
+// Refuses says why the launch of a on devices, which m.Running has too, can't
+// go ahead now, or "". An OS warning only holds back new grants.
+func Refuses(m *contract.MachineView, a contract.AttemptRef, guestRAM string, devices []string, now time.Time) string {
+	need := int64(0)
+	for i := range m.Running {
+		if m.Running[i].Ref == a {
+			need = clamp(m.Running[i].Expected["ram"])
+		}
+	}
 	pools := Left(m, now)
 	ram := pools["ram"]
 	switch {
@@ -159,7 +178,7 @@ func Refuses(m *contract.MachineView, guestRAM string, devices []string, now tim
 		return "the worker has no host RAM reading"
 	case slices.ContainsFunc(m.Sample.Pools, contract.Pool.AtAdmissionReserve):
 		return "available RAM is at or below the launch reserve"
-	case ram.Free < 0:
+	case !ram.Holds(need):
 		return "host RAM reservations no longer fit above the launch reserve"
 	case Crowds(m, devices) && ram.AtOnce() < 0:
 		return "shared CUDA reservations exceed immediately available RAM"

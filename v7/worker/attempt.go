@@ -1351,7 +1351,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
+	if reason := room.Refuses(&mv, a.ref, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
 		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
 		return w.refuseRAMLocked(a, reason)
 	}

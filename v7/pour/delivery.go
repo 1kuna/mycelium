@@ -112,8 +112,14 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	if m.tight || m.pools["ram"] == nil {
 		return false
 	}
-	for name := range expected {
+	for name, e := range expected {
 		pl := m.pools[name]
+		if pl != nil && name == "ram" {
+			if !pl.Holds(clamp(e)) {
+				return false
+			}
+			continue
+		}
 		if pl == nil || pl.Free < 0 && !(whole && slices.Contains(devices, name)) {
 			return false
 		}

@@ -110,10 +110,10 @@ func (p *pass) lacks(r *route) string {
 		return contract.NoGPUServerDetail
 	case m.free("ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
-	case m.offers(r.j, nil) < r.ram:
-		return fmt.Sprintf("needs %s of RAM: %s is free, but programs Mycelium didn't start have %s more compressed or swapped out than the reserve covers, which they may take back", gib(r.ram), gib(m.free("ram", nil)), gib(m.pools["ram"].Owed))
-	case m.offers(r.j, nil) < min(r.opening, m.empty):
-		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.offers(r.j, nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+	case m.offers(r, nil) < r.ram:
+		return fmt.Sprintf("needs %s of RAM: %s is free, but programs Mycelium didn't start have %s more compressed or swapped out than the reserve covers, which they may take back", gib(r.ram), gib(m.free("ram", nil)), gib(m.pools["ram"].Owed(r.stays)))
+	case m.offers(r, nil) < min(r.opening, m.empty):
+		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.offers(r, nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return m.disk.waits(r)
 	case m.setups <= 0:

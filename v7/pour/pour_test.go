@@ -2340,17 +2340,19 @@ func TestOtherProgramsReduceWhatAComputerOffers(t *testing.T) {
 	for _, c := range []struct {
 		name          string
 		outside, away float64
+		back          float64 // GiB a second
 		class         string
 		starts        int
 	}{
-		{"a quiet computer", 0, 0, "test", 7},
-		{"its processors are busy but for a moment", 15, 0, "test", 1},
-		{"no core is left for longer than a moment", 16, 0, "test", 0},
-		{"no core is left", 16, 0, "production", 7},
-		{"the reserve covers what is swapped out", 0, 12, "test", 7},
-		{"it does not", 0, 28, "test", 3},
-		{"far from it", 0, 40, "test", 0},
-		{"far from it", 0, 40, "production", 7},
+		{"a quiet computer", 0, 0, 0, "test", 7},
+		{"its processors are busy but for a moment", 15, 0, 0, "test", 1},
+		{"no core is left for longer than a moment", 16, 0, 0, "test", 0},
+		{"no core is left", 16, 0, 0, "production", 7},
+		{"the reserve covers what is swapped out", 0, 12, 1, "test", 7},
+		{"it does not", 0, 28, 1, "test", 3},
+		{"far from it", 0, 40, 1, "test", 0},
+		{"far from it", 0, 40, 1, "production", 7},
+		{"nothing takes that back", 0, 40, 0, "test", 7},
 	} {
 		m := box("a", 16, 64, "darwin")
 		m.Sample.Pools[0].ReserveBytes = 12 * gb
@@ -2362,7 +2364,8 @@ func TestOtherProgramsReduceWhatAComputerOffers(t *testing.T) {
 		}
 		s := w.snapshot()
 		s.Machines[0].Sample.FreeCPUs, s.Machines[0].Sample.OutsideCPUs = 7, c.outside
-		s.Machines[0].Sample.Pools[0].FreeBytes, s.Machines[0].Sample.Pools[0].AwayBytes = 40*gb, uint64(c.away)*gb
+		ram := &s.Machines[0].Sample.Pools[0]
+		ram.FreeBytes, ram.AwayBytes, ram.BackRate = 40*gb, uint64(c.away)*gb, c.back*gb
 		if pl := New().Plan(s); len(pl.Starts) != c.starts {
 			t.Errorf("%s, %s: %d started, want %d: %+v", c.name, c.class, len(pl.Starts), c.starts, pl.Reasons)
 		}
@@ -3556,7 +3559,7 @@ func workerRefuses(mv contract.MachineView, st contract.Start, now time.Time) st
 		a.Expected, a.Known, a.Guessed = expected, nil, false
 	}
 	mv.Running = append(mv.Running, contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: 7}, Expected: st.Expected, Devices: st.Devices})
-	return room.Refuses(&mv, "", st.Devices, now)
+	return room.Refuses(&mv, mv.Running[len(mv.Running)-1].Ref, "", st.Devices, now)
 }
 
 // The worker checks a launch again on its own reading, so whatever is started
