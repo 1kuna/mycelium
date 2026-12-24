@@ -33,14 +33,14 @@ type preparation struct {
 	yielded      string // why it was stopped for other work
 	disk         contract.BuildDiskWait
 	boundedDisk  bool
-	tree         contract.Process // the installer step under way
-	treeShare    int              // the share that step was started with, or last given
-	sharing      sync.Mutex       // held while it is given another
-	usedRAM      uint64           // the most its steps were seen to hold
-	shortRAM     uint64           // the ShortRAM its last try ended with
-	shortOnce    uint64           // and the BuildRAMWait.Once
-	stoppedAt    uint64           // the probeGeneration when it was stopped
-	cpuTree      contract.Process // the step cpuSeconds was read from
+	tree         contract.Process      // the installer step under way
+	treeShare    int                   // the share that step was started with, or last given
+	sharing      sync.Mutex            // held while it is given another
+	usedRAM      uint64                // the most its steps were seen to hold
+	shortRAM     uint64                // the ShortRAM its last try ended with
+	lastShort    contract.BuildRAMWait // of its last try
+	stoppedAt    uint64                // the probeGeneration when it was stopped
+	cpuTree      contract.Process      // the step cpuSeconds was read from
 	cpuAt        time.Time
 	cpuSeconds   float64
 	cores        float64 // its use between the last two readings
@@ -215,7 +215,7 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 		w.preparations = map[string]*preparation{}
 	}
 	if report.RetryRAM != nil {
-		p.shortOnce = report.RetryRAM.Once
+		p.lastShort = *report.RetryRAM
 	}
 	w.preparations[p.key] = p
 	go w.buildEnvironment(ctx, p, *r, ram)
@@ -485,7 +485,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 
 // shortOfRAM has p's build wait for more room than it ran short with.
 func shortOfRAM(report *contract.EnvironmentPreparation, p *preparation, room uint64) {
-	report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &contract.BuildRAMWait{At: p.ramAt, Room: room, Once: p.shortOnce}, room
+	report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &contract.BuildRAMWait{At: p.ramAt, Room: room, Once: p.lastShort.Once, Held: p.lastShort.Held}, room
 }
 
 // shareBuild gives the step under way its build's present share where the
@@ -551,11 +551,15 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		// has gone: then something else took the rest. So may a job have that
 		// ended meanwhile.
 		if report := w.prepReports[p.key]; report.RetryRAM != nil && p.stoppedAt == w.probeGeneration {
-			// Another program can let go just then, so it takes two tries to tell.
-			had := min(p.admittedRAM, w.preparationRAM(s))
-			proven := min(had, p.shortOnce)
-			p.shortOnce = max(had, p.shortOnce)
-			shortOfRAM(&report, p, max(report.ShortRAM, proven))
+			// Another program can come or go just then. So it takes two tries in
+			// a row in which the build held the same part of its room, however
+			// well its footprint reads.
+			had, last, room := min(p.admittedRAM, w.preparationRAM(s)), p.lastShort, report.ShortRAM
+			if a, b := float64(p.usedRAM)*float64(last.Once), float64(last.Held)*float64(had); min(a, b) > 0.9*max(a, b) {
+				room = max(room, min(had, last.Once))
+			}
+			p.lastShort.Once, p.lastShort.Held = had, p.usedRAM
+			shortOfRAM(&report, p, room)
 			w.prepReports[p.key] = report
 		}
 		w.buildLeft = nil

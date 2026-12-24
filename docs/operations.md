@@ -792,11 +792,19 @@ environment is built while other jobs keep the machine busy, and `myce status`
 says whether it is being built, is next, or what it waits for.
 
 When builds together run short of RAM, the least urgent and newest stop first
-and the most urgent goes on. A stopped build begins again once there is room
-for twice what it held, or when no build as urgent runs. Until then nothing
-less urgent begins to build or takes that RAM, unless the build could get no
-further even with all of it. `myce status` says how much it held when RAM ran
-short, and which jobs' builds wait behind a more urgent one.
+and the most urgent goes on. A stopped build's next try asks for twice the RAM
+it had, or all that can come free there. It claims that RAM as a job of its rank
+does, so nothing less urgent takes it.
+
+A build that runs short twice with no other build beside it, and no job there
+starting or ending meanwhile, needs more than the machine can give. Both tries
+must have held the same part of the RAM they had, because another program that
+takes RAM can stop a build too. The build is then given up on that machine: it keeps no RAM there, and its job goes to another machine.
+`myce status` then names the machine and the RAM the build ran short with. If no
+machine can build it, the job waits with the reason `memory_headroom`. The build
+is tried again once the machine can give it more: end a service or another
+program there, or attach a machine with more RAM. A restarted worker tries it
+again too.
 
 Each launch still needs room on the
 volumes it uses. Setup already admitted can finish, and canceled installers

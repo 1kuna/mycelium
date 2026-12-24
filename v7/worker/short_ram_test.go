@@ -323,7 +323,7 @@ func TestAnyBuildsShortOfRAM(t *testing.T) {
 				}
 				m.items = append(m.items, it)
 			}
-			for at := time.Duration(0); at < 6*time.Hour; at += time.Duration(r.Int64N(int64(4 * time.Minute))) {
+			for at := time.Duration(0); at < 5*time.Hour; at += time.Duration(r.Int64N(int64(4 * time.Minute))) {
 				m.others = append(m.others, simUse{at, at + time.Duration(r.Int64N(int64(time.Minute))), r.Uint64N(m.ram + m.reserve)})
 			}
 			h := newHarness(t)

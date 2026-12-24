@@ -682,7 +682,8 @@ func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
 type BuildRAMWait struct {
 	At   time.Time `json:"at"`
 	Room uint64    `json:"room"`
-	Once uint64    `json:"once,omitempty"` // the most it ran short with alone, not yet confirmed by another try
+	Once uint64    `json:"once,omitempty"` // what it last ran short with alone, which another try has to confirm
+	Held uint64    `json:"held,omitempty"` // what it was seen to hold of that
 }
 
 func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
