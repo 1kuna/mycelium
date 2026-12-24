@@ -165,6 +165,10 @@ const LogSentFile = "log.sent"
 // LogSpan.Apart: where it begins and its length, -1 for all that follows.
 const LogApartFile = "log.apart"
 
+// LogTailFile, beside it, is there once a job that is copied has ended. It says
+// where the output begins that no copy holds: LogSpan.Tail.
+const LogTailFile = "log.tail"
+
 // SourceBundle is the Spec.Files name of a frozen source bundle
 // (prepare_source): the worker unpacks it into the work folder.
 const SourceBundle = ".myce-source.tar"

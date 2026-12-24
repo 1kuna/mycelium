@@ -194,11 +194,24 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 			return err
 		}
 	}
+	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
+	if contract.ProgramCheckpoint(gen, m.Body.Files) {
+		sending := []contract.FileRef{want}
+		for _, r := range m.Body.Files {
+			if !p.holds[r] {
+				sending = append(sending, r)
+			}
+		}
+		if _, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{Ref: p.ref, Machine: p.machine, Session: p.session,
+			Checkpoint: contract.FileCheckpoint{Generation: gen}, Sending: sending}); err != nil {
+			return err
+		}
+	}
 	markerRef, err := p.t.Put(ctx, mf)
 	if err != nil {
 		return err
 	}
-	if markerRef != (contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}) {
+	if markerRef != want {
 		return errors.New("the checkpoint marker changed while it was read") // rewritten in place: read it again
 	}
 	for name, want := range m.Body.Files {

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -147,9 +148,22 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	// Whoever goes on learns how much of the output is shown.
 	e.q.checkinHints.now = e.clock.Now
 	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "a", Session: "s1", Chunks: []contract.LogChunk{
-		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("some")}}}}); err != nil {
+		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("some")}},
+		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Offset: 4, Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
 		t.Fatal(err)
 	}
+	shows := func(want string) {
+		t.Helper()
+		var got string
+		ls, err := e.q.Logs(e.ctx, id, 0)
+		for _, l := range ls {
+			got += l.Text
+		}
+		if err != nil || got != want {
+			t.Fatalf("its log is %q, %v, want %q", got, err, want)
+		}
+	}
+	shows("some")                                 // it ended after its last copy, and its result isn't in
 	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
 	in("a", nil, r)
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
@@ -171,6 +185,28 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	}
 	if n := e.q.shownSince(at, 3); n != 4 {
 		t.Fatalf("%d bytes shown", n)
+	}
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "b", Session: "s1", Chunks: []contract.LogChunk{
+		{Ref: next.Ref, Span: &contract.LogSpan{Stream: "combined", Offset: 7, Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
+		t.Fatal(err)
+	}
+	shows("somerefused")
+	if err := e.complete("b", "s1", next.Ref, true, contract.OutcomeAccepted, nil); err != nil {
+		t.Fatal(err)
+	}
+	shows("somerefusedmore")
+	// The job is over, so its copies, which hold its memory, go at once.
+	select {
+	case <-e.q.FilesDropped():
+	default:
+		t.Fatal("nobody hears that its copies can go")
+	}
+	dropped, err := e.q.CondemnFiles(e.ctx, time.Unix(0, 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(dropped, ref(1)) || !slices.Contains(dropped, ref(101)) {
+		t.Fatalf("only %v can go", dropped)
 	}
 }
 
@@ -200,6 +236,11 @@ func TestACopyNeedsItsProcessor(t *testing.T) {
 	e.blobs.add(ref(1), ref(2))
 	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "z", Session: "s1", Marker: ref(2),
 		Checkpoint: contract.FileCheckpoint{Generation: 1, Needs: more, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	e.q.checkinHints.now = e.clock.Now
+	if err := e.q.AppendLogs(e.ctx, contract.LogBatch{Machine: "z", Session: "s1", Chunks: []contract.LogChunk{
+		{Ref: at, Span: &contract.LogSpan{Stream: "combined", Count: 4, Data: []byte("more"), Tail: true}}}}); err != nil {
 		t.Fatal(err)
 	}
 	in("b", []string{"fp"})
@@ -242,9 +283,113 @@ func TestACopyNeedsItsProcessor(t *testing.T) {
 	var said bool
 	if err := e.q.db.Read(func(tx *store.Tx) error {
 		last, err := lastLog(tx, at)
-		said = last != nil && strings.Contains(last.Text, "starts over") && strings.Contains(last.Text, "ebf16")
+		said = last != nil && !last.Tail && strings.Contains(last.Text, "starts over") && strings.Contains(last.Text, "ebf16")
 		return err
 	}); err != nil || !said {
 		t.Fatalf("its log doesn't say that it starts over: %v", err)
+	}
+}
+
+// With moving turned off where it was, and nowhere else on, a job that was put away
+// starts over. While a machine set to move jobs only isn't ready, it waits.
+func TestAPutAwayJobOutlivesTheSwitch(t *testing.T) {
+	e := newEnv(t)
+	in := func(set, ready bool, reports ...contract.AttemptReport) *contract.Directive {
+		t.Helper()
+		inv := inventory
+		if inv.MovesJobs = set; ready {
+			inv.Sandbox = append([]string{contract.SandboxMoves}, inv.Sandbox...)
+		}
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "a", Session: "s1", Ledger: "l", LedgerComplete: true, Inventory: &inv, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(r, contract.ActStart)
+	}
+	id := e.submit(spec("sh", "-c", "work")).ID
+	in(true, true)
+	e.tick()
+	at := in(true, true).Ref
+	r := running(at)
+	r.CanMove = contract.MoveProgram
+	in(true, true, r)
+	e.blobs.add(ref(1), ref(2))
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(2),
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.complete("a", "s1", at, false, contract.OutcomePlanned, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := func(set bool) (d *contract.Directive) {
+		for i := 0; i < 90 && d == nil; i++ {
+			e.clock.Advance(2 * time.Second)
+			e.tick()
+			d = in(set, false)
+		}
+		return d
+	}
+	if d := next(true); d != nil || !e.stored(id).Checkpoint.Whole() {
+		t.Fatalf("its machine will be ready soon, yet it was given %+v", d)
+	}
+	if d := next(false); d == nil || d.Launch.Resume != nil {
+		t.Fatalf("with moving off it was given %+v", d)
+	}
+}
+
+// The machine that takes a copied job over is lost too, before the job woke there.
+func TestATakeoverIsTakenOver(t *testing.T) {
+	e := newEnv(t)
+	e.q.checkinHints.now = e.clock.Now
+	inv := inventory
+	inv.Sandbox = append([]string{contract.SandboxMoves}, inv.Sandbox...)
+	lost := map[string]bool{}
+	in := func(m string, reports ...contract.AttemptReport) *contract.Directive {
+		t.Helper()
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: m, Session: "s1", Inventory: &inv, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(r, contract.ActStart)
+	}
+	lose := func(m string) (at string, d *contract.Directive) {
+		t.Helper()
+		_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: m, Session: "s1"})
+		gone()
+		lost[m] = true
+		e.clock.Advance(awayAfter + time.Second)
+		for range 2 {
+			for _, m := range []string{"b", "c", "d", "e"} {
+				if !lost[m] {
+					if d := in(m); d != nil {
+						return m, d
+					}
+				}
+			}
+			e.tick()
+		}
+		t.Fatalf("%s was lost, and nobody goes on", m)
+		return
+	}
+	e.submit(spec("sh", "-c", "work"))
+	in("a")
+	e.tick()
+	at := in("a").Ref
+	r := running(at)
+	r.CanMove = contract.MoveProgram
+	in("a", r)
+	e.blobs.add(ref(1), ref(2))
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(2),
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []string{"b", "c", "d", "e"} {
+		in(m)
+	}
+	next, _ := lose("a")
+	if _, d := lose(next); d.Ref.Attempt != 3 || d.Launch.Resume == nil {
+		t.Fatalf("it goes on with %+v", d)
 	}
 }

@@ -47,7 +47,7 @@ func Mount(dir string, home Home, known map[string]*Listing) (*View, error) {
 	root := &node{v: v, p: "/", m: &Meta{Mode: syscall.S_IFDIR | 0o755, Nlink: 2}}
 	srv, err := fs.Mount(dir+"/f", root, &fs.Options{
 		EntryTimeout: &long, AttrTimeout: &long, NegativeTimeout: &long,
-		MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true, DisableXAttrs: true,
+		MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true,
 			FsName: "home", Options: []string{"default_permissions"}, MaxReadAhead: 1 << 20, MaxWrite: 1 << 20, DisableSplice: true},
 	})
 	if err != nil {
@@ -183,7 +183,7 @@ type node struct {
 
 func fill(o *fuse.Attr, m *Meta, id uint64) {
 	o.Mode, o.Uid, o.Gid, o.Nlink, o.Size, o.Ino = m.Mode, m.UID, m.GID, m.Nlink, uint64(m.Size), id
-	o.Blocks, o.Blksize = uint64(m.Size+511)/512, 4096
+	o.Blocks, o.Blksize = uint64(m.Blocks), 4096
 	o.Mtime, o.Mtimensec = uint64(m.Mtime/1e9), uint32(m.Mtime%1e9)
 	o.Ctime, o.Ctimensec = uint64(m.Ctime/1e9), uint32(m.Ctime%1e9)
 	o.Atime, o.Atimensec = o.Mtime, o.Mtimensec
@@ -221,6 +221,29 @@ func (n *node) Getattr(_ context.Context, _ fs.FileHandle, out *fuse.AttrOut) sy
 }
 
 func (n *node) Readlink(context.Context) ([]byte, syscall.Errno) { return []byte(n.m.Link), 0 }
+
+func (n *node) Listxattr(_ context.Context, to []byte) (uint32, syscall.Errno) {
+	var all []byte
+	for _, k := range slices.Sorted(maps.Keys(n.m.Attrs)) {
+		all = append(append(all, k...), 0)
+	}
+	return give(to, all)
+}
+
+func (n *node) Getxattr(_ context.Context, name string, to []byte) (uint32, syscall.Errno) {
+	val, ok := n.m.Attrs[name]
+	if !ok {
+		return 0, syscall.ENODATA
+	}
+	return give(to, []byte(val))
+}
+
+func give(to, b []byte) (uint32, syscall.Errno) {
+	if len(b) > len(to) { // asked for its size, or with too little room
+		return uint32(len(b)), syscall.ERANGE
+	}
+	return uint32(copy(to, b)), 0
+}
 
 func (n *node) Readdir(context.Context) (fs.DirStream, syscall.Errno) {
 	l := n.v.list(n.p)

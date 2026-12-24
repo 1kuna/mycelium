@@ -429,8 +429,10 @@ func TestRetentionAndReservations(t *testing.T) {
 	}
 	f.settle(nil)
 	f.want(ref.SHA256)
-	if ok, _ := exists(filepath.Join(f.workers["a"].cache, "files", ref.SHA256)); ok {
-		t.Fatal("a file that is gone for good still fills the cache")
+	for _, m := range []string{"a", "unlent"} { // one kept it, the other only used it
+		if ok, _ := exists(filepath.Join(f.workers[m].cache, "files", ref.SHA256)); ok {
+			t.Fatalf("a file that is gone for good still fills the cache of %s", m)
+		}
 	}
 }
 

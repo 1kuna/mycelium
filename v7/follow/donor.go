@@ -113,7 +113,7 @@ func Serve(ctx context.Context, l Lend) error {
 	m.HandleFunc(routeRelease, d.release)
 	m.HandleFunc(routeRenew, d.renew)
 	m.HandleFunc(routeList, d.list)
-	m.HandleFunc(routeListens, d.listens)
+	m.HandleFunc(routeInUse, d.inUse)
 	m.HandleFunc(routeFetch, d.fetch)
 	m.HandleFunc(routeMany, d.many)
 	m.HandleFunc(routeHot, d.hot)
@@ -467,13 +467,13 @@ func (d *donor) readable(p string, m *body.Meta) bool {
 	return m != nil && m.Regular() && d.open(p) && (d.lent(p) || m.Mode&0o004 != 0)
 }
 
-// listens answers whether a program here listens on a port.
-func (d *donor) listens(w http.ResponseWriter, r *http.Request) {
-	var port string
-	if !ask(w, r, &port) {
+// inUse answers body.InUse.
+func (d *donor) inUse(w http.ResponseWriter, r *http.Request) {
+	var what string
+	if !ask(w, r, &what) {
 		return
 	}
-	there, err := body.Listens(port)
+	there, err := body.InUse(what)
 	if err != nil {
 		log.Printf("follow: %v", err)
 		w.WriteHeader(http.StatusInternalServerError)

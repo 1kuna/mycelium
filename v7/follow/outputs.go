@@ -26,6 +26,7 @@ type outputs struct {
 	held *os.File // nil while no copies are made
 	log  string   // says how much of the output the queue has
 	own  string   // contract.LogApartFile
+	tail string   // contract.LogTailFile
 
 	kept, shown, end int64 // in held: before kept the queue has it, before shown it is let out
 	keptAt, sent     int64 // the same two, in all this attempt's output
@@ -143,6 +144,21 @@ func (o *outputs) tidy() error {
 		return o.held.Truncate(0)
 	}
 	return nil
+}
+
+// over lets out everything once the job has ended. No copy will hold the rest,
+// so it is marked as what the job prints again if this machine is lost now.
+func (o *outputs) over() error {
+	o.mu.Lock()
+	rest := o.held != nil && o.shown < o.end && o.tail != ""
+	sent := o.sent
+	o.mu.Unlock()
+	if rest {
+		if err := os.WriteFile(o.tail, strconv.AppendInt(nil, sent, 10), 0o600); err != nil {
+			return errors.Join(err, o.all())
+		}
+	}
+	return o.all()
 }
 
 // all lets out everything, and holds nothing from then on.

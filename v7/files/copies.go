@@ -88,7 +88,8 @@ func rank(b bool) int {
 	return 0
 }
 
-// PlaceCopies decides one file. A condemned file is dropped everywhere.
+// PlaceCopies decides one file. A condemned file is dropped everywhere, from
+// caches too.
 // Otherwise a copy is added while the file is not safe or a holder wants
 // out, and a holder is dropped only when two independent copies remain
 // without it.
@@ -96,7 +97,7 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	var d CopyDecision
 	if condemned {
 		for _, h := range hs {
-			if h.Present && h.Kept {
+			if h.Present && (h.Kept || h.Cached) {
 				d.Drop = append(d.Drop, h.Machine)
 			}
 		}
@@ -545,7 +546,9 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 	}
 	h.releasing = nil
 	for sha := range h.review {
-		if _, kept := h.kept[sha]; !kept {
+		_, kept := h.kept[sha]
+		_, has := h.files[sha]
+		if _, gone := x.condemned[sha]; !kept && !(gone && has) {
 			continue
 		}
 		if x.mayDrop(sha, machine) {

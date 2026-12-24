@@ -266,6 +266,10 @@ const tickEvery = time.Second
 // their bytes up to an hour late costs nothing.
 const sweepEvery = time.Hour
 
+// droppedEvery is how soon files go that nobody will want again. Those of a
+// copied job hold its memory, and new ones come all the time.
+const droppedEvery = time.Minute
+
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and the second copies beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
@@ -401,15 +405,28 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 	if _, member := n.Queue.(*core.Member); member {
 		first = sweepEvery
 	}
+	var dropped <-chan struct{}
+	if q, ok := n.Queue.(*core.Queue); ok {
+		dropped = q.FilesDropped()
+	}
+	var soon <-chan time.Time
 	for next := n.cfg.Clock.After(first); ; {
+		retention := n.cfg.Retention
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-next:
 			next = n.cfg.Clock.After(sweepEvery)
 		case <-n.pressure:
+		case <-dropped:
+			if soon == nil { // more will follow while a copied job runs
+				soon = n.cfg.Clock.After(droppedEvery)
+			}
+			continue
+		case <-soon:
+			soon, retention = nil, 0
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil {
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, retention, n.cfg.Clock); err != nil {
 			if ctx.Err() == nil {
 				log.Printf("queue: file retention: %v", err)
 			}

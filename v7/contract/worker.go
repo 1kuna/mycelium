@@ -981,6 +981,10 @@ type CheckpointPublication struct {
 	Checkpoint  FileCheckpoint `json:"checkpoint"`
 	SaveSeconds float64        `json:"save_seconds"`
 	Marker      FileRef        `json:"marker"` // the generation.json bytes
+	// Sending names the files of a whole program's save before the first of them
+	// is sent, and nothing else is set but its generation. If it's never accepted,
+	// they go when the attempt ends: they hold the job's memory.
+	Sending []FileRef `json:"sending,omitempty"`
 }
 
 type CheckpointAck struct {
@@ -1011,6 +1015,10 @@ type LogSpan struct {
 	// the job once it had started over: nothing a job that goes on from its
 	// save would print. Only told for jobs that are saved whole.
 	Apart int64 `json:"apart,omitempty"`
+	// Tail: the job printed this after its last copy and then ended. Until its
+	// result is in, losing the machine means that it is printed again elsewhere,
+	// so nobody is shown it before.
+	Tail bool `json:"tail,omitempty"`
 }
 
 func (s LogSpan) Valid() bool {

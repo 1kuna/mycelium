@@ -489,6 +489,11 @@ func (s *Store) expireLocal(ref contract.FileRef) error {
 		return err
 	}
 	s.index.removed(ref.SHA256, true)
+	// What came of it so far goes too, unless it is being sent right now.
+	if _, release, busy := s.tryWriter(context.Background(), ref.SHA256, false); busy == nil {
+		s.clearUpload(ref.SHA256)
+		release()
+	}
 	return s.removeStored(ref.SHA256)
 }
 

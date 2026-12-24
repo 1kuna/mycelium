@@ -940,16 +940,73 @@ func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Lo
 }
 
 func (q queueView) logs(id string, after int64) ([]contract.Log, error) {
+	const page = 1000
 	out := []contract.Log{}
-	err := q.jobRows(store.Logs, id, after, math.MaxInt64, 1000, func(n int64, data []byte) error {
-		var row store.LogRow
-		if err := unmarshal(data, &row); err != nil {
-			return err
+	for {
+		var tails []bool
+		all := out
+		if err := q.jobRows(store.Logs, id, after, math.MaxInt64, page, func(n int64, data []byte) error {
+			var row store.LogRow
+			if err := unmarshal(data, &row); err != nil {
+				return err
+			}
+			all, tails, after = append(all, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()}), append(tails, row.Tail), n
+			return nil
+		}); err != nil {
+			return nil, err
 		}
-		out = append(out, contract.Log{Seq: n, Attempt: row.Attempt, Text: row.Contents()})
+		if !slices.Contains(tails, true) {
+			return all, nil
+		}
+		fates, err := q.tailFates(id) // read after the rows, so none is older than they are
+		if err != nil {
+			return nil, err
+		}
+		for i, l := range all[len(out):] {
+			if !tails[i] || fates[l.Attempt] == tailShown {
+				out = append(out, l)
+			} else if fates[l.Attempt] != tailVoid {
+				return out, nil // not known yet: a reader comes back for the rest
+			}
+		}
+		if len(tails) < page || len(out) >= page { // a short page is the last one
+			return out, nil
+		}
+	}
+}
+
+const (
+	tailShown = 1 + iota
+	tailVoid
+)
+
+// tailFates says for each ended attempt of a job whether what it printed after
+// its last copy counts (LogSpan.Tail), or the job went on from the copy.
+func (q queueView) tailFates(id string) (map[int]int, error) {
+	fates := map[int]int{}
+	if err := q.jobAttempts(id, func(a *store.Attempt) error {
+		switch moves := a.Outcome == contract.OutcomeHostFault || a.Outcome == contract.OutcomePlanned || a.Cause != nil && a.Cause.Code == contract.CauseMemoryOverExpected; {
+		case a.EndedAt == nil:
+		case moves:
+			fates[a.Ref.Attempt] = tailVoid
+		default:
+			fates[a.Ref.Attempt] = tailShown
+		}
 		return nil
-	})
-	return out, err
+	}); err != nil {
+		return nil, err
+	}
+	var j *store.Job
+	var err error
+	if q.pin != nil {
+		j, err = q.pinnedJob(id)
+	} else {
+		err = q.read(func(tx *store.Tx) (err error) { j, err = tx.Job(id); return err })
+	}
+	if err == nil && j != nil && j.State.Terminal() && fates[j.Attempt] == tailVoid {
+		fates[j.Attempt] = tailShown // nothing prints it again
+	}
+	return fates, err
 }
 
 // Ledger pages a job's retained evidence up to highWater; a negative
