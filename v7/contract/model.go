@@ -123,6 +123,8 @@ type Inventory struct {
 	MachineCare         string              `json:"machine_care,omitempty"` // dedicated machine: "current", or what its settings need
 	OOMD                string              `json:"oomd,omitempty"`         // the systemd unit around the worker whose jobs systemd-oomd kills by itself
 
+	MovesJobs bool `json:"moves_jobs,omitempty"` // it is set to (NodeConfig.MovesJobs), ready for it now or not
+
 	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
 	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
 }

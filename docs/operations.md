@@ -746,6 +746,9 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - The queue keeps only the newest save, and deletes it after the job ends.
 - If a save can't be used, the job starts from the beginning. If the machine only
   failed to wake it this time, the save stays and is tried again.
+- Turned off again (`myce install --moves-jobs=false`), a machine lets the jobs it
+  runs end there. Once none that a job may use is set to move jobs, one that was put
+  away starts over, and its log says why. While such a machine isn't ready, it waits.
 
 ### Carry on after a machine is lost
 

@@ -284,3 +284,51 @@ func TestACopyNeedsItsProcessor(t *testing.T) {
 		t.Fatalf("its log doesn't say that it starts over: %v", err)
 	}
 }
+
+// With moving turned off where it was, and nowhere else on, a job that was put away
+// starts over. While a machine set to move jobs only isn't ready, it waits.
+func TestAPutAwayJobOutlivesTheSwitch(t *testing.T) {
+	e := newEnv(t)
+	in := func(set, ready bool, reports ...contract.AttemptReport) *contract.Directive {
+		t.Helper()
+		inv := inventory
+		if inv.MovesJobs = set; ready {
+			inv.Sandbox = append([]string{contract.SandboxMoves}, inv.Sandbox...)
+		}
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "a", Session: "s1", Ledger: "l", LedgerComplete: true, Inventory: &inv, Attempts: reports,
+			Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}, FreeCPUs: 8}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return find(r, contract.ActStart)
+	}
+	id := e.submit(spec("sh", "-c", "work")).ID
+	in(true, true)
+	e.tick()
+	at := in(true, true).Ref
+	r := running(at)
+	r.CanMove = contract.MoveProgram
+	in(true, true, r)
+	e.blobs.add(ref(1), ref(2))
+	if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(2),
+		Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): ref(1)}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.complete("a", "s1", at, false, contract.OutcomePlanned, nil); err != nil {
+		t.Fatal(err)
+	}
+	next := func(set bool) (d *contract.Directive) {
+		for i := 0; i < 90 && d == nil; i++ {
+			e.clock.Advance(2 * time.Second)
+			e.tick()
+			d = in(set, false)
+		}
+		return d
+	}
+	if d := next(true); d != nil || !e.stored(id).Checkpoint.Whole() {
+		t.Fatalf("its machine will be ready soon, yet it was given %+v", d)
+	}
+	if d := next(false); d == nil || d.Launch.Resume != nil {
+		t.Fatalf("with moving off it was given %+v", d)
+	}
+}
