@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io/fs"
 	"log"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -36,6 +37,7 @@ type sweeper struct {
 	counted   bool              // stored counts every registered owner
 	idle      idleFiles         // at the last count, less what went since: what production's writes may evict
 	spare     idleFiles         // the same for other writes, which leave what waiting production reads
+	stuck     map[string]bool   // idle entries whose last removal failed: still tried, but no room to count on
 	nextWrite uint64
 	reserved  map[uint64]map[*diskReservation]struct{}
 	disk      func(string) (free, total uint64, err error)
@@ -839,6 +841,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 		removed, err := remove(c)
 		if err != nil {
 			failed = append(failed, err)
+			if ctx.Err() == nil {
+				s.markStuck(c.entry)
+			}
 			return false, nil
 		}
 		if removed {
@@ -943,8 +948,11 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	s.mu.RLock()
 	needed := s.needed
 	s.mu.RUnlock()
-	idle := idleBytes(all, func(contract.CacheEntry) bool { return true })
-	spare := idleBytes(all, func(e contract.CacheEntry) bool { return !productionReads(needed, e) })
+	s.spaceMu.Lock()
+	stuck := s.stuck
+	s.spaceMu.Unlock()
+	idle := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] })
+	spare := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] && !productionReads(needed, e) })
 	s.spaceMu.Lock()
 	s.stored, s.counted, s.idle, s.spare = stored, true, idle, spare
 	s.spaceMu.Unlock()
@@ -953,19 +961,50 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 }
 
 func (s *sweeper) forget(e contract.CacheEntry) {
+	s.dropIdle(e, func() {
+		s.stored -= min(s.stored, e.Bytes)
+		s.setStuck(e, false)
+	})
+}
+
+// markStuck stops counting an entry that could not be removed as room to come.
+func (s *sweeper) markStuck(e contract.CacheEntry) {
+	s.dropIdle(e, func() { s.setStuck(e, true) })
+}
+
+// Caller holds spaceMu.
+func (s *sweeper) setStuck(e contract.CacheEntry, stuck bool) {
+	if s.stuck[stuckKey(e)] == stuck {
+		return
+	}
+	next := maps.Clone(s.stuck) // a count may be reading the old one
+	if next == nil {
+		next = map[string]bool{}
+	}
+	if delete(next, stuckKey(e)); stuck {
+		next[stuckKey(e)] = true
+	}
+	s.stuck = next
+}
+
+func stuckKey(e contract.CacheEntry) string { return e.Volume + "\x00" + e.Key }
+
+// dropIdle takes e out of the idle bytes, unless it was stuck and is not in
+// them, and applies change with them.
+func (s *sweeper) dropIdle(e contract.CacheEntry, change func()) {
 	dev, err := device(e.Volume)
 	s.mu.RLock()
 	production := productionReads(s.needed, e)
 	s.mu.RUnlock()
 	s.spaceMu.Lock()
-	s.stored -= min(s.stored, e.Bytes)
-	if err == nil {
+	defer s.spaceMu.Unlock()
+	if err == nil && !s.stuck[stuckKey(e)] {
 		s.idle.drop(dev, e.Bytes)
 		if !production {
 			s.spare.drop(dev, e.Bytes)
 		}
 	}
-	s.spaceMu.Unlock()
+	change()
 }
 
 // evictionOrder puts the entries to give up first at the front: retained

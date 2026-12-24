@@ -16,12 +16,34 @@ type disk struct {
 	have         map[string]bool   // cache keys already there
 	coming       map[string]uint64 // cache keys being written, at their largest size, or read
 	private      map[contract.AttemptRef]uint64
-	freed        uint64 // on state, by work that is gone or leaves
+	freed        uint64          // on state, by work that is gone or leaves
+	kept         map[string]kept // by volume
+}
+
+// kept is what this pass wants kept for waiting production, which its worker
+// does while production can still have that much (reach).
+type kept struct{ bytes, reach uint64 }
+
+// lacks says whether n more bytes don't fit on a volume now, beside the room
+// kept for production if they are for other work.
+func (d disk) lacks(id string, n uint64, spare bool) bool {
+	v := d.vols[id]
+	return v.unsettled || contract.AddBytes(d.taken(id, spare), n) > v.free
+}
+
+// taken is what a write on a volume has to fit beside.
+func (d disk) taken(id string, spare bool) uint64 {
+	spent := d.vols[id].spent
+	if k := d.kept[id]; spare && k.reach >= contract.AddBytes(spent, k.bytes) {
+		return contract.AddBytes(spent, k.bytes)
+	}
+	return spent
 }
 
 type vol struct {
 	free, most, spent uint64
 	idle              contract.IdleDisk // what evicting unused files adds to free
+	landing           uint64            // the part of spent that other work was granted but hasn't reserved yet
 	over              uint64            // what has to go before any of it is free
 	unsettled         bool              // its writes are not all accounted for yet
 }
@@ -30,6 +52,7 @@ type vol struct {
 type writes struct {
 	state, cache uint64
 	shared       map[string]uint64
+	spare        bool // a start that is not for production
 }
 
 func newDisk(m *contract.MachineView) disk {
@@ -92,7 +115,7 @@ func writesOf(j *contract.JobView, v *contract.Variant, m *contract.MachineView,
 		return writes{state: growth - min(private, growth)}
 	}
 	alone := isPrivate(j, v)
-	w := writes{shared: map[string]uint64{}}
+	w := writes{shared: map[string]uint64{}, spare: j.Class != "production"}
 	share := func(key string, size uint64) { w.shared[key] = max(w.shared[key], size) }
 	switch s := j.SetupDisk; {
 	case s == nil:
@@ -172,7 +195,7 @@ func (d disk) atLeast(w writes, need map[string]uint64) writes {
 func (d disk) fits(w writes, empty bool) bool {
 	for id, v := range d.vols {
 		n := d.added(w, id)
-		if empty && n > v.most || !empty && n > 0 && (v.unsettled || contract.AddBytes(v.spent, n) > v.free) {
+		if empty && n > v.most || !empty && n > 0 && d.lacks(id, n, w.spare) {
 			return false
 		}
 	}
@@ -206,7 +229,7 @@ func (d disk) later(r *route, now bool) bool {
 			}
 			idle = contract.AddBytes(idle, freed)
 		}
-		if n := d.added(r.writes, id); n > 0 && (now && v.unsettled || contract.AddBytes(v.spent, n) > contract.AddBytes(v.free, idle)) {
+		if n := d.added(r.writes, id); n > 0 && (now && v.unsettled || contract.AddBytes(d.taken(id, r.writes.spare), n) > contract.AddBytes(v.free, idle)) {
 			return false
 		}
 	}
@@ -240,8 +263,9 @@ func (r *route) diskShort() string {
 // short says what w lacks on the first volume it does not fit.
 func (d disk) short(w writes) string {
 	for _, id := range sortedKeys(d.vols) {
-		if v := d.vols[id]; d.added(w, id) > v.free-min(v.free, v.spent) {
-			return fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)", d.added(w, id), v.free-min(v.free, v.spent))
+		v := d.vols[id]
+		if n, room := d.added(w, id), v.free-min(v.free, d.taken(id, w.spare)); n > room {
+			return fmt.Sprintf("waiting for disk headroom (%d bytes needed, %d bytes of room in the storage reservation)", n, room)
 		}
 	}
 	return "waiting for its worker to account for writes under way"
@@ -250,8 +274,12 @@ func (d disk) short(w writes) string {
 func (d disk) spend(w writes) disk {
 	d.vols = maps.Clone(d.vols)
 	for id, v := range d.vols {
-		v.spent = contract.AddBytes(v.spent, d.added(w, id))
-		n := d.reads(w, id)
+		n := d.added(w, id)
+		v.spent = contract.AddBytes(v.spent, n)
+		if w.spare {
+			v.landing = contract.AddBytes(v.landing, n)
+		}
+		n = d.reads(w, id)
 		v.idle.ForProduction -= min(n, v.idle.ForProduction)
 		v.idle.ForOthers -= min(n, v.idle.ForOthers)
 		d.vols[id] = v

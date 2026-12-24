@@ -645,9 +645,19 @@ func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause,
 		retry = *refused
 		retry.Reason = reason
 	}
-	retry.Tried = a.DiskRoom
+	// What the launch itself took comes back, and is no more room than it had.
+	var variant contract.Variant
+	if v := w.q.variants[j.ID]; a.Variant >= 0 && a.Variant < len(v) {
+		variant = v[a.Variant]
+	}
+	disk := attemptDisk(j)
+	own := contract.AddBytes(disk.InputBytes, disk.Writes(variant))
+	retry.Tried = maps.Clone(retry.Tried)
+	for id, room := range retry.Tried {
+		retry.Tried[id] = room + min(a.DiskRoom[id]-min(a.DiskRoom[id], room), max(own, retry.Need[id]))
+	}
 	if last, again := j.DiskRetries[machine]; again {
-		retry = retry.Following(last)
+		retry = retry.Following(last, a.GrantedAt, j.Spec.Class == "production")
 	}
 	j.DiskRetries[machine] = retry
 }
