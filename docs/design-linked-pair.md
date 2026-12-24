@@ -1,0 +1,206 @@
+# Two Macs on one cable
+
+Design for [#69](https://github.com/1kuna/mycelium/issues/69): join an M5 Pro Mac mini and an M5 Max
+Mac Studio with a Thunderbolt 5 cable and get more out of the two than out of either. Nothing here is
+built into the queue or the workers yet. The parts that need no cable are in
+[examples/linked-macs](../examples/linked-macs/README.md), with every measurement and how to repeat it.
+
+| Step | Build it? | Why |
+|---|---|---|
+| 1. Files over the cable | **Yes** | Small. The transfer code already falls back when a way is lost; only the list of addresses is missing |
+| 2. One job in parts on both | **Yes, it exists** | Pieces already go wherever they finish soonest. What is lost is in getting pieces started |
+| 3. One model on both | **Not for speed with the models we serve. Yes for one too big for the Studio** | A split loses on small or sparse models and gains 1.1 to 1.4 times on large dense ones, when writing only |
+
+For many requests to a model that fits on each Mac, a copy on each is better than one split copy: about
+1.5 times the Studio's total, with no cable, no waiting for each other and nothing new to build.
+
+## What the cable is
+
+| | Published | Consequence |
+|---|---|---|
+| Ordinary networking over it | [64 Gbit/s, 8 GB/s](https://www.geeky-gadgets.com/thunderbolt-5-performance-speed-test/) between an M4 Max and a Thunderbolt 5 mini | Files move about as fast as an SSD reads |
+| Direct memory, one cable | [20 Gbit/s one way, 10.7 Gbit/s for a sum over both](https://arxiv.org/abs/2609.18066) with Apple's MLX code of early 2026 | A quarter of the cable's rating. Newer pairs fit about 26 Gbit/s |
+| Direct memory, small message | 21 µs, against 211 µs on 10-gigabit Ethernet (same paper) | A sum inside a running model costs about 50 µs, once the processor and GPU have handed over |
+| An M5 Max's own memory | 614 GB/s | The halves must talk little |
+
+[#69](https://github.com/1kuna/mycelium/issues/69) gave 6 to 10 GB/s for the cable. That is right for files
+and two to four times too high for a split model.
+
+## Step 1: files over the cable
+
+**What a machine reports.** Today the queue knows one address for each machine, the one its report came from
+(`Store.serveHoldings`), so files go over the network even with a cable in. The change:
+
+- `PeerEndpoint` gains `Addresses`: every address of the machine's own interfaces. No cable needs detecting.
+- `index.Holders` lists the holder once for each address.
+- The fetcher already asks every listed way at once and takes the first that answers with the right
+  certificate and the right bytes (`transfer.nearest`). An address on somebody else's network either
+  doesn't answer or fails the certificate, so a wrong guess costs one refused connection.
+- First to answer is not always fastest, so the fetcher remembers bytes a second for each address and goes to the
+  fastest it has measured, asking again when that one fails. That is the measured speed, from real files. There
+  is no benchmark and no setting.
+- The worker reports those rates by the other machine's name. `learn` keeps one rate for each machine today
+  (`FetchRate`) and would keep one for each pair, so that a piece goes to the Mac beside its files.
+
+`files follow` finds its donor the same way (`Body.URL`, one address) and needs the same list.
+
+**When the cable is pulled.** A download continues from the byte it reached over the next way. That is today's
+code: `TestTwoWaysToOneMachine` lists one machine at two addresses and cuts the quicker one half way.
+
+**What we must write:** the address list, the remembered rates and the rate for each pair. macOS makes the
+Thunderbolt network by itself, with no Recovery step.
+
+## Step 2: one job in parts
+
+This is a job with [pieces](jobs.md#plain-command-pieces). The planner already prices each waiting piece on each
+machine by how long earlier pieces took there, which is a split by measured speed. Nothing about a cable matters to it
+beyond the file rate above. Results still go to the queue's file store over the network.
+
+One ordinary command that starts many Linux programs can spread by itself (a separate prototype). A Mac
+program can't: macOS has no way to run its child process on another Mac. For Mac work the submitter must name the parts.
+
+MEASURED_PARTS
+
+## Step 3: one model on both
+
+### How a job asks
+
+`needs.gpu.shardable: true` already means "this command can split across cards". One more value says across
+computers too:
+
+```yaml
+needs: {platform: metal, memory_gb: 75, gpu: {shardable: linked}}
+```
+
+The command runs once on each Mac and finds:
+
+| Variable | Holds |
+|---|---|
+| `MYCE_RANK`, `MYCE_RANKS` | Which one it is, of how many |
+| `MYCE_LINK_SPEEDS` | Measured speed of each, such as `1,0.5` |
+| `MLX_RANK`, `MLX_JACCL_COORDINATOR`, `MLX_IBV_DEVICES`, or `MLX_HOSTFILE` | What MLX reads to connect, by direct memory or by ordinary networking |
+
+`mlx.launch` would use ssh from one Mac to the other to do this. A worker on each Mac sets the variables itself, so
+no job gets a login.
+
+### Both or neither
+
+1. **Placing.** The planner offers a route made of two machines that report each other on a cable. It counts as room only when
+   both have room. All starts of a plan are already granted in one transaction, so both grants exist or neither does.
+2. **Before the start.** A grant can still be withdrawn at a worker's check-in when room has gone. The two carry the
+   same pair ID, and withdrawing one withdraws the other.
+3. **Starting.** Both prepare files and environment and say so. The queue then tells both to go. If one isn't ready
+   in time, both go back.
+4. **Finishing.** The result comes from rank 0, once both have exited well. One job, one result, as now.
+5. **Making room.** Stopping one half for more important work stops both, and the price of that is both halves.
+
+### Losing one
+
+| What happens | What the job sees | What Mycelium does |
+|---|---|---|
+| Cable pulled | Its sum never returns. Direct memory has no acknowledgement and MLX has no time limit | Each worker sees the cable go and ends its half. The job is placed again, on one Mac if it fits there. It isn't counted as the job's failure |
+| One process dies | The same | Its worker reports the end; the queue ends the other half |
+| One Mac dies | The same | The living worker sees the cable go and ends its half at once. The queue starts the job again only when the lost half is known to be over, under the same rule as every lost machine |
+| Mac sleeps or macOS freezes the worker | The same | As a lost Mac |
+
+Nothing accepted is lost, because nothing is accepted before both halves end. A model server loses the answers it was writing, and the
+caller sends them again. A training job goes back to its last save, and a save must be complete on rank 0.
+
+`measure.py pair` does the smallest version of this: when one half ends badly it ends the other.
+
+### Splitting by speed
+
+[split.py](../examples/linked-macs/split.py) cuts a model by the two speeds with **released** MLX, in about 100 lines. Attention
+heads can only be cut in groups (4 or 8 in most models), so they are cut roughly and the feed-forward part makes up
+the difference. Speeds come from what `learn` holds for that work on each chip, or from a few seconds of timing at
+the start when there is nothing yet.
+
+The two patches in #69 are not open any more. Both were
+[closed unmerged on December 5](https://github.com/ml-explore/mlx/pull/4465#issuecomment-1): the MLX maintainers don't want to test
+uneven setups. They also spread a remainder evenly; neither takes a speed. Slicing the weights ourselves avoids carrying
+a patched MLX.
+
+### What to use and what to write
+
+| | Gives | Lacks |
+|---|---|---|
+| Ordinary job running [exo](https://github.com/exo-explore/exo) | Finds the cable, places by memory, serves an API | Splits every layer equally, and whole layers by free memory, never by speed. Runs its own cluster and takes memory Mycelium doesn't know of |
+| Ordinary job running [mlx-serve](https://github.com/ddalcu/mlx-serve/pull/1784) `--dist` | Splits Qwen4-35B-A3B on a pair; ends cleanly when the other Mac goes | Equal halves of each expert. On two M5 Max: 97 tokens/s against 96 alone |
+| MLX with its direct-memory backend (JACCL) | The sums, over one or more cables, set up from three variables | Any idea of unequal computers |
+
+**Does wrapping one of these give most of step 3?** It gives capacity: a model too big for one Mac runs. It gives no speed on
+this pair, because equal halves make the Studio wait: every dense model below writes slower than, or level with, the 40-core
+Studio alone. We'd write the pair in the planner, the shared start and end, and the split. We'd use MLX's sums.
+
+SPLIT_RESULTS
+
+### What the pair would gain
+
+MODELLED
+
+### When the planner would use a pair
+
+Only when it is priced lower than the Studio alone, counting **both** Macs as busy. With other work waiting, 1.2 times the
+speed for 1.5 times the hardware is a loss, so the pair is for a model that doesn't fit, or for when the mini
+has nothing else to do.
+
+## What sharing the mini costs the agents
+
+The mini is where the agents live. During this work it had about half its 64 GB in use, 69 GB of disk
+free and more than 100 programs waiting for its 18 cores.
+
+- **Files and parts (steps 1 and 2): little.** Files cost short bursts of processor time and disk. Parts are bounded by the mini's
+  existing small allowance.
+- **A split model (step 3): a lot.** At its share of about a third, a 40 GB model takes 14 GB of the mini's memory for as long as it is loaded, plus
+  its part of the conversation. The GPU is busy for every token, so screens and local tools stutter. One processor
+  core waits in a loop for the cable.
+- **It works the other way too.** The Studio waits for the mini at every sum, twice a layer. When the agents keep the
+  mini busy, the pair can fall below the Studio alone. The prediction below assumes a quiet mini.
+- **Each needs the other up.** Restarting the mini ends the model on both.
+
+So: steps 1 and 2 with the mini as it is; step 3 only while the agents are quiet, or after they have moved to another Mac.
+
+## The one visit
+
+Direct memory can only be turned on in Recovery, by hand, on each Mac. Agents can do everything else remotely.
+Before the visit agents bring both Macs to the same macOS build, because
+[exo reports](https://github.com/exo-explore/exo#enabling-rdma-on-macos) that ports may not find each other otherwise, and stop the work on the mini:
+its restart stops every agent.
+
+1. **Studio, first setup.** Finish macOS setup and join it to Mycelium. In System Settings: Users & Groups, log in
+   automatically; Energy, prevent automatic sleeping and start up after a power failure.
+2. **Cable.** One Thunderbolt 5 cable from any Thunderbolt port on the mini to one on the Studio.
+   [Not the Studio's port next to Ethernet](https://github.com/exo-explore/exo#enabling-rdma-on-macos).
+3. **On each Mac, one after the other:**
+   1. Shut down.
+   2. Hold the power button until "Loading startup options" appears. Choose Options, then Continue, and sign in if asked.
+   3. In the menu bar: Utilities, Terminal. Type `rdma_ctl enable` and press Return.
+   4. Restart from the Apple menu and log in.
+4. **Check, before leaving.** On each Mac, Terminal: `rdma_ctl status` says enabled, and `ibv_devinfo` shows one port as `PORT_ACTIVE`.
+
+Afterwards, remotely: take the cable's port out of the Thunderbolt Bridge on both Macs and give it its own addresses, which
+[MLX requires](https://ml-explore.github.io/mlx/build/html/usage/distributed.html). Then run `link.py` and `measure.py` as the README says.
+
+For steps 1 and 2 alone, only 1 and 2 above are needed.
+
+## What each owner would be asked for
+
+| Owner | Needed |
+|---|---|
+| `v7/files` | `PeerEndpoint.Addresses`; `index.Holders` listing each; a remembered rate for each address in `transfer.nearest`; the rates in the holdings report |
+| `v7/follow` | The same address list for a donor |
+| `v7/learn` | A file rate for each pair of machines beside `FetchRate` |
+| `v7/pour` (planner) | The rate for a pair in the price of getting ready. For step 3: a route on two machines, priced as both |
+| Worker and `v7/core` | For step 3: the cable in the inventory (`link.py` shows where macOS keeps it), the pair ID on grants, one withdrawal for both, ready then go, and ending a half when the cable or the other half goes |
+
+## Cable day
+
+In this order, and each decides whether the next is worth it:
+
+1. `link.py` on both: each names the other's port.
+2. Copy a 20 GB file both ways. Expected: SSD speed or the code's own limit below.
+3. The parts job on both, against the two alone.
+4. `measure.py link` with `--backend jaccl`. The prediction rests on 50 µs a sum and 3.3 GB/s.
+5. `measure.py pair` on a 32B dense model against the Studio alone. **Build step 3 only if this writes at least 1.15 times as fast**, or a
+   model we want doesn't fit on the Studio.
+6. Pull the cable during 2, 3 and 5.
