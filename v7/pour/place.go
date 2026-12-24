@@ -617,8 +617,8 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait, coming := contract.Unknown, contract.Unknown // coming is when j is done where its disk is on its way already
 	for _, r := range routes {
-		if !r.open() || r.m.breaks(r) != nil {
-			continue // nothing is stopped only to see whether a setup works again
+		if !r.open() || r.m.breaks(r) != nil || r.m.leftAlone(r) {
+			continue // nothing is stopped only to see whether a setup works again, or for cores nothing uses
 		}
 		if at, _, ok := p.opening(r, false); ok {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
@@ -1072,6 +1072,9 @@ func (j *job) gathers(r *route) bool {
 
 // claim keeps room for c's job, and remembers it for the next pass.
 func (p *pass) claim(c *claim) {
+	if !c.soon && c.r.m.leftAlone(c.r) {
+		return
+	}
 	open := &contract.Opening{Since: p.now, By: c.due, Machine: c.r.m.v.ID, Variant: c.r.vi, Devices: c.devs}
 	if o := c.j.v.Opening; o != nil {
 		if o.Machine == open.Machine {
@@ -1357,6 +1360,6 @@ func kind(j *job) contract.WorkKey { return cmp.Or(j.v.Program, j.v.Work) }
 
 // akin says whether two jobs run the same program, or the same command and
 // environment on other data.
-func akin(a, b *job) bool { return a.v.Work == b.v.Work || kind(a) == kind(b) }
+func akin(a, b *job) bool { return a.work == b.work || a.kind == b.kind }
 
 func (p *pass) lasts(j *job) time.Duration { return cmp.Or(j.usual, p.typical.run) }

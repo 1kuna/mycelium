@@ -3468,6 +3468,72 @@ func TestSiblingsGetTheirCores(t *testing.T) {
 	}
 }
 
+// One more of a kind whose jobs use less than they ask for waits until one of
+// them ends. Meanwhile it holds back nothing else, and what comes after it
+// cannot pass it for ever. A wide job of the program does not wait for narrow
+// ones at all.
+func TestAWaitingSiblingHoldsNobodyBack(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name  string
+		every time.Duration // another short job comes after it
+		busy  bool          // enough of them to fill the machine
+	}{{"nothing else comes", 0, false}, {"others keep coming", time.Minute, false}, {"others fill the machine", 15 * time.Second, true}} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			w := newWorld(box("a", 16, 64, "linux", gpu("g", "cuda", 24)))
+			add := func(id, kind string, run time.Duration, asks int, uses float64) *truth {
+				j := work(id, run, uses, 1, "linux")
+				j.v.Program, j.v.Variants[0].CPUCores = contract.WorkKey(kind), asks
+				w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+				w.submit(j)
+				return j
+			}
+			for i := range 4 {
+				add(fmt.Sprint("sibling", i), "k", time.Duration(i+2)*time.Hour, 4, 1)
+				w.step(t, time.Minute)
+			}
+			waits := add("waits", "k", time.Hour, 4, 1)
+			w.step(t, time.Minute)
+			others := []*truth{add("narrow", "other", time.Hour, 1, 1), onGPU(add("gpu", "gpu", time.Hour, 1, 1), "cuda", 4)}
+			w.peaks[fmt.Sprint(others[1].v.Work, "/", contract.VariantKey(others[1].v.Variants[0]))] = [2]uint64{gb, 4 * gb}
+			w.step(t, 15*time.Second)
+			for _, j := range others {
+				if j.begun.IsZero() {
+					t.Errorf("%s waits: %+v", j.v.ID, New().Plan(w.snapshot()).Reasons[j.v.ID])
+				}
+			}
+			for i := 0; w.now.Sub(t0) < 3*time.Hour; i++ {
+				if c.every > 0 && time.Duration(i)*15*time.Second%c.every == 0 {
+					add(fmt.Sprint("later", i), "later", 6*time.Minute, 1, 1)
+				}
+				w.step(t, 15*time.Second)
+			}
+			first := w.jobs["sibling0"]
+			if late := waits.begun.Sub(first.begun.Add(2 * time.Hour)); waits.begun.IsZero() || late < 0 || late > 7*time.Minute {
+				t.Errorf("began %v after a job like it ended, want once the cores of what runs are free: %+v", late, New().Plan(w.snapshot()).Reasons["waits"])
+			}
+		})
+	}
+	w := newWorld(box("a", 16, 64, "linux"))
+	add := func(id string, run time.Duration, cores int) *truth {
+		j := work(id, run, float64(cores), 1, "linux")
+		j.v.Program, j.v.Variants[0].CPUCores = "train", cores
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{gb, 0}
+		w.submit(j)
+		return j
+	}
+	for i := range 3 {
+		add(fmt.Sprint("narrow", i), 1000*time.Hour, 1)
+	}
+	w.step(t, time.Minute)
+	wide := add("wide", time.Hour, 8)
+	w.step(t, time.Minute)
+	if wide.begun.IsZero() {
+		t.Errorf("a wide job waits for narrow ones: %+v", New().Plan(w.snapshot()).Reasons["wide"])
+	}
+}
+
 // Work that keeps arriving with cores it hardly uses keeps nobody out.
 func TestArrivalsKeepNobodyOut(t *testing.T) {
 	t.Parallel()
