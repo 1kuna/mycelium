@@ -389,6 +389,9 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
 	}
+	if b := m.breaks(r); b != nil && b.trying {
+		return choice{}, false // this pass tries another there
+	}
 	if m.tight || m.noServer(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
 		return choice{}, false
 	}
@@ -519,6 +522,9 @@ func (c *claim) out(h *hold) bool {
 func (p *pass) begin(j *job, c choice) *hold {
 	m := c.r.m
 	h := m.add(c.r, c.devs, p.now.Add(c.r.ready))
+	if b := m.breaks(c.r); b != nil {
+		b.trying = true
+	}
 	h.back = c.back
 	h.end, h.sure = p.endOf(h), p.hardEnd(h)
 	if !h.back && len(m.claims) > 0 {
@@ -582,8 +588,8 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	var best *option
 	wait, coming := contract.Unknown, contract.Unknown // coming is when j is done where its disk is on its way already
 	for _, r := range routes {
-		if !r.open() {
-			continue
+		if !r.open() || r.m.breaks(r) != nil {
+			continue // nothing is stopped only to see whether a setup works again
 		}
 		if at, _, ok := p.opening(r, false); ok {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
@@ -965,6 +971,9 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	soonest := contract.Unknown
 	for _, r := range routes {
 		if r.never != "" || r.trial || r.block != nil {
+			continue
+		}
+		if b := r.m.breaks(r); b != nil && b.trying {
 			continue
 		}
 		if at, devs, ok := p.opening(r, true); ok {

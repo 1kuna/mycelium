@@ -568,6 +568,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if v.UsesWheelImages() && !m.v.Inventory.WheelImages {
 		return say(contract.ReasonPreparing, &soon, "waiting for the worker to verify its package support")
 	}
+	if b := m.breaks(r); b != nil {
+		if until := b.last.Add(contract.EnvironmentRetryDelay); b.trying || until.After(p.now) {
+			until = later(until, soon)
+			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
+		}
+	}
 	key := contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
 	failures := []contract.LaunchFailure{j.LaunchFailures[m.v.ID][key]}
 	if j.Replica { // an earlier load of the same recipe may have failed here
