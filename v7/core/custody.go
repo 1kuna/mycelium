@@ -27,7 +27,9 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 		return
 	}
 	a.ExpiredAt = tptr(w.now)
-	q.requeue(w, w.job(j.ID), "worker contact expired")
+	j = w.job(j.ID)
+	j.CutOff = true
+	q.requeue(w, j, "worker contact expired")
 }
 
 func (q *Queue) settleExpiry(w *txn, a *store.Attempt) {
@@ -78,7 +80,7 @@ func (q *Queue) tryRecover(w *txn, a *store.Attempt, r contract.AttemptReport) {
 	job := w.job(j.ID)
 	recovered := w.attempt(store.AttemptID(a.Ref))
 	job.LastGranted = max(job.LastGranted, job.Attempt)
-	job.Attempt, job.State, job.Cause = a.Ref.Attempt, contract.StateRunning, nil
+	job.Attempt, job.State, job.Cause, job.CutOff = a.Ref.Attempt, contract.StateRunning, nil, false
 	if a.Stop != nil {
 		job.State = contract.StateStopping
 		stop := *a.Stop

@@ -2302,6 +2302,36 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	}
 }
 
+// A job whose machine went silent goes on beside work that uses every core,
+// ahead of what waits there, but not where work that outranks it uses them all.
+func TestACutOffJobSharesTheCores(t *testing.T) {
+	t.Parallel()
+	for class, cut := range map[string]bool{"experiment": true, "test": true, "production": false} {
+		w := newWorld(box("a", 8, 64, "linux"))
+		for i := range 8 {
+			j := work(fmt.Sprintf("busy%d", i), time.Hour, 1, 1, "linux")
+			j.v.Class, j.n = class, 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: 1, Threads: 1,
+				Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+			w.submit(j)
+		}
+		waits, lost := work("a-waits", time.Hour, 1, 1, "linux"), work("lost", time.Hour, 1, 1, "linux")
+		w.submit(waits, lost)
+		s := w.snapshot()
+		s.Machines[0].Sample.FreeCPUs = 0
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Fatalf("%s: started on a full machine: %+v", class, pl.Starts)
+		}
+		lost.v.CutOff, lost.v.Resumable = true, true
+		s = w.snapshot()
+		s.Machines[0].Sample.FreeCPUs = 0
+		pl := New().Plan(s)
+		if got := len(pl.Starts) == 1 && pl.Starts[0].Job == "lost"; got != cut || !cut && len(pl.Starts) > 0 || len(pl.Stops) > 0 {
+			t.Fatalf("beside %s work: starts %+v, stops %+v, reason %+v", class, pl.Starts, pl.Stops, pl.Reasons["lost"])
+		}
+	}
+}
+
 // Ten jobs that each climb to a quarter of the machine say nothing about their
 // size, and what ran before was small or nothing. They must not fill it far
 // past what it has. Small ones must not wait for each other.

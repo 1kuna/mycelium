@@ -54,6 +54,7 @@ type Job struct {
 	CarryTo         string    `json:"-"`                  // where its last attempt meant it to carry on, until a grant is delivered
 	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
+	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
 	// Refused counts each machine's host-side launch refusals for this job
 	// since its last start there.
 	Refused        map[string]int                               `json:"refused,omitempty"`

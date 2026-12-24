@@ -612,7 +612,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
 	v.Thrown = j.Thrown
 	v.Logs = s.Logs != "none"
-	v.YieldTo, v.CarryTo = j.YieldTo, j.CarryTo
+	v.YieldTo, v.CarryTo, v.CutOff = j.YieldTo, j.CarryTo, j.CutOff
 	v.Running = running
 	v.Ready = s.After == nil || j.Dependency != nil && j.Dependency.State == "ready"
 	if s.WallTime != "" {
