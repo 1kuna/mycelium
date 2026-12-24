@@ -234,9 +234,13 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	if !ok {
 		return nil, false
 	}
-	need := min(2*had, m.free("ram", by(at))+held) - clamp(state.HeldRAM)
-	b.ram = min(need, m.free("ram", by(at)))
-	return &claim{j: j, r: b, at: at, due: at}, need <= free
+	room, here := m.free("ram", nil), !at.After(p.now)
+	if room < b.ram { // what is about to go counts only if there is too little without
+		room, here = m.free("ram", by(at)), false
+	}
+	need := min(2*had, room+held) - clamp(state.HeldRAM)
+	b.ram = min(need, room)
+	return &claim{j: j, r: b, at: at, due: at, here: here}, need <= free
 }
 
 // givenUp blocks r where the build of its environment ran short of RAM and m
@@ -257,11 +261,11 @@ func (p *pass) givenUp(r *route) *contract.Reason {
 }
 
 // unclaimed is the RAM there now beside what builds that ran short of it claim.
-// Until such a claim is due, other builds may use its RAM: they stop for it.
+// Until that RAM is there, other builds may use its RAM: they stop for it.
 func (p *pass) unclaimed(m *machine) int64 {
 	n := m.free("ram", nil)
 	for _, c := range m.claims {
-		if c.r.build && !c.at.After(p.now) {
+		if c.here {
 			n -= c.r.ram
 		}
 	}

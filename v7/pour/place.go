@@ -27,6 +27,7 @@ type claim struct {
 	at   time.Time // when the room is expected now
 	due  time.Time // when it was first expected
 	soon bool      // it is being cleared now, and may be free any moment
+	here bool      // a build's RAM, all of it free already: nothing has to go first
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -584,6 +585,9 @@ func (m *machine) honors(n *hold, g gone) bool {
 
 // out says whether h will have left when c needs its room.
 func (c *claim) out(h *hold) bool {
+	if c.here {
+		return false
+	}
 	if c.soon {
 		return h.leaves
 	}
