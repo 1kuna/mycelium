@@ -2231,6 +2231,10 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				continue
 			}
 			w.haltLocked(a, stopReq{cause: d.Cause, kill: true})
+		case contract.ActRank:
+			if a != nil && a.live() && a.stop == nil { // one asked to leave already comes first
+				a.rankLocked(d.Priority)
+			}
 		case contract.ActRelease:
 			if a != nil {
 				a.discard = a.phase == contract.PhaseRefused || d.ResultAbandoned

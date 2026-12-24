@@ -35,6 +35,7 @@ type attempt struct {
 	pipelineFault *contract.Cause // protected by worker.mu
 	ref           contract.AttemptRef
 	launch        contract.Launch
+	priority      string // the job's, as its tree is served now
 	dirs          contract.AttemptDirs
 	xpu           bool // cooperative: never killed for a planned stop, never frozen
 
@@ -107,6 +108,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 	a := &attempt{
 		ref:      l.Ref,
 		launch:   l,
+		priority: l.Priority,
 		dirs:     rec.Dirs,
 		xpu:      l.Variant.Target.Platform == "xpu",
 		exited:   make(chan struct{}),
@@ -129,6 +131,9 @@ func (a *attempt) report() contract.AttemptReport {
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
 		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	r.CanMove, r.StaysWhy = a.leaving()
+	if a.live() && a.stop == nil {
+		r.Priority = cmp.Or(a.priority, "normal")
+	}
 	// The first check-in after adoption can be the last chance to reclaim
 	// a grant before the queue offers its replacement.
 	if p, ok := a.proc.(interface{ LiveTree() bool }); ok && a.live() {
