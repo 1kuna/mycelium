@@ -96,15 +96,25 @@ device = torch.device(os.environ.get("MYCE_DEVICE", "cpu"))
 
 A PyTorch job locked with `uv.lock` or `requirements.txt` for `cuda` or `xpu`
 also gets derived variants for the other GPU makers. You change nothing.
-When work of the same kind comes round again, Mycelium prepares the new form in idle time, repeats a job in it,
-compares the output files, and uses the form for real work only when they agree.
+They are used only after a check. When `myce status JOB_ID` says a job could use an idle GPU
+of another maker, run the command it names, once for each kind of program:
+
+```
+myce check JOB_ID              # every GPU maker it can be rebuilt for
+myce check JOB_ID --on metal   # Apple only
+```
+
+It is a low-priority job that runs the program as written and rebuilt on room other work leaves,
+and compares the output files. `myce wait CHECK_ID` prints the verdict. After a match, jobs
+like it use those GPUs by themselves, until you run `myce check JOB_ID --withdraw` or the program
+changes. Then ask again. Private and production work is never checked.
 `MYCE_PLATFORM`, `MYCE_DEVICE` and `torch.cuda` or `torch.xpu` still name the GPU you wrote for.
 
-To let a form be shown, write the answer to output files as JSON, NumPy,
+To let a check match, write the answer to output files as JSON, NumPy,
 safetensors, WAV, PNG or text; keep timings, paths and dates out of them; and
 make runs repeatable. `{"done": true}` proves nothing: the files need at least a few measured figures or a sentence of text. A job whose answer depends on random numbers drawn on the GPU stays on the GPU it was written for.
 Declare your own variant when you have one: it is used instead. Production jobs, and jobs compared against a `reference`, never use a derived variant.
-If a later check finds a form wrong, `myce status --project PROJECT` lists the finished jobs that `must not be used` and how to run each again as written.
+If a form is found wrong later, `myce status --project PROJECT` lists the finished jobs that `must not be used` and how to run each again as written.
 
 An extension's derived variants must pass its own `checks.qualification` and baseline on each card first. To make that possible:
 

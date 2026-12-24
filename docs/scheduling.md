@@ -18,58 +18,64 @@ A job runs on any machine type its platform, lock and tools allow; `myce portabi
 A PyTorch job written for one maker's GPU also gets a derived variant for each
 other maker (`.../gpu-from-cuda`, `.../gpu-from-xpu`). The worker keeps the
 locked package versions but takes the builds for its own GPU, then runs the
-unedited program behind a layer that gives it the GPU it was written for. A
-derived variant is never first choice by default: it has to be shown.
+unedited program behind a layer that gives it the GPU it was written for. No job
+uses a derived variant until a check has shown it gives the right answer:
 
-1. Once a kind of work comes round again, the planner prepares the new form's
-   environment on a machine nothing waiting can use, behind every other
-   setup. A failure there never counts against a job.
-2. It then repeats a job's work there as a separate internal trial, never the
-   work of production, of a job that uses production's results, directly or
-   through others, or of one with `worker_data: ephemeral`. Only a job
-   run as written can be the known-good side. The first run of each GPU
-   operation is also redone on the CPU and compared with the exact (64-bit)
-   answer. It may be off by three times what right rounding does there: what
-   the CPU loses in the same number format, what one rounding step in the inputs
-   does, or what the GPU loses on ordinary operations, whichever is most. The
-   GPU measures that last one itself at the start of the trial, separately for
-   32-bit, float16 and bfloat16, so a new kind of GPU needs no setup. A wrong
-   operation can't widen its own allowance or the noise in step 3.
-3. The queue compares the trial's output files with the job's. Text and whole
-   numbers must be equal. Other numbers that differ get another trial with
-   rounding-sized noise, and must stay within three times the movement it causes.
-   One noise run can move a single number by almost nothing, so there are at
-   least three, each with noise of its own and judged together, and up to five
-   if three don't settle it. Each starts beside a later job of the kind, and
-   the check starts over once its files have expired (72 hours).
-   In CSV and TSV tables that includes whole numbers the noise also moves, such
-   as an area. Black-and-white masks are judged by the share of pixels that
-   flips, with the noise measured over a numbered set of them. Small numbers
-   are judged apart from large ones beside them. An answer that says next to
-   nothing, or a trial that ran nothing on the GPU, settles nothing: the form
-   is tried again later, after a wait that doubles.
-4. An agreeing form is shown: later jobs of the same project and kind of work
-   may run in it on that kind of GPU, priced from its measured setup and run
-   times. A disagreeing one is refused, and so is one whose answer
-   can't be judged: noise alone moves it by 1% or more, or it differs and the
-   job draws random numbers.
+```
+myce check JOB_ID [--on metal]
+```
 
-A kind of work is one program with its words, option values, precision,
-settings files, environment and models. Plain numbers, such as a seed or a
-count, and data files may differ. Pieces of one run that do different work are
-different kinds. The first match lets two results through before the form
-is tried again, and every later one four, counting jobs still running. One
-mismatch refuses the form for the whole kind, and jobs still running in it go
-back to run as written. Proofs belong to the version of the translation that
-ran: a new version starts again. A job runs under the version it was placed for;
-if its worker is updated before it starts, it is placed again.
+One check covers the job's kind of work. While a job waits and another maker's GPU
+that the check would open stands idle, `myce status JOB_ID` prints this command.
 
-A trial's output is never delivered. Trials do not count against a project's
-share. A job that fails in a rebuilt form for any reason runs again as written,
-never in another form, and the form is refused if that succeeds. Running out of
-time or memory says nothing about its answers, so then the form only rests for
-a while. Work whose result a production job is waiting for runs as written, and
-is sent back if it had started rebuilt, even if it finishes before it hears.
+1. The check is an ordinary low-priority job that may be stopped and started
+   again, charged to the project like any other. Its pieces run the job's
+   program as written, rebuilt, and rebuilt with noise five times.
+2. In the rebuilt pieces the first run of each GPU operation is also redone on
+   the CPU and compared with the exact (64-bit) answer. It may be off by three
+   times what right rounding does there: what the CPU loses in the same number
+   format, what one rounding step in the inputs does, or what the GPU loses on
+   ordinary operations, whichever is most. The GPU measures that last one itself
+   at the start, separately for 32-bit, float16 and bfloat16, so a new kind of GPU
+   needs no setup. A wrong operation can't widen its own allowance or the noise.
+3. When all pieces have ended, the queue compares the output files. Text and
+   whole numbers must be equal. Other numbers that differ must stay within
+   three times the movement that rounding-sized noise causes, judged from at
+   least three of the noise runs together, and from up to five if three don't
+   settle it. In CSV and TSV tables that includes whole numbers the noise also
+   moves, such as an area. Black-and-white masks are judged by the share of
+   pixels that flips, with the noise measured over a numbered set of them.
+   Small numbers are judged apart from large ones beside them.
+4. The check succeeds if a form matched, and `myce wait` prints what it found
+   for each GPU. A form that gives another answer is refused, and so is one
+   whose answer can't be judged: noise alone moves it by 1% or more, or it differs
+   and the job draws random numbers. An answer that says next to nothing, or a
+   run that did nothing on the GPU, settles nothing.
+
+From then on jobs of the same project and kind of work may run in a form that
+matched on that kind of GPU, priced from its measured setup and run times. That
+stands until `myce check JOB_ID --withdraw`, or until the program or the
+translation changes; then status names the command again. A kind of work is one
+program with its words, option values, precision, settings files, environment
+and models. Plain numbers, such as a seed or a count, and data files may differ.
+Pieces of one run that do different work are different kinds. A job runs under
+the version of the translation it was placed for; if its worker is updated
+before it starts, it is placed again.
+
+Every job that runs rebuilt also checks each kind of GPU operation the first
+time it uses it, for at most a minute, and stops at a wrong one. It looks no more
+once 2,000 operations have brought nothing new, until the program calls something
+it had not called before. So a fault that shows only later, or only at sizes the
+program had not reached yet, is missed.
+
+A job that fails in a rebuilt form for any reason runs again as written, never in
+another form, and the form is refused if that succeeds. Running out of time or
+memory says nothing about its answers and refuses nothing. One refusal holds for
+the whole kind, and jobs still running in the form go back to run as written.
+Work whose result a production job is waiting for runs as written, and is sent
+back if it had started rebuilt, even if it finishes before it hears. Production's
+own work, work that uses its results, directly or through others, and work with
+`worker_data: ephemeral` is never checked and never runs rebuilt.
 A checkpoint belongs to the form that wrote it. A rebuilt run may go on from one
 written as written, and saves its own beside it, but a run as written goes on only
 from its own last save, or starts over. Each rebuilt form keeps its own save, so a
@@ -83,13 +89,13 @@ say how to run the job again as written. Jobs that took such a result are listed
 Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
 expire, and the marks go with them.
 
-Production never gets a result that was made in a rebuilt form or a trial, or
+Production never gets a result that was made in a rebuilt form, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each
 piece of a fan-out is judged alone. Services and other work without an end
-get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
+are not checked. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
 The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
-when added. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
+when added. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in checks and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
@@ -100,7 +106,7 @@ A registered extension gets one when it has a single variant for that maker's
 GPU, a qualification check, no setup command, and PyTorch locked in every
 environment it uses, sidecars included. All of them are rebuilt. Its own check
 and recorded baseline decide, on each card, as they do for the variant its
-author wrote: the trial runs that check first, and a pass shows the form. Files
+author wrote: the rebuilt piece runs that check first, and a pass shows the form. Files
 the extension expects on the machine but does not declare are not moved, so its
 check fails where they are missing. Production still runs only the authored variants, on
 the kinds in `myce parity list`.
@@ -111,7 +117,7 @@ have needed, and after one is stopped for memory, by twice what that one had.
 Each later success of the kind halves that raise; for a rebuilt program only
 its own successes do. A rebuilt program gets at least what others of its kind
 needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt
-program is not tried on a machine that lends less than it has needed, or no
+program does not start on a machine that lends less than it has needed, or no
 more than it ran out at.
 First trials have wide timing uncertainty. When verified routes can start
 now and tie on rank, contention and machine scarcity, Mycelium prefers the

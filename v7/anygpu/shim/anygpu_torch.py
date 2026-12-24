@@ -5,9 +5,10 @@ torch.mps, no other GPU present). Torch underneath gets the real one: cuda, xpu 
 
 ANYGPU_FROM    the GPU the program was written for: cuda (default), xpu or metal.
 
-ANYGPU=run     translate only.
-ANYGPU=check   also: draw random numbers the same way on every machine, and the first time each kind of operation runs
-               on the GPU, run it on the CPU too and compare. Works on the original CUDA machine as well.
+ANYGPU=run     translate, and the first time each kind of operation runs on the GPU, run it on the CPU too and compare. A wrong
+               one stops the program. Once nothing new comes it looks no more, until the program calls something new.
+ANYGPU=check   also: draw random numbers the same way on every machine, compare to the end, and go on after a wrong operation.
+               Works on the original CUDA machine as well.
 ANYGPU_JITTER  (check only) add noise the size of right rounding on this GPU, to learn how much the program's answer moves by itself.
 ANYGPU_LOG     folder for one JSON report per process.
 ANYGPU_FAULT   (test only) "name=0.01": make operations with that in their name 1% wrong on the GPU, to prove the check catches it.
@@ -44,7 +45,7 @@ def note(s):
 
 def install(torch):
     from torch.overrides import TorchFunctionMode
-    from torch.utils._python_dispatch import TorchDispatchMode
+    from torch.utils._python_dispatch import TorchDispatchMode, _get_current_dispatch_mode, _len_torch_dispatch_stack
     from torch.utils._pytree import tree_map, tree_flatten
 
     if SRC == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available(): real = "xpu"
@@ -111,6 +112,7 @@ def install(torch):
     class Names(TorchFunctionMode):
         def __torch_function__(self, f, types_, args=(), kw=None):
             kw = kw or {}
+            if not CHECK: look(f)
             if f == T_DEVICE: return VIRTUAL if getattr(args[0], "_anygpu", False) else virt(f(*args, **kw))
             if f == T_ISCUDA: return getattr(args[0], "_anygpu", False) or T_DEVICE(args[0]).type == real
             if f is TO_GPU:
@@ -308,12 +310,25 @@ def install(torch):
 
     def skipped(name): R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
 
+    # A run looks at its first operations only. Every one it looks at costs the program some microseconds, for good.
+    QUIET, PATIENCE = 2000, 60                                     # operations without a new kind; seconds of checking in one run
+    calls, mine, calm, spent = set(), threading.local(), 0, 0.0
+    def look(f):
+        nonlocal calm
+        new, w = f not in calls, getattr(mine, "watch", None)
+        if new: calls.add(f); calm = 0
+        if new and not w and spent < PATIENCE and not _len_torch_dispatch_stack():     # never between the program's own modes
+            mine.watch = Watch(); mine.watch.__enter__()
+        elif w and (calm > QUIET or spent > PATIENCE) and _get_current_dispatch_mode() is w:
+            mine.watch = None; w.__exit__(None, None, None)
+
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
             with torch._C.DisableTorchFunction():          # in here devices are the real ones
                 return self.each(f, args, kw or {})
 
         def each(self, f, args, kw):
+            nonlocal calm, spent
             flat = tree_flatten((args, kw))[0]
             gpu = any(on_gpu(x) for x in flat) or any(type(x) is Device and x.type == real for x in flat)
             if not gpu: return f(*args, **kw)
@@ -322,7 +337,6 @@ def install(torch):
             att = "scaled_dot_product" in name             # tagged random only because it can take dropout; check runs never pass any
             if torch.Tag.nondeterministic_seeded in f.tags and not att:
                 return self.random(f, args, kw)
-            if not CHECK: return self.go(f, args, kw)
             s = f._schema
             view = any(a.alias_info is not None and not a.alias_info.is_write for a in s.arguments)
             key = None
@@ -330,7 +344,9 @@ def install(torch):
                 key = sig(f, flat)
                 with lock:
                     key = None if key in seen else (seen.add(key) or key)
-            if key is None: return self.jit(name, self.go(f, args, kw), s)
+            calm = calm + 1 if key is None else 0
+            if key is None or not CHECK and spent > PATIENCE: return self.jit(name, self.go(f, args, kw), s)
+            began = time.time()
             size = sum(x.numel() * x.element_size() for x in flat if is_t(x))
             if size > MAX or any(n in name for n in NOT_UNIQUE):
                 skipped(name)
@@ -368,12 +384,14 @@ def install(torch):
                 got, want, ref, moved, again = order(got), order(want), order(ref), [order(m) for m in moved], [order(m) for m in again]
             bad, room = compare(name, got, [want] + again, ref, moved, insize)
             R["checked"] += 1
+            spent += time.time() - began
             if JITTER and not any(n in name for n in TIES):
                 least = home_error(f, name, cargs, ckw, want, insize)
                 amp[name] = [max(x, y, least) for x, y in itertools.zip_longest(amp.get(name, []), room, fillvalue=0)]
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
+                if not CHECK: refuse(f"{f} gives a wrong answer here: {bad}")
             return self.jit(name, out, s)
 
         def go(self, f, args, kw):

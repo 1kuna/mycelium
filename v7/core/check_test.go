@@ -1614,6 +1614,10 @@ func TestACheckDecidesAForm(t *testing.T) {
 			f.restart(t)
 			f.home.report(t)
 			f.macs[0].report(t)
+			settled := tc.shown || tc.why != "none of its work"
+			if _, err := f.q.Check(t.Context(), src, contract.CheckRequest{}); (err != nil) != settled {
+				t.Fatalf("asked again: %v", err)
+			}
 			if used := f.usesMac(t); used != tc.shown {
 				t.Fatalf("its kind uses the Mac: %t", used)
 			}

@@ -930,7 +930,7 @@ func Portability(_ context.Context, body []byte, v contract.View) (any, error) {
 		report.Targets = append(report.Targets, pt)
 	}
 	if len(rebuilt) > 0 {
-		report.Notes = append(report.Notes, "may also run rebuilt for "+strings.Join(rebuilt, " and ")+", once a trial there shows the same result")
+		report.Notes = append(report.Notes, "may also run rebuilt for "+strings.Join(rebuilt, " and ")+", once myce check JOB_ID has shown the same result there")
 	}
 	if x != nil && v.ApprovedKinds != nil && (req.Coverage || x.ProductionParityRequired) {
 		work := "extension:" + x.Name

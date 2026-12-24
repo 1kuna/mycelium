@@ -29,21 +29,13 @@ func (q *Queue) Check(ctx context.Context, id string, r contract.CheckRequest) (
 	if src != nil && len(src.Children) > 0 {
 		src = cmp.Or(q.jobs[src.Children[0]], q.storedJob(src.Children[0]))
 	}
-	spec, forms, err := q.checkOf(id, src, r.On, r.Withdraw)
+	spec, err := q.checkOf(id, src, r)
 	if err != nil {
 		q.mu.Unlock()
 		return contract.Job{}, err
 	}
 	if r.Withdraw {
-		err = q.tx(func(w *txn) error {
-			for _, m := range q.machines {
-				for _, v := range forms {
-					w.formVerdict(src.ID, m.rec.ID, contract.VariantKeyOn(v, m.rec.Inventory.KindFor(v.Target)), contract.FormResult{Program: q.program(src), Withdrawn: true})
-				}
-			}
-			return nil
-		})
-		return q.local().readJob(src, err)
+		return q.local().readJob(src, nil)
 	}
 	for _, j := range q.jobs {
 		if c := j.Spec.Check; c != nil && len(j.Children) > 0 && c.Program == spec.Check.Program && slices.EqualFunc(j.Spec.FanOut.Pieces, spec.FanOut.Pieces, func(a, b contract.FanOutPiece) bool { return a.Key == b.Key }) {
@@ -54,10 +46,11 @@ func (q *Queue) Check(ctx context.Context, id string, r contract.CheckRequest) (
 	return q.Submit(ctx, contract.SubmitRequest{Spec: spec})
 }
 
-// checkOf is the job that checks src's program, and the forms it is about.
-func (q *Queue) checkOf(id string, src *store.Job, on []string, withdraw bool) (contract.Spec, []contract.Variant, error) {
-	refuse := func(why string) (contract.Spec, []contract.Variant, error) {
-		return contract.Spec{}, nil, fieldErr(contract.CodeRequestInvalid, "check", why)
+// checkOf is the job that checks src's program on the GPUs nothing is known of
+// yet. When asked to withdraw it forgets what is known instead.
+func (q *Queue) checkOf(id string, src *store.Job, r contract.CheckRequest) (contract.Spec, error) {
+	refuse := func(why string) (contract.Spec, error) {
+		return contract.Spec{}, fieldErr(contract.CodeRequestInvalid, "check", why)
 	}
 	switch {
 	case src == nil:
@@ -66,25 +59,55 @@ func (q *Queue) checkOf(id string, src *store.Job, on []string, withdraw bool) (
 		return refuse("that job is a check itself; name the job whose program it checks, " + src.Spec.Check.Job)
 	case q.private(src):
 		return refuse("it is production's, uses its results or keeps no data on workers, so its kind of work always runs as written")
-	case !withdraw && src.State.Terminal() && q.expired(src):
+	case !r.Withdraw && src.State.Terminal() && q.expired(src):
 		return refuse("its files have expired; name a newer job of its kind")
 	}
 	ext, err := q.resolveExtension(&src.Spec)
 	if err != nil {
-		return contract.Spec{}, nil, err
+		return contract.Spec{}, err
 	}
 	all, err := q.cfg.Variants(src.Spec, ext)
 	if err != nil {
-		return contract.Spec{}, nil, err
+		return contract.Spec{}, err
 	}
 	var forms []contract.Variant
 	for _, v := range all {
-		if v.Form != nil && v.Form.Check && slices.Contains(q.rebuildFor(), v.Target.Platform) && (len(on) == 0 || slices.Contains(on, v.Target.Platform)) {
+		if v.Form != nil && v.Form.Check && slices.Contains(q.rebuildFor(), v.Target.Platform) && (len(r.On) == 0 || slices.Contains(r.On, v.Target.Platform)) {
 			forms = append(forms, v)
 		}
 	}
 	if len(forms) == 0 {
 		return refuse("its program can't be rebuilt for another maker's GPU: that takes PyTorch, a locked environment, one GPU, and no --platform or reference in how it was submitted")
+	}
+	program := q.program(src)
+	if r.Withdraw {
+		return contract.Spec{}, q.tx(func(w *txn) error {
+			for _, v := range forms {
+				for m, key := range q.formKeys(v) {
+					w.formVerdict(src.ID, m, key, contract.FormResult{Program: program, Withdrawn: true})
+				}
+			}
+			return nil
+		})
+	}
+	var known []string
+	est := q.estimatesAt(q.clock.Now())
+	forms = slices.DeleteFunc(forms, func(v contract.Variant) bool {
+		for m, key := range q.formKeys(v) {
+			on := v.Target.Platform
+			switch f := est.Verdict(contract.RebuiltBy{Form: key, Program: program, Version: q.machineForms(m)}); {
+			case f.Refused != "":
+				known = append(known, "it was found wrong on "+on+": "+f.Refused+" (myce check "+id+" --withdraw forgets that)")
+				return true
+			case f.Shown:
+				known = append(known, "jobs like it already use "+on)
+				return true
+			}
+		}
+		return false
+	})
+	if len(forms) == 0 {
+		return refuse(strings.Join(known, "; "))
 	}
 	s := src.Spec
 	s.Name = cmp.Or(s.Name, "job") + " (check)"
@@ -98,7 +121,7 @@ func (q *Queue) checkOf(id string, src *store.Job, on []string, withdraw bool) (
 		}
 		maps.Copy(s.Files, d.Files)
 	}
-	s.Check = &contract.FormCheck{Job: src.ID, Program: q.program(src), Work: q.work(src)}
+	s.Check = &contract.FormCheck{Job: src.ID, Program: program, Work: q.work(src)}
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: string(contract.FormWritten), Form: &contract.FormRun{On: forms[0].Form.From, Mode: contract.FormWritten}}}}
 	for _, v := range forms {
 		p := v.Target.Platform
@@ -107,7 +130,18 @@ func (q *Queue) checkOf(id string, src *store.Job, on []string, withdraw bool) (
 			s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprintf("%s-noise-%d", p, n+1), Form: &contract.FormRun{On: p, Mode: contract.FormNoise}})
 		}
 	}
-	return s, forms, nil
+	return s, nil
+}
+
+// formKeys is v's variant key on each machine that could run it.
+func (q *Queue) formKeys(v contract.Variant) map[string]string {
+	out := map[string]string{}
+	for id, m := range q.machines {
+		if lane, ok := m.rec.Inventory.Lane(v.Target); ok && slices.Contains(lane.Kind.Platforms, v.Target.Platform) {
+			out[id] = contract.VariantKeyOn(v, lane.Kind)
+		}
+	}
+	return out
 }
 
 // formFault says why an attempt's form, rather than its job, was at fault.
