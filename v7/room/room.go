@@ -47,7 +47,7 @@ func clamp(b uint64) int64 { return int64(min(b, math.MaxInt64)) }
 // predicts, or for the size it has turned out to have.
 func Of(a *contract.RunningAttempt, rd *contract.AttemptReading, now time.Time) Count {
 	c := Count{Need: map[string]int64{}, held: map[string]int64{}}
-	if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
+	if a.Exited && !a.Inactive && rd == nil {
 		return Count{} // its processes are gone; only its result is still being settled
 	}
 	for name, granted := range a.Expected {

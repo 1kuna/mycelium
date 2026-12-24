@@ -24,8 +24,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/plan"
 	"mycelium/v7/procenv"
+	"mycelium/v7/room"
 )
 
 // attempt is one exact attempt this worker holds. Its goroutine (life) owns

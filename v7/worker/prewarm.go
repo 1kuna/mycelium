@@ -13,7 +13,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/plan"
+	"mycelium/v7/room"
 )
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")

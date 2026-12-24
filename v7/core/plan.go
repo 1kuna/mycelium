@@ -14,6 +14,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
+	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
 
@@ -201,7 +202,7 @@ func logRoomHolds(snap contract.Snapshot, before, after map[string]contract.Reas
 			continue
 		}
 		mv := &snap.Machines[i]
-		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(plan.Room(mv), len(mv.Running)))
+		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(room.RAM(mv, snap.Now), len(mv.Running)))
 	}
 }
 

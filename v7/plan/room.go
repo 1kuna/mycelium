@@ -94,64 +94,6 @@ type holder struct {
 	releaseBy    time.Time // forecast for a recorded stop or one ordered this pass
 }
 
-// ReservationBlocker returns an empty string if the held grants, including
-// the one about to launch, still fit. An exited peer's bytes still count
-// against measured free until the allocator returns them. The planner's
-// extra wait for a post-release reading and any OS hold (Pool.Pressure)
-// apply only to new placements.
-func ReservationBlocker(mv *contract.MachineView, guestRAM string, devices []string) string {
-	m := accountMemory(mv)
-	ram := m.pools["ram"]
-	switch {
-	case ram == nil:
-		return "the worker has no host RAM reading"
-	case slices.ContainsFunc(mv.Sample.Pools, contract.Pool.AtAdmissionReserve):
-		return "available RAM is at or below the launch reserve"
-	case ram.slack < 0:
-		return "host RAM reservations no longer fit above the launch reserve"
-	case !m.heldCUDAFits(devices):
-		return "shared CUDA reservations exceed immediately available RAM"
-	}
-	if guest := m.pools[guestRAM]; guestRAM != "" && (guest == nil || guest.slack < 0) {
-		return "the guest RAM reading cannot confirm its reservations"
-	}
-	return ""
-}
-
-// LaunchShortfall is how much more RAM has to be free at once before a
-// launch already held on devices may share a unified CUDA device.
-func LaunchShortfall(mv *contract.MachineView, devices []string) uint64 {
-	m := accountMemory(mv)
-	if m.pools["ram"] == nil || m.heldCUDAFits(devices) {
-		return 0
-	}
-	return uint64(-m.cudaSlack(nil))
-}
-
-// Shortfall is how much more RAM the held grants need for a launch on
-// devices, and whether that has to be free at once.
-func Shortfall(mv *contract.MachineView, devices []string) (short uint64, atOnce bool) {
-	m := accountMemory(mv)
-	if m.pools["ram"] == nil {
-		return 0, false
-	}
-	for _, d := range mv.Inventory.Devices {
-		if d.UnifiedCUDA() && slices.Contains(devices, d.ID) && m.devicePeers(d.ID, nil) > 1 {
-			return uint64(max(0, -m.cudaSlack(nil))), true
-		}
-	}
-	return uint64(max(0, -m.pools["ram"].slack)), false
-}
-
-// Room is the host RAM left for one more reservation once every held grant
-// has its full commitment. Placement, launches and builds share its sums.
-func Room(mv *contract.MachineView) uint64 {
-	if ram := accountMemory(mv).pools["ram"]; ram != nil {
-		return uint64(max(0, ram.slack))
-	}
-	return 0
-}
-
 // accountMemory charges a single paired reading for placement and release.
 func accountMemory(mv *contract.MachineView) *machine {
 	m := &machine{v: mv, pools: map[string]*pool{}}

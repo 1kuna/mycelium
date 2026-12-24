@@ -241,9 +241,10 @@ type worker struct {
 	ownerHere         bool          // at the last host reading
 	refreshRAM        bool          // send the first reading taken after a reservation refusal
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
+	custodyProofs     bool                                      // learned from a successful queue check-in
+	counts            map[contract.AttemptRef]map[string]uint64 // what the queue last counted attempts for, where less than their grant
+	prevSession       string                                    // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool                                      // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	fetching          *releaseFetch
 	upgraded          bool

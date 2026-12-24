@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/plan"
+	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
 
@@ -17,7 +17,7 @@ import (
 // to the machine that has most of them. A waiting job's inputs go first.
 // It returns that machine for each file.
 func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]string) {
-	var room map[string]uint64
+	var left map[string]uint64
 	var held map[string]map[string]bool
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
@@ -25,11 +25,11 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 		if j == nil || a.EndedAt != nil || a.ExpiredAt != nil || a.CanMove != contract.MoveProgram || !copied(j) || j.Checkpoint.Attempt != a.Ref.Attempt {
 			continue
 		}
-		if room == nil {
-			room, held = map[string]uint64{}, map[string]map[string]bool{}
+		if left == nil {
+			left, held = map[string]uint64{}, map[string]map[string]bool{}
 			for i := range s.Machines {
 				m := &s.Machines[i]
-				room[m.ID], held[m.ID] = plan.Room(m), map[string]bool{}
+				left[m.ID], held[m.ID] = room.RAM(m, s.Now), map[string]bool{}
 				for _, key := range m.Cached {
 					held[m.ID][key] = true
 				}
@@ -49,18 +49,18 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 			m := &s.Machines[i]
 			lane, runs := m.Inventory.Lane(a.Target)
 			if m.ID == a.Machine || !m.Fresh || m.Off != "" || !runs || lane.CantWake(j.Checkpoint.Needs) != "" || !m.Inventory.RetainsData(0) ||
-				!q.policyAllows(j.Spec, m.ID) || room[m.ID] < a.Expected["ram"] ||
+				!q.policyAllows(j.Spec, m.ID) || left[m.ID] < a.Expected["ram"] ||
 				slices.ContainsFunc(s.Jobs, func(v contract.JobView) bool { return v.ID == j.ID && v.PinnedOff(m.ID, "") }) {
 				continue
 			}
-			if best == "" || cmp.Or(cmp.Compare(missing(m.ID), missing(best)), cmp.Compare(room[best], room[m.ID])) < 0 {
+			if best == "" || cmp.Or(cmp.Compare(missing(m.ID), missing(best)), cmp.Compare(left[best], left[m.ID])) < 0 {
 				best = m.ID
 			}
 		}
 		if best == "" {
 			continue
 		}
-		room[best] -= a.Expected["ram"]
+		left[best] -= a.Expected["ram"]
 		for _, f := range j.Checkpoint.Files {
 			if at == nil {
 				at = map[string]string{}
