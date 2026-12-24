@@ -1017,10 +1017,13 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	}
 	var near *contract.Reason
 	var there *route
-	var never []string
+	var never, short []string
 	for _, r := range routes {
+		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
+			short = append(short, r.block.Detail)
+		}
 		if best != nil {
-			break
+			continue
 		}
 		if r.never == "" && r.trial {
 			if r = p.price(j, r.vi, r.m); worse(r) {
@@ -1042,6 +1045,11 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	if best == nil {
 		if near != nil {
 			there.m.wanted[there.width > 0], j.aim = true, aim{r: there}
+			if len(short) > 0 && near.Code == contract.ReasonMemoryHeadroom {
+				near.Detail = "no machine can start it now: " + strings.Join(short, "; ")
+			} else if len(short) > 0 {
+				near.Detail += "; " + strings.Join(short, "; ")
+			}
 			return *near, nil
 		}
 		slices.Sort(never)
@@ -1051,7 +1059,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
 		at := later(best.at, p.soon(m).Add(best.r.ready))
-		return p.reason(contract.ReasonPreparing, m.v.ID, &at, p.preparing(j, best.r)), best
+		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
 	if len(m.claims) > 0 {

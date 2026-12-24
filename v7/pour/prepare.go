@@ -161,8 +161,6 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 		return ""
 	case yields || v.BuildRAM > 0:
 		return "another build has yet to give way"
-	case short && p.buildRoom(m, clamp(state.ShortRAM)) == 0:
-		return fmt.Sprintf("it ran short with %s of RAM, and this machine can't give it more beside the work that stays", gib(clamp(state.ShortRAM)))
 	case !short && (m.unclaimed() <= 0 || state.WaitingForBuildRAM(v.Sample, uint64(m.free("ram", nil)))):
 		return "waiting for RAM"
 	case !m.buildsBeside(r.missing.Key) && p.replaces(j, r) == "":
@@ -171,20 +169,43 @@ func (p *pass) keepsFromBuilding(j *job, r *route) string {
 	return ""
 }
 
-// buildRoom is how much RAM to try a build with next that ran short with short:
-// twice that, or what m can give it. It is zero if m can't give it more, so the
-// tries come to an end.
-func (p *pass) buildRoom(m *machine, short int64) int64 {
+// buildRoom is how much RAM to try a build with next that ran short of it: twice
+// what it had, or what m can give it. It is zero if m can't give it more than it
+// is known to need, so the tries come to an end.
+func (p *pass) buildRoom(m *machine, state contract.EnvironmentPreparation) int64 {
 	held := int64(0) // by builds, which end too
 	for _, e := range m.v.Environments {
 		held += clamp(e.HeldRAM)
 	}
-	for _, g := range []gone{by(p.now.Add(p.typical.run)), ending} {
-		if room := m.free("ram", g) + held; room > short {
-			return min(2*short, room)
+	short := clamp(state.ShortRAM)
+	had := short
+	if state.RetryRAM != nil {
+		had = max(short, clamp(state.RetryRAM.Once))
+	} else {
+		short = 0 // it is under way, and keeps whatever it can get
+	}
+	for _, more := range []int64{had, short} {
+		for _, g := range []gone{by(p.now.Add(p.typical.run)), ending} {
+			if room := m.free("ram", g) + held; room > more {
+				return min(2*had, room)
+			}
 		}
 	}
 	return 0
+}
+
+// givenUp blocks r where the build of its environment ran short of RAM and m
+// can't give it more, so its job goes elsewhere and keeps nothing here.
+func (p *pass) givenUp(r *route) *contract.Reason {
+	state := r.m.v.Environments[r.missing.Key]
+	short := clamp(state.ShortRAM)
+	if short == 0 || state.RetryRAM == nil || p.buildRoom(r.m, state) > 0 {
+		return nil
+	}
+	x := p.reason(contract.ReasonMemoryHeadroom, r.m.v.ID, nil, fmt.Sprintf("%s can't build its environment: the build ran short with %s of RAM, and there is no more for it", r.m.v.ID, gib(short)))
+	x.Clears = fmt.Sprintf("%s has more than %s of RAM for it", r.m.v.ID, gib(short))
+	x.Next = "to have it tried again, end services or other programs on " + r.m.v.ID + ", or attach a machine with more RAM"
+	return &x
 }
 
 func ending(h *hold) bool { return !h.end.IsZero() }
@@ -195,12 +216,12 @@ func (p *pass) claimForBuild(j *job, r *route) bool {
 	m, key := r.m, r.missing.Key
 	state := m.v.Environments[key]
 	building := state.State == contract.EnvironmentBuilding
-	need := p.buildRoom(m, clamp(state.ShortRAM)) - clamp(state.HeldRAM)
-	if state.ShortRAM == 0 || need <= 0 {
+	need := p.buildRoom(m, state) - clamp(state.HeldRAM)
+	if state.ShortRAM == 0 {
 		return true
 	}
-	if slices.ContainsFunc(m.claims, func(c *claim) bool { return c.r.build && c.r.missing.Key == key }) {
-		return building // for a more urgent job
+	if need <= 0 || slices.ContainsFunc(m.claims, func(c *claim) bool { return c.r.build && c.r.missing.Key == key }) {
+		return building // it has its RAM, or that is kept for a more urgent job
 	}
 	free := m.unclaimed()
 	for other, e := range m.v.Environments {

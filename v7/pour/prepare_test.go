@@ -3,6 +3,7 @@ package pour
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -167,6 +168,45 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 		}
 		if says := p.Reasons["build"].Detail; says != tc.says {
 			t.Errorf("%s: the status of a build behind it says %q, want %q", tc.name, says, tc.says)
+		}
+	}
+}
+
+// A machine that can't give a build more RAM than it ran short with is out of
+// its job's way, and the status says so.
+func TestGivenUpBuildGoesElsewhere(t *testing.T) {
+	const onA = "a can't build its environment: the build ran short with 8.0 GiB of RAM, and there is no more for it"
+	for _, tc := range []struct {
+		b      uint64 // GiB
+		short  uint64 // on b
+		builds bool
+		code   string
+		says   string
+	}{
+		{16, 0, true, contract.ReasonPreparing, "its environment is next to be built; " + onA},
+		{4, 4, false, contract.ReasonMemoryHeadroom, "no machine can start it now: " + onA + "; b can't build its environment: the build ran short with 4.0 GiB of RAM, and there is no more for it"},
+	} {
+		a, b := box("a", 16, 8, "linux", gpu("cuda:0", "cuda", 24)), box("b", 16, tc.b, "linux", gpu("cuda:0", "cuda", 24))
+		for _, m := range []*struct {
+			v     *contract.MachineView
+			short uint64
+		}{{&a, 8}, {&b, tc.short}} {
+			m.v.Prewarm = true
+			if m.short > 0 {
+				m.v.Environments = map[string]contract.EnvironmentPreparation{"large": {State: contract.EnvironmentFailed, ShortRAM: m.short * gb, RetryRAM: &contract.BuildRAMWait{Room: m.short * gb}}}
+			}
+		}
+		w := newWorld(a, b)
+		j := onGPU(work("large", time.Minute, 1, 1, "linux"), "cuda", 1)
+		j.v.Variants[0].FirstRunHost, j.v.Variants[0].Environment = gb, &contract.EnvironmentRecipe{Key: "large", StagingEstimate: gb}
+		w.submit(j)
+		p := New().Plan(w.snapshot())
+		why := p.Reasons["large"]
+		if why.Code != tc.code || why.Detail != tc.says || p.Build("a", "large") != nil || (p.Build("b", "large") != nil) != tc.builds {
+			t.Errorf("b with %d GiB: %+v, builds %v", tc.b, why, p.Builds)
+		}
+		if !tc.builds && (len(p.Openings) > 0 || !strings.Contains(why.Next, "end services or other programs on a") || !strings.Contains(why.Clears, "more than 8.0 GiB")) {
+			t.Errorf("given up everywhere: it keeps %v and says %+v", p.Openings, why)
 		}
 	}
 }

@@ -38,7 +38,8 @@ type preparation struct {
 	sharing      sync.Mutex       // held while it is given another
 	usedRAM      uint64           // the most its steps were seen to hold
 	shortRAM     uint64           // the ShortRAM its last try ended with
-	stoppedAt    uint64           // the probeGeneration then
+	shortOnce    uint64           // and the BuildRAMWait.Once
+	stoppedAt    uint64           // the probeGeneration when it was stopped
 	cpuTree      contract.Process // the step cpuSeconds was read from
 	cpuAt        time.Time
 	cpuSeconds   float64
@@ -212,6 +213,9 @@ func (w *worker) applyPreparation(reply contract.CheckinReply) {
 	}
 	if w.preparations == nil {
 		w.preparations = map[string]*preparation{}
+	}
+	if report.RetryRAM != nil {
+		p.shortOnce = report.RetryRAM.Once
 	}
 	w.preparations[p.key] = p
 	go w.buildEnvironment(ctx, p, *r, ram)
@@ -481,7 +485,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 
 // shortOfRAM has p's build wait for more room than it ran short with.
 func shortOfRAM(report *contract.EnvironmentPreparation, p *preparation, room uint64) {
-	report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &contract.BuildRAMWait{At: p.ramAt, Room: room}, room
+	report.RetryAt, report.RetryRAM, report.ShortRAM = nil, &contract.BuildRAMWait{At: p.ramAt, Room: room, Once: p.shortOnce}, room
 }
 
 // shareBuild gives the step under way its build's present share where the
@@ -547,7 +551,11 @@ func (w *worker) checkPreparations(s contract.Sample) {
 		// has gone: then something else took the rest. So may a job have that
 		// ended meanwhile.
 		if report := w.prepReports[p.key]; report.RetryRAM != nil && p.stoppedAt == w.probeGeneration {
-			shortOfRAM(&report, p, max(report.ShortRAM, min(p.admittedRAM, w.preparationRAM(s))))
+			// Another program can let go just then, so it takes two tries to tell.
+			had := min(p.admittedRAM, w.preparationRAM(s))
+			proven := min(had, p.shortOnce)
+			p.shortOnce = max(had, p.shortOnce)
+			shortOfRAM(&report, p, max(report.ShortRAM, proven))
 			w.prepReports[p.key] = report
 		}
 		w.buildLeft = nil

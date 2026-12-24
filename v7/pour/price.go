@@ -143,6 +143,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
 			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
 			r.block = &x
+		} else if r.block == nil {
+			r.block = p.givenUp(r)
 		}
 	}
 	if r.block == nil && p.now.Before(est.TryAfter) {

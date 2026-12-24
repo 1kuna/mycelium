@@ -18,9 +18,9 @@ import (
 // only take time and RAM.
 type ramSim struct {
 	fakeEnvs
-	ram, reserve uint64  // MiB: for work, and kept back
-	reads        float64 // how much of a build's RAM its reading shows
-	taken        [2]time.Duration
+	ram, reserve uint64   // MiB: for work, and kept back
+	reads        float64  // how much of a build's RAM its reading shows
+	others       []simUse // RAM that other programs take
 	items        []*simItem
 
 	mu    sync.Mutex
@@ -28,6 +28,11 @@ type ramSim struct {
 	stops int
 	now   time.Time
 	open  time.Time
+}
+
+type simUse struct {
+	from, to time.Duration
+	ram      uint64 // MiB
 }
 
 type simItem struct {
@@ -150,8 +155,10 @@ func (s *ramSim) run(t *testing.T, h *harness, limit time.Duration, these []*sim
 			t.Fatalf("the builds took %d of %d MiB", builds, free)
 		}
 		free -= min(free, used+builds)
-		if age := s.now.Sub(s.open); age >= s.taken[0] && age < s.taken[1] {
-			free = 0
+		for _, o := range s.others {
+			if age := s.now.Sub(s.open); age >= o.from && age < o.to {
+				free -= min(free, o.ram)
+			}
 		}
 		h.prober.set(func(c *contract.Sample) {
 			c.FreeCPUs = 10
@@ -254,19 +261,20 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 	for i := range 40 {
 		served = append(served, &simItem{id: fmt.Sprint("job-", i), class: "experiment", priority: "low", at: time.Duration(i) * 90 * s, takes: 9 * time.Minute, ram: 700})
 	}
-	none, taken := [2]time.Duration{}, [2]time.Duration{38 * s, 48 * s}
+	var none []simUse
+	taken := []simUse{{38 * s, 48 * s, 1 << 20}}
 	for _, tc := range []struct {
 		name  string
 		items []*simItem
-		wait  int              // for the first of them
-		taken [2]time.Duration // jobs have all the RAM from the first to the second
+		wait  int // for the first of them
+		taken []simUse
 		reads float64
 		stops int // at most
 	}{
 		{"eight of 1 GiB", same(8), 8, none, 1, 20},
 		{"two large, small ones keep coming", append(large(2), small(40, 1024, 35*s)...), 2, none, 1, 10},
-		{"jobs took the RAM, small ones keep coming", append(large(1), small(40, 1024, 0)...), 1, taken, 1, 10},
-		{"jobs took the RAM, tiny ones keep coming", append(large(1), small(40, 300, 0)...), 1, taken, 1, 10},
+		{"others took the RAM, small ones keep coming", append(large(1), small(40, 1024, 0)...), 1, taken, 1, 10},
+		{"others took the RAM, tiny ones keep coming", append(large(1), small(40, 300, 0)...), 1, taken, 1, 10},
 		{"beside one too large", tooLarge(same(6)), 6, none, 1, 30},
 		{"beside one too large that reads 99%", tooLarge(same(6)), 6, none, 0.99, 30},
 		{"beside one too large that reads 97%", tooLarge(same(6)), 6, none, 0.97, 30},
@@ -276,7 +284,7 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			m, h := &ramSim{ram: 4096, reserve: 512, reads: tc.reads, taken: tc.taken, items: tc.items}, newHarness(t)
+			m, h := &ramSim{ram: 4096, reserve: 512, reads: tc.reads, others: tc.taken, items: tc.items}, newHarness(t)
 			done := m.run(t, h, 25*time.Minute, tc.items[:tc.wait])
 			t.Logf("all built: %t, after %s and %d stops", done, h.clock.Now().Sub(m.open), m.stops)
 			if !done || m.stops > tc.stops {
@@ -286,8 +294,8 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 	}
 }
 
-// Whatever comes to a machine, a build that fits there gets done. One that
-// doesn't is given up after a few tries, and no RAM stays kept for either.
+// Whatever comes to a machine, and whenever other programs there take RAM and let
+// it go, a build that fits gets done. One that doesn't is given up after a few tries, and no RAM stays kept for either.
 func TestAnyBuildsShortOfRAM(t *testing.T) {
 	for seed := range uint64(12) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
@@ -315,6 +323,9 @@ func TestAnyBuildsShortOfRAM(t *testing.T) {
 				}
 				m.items = append(m.items, it)
 			}
+			for at := time.Duration(0); at < 6*time.Hour; at += time.Duration(r.Int64N(int64(4 * time.Minute))) {
+				m.others = append(m.others, simUse{at, at + time.Duration(r.Int64N(int64(time.Minute))), r.Uint64N(m.ram + m.reserve)})
+			}
 			h := newHarness(t)
 			if !m.run(t, h, 6*time.Hour, ends) {
 				for _, it := range ends {
@@ -324,6 +335,7 @@ func TestAnyBuildsShortOfRAM(t *testing.T) {
 				}
 				return
 			}
+			m.others = nil
 			m.run(t, h, 10*time.Minute, append(never, &simItem{})) // their last tries
 			before := m.stops
 			all := &simItem{id: "all", class: "experiment", priority: "low", at: h.clock.Now().Sub(m.open), takes: time.Minute, ram: room - 64}

@@ -597,7 +597,7 @@ type EnvironmentPreparation struct {
 	PrepareID      string         `json:"prepare_id,omitempty"` // request that produced the reported build
 	Cause          *Cause         `json:"cause,omitempty"`      // absent for resource waits
 	RetryRAM       *BuildRAMWait  `json:"retry_ram,omitempty"`
-	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build ran short with: it needs more
+	ShortRAM       uint64         `json:"short_ram,omitempty"` // room this build needs more than. Of one under way, the most it ran short with
 	HeldRAM        uint64         `json:"held_ram,omitempty"`  // by a build under way
 	Share          int            `json:"share,omitempty"`     // of a build under way
 }
@@ -682,6 +682,7 @@ func ActiveBuilds(reports map[string]EnvironmentPreparation) []string {
 type BuildRAMWait struct {
 	At   time.Time `json:"at"`
 	Room uint64    `json:"room"`
+	Once uint64    `json:"once,omitempty"` // the most it ran short with alone, not yet confirmed by another try
 }
 
 func (p EnvironmentPreparation) WaitingForBuildRAM(sample Sample, room uint64) bool {
