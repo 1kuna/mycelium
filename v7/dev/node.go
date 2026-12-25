@@ -181,7 +181,7 @@ func (n *QueueNode) open() error {
 				}
 			}
 			if len(findings) == missing {
-				if err := blobs.ProtectProjectWheels(ctx, s.Project, slices.Collect(maps.Keys(checked))); err != nil {
+				if err := blobs.ProtectProjectWheels(ctx, s.Project, s.FileOwners(), slices.Collect(maps.Keys(checked))); err != nil {
 					findings = append(findings, err)
 				}
 			}
@@ -203,7 +203,13 @@ func (n *QueueNode) open() error {
 	if n.standby != nil {
 		blobs.RequireSecondCopies()
 		if !n.standing.home {
-			blobs.Visits(func(owners map[string]int) bool { return q.MayStore(owners, cfg.Standby.Machine) })
+			blobs.Visits(func(owners map[string]int) bool { return q.MayStore(owners, cfg.Standby.Machine) },
+				func(sha, scope string) (map[string]int, error) {
+					if scope != "" {
+						return q.ProjectOwners(func(project string) bool { return files.WheelScope(project) == scope }), nil
+					}
+					return q.FileOwners(sha)
+				})
 		}
 	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)

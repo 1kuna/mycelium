@@ -616,11 +616,9 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 func (m *member) handBack(ctx context.Context, reach http.RoundTripper) {
 	dir := filepath.Dir(m.cfg.DB)
 	to := files.NewTransfer("https://"+queueSeat, m.c.Package.Token, &http.Client{Transport: reach})
+	last := ""
 	for {
-		err := files.HandBack(ctx, dir, to)
-		if err == nil {
-			err = m.handBackReports(ctx, reach, state.InboxDir(m.cfg.DB))
-		}
+		err := errors.Join(files.HandBack(ctx, dir, to), m.handBackReports(ctx, reach, state.InboxDir(m.cfg.DB)))
 		if err == nil {
 			return
 		}
@@ -628,7 +626,10 @@ func (m *member) handBack(ctx context.Context, reach http.RoundTripper) {
 		case <-ctx.Done():
 			return
 		case <-time.After(time.Minute):
-			log.Printf("queue: what this computer took in while it ran the queue is still here: %v", err)
+			if now := err.Error(); now != last {
+				log.Printf("queue: some of what this computer took in while it ran the queue is still here: %v", err)
+				last = now
+			}
 		}
 	}
 }

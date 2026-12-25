@@ -147,6 +147,29 @@ func TestPrivateFilesWaitForTheirPlace(t *testing.T) {
 	}
 }
 
+// What another machine hands back is judged by whose it is.
+func TestOwnersOfWhatIsHandedBack(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.blobs.add(ref(1), ref(2))
+	must(t, e.q.FileStored(e.ctx, ref(2)))
+	open, private := spec("true"), spec("true")
+	open.Files = contract.FileManifest{"in": ref(1)}
+	private.Name, private.Project, private.WorkerData = "private", "elsewhere", contract.WorkerDataEphemeral
+	e.submit(open)
+	e.submit(private)
+	for sha, want := range map[string]map[string]int{ref(1).SHA256: open.FileOwners(), ref(2).SHA256: nil, ref(3).SHA256: nil} {
+		if got, err := e.q.FileOwners(sha); err != nil || !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v: %v", sha[:4], got, want, err)
+		}
+	}
+	for project, want := range map[string]map[string]int{open.Project: open.FileOwners(), "elsewhere": private.FileOwners(), "unknown": nil} {
+		if got := e.q.ProjectOwners(func(p string) bool { return p == project }); !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", project, got, want)
+		}
+	}
+}
+
 // A file keeps everyone it was stored for, whichever came first.
 func TestAFileKeepsItsOwners(t *testing.T) {
 	t.Parallel()

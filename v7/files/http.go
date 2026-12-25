@@ -48,7 +48,7 @@ func (s *Store) Handler() http.Handler {
 	mux.HandleFunc(contract.RouteLeaving, s.serveLeaving)
 	mux.HandleFunc(contract.RouteHolders, s.serveHolders)
 	mux.HandleFunc(contract.RouteSuspects, s.serveSuspects)
-	return mux
+	return s.takeBack(mux)
 }
 
 func writeError(w http.ResponseWriter, status int, code, text string) {

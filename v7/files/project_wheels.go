@@ -20,10 +20,11 @@ const (
 	wheelsFolder      = "project-wheels"
 )
 
-func wheelScope(project string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(project))) }
+// WheelScope is the folder of a project's wheels.
+func WheelScope(project string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(project))) }
 
 func projectWheelURL(project, digest string) string {
-	return projectWheelsPath + wheelScope(project) + "/" + digest
+	return projectWheelsPath + WheelScope(project) + "/" + digest
 }
 
 func (s *Store) projectWheelPath(scope, digest string) string {
@@ -53,7 +54,7 @@ func (s *Store) ProjectWheelPresent(project string, ref contract.FileRef) (bool,
 	if !validRef(ref) || ref.SizeBytes == 0 {
 		return false, ErrIntegrity
 	}
-	f, err := s.openProjectWheel(wheelScope(project), ref.SHA256)
+	f, err := s.openProjectWheel(WheelScope(project), ref.SHA256)
 	if missing(err) {
 		return false, nil
 	}
@@ -168,6 +169,9 @@ func (t *transfer) putWheel(ctx context.Context, path func(sha string) string, f
 		return ref, ErrIntegrity
 	}
 	header := map[string]string{"Content-Type": "application/octet-stream"}
+	if t.handsBack { // the answer can come without a look at the bytes
+		header["Expect"] = "100-continue"
+	}
 	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path(ref.SHA256), io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)
 	if err != nil {
 		return ref, err

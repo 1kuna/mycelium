@@ -52,6 +52,7 @@ type Store struct {
 	readers    [2]sync.Mutex                    // one small and one large file at a time
 	surviving  atomic.Bool                      // RequireSecondCopies
 	mayStay    func(owners map[string]int) bool // Visits; nil at the queue's home
+	whose      func(sha, scope string) (map[string]int, error)
 	errands    *errands
 	imageMu    sync.Mutex // environment image records, never their archives
 
