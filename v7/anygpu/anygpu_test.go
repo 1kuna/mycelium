@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -211,28 +212,41 @@ func TestInstallAndReport(t *testing.T) {
 	if r, err := ReadReport(dir); err != nil || r.Loaded {
 		t.Errorf("a program that never loaded the layer = %+v, %v", r, err)
 	}
-	for name, body := range map[string]string{
-		"1.json": `{"refused":["compiled NVIDIA kernels"],"checked":3,"random_ops":1,"check_skipped":{"aten::x":2},"kinds":{"aten::x":0,"aten::mm":3,"aten::randn":0},"blank":{"aten::eq":1},"mismatch":[{"op":"aten.x","what":"error 1"}]}`,
-		"2.json": `{"refused":["compiled NVIDIA kernels"],"checked":2,"kinds":{"aten::x":1},"blank":{"aten::eq":3},"mismatch":[]}`,
-	} {
-		if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], name), []byte(body), 0o600); err != nil {
+	write := func(name, body string) string {
+		path := filepath.Join(env["ANYGPU_LOG"], name)
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		return path
 	}
-	r, err := ReadReport(dir)
-	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"x"}) || !slices.Equal(r.Blank, []string{"eq"}) ||
-		r.Skipped != 2 || r.Kinds != 3 || !slices.Equal(r.Never, []string{"randn"}) {
-		t.Errorf("report = %+v, %v", r, err)
+	write("7-1.jsonl", `{"begun":["check"],"check_skipped":{"aten::x":2}}
+{"unjudged":{"a":"aten::soon"}}
+{"unjudged":{"b":"aten::never"}}
+{"judged":"a"}
+{"used":"aten::x"}
+{"used":"aten::y"}
+{"used":"aten::randn"}
+{"refused":"compiled NVIDIA kernels"}
+{"checked":{"aten::y":1}}
+{"mismatch":{"op":"aten.x","what":"error 1"}}
+{"checked":{"aten::y":2},"blank":{"aten::eq":1}}
+{"random":1}
+`)
+	write("7-2.jsonl", `{"begun":["check"],"refused":"compiled NVIDIA kernels"}
+{"used":"aten::y"}
+{"checked":{"aten::y":1,"aten::z":1},"blank":{"aten::eq":3}}
+`)
+	want := Report{Loaded: true, Refused: []string{"compiled NVIDIA kernels"}, Mismatch: []string{"aten.x: error 1"}, Checked: 5, Random: 1, Unchecked: []string{"never", "x"}, Blank: []string{"eq"}, Skipped: 2, Kinds: 3, Never: []string{"randn", "x"}}
+	if r, err := ReadReport(dir); err != nil || !reflect.DeepEqual(r, want) {
+		t.Errorf("report = %+v, %v; want %+v", r, err, want)
 	}
-	for _, name := range []string{"3.json", "3.json.part"} { // a full disk, or a process that was killed while it wrote
-		half := filepath.Join(env["ANYGPU_LOG"], name)
-		if err := os.WriteFile(half, []byte(`{"mismatch":[{"op":"at`), 0o600); err != nil {
-			t.Fatal(err)
+	// A disk that filled up in the middle of a line, or before the first.
+	for name, body := range map[string]string{"8-1.jsonl": "{\"checked\":{\"aten::y\":1}}\n{\"mismatch\":{\"op\":\"at", "9.cut": ""} {
+		cut := write(name, body)
+		if r, err := ReadReport(dir); !errors.Is(err, ErrCut) || len(r.Mismatch) != 1 || r.Checked < 5 {
+			t.Errorf("%s = %+v, %v; want ErrCut and all it did say", name, r, err)
 		}
-		if r, err := ReadReport(dir); err == nil || name == "3.json.part" && len(r.Mismatch) != 1 {
-			t.Errorf("half a report in %s went unnoticed, or hid what others say: %+v, %v", name, r, err)
-		}
-		if err := os.Remove(half); err != nil {
+		if err := os.Remove(cut); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -248,9 +262,10 @@ func TestOperations(t *testing.T) {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
 	type finding struct{ Op, What, Inputs any }
-	run := func(t *testing.T, mode Mode, fault string, args ...string) (checked int, found []finding) {
+	run := func(t *testing.T, mode Mode, fault string, args ...string) (Report, []finding) {
 		t.Parallel()
-		env, err := Install(t.TempDir(), "cuda", mode, "one")
+		dir := t.TempDir()
+		env, err := Install(dir, "cuda", mode, "one")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -262,29 +277,43 @@ func TestOperations(t *testing.T) {
 		if out, err := c.CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
-		names, _ := filepath.Glob(filepath.Join(env["ANYGPU_LOG"], "*.json"))
+		report, err := ReadReport(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var found []finding
+		names, _ := filepath.Glob(filepath.Join(env["ANYGPU_LOG"], "*.jsonl"))
 		for _, name := range names {
-			var report struct {
-				Checked  int
-				Mismatch []finding
-			}
 			b, err := os.ReadFile(name)
-			if err := errors.Join(err, json.Unmarshal(b, &report)); err != nil {
+			if err != nil {
 				t.Fatal(err)
 			}
-			checked, found = checked+report.Checked, append(found, report.Mismatch...)
+			for line := range bytes.Lines(b) {
+				var r struct{ Mismatch *finding }
+				if err := json.Unmarshal(line, &r); err != nil {
+					t.Fatal(err)
+				}
+				if r.Mismatch != nil {
+					found = append(found, *r.Mismatch)
+				}
+			}
 		}
-		return checked, found
+		return report, found
 	}
 	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01", "softmax=0.0001"} {
 		t.Run(fault, func(t *testing.T) {
-			checked, found := run(t, Check, fault, "testdata/operations.py")
-			if checked < 100 {
-				t.Fatalf("only %d operations were checked", checked)
+			report, found := run(t, Check, fault, "testdata/operations.py")
+			if report.Checked < 100 {
+				t.Fatalf("only %d operations were checked", report.Checked)
 			}
 			if fault == "" {
 				if len(found) != 0 {
 					t.Errorf("right operations were called wrong: %v", found)
+				}
+				for _, op := range report.Unchecked { // sparse tables, and gradients of 1e-37
+					if op != "_to_copy" && !strings.Contains(op, "attention") {
+						t.Errorf("nothing could judge %s", op)
+					}
 				}
 				return
 			}
@@ -304,17 +333,28 @@ func TestOperations(t *testing.T) {
 	}
 	for _, form := range []string{"float32", "bfloat16"} {
 		t.Run("training "+form, func(t *testing.T) {
-			if checked, found := run(t, Check, "", "testdata/training.py", form); checked < 500 || len(found) != 0 {
-				t.Errorf("checked %d; right operations were called wrong: %v", checked, found)
+			if report, found := run(t, Check, "", "testdata/training.py", form); report.Checked < 500 || len(found)+len(report.Unchecked) != 0 {
+				t.Errorf("checked %d, not %v; right operations were called wrong: %v", report.Checked, report.Unchecked, found)
 			}
 		})
 	}
-	t.Run("a child that ends at once", func(t *testing.T) {
-		if _, found := run(t, Check, "", "testdata/child.py"); len(found) != 1 {
-			t.Errorf("found %v, want the child's wrong answer once", found)
+	t.Run("whatever ends a process", func(t *testing.T) {
+		report, found := run(t, Check, "", "testdata/child.py")
+		slices.SortFunc(found, func(a, b finding) int { return strings.Compare(fmt.Sprint(a.Op), fmt.Sprint(b.Op)) })
+		if len(found) != 2 || !strings.Contains(fmt.Sprint(found[0].Op), "mul") || !strings.Contains(fmt.Sprint(found[1].Op), "tanh") {
+			t.Errorf("found %v, want the wrong answer of the child that was killed and of the program that started itself again", found)
+		}
+		if !slices.ContainsFunc(report.Unchecked, func(op string) bool { return strings.Contains(op, "lstsq") }) {
+			t.Errorf("unjudged = %v, want the pool's lstsq", report.Unchecked)
 		}
 	})
-	t.Run("noise", func(t *testing.T) { run(t, Noise, "", "testdata/noise.py") })
+	// The number format lost most of these, so a wrong one looks no different.
+	t.Run("a gradient too small to judge", func(t *testing.T) { run(t, Check, "", "testdata/lost.py") })
+	t.Run("noise", func(t *testing.T) {
+		if _, found := run(t, Noise, "", "testdata/noise.py"); len(found) != 0 {
+			t.Errorf("right operations were called wrong: %v", found)
+		}
+	})
 	names, err := exec.Command(python, "testdata/wrong.py").Output()
 	if err != nil {
 		t.Fatal(err)

@@ -5,6 +5,7 @@ import anygpu_torch as shim
 how, began = sys.argv[1], time.time()
 def on(*shape): return torch.randn(*shape).cuda()
 def until(seconds): return time.time() - began < seconds
+def checked(): return sum(shim.R["checked"].values())
 def wrong(): shim.WRONG = "tanh", lambda y, *_: y * 1.5
 if how == "spread":                                                # tables of different sizes, spread over each other
     batch, one = on(4, 3, 512, 512), on(3, 512, 512)
@@ -12,7 +13,7 @@ if how == "spread":                                                # tables of d
         one + batch, batch - one, torch.where(one > 0, batch, one), torch.lerp(one, batch, .3), one.maximum(batch), on(700, 1) * on(1, 700), batch.clone().copy_(one), on(3, 512, 512) + on(3, 3, 512, 512)
         torch.baddbmm(on(1, 200, 200), on(20, 200, 200), on(20, 200, 200)), torch.addmm(on(1, 600), on(600, 600), on(600, 600)), torch.nn.functional.linear(on(400, 400), on(400, 400), on(400))
         batch.softmax(0), torch.nn.functional.layer_norm(on(600, 600), (600, 600)), torch.addcdiv(on(512, 1), batch, batch.abs() + 1)
-    assert shim.R["checked"] >= 20, shim.R
+    assert checked() >= 20, shim.R
 elif how == "threads":                                             # one for every request, as a server has, and some that work all the time
     batch, one = on(4, 3, 256, 256), on(3, 256, 256)
     def request(): return (one + batch).tanh().sum(0).softmax(-1).mean().item()
@@ -29,7 +30,7 @@ elif how == "views":                                               # nothing her
     x = torch.empty(100, 100, device="cuda")
     while until(4): x.view(-1).reshape(100, 100).t()[3:]; x.normal_()
 elif how == "room":                                                # what a check of these would take is not there
-    small = shim.R["checked"]; torch.ones(100, 100, device="cuda").cumsum(0); assert shim.R["checked"] > small
+    small = checked(); torch.ones(100, 100, device="cuda").cumsum(0); assert checked() > small
     x = torch.ones(8192, 8192, device="cuda"); q = on(1, 8, 3000, 64)
     torch.nn.functional.scaled_dot_product_attention(q, q, q); x.cumsum(0).sum().item()
     print(shim.R["check_skipped"]); assert len(shim.R["check_skipped"]) >= 3 and sum(shim.R["check_skipped"].values()) >= 3, shim.R
@@ -38,7 +39,7 @@ elif how == "cpu":                                                 # work on the
     on(3) + 1; x = torch.ones(3)
     for _ in range(3000): x = x * 1
     assert not _len_torch_dispatch_stack()
-    x = torch.randn(100); x * 1; x.cuda() * 1, on(100).tanh(); assert shim.R["kinds"].get("aten::mul") and shim.R["kinds"].get("aten::tanh"), shim.R["kinds"]       # but the GPU's first calls still are
+    x = torch.randn(100); x * 1; x.cuda() * 1, on(100).tanh(); assert shim.R["checked"].get("aten::mul") and shim.R["checked"].get("aten::tanh"), shim.R["checked"]       # but the GPU's first calls still are
 elif how == "rare":                                                # a few numbers of many lose what right rounding rarely does, but may
     on(100).tanh(); worst = shim.R["rounding"]["float32"][1]; gen = torch.Generator().manual_seed(0)
     def lose(y, args, *_):
@@ -48,7 +49,7 @@ elif how == "rare":                                                # a few numbe
         y = y.cpu().double(); y.view(-1)[at] = ((a @ b) + .6 * most).view(-1)[at]
         return y.float().to(args[0].device)
     shim.WRONG = "mm", lose
-    checked = shim.R["checked"]; on(512, 64) @ on(64, 512); assert shim.R["checked"] > checked
+    before = checked(); on(512, 64) @ on(64, 512); assert checked() > before
 elif how == "caught":                                              # as handling of too little memory often does
     wrong()
     while until(40):

@@ -20,12 +20,15 @@ func TestFormReportDecides(t *testing.T) {
 		plain   bool
 		mode    contract.FormMode
 		refused string
+		again   bool // it shows nothing, and the job runs again
 	}{
-		"translated":               {report: `{"checked":3,"random_ops":2}`, mode: contract.FormChecked},
-		"refused but exited 0":     {report: `{"refused":["compiled NVIDIA kernels"]}`, mode: contract.FormChecked, refused: "compiled NVIDIA kernels"},
+		"translated":               {report: `{"checked":{"add":3},"random":1}` + "\n", mode: contract.FormChecked},
+		"refused but exited 0":     {report: `{"refused":"compiled NVIDIA kernels"}` + "\n", mode: contract.FormChecked, refused: "compiled NVIDIA kernels"},
 		"never reached PyTorch":    {mode: contract.FormChecked, refused: "does not go through PyTorch"},
-		"wrong, and killed":        {report: `{"checked":3,"random_ops":2,"mismatch":[{"op":"aten.tanh","what":"off by 2%"}]}`, refused: "aten.tanh: off by 2%"},
-		"half a report":            {report: `{"mismatch":[{"op":"at`, mode: contract.FormChecked, refused: "can't be read"},
+		"wrong, and killed":        {report: `{"mismatch":{"op":"aten.tanh","what":"off by 2%"}}` + "\n", refused: "aten.tanh: off by 2%"},
+		"cut off after an error":   {report: `{"mismatch":{"op":"aten.x","what":"error 1"}}` + "\n" + `{"checked":{"at`, mode: contract.FormChecked},
+		"half a report":            {report: `{"checked":{"add":3}}` + "\n" + `{"mismatch":{"op":"at`, again: true},
+		"half a check's report":    {report: `{"checked":{"add":3}}` + "\n" + `{"mismatch":{"op":"at`, mode: contract.FormChecked, again: true},
 		"a job without a new form": {plain: true},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -47,7 +50,7 @@ func TestFormReportDecides(t *testing.T) {
 				t.Errorf("env = %v", env)
 			}
 			if tc.report != "" {
-				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.json"), []byte(tc.report), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.jsonl"), []byte(tc.report), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -57,8 +60,14 @@ func TestFormReportDecides(t *testing.T) {
 			}
 			res := contract.AttemptResult{Success: true, Outcome: contract.OutcomeAccepted, Outputs: map[string]contract.FileRef{"r.json": {}}}
 			(&worker{}).formResult(a, &res)
+			if tc.again {
+				if res.Success || res.Outputs != nil || res.Outcome != contract.OutcomeHostFault || res.Cause == nil || res.Cause.Code != contract.CauseFormReportCut || res.Form.Refused != "" {
+					t.Errorf("result = %+v, %+v", res, res.Form)
+				}
+				return
+			}
 			if tc.refused == "" {
-				if !res.Success || len(res.Outputs) != 1 || (res.Form == nil) != tc.plain || !tc.plain && !res.Form.Random {
+				if !res.Success || len(res.Outputs) != 1 || (res.Form == nil) != tc.plain || !tc.plain && !res.Form.Random && res.Form.Mismatch == "" {
 					t.Errorf("result = %+v", res)
 				}
 				return
@@ -75,7 +84,7 @@ func rebuilt(l *contract.Launch) {
 	l.Expected = map[string]uint64{"ram": 8 << 30}
 }
 
-const tanhWrong = `{"checked":3,"mismatch":[{"op":"aten.tanh","what":"off by 2%"}]}`
+const tanhWrong = `{"checked":{"aten::mm":3}}` + "\n" + `{"mismatch":{"op":"aten.tanh","what":"off by 2%"}}` + "\n"
 
 // A step found wrong counts however the run ends: the program may go on
 // without the process that found it, be stopped for something else, be
@@ -103,7 +112,7 @@ func TestAWrongStepCountsHoweverTheRunEnds(t *testing.T) {
 				h.cycle()
 			}
 			reports := anygpu.Reports(formDir(h.runner.spec(0).Dirs))
-			if err := os.WriteFile(filepath.Join(reports, "7.json"), []byte(tanhWrong), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(reports, "7-1.jsonl"), []byte(tanhWrong), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			p := h.runner.proc(0)

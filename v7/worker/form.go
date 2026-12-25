@@ -68,7 +68,7 @@ func foundWrong(a *attempt) bool {
 	if !checksItself(a) {
 		return false
 	}
-	r, _ := anygpu.ReadReport(formDir(a.dirs)) // one half written is read again a moment later, and once more when it has ended
+	r, _ := anygpu.ReadReport(formDir(a.dirs)) // what is missing now may come, and it is read once more when the run has ended
 	return len(r.Mismatch)+len(r.Refused) > 0
 }
 
@@ -136,7 +136,6 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	r, err := anygpu.ReadReport(formDir(a.dirs))
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
-		r.Refused = append(r.Refused, "what it saw there can't be read: "+err.Error())
 	}
 	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Skipped: r.Skipped, Kinds: r.Kinds, NeverJudged: len(r.Never),
 		Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)], Blank: r.Blank[:min(len(r.Blank), 20)], Never: r.Never[:min(len(r.Never), 20)]}
@@ -149,6 +148,14 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 		res.Form.Refused = "a step gave a wrong answer: " + r.Mismatch[0]
 	case len(r.Refused) > 0:
 		res.Form.Refused = r.Refused[0]
+	case err != nil && len(r.Mismatch) == 0:
+		// Something may be missing, and what it left behind can be the reason it
+		// failed. Neither says that the form is wrong, or right.
+		if res.Outcome == contract.OutcomeAccepted || res.Outcome == contract.OutcomeJobFault {
+			res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
+			res.Cause = &contract.Cause{Operation: "form", Class: "host", Code: contract.CauseFormReportCut, Reason: err.Error()}
+		}
+		return
 	case res.Success && !r.Loaded:
 		res.Form.Refused = "its GPU work does not go through PyTorch"
 	default:
