@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -39,6 +40,10 @@ func init() {
 	}
 	began := time.Now()
 	switch os.Args[2] {
+	case "deaf": // MiB: ignores being asked to stop
+		signal.Ignore(unix.SIGTERM)
+		take(n[0])
+		time.Sleep(boxTime)
 	case "hold": // MiB from the start, MiB more after some seconds: prints its longest pause
 		more := n[1]
 		held, last, pause := [][]byte{take(n[0])}, time.Now(), time.Duration(0)
@@ -100,7 +105,7 @@ const boxTime, boxLead = 16 * time.Second, 4 * time.Second
 // boxProber reads the container as the machine: its limit is the RAM there is.
 type boxProber struct {
 	fakeProber
-	slice string
+	warns bool // the OS reports trouble at the reserve
 }
 
 func (p *boxProber) Inventory(context.Context) (contract.Inventory, error) {
@@ -127,6 +132,7 @@ func (p *boxProber) Memory(_ context.Context, procs []contract.Process) (contrac
 	used := boxRead("memory.current", "") // memory.stat may be two seconds old
 	used -= min(used, boxRead("memory.stat", "file")-boxRead("memory.stat", "shmem"))
 	s := contract.Sample{At: time.Now(), FreeCPUs: 4, Pools: []contract.Pool{{Name: "ram", CapacityBytes: most, FreeBytes: most - min(most, used), ReserveBytes: 256 << 20}}}
+	s.Pools[0].OSWarning = p.warns && s.Pools[0].AtReserve()
 	for _, proc := range procs {
 		r, err := proc.Reading()
 		if err != nil {
@@ -143,6 +149,86 @@ func (p *boxProber) Sample(ctx context.Context, procs []contract.Process, memory
 	return s, err
 }
 
+// box is a worker whose machine is the container.
+type box struct {
+	*harness
+	t     *testing.T
+	w     *worker
+	exe   string
+	names []string
+	kills uint64
+	stop  func()
+}
+
+func newBox(t *testing.T, p *boxProber) *box {
+	if os.Getenv("MYCE_TEST_MEMORY_BOX") != "1" {
+		t.Skip("set MYCE_TEST_MEMORY_BOX=1 in a container with 3.5 GiB")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &box{harness: makeHarness(t), t: t, exe: exe, kills: boxRead("memory.events", "oom_kill")}
+	cfg := b.config()
+	cfg.Runner, cfg.Prober, cfg.Clock = run.New(run.Config{Slice: "/sys/fs/cgroup/worker"}), p, contract.SystemClock{}
+	if b.w, err = newWorker(cfg); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(t.Context())
+	ended := make(chan error, 1)
+	go func() { ended <- b.w.run(ctx) }()
+	b.stop = func() { stop(); <-ended }
+	return b
+}
+
+func (b *box) add(name, class string, mib uint64, args ...any) *attempt {
+	ref := contract.AttemptRef{Job: name, Attempt: 1}
+	d := start(ref, func(l *contract.Launch) {
+		l.Class, l.Cores, l.Expected["ram"] = class, 1, mib<<20
+		l.Command = []string{b.exe, "memory-box-job"}
+		for _, a := range args {
+			l.Command = append(l.Command, fmt.Sprint(a))
+		}
+		if l.OOMScoreAdj = 1000; class == "production" { // as the queue sends them
+			l.OOMScoreAdj = 500
+		}
+	})
+	for b.names = append(b.names, name); ; time.Sleep(50 * time.Millisecond) {
+		b.w.mu.Lock()
+		a := b.w.attempts[ref]
+		on := a != nil && a.phase == contract.PhaseRunning
+		refused := a != nil && (a.phase == contract.PhaseRefused || a.phase == contract.PhaseReleased)
+		b.w.mu.Unlock()
+		if on {
+			return a
+		}
+		if refused { // the queue grants it again as a new attempt
+			ref.Attempt++
+			d.Ref, d.Launch.Ref = ref, ref
+		}
+		if a == nil || refused {
+			b.api.push(contract.CheckinReply{Period: time.Second, Directives: []contract.Directive{d}})
+			b.w.poke()
+		}
+	}
+}
+
+// lost waits until every job ended or the time is up, and says who failed.
+func (b *box) lost(most time.Duration) map[string]string {
+	lost := map[string]string{}
+	for done, late := 0, time.Now().Add(most); done < len(b.names) && time.Now().Before(late); time.Sleep(50 * time.Millisecond) {
+		b.api.mu.Lock()
+		done = len(b.api.results)
+		for _, r := range b.api.results {
+			if r.Outcome != contract.OutcomeAccepted {
+				lost[r.Ref.Job] = fmt.Sprintf("%s at %d MiB", r.Outcome, r.Peaks["ram"].Bytes>>20)
+			}
+		}
+		b.api.mu.Unlock()
+	}
+	return lost
+}
+
 // Real jobs fill a machine that is a container, under the worker's rule and
 // the kernel's. Production and the live model must outlast the ones that grow.
 // The known job ends a little over its size, so the worker may stop it with
@@ -154,16 +240,8 @@ func (p *boxProber) Sample(ctx context.Context, procs []contract.Process, memory
 //	  -v /tmp/box:/box:ro -e MYCE_TEST_MEMORY_BOX=1 memory-box sh -c '
 //	    cd /sys/fs/cgroup && mkdir init worker && for p in $(cat cgroup.procs); do echo $p > init/cgroup.procs; done
 //	    echo "+cpu +memory +io +pids" > cgroup.subtree_control && echo $$ > worker/cgroup.procs
-//	    cd /tmp && exec /box/worker.test -test.run "^TestMemoryBox$" -test.v'
+//	    cd /tmp && exec /box/worker.test -test.run "^TestMemoryBox" -test.v'
 func TestMemoryBox(t *testing.T) {
-	if os.Getenv("MYCE_TEST_MEMORY_BOX") != "1" {
-		t.Skip("set MYCE_TEST_MEMORY_BOX=1 in a container with 3.5 GiB")
-	}
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	runner := run.New(run.Config{Slice: "/sys/fs/cgroup/worker"})
 	type grower struct {
 		n    int
 		size uint64 // MiB
@@ -185,54 +263,13 @@ func TestMemoryBox(t *testing.T) {
 		{"files in /dev/shm", grower{1, 200, []any{"files", 1, 4000, 1}}, "", ""}, // they go with their job
 	} {
 		t.Run(strings.ReplaceAll(c.name, "/", ""), func(t *testing.T) {
-			h := makeHarness(t)
-			cfg := h.config()
-			cfg.Runner, cfg.Prober, cfg.Clock = runner, &boxProber{}, contract.SystemClock{}
-			kills := boxRead("memory.events", "oom_kill")
-			w, err := newWorker(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ctx, stop := context.WithCancel(t.Context())
-			ended := make(chan error, 1)
-			go func() { ended <- w.run(ctx) }()
-			var names, growers []string
-			add := func(name, class string, mib uint64, args ...any) {
-				ref := contract.AttemptRef{Job: name, Attempt: 1}
-				d := start(ref, func(l *contract.Launch) {
-					l.Class, l.Cores, l.Expected["ram"] = class, 1, mib<<20
-					l.Command = []string{exe, "memory-box-job"}
-					for _, a := range args {
-						l.Command = append(l.Command, fmt.Sprint(a))
-					}
-					if l.OOMScoreAdj = 1000; class == "production" { // as the queue sends them
-						l.OOMScoreAdj = 500
-					}
-				})
-				for names = append(names, name); ; time.Sleep(50 * time.Millisecond) {
-					w.mu.Lock()
-					a := w.attempts[ref]
-					on := a != nil && a.phase == contract.PhaseRunning
-					refused := a != nil && (a.phase == contract.PhaseRefused || a.phase == contract.PhaseReleased)
-					w.mu.Unlock()
-					if on {
-						return
-					}
-					if refused { // the queue grants it again as a new attempt
-						ref.Attempt++
-						d.Ref, d.Launch.Ref = ref, ref
-					}
-					if a == nil || refused {
-						h.api.push(contract.CheckinReply{Period: time.Second, Directives: []contract.Directive{d}})
-						w.poke()
-					}
-				}
-			}
+			b := newBox(t, &boxProber{})
+			var growers []string
 			hold := func(name, class string, mib uint64, first, more int) {
 				if at := 5; name == c.late {
-					add(name, class, 900, "hold", 100, 700, at)
+					b.add(name, class, 900, "hold", 100, 700, at)
 				} else {
-					add(name, class, mib, "hold", first, more, at)
+					b.add(name, class, mib, "hold", first, more, at)
 				}
 			}
 			hold("model", "interactive", 850, 800, 0)
@@ -241,24 +278,13 @@ func TestMemoryBox(t *testing.T) {
 			hold("small", "experiment", 200, 100, 0)
 			for i := range c.grows.n {
 				growers = append(growers, fmt.Sprint("grows", i+1))
-				add(growers[i], "experiment", c.grows.size, c.grows.args...)
+				b.add(growers[i], "experiment", c.grows.size, c.grows.args...)
 			}
-			lost := map[string]string{}
-			for done, late := 0, time.Now().Add(boxTime+10*time.Second); done < len(names) && time.Now().Before(late); time.Sleep(50 * time.Millisecond) {
-				h.api.mu.Lock()
-				done = len(h.api.results)
-				for _, r := range h.api.results {
-					if r.Outcome != contract.OutcomeAccepted {
-						lost[r.Ref.Job] = fmt.Sprintf("%s at %d MiB", r.Outcome, r.Peaks["ram"].Bytes>>20)
-					}
-				}
-				h.api.mu.Unlock()
-			}
-			stop()
-			<-ended
-			h.api.mu.Lock()
-			t.Logf("lost %v, the kernel killed %d processes; %s", lost, boxRead("memory.events", "oom_kill")-kills, strings.ReplaceAll(strings.Join(h.api.logs, ""), "\n", "; "))
-			h.api.mu.Unlock()
+			lost := b.lost(boxTime + 10*time.Second)
+			b.stop()
+			b.api.mu.Lock()
+			t.Logf("lost %v, the kernel killed %d processes; %s", lost, boxRead("memory.events", "oom_kill")-b.kills, strings.ReplaceAll(strings.Join(b.api.logs, ""), "\n", "; "))
+			b.api.mu.Unlock()
 			for name, how := range lost {
 				if may := strings.Fields(c.lost); !slices.Contains(may, name) && (!slices.Contains(growers, name) || slices.Contains(may, "none")) {
 					t.Errorf("lost %s: %s", name, how)
@@ -272,5 +298,45 @@ func TestMemoryBox(t *testing.T) {
 				os.Remove(f)
 			}
 		})
+	}
+}
+
+// Another program takes a little more than is left. One of six equal jobs makes
+// up for it, so one goes, however often the worker looks while it does.
+func TestMemoryBoxOneIsEnough(t *testing.T) {
+	p := &boxProber{warns: true}
+	b := newBox(t, p)
+	b.add("production", "production", 900, "hold", 800, 0, 0)
+	for i := range 6 {
+		b.add(fmt.Sprint("job", i+1), "experiment", 330, "hold", 300, 0, 0)
+	}
+	time.Sleep(time.Second)
+	s, _ := p.Memory(t.Context(), nil)
+	other := exec.Command(b.exe, "memory-box-job", "hold", fmt.Sprint((s.Pools[0].FreeBytes-s.Pools[0].ReserveBytes)>>20+60), "0", "0")
+	if err := other.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lost := b.lost(boxTime + 5*time.Second)
+	other.Wait()
+	b.stop()
+	if kills := boxRead("memory.events", "oom_kill") - b.kills; len(lost) != 1 || lost["production"] != "" || kills > 0 {
+		t.Errorf("lost %v, the kernel killed %d; want one job", lost, kills)
+	}
+}
+
+// An Intel job is asked to leave, never killed, and this one stays. The worker
+// still has to stop the one that grows before the kernel picks for itself.
+func TestMemoryBoxOneWontLeave(t *testing.T) {
+	b := newBox(t, &boxProber{warns: true})
+	b.add("production", "production", 900, "hold", 800, 0, 0)
+	stays := b.add("stays", "experiment", 400, "deaf", 900)
+	b.w.mu.Lock()
+	stays.xpu = true
+	b.w.mu.Unlock()
+	b.add("grows", "experiment", 300, "grow", 200, 1, 1, 4096)
+	lost := b.lost(boxTime + 5*time.Second)
+	b.stop()
+	if kills := boxRead("memory.events", "oom_kill") - b.kills; lost["grows"] == "" || lost["production"] != "" || kills > 0 {
+		t.Errorf("lost %v, the kernel killed %d; want the one that grows gone by the worker's stop", lost, kills)
 	}
 }

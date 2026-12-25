@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -311,6 +313,214 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 			}
 		})
 	}
+}
+
+// roomCase is a machine with 2 GiB to keep free, whose jobs use what the test
+// says.
+type roomCase struct {
+	h    *harness
+	uses []uint64 // MiB by job
+	free uint64   // MiB
+	warn bool
+}
+
+func roomRef(i int) contract.AttemptRef {
+	return contract.AttemptRef{Job: string(rune('a' + i)), Attempt: 1}
+}
+
+func newRoomCase(t *testing.T, uses []uint64, launch func(int, *contract.Launch)) *roomCase {
+	r := &roomCase{h: newHarness(t), uses: uses, free: 60 << 10}
+	r.h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: 60 * memoryGiB, ReserveBytes: 2 * memoryGiB}}
+	})
+	for i := range uses {
+		r.h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(roomRef(i), func(l *contract.Launch) {
+			l.Class, l.Expected = "test", map[string]uint64{"ram": 12 * memoryGiB}
+			launch(i, l)
+		})}})
+		r.h.cycle()
+		r.h.until(r.h.phase(roomRef(i), contract.PhaseRunning), false)
+	}
+	return r
+}
+
+// read takes a reading after a while. What has ended is not in it.
+func (r *roomCase) read(after time.Duration) {
+	r.h.prober.set(func(s *contract.Sample) {
+		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: r.free << 20, ReserveBytes: 2 * memoryGiB, OSWarning: r.warn}}
+		s.Attempts = nil
+		for i, mib := range r.uses {
+			if !r.gone(i) {
+				s.Attempts = append(s.Attempts, ramReading(roomRef(i), mib<<20))
+			}
+		}
+	})
+	r.h.clock.Advance(after)
+	r.h.w.observe(r.h.ctx, false)
+}
+
+func (r *roomCase) gone(i int) bool {
+	r.h.w.mu.Lock()
+	defer r.h.w.mu.Unlock()
+	a := r.h.w.attempts[roomRef(i)]
+	return a == nil || !a.live()
+}
+
+// killed lists the jobs told to end at once.
+func (r *roomCase) killed() (out []int) {
+	r.h.w.mu.Lock()
+	defer r.h.w.mu.Unlock()
+	for i := range r.uses {
+		if a := r.h.w.attempts[roomRef(i)]; a == nil || a.stop != nil && a.stop.kill {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+func (r *roomCase) want(what string, jobs ...int) {
+	r.h.t.Helper()
+	if got := r.killed(); !slices.Equal(got, jobs) {
+		r.h.t.Fatalf("%s: stopped %v, want %v", what, got, jobs)
+	}
+}
+
+// slow has every tree take until the returned function is called to end.
+func (r *roomCase) slow() (end func()) {
+	hold := make(chan struct{})
+	r.h.runner.mu.Lock()
+	defer r.h.runner.mu.Unlock()
+	for _, p := range r.h.runner.procs {
+		p.mu.Lock()
+		p.killHold = hold
+		p.mu.Unlock()
+	}
+	return sync.OnceFunc(func() { close(hold) })
+}
+
+// The memory of a job that ended is in no reading that began before. One such
+// reading must cost no second job, least of all production, unless too little
+// came back.
+func TestAReadingFromBeforeAnExitStopsNobody(t *testing.T) {
+	for _, c := range []struct {
+		class string
+		free  uint64 // MiB in that reading
+		stops []int
+	}{{"test", 1000, []int{0}}, {"production", 1000, []int{0}}, {"test", 100, []int{0, 1}}} {
+		r := newRoomCase(t, []uint64{1500, 13 << 10}, func(i int, l *contract.Launch) {
+			if l.Priority = "low"; i == 1 {
+				l.Class, l.Priority = c.class, ""
+			}
+		})
+		end := r.slow()
+		r.free, r.warn = 1000, true
+		r.read(time.Hour)
+		r.want("1 GiB short", 0)
+		r.free = c.free
+		gate, entered, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		r.h.prober.mu.Lock()
+		r.h.prober.gate, r.h.prober.entered = gate, entered
+		r.h.prober.mu.Unlock()
+		go func() { r.read(contract.MemoryPeriod); close(done) }()
+		<-entered
+		end()
+		r.h.wait(func() bool { return r.gone(0) }, false, func() {})
+		close(gate)
+		<-done
+		r.h.prober.mu.Lock()
+		r.h.prober.gate, r.h.prober.entered = nil, nil
+		r.h.prober.mu.Unlock()
+		r.want(fmt.Sprintf("%s with %d MiB free, by a reading from before that one ended", c.class, c.free), c.stops...)
+		r.free = 1000
+		r.read(contract.MemoryPeriod)
+		r.want(c.class+", still short after it ended", 0, 1)
+	}
+}
+
+// Memory is on its way back only while its job is really going. An Intel job is
+// never killed, so it can ignore its stop, and then others go in its place.
+func TestOneThatWillNotLeaveHoldsUpNothing(t *testing.T) {
+	jobs := func(xpu bool) func(int, *contract.Launch) {
+		return func(i int, l *contract.Launch) {
+			switch i {
+			case 0:
+				if l.Priority = "low"; xpu {
+					l.Variant.Target.Platform, l.Variant.Cards, l.Devices = "xpu", 1, []string{"fake:0"}
+				}
+			case 2:
+				l.Class = "production"
+			}
+		}
+	}
+	t.Run("it ignores its stop", func(t *testing.T) {
+		r := newRoomCase(t, []uint64{12 << 10, 6 << 10, 10 << 10}, jobs(true))
+		r.free, r.warn = 1<<10, true
+		r.read(time.Minute)
+		r.want("short", 0)
+		r.read(yieldTime / 2)
+		r.want("it may still go", 0)
+		r.read(yieldTime / 2)
+		r.want("it did not", 0, 1)
+	})
+	t.Run("it takes long but goes", func(t *testing.T) {
+		r := newRoomCase(t, []uint64{12 << 10, 6 << 10, 10 << 10}, jobs(false))
+		defer r.slow()()
+		r.free, r.warn = 1<<10, true
+		r.read(time.Minute)
+		for range 8 { // four seconds for 12 GiB
+			r.uses[0] -= 1 << 10
+			r.read(yieldTime / 2)
+		}
+		r.want("it gives memory back all the time", 0)
+		r.read(yieldTime)
+		r.want("then no more", 0, 1)
+	})
+	t.Run("it saves", func(t *testing.T) {
+		r := newRoomCase(t, []uint64{12 << 10, 6 << 10, 10 << 10}, func(i int, l *contract.Launch) {
+			jobs(false)(i, l)
+			l.Resumable = i == 0
+		})
+		r.h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: roomRef(0), Action: contract.ActStop, Cause: contract.StopPreempt, Save: true, Grace: 5 * time.Minute}}})
+		r.h.w.cycle(r.h.ctx)
+		r.free, r.warn = 1<<10, true
+		r.read(yieldTime / 2)
+		r.want("it was just asked to")
+		r.read(yieldTime / 2)
+		r.want("the machine can't wait for minutes", 0)
+	})
+}
+
+// Free memory wanders by some MiB. Between two readings a moment apart that is
+// gigabytes a second, and still nothing is going fast.
+func TestReadingsAMomentApartAreNoFall(t *testing.T) {
+	r := newRoomCase(t, []uint64{10 << 10, 6 << 10}, func(int, *contract.Launch) {})
+	for _, step := range []struct {
+		after time.Duration
+		free  uint64
+		stops []int
+	}{
+		{time.Minute, 2058, nil},
+		{contract.MemoryPeriod, 2058, nil},
+		{5 * time.Millisecond, 2038, nil},
+		{contract.MemoryPeriod, 2030, nil},
+		{contract.MemoryPeriod, 1500, []int{0}}, // this is one
+	} {
+		r.free = step.free
+		r.read(step.after)
+		r.want(fmt.Sprintf("%d MiB free %s later", step.free, step.after), step.stops...)
+	}
+}
+
+// Other programs took what is missing. Jobs that hold next to nothing can't
+// bring it back.
+func TestSmallJobsStayWhereTheyCannotHelp(t *testing.T) {
+	r := newRoomCase(t, []uint64{50, 50, 50, 50}, func(int, *contract.Launch) {})
+	r.free, r.warn = 300, true
+	r.read(time.Hour) // it went slowly
+	r.want("all four hold 200 MiB, and 1.7 GiB is missing")
+	r.uses[2] = 2000
+	r.read(time.Minute)
+	r.want("one of them makes up for it", 2)
 }
 
 type failedMemory struct{ contract.Prober }

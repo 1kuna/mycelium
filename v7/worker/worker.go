@@ -21,6 +21,7 @@ import (
 	"io"
 	"log"
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -231,6 +232,8 @@ type worker struct {
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
 	ramAt             time.Time
+	ramEarlier        ramMark // the readings that ramFalls is taken from, a period or more apart
+	ramLater          ramMark
 	ramFalls          float64       // bytes of it lost per second, 0 while it isn't falling
 	memoryWait        time.Duration // how long the next reading can wait
 	memoryFailed      bool          // the last read did not produce paired evidence
@@ -676,6 +679,11 @@ func (w *worker) nextMemory() (time.Duration, bool) {
 	return 0, false
 }
 
+type ramMark struct {
+	free uint64
+	at   time.Time
+}
+
 // watchFreeRAM brings the next memory reading forward while RAM is going fast.
 // At the rate since the last reading it comes when half of what is free is
 // gone. The kernel kills whom it likes once all of it is, and one core can
@@ -686,9 +694,16 @@ func (w *worker) watchFreeRAM(s contract.Sample) {
 		return
 	}
 	free, took := s.Pools[i].FreeBytes, s.At.Sub(w.ramAt)
+	// Free RAM wanders by some MiB between any two readings. A moment apart
+	// that looks like a fast fall, so the rate is taken over a whole period.
+	if s.At.Sub(w.ramLater.at) >= contract.MemoryPeriod {
+		w.ramEarlier, w.ramLater = w.ramLater, ramMark{free, s.At}
+	}
 	w.ramFalls = 0
+	if was := w.ramEarlier; free < was.free {
+		w.ramFalls = float64(was.free-free) / s.At.Sub(was.at).Seconds()
+	}
 	if free < w.ramFree && took > 0 {
-		w.ramFalls = float64(w.ramFree-free) / took.Seconds()
 		w.memoryWait = min(contract.MemoryPeriod, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
 	}
 	w.ramFree, w.ramAt = free, s.At
@@ -1631,7 +1646,20 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
-		w.applyLocked(s)
+		// What ended meanwhile has given its memory back, and this reading
+		// can't show that yet.
+		back := uint64(0)
+		for _, a := range live {
+			if a.live() {
+				continue
+			}
+			if i := slices.IndexFunc(s.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.ref && !r.Incomplete }); i >= 0 {
+				back = contract.AddBytes(back, s.Attempts[i].Footprint["ram"])
+			} else {
+				back = math.MaxUint64 // nobody knows how much
+			}
+		}
+		w.applyLocked(s, back)
 	}
 	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
@@ -1729,15 +1757,16 @@ func (w *worker) markGPUServer(pools []contract.Pool) {
 }
 
 // applyLocked takes a memory reading's pools and attempts and applies the
-// memory rule. It leaves the last host reading in place.
-func (w *worker) applyLocked(s contract.Sample) {
+// memory rule. It leaves the last host reading in place. back is what jobs that
+// ended since the reading began held in it.
+func (w *worker) applyLocked(s contract.Sample, back uint64) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
-	if w.memoryRule(s) {
+	if w.memoryRule(s, back) {
 		w.poke()
 	}
 	// A relay can still be draining after its supervisor has exited.
