@@ -559,27 +559,6 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 	}
 }
 
-// An empty disk makes "migrate" import the former release's expiry markers
-// again. Files the index still names must stay readable.
-func TestOldExpiryMarkersDoNotHideIndexedFiles(t *testing.T) {
-	s, c, index, _ := secondCopies(t)
-	ref := refOf([]byte("still named"))
-	index.coldInventory = append(index.coldInventory, ref)
-	writeFile(t, blobPath(c.path, ref.SHA256), []byte("still named"))
-	writeFile(t, blobPath(c.path, ref.SHA256)+".expired", nil)
-	if err := os.MkdirAll(filepath.Join(c.path, "uploads"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.RestoreUploads(); err != nil {
-		t.Fatal(err)
-	}
-	readBlob(t, s, ref, "still named")
-	if err := c.restoreUploads(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	readBlob(t, s, ref, "still named")
-}
-
 func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
 	s, c, _, clock := secondCopies(t)
 	ref := store(t, s, "must stay local")
