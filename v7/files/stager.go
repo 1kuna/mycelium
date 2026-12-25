@@ -570,8 +570,8 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 				if c, ok := CauseOf(err); ok && c.Code == contract.CauseGuestUnsuited {
 					return "", 0, err
 				}
-				return "", 0, &contract.CauseError{Err: err, Cause: contract.Cause{Operation: "input_staging", Class: "host", Code: contract.CauseGuestUnsuited,
-					Reason: "this machine can't tell whether a shared folder it has kept every name"}}
+				return "", 0, &contract.CauseError{Err: err, Cause: contract.GuestUnsuited("input_staging",
+					"this machine can't tell whether a shared folder it has kept every name")}
 			}
 		}
 	}

@@ -288,6 +288,7 @@ type Cause struct {
 	RAMAtReserve bool     `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
 	BuildSeconds *float64 `json:"build_seconds,omitempty"`  // worker elapsed time on a failed prewarm receipt
 	BuildRepair  bool     `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
+	GuestVersion int      `json:"guest_version,omitempty"`  // with CauseGuestUnsuited: the GuestVersion of the program that said so
 }
 
 // BuildTiming qualifies a failed preparation only when its worker reported a duration.

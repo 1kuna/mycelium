@@ -5617,6 +5617,11 @@
         "exit_code": {
           "type": "integer"
         },
+        "guest_version": {
+          "description": "With code guest_unsuited: the version of the guests that couldn't run the job.",
+          "minimum": 1,
+          "type": "integer"
+        },
         "finalization": {
           "$ref": "#/$defs/FinalizationDetail"
         },

@@ -554,7 +554,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		case m.Held || m.NoCopy != "":
 			cs.held(disk, m, func() { k.order(order{Go: true}) })
 		case m.End != nil && m.End.Closed:
-			return 0, up, cause(contract.CauseGuestUnsuited, m.End.Why)
+			return 0, up, unsuited(m.End.Why)
 		case m.End != nil && m.End.Why != "":
 			err := errors.New(m.End.Why)
 			if cerr := context.Cause(ctx); cerr != nil {

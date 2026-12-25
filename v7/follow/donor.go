@@ -321,7 +321,7 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 	if err == nil && (act.Overlay != nil || len(act.SidecarOverlays) != 0) {
 		act.CloseViews()
 		d.Envs.Release(act.Key)
-		err = cause(contract.CauseGuestUnsuited, "its environment is a layered image")
+		err = unsuited("its environment is a layered image")
 	}
 	if err == nil {
 		p.Loan = rand.Text()
