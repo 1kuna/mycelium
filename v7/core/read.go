@@ -348,6 +348,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
 		current(&out, j.NewestSave(), cur)
+		if out.Reason == "" {
+			out.Reason = q.setupStatus(j, cur)
+		}
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
@@ -542,6 +545,9 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	}
 	if cur.StartedAt != nil {
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
+	}
+	if cur.EndedAt == nil {
+		out.StaysWhy = cur.StaysWhy
 	}
 	if cur.Live() && cur.EndedAt != nil {
 		out.Copies = append(out.Copies, attemptCopy(ck, cur))

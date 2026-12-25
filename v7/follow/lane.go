@@ -426,7 +426,7 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		return e.Cache.Prepare(ctx, r)
 	}
 	if r.Extension != nil || len(r.SidecarRecipes) != 0 {
-		return contract.Activation{}, cause(contract.CauseGuestUnsuited, "it has an extension or a sidecar")
+		return contract.Activation{}, unsuited("it has an extension or a sidecar")
 	}
 	d, _ := l.now()
 	if d == nil {
@@ -498,11 +498,11 @@ func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	native := goruntime.GOOS == "linux"
-	if l == nil || native && (s.Save == "" || s.Isolation == "unsandboxed" || s.Network || len(s.Sidecars)+len(s.Devices)+len(s.ImageCopies) != 0 || s.EnvOverlay != nil) {
+	if l == nil || native && (s.Save == "" || len(s.ImageCopies) != 0 || s.EnvOverlay != nil) {
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
-		return nil, cause(contract.CauseGuestUnsuited, "it has a GPU or a sidecar")
+		return nil, unsuited("it has a GPU or a sidecar")
 	}
 	d, a := l.now()
 	if d == nil {
@@ -517,7 +517,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if !native {
 		p.Known = beside(s.Dirs, "known")
 	}
-	if a.Freezer != "" && !s.Network { // where it is woken it would have another address, or none
+	if a.Freezer != "" {
 		p.Save, p.Copies, p.LogAt = s.Save, r.Copies && s.Save != "", s.LogAt
 	}
 	l.holds(func(all map[string]held) {

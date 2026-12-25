@@ -211,7 +211,7 @@ func (k *Keeper) fetch(ctx context.Context, ref contract.FileRef) error {
 	if ok, err := k.verify(ctx, cached, ref); err != nil {
 		return err
 	} else if !ok {
-		if err := k.s.installFile(ctx, ref, cached, k.s.fromQueue(ctx, ref)); err != nil {
+		if err := k.s.installFile(ctx, ref, cached, k.s.fromQueue(ref)); err != nil {
 			return err
 		}
 	}

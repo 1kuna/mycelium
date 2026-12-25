@@ -12,7 +12,6 @@ import (
 	"log"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -491,13 +490,7 @@ func addChecksums(tx *sql.Tx) error {
 // The lock is a file of its own: closing any descriptor of the database
 // would drop SQLite's own locks on it.
 func lockDatabase(path string) (*localfs.HeldLock, error) {
-	real, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, os.ErrNotExist) {
-		real = path
-	} else if err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(real+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

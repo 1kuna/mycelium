@@ -75,7 +75,7 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 			if err != nil {
 				return err
 			}
-			n, err := io.Copy(out, tr)
+			n, err := io.Copy(out, landingReader{ctx, tr})
 			written += n
 			if cerr := out.Close(); err == nil {
 				err = cerr
@@ -122,40 +122,43 @@ func openArchive(path string, gz bool) (*tar.Reader, func(), error) {
 	return tar.NewReader(z), func() { z.Close(); f.Close() }, nil
 }
 
-func archiveDiskBytes(ctx context.Context, archive, volume string, gz bool, limit int64) (uint64, error) {
+// archiveDiskBytes is the room to ask for an unpacked archive, and what its files
+// hold: the least they take.
+func archiveDiskBytes(ctx context.Context, archive, volume string, gz bool, limit int64) (bytes, content uint64, _ error) {
 	budget, err := localfs.NewWriteBudget(volume)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	tr, closeArchive, err := openArchive(archive, gz)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	defer closeArchive()
 	for {
 		if err := ctx.Err(); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		h, err := tr.Next()
 		if err == io.EOF {
-			return budget.Bytes, nil
+			return budget.Bytes, content, nil
 		}
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		var size uint64
 		switch h.Typeflag {
 		case tar.TypeReg:
 			if h.Size > limit {
-				return 0, errArchiveSize
+				return 0, 0, errArchiveSize
 			}
 			limit -= h.Size
 			size = uint64(h.Size)
+			content += size
 		case tar.TypeSymlink:
 			size = uint64(len(h.Linkname))
 		}
 		if err := budget.Add(path.Clean(h.Name), size); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 	}
 }

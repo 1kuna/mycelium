@@ -3478,6 +3478,11 @@
           "type": "number",
           "x-contract": "diagnostic"
         },
+        "stays_why": {
+          "description": "Why the running job can't move to another machine. Only a machine that moves jobs says so.",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "stall": {
           "$ref": "#/$defs/JobStall",
           "x-contract": "diagnostic"
@@ -5610,6 +5615,11 @@
           "type": "string"
         },
         "exit_code": {
+          "type": "integer"
+        },
+        "guest_version": {
+          "description": "With code guest_unsuited: the version of the guests that couldn't run the job.",
+          "minimum": 1,
           "type": "integer"
         },
         "finalization": {

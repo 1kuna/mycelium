@@ -35,6 +35,7 @@ import (
 	"mycelium/v7/machine"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
+	"mycelium/v7/standby"
 	"mycelium/v7/worker"
 )
 
@@ -226,6 +227,9 @@ func queueRole(args []string) error {
 	root := filepath.Dir(n.DB)
 	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, RebuildFor: n.RebuildFor, RebuildOnly: n.RebuildOnly, Shadow: n.Shadow,
 		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+	if n.Standbys {
+		cfg.Standby = &standby.Config{}
+	}
 	// Opening can check or rebuild the database first, and can wait for its
 	// disk. A crash at any point of that is safe, so a stop does not wait.
 	opened := context.AfterFunc(ctx, func() { os.Exit(0) })

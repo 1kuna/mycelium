@@ -169,6 +169,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.setups-- // a canceled installer keeps its permit until it exits
 	}
 	p.account(m)
+	m.dropCopies()
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block = p.blockOf(m)
@@ -201,8 +202,10 @@ func (p *pass) account(m *machine) {
 			h.disk = 0 // on its way: see MachineView.DiskLeaving
 		}
 		if h.j != nil && h.j.v.SetupDisk != nil && !a.Exited {
-			for key, size := range h.j.v.SetupDisk.Cache { // in use, so none of what eviction frees
-				m.disk.coming[key] = max(size, m.disk.coming[key])
+			for key, size := range h.j.v.SetupDisk.Cache {
+				if m.disk.have[key] { // in use, so none of what eviction frees
+					m.disk.coming[key] = max(size, m.disk.coming[key])
+				}
 			}
 		}
 		ran := p.now.Sub(a.StartedAt)
@@ -377,6 +380,11 @@ func (p *pass) describe(m *machine, h *hold) {
 			h.host = h.r.host
 			if !a.Exited {
 				w := writesOf(h.j.v, h.r.v, m.v, a, m.disk.private[a.Ref])
+				for key, size := range w.shared { // granted, but not reserved yet
+					if !m.disk.have[key] && m.disk.coming[key] == 0 {
+						m.disk.copies[key] = copying{a.Ref, size}
+					}
+				}
 				m.disk, h.disk = m.disk.spend(w), contract.AddBytes(h.disk, w.state)
 			}
 		}

@@ -172,12 +172,15 @@ func policy(ctx context.Context, s stdio, args []string) error {
 			return err
 		}
 	}
-	if !*asYAML {
-		return printRaw(s.out, raw)
-	}
 	var rec contract.PolicyDocument
 	if err := json.Unmarshal(raw, &rec); err != nil {
 		return err
+	}
+	if rec.Warning != "" {
+		fmt.Fprintln(s.err, "warning: "+rec.Warning)
+	}
+	if !*asYAML {
+		return printRaw(s.out, raw)
 	}
 	fmt.Fprintf(s.err, "policy revision %d\n", rec.Revision)
 	_, err := fmt.Fprint(s.out, rec.YAML)

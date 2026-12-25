@@ -81,20 +81,20 @@ func TestWhatAJobClosesStaysClosed(t *testing.T) {
 	}
 }
 
-// A guest throws away what a job writes outside its own folders, so one that asked to run
-// unsandboxed belongs on the machine itself.
-func TestAnUnsandboxedJobStaysOnTheMachine(t *testing.T) {
+// On Linux a job runs in a guest only where the queue lets it be saved whole; any other
+// job (contract.Spec.Stays) runs on the machine itself.
+func TestOnlyAJobThatMayMoveRunsInAGuest(t *testing.T) {
 	r := &Runner{Runner: &runtime.Runner{}, Lanes: Lanes{&Lane{Arch: "arm64"}}}
 	lent := cause("donor_lost", "no attached machine has the tools of this system now").Error()
-	for _, isolation := range []string{"", "unsandboxed"} {
+	for _, save := range []string{"", t.TempDir()} {
 		err := func() (err error) {
 			defer func() { _ = recover() }() // the bare runner has nothing to start it with
-			_, err = r.Start(t.Context(), contract.ProcessSpec{Command: []string{"true"}, Isolation: isolation, Save: t.TempDir(),
+			_, err = r.Start(t.Context(), contract.ProcessSpec{Command: []string{"true"}, Save: save,
 				Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}})
 			return err
 		}()
-		if guest := err != nil && err.Error() == lent; guest != (isolation == "") {
-			t.Errorf("isolation %q: in a guest: %v (%v)", isolation, guest, err)
+		if guest := err != nil && err.Error() == lent; guest != (save != "") {
+			t.Errorf("may move: %v, in a guest: %v (%v)", save != "", guest, err)
 		}
 	}
 }

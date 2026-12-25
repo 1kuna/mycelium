@@ -144,11 +144,19 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	if fileStoreUnavailable(filesErr) {
 		return filesErr
 	}
+	if filesErr == nil {
+		if err := q.protect(ctx, spec, files); err != nil {
+			return err
+		}
+	}
 	var inputErrs []error
 	if q.cfg.CheckInputs != nil {
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
+	if notYet(preflight) {
+		return preflight
+	}
 	if r.Replicas || r.QueueReplicas {
 		if err := validateReplicas(spec, preflight); err != nil {
 			return err
@@ -391,6 +399,13 @@ func unknownExtension(s contract.Spec) error {
 	return fieldErr("extension_unknown", "extension", fmt.Sprintf("extension %q is not registered", cmp.Or(s.Extension, s.ExtensionDigest)))
 }
 
+// notYet reports a finding that says nothing about the job, only that the
+// file store can't answer yet, so the sender asks again.
+func notYet(err error) bool {
+	var e *contract.APIError
+	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileCopyPending)
+}
+
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
 	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
@@ -402,6 +417,39 @@ func fileStoreUnavailable(err error) bool {
 // told to upload them again and retry. Call without q.mu.
 func (q *Queue) statAll(ctx context.Context, field string, held bool, files contract.FileManifest) error {
 	return statAll(ctx, q.cfg.Blobs, field, held, files)
+}
+
+// copyKeeper is a file store that keeps second copies on other machines.
+type copyKeeper interface {
+	Named([]contract.OwnedFile)
+	UsePolicy(contract.Policy)
+	Protect(context.Context, []contract.OwnedFile) error
+}
+
+// specOf is a live job's spec. Caller holds q.mu.
+func (q *Queue) specOf(id string) contract.Spec {
+	if j := q.jobs[id]; j != nil {
+		return j.Spec
+	}
+	return contract.Spec{}
+}
+
+// protect returns once files, which s is about to hold, would survive the
+// queue's machine. Call without q.mu, before the decision that names them.
+func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
+	return q.protectFor(ctx, s.FileOwners(), refs(files))
+}
+
+func (q *Queue) protectFor(ctx context.Context, owners map[string]int, files []contract.FileRef) error {
+	b, ok := q.cfg.Blobs.(copyKeeper)
+	if !ok || len(files) == 0 {
+		return nil
+	}
+	named := make([]contract.OwnedFile, 0, len(files))
+	for _, ref := range files {
+		named = append(named, contract.OwnedFile{FileRef: ref, For: owners})
+	}
+	return b.Protect(ctx, named)
 }
 
 func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool, files contract.FileManifest) error {
@@ -532,7 +580,7 @@ func (q *Queue) createJobs(w *txn, jobs []*store.Job) *store.Job {
 		w.create(j)
 	}
 	parent := jobs[0]
-	w.see = append(w.see, refs(stored(parent.Spec))...)
+	w.name(parent.Spec, refs(stored(parent.Spec))...)
 	if parent.Spec.After != nil {
 		w.walk(jobTask{ID: parent.ID, Op: resolveDependency})
 	}
@@ -566,40 +614,28 @@ func (q *Queue) markReady(w *txn, j *store.Job) {
 }
 
 // startBy is a production job's start deadline as of now. The relative
-// window is suspended while the plan waits for capacity or a required build
-// is progressing.
+// window is suspended for as long as the wait is Mycelium's to end.
 func (q *Queue) startBy(j *store.Job, now time.Time) *time.Time {
 	if j.StartBy == nil || j.StartWait == nil {
 		return j.StartBy
 	}
-	if build := j.StartBuildWait; build != nil {
-		m := q.machines[build.Machine]
-		if m == nil {
-			return j.StartBy
-		}
-		until := j.BuildProgress(m.rec.Preparations)
-		if until == nil {
-			return j.StartBy
-		}
-		if until.Before(now) {
-			now = *until
-		}
-	}
 	return tptr(j.StartBy.Add(max(0, now.Sub(*j.StartWait))))
 }
 
-// endStartWait ends a capacity wait, keeping the deadline it moved to.
+// endStartWait ends such a wait, keeping the deadline it moved to.
 func (q *Queue) endStartWait(j *store.Job, now time.Time) {
-	j.StartBy, j.StartWait, j.StartBuildWait = q.startBy(j, now), nil, nil
+	j.StartBy, j.StartWait = q.startBy(j, now), nil
 }
 
-// capacityWait names the plan's waits that pause a relative start window:
-// room held by other work (including a project limit or a machine an
-// operator took off), or a release in progress. A route that can't start
-// at all, a silent machine and a slow launch still count against it.
-func capacityWait(code string) bool {
+// pausesWindow names the plan's waits that pause a relative start window:
+// an environment or check not ready yet, room or disk held by other work
+// (including a project limit or a machine an operator took off), or a release
+// in progress. A route that can't start at all, a silent machine and a slow
+// launch still count against it.
+func pausesWindow(code string) bool {
 	switch code {
-	case contract.ReasonWaitingForRoom, contract.ReasonBehindHigher, contract.ReasonFasterElsewhere,
+	case contract.ReasonPreparing, contract.ReasonDiskHeadroom,
+		contract.ReasonWaitingForRoom, contract.ReasonBehindHigher, contract.ReasonFasterElsewhere,
 		contract.ReasonReleasing, contract.ReasonProjectLimit, contract.ReasonMachineOff, contract.ReasonExtensionDeviceHold, contract.ReasonCustodyUnconfirmed,
 		contract.ReasonDarwinRepair, contract.ReasonDarwinJobCleanup:
 		return true

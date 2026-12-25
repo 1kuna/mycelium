@@ -38,6 +38,11 @@ func newFleet(t *testing.T) *fleet {
 	x.now = func() time.Time { return f.now }
 	x.host = "queue-host"
 	x.listed(f.q.store.list())
+	close(x.lent)
+	f.q.store.stored = func(ref contract.FileRef) error {
+		f.q.store.Named([]contract.OwnedFile{{FileRef: ref, For: contract.Spec{Project: "open"}.FileOwners()}})
+		return nil
+	}
 	return f
 }
 
@@ -272,7 +277,7 @@ func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
 	served := f.q.store.index.served.Load()
 	ctx := t.Context()
 	// The holdings reporter must stay responsive while the job owns the miss.
-	path, _, err := w.stager.file(ctx, ref, t.TempDir(), func(tmp string) error {
+	path, _, err := w.stager.file(ctx, ref, t.TempDir(), func(ctx context.Context, tmp string) error {
 		reported := make(chan struct{})
 		go func() {
 			w.keeper.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{ref}})

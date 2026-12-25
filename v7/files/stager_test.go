@@ -315,6 +315,71 @@ func TestStageSourceInParts(t *testing.T) {
 	}
 }
 
+// A launch is refused on Owes before anything is evicted, so it may never ask
+// for more than staging then gets by with.
+func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
+	q, nas := newQueueSide(t), t.TempDir()
+	launch := q.uploadedLaunch(t, bytes.Repeat([]byte("a"), 300<<10))
+	launch.Inputs["more/twice.bin"] = launch.Inputs["data/in.csv"]
+	for i := range 20 { // which take far less than the room asked for each
+		launch.Inputs[fmt.Sprintf("a/b/c/%d.json", i)] = launch.Inputs["cfg.json"]
+	}
+	tree := bytes.Repeat([]byte("b"), 200<<10)
+	writeFile(t, nas+"/tree/one.bin", tree)
+	launch.SharedInputs = map[string]contract.SharedInput{"tree": {NAS: "tree", Manifest: contract.FileManifest{"one.bin": refOf(tree)}}}
+	const total = 1000 * gib
+	for _, warm := range []string{"", "cached", "replayed private"} {
+		if warm == "replayed private" {
+			launch.WorkerData = contract.WorkerDataEphemeral
+		}
+		stage := func(lent, room uint64) (written, held uint64, err error) {
+			root, home := t.TempDir(), t.TempDir()
+			work := filepath.Join(home, "work")
+			if warm != "" {
+				if _, err := NewStager(root, nas, q.t, nil).Stage(t.Context(), launch, work); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(work); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Mkdir(work, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sweep := NewSweeper(lent).(*sweeper)
+			s := NewStager(root, nas, q.t, sweep)
+			clones := s.clones(work)
+			used := func() uint64 {
+				n := treeBytes(root) + treeBytes(filepath.Join(home, "scratch"))
+				if !clones {
+					n += treeBytes(work)
+				}
+				return n
+			}
+			before := used()
+			sweep.disk = func(string) (uint64, uint64, error) {
+				return Floor(total) + room - min(room, used()-min(used(), before)), total, nil
+			}
+			written, held, err = s.Owes(t.Context(), launch, work)
+			if err != nil || written == 0 || held == 0 {
+				t.Fatalf("owes %d and %d: %v", written, held, err)
+			}
+			_, err = s.Stage(t.Context(), launch, work)
+			return written, held, err
+		}
+		written, held, err := stage(0, gib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := stage(0, written-1); !errors.Is(err, ErrNoRoom) {
+			t.Errorf("%q: owed %d of disk, but staged in less: %v", warm, written, err)
+		}
+		if _, _, err := stage(held-1, gib); !errors.Is(err, ErrNoRoom) {
+			t.Errorf("%q: owed %d of the reservation, but staged in less: %v", warm, held, err)
+		}
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
@@ -858,7 +923,7 @@ func TestPrefetchedJobStartsWithNothingToFetch(t *testing.T) {
 	launch := q.uploadedLaunch(t, make([]byte, mib))
 	sweep := NewSweeper(0)
 	s := NewStager(t.TempDir(), "", q.t, sweep)
-	if err := s.Prefetch(ctx, launch); err != nil {
+	if err := s.Prefetch(ctx, ctx, launch); err != nil {
 		t.Fatal(err)
 	}
 	for _, e := range s.Entries() {
@@ -909,5 +974,212 @@ func TestWantedOutputStagesWithoutFetch(t *testing.T) {
 	}
 	if got, err := os.ReadFile(filepath.Join(child, "in.bin")); err != nil || !bytes.Equal(got, data) {
 		t.Fatalf("child input: %v", err)
+	}
+}
+
+// Large copies ahead of need once filled a machine's network until its
+// check-ins timed out. They make way for a starting job and for a full link,
+// but the job copies at full speed, and so does what it needs.
+func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
+	const size = 64 * mib
+	nas := t.TempDir()
+	launch := func(name string) contract.Launch {
+		data := bytes.Repeat([]byte(name[:1]), size)
+		if _, err := os.Stat(nas + "/" + name); err != nil {
+			writeFile(t, nas+"/"+name, data)
+		}
+		ref := refOf(data)
+		return contract.Launch{SharedInputs: map[string]contract.SharedInput{"video": {NAS: name, SHA256: ref.SHA256, SizeBytes: size}}}
+	}
+	ahead, other := launch("ahead"), launch("other")
+	type rig struct {
+		*Stager
+		ctx, next context.Context
+		stop, end context.CancelFunc
+		asked     int
+		done      chan error
+	}
+	// start copies ahead of need until the queue is asked a second time, and
+	// leaves that question open until reply is closed.
+	const usual = 5 * time.Millisecond
+	start := func(t *testing.T, reply chan struct{}, late func(n int) bool) *rig {
+		r := &rig{Stager: NewStager(t.TempDir(), nas, nil, NewSweeper(0)), done: make(chan error, 1)}
+		r.ctx, r.stop = context.WithCancel(t.Context())
+		r.next, r.end = context.WithCancel(r.ctx)
+		r.giveWay.ask = func(context.Context) time.Duration { return usual }
+		r.Idle(t.Context())
+		r.giveWay.ask = func(context.Context) time.Duration {
+			r.asked++
+			n := r.asked
+			if n > 1 {
+				<-reply
+			}
+			if late(n) {
+				return 4 * usual
+			}
+			return usual
+		}
+		go func() { r.done <- r.Prefetch(r.ctx, r.next, ahead) }()
+		synctest.Wait()
+		return r
+	}
+	quick := func(n int) bool { return n == 1 } // but for the first, so the second is waited for
+	stage := func(t *testing.T, r *rig, l contract.Launch) {
+		t.Helper()
+		if _, err := r.Stage(t.Context(), l, t.TempDir()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, run := range map[string]func(*testing.T){
+		"a starting job asks nothing and waits for nothing": func(t *testing.T) {
+			reply := make(chan struct{})
+			r := start(t, reply, quick)
+			stage(t, r, other)
+			if r.asked != 2 || len(r.Cached()) != 1 {
+				t.Fatalf("asked %d times, cached %v", r.asked, r.Cached())
+			}
+			close(reply)
+			if err := <-r.done; err != nil || len(r.Cached()) != 2 {
+				t.Fatalf("the copy ahead never went on: %v, cached %v", err, r.Cached())
+			}
+		},
+		"what a starting job needs stops making way": func(t *testing.T) {
+			reply := make(chan struct{})
+			r := start(t, reply, quick)
+			stage(t, r, ahead)
+			if err := <-r.done; err != nil || r.asked != 2 {
+				t.Fatalf("%v after asking %d times", err, r.asked)
+			}
+			close(reply)
+		},
+		"stands aside while a job starts": func(t *testing.T) {
+			reply := make(chan struct{})
+			r := start(t, reply, quick)
+			started := r.giveWay.needs(context.WithValue(t.Context(), startingKey{}, true), r.keyLock("another"))
+			close(reply)
+			synctest.Wait()
+			if r.asked > 2 || len(r.done) != 0 {
+				t.Fatalf("went on beside a starting job: asked %d times", r.asked)
+			}
+			started()
+			if err := <-r.done; err != nil {
+				t.Fatal(err)
+			}
+		},
+		"asks rarely with spare network and after each MiB on a full link": func(t *testing.T) {
+			reply := make(chan struct{})
+			close(reply)
+			r := start(t, reply, quick)
+			if err := <-r.done; err != nil || r.asked > 2+size/askEvery {
+				t.Fatalf("quiet: %v, asked %d times for %d MiB", err, r.asked, size/mib)
+			}
+			r = start(t, reply, func(int) bool { return true })
+			if err := <-r.done; err != nil || r.asked != size/mib {
+				t.Fatalf("full: %v, asked %d times for %d MiB", err, r.asked, size/mib)
+			}
+		},
+		"late is against the machine's usual reply": func(t *testing.T) {
+			for _, usual := range []time.Duration{5 * time.Millisecond, 400 * time.Millisecond} {
+				s := NewStager(t.TempDir(), nas, nil, NewSweeper(0))
+				g := s.giveWay
+				idle := func(took time.Duration) {
+					g.ask = func(context.Context) time.Duration { return took }
+					s.Idle(t.Context())
+				}
+				for range 3 {
+					idle(usual)
+				}
+				idle(100 * usual) // another machine's traffic
+				idle(100 * usual)
+				copying := g.needs(t.Context(), s.keyLock("ahead"))
+				for range 9 {
+					idle(100 * usual) // this machine's own
+				}
+				copying()
+				reply := make(chan time.Duration)
+				g.ask, g.full = func(context.Context) time.Duration { return <-reply }, false
+				took := func() chan bool {
+					done := make(chan bool, 1)
+					go func() { g.took(t.Context(), &entry{}, askEvery); done <- g.full }()
+					synctest.Wait()
+					return done
+				}
+				took()
+				time.Sleep(usual)
+				if done := took(); len(done) != 1 || <-done {
+					t.Fatalf("usually %v: waited for a reply that wasn't late", usual)
+				}
+				time.Sleep(3 * usual)
+				done := took()
+				if len(done) != 0 {
+					t.Fatalf("usually %v: went on although the reply was late", usual)
+				}
+				reply <- 4 * usual
+				if !<-done {
+					t.Fatalf("usually %v: a late reply left the link counted as spare", usual)
+				}
+				done = took()
+				reply <- usual
+				if <-done {
+					t.Fatalf("usually %v: a usual reply left the link counted as full", usual)
+				}
+			}
+		},
+		"a replaced copy arrives and a stopped one ends": func(t *testing.T) {
+			reply := make(chan struct{})
+			r := start(t, reply, quick)
+			r.end()
+			close(reply)
+			if err := <-r.done; err != nil || len(r.Cached()) != 1 {
+				t.Fatalf("replaced: %v, cached %v", err, r.Cached())
+			}
+			reply = make(chan struct{})
+			r = start(t, reply, quick)
+			r.stop()
+			if err := <-r.done; !errors.Is(err, context.Canceled) || len(r.Cached()) != 0 {
+				t.Fatalf("stopped: %v, cached %v", err, r.Cached())
+			}
+			close(reply)
+		},
+		"a replaced copy ends when a job lacks the room it holds": func(t *testing.T) {
+			for name, ask := range map[string]func(*rig) error{
+				"write":  func(r *rig) error { return CheckHeadroom(t.Context(), r.sweep, r.root, size) },
+				"launch": func(r *rig) error { return CheckReach(t.Context(), r.sweep, r.root, size) },
+			} {
+				reply := make(chan struct{})
+				r := start(t, reply, quick)
+				r.sweep.(*sweeper).disk = func(path string) (uint64, uint64, error) {
+					var written uint64
+					filepath.WalkDir(r.root, func(_ string, d fs.DirEntry, err error) error {
+						if err == nil && d.Type().IsRegular() {
+							if info, err := d.Info(); err == nil {
+								written += uint64(info.Size())
+							}
+						}
+						return nil
+					})
+					return Floor(1<<40) + size + size/2 - written, 1 << 40, nil
+				}
+				if err := ask(r); !errors.Is(err, ErrNoRoom) {
+					t.Fatalf("%s: took the room of the copy for the next job: %v", name, err)
+				}
+				r.end()
+				key := contract.SharedInputKey(ahead.SharedInputs["video"])
+				release := Claim(r.sweep, []string{key})
+				if err := ask(r); !errors.Is(err, ErrNoRoom) || len(r.done) != 0 {
+					t.Fatalf("%s: ended a copy that a launch will read: %v", name, err)
+				}
+				release()
+				if err := ask(r); err != nil {
+					t.Fatalf("%s: a replaced copy kept its room: %v", name, err)
+				}
+				if err := <-r.done; !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				close(reply)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) { synctest.Test(t, run) })
 	}
 }

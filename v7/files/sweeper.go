@@ -30,6 +30,7 @@ type sweeper struct {
 	owners    []contract.Evictable
 	guard     contract.EvictionGuard
 	needed    map[string]string // current keys protected by the queue
+	claimed   map[string]int    // keys launches here are about to use (Claim)
 	spaceMu   sync.Mutex        // serialize the free-space sample and reservation
 	lent      uint64            // the reservation; 0: none given, MY-58's headroom rule applies
 	refused   atomic.Uint64     // the write the reservation last had no room for
@@ -173,6 +174,38 @@ func (s *sweeper) SetNeeded(needed map[string]string) {
 	s.needed = needed
 }
 
+// Claim keeps every pass off the entries a launch is about to use, there or not
+// yet, until release. By then their stores know who reads them.
+func Claim(sweep contract.Sweeper, keys []string) (release func()) {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return func() {}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimed == nil {
+		s.claimed = map[string]int{}
+	}
+	for _, key := range keys {
+		s.claimed[key]++
+	}
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, key := range keys {
+			if s.claimed[key]--; s.claimed[key] == 0 {
+				delete(s.claimed, key)
+			}
+		}
+	})
+}
+
+func (s *sweeper) isClaimed(key string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.claimed[key] > 0
+}
+
 func (s *sweeper) SetEvictionGuard(guard contract.EvictionGuard) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -257,6 +290,45 @@ func CheckHeadroom(ctx context.Context, s contract.Sweeper, volume string, bytes
 	return err
 }
 
+// CheckReach refuses bytes that volume could not take even with every idle entry
+// gone. It evicts nothing, and leaves the storage reservation out.
+func CheckReach(ctx context.Context, sweep contract.Sweeper, volume string, bytes uint64) error {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return nil
+	}
+	path := existing(volume)
+	dev, err := device(path)
+	if err != nil {
+		return err
+	}
+	room := func(idle uint64) (uint64, error) {
+		s.spaceMu.Lock()
+		defer s.spaceMu.Unlock()
+		free, total, err := s.disk(path)
+		here, _ := s.countingLocked(dev)
+		taken := contract.AddBytes(Floor(total), s.pendingLocked(dev)-here)
+		free = contract.AddBytes(free, idle)
+		return free - min(free, taken), err
+	}
+	left, err := room(0)
+	if err != nil || bytes <= left {
+		return err
+	}
+	s.mu.RLock()
+	owners := s.owners
+	s.mu.RUnlock()
+	idle := idleBytes(s.count(owners), func(contract.CacheEntry) bool { return true })
+	reach, err := room(idle.on[dev])
+	if err != nil || bytes <= reach {
+		return err
+	}
+	if s.endReplaced(ctx, dev) {
+		return CheckReach(ctx, sweep, volume, bytes)
+	}
+	return fail("disk", "storage_full", "", &noWriteRoom{path: path, need: bytes, room: left})
+}
+
 func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
 	reservation, volume, err := newDiskReservation(writes)
 	if err != nil {
@@ -273,7 +345,11 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 	if background(ctx) {
 		mode = sweepAhead
 	}
+	reservation.ahead, _ = ctx.Value(aheadKey{}).(*ahead)
 	dev, err := s.sweep(ctx, volume, mode, reservation)
+	if mode == sweepWrite && reservation.receipt.Peak > 0 && errors.Is(err, ErrNoRoom) && s.endReplaced(ctx, dev) {
+		dev, err = s.sweep(ctx, volume, mode, reservation)
+	}
 	if mode == sweepWrite {
 		var refused uint64
 		if errors.Is(err, ErrNoRoom) {
@@ -292,6 +368,42 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 		return nil, err
 	}
 	return &heldDiskReservation{sweep: s, volume: volume, device: dev, reservation: reservation}, nil
+}
+
+const endingCopy = 5 * time.Second // deleting what it wrote takes far less
+
+// endReplaced ends the copies made ahead for jobs that are no longer next, and
+// reports whether there were any. One that a launch here will use goes on. What
+// they had still to write is free even if a read from the NAS is stuck.
+func (s *sweeper) endReplaced(ctx context.Context, dev uint64) bool {
+	var ended []*ahead
+	s.mu.RLock()
+	s.spaceMu.Lock()
+	for d, holds := range s.reserved {
+		for hold := range holds {
+			a := hold.ahead
+			if a == nil || hold.finished || d != dev && s.lent == 0 || s.claimed[hold.receipt.Content] > 0 || !a.replaced() {
+				continue
+			}
+			a.end()
+			ended = append(ended, a)
+			hold.receipt.Peak -= hold.receipt.Remaining
+			hold.receipt.Remaining, hold.finished = 0, true
+		}
+	}
+	s.spaceMu.Unlock()
+	s.mu.RUnlock()
+	stuck := time.After(endingCopy)
+	for _, a := range ended {
+		select {
+		case <-a.gone:
+		case <-stuck:
+			return true
+		case <-ctx.Done():
+			return true
+		}
+	}
+	return len(ended) > 0
 }
 
 // heldBy is what an attempt holds on dev for itself. Another try starts
@@ -697,7 +809,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	}
 	refusal := noWriteRoom{path: path, need: bytes}
 	spare, _ := ctx.Value(spareKey{}).(bool)
-	spare = spare || mode == sweepAhead
+	// A pass that only restores the floor or the store's size is for no write of
+	// production's, which asks for its own room.
+	spare = spare || mode == sweepAhead || bytes == 0
 	// fits also reports whether the reservation, not this volume's free
 	// space, is what is short.
 	fits := func() (bool, bool, error) {
@@ -844,6 +958,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 		if !budget && !onDevice(c.entry) {
 			return false, nil // frees nothing on the volume that is short
 		}
+		if s.isClaimed(c.entry.Key) {
+			return false, nil // by a launch that came during this pass
+		}
 		removed, err := remove(c)
 		if err != nil {
 			failed = append(failed, err)
@@ -948,6 +1065,7 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	for _, owner := range owners {
 		for _, e := range owner.Entries() {
 			stored = contract.AddBytes(stored, e.Bytes)
+			e.InUse = e.InUse || s.isClaimed(e.Key)
 			all = append(all, candidate{owner, e})
 		}
 	}

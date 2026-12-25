@@ -419,7 +419,7 @@ func (q *Queue) grace(j *store.Job, a *store.Attempt) time.Duration {
 // saves reports whether stopping a keeps what it has done: the job saves
 // itself, or its machine can save it whole.
 func saves(j *store.Job, a *store.Attempt) bool {
-	return j.Spec.Resumable || a != nil && a.CanMove == contract.MoveProgram && j.Spec.SavesWhole()
+	return j.Spec.Resumable || a != nil && a.CanMove == contract.MoveProgram
 }
 
 // Leave stops new work on a machine at once and moves its running work.
@@ -495,7 +495,7 @@ func (q *Queue) stopMachine(w *txn, machine, device string, cause contract.StopC
 		if !now && !a.Unsent && cause == contract.StopOff {
 			continue
 		}
-		if !now && !a.Unsent && (!saves(j, a) || a.StaysWhy != "") {
+		if !now && !a.Unsent && !saves(j, a) {
 			waiting = true
 			continue
 		}

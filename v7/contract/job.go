@@ -161,6 +161,9 @@ type Job struct {
 	// WaitedSeconds is how much of its run the command was ready to go on
 	// while other work had the processors. Its wall_time leaves this out.
 	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
+	// StaysWhy is why the running job can't move to another machine. Only a
+	// machine that moves jobs says so.
+	StaysWhy string `json:"stays_why,omitempty"`
 }
 
 // Stall is evidence that a running job has stopped working: it has been
@@ -285,6 +288,7 @@ type Cause struct {
 	RAMAtReserve bool     `json:"ram_at_reserve,omitempty"` // a worker memory stop used a measured RAM shortage
 	BuildSeconds *float64 `json:"build_seconds,omitempty"`  // worker elapsed time on a failed prewarm receipt
 	BuildRepair  bool     `json:"build_repair,omitempty"`   // worker requests repair instead of a timed build retry
+	GuestVersion int      `json:"guest_version,omitempty"`  // with CauseGuestUnsuited: the GuestVersion of the program that said so
 }
 
 // BuildTiming qualifies a failed preparation only when its worker reported a duration.
@@ -557,6 +561,7 @@ type QueueProgress struct {
 type PolicyDocument struct {
 	Revision uint64 `json:"revision"`
 	YAML     string `json:"yaml"`
+	Warning  string `json:"warning,omitempty"` // only in the reply of PUT
 }
 
 // PolicyUpdate is PUT /api/policy. ExpectedRevision is required.
@@ -782,6 +787,7 @@ const (
 	CodeResultRebuilt      = "result_rebuilt" // HTTP 409: production asked for a result made in a rebuilt form
 	CodeArtifactUnknown    = "artifact_unknown"
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
+	CodeFileCopyPending    = "file_copy_pending"   // HTTP 503: named files are still being copied to a second machine; nothing was decided, send it again
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: retention removed or is removing a named file; upload it again
 	CodeAuthRequired       = "authentication_required"
 	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped

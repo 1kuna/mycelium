@@ -31,12 +31,12 @@ type policyDoc struct {
 			AllowedMachines []string `yaml:"allowed_machines"`
 		} `yaml:"classes,omitempty"`
 		AllowedMachines          []string `yaml:"allowed_machines,omitempty"`
+		StoredOn                 []string `yaml:"stored_on,omitempty"`
 		MaxConcurrent            int      `yaml:"max_concurrent,omitempty"`
 		Weight                   float64  `yaml:"weight"`
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
-	// Not under hosts, which a queue from before this rule would ignore.
 	Machines map[string]struct {
 		Classes []string `yaml:"classes"`
 	} `yaml:"machines,omitempty"`
@@ -79,6 +79,12 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		if len(pp.AllowedMachines) > 0 {
 			p.Allow[name] = pp.AllowedMachines
 		}
+		if pp.StoredOn != nil { // an empty list leaves only the queue's own store
+			if p.StoredOn == nil {
+				p.StoredOn = map[string][]string{}
+			}
+			p.StoredOn[name] = pp.StoredOn
+		}
 		for _, class := range slices.Sorted(maps.Keys(pp.Classes)) {
 			field := "projects." + name + ".classes." + class
 			if !slices.Contains(contract.JobClasses(), class) {
@@ -117,6 +123,35 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 	return p, nil
 }
 
+func (q *Queue) usePolicy(p contract.Policy) {
+	q.policy = p
+	if b, ok := q.cfg.Blobs.(copyKeeper); ok {
+		b.UsePolicy(p)
+	}
+}
+
+// withoutNewerRules is a valid doc less the rules that came after the first v7
+// releases, or "" when it has none. A rule added to policyDoc belongs here too.
+func withoutNewerRules(doc []byte) (string, error) {
+	var d policyDoc
+	if err := yaml.Unmarshal(doc, &d); err != nil {
+		return "", err
+	}
+	newer := d.Machines != nil
+	d.Machines = nil
+	d.Tiers, d.Models, d.Hosts = yaml.Node{}, yaml.Node{}, yaml.Node{} // nothing reads them, and one can refer to what goes
+	for name, p := range d.Projects {
+		newer = newer || p.StoredOn != nil
+		p.StoredOn = nil
+		d.Projects[name] = p
+	}
+	if !newer {
+		return "", nil
+	}
+	out, err := yaml.Marshal(d)
+	return string(out), err
+}
+
 func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
 	return q.policy.MachineRestriction(s.Project, s.EffectiveClass(), machine) == ""
 }
@@ -129,7 +164,7 @@ func (q *Queue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
 }
 
 func (q *Queue) policyYAML() []byte {
-	doc := q.policyDoc.YAML
+	doc := q.policyDoc.Text()
 	if doc == "" {
 		doc = DefaultPolicy
 	}
@@ -148,6 +183,13 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 		return contract.Policy{}, apiErr(409, contract.CodePolicyRevision, fmt.Sprintf("policy revision changed; current revision %d", q.policyDoc.Revision))
 	}
 	next := store.PolicyDoc{Revision: q.policyDoc.Revision + 1, YAML: string(doc)}
+	older, err := withoutNewerRules(doc)
+	if err != nil {
+		return contract.Policy{}, err
+	}
+	if older != "" {
+		next.YAML, next.Full = older, next.YAML
+	}
 	err = q.tx(func(w *txn) error {
 		w.kick = true
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Policies, "policy", next) })
@@ -157,9 +199,27 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 		return contract.Policy{}, err
 	}
 	p.Revision = next.Revision
-	q.policy, q.policyDoc = p, next
+	q.policyDoc = next
+	q.usePolicy(p)
 	q.portAdvice = nil
+	p.Warning = q.strangers(p)
 	return p, nil
+}
+
+// strangers names the machines with a rule in p that never joined this queue:
+// misspelled, or yet to join. Caller holds q.mu.
+func (q *Queue) strangers(p contract.Policy) string {
+	var unknown []string
+	for _, machine := range slices.Sorted(maps.Keys(p.MachineClasses)) {
+		if q.machines[machine] == nil {
+			unknown = append(unknown, machine)
+		}
+	}
+	if unknown == nil {
+		return ""
+	}
+	return "machines: no machine named " + strings.Join(unknown, " or ") + " has joined, so that rule holds for none yet. Joined: " +
+		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
 // Parity lists production parity approvals (MY-19, MY-51).
@@ -325,6 +385,15 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	if err != nil {
 		return contract.ExtensionRegistration{}, err
 	}
+	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
+	q.mu.RLock()
+	_, known := q.exts[e.Digest]
+	q.mu.RUnlock()
+	if !known {
+		if err := q.protectFor(ctx, owners, files); err != nil {
+			return contract.ExtensionRegistration{}, err
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, old := range q.exts {
@@ -338,7 +407,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
-		w.see = append(w.see, extensionFiles(e)...)
+		w.nameFor(owners, files...)
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, row) })
 		return nil
 	})
@@ -423,14 +492,27 @@ func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
 // the database transaction. The caller decides which copies reside locally.
 func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
-	var refs []contract.FileRef
+	files, err := q.OwnedFiles()
+	refs := make([]contract.FileRef, len(files))
+	for i, f := range files {
+		refs[i] = f.FileRef
+	}
+	return refs, err
+}
+
+// OwnedFiles is OldestFiles with whose they are.
+func (q *Queue) OwnedFiles() ([]contract.OwnedFile, error) {
+	if err := q.nameOlderFiles(); err != nil {
+		return nil, err
+	}
+	var refs []contract.OwnedFile
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
 			var row store.File
 			if err := json.Unmarshal(data, &row); err != nil {
 				return err
 			}
-			refs = append(refs, row.FileRef)
+			refs = append(refs, row.OwnedFile)
 			return nil
 		})
 	})
@@ -621,6 +703,85 @@ func (q *Queue) held() map[string]bool {
 	return held
 }
 
+// nameOlderFiles finds whose the files are that an earlier release recorded,
+// which didn't note it: every job is still on record. One that none of them
+// holds counts as unnamed. It can take a minute, so it holds no lock.
+func (q *Queue) nameOlderFiles() error {
+	if q.olderNamed.Load() {
+		return nil
+	}
+	older := map[string]map[string]int{}
+	name := func(owners map[string]int, files []contract.FileRef) {
+		for _, f := range files {
+			if found, ok := older[f.SHA256]; ok {
+				maps.Copy(found, owners)
+			}
+		}
+	}
+	err := q.read(func(tx *store.Tx) error {
+		err := tx.Scan(store.Files, "json_type(CAST(data AS TEXT), '$.for') IS NULL OR json_type(CAST(data AS TEXT), '$.for."+contract.OwnersEarlier+"') IS NOT NULL", nil, func(sha string, _ []byte) error {
+			older[sha] = map[string]int{}
+			return nil
+		})
+		if err != nil || len(older) == 0 {
+			return err
+		}
+		specs := map[string]contract.Spec{}
+		err = tx.Jobs("1", nil, func(j *store.Job) error {
+			specs[j.ID] = j.Spec
+			files := append(refs(stored(j.Spec)), refs(j.OwnInputs)...)
+			files = append(append(files, refs(j.Outputs)...), j.SavedFiles()...)
+			if j.Dependency != nil {
+				files = append(files, refs(j.Dependency.Files)...)
+			}
+			name(j.Spec.FileOwners(), files)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return tx.Attempts("1", nil, func(a *store.Attempt) error {
+			if s, ok := specs[a.Ref.Job]; ok {
+				name(s.FileOwners(), append(refs(a.Kept), a.Sending...))
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	q.mu.RLock()
+	for _, e := range q.exts {
+		name(map[string]int{contract.OwnerFleet: 1}, extensionFiles(e))
+	}
+	q.mu.RUnlock()
+	for part := range slices.Chunk(slices.Sorted(maps.Keys(older)), pruneBatch) {
+		if _, err := q.maintenance().Write(func(tx *store.Tx) error {
+			for _, sha := range part {
+				var row store.File
+				if ok, err := tx.Get(store.Files, sha, &row); !ok || err != nil {
+					if err != nil {
+						return err
+					}
+					continue
+				}
+				owners := older[sha]
+				maps.Copy(owners, row.For) // named meanwhile
+				delete(owners, contract.OwnersEarlier)
+				row.For = owners
+				if err := tx.Put(store.Files, sha, row, row.Seen.UnixNano()); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	q.olderNamed.Store(true)
+	return nil
+}
+
 func atoi64(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n
@@ -630,7 +791,7 @@ func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
 func (q *Queue) seeFile(ref contract.FileRef) error {
 	return q.tx(func(w *txn) error {
-		w.see = append(w.see, ref)
+		w.nameFor(nil, ref)
 		return nil
 	})
 }

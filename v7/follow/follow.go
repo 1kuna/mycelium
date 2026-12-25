@@ -299,6 +299,10 @@ func cause(code, reason string) error {
 	return &contract.CauseError{Cause: contract.Cause{Operation: "follow", Class: "host", Code: code, Reason: reason}}
 }
 
+func unsuited(reason string) error {
+	return &contract.CauseError{Cause: contract.GuestUnsuited("follow", reason)}
+}
+
 // giveBack ends loans. Without it they end by themselves, only later.
 func giveBack(d *Donor, loans []Loan) {
 	if len(loans) == 0 {

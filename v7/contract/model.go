@@ -566,7 +566,10 @@ type AttemptReading struct {
 	// disk or device activity, output, progress report or save, and under a
 	// twentieth of the CPU it used while working. 0 also means a signal the
 	// worker could not read, so silence is never assumed.
-	Quiet      time.Duration `json:"quiet,omitempty"`
+	Quiet time.Duration `json:"quiet,omitempty"`
+	// SetupQuiet is the same for an extension's check before the command. It
+	// has its own name because older queues would call Quiet a stall there.
+	SetupQuiet time.Duration `json:"setup_quiet,omitempty"`
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
@@ -641,7 +644,7 @@ type Observation struct {
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
 	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
-	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of GuestVersion couldn't run Program
+	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of version Guest couldn't run Program
 	Guest       int                 `json:"guest,omitempty"`
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
@@ -1269,9 +1272,9 @@ type RunningAttempt struct {
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
-	Resumable          bool
-	Backfill           bool   // started as movable backfill behind a higher-ranked fence
-	LetInBy            string `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
+	Resumable          bool      // stopping it keeps what it has done, by its own saves or as CanMove says
+	Backfill           bool      // started as movable backfill behind a higher-ranked fence
+	LetInBy            string    `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
 	LastSave           time.Time
 	Class              string
 
@@ -1634,6 +1637,60 @@ type Policy struct {
 	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
+	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files
+	Warning              string                         `json:"-"`          // what SetPolicy found odd in it
+}
+
+// Stores reports whether machine may keep a file for longer than its own jobs
+// need it, given everyone the file was stored for. The strictest of them
+// decides. Files of production work go only where its project names the
+// machine, so a rule nobody wrote leaves them with the queue. The queue's own
+// file store, its disk and its NAS, keeps every file and isn't asked.
+func (p Policy) Stores(owners map[string]int, machine string) bool {
+	for owner := range owners {
+		if owner == ownerPrivate || owner == OwnersEarlier {
+			return false
+		}
+		project, production := strings.CutPrefix(owner, ownerProduction)
+		if !production {
+			project = strings.TrimPrefix(owner, ownerProject)
+		}
+		if on, ruled := p.StoredOn[project]; (ruled || production) && owner != OwnerFleet && !slices.Contains(on, machine) {
+			return false
+		}
+	}
+	return true
+}
+
+// Whose a stored file is. Names from a project carry its prefix.
+const (
+	ownerProject    = "project:"
+	ownerProduction = "production:" // the project's production work
+	ownerPrivate    = "private"
+	OwnerFleet      = "fleet" // extensions, which every project may use
+
+	// OwnersEarlier marks a file that had owners before they were noted, until
+	// the queue has looked them up. It could be anyone's.
+	OwnersEarlier = "earlier"
+)
+
+// FileOwners says whose this job's files are.
+func (s Spec) FileOwners() map[string]int {
+	owners := map[string]int{ownerProject + s.Project: 1}
+	if s.EffectiveClass() == "production" {
+		owners[ownerProduction+s.Project] = 1
+	}
+	if s.WorkerData == WorkerDataEphemeral {
+		owners[ownerPrivate] = 1
+	}
+	return owners
+}
+
+// OwnedFile is a stored file and everyone it was stored for. For is empty
+// while nothing has named an upload.
+type OwnedFile struct {
+	FileRef
+	For map[string]int `json:"for,omitzero"`
 }
 
 // MachineRestriction explains the first owner policy rule that excludes a host.

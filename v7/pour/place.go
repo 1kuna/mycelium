@@ -834,13 +834,11 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
 		return l, true
 	}
-	restart := h.a.Resumable || h.a.CanMove != "" ||
-		h.j.v.Preemptible && (!j.v.Replica || j.v.ReplicaDrain > 0 || h.j.v.Priority == "low") // an engine that never drains costs others too much
 	switch {
 	case h.a.Class == "production" || j.tier > h.tier:
 		return l, false
 	case j.v.Class == "production" && j.tier < h.tier:
-	case !restart:
+	case !h.restarts(j):
 		return l, false
 	case j.tier < h.tier || j.lent(h):
 	default: // an equal only makes way if it can carry on somewhere else now
@@ -863,6 +861,15 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		l.cost += h.r.ready
 	}
 	return l, true
+}
+
+// launching says whether h's command has yet to begin.
+func (h *hold) launching() bool { return h.a != nil && h.a.Launching }
+
+// restarts says whether h may be stopped for j and carry on, or begin again, later.
+func (h *hold) restarts(j *job) bool {
+	return h.a.Resumable ||
+		h.j.v.Preemptible && (!j.v.Replica || j.v.ReplicaDrain > 0 || h.j.v.Priority == "low") // an engine that never drains costs others too much
 }
 
 // loss is the work a stop throws away, or the time keeping it takes.
@@ -1018,10 +1025,10 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 
 func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	grace := p.grace(h.a, h.j)
-	if cause == contract.StopMemory && !h.a.Resumable && h.a.CanMove == "" {
+	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
 	}
-	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable || h.a.CanMove != "", Grace: grace}
+	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace}
 	if j != nil {
 		s.For = j.v.ID
 		s.Replacement = j.v.Class == "production" && (!j.v.ReplacementUntil.IsZero() || p.overdue(j))
@@ -1030,7 +1037,9 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 		s.To = to.r.m.v.ID
 		to.r.m.add(to.r, to.devs, p.now.Add(p.leaves(h))) // nobody else takes its place there
 	}
-	h.leaves, h.end = true, p.now.Add(p.leaves(h)+p.byID[h.a.Machine].v.Allowance)
+	m := p.byID[h.a.Machine]
+	h.leaves, h.end = true, p.now.Add(p.leaves(h)+m.v.Allowance)
+	m.dropCopies()
 	p.out.Stops = append(p.out.Stops, s)
 }
 
@@ -1196,7 +1205,7 @@ func (p *pass) move() {
 		}
 		for _, h := range slices.Clone(m.holds) {
 			if h.a == nil || h.j == nil || h.r == nil || h.r.never != "" && !h.r.known || h.leaves || h.stuck || h.end.IsZero() || h.a.Launching ||
-				h.a.Class == "production" || h.a.Class == "interactive" || !(h.a.Resumable || h.a.CanMove != "" || h.j.v.Preemptible) {
+				h.a.Class == "production" || h.a.Class == "interactive" || !(h.a.Resumable || h.j.v.Preemptible) {
 				continue
 			}
 			// The worker froze it because memory ran short: anywhere is better.

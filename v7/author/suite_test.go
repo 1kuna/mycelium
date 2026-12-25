@@ -174,6 +174,15 @@ func TestWorktreeProject(t *testing.T) {
 	if got := project(); got != "default" {
 		t.Errorf("an unknown temporary folder filed under %q", got)
 	}
+
+	// A sender on a share that stalled is left behind.
+	asked, share := make(chan bool, 1), make(chan bool)
+	defer close(share)
+	senders = func() []string { asked <- true; <-share; return nil }
+	if got, _ := projectName(scratch); got != "default" {
+		t.Errorf("beside a stalled share it is filed under %q", got)
+	}
+	<-asked
 }
 
 func TestSuiteTools(t *testing.T) {
@@ -219,6 +228,16 @@ func TestSuiteTools(t *testing.T) {
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
 	}
+	// A script sent beside the project counts too, and so does one it starts.
+	tree, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := t.TempDir()
+	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
+		t.Fatalf("sent scripts: %+v, %v", s, err)
+	}
 	// go.mod decides, even where this machine has an older Go. With no way to
 	// supply it, nothing is sent.
 	mod, _ := checkout(t, map[string]string{"go.mod": "module x\n\ngo 1.26.7\n", "tools.sh": "go test ./...\n"})
@@ -244,7 +263,7 @@ func TestSuiteTools(t *testing.T) {
 	// Workers have no launchers, so --lock none and a saved entry get one too.
 	// Any other tool stays the worker's own.
 	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
-	tree, _, err := worktree(ctx, bare, source{}, false)
+	tree, _, err = worktree(ctx, bare, source{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

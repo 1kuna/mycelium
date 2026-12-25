@@ -248,7 +248,14 @@ const CauseGuestUnsuited = "guest_unsuited"
 
 // GuestVersion goes up whenever guests can do more, so that programs they
 // could not run before are tried again.
-const GuestVersion = 5
+const GuestVersion = 6
+
+// GuestUnsuited is the cause with CauseGuestUnsuited. It names this program's
+// version, as the queue's may be another, and so may the worker's: a guest
+// stays on the release it was started with.
+func GuestUnsuited(operation, reason string) Cause {
+	return Cause{Operation: operation, Class: "host", Code: CauseGuestUnsuited, Reason: reason, GuestVersion: GuestVersion}
+}
 
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
@@ -914,7 +921,8 @@ type Launch struct {
 	Outputs          map[string]string        `json:"outputs,omitempty"`
 	KeepOnFailure    []KeepFile               `json:"keep_on_failure,omitempty"`
 	Resumable        bool                     `json:"resumable"`
-	SavesWhole       bool                     `json:"saves_whole,omitempty"`       // the machine may save it whole (Spec.SavesWhole)
+	SavesWhole       bool                     `json:"saves_whole,omitempty"`       // the machine runs it in a guest and may save it whole
+	StaysWhy         string                   `json:"stays_why,omitempty"`         // why no machine may (Spec.Stays)
 	CheckpointPolicy string                   `json:"checkpoint_policy,omitempty"` // local_files sets MYCE_CHECKPOINT_PROTOCOL
 	Resume           *FileCheckpoint          `json:"resume,omitempty"`            // newest accepted generation
 	SaveTime         time.Duration            `json:"save_time,omitempty"`         // measured; 0 = none yet

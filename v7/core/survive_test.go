@@ -1,0 +1,253 @@
+package core
+
+import (
+	"context"
+	"maps"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
+)
+
+// survivingBlobs refuses decisions whose files have no second copy yet.
+type survivingBlobs struct {
+	*fakeBlobs
+	pending bool
+	policy  contract.Policy
+	asked   []contract.OwnedFile
+}
+
+func (b *survivingBlobs) Named([]contract.OwnedFile)  {}
+func (b *survivingBlobs) UsePolicy(p contract.Policy) { b.policy = p }
+func (b *survivingBlobs) Protect(_ context.Context, files []contract.OwnedFile) error {
+	b.asked = files
+	if b.pending {
+		return apiErr(503, contract.CodeFileCopyPending, "still being copied")
+	}
+	return nil
+}
+
+func TestNothingIsDecidedBeforeItsFilesWouldSurvive(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	b := &survivingBlobs{fakeBlobs: e.blobs, pending: true}
+	e.cfg.Blobs = b
+	e.reopen()
+	input, output := ref(1), ref(2)
+	e.blobs.add(input, output)
+	s := spec("true")
+	s.Files, s.Outputs = contract.FileManifest{"in": input}, map[string]string{"out": "out"}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeFileCopyPending {
+		t.Fatalf("submitted before its input was safe: %v", err)
+	}
+	if len(e.q.jobs) != 0 {
+		t.Fatal("the refused job exists")
+	}
+	x := contract.Extension{Name: "x", Version: "1", Digest: ref(3).SHA256, Assets: contract.FileManifest{"a": input}}
+	if _, err := e.q.AddExtension(e.ctx, x); code(err) != contract.CodeFileCopyPending {
+		t.Fatalf("registered before its files were safe: %v", err)
+	}
+	b.pending = false
+	_, err := e.q.AddExtension(e.ctx, x)
+	must(t, err)
+	b.pending = true // registered already
+	_, err = e.q.AddExtension(e.ctx, x)
+	must(t, err)
+	b.pending = false
+	j := e.submit(s)
+	r := e.start("m", "s")
+	b.pending = true
+	outputs := contract.FileManifest{"out": output}
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileCopyPending {
+		t.Fatalf("completed before its output was safe: %v", err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateRunning {
+		t.Fatalf("state %s", got.State)
+	}
+	b.pending = false
+	must(t, e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs))
+	if len(b.asked) != 1 || b.asked[0].FileRef != output || !maps.Equal(b.asked[0].For, s.FileOwners()) {
+		t.Fatalf("asked for %+v", b.asked)
+	}
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("state %s", got.State)
+	}
+}
+
+// A file keeps everyone it was stored for, whichever came first.
+func TestAFileKeepsItsOwners(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	f := ref(1)
+	e.blobs.add(f)
+	must(t, e.q.FileStored(e.ctx, f))
+	for _, at := range []struct {
+		project string
+		step    time.Duration
+	}{{"a", time.Second}, {"b", 0}, {"c", -time.Minute}} { // the clock can step back
+		e.clock.Advance(at.step)
+		s := spec("true")
+		s.Project, s.Files = at.project, contract.FileManifest{"in": f}
+		e.submit(s)
+	}
+	must(t, e.q.FileStored(e.ctx, f))
+	recorded := func() map[contract.FileRef]map[string]int {
+		files, err := e.q.OwnedFiles()
+		must(t, err)
+		all := map[contract.FileRef]map[string]int{}
+		for _, f := range files {
+			all[f.FileRef] = f.For
+		}
+		return all
+	}
+	want := map[string]int{"project:a": 1, "project:b": 1, "project:c": 1}
+	if all := recorded(); len(all) != 1 || !maps.Equal(all[f], want) {
+		t.Fatalf("files %+v", all)
+	}
+	var row store.File
+	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
+	if want := t0.Add(time.Second); !row.Seen.Equal(want) {
+		t.Fatalf("seen %s, want %s", row.Seen, want)
+	}
+
+	// A release from before owners noted none. The next start finds them in
+	// its jobs.
+	production, nobodys := ref(2), ref(3)
+	e.blobs.add(production, nobodys)
+	s := spec("true")
+	s.Project, s.Class, s.Files = "d", "production", contract.FileManifest{"in": production}
+	e.submit(s)
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		for _, f := range []contract.FileRef{f, production, nobodys} {
+			if err := tx.Put(store.Files, f.SHA256, store.File{OwnedFile: contract.OwnedFile{FileRef: f}, Seen: row.Seen}, row.Seen.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	e.reopen()
+	s = spec("true") // names one before the queue has looked
+	s.Project, s.Files = "early", contract.FileManifest{"in": f}
+	e.submit(s)
+	want["project:early"] = 1
+	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
+	if (contract.Policy{}).Stores(row.For, "m") {
+		t.Fatalf("%v: may go anywhere before anyone knows whose it was", row.For)
+	}
+	all := recorded()
+	if !maps.Equal(all[f], want) || !maps.Equal(all[production], map[string]int{"project:d": 1, "production:d": 1}) || all[nobodys] == nil || len(all[nobodys]) != 0 {
+		t.Fatalf("files after the update %+v", all)
+	}
+	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
+	if want := t0.Add(time.Second); !row.Seen.Equal(want) {
+		t.Fatalf("seen %s, want %s", row.Seen, want)
+	}
+
+	// A project that names it later joins them, even once nobody held it.
+	_, err = e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(f) })
+	must(t, err)
+	s = spec("true")
+	s.Project, s.Files = "late", contract.FileManifest{"in": f}
+	e.submit(s)
+	want["project:late"] = 1
+	if all := recorded(); !maps.Equal(all[f], want) {
+		t.Fatalf("files %+v, want %+v", all[f], want)
+	}
+}
+
+func TestASubmissionWaitsForItsWheels(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	pending := apiErr(503, contract.CodeFileCopyPending, "still being copied")
+	e.q.cfg.CheckInputs = func(context.Context, contract.Spec) []error { return []error{pending} }
+	// A receiver hears of a job refused for good, not of one to send again.
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("true"), NotifyTarget: "t"}); code(err) != contract.CodeFileCopyPending {
+		t.Fatalf("submitted before its wheels were safe: %v", err)
+	}
+	if len(e.q.jobs) != 0 {
+		t.Fatal("the refused job exists")
+	}
+}
+
+func TestStorageRules(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	b := &survivingBlobs{fakeBlobs: e.blobs}
+	e.cfg.Blobs = b
+	e.reopen()
+	_, err := e.q.SetPolicy(e.ctx, []byte("version: 1\nprojects:\n  some: {stored_on: [near]}\n  none: {stored_on: []}\n  open: {}\n"), 0)
+	must(t, err)
+	b.policy = contract.Policy{}
+	e.reopen() // the store hears the rules again
+	owners := func(projects ...string) map[string]int {
+		all := map[string]int{}
+		for _, p := range projects {
+			maps.Copy(all, contract.Spec{Project: p}.FileOwners())
+		}
+		return all
+	}
+	production := func(project string) map[string]int {
+		return contract.Spec{Project: project, Class: "production"}.FileOwners()
+	}
+	mixed := production("unruled")
+	maps.Copy(mixed, owners("open"))
+	private := contract.Spec{Project: "open", WorkerData: contract.WorkerDataEphemeral}.FileOwners()
+	for _, tc := range []struct {
+		owners    map[string]int
+		near, far bool
+	}{
+		{owners("some"), true, false},
+		{owners("none"), false, false},
+		{owners("open"), true, true},
+		{owners("open", "some"), true, false},
+		{owners("unruled"), true, true},
+		{map[string]int{contract.OwnerFleet: 1}, true, true},
+		{private, false, false},
+		{production("some"), true, false},
+		{production("none"), false, false},
+		{production("open"), false, false},
+		{production("unruled"), false, false},
+		{mixed, false, false},
+	} {
+		if near, far := b.policy.Stores(tc.owners, "near"), b.policy.Stores(tc.owners, "far"); near != tc.near || far != tc.far {
+			t.Errorf("%v: near %v, far %v", tc.owners, near, far)
+		}
+	}
+}
+
+// Releases refuse a rule they don't know, so they get the policy without it.
+func TestAnEarlierReleaseOpensAPolicyWithNewerRules(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	// Names defined in a rule that goes are used by others.
+	doc := `version: 1
+# why
+extension_device_holds: [{machine: m, identity: card, digest: ` + ref(1).SHA256 + `}]
+projects:
+  some: &base {stored_on: &near [near], max_concurrent: 2, classes: {experiment: {allowed_machines: *near}}}
+  open: {allowed_machines: *near}
+  like: {<<: *base, max_concurrent: 3}
+machines: {m: {classes: [&class production]}}
+tiers: [*class]
+`
+	p, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
+	must(t, err)
+	p.Warning = "" // about setting it, not part of it
+	e.reopen()
+	after, text, err := e.q.Policy(e.ctx)
+	must(t, err)
+	if string(text) != doc || !reflect.DeepEqual(after, p) || len(p.MachineClasses) != 1 || len(p.StoredOn) != 2 {
+		t.Fatalf("reopened with %q\n%+v, want %+v", text, after, p)
+	}
+	older := e.q.policyDoc.YAML
+	got, err := parsePolicy([]byte(older))
+	must(t, err)
+	p.Revision, p.StoredOn, p.MachineClasses = 0, nil, nil
+	if !reflect.DeepEqual(got, p) || strings.Contains(older, "stored_on") || strings.Contains(older, "machines: {") || strings.ContainsAny(older, "&*") {
+		t.Fatalf("an earlier release reads %q", older)
+	}
+}

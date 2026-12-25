@@ -286,7 +286,7 @@ func buildPlan(s contract.ProcessSpec, cfg Config, exe string, renumber func(san
 	}
 	pol.InputPaths = canonicalAll(compact(s.InputPaths))
 	// Read grants are not in own: a hidden path inside one stays hidden.
-	own := append([]string{cfg.StateRoot, exe, planPath(s.Dirs.Root)}, pol.Write...)
+	own := append(compact([]string{cfg.StateRoot, cfg.Enclosing, exe, planPath(s.Dirs.Root)}), pol.Write...)
 	if s.IsolatedBuild {
 		// Only the current plan and writable build subtree may pierce these
 		// roots, even if the worker stores them under a system tool path.

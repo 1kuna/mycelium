@@ -183,8 +183,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
 	}
-	if unsuited {
-		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), contract.GuestVersion
+	if unsuited && cause.GuestVersion != 0 { // one that doesn't name its version speaks for this job only
+		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), cause.GuestVersion
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
@@ -748,18 +748,18 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 	j.State, j.Diagnostic, j.Reason, j.FinishedAt = state, diag, reason, tptr(w.now)
 	w.note(j.ID, reason)
 	if inputsHeld(j, w.view(j.Parent)) {
-		w.see = append(w.see, refs(j.OwnInputs)...)
+		w.name(j.Spec, refs(j.OwnInputs)...)
 	} else {
-		w.see = append(w.see, refs(stored(j.Spec))...)
+		w.name(j.Spec, refs(stored(j.Spec))...)
 	}
-	w.see = append(w.see, refs(j.Outputs)...)
+	w.name(j.Spec, refs(j.Outputs)...)
 	if j.Dependency != nil {
-		w.see = append(w.see, refs(j.Dependency.Files)...)
+		w.name(j.Spec, refs(j.Dependency.Files)...)
 	}
 	if j.Checkpoint.Whole() { // it holds the job's memory, and nothing will wake it now
 		w.dropSave(j.Checkpoint)
 	} else {
-		w.see = append(w.see, j.SavedFiles()...)
+		w.name(j.Spec, j.SavedFiles()...)
 	}
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
@@ -767,7 +767,7 @@ func (q *Queue) finish(w *txn, j *store.Job, state contract.JobState, diag, reas
 			if a.ExpiredAt != nil && a.EndedAt == nil {
 				q.settleExpiry(w, w.attempt(id))
 			}
-			w.see = append(w.see, refs(a.Kept)...)
+			w.name(j.Spec, refs(a.Kept)...)
 		}
 	}
 	// A failed job's live attempt still stops through the move path.
@@ -1049,7 +1049,7 @@ func (q *Queue) resolve(w *txn, id string) {
 	}
 	dep := &contract.DependencyState{State: "ready", Execution: u.exec, Files: files, RebuiltBy: u.rebuilt}
 	dep.ReadyAt = tptr(w.now)
-	w.see = append(w.see, refs(files)...)
+	w.name(cj.Spec, refs(files)...)
 	if len(cj.Children) == 0 {
 		q.follow(w, cj, dep)
 		return

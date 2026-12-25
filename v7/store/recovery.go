@@ -57,6 +57,10 @@ func (d *DB) rollback(tx *sql.Tx) {
 // checkpointPages is SQLite's own default interval.
 const checkpointPages = 1000
 
+// shippedPages is the same for a shipped queue, whose checkpoint also moves
+// the point a restart replays from.
+const shippedPages = 4000
+
 // checkpoint copies committed pages from the WAL into the database on a
 // connection of its own. By default SQLite does this inside whichever commit
 // crosses the interval, so one decision would pay for a thousand pages and
@@ -78,7 +82,11 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 		case <-d.committed:
 		}
 		left, err := run("NOOP")
-		if err == nil && left >= checkpointPages {
+		if d.shipping != nil {
+			if err == nil && left >= shippedPages {
+				err = d.checkpointShipped(run)
+			}
+		} else if err == nil && left >= checkpointPages {
 			// A pass counts the pages written before it began. Ask again for
 			// those that landed meanwhile: SQLite reuses the WAL only once
 			// nothing is left, and steady commits would never allow that, so

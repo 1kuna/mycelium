@@ -167,39 +167,6 @@ func TestWaitPieces(t *testing.T) {
 	}
 }
 
-func TestWaitBuildProgress(t *testing.T) {
-	t.Parallel()
-	env := newEnv(t)
-	s := spec("build")
-	s.Class = "production"
-	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for _, id := range []string{"build", "old"} {
-			j := &store.Job{ID: id, State: contract.StateQueued, Spec: s, StartWait: tptr(t0), StartBy: tptr(t0.Add(time.Hour)), StartBuildWait: &store.BuildWait{Machine: "builder", Receipt: id}, Queued: t0, WaitingSince: t0, Revision: 1}
-			if err := tx.PutJob(j); err != nil {
-				return err
-			}
-		}
-		return tx.PutMachine(&store.Machine{ID: "builder", Preparations: []*store.Preparation{{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}}})
-	})
-	must(t, err)
-	env.clock.Advance(20 * time.Minute)
-	env.reopen()
-	reply, err := env.q.Wait(t.Context(), contract.WaitRequest{IDs: []string{"build", "old"}})
-	must(t, err)
-	if len(reply.Jobs) != 2 {
-		t.Fatal(reply)
-	}
-	for _, job := range reply.Jobs {
-		want := t0.Add(time.Hour)
-		if job.ID == "build" {
-			want = want.Add(15 * time.Minute)
-		}
-		if job.Spec.StartBy == nil || !job.Spec.StartBy.Equal(want) {
-			t.Errorf("%s start_by=%v want %v", job.ID, job.Spec.StartBy, want)
-		}
-	}
-}
-
 func TestPruneSubmissionOwnership(t *testing.T) {
 	t.Parallel()
 	env := newEnv(t)

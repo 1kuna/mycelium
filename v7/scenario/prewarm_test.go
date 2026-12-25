@@ -140,7 +140,9 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 	}
 }
 
-func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
+// A production job failed at its ten-minute start window with zero starts: its
+// environment had waited all that time to be built, and its retry met the same.
+func TestPendingPreparationPausesProductionWindow(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -161,11 +163,258 @@ func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
 	f.clock.Advance(10 * time.Second)
 	m.checkin()
 	f.tick()
-	if got := f.job(a.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("pending build paused the production window: %s %s", got.State, got.DiagnosticCode)
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentPending)
+	// Tool setup, unpacking and publishing report no installer progress.
+	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID}}
+	for range 10 {
+		f.step()
 	}
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentBuilding)
 	if got := f.job(b.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("absolute start_by did not expire: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// After its images were evicted, production repeated each extension's check on
+// the card before its command, inside a start window that had 66 seconds left.
+func TestCheckBeforeStartPausesProductionWindow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		absolute, silent bool
+		want             contract.JobState
+	}{
+		{name: "relative window", want: contract.StateRunning},
+		{name: "silent machine", silent: true, want: contract.StateFailed},
+		{name: "absolute cutoff", absolute: true, want: contract.StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := cpuBox
+			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+			f := newFleet(t, host)
+			f.planner = "pour"
+			f.restart()
+			m := f.machine("cpu-a")
+			m.checks = true
+			ext := contract.Extension{Files: map[string][]byte{
+				"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: repeat a check before production starts
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+				"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+			}}
+			if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+				t.Fatal(err)
+			}
+			s := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", WorkerData: contract.WorkerDataEphemeral}
+			if tc.absolute {
+				cutoff := f.clock.Now().Add(20 * time.Second)
+				s.StartBy = &cutoff
+			} else {
+				s.StartWindow = "20s"
+			}
+			j := f.submit(s)
+			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+			m.ready = []string{m.reply.Recipe.Key}
+			m.checkin()
+			f.until("grant the job", func() bool { return m.attempt(j.ID) != nil })
+			a := m.attempt(j.ID)
+			if a.phase != contract.PhasePreparing || (a.launch.StartBy != nil) != tc.absolute {
+				t.Fatalf("launch in phase %s with start_by %v", a.phase, a.launch.StartBy)
+			}
+			for range 180 {
+				if tc.silent {
+					f.clock.Advance(time.Second)
+					f.tick()
+				} else {
+					f.step()
+				}
+			}
+			got := f.job(j.ID)
+			if got.State != tc.want || got.State == contract.StateFailed && got.DiagnosticCode != "start_deadline_exceeded" {
+				t.Fatalf("after three minutes of its check: %s %s, want %s", got.State, got.DiagnosticCode, tc.want)
+			}
+			if tc.want != contract.StateRunning {
+				return
+			}
+			now := f.clock.Now()
+			a.phase, a.began = contract.PhaseRunning, &now
+			m.checkin()
+			if err := m.exit(j.ID, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.job(j.ID); got.State != contract.StateSucceeded {
+				t.Fatalf("after its check: %s %s", got.State, got.DiagnosticCode)
+			}
+		})
+	}
+}
+
+// Production's images were evicted while less urgent jobs copied their inputs.
+// Those copies kept the disk and RAM, each new one took what the last gave
+// back, and the card's check ran again after the grant. Four tries in a row
+// used up their start window before the command began.
+func TestProductionStartsPastStagingWorkAndAnOldCardCheck(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		jobs int
+		ram  float64 // GB each, of 64
+		room uint64  // on the disk
+	}{
+		{"disk", 3, 18, 78 * gib},
+		{"all the RAM", 4, 16, 400 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) { productionStartsPastStagingWork(t, tc.jobs, tc.ram, tc.room) })
+	}
+}
+
+func productionStartsPastStagingWork(t *testing.T, jobs int, ram float64, room uint64) {
+	host := xpuHost
+	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	f := newFleet(t, host)
+	f.planner = "pour"
+	f.restart()
+	m := f.machine("xpu-a")
+	m.setups = host.cpus
+	const input, environment = 20 * gib, 32 * gib
+	var staging []*held
+	copying := func() (n uint64) {
+		for _, a := range m.attempts {
+			if slices.Contains(staging, a) {
+				n++
+			}
+		}
+		return n
+	}
+	built := false
+	m.volume = func() contract.DiskVolume { // each copy is half written
+		v := contract.DiskVolume{ID: "root", Roots: []string{"/"}, StateRoot: true, CacheRoot: true, TotalBytes: 800 * gib, LentBytes: 700 * gib,
+			RoomBytes: room - copying()*input/2, Idle: &contract.IdleDisk{}}
+		if built {
+			v.RoomBytes -= min(v.RoomBytes, environment)
+		}
+		v.FreeBytes = v.RoomBytes + 40*gib
+		for i, a := range staging {
+			if m.attempts[a.ref] == a {
+				v.Writes = append(v.Writes, contract.PendingWrite{ID: uint64(i + 1), Owner: a.ref, Content: contract.SharedInputKey(a.launch.SharedInputs["data"]), Peak: input, Remaining: input / 2})
+			}
+		}
+		return v
+	}
+	low := map[string]bool{}
+	submitLow := func() {
+		n := len(low)
+		s := sized(command(fmt.Sprint("experiment ", n)), ram)
+		s.Preemptible = true
+		s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: fmt.Sprint("data-", n), SHA256: strings.Repeat(fmt.Sprintf("%02x", n+1), 32), SizeBytes: int64(input)}}
+		low[f.submit(s).ID] = true
+	}
+	step := func() {
+		f.step()
+		for ref, a := range m.attempts {
+			if !low[ref.Job] {
+				continue
+			}
+			if !slices.Contains(staging, a) {
+				staging = append(staging, a)
+				a.phase, a.began = contract.PhaseStaging, nil
+			}
+			if a.stop != nil && a.phase == contract.PhaseStaging {
+				a.phase = contract.PhaseExited
+				if err := m.exit(ref.Job, 1, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	until := func(what string, cond func() bool) {
+		t.Helper()
+		for range 90 {
+			if cond() {
+				return
+			}
+			step()
+		}
+		t.Fatalf("never: %s", what)
+	}
+	for range jobs {
+		submitLow()
+	}
+	until("less urgent copies take the disk and RAM", func() bool { return copying() == uint64(jobs) })
+	for range 3 { // ready to take whatever those give back
+		submitLow()
+	}
+	ext := contract.Extension{Files: map[string][]byte{
+		"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: start production on a card whose check is out of date
+variants:
+  - target: {os: linux, arch: amd64, platform: xpu}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+		"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+	}}
+	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+		t.Fatal(err)
+	}
+	registered, err := env.Register(ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.checks = true
+	s := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", StartWindow: "20s"}
+	s.Needs.HostMemoryGB = 40
+	variants, err := env.Variants(s, &registered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := variants[0].Environment.ImageKey
+	m.buildStaging = map[string]uint64{image: environment / 2} // it is there twice while published
+	j := f.submit(s)
+	until("build production's environment", func() bool { return m.reply.Recipe != nil })
+	kept := 0
+	for _, a := range m.attempts {
+		if a.stop == nil {
+			kept++
+		}
+	}
+	if kept != jobs-1 {
+		t.Fatalf("%d copies were left beside production's build, want %d", kept, jobs-1)
+	}
+	recipe := m.reply.Recipe
+	m.environments = map[string]contract.EnvironmentPreparation{recipe.Key: {State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID}}
+	for range 60 {
+		step()
+	}
+	m.environments, m.ready, built = nil, []string{recipe.Key}, true
+	until("grant production", func() bool { return m.attempt(j.ID) != nil })
+	a := m.attempt(j.ID)
+	for range 60 { // the card's check
+		step()
+	}
+	if got := f.job(j.ID); got.Attempt != 1 || got.State != contract.StateRunning || a.stop != nil {
+		t.Fatalf("during its card check: %s %s, attempt %d", got.State, got.DiagnosticCode, got.Attempt)
+	}
+	now := f.clock.Now()
+	a.phase, a.began = contract.PhaseRunning, &now
+	m.checkin()
+	if err := m.exit(j.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.job(j.ID); got.State != contract.StateSucceeded {
+		t.Fatalf("production ended %s %s", got.State, got.DiagnosticCode)
 	}
 }
 
@@ -452,7 +701,7 @@ func TestSlowPreparationRetainsProductionWindowAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
+func TestSilentMachineSpendsStartWindowDuringBuild(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -472,10 +721,12 @@ func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
 		f.step()
 	}
 	assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
-	f.clock.Advance(4 * time.Hour)
-	f.tick()
+	for range 10 {
+		f.clock.Advance(time.Minute)
+		f.tick()
+	}
 	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("stale build evidence paused the window: %s %s", got.State, got.DiagnosticCode)
+		t.Fatalf("a build on a silent machine paused the window: %s %s", got.State, got.DiagnosticCode)
 	}
 }
 
@@ -706,4 +957,66 @@ func (c *versionedImageCache) Entries() []contract.CacheEntry { return slices.Cl
 func (c *versionedImageCache) Remove(_ context.Context, key string) error {
 	*c = slices.DeleteFunc(*c, func(e contract.CacheEntry) bool { return e.Key == key })
 	return nil
+}
+
+// A card check that never returned looked like any running job, or like a
+// stalled command, while the next job waited for its card.
+func TestStatusNamesASilentCheck(t *testing.T) {
+	t.Parallel()
+	host := smallGPU
+	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	f := newFleet(t, host)
+	m := f.machine("small-gpu-a")
+	ext := contract.Extension{Files: map[string][]byte{
+		"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: check a card before production starts
+variants:
+  - target: {os: linux, arch: amd64, platform: cuda}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+		"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+	}}
+	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+		t.Fatal(err)
+	}
+	spec := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", ExclusiveDevice: true}
+	past := f.submit(spec) // its command took a minute, which says nothing about a check
+	f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+	m.ready = []string{m.reply.Recipe.Key}
+	f.until("run it once", m.runsAny(past.ID))
+	if err := m.exit(past.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.checks = true
+	job := f.submit(spec)
+	f.until("grant the job", func() bool { return m.attempt(job.ID) != nil })
+	a := m.attempt(job.ID)
+	status := func() string {
+		t.Helper()
+		got := f.job(job.ID)
+		if got.Stall != nil {
+			t.Fatalf("a check is judged by how long commands run: %s", got.Stall)
+		}
+		return got.Reason
+	}
+	if got := status(); !strings.HasPrefix(got, "setting up checked on cuda:0 for ") || strings.Contains(got, "silent") {
+		t.Fatalf("a new check: %q", got)
+	}
+	for range 120 {
+		f.clock.Advance(time.Minute)
+		a.quiet += time.Minute
+		m.checkin()
+		f.tick()
+	}
+	if got := status(); !strings.Contains(got, "its check silent for 2h0m0s. ") || !strings.HasSuffix(got, "run myce cancel "+job.ID+" and resubmit") {
+		t.Fatalf("a silent check: %q", got)
+	}
+	if a.stop != nil {
+		t.Fatalf("it was ended: %+v", a.stop)
+	}
 }

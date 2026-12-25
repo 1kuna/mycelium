@@ -11,9 +11,7 @@ import (
 
 func (e *env) viewOf(id string) contract.JobView {
 	e.t.Helper()
-	e.q.mu.Lock()
-	defer e.q.mu.Unlock()
-	for _, j := range e.q.snapshot().Jobs {
+	for _, j := range e.snapshot().Jobs {
 		if j.ID == id {
 			return j
 		}
@@ -87,7 +85,7 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	r := running(ref)
 	r.CanMove = contract.MoveProgram
 	e.checkin("a", "s1", r)
-	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, To: "b"}}
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, To: "b"})
 	e.tick()
 	if d := find(e.checkin("a", "s1", r), contract.ActStop); d == nil || !d.Save {
 		t.Fatalf("stop %+v", d)
@@ -102,6 +100,9 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	v := e.viewOf(id)
 	if v.State != contract.StateRunning || v.CarryTo != "" || v.Running.Stopping || v.Running.Resumable || v.Running.StaysWhy != "it uses io_uring" {
 		t.Fatalf("after: %+v %+v", v, v.Running)
+	}
+	if j := e.job(id); j.StaysWhy != "it uses io_uring" {
+		t.Fatalf("status doesn't say why it stays: %+v", j)
 	}
 	if err := e.complete("a", "s1", ref, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)
@@ -120,7 +121,7 @@ func TestAFrozenProgramIsExpectedSoon(t *testing.T) {
 	r := running(ref)
 	r.CanMove = contract.MoveProgram
 	e.checkin("a", "s1", r)
-	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"}}
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"})
 	e.tick()
 	d := find(e.checkin("a", "s1", r), contract.ActStop)
 	if d == nil || d.Grace != contract.FirstSaveGrace {
@@ -396,7 +397,7 @@ func TestAnUnsandboxedJobIsNotSavedWhole(t *testing.T) {
 	if d == nil {
 		t.Fatal("no start")
 	}
-	if l := d.Launch; l.SavesWhole {
+	if l := d.Launch; l.SavesWhole || l.StaysWhy == "" {
 		t.Errorf("isolation %q, and it may be saved whole", l.Variant.Isolation)
 	}
 }

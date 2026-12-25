@@ -2715,17 +2715,38 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 	}
 }
 
+type blockedProbes struct {
+	blockedBuildProbe
+	views wheelProbeEnvs
+}
+
+func (blockedProbes) SupportsWheelImages() bool { return true }
+
+func (p blockedProbes) ProbeWheelViews(ctx context.Context, root string, changed func()) error {
+	return p.views.ProbeWheelViews(ctx, root, changed)
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := makeHarness(t)
 		cfg := h.config()
 		entered, canceled, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		releaseCleanup := sync.OnceFunc(func() { close(release) })
-		cfg.Envs = blockedBuildProbe{entered: entered, cleanup: func() {
-			close(canceled)
-			<-release
-			close(cleaned)
-		}}
+		var viewCleaned atomic.Bool
+		cfg.Envs = blockedProbes{
+			blockedBuildProbe{entered: entered, cleanup: func() {
+				close(canceled)
+				<-release
+				close(cleaned)
+			}},
+			wheelProbeEnvs{probe: func(ctx context.Context, _ string) error {
+				<-ctx.Done()
+				<-release
+				time.Sleep(time.Second)
+				viewCleaned.Store(true)
+				return ctx.Err()
+			}},
+		}
 		cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
 			select {
 			case <-entered:
@@ -2740,6 +2761,9 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 			case <-cleaned:
 			default:
 				t.Error("re-exec ran before the build probe released its volume")
+			}
+			if !viewCleaned.Load() {
+				t.Error("re-exec ran before the view probe removed its folder")
 			}
 			if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
 				lock.Close()
@@ -6076,13 +6100,14 @@ func (a prefetchAPI) FetchPrefetch(_ context.Context, r contract.PrefetchRequest
 
 type prefetchStager struct {
 	fakeStager
-	fetch func(context.Context, contract.Launch) error
+	fetch func(ctx, next context.Context, l contract.Launch) error
 }
 
-func (prefetchStager) Evictions() uint64 { return 0 }
+func (prefetchStager) Idle(context.Context) {}
+func (prefetchStager) Evictions() uint64    { return 0 }
 
-func (s prefetchStager) Prefetch(ctx context.Context, l contract.Launch) error {
-	return s.fetch(ctx, l)
+func (s prefetchStager) Prefetch(ctx, next context.Context, l contract.Launch) error {
+	return s.fetch(ctx, next, l)
 }
 
 func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
@@ -6092,10 +6117,10 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 		source := h.xfer.ref("source")
 		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"model.bin": model}, Source: &source}
 		h.w.cfg.API = prefetchAPI{h.api, inputs}
-		var calls []context.Context
+		var calls, all []context.Context
 		finishFirst := make(chan struct{})
-		h.w.cfg.Stager = prefetchStager{fetch: func(ctx context.Context, l contract.Launch) error {
-			calls = append(calls, ctx)
+		h.w.cfg.Stager = prefetchStager{fetch: func(whole, ctx context.Context, l contract.Launch) error {
+			calls, all = append(calls, ctx), append(all, whole)
 			switch len(calls) {
 			case 1:
 				<-finishFirst
@@ -6130,11 +6155,19 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 		if calls[0].Err() == nil || calls[1].Err() == nil {
 			t.Fatal("superseded transfers were not cancelled")
 		}
+		if all[0].Err() != nil {
+			t.Fatal("a superseded copy from the NAS would lose its input")
+		}
 		check("waiting", false, 3)
 		check("other", false, 4)
 		check("other", true, 4)
 		if calls[3].Err() == nil {
 			t.Fatal("private worker continued prefetch")
+		}
+		for _, ctx := range all {
+			if ctx.Err() == nil {
+				t.Fatal("private worker continued a superseded copy")
+			}
 		}
 		check("other", false, 5)
 		h.api.push(contract.CheckinReply{Off: "maintenance", Prefetch: "other"})
@@ -6332,6 +6365,25 @@ func TestUnchangedDemandStaysProtected(t *testing.T) {
 		if !maps.Equal(sweep.keys, step.want) {
 			t.Fatalf("after %+v the worker protects %v, want %v", step.reply, sweep.keys, step.want)
 		}
+	}
+}
+
+// A queue from before Spec.Stays lets the machine save a networked job whole and
+// leaves it to the worker not to.
+func TestAnOlderQueuesNetworkedJobIsNotSavedWhole(t *testing.T) {
+	for _, network := range []bool{false, true} {
+		h := makeHarness(t)
+		h.moves = true
+		h.boot()
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole, l.Variant.Network = true, network })}})
+		h.until(func() bool { return h.runner.count() == 1 }, false)
+		h.runner.mu.Lock()
+		save := h.runner.starts[0].Save
+		h.runner.mu.Unlock()
+		if (save == "") != network {
+			t.Errorf("network %v: saved whole in %q", network, save)
+		}
+		h.runner.proc(0).exit(contract.Exit{})
 	}
 }
 
