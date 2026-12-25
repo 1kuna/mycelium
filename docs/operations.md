@@ -388,6 +388,12 @@ Running attempts keep running. The command performs these steps in order.
    job, or a change of checkout, stops publication. Rerun a failed job on
    GitHub, then rerun the deploy. If a newer commit replaced the run, deploy
    that commit.
+
+   A commit that is not on main, such as a few fixes on top of the live
+   version, needs a full run of its own with the same jobs passed. Start it
+   with `gh workflow run main-quick.yml --ref BRANCH`. Its `build` job uses the
+   self-hosted runner. The commit must also contain the version that is live,
+   which the deploy checks just before it approves the release.
 5. Publishes the qualified binaries under the recorded version. The
    publisher signs the manifest with its own key and moves the release into
    place atomically. The driver verifies the signature and checks the returned

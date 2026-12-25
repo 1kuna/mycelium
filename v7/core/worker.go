@@ -473,9 +473,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		if changed := w.machines[c.Machine]; changed != nil {
 			rec = changed
 		}
-		if m != nil {
-			q.recordBuildProgress(w, rec, c, m.allowance())
-		}
 		q.settlePreparations(w, rec, c)
 		rec = cmp.Or(w.machines[c.Machine], rec)
 		builds := q.selectedBuilds(w, rec, c, custodyIncomplete)
@@ -734,14 +731,13 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 			// A replacement worker must advertise its own staging recovery.
 			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
-			// The installers are gone. Stop start-window credit immediately,
-			// but let a successor deliver a published marker even if its
+			// The installers are gone, but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
 			for _, p := range rec.Preparations {
 				if p.Fault != nil {
 					continue
 				}
-				ended := p.End(w.now)
+				ended := p.End()
 				if !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
 					ended.Ended, ended.Recovering = false, true
 				}
@@ -1859,7 +1855,8 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
-	if j.StartBy != nil && j.Starts == 0 {
+	// A relative window waits for a setup, whose length nobody knows yet.
+	if j.StartBy != nil && j.Starts == 0 && !(a.Prepare && j.Spec.StartBy == nil) {
 		l.StartBy = q.startBy(j, q.clock.Now())
 	}
 	if !mv.Inventory.RetainsData(0) {

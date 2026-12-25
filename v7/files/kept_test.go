@@ -272,7 +272,7 @@ func TestKeepDuringStagingSharesOneTransfer(t *testing.T) {
 	served := f.q.store.index.served.Load()
 	ctx := t.Context()
 	// The holdings reporter must stay responsive while the job owns the miss.
-	path, _, err := w.stager.file(ctx, ref, t.TempDir(), func(tmp string) error {
+	path, _, err := w.stager.file(ctx, ref, t.TempDir(), func(ctx context.Context, tmp string) error {
 		reported := make(chan struct{})
 		go func() {
 			w.keeper.apply(ctx, contract.HoldingsReply{Keep: []contract.FileRef{ref}})

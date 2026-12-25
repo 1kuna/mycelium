@@ -11,15 +11,15 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
   environment build or data; the only bound is the room the host actually
   has (free space above its floor, or its Mycelium storage reservation).
 
-- Implementer's reading for #3024, 2026-12-11. A relative production start
-  window pauses during a required build while the queue has fresh evidence
-  that the worker is running its installer. Waiting for the build slot,
-  disk headroom or a retry consumes the window. Production preparation can
+- Implementer's reading, 2026-12-24, replacing the one for #3024. A relative
+  production start window pauses while Mycelium has the job's environment
+  still to prepare: waiting for a build slot, RAM or disk, building in any
+  phase, or waiting to retry. It also pauses after a grant that still has an
+  environment to install or an extension's check to repeat. It binds on a
+  silent machine, a machine that can't run the job, and any other grant. Production preparation can
   take the slot from a lower class once its own disk, RAM and retry checks
   pass. A build needs no idle CPU core, because it shares the processors at
-  the priority of the job it is for (#4037, 2026-12-24). A build keeps
-  its receipt while the installer runs, and earns pause credit while the
-  queue has fresh evidence from that receipt. Busy capacity pauses the
+  the priority of the job it is for (#4037, 2026-12-24). Busy capacity pauses the
   relative window under the existing placement rules. An absolute
   `start_by` and `give_up_at` continue to run.
 

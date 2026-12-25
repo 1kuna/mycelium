@@ -206,11 +206,12 @@ deadlines and older submissions win. Fair share alone never interrupts work.
 Production with a `start_window` or an absolute `start_by` must start within
 it; production without either has no start deadline and waits for room like
 any job. Waiting for busy capacity or a
-host or card an operator turned off pauses the relative window. A required
-background build pauses it while the worker is running its installer and
-reporting progress on its preparation receipt.
-Waiting for a build slot, disk headroom, an installer lock, registry recovery
-or a retry consumes the window. `start_by` and `give_up_at` never pause.
+host or card an operator turned off pauses the relative window. So does
+waiting for Mycelium to prepare its environment, from the wait for room to
+build it through every phase of the build and any retry, and so does the setup
+of a grant that still installs its environment or repeats its extension's
+check. A machine that has gone silent, or any other granted start that is slow,
+uses the window. `start_by` and `give_up_at` never pause.
 When a worker withdraws verified wheel-image support after a launch refusal,
 protected image grants wait for the worker to prove that capability again.
 After an attempt reports a disk allocation refusal, that worker waits for a

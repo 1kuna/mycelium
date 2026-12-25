@@ -202,8 +202,9 @@ jobs:
 
   # Release evidence. v7-deploy reads the `release` job for the commit it
   # ships, so nothing is tested again on the signing Mac or through the queue.
+  # A commit that is not on main needs a run started by hand.
   release:
-    if: github.event_name == 'push'
+    if: github.event_name != 'pull_request'
     needs: [darwin, linux-release]
     runs-on: ubuntu-24.04
     steps:

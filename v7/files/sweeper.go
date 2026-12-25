@@ -697,7 +697,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	}
 	refusal := noWriteRoom{path: path, need: bytes}
 	spare, _ := ctx.Value(spareKey{}).(bool)
-	spare = spare || mode == sweepAhead
+	// A pass that only restores the floor or the store's size is for no write of
+	// production's, which asks for its own room.
+	spare = spare || mode == sweepAhead || bytes == 0
 	// fits also reports whether the reservation, not this volume's free
 	// space, is what is short.
 	fits := func() (bool, bool, error) {
