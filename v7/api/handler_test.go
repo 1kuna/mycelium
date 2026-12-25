@@ -644,6 +644,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		Stall:             &contract.Stall{QuietSeconds: 60, WaitedSeconds: 60, LongestRunSeconds: 10, Runs: 3, Machine: "m1", Pieces: 1, Piece: "a", Upstream: "producer"},
 		QuietSeconds:      60,
 		WaitedSeconds:     60,
+		StaysWhy:          "it has a sidecar",
 		Spec: contract.Spec{Name: "n", Project: "p", JobPriority: "urgent", Priority: "experiment", Class: "experiment", SubmissionKey: key, Resumable: true,
 			PlacementCost:  &contract.PlacementCost{Version: 2, Rows: []contract.PlacementTime{{}, {HostPeers: 1}}},
 			Needs:          contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"cuda"}}, MemoryGB: 1},

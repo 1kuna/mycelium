@@ -543,6 +543,9 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	if cur.StartedAt != nil {
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
 	}
+	if cur.EndedAt == nil {
+		out.StaysWhy = cur.StaysWhy
+	}
 	if cur.Live() && cur.EndedAt != nil {
 		out.Copies = append(out.Copies, attemptCopy(ck, cur))
 	}
