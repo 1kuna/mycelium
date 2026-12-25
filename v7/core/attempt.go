@@ -230,7 +230,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case a.StartedAt == nil:
 	case o.Peaks["ram"].Killed:
 		j.MemoryKills++
-	case !ranShort(a):
+	case !ranShort(a) && (a.Stop == nil || !priorityStop(a.Stop.Cause)): // else it hasn't shown that it can run
 		j.MemoryKills = 0
 	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed

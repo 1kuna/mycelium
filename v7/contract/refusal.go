@@ -232,12 +232,12 @@ const ownRAMDelay = 15 * time.Second
 
 // Freed adds what the refused try itself held, which is free again. A kernel
 // kill can take other jobs with it, and the next try needs the machine emptied,
-// so each kill in a row doubles the delay: a job that no machine can hold soon
-// leaves them alone, and one that can run waits about as long as it has already
-// been failing.
+// so each kill in a row doubles the delay, up to 64 minutes: a job that no
+// machine can hold soon leaves them alone, and one that can run loses no night
+// to it.
 func (r Refusal) Freed(ram uint64) Refusal {
 	if ram > 0 {
-		r.Tried, r.After = map[string]uint64{"ram": AddBytes(r.Tried["ram"], ram)}, ownRAMDelay<<min(max(0, r.Times-1), 24) // more would overflow
+		r.Tried, r.After = map[string]uint64{"ram": AddBytes(r.Tried["ram"], ram)}, ownRAMDelay<<min(max(0, r.Times-1), 8)
 	}
 	return r
 }
@@ -408,7 +408,9 @@ func (r Refusal) delayed(m *MachineView) bool {
 		return false
 	}
 	if r.Kind == RefusedRAM {
-		return m.Sample.usableRAM() <= r.Tried["ram"]
+		// After a kernel kill, more room can be what else filled the machine and
+		// then let go, and it may do so again.
+		return len(r.Need) > 0 || m.Sample.usableRAM() <= r.Tried["ram"]
 	}
 	if !at.After(r.At.Add(time.Minute)) {
 		return true
