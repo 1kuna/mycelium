@@ -116,9 +116,6 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	slices.SortStableFunc(leaving, func(a, b CopyHolder) int { return cmp.Compare(rank(b.WantsOut), rank(a.WantsOut)) })
 	remaining := hs
 	for _, h := range leaving {
-		if h.Barred && h.Present && h.Kept && slices.ContainsFunc(hs, CopyHolder.counts) {
-			d.Drop = append(d.Drop, h.Machine)
-		}
 		if h.counts() && !h.Fixed && safe(without(remaining, h)) {
 			remaining = without(remaining, h)
 			d.Drop = append(d.Drop, h.Machine)
@@ -187,8 +184,7 @@ type copies struct {
 	owners    map[string]map[string]int         // whose each of those files is: empty if nothing named it yet
 	naming    naming                            // what the queue said about that since
 	policy    *contract.Policy                  // where owners let their files be stored
-	onShare   func(sha string, size int64) bool // whether the NAS has a verified copy; nil without one
-	slow      map[string]wait                   // files a decision waits for, and since when
+	onShare   func(sha string) bool             // whether a copy on the NAS was read back right; nil without a NAS
 	listing   map[string]struct{}               // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{}               // digests retention removed and nothing stored again
 	dirty     map[string]struct{}               // digests whose holders changed
@@ -218,6 +214,7 @@ type keeper struct {
 	asked     time.Time                   // when it last said it is about to leave
 	going     bool                        // whether that still held at the last look
 	keeping   map[string]contract.FileRef // asked to keep, not yet reported kept
+	asking    int64                       // the bytes of those
 	fetching  string                      // the one of them it has to fetch
 	failed    map[string]struct{}         // keeps it could not finish; forgotten when a machine arrives or its room grows
 	releasing map[string]struct{}         // asked to drop in its last reply
@@ -295,7 +292,6 @@ func (x *index) removed(sha string, condemned bool) {
 	if x.listing != nil {
 		x.listing[sha] = struct{}{}
 	}
-	delete(x.slow, sha)
 	if condemned {
 		x.condemned[sha] = struct{}{}
 		delete(x.refs, sha)
@@ -463,7 +459,7 @@ func (x *index) keeps(machine string, h *holding, kept []string) {
 			x.touch(sha)
 		}
 		if _, asked := h.keeping[sha]; asked {
-			delete(h.keeping, sha)
+			h.unask(sha)
 			x.fetched(h, sha)
 		}
 	}
@@ -500,7 +496,7 @@ func (x *index) look(now time.Time) {
 			x.touch(sha)
 			x.fetched(h, sha)
 		}
-		h.keeping, h.releasing = nil, nil
+		h.keeping, h.asking, h.releasing = nil, 0, nil
 		if present {
 			x.rescan = true
 			for _, other := range x.machines {
@@ -559,7 +555,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 	}
 	for _, sha := range r.Failed {
 		if _, asked := h.keeping[sha]; asked {
-			delete(h.keeping, sha)
+			h.unask(sha)
 			h.failed = set(h.failed, sha)
 			x.fetched(h, sha)
 			x.touch(sha)
@@ -652,7 +648,7 @@ func (x *index) file(sha string) (size int64, covered bool) {
 
 // mayDrop reports whether machine may drop sha now: retention removed the
 // file, two other machines on different hosts keep it, or its owner allows no
-// copy there and another one is good, on the share too. Only machines
+// copy there and the NAS has a good one, or without a NAS another holder. Only machines
 // whose current list the queue holds count here, so a copy another machine
 // has since dropped never stands in for one.
 func (x *index) mayDrop(sha, machine string) bool {
@@ -665,8 +661,13 @@ func (x *index) mayDrop(sha, machine string) bool {
 			hs[i].Present = false
 		}
 	}
-	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine) ||
-		slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && x.onShare != nil && x.onShare(sha, size)
+	if slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && !condemned {
+		if x.onShare != nil {
+			return safe(hs) || x.onShare(sha)
+		}
+		return slices.ContainsFunc(hs, CopyHolder.counts)
+	}
+	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
 }
 
 // holdersOf lists the store and every machine that holds or is fetching
@@ -691,10 +692,7 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 	for name, h := range x.machines {
 		_, held := h.files[sha]
 		_, keeping := h.keeping[sha]
-		room := h.room
-		for _, ref := range h.keeping {
-			room -= ref.SizeBytes
-		}
+		room := h.room - h.asking
 		if _, failed := h.failed[sha]; failed || unnamed {
 			room = 0
 		}
@@ -740,7 +738,7 @@ func (x *index) decide(sha string) {
 	for i, c := range all {
 		if c.Barred && c.Keeping { // asked before its owner said no
 			h := x.machines[c.Machine]
-			delete(h.keeping, sha)
+			h.unask(sha)
 			x.fetched(h, sha)
 			all[i].Keeping = false
 		}
@@ -766,7 +764,7 @@ func (x *index) decide(sha string) {
 	ref := contract.FileRef{SHA256: sha, SizeBytes: size}
 	target := x.machines[d.Keep]
 	if _, cached := target.files[sha]; cached {
-		target.keeping = keepRef(target.keeping, ref)
+		target.ask(ref)
 		delete(x.waiting, sha)
 		return
 	}
@@ -783,19 +781,26 @@ func (x *index) decide(sha string) {
 		}
 		target = x.machines[d.Keep]
 	}
-	target.keeping, target.fetching = keepRef(target.keeping, ref), sha
+	target.ask(ref)
+	target.fetching = sha
 	if fromStore {
 		x.feeding = sha
 	}
 	delete(x.waiting, sha)
 }
 
-func keepRef(m map[string]contract.FileRef, ref contract.FileRef) map[string]contract.FileRef {
-	if m == nil {
-		m = map[string]contract.FileRef{}
+func (h *holding) ask(ref contract.FileRef) {
+	h.unask(ref.SHA256)
+	if h.keeping == nil {
+		h.keeping = map[string]contract.FileRef{}
 	}
-	m[ref.SHA256] = ref
-	return m
+	h.keeping[ref.SHA256] = ref
+	h.asking += ref.SizeBytes
+}
+
+func (h *holding) unask(sha string) {
+	h.asking -= h.keeping[sha].SizeBytes
+	delete(h.keeping, sha)
 }
 
 // settleBatch decides up to n changed files, then, when a machine came

@@ -1648,7 +1648,7 @@ type Policy struct {
 // file store, its disk and its NAS, keeps every file and isn't asked.
 func (p Policy) Stores(owners map[string]int, machine string) bool {
 	for owner := range owners {
-		if owner == ownerPrivate {
+		if owner == ownerPrivate || owner == OwnersEarlier {
 			return false
 		}
 		project, production := strings.CutPrefix(owner, ownerProduction)
@@ -1668,6 +1668,10 @@ const (
 	ownerProduction = "production:" // the project's production work
 	ownerPrivate    = "private"
 	OwnerFleet      = "fleet" // extensions, which every project may use
+
+	// OwnersEarlier marks a file that had owners before they were noted, until
+	// the queue has looked them up. It could be anyone's.
+	OwnersEarlier = "earlier"
 )
 
 // FileOwners says whose this job's files are.

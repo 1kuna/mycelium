@@ -103,6 +103,7 @@ type Queue struct {
 	sweep                      sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore                time.Time         // index cutoff of the active sweep
 	dropped                    chan struct{}     // FilesDropped
+	olderNamed                 atomic.Bool       // nameOlderFiles is done
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -278,7 +279,7 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := errors.Join(q.checkImport(), q.nameOlderFiles()); err != nil {
+	if err := q.checkImport(); err != nil {
 		db.Close()
 		return nil, err
 	}

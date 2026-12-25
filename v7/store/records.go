@@ -711,12 +711,14 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	}
 	// Storing the bytes of a file again names nobody, so it changes nothing
 	// about whose the file is.
+	// A row from an earlier release says that its owners weren't noted.
+	const had = `CASE WHEN json_type(CAST(files.data AS TEXT), '$.for') IS NULL THEN json_set(CAST(files.data AS TEXT), '$.for', json('{"` + contract.OwnersEarlier + `":1}')) ELSE CAST(files.data AS TEXT) END`
 	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
 		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
-			THEN json_patch(CAST(files.data AS TEXT), `+sent+`)
-			ELSE json_patch(`+sent+`, CAST(files.data AS TEXT)) END AS BLOB)`, at.UnixNano(), string(data))
+			THEN json_patch(`+had+`, `+sent+`)
+			ELSE json_patch(`+sent+`, `+had+`) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
 }
 
@@ -724,7 +726,18 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 // however recently they were named.
 func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 	for _, r := range refs {
-		if err := t.Put(Files, r.SHA256, File{OwnedFile: contract.OwnedFile{FileRef: r, For: nobody}, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+		var row File
+		ok, err := t.Get(Files, r.SHA256, &row)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			row.For = nobody
+		} else if row.For == nil {
+			row.For = map[string]int{contract.OwnersEarlier: 1}
+		}
+		row.FileRef, row.Seen = r, Dropped // whose it was still counts if something names it again
+		if err := t.Put(Files, r.SHA256, row, Dropped.UnixNano()); err != nil {
 			return err
 		}
 	}

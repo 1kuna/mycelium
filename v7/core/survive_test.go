@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -129,13 +130,32 @@ func TestAFileKeepsItsOwners(t *testing.T) {
 	})
 	must(t, err)
 	e.reopen()
+	s = spec("true") // names one before the queue has looked
+	s.Project, s.Files = "early", contract.FileManifest{"in": f}
+	e.submit(s)
+	want["project:early"] = 1
+	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
+	if (contract.Policy{}).Stores(row.For, "m") {
+		t.Fatalf("%v: may go anywhere before anyone knows whose it was", row.For)
+	}
 	all := recorded()
-	if !maps.Equal(all[f], want) || !maps.Equal(all[production], s.FileOwners()) || len(s.FileOwners()) != 2 || all[nobodys] == nil || len(all[nobodys]) != 0 {
+	if !maps.Equal(all[f], want) || !maps.Equal(all[production], map[string]int{"project:d": 1, "production:d": 1}) || all[nobodys] == nil || len(all[nobodys]) != 0 {
 		t.Fatalf("files after the update %+v", all)
 	}
 	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
 	if want := t0.Add(time.Second); !row.Seen.Equal(want) {
 		t.Fatalf("seen %s, want %s", row.Seen, want)
+	}
+
+	// A project that names it later joins them, even once nobody held it.
+	_, err = e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(f) })
+	must(t, err)
+	s = spec("true")
+	s.Project, s.Files = "late", contract.FileManifest{"in": f}
+	e.submit(s)
+	want["project:late"] = 1
+	if all := recorded(); !maps.Equal(all[f], want) {
+		t.Fatalf("files %+v, want %+v", all[f], want)
 	}
 }
 
@@ -203,16 +223,30 @@ func TestStorageRules(t *testing.T) {
 func TestAnEarlierReleaseOpensAPolicyWithNewerRules(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
-	doc := "version: 1\n# why\nprojects:\n  some: {stored_on: [near], max_concurrent: 2}\nmachines: {m: {classes: [production]}}\n"
+	// Names defined in a rule that goes are used by others.
+	doc := `version: 1
+# why
+extension_device_holds: [{machine: m, identity: card, digest: ` + ref(1).SHA256 + `}]
+projects:
+  some: &base {stored_on: &near [near], max_concurrent: 2, classes: {experiment: {allowed_machines: *near}}}
+  open: {allowed_machines: *near}
+  like: {<<: *base, max_concurrent: 3}
+machines: {m: {classes: [&class production]}}
+tiers: [*class]
+`
 	p, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
 	must(t, err)
 	e.reopen()
 	after, text, err := e.q.Policy(e.ctx)
 	must(t, err)
-	if string(text) != doc || !reflect.DeepEqual(after, p) || len(p.MachineClasses) != 1 || len(p.StoredOn) != 1 {
+	if string(text) != doc || !reflect.DeepEqual(after, p) || len(p.MachineClasses) != 1 || len(p.StoredOn) != 2 {
 		t.Fatalf("reopened with %q\n%+v, want %+v", text, after, p)
 	}
-	if want := "version: 1\n# why\nprojects:\n    some: {max_concurrent: 2}\n"; e.q.policyDoc.YAML != want {
-		t.Fatalf("an earlier release reads %q", e.q.policyDoc.YAML)
+	older := e.q.policyDoc.YAML
+	got, err := parsePolicy([]byte(older))
+	must(t, err)
+	p.Revision, p.StoredOn, p.MachineClasses = 0, nil, nil
+	if !reflect.DeepEqual(got, p) || strings.Contains(older, "stored_on") || strings.Contains(older, "machines: {") || strings.ContainsAny(older, "&*") {
+		t.Fatalf("an earlier release reads %q", older)
 	}
 }
