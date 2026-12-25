@@ -36,6 +36,7 @@ type Config struct {
 	EnvironmentEntryParents []string
 	Launcher                string
 	Hide                    []string
+	Enclosing               string
 	Credentials             []string
 	Installed               bool
 	Disposable              bool
