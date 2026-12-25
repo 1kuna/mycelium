@@ -24,7 +24,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -841,26 +840,41 @@ func (n *Node) Leads(ctx context.Context) error { return n.lead(ctx, func() {}) 
 func (n *Node) File() string { n.file.mu.Lock(); defer n.file.mu.Unlock(); return n.file.f.Name() }
 
 // End has the other members leave the group that this machine leads, and ends
-// the log here. Those that don't answer leave first: each change needs a
-// majority of the machines that stay.
+// the log here. Each step leaves a majority that answers, so the dead go first.
 func (n *Node) End() (file string, err error) {
-	servers := slices.DeleteFunc(n.Servers(), func(s raft.Server) bool { return s.ID == n.ID() })
-	silent := map[raft.ServerID]bool{}
-	for _, s := range servers {
-		silent[s.ID] = !n.answers(s.Address)
-	}
-	slices.SortStableFunc(servers, func(a, b raft.Server) int {
-		if silent[a.ID] == silent[b.ID] {
-			return 0
-		} else if silent[a.ID] {
-			return -1
+	for err == nil {
+		servers := n.Servers()
+		if n.Raft.State() != raft.Leader || len(servers) == 0 {
+			err = errors.New("another machine runs the queue")
+			break
 		}
-		return 1
-	})
-	for _, s := range servers {
-		if err == nil {
-			err = n.Raft.RemoveServer(s.ID, 0, changeWait).Error()
+		if len(servers) == 1 {
+			break
 		}
+		here := map[raft.ServerID]bool{n.ID(): true}
+		for _, s := range servers {
+			here[s.ID] = here[s.ID] || n.answers(s.Address)
+		}
+		next := raft.ServerID("")
+		for _, s := range servers {
+			votes, alive := 0, 0
+			for _, o := range servers {
+				if o.ID != s.ID && o.Suffrage == raft.Voter {
+					votes++
+					if here[o.ID] {
+						alive++
+					}
+				}
+			}
+			if s.ID != n.ID() && 2*alive > votes && (next == "" || !here[s.ID]) {
+				next = s.ID
+			}
+		}
+		if next == "" {
+			time.Sleep(100 * time.Millisecond) // one is slow to answer, or this one no longer leads
+			continue
+		}
+		err = n.Raft.RemoveServer(next, 0, changeWait).Error()
 	}
 	if err == nil {
 		err = n.file.copyTo(io.Discard, nil)
