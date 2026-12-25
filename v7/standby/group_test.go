@@ -52,7 +52,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
 	f.starts++
-	c := Config{ID: fmt.Sprintf("%s/%d", machine, f.starts), Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: 300 * time.Millisecond}
+	c := Config{ID: fmt.Sprintf("%s/%d", machine, f.starts), Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}
@@ -215,7 +215,10 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 		f.machines[i].Fit = f.machines[i].ID == "home" || f.machines[i].ID == "c"
 	}
 	f.run()
-	f.want("c", "home")
+	f.want("home c", "") // the home will, once the queue is there
+	f.full = true
+	f.run()
+	f.want("c", "home") // unless it can't
 	f.members["c"].db.Close()
 	for _, q := range f.members {
 		must(t, q.Close())
@@ -247,7 +250,7 @@ func (f *fleet) goesOn() {
 	f.t.Helper()
 	for range 30 {
 		if f.members[f.leader].Raft.VerifyLeader().Error() != nil {
-			f.t.Fatalf("nobody leads, with %v", f.group.Node.Servers())
+			f.t.Fatalf("nobody leads, with %v", f.members[f.leader].Servers())
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -278,9 +281,10 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 			f.start("home", false)
 			f.report()
 			f.kill(dead)
-			for f.members["home"].Raft.AppliedIndex() == 0 {
-				time.Sleep(20 * time.Millisecond)
-				must(t, t.Context().Err())
+			for start := time.Now(); f.members["home"].Raft.AppliedIndex() == 0; time.Sleep(20 * time.Millisecond) {
+				if time.Since(start) > 30*time.Second {
+					t.Fatal("home gets no copy")
+				}
 			}
 			f.report()
 			f.group.Step()
@@ -333,20 +337,31 @@ func TestABrokenMachineMakesWay(t *testing.T) {
 	t.Error("a sound machine never gets a copy")
 }
 
-// One that failed as the leader lately hands the lead on, and votes at once.
-func TestAnotherLeadsAfterAFailure(t *testing.T) {
+// One that can't run the queue well hands the lead on, and its vote still counts.
+func TestAnotherLeads(t *testing.T) {
 	t.Parallel()
-	f := newFleet(t, "home", "b", "c")
-	f.start("home", true)
-	f.run()
-	f.want("home b c", "")
-	b, c := f.members["b"], f.members["c"]
-	b.tried(tries{Failed: 3, At: time.Now()})
-	must(t, f.members["home"].Raft.Shutdown().Error())
-	start := time.Now()
-	go b.Lead(t.Context())
-	c.lead(t)
-	if took := time.Since(start); took > 10*f.members["c"].cfg.Silence {
-		t.Errorf("after %s", took)
+	for name, spoil := range map[string]func(*Node){
+		"after a failure": func(n *Node) { n.tried(tries{Failed: 3, At: time.Now()}) },
+		"without the key": func(n *Node) { n.cfg.Lacks = func(string) error { return errors.New("no key") } },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newFleet(t, "home", "b", "c")
+			f.start("home", true)
+			f.run()
+			f.want("home b c", "")
+			b, c := f.members["b"], f.members["c"]
+			spoil(b.Node)
+			must(t, f.members["home"].Raft.Shutdown().Error())
+			start := time.Now()
+			go b.Lead(t.Context())
+			c.lead(t)
+			if took := time.Since(start); took > 10*c.cfg.Silence {
+				t.Errorf("after %s", took)
+			}
+			f.leader = "c"
+			f.goesOn()
+			must(t, b.Err())
+		})
 	}
 }

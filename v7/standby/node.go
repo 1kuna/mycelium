@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	mrand "math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -51,6 +53,9 @@ type Config struct {
 	Joins bool
 	// Started sees the member before it leads.
 	Started func(*Node)
+	// Lacks says what this machine is missing to run the queue in file, if
+	// anything. Another member then leads.
+	Lacks func(file string) error
 	// Silence is how long a leader may be unheard before others elect one.
 	Silence time.Duration
 	// Stall is how long the leader's disk may take over one small file.
@@ -425,9 +430,10 @@ func (n *Node) Serving() {
 
 // watchStart ends a leader that doesn't come to serve, whatever holds it up: a
 // share, a port in use, a missing key. Others hear it and would wait for ever.
-func (n *Node) watchStart(within time.Duration) {
+func (n *Node) watchStart(within time.Duration, over <-chan struct{}) {
 	for t := time.NewTicker(time.Second); ; {
 		select {
+		case <-over:
 		case <-n.serving:
 		case <-n.failed:
 		case <-t.C:
@@ -442,12 +448,12 @@ func (n *Node) watchStart(within time.Duration) {
 	}
 }
 
-// begin is the start of a run as the leader.
-func (n *Node) begin() {
+// begin is the start of a run as the leader, until over is closed.
+func (n *Node) begin(over <-chan struct{}) {
 	n.gotOn()
-	go n.watchDisk()
+	go n.watchDisk(over)
 	n.before = n.cfg.tries()
-	go n.watchStart(serveWithin << min(n.before.Failed, 6))
+	go n.watchStart(serveWithin<<min(n.before.Failed, 6), over)
 	n.tried(tries{Failed: n.before.Failed + 1, At: time.Now()})
 }
 
@@ -461,49 +467,94 @@ func (n *Node) tried(t tries) {
 	}
 }
 
-// HandOn has another member lead, since this one can't serve well now. That
-// doesn't count as a failure to.
-func (n *Node) HandOn() error {
-	err := n.Move("")
-	if err == nil {
-		n.before.Passed = true
-		n.tried(n.before)
-	}
-	return err
-}
-
-// lead waits until this machine leads and its copy holds everything the
-// majority kept.
-func (n *Node) lead(ctx context.Context, begin func()) error {
-	for leads := false; !leads; {
+// lead waits until this machine leads, its copy holds everything the majority
+// kept, and it lacks nothing. When it loses the lead or hands it on before
+// that, it stands by again. The process goes on, since the next leader needs
+// its vote, and it may be the only one that still has the key to private work.
+func (n *Node) lead(ctx context.Context, serves bool) error {
+	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-n.failed:
 			return n.Err()
-		case leads = <-n.Raft.LeaderCh():
+		case leads := <-n.Raft.LeaderCh():
+			if !leads {
+				continue
+			}
+		}
+		over := make(chan struct{})
+		if serves {
+			n.begin(over)
+		}
+		stays, err := n.stays(ctx, serves)
+		if stays || err != nil {
+			return err
+		}
+		close(over)
+		if serves { // that was no failure
+			n.tried(n.before)
+		}
+		n.mu.Lock()
+		n.hold = false
+		n.mu.Unlock()
+	}
+}
+
+// stays reports whether this machine goes on as the leader.
+func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
+	term := n.Raft.CurrentTerm()
+	leads := func() bool { return n.Raft.State() == raft.Leader && n.Raft.CurrentTerm() == term }
+	if err := n.Raft.Barrier(0).Error(); errors.Is(err, raft.ErrRaftShutdown) || err != nil && leads() {
+		return false, err
+	}
+	if serves && n.before.rests() && !n.before.Passed && !n.alone() && leads() && n.Move("") == nil {
+		n.before.Passed = true
+		return false, nil
+	}
+	for said := false; n.cfg.Lacks != nil; said = true {
+		n.gotOn()
+		err := n.cfg.Lacks(n.File())
+		if !leads() {
+			return false, nil
+		}
+		if err == nil {
+			break
+		}
+		if errors.Is(err, store.ErrCorrupt) {
+			return false, damaged(err)
+		}
+		if !said {
+			log.Printf("queue: this computer leads but can't run the queue, so another one takes it as soon as one can: %v", err)
+		}
+		// Any of them may have what is missing.
+		others := slices.DeleteFunc(n.Servers(), func(s raft.Server) bool { return s.ID == n.ID() || s.Suffrage != raft.Voter })
+		if len(others) > 0 && n.Move(others[mrand.IntN(len(others))].ID) == nil {
+			return false, nil
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-n.failed:
+			return false, n.Err()
+		case <-time.After(ReportEvery):
 		}
 	}
-	begin()
-	term := n.Raft.CurrentTerm()
-	if err := n.Raft.Barrier(0).Error(); err != nil {
-		return err
+	if !leads() {
+		return false, nil
 	}
 	n.file.lead(term)
-	return nil
+	return true, nil
 }
 
 // Lead waits until this machine may run the queue, and makes the database that
 // the queue then works on. It returns store.ErrCorrupt if the copy here is not
 // what the log left.
 func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
-	if err := n.lead(ctx, n.begin); err != nil {
+	if err := n.lead(ctx, true); err != nil {
 		return nil, err
 	}
 	n.gotOn()
-	if n.before.rests() && !n.before.Passed && !n.alone() && n.HandOn() == nil {
-		return nil, errors.New("another machine runs the queue: this one failed to lately")
-	}
 	file, made, err := n.file.run(n.gotOn)
 	if err != nil {
 		return nil, damaged(err)
@@ -673,7 +724,7 @@ func (n *Node) Servers() []raft.Server {
 	if f.Error() != nil {
 		return nil
 	}
-	return f.Configuration().Servers
+	return slices.Clone(f.Configuration().Servers) // raft goes on using its own
 }
 
 func (n *Node) addressOf(id raft.ServerID) raft.ServerAddress {
@@ -700,7 +751,7 @@ func (n *Node) alone() bool { return voters(n.Servers()) < 2 }
 // watchDisk ends a leader whose disk no longer takes a small file. It would
 // still be heard, so nobody else would take over. The process ends at once:
 // closing anything would wait for the same disk.
-func (n *Node) watchDisk() {
+func (n *Node) watchDisk(over <-chan struct{}) {
 	path := filepath.Join(n.cfg.Queue.Dir(), "probe")
 	done := make(chan error, 1)
 	for {
@@ -708,6 +759,9 @@ func (n *Node) watchDisk() {
 		stalled := time.NewTimer(n.cfg.Stall)
 		var err error
 		select {
+		case <-over:
+			stalled.Stop()
+			return
 		case <-n.failed:
 			stalled.Stop()
 			return
@@ -726,6 +780,8 @@ func (n *Node) watchDisk() {
 			return
 		}
 		select {
+		case <-over:
+			return
 		case <-n.failed:
 			return
 		case <-time.After(time.Second):
@@ -834,7 +890,7 @@ func End(ctx context.Context, c Config) (file string, err error) {
 }
 
 // Leads waits until this machine leads, to End the log.
-func (n *Node) Leads(ctx context.Context) error { return n.lead(ctx, func() {}) }
+func (n *Node) Leads(ctx context.Context) error { return n.lead(ctx, false) }
 
 // File is this machine's copy.
 func (n *Node) File() string { n.file.mu.Lock(); defer n.file.mu.Unlock(); return n.file.f.Name() }

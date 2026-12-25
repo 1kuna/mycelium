@@ -171,8 +171,19 @@ func (m *machine) state() (s nodeState) {
 	return s
 }
 
+// tell says what every member thinks, once the queue stands still.
+func (c *cluster) tell() {
+	for _, m := range c.m {
+		log.Printf("%s: %s", m.name(), get("http://"+m.http()+"/lab/state"))
+	}
+}
+
 func (c *cluster) leader() *machine {
-	for {
+	for start := time.Now(); ; {
+		if time.Since(start) > 3*time.Minute {
+			c.tell()
+			log.Fatal("WRONG nobody leads")
+		}
 		var best *machine
 		var term uint64
 		for _, m := range c.m {
@@ -195,7 +206,11 @@ func (c *cluster) addresses() (out []string) {
 }
 
 func (c *cluster) serving() {
-	for {
+	for start := time.Now(); ; {
+		if time.Since(start) > 3*time.Minute {
+			c.tell()
+			log.Fatal("WRONG nobody serves the queue")
+		}
 		for _, m := range c.m {
 			if resp, err := http.Get("http://" + m.http() + "/api/ping"); err == nil {
 				resp.Body.Close()
@@ -461,6 +476,23 @@ func cuts(fs *flag.FlagSet, args []string) error {
 			pause(5000, 30000)
 			l.never()
 			if !c.whole() {
+				c.tell()
+				l.say("%s never holds a copy again", a.name())
+			}
+		}},
+		{"cut-with-two-left", func(lead, a, b *machine) { // away from home, with no NAS to keep the key
+			if a.i == 0 {
+				a = b
+			}
+			l.never(a.name())
+			pause(8000, 12000)
+			lead.cut()
+			pause(500, 3000)
+			lead.power()
+			c.serving()
+			l.never()
+			if !c.whole() {
+				c.tell()
 				l.say("%s never holds a copy again", a.name())
 			}
 		}},
@@ -510,9 +542,9 @@ func cuts(fs *flag.FlagSet, args []string) error {
 			if more {
 				break
 			}
-			if time.Since(start) > time.Minute {
-				l.say("round %d %s: nothing confirmed for a minute", i, f.name)
-				break
+			if time.Since(start) > 2*time.Minute {
+				c.tell()
+				log.Fatalf("WRONG round %d %s: nothing confirmed for two minutes", i+1, f.name)
 			}
 		}
 		pause(300, 3000)

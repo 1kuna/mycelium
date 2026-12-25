@@ -474,52 +474,29 @@ type led struct {
 // lead takes part until this machine runs the queue. A node comes back with an
 // error too, once it started.
 func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *store.Shipping, error) {
+	var seal *store.Seal
+	// Without the key it could read only part of its records. It can have missed
+	// it if every machine started anew at once.
+	c.Lacks = func(file string) error {
+		id, err := store.KeyID(file)
+		if err == nil {
+			seal, err = m.keys.find(id)
+		}
+		return err
+	}
 	n, err := standby.Start(c)
 	if err != nil {
 		return nil, nil, err
 	}
 	m.setNode(n, nil)
-	var shipping *store.Shipping
 	if m.ends {
-		err = n.Leads(ctx)
-	} else {
-		shipping, err = n.Lead(ctx)
+		return n, nil, n.Leads(ctx)
 	}
-	if err != nil {
-		return n, nil, err
+	shipping, err := n.Lead(ctx)
+	if err == nil {
+		shipping.Seal = seal
 	}
-	file := n.File()
-	if shipping != nil {
-		file = shipping.File
-	}
-	id, err := store.KeyID(file)
-	if err != nil {
-		return n, nil, err
-	}
-	for said := false; ; said = true {
-		// Without the key it could read only part of its records. It can have
-		// missed it if every machine started anew at once.
-		seal, err := m.keys.find(id)
-		if err == nil {
-			if shipping != nil {
-				shipping.Seal = seal
-			}
-			return n, shipping, nil
-		}
-		if !said {
-			log.Printf("queue: this computer leads. Another one takes the queue, or it waits for the NAS or the queue's first computer: %v", err)
-		}
-		if n.HandOn() == nil {
-			return n, nil, errors.New("another machine runs the queue, which has the key to private work")
-		}
-		select {
-		case <-ctx.Done():
-			return n, nil, ctx.Err()
-		case <-n.Failed():
-			return n, nil, n.Err()
-		case <-time.After(standby.ReportEvery):
-		}
-	}
+	return n, shipping, err
 }
 
 func (m *member) at() *standby.Node { m.mu.Lock(); defer m.mu.Unlock(); return m.node }

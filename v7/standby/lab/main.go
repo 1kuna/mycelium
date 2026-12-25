@@ -151,7 +151,7 @@ func node(fs *flag.FlagSet, args []string) error {
 						votes = append(votes, standby.MachineOf(s.ID))
 					}
 				}
-				json.NewEncoder(w).Encode(map[string]any{"id": *id, "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
+				json.NewEncoder(w).Encode(map[string]any{"id": *id, "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
 					"term": n.Raft.CurrentTerm(), "entries": n.Shipped().Commits, "bytes": n.Shipped().Bytes, "packed": n.Shipped().Packed, "stats": n.Raft.Stats()})
 			})
 		}

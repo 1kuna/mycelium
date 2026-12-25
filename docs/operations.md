@@ -1628,9 +1628,8 @@ lost, only the running members have it, in memory.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it
-gives the lead up. For a while it then hands the lead on if it
-gets it again, and the queue
-doesn't move home while the home has no room for it.
+gives the lead up. For a while it then hands the lead on if it gets it again,
+and the queue doesn't move home while the home has no room for it.
 
 Results, saves, submissions and extension registrations then also wait until
 their files are on the NAS or kept by another machine. Only the NAS keeps a
