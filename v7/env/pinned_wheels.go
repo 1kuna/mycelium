@@ -85,6 +85,9 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 		}
 		return direct("the pins have no wheel-only plan")
 	}
+	if in.budget != nil {
+		in.budget.planned()
+	}
 	plan, err := readPinnedPlan(in.dir, raw, in.partial || in.built != nil)
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
@@ -151,7 +154,8 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
 		return false, err
 	}
-	return direct(fmt.Sprintf("the worker could not keep a wheel this install needs: %v", failure))
+	reason, _, _ := strings.Cut(failure.Error(), "\n") // each wheel has its own
+	return direct("the worker could not keep a wheel this install needs: " + reason)
 }
 
 // sourceWheels are the packages of a requirements file that have no wheel,
@@ -319,6 +323,8 @@ type wheelBudget struct {
 	unsized uint64 // for an archive of unknown length
 	held    uint64 // for uv, written or not
 	total   uint64 // the most uv writes for the archives admitted so far
+	charged uint64 // of held, on disk already
+	written func() uint64
 	least   uint64 // the payload of those archives
 	kept    uint64 // archives, which a build without them could evict
 }
@@ -332,6 +338,19 @@ func (b *wheelBudget) cover(ctx context.Context, bytes uint64) error {
 	}
 	b.held = bytes
 	return nil
+}
+
+// planned adds what uv wrote to plan the install: it downloads each direct link
+// to learn its digest. That is no part of any archive, so without this it would
+// use up the room of the archives.
+func (b *wheelBudget) planned() {
+	if b.hold == nil {
+		return
+	}
+	written := b.written()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total = contract.AddBytes(b.total, max(written, b.charged))
 }
 
 func (b *wheelBudget) room(ctx context.Context, size int64) (contract.DiskReservation, error) {
@@ -392,24 +411,27 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 	if b.hold == nil {
 		return func() {}
 	}
+	b.written = func() (written uint64) {
+		_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && path == venv {
+				return fs.SkipDir
+			}
+			if err == nil && entry.Type().IsRegular() {
+				if n, err := allocatedBytes(path); err == nil {
+					written += n
+				}
+			}
+			return nil // uv moves files while this looks
+		})
+		return written
+	}
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		var charged, before uint64
+		var before uint64
 		for last := false; ; {
 			began := time.Now()
-			var written uint64
-			_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-				if err == nil && path == venv {
-					return fs.SkipDir
-				}
-				if err == nil && entry.Type().IsRegular() {
-					if n, err := allocatedBytes(path); err == nil {
-						written += n
-					}
-				}
-				return nil // uv moves files while this looks
-			})
+			written := b.written()
 			// A folder uv renames during the walk can be seen under both names,
 			// so while uv runs only what two walks agree on counts.
 			sure := written
@@ -417,10 +439,12 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 				sure = min(written, before)
 			}
 			before = written
-			if sure > charged {
-				files.Charge(b.hold, sure-charged)
-				charged = sure
+			b.mu.Lock()
+			if sure > b.charged {
+				files.Charge(b.hold, sure-b.charged)
+				b.charged = sure
 			}
+			b.mu.Unlock()
 			if last {
 				return
 			}

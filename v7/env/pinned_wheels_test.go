@@ -841,6 +841,28 @@ func TestIsolatedInstallReservesBeforeUnpacking(t *testing.T) {
 	}
 }
 
+// uv downloads a direct link to plan the install. Those bytes used to take the
+// room of the archives, so the next small wheel was refused and the whole
+// install moved to a build volume, many times slower.
+func TestPlanDownloadsLeaveRoomForTheArchives(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "image")
+	hold, err := files.NewSweeper(1<<30).Reserve(t.Context(), contract.DiskWrite{Path: image, Bytes: 24 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	b := &wheelBudget{hold: hold, path: image, write: t.Context(), held: 24 << 20, total: 4 << 20, grew: func(uint64) {}}
+	if err := os.WriteFile(filepath.Join(dir, "planned"), bytes.Repeat([]byte("x"), 20<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.charge(dir, "")() // the last walk charges everything
+	b.planned()
+	if _, err := b.room(t.Context(), 8<<20); err != nil {
+		t.Fatalf("an archive found no room: %v", err)
+	}
+}
+
 // Room for the build is enough. Keeping its archives must not take more, evict
 // more, or leave a larger size behind that fits even less.
 func TestIsolatedInstallNeedsNoRoomBeyondItsReservation(t *testing.T) {
