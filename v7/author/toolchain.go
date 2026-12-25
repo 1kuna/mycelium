@@ -460,20 +460,20 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 	return s, nil
 }
 
-// adapterProject keeps a plain command under the name the project's saved
-// entries use, so its history, share and policy stay together.
 // CheckoutProject is the project that work sent from the current folder is
-// filed under: the adapter's, else the checkout's own name. It is empty
-// outside a checkout.
+// filed under. It is empty outside a checkout.
 func CheckoutProject(ctx context.Context) string {
 	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return ""
 	}
 	root := strings.TrimRight(string(top), "\r\n")
-	return cmp.Or(adapterProject(root), inferredProject(root))
+	name, _ := projectName(root)
+	return name
 }
 
+// adapterProject keeps a plain command under the name the project's saved
+// entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
 	var a struct {
 		Project string `yaml:"project"`
@@ -487,21 +487,6 @@ func adapterProject(root string) string {
 		return ""
 	}
 	return a.Project
-}
-
-// mainCheckout is the folder a linked worktree belongs to, or dir itself. A
-// worktree's own folder is named for one task, and the project's share and
-// policy go by the project's name.
-func mainCheckout(dir string) string {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").Output()
-	own, common, two := strings.Cut(strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n"), "\n")
-	if err != nil || !two || own == common {
-		return dir
-	}
-	if filepath.Base(common) == ".git" {
-		return filepath.Dir(common)
-	}
-	return strings.TrimSuffix(common, ".git") // a bare repository
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry

@@ -571,7 +571,9 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	c.copies.proven.add(file, before)
 	c.copies.change(file.key(), func(f *fileCopies) {
 		if f.cold != nil && sameCopy(f.cold.info, before) {
-			f.cold.checked, f.tries = true, 0
+			checked := *f.cold // others may still read the record this replaces
+			checked.checked = true
+			f.cold, f.tries = &checked, 0
 		}
 	})
 	return before, nil

@@ -200,6 +200,7 @@ type worker struct {
 	noRetainedData    bool   // installed role or queue profile from the latest bound reply
 	neededVersion     string // the cache keys the sweeper protects, as the queue named them
 	sentInv           bool
+	setupOffered      int  // the setup limit the last check-in told the queue
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
 	isolatesBuilds    bool
@@ -1996,6 +1997,7 @@ func (w *worker) checkin() contract.Checkin {
 			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = state, false
 		}
 	}
+	w.setupOffered = w.setupLimitLocked()
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -2004,7 +2006,7 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
-		SetupPermits:       w.setupLimitLocked(),
+		SetupPermits:       w.setupOffered,
 		Prewarm:            retain,
 		ParallelBuilds:     true,
 		PrewarmReceipts:    true,

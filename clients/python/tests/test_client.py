@@ -735,6 +735,9 @@ else:
             with patch.dict(os.environ, {"HOME": directory, "XDG_CACHE_HOME": str(home / ".cache"),
                                          "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": self.client.token}):
                 subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+                # Work from a temporary folder goes by its remote, not its folder's name.
+                subprocess.run(["git", "remote", "add", "origin", f"https://example.invalid/{project.name}.git"],
+                               cwd=project, check=True)
                 subprocess.run(["git", "add", "measure.sh"], cwd=project, check=True)
                 subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
                                 "commit", "-qm", "measure"], cwd=project, check=True)

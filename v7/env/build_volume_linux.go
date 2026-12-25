@@ -87,10 +87,16 @@ func allocateBallast(path string, bytes uint64) (*os.File, error) {
 }
 
 func unmountBuildVolume(ctx context.Context, work string) error {
-	if err := procenv.CommandContext(ctx, "fusermount3", "-u", work).Run(); err != nil {
-		return buildVolumeError("detach backing file", err)
+	out, err := procenv.CommandContext(ctx, "fusermount3", "-u", work).CombinedOutput()
+	if err == nil {
+		return nil
 	}
-	return nil
+	if strings.Contains(strings.ToLower(string(out)), syscall.EBUSY.Error()) {
+		err = syscall.EBUSY
+	} else {
+		err = fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return buildVolumeError("detach backing file", err)
 }
 
 // abortBuildVolume fails every call on stage's volume at once. A call waiting

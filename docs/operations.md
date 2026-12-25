@@ -672,6 +672,8 @@ any others.
 - A job that still needs a file waits while its donor restarts. When the donor
   stays away longer than the job has run (at least a minute), or has cleaned
   the environment away, the attempt ends with `donor_lost` and runs again.
+- A guest that hangs is ended after two minutes without a sign of life, with
+  `guest_failed`. The job then runs again, from its last copy if it has one.
 - The job's folders are on a scratch disk that disappears with the guest. Only
   declared outputs, `keep_on_failure` files and checkpoints come back.
 - `memory_limit_gb` limits the job alone. The guest's own system comes on top,
@@ -1841,7 +1843,22 @@ Verify a placement rule using entries with the same project and classes as
 the intended submissions. In `myce spec check --resolve --entry NAME`,
 confirm that the approved machine is eligible and that the alternate machine
 is refused by the class rule. Check an experiment entry against that alternate
-machine before relying on it for comparisons. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
+machine before relying on it for comparisons.
+
+To keep a computer for some kinds of work, whatever the project, list the
+classes it takes. A rule per project misses the next project's name.
+
+```yaml
+machines:
+  MACHINE: {classes: [production]}
+```
+
+`MACHINE` is its ID as `myce spec check --resolve` prints it. The queue does not check that a machine
+by that name exists, so confirm with `myce spec check --resolve` that an experiment
+is refused there. Work already running there finishes. To undo it, remove the rule.
+A queue from before this setting refuses the policy with `field machines not found`,
+and will not open with one stored: **remove the rule before going back to such a
+release**. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
 
 ### Disk
 

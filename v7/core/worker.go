@@ -1645,8 +1645,10 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 	}
 	// A job that keeps its own saves may call its files what it likes.
 	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
-	if program && !s.SavesWhole() {
-		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
+	if program {
+		if why := s.Stays(&contract.Launch{WorkerData: s.WorkerData}, ""); why != "" {
+			return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole: "+why)
+		}
 	}
 	err := q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
@@ -1836,7 +1838,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	q.mu.Lock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !copied(j)) || !standing && !q.prefetchable(j, r.Machine) {
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
@@ -1929,10 +1931,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
+	l.StaysWhy = s.Stays(&l, j.NoGuest)
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
 		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxMoves) {
-			l.SavesWhole = s.SavesWhole() && v.Isolation != "unsandboxed" && !ephemeral && j.NoGuest == "" && v.Form == nil
+			l.SavesWhole = l.StaysWhy == ""
 		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target

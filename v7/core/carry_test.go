@@ -367,7 +367,7 @@ func TestAnUnsandboxedJobIsNotSavedWhole(t *testing.T) {
 	if d == nil {
 		t.Fatal("no start")
 	}
-	if l := d.Launch; l.SavesWhole {
+	if l := d.Launch; l.SavesWhole || l.StaysWhy == "" {
 		t.Errorf("isolation %q, and it may be saved whole", l.Variant.Isolation)
 	}
 }

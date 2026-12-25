@@ -123,12 +123,18 @@ func TestWorktreeProject(t *testing.T) {
 	if out, err := exec.Command("git", "-C", home, "worktree", "add", "-q", tree).CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
+	roots, from := temporaryFolders, senders
+	t.Cleanup(func() { temporaryFolders, senders = roots, from })
+	temporaryFolders = nil // where the fixtures are
 	t.Chdir(tree)
 	project := func() string {
 		t.Helper()
 		sub, _, err := Portable(context.Background(), PortableOptions{Command: []string{"python3", "a.py"}, Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if status := CheckoutProject(t.Context()); status != sub.Spec.Project {
+			t.Fatalf("submitted as %q, status looks for %q", sub.Spec.Project, status)
 		}
 		return sub.Spec.Project
 	}
@@ -138,6 +144,35 @@ func TestWorktreeProject(t *testing.T) {
 	writeFiles(t, home, map[string]string{".mycelium/adapter.yaml": "project: declared\n"})
 	if got := project(); got != "declared" {
 		t.Fatalf("declared %q", got)
+	}
+
+	// A clone goes by what it was cloned from, whatever its folder is called.
+	// A copy in a temporary folder that says nothing goes by who sent it, and
+	// never by its folder.
+	source, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
+	scratch, setOrigin := checkout(t, map[string]string{"a.py": "print(1)\n"})
+	setOrigin("remote", "add", "origin", "https://example.invalid/me/Real-App.git")
+	t.Chdir(scratch)
+	temporaryFolders, senders = []string{scratch, source}, func() []string { return []string{scratch, source, tree} }
+	for _, tc := range []struct{ url, want string }{
+		{"https://example.invalid/me/Real-App.git", "real-app"},
+		{"git@example.invalid:Real-App.git", "real-app"},
+		{"file://" + filepath.ToSlash(home) + "/.git", "declared"},
+		{home, "declared"},
+		{source, "declared"}, // itself a temporary copy
+	} {
+		setOrigin("remote", "set-url", "origin", tc.url)
+		if got := project(); got != tc.want {
+			t.Errorf("clone of %s filed under %q, want %q", tc.url, got, tc.want)
+		}
+	}
+	setOrigin("remote", "remove", "origin")
+	if got := project(); got != "declared" {
+		t.Errorf("a temporary copy filed under %q", got)
+	}
+	senders = func() []string { return []string{scratch, t.TempDir()} }
+	if got := project(); got != "default" {
+		t.Errorf("an unknown temporary folder filed under %q", got)
 	}
 }
 

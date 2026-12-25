@@ -6415,6 +6415,25 @@ func TestUnchangedDemandStaysProtected(t *testing.T) {
 	}
 }
 
+// A queue from before Spec.Stays lets the machine save a networked job whole and
+// leaves it to the worker not to.
+func TestAnOlderQueuesNetworkedJobIsNotSavedWhole(t *testing.T) {
+	for _, network := range []bool{false, true} {
+		h := makeHarness(t)
+		h.moves = true
+		h.boot()
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.SavesWhole, l.Variant.Network = true, network })}})
+		h.until(func() bool { return h.runner.count() == 1 }, false)
+		h.runner.mu.Lock()
+		save := h.runner.starts[0].Save
+		h.runner.mu.Unlock()
+		if (save == "") != network {
+			t.Errorf("network %v: saved whole in %q", network, save)
+		}
+		h.runner.proc(0).exit(contract.Exit{})
+	}
+}
+
 // A frozen program can be far larger than the work in it. Its save is dropped
 // once sending it costs more than the work, but never because the queue is away.
 func TestASaveWorthLessThanSendingItIsDropped(t *testing.T) {
