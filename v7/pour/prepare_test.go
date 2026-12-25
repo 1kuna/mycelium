@@ -248,3 +248,60 @@ func TestBuildGivesItsRAMBackBeforeAJobIsStopped(t *testing.T) {
 		}
 	}
 }
+
+// Production once missed its start twice while seven less urgent jobs copied
+// their inputs: its environment had no disk, and nothing gave way (Dec 24).
+func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
+	const need = 32
+	for _, tc := range []struct {
+		name          string
+		free          uint64 // GiB
+		copying       int    // jobs copying 20 GiB each, half of it written
+		granted       bool   // the last of them has reserved nothing yet
+		retry         bool   // the build can't be offered this moment
+		stops, starts int
+		builds        int
+	}{
+		{name: "one copy gives way", free: 45, copying: 3, stops: 1},
+		{name: "as many as it takes", free: 32, copying: 3, stops: 2},
+		{name: "a copy about to begin", free: 45, copying: 1, granted: true, stops: 1},
+		{name: "nothing takes its place", free: need + 10, retry: true},
+		{name: "nor beside its build", free: need + 10, builds: 1},
+		{name: "room for both", free: need + 20, starts: 1, builds: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			if tc.retry {
+				later := t0.Add(time.Minute)
+				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, RetryAt: &later}}
+			}
+			copies := func(id string) *truth {
+				j := work(id, time.Hour, 1, 1, "linux")
+				j.v.Preemptible, j.v.Priority = true, "low"
+				j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/" + id: 20 * gb}}
+				return j
+			}
+			w := newWorld(m)
+			volume := &w.machines[0].Sample.Disk[0]
+			volume.RoomBytes, volume.LentBytes = tc.free*gb, 200*gb
+			for i := range tc.copying {
+				j := copies(fmt.Sprint("copy-", i))
+				j.n, j.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+					Launching: true, Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+				w.submit(j)
+				if !tc.granted || i < tc.copying-1 {
+					volume.Writes = append(volume.Writes, contract.PendingWrite{ID: uint64(i + 1), Owner: j.on.Ref, Content: "files/" + j.v.ID, Peak: 20 * gb, Remaining: 10 * gb})
+				}
+			}
+			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+			next.v.Class = "production"
+			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: need * gb}
+			w.submit(next, copies("another"))
+			pl := New().Plan(w.snapshot())
+			if len(pl.Stops) != tc.stops || len(pl.Starts) != tc.starts || len(pl.Builds["a"]) != tc.builds {
+				t.Errorf("stops %+v, want %d; starts %+v, want %d; builds %+v, want %d; reasons %+v", pl.Stops, tc.stops, pl.Starts, tc.starts, pl.Builds["a"], tc.builds, pl.Reasons)
+			}
+		})
+	}
+}
