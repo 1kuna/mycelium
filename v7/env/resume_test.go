@@ -419,8 +419,15 @@ func TestTrimIdlePackagesWaitsForAllReaders(t *testing.T) {
 	held()
 	key := strings.Repeat("a", 64)
 	mustWrite(t, filepath.Join(c.envDir(key), "file"), nil, 0600)
+	mustWrite(t, filepath.Join(c.envDir(key), markerFile), []byte(`{"key":"`+key+`"}`), 0600)
+	mustWrite(t, filepath.Join(c.root, "python", "marker"), make([]byte, 5000), 0600)
 	if err := c.TrimIdlePackages(t.Context()); err != nil || !exists(filepath.Join(c.root, "python")) {
 		t.Fatalf("interpreter must outlive referencing environment: %v", err)
+	}
+	if !slices.ContainsFunc(c.Entries(), func(e contract.CacheEntry) bool {
+		return e.Key == "python" && e.Bytes >= 5000 && e.InUse && e.Environment
+	}) {
+		t.Fatalf("the interpreter is not counted beside its environments: %+v", c.Entries())
 	}
 	if err := c.Remove(t.Context(), key); err != nil {
 		t.Fatal(err)

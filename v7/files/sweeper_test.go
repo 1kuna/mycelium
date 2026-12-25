@@ -457,6 +457,66 @@ func TestTrimWithoutAReservationRestoresHeadroom(t *testing.T) {
 	}
 }
 
+// The shared Mac has about 100 GiB free, less than any other machine would
+// restore, and its owner's files come first.
+func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
+	const gb = gib
+	for _, tt := range []struct {
+		free uint64 // once everything here is gone
+		want []string
+	}{
+		{100, []string{"render", "listen", "rare"}},
+		{70, []string{"render", "listen"}},
+		{60, []string{"render"}},
+		{52, nil},
+		{30, nil},
+	} {
+		vol := t.TempDir()
+		var freed uint64
+		cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+			{Key: "input", Volume: vol, Bytes: gb / 2},
+			{Key: "image", Volume: vol, Bytes: gb, Recreate: time.Hour},
+			{Key: "rare", Volume: vol, Bytes: 2 * gb, Recreate: time.Second, Environment: true},
+			{Key: "listen", Volume: vol, Bytes: 2 * gb, Recreate: 20 * time.Second, Environment: true},
+			{Key: "render", Volume: vol, Bytes: 3 * gb / 2, Recreate: 77 * time.Second, Environment: true},
+			{Key: "python", Volume: vol, Bytes: gb / 4, InUse: true, Environment: true},
+		}}
+		s := NewSweeper(0).(*sweeper)
+		s.Register(cache)
+		for _, e := range cache.entries {
+			Read(s, e.Key, e.Recreate, e.Bytes)
+		}
+		s.disk = func(string) (uint64, uint64, error) { return tt.free*gb - 7*gb + freed, 926 * gb, nil }
+		for range 2 { // what one pass leaves, the next leaves too
+			if err := TrimShared(t.Context(), s, vol); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var kept []string
+		for _, e := range cache.entries {
+			if !e.InUse {
+				kept = append(kept, e.Key)
+			}
+		}
+		slices.Sort(kept)
+		slices.Sort(tt.want)
+		if !slices.Equal(kept, tt.want) || SharedOver(s, vol) {
+			t.Errorf("with %d GiB free it keeps %v, not %v", tt.free, kept, tt.want)
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		if left := tt.free*gb - 7*gb + freed; left < 50*gb {
+			t.Errorf("from %d GiB: they leave the machine %d", tt.free, left/gb)
+		}
+		// The owner's files take the rest: the next reading notices.
+		freed -= tt.free*gb - 41*gb
+		if !SharedOver(s, vol) {
+			t.Errorf("from %d GiB: keeps %v beside 1 GiB of room", tt.free, kept)
+		}
+	}
+}
+
 // The acceptance for #3372: once the reservation is full, new work gets
 // room by evicting cache, and the store never outgrows the reservation
 // however much disk is free.

@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -423,6 +424,14 @@ func (w *worker) readyInventory(inv contract.Inventory, recoverBuilds bool) ([]s
 		return cache.ReadyWithBuilds(inv, builds), builds
 	}
 	return w.cfg.Envs.Ready(inv), nil
+}
+
+// keptEnvironments names what a machine that keeps no job's files can reuse.
+// Its checks belong to the attempts that ran them.
+func (w *worker) keptEnvironments(inv contract.Inventory) []string {
+	return slices.DeleteFunc(slices.Clone(w.cfg.Envs.Ready(inv)), func(key string) bool {
+		return strings.HasPrefix(key, "qualified:") || strings.HasPrefix(key, "check_failed:")
+	})
 }
 
 // The caller holds w.mu. Only the cache volume's physical floor is

@@ -186,6 +186,9 @@ func (w *worker) finishDeletion(a *attempt) {
 			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
+		if w.keepsEnvironment(&rec.Launch) {
+			receipt.Retained = append(receipt.Retained, contract.RetainedProjectEnvironment)
+		}
 		if len(rec.SharedModels) > 0 {
 			receipt.Retained = append(receipt.Retained, contract.RetainedSharedModels)
 			for _, model := range rec.SharedModels {

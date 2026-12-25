@@ -87,7 +87,9 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 		OOMD:        OOMD(ctx),
 	}
 	if p.cfg.Role == "interactive" {
-		inv.StorageRole = contract.NoRetainedData
+		if inv.StorageRole == contract.StorageMachine {
+			inv.StorageRole = "" // it keeps no files
+		}
 		inv.SliceGB, inv.SliceCores = p.cfg.SliceGB, p.cfg.SliceCores
 	}
 	inv.Kind = kind(devices)

@@ -95,6 +95,7 @@ const (
 	envsDir        = "envs-v2"
 	retiredEnvsDir = "envs"
 	markerFile     = ".myce-env.json"
+	pythonDir      = "python" // the Pythons uv installed, shared by environments
 )
 
 // stepFile, in a build folder, holds the custody of the build step under
@@ -2111,6 +2112,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 				continue
 			}
 			entry.Bytes, entry.LastUsed, entry.Recreate = m.Bytes, info.ModTime(), m.Build
+			entry.Environment = c.public != nil && m.currentBuild() && !m.needsWheelCheck() // not an image cache
 			if m.IsolatedBuild && m.RecipeKey != "" {
 				entry.ProtectionKey = contract.RegisteredImageProtection(m.RecipeKey)
 			}
@@ -2118,6 +2120,10 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			entry.Bytes, entry.LastUsed = treeBytes(dir), info.ModTime()
 		}
 		out = append(out, entry)
+	}
+	if dir := filepath.Join(c.root, pythonDir); c.public != nil && exists(dir) && slices.ContainsFunc(out, func(e contract.CacheEntry) bool { return e.Environment }) {
+		// Environments run on it, so it goes with the last one (TrimIdlePackages).
+		out = append(out, contract.CacheEntry{Key: pythonDir, Volume: c.root, Bytes: c.downloadBytes(dir, false), InUse: true, Environment: true})
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

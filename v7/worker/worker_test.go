@@ -4755,6 +4755,45 @@ func TestDarwinAccountRepairReportsSafeFaultUntilRecovery(t *testing.T) {
 	})
 }
 
+type keptEnvironment struct {
+	contract.Evictable
+	entry contract.CacheEntry
+}
+
+func (k keptEnvironment) Entries() []contract.CacheEntry { return []contract.CacheEntry{k.entry} }
+
+// Without contact with the queue the cleaner may remove nothing. It asked for
+// a reading when it was done, which woke it again, tens of thousands of times.
+func TestSharedMachineWaitsToCleanWithoutContact(t *testing.T) {
+	h := newHarness(t)
+	h.cycle()
+	cache := t.TempDir()
+	sweep := files.NewSweeper(0)
+	var looks atomic.Int64
+	files.SetDisk(sweep, func(string) (uint64, uint64, error) {
+		looks.Add(1)
+		return 43 << 30, 926 << 30, nil
+	})
+	sweep.Register(keptEnvironment{entry: contract.CacheEntry{Key: "env", Volume: cache, Bytes: 5 << 30, Environment: true}})
+	sweep.(contract.GuardedSweeper).SetEvictionGuard(h.w.guardEviction)
+	h.w.cfg.Sweeper, h.w.cfg.Node.CacheRoot, h.w.noRetainedData = sweep, cache, true
+	var running sync.WaitGroup
+	running.Go(func() { h.w.sampleLoop(h.ctx) })
+	running.Go(func() { h.w.maintainDisk(h.ctx) })
+	defer func() { h.stop(); running.Wait() }()
+	time.Sleep(200 * time.Millisecond)
+	before := looks.Load()
+	if before == 0 || before > 100 {
+		t.Fatalf("looked at the disk %d times in one check-in period", before)
+	}
+	h.clock.Advance(h.w.currentPeriod())
+	for deadline := time.Now().Add(5 * time.Second); looks.Load() == before; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("never tried again")
+		}
+	}
+}
+
 func TestDiskPressureWakesMaintenanceBetweenHourlyPasses(t *testing.T) {
 	h := newHarness(t)
 	sweep := recordingDiskSweep{needed: make(chan uint64, 8)}
