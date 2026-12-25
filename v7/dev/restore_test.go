@@ -127,6 +127,8 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	if first.Resume != nil {
 		t.Fatalf("the first attempt resumed from %+v", first.Resume)
 	}
+	silence := w.keepContact(c, first.Ref)
+	defer silence()
 	save := func(gen int64) contract.FileCheckpoint {
 		t.Helper()
 		name := "generation-" + strconv.FormatInt(gen, 10)
@@ -156,6 +158,7 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	later := save(2)
 	late := put(c, "stored after the backup", mibs<<19)
 	until("the last hour's second copies", allCopied(n, 7))
+	silence()
 	stop()
 	require(os.RemoveAll(base))
 
@@ -224,8 +227,42 @@ func (w *restoreWorker) start(c *client.Client, job string) contract.Launch {
 	return contract.Launch{}
 }
 
+// keepContact checks in while the attempt runs, as a worker does. The queue
+// takes a silent machine for lost, however slowly the disk stores its files.
+func (w *restoreWorker) keepContact(c *client.Client, ref contract.AttemptRef) (stop func()) {
+	ctx, cancel := context.WithCancel(w.t.Context())
+	done := make(chan struct{})
+	began := w.clock.Now()
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.IdlePeriod):
+			}
+			in := w.report(contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &began})
+			if _, err := c.Checkin(ctx, in); err != nil && ctx.Err() == nil {
+				w.t.Errorf("check-in: %v", err)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
 func (w *restoreWorker) checkin(c *client.Client, held ...contract.AttemptReport) contract.CheckinReply {
 	w.t.Helper()
+	reply, err := c.Checkin(w.t.Context(), w.report(held...))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	return reply
+}
+
+func (w *restoreWorker) report(held ...contract.AttemptReport) contract.Checkin {
 	in := contract.Checkin{Machine: "worker", Session: w.session, PreviousSession: w.previous, Ledger: "ledger", LedgerComplete: true, Attempts: held,
 		Sample: contract.Sample{At: w.clock.Now(), FreeCPUs: 16, Owner: contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true},
 			Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, RoomBytes: 1 << 40, LentBytes: 1 << 41}},
@@ -235,9 +272,5 @@ func (w *restoreWorker) checkin(c *client.Client, held ...contract.AttemptReport
 		in.Inventory = &contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 16, RAMBytes: 64 << 30, Fingerprint: "restore", Chassis: "server", Containment: "none", Role: "node"}
 	}
-	reply, err := c.Checkin(w.t.Context(), in)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	return reply
+	return in
 }
