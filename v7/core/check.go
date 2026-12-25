@@ -242,6 +242,9 @@ func (w *txn) withdrawForm(r contract.RebuiltBy) {
 		}
 	}
 	for id, a := range q.attempts {
+		if now, ok := w.attempts[id]; ok { // it may just have ended
+			a = now
+		}
 		j := w.view(a.Ref.Job)
 		if j == nil || a.Class == "production" || j.State.Terminal() || a.EndedAt != nil || !slices.ContainsFunc(a.RebuiltBy, r.Same) {
 			continue

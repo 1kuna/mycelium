@@ -1,5 +1,7 @@
 # Tests CI may skip: system, test, what it needs. Anything else that skips fails.
 any TestOperations a GPU and a Python with PyTorch
+any TestRunNoticesALaterError a GPU and a Python with PyTorch
+any TestRunStopsAtAWrongOperation a GPU and a Python with PyTorch
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing

@@ -15,17 +15,19 @@ func TestFormReportDecides(t *testing.T) {
 	for name, tc := range map[string]struct {
 		report  string // what the translation wrote; "" when it never loaded
 		plain   bool
+		mode    contract.FormMode
 		refused string
 	}{
-		"translated":               {report: `{"checked":3,"random_ops":2}`},
-		"refused but exited 0":     {report: `{"refused":["compiled NVIDIA kernels"]}`, refused: "compiled NVIDIA kernels"},
-		"never reached PyTorch":    {refused: "does not go through PyTorch"},
+		"translated":               {report: `{"checked":3,"random_ops":2}`, mode: contract.FormChecked},
+		"refused but exited 0":     {report: `{"refused":["compiled NVIDIA kernels"]}`, mode: contract.FormChecked, refused: "compiled NVIDIA kernels"},
+		"never reached PyTorch":    {mode: contract.FormChecked, refused: "does not go through PyTorch"},
+		"wrong, and killed":        {report: `{"checked":3,"random_ops":2,"mismatch":[{"op":"aten.tanh","what":"off by 2%"}]}`, refused: "aten.tanh: off by 2%"},
 		"a job without a new form": {plain: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := &attempt{dirs: contract.AttemptDirs{Tmp: t.TempDir(), Scratch: t.TempDir()}}
 			if !tc.plain {
-				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true, Mode: contract.FormChecked}
+				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true, Mode: tc.mode}
 			}
 			install, err := installForm(&a.launch, a.dirs)
 			if err != nil {
@@ -37,7 +39,7 @@ func TestFormReportDecides(t *testing.T) {
 				if len(env) != 1 || env["PYTHONPATH"] != "/project" {
 					t.Errorf("env = %v", env)
 				}
-			} else if env["ANYGPU"] != "check" || env["ANYGPU_FROM"] != "xpu" || !strings.HasSuffix(env["PYTHONPATH"], string(filepath.ListSeparator)+"/project") {
+			} else if env["ANYGPU"] != map[contract.FormMode]string{contract.FormChecked: "check", "": "run"}[tc.mode] || env["ANYGPU_FROM"] != "xpu" || !strings.HasSuffix(env["PYTHONPATH"], string(filepath.ListSeparator)+"/project") {
 				t.Errorf("env = %v", env)
 			}
 			if tc.report != "" {

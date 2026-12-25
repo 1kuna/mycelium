@@ -66,6 +66,9 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 		res.Form.Mismatch = r.Mismatch[0]
 	}
 	switch {
+	case len(r.Mismatch) > 0 && a.launch.Variant.Form.Mode == "":
+		// Also when the program was killed before it could say so.
+		res.Form.Refused = "a step gave a wrong answer: " + r.Mismatch[0]
 	case len(r.Refused) > 0:
 		res.Form.Refused = r.Refused[0]
 	case res.Success && !r.Loaded:

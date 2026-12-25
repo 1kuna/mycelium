@@ -267,6 +267,37 @@ func TestAFailedFormIsTheLast(t *testing.T) {
 	}
 }
 
+// A rebuilt job that meets a wrong operation part way delivers nothing: it
+// runs again as written, its kind leaves the form, and what earlier jobs made
+// in it is marked.
+func TestAWrongOperationFoundPartWay(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	earlier := f.rebuiltRun(t)
+	f.succeed(t, mac)
+	id := f.job(t)
+	f.runsOn(t, mac, id)
+	why := "aten.tanh.default: off by 2%"
+	f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Form: &contract.FormReport{Version: anygpu.Version(), Checked: 40, Mismatch: why, Refused: why},
+		Cause: &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: why}})
+	for range 4 {
+		f.round(t)
+	}
+	if got := f.read(t, id); got.State != contract.StateQueued || len(f.stored(id).Outputs) != 0 || f.live[mac] != nil {
+		t.Fatalf("after a wrong operation it is %s with %v; on the Mac: %+v", got.State, f.stored(id).Outputs, f.live[mac])
+	}
+	if by := f.read(t, earlier).RebuiltBy; len(by) != 1 || !strings.Contains(by[0].Refused, why) {
+		t.Fatalf("the earlier result is not marked: %+v", by)
+	}
+	f.succeed(t, f.home) // what kept it busy
+	f.runsOn(t, f.home, id)
+	f.succeed(t, f.home)
+	if got := f.read(t, id); got.State != contract.StateSucceeded || len(got.RebuiltBy) != 0 {
+		t.Fatalf("as written it is %s, %+v", got.State, got.RebuiltBy)
+	}
+}
+
 // occupyHome keeps the GPU jobs are written for busy with production.
 func (f *formRig) occupyHome(t *testing.T) {
 	t.Helper()

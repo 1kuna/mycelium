@@ -237,6 +237,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		r.Variant, r.Version = a.VariantKey, formVersion(a)
 		j.FormReport = &r
 	}
+	if v := formVersion(a); v != "" && j.Spec.Form == nil && res != nil && res.Form != nil && res.Form.Mismatch != "" {
+		// A wrong answer is proof by itself: others of the kind stop now, not
+		// once this job has succeeded as written.
+		w.formVerdict(j.ID, a.Machine, a.VariantKey, contract.FormResult{Program: q.program(j), Version: v, Refused: "a step gave a wrong answer there: " + res.Form.Mismatch})
+	}
 	switch {
 	case j.CancelledAt != nil:
 		q.settleCancel(w, j)
