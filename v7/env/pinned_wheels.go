@@ -100,6 +100,12 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if in.built != nil {
 		plan.add(in.built.wheels)
 	}
+	for _, link := range links {
+		// A line can also name its package only by its address.
+		if plan.names(link.name) > 1 {
+			return direct("two lines install " + link.name)
+		}
+	}
 	if len(plan.packages) == 0 {
 		return direct("no package has a wheel")
 	}
@@ -178,18 +184,22 @@ type namedWheel struct {
 
 // planLinks takes the wheels out of requirements that need no plan: a link with
 // its author's hash says everything the plan would. uv would download each of
-// them, often most of the environment, only to plan it. The other lines are in
-// toPlan, a file in dir.
+// them, often most of the environment, only to plan it. A package that another
+// line names too is left for uv, which refuses lines that disagree. The other
+// lines are in toPlan, a file in dir.
 func planLinks(dir, requirements string) (links []namedWheel, rest, toPlan string, err error) {
+	named := map[string]int{}
+	for line := range requirementLines(requirements) {
+		named[normalizedPackage(leadingPackage.FindString(line))]++
+	}
 	var lines []string
 	for line := range requirementLines(requirements) {
 		source, digests, linked := linkedWheel(line)
-		if linked && len(digests) == 1 && !strings.Contains(line, ";") {
-			name, _, _ := strings.Cut(line, "@")
-			name, _, _ = strings.Cut(strings.TrimSpace(name), "[")
+		name := normalizedPackage(leadingPackage.FindString(line))
+		if linked && len(digests) == 1 && named[name] == 1 && !strings.Contains(line, ";") {
 			wheel, err := publicWheel(source, digests[0])
-			if parts := strings.Split(wheel.filename, "-"); err == nil && len(parts) >= 5 && normalizedPackage(parts[0]) == normalizedPackage(name) {
-				links = append(links, namedWheel{normalizedPackage(name), parts[1], wheel})
+			if parts := strings.Split(wheel.filename, "-"); err == nil && len(parts) >= 5 && normalizedPackage(parts[0]) == name {
+				links = append(links, namedWheel{name, parts[1], wheel})
 				continue
 			}
 		}
@@ -201,6 +211,8 @@ func planLinks(dir, requirements string) (links []namedWheel, rest, toPlan strin
 	rest, toPlan = strings.Join(lines, "\n")+"\n", "to-plan.txt"
 	return links, rest, toPlan, os.WriteFile(filepath.Join(dir, toPlan), []byte(rest), 0600)
 }
+
+var leadingPackage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*`)
 
 // buildSourceWheels runs the build code of those packages alone, inside the
 // build volume, and copies out the wheels uv made of them. It returns nil when
@@ -511,7 +523,7 @@ func readPinnedPlan(dir, requirements string, partial bool) (wheelPlan, error) {
 		if source, digests, _ := linkedWheel(line); len(digests) != 0 {
 			// uv reports the digest of what the server sent, not the author's.
 			at := slices.IndexFunc(plan.wheels, func(w plannedWheel) bool { return w.wheel.source == source })
-			if at < 0 && !strings.Contains(line, ";") || at >= 0 && !slices.Contains(digests, plan.wheels[at].wheel.digest) {
+			if at < 0 && !strings.Contains(line, ";") || at >= 0 && slices.ContainsFunc(digests, func(d string) bool { return d != plan.wheels[at].wheel.digest }) {
 				return wheelPlan{}, fmt.Errorf("%w: no wheel matches the hash of its link", contract.ErrPublicEnvironment)
 			}
 		}

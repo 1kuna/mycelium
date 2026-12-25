@@ -755,7 +755,7 @@ func (w *worker) start(ctx context.Context) error {
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
 	})
-	inv.TargetedIsolatedStaging = probesBuilds
+	inv.TargetedIsolatedStaging, inv.UnhashedImages = probesBuilds, probesBuilds
 	if probesBuilds {
 		inv.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
 	}
@@ -2316,7 +2316,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
-	inv.TargetedIsolatedStaging = w.inventory.TargetedIsolatedStaging
+	inv.TargetedIsolatedStaging, inv.UnhashedImages = w.inventory.TargetedIsolatedStaging, w.inventory.UnhashedImages
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {

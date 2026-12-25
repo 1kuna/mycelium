@@ -122,9 +122,12 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) (hashed
 // a job that would otherwise install for itself gets one: any other already
 // has the worker's shared environment of the same recipe, which stays its own.
 func selectImage(r *contract.EnvironmentRecipe, s contract.Spec) {
-	if before := *r; !selectIsolatedRecipe(r, s.Project) && s.WorkerData != contract.WorkerDataEphemeral {
+	before := *r
+	hashed := selectIsolatedRecipe(r, s.Project)
+	if !hashed && s.WorkerData != contract.WorkerDataEphemeral {
 		*r = before
 	}
+	r.UnhashedImage = !hashed && r.ImageKey != ""
 }
 
 func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) (hashed bool) {
@@ -354,8 +357,8 @@ func frozenRequirements(requirements string) (frozen, hashed bool) {
 		}
 		if raw, git := strings.CutPrefix(m[1], "git+"); git {
 			u, err := url.Parse(raw)
-			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
-				return false, false
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
+				return false, false // the sandbox has no SSH key
 			}
 			at := strings.LastIndex(u.Path, "@")
 			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
@@ -402,7 +405,7 @@ func linkedRequirements(requirements string) bool {
 }
 
 // linkedWheel splits a requirement that links to a wheel into the address and
-// the SHA-256 digests its author allows. Anything else after the # stays in
+// the SHA-256 digests its author states, which must all match. Anything else after the # stays in
 // the address, which then names no public registry.
 func linkedWheel(line string) (source string, digests []string, wheel bool) {
 	m := requirementsDirect.FindStringSubmatch(line)
@@ -417,7 +420,9 @@ func linkedWheel(line string) (source string, digests []string, wheel bool) {
 		source, digests = address, append(digests, strings.ToLower(digest))
 	}
 	for _, hash := range authoredHash.FindAllStringSubmatch(m[2], -1) {
-		digests = append(digests, strings.ToLower(hash[1]))
+		if digest := strings.ToLower(hash[1]); !slices.Contains(digests, digest) {
+			digests = append(digests, digest)
+		}
 	}
 	return source, digests, true
 }

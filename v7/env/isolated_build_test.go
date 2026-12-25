@@ -487,6 +487,22 @@ func TestUnhashedPinsSelectAnImageOnlyForEphemeralJobs(t *testing.T) {
 		if (r.ImageKey != "") != image {
 			t.Errorf("worker data %q selected image %q", data, r.ImageKey)
 		}
+		// A worker from before these images refuses one for good, so it must
+		// not hear of it, whether it runs the job or installs for a guest.
+		old := contract.Inventory{IsolatedEnvironmentBuilds: "ready"}
+		now := old
+		now.UnhashedImages = true
+		v := contract.Variant{Environment: &r}
+		if on := v.ForInventory(old).Environment; on.ImageKey != "" || on.Key != r.Key {
+			t.Errorf("worker data %q named image %q to an older worker", data, on.ImageKey)
+		}
+		if on := v.ForInventory(now); on.UsesIsolatedImages() != image || !now.BuildsImages(on) || old.BuildsImages(on) == image {
+			t.Errorf("worker data %q: images %t on a current worker", data, on.UsesIsolatedImages())
+		}
+	}
+	ssh := pythonRequirements("example==1 --hash=sha256:" + strings.Repeat("a", 64) + "\nown @ git+ssh://git@example.com/own@" + strings.Repeat("b", 40) + "\n")
+	if selectImage(&ssh, contract.Spec{Project: "fixture", WorkerData: contract.WorkerDataEphemeral}); ssh.ImageKey != "" {
+		t.Error("a sandbox without the worker's SSH key got a lock that needs it")
 	}
 }
 

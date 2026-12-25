@@ -173,7 +173,7 @@ func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Varian
 		}
 		rebuilt := make([]contract.EnvironmentRecipe, len(recipes))
 		for i, r := range recipes {
-			r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", 0, ""
+			r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.UnhashedImage, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", false, 0, ""
 			r.TargetStaging = nil
 			r.Key = RecipeKey(r)
 			rebuilt[i] = r

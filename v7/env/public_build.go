@@ -156,6 +156,15 @@ func (p *wheelPlan) add(wheels []namedWheel) {
 	p.document["packages"] = p.packages
 }
 
+func (p *wheelPlan) names(pkg string) (n int) {
+	for _, planned := range p.packages {
+		if name, _ := planned["name"].(string); normalizedPackage(name) == pkg {
+			n++
+		}
+	}
+	return n
+}
+
 func reportedWheel(candidate any) (directWheel, error) {
 	a, _ := candidate.(map[string]any)
 	source, _ := a["url"].(string)

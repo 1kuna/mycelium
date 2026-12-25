@@ -624,6 +624,7 @@ archive = {url = %q, hashes = {sha256 = %q}}
 		"fixture-pkg @ " + link + "#sha256=" + b:                                                         false,
 		"fixture-pkg @ " + link + " --hash=sha256:" + a:                                                  true,
 		"fixture-pkg @ " + link + " --hash=sha256:" + b:                                                  false,
+		"fixture-pkg @ " + link + "#sha256=" + a + " --hash=sha256:" + b:                                 false,
 		"fixture-pkg @ " + strings.Replace(link, "%2B", "+", 1) + "#sha256=" + a:                         false,
 		"other @ https://files.pythonhosted.org/o.whl#sha256=" + b + " ; sys_platform == 'other-system'": true,
 	} {
@@ -848,7 +849,10 @@ func TestLinksWithAHashAreNotPlannedByTheInstaller(t *testing.T) {
 	rest := "small==1.0\n" +
 		"unhashed @ " + at + "unhashed-1.0-py3-none-any.whl\n" +
 		"marked @ " + at + "marked-1.0-py3-none-any.whl#sha256=" + digest + " ; python_version > '3'\n" +
-		"other @ " + at + "named-1.0-py3-none-any.whl#sha256=" + digest + "\n"
+		"other @ " + at + "named-1.0-py3-none-any.whl#sha256=" + digest + "\n" +
+		"twice @ " + at + "twice-2.0-py3-none-any.whl#sha256=" + digest + "\n" +
+		"Twice==1.0\n" +
+		"stated @ " + at + "stated-1.0-py3-none-any.whl#sha256=" + digest + " --hash=sha256:" + strings.Repeat("b", 64) + "\n"
 	links, left, _, err := planLinks(t.TempDir(), "Torch_Audio @ "+at+"torch_audio-2.1.0%2Bcpu-cp312-cp312-linux_x86_64.whl#sha256="+digest+"\n"+rest)
 	if err != nil || left != rest || len(links) != 1 || links[0].name != "torch-audio" || links[0].version != "2.1.0+cpu" || links[0].wheel.digest != digest {
 		t.Fatalf("links = %+v, left to plan:\n%s%v", links, left, err)
