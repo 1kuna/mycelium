@@ -534,6 +534,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
 	}
 	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
+		if next := t.Next(); next != "" {
+			until := t.Until()
+			x := say(contract.ReasonRetrying, &until, t.Reason)
+			x.Next = next
+			return x
+		}
 		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)
 	}
 	if pending != "" {

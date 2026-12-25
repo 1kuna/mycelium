@@ -299,6 +299,10 @@ type RAMRetry struct {
 
 	// Held is what the job itself held, if it ran before it failed for memory.
 	Held uint64 `json:"held,omitempty"`
+
+	// Kills is how often in a row the kernel killed the job for memory, on any
+	// machine.
+	Kills int `json:"kills,omitempty"`
 }
 
 // ownRAMRetry is the wait while a machine has only what the job itself gave
@@ -307,6 +311,24 @@ type RAMRetry struct {
 // showed, so the wait is short: a try every 15 s costs little, and nobody
 // misses 15 s.
 const ownRAMRetry = 15 * time.Second
+
+// Until is when a job that gets no more room than it had may try again. A kill
+// can take other jobs with it, and the next try needs the machine emptied, so
+// each kill in a row doubles the wait: a job that no machine can hold soon
+// leaves them alone, and one that can run waits about as long as it has already
+// been failing.
+func (r RAMRetry) Until() time.Time {
+	return r.At.Add(ownRAMRetry << min(max(0, r.Kills-1), 24)) // more would overflow
+}
+
+// Next is what the owner of a job that the kernel keeps killing for memory can
+// do. One kill asks nothing of them.
+func (r RAMRetry) Next() string {
+	if r.Kills < 2 {
+		return ""
+	}
+	return "it probably uses more memory than it was given: cancel it, then lower its memory use or batch size, or state a larger memory_gb if a machine has more. If other programs filled the machine, wait"
+}
 
 // RanOut is the retry after a run stopped at the reserve, or false when the
 // reading does not say what room it had.
@@ -345,7 +367,7 @@ func (s Sample) RAMRetry(reason string) RAMRetry {
 
 func (r RAMRetry) Waiting(sample Sample) bool {
 	if r.Needs > 0 { // it waits for a larger opening, not a later reading
-		return r.Held > 0 && sample.At.Before(r.At.Add(ownRAMRetry))
+		return r.Held > 0 && sample.At.Before(r.Until())
 	}
 	if sample.MemoryStale || !sample.At.After(r.At) {
 		return true
@@ -354,5 +376,5 @@ func (r RAMRetry) Waiting(sample Sample) bool {
 	if current.Blocked || current.Usable == 0 || !r.Blocked && current.Usable <= r.Usable {
 		return true
 	}
-	return r.Held > 0 && current.Usable <= AddBytes(r.Usable, r.Held) && sample.At.Before(r.At.Add(ownRAMRetry))
+	return r.Held > 0 && current.Usable <= AddBytes(r.Usable, r.Held) && sample.At.Before(r.Until())
 }

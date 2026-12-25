@@ -108,7 +108,12 @@ overshoot can raise the reservation for the next attempt. A peak beyond every co
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts. After a kernel kill the
 job waits on that machine for more room than it had, or for all the machine
-has with no other Mycelium work there.
+has with no other Mycelium work there. Each kill in a row doubles the shortest
+wait, from 15 seconds: every try takes the machine from other work, and a job
+that fills it between two readings would do that for good. A run that ends in
+any way but for memory starts the count again. From the second kill on, the job
+says how often it was killed, with how much memory, when it tries again, and
+what to change.
 
 ### Who makes room
 

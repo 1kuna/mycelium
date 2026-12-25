@@ -226,6 +226,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
 	}
+	switch {
+	case a.StartedAt == nil:
+	case o.Peaks["ram"].Killed:
+		j.MemoryKills++
+	case !ranShort(a):
+		j.MemoryKills = 0
+	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	lastLaunchStep := launchFailureStep(cause)
@@ -377,6 +384,10 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 						return
 					}
 					retry.Needs = contract.AddBytes(max(peak.Seen, peak.Expected), w.refusalSample(a.Machine).RAMReserve())
+					if retry.Kills = j.MemoryKills; retry.Kills > 1 {
+						retry.Reason = fmt.Sprintf("the kernel killed it for lack of memory %d times in a row, the last time with %s of RAM given to it", retry.Kills, gibBytes(a.Expected["ram"]))
+						cause.Reason = retry.Reason
+					}
 				}
 				j.RAMRetries[a.Machine] = retry
 			}
@@ -408,7 +419,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		if a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
+		if a.StartedAt != nil && ranShort(a) {
 			if retry, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
 				j.RAMRetries = maps.Clone(j.RAMRetries)
 				if j.RAMRetries == nil {
@@ -649,6 +660,11 @@ func (w *txn) refusalSample(machine string) contract.Sample {
 		return m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB)
 	}
 	return contract.Sample{}
+}
+
+// ranShort says whether a was stopped as its machine ran out of memory.
+func ranShort(a *store.Attempt) bool {
+	return a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory
 }
 
 func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause, refused *contract.RAMRetry) {
