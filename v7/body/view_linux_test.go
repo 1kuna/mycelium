@@ -197,7 +197,7 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 			if own = at + "/work"; os.MkdirAll(own, 0o755) != nil {
 				t.Fatal("no folder")
 			}
-			time.AfterFunc(time.Second, func() { _ = os.RemoveAll(at) })
+			time.AfterFunc(time.Second, func() { _, _ = os.RemoveAll(at), os.MkdirAll(own, 0o700) })
 		}
 		if reaches == home+"/later" { // only here: it must not be there before this one looks
 			time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
