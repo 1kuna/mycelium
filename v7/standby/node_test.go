@@ -284,6 +284,7 @@ func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
 		t.Fatalf("it holds %d bytes and was sent %d", held, sent)
 	}
 	must(t, old.db.Close())
+	next.Compared(contract.CopySame)
 	must(t, old.Move("other"))
 	must(t, old.Close())
 	home.Queue, home.Joins = take(t, filepath.Dir(home.Queue.File())), true
@@ -298,6 +299,7 @@ func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
 
 	// It hands the queue back and leaves.
 	must(t, next.db.Close())
+	old.Compared(contract.CopySame)
 	must(t, next.Move("home"))
 	must(t, next.Close())
 	other.Queue = take(t, filepath.Dir(other.Queue.File()))
