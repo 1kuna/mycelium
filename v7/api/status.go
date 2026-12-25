@@ -353,13 +353,22 @@ type spell struct {
 // jobs counts once. A defect takes precedence over an authoring opportunity,
 // which takes precedence over a legitimate hold.
 func idleSpells(v contract.View) []spell {
-	byID := map[string]contract.Job{}
-	for _, j := range v.Jobs {
-		byID[j.ID] = j
+	if len(v.Plan.Idle) == 0 {
+		return nil
+	}
+	waiting := make(map[string]time.Time, len(v.Plan.Idle))
+	for _, s := range v.Plan.Idle {
+		waiting[s.Job] = v.Plan.At
+	}
+	for i := range v.Jobs {
+		j := &v.Jobs[i]
+		if _, tracked := waiting[j.ID]; tracked {
+			waiting[j.ID] = cmp.Or(j.WaitingSince, j.Queued, v.Plan.At)
+		}
 	}
 	var out []spell
 	for _, s := range v.Plan.Idle {
-		start := cmp.Or(byID[s.Job].WaitingSince, byID[s.Job].Queued, v.Plan.At)
+		start := waiting[s.Job]
 		for _, j := range v.Jobs {
 			if j.Machine == s.Machine && j.FinishedAt != nil && j.FinishedAt.After(start) && (s.Slot == "cpu" || slices.Contains(j.AllocatedDevices, s.Slot)) {
 				start = *j.FinishedAt
@@ -454,32 +463,26 @@ func Alerts(v contract.View) []contract.Alert {
 				Text: s.machine + " left " + s.slot + " idle while ready work waited, after a fresh check-in"})
 		}
 	}
-	var storage *contract.Alert
-	byID := map[string]contract.Job{}
-	for _, j := range v.Jobs {
-		byID[j.ID] = j
-	}
-	for _, id := range slices.Sorted(maps.Keys(v.Plan.Reasons)) {
-		if v.Plan.Reasons[id].Code != contract.ReasonStorageDown {
-			continue
+	storageWaits := map[string]time.Time{}
+	for id, reason := range v.Plan.Reasons {
+		if reason.Code == contract.ReasonStorageDown {
+			storageWaits[id] = time.Time{}
 		}
-		since := byID[id].WaitingSince
-		if storage == nil {
-			storage = &contract.Alert{Code: "storage_unavailable", Owner: contract.OwnerOperator, Since: since}
-		}
-		if since.Before(storage.Since) {
-			storage.Since = since
-		}
-		storage.Text = "a declared NAS root is unreachable; work that needs it waits"
-	}
-	if storage != nil {
-		add(*storage)
 	}
 	faults := map[string][]time.Time{}
-	for _, j := range v.Jobs {
+	for i := range v.Jobs {
+		j := &v.Jobs[i]
+		if _, waiting := storageWaits[j.ID]; waiting {
+			storageWaits[j.ID] = j.WaitingSince
+		}
 		if j.ExecutionCause != nil && j.ExecutionCause.Class == string(contract.OutcomeHostFault) && j.Machine != "" && j.FinishedAt != nil {
 			faults[j.Machine] = append(faults[j.Machine], *j.FinishedAt)
 		}
+	}
+	if len(storageWaits) > 0 {
+		since := slices.MinFunc(slices.Collect(maps.Values(storageWaits)), time.Time.Compare)
+		add(contract.Alert{Code: "storage_unavailable", Owner: contract.OwnerOperator, Since: since,
+			Text: "a declared NAS root is unreachable; work that needs it waits"})
 	}
 	for _, id := range slices.Sorted(maps.Keys(faults)) {
 		if at := faults[id]; len(at) >= 2 {
@@ -622,9 +625,9 @@ func (s *server) document(v contract.View, o statusQuery) statusDoc {
 	if o.project != "" {
 		doc.Pipelines = pipelineStatus(v, o.project)
 	}
-	jobs, paused, page := selectJobs(v, o)
+	page := &jobsPage{Mode: o.jobs, Total: len(doc.Jobs) + len(doc.Paused)}
 	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
-		doc.Jobs, doc.Paused = jobs, paused
+		doc.Jobs, doc.Paused, page = selectJobs(v, o)
 	}
 	if !o.wants("jobs") {
 		doc.Jobs, doc.Paused = nil, nil
@@ -730,13 +733,16 @@ func selectJobs(v contract.View, o statusQuery) (jobs, paused []contract.Compact
 		picked = append(picked, j)
 	}
 	page.Total = len(picked)
-	order := jobOrder(v)
-	slices.SortStableFunc(picked, func(a, b contract.Job) int {
-		if o.jobs == "active" {
+	if o.jobs == "active" {
+		order := jobOrder(v)
+		slices.SortStableFunc(picked, func(a, b contract.Job) int {
 			return cmp.Or(cmp.Compare(rankState(a.State), rankState(b.State)), order(a.ID, b.ID))
-		}
-		return cmp.Or(b.Queued.Compare(a.Queued), strings.Compare(a.ID, b.ID))
-	})
+		})
+	} else {
+		slices.SortStableFunc(picked, func(a, b contract.Job) int {
+			return cmp.Or(b.Queued.Compare(a.Queued), strings.Compare(a.ID, b.ID))
+		})
+	}
 	if o.before != "" {
 		if i := slices.IndexFunc(picked, func(j contract.Job) bool { return j.ID == o.before }); i >= 0 {
 			picked = picked[i+1:]
