@@ -345,8 +345,9 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 	if err := c.eachMinute(ctx, root, paused); err != nil {
 		return false, err
 	}
-	if now := c.clock.Now(); !now.Before(l.nextScan) {
+	if !c.clock.Now().Before(l.nextScan) {
 		l.scanTrouble = c.scan(ctx, root, paused)
+		now := c.clock.Now() // a scan can take longer than the time between two
 		l.nextScan = now.Add(scanEvery)
 		if c.ends(ctx, root, l.scanTrouble) {
 			l.nextScan = now
@@ -434,14 +435,14 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 // It returns only errors that end the pass.
 func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
-	for {
+	for copied := false; ; copied = true {
 		if err := c.eachMinute(ctx, root, paused); err != nil {
 			return err
 		}
 		if l.floor != nil && l.floor.atFloor() {
 			return nil // no file fits
 		}
-		if !c.clock.Now().Before(l.nextScan) {
+		if copied && !c.clock.Now().Before(l.nextScan) {
 			return nil // new files may never stop coming, and the scan is due
 		}
 		file, ok := c.nextMissing()

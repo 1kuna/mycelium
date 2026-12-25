@@ -20,6 +20,7 @@ type diskReservation struct {
 	receipt  contract.PendingWrite
 	finished bool
 	noEvict  bool
+	ahead    *ahead        // the copy ahead of need it is for
 	counting chan struct{} // open until a resumed hold's bytes on disk are first counted
 	stored   bool          // what its writer has on disk is also a store entry
 }
