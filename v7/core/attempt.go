@@ -646,6 +646,7 @@ func (w *txn) waitForRoom(j *store.Job, a *store.Attempt, cause *contract.Cause,
 	r.Machine, r.Reason = a.Machine, cmp.Or(cause.Reason, causeText(cause))
 	if kind == contract.RefusedRAM {
 		if peak.Killed { // the opening it had was too small
+			peak.Bytes = max(peak.Bytes, peak.Expected) // it may have died before it was read
 			r.Need = map[string]uint64{"ram": contract.AddBytes(max(peak.Seen, peak.Expected), sample.RAMReserve())}
 			if r.Times = j.MemoryKills; r.Times > 1 {
 				r.Reason = fmt.Sprintf("the kernel killed it for lack of memory %d times in a row, the last time with %s of RAM given to it", r.Times, gibBytes(a.Expected["ram"]))

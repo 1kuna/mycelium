@@ -1578,12 +1578,11 @@ func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
 		must(t, e.q.Complete(e.ctx, how))
 	}
 	ref, _ := started()
-	kill := func(want time.Duration) {
+	kill := func(want time.Duration, count uint64) {
 		t.Helper()
 		ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault,
-			Cause:       &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
-			Peaks:       map[string]contract.PoolPeak{"ram": {Bytes: 31 * gib, Expected: 20 * gib, Killed: true, OverE: true}},
-			PeakSamples: map[string]uint64{"ram": gib / 10}})
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: count * gib, Expected: 20 * gib, Killed: true, OverE: count > 20}}})
 		e.clock.Advance(time.Second)
 		say()
 		e.tick()
@@ -1597,12 +1596,12 @@ func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
 		}
 	}
 	for want := 15 * time.Second; want < 2*time.Hour; want *= 2 {
-		kill(want)
+		kill(want, 31)
 	}
 	// It ran, and was lost for another reason.
 	ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}})
 	ref, _ = started()
-	kill(15 * time.Second)
+	kill(15*time.Second, 0) // it died before its memory was read
 }
 
 // A job that starts, then fails for memory without being killed for it, has
