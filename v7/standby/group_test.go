@@ -10,12 +10,15 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/raft"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
 
@@ -246,7 +249,12 @@ func (f *fleet) report() {
 		p, _ := net.LookupPort("tcp", port)
 		r := q.Report()
 		r.Port, r.Home, r.Ready, r.Now = p, name == "home", !f.full, f.now.Add(f.off[name])
-		f.group.Hear(r, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+		copy := f.group.Hear(r, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+		q.Compared(copy)
+		if copy == contract.CopyReplace {
+			must(f.t, q.Close())
+			f.start(name, false)
+		}
 	}
 }
 
@@ -427,32 +435,77 @@ func TestHomeKeepsItsVote(t *testing.T) {
 	}
 }
 
-// Two copies at one point of the log that differ: the leader's stays, and the
-// queue doesn't move to the other.
-func TestACopyThatDiffers(t *testing.T) {
+// With two votes left, home's copy is bad: it differs, or a page of it doesn't
+// match its checksum. The other's stays, home gets a new one, and the queue goes
+// on, also if both just started and home is the one that is elected.
+func TestABadCopyIsReplaced(t *testing.T) {
 	t.Parallel()
-	f := pair(t)
-	put(t, f.members["b"].db, "a", "kept")
-	f.run()
-	home := f.members["home"]
-	for start := time.Now(); home.file.at() != f.members["b"].file.at(); time.Sleep(10 * time.Millisecond) {
-		if time.Since(start) > 10*time.Second {
-			t.Fatal("home doesn't follow")
-		}
+	differs := func(t *testing.T, home *queue) {
+		home.file.mu.Lock() // as an old image of its disk could
+		err := home.file.write(store.Pages{Size: uint32(len(home.file.sums)), PageSize: uint32(home.file.pageSize), No: []uint32{2}, Data: make([]byte, home.file.pageSize)})
+		home.file.mu.Unlock()
+		must(t, err)
+		must(t, home.file.copyTo(io.Discard, nil)) // its own check finds nothing
+		must(t, home.Raft.Snapshot().Error())
 	}
-	home.file.mu.Lock() // as an old image of its disk could
-	err := home.file.write(store.Pages{Size: uint32(len(home.file.sums)), PageSize: uint32(home.file.pageSize), No: []uint32{2}, Data: make([]byte, home.file.pageSize)})
-	home.file.mu.Unlock()
-	must(t, err)
-	must(t, home.file.copyTo(io.Discard, nil)) // its own check finds nothing
-	at := net.IPv4(127, 0, 0, 1)
-	if r := home.Report(); !f.group.Hear(r, at, at) {
-		t.Error("home keeps a copy that differs")
+	damaged := func(t *testing.T, home *queue) {
+		must(t, home.Raft.Snapshot().Error()) // or a restart would mend it from the log
+		f, err := os.OpenFile(home.File(), os.O_RDWR, 0)
+		must(t, err)
+		_, err = f.WriteAt([]byte("not what the queue wrote"), 4096+100)
+		must(t, errors.Join(err, f.Close()))
 	}
-	for range 5 {
-		if to := f.run(); to != "" {
-			t.Fatalf("the queue moves to %s", to)
-		}
+	for name, c := range map[string]struct {
+		upset   func(*testing.T, *queue)
+		restart bool
+	}{"differs": {differs, false}, "is damaged": {damaged, false}, "differs, and both restart": {differs, true}, "is damaged, and both restart": {damaged, true}} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := pair(t)
+			b, home := f.members["b"], f.members["home"]
+			put(t, b.db, "a", "kept")
+			f.run()
+			for start := time.Now(); home.file.at() != b.file.at(); time.Sleep(10 * time.Millisecond) {
+				if time.Since(start) > 10*time.Second {
+					t.Fatal("home doesn't follow")
+				}
+			}
+			c.upset(t, home)
+			was := home.ID()
+			if c.restart {
+				must(t, b.db.Close())
+				b.db = nil
+				for name, q := range f.members {
+					must(t, q.Close())
+					again := q.cfg
+					again.Queue, again.Joins = take(t, filepath.Dir(again.Queue.File())), name == "home"
+					if name == "b" {
+						again.Silence *= 4 // home is elected
+					}
+					n, err := Start(again)
+					must(t, err)
+					q.Node = n
+				}
+				go home.Lead(t.Context())
+				f.lead("b")
+			} else if !home.vouched() {
+				t.Error("nobody told home that its copy was the same")
+			}
+			for start := time.Now(); strings.HasPrefix(name, "is damaged") && !home.bad.Load(); time.Sleep(10 * time.Millisecond) { // it reads its copy 5 s after its start
+				if time.Since(start) > 30*time.Second {
+					t.Fatal("home doesn't find its damage")
+				}
+			}
+			if got := get(t, b.db, "a"); got != "kept" {
+				t.Fatalf("the queue has %q", got)
+			}
+			f.run()
+			f.goesOn()
+			if home := f.members["home"]; home.ID() == was || home.bad.Load() || home.file.at().digest != b.file.at().digest {
+				t.Error("home keeps its bad copy")
+			}
+			f.want("b home", "")
+		})
 	}
 }
 
@@ -535,5 +588,17 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 		time.Sleep(50 * time.Millisecond) // it hears of its own try
 		close(over)
 	}
+	must(t, n.Err())
+
+	// A slow disk is no hung one: each try has its own time, also behind one that
+	// is left. This would end the process.
+	n.cfg.Stall, n.probe = 400*time.Millisecond, func(string) error { time.Sleep(300 * time.Millisecond); return nil }
+	last, over := make(chan struct{}), make(chan struct{})
+	go n.watchDisk(last)
+	time.Sleep(20 * time.Millisecond)
+	close(last)
+	go n.watchDisk(over)
+	time.Sleep(700 * time.Millisecond)
+	close(over)
 	must(t, n.Err())
 }

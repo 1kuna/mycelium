@@ -104,6 +104,7 @@ type pageFile struct {
 	since    int           // bytes written since the last starting point
 	part     []store.Pages // of a commit whose last entry is still to come
 	partTerm uint64
+	last     uint64 // the term in which its newest pages were written
 	digest   uint64 // of all of sums
 	index    uint64 // the entry that digest is as of
 	// What a leader compares the others' digests with: its own, as of each
@@ -192,7 +193,7 @@ func (p *pageFile) open(b base) error {
 		p.f.Close()
 	}
 	p.f, p.pageSize, p.sums, p.part, p.since = f, b.PageSize, b.sums, nil, 0
-	p.index, p.digest = b.Index, 0
+	p.index, p.last, p.digest = b.Index, b.Term, 0
 	for i, sum := range p.sums {
 		p.digest ^= mix(i, sum)
 	}
@@ -241,7 +242,7 @@ func (p *pageFile) Apply(l *raft.Log) any {
 				log.Fatalf("standby: %v", err)
 			}
 		}
-		p.part, p.index = nil, l.Index
+		p.part, p.index, p.last = nil, l.Index, l.Term
 		if p.leads != 0 {
 			p.mark()
 		}

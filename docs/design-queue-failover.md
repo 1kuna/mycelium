@@ -62,7 +62,17 @@ in the last few seconds. So no change stops a queue that a majority could keep
 running. Of two members that are left, the home keeps its vote, and gets it back
 if it lost it while its disk hung. Before a machine gets a vote or the queue
 moves to it, its copy must be the leader's: each tells a checksum of its whole
-copy as of its last entry. A member whose copy differs gets a new one.
+copy as of its last entry.
+
+A member whose copy differs, or that finds a damaged page in it, gets a new one.
+It keeps its vote until the leader has taken that away: of two voters, a leader
+that loses one has no majority, and couldn't send a copy. From the moment it
+knows, also after a restart, it hands the lead on whenever it gets it. If every
+machine has just started, the elected one can't know yet whether its copy is
+right. It hands the lead on once, unless it ran the queue last. So a machine
+whose disk was put back to an older state doesn't win over the one that has
+everything.
+
 A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
 

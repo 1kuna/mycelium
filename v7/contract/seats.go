@@ -66,8 +66,15 @@ type SeatReply struct {
 	Key      string         `json:"key,omitempty"` // to private work, which the member keeps in memory only
 	Settings *QueueSettings `json:"settings,omitempty"`
 	Lineage  string         `json:"lineage,omitempty"`
-	Differs  bool           `json:"differs,omitempty"` // the member's copy isn't the queue's: get another
+	Copy     string         `json:"copy,omitempty"` // what is known of the member's copy
 }
+
+// SeatReply.Copy is empty until the copy could be compared with the queue's.
+const (
+	CopySame    = "same"
+	CopyDiffers = "differs" // it must not run the queue, which needs its vote meanwhile
+	CopyReplace = "replace" // it has no vote, and should begin another
+)
 
 // SeatStore is where on the NAS the queue keeps its files, seen from the
 // folder the NAS is mounted at.

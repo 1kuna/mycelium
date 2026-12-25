@@ -194,6 +194,7 @@ func TestTakeover(t *testing.T) {
 	old.lead(t)
 	for _, m := range members[1:] {
 		must(t, old.Raft.AddVoter(raft.ServerID(m.cfg.ID), raft.ServerAddress(m.cfg.Listen), 0, 0).Error())
+		m.Compared(contract.CopySame) // as the leader's Group tells it
 	}
 	door := httptest.NewServer(old.Door(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -731,14 +732,12 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 	must(t, lead.Close()) // or it could send a new copy first
 	n, err = Start(c)
 	must(t, err)
-	select {
-	case <-n.Failed():
-	case <-time.After(30 * time.Second):
-		t.Fatal("a damaged standby goes on")
+	for deadline := time.Now().Add(30 * time.Second); !n.Report().Bad; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a damaged standby says nothing")
+		}
 	}
-	if err := n.Err(); !errors.Is(err, store.ErrCorrupt) {
-		t.Error(err)
-	}
+	must(t, n.Err()) // it stays, as the leader may need its vote
 	must(t, n.Close())
 }
 

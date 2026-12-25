@@ -602,8 +602,8 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 				}
 				continue
 			}
-			if err == nil && told.Differs {
-				node.Differs()
+			if err == nil {
+				node.Compared(told.Copy)
 			}
 			if err == nil && told.Key != "" {
 				if seal, err := store.NewSeal(told.Key); err == nil {

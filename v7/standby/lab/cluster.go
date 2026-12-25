@@ -3,10 +3,13 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/binary"
 	"encoding/json"
 	"flag"
 	"fmt"
+	"hash/crc32"
 	"log"
 	"math/rand/v2"
 	"net/http"
@@ -295,6 +298,30 @@ func (c *cluster) twoLeft(l *load, lead, a, b *machine, do func(away, home *mach
 	}
 }
 
+// spoil changes every page but the first of a member's copy, since the log mends
+// some. With sums, the member's own check finds nothing.
+func spoil(dir string, sums bool) {
+	name := copied(dir)
+	pages, err := os.ReadFile(name)
+	must(err)
+	at := filepath.Join(filepath.Dir(name), "base") // a line of JSON, each page's checksum, and one of all that
+	base, err := os.ReadFile(at)
+	must(err)
+	table := crc32.MakeTable(crc32.Castagnoli)
+	first := bytes.IndexByte(base, '\n') + 1
+	for no := 1; no < min(len(pages)/4096, (len(base)-first)/4-1); no++ {
+		page := pages[no*4096 : (no+1)*4096]
+		copy(page[4000:], "what the queue never wrote")
+		binary.LittleEndian.PutUint32(base[first+no*4:], crc32.Checksum(page, table))
+	}
+	must(os.WriteFile(name, pages, 0o600))
+	if sums {
+		end := len(base) - 4
+		binary.LittleEndian.PutUint32(base[end:], crc32.Checksum(base[:end], table))
+		must(os.WriteFile(at, base, 0o600))
+	}
+}
+
 // restarts kills today's queue at any moment of its start after a crash, the
 // check of the database and the first checkpoint included.
 func restarts(fs *flag.FlagSet, args []string) error {
@@ -407,12 +434,12 @@ func bench(fs *flag.FlagSet, args []string) error {
 				l.reset()
 				if i%2 == 0 {
 					old.cut()
-					time.Sleep(12 * time.Second)
+					time.Sleep(25 * time.Second)
 					old.power()
 				} else {
 					get("http://" + old.http() + "/lab/move")
 				}
-				time.Sleep(6 * time.Second)
+				time.Sleep(20 * time.Second)
 				gap := l.pause().Round(time.Millisecond)
 				if i%2 == 0 {
 					took = append(took, gap)
@@ -588,6 +615,37 @@ func cuts(fs *flag.FlagSet, args []string) error {
 		}},
 		{"stall-home-with-two-left", func(lead, a, b *machine) {
 			c.twoLeft(l, lead, a, b, func(_, home *machine) { home.disk.Process.Signal(syscall.SIGHUP); pause(15500, 17000) })
+		}},
+		{"home-differs-with-two-left", func(lead, a, b *machine) {
+			c.twoLeft(l, lead, a, b, func(_, home *machine) {
+				home.cut()
+				spoil(home.behind(), true)
+				pause(1, 6000)
+				home.power()
+				pause(8000, 12000)
+			})
+		}},
+		{"home-is-damaged-with-two-left", func(lead, a, b *machine) {
+			c.twoLeft(l, lead, a, b, func(_, home *machine) {
+				home.cut()
+				spoil(home.behind(), false)
+				pause(1, 6000)
+				home.power()
+				pause(8000, 12000)
+			})
+		}},
+		{"home-from-old-image-with-two-left", func(lead, a, b *machine) {
+			c.twoLeft(l, lead, a, b, func(_, home *machine) {
+				home.cut()
+				must(sh("rm -rf %[1]s.old && cp -a %[1]s %[1]s.old", home.behind()))
+				home.power()
+				pause(3000, 20000)
+				home.cut()
+				must(sh("rm -rf %[1]s && mv %[1]s.old %[1]s", home.behind()))
+				pause(1, 6000)
+				home.power()
+				pause(8000, 12000)
+			})
 		}},
 		{"one-way-pairs", func(lead, a, b *machine) {
 			for _, p := range [][2]*machine{{lead, a}, {a, lead}, {a, b}, {b, a}} {
