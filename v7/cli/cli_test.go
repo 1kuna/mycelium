@@ -292,6 +292,27 @@ func TestConcurrentReceipts(t *testing.T) {
 	}
 }
 
+// The options that keep stderr short still say why an upload is slow.
+func TestQuietNoticeWithIDOnly(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", os.Getenv("HOME"))
+	t.Chdir(t.TempDir())
+	if out, err := exec.Command("git", "init", "-q").CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	_, url := newFake(t)
+	if err := os.WriteFile("in.bin", make([]byte, 150_000), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, stderr, code := runCLI(t, url, "", "quiet", "1m", "--rate", "0.1"); code != 0 || !strings.Contains(out, "0.1 MB/s") {
+		t.Fatalf("quiet: %d %q %q", code, out, stderr)
+	}
+	out, stderr, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--input", "in.bin", "--", "true")
+	if code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(stderr, "share 0.1 MB/s") {
+		t.Fatalf("run: %d %q %q", code, out, stderr)
+	}
+}
+
 func TestAttachNotifyCLI(t *testing.T) {
 	t.Chdir(t.TempDir()) // outside a checkout
 	f, url := newFake(t)

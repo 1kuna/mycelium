@@ -18,7 +18,7 @@ const quietUsage = `usage: myce quiet 20m [--rate MB_PER_SECOND]   Slow this com
 func quiet(_ context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("quiet", flag.ContinueOnError)
 	f.SetOutput(s.err)
-	rate := f.Float64("rate", 1, "megabytes a second, shared by all uploads from this computer")
+	rate := f.Float64("rate", 5, "megabytes a second, shared by all uploads from this computer")
 	f.Usage = func() {
 		fmt.Fprintln(s.err, quietUsage)
 		f.PrintDefaults()

@@ -41,7 +41,7 @@ func TestQuietSharesOneRateUntilItEnds(t *testing.T) {
 		data := pattern(size)
 		data[0] ^= seed
 		f.Write(data)
-		if _, err := Upload(t.Context(), q.srv.URL, "secret-token", q.srv.Client(), f, say); err != nil {
+		if _, err := Upload(t.Context(), q.srv.URL, "secret-token", q.srv.Client(), f, nil, say); err != nil {
 			t.Error(err)
 		}
 	}

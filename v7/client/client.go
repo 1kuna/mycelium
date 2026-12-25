@@ -34,6 +34,9 @@ type Config struct {
 	HTTP                      *http.Client
 	// RetryOutput receives queue restart notices. It defaults to os.Stderr.
 	RetryOutput io.Writer
+	// SlowedOutput is told when myce quiet slows an upload. It defaults to
+	// RetryOutput.
+	SlowedOutput io.Writer
 }
 
 // Joining is the private joining file (mode 0600) in r6.77's format, so the
@@ -48,13 +51,14 @@ type Joining struct {
 
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
-	base        *url.URL
-	token       string
-	pin         string
-	hc          *http.Client
-	retryOutput io.Writer
-	retryMu     sync.Mutex
-	period      time.Duration // transport recovery period (RFC 6298's one second)
+	base         *url.URL
+	token        string
+	pin          string
+	hc           *http.Client
+	retryOutput  io.Writer
+	slowedOutput io.Writer
+	retryMu      sync.Mutex
+	period       time.Duration // transport recovery period (RFC 6298's one second)
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -109,7 +113,10 @@ func build(c Config, pin string) (*Client, error) {
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
+	if c.SlowedOutput == nil {
+		c.SlowedOutput = c.RetryOutput
+	}
+	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, slowedOutput: c.SlowedOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An
@@ -362,10 +369,13 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 	}
 }
 
-func (c *Client) say(notice string) {
+func (c *Client) say(notice string)       { c.tell(c.retryOutput, notice) }
+func (c *Client) saySlowed(notice string) { c.tell(c.slowedOutput, notice) }
+
+func (c *Client) tell(w io.Writer, notice string) {
 	c.retryMu.Lock()
 	defer c.retryMu.Unlock()
-	fmt.Fprintln(c.retryOutput, notice)
+	fmt.Fprintln(w, notice)
 }
 
 func (r request) queueUnavailable(err error) bool {

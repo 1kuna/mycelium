@@ -43,6 +43,7 @@ type transfer struct {
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
 	say       func(string) // tells a waiting person; nil for a worker
+	slowed    func(string) // the same, when myce quiet slows the upload
 
 	moved       meter
 	peers       sync.Map // pin → *http.Client trusting only that certificate
@@ -152,7 +153,7 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
 	ctx, tick, stop := watchProgress(ctx, p.window())
 	if body != nil {
-		body = &ticker{r: &quietReader{ctx: ctx, r: body, say: t.say}, tick: tick}
+		body = &ticker{r: &quietReader{ctx: ctx, r: body, say: t.slowed}, tick: tick}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, src.base+path, body)
 	if err != nil {
@@ -295,10 +296,11 @@ func apiError(res *http.Response) error {
 // Upload is the foreground form of Put. It returns a capacity refusal so
 // the caller can report the space the queue needs. Worker transfers can
 // keep waiting for space while they hold completed work.
-// say gets a line for the person waiting when the upload is held up.
-func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, say func(string)) (contract.FileRef, error) {
+// say gets a line for the person waiting when the queue holds the upload up,
+// and slowed gets one when myce quiet does.
+func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, say, slowed func(string)) (contract.FileRef, error) {
 	t := newTransfer(base, token, hc)
-	t.say = say
+	t.say, t.slowed = say, slowed
 	return t.put(ctx, f, false)
 }
 
@@ -337,8 +339,8 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 			continue
 		}
 		if p.failures == 1 && t.say != nil {
-			if q := currentQuiet(); q != (Quiet{}) {
-				sayQuiet(t.say, q) // perhaps another process is sending these bytes
+			if q := currentQuiet(); q != (Quiet{}) && t.slowed != nil {
+				sayQuiet(t.slowed, q) // perhaps another process is sending these bytes
 			} else {
 				t.say("myce: the queue hasn't answered about an upload yet, still trying")
 			}
