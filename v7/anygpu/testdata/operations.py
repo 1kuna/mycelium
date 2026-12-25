@@ -39,4 +39,12 @@ if hasattr(torch, "_grouped_mm"):                                  # a mixture o
             a, b = (v.to(form).cuda().requires_grad_() for v in (x, y))
             try: torch._grouped_mm(a, b, offs=torch.tensor([3, 5, 12], dtype=torch.int32).cuda()).float().square().sum().backward()
             except (RuntimeError, ValueError): pass
+for form, small in ((torch.float32, 1), (torch.float16, 1), (torch.float16, 1e-6), (torch.bfloat16, 1e-37)):      # in 16 bits most of the smallest gradients are lost on the way
+    for heads in (8, 2):                                           # several heads of a query that share one of the key, as in Llama
+        q, k, v = (r(2, n, 100, 32).to(form).cuda().requires_grad_() for n in (8, heads, heads))
+        for mask in (None, (torch.rand(2, 1, 100, 100) > .3).cuda()): F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=heads != 8).backward((r(2, 8, 100, 32) * small).to(form).cuda())
+q, k, v = (r(1, 6, 1, 64) + r(1, 6, n, 64, k=.05) for n in (1500,) * 3); F.scaled_dot_product_attention(q.cuda(), k.cuda(), v.cuda())      # rounding adds up over a long, even sum
+for f in (F.silu, F.gelu, F.mish):                                 # what is below 1e-38 on the way may be lost, and then counts x times
+    x = (-50 * torch.rand(20000)).cuda().requires_grad_(); f(x).backward((10 ** (torch.rand(20000).double() * 30 - 44)).float().cuda())
+(r(200, 200).cuda() @ (10 ** (torch.rand(200, 200).double() * 6 - 41)).float().cuda())
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program
