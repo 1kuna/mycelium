@@ -136,6 +136,10 @@ What it doesn't promise:
 - **A few functions lose very small answers on any GPU:** `expm1`, `erfc`,
   softplus, log-sigmoid, ELU, mish and the far tail of GELU add or subtract 1 on the
   way. Below about 0.000001 their answers aren't judged in 32-bit.
+- **Numbers too small for their format say nothing.** Training in float16 without a loss
+  scaler gives gradients below what float16 can hold, and a right GPU then loses
+  part or all of them, as the original one would. The check works out how much can be lost in each
+  call and allows no more than that. If all of an answer can be lost, that call counts as not looked at.
 - **Some operations nothing can judge:** sparse tables, tables with rows of
   different lengths, `lstsq`, eigenvalues of matrices that aren't symmetric, an LSTM
   that also drops values at random, and anything over 1 GB. A job that calls one never proves its form, even if its files match: the form
