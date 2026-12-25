@@ -864,29 +864,9 @@ share of urgent production, since someone waits for its room.
 A share divides the disk or processors only while others want them, so
 yielding work can still use all of an idle machine.
 
-Jobs may ask for more cores than the host has, because a quiet job's cores go to
-others. The worker then gives each job cores of its own while there are any: by
-rank, and within a rank first to GPU jobs, then to jobs that state `cpu_cores`,
-then by age. A job that states its cores owns that many. One that gets none has
-`cpu.idle` set to 1 and runs only while no other job wants the processor. That
-changes as jobs come and go.
-
-Programs that Mycelium doesn't run come first, on any computer. The cores they
-used over the last fifteen seconds are not offered to jobs, so a dip of a second
-or two doesn't let more in. Neither is the RAM they hold, nor what they have
-compressed or swapped out, as far as they would take it back while the job runs
-and the memory reserve doesn't cover it. A computer busy with other
-work so takes fewer jobs, or none, and takes more again as that work ends.
-Production and interactive jobs still start there, and nothing that runs is
-stopped for it.
-
-A job that only waits for the disk keeps its cores, though they look idle. More
-jobs beside it would make the disk slower for all of them.
-
 macOS has no such shares. There, while jobs that outrank others keep whole
 cores busy, the others that the fast cores can't hold beside them run in the
-background, and return to normal once the cores are free. A job without cores of
-its own ranks behind those of its rank that have some. Jobs that use the
+background, and return to normal once the cores are free. Jobs that use the
 GPU stay as they are. The disk is not divided.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
@@ -1641,34 +1621,42 @@ to a log there before any reply leaves. The log writes a copy of the queue,
 page of that copy and makes its working database from it, so the folder needs
 room for the database twice, plus the log. Never delete or edit anything there.
 
-To look into the queue's data, open `standby/queue.db` read-only with any SQLite
-program, while the queue runs or while it's down:
+To look into the queue's data, whether or not this setting is on, use:
 
 ```sh
-sqlite3 'file:/PATH/TO/standby/queue.db?mode=ro' 'SELECT count(*) FROM jobs'
+myce queue read 'SELECT count(*) FROM jobs'
+myce queue copy /ABSOLUTE/PATH/TO/new.db
 ```
 
-That link leads to the database of the current run, or of the last one. The next
-start replaces it, so nothing a program does there reaches the queue's own copy.
-If a program changes the database while the queue runs, the queue ends at its next
-decision, before it confirms that one, and starts again without the change. With
-1.3 GB that took about 9 s on the test machine, or another machine takes over.
-After a crash it may show decisions that were never confirmed. Open it
-again after a restart. Never open `copy-*.db` or `log.db` with another program.
+`read` prints rows as `sqlite3` does, with `|` between columns. `copy` makes a file
+that any SQLite program can open, for longer work. Both only read. They work
+while the queue runs on this computer, and while it's off. When it's off, they say
+so, and may show a last decision that was never confirmed. The queue can't start
+until such a command ends. On a computer that only
+holds a copy of a running queue, they say that the queue runs elsewhere. Run them as the
+user the queue runs as. Name a queue that isn't installed with `--db QUEUE_DB`.
 
-If a start says that the queue database is corrupt and names a page, the starting
-point or the log, a file in `standby/` isn't what the queue left. It won't run on
-that, and leaves the folder as it is. Look for a failing disk. What to do next
-depends on who else holds the queue:
+Don't open any file in `standby/` with another program. The queue keeps SQLite's
+write lock between decisions, so a program that writes to its working database
+usually gets "database is locked". One that waits can still get in as a decision
+ends, which is likely on a Mac. The queue then ends before it confirms that
+decision. The next start is without the change, and works on a new database in
+another folder, which that program doesn't have open.
+
+If a start says that this machine's copy of the queue is damaged, a file in
+`standby/` isn't what the queue left. It won't run on that, and leaves the folder
+as it is. Look for a failing disk. What to do next depends on who else holds the
+queue. Find out on the other machines, because this one's list of them can be out
+of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
   confirmed. The queue runs there. This machine needs a new copy from them, which
   a later build step sets up.
-- **Nobody does.** Keep the folder, and
+- **Nobody does, for certain.** Keep the folder, and
   [restore a backup](#schedule-queue-backups) into an empty directory.
 
-Any other error, such as a missing permission, says nothing about the data. Fix
-what it names and start the queue again.
+An error about a missing permission, a full disk or a file that is in use isn't
+about damage. Fix what it names and start the queue again.
 
 `queue.db` becomes a link that leads nowhere. Offline commands and releases that
 don't know the log refuse to open it, because a decision written without the log
@@ -1948,12 +1936,16 @@ machines:
   MACHINE: {classes: [production]}
 ```
 
-`MACHINE` is its ID as `myce spec check --resolve` prints it. The queue does not check that a machine
-by that name exists, so confirm with `myce spec check --resolve` that an experiment
-is refused there. Work already running there finishes. To undo it, remove the rule.
-A queue from before this setting refuses the policy with `field machines not found`,
-and will not open with one stored: **remove the rule before going back to such a
-release**. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
+`MACHINE` is its ID as `myce spec check --resolve` prints it. `myce policy set`
+warns when no machine by that name has joined; one that is only offline counts
+as joined. Confirm with `myce spec check --resolve` that an experiment is
+refused there. Work already running there finishes. To undo it, remove the rule.
+
+A queue from before this setting starts with the rule stored but **ignores it**,
+so the machine takes every class again. Setting a policy there drops the rule
+for good. After going forward again, check `myce policy get --yaml` and put the
+rule back if it is gone.
+[Project placement policy](scheduling.md#job-priority-and-owner-policy)
 
 ### Disk
 

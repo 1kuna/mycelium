@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mycelium/v7/localfs"
 )
@@ -30,8 +32,8 @@ type Claim struct {
 	lock *localfs.HeldLock
 }
 
-// Take claims the queue database at path, which need not exist yet.
-func Take(path string) (*Claim, error) {
+// find follows path to the queue database, which need not exist yet.
+func find(path string) (*Claim, error) {
 	// SQLite keeps its files beside the real database, and a rebuild replaces
 	// it: neither may meet a symlink instead.
 	real, followed := path, false
@@ -63,7 +65,15 @@ func Take(path string) (*Claim, error) {
 			return nil, fmt.Errorf("store: open %s: %w", path, err)
 		}
 	}
-	c.lock, err = lockDatabase(real)
+	return c, nil
+}
+
+// Take claims the queue database at path, which need not exist yet.
+func Take(path string) (*Claim, error) {
+	c, err := find(path)
+	if err == nil {
+		c.lock, err = lockDatabase(c.path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -91,16 +101,47 @@ func (c *Claim) Copies() ([]string, error) {
 	return names, err
 }
 
-// Reading is a link to the database of the current or last run, for programs
-// that look into it.
-func (c *Claim) Reading() string { return filepath.Join(c.Dir(), "queue.db") }
+// notes is the name beside which a shipped queue's checks keep what they found.
+func (c *Claim) notes() string { return filepath.Join(c.Dir(), "queue.db") }
 
-func (c *Claim) showReaders(file string) error {
-	to, err := filepath.Rel(c.Dir(), file)
-	if err != nil {
-		return err
+const runPrefix = "run-"
+
+// NewRun makes a folder for the database that SQLite works on while this
+// machine leads. Its name is new each time, so a program that still has an
+// earlier run's database open can do nothing to this one's.
+func (c *Claim) NewRun() (file string, err error) {
+	dir, err := os.MkdirTemp(c.Dir(), runPrefix)
+	return filepath.Join(dir, "queue.db"), err
+}
+
+// EndRuns removes the databases of earlier runs.
+func (c *Claim) EndRuns() {
+	all, err := filepath.Glob(filepath.Join(c.Dir(), runPrefix+"*"))
+	for _, dir := range all {
+		err = errors.Join(err, os.RemoveAll(dir))
 	}
-	return c.link(to, c.Reading())
+	if err != nil {
+		log.Printf("queue: cannot remove an earlier run's database: %v", err)
+	}
+}
+
+// Running is the database of the queue at path, which another process runs.
+func Running(path string) (string, error) {
+	c, err := find(path)
+	if err != nil {
+		return "", err
+	}
+	if shipped, err := c.Shipped(); err != nil || !shipped {
+		return c.path, err
+	}
+	all, err := filepath.Glob(filepath.Join(c.Dir(), runPrefix+"*", "queue.db-wal")) // there once it is open
+	if err != nil {
+		return "", err
+	}
+	if len(all) != 1 { // or an earlier run's could not be removed
+		return "", errors.New("the queue doesn't run on this computer now, which only holds a copy. Ask the one that runs it, or try again if this one is starting")
+	}
+	return strings.TrimSuffix(all[0], "-wal"), nil
 }
 
 // StandbyMark is in every folder of ours, so that nothing is done to another one
@@ -171,7 +212,7 @@ func (c *Claim) Ship(id string) error {
 	if err := c.link(shippedLink, c.path); err != nil {
 		return err
 	}
-	return c.moveMarks(c.path, c.Reading())
+	return c.moveMarks(c.path, c.notes())
 }
 
 // Join prepares Dir for a copy from another machine.
@@ -245,7 +286,7 @@ func (c *Claim) Plain(copy string) error {
 		}
 	}
 	if len(copies) == 0 {
-		if err := c.moveMarks(c.Reading(), c.path); err != nil {
+		if err := c.moveMarks(c.notes(), c.path); err != nil {
 			return err
 		}
 	}

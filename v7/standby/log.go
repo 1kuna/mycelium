@@ -53,12 +53,16 @@ func (l *raftLog) LastIndex() (uint64, error)  { return l.end("max") }
 
 // prove reads the whole log, which must go on from the starting point without
 // a gap. It returns the last entry that has pages for the file, or 0.
-func (l *raftLog) prove(start uint64) (pages uint64, err error) {
-	last, err := l.LastIndex()
-	if err != nil || last == 0 {
+func (l *raftLog) prove(start base) (pages uint64, err error) {
+	term, err := l.GetUint64([]byte("CurrentTerm"))
+	if err == nil && term < start.Term {
+		err = fmt.Errorf("%w: this is not the log that belongs to this copy", store.ErrCorrupt)
+	}
+	last, old, failed := l.old(&start.SnapshotMeta)
+	if err = errors.Join(err, failed); err != nil || old {
 		return 0, err
 	}
-	for i := start + 1; i <= last; i++ {
+	for i := start.Index + 1; i <= last; i++ {
 		var e raft.Log
 		if err := l.GetLog(i, &e); errors.Is(err, raft.ErrLogNotFound) {
 			return 0, fmt.Errorf("%w: entry %d of the log is missing", store.ErrCorrupt, i)
@@ -118,16 +122,24 @@ func (l *raftLog) term(i uint64) (term uint64, err error) {
 	return term, err
 }
 
-// follow drops a log that is older than the starting point, or went another
-// way. A received copy replaced that just before a crash. A log that goes on
-// after the starting point stays, though an entry may be missing: what follows
+// old reports a log that is older than the starting point, or went another way.
+// A received copy replaced that just before a crash. A log that goes on after
+// the starting point isn't old, though an entry may be missing: what follows
 // can be confirmed, and prove reports a gap.
-func (l *raftLog) follow(at *raft.SnapshotMeta) error {
-	last, err := l.LastIndex()
-	if err != nil || last == 0 || at == nil {
-		return err
+func (l *raftLog) old(at *raft.SnapshotMeta) (last uint64, old bool, err error) {
+	if last, err = l.LastIndex(); err != nil || last == 0 {
+		return last, false, err
 	}
-	if was, err := l.term(at.Index); err != nil || last >= at.Index && (was == 0 || was == at.Term) {
+	was, err := l.term(at.Index)
+	return last, last < at.Index || was != 0 && was != at.Term, err
+}
+
+// follow drops an old log.
+func (l *raftLog) follow(at *raft.SnapshotMeta) error {
+	if at == nil {
+		return nil
+	}
+	if _, old, err := l.old(at); err != nil || !old {
 		return err
 	}
 	return l.clear()

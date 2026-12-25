@@ -213,7 +213,24 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 	q.policyDoc = next
 	q.usePolicy(p)
 	q.portAdvice = nil
+	p.Warning = q.strangers(p)
 	return p, nil
+}
+
+// strangers names the machines with a rule in p that never joined this queue:
+// misspelled, or yet to join. Caller holds q.mu.
+func (q *Queue) strangers(p contract.Policy) string {
+	var unknown []string
+	for _, machine := range slices.Sorted(maps.Keys(p.MachineClasses)) {
+		if q.machines[machine] == nil {
+			unknown = append(unknown, machine)
+		}
+	}
+	if unknown == nil {
+		return ""
+	}
+	return "machines: no machine named " + strings.Join(unknown, " or ") + " has joined, so that rule holds for none yet. Joined: " +
+		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
 // Parity lists production parity approvals (MY-19, MY-51).

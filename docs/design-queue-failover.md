@@ -69,13 +69,14 @@ there.
    point.
 4. The leader writes such a copy too. SQLite never opens it. At each start the
    leader makes a new working database from it, in a new folder, and removes the
-   last one. SQLite as its last user moves its own log into the file, so a
-   program that reads the database after a crash changes it. That can no longer
-   reach what the next start builds on. After each commit the leader asks SQLite
-   whether another program has written to that database meanwhile. If so, it
-   ends before it ships or confirms the commit, and the change is dropped.
-   A leader that loses its place exits,
-   drops what was never confirmed, and comes back as a standby.
+   last one. Nothing leads other programs to that database: `myce queue read`
+   and `myce queue copy` look into the queue instead. The leader keeps SQLite's
+   write lock from one decision to the next. SQLite gives it up for a moment as
+   a decision is committed. The leader takes it again before it reads the pages
+   to ship, and asks SQLite whether another program committed meanwhile. If so,
+   it ends before it ships or confirms the commit, and the change is dropped.
+   A leader that loses its place exits, drops what was never confirmed, and
+   comes back as a standby.
 5. A member keeps a checksum of every page and saves them with its synced point.
    Log entries carry one too. A leader proves every page while it makes its
    working database, and a standby reads its copy once a day. A file that isn't

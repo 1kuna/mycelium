@@ -36,7 +36,7 @@ func newMembers(n *QueueNode) (*members, error) {
 	m := &members{c: *n.cfg.Standby, seal: n.standing.shipping.Seal, cold: n.cold}
 	m.group = &standby.Group{Node: n.standby, Home: n.standing.home, Now: time.Now, Votes: n.Queue.QueueTakesOver, Machines: func() []standby.Machine {
 		room := uint64(2 << 30) // for the log and a while of growth, beside the copy, its replacement and the database it would work on
-		if info, err := os.Stat(n.standing.claim.Reading()); err == nil {
+		if info, err := os.Stat(n.standing.shipping.File); err == nil {
 			room += 3 * uint64(info.Size())
 		}
 		var out []standby.Machine

@@ -254,28 +254,13 @@ func (p *pageFile) copyTo(w io.Writer, rest func(time.Time, int) error) error {
 	}
 }
 
-const runPrefix = "run-"
-
-// run makes the database that SQLite works on while this machine leads. Its
-// folder is new each time. A program that still has an earlier run's database
-// open can then do nothing to this one's.
+// run makes the database that SQLite works on while this machine leads.
 func (p *pageFile) run() (string, error) {
-	all, err := os.ReadDir(p.queue.Dir())
+	file, err := p.queue.NewRun()
 	if err != nil {
 		return "", err
 	}
-	for _, e := range all {
-		if strings.HasPrefix(e.Name(), runPrefix) {
-			if err := os.RemoveAll(filepath.Join(p.queue.Dir(), e.Name())); err != nil {
-				log.Printf("standby: cannot remove an earlier run's database: %v", err)
-			}
-		}
-	}
-	dir, err := os.MkdirTemp(p.queue.Dir(), runPrefix)
-	if err != nil {
-		return "", err
-	}
-	f, err := os.OpenFile(filepath.Join(dir, "queue.db"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return "", err
 	}

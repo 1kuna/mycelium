@@ -163,11 +163,8 @@ type DB struct {
 	shipping *Shipping // nil unless other machines stand by
 	seal     *Seal
 	tail     walTail
-	version  int64 // see outsider
-	// SQLite removes the WAL when the last connection closes. This one of a
-	// shipped database stays, so that the tail keeps its file when the writer's
-	// connection is renewed.
-	keep *sql.Conn
+	held     *sql.Tx // see hold
+	version  int64
 
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
@@ -216,13 +213,14 @@ func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
 	} else if shipped {
 		return nil, errShipped
 	}
+	const next = "%w. Restore it from a backup"
 	if err := refuseAgain(c.path); err != nil {
-		return nil, err
+		return nil, fmt.Errorf(next, err)
 	}
 	d, err := openLocked(c.path, c.path, clock, nil)
-	if err = corrupt(err); err != nil {
+	if err = Corrupt(err); err != nil {
 		if errors.Is(err, ErrCorrupt) {
-			err = errors.Join(err, recordRefusal(c.path, err))
+			err = fmt.Errorf(next, errors.Join(err, recordRefusal(c.path, err)))
 		}
 		return nil, err
 	}
@@ -230,20 +228,11 @@ func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
 }
 
 func (c *Claim) openShipped(clock contract.Clock, s *Shipping) (*DB, error) {
-	d, err := openLocked(s.File, c.Reading(), clock, s)
-	if err = corrupt(err); err != nil {
-		if errors.Is(err, ErrCorrupt) {
-			err = errors.Join(err, recordDamage(c.Reading(), err))
-		}
-		return nil, err
+	d, err := openLocked(s.File, c.notes(), clock, s)
+	if err = Corrupt(err); errors.Is(err, ErrCorrupt) {
+		err = errors.Join(err, recordDamage(c.notes(), err))
 	}
-	// Only now: a reader that came first would be the last to leave, and take
-	// the WAL with it.
-	if err := c.showReaders(s.File); err != nil {
-		d.Close()
-		return nil, err
-	}
-	return d, nil
+	return d, err
 }
 
 // openLocked opens the database file at path. What is known about it is beside
@@ -294,14 +283,7 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	d.ctx, d.stop, d.committed = ctx, stop, make(chan struct{}, 1)
 	if d.shipping = s; s != nil {
 		d.seal = s.Seal
-		if d.keep, err = d.r.Conn(ctx); err == nil {
-			var n int // SQLite opens the WAL at the first read
-			err = d.keep.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
-		}
-		if err == nil {
-			d.version, err = dataVersion(d.w)
-		}
-		if err != nil {
+		if err := d.hold(); err != nil {
 			d.Close()
 			return nil, err
 		}
@@ -413,8 +395,9 @@ func (d *DB) Close() error {
 		defer d.wmu.Unlock()
 		err = d.shipping.Settle()()
 	}
-	if d.keep != nil {
-		err = errors.Join(err, d.keep.Close())
+	if d.held != nil {
+		err = errors.Join(err, d.held.Rollback())
+		d.held = nil
 	}
 	err = errors.Join(err, d.r.Close(), d.w.Close())
 	if d.tail.f != nil {
@@ -462,20 +445,21 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 	return seq, d.check(err)
 }
 
-func (d *DB) write(fn func(*Tx) error) (uint64, error) {
+func (d *DB) write(fn func(*Tx) error) (seq uint64, err error) {
 	if err := d.usable(); err != nil {
 		return 0, err
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	tx, err := d.w.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return 0, err
 	}
-	defer d.rollback(tx)
-	if err := d.outsider(tx); err != nil {
-		return 0, fmt.Errorf("%w: %w", errUnsettled, err)
-	}
+	defer func() {
+		if failed := d.rollback(tx); failed != nil {
+			seq, err = 0, errors.Join(err, failed)
+		}
+	}()
 	t := &Tx{tx: tx, write: true, seal: d.seal}
 	if err := fn(t); err != nil {
 		return 0, err
@@ -856,4 +840,14 @@ func prefixed(names []string) string {
 		s += ", " + n
 	}
 	return s
+}
+
+// OpenReader opens a queue database for looking only. Another process may run
+// the queue meanwhile.
+func OpenReader(path string) (*sql.DB, error) {
+	name, err := sqlitePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return quietsql.Open(sqliteDSN(name, "mode=ro")), nil
 }

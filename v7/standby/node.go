@@ -220,14 +220,14 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 	starts = &baseStore{queue: c.Queue, live: f}
 	at, err := starts.load()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, damaged(err)
 	}
 	if logs, err = openLog(logPath(c.Queue)); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, damaged(err)
 	}
 	logs.base, starts.log = starts, logs
 	if at != nil {
-		err = damaged(c.resume(f, logs, *at), at.Configuration.Servers)
+		err = damaged(c.resume(f, logs, *at))
 	}
 	if err != nil {
 		return nil, nil, nil, errors.Join(err, logs.Close(), f.close())
@@ -235,28 +235,21 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 	return f, logs, starts, nil
 }
 
-// damaged says what to do instead of what store.ErrCorrupt advises, if other
-// machines hold what a backup would lack.
-func damaged(err error, members []raft.Server) error {
-	if errors.Is(err, store.ErrCorrupt) && len(members) > 1 {
-		err = fmt.Errorf("other machines hold this queue too, so take a new copy from one of them and not from a backup: %w", err)
+// damaged says what to do. Only a person can know that no other machine holds
+// this queue: the members named here can be out of date.
+func damaged(err error) error {
+	if err = store.Corrupt(err); errors.Is(err, store.ErrCorrupt) {
+		err = fmt.Errorf("this machine's copy of the queue is damaged. If other machines hold the queue, it goes on there with all that was confirmed, and this one needs a new copy from them. \"Send the queue's commits through a log\" in docs/operations.md says what to do: %w", err)
 	}
 	return err
 }
 
 // resume takes the copy that an earlier run left here.
 func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
-	term, err := logs.GetUint64([]byte("CurrentTerm"))
-	if err != nil {
-		return err
+	last, err := logs.prove(at)
+	if err == nil {
+		err = logs.follow(&at.SnapshotMeta)
 	}
-	if term < at.Term {
-		return fmt.Errorf("%w: %s is not the log that belongs to this copy", store.ErrCorrupt, logPath(c.Queue))
-	}
-	if err := logs.follow(&at.SnapshotMeta); err != nil {
-		return err
-	}
-	last, err := logs.prove(at.Index)
 	if err != nil {
 		return err
 	}
@@ -266,6 +259,7 @@ func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 	if err := f.open(at); err != nil {
 		return err // and leave the folder as it is
 	}
+	c.Queue.EndRuns()
 	return removeOthers(c.Queue, at.Copy)
 }
 
@@ -416,7 +410,7 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	}
 	file, err := n.file.run()
 	if err != nil {
-		return nil, damaged(err, n.Raft.GetConfiguration().Configuration().Servers)
+		return nil, damaged(err)
 	}
 	go func() {
 		for leads := range n.Raft.LeaderCh() {
@@ -555,7 +549,7 @@ func (n *Node) prove(ctx context.Context) {
 		}
 		next = proveEvery
 		if err := n.file.copyTo(io.Discard, func(start time.Time, size int) error { return store.Yield(ctx, start, int64(size)) }); err != nil && ctx.Err() == nil {
-			n.fail(damaged(err, n.Raft.GetConfiguration().Configuration().Servers))
+			n.fail(damaged(err))
 			return
 		}
 	}

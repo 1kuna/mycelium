@@ -33,17 +33,7 @@ func (d *DB) identify() error {
 			return err
 		}
 		d.id = randomID()
-		if _, err = t.insert("INSERT INTO meta(key,value) VALUES('queue',?)", d.id); err != nil {
-			return err
-		}
-		// The release before this one converts any database without these, and
-		// can't do that to one that never had the old form. Drop them once no
-		// queue goes back to it.
-		if _, err = t.insert("INSERT INTO meta(key,value) VALUES('completion_deliveries',1) ON CONFLICT(key) DO NOTHING"); err != nil {
-			return err
-		}
-		// Not a Put: nothing a subscriber hears about has changed.
-		_, err = t.insert("INSERT INTO settings(id,data) VALUES('core.attempt-custody-v1',?) ON CONFLICT(id) DO NOTHING", []byte("true"))
+		_, err = t.insert("INSERT INTO meta(key,value) VALUES('queue',?)", d.id)
 		return err
 	})
 	return err

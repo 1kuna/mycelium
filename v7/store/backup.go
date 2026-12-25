@@ -83,6 +83,13 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	if err := errors.Join(err, tx.Rollback()); err != nil {
 		return 0, d.check(err)
 	}
+	// Another program's change ends the run (see hold), and may be in the copy.
+	d.wmu.Lock()
+	err = d.usable()
+	d.wmu.Unlock()
+	if err != nil {
+		return 0, err
+	}
 	copied, err := verifyFile(ctx, path)
 	if err == nil && copied != seq {
 		err = fmt.Errorf("store: backup holds sequence %d, want %d", copied, seq)

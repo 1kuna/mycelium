@@ -184,8 +184,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
 	}
-	if unsuited {
-		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), contract.GuestVersion
+	if unsuited && cause.GuestVersion != 0 { // one that doesn't name its version speaks for this job only
+		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), cause.GuestVersion
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)
@@ -346,6 +346,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false)
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+			if refusal != nil && refusal.RefusedRAM != nil && refusal.RefusedRAM.Short > 0 {
+				w.waitForLaunchRoom(j, a, *refusal.RefusedRAM, cause.Reason)
+			}
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
 			var refusedDisk *contract.DiskRetry
 			if refusal != nil {
@@ -651,6 +654,18 @@ func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause, re
 	retry := *refused
 	retry.Reason = reason
 	j.RAMRetries[machine] = retry
+}
+
+// waitForLaunchRoom keeps a job off a machine whose worker found less room for
+// it than the plan did, until the plan finds more by what was missing. Without
+// that the same grant would go out again at every reading.
+func (w *txn) waitForLaunchRoom(j *store.Job, a *store.Attempt, refused contract.RAMRetry, reason string) {
+	refused.Reason, refused.Needs = reason, j.RAMRetries[a.Machine].Needs
+	refused.Launch = uint64(max(1, int64(contract.AddBytes(refused.Usable, refused.Short))-a.Aside))
+	if j.RAMRetries = maps.Clone(j.RAMRetries); j.RAMRetries == nil {
+		j.RAMRetries = map[string]contract.RAMRetry{}
+	}
+	j.RAMRetries[a.Machine] = refused
 }
 
 func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause, refused *contract.DiskRetry) {
