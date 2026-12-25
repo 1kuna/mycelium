@@ -181,6 +181,58 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 	}
 }
 
+// Granted work held all the RAM while production had no environment. Its build
+// needs some to begin, and nothing gave way for it (Dec 24).
+func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		held  []string // 16 GiB each of 64
+		short uint64   // GiB its last build ran short with
+		stops []string
+	}{
+		{name: "work that has not begun", held: []string{"runs", "begins", "runs", "begins"}, stops: []string{"job-1"}},
+		{name: "else what can begin again", held: []string{"runs", "firm", "firm", "firm"}, stops: []string{"job-0"}},
+		{name: "not what would lose its work", held: []string{"firm", "firm", "firm", "firm"}},
+		{name: "nor other production", held: []string{"production", "production", "production", "production"}},
+		{name: "one on its way out is enough", held: []string{"stopping", "begins", "begins", "begins"}},
+		{name: "as many as it takes", held: []string{"runs", "begins", "begins", "begins"}, short: 20, stops: []string{"job-1", "job-2"}},
+		{name: "none while there is room", held: []string{"begins", "begins", "begins"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			if tc.short > 0 {
+				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: tc.short * gb, RetryRAM: &contract.BuildRAMWait{Room: tc.short * gb}}}
+			}
+			w := newWorld(m)
+			for i, kind := range tc.held {
+				j := work(fmt.Sprint("job-", i), time.Hour, 1, 16, "linux")
+				j.v.Preemptible, j.v.Priority = kind != "firm", "low"
+				class := "experiment"
+				if kind == "production" {
+					class, j.v.Class, j.v.Priority = "production", "production", ""
+				}
+				j.n, j.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: 1, Threads: 1,
+					Launching: kind == "begins", Stopping: kind == "stopping", ReleaseBy: t0.Add(time.Minute), Expected: map[string]uint64{"ram": 16 * gb}, StartedAt: t0.Add(-time.Minute)}
+				w.submit(j)
+			}
+			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+			next.v.Class = "production"
+			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+			w.submit(next)
+			pl := New().Plan(w.snapshot())
+			var stops []string
+			for _, s := range pl.Stops {
+				stops = append(stops, s.Ref.Job)
+			}
+			slices.Sort(stops)
+			if !slices.Equal(stops, tc.stops) || (pl.Build("a", "env") != nil) != (len(tc.held) == 3) {
+				t.Errorf("stops %v, want %v; builds %+v; reason %+v", stops, tc.stops, pl.Builds["a"], pl.Reasons["next"])
+			}
+		})
+	}
+}
+
 // A machine that can't give a build more RAM than it ran short with is out of
 // its job's way, and the status says so.
 func TestGivenUpBuildGoesElsewhere(t *testing.T) {
@@ -246,5 +298,68 @@ func TestBuildGivesItsRAMBackBeforeAJobIsStopped(t *testing.T) {
 		if p := New().Plan(s); len(p.Stops) != tc.stops {
 			t.Errorf("with a build that holds %d GiB: stops %+v, want %d", tc.build, p.Stops, tc.stops)
 		}
+	}
+}
+
+// Production once missed its start twice while seven less urgent jobs copied
+// their inputs: its environment had no disk, and nothing gave way (Dec 24).
+func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
+	const need = 32
+	for _, tc := range []struct {
+		name          string
+		free          uint64 // GiB
+		copying       int    // jobs copying 20 GiB each, half of it written
+		granted       bool   // the last of them has reserved nothing yet
+		retry         bool   // the build can't be offered this moment
+		same          bool   // the next job in line reads what the first of them is copying
+		stops, starts int
+		builds        int
+	}{
+		{name: "one copy gives way", free: 45, copying: 3, stops: 1},
+		{name: "as many as it takes", free: 32, copying: 3, stops: 2},
+		{name: "nor for a job that wants the same file", free: 45, copying: 3, same: true, stops: 1},
+		{name: "a copy about to begin", free: 45, copying: 1, granted: true, stops: 1},
+		{name: "nothing takes its place", free: need + 10, retry: true},
+		{name: "nor beside its build", free: need + 10, builds: 1},
+		{name: "room for both", free: need + 20, starts: 1, builds: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			if tc.retry {
+				later := t0.Add(time.Minute)
+				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, RetryAt: &later}}
+			}
+			copies := func(id string) *truth {
+				j := work(id, time.Hour, 1, 1, "linux")
+				j.v.Preemptible, j.v.Priority = true, "low"
+				j.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/" + id: 20 * gb}}
+				return j
+			}
+			w := newWorld(m)
+			volume := &w.machines[0].Sample.Disk[0]
+			volume.RoomBytes, volume.LentBytes = tc.free*gb, 200*gb
+			for i := range tc.copying {
+				j := copies(fmt.Sprint("copy-", i))
+				j.n, j.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,
+					Launching: true, Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+				w.submit(j)
+				if !tc.granted || i < tc.copying-1 {
+					volume.Writes = append(volume.Writes, contract.PendingWrite{ID: uint64(i + 1), Owner: j.on.Ref, Content: "files/" + j.v.ID, Peak: 20 * gb, Remaining: 10 * gb})
+				}
+			}
+			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+			next.v.Class = "production"
+			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: need * gb}
+			another := copies("another")
+			if tc.same {
+				another.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/copy-0": 20 * gb}}
+			}
+			w.submit(next, another)
+			pl := New().Plan(w.snapshot())
+			if len(pl.Stops) != tc.stops || len(pl.Starts) != tc.starts || len(pl.Builds["a"]) != tc.builds {
+				t.Errorf("stops %+v, want %d; starts %+v, want %d; builds %+v, want %d; reasons %+v", pl.Stops, tc.stops, pl.Starts, tc.starts, pl.Builds["a"], tc.builds, pl.Reasons)
+			}
+		})
 	}
 }

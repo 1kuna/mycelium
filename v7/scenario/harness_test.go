@@ -320,10 +320,12 @@ type machine struct {
 	othersCache uint64 // file cache the worker can't free
 	ownerCPUs   float64
 	diskFree    uint64
+	volume      func() contract.DiskVolume // set: the disk ledger to report
 	ramPressure bool
 	noGPUServer bool
 	ready       []string
 	cached      []string
+	setups      int             // launches and builds it prepares at once; 0 = the queue's default
 	refuse      *contract.Cause // set: refuse every new start with this cause
 	checks      bool            // set: a new start repeats its extension's check first
 	reply       contract.CheckinReply
@@ -333,6 +335,7 @@ type machine struct {
 	sessions    int
 
 	environments       map[string]contract.EnvironmentPreparation
+	buildStaging       map[string]uint64 // measured build sizes by recipe key
 	publicEnvironments bool
 }
 
@@ -392,6 +395,9 @@ func (m *machine) sample() contract.Sample {
 	if m.diskFree > 0 {
 		s.Disk[0].FreeBytes, s.Disk[0].RoomBytes = m.diskFree, m.diskFree-min(m.diskFree, 40*gib)
 	}
+	if m.volume != nil {
+		s.Disk = []contract.DiskVolume{m.volume()}
+	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
 		ReserveBytes: m.reserve, Pressure: m.ramPressure, NoGPUServer: m.noGPUServer, ReclaimableBytes: m.othersCache})
 	for _, d := range m.k.devices {
@@ -417,7 +423,7 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	c := contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-scenario",
 		Sample: m.sample(), Ready: m.ready, Prewarm: true, ParallelBuilds: true, PrewarmReceipts: true, PublicEnvironments: m.publicEnvironments,
-		Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
+		SetupPermits: m.setups, BuildStaging: m.buildStaging, Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)
 		inv.Tools = slices.Clone(m.tools)
