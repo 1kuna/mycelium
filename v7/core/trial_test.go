@@ -404,6 +404,7 @@ func TestTrialVerdicts(t *testing.T) {
 		{"failed", `{"p":0.5}`, `{}`, store.Trial{Failed: "the command exited with code 1"}, "exited with code 1"},
 		{"random", `{"p":0.5}`, `{"p":0.9}`, store.Trial{Kind: contract.TrialNoise, Report: &contract.FormReport{Random: true, Checked: 1}}, "draws random numbers"},
 		{"different", `{"p":0.5}`, `{"p":0.9}`, store.Trial{Kind: contract.TrialNoise, Report: &contract.FormReport{Checked: 1}}, "a different answer"},
+		{"different, and part of it unseen", `{"p":0.5}`, `{"p":0.9}`, store.Trial{Kind: contract.TrialNoise, Report: &contract.FormReport{Checked: 1, Unchecked: []string{"lstm", "sort"}}}, "could not judge lstm, sort"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)

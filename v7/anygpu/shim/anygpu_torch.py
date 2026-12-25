@@ -151,15 +151,16 @@ def install(torch):
 
     # ---- 2. every operation that reaches a device (forward and backward): random numbers, checks, gaps -----------
     cpu_gen = torch.Generator(); cpu_gen.manual_seed(torch.initial_seed() % 2**63)
-    seen, blanks, lock = set(), {}, threading.Lock()
+    seen, blanks, lock = {}, {}, threading.Lock()
     if real == "cuda" and SRC != "cuda":                           # NVIDIA's shorter number format: the settings do nothing on the GPU this was written for
         torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
         ignore = lambda *_: note("a request for NVIDIA's shorter number format was ignored, as at home")
         type(torch.backends.cudnn).__dict__["allow_tf32"].setter = ignore
         torch._C._set_cudnn_allow_tf32 = torch._C._set_cublas_allow_tf32 = torch._C._set_float32_matmul_precision = ignore
-    NO_VALUE = ("empty", "new_empty", "empty_like", "empty_strided", "new_empty_strided", "resize_", "resize_as_", "set_", "record_stream", "_local_scalar_dense", "_pin_memory", "is_pinned",
+    NO_VALUE = ("empty", "new_empty", "empty_like", "empty_strided", "new_empty_strided", "resize_", "resize_as_", "set_", "record_stream", "_pin_memory", "is_pinned",
                 "_unsafe_view", "_has_compatible_shallow_copy_type", "_amp_update_scale_", "random_", "lift_fresh")
+    SPECTRUM = {"aten::" + n: i for n, i in (("_linalg_svd", 1), ("linalg_svd", 1), ("linalg_svdvals", 0), ("_linalg_eigh", 0), ("linalg_eigh", 0), ("linalg_eigvalsh", 0))}                        # which result has one right answer: the singular values, the eigenvalues
     NOT_UNIQUE = ("svd", "eigh", "linalg_qr", "lstsq", "geqrf", "linalg_lu_factor")     # equally right answers differ (signs, order)
     PICKS = ("sort", "topk", "argmax", "argmin", "max", "min", "median", "nanmedian", "mode", "kthvalue", "cummax", "cummin")
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
@@ -171,6 +172,7 @@ def install(torch):
     def rms(x): return x.square().mean().sqrt().item() if x.numel() else 0.0
     def outputs(out, args, kw, wrote, schema):                      # what an operation gave: its results, and what it wrote in place
         put = [args[i] if i < len(args) else kw.get(schema.arguments[i].name) for i in wrote]
+        if isinstance(out, (bool, int, float)): out = torch.tensor(out, dtype=args[0].dtype if type(out) is float else None)      # .item(): a number for the program itself
         return list({id(x): x for x in tree_flatten((out, put))[0] if is_t(x)}.values())
     def signs(x, gen): return 2.0 * torch.randint(0, 2, x.shape, generator=gen) - 1
     def exact(run, args, kw, step=0, to=torch.float64, seed=1):
@@ -248,16 +250,21 @@ def install(torch):
     def cpu(x): return x.detach().cpu().clone() if is_t(x) else (Device("cpu") if type(x) is Device else x)
 
     def sig(f, flat):
-        o = [str(f)]
+        """(the kind of call: its operation, formats and rough sizes; what else differs between calls of a kind). A learning rate
+        that changes with every step must not have every step checked, so only some of the second are."""
+        o, more = [str(f)], []
         for x in flat:
             if is_t(x):
                 n = x.numel()
                 o.append((x.dtype, x.dim(), x.is_contiguous(), n.bit_length() // 4, T_DEVICE(x).type))
+                if x.layout is torch.strided: more.append((x.storage_offset() > 0, tuple(sorted(range(x.dim()), key=x.stride().__getitem__)) if not x.is_contiguous() else 0))
             elif isinstance(x, (bool, str)) or x is None: o.append(x)
             elif isinstance(x, torch.dtype): o.append(str(x))
             elif isinstance(x, int): o.append(x if abs(x) <= 8 else (x < 0, x.bit_length()))     # a dimension or a stride matters exactly, a size roughly
-        return tuple(o)
+            elif isinstance(x, float): more.append(x)
+        return tuple(o), tuple(more)
 
+    SAMPLES = 9                                                     # calls checked of one kind
     MARGIN = 3                                                      # as for a whole answer: how far past right rounding is too far
     TAIL = 3                                                        # rounding one number has a firm limit; what adds up over many has rare extremes
     def flat64(x):
@@ -303,11 +310,14 @@ def install(torch):
             if lost: lost = rms(fair[0]) / size if kind is torch.float32 else max(lost, rms(allowance(0 * most, (reach and pick(reach[i]), near), 0 * most, kind, inner, 0, 1)) / size)
             room[i] = lost, lost * size
             had = rms(off / fair[0]), (off / fair[1]).max().item()
-            if coarse:
-                z, n = off / fair[0], r / fair[0]; leans = (((a - r) / fair[0]) * n).sum().item() / max(n.square().sum().item(), 1e-300)
-                alike = 5 / z.numel() ** .5 * had[0] / max(rms(n), 1e-300)                 # how far chance alone leans
-                if abs(leans) > max(EPS[kind], alike): return f"output {i}: {leans:+.2%} off as a whole, which rounding is not", room
-                if z.max().item() > max(MARGIN, 12 * had[0]): return f"output {i}: {off[z.argmax()].item():.2g} off in one place, far more than elsewhere", room
+            if coarse or near is not None:      # more room than the answer's own size gives: then it must look like rounding
+                # A number that can be lost altogether says nothing about that.
+                sure = (r.abs() > 0) if coarse else (r.abs() > 10 * fair[0]); z, n = (off / fair[0])[sure], (r / fair[0])[sure]
+                leans = (((a - r) / fair[0])[sure] * n).sum().item() / max(n.square().sum().item(), 1e-300)
+                alike = 5 / max(z.numel(), 1) ** .5 * rms(z) / max(rms(n), 1e-300)          # how far chance alone leans
+                steady = EPS[kind] if coarse else MARGIN * steps(kind)[0] * EPS[kind] + 2**-24 * rms(near[sure]) / max(rms(r[sure]), 1e-300)     # rounding a sum may favour one side, by less than a step
+                if abs(leans) > max(steady, alike): return f"output {i}: {leans:+.2%} off as a whole, which rounding is not", room
+                if coarse and z.numel() and z.max().item() > max(MARGIN, 12 * had[0]): return f"output {i}: {off[z.argmax()].item():.2g} off in one place, far more than elsewhere", room
             if max(had) > MARGIN:
                 k = (off / fair[1]).argmax()
                 return f"output {i}: off by {had[0]:.2g} times right rounding here, {had[1]:.2g} at worst ({a[k].item():.6g} for {r[k].item():.6g}); {MARGIN} is allowed", room
@@ -337,23 +347,20 @@ def install(torch):
             n += 1
             for t, x, y in zip(total, w, r): t += (flat64(x) - flat64(y)).square()
         return [t / n for t in total]
-    def hidden_size(run, args, kw, ref, named):
-        """For an operation on each number by itself, how large the numbers it works with on the way can be; None for any other.
-        1 + e^x loses a small e^x beside the 1, and nothing about the inputs shows that."""
-        xs = [x for x in tree_flatten((args, kw))[0] if is_t(x) and x.dtype in EPS and x.dim()]; r = ref[0]
-        if not xs or not r.numel() or any(x.shape != r.shape for x in ref) or r.is_complex(): return None
-        try: a, k = tree_map(lambda x: x.expand(r.shape) if is_t(x) and x.dim() else x, (args, kw))
-        except RuntimeError: return None
-        along = lambda x: x.contiguous().flatten().roll(1).view(x.shape) if is_t(x) and x.dim() else x
-        moved = exact(run, *tree_map(along, (a, k)))
-        if not moved: return None
-        x, y = moved[0].nan_to_num(0, 0, 0), along(r).nan_to_num(0, 0, 0)
-        if (x - y).abs().max() > 1e-12 * y.abs().max(): return None      # the CPU itself may round a number differently in another place
-        grad = named.get("grad_output"); others = [flat64(x).expand(r.shape).abs() for x in xs if x is not grad]
-        twice = exact(run, *tree_map(lambda x: x * 2 if is_t(x) and x.dtype in EPS else x, (a, k)))
-        ratio = (twice[0] / r)[r != 0] if twice else r.new_zeros(0)
-        if grad is None and (len(xs) > 1 or not ratio.numel() or bool((ratio == ratio[0]).all())): return torch.zeros_like(r)     # it scales with its input, as a product does: nothing is hidden
-        return (1 + sum(others)) * (1 if grad is None else flat64(grad).expand(r.shape).abs())
+    def terms(op, named, ref):
+        """How large the numbers are that a formula adds up on the way, where they can be far larger than its answer: e^x - 1 loses
+        a small x beside the 1, on any GPU. Only such formulas are here. Others, such as e^x itself, have to be right however
+        small the answer is."""
+        x, r, grad = named.get("self"), flat64(ref), named.get("grad_output")
+        if "aten::" + op in SPECTRUM: return r.abs().amax(-1, keepdim=True).expand(r.shape)     # all are found together, to within a rounding of the largest
+        if op == "_log_softmax": return 1 + flat64(x).abs() + (flat64(x) - r).abs()      # x minus the logarithm of a sum
+        if op == "lerp": return flat64(x).abs() + flat64(named.get("end", named.get("tensors1"))).abs()             # some go from the end back to the start
+        if op == "_log_softmax_backward_data": return flat64(grad).abs() + (flat64(grad) - r).abs()          # less e^x times a sum, and that is all of it where e^x is almost 1
+        if "sumexp" in op: return 1 + r.abs()                                            # rounding a sum moves its logarithm by as much
+        m = re.fullmatch(r"(?:special_)?(expm1|erfc|softplus|log_sigmoid|elu|celu|mish|gelu)(?:_forward)?(?:_backward)?_?", op)
+        if not m or grad is None and "backward" in op: return None
+        size = (grad is not None) + flat64(x).abs() if m[1] in ("mish", "gelu") else 1     # x times a number made with 1
+        return (size * (1 if grad is None else flat64(grad).abs())) * torch.ones_like(r)
     def positions(op, named, got, want, ref):
         """Which of several equal values an operation points to is its own choice, so compare what is there. Then the positions
         themselves are settled: got gets the CPU's. Returns what is wrong."""
@@ -422,12 +429,15 @@ def install(torch):
             view = any(a.alias_info is not None and not a.alias_info.is_write for a in s.arguments)
             key = None
             if not view and name.split("::")[1] not in NO_VALUE:
-                key = sig(f, flat), WRONG
+                (key, more), planted = sig(f, flat), WRONG
+                key = key, planted
                 with lock:
-                    key = None if key in seen else (seen.add(key) or key)
+                    known = seen.setdefault(key, set())
+                    if more in known or len(known) >= SAMPLES: key = None
+                    else: known.add(more)
             if key is None: return self.jit(name, self.go(f, args, kw), s)
             named = dict(zip([a.name for a in s.arguments], args)) | kw
-            if (sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE)
+            if (sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and name not in SPECTRUM
                     or name == "aten::_unique2" and not named.get("sorted", True) or sparse(flat)):
                 skipped(name)
                 return self.go(f, args, kw)
@@ -443,14 +453,17 @@ def install(torch):
                      or a.name in ("running_mean", "running_var") and "backward" not in name]     # PyTorch doesn't say that these are written
             got = outputs(out, args, kw, wrote, s)
             if sparse(got): skipped(name); return self.jit(name, out, s)
-            run = lambda *a, **k: outputs(fit(*a, **k), a, k, wrote, s)
+            part = slice(SPECTRUM[name], SPECTRUM[name] + 1) if name in SPECTRUM else slice(None)
+            got = got[part]
+            run = lambda *a, **k: outputs(fit(*a, **k), a, k, wrote, s)[part]
             ref, want = exact(run, cargs, ckw), exact(run, cargs, ckw, to=None)
             if ref is None:
                 skipped(name); return self.jit(name, out, s)
             if want is None: want = [r.to(g.dtype) for g, r in zip(got, ref)]           # only in a longer format, as for layer norm's 16-bit gradient
             if att or name == "aten::_linalg_solve_ex": got = got[:len(ref) if att else 1]     # the rest is working room, or how it got there
             got, want, ref = list(got), list(want), list(ref)
-            bad = positions(name[6:], named | dict(zip([a.name for a in s.arguments], cargs)) | ckw, got, want, ref)
+            all_named = dict(zip([a.name for a in s.arguments], cargs)) | ckw
+            bad = positions(name[6:], all_named, got, want, ref)
             # Every maker works out answers in 32 bits, and Apple gradients in the program's own format.
             own = max((x.dtype for x in flat if is_t(x) and x.dtype in EPS), key=EPS.get, default=None)
             short = own and own.to_real() is not torch.float32
@@ -465,27 +478,27 @@ def install(torch):
                 bad, room = compare(name, got, want, ref, reach, loss, inner, hidden)
                 if bad and own and not any_order:          # by chance one try can miss how much an input matters, so look closer
                     reach, loss = sensitivity(run, cargs, ckw, ref, 8), own_loss(run, cargs, ckw, loss)
-                    size = hidden_size(run, cargs, ckw, ref, named | dict(zip([a.name for a in s.arguments], cargs))); single = size is not None
-                    if single:
-                        hidden = [size] * len(ref)
-                        if short and "backward" not in name:       # a + b * c rounds b * c to that format first, which shows where the sum nearly cancels
-                            inner, hidden = (own.to_real(), SUMS), [size + reach[0].sqrt()] * len(ref)
-                            reach = [torch.where(x.sqrt() > 2.1 * flat64(r).abs(), x, 0) for x, r in zip(reach, ref)]
-                        if "lerp" in name: reach = [(flat64(cargs[0]).abs() + flat64(cargs[1]).abs()).square()]      # Apple goes from one towards the other, all in the program's own format
-                    elif name == "aten::_log_softmax": hidden = [1 + flat64(cargs[0]).abs() + (flat64(cargs[0]) - flat64(ref[0])).abs()]      # x minus the logarithm of a sum, nearly equal where one is almost certain
-                    elif "sumexp" in name: hidden = [1 + flat64(ref[0]).abs()]        # rounding the sum moves its logarithm by as much, however small that is
-                    elif att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
+                    many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
+                    single = torch.Tag.pointwise in f.tags and "backward" not in name
+                    size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]
+                    if any(x is not None for x in size): hidden = size
+                    if single and short and re.search("addc|lerp|gelu", name):      # these round what they add up to that format first, which shows where the sum nearly cancels
+                        inner, hidden = (own.to_real(), SUMS), [x.sqrt() + (0 if h is None else h) for x, h in zip(reach, size)]
+                        reach = [torch.where(x.sqrt() > 2.1 * flat64(r).abs(), x, 0) for x, r in zip(reach, ref)]
+                        if "lerp" in name: reach = [x.square() for x in size]      # Apple works this out in the program's own format
+                    if att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
                     bad, room = compare(name, got, want, ref, reach, loss, inner, hidden, single=single)
                     if bad and "conv" in name and inner[1] is SUMS: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, CONVS), hidden)
                     if bad and short and not single:     # some GPUs also add up in the program's own format
-                        if hidden: reach = [torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
+                        if hidden: reach = [x if h is None else torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
                         bad, room = compare(name, got, want, ref, reach, loss, (own.to_real(), COARSE), coarse=True)
-            blank = not bad and all(r.numel() == 0 or bool((r == r.flatten()[0]).all()) and (r.numel() > 1 or not r.any()) for r in ref)
-            if blank:                         # all one value, such as zeros: a wrong operation could give that too, so look at the next one as well
+            same = lambda r: r.numel() == 0 or bool((r == r.flatten()[0]).all()) and (r.numel() > 1 or not r.any()) or r.is_floating_point() and not r.isfinite().any()
+            blank = not bad and all(same(r) for r in ref)
+            if blank:                         # all one value, such as zeros or NaN: a wrong operation could give that too, so look at the next one as well
                 R["blank"][name] = R["blank"].get(name, 0) + 1
                 with lock:
                     blanks[key] = blanks.get(key, 0) + 1
-                    if blanks[key] < 9: seen.discard(key)
+                    if blanks[key] < SAMPLES: seen[key].discard(more)
             else: R["checked"] += 1
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
@@ -494,6 +507,7 @@ def install(torch):
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
+                report(torch, real)                               # whatever becomes of this process
             return self.jit(name, out, s)
 
         def go(self, f, args, kw):
@@ -587,8 +601,19 @@ def install(torch):
     if CHECK or away:                       # a check can't see inside compiled code, and what it did not see must not run later
         torch.compile = lambda model=None, **k: model if model is not None else (lambda m: m)
         note("torch.compile is ignored: the program runs uncompiled")
+        # torch.jit makes one new piece of code of several operations after a few calls. Kept apart, each goes on being seen.
+        for n in ("_jit_set_texpr_fuser_enabled", *["_jit_set_nvfuser_enabled"] * (int(torch.__version__.split(".")[0]) < 2), "_jit_override_can_fuse_on_cpu", "_jit_override_can_fuse_on_gpu", "_jit_set_llga_enabled"):
+            if hasattr(torch._C, n):
+                try: getattr(torch._C, n)(False)
+                except RuntimeError: pass                        # this build has no such thing to turn off
+                setattr(torch._C, n, lambda on=False: False)
     if away:
         away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen)
+    end = os._exit
+    def leave(status): report(torch, real); end(status)          # how a child of multiprocessing ends
+    os._exit = leave
+    if hasattr(os, "register_at_fork"):                            # a copy starts its own account
+        os.register_at_fork(after_in_child=lambda: R.update(refused=[], mismatch=[], checked=0, gpu_ops=0, random_ops=0, check_skipped={}, blank={}))
     atexit.register(report, torch, real)
     hook = sys.excepthook
     def excepthook(t, e, tb):
@@ -686,7 +711,7 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen):
     c.is_available = lambda: caller() not in NATIVE
     if SRC == "mps":                                                    # a program asks here, not in torch.mps, whether it has a GPU
         home = torch.backends.mps
-        home.is_available = home.is_built = c.is_available
+        home.is_available = home.is_built = functools.wraps(home.is_available)(c.is_available)      # torch itself reads what the first one wraps
         for n, v in dict(is_macos_or_newer=lambda *a: True, is_macos13_or_newer=lambda *a: True, get_name=lambda: f"any-gpu ({real})", get_core_count=lambda: 10).items():
             if hasattr(home, n): setattr(home, n, v)
     owner = torch.backends.mps if real == "mps" else backend            # as at home: no other maker's GPU here

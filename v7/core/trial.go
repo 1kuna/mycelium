@@ -576,22 +576,26 @@ func (q *Queue) judge(ctx context.Context, t store.Trial) (verdict contract.Form
 		candidate = q.outputs(ctx, check)
 	}
 	result, why, err := anygpu.Compare(reference, candidate, moved...)
+	unseen := ""
+	if n := t.Report.Unchecked; len(n) > 0 {
+		unseen = "; the check of each operation could not judge " + strings.Join(n, ", ")
+	}
 	switch {
 	case err != nil:
 		return contract.FormResult{}, false, err
 	case result == anygpu.Same && weak:
-		return unsettled("its result says too little to prove anything")
+		return unsettled("its result says too little to prove anything" + unseen)
 	case result == anygpu.Same:
 		verdict.Shown = true
 		return verdict, false, nil
 	case result == anygpu.NeedsNoise && !(t.Kind == contract.TrialNoise && t.Report.Random):
 		return contract.FormResult{}, true, nil
 	case t.Report.Random:
-		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")")
+		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")" + unseen)
 	case result == anygpu.Unproven:
-		return refuse("its answer can't be checked: " + why)
+		return refuse("its answer can't be checked: " + why + unseen)
 	}
-	return refuse("it gives a different answer there: " + why)
+	return refuse("it gives a different answer there: " + why + unseen)
 }
 
 func (q *Queue) outputs(ctx context.Context, j *store.Job) anygpu.Files {

@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -170,6 +171,7 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 		var cfg contract.NodeConfig
 		data, err := os.ReadFile(p)
 		if err == nil {
+			data = offUnlessList(data)
 			err = json.Unmarshal(data, &cfg)
 		}
 		if err == nil {
@@ -188,6 +190,29 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 		return contract.NodeConfig{}, errors.New("no queue configured: set --queue or MYCE_QUEUE, or install this machine")
 	}
 	return contract.NodeConfig{}, last
+}
+
+// offUnlessList makes a rebuild setting that is there, and is no list of names,
+// an empty one: nothing is rebuilt unless the file plainly says what.
+func offUnlessList(data []byte) []byte {
+	var file map[string]json.RawMessage
+	if json.Unmarshal(data, &file) != nil {
+		return data
+	}
+	for key, v := range file {
+		if !strings.EqualFold(key, "rebuild_for") && !strings.EqualFold(key, "rebuild_projects") {
+			continue
+		}
+		var names []*string
+		if json.Unmarshal(v, &names) != nil || names == nil || slices.Contains(names, nil) {
+			file[key] = json.RawMessage("[]")
+		}
+	}
+	out, err := json.Marshal(file)
+	if err != nil {
+		return data
+	}
+	return out
 }
 
 // Authority reads an installation's fleet token, and its pin when the

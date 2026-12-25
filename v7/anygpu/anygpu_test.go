@@ -212,15 +212,15 @@ func TestInstallAndReport(t *testing.T) {
 		t.Errorf("a program that never loaded the layer = %+v, %v", r, err)
 	}
 	for name, body := range map[string]string{
-		"1.json": `{"refused":["compiled NVIDIA kernels"],"checked":3,"random_ops":1,"mismatch":[{"op":"aten.x","what":"error 1"}]}`,
-		"2.json": `{"refused":["compiled NVIDIA kernels"],"checked":2,"mismatch":[]}`,
+		"1.json": `{"refused":["compiled NVIDIA kernels"],"checked":3,"random_ops":1,"check_skipped":{"aten::x":2},"blank":{"aten::eq":1},"mismatch":[{"op":"aten.x","what":"error 1"}]}`,
+		"2.json": `{"refused":["compiled NVIDIA kernels"],"checked":2,"blank":{"aten::eq":3},"mismatch":[]}`,
 	} {
 		if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	r, err := ReadReport(dir)
-	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 {
+	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"eq", "x"}) {
 		t.Errorf("report = %+v, %v", r, err)
 	}
 }
@@ -289,6 +289,18 @@ func TestOperations(t *testing.T) {
 			}
 		})
 	}
+	for _, form := range []string{"float32", "bfloat16"} {
+		t.Run("training "+form, func(t *testing.T) {
+			if checked, found := run(t, Check, "", "testdata/training.py", form); checked < 500 || len(found) != 0 {
+				t.Errorf("checked %d; right operations were called wrong: %v", checked, found)
+			}
+		})
+	}
+	t.Run("a child that ends at once", func(t *testing.T) {
+		if _, found := run(t, Check, "", "testdata/child.py"); len(found) != 1 {
+			t.Errorf("found %v, want the child's wrong answer once", found)
+		}
+	})
 	t.Run("noise", func(t *testing.T) { run(t, Noise, "", "testdata/noise.py") })
 	names, err := exec.Command(python, "testdata/wrong.py").Output()
 	if err != nil {

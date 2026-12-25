@@ -86,7 +86,10 @@ right rounding does to that number: rounding the number itself, rounding what it
 was made from, or what the CPU loses on it in the same number format. How much
 its own inputs matter is measured by moving them a tiny bit, so a huge number
 beside it, or an operation that jumps to the next whole number, gives it no
-extra room. Infinity, minus infinity and NaN are three different answers.
+extra room. A few formulas add up numbers far larger than their answer, such as
+e^x - 1 for a small x. They get the room those numbers need, and then the error
+must look like rounding: one that is too large or too small by the same share all
+over is wrong. Infinity, minus infinity and NaN are three different answers.
 Positions, as from `argmax` or `sort`, are judged by the values found there. The
 GPU measures its own rounding at the start of the trial, for each number format,
 so a new kind of GPU needs no setup.
@@ -113,13 +116,21 @@ What it doesn't promise:
   kind of work. A short trial therefore also lets a much longer run through.
 - **A GPU's own random numbers aren't tested.** During a trial they are drawn on
   the CPU.
-- **Only the first call of each kind is checked:** the same operation, formats,
-  number of dimensions, rough sizes and options such as `dim`. If its answer is
-  all one value, such as zeros, up to eight more are checked.
+- **Only the first calls of each kind are checked:** the same operation, formats,
+  number of dimensions, rough sizes and options such as `dim`. Up to eight more
+  are checked if the answer is all one value, such as zeros, or if a decimal
+  option, the order of the numbers in memory or the start of a slice differs.
+- **Later jobs aren't checked.** An error that only other inputs trigger, such as
+  larger numbers than the trial's job had, reaches the results of later jobs of
+  the same kind.
+- **A few functions lose very small answers on any GPU:** `expm1`, `erfc`,
+  softplus, log-sigmoid, ELU, mish and the far tail of GELU add or subtract 1 on the
+  way. Below about 0.000001 their answers aren't judged in 32-bit.
 - **Some operations have no answer to compare with:** decompositions with
-  several right answers, such as SVD, sparse tables, and what the CPU doesn't have. The trial's
-  report lists them as skipped, and as `blank` those that only ever gave one value.
-  Inputs and outputs over 1 GB are skipped too.
+  several right answers (of SVD and `eigh` the singular values and eigenvalues
+  are compared), sparse tables, and what the CPU doesn't have. Inputs and outputs
+  over 1 GB are skipped too. If a form is refused or unproven, the reason names what
+  could not be judged, also operations that only ever gave one value.
 
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
@@ -127,7 +138,7 @@ message says to run that job again with `--platform` and a new `--key`. Each
 piece of a fan-out is judged alone. Services and other work without an end
 get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
 The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
-when added. `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
+when added. `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, and `torch.jit` doesn't join operations into one, in trials and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
