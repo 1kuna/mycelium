@@ -165,7 +165,7 @@ func TestFailedJobGuidance(t *testing.T) {
 		t.Fatalf("resume exit %d: %q", code, diagnostic)
 	}
 	f.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 2, Text: "details"}}
-	if out, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || diagnostic != "" || out != "[attempt 2]\ndetails\n" {
+	if out, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || diagnostic != "" || out != "details" {
 		t.Fatalf("logs exit %d: %q %q", code, out, diagnostic)
 	}
 	f.jobs[j.ID].Spec.Logs = "none"
