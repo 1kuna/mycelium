@@ -117,6 +117,7 @@ type Inventory struct {
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
+	UnhashedImages            bool   `json:"unhashed_images,omitempty"`             // builds an image from a lock with pins without hashes
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
@@ -722,14 +723,16 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 	// installation. Worker capability selects the implementation.
 	// Eviction alone only changes the cost of preparing it again.
 	if r := v.Environment; r != nil && r.ImageKey != "" {
-		key := r.Key
-		if i.IsolatedEnvironmentBuilds == "ready" && !i.lent(v) {
+		key, lent := r.Key, i.lent(v)
+		if i.IsolatedEnvironmentBuilds == "ready" && !lent && !i.withholdsImage(*r, lent) {
 			key = r.ImageKey
 		} else if r.IsolatedImage() {
 			return "" // capability disappeared after delivery
 		}
-		sum := sha256.Sum256([]byte(key))
-		base += "/env-" + hex.EncodeToString(sum[:])
+		if !i.withholdsImage(*r, lent) {
+			sum := sha256.Sum256([]byte(key))
+			base += "/env-" + hex.EncodeToString(sum[:])
+		}
 	}
 	if len(v.Tools) == 0 {
 		return base
@@ -890,13 +893,40 @@ func (v Variant) SharedGPUEnvironment() bool {
 // ForInventory selects the isolated image and its cold staging estimate
 // only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
+	lent := inv.lent(v)
+	withheld := func(r EnvironmentRecipe) bool { return inv.withholdsImage(r, lent) }
+	if v.Environment != nil && withheld(*v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, withheld) {
+		v = v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+			if withheld(r) {
+				r.ImageKey, r.UnhashedImage = "", false
+			}
+			return r
+		})
+	}
+	if inv.IsolatedEnvironmentBuilds != "ready" || lent {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv)
 	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
 		return r.SelectImage().withTargetStaging(target)
 	})
+}
+
+// withholdsImage reports that r's image must not be named to this worker. One
+// from before UnhashedImages refuses such a lock for good, which would fail
+// the job. A guest's environment comes from a machine this inventory does not
+// describe, so it installs as before.
+func (inv Inventory) withholdsImage(r EnvironmentRecipe, lent bool) bool {
+	return r.UnhashedImage && (lent || !inv.UnhashedImages)
+}
+
+// BuildsImages reports whether this worker can build every image v selected.
+func (inv Inventory) BuildsImages(v Variant) bool {
+	builds := func(r EnvironmentRecipe) bool {
+		return !r.IsolatedImage() || inv.IsolatedEnvironmentBuilds == "ready" && (inv.UnhashedImages || !r.UnhashedImage)
+	}
+	return (v.Environment == nil || builds(*v.Environment)) &&
+		!slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return !builds(r) })
 }
 
 // lent reports that inv's machine runs v in a guest. Its environment then
@@ -1528,7 +1558,7 @@ func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 
 			if recipe == nil {
 				return
 			}
-			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
+			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" && !m.Inventory.withholdsImage(*recipe, false) {
 				selected := recipe.withTargetStaging(target)
 				add(2 * selected.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
 			} else {

@@ -24,7 +24,8 @@ var (
 
 type directWheel struct {
 	source, filename, digest string
-	size                     int64 // positive for a project wheel
+	size                     int64  // positive for a project wheel
+	local                    string // a wheel built here, already on this disk
 }
 
 // Public package provenance is opt-in by proof. A project lock must name

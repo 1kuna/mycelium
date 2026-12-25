@@ -608,6 +608,42 @@ wheels = [
 			t.Fatalf("%q kept %v", tc.pins, got.packages[0]["wheels"])
 		}
 	}
+	// uv plans a linked wheel with the digest the server sent, whatever the
+	// author wrote.
+	const link = "https://download-r2.pytorch.org/whl/cpu/fixture_pkg-1.0%2Bcpu-py3-none-any.whl"
+	linked := fmt.Sprintf(`lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "fixture-pkg"
+version = "1.0"
+archive = {url = %q, hashes = {sha256 = %q}}
+`, link, a)
+	for line, want := range map[string]bool{
+		"fixture-pkg @ " + link:                                                                          true,
+		"fixture-pkg @ " + link + "#sha256=" + a:                                                         true,
+		"fixture-pkg @ " + link + "#sha256=" + b:                                                         false,
+		"fixture-pkg @ " + link + " --hash=sha256:" + a:                                                  true,
+		"fixture-pkg @ " + link + " --hash=sha256:" + b:                                                  false,
+		"fixture-pkg @ " + link + "#sha256=" + a + " --hash=sha256:" + b:                                 false,
+		"fixture-pkg @ " + strings.Replace(link, "%2B", "+", 1) + "#sha256=" + a:                         false,
+		"other @ https://files.pythonhosted.org/o.whl#sha256=" + b + " ; sys_platform == 'other-system'": true,
+	} {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, wheelPlanFile), []byte(linked), 0600)
+		if _, err := readPinnedPlan(dir, line, false); (err == nil) != want {
+			t.Errorf("%q: %v", line, err)
+		}
+	}
+	for requirements, want := range map[string]bool{
+		"fixture @ " + link + "#sha256=" + a:                                          true,
+		"fixture @ " + link + "#md5=" + a[:32]:                                        false,
+		"fixture @ https://private.example/fixture.whl#sha256=" + a:                   false,
+		"fixture @ git+https://github.com/example/fixture@" + strings.Repeat("a", 40): true,
+	} {
+		if linkedRequirements(requirements) != want {
+			t.Errorf("linkedRequirements(%q) != %t", requirements, want)
+		}
+	}
 	for pins, want := range map[string]bool{
 		"fixture==1.0\n--extra-index-url https://download.pytorch.org/whl/cu128\n": true,
 		"fixture==1.0\n--no-binary :all:\n":                                        false,
@@ -803,6 +839,45 @@ func TestIsolatedInstallReservesBeforeUnpacking(t *testing.T) {
 	c.Release(act.Key)
 	if got, _ := registry.take(); len(got) != 0 {
 		t.Fatalf("the next build downloaded %q again", got)
+	}
+}
+
+// uv downloads each link it has to plan.
+func TestLinksWithAHashAreNotPlannedByTheInstaller(t *testing.T) {
+	const at = "https://download.pytorch.org/whl/cpu/"
+	digest := strings.Repeat("a", 64)
+	rest := "small==1.0\n" +
+		"unhashed @ " + at + "unhashed-1.0-py3-none-any.whl\n" +
+		"marked @ " + at + "marked-1.0-py3-none-any.whl#sha256=" + digest + " ; python_version > '3'\n" +
+		"other @ " + at + "named-1.0-py3-none-any.whl#sha256=" + digest + "\n" +
+		"twice @ " + at + "twice-2.0-py3-none-any.whl#sha256=" + digest + "\n" +
+		"Twice==1.0\n" +
+		"stated @ " + at + "stated-1.0-py3-none-any.whl#sha256=" + digest + " --hash=sha256:" + strings.Repeat("b", 64) + "\n"
+	links, left, _, err := planLinks(t.TempDir(), "Torch_Audio @ "+at+"torch_audio-2.1.0%2Bcpu-cp312-cp312-linux_x86_64.whl#sha256="+digest+"\n"+rest)
+	if err != nil || left != rest || len(links) != 1 || links[0].name != "torch-audio" || links[0].version != "2.1.0+cpu" || links[0].wheel.digest != digest {
+		t.Fatalf("links = %+v, left to plan:\n%s%v", links, left, err)
+	}
+}
+
+// uv downloads a direct link to plan the install. Those bytes used to take the
+// room of the archives, so the next small wheel was refused and the whole
+// install moved to a build volume, many times slower.
+func TestPlanDownloadsLeaveRoomForTheArchives(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "image")
+	hold, err := files.NewSweeper(1<<30).Reserve(t.Context(), contract.DiskWrite{Path: image, Bytes: 24 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	b := &wheelBudget{hold: hold, path: image, write: t.Context(), held: 24 << 20, total: 4 << 20, grew: func(uint64) {}}
+	if err := os.WriteFile(filepath.Join(dir, "planned"), bytes.Repeat([]byte("x"), 20<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.charge(dir, "")() // the last walk charges everything
+	b.planned()
+	if _, err := b.room(t.Context(), 8<<20); err != nil {
+		t.Fatalf("an archive found no room: %v", err)
 	}
 }
 

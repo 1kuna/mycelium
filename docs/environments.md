@@ -79,7 +79,11 @@ Workers advertising `isolated_environment_builds: ready` prepare frozen
 `uv.lock` and requirements recipes before granting work. Pin registry
 requirements to exact versions with SHA-256 hashes. Use a full commit for
 Git or an explicit URL and SHA-256 for a source archive in
-`requirements.txt`. Public wheel images are shared. Private packages and
+`requirements.txt`. When the file has such links or index lines, its
+pins and wheel links from PyPI or PyTorch need no hash: the first build decides
+which files an exact version means, and later attempts of an ephemeral job
+reuse that image. A file with a `git+ssh` link installs for each attempt instead,
+because the build sandbox can't see the worker's SSH key. Public wheel images are shared. Private packages and
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
@@ -97,6 +101,10 @@ machine has room for the environment but not for the downloads too, the build
 uses a volume like any other and uv downloads directly. When the environment
 itself can't fit, the build reports `build_disk_limit` and waits for a larger
 reservation, with its downloads kept.
+
+A requirements file whose other packages come from Git or a source archive
+installs the same way, after those few packages are built into wheels on a
+volume of their own.
 
 Any other build can run package code, so it gets a private writable volume
 that refuses writes past its reservation. It can use system tools, read-only
@@ -239,8 +247,9 @@ worker unpacks the archive, rewrites the paths for its own cache and
 checks the wheel records. It installs the image only if the result packs
 back to the same digest. A missing, expired or mismatched publication is
 a cache miss, and the worker builds. Images that refer to paths outside
-themselves, such as a system Python, aren't published. Fetched images
-count against the disk floor and are evicted like built ones.
+themselves, such as a system Python, aren't published. Nor are images with a
+package that was compiled during the build, which may not run on another
+processor or system version. Fetched images count against the disk floor and are evicted like built ones.
 
 Images in one cache store identical files once. Before a worker publishes
 an image, it hard-links each file whose path, mode and bytes match a file
