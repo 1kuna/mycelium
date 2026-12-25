@@ -487,6 +487,9 @@ func watch(fs *flag.FlagSet, args []string) error {
 		}
 	}
 	l.run()
+	for _, at := range l.nodes { // two that answer as the queue at once show here first
+		l.wg.Go(func() { l.probe(at) })
+	}
 	name := ""
 	for in := bufio.NewScanner(os.Stdin); in.Scan(); {
 		if in.Text() != "" {
