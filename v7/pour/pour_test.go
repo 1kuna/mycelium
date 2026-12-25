@@ -325,7 +325,40 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 			j.on = nil
 		}
 	}
+	w.relieve()
 	return pl
+}
+
+// relieve does what a worker does many times between two plans: once RAM is
+// gone it ends the least important job, the youngest first, never production.
+func (w *world) relieve() {
+	for i := range w.machines {
+		m := &w.machines[i]
+		ram := m.Sample.Pools[0]
+		for {
+			used, last := uint64(0), (*truth)(nil)
+			for _, id := range w.order {
+				j := w.jobs[id]
+				if j.on == nil || j.on.Machine != m.ID {
+					continue
+				}
+				used += j.foot(w.now.Sub(j.on.StartedAt))
+				if serves(&j.v) || j.v.Class == "production" {
+					continue
+				}
+				if last == nil || cmp.Or(cmp.Compare(contract.JobTier(j.v.Class, j.v.Priority), contract.JobTier(last.v.Class, last.v.Priority)), j.on.StartedAt.Compare(last.on.StartedAt)) >= 0 {
+					last = j
+				}
+			}
+			if last == nil || used+ram.ReserveBytes <= ram.FreeBytes {
+				break
+			}
+			w.stops++
+			w.ran(last, true)
+			w.thrown += w.now.Sub(last.on.StartedAt)
+			last.done, last.on = 0, nil
+		}
+	}
 }
 
 // ran remembers how a job of unknown size that ended did, as the queue does.
@@ -1657,42 +1690,16 @@ func TestMinimumsHold(t *testing.T) {
 	}
 }
 
-// When memory runs out, customer work is the last to be stopped for it, even
-// when it is what grew.
-func TestMemoryIsTakenFromProductionLast(t *testing.T) {
-	t.Parallel()
-	for _, alone := range []bool{false, true} {
-		w := newWorld(box("a", 8, 16, "linux"))
-		prod, other := work("prod", time.Hour, 1, 6, "linux"), work("other", time.Hour, 1, 6, "linux")
-		prod.v.Class = "production"
-		prod.v.Variants[0].FirstRunHost, other.v.Variants[0].FirstRunHost = prod.ram, other.ram
-		w.submit(prod)
-		want := "prod"
-		if !alone {
-			w.submit(other)
-			want = "other"
-		}
-		w.step(t, time.Minute)
-		prod.ram = 9 * gb // more than it was granted
-		s := w.snapshot()
-		s.Machines[0].Sample.Pools[0].FreeBytes, s.Machines[0].Sample.Pools[0].ReserveBytes = 0, gb
-		if pl := New().Plan(s); len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != want {
-			t.Errorf("alone %t: stops %+v, want %s", alone, pl.Stops, want)
-		}
-	}
-}
-
-// The planner this one replaces is the measure: whatever a machine holds and
-// however its reading looks, production is stopped only where that one would
-// stop it too.
-func TestProductionStopsOnlyWhereItDidBefore(t *testing.T) {
+// Whatever a machine holds and however its reading looks, no plan stops
+// production for memory. Its worker does, and only past what it was granted.
+func TestNoPlanStopsProductionForMemory(t *testing.T) {
 	t.Parallel()
 	stopped := func(s contract.Snapshot, pl contract.Plan) map[string]string { // machine -> production stopped on it
 		out := map[string]string{}
 		for _, x := range pl.Stops {
 			for _, m := range s.Machines {
 				for _, a := range m.Running {
-					if a.Ref == x.Ref && a.Class == "production" {
+					if a.Ref == x.Ref && a.Class == "production" && x.Cause == contract.StopMemory {
 						out[m.ID] = a.Ref.Job
 					}
 				}
@@ -1741,19 +1748,11 @@ func TestProductionStopsOnlyWhereItDidBefore(t *testing.T) {
 		}
 		return s
 	}
-	seen := make([]bool, 2000)
-	for seed := range seen {
-		s := crowd(rand.New(rand.NewPCG(uint64(seed), 7)))
-		before, now := stopped(s, plan.New().Plan(s)), stopped(s, New().Plan(s))
-		for m, job := range now {
-			if before[m] == "" {
-				t.Fatalf("seed %d: production %s stopped on %s, where the planner before stops none", seed, job, m)
-			}
+	for seed := range uint64(2000) {
+		s := crowd(rand.New(rand.NewPCG(seed, 7)))
+		for m, job := range stopped(s, New().Plan(s)) {
+			t.Fatalf("seed %d: production %s stopped on %s", seed, job, m)
 		}
-		seen[seed] = len(now) > 0
-	}
-	if !slices.Contains(seen, true) {
-		t.Error("no production was ever stopped, so this checked nothing")
 	}
 
 	run := func(id, class string, granted, uses uint64) *truth {

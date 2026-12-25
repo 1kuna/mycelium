@@ -228,7 +228,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	s := spec("piece")
 	s.Needs.CPUCores = 4
 	s.FanOut = &contract.FanOut{}
-	for i := range 6 {
+	for i := range 2 {
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
 	}
 	r.queue(t, s)
@@ -258,7 +258,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
 	live = live[1:]
 	big := spec("big") // needs the room the other piece no longer holds
-	big.Class, big.Needs.CPUCores, big.Needs.HostMemoryGB = "production", 1, 18
+	big.Needs.CPUCores, big.Needs.HostMemoryGB = 1, 18
 	id := r.queue(t, big).ID
 	for range 3 {
 		w.report(t, reports()...)
