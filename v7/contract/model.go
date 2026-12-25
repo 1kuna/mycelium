@@ -644,7 +644,7 @@ type Observation struct {
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
 	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
-	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of GuestVersion couldn't run Program
+	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of version Guest couldn't run Program
 	Guest       int                 `json:"guest,omitempty"`
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup

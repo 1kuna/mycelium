@@ -1382,7 +1382,7 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 		e := newEnv(t)
 		e.q.cfg.Learn = learn.Build
 		id := e.submit(spec("sh", "-c", "work")).ID
-		why := &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "it looks for /mnt/data"}
+		why := &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "it looks for /mnt/data", GuestVersion: contract.GuestVersion}
 		if started {
 			ref := e.start("a", "s1")
 			if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "a", Session: "s1", Released: true, Run: time.Minute,
@@ -1412,6 +1412,29 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 		if ref := e.start("a", "s1"); ref.Job != next || e.stored(next).NoGuest != why.Reason {
 			t.Errorf("started %t: %s starts, and %s knows %q", started, ref.Job, next, e.stored(next).NoGuest)
 		}
+	}
+}
+
+// A worker or a guest from before an upgrade may refuse what guests can do by
+// now. That holds for its job, but the program gets another try.
+func TestAnOldGuestsVerdictDoesNotOutliveIt(t *testing.T) {
+	e := newEnv(t)
+	e.q.cfg.Learn = learn.Build
+	id := e.submit(spec("sh", "-c", "work")).ID
+	ref := e.start("a", "s1")
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "a", Session: "s1", Released: true, Run: time.Minute, Outcome: contract.OutcomeHostFault,
+		Cause: &contract.Cause{Operation: "follow", Class: "host", Code: contract.CauseGuestUnsuited, Reason: "its own folder changed"}}); err != nil {
+		t.Fatal(err)
+	}
+	if e.stored(id).NoGuest == "" {
+		t.Error("the job itself may try a guest again")
+	}
+	if _, err := e.q.Cancel(e.ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	next := e.submit(spec("sh", "-c", "work")).ID
+	if ref := e.start("a", "s1"); ref.Job != next || e.stored(next).NoGuest != "" {
+		t.Errorf("%s starts, and %s is kept out of guests: %q", ref.Job, next, e.stored(next).NoGuest)
 	}
 }
 
