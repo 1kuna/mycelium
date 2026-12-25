@@ -162,7 +162,12 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		o.Prepared = !a.Prepare && outcome == contract.OutcomeAccepted && res.Setup > res.Staging
 		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
-		a.Peaks = res.Peaks
+		if pk := o.Peaks["ram"]; pk.Killed {
+			pk.Seen = res.PeakSamples["ram"]
+			o.Peaks = maps.Clone(o.Peaks)
+			o.Peaks["ram"] = pk
+		}
+		a.Peaks = o.Peaks
 		o.Disk, o.Beside = res.Disk, res.Beside
 		a.Disk, a.Beside, a.CPU = res.Disk, res.Beside, res.CPU
 		if res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
@@ -363,9 +368,16 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				refusedRAM = res.RefusedRAM
 			}
 			w.waitForRAM(j, a.Machine, cause, refusedRAM)
-			if peak := o.Peaks["ram"]; a.StartedAt != nil && !peak.Killed {
+			if peak := o.Peaks["ram"]; a.StartedAt != nil {
 				retry := j.RAMRetries[a.Machine]
 				retry.Held = peak.Bytes
+				if peak.Killed {
+					if msg := q.memoryExceedsFleet(j, a); msg != "" {
+						q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
+						return
+					}
+					retry.Needs = contract.AddBytes(peak.Proven(), w.refusalSample(a.Machine).RAMReserve())
+				}
 				j.RAMRetries[a.Machine] = retry
 			}
 		}
@@ -1181,18 +1193,15 @@ func (q *Queue) expired(j *store.Job) bool {
 	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.clock.Now().After(j.FinishedAt.Add(q.cfg.FileRetention))
 }
 
-// memoryExceedsFleet reports an actionable error when a proven RAM stop's
-// observed peak already reached or exceeded every compatible registered
+// memoryExceedsFleet reports an actionable error when what a proven RAM stop
+// or a kernel kill shows the job needs already reached or exceeded every compatible registered
 // machine's static RAM ceiling (capacity less reserve), so no retry can run.
 func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
-	if !provenMemoryStop(a) || len(q.machines) == 0 {
+	pk := a.Peaks["ram"]
+	if !pk.OverE || !pk.Killed && !provenMemoryStop(a) || len(q.machines) == 0 {
 		return ""
 	}
-	pk, ok := a.Peaks["ram"]
-	if !ok || !pk.OverE {
-		return ""
-	}
-	from := max(pk.Bytes, pk.Expected)
+	from := pk.Proven()
 	if from == 0 {
 		return ""
 	}

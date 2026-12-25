@@ -1458,6 +1458,76 @@ func TestOutputsThatStayUnreadableEndTheJob(t *testing.T) {
 	t.Errorf("run 10 times, and queued again: %d losses", e.stored(id).Losses)
 }
 
+// After a kernel kill a job runs again, on a machine somebody works on too, or
+// ends saying why. It used to wait for good for twice what it had been given.
+func TestAKilledJobRunsAgainOrEnds(t *testing.T) {
+	const gib = uint64(1) << 30
+	for _, tc := range []struct {
+		name              string
+		asks              uint64
+		free, count, seen uint64 // what the machine has, and the job when it was killed
+		again             uint64 // what it gets next, or 0 when it ends
+	}{
+		{"inside its grant", 20, 24, 18, 18, 20},
+		{"past its grant", 20, 24, 21, 20, 24},
+		{"past its grant, by the count with file cache in it", 20, 24, 31, 20, 24},
+		{"past all the largest machine has", 28, 28, 29, 28, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
+			e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+				v, err := cpuVariants(s, x)
+				v[0].MinHostBytes = tc.asks * gib
+				return v, err
+			}
+			e.reopen()
+			id := e.submit(spec("x")).ID
+			say := func(reports ...contract.AttemptReport) contract.CheckinReply {
+				inv := inventory
+				inv.Role = "interactive"
+				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: (tc.free + 4) * gib, ReserveBytes: 4 * gib}}}})
+				must(t, err)
+				return r
+			}
+			next := func(within time.Duration) *contract.Directive {
+				for end := e.clock.Now().Add(within); e.clock.Now().Before(end); e.clock.Advance(time.Second) {
+					say()
+					e.tick()
+					if d := find(say(), contract.ActStart); d != nil {
+						return d
+					}
+				}
+				return nil
+			}
+			d := next(time.Minute)
+			if d == nil || d.Launch.Expected["ram"] != tc.asks*gib {
+				t.Fatalf("first start: %+v", d.Launch)
+			}
+			say(running(d.Ref))
+			grant := d.Launch.Expected["ram"]
+			must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
+				Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
+				Peaks:       map[string]contract.PoolPeak{"ram": {Bytes: tc.count * gib, Expected: grant, Killed: true, OverE: tc.count*gib > grant}},
+				PeakSamples: map[string]uint64{"ram": tc.seen * gib}}))
+			d = next(time.Hour)
+			j := e.job(id)
+			switch {
+			case tc.again == 0:
+				if j.State != contract.StateFailed || j.DiagnosticCode != "memory_exceeds_fleet" {
+					t.Fatalf("it is %s (%s), want it ended with the reason", j.State, j.Reason)
+				}
+			case d == nil:
+				t.Fatalf("an hour later it still waits: %s", j.Reason)
+			case d.Launch.Expected["ram"] != tc.again*gib:
+				t.Fatalf("next it gets %.1f GiB, want %d", float64(d.Launch.Expected["ram"])/float64(gib), tc.again)
+			}
+		})
+	}
+}
+
 // A job that starts, then fails for memory without being killed for it, has
 // nothing to learn a size from. It must not start again every second, nor wait
 // long once the machine has room.

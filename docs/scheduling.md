@@ -101,7 +101,8 @@ the kinds in `myce parity list`.
 
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
-have needed, and after one is stopped for memory, by twice what that one had.
+have needed, and after one is stopped for memory, by twice what that one had,
+or by the most a machine has if that is less but more than it ran out at.
 Each later success of the kind halves that raise; for a rebuilt program only
 its own successes do. A rebuilt program gets at least what others of its kind
 needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt

@@ -60,8 +60,6 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 	f.restart()
 	f.clock.Advance(2 * time.Minute)
 	m.checkin()
-	f.until("unchanged RAM still holds the route", func() bool { return f.reason(j.ID) == contract.ReasonMemoryHeadroom })
-	m.ownerRAM = 0
 	f.until("retry with more room", func() bool { a := m.attempt(j.ID); return a != nil && a.ref.Attempt == 2 })
 	if got := m.attempt(j.ID).launch.Expected["ram"]; got != 4*gib {
 		t.Fatalf("retry reserved %d bytes, want twice the 2 GiB kernel peak", got)
