@@ -99,15 +99,15 @@ func (q *Queue) markAway(now time.Time) {
 // machine's result, so a wrong guess costs that work and nothing else.
 func (q *Queue) goesOnElsewhere(w *txn, a *store.Attempt) bool {
 	m, j := q.machines[a.Machine], w.view(a.Ref.Job)
-	if m == nil || !m.away || j == nil || !j.Spec.SavesWhole() {
+	if m == nil || !m.away || j == nil {
 		return false
 	}
 	if a.StartedAt == nil { // it was to wake there, and hasn't yet
-		return copied(j)
+		return j.Checkpoint.Whole()
 	}
 	// With a copy it goes on whatever the machine's last word was: that its
 	// program had ended, say, as everything there was ending.
-	if a.CanMove != contract.MoveProgram && !(copied(j) && j.Checkpoint.Attempt == a.Ref.Attempt) {
+	if a.CanMove != contract.MoveProgram && !(j.Checkpoint.Whole() && j.Checkpoint.Attempt == a.Ref.Attempt) {
 		return false
 	}
 	since := *a.StartedAt

@@ -104,6 +104,9 @@ stood ready while other work had the processors (`waited_seconds`); a failed
 job's status says it in words. Use all three to tell a slow job from a busy machine. The last few seconds before
 exit can be missing, and very short runs omit `beside`.
 
+On a machine that moves jobs, `stays_why` says why a running job can't move to
+another one, for example because it uses the network.
+
 The same hold appears on batch and single-job waits, in health’s `waiting`
 rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
 distinct hold with its `count`. The job’s own time limit is independent of

@@ -182,6 +182,9 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	for _, ref := range unnamed {
 		require(get(c, ref))
 	}
+	// Files get their rows before the others are read back, and a copy counts
+	// only once it was. None may stay unchecked.
+	until("every copy on the share to be read back", func() bool { return n.cold.Health().Counts.Unchecked == 0 })
 	if h := n.cold.Health(); h.Counts.NoCopy != 0 || h.Counts.NASOnly != 7 {
 		t.Fatalf("health after the restore: %+v", h.Counts)
 	}
