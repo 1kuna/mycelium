@@ -161,6 +161,7 @@ type DB struct {
 	marks    string    // beside this path are the notes on what checks found
 	sync     string    // SQLite's setting: a shipped database needs none
 	shipping *Shipping // nil unless other machines stand by
+	seal     *Seal
 	tail     walTail
 	// SQLite removes the WAL when the last connection closes. This one of a
 	// shipped database stays, so that the tail keeps its file when the writer's
@@ -291,6 +292,7 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	d.path, d.marks, d.sync = path, marks, sync
 	d.ctx, d.stop, d.committed = ctx, stop, make(chan struct{}, 1)
 	if d.shipping = s; s != nil {
+		d.seal = s.Seal
 		if d.keep, err = d.r.Conn(ctx); err == nil {
 			var n int // SQLite opens the WAL at the first read
 			err = d.keep.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
@@ -445,7 +447,7 @@ func (d *DB) Read(fn func(*Tx) error) error {
 		return d.check(err)
 	}
 	defer tx.Rollback()
-	return d.check(fn(&Tx{tx: tx}))
+	return d.check(fn(&Tx{tx: tx, seal: d.seal}))
 }
 
 // Write runs fn in one transaction. Its changes become one commit with the
@@ -467,7 +469,7 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	defer d.rollback(tx)
-	t := &Tx{tx: tx, write: true}
+	t := &Tx{tx: tx, write: true, seal: d.seal}
 	if err := fn(t); err != nil {
 		return 0, err
 	}
@@ -616,6 +618,9 @@ type Tx struct {
 	changes []Change
 
 	manifests map[string]*contract.SharedFiles
+
+	seal     *Seal           // nil when nothing is sealed
+	privates map[string]bool // job -> whether its rows are sealed
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -629,7 +634,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if !ok || len(cols) != len(names) {
 		return fmt.Errorf("store: put %s with %d columns", table, len(cols))
 	}
-	data, err := json.Marshal(v)
+	data, err := t.stored(table, id, v, cols)
 	if err != nil {
 		return err
 	}
@@ -705,7 +710,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	if !ok || len(cols) != len(names) {
 		return 0, fmt.Errorf("store: append %s with %d columns", table, len(cols))
 	}
-	data, err := json.Marshal(v)
+	data, err := t.stored(table, "", v, cols)
 	if err != nil {
 		return 0, err
 	}
@@ -766,7 +771,10 @@ func (t *Tx) row(table, where string, args ...any) ([]byte, error) {
 	if err == nil && !intact {
 		err = corruptRow(table, id)
 	}
-	return data, err
+	if err != nil {
+		return data, err
+	}
+	return t.seal.unseal(table, data)
 }
 
 // Scan calls fn with the id and data of every row of table matching where
@@ -794,6 +802,9 @@ func (t *Tx) Scan(table, where string, args []any, fn func(id string, data []byt
 		}
 		if !intact {
 			return corruptRow(table, id)
+		}
+		if data, err = t.seal.unseal(table, data); err != nil {
+			return err
 		}
 		if err := fn(id, data); err != nil {
 			return err

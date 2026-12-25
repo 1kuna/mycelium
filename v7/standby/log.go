@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"hash/crc32"
 	"net/url"
+	"slices"
+	"sync/atomic"
 
 	"github.com/hashicorp/raft"
 
@@ -17,13 +19,20 @@ import (
 // raftLog keeps the replicated log and this member's vote in a SQLite file of
 // its own. A call returns once its change is synced, with one sync for each
 // batch.
-type raftLog struct{ db *sql.DB }
+type raftLog struct {
+	db   *sql.DB
+	base *baseStore
+	part atomic.Pointer[raft.Raft] // once this member takes part
+}
+
+// baseMark is the kind of an entry that only stands for the starting point.
+const baseMark raft.LogType = 255
 
 func openLog(path string) (*raftLog, error) {
 	u := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=page_size(16384)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)" +
 		"&_pragma=fullfsync(ON)&_pragma=checkpoint_fullfsync(ON)&_pragma=busy_timeout(10000)&_txlock=immediate"}
 	db := quietsql.Open(u.String())
-	l := &raftLog{db}
+	l := &raftLog{db: db}
 	_, err := db.Exec("CREATE TABLE IF NOT EXISTS log(i INTEGER PRIMARY KEY, term INTEGER NOT NULL, kind INTEGER NOT NULL, data BLOB NOT NULL, sum INTEGER NOT NULL) STRICT;" +
 		"CREATE TABLE IF NOT EXISTS stable(k BLOB PRIMARY KEY, v BLOB NOT NULL) STRICT, WITHOUT ROWID")
 	if err != nil {
@@ -79,7 +88,15 @@ func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	var sum uint32
 	err := l.db.QueryRow("SELECT term, kind, data, sum FROM log WHERE i=?", i).Scan(&out.Term, &out.Type, &out.Data, &sum)
 	if errors.Is(err, sql.ErrNoRows) {
-		return raft.ErrLogNotFound
+		err = raft.ErrLogNotFound
+		// A leader may ask a follower whether it has the entry its copy ends
+		// with. Raft looks for that one only here, although the copy has it.
+		if r := l.part.Load(); r != nil && r.State() == raft.Follower {
+			if at, failed := l.base.at(); failed == nil && at != nil && at.Index == i {
+				out.Term, out.Type = at.Term, baseMark
+				return nil
+			}
+		}
 	}
 	if err == nil && sum != entrySum(out) {
 		err = fmt.Errorf("%w: entry %d of the log is not what the queue wrote there", store.ErrCorrupt, i)
@@ -87,9 +104,38 @@ func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	return err
 }
 
+// clear drops every entry, but keeps the vote.
+func (l *raftLog) clear() error {
+	_, err := l.db.Exec("DELETE FROM log")
+	return err
+}
+
+// has reports whether the log holds this very entry.
+func (l *raftLog) has(i, term uint64) (bool, error) {
+	var n int
+	err := l.db.QueryRow("SELECT count(*) FROM log WHERE i=? AND term=?", i, term).Scan(&n)
+	return n != 0, err
+}
+
+// follow drops a log that doesn't go on from the starting point. A received
+// copy replaced that just before a crash.
+func (l *raftLog) follow(at *raft.SnapshotMeta) error {
+	first, err := l.FirstIndex()
+	if err != nil || first == 0 || at == nil || first == at.Index+1 {
+		return err
+	}
+	if goesOn, err := l.has(at.Index, at.Term); err != nil || goesOn {
+		return err
+	}
+	return l.clear()
+}
+
 func (l *raftLog) StoreLog(e *raft.Log) error { return l.StoreLogs([]*raft.Log{e}) }
 
 func (l *raftLog) StoreLogs(logs []*raft.Log) error {
+	if slices.ContainsFunc(logs, func(e *raft.Log) bool { return e.Type == baseMark }) {
+		return errors.New("standby: a leader that lost its place sent no real entry")
+	}
 	tx, err := l.db.Begin()
 	if err != nil {
 		return err

@@ -103,6 +103,7 @@ type pageFile struct {
 	since    int           // bytes written since the last starting point
 	part     []store.Pages // of a commit whose last entry is still to come
 	partTerm uint64
+	last     bool // nobody will send the rest of it
 	// Until this entry is applied again, a page can be newer than its checksum:
 	// an earlier run wrote it. The log had every entry before the file did.
 	until uint64
@@ -305,7 +306,7 @@ func (p *pageFile) Snapshot() (raft.FSMSnapshot, error) {
 	if p.f == nil {
 		return nil, errors.New("no copy is here yet")
 	}
-	if len(p.part) != 0 {
+	if len(p.part) != 0 && !p.last {
 		return nil, errors.New("a commit is half here")
 	}
 	if p.until != 0 {
@@ -408,19 +409,67 @@ type base struct {
 type baseStore struct {
 	queue *store.Claim
 	live  *pageFile
+	log   *raftLog
 	mu    sync.Mutex
+	fail  func(error) // ends the member
 }
 
-var errOlder = errors.New("standby: a newer starting point is already here")
+var (
+	errOlder = errors.New("standby: a newer starting point is already here")
+	errHere  = errors.New("standby: what this copy holds is already here")
+	errAgain = errors.New("this computer got a whole new copy of the queue, and starts again with it")
+)
+
+// at is the starting point, or nil before there is one.
+func (b *baseStore) at() (*raft.SnapshotMeta, error) {
+	all, err := b.List()
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+	return all[0], nil
+}
 
 // newer refuses to go back: the log is only kept from the last point on.
 // The caller holds mu.
 func (b *baseStore) newer(m raft.SnapshotMeta) error {
-	at, err := b.load()
+	at, err := b.at()
 	if err == nil && at != nil && at.Index > m.Index {
 		err = errOlder
 	}
 	return err
+}
+
+// take puts a received copy in place of this one and its log. A copy can come
+// late, after its sender gave up on it and sent another. The entries that
+// followed since were confirmed and must stay, so one that brings nothing is
+// refused. The caller holds mu.
+func (b *baseStore) take(received base) error {
+	last, err := b.log.LastIndex()
+	if err != nil {
+		return err
+	}
+	if here, err := b.log.has(received.Index, received.Term); err != nil {
+		return err
+	} else if here {
+		return errHere
+	}
+	if at, err := b.at(); err != nil {
+		return err
+	} else if at != nil && at.Index == received.Index && last > received.Index {
+		return errHere
+	}
+	// After a crash in between, raftLog.follow does the last step.
+	if err := b.save(received); err != nil {
+		return err
+	}
+	if err := b.log.clear(); err != nil {
+		return err
+	}
+	if last >= received.Index { // raft would go on believing that it has these entries
+		b.fail(errAgain)
+		return errAgain
+	}
+	return nil
 }
 
 // save writes a line of JSON, the checksums, and a checksum of all that.
@@ -527,13 +576,20 @@ func (s *baseSink) Close() (err error) {
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	if err := s.b.newer(s.SnapshotMeta); err != nil {
-		if s.f != nil {
-			err = errors.Join(err, os.Remove(s.f.Name()))
+	err = s.b.newer(s.SnapshotMeta)
+	if s.f == nil {
+		if err == nil {
+			err = s.b.save(s.base)
 		}
 		return err
 	}
-	return s.b.save(s.base)
+	if err == nil {
+		err = s.b.take(s.base)
+	}
+	if errors.Is(err, errOlder) || errors.Is(err, errHere) {
+		err = errors.Join(err, os.Remove(s.f.Name()))
+	}
+	return err
 }
 
 func (s *baseSink) Cancel() error {

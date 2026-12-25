@@ -1577,12 +1577,37 @@ queue is verified, and backups continue. Decisions made
 after the backup are lost: reconcile worker custody and external files before
 exposing the queue to workers.
 
-### Send the queue's commits through a log
+### Run the queue on more than one machine
 
-`"standbys": true` in the queue's `config.json` is the first part of
+`"standbys": true` in the queue's `config.json` turns on
 [a queue that survives its own machine](design-queue-failover.md). It's off by
-default and doesn't add a second machine yet, so it protects nothing by itself.
-Use it on generated data until the other build steps are in.
+default. Use it on generated data until the remaining build steps are done.
+
+After a restart, the queue picks up to two other machines and gives each a full
+copy. Their workers set that up. Members reach each other on the port above the
+one other machines join at, so open both in a firewall. `queue_holders` in
+`myce health --json` lists the members, which of them vote, and how far behind
+each one is. To keep a machine out, or to have copies that don't take over, set
+a [`queue` rule](scheduling.md).
+
+With three members the queue moves by itself. You act in these cases:
+
+- **Two machines, or `takeover: manual`, and the queue's machine is off.** Make
+  sure it stays off, then run `myce queue takeover` on the machine with the
+  copy. It refuses while it can still reach the queue. It can't tell a machine
+  that is off from a cut cable, and two running queues would each confirm work
+  the other doesn't have.
+- **Two of three are gone for good.** Run
+  `myce queue takeover --others-are-lost` on the third. The two must stay off.
+- **A machine comes back after you ran `takeover` elsewhere.** The queue's home
+  waits, because its copy may hold decisions the new queue lacks. Run
+  `myce queue rejoin` there to discard that copy and get a new one. Other
+  machines do this by themselves.
+
+The key to private work is `private-work.key` beside the database at the
+queue's home, and in the NAS folder of its files. Without a NAS, keep a copy of
+that file somewhere safe: if the home's disk is lost, only the running members
+have it, in memory.
 
 Results, saves, submissions and extension registrations then also wait until
 their files are on the NAS or kept by another machine. Only the NAS keeps a

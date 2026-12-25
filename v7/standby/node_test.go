@@ -147,7 +147,7 @@ func TestAloneAndBack(t *testing.T) {
 		t.Fatal("opened a copied queue as a plain one")
 	}
 	c.Queue = take(t, dir)
-	must(t, End(t.Context(), c.Queue))
+	must(t, End(t.Context(), Config{Queue: c.Queue}))
 	must(t, c.Queue.Close())
 	db, err = store.Open(filepath.Join(dir, "queue.db"), contract.SystemClock{})
 	must(t, err)
@@ -322,39 +322,143 @@ func TestConfirmCoversWhatAReaderSees(t *testing.T) {
 	must(t, q.Close())
 }
 
+// starts is a member's log and starting point, without the member.
+func starts(t *testing.T) (*baseStore, *raftLog) {
+	t.Helper()
+	q := take(t, t.TempDir())
+	must(t, q.MakeDir())
+	b := &baseStore{queue: q, live: &pageFile{queue: q}, fail: func(error) {}}
+	l, err := openLog(logPath(q))
+	must(t, err)
+	t.Cleanup(func() { l.Close(); q.Close() })
+	l.base, b.log = b, l
+	return b, l
+}
+
+// blank is what a database of some pages of 512 bytes looks like from here.
+func blank(pages int) []byte {
+	b := make([]byte, 512*pages)
+	b[16] = 2
+	return b
+}
+
+func (b *baseStore) sink(t *testing.T, index, term uint64) raft.SnapshotSink {
+	t.Helper()
+	s, err := b.Create(raft.SnapshotVersionMax, index, term, raft.Configuration{}, 1, nil)
+	must(t, err)
+	return s
+}
+
 // A standby can ask for a new starting point while a whole copy arrives. The
 // older point must not replace the copy's: the log no longer reaches back to it.
 func TestAnOlderStartingPointNeverReplacesANewer(t *testing.T) {
 	t.Parallel()
-	q := take(t, t.TempDir())
-	defer q.Close()
-	must(t, q.MakeDir())
-	b := &baseStore{queue: q}
-	whole, late := make([]byte, 1024), make([]byte, 512) // of 512 bytes a page
-	whole[16], late[16] = 2, 2
-	at := func(index uint64) raft.SnapshotSink {
-		s, err := b.Create(raft.SnapshotVersionMax, index, 1, raft.Configuration{}, 1, nil)
-		must(t, err)
-		return s
-	}
-	own, copied := at(10), at(50)
+	b, _ := starts(t)
+	whole, late := blank(2), blank(1)
+	own, copied := b.sink(t, 10, 1), b.sink(t, 50, 1)
 	_, err := copied.Write(whole)
 	must(t, errors.Join(err, copied.Close()))
 	if own.Close() == nil {
 		t.Error("raft would drop the log up to an older point")
 	}
-	older := at(20)
+	older := b.sink(t, 20, 1)
 	if _, err := older.Write(late); err != nil || older.Close() == nil {
 		t.Errorf("an older copy was taken: %v", err)
 	}
 	start, err := b.load()
 	must(t, err)
-	copies, err := q.Copies()
+	copies, err := b.queue.Copies()
 	must(t, err)
-	if start.Index != 50 || len(start.sums) != 2 || len(copies) != 1 || copies[0] != q.Copy(start.Copy) {
+	if start.Index != 50 || len(start.sums) != 2 || len(copies) != 1 || copies[0] != b.queue.Copy(start.Copy) {
 		t.Errorf("a restart begins at %d with %d pages of %s, and here are %v", start.Index, len(start.sums), start.Copy, copies)
 	}
-	must(t, at(60).Close())
+	must(t, b.sink(t, 60, 1).Close())
+}
+
+// A leader that waited too long for an answer sends its copy again. The first
+// one can still arrive after the entries that followed the second.
+func TestALateCopyTakesNothingAway(t *testing.T) {
+	t.Parallel()
+	c := Config{ID: "0", Listen: address(t), Queue: take(t, t.TempDir())}
+	seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	leader := &queue{Node: n}
+	leader.lead(t)
+	other := Config{ID: "1", Listen: address(t), Queue: take(t, t.TempDir()), Joins: true}
+	standby, err := Start(other)
+	must(t, err)
+	must(t, leader.Raft.AddVoter("1", raft.ServerAddress(other.Listen), 0, 0).Error())
+	for i := range 20 {
+		put(t, leader.db, fmt.Sprint(i), "kept")
+	}
+	must(t, leader.Confirm())
+	first, err := standby.logs.FirstIndex()
+	must(t, err)
+
+	at, whole, err := (&baseStore{queue: c.Queue, live: leader.file}).Open("")
+	must(t, err)
+	wire, err := raft.NewTCPTransport("127.0.0.1:0", nil, 1, 5*time.Second, io.Discard)
+	must(t, err)
+	defer wire.Close()
+	var answer raft.InstallSnapshotResponse
+	late := raft.InstallSnapshotRequest{RPCHeader: raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte("0"), Addr: []byte(c.Listen)},
+		SnapshotVersion: at.Version, Term: leader.Raft.CurrentTerm(), LastLogIndex: at.Index, LastLogTerm: at.Term, Size: at.Size,
+		Configuration: raft.EncodeConfiguration(at.Configuration), ConfigurationIndex: at.ConfigurationIndex}
+	if err := wire.InstallSnapshot("1", raft.ServerAddress(other.Listen), &late, &answer, whole); err == nil || answer.Success {
+		t.Errorf("the late copy was taken: %+v", answer)
+	}
+	if now, err := standby.logs.FirstIndex(); err != nil || now != first {
+		t.Errorf("the log began at %d and now begins at %d: %v", first, now, err)
+	}
+	put(t, leader.db, "last", "after")
+	must(t, leader.Confirm()) // which takes both
+	must(t, leader.db.Close())
+	must(t, leader.Close())
+	must(t, standby.Close())
+	other.Queue = take(t, filepath.Dir(other.Queue.File()))
+	again, err := Start(other)
+	must(t, err)
+	must(t, again.Close())
+}
+
+// A copy can end inside a log that went another way. Then nothing of that log
+// may stay, also when the power goes before it is dropped.
+func TestACopyReplacesALogThatWentAnotherWay(t *testing.T) {
+	t.Parallel()
+	b, l := starts(t)
+	fill := func() {
+		t.Helper()
+		var all []*raft.Log
+		for i := uint64(2); i <= 10; i++ {
+			all = append(all, &raft.Log{Index: i, Term: 1})
+		}
+		must(t, l.StoreLogs(all))
+	}
+	last := func(want uint64) {
+		t.Helper()
+		if got, err := l.LastIndex(); err != nil || got != want {
+			t.Errorf("the log ends at %d, want %d: %v", got, want, err)
+		}
+	}
+	fill()
+	must(t, b.save(base{SnapshotMeta: raft.SnapshotMeta{Index: 1, Term: 1}}))
+	var ended error
+	b.fail = func(err error) { ended = err }
+	s := b.sink(t, 5, 2)
+	_, err := s.Write(blank(2))
+	must(t, err)
+	if err := s.Close(); err == nil || ended == nil {
+		t.Errorf("raft goes on with entries that are gone: %v", err)
+	}
+	last(0)
+
+	fill()
+	must(t, l.follow(&raft.SnapshotMeta{Index: 5, Term: 1}))
+	must(t, l.follow(&raft.SnapshotMeta{Index: 1, Term: 1}))
+	last(10)
+	must(t, l.follow(&raft.SnapshotMeta{Index: 5, Term: 2}))
+	last(0)
 }
 
 // look starts another program that reads the database. It returns once that has
@@ -435,7 +539,7 @@ func TestReadersChangeNothing(t *testing.T) {
 			must(t, q.db.Close())
 			must(t, q.Close())
 			c.Queue = take(t, filepath.Dir(c.Queue.File()))
-			must(t, End(t.Context(), c.Queue))
+			must(t, End(t.Context(), Config{Queue: c.Queue}))
 			db, err := c.Queue.Open(contract.SystemClock{}, nil)
 			must(t, err)
 			if got := get(t, db, "last"); got != "end" {

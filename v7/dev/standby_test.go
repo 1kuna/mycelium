@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/standby"
 	"mycelium/v7/store"
 )
 
@@ -27,7 +26,7 @@ func TestStandbyOnAndOff(t *testing.T) {
 	var ids []string
 	for _, on := range []bool{false, true, true, false} {
 		if cfg.Standby = nil; on {
-			cfg.Standby = &standby.Config{}
+			cfg.Standby = &StandbyConfig{}
 		}
 		n, err := NewQueue(cfg)
 		if err != nil {
@@ -50,7 +49,7 @@ func TestStandbyOnAndOff(t *testing.T) {
 
 // A second process on the same folder is refused before it touches a file.
 func TestASecondQueueLeavesTheFirstAlone(t *testing.T) {
-	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue", "queue.db"), Clock: contract.SystemClock{}, Standby: &standby.Config{}}
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue", "queue.db"), Clock: contract.SystemClock{}, Standby: &StandbyConfig{}}
 	first, err := NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +67,7 @@ func TestASecondQueueLeavesTheFirstAlone(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, on := range []*standby.Config{{}, nil} {
+	for _, on := range []*StandbyConfig{{}, nil} {
 		second := cfg
 		second.Standby = on
 		if n, err := NewQueue(second); !errors.Is(err, store.ErrInUse) {
@@ -104,7 +103,7 @@ func TestASecondQueueLeavesTheFirstAlone(t *testing.T) {
 // would later overwrite that. It resolves queue.db and refuses a link that
 // leads nowhere.
 func TestAnOlderReleaseCannotOpenTheQueue(t *testing.T) {
-	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue", "queue.db"), Clock: contract.SystemClock{}, Standby: &standby.Config{}}
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue", "queue.db"), Clock: contract.SystemClock{}, Standby: &StandbyConfig{}}
 	n, err := NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +136,7 @@ func TestAnOlderReleaseCannotOpenTheQueue(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		for _, on := range []*standby.Config{{}, nil} {
+		for _, on := range []*StandbyConfig{{}, nil} {
 			c := cfg
 			c.Standby = on
 			if n, err := NewQueue(c); err == nil {

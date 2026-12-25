@@ -229,9 +229,29 @@ class _HTTPConnection(http.client.HTTPConnection):
 
 
 class _HTTPSConnection(_HTTPConnection, http.client.HTTPSConnection):
-    def __init__(self, *args, pin, **kwargs):
+    def __init__(self, *args, pin, others=None, last=None, **kwargs):
         self._pin = pin
+        self._others = others
+        self._last = last  # where the queue answered last, shared by its connections
         super().__init__(*args, **kwargs)
+        if others is not None:
+            self._dial_one, self._create_connection = self._create_connection, self._dial_queue
+
+    def _dial_queue(self, address, timeout, source=None):
+        # The queue can move to another machine. Only the one that runs it
+        # takes connections, and the pin is checked wherever this ends.
+        seats = list(dict.fromkeys([*self._last, address, *self._others()]))
+        for seat in seats:
+            final = seat == seats[-1]
+            try:
+                sock = self._dial_one(seat, timeout if final else 3 if timeout is None else min(3, timeout), source)
+            except OSError:
+                if final:
+                    raise
+                continue
+            sock.settimeout(self._header_budget(timeout))
+            self._last[:] = [seat]
+            return sock
 
     def _connect(self):
         if self._pin is not None:
@@ -270,12 +290,14 @@ class _HTTPHandler(HTTPHandler):
 
 
 class _HTTPSHandler(HTTPSHandler):
-    def __init__(self, pin):
+    def __init__(self, pin, others=None):
         super().__init__()
         self._pin = pin
+        self._others = others
+        self._last = []
 
     def https_open(self, req):
-        return self.do_open(functools.partial(_HTTPSConnection, request=req, pin=self._pin), req)
+        return self.do_open(functools.partial(_HTTPSConnection, request=req, pin=self._pin, others=self._others, last=self._last), req)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -287,5 +309,6 @@ class EndpointConnectError(ConnectionError):
     """The connection failed before any HTTP request could be sent."""
 
 
-def queue_opener(pin=None):
-    return build_opener(_HTTPHandler(), _HTTPSHandler(pin), _NoRedirect()).open
+def queue_opener(pin=None, others=None):
+    """Open requests to the queue. others() lists every (host, port) it may run at."""
+    return build_opener(_HTTPHandler(), _HTTPSHandler(pin, others), _NoRedirect()).open

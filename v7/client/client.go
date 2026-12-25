@@ -44,6 +44,8 @@ type Joining struct {
 	Fingerprint string `json:"fingerprint"` // hex SHA-256 of the queue's certificate (DER)
 	Token       string `json:"token"`
 	Address     string `json:"address,omitempty"`
+
+	Others []string `json:"others,omitempty"` // every address the queue may run at (seats.go)
 }
 
 // Client talks to one queue. It is safe for concurrent use.
@@ -73,16 +75,19 @@ func New(c Config) (*Client, error) {
 // savedAddress reaches the queue where the joining file says it is now: when
 // the queue's address changes, this machine's worker finds it and saves that,
 // and a command already waiting goes on.
-func savedAddress(queue, file, pin string) *http.Transport {
+func savedAddress(queue, file, pin string) http.RoundTripper {
 	t := contract.PinnedTransport(pin)
 	dial := t.DialContext
 	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue && strings.HasPrefix(j.Address, "https://") {
-			addr = strings.TrimPrefix(j.Address, "https://")
+		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue {
+			if seats := j.Seats(); len(seats) > 0 {
+				c, _, err := DialSeats(ctx, dial, network, seats)
+				return c, err
+			}
 		}
 		return dial(ctx, network, addr)
 	}
-	return t
+	return NoteSeats(file, t)
 }
 
 func joining(c *Config) (pin string, err error) {

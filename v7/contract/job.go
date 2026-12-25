@@ -778,6 +778,7 @@ const (
 	CodeResultRebuilt      = "result_rebuilt" // HTTP 409: production asked for a result made in a rebuilt form
 	CodeArtifactUnknown    = "artifact_unknown"
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
+	CodeQueueStandsBy      = "queue_stands_by"     // HTTP 503: asked at a computer that holds a copy of the queue while none runs it
 	CodeFileCopyPending    = "file_copy_pending"   // HTTP 503: named files are still being copied to a second machine; nothing was decided, send it again
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: a named file was removed, is being removed or is damaged; upload it again
 	CodeAuthRequired       = "authentication_required"

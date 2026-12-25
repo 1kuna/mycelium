@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -618,4 +619,27 @@ func (r contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.r.Read(p)
+}
+
+// Keep stores a small file beside the blobs, whole or not at all.
+func (c *ColdTier) Keep(name string, data []byte) error {
+	root, err := c.openShare()
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if have, err := root.ReadFile(name); err == nil && bytes.Equal(have, data) {
+		return nil
+	}
+	tmp := name + "." + randomName()
+	defer root.Remove(tmp)
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
+		err = root.Rename(tmp, name)
+	}
+	return err
 }

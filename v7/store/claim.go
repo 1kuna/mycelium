@@ -103,11 +103,11 @@ func (c *Claim) showReaders(file string) error {
 	return c.link(to, c.Reading())
 }
 
-// markName is in every folder of ours, so that nothing is done to another one
+// StandbyMark is in every folder of ours, so that nothing is done to another one
 // that has its name.
-const markName = "mycelium-queue"
+const StandbyMark = "mycelium-queue"
 
-func (c *Claim) mark() string { return filepath.Join(c.Dir(), markName) }
+func (c *Claim) mark() string { return filepath.Join(c.Dir(), StandbyMark) }
 
 // MakeDir makes Dir. One that a start left when it was cut short will do.
 func (c *Claim) MakeDir() error {
@@ -133,7 +133,7 @@ func (c *Claim) MakeDir() error {
 func (c *Claim) removeDir() error {
 	all, err := os.ReadDir(c.Dir())
 	for _, e := range all {
-		if e.Name() != markName {
+		if e.Name() != StandbyMark {
 			err = errors.Join(err, os.RemoveAll(filepath.Join(c.Dir(), e.Name())))
 		}
 	}

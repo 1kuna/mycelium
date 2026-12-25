@@ -59,7 +59,7 @@ func copied(dir string) string {
 	return all[0]
 }
 
-func openQueue(dir string, member *standby.Config) (*dev.QueueNode, http.Handler, error) {
+func openQueue(dir string, member *dev.StandbyConfig) (*dev.QueueNode, http.Handler, error) {
 	start := time.Now()
 	o := api.Options{Token: token, Release: "lab"}
 	q, err := dev.NewQueue(dev.QueueConfig{DB: database(dir), Clock: contract.SystemClock{}, Retention: 72 * time.Hour, API: o, Standby: member})
@@ -91,9 +91,9 @@ func node(fs *flag.FlagSet, args []string) error {
 		w.WriteHeader(http.StatusMisdirectedRequest)
 	})
 	mux.HandleFunc("/lab/here", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "lab") })
-	var member *standby.Config
+	var member *dev.StandbyConfig
 	if !*plain {
-		member = &standby.Config{ID: *id, Listen: *raftAddr, Joins: !*seed, Silence: *silence, Trailing: *trailing}
+		member = &dev.StandbyConfig{Config: standby.Config{ID: *id, Listen: *raftAddr, Joins: !*seed, Silence: *silence, Trailing: *trailing}}
 		member.Started = func(n *standby.Node) {
 			mux.HandleFunc("/lab/add", func(w http.ResponseWriter, r *http.Request) {
 				q := r.URL.Query()
@@ -111,7 +111,7 @@ func node(fs *flag.FlagSet, args []string) error {
 			})
 			mux.HandleFunc("/lab/move", func(w http.ResponseWriter, r *http.Request) {
 				start := time.Now()
-				err := n.Move()
+				err := n.Move("")
 				log.Printf("MOVED in %s: %v", time.Since(start), err)
 				fmt.Fprintln(w, err)
 				if err == nil {

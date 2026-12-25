@@ -5,6 +5,7 @@ package main
 import (
 	"cmp"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -19,14 +20,17 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/store"
 )
 
 // cluster is a few machines on one Linux computer: each has its own network
 // address, its own disk and one node process that restarts when it exits.
 type cluster struct {
-	root, silence, trailing string
-	lossy, plain            bool
-	m                       []*machine
+	root, silence, trailing, key string
+	lossy, plain                 bool
+	m                            []*machine
 }
 
 type machine struct {
@@ -65,7 +69,7 @@ func isolate() {
 }
 
 func newCluster(root string, n int, delay string) *cluster {
-	c := &cluster{root: root, silence: "2s", trailing: "2048"}
+	c := &cluster{root: root, silence: "2s", trailing: "2048", key: store.NewSealKey()}
 	must(sh("mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ip link set lo up && ip link add br0 type bridge && ip addr add 10.9.0.254/24 dev br0 && ip link set br0 up"))
 	for i := range n {
 		must(sh("ip netns add n%[1]d && ip link add v%[1]d type veth peer name e0 netns n%[1]d && ip link set v%[1]d master br0 up && nsenter --net=/run/netns/n%[1]d sh -c 'ip addr add 10.9.0.%[2]d/24 dev e0 && ip link set e0 up && ip link set lo up' && tc qdisc add dev v%[1]d clsact", i, i+1))
@@ -91,6 +95,10 @@ func (m *machine) log() string    { return filepath.Join(m.c.root, fmt.Sprintf("
 func (m *machine) power() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.c.plain { // members here talk without a certificate, so none gets the key from another
+		key := filepath.Join(m.behind(), "queue", contract.PrivateWorkKey)
+		must(errors.Join(os.MkdirAll(filepath.Dir(key), 0o700), os.WriteFile(key, []byte(m.c.key), 0o600)))
+	}
 	if m.c.lossy {
 		sh("umount -l %s", m.dir())
 		m.disk = self(m.log(), "fuse", "-behind", m.behind(), "-mount", m.dir())

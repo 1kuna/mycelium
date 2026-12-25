@@ -41,15 +41,20 @@ can keep the working database ready.
 | --- | --- |
 | 1 | Works alone, as today. |
 | 2 | The second holds a full copy but has no vote. **No automatic takeover**: neither machine can tell a dead partner from a cut cable, so automatic takeover could make two queues. A person who knows the first machine is off starts the second with one command. If the copy's machine dies instead, the queue carries on alone, and what it confirms meanwhile is on one disk only. |
-| 3 or more | Three voters, five in a large fleet. One can die (two of five) and the queue carries on by itself. |
+| 3 or more | Three voters. One can die and the queue carries on by itself. |
 
 A third small machine that's always on gives a two-computer fleet automatic
 takeover. A file on a NAS isn't a safe replacement for that vote.
 
-The queue picks its members from machines that are always awake and have disk
-room. It avoids machines someone works on. An owner can rule a machine out, and
-then it's never a member. When a member leaves for good, another gets a copy
-first and then the vote.
+The queue picks its members from machines that are on and have disk room, those
+that lend storage first. It never picks one someone works on, or a Windows PC.
+An owner can [rule a machine out](scheduling.md), and then it's never a member.
+When a member has been gone for ten minutes, another gets a copy first and then
+the vote.
+
+The machine where the queue began is its home. When it's back and has been up
+to date for a minute, the queue moves back there, because the file store is
+there.
 
 ## How it works
 
@@ -120,19 +125,37 @@ The queue's own copy can be the bad one. If no good copy is left, the decision
 is refused with `file_store_busy`, and the sender uploads the file again, which
 replaces the damaged bytes.
 
+**Between machines.** Members talk over TLS with the queue's own certificate,
+which each of them holds and checks. A machine becomes a member through its
+worker: it asks the queue every ten seconds, and the answer carries what it
+needs. Nobody sets anything up there.
+
+**Finding the queue.** Each reply lists the addresses of all members. Workers
+and commands remember them and try them all when one doesn't answer. Local
+programs on a member reach the queue at the same local address as before.
+
+**What a member takes in.** While the queue runs away from home, new files and
+feedback reports land there. Files count as confirmed by the same rule as at
+home. Once the queue is home again, the member hands both back.
+
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
 to the machines named, and to the queue's own NAS. Without such a rule, files of
 production jobs go only to the NAS. Files of jobs with `worker_data: ephemeral`
 always do.
 
-The copied database holds those jobs' records too, so whatever carries content
-must not be readable on the other members: printed output, arguments,
-environment values, failure text and receiver URLs. A queue that takes over
-without that content still carries the jobs on or restarts them by the usual
-rules, and status says what is missing. Pages are copied whole, so these fields
-have to be encrypted with a key that only the allowed places hold. That isn't
-built yet, and the live queue isn't copied before it is.
+The copied database holds those jobs' records too. Whatever carries content is
+encrypted in it: printed output, arguments, environment values, failure text
+and receiver URLs. That covers projects with a `stored_on` rule and jobs with
+`worker_data: ephemeral`.
+
+The key is stored in two places only: beside the database at the queue's home,
+and in the NAS folder of its files. The other members get it from the queue
+over TLS and keep it in memory, so after a takeover private jobs carry on as
+usual. If all members restart at once, one without the key can win the vote. It
+hands the queue to a member that has the key, or waits until it can read it
+from the NAS or the home is back. Without a NAS, lose the home and restart both
+others, and the key is gone unless the owner kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
@@ -291,8 +314,8 @@ group kept electing for over a minute. #4057 fixed it.
 - Real machines, real power cuts, a Mac as a member, or real Wi-Fi. Members ran
   on one Linux computer.
 - Files waiting for a real NAS under real load. The tests use local folders.
-- Encrypted member traffic, automatic member choice, and clients finding the
-  new queue by themselves. The prototype's load driver knew all three addresses.
+- Member choice, moving and finding the queue on real networks. The test runs
+  three members on one computer, each with its own loopback address.
 - Days of running, and upgrades between versions.
 
 ## Build steps
@@ -303,9 +326,9 @@ group kept electing for over a minute. #4057 fixed it.
 | 2. Remove the old replicated queue and its storage format | Merged first | Existing behaviour holds without it |
 | 3. Ship pages through the log, with no other members | `"standbys": true` in the queue's `config.json` | Same answers as before, and a clean restart after a cut. Removing the line folds the log back into a plain database |
 | 4. Make hooks, deletions, backups and file confirmation wait | Part of the same setting | Nothing leaves the queue that a takeover could undo |
-| 5. Add encrypted member traffic and private fields, member choice and client addressing | Next | Machines agree with no setup |
+| 5. Add encrypted member traffic and private fields, member choice and client addressing | Part of the same setting | Machines agree with no setup |
 | 6. Run the fault test on three real machines, a Mac among them, with a generated database | | Takeover and speed on real disks and networks |
-| 7. Copy the live queue to two standbys that can't take over yet, and watch the delay | | Normal speed in real use |
+| 7. Copy the live queue to two standbys that can't take over yet, and watch the delay | `queue.takeover: manual` in the policy | Normal speed in real use |
 | 8. Turn on takeover, make a planned move, then pull the plug | | The goal |
 
 ## Code removed

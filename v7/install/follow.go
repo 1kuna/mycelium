@@ -19,13 +19,20 @@ import (
 // this pin counts, so an announcement grants nothing, and only the original,
 // so a copy of its folder can't take its computers. The new address is saved
 // for the next start and for the commands run here.
-func FollowQueue(config, queue, pin string) *http.Transport {
+func FollowQueue(config, queue, pin string) http.RoundTripper {
 	t := contract.PinnedTransport(pin)
 	u, err := url.Parse(queue)
 	if err != nil || u.Scheme != "https" {
 		return t
 	}
-	f := &follower{home: u.Host, at: u.Host, dial: t.DialContext, probe: func(ctx context.Context, origin string) bool {
+	file := ""
+	if cfg, err := client.ReadInstalled(config); err == nil {
+		file = cfg.JoiningFile
+	}
+	f := &follower{home: u.Host, at: u.Host, others: func() []string {
+		j, _ := client.ReadJoining(file)
+		return j.Seats()
+	}, dial: t.DialContext, probe: func(ctx context.Context, origin string) bool {
 		return isQueueAt(ctx, origin, pin)
 	}, original: func(ctx context.Context, origin string) bool {
 		return isOriginalAt(ctx, origin, pin)
@@ -36,7 +43,10 @@ func FollowQueue(config, queue, pin string) *http.Transport {
 		}
 	}}
 	t.DialContext = f.DialContext
-	return t
+	if file == "" {
+		return t
+	}
+	return client.NoteSeats(file, t)
 }
 
 type follower struct {
@@ -45,6 +55,7 @@ type follower struct {
 	moved func(origin string)
 	probe func(ctx context.Context, origin string) bool // the queue answers there
 
+	others   func() []string                               // where else it may run
 	original func(ctx context.Context, origin string) bool // and it is no copy
 
 	mu      sync.Mutex
@@ -59,9 +70,20 @@ func (f *follower) DialContext(ctx context.Context, network, addr string) (net.C
 	f.mu.Lock()
 	at := f.at
 	f.mu.Unlock()
-	c, err := f.dial(ctx, network, at)
+	seats := []string{at}
+	for _, seat := range f.others() {
+		if seat != at {
+			seats = append(seats, seat)
+		}
+	}
+	c, seat, err := client.DialSeats(ctx, f.dial, network, seats)
 	if err != nil {
 		f.look(at)
+	} else if seat != at { // another machine runs it now
+		f.mu.Lock()
+		f.at = seat
+		f.mu.Unlock()
+		f.moved("https://" + seat)
 	}
 	return c, err
 }
@@ -149,12 +171,10 @@ func saveQueueAddress(config, origin string) error {
 		return err
 	}
 	if cfg.JoiningFile != "" {
-		j, err := client.ReadJoining(cfg.JoiningFile)
-		if err != nil {
-			return err
-		}
-		j.Address = origin
-		if err := writeJSON(cfg.JoiningFile, j); err != nil {
+		if err := client.EditJoining(cfg.JoiningFile, func(j *client.Joining) bool {
+			j.Address = origin
+			return true
+		}); err != nil {
 			return err
 		}
 	}
