@@ -151,6 +151,39 @@ What it doesn't promise:
   give the right singular values or eigenvalues. That finds errors above about
   0.0001% of the largest number for each row the matrix has: 0.01% at 64 rows.
 
+#### Checks in every rebuilt job
+
+How long an error lasted before a drawn check met it. Each row is one or two operations made 2% wrong
+during 15 minutes of training a small image network or a small transformer:
+
+| Wrong operation | Apple: average, 90% within | NVIDIA, on a shared machine |
+|---|---|---|
+| Image network, once a step | 0.5 minutes, 1 minute | 1.5 minutes, 3.5 minutes |
+| Image network, a convolution, only with large inputs | 1 minute, 2 minutes | 3.5 minutes, 7 minutes |
+| Transformer, once a step | 1 minute, 2 minutes | 2 minutes, 4 minutes |
+| Transformer, one of four calls a step | 4 minutes, 8 minutes | 2 minutes, 5 minutes |
+| Transformer, layer norm, only with large inputs | 2 minutes, 3 minutes | 6 minutes, 10 minutes |
+
+- **Read them as sizes, not limits.** Apple's rows rest on 2 to 32 finds, NVIDIA's on 1 to 8.
+- **What decides it is the processor,** where the comparison runs, and the number
+  of kinds of operations. A round of all kinds took about a minute of run time on Apple and 3 to 4 minutes on
+  the NVIDIA machine. When other work there wanted twice the cores it has, a round took up to
+  half an hour. A larger program needs longer. So does an error in only one call of many.
+- **Right operations weren't called wrong** in 51,000 drawn checks, in 32-bit, float16 and bfloat16
+  on both makers.
+- **The cost** on Apple was 1.5% (give or take 0.6) for the image network and 1.0% (0.4) for the transformer.
+  First calls come on top: up to a minute of checking at the start.
+- **A real error:** PyTorch 2.11 gets Apple's `layer_norm` wrong by about 4% for numbers around
+  0.001. A small test program that comes to such numbers later was stopped 11 to 22 seconds
+  after they began. PyTorch 2.16 is right.
+- **Short jobs get little from this.** The first calls of each kind are always checked, but a job
+  that ends before a round has gone by has seen only some operations again: a few minutes for a
+  small program on a free machine, half an hour or more for a large one or a busy machine.
+  Many short jobs of a kind add up. The first to meet the error refuses the form for all, and
+  those that finished before are marked, but their results may already be in use. Where the
+  numbers of short jobs matter, run a sample of them again as written (`--platform`
+  and a new `--key`) and compare, or run all of them as written.
+
 Production never gets a result that was made in a rebuilt form, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each
