@@ -31,6 +31,7 @@ import (
 type load struct {
 	nodes    []string // HTTP addresses
 	key      string
+	machines string // what their names begin with
 	workers  int
 	every    time.Duration // between a worker's check-ins
 	submits  time.Duration // between submissions
@@ -58,7 +59,7 @@ type load struct {
 }
 
 func newLoad(nodes []string) *load {
-	return &load{nodes: nodes, key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
+	return &load{nodes: nodes, machines: "w", key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
 		accepted: map[string]int{}, stop: make(chan struct{}), lastGood: time.Now(), timeout: 2 * time.Second, runs: 3,
 		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, ResponseHeaderTimeout: 30 * time.Second}}}
 }
@@ -158,7 +159,7 @@ func (l *load) once(at, method, path string, raw []byte, out any) (uint64, error
 
 func (l *load) run() {
 	for w := range l.workers {
-		l.wg.Go(func() { l.worker(fmt.Sprintf("w%02d", w)) })
+		l.wg.Go(func() { l.worker(fmt.Sprintf("%s%02d", l.machines, w)) })
 	}
 	l.wg.Go(l.submitter)
 	l.wg.Go(func() {
@@ -470,6 +471,7 @@ func watch(fs *flag.FlagSet, args []string) error {
 	submits, file := fs.Duration("submits", 200*time.Millisecond, ""), fs.String("seen", "", "what was confirmed, kept from one watch to the next")
 	fs.Parse(args)
 	l := newLoad(strings.Split(*nodes, ","))
+	l.machines = l.key + "-" // the queue knows those of an earlier watch, which end with it
 	l.workers, l.every, l.submits = *workers, time.Second, *submits
 	raw, err := os.ReadFile(*file)
 	if err == nil {
