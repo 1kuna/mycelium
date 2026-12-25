@@ -608,7 +608,7 @@ func TestAFileWithNoGoodCopyIsAskedForAgain(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer again.Close()
-			if _, err := Upload(t.Context(), web.URL, "", web.Client(), again, nil); err != nil {
+			if _, err := Upload(t.Context(), web.URL, "", web.Client(), again, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if f != nil {
