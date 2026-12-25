@@ -67,23 +67,48 @@ func (t *Tx) inputs(id string) (*contract.SharedFiles, error) {
 	return m, nil
 }
 
-// ExpireShared removes what no job row names any more. A job names it from the
-// transaction that stores it, so none can be on its way.
-func (t *Tx) ExpireShared() error {
+// UnnamedContent gives what no job row names any more, in parts for one write each.
+func (t *Tx) UnnamedContent(rows int) (parts [][]string, err error) {
+	var indexed bool
+	if err := t.tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='jobs_environment')").Scan(&indexed); err != nil || !indexed {
+		return nil, err // only a read of every row could tell
+	}
+	found, err := t.tx.Query("SELECT id, octet_length(data) FROM " + manifests + " WHERE " + unnamed)
+	if err != nil {
+		return nil, err
+	}
+	defer found.Close()
+	var part int64
+	for found.Next() {
+		var id string
+		var size int64
+		if err := found.Scan(&id, &size); err != nil {
+			return nil, err
+		}
+		if n := len(parts); n == 0 || len(parts[n-1]) == rows || part+size > contentBytes {
+			parts, part = append(parts, nil), 0
+		}
+		parts[len(parts)-1] = append(parts[len(parts)-1], id)
+		part += size
+	}
+	return parts, found.Err()
+}
+
+// ExpireContent removes one part of UnnamedContent, except what a job has named
+// since. A job names it from the transaction that stores it, so none can be on
+// its way.
+func (t *Tx) ExpireContent(ids []string) error {
 	if !t.write {
 		return errReadOnly
 	}
-	var indexed bool
-	if err := t.tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='jobs_environment')").Scan(&indexed); err != nil || !indexed {
-		return err // only a read of every row could tell
-	}
-	_, err := t.tx.Exec(unnamedContent)
+	list, _ := json.Marshal(ids)
+	_, err := t.tx.Exec("DELETE FROM "+manifests+" WHERE id IN (SELECT value FROM json_each(?)) AND "+unnamed, string(list))
 	return err
 }
 
 // The plus signs take the column's type off, or SQLite can't look its value up
 // in either index and reads the whole index for every row.
-const unnamedContent = `DELETE FROM ` + manifests + ` WHERE NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE ` + jobInputs + `=+manifests.id)
+const unnamed = `NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE ` + jobInputs + `=+manifests.id)
 	AND NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_environment WHERE ` + jobEnvironment + `=+manifests.id)`
 
 const jobInputs = "json_extract(data, '$.inputs')"
