@@ -1749,25 +1749,28 @@ it confirmed is kept.
 The setting needs a disk that can hold links, so it doesn't work on Windows
 without the right to make them.
 
-### Go back from environment files that are stored once
+### Environment files that are stored once
 
 A release that stores each environment's files once
 ([#4164](https://github.com/1kuna/mycelium/issues/4164)) moves those in older job
 records as it runs, and logs `stored the environment files of N jobs once each`
-when it's done. The next restart gives the space back to the disk. Do that
-restart before you turn standby computers on, because their copies are as large as the file.
+when it's done. The next restart gives the space back to the disk, and from then
+on the hourly clean-up removes sets that no job uses. Do that restart before you
+turn standby computers on, because their copies are as large as the file.
 
-The release before it can't read such records. It refuses to start instead of
-running jobs without their files. To go back, stop the queue, run this with the
-newer `myce`, as the user the queue runs as, then install the older release:
+To go back, install the release before it. That one reads such records and
+needs no other step.
 
-```sh
-myce queue inline-environments
+**Don't go back further.** An older release may start: it reads only unfinished
+jobs then, and the oldest records move first. It takes new jobs, but can't read
+finished ones, so `myce status` fails. If an unfinished job has moved, it doesn't
+start. Either way it says:
+
+```text
+json: cannot unmarshal string into Go struct field Environment.spec.environment.files of type map[string][]uint8
 ```
 
-It either changes every record or none, and needs free disk for twice the files
-it puts back. A queue held by several computers
-[goes back to its plain file](#run-the-queue-on-more-than-one-machine) first.
+It changes none of the records it can't read. Install a release that reads them.
 
 ### Open a queue from before the plain database
 
