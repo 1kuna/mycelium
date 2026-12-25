@@ -182,8 +182,8 @@ func TestPrewarmCostAfterEviction(t *testing.T) {
 	if cold.Setup != 27*time.Second || cold.Duration != contract.Unknown || cold.Samples != 0 || len(cold.Comparisons) != 0 {
 		t.Fatalf("build must price each absent image once without inventing execution: %+v", cold)
 	}
-	if got := buildAll(prior, nil).Estimate(in, v, m).Setup; got != contract.Unknown {
-		t.Fatalf("missing price, or mutated folded history: %s", got)
+	if got := buildAll(prior, nil).Estimate(in, v, m).Setup; got != 40*time.Second {
+		t.Fatalf("a new image takes what builds here usually do, or mutated folded history: %s", got)
 	}
 	warm := obs(1, "a", contract.OutcomeAccepted, time.Minute)
 	warm.Variant = contract.VariantKey(v)
@@ -201,6 +201,74 @@ func TestPrewarmCostAfterEviction(t *testing.T) {
 	m.Inventory.Fingerprint = "new"
 	if got := est.Estimate(in, v, m).Setup; got != contract.Unknown {
 		t.Fatalf("reused build across worker change: %s", got)
+	}
+}
+
+// A machine that keeps nothing builds and downloads for every job. New work
+// has no history of its own, and must not look ready there.
+func TestNewWorkIsPricedByWhatItBuildsAndFetches(t *testing.T) {
+	v := cpuVariant
+	v.Environment = &contract.EnvironmentRecipe{Key: "packages"}
+	keeps, bare := machine("keeps", "fp1"), machine("bare", "fp1")
+	keeps.Ready, bare.Inventory.Role = []string{"packages"}, "interactive"
+	first := obs(0, bare.ID, contract.OutcomeAccepted, time.Minute)
+	first.Variant, first.Built, first.Fetched, first.FetchedBytes = contract.VariantKey(v), "packages", "model", 400
+	first.Setup, first.Staging, first.StagedBytes = 100*time.Second, 40*time.Second, 400 // 10 bytes a second
+	failed := first
+	failed.Outcome, failed.Setup = contract.OutcomeJobFault, 100*time.Second // its build was as long
+	prior := &State{}
+	prior.Fold([]contract.Observation{first, failed}, nil)
+	est := buildAll(prior, nil)
+	next := contract.EstimateInput{Job: "next", Work: "new", MemoryWork: "new", CompleteSizes: true}
+	if got := est.Estimate(next, v, bare).Setup; got != time.Minute {
+		t.Errorf("a build this machine does for every job: %v, want 1m", got)
+	}
+	if got := est.Estimate(next, v, keeps).Setup; got != 0 {
+		t.Errorf("a machine that has it: %v, want 0", got)
+	}
+	keeps.Ready = nil
+	if got := est.Estimate(next, v, keeps).Setup; got != time.Minute {
+		t.Errorf("a build only another machine has done: %v, want 1m", got)
+	}
+	next.UnsizedDownload, next.CompleteSizes, next.Unsized = true, false, []string{"model"}
+	if got := est.Estimate(next, v, bare); got.Setup != 100*time.Second || got.MissingBytes != 400 {
+		t.Errorf("a model whose size is known by now: %v for %d bytes, want 1m40s for 400", got.Setup, got.MissingBytes)
+	}
+	next.Unsized = []string{"model", "other"}
+	if got := est.Estimate(next, v, bare).Setup; got != contract.Unknown {
+		t.Errorf("a model nobody has downloaded: %v, want unknown", got)
+	}
+}
+
+// One build on a slow network takes many times as long. It must not steer jobs
+// for longer than it takes to build once more, nor cost any other its work.
+func TestOneSlowBuildMisleadsUntilTheNext(t *testing.T) {
+	v := cpuVariant
+	v.Environment = &contract.EnvironmentRecipe{Key: "packages"}
+	bare := machine("bare", "fp1")
+	bare.Inventory.Role = "interactive"
+	next := contract.EstimateInput{Job: "next", Work: "new", MemoryWork: "new", CompleteSizes: true}
+	const slow, usual = 10 * time.Minute, 95 * time.Second
+	for _, c := range []struct {
+		took        []time.Duration
+		setup, sure time.Duration
+	}{
+		{[]time.Duration{usual}, usual, 0},
+		{[]time.Duration{slow}, slow, 0},
+		{[]time.Duration{slow, usual}, usual, usual},
+		{[]time.Duration{usual, usual, usual, slow}, usual, usual},
+		{[]time.Duration{usual, slow, slow, usual, usual}, usual, usual},
+		{[]time.Duration{usual, slow, slow, slow, slow, slow}, slow, slow}, // it is slow now
+	} {
+		var seen []contract.Observation
+		for i, took := range c.took {
+			o := obs(i, bare.ID, contract.OutcomeAccepted, time.Minute)
+			o.Variant, o.Built, o.Setup = contract.VariantKey(v), "packages", took
+			seen = append(seen, o)
+		}
+		if got := buildAll(nil, seen).Estimate(next, v, bare); got.Setup != c.setup || got.SetupSure != c.sure {
+			t.Errorf("builds took %v: expects %v, sure of %v; want %v and %v", c.took, got.Setup, got.SetupSure, c.setup, c.sure)
+		}
 	}
 }
 

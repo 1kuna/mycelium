@@ -213,7 +213,7 @@ type PoolPeaks struct {
 // record retention) without changing any estimate. Build starts from a
 // State and folds the observations still retained after it.
 type State struct {
-	Builds   setupTimes                     `json:"builds,omitempty"`
+	Builds   map[string]lately              `json:"build_times,omitempty"` // buildKey -> what its last builds took
 	Routes   map[string]*route              `json:"routes,omitempty"`
 	Windows  map[string]*window             `json:"windows,omitempty"`
 	Siblings map[string]*window             `json:"siblings,omitempty"` // work|family|pool -> clean peaks across siblings of same command + env
@@ -222,6 +222,7 @@ type State struct {
 	Seen     map[string]bool                `json:"seen,omitempty"`     // works already in Firsts
 	Rate     map[string]*ratio              `json:"rate,omitempty"`     // machine -> staging bytes over setup seconds
 	Staged   map[contract.WorkKey]*moments  `json:"staged,omitempty"`
+	Sizes    map[string]uint64              `json:"sizes,omitempty"`    // input nobody gave a size -> the bytes it came to
 	Forms    map[string]contract.FormResult `json:"forms,omitempty"`    // formKey -> the newest verdict
 	NoGuest  map[string]string              `json:"no_guest,omitempty"` // guestKey -> why a guest couldn't run it
 	Sharing  map[string]contract.Sharing    `json:"sharing,omitempty"`  // GPU platform -> device faults alone and shared
@@ -257,6 +258,12 @@ func (s *State) init() {
 	if s.Staged == nil {
 		s.Staged = map[contract.WorkKey]*moments{}
 	}
+	if s.Builds == nil {
+		s.Builds = map[string]lately{}
+	}
+	if s.Sizes == nil {
+		s.Sizes = map[string]uint64{}
+	}
 	if s.NoGuest == nil {
 		s.NoGuest = map[string]string{}
 	}
@@ -276,7 +283,7 @@ func (s *State) Clone() *State {
 	out := &State{}
 	if s != nil {
 		out.Folded = s.Folded
-		out.Builds = maps.Clone(s.Builds)
+		out.Builds = maps.Clone(s.Builds) // add never changes one in place
 		out.Sharing = maps.Clone(s.Sharing)
 		out.Routes = make(map[string]*route, len(s.Routes))
 		for k, r := range s.Routes {
@@ -316,6 +323,7 @@ func (s *State) Clone() *State {
 			m := *m
 			out.Staged[k] = &m
 		}
+		out.Sizes = maps.Clone(s.Sizes)
 		out.Forms = maps.Clone(s.Forms)
 		out.NoGuest = maps.Clone(s.NoGuest)
 		out.CleanPeaks = maps.Clone(s.CleanPeaks)
@@ -381,10 +389,77 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 	for _, o := range sorted {
 		e.fold(o)
 	}
+	e.usual, e.elsewhere = map[string]lately{}, map[string]map[string]lately{}
+	for _, k := range slices.Sorted(maps.Keys(e.Builds)) {
+		if parts := strings.Split(k, "\x00"); len(parts) == 3 {
+			here := buildKey(parts[0], parts[1], "")
+			e.usual[here] = append(e.usual[here], e.Builds[k]...)
+			if e.elsewhere[parts[2]] == nil {
+				e.elsewhere[parts[2]] = map[string]lately{}
+			}
+			e.elsewhere[parts[2]][parts[0]] = append(e.elsewhere[parts[2]][parts[0]], e.Builds[k]...)
+		}
+	}
 	return e
 }
 
-type estimator struct{ *State }
+type estimator struct {
+	*State
+	usual     map[string]lately            // machine and fingerprint -> all its builds
+	elsewhere map[string]map[string]lately // recipe -> machine -> its builds there
+}
+
+// lately is how many seconds the last horizon builds took, oldest first. Their
+// middle stands for all: a few on a slow network don't move it.
+type lately []float64
+
+func (l lately) add(seconds float64) lately {
+	return append(slices.Clone(l[max(0, len(l)-horizon+1):]), seconds)
+}
+
+func (l lately) middle() float64 { return slices.Sorted(slices.Values(l))[(len(l)-1)/2] }
+
+// buildTime prices building r on m: what it took there, what it takes other
+// machines, or what m's builds usually take.
+func (e *estimator) buildTime(m *contract.MachineView, r *contract.EnvironmentRecipe) (seconds float64, ok bool) {
+	took := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]
+	if len(took) == 0 {
+		for machine, there := range e.elsewhere[r.Key] {
+			if machine != m.ID { // not what it took before its fingerprint changed
+				took = append(took, there...)
+			}
+		}
+	}
+	if len(took) == 0 {
+		took = e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
+	}
+	if len(took) == 0 {
+		return 0, false
+	}
+	return took.middle(), true
+}
+
+// setupSure is how long building what v's launch lacks on m takes, going by
+// more than one build there: by itself, one may have been an odd one.
+func (e *estimator) setupSure(ephemeral bool, v contract.Variant, m contract.MachineView) time.Duration {
+	total := 0.0
+	for _, r := range v.LaunchBuilds(ephemeral, &m) {
+		took := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]
+		if len(took) == 0 {
+			took = e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
+		}
+		if len(took) < 2 {
+			return 0
+		}
+		total += took.middle()
+	}
+	return secs(total)
+}
+
+func (s *State) built(o *contract.Observation, recipe string, took time.Duration) {
+	k := buildKey(o.Machine, o.Fingerprint, recipe)
+	s.Builds[k] = s.Builds[k].add(took.Seconds())
+}
 
 func (s *State) route(k string) *route {
 	r := s.Routes[k]
@@ -497,7 +572,7 @@ func (s *State) fold(o *contract.Observation) {
 		s.NoGuest[guestKey(o.Program, o.Guest)] = o.NoGuest
 	}
 	if o.BuildRecipe != "" {
-		s.Builds.add(buildKey(o.Machine, o.Fingerprint, o.BuildRecipe), o.Setup)
+		s.built(o, o.BuildRecipe, o.Setup)
 		return
 	}
 	if o.Outcome != contract.OutcomeAccepted && o.Outcome != contract.OutcomeJobFault && o.Outcome != contract.OutcomeHostFault {
@@ -544,6 +619,12 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	// Attaching a prepared environment and starting sidecars still cost time.
 	// Keep those samples separate from launches that had to build or qualify.
+	if launch := o.Setup - o.Staging; o.Built != "" && launch > 0 && o.Outcome != contract.OutcomeHostFault {
+		s.built(o, o.Built, launch)
+	}
+	if o.Fetched != "" {
+		s.Sizes[o.Fetched] = o.FetchedBytes
+	}
 	if launch := o.Setup - o.Staging; timed && launch > 0 {
 		if o.ReadyEnvironment {
 			exact.Retained.add(o.Fingerprint, launch)
@@ -725,6 +806,10 @@ func guestKey(program contract.WorkKey, version int) string {
 // machine's evidence when it has any, then the same work and variant on the
 // same platform, then the no-history value the design's table gives.
 func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m contract.MachineView) contract.Estimate {
+	if size, ok := e.unsized(input.Unsized); ok && input.UnsizedDownload {
+		input.MissingBytes = contract.AddBytes(input.MissingBytes, size)
+		input.UnsizedDownload, input.CompleteSizes = false, true
+	}
 	job, work, memoryWork := input.Job, input.Work, input.MemoryWork
 	kind := m.Inventory.KindFor(v.Target)
 	vk := contract.VariantKeyOn(v, kind)
@@ -787,7 +872,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if v.Cards > 0 {
 		out.Sharing = e.Sharing[v.Target.Platform]
 	}
-	out.Setup = e.setup(input, v, m, exact, plat)
+	out.Setup, out.SetupSure = e.setup(input, v, m, exact, plat), e.setupSure(input.Ephemeral, v, m)
 	out.MissingBytes = input.MissingBytes
 	if r := e.Rate[m.ID]; r != nil && r.Secs > 0 {
 		out.FetchRate = r.Bytes / r.Secs
@@ -829,12 +914,25 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	return out
 }
 
+// unsized is what these inputs came to when they were last downloaded.
+func (e *estimator) unsized(keys []string) (total uint64, ok bool) {
+	for _, key := range keys {
+		size, known := e.Sizes[key]
+		if !known {
+			return 0, false
+		}
+		total = contract.AddBytes(total, size)
+	}
+	return total, len(keys) > 0
+}
+
 func secs(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
 
 // Price missing inputs at the machine's measured staging rate. Fall back
 // to the work's usual staging volume for unknown manifests. An unprepared
-// route costs its measured setup on this machine since its fingerprint,
-// else its mean on the other machines of the platform, else it is unknown.
+// route costs its measured setup on this machine since its fingerprint, else
+// what its missing environments take to build, else its mean on the other
+// machines of the platform, else it is unknown.
 // A fingerprint change resets the machine's own term: its evidence is keyed
 // by fingerprint and never returns through the platform.
 func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m contract.MachineView, exact, plat *route) time.Duration {
@@ -867,14 +965,14 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 		m.Ready = slices.Clip(m.Ready)
 		for {
 			r := v.MissingBeforeGrant(input.Ephemeral, &m, m.Ready)
-			if r == nil {
+			if r == nil || !v.ReusesRecipe(r, input.Ephemeral, &m) {
 				break
 			}
-			s := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]
-			if !s.known() || !v.ReusesRecipe(r, input.Ephemeral, &m) {
+			took, ok := e.buildTime(&m, r)
+			if !ok {
 				return contract.Unknown
 			}
-			d := secs(s.mean())
+			d := secs(took)
 			if d < 0 || d >= contract.Unknown-staging {
 				return contract.Unknown
 			}
@@ -893,8 +991,24 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 		}
 		return staging + d
 	}
+	builds := v.LaunchBuilds(input.Ephemeral, &m)
+	if len(builds) == 1 && v.Extension == "" {
+		if took := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, builds[0].Key)]; len(took) > 0 {
+			return addLaunch(took.middle())
+		}
+	}
 	if s := exact.setupTimes(prepared, retained)[m.Inventory.Fingerprint]; s.known() {
 		return addLaunch(s.mean())
+	}
+	if len(builds) > 0 && v.Extension == "" {
+		total, known := 0.0, true
+		for _, r := range builds {
+			took, ok := e.buildTime(&m, r)
+			total, known = total+took, known && ok
+		}
+		if known {
+			return addLaunch(total)
+		}
 	}
 	var w, s1 float64
 	times := plat.setupTimes(prepared, retained)

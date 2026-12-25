@@ -167,6 +167,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			o.Peaks = maps.Clone(o.Peaks)
 			o.Peaks["ram"] = pk
 		}
+		if o.Built = a.Builds; res.StagedBytes > a.FetchesBeside && a.Fetches != "" {
+			o.Fetched, o.FetchedBytes = a.Fetches, res.StagedBytes-a.FetchesBeside
+		}
 		a.Peaks = o.Peaks
 		o.Disk, o.Beside = res.Disk, res.Beside
 		a.Disk, a.Beside, a.CPU = res.Disk, res.Beside, res.CPU

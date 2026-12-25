@@ -234,6 +234,9 @@ type AppProgress struct {
 // the worker proves exact release.
 type Attempt struct {
 	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
+	Builds                string            `json:"builds,omitempty"`         // the one environment it had to build
+	Fetches               string            `json:"fetches,omitempty"`        // the one missing input of unknown size
+	FetchesBeside         uint64            `json:"fetches_beside,omitempty"` // the known size of its other missing inputs
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
 	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`
 	ComparisonInvalidated bool              `json:"comparison_invalidated,omitempty"`

@@ -617,6 +617,9 @@ type Variant struct {
 // A build has no job or outcome and teaches only setup time.
 type Observation struct {
 	BuildRecipe      string      `json:"build_recipe,omitempty"`
+	Built            string      `json:"built,omitempty"`   // the environment this launch built for itself, if just one
+	Fetched          string      `json:"fetched,omitempty"` // the input of unknown size it downloaded, if just one
+	FetchedBytes     uint64      `json:"fetched_bytes,omitempty"`
 	Form             *FormResult `json:"form,omitempty"` // a verdict on the variant's form
 	Comparison       Comparison  `json:"comparison,omitzero"`
 	ReadyEnvironment bool        `json:"ready_environment,omitempty"` // grant confirmed every environment was reusable
@@ -853,18 +856,32 @@ func (v Variant) Prepared(ephemeral bool, m *MachineView) bool {
 }
 
 func (v Variant) missingEnvironment(ephemeral bool, m *MachineView, ready []string) *EnvironmentRecipe {
-	missing := func(r *EnvironmentRecipe) bool {
-		return !slices.Contains(ready, r.Key) || !v.ReusesRecipe(r, ephemeral, m)
-	}
-	if v.Environment != nil && v.Environment.Key != "" && missing(v.Environment) {
-		return v.Environment
-	}
-	for i := range v.SidecarEnvironments {
-		if r := &v.SidecarEnvironments[i]; missing(r) {
-			return r
-		}
+	if missing := v.missingEnvironments(ephemeral, m, ready); len(missing) > 0 {
+		return missing[0]
 	}
 	return nil
+}
+
+// LaunchBuilds lists the environments a launch would build for itself, each once.
+func (v Variant) LaunchBuilds(ephemeral bool, m *MachineView) []*EnvironmentRecipe {
+	return v.missingEnvironments(ephemeral, m, m.Ready)
+}
+
+func (v Variant) missingEnvironments(ephemeral bool, m *MachineView, ready []string) []*EnvironmentRecipe {
+	var out []*EnvironmentRecipe
+	add := func(r *EnvironmentRecipe) {
+		if (!slices.Contains(ready, r.Key) || !v.ReusesRecipe(r, ephemeral, m)) &&
+			!slices.ContainsFunc(out, func(o *EnvironmentRecipe) bool { return o.Key == r.Key }) {
+			out = append(out, r)
+		}
+	}
+	if v.Environment != nil && v.Environment.Key != "" {
+		add(v.Environment)
+	}
+	for i := range v.SidecarEnvironments {
+		add(&v.SidecarEnvironments[i])
+	}
+	return out
 }
 
 func (v Variant) ProjectNPM() bool {
@@ -1044,6 +1061,7 @@ type Estimate struct {
 	Duration           time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread             time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
 	Setup              time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
+	SetupSure          time.Duration `json:"-"`                       // the part of Setup that several builds here confirm
 	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
 	Samples            float64       `json:"samples"`                 // effective sample count
 	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)
@@ -1097,7 +1115,8 @@ type EstimateInput struct {
 	Program                   WorkKey // the kind of work; empty: Work
 	MissingBytes, CachedBytes uint64
 	CompleteSizes             bool
-	UnsizedDownload           bool // a known cache miss needs transfer history, unlike a legacy estimate
+	UnsizedDownload           bool     // a known cache miss needs transfer history, unlike a legacy estimate
+	Unsized                   []string // the missing inputs of unknown size
 	Ephemeral                 bool
 }
 
@@ -1136,11 +1155,15 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	}
 	input.MissingBytes = AddBytes(restore, d.UnkeyedCache-d.modelBytes)
 	var hit, miss bool
+	var unsized []string
 	for _, key := range j.Inputs {
 		warm := !j.Ephemeral && cached[key]
 		size, known := d.Cache[key]
 		if !known {
 			hit, miss = hit || warm, miss || !warm
+			if !warm {
+				unsized = append(unsized, key)
+			}
 			continue
 		}
 		if archive, ok := d.ArchiveBytes[key]; ok {
@@ -1157,7 +1180,7 @@ func (j *JobView) EstimateInput(cached map[string]bool) EstimateInput {
 	if miss && !hit && d.modelBytes > 0 {
 		input.MissingBytes = AddBytes(input.MissingBytes, d.modelBytes)
 	} else if miss {
-		input.UnsizedDownload = true
+		input.UnsizedDownload, input.Unsized = true, unsized
 	}
 	input.CompleteSizes = !input.UnsizedDownload
 	return input

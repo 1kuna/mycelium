@@ -190,7 +190,11 @@ func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
 		return nil
 	}
 	if now.r.m.used() {
-		if c := p.instead(j, routes, now.r.ready+p.bearable(now.r)-p.now.Sub(j.v.Queued)); c != nil {
+		limit := now.r.ready + p.bearable(now.r)
+		if j.v.Class == "deadline" {
+			limit = p.bearable(now.r) // when room opens is a guess, and starting late on one may miss it
+		}
+		if c := p.instead(j, routes, limit-p.now.Sub(j.v.Queued)); c != nil {
 			return c
 		}
 	}
@@ -664,6 +668,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		out    []leave
 		tier   int
 		cost   time.Duration
+		starts time.Duration
 		finish time.Duration
 		total  time.Duration
 		kept   bool // j is already gathering room there
@@ -734,6 +739,9 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 				hold = max(hold, h.end.Sub(p.now))
 			}
 		}
+		if now.r != nil && len(o.out) == 0 && hold == 0 {
+			continue // it could start there now, and now is the best of those
+		}
 		for _, l := range o.out {
 			o.cost += l.cost
 			o.tier = min(o.tier, l.h.tier)
@@ -741,7 +749,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 				hold = max(hold, p.leaves(l.h)+r.m.v.Allowance)
 			}
 		}
-		o.finish = hold + r.finish(nil, removed)
+		o.starts, o.finish = hold+r.ready, hold+r.finish(nil, removed)
 		o.total = o.cost + o.finish
 		if o.kept = j.gathers(r); o.kept {
 			o.total /= 2
@@ -761,14 +769,28 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if best == nil || coming <= best.finish+best.r.spread {
 		return false
 	}
-	alternative := wait
+	alternative, lost := wait, best.cost
 	if now.r != nil {
 		alternative = now.finish
+		if len(now.r.v.LaunchBuilds(isPrivate(j.v, now.r.v), now.r.m.v)) > 0 {
+			// Work is lost only for time that builds there have really taken.
+			// What it lost before counts too: such jobs come again and again.
+			alternative -= max(0, now.r.ready-now.r.est.SetupSure)
+			for _, l := range best.out {
+				if l.h.a != nil && l.h.j != nil && urgent(j) && !p.keeps(l.h) {
+					lost += l.h.j.v.Thrown
+				}
+			}
+		}
 	}
 	if len(best.out) > 0 || now.r != nil {
 		gain := alternative - best.finish
-		if now.r != nil && gain <= best.cost+best.r.spread {
-			return false // starting now is as good
+		if now.r != nil && gain <= lost+best.r.spread {
+			// A run that is only guessed is the same guess on both machines, so
+			// what tells them apart is how soon each has it started.
+			if now.r.known || best.r.known || now.r.est.SetupSure-best.starts <= lost+p.bearable(best.r) {
+				return false // starting now is as good
+			}
 		}
 		// What gives way at once does so whatever it loses. The rest has to
 		// be worth it by itself, and between equals by more than the forecast
@@ -834,6 +856,9 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 			return l, false
 		}
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
+		if j.tier > h.tier && (l.cost > p.bearable(h.r) || c.r.m.used() && !h.r.m.used()) {
+			return l, false // what ranks higher is not put off for it
+		}
 		return l, true
 	}
 	switch {

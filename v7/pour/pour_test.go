@@ -961,6 +961,88 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 	}
 }
 
+// Production goes to the machine that has it running soonest, even if other
+// work has to make way there, and even when nobody knows how long it runs.
+func TestProductionDoesNotWaitForABuildBesideAReadyMachine(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		class       string
+		builds, ran time.Duration
+		starts      string
+		stops       int
+		once        bool // it has built there only once
+		refused     int  // times it ran out of memory on the node lately
+		thrown      time.Duration
+	}{
+		"it is ready there too":              {ran: 20 * time.Second, starts: "mine"},
+		"it would build for longer":          {builds: 95 * time.Second, ran: 20 * time.Second, stops: 1},
+		"but that would throw more work out": {builds: 95 * time.Second, ran: 5 * time.Minute, starts: "mine"},
+		"but it has built there only once":   {builds: 95 * time.Second, ran: 20 * time.Second, once: true, starts: "mine"},
+		"but that lost as much before":       {builds: 95 * time.Second, ran: 20 * time.Second, thrown: time.Minute, starts: "mine"},
+		"but it keeps running out there":     {builds: 95 * time.Second, ran: 20 * time.Second, refused: 3, starts: "mine"},
+		"an experiment waits for the node":   {class: "experiment", builds: 95 * time.Second, ran: 20 * time.Second},
+		"a deadline is not left to a guess":  {class: "deadline", builds: 95 * time.Second, ran: 20 * time.Second, starts: "mine"},
+	} {
+		w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
+		w.machines[0].Role = "interactive"
+		busy := work("busy", 10*time.Hour, 8, 12, "linux")
+		busy.v.PinHost, busy.v.Thrown = "node", c.thrown
+		w.submit(busy)
+		w.step(t, c.ran)
+		j := work("job", time.Minute, 4, 1, "linux")
+		j.v.Class = cmp.Or(c.class, "production")
+		w.submit(j)
+		if c.builds > 0 { // which only a machine that keeps environments has ready
+			w.machines[0].Inventory.Role, w.machines[1].Ready = "interactive", []string{"tools"}
+			j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "tools"}
+		}
+		for m, ready := range map[string]time.Duration{"mine": c.builds, "node": 0} {
+			w.seen[w.key(j, 0, m)] = contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Setup: ready, SetupSure: ready, Success: 1, Cores: 4, SaveTime: contract.Unknown}
+			if c.once {
+				e := w.seen[w.key(j, 0, m)]
+				e.SetupSure = 0
+				w.seen[w.key(j, 0, m)] = e
+			}
+		}
+		for i := range c.refused {
+			r := contract.Refusal{Machine: "node", Kind: contract.RefusedRAM, Reason: "it was stopped", At: w.now.Add(-time.Duration(c.refused-i) * time.Minute), Need: map[string]uint64{"ram": gb}}
+			j.v.Refusals = j.v.Refusals.With(r.StoppedAfter(j.v.Refusals.RAM("node"), 2*gb))
+		}
+		s := w.snapshot()
+		pl, got := New().Plan(s), ""
+		mustHold(t, s, pl)
+		for _, st := range pl.Starts {
+			got = st.Machine
+		}
+		if got != c.starts || len(pl.Stops) != c.stops {
+			t.Errorf("%s: started on %q with %d stops, want %q: %+v", name, got, len(pl.Stops), c.starts, pl.Reasons["job"])
+		}
+	}
+}
+
+// An experiment that was planned after a production job took the room that had
+// just been cleared for it, and sent it to a machine that had to build first.
+func TestLowerWorkDoesNotPutOffAStart(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
+	w.machines[0].Role = "interactive"
+	first, second := work("first", time.Minute, 4, 12, "linux"), work("second", time.Hour, 4, 12, "linux")
+	first.v.Class, second.v.Excluded = "production", []string{"mine"}
+	for _, j := range []*truth{first, second} {
+		w.submit(j)
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		for m, ready := range map[string]time.Duration{"mine": 95 * time.Second, "node": 0} {
+			w.seen[w.key(j, 0, m)] = contract.Estimate{Duration: 10 * time.Minute, Spread: 10 * time.Minute, Setup: ready, Success: 1, Cores: 4, SaveTime: contract.Unknown}
+		}
+	}
+	s := w.snapshot()
+	pl := New().Plan(s)
+	mustHold(t, s, pl)
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != "first" || pl.Starts[0].Machine != "node" {
+		t.Fatalf("starts %+v, want first on node", pl.Starts)
+	}
+}
+
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.

@@ -849,6 +849,29 @@ func fillEstimates(s *contract.Snapshot, est contract.Estimator) {
 	}
 }
 
+// expectSetup notes what a launch has to build and download first, so that
+// how long it took and how much came can price the next one.
+func (q *Queue) expectSetup(a *store.Attempt, j *store.Job, v contract.Variant, m *machine) {
+	view := contract.MachineView{Inventory: admissionInventory(&m.rec), Ready: m.ready, Cached: m.cached, PublicEnvironments: m.publicEnvironments}
+	retains := view.Inventory.RetainsData(0)
+	if !retains {
+		view.Ready, view.Cached = nil, nil
+	}
+	private := j.Spec.WorkerData == contract.WorkerDataEphemeral
+	if v.HasEnvironment() {
+		if builds := v.ForInventory(view.Inventory).LaunchBuilds(private || v.LeavesPin(), &view); len(builds) == 1 {
+			a.Builds = builds[0].Key
+		}
+	}
+	if len(j.Spec.ModelSnapshots) > 0 {
+		job := contract.JobView{Ephemeral: private, Inputs: inputKeys(j), PriceInputs: true}
+		setDisk(&job, j)
+		if in := job.EstimateInput(view.TransferHints()); len(in.Unsized) == 1 {
+			a.Fetches, a.FetchesBeside = in.Unsized[0], in.MissingBytes
+		}
+	}
+}
+
 func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Variant) *store.Attempt {
 	m := w.q.machines[st.Machine]
 	wj.ReplacementRelease = nil
@@ -880,6 +903,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		a.ComparisonFingerprint = m.rec.Inventory.ComparisonFingerprint(v)
 	}
 	a.ReadyEnvironment = !st.Prepare && v.HasEnvironment()
+	w.q.expectSetup(a, wj, v, m)
 	a.ForecastStart = st.ForecastStart
 	// Bind physical identity when granting, before a new inventory can
 	// remap a selector on first delivery or a lost-reply retry.
