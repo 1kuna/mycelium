@@ -34,7 +34,7 @@ func newEncoder(w io.Writer) (*zstd.Encoder, error) {
 func serveFile(w http.ResponseWriter, r *http.Request, f *os.File, size int64, n *atomic.Int64) {
 	want, ok := byteRanges(r.Header.Get("Range"), size)
 	if r.Method != http.MethodGet || r.Header.Get(acceptHeader) != encodingZstd || !ok {
-		http.ServeContent(counted{w, n}, r, "", time.Time{}, f)
+		http.ServeContent(counted{w, n, r.Context()}, r, "", time.Time{}, f)
 		return
 	}
 	status := http.StatusOK
@@ -44,7 +44,7 @@ func serveFile(w http.ResponseWriter, r *http.Request, f *os.File, size int64, n
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set(encodingHeader, encodingZstd)
 	w.WriteHeader(status)
-	enc, err := newEncoder(counted{w, n})
+	enc, err := newEncoder(counted{w, n, r.Context()})
 	for _, s := range want {
 		if err == nil {
 			_, err = io.Copy(enc, io.NewSectionReader(f, s.start, s.end-s.start))

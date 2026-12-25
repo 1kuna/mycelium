@@ -41,6 +41,7 @@ const usage = `Usage: myce COMMAND [options]
   wait     Wait for one or more jobs and fetch outputs with --out
   result   Get job outputs
   cancel   Cancel a job
+  quiet    Slow this computer’s uploads for a while
   feedback Report private workflow feedback
 
 To add a computer, run myce attach and paste its line there.
@@ -58,7 +59,7 @@ var commands map[string]command
 func init() {
 	commands = map[string]command{
 		"run": run, "submit": submit, "status": status, "watch": watch, "health": health, "wait": wait, "result": result, "logs": logs,
-		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file,
+		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "notify": notify, "file": file, "quiet": quiet,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,
 		"feedback": feedbackCmd, "init": initCmd, "version": version, "skill": skill, "extension": extension,
 	}

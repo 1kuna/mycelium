@@ -42,7 +42,7 @@ type transfer struct {
 	hc        *http.Client
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
-	slow      func() // Upload
+	say       func(string) // tells a waiting person; nil for a worker
 
 	moved       meter
 	peers       sync.Map // pin → *http.Client trusting only that certificate
@@ -152,7 +152,7 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
 	ctx, tick, stop := watchProgress(ctx, p.window())
 	if body != nil {
-		body = &ticker{r: body, tick: tick}
+		body = &ticker{r: &quietReader{ctx: ctx, r: body, say: t.say}, tick: tick}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, src.base+path, body)
 	if err != nil {
@@ -295,10 +295,10 @@ func apiError(res *http.Response) error {
 // Upload is the foreground form of Put. It returns a capacity refusal so
 // the caller can report the space the queue needs. Worker transfers can
 // keep waiting for space while they hold completed work.
-// slow is called when a second try in a row makes no progress.
-func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, slow func()) (contract.FileRef, error) {
+// say gets a line for the person waiting when the upload is held up.
+func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, say func(string)) (contract.FileRef, error) {
 	t := newTransfer(base, token, hc)
-	t.slow = slow
+	t.say = say
 	return t.put(ctx, f, false)
 }
 
@@ -336,8 +336,12 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
 			continue
 		}
-		if p.failures == 1 && t.slow != nil {
-			t.slow()
+		if p.failures == 1 && t.say != nil {
+			if q := currentQuiet(); q != (Quiet{}) {
+				sayQuiet(t.say, q) // perhaps another process is sending these bytes
+			} else {
+				t.say("myce: the queue hasn't answered about an upload yet, still trying")
+			}
 		}
 		if err := p.wait(ctx, err); err != nil {
 			return ref, err

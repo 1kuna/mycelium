@@ -221,16 +221,28 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 	writeFailure(w, unavailable())
 }
 
-// counted adds the body bytes written through it to n.
+// counted adds the body bytes written through it to n, and keeps to a
+// request for a quiet network: a file served to another computer is sent
+// from this one like any upload.
 type counted struct {
 	http.ResponseWriter
-	n *atomic.Int64
+	n   *atomic.Int64
+	ctx context.Context
 }
 
 func (c counted) Write(b []byte) (int, error) {
-	n, err := c.ResponseWriter.Write(b)
-	c.n.Add(int64(n))
-	return n, err
+	sent := 0
+	for {
+		size, _, _, err := quietly(c.ctx, len(b)-sent)
+		if err != nil {
+			return sent, err
+		}
+		n, err := c.ResponseWriter.Write(b[sent : sent+size])
+		c.n.Add(int64(n))
+		if sent += n; err != nil || sent == len(b) {
+			return sent, err
+		}
+	}
 }
 
 // servePreflight answers whether a manifest's missing files fit above the
