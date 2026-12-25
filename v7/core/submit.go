@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -144,14 +145,12 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	if fileStoreUnavailable(filesErr) {
 		return filesErr
 	}
-	if filesErr == nil {
-		if err := q.protect(ctx, spec, files); err != nil {
-			return err
-		}
+	if filesErr != nil {
+		files = nil
 	}
-	var inputErrs []error
-	if q.cfg.CheckInputs != nil {
-		inputErrs = q.cfg.CheckInputs(ctx, spec)
+	inputErrs, err := q.checkFiles(ctx, spec, files, spec)
+	if err != nil {
+		return err
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
 	if notYet(preflight) {
@@ -440,6 +439,22 @@ func (q *Queue) specOf(id string) contract.Spec {
 // queue's machine. Call without q.mu, before the decision that names them.
 func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
 	return q.protectFor(ctx, s.FileOwners(), refs(files))
+}
+
+// checkFiles waits for second copies of owner's files while it checks what the
+// specs' inputs need. Those can include wheels, which wait for copies too, and a
+// submission has one time limit for all of it.
+func (q *Queue) checkFiles(ctx context.Context, owner contract.Spec, files contract.FileManifest, specs ...contract.Spec) (findings []error, err error) {
+	all := make([][]error, len(specs))
+	var wg sync.WaitGroup
+	if q.cfg.CheckInputs != nil {
+		for i, s := range specs {
+			wg.Go(func() { all[i] = q.cfg.CheckInputs(ctx, s) })
+		}
+	}
+	err = q.protect(ctx, owner, files)
+	wg.Wait()
+	return slices.Concat(all...), err
 }
 
 func (q *Queue) protectFor(ctx context.Context, owners map[string]int, files []contract.FileRef) error {

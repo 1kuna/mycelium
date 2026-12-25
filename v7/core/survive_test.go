@@ -175,6 +175,18 @@ func TestASubmissionWaitsForItsWheels(t *testing.T) {
 	if len(e.q.jobs) != 0 {
 		t.Fatal("the refused job exists")
 	}
+
+	// The time limits of its files and wheels begin at once.
+	b := &survivingBlobs{fakeBlobs: e.blobs, pending: true}
+	e.q.cfg.Blobs = b
+	checked := 0
+	e.q.cfg.CheckInputs = func(context.Context, contract.Spec) []error { checked++; return []error{pending} }
+	e.blobs.add(ref(5))
+	s := spec("true")
+	s.Files = contract.FileManifest{"in": ref(5)}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeFileCopyPending || checked != 1 || len(b.asked) != 1 {
+		t.Errorf("the wheels waited for the files: %v", err)
+	}
 }
 
 func TestStorageRules(t *testing.T) {
