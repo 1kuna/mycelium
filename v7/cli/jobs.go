@@ -816,15 +816,25 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	cursor := *after
+	// The job's text comes out as it was printed. A chunk can end anywhere in
+	// a line, so only a change of attempt puts a line of ours between two.
+	shown, midLine := -1, false
 	print := func(l contract.Log) error {
-		label := fmt.Sprintf("attempt %d", l.Attempt)
-		if l.Attempt == 0 {
-			label = "attempt 0: environment failure"
+		text := l.Text
+		if text == "" {
+			return nil
 		}
-		text := "[" + label + "]\n" + l.Text
-		if !strings.HasSuffix(text, "\n") {
-			text += "\n"
+		if l.Attempt != shown && (shown >= 0 || l.Attempt == 0) {
+			label := fmt.Sprintf("[attempt %d]\n", l.Attempt)
+			if l.Attempt == 0 {
+				label = "[attempt 0: environment failure]\n"
+			}
+			if midLine {
+				label = "\n" + label
+			}
+			text = label + text
 		}
+		shown, midLine = l.Attempt, !strings.HasSuffix(text, "\n")
 		_, err := fmt.Fprint(s.out, text)
 		return err
 	}

@@ -149,8 +149,21 @@ func TestCLIGolden(t *testing.T) {
 		{name: "result not accepted", args: []string{"result", "job5", "--out", dir}, stderr: "result_not_accepted", code: 1},
 		{name: "result usage", args: []string{"result", "job4"}, stderr: "usage: myce result", code: 1},
 		{name: "logs", args: []string{"logs", "job2"}, setup: func(f *fakeAPI) {
-			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "hello " + token}}
-		}, stdout: "[attempt 1]\nhello [redacted]\n"},
+			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "hello " + token}, {Seq: 2, Attempt: 1, Text: " and\n12 pas"}, {Seq: 3, Attempt: 1, Text: "sed\n"}}
+		}, stdout: "hello [redacted] and\n12 passed\n"},
+		{name: "logs of several attempts", args: []string{"logs", "job2"}, setup: func(f *fakeAPI) {
+			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 0, Text: "no wheel\n"}, {Seq: 2, Attempt: 1, Text: "cut o"}, {Seq: 3, Attempt: 2, Text: "one\n"}, {Seq: 4, Attempt: 2, Text: "two"}}
+		}, stdout: "[attempt 0: environment failure]\nno wheel\n[attempt 1]\ncut o\n[attempt 2]\none\ntwo"},
+		{name: "logs followed", args: []string{"logs", "job2", "--follow"}, setup: func(f *fakeAPI) {
+			chunks := []contract.Log{{Seq: 1, Attempt: 1, Text: "12 pas"}, {Seq: 2, Attempt: 1, Text: "sed\n"}, {Seq: 3, Attempt: 2, Text: "again\n"}}
+			f.logs["job2aaaa"] = chunks[:1]
+			f.finish = func(j *contract.Job) { // each poll finds one more
+				n := len(f.logs[j.ID]) + 1
+				if f.logs[j.ID] = chunks[:n]; n == len(chunks) {
+					j.State = contract.StateSucceeded
+				}
+			}
+		}, stdout: "12 passed\n[attempt 2]\nagain\n"},
 		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, stdout: `~"route":"pause"`},
 		{name: "pause yield needs confirm only with yield", args: []string{"pause", "job3", "--reason", "x", "--confirm-restart"}, stderr: "requires --yield", code: 1},
 		{name: "resume", args: []string{"resume", "job3"}, stdout: `~"if_revision":0`},
