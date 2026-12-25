@@ -346,6 +346,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
 			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false)
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
+			// Nothing to wait for but the next reading: see RAMFloor.
 		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
 			var refusedDisk *contract.DiskRetry
 			if refusal != nil {
