@@ -686,8 +686,8 @@ widths the engine serves. Every turn must copy records spread through its
 prompt exactly. The candidate wins if both its runs beat both of the others,
 no width got slower by more than the trial's own noise, and every answer was
 correct. A winner must win a second trial before it is applied, and takes
-effect the next time an engine loads. A candidate that was faster overall but
-slower at one width must also show that twice before it is dropped. The search ends when no single step
+effect the next time an engine loads. A candidate that lost on time must also do so
+twice before it is dropped. The search ends when no single step
 from the current settings is left to try.
 
 Results belong to the exact weights, engine files and command, environment,

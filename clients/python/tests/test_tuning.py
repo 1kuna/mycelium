@@ -77,7 +77,7 @@ class DecisionTests(unittest.TestCase):
     def test_search_repeats_a_win_and_never_reopens_a_pair(self):
         entry = blank()
 
-        def add(change, outcome, day="1", reason="slower"):
+        def add(change, outcome, day="1", reason="candidate_wrong"):
             entry["trials"].append({"workload": 1, "from": dict(entry["steps"]), "to": change,
                                     "outcome": outcome, "reason": reason, "day": day, "knobs": ["parallel", "ubatch"]})
         self.assertEqual(next_change(entry, 1, "1"), ("parallel", {"parallel": 1}))
@@ -96,11 +96,12 @@ class DecisionTests(unittest.TestCase):
         add({"parallel": -1, "ubatch": 1}, "lost")
         add({"parallel": -1, "ubatch": -1}, "lost")
         self.assertIsNone(next_change(entry, 1, "2"))
-        # Noise can make an unchanged width look slower once, so that loss is repeated too.
-        entry = blank()
-        for outcome, reason, after in (("lost", "slower_at_1", 1), ("won", "faster", 1), ("lost", "slower_at_1", -1)):
-            add({"parallel": 1}, outcome, reason=reason)
-            self.assertEqual(next_change(entry, 1, "1"), ("parallel", {"parallel": after}))
+        # Noise can make a faster setting look slower once, so a loss on time is repeated too.
+        for lost in ("slower", "not_clearly_faster", "slower_at_1"):
+            entry = blank()
+            for outcome, reason, after in (("lost", lost, 1), ("won", "faster", 1), ("lost", lost, -1)):
+                add({"parallel": 1}, outcome, reason=reason)
+                self.assertEqual(next_change(entry, 1, "1"), ("parallel", {"parallel": after}))
         # Another typical size is another question.
         self.assertIsNotNone(next_change(entry, 2, "2"))
 
