@@ -36,6 +36,10 @@ type policyDoc struct {
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
+	// Not under hosts, which a queue from before this rule would ignore.
+	Machines map[string]struct {
+		Classes []string `yaml:"classes"`
+	} `yaml:"machines,omitempty"`
 	Models yaml.Node `yaml:"models,omitempty"`
 	Hosts  yaml.Node `yaml:"hosts,omitempty"`
 }
@@ -95,6 +99,20 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 		if pp.MaxConcurrent > 0 {
 			p.Limits[name] = pp.MaxConcurrent
 		}
+	}
+	for machine, rule := range d.Machines {
+		if strings.TrimSpace(machine) == "" || len(rule.Classes) == 0 {
+			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "machines", "a machine rule requires a machine ID and a nonempty list of job classes")
+		}
+		for _, class := range rule.Classes {
+			if !slices.Contains(contract.JobClasses(), class) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "machines."+machine+".classes", "unknown job class "+class)
+			}
+		}
+		if p.MachineClasses == nil {
+			p.MachineClasses = map[string][]string{}
+		}
+		p.MachineClasses[machine] = rule.Classes
 	}
 	return p, nil
 }
