@@ -170,6 +170,7 @@ func TestRetentionRemovesNothingItsQueueCannotConfirm(t *testing.T) {
 func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	s, c, _, _ := secondCopies(t)
 	s.RequireSecondCopies()
+	s.disk = roomy
 	data := string(pattern(1 << 20))
 	ref := store(t, s, data)
 	half, again, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
