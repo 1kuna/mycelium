@@ -372,28 +372,17 @@ func TestWhatStopsThrowAwayAddsUp(t *testing.T) {
 	e := newEnv(t)
 	id := e.submit(movable()).ID
 	e.blobs.add(ref(7), ref(8))
-	for n, want := range []time.Duration{time.Hour, 2 * time.Hour, 3 * time.Hour, 0} {
-		at := contract.AttemptRef{}
-		if n == 1 { // it is stopped before its command has begun
-			e.checkin("a", "s1")
-			e.tick()
-			at = find(e.checkin("a", "s1"), contract.ActStart).Ref
-			e.clock.Advance(time.Hour)
-			e.checkin("a", "s1", contract.AttemptReport{Ref: at, Phase: contract.PhasePreparing})
-		} else {
-			at = e.start("a", "s1")
-			e.checkin("a", "s1", running(at))
-			e.clock.Advance(time.Hour)
-		}
-		if n == 3 {
+	for n, want := range []time.Duration{time.Hour, 2 * time.Hour, 0} {
+		at := e.start("a", "s1")
+		e.checkin("a", "s1", running(at))
+		e.clock.Advance(time.Hour)
+		if n == 2 {
 			if _, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: at, Machine: "a", Session: "s1", Marker: ref(8),
 				Checkpoint: contract.FileCheckpoint{Generation: 1, Files: contract.FileManifest{"generation-1/state": ref(7)}}}); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if n != 1 {
-			e.checkin("a", "s1", running(at))
-		}
+		e.checkin("a", "s1", running(at))
 		e.planner.stop(contract.Stop{Ref: at, Cause: contract.StopRank, Save: true})
 		e.tick()
 		if err := e.complete("a", "s1", at, false, contract.OutcomePlanned, nil); err != nil {

@@ -1061,7 +1061,6 @@ type Estimate struct {
 	Duration           time.Duration `json:"duration"`                // decayed mean of accepted run time; Unknown with no history
 	Spread             time.Duration `json:"spread"`                  // decayed spread; Unknown with no history
 	Setup              time.Duration `json:"setup"`                   // 0 when prepared; Unknown when unprepared with no history
-	SetupSure          time.Duration `json:"-"`                       // the part of Setup that several builds here confirm
 	Success            float64       `json:"success"`                 // accepted / attributed ends; 1 with no history
 	Samples            float64       `json:"samples"`                 // effective sample count
 	PeakHost           uint64        `json:"peak_host"`               // memory v2 E for RAM (first-run floor with no history)

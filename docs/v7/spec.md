@@ -241,13 +241,10 @@ the [older scheduling model](scheduling-model.md).
    first, they are known to be brief, or they can be stopped and give it back.
 8. **Making room** (MY-56, MY-70, MY-78, MY-84). The planner stops or moves work
    only when the waiting job gains more than that work loses, so no stop is
-   undone by the next. What earlier stops cost work that has saved nothing counts
-   too, launches included, so all it can lose is what one job could gain. Urgent
-   work takes its room at once where it has no other to start in, whatever that
-   costs. The room goes to the job it was cleared for, unless that is done sooner
-   elsewhere by then. Low work whose progress can be kept makes way at once. Low
-   work that would start over keeps its place while stopping it costs more. A
-   move keeps the old reservation until exact release.
+   undone by the next. Urgent work takes its room at once. Low work whose
+   progress can be kept makes way at once. Low work that would start over keeps
+   its place while stopping it costs more. A move keeps the old reservation until
+   exact release.
 9. **Moving running work.** Once nothing waiting wants the room, a job moves to
    where it would clearly finish sooner, by more than both forecasts could be
    wrong.

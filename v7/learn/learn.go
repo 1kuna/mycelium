@@ -401,23 +401,17 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 			e.elsewhere[parts[2]][parts[0]] = append(e.elsewhere[parts[2]][parts[0]], e.Builds[k]...)
 		}
 	}
-	e.usual = make(map[string]build, len(usual))
+	e.usual = make(map[string]float64, len(usual))
 	for here, all := range usual {
-		e.usual[here] = build{all.middle(), len(all)}
+		e.usual[here] = all.middle()
 	}
 	return e
 }
 
 type estimator struct {
 	*State
-	usual     map[string]build             // machine and fingerprint -> the middle of all its builds
+	usual     map[string]float64           // machine and fingerprint -> the middle of all its builds
 	elsewhere map[string]map[string]lately // recipe -> machine -> its builds there
-}
-
-// build is how many seconds a build takes, going by that many of them.
-type build struct {
-	seconds float64
-	of      int
 }
 
 // lately is how many seconds the last horizon builds took, oldest first. Their
@@ -442,27 +436,10 @@ func (e *estimator) buildTime(m *contract.MachineView, r *contract.EnvironmentRe
 		}
 	}
 	if len(took) == 0 {
-		usual := e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
-		return usual.seconds, usual.of > 0
+		seconds, ok = e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
+		return seconds, ok
 	}
 	return took.middle(), true
-}
-
-// setupSure is how long building what v's launch lacks on m takes, going by
-// more than one build there: by itself, one may have been an odd one.
-func (e *estimator) setupSure(ephemeral bool, v contract.Variant, m contract.MachineView) time.Duration {
-	total := 0.0
-	for _, r := range v.LaunchBuilds(ephemeral, &m) {
-		took := e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
-		if own := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]; len(own) > 0 {
-			took = build{own.middle(), len(own)}
-		}
-		if took.of < 2 {
-			return 0
-		}
-		total += took.seconds
-	}
-	return secs(total)
 }
 
 func (s *State) built(o *contract.Observation, recipe string, took time.Duration) {
@@ -881,7 +858,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 	if v.Cards > 0 {
 		out.Sharing = e.Sharing[v.Target.Platform]
 	}
-	out.Setup, out.SetupSure = e.setup(input, v, m, exact, plat), e.setupSure(input.Ephemeral, v, m)
+	out.Setup = e.setup(input, v, m, exact, plat)
 	out.MissingBytes = input.MissingBytes
 	if r := e.Rate[m.ID]; r != nil && r.Secs > 0 {
 		out.FetchRate = r.Bytes / r.Secs

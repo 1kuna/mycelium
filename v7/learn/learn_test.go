@@ -241,7 +241,7 @@ func TestNewWorkIsPricedByWhatItBuildsAndFetches(t *testing.T) {
 }
 
 // One build on a slow network takes many times as long. It must not steer jobs
-// for longer than it takes to build once more, nor cost any other its work.
+// for longer than it takes to build once more.
 func TestOneSlowBuildMisleadsUntilTheNext(t *testing.T) {
 	v := cpuVariant
 	v.Environment = &contract.EnvironmentRecipe{Key: "packages"}
@@ -250,15 +250,15 @@ func TestOneSlowBuildMisleadsUntilTheNext(t *testing.T) {
 	next := contract.EstimateInput{Job: "next", Work: "new", MemoryWork: "new", CompleteSizes: true}
 	const slow, usual = 10 * time.Minute, 95 * time.Second
 	for _, c := range []struct {
-		took        []time.Duration
-		setup, sure time.Duration
+		took  []time.Duration
+		setup time.Duration
 	}{
-		{[]time.Duration{usual}, usual, 0},
-		{[]time.Duration{slow}, slow, 0},
-		{[]time.Duration{slow, usual}, usual, usual},
-		{[]time.Duration{usual, usual, usual, slow}, usual, usual},
-		{[]time.Duration{usual, slow, slow, usual, usual}, usual, usual},
-		{[]time.Duration{usual, slow, slow, slow, slow, slow}, slow, slow}, // it is slow now
+		{[]time.Duration{usual}, usual},
+		{[]time.Duration{slow}, slow},
+		{[]time.Duration{slow, usual}, usual},
+		{[]time.Duration{usual, usual, usual, slow}, usual},
+		{[]time.Duration{usual, slow, slow, usual, usual}, usual},
+		{[]time.Duration{usual, slow, slow, slow, slow, slow}, slow}, // it is slow now
 	} {
 		var seen []contract.Observation
 		for i, took := range c.took {
@@ -266,8 +266,8 @@ func TestOneSlowBuildMisleadsUntilTheNext(t *testing.T) {
 			o.Variant, o.Built, o.Setup = contract.VariantKey(v), "packages", took
 			seen = append(seen, o)
 		}
-		if got := buildAll(nil, seen).Estimate(next, v, bare); got.Setup != c.setup || got.SetupSure != c.sure {
-			t.Errorf("builds took %v: expects %v, sure of %v; want %v and %v", c.took, got.Setup, got.SetupSure, c.setup, c.sure)
+		if got := buildAll(nil, seen).Estimate(next, v, bare); got.Setup != c.setup {
+			t.Errorf("builds took %v: expects %v, want %v", c.took, got.Setup, c.setup)
 		}
 	}
 }

@@ -961,166 +961,88 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 	}
 }
 
-// Production goes to the machine that has it running soonest, even if other
-// work has to make way there, and even when nobody knows how long it runs.
-func TestProductionDoesNotWaitForABuildBesideAReadyMachine(t *testing.T) {
+// Production stops nobody while it can start somewhere, however much longer
+// that takes. It comes again and again, so one experiment lost its start each
+// time, or all it had done, and never finished.
+func TestProductionStopsNobodyWhileItCanStart(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
-		class       string
-		builds, ran time.Duration
-		starts      string
-		stops       int
-		once        bool // it has built there only once
-		refused     int  // times it ran out of memory on the node lately
-		thrown      time.Duration
-		usual       time.Duration // what builds of other programs take there, if not as long
+		class  string
+		ready  time.Duration // until it starts on the other machine
+		builds bool          // because that keeps no environments
+		speed  float64       // of that machine
+		saves  bool          // the experiment carries on from where it was
+		waits  bool
 	}{
-		"it is ready there too":              {ran: 20 * time.Second, starts: "mine"},
-		"it would build for longer":          {builds: 95 * time.Second, ran: 20 * time.Second, stops: 1},
-		"but that would throw more work out": {builds: 95 * time.Second, ran: 5 * time.Minute, starts: "mine"},
-		"but it has built there only once":   {builds: 95 * time.Second, ran: 20 * time.Second, once: true, starts: "mine"},
-		"but it should take only seconds":    {builds: 5 * time.Second, usual: 95 * time.Second, ran: 20 * time.Second, starts: "mine"},
-		"but that lost as much before":       {builds: 95 * time.Second, ran: 20 * time.Second, thrown: time.Minute, starts: "mine"},
-		"but it keeps running out there":     {builds: 95 * time.Second, ran: 20 * time.Second, refused: 3, starts: "mine"},
-		"an experiment waits for the node":   {class: "experiment", builds: 95 * time.Second, ran: 20 * time.Second},
-		"a deadline is not left to a guess":  {class: "deadline", builds: 95 * time.Second, ran: 20 * time.Second, starts: "mine"},
+		"it has to build there":             {ready: 95 * time.Second, builds: true},
+		"it has to download there":          {ready: 5 * time.Minute},
+		"it runs slower there":              {speed: 1. / 3},
+		"the experiment saves":              {ready: 5 * time.Minute, saves: true},
+		"an experiment waits for the node":  {class: "experiment", ready: 95 * time.Second, builds: true, waits: true},
+		"a deadline is not left to a guess": {class: "deadline", ready: 95 * time.Second, builds: true},
 	} {
 		w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
-		w.machines[0].Role = "interactive"
+		w.machines[0].Role, w.speed["mine"] = "interactive", c.speed
 		busy := work("busy", 10*time.Hour, 8, 12, "linux")
-		busy.v.PinHost, busy.v.Thrown = "node", c.thrown
+		busy.v.PinHost, busy.v.Preemptible, busy.v.Resumable = "node", true, c.saves
 		w.submit(busy)
-		w.step(t, c.ran)
-		j := work("job", time.Minute, 4, 1, "linux")
+		w.step(t, 20*time.Second)
+		j := work("job", time.Minute, 4, 8, "linux")
 		j.v.Class = cmp.Or(c.class, "production")
-		w.submit(j)
-		if c.builds > 0 { // which only a machine that keeps environments has ready
+		if c.builds {
 			w.machines[0].Inventory.Role, w.machines[1].Ready = "interactive", []string{"tools"}
 			j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "tools"}
 		}
-		for m, ready := range map[string]time.Duration{"mine": c.builds, "node": 0} {
-			w.seen[w.key(j, 0, m)] = contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, Setup: ready, SetupSure: ready, Success: 1, Cores: 4, SaveTime: contract.Unknown}
-			if e := w.seen[w.key(j, 0, m)]; m == "mine" && c.usual > 0 {
-				e.SetupSure = c.usual
-				w.seen[w.key(j, 0, m)] = e
+		w.submit(j)
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		for m, ready := range map[string]time.Duration{"mine": c.ready, "node": 0} {
+			e := contract.Estimate{Duration: time.Duration(float64(time.Minute) / w.fast(m)), Spread: 3 * time.Second, Setup: ready, Success: 1, Samples: 20, Cores: 4, SaveTime: contract.Unknown}
+			if c.builds { // nobody has run it yet
+				e.Duration, e.Spread, e.Samples = contract.Unknown, contract.Unknown, 0
 			}
-			if c.once {
-				e := w.seen[w.key(j, 0, m)]
-				e.SetupSure = 0
-				w.seen[w.key(j, 0, m)] = e
-			}
+			w.seen[w.key(j, 0, m)] = e
 		}
-		for i := range c.refused {
-			r := contract.Refusal{Machine: "node", Kind: contract.RefusedRAM, Reason: "it was stopped", At: w.now.Add(-time.Duration(c.refused-i) * time.Minute), Need: map[string]uint64{"ram": gb}}
-			j.v.Refusals = j.v.Refusals.With(r.StoppedAfter(j.v.Refusals.RAM("node"), 2*gb))
-		}
-		s := w.snapshot()
-		pl, got := New().Plan(s), ""
-		mustHold(t, s, pl)
-		for _, st := range pl.Starts {
-			got = st.Machine
-		}
-		if got != c.starts || len(pl.Stops) != c.stops {
-			t.Errorf("%s: started on %q with %d stops, want %q: %+v", name, got, len(pl.Stops), c.starts, pl.Reasons["job"])
+		pl := w.step(t, 5*time.Second)
+		if len(pl.Stops) > 0 || c.waits != (j.on == nil) || j.on != nil && j.on.Machine != "mine" {
+			t.Errorf("%s: %d stops, and it runs as %+v: %+v", name, len(pl.Stops), j.on, pl.Reasons["job"])
 		}
 	}
 }
 
-// Work that production stops again and again still finishes: a stop has to be
-// worth all that such stops have cost it, whatever makes the room worth more.
-func TestStopsForProductionAreBounded(t *testing.T) {
+// Production that can start nowhere has room made where it is done first,
+// whatever the work there lost before, and takes another machine that comes
+// free meanwhile rather than wait for the work it stopped to save.
+func TestProductionThatCanStartNowhere(t *testing.T) {
 	t.Parallel()
-	for name, c := range map[string]struct {
-		mine, run, every time.Duration // until a production job starts on the other machine, what it takes on the node, and how often one comes
-		builds           bool          // that is a build, of a program nobody has timed
-	}{
-		"the other machine has to fetch":      {mine: 5 * time.Minute, run: time.Minute, every: 3 * time.Minute},
-		"the other machine has to build":      {mine: 95 * time.Second, run: 20 * time.Second, every: time.Minute, builds: true},
-		"the other machine is slower":         {run: 3 * time.Minute, every: 5 * time.Minute},
-		"it is stopped before it has started": {mine: 5 * time.Minute, run: 20 * time.Second, every: 80 * time.Second},
-	} {
-		w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
-		w.machines[0].Role = "interactive"
-		if c.mine == 0 {
-			w.speed["mine"] = 1. / 3
+	for _, frees := range []bool{false, true} {
+		w := newWorld(box("fast", 8, 16, "linux"), box("slow", 8, 16, "linux"))
+		if w.speed["slow"] = 1. / 3; frees {
+			w.speed["slow"] = 1
 		}
-		if c.builds {
-			w.machines[0].Inventory.Role, w.machines[1].Ready = "interactive", []string{"tools"}
+		long, other := work("long", 10*time.Hour, 8, 12, "linux"), work("other", 10*time.Hour, 8, 12, "linux")
+		long.v.PinHost, long.v.Preemptible, long.v.Resumable, long.save, long.v.Thrown = "fast", true, frees, 14*time.Minute, 5*time.Hour
+		other.v.PinHost, other.v.Preemptible = "slow", true
+		if frees { // about when the other has only begun to save
+			other.run[0], other.v.Class = 50*time.Second, "production"
 		}
-		victim := work("victim", 10*time.Minute, 8, 12, "linux")
-		victim.v.PinHost, victim.v.Preemptible = "node", true
-		w.submit(victim)
-		for next := t0.Add(c.every); !victim.ended && w.now.Sub(t0) < 2*time.Hour; w.step(t, 5*time.Second) {
-			if w.now.Before(next) {
-				continue
-			}
-			next = next.Add(c.every)
-			j := work(fmt.Sprintf("p%03d", len(w.jobs)), c.run, 4, 8, "linux")
-			j.v.Class, j.v.Work, j.v.MemoryWork = "production", "production", "production"
-			if c.builds {
-				j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "tools"}
-			}
-			w.submit(j)
-			w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
-			for m, ready := range map[string]time.Duration{"mine": c.mine, "node": 0} {
-				e := contract.Estimate{Duration: time.Duration(float64(c.run) / w.fast(m)), Spread: c.run / 20, Setup: ready, Success: 1, Samples: 20, Cores: 4, SaveTime: contract.Unknown}
-				if c.builds {
-					e.Duration, e.Spread, e.Samples, e.SetupSure = contract.Unknown, contract.Unknown, 0, ready
-				}
-				w.seen[w.key(j, 0, m)] = e
-			}
+		w.submit(long, other)
+		w.step(t, 20*time.Second)
+		j := work("job", 2*time.Hour, 4, 8, "linux")
+		j.v.Class = "production"
+		w.submit(j)
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		for _, m := range []string{"fast", "slow"} {
+			w.seen[w.key(j, 0, m)] = contract.Estimate{Duration: time.Duration(float64(2*time.Hour) / w.fast(m)), Spread: 30 * time.Minute, Success: 1, Samples: 20, Cores: 4, SaveTime: contract.Unknown}
 		}
-		if t.Logf("%s: %d stops, %s lost", name, w.stops, w.thrown); !victim.ended || w.stops == 0 {
-			t.Errorf("%s: it was stopped %d times, lost %s, and finished is %t", name, w.stops, w.thrown, victim.ended)
+		if pl := w.step(t, 5*time.Second); len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != "long" {
+			t.Fatalf("frees %t: stops %+v, want the job on the fast machine", frees, pl.Stops)
 		}
-	}
-}
-
-// Room that work was stopped for goes to the job it was stopped for. It went
-// back to an experiment, as production took a node that had less to fetch and
-// a minute more to build.
-func TestProductionTakesTheRoomClearedForIt(t *testing.T) {
-	t.Parallel()
-	w := newWorld(box("builds", 8, 16, "linux"), box("lacks", 8, 16, "linux"))
-	busy := work("busy", 10*time.Hour, 8, 12, "linux")
-	busy.v.PinHost, busy.v.Preemptible = "lacks", true
-	w.submit(busy)
-	w.step(t, 20*time.Second)
-	j := work("job", time.Minute, 4, 8, "linux")
-	j.v.Class, j.v.Variants[0].Environment = "production", &contract.EnvironmentRecipe{Key: "tools"}
-	w.submit(j)
-	w.seen[w.key(busy, 0, "lacks")] = contract.Estimate{Duration: 10 * time.Hour, Spread: time.Hour, Success: 1, Samples: 20, Cores: 8, SaveTime: contract.Unknown}
-	for m, e := range map[string]contract.Estimate{"builds": {Setup: 95 * time.Second, SetupSure: 95 * time.Second}, "lacks": {Setup: 10 * time.Second, SetupSure: 10 * time.Second, MissingBytes: 1 << 20}} {
-		e.Duration, e.Spread, e.Success, e.Cores, e.SaveTime = contract.Unknown, contract.Unknown, 1, 4, contract.Unknown
-		w.seen[w.key(j, 0, m)] = e
-	}
-	for w.jobs["job"].begun.IsZero() {
-		w.step(t, 5*time.Second)
-	}
-	if w.stops != 1 || j.on == nil || j.on.Machine != "lacks" {
-		t.Errorf("after %d stops it runs as %+v, want it on the node cleared for it", w.stops, j.on)
-	}
-}
-
-// One job has one machine cleared for it. The least important work was stopped
-// first, though it may take a quarter of an hour to save, and a pass later the
-// work on another machine as well, because that is gone in seconds.
-func TestOnlyOneMachineIsClearedForAJob(t *testing.T) {
-	t.Parallel()
-	w := newWorld(box("saves", 8, 16, "linux"), box("ends", 8, 16, "linux"))
-	low, other := work("low", 10*time.Hour, 8, 12, "linux"), work("other", 10*time.Hour, 8, 12, "linux")
-	low.v.PinHost, low.v.Priority, low.v.Resumable, low.save = "saves", "low", true, time.Minute
-	other.v.PinHost, other.v.Preemptible = "ends", true
-	w.submit(low, other)
-	w.step(t, 20*time.Second)
-	j := work("job", time.Minute, 4, 8, "linux")
-	j.v.Class = "production"
-	w.submit(j)
-	for range 5 {
-		w.step(t, 5*time.Second)
-	}
-	if w.stops != 1 || j.begun.IsZero() {
-		t.Errorf("%d stops, and the job began at %s", w.stops, j.begun)
+		for range 12 {
+			w.step(t, 5*time.Second)
+		}
+		if frees && (j.on == nil || j.on.Machine != "slow") {
+			t.Errorf("it still waits beside a free machine: %+v", New().Plan(w.snapshot()).Reasons["job"])
+		}
 	}
 }
 
