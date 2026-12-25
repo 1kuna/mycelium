@@ -1603,14 +1603,26 @@ sqlite3 'file:/PATH/TO/standby/queue.db?mode=ro' 'SELECT count(*) FROM jobs'
 ```
 
 That link leads to the database of the current run, or of the last one. The next
-start replaces it, so nothing a program does there can reach the queue's own
-copy. After a crash it may show decisions that were never confirmed. Open it
+start replaces it, so nothing a program does there reaches the queue's own copy.
+If a program changes the database while the queue runs, the queue ends at its next
+decision, before it confirms that one, and starts again without the change. With
+1.3 GB that took about 9 s on the test machine, or another machine takes over.
+After a crash it may show decisions that were never confirmed. Open it
 again after a restart. Never open `copy-*.db` or `log.db` with another program.
 
 If a start says that the queue database is corrupt and names a page, the starting
 point or the log, a file in `standby/` isn't what the queue left. It won't run on
-that. Keep the folder as it is, look for a failing disk, and
-[restore a backup](#schedule-queue-backups) into an empty directory.
+that, and leaves the folder as it is. Look for a failing disk. What to do next
+depends on who else holds the queue:
+
+- **Another machine does.** Don't restore a backup: it's older than what they
+  confirmed. The queue runs there. This machine needs a new copy from them, which
+  a later build step sets up.
+- **Nobody does.** Keep the folder, and
+  [restore a backup](#schedule-queue-backups) into an empty directory.
+
+Any other error, such as a missing permission, says nothing about the data. Fix
+what it names and start the queue again.
 
 `queue.db` becomes a link that leads nowhere. Offline commands and releases that
 don't know the log refuse to open it, because a decision written without the log

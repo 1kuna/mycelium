@@ -118,8 +118,11 @@ const chunk = 1 << 20
 // open takes the copy that the starting point names.
 func (p *pageFile) open(b base) error {
 	f, err := os.OpenFile(p.queue.Copy(b.Copy), os.O_RDWR, 0)
-	if err != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w: this machine's copy of the queue: %w", store.ErrCorrupt, err)
+	}
+	if err != nil {
+		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -218,7 +221,7 @@ func (p *pageFile) read(first int, buf []byte) ([]byte, error) {
 	}
 	buf = buf[:n*p.pageSize]
 	if _, err := p.f.ReadAt(buf, int64(first)*int64(p.pageSize)); err != nil {
-		return nil, fmt.Errorf("%w: %w", store.ErrCorrupt, err)
+		return nil, fmt.Errorf("read %s: %v", p.f.Name(), err) // no io.EOF: that would mean the end
 	}
 	for i := range n {
 		if pageSum(buf[i*p.pageSize:(i+1)*p.pageSize]) != p.sums[first+i] {
@@ -332,9 +335,12 @@ func (p *pageFile) Restore(in io.ReadCloser) error {
 	return err
 }
 
-// removeOthers removes copies that never became this machine's or no longer are.
+// removeOthers removes copies that never became this machine's or no longer
+// are, and starting points that were cut short.
 func removeOthers(q *store.Claim, id string) error {
 	all, err := q.Copies()
+	parts, failed := filepath.Glob(filepath.Join(q.Dir(), baseName+".tmp-*"))
+	all, err = append(all, parts...), errors.Join(err, failed)
 	for _, path := range all {
 		if path != q.Copy(id) {
 			err = errors.Join(err, os.Remove(path))

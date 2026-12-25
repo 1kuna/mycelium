@@ -118,6 +118,42 @@ func (w *walTail) next(path string) (p Pages, err error) {
 	return p, nil
 }
 
+var errOutsider = errors.New("another program changed the queue's database while the queue ran; the next start drops that change")
+
+func dataVersion(c interface {
+	QueryRow(string, ...any) *sql.Row
+}) (v int64, err error) {
+	return v, c.QueryRow("PRAGMA data_version").Scan(&v)
+}
+
+// outsider refuses to go on once another program has changed a shipped
+// database. SQLite may have reused the WAL since, so the log could miss some of
+// that program's pages, and the queue's later ones wouldn't fit without them.
+//
+// SQLite counts for each connection what others commit. tx is nil just after a
+// commit, and holds the writer's lock before one. A new connection has to begin
+// its count under that lock, when the WAL shows whether anyone came between.
+func (d *DB) outsider(tx *sql.Tx) error {
+	if d.shipping == nil || tx != nil && d.version != 0 {
+		return nil
+	}
+	var now int64
+	var err error
+	if tx == nil {
+		now, err = dataVersion(d.w)
+	} else {
+		var p Pages
+		if p, err = d.tail.next(d.path); err == nil && len(p.No) == 0 {
+			d.version, err = dataVersion(tx)
+			now = d.version
+		}
+	}
+	if err == nil && (now == 0 || now != d.version) {
+		err = errOutsider
+	}
+	return err
+}
+
 // commit ends the transaction of decision next, or of a change without one if
 // that is 0, and ships it. The caller holds the writer.
 func (d *DB) commit(tx *sql.Tx, next uint64) error {
@@ -143,8 +179,11 @@ func (d *DB) commit(tx *sql.Tx, next uint64) error {
 		if p, failed = d.tail.next(d.path); failed == nil && len(p.No) == 0 && next != 0 && err == nil {
 			failed = errors.New("its pages are not there")
 		}
+		if failed == nil && err == nil {
+			failed = d.outsider(nil)
+		}
 		if failed != nil {
-			err = fmt.Errorf("%w: read the WAL: %w", errUnsettled, failed)
+			err = fmt.Errorf("%w: its pages: %w", errUnsettled, failed)
 		}
 	}
 	if errors.Is(err, errUnsettled) {

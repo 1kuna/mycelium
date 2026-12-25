@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -460,6 +461,7 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 	put(t, q.db, "old", bytes.Repeat([]byte("x"), 100_000))
 	must(t, q.Confirm())
 	must(t, n.Raft.Snapshot().Error())
+	put(t, q.db, "then", "kept")
 	put(t, q.db, "last", "kept")
 	must(t, q.db.Close())
 	must(t, q.Close())
@@ -484,6 +486,11 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 		}
 		return err
 	}
+	needed := func(q *store.Claim) uint64 { // the first entry that a start applies
+		at, err := (&baseStore{queue: q}).load()
+		must(t, err)
+		return at.Index + 1
+	}
 	for what, harm := range map[string]func(*store.Claim) error{
 		"":                      func(*store.Claim) error { return nil },
 		"a page nobody rewrote": func(q *store.Claim) error { return flip(q.Copy("1"), 3*4096) },
@@ -499,23 +506,54 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 		"an entry of the log": func(q *store.Claim) error {
 			l, err := openLog(logPath(q))
 			must(t, err)
-			_, err = l.db.Exec("UPDATE log SET data=zeroblob(length(data)) WHERE i=(SELECT max(i) FROM log)-1")
+			_, err = l.db.Exec("UPDATE log SET data=zeroblob(length(data)) WHERE i=?", needed(q))
 			return errors.Join(err, l.Close())
 		},
 		"an entry gone": func(q *store.Claim) error {
 			l, err := openLog(logPath(q))
 			must(t, err)
-			_, err = l.db.Exec("DELETE FROM log WHERE i=(SELECT max(i) FROM log)-1")
+			_, err = l.db.Exec("DELETE FROM log WHERE i=?", needed(q))
 			return errors.Join(err, l.Close())
 		},
+		// What a crash can leave is no damage. A standby that received a copy
+		// died before its old log was cleared, and took entries again since.
+		"fine: a gap before the starting point": func(q *store.Claim) error {
+			l, err := openLog(logPath(q))
+			must(t, err)
+			_, err = l.db.Exec("DELETE FROM log WHERE i BETWEEN 3 AND ?", needed(q)-1)
+			return errors.Join(err, l.Close())
+		},
+		"fine: a starting point cut short": func(q *store.Claim) error {
+			return os.WriteFile(filepath.Join(q.Dir(), baseName+".tmp-1"), []byte("half"), 0o600)
+		},
 	} {
-		q := take(t, freeze(t, c.Queue))
+		dir := freeze(t, c.Queue)
+		q := take(t, dir)
 		must(t, harm(q))
-		if err := start(q); what == "" && err != nil || what != "" && !errors.Is(err, store.ErrCorrupt) {
+		fine := what == "" || strings.HasPrefix(what, "fine")
+		if err := start(q); fine && err != nil || !fine && !errors.Is(err, store.ErrCorrupt) {
 			t.Errorf("damage %q: %v", what, err)
 		} else {
 			t.Logf("%q: %v", what, err)
 		}
+		if left, _ := filepath.Glob(filepath.Join(dir, store.StandbyDir, "*.tmp-*")); len(left) != 0 {
+			t.Errorf("%q leaves %v", what, left)
+		}
+	}
+
+	// A copy that this user may not open is no damaged one, and a start that
+	// refuses removes nothing.
+	if os.Geteuid() == 0 {
+		return
+	}
+	q2 := take(t, freeze(t, c.Queue))
+	other := q2.Copy("other")
+	must(t, errors.Join(os.WriteFile(other, nil, 0o600), os.Chmod(q2.Copy("1"), 0)))
+	if err := start(q2); err == nil || errors.Is(err, store.ErrCorrupt) {
+		t.Errorf("a copy without permission: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Error(err)
 	}
 }
 

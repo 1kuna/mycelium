@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/quietsql"
 )
 
 // The writer's connection is renewed after a failed commit. With no other one
@@ -25,6 +26,55 @@ func TestARenewedWriterStillShips(t *testing.T) {
 		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "a", i) }); err != nil || pages == 0 {
 			t.Fatalf("shipped %d pages: %v", pages, err)
 		}
+	}
+}
+
+// SQLite reuses the WAL once all of it is in the database file. What another
+// program wrote could then be gone before anyone read it, and later pages would
+// be shipped to copies that lack it.
+func TestAnotherProgramsWriteEndsTheRun(t *testing.T) {
+	const write = "DELETE FROM settings WHERE id='b'; PRAGMA wal_checkpoint"
+	for name, tc := range map[string]struct {
+		does   string
+		renews bool // the queue's own connection, just before
+		ends   bool
+	}{
+		"writes":                      {write, false, true},
+		"writes to a new connection":  {write, true, true},
+		"empties the WAL":             {"PRAGMA wal_checkpoint(TRUNCATE)", false, true},
+		"reads":                       {"SELECT * FROM settings; PRAGMA wal_checkpoint", false, false},
+		"reads with a new connection": {"SELECT * FROM settings; PRAGMA wal_checkpoint", true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent := 0
+			_, d := shipped(t, &Shipping{Begin: func() (func(Pages, error) error, error) {
+				return func(_ Pages, err error) error {
+					if err == nil {
+						sent++
+					}
+					return err
+				}, nil
+			}})
+			defer d.Close()
+			save(t, d, "a"+strings.Repeat("x", 100<<10))
+			save(t, d, "b")
+			before := sent
+			if tc.renews {
+				d.renewWriter()
+			}
+			other := quietsql.Open(sqliteDSN(d.path, "mode=rw"))
+			_, err := other.Exec(tc.does)
+			if err := errors.Join(err, other.Close()); err != nil {
+				t.Fatal(err)
+			}
+			_, err = d.Write(func(tx *Tx) error { return tx.Put(Settings, "c", 1) })
+			if ends := errors.Is(err, errUnsettled); ends != tc.ends || !ends && err != nil || ends != (sent == before) {
+				t.Errorf("sent %d: %v", sent-before, err)
+			}
+			if tc.ends {
+				<-d.Damaged()
+			}
+		})
 	}
 }
 

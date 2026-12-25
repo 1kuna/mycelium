@@ -162,7 +162,7 @@ func Start(c Config) (*Node, error) {
 		return nil, err
 	}
 	if at != nil {
-		err = n.resume(*at)
+		err = damaged(n.resume(*at), at.Configuration.Servers)
 	}
 	if err != nil {
 		return nil, errors.Join(err, n.logs.Close(), n.file.close())
@@ -199,6 +199,15 @@ func Start(c Config) (*Node, error) {
 	return n, nil
 }
 
+// damaged says what to do instead of what store.ErrCorrupt advises, if other
+// machines hold what a backup would lack.
+func damaged(err error, members []raft.Server) error {
+	if errors.Is(err, store.ErrCorrupt) && len(members) > 1 {
+		err = fmt.Errorf("other machines hold this queue too, so take a new copy from one of them and not from a backup: %w", err)
+	}
+	return err
+}
+
 // resume takes the copy that an earlier run left here.
 func (n *Node) resume(at base) error {
 	term, err := n.logs.GetUint64([]byte("CurrentTerm"))
@@ -215,7 +224,10 @@ func (n *Node) resume(at base) error {
 	if last > at.Index {
 		n.file.until = last
 	}
-	return errors.Join(n.file.open(at), removeOthers(n.cfg.Queue, at.Copy))
+	if err := n.file.open(at); err != nil {
+		return err // and leave the folder as it is
+	}
+	return removeOthers(n.cfg.Queue, at.Copy)
 }
 
 // Failed is closed once the queue on this machine must end. Err says why.
@@ -262,7 +274,7 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	}
 	file, err := n.file.run()
 	if err != nil {
-		return nil, err
+		return nil, damaged(err, n.Raft.GetConfiguration().Configuration().Servers)
 	}
 	go func() {
 		for leads := range n.Raft.LeaderCh() {
@@ -401,7 +413,7 @@ func (n *Node) prove(ctx context.Context) {
 		}
 		next = proveEvery
 		if err := n.file.copyTo(io.Discard, func(start time.Time, size int) error { return store.Yield(ctx, start, int64(size)) }); err != nil && ctx.Err() == nil {
-			n.fail(err)
+			n.fail(damaged(err, n.Raft.GetConfiguration().Configuration().Servers))
 			return
 		}
 	}

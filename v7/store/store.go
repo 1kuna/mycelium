@@ -162,6 +162,7 @@ type DB struct {
 	sync     string    // SQLite's setting: a shipped database needs none
 	shipping *Shipping // nil unless other machines stand by
 	tail     walTail
+	version  int64 // see outsider
 	// SQLite removes the WAL when the last connection closes. This one of a
 	// shipped database stays, so that the tail keeps its file when the writer's
 	// connection is renewed.
@@ -294,6 +295,9 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 		if d.keep, err = d.r.Conn(ctx); err == nil {
 			var n int // SQLite opens the WAL at the first read
 			err = d.keep.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
+		}
+		if err == nil {
+			d.version, err = dataVersion(d.w)
 		}
 		if err != nil {
 			d.Close()
@@ -467,6 +471,9 @@ func (d *DB) write(fn func(*Tx) error) (uint64, error) {
 		return 0, err
 	}
 	defer d.rollback(tx)
+	if err := d.outsider(tx); err != nil {
+		return 0, fmt.Errorf("%w: %w", errUnsettled, err)
+	}
 	t := &Tx{tx: tx, write: true}
 	if err := fn(t); err != nil {
 		return 0, err

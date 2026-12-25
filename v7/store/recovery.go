@@ -44,6 +44,7 @@ func (d *DB) settle(next uint64, failed error) error {
 // renewWriter closes the writer's connection. A failed commit or rollback
 // can leave its transaction open, and closing it rolls that back.
 func (d *DB) renewWriter() {
+	d.version = 0
 	d.w.SetMaxIdleConns(0)
 	d.w.SetMaxIdleConns(1)
 }
