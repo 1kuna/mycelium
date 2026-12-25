@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
@@ -118,53 +121,96 @@ func TestAttemptBytesCountsAFileOnce(t *testing.T) {
 	}
 }
 
-// Clearing the image a launch is about to use only leaves it to be built again
-// in room that isn't there.
-func TestLaunchRestoringTheFloorKeepsWhatItUses(t *testing.T) {
-	const gib = 1 << 30
-	model := contract.FileRef{SHA256: "model"}
+// What an accepted launch will use stays until its stores hold it. Clearing the
+// disk for one production launch once took its own image, or that of another.
+func TestAcceptedLaunchKeepsWhatItWillUse(t *testing.T) {
+	const mib = 1 << 20
 	for _, c := range []struct {
 		name    string
-		sizes   map[string]uint64
+		lent    uint64
+		peer    bool // another launch here already waits to use the other image
 		removed []string
+		refused bool
 	}{
-		{"only its own", map[string]uint64{"image": 12 * gib}, nil},
-		{"its own and another's", map[string]uint64{"image": 4 * gib, contract.FileKey(model): 4 * gib, "other": 4 * gib}, []string{"other"}},
+		{name: "still short without the other image", lent: 20 * mib, refused: true},
+		{name: "room without the other image", lent: 21 * mib, removed: []string{"other"}},
+		{name: "the other image is spoken for", lent: 21 * mib, peer: true, refused: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			h := newHarness(t)
-			cache := &sizedCache{volume: h.root, sizes: c.sizes}
-			sweep := files.NewSweeper(10 * gib)
-			sweep.Register(cache)
-			sweep.SetNeeded(map[string]string{"image": "production", contract.FileKey(model): "production", "other": "production"})
-			h.w.cfg.Sweeper = sweep
-			err := h.w.promiseDisk(&attempt{launchCtx: h.ctx, dirs: attemptDirs(h.root, "job-1-1"), launch: contract.Launch{
-				Inputs:  contract.FileManifest{"model": model},
-				Variant: contract.Variant{Environment: &contract.EnvironmentRecipe{Key: "recipe", ImageKey: "image"}},
-			}})
-			if errors.Is(err, files.ErrNoRoom) != (c.removed == nil) || !slices.Equal(cache.removed, c.removed) {
-				t.Fatalf("removed %v: %v", cache.removed, err)
+			h := makeHarness(t)
+			sweep := files.NewSweeper(c.lent)
+			images := &imageShelf{volume: h.root, sizes: map[string]uint64{"image": 10 * mib, "other": 6 * mib}}
+			sweep.Register(images)
+			stager := files.NewStager(filepath.Join(h.root, "inputs"), "", h.xfer, sweep)
+			inputs := contract.FileManifest{"data": h.xfer.ref(strings.Repeat("x", 5*mib))}
+			fetched := files.NewStager(filepath.Join(h.root, "inputs"), "", h.xfer, files.NewSweeper(0))
+			if err := fetched.Prefetch(t.Context(), t.Context(), contract.Launch{Inputs: inputs}); err != nil {
+				t.Fatal(err)
+			}
+			ref2, entered := contract.AttemptRef{Job: "job-2", Attempt: 1}, make(chan struct{}, 2)
+			cfg := h.config()
+			cfg.Sweeper, cfg.Stager, cfg.Envs = sweep, stager, stalledEnvs{entered: entered}
+			h.bootWith(cfg)
+			launch := func(ref contract.AttemptRef, image string, inputs contract.FileManifest) contract.Directive {
+				return start(ref, func(l *contract.Launch) {
+					l.Class, l.Inputs = "production", inputs
+					l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe of " + image, ImageKey: image}
+				})
+			}
+			if c.peer {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{launch(ref2, "other", nil)}})
+				h.cycle()
+				<-entered
+			}
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{launch(ref1, "image", inputs)}})
+			h.cycle()
+			if c.refused {
+				h.until(h.phase(ref1, contract.PhaseRefused), false)
+			} else {
+				<-entered
+			}
+			if got := images.gone(); !slices.Equal(got, c.removed) {
+				t.Fatalf("removed %v, want %v", got, c.removed)
+			}
+			if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(inputs["data"])}) {
+				t.Fatalf("its input went: %v", got)
 			}
 		})
 	}
 }
 
-type sizedCache struct {
+// imageShelf is a store of images that knows no readers, as before Prepare.
+type imageShelf struct {
 	volume  string
+	mu      sync.Mutex
 	sizes   map[string]uint64
 	removed []string
 }
 
-func (c *sizedCache) Entries() []contract.CacheEntry {
+func (s *imageShelf) Entries() []contract.CacheEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []contract.CacheEntry
-	for key, size := range c.sizes {
-		out = append(out, contract.CacheEntry{Key: key, Volume: c.volume, Bytes: size})
+	for key, size := range s.sizes {
+		used := time.Unix(1, 0)
+		if key == "other" {
+			used = time.Unix(2, 0) // the launch's own would go first
+		}
+		out = append(out, contract.CacheEntry{Key: key, Volume: s.volume, Bytes: size, LastUsed: used})
 	}
 	return out
 }
 
-func (c *sizedCache) Remove(_ context.Context, key string) error {
-	delete(c.sizes, key)
-	c.removed = append(c.removed, key)
+func (s *imageShelf) Remove(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sizes, key)
+	s.removed = append(s.removed, key)
 	return nil
+}
+
+func (s *imageShelf) gone() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.removed)
 }

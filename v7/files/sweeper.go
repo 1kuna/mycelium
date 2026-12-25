@@ -30,6 +30,7 @@ type sweeper struct {
 	owners    []contract.Evictable
 	guard     contract.EvictionGuard
 	needed    map[string]string // current keys protected by the queue
+	claimed   map[string]int    // keys launches here are about to use (Claim)
 	spaceMu   sync.Mutex        // serialize the free-space sample and reservation
 	lent      uint64            // the reservation; 0: none given, MY-58's headroom rule applies
 	refused   atomic.Uint64     // the write the reservation last had no room for
@@ -171,6 +172,38 @@ func (s *sweeper) SetNeeded(needed map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.needed = needed
+}
+
+// Claim keeps every pass off the entries a launch is about to use, there or not
+// yet, until release. By then their stores know who reads them.
+func Claim(sweep contract.Sweeper, keys []string) (release func()) {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return func() {}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claimed == nil {
+		s.claimed = map[string]int{}
+	}
+	for _, key := range keys {
+		s.claimed[key]++
+	}
+	return sync.OnceFunc(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, key := range keys {
+			if s.claimed[key]--; s.claimed[key] == 0 {
+				delete(s.claimed, key)
+			}
+		}
+	})
+}
+
+func (s *sweeper) isClaimed(key string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.claimed[key] > 0
 }
 
 func (s *sweeper) SetEvictionGuard(guard contract.EvictionGuard) {
@@ -779,9 +812,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	}
 	if bytes == 0 && !spare {
 		// Production's launch may take what other production reads, but only if
-		// that brings the disk back to its floor without what it uses itself.
-		own, _ := ctx.Value(readsKey{}).([]string)
-		all = slices.DeleteFunc(all, func(c candidate) bool { return slices.Contains(own, c.entry.Key) })
+		// that brings the disk back to its floor.
 		idle := idleBytes(all, func(contract.CacheEntry) bool { return true })
 		s.spaceMu.Lock()
 		free, total, err := s.disk(path)
@@ -870,6 +901,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	evict := func(c candidate, remove func(candidate) (bool, error)) (bool, error) {
 		if !budget && !onDevice(c.entry) {
 			return false, nil // frees nothing on the volume that is short
+		}
+		if s.isClaimed(c.entry.Key) {
+			return false, nil // by a launch that came during this pass
 		}
 		removed, err := remove(c)
 		if err != nil {
@@ -975,6 +1009,7 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	for _, owner := range owners {
 		for _, e := range owner.Entries() {
 			stored = contract.AddBytes(stored, e.Bytes)
+			e.InUse = e.InUse || s.isClaimed(e.Key)
 			all = append(all, candidate{owner, e})
 		}
 	}

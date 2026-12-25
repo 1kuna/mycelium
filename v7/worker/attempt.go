@@ -378,6 +378,11 @@ func (w *worker) startLocked(l contract.Launch) {
 func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
+	launched := func() {}
+	if res == nil && a.proc == nil {
+		launched = w.claim(&a.launch)
+	}
+	defer launched()
 	if a.replay && !w.prepareReplay(a) {
 		return
 	}
@@ -389,6 +394,7 @@ func (w *worker) life(a *attempt) {
 			res = w.launch(a)
 		}
 	}
+	launched()
 	if res == nil && a.proc != nil {
 		supervise := w.supervise
 		if a.launch.Pipeline != nil {

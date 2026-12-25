@@ -199,6 +199,92 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	return out, errors.Join(findings...)
 }
 
+// Owes is what Stage will at least write for l on dir's volume, so that nothing
+// is evicted for a launch it would then refuse. It leaves out what only a
+// download tells, and what another launch is fetching.
+func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (uint64, error) {
+	private := l.WorkerData == contract.WorkerDataEphemeral
+	here, err := device(existing(dir))
+	if err != nil {
+		return 0, err
+	}
+	cache, err := device(s.root)
+	if err != nil {
+		return 0, err
+	}
+	var fetched, copied, largest uint64
+	seen := map[string]bool{}
+	// fetch counts an entry that is not cached, and reports one that is.
+	fetch := func(key string, bytes uint64) bool {
+		if seen[key] {
+			return false
+		}
+		seen[key] = true
+		if !private {
+			lock := s.keyLock(key)
+			if !lock.TryAcquire(1) {
+				return false
+			}
+			defer lock.Release(1)
+			for _, path := range []string{filepath.Join(s.root, key), keptPath(s.root, path.Base(key))} {
+				if _, err := os.Stat(path); err == nil {
+					return true
+				}
+			}
+		}
+		if private || cache == here {
+			fetched = contract.AddBytes(fetched, bytes)
+		}
+		return false
+	}
+	file := func(dest string, ref contract.FileRef) error {
+		size := uint64(max(ref.SizeBytes, 0))
+		cached := fetch(contract.FileKey(ref), size)
+		if dest != "" && !contract.SourcePart(dest) {
+			bytes, err := fileDiskBytes(existing(dir), dest, size)
+			copied, largest = contract.AddBytes(copied, bytes), max(largest, bytes)
+			return err
+		}
+		if !cached {
+			return nil
+		}
+		bytes, err := archiveDiskBytes(ctx, filepath.Join(s.root, contract.FileKey(ref)), existing(dir), false, ref.SizeBytes)
+		if err != nil {
+			return ctx.Err() // staging says what is wrong with it
+		}
+		fetched = contract.AddBytes(fetched, bytes)
+		return nil
+	}
+	if l.Source != nil {
+		err = file("", *l.Source)
+	}
+	err = errors.Join(err, launch.Inputs(l, file))
+	for _, in := range l.SharedInputs {
+		bytes := uint64(max(in.SizeBytes, 0))
+		if len(in.Manifest) > 0 {
+			bytes = manifestBytes(in.Manifest)
+		}
+		fetch(contract.SharedInputKey(in), bytes)
+	}
+	if s.clones(dir) {
+		return max(fetched, largest), err // each copy needs its room only until it is made
+	}
+	return contract.AddBytes(fetched, copied), err
+}
+
+// clones reports whether copies of cached files on dir's volume take no room.
+func (s *Stager) clones(dir string) bool {
+	from, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "clone-")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(from.Name())
+	from.Close()
+	to := filepath.Join(existing(dir), filepath.Base(from.Name()))
+	defer os.Remove(to)
+	return cloneFile(from.Name(), to) == nil
+}
+
 // Verify the entire launch and locate the optional source before writing
 // any work file. Only a frozen eval sidecar needs a dictionary for its
 // launcher receipt. Keep that exception within one submission's metadata
