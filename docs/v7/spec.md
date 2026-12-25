@@ -348,6 +348,9 @@ maintenance:
   work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
+  From the NAS it takes only spare network: it waits while a job starting there
+  copies its inputs, unless that job needs the same one, and slows down while
+  the queue's replies come late.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
   RAM follows the same memory stop rule as other hosts.

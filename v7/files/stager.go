@@ -46,6 +46,7 @@ type Stager struct {
 	keeper  *Keeper
 	root    string
 	nas     string
+	giveWay *giveWay
 	t       contract.Transfer
 	sweep   contract.Sweeper
 	hub     hub
@@ -56,7 +57,7 @@ type Stager struct {
 	evictions atomic.Uint64
 	staging   sync.RWMutex
 	mu        sync.Mutex
-	locks     map[string]*semaphore.Weighted
+	locks     map[string]*entry
 }
 
 // StagerOption configures NewStager.
@@ -81,7 +82,7 @@ func WithHub(endpoint, tokenFile string, hc *http.Client) StagerOption {
 // inputs under nasRoot ("" = no NAS). It registers its cache with the sweep.
 func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweeper, opts ...StagerOption) *Stager {
 	moved := meterOf(t)
-	st := &Stager{root: cacheRoot, nas: nasRoot, t: t, sweep: s, locks: map[string]*semaphore.Weighted{}, moved: moved, link: os.Link, chunks: newChunkIndex(cacheRoot),
+	st := &Stager{root: cacheRoot, nas: nasRoot, giveWay: newGiveWay(t), t: t, sweep: s, locks: map[string]*entry{}, moved: moved, link: os.Link, chunks: newChunkIndex(cacheRoot),
 		hub: hub{idle: maxRetransmit, endpoint: defaultHub, hc: http.DefaultClient, moved: moved}}
 	for _, o := range opts {
 		o(st)
@@ -102,6 +103,7 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
 	s.staging.RLock()
 	defer s.staging.RUnlock()
+	ctx = context.WithValue(ctx, startingKey{}, true)
 	if l.WorkerData != contract.WorkerDataEphemeral {
 		Ran(s.sweep)
 	}
@@ -109,7 +111,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
 		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
-			nas: s.nas, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, chunks: s.chunks, locks: map[string]*semaphore.Weighted{}}
+			nas: s.nas, giveWay: s.giveWay, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, chunks: s.chunks, locks: map[string]*entry{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
 				return contract.Staged{}, err
@@ -508,7 +510,7 @@ func (s *Stager) fromNAS(ctx context.Context, rel string, ref contract.FileRef, 
 		return err
 	}
 	defer f.Close()
-	if err := copyVerified(landingReader{ctx, f}, dest, ref); ctx.Err() != nil {
+	if err := copyVerified(landingReader{ctx, s.giveWay.reader(ctx, f, ref.SizeBytes)}, dest, ref); ctx.Err() != nil {
 		return ctx.Err()
 	} else if errors.Is(err, ErrIntegrity) {
 		return nameInput(fmt.Sprintf("NAS path %q", rel), fail("input_staging", "integrity", "", err))
@@ -616,15 +618,32 @@ func manifestBytes(m contract.FileManifest) uint64 {
 // ---- Entries ----------------------------------------------------------------
 
 // A reader can abandon its wait without cancelling another job's transfer.
-func (s *Stager) keyLock(key string) *semaphore.Weighted {
+func (s *Stager) keyLock(key string) *entry {
 	s.mu.Lock()
 	l := s.locks[key]
 	if l == nil {
-		l = semaphore.NewWeighted(1)
+		l = &entry{Weighted: semaphore.NewWeighted(1)}
 		s.locks[key] = l
 	}
 	s.mu.Unlock()
 	return l
+}
+
+// enter takes key's lock to stage it for a job, or ahead of one.
+func (s *Stager) enter(ctx context.Context, key string) (func(), error) {
+	e := s.keyLock(key)
+	started := s.giveWay.starts(ctx, e)
+	if err := e.Acquire(ctx, 1); err != nil {
+		started()
+		return nil, err
+	}
+	if a, _ := ctx.Value(aheadKey{}).(*ahead); a != nil {
+		a.entry = e
+	}
+	return func() {
+		e.Release(1)
+		started()
+	}, nil
 }
 
 func fileDiskBytes(volume, name string, size uint64) (uint64, error) {
@@ -761,11 +780,11 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 		return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 	}
 	key := contract.FileKey(ref)
-	lock := s.keyLock(key)
-	if err := lock.Acquire(ctx, 1); err != nil {
+	release, err := s.enter(ctx, key)
+	if err != nil {
 		return "", 0, err
 	}
-	defer lock.Release(1)
+	defer release()
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}
@@ -839,16 +858,15 @@ func (s *Stager) read(ctx context.Context, key string, produced time.Duration, b
 // Prefetch fetches a waiting job's cached inputs into the shared cache
 // ahead of its start, at the lowest I/O priority and inside the storage
 // reservation, evicting only entries nobody reads (#3378). Staging the job
-// later finds them cached.
-func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
+// later finds them cached. Once next ends, another job is fetched for first:
+// an input on its way from the NAS still arrives, since who is next can change
+// every few seconds and a large one would never end. ctx ends that too.
+func (s *Stager) Prefetch(ctx, next context.Context, l contract.Launch) error {
 	if s.private || l.WorkerData == contract.WorkerDataEphemeral {
 		return nil
 	}
 	s.staging.RLock()
 	defer s.staging.RUnlock()
-	restore := localfs.BackgroundIO()
-	defer restore()
-	ctx = WithBackground(ctx)
 	// A reader folder that goes with the fetch leaves the entries idle.
 	dir, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "prefetch-")
 	if err != nil {
@@ -856,25 +874,39 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 	}
 	defer os.RemoveAll(dir)
 	var errs []error
-	if l.Source != nil {
-		_, _, err := s.file(ctx, *l.Source, dir, s.fromQueue(*l.Source))
+	fetch := func(ctx context.Context, one func(context.Context) (string, uint64, error)) {
+		if err := next.Err(); err != nil {
+			errs = append(errs, err)
+			return
+		}
+		restore := sync.OnceFunc(localfs.BackgroundIO())
+		defer restore()
+		_, _, err := one(context.WithValue(WithBackground(ctx), aheadKey{}, &ahead{hurry: restore}))
 		errs = append(errs, err)
+	}
+	if l.Source != nil {
+		fetch(next, func(ctx context.Context) (string, uint64, error) {
+			return s.file(ctx, *l.Source, dir, s.fromQueue(*l.Source))
+		})
 	}
 	for _, dest := range slices.Sorted(maps.Keys(l.Inputs)) {
 		ref := l.Inputs[dest]
 		if !validRef(ref) {
 			continue
 		}
-		_, _, err := s.file(ctx, ref, dir, s.fromQueue(ref))
-		errs = append(errs, err)
+		fetch(next, func(ctx context.Context) (string, uint64, error) {
+			return s.file(ctx, ref, dir, s.fromQueue(ref))
+		})
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
-		_, _, err := s.shared(ctx, l.SharedInputs[name], dir, false)
-		errs = append(errs, err)
+		in, until := l.SharedInputs[name], next
+		if in.NAS != "" {
+			until = ctx
+		}
+		fetch(until, func(ctx context.Context) (string, uint64, error) { return s.shared(ctx, in, dir, false) })
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.Models)) {
-		_, _, err := s.model(ctx, l.Models[name], dir, false)
-		errs = append(errs, err)
+		fetch(next, func(ctx context.Context) (string, uint64, error) { return s.model(ctx, l.Models[name], dir, false) })
 	}
 	return errors.Join(errs...)
 }
@@ -929,11 +961,11 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.
 func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(context.Context, string, func(uint64) error) (uint64, error)) (string, uint64, error) {
-	lock := s.keyLock(key)
-	if err := lock.Acquire(ctx, 1); err != nil {
+	release, err := s.enter(ctx, key)
+	if err != nil {
 		return "", 0, err
 	}
-	defer lock.Release(1)
+	defer release()
 	if err := s.use(key, dir); err != nil {
 		return "", 0, err
 	}
