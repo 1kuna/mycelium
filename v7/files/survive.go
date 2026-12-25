@@ -6,6 +6,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -104,7 +105,8 @@ const (
 	protectWait  = 20 * time.Second // then the caller sends its request again
 	protectPoll  = 50 * time.Millisecond
 	keeperWait   = 15 * time.Minute // for one file, on a machine that says it is fetching it
-	shareStalled = 15 * time.Second // without one byte written to the share
+	keeperGap    = time.Minute      // without anyone asking, after which the next wait is a new one
+	shareStalled = 15 * time.Second // without one byte written to the share, or read back from it
 	shareRest    = 10 * time.Second // after the share refused a file
 )
 
@@ -117,12 +119,27 @@ func (s *Store) Protect(ctx context.Context, files []contract.OwnedFile) error {
 		return nil
 	}
 	s.Named(files)
+	return awaitCopies(ctx, files, func(f contract.OwnedFile) (safe, coming bool) { return s.outlives(f.FileRef) })
+}
+
+// ProtectProjectWheels is Protect for a project's wheels, which only the NAS
+// keeps a second copy of.
+func (s *Store) ProtectProjectWheels(ctx context.Context, project string, wheels []contract.FileRef) error {
+	if !s.surviving.Load() || s.cold == nil {
+		return nil
+	}
+	return awaitCopies(ctx, wheels, func(ref contract.FileRef) (safe, coming bool) {
+		return s.cold.outlives(wheelFile(filepath.Join(wheelsFolder, wheelScope(project), ref.SHA256), ref.SizeBytes))
+	})
+}
+
+func awaitCopies[F any](ctx context.Context, files []F, outlives func(F) (safe, coming bool)) error {
 	over := time.NewTimer(protectWait)
 	defer over.Stop()
 	for {
 		waits := files[:0:0]
 		for _, f := range files {
-			if safe, coming := s.outlives(f.FileRef); !safe && coming {
+			if safe, coming := outlives(f); !safe && coming {
 				waits = append(waits, f)
 			}
 		}
@@ -146,7 +163,7 @@ func (s *Store) outlives(ref contract.FileRef) (safe, coming bool) {
 	if safe, coming = s.index.outlives(ref); safe || s.cold == nil {
 		return safe, coming
 	}
-	onShare, toShare := s.cold.outlives(ref)
+	onShare, toShare := s.cold.outlives(blobFile(ref))
 	return onShare, coming || toShare
 }
 
@@ -194,36 +211,41 @@ func (x *index) outlives(ref contract.FileRef) (safely, coming bool) {
 	if !coming {
 		return false, false
 	}
-	since, waited := x.slow[ref.SHA256]
-	if !waited {
-		if x.slow == nil {
-			x.slow = map[string]time.Time{}
-		}
-		x.slow[ref.SHA256], since = now, now
+	w, waited := x.slow[ref.SHA256]
+	if !waited || now.Sub(w.last) > keeperGap {
+		w.since = now
 	}
-	return false, now.Sub(since) < keeperWait
+	w.last = now
+	if x.slow == nil {
+		x.slow = map[string]wait{}
+	}
+	x.slow[ref.SHA256] = w
+	return false, now.Sub(w.since) < keeperWait
 }
+
+// wait is since when a decision has waited for a file, and when it last asked.
+type wait struct{ since, last time.Time }
 
 // asked are the files a decision waits for. They go to the share ahead of
 // everything else, at full speed and beside the driver, which may be reading
 // a folder or a large file for minutes.
 type asked struct {
-	files   []storedFile
-	wake    chan struct{}
-	working int
-	until   time.Time    // the share refused one: ask nothing before this
-	moved   atomic.Int64 // when a byte last went to the share for one of them
+	files []storedFile
+	under map[string]bool // those and the ones being copied now, by key: each has one copier
+	wake  chan struct{}
+	until time.Time    // the share refused one: ask nothing before this
+	moved atomic.Int64 // when a byte of one of them last went to the share or came back
 }
 
 const askedCopiers = 4
 
-func (c *ColdTier) outlives(ref contract.FileRef) (safe, coming bool) {
+func (c *ColdTier) outlives(file storedFile) (safe, coming bool) {
 	l, now := &c.copies, c.clock.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	f := l.files[ref.SHA256]
+	f := l.files[file.key()]
 	if f == nil { // the first scan hasn't come to it
-		f = l.entry(blobFile(ref))
+		f = l.entry(file)
 		f.hot = true
 	}
 	switch {
@@ -231,11 +253,11 @@ func (c *ColdTier) outlives(ref contract.FileRef) (safe, coming bool) {
 		return true, false
 	case !f.hotGood() || f.tries >= 2 || now.Before(l.asked.until):
 		return false, false
-	case !f.asked:
-		if l.asked.working == 0 && len(l.asked.files) == 0 {
+	case !l.asked.under[file.key()]:
+		if len(l.asked.under) == 0 {
 			l.asked.moved.Store(now.UnixNano())
 		}
-		l.entry(f.file).asked = true
+		l.asked.under[file.key()] = true
 		l.asked.files = append(l.asked.files, f.file)
 		l.asked.signal()
 	}
@@ -267,7 +289,6 @@ func (c *ColdTier) serveAsked(ctx context.Context, paused func() bool) {
 		if len(l.asked.files) > 0 {
 			l.asked.signal()
 		}
-		l.asked.working++
 		l.mu.Unlock()
 
 		l.asked.moved.Store(c.clock.Now().UnixNano())
@@ -276,9 +297,8 @@ func (c *ColdTier) serveAsked(ctx context.Context, paused func() bool) {
 			return
 		}
 		l.mu.Lock()
-		l.asked.working--
+		delete(l.asked.under, file.key())
 		f := l.entry(file)
-		f.asked = false
 		switch {
 		case err == nil:
 		case refused:
@@ -306,21 +326,13 @@ func (c *ColdTier) saveAsked(ctx context.Context, file storedFile, paused func()
 	}
 	defer root.Close()
 	if cold, ok := c.copies.cold(file.key()); ok && !cold.checked {
-		_, err = c.readCopy(ctx, root, file, nil)
+		t := newTurn(ctx, c.clock, nil, nil)
+		t.moved = &c.copies.asked.moved
+		defer t.end()
+		_, err = c.readCopy(ctx, root, file, t)
 	} else if !ok {
 		_, err = c.saveOne(ctx, root, file, paused, nil)
 	}
 	var floor *nasFloorError
 	return c.ends(ctx, root, err) || errors.As(err, &floor), err
-}
-
-// stampWriter notes that bytes still move.
-type stampWriter struct {
-	clock contract.Clock
-	at    *atomic.Int64
-}
-
-func (w stampWriter) Write(p []byte) (int, error) {
-	w.at.Store(w.clock.Now().UnixNano())
-	return len(p), nil
 }

@@ -69,9 +69,14 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
-		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget, t)
+		budget := c.budget
+		if t != nil && t.rests == nil {
+			budget = nil // a decision waits for it
+		}
+		return verifyColdFile(ctx, root, path, ref, c.mount != "", budget, t)
 	}
 	c.copies.files, c.copies.wake, c.copies.asked.wake = map[string]*fileCopies{}, make(chan struct{}, 1), make(chan struct{}, 1)
+	c.copies.asked.under = map[string]bool{}
 	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
 	return c
@@ -452,8 +457,11 @@ func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info f
 		return false, err
 	}
 	after, err := c.shared(root, file)
-	if err != nil || after == nil || !os.SameFile(current, after) {
+	if err != nil || after == nil {
 		return false, err
+	}
+	if !sameCopy(current, after) {
+		return false, errCopyChanged
 	}
 	var checked bool
 	if made {
@@ -473,15 +481,12 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 		return nil, err
 	}
 	// The unfinished copy stays in the file's own folder, so no folder can
-	// fail more files than it holds. Only this driver uses the plain name.
+	// fail more files than it holds. Its name is this copy's alone: others may
+	// be copying the same file, in this queue or in one it took over from.
 	path := file.path()
-	tmp, budget, extra := filepath.Join(filepath.Dir(path), partialCopy), c.budget, io.Discard
+	tmp, budget := filepath.Join(filepath.Dir(path), partialCopy+"."+randomName()), c.budget
 	if rests == nil {
-		tmp += "." + filepath.Base(path)
-		budget, extra = nil, stampWriter{c.clock, &c.copies.asked.moved}
-	}
-	if err := root.Remove(tmp); err != nil && !missing(err) {
-		return nil, err
+		budget = nil
 	}
 	release, err := c.space.reserve(uint64(file.SizeBytes), c.floor, func() (uint64, uint64, error) {
 		return c.disk(root)
@@ -501,8 +506,11 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	h := sha256.New()
 	turn := newTurn(ctx, c.clock, src, rests)
 	defer turn.end()
+	if rests == nil {
+		turn.moved = &c.copies.asked.moved
+	}
 	// Draining keeps the share's own pace in what the turn measures.
-	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h, extra)), budget.reader(ctx, turn.reader(coldSource{src, paused})))
+	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h)), budget.reader(ctx, turn.reader(coldSource{src, paused})))
 	if err == nil && (n != file.SizeBytes || hex.EncodeToString(h.Sum(nil)) != file.SHA256) {
 		err = sourceError{ErrIntegrity}
 	}
@@ -512,8 +520,19 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err == nil {
 		err = turn.rest()
 	}
+	var hashed fs.FileInfo
+	if err == nil {
+		hashed, err = f.Stat()
+	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
+	}
+	written, err := root.Lstat(tmp)
+	if err != nil {
+		return nil, err
+	}
+	if !os.SameFile(hashed, written) || written.Size() != file.SizeBytes {
+		return nil, errCopyChanged
 	}
 	if _, busy := c.mutations.LoadOrStore(file.key(), struct{}{}); busy {
 		return nil, nil
@@ -544,7 +563,11 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.Rename(tmp, path); err != nil {
 		return nil, err
 	}
-	return c.shared(root, file)
+	published, err := c.shared(root, file)
+	if err == nil && (published == nil || !sameCopy(written, published)) {
+		return nil, errCopyChanged // only the bytes hashed above are known to be right
+	}
+	return published, err
 }
 
 type coldSource struct {

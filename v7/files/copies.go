@@ -184,10 +184,10 @@ type copies struct {
 	host      string                            // the queue's own machine; "" while the store keeps no copies
 	own       map[string]int64                  // the store's own files
 	refs      map[string]int64                  // the files the queue's index references, wherever their bytes are
-	owners    map[string]map[string]int         // whose each of those files is
+	owners    map[string]map[string]int         // whose each of those files is: nil if it was recorded before owners were, empty if nothing named it yet
 	naming    naming                            // what the queue said about that since
 	policy    *contract.Policy                  // where owners let their files be stored
-	slow      map[string]time.Time              // files a decision waits for, and since when
+	slow      map[string]wait                   // files a decision waits for, and since when
 	listing   map[string]struct{}               // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{}               // digests retention removed and nothing stored again
 	dirty     map[string]struct{}               // digests whose holders changed
@@ -275,6 +275,9 @@ func (x *index) landed(ref contract.FileRef) {
 	x.own[ref.SHA256] = ref.SizeBytes
 	delete(x.condemned, ref.SHA256)
 	if x.refs != nil {
+		if _, indexed := x.refs[ref.SHA256]; !indexed && x.owners[ref.SHA256] == nil {
+			x.owners[ref.SHA256] = map[string]int{}
+		}
 		x.refs[ref.SHA256] = ref.SizeBytes // the queue indexes it before the upload is acknowledged
 	}
 	if x.host != "" {
@@ -320,7 +323,7 @@ func (x *index) referenced(refs []contract.OwnedFile) {
 			continue
 		}
 		if _, held := x.own[sha]; held {
-			now[sha] = size
+			now[sha], owners[sha] = size, x.owners[sha]
 		} else {
 			x.touch(sha)
 		}
@@ -666,10 +669,13 @@ func (x *index) mayDrop(sha, machine string) bool {
 // holdersOf lists the store and every machine that holds or is fetching
 // sha. With candidates it adds each present machine with room for it;
 // free leaves out the candidates that are busy with another fetch. A file
-// without an owner stays where it is: who may keep it isn't known yet.
+// nothing has named yet stays where it is: who may keep it isn't known.
 func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
 	var hs []CopyHolder
 	owners := x.owners[sha]
+	_, indexed := x.refs[sha]
+	older := indexed && owners == nil // recorded before owners were
+	unnamed := len(owners) == 0 && !older
 	var standby map[string]string
 	if at := x.standby.Load(); at != nil {
 		standby = *at
@@ -688,13 +694,13 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 		for _, ref := range h.keeping {
 			room -= ref.SizeBytes
 		}
-		if _, failed := h.failed[sha]; failed || len(owners) == 0 {
+		if _, failed := h.failed[sha]; failed || unnamed {
 			room = 0
 		}
 		if _, suspect := h.suspect[sha]; suspect || held && h.files[sha] != size {
 			continue // unverified or short bytes are no copy, and no place to put one
 		}
-		barred := x.policy != nil && !x.policy.Stores(owners, name)
+		barred := x.policy != nil && !unnamed && !x.policy.Stores(owners, name)
 		if !held && !keeping && (!candidates || barred || !h.present || room < size || free && h.fetching != "") {
 			continue
 		}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -158,7 +159,7 @@ func (n *QueueNode) open() error {
 			if err != nil {
 				return findings // the variant compiler reports malformed wheel plans
 			}
-			checked := make(map[contract.FileRef]bool, len(refs))
+			checked, missing := make(map[contract.FileRef]bool, len(refs)), len(findings)
 			for _, ref := range refs {
 				if checked[ref] {
 					continue
@@ -172,6 +173,11 @@ func (n *QueueNode) open() error {
 				if !present {
 					findings = append(findings, &contract.APIError{Status: 400, Code: "job_environment_invalid",
 						Message: "upload the project wheel with SHA-256 " + ref.SHA256 + " and the locked size before submitting"})
+				}
+			}
+			if len(findings) == missing {
+				if err := blobs.ProtectProjectWheels(ctx, s.Project, slices.Collect(maps.Keys(checked))); err != nil {
+					findings = append(findings, err)
 				}
 			}
 			return findings

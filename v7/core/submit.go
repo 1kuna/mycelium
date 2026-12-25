@@ -154,6 +154,9 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
+	if notYet(preflight) {
+		return preflight
+	}
 	if r.Replicas || r.QueueReplicas {
 		if err := validateReplicas(spec, preflight); err != nil {
 			return err
@@ -396,6 +399,13 @@ func unknownExtension(s contract.Spec) error {
 	return fieldErr("extension_unknown", "extension", fmt.Sprintf("extension %q is not registered", cmp.Or(s.Extension, s.ExtensionDigest)))
 }
 
+// notYet reports a finding that says nothing about the job, only that the
+// file store can't answer yet, so the sender asks again.
+func notYet(err error) bool {
+	var e *contract.APIError
+	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileCopyPending)
+}
+
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
 	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
@@ -427,12 +437,16 @@ func (q *Queue) specOf(id string) contract.Spec {
 // protect returns once files, which s is about to hold, would survive the
 // queue's machine. Call without q.mu, before the decision that names them.
 func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
+	return q.protectFor(ctx, s.FileOwners(), refs(files))
+}
+
+func (q *Queue) protectFor(ctx context.Context, owners map[string]int, files []contract.FileRef) error {
 	b, ok := q.cfg.Blobs.(copyKeeper)
 	if !ok || len(files) == 0 {
 		return nil
 	}
-	owners, named := s.FileOwners(), make([]contract.OwnedFile, 0, len(files))
-	for _, ref := range refs(files) {
+	named := make([]contract.OwnedFile, 0, len(files))
+	for _, ref := range files {
 		named = append(named, contract.OwnedFile{FileRef: ref, For: owners})
 	}
 	return b.Protect(ctx, named)

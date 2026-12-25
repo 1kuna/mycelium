@@ -32,6 +32,9 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	if fileStoreUnavailable(filesErr) {
 		return contract.Job{}, filesErr
 	}
+	if notYet(findings) {
+		return contract.Job{}, findings
+	}
 	holder := spec
 	if slices.ContainsFunc(jobs, func(j *store.Job) bool { return j.Spec.WorkerData != "" }) {
 		holder.WorkerData = contract.WorkerDataEphemeral // one private stage keeps them all private

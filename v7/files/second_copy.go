@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -73,7 +74,6 @@ type fileCopies struct {
 	bad    bool // the local copy could not be read back
 	tries  int  // failures since the last scan: after two, or a bad local copy, that waits for the next
 	cold   *coldCopy
-	asked  bool        // a decision waits for the copy
 	rotten fs.FileInfo // the share's file failed its check and needs replacing
 }
 
@@ -342,6 +342,9 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 	if file, found := c.nextUnchecked(); found {
 		return true, c.checkCopy(ctx, root, file, paused)
 	}
+	l.mu.Lock()
+	held := len(l.held) // a decision's copier adds to it
+	l.mu.Unlock()
 	switch trouble := cmp.Or(l.scanTrouble, l.roomTrouble); {
 	case trouble != nil:
 		l.report("waiting", trouble)
@@ -349,7 +352,7 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 		l.report("waiting", l.floor)
 	case l.partial || l.unsettled() || len(l.unindexed)+len(l.rowless) > 0:
 		l.report("waiting", errors.New("some files failed"))
-	case len(l.held) > 0:
+	case held > 0:
 		l.report("copying", nil) // settles next minute
 	default:
 		l.report("ready", nil)
@@ -501,7 +504,9 @@ func (c *ColdTier) nextMissing() (storedFile, bool) {
 			l.mu.Unlock()
 		}
 	}
-	return l.next(func(f *fileCopies) bool { return f.hotGood() && f.tries < 2 && f.cold == nil }, &l.urgent, &l.fresh, &l.backlog)
+	return l.next(func(f *fileCopies) bool {
+		return f.hotGood() && f.tries < 2 && f.cold == nil && !l.asked.under[f.file.key()]
+	}, &l.urgent, &l.fresh, &l.backlog)
 }
 
 // nextUnchecked picks a copy that was found rather than made here, or a
@@ -573,7 +578,9 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	c.copies.proven.add(file, before)
 	c.copies.change(file.key(), func(f *fileCopies) {
 		if f.cold != nil && sameCopy(f.cold.info, before) {
-			f.cold.checked, f.tries = true, 0
+			checked := *f.cold // others may still read the record this replaces
+			checked.checked = true
+			f.cold, f.tries = &checked, 0
 		}
 	})
 	return before, nil
@@ -794,10 +801,8 @@ func listFiles(root *os.Root, stop func() error) (*fileList, error) {
 			trouble(folder, err)
 			for _, name := range names {
 				path := filepath.Join(folder, name.Name())
-				if name.Name() == partialCopy {
-					trouble(path, root.Remove(path))
-				} else if strings.HasPrefix(name.Name(), partialCopy) {
-					// Others may be at work on this one.
+				if strings.HasPrefix(name.Name(), partialCopy) {
+					// Someone may still be writing a young one.
 					if info, err := root.Lstat(path); err == nil && time.Since(info.ModTime()) > scanEvery {
 						trouble(path, root.Remove(path))
 					}
@@ -1131,6 +1136,7 @@ type turn struct {
 	bytes   int64
 	read    int64
 	restore func()
+	moved   *atomic.Int64 // when bytes last moved, for whoever waits for them
 }
 
 func newTurn(ctx context.Context, clock contract.Clock, src *os.File, rests func() bool) *turn {
@@ -1164,6 +1170,9 @@ func (t turnReader) Read(p []byte) (n int, err error) {
 func (t turnWriter) Write(p []byte) (n int, err error) {
 	t.work(func() { n, err = t.w.Write(p) })
 	t.bytes += int64(n)
+	if t.moved != nil {
+		t.moved.Store(t.clock.Now().UnixNano())
+	}
 	if err != nil || t.bytes < mib {
 		return n, err
 	}

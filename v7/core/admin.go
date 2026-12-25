@@ -322,6 +322,15 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	if err != nil {
 		return contract.ExtensionRegistration{}, err
 	}
+	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
+	q.mu.RLock()
+	_, known := q.exts[e.Digest]
+	q.mu.RUnlock()
+	if !known {
+		if err := q.protectFor(ctx, owners, files); err != nil {
+			return contract.ExtensionRegistration{}, err
+		}
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, old := range q.exts {
@@ -335,7 +344,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
-		w.nameFor(map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)...)
+		w.nameFor(owners, files...)
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Extensions, e.Digest, row) })
 		return nil
 	})

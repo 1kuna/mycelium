@@ -683,16 +683,15 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 			continue
 		}
 		i, ok := named[r.SHA256]
+		if r.For == nil {
+			r.For = nobody
+		}
 		if !ok {
 			named[r.SHA256] = len(rows)
 			rows = append(rows, File{OwnedFile: r, Seen: at})
 		} else if was := rows[i].For; !maps.Equal(was, r.For) {
 			rows[i].For = maps.Clone(r.For)
-			if rows[i].For == nil {
-				rows[i].For = was
-			} else {
-				maps.Copy(rows[i].For, was)
-			}
+			maps.Copy(rows[i].For, was)
 		}
 	}
 	if len(rows) == 0 {
@@ -702,11 +701,14 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	if err != nil {
 		return err
 	}
+	// Storing the bytes of a file again names nobody, so it changes nothing
+	// about whose the file is.
+	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
 		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
-			THEN json_patch(CAST(files.data AS TEXT), CAST(excluded.data AS TEXT))
-			ELSE json_patch(CAST(excluded.data AS TEXT), CAST(files.data AS TEXT)) END AS BLOB)`, at.UnixNano(), string(data))
+			THEN json_patch(CAST(files.data AS TEXT), `+sent+`)
+			ELSE json_patch(`+sent+`, CAST(files.data AS TEXT)) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
 }
 
@@ -714,12 +716,15 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 // however recently they were named.
 func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 	for _, r := range refs {
-		if err := t.Put(Files, r.SHA256, File{OwnedFile: contract.OwnedFile{FileRef: r}, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+		if err := t.Put(Files, r.SHA256, File{OwnedFile: contract.OwnedFile{FileRef: r, For: nobody}, Seen: Dropped}, Dropped.UnixNano()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
+
+// nobody owns an upload until something names it.
+var nobody = map[string]int{}
 
 // Dropped is when a file nobody will want again was last seen.
 var Dropped = time.Unix(0, 1).UTC()

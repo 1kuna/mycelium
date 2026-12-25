@@ -1643,6 +1643,13 @@ type Policy struct {
 // need it, given everyone the file was stored for. The queue's own file store
 // keeps every file and isn't asked.
 func (p Policy) Stores(owners map[string]int, machine string) bool {
+	if owners == nil { // it may be any project's
+		for _, on := range p.StoredOn {
+			if !slices.Contains(on, machine) {
+				return false
+			}
+		}
+	}
 	for owner := range owners {
 		if owner == ownerPrivate {
 			return false
@@ -1671,11 +1678,12 @@ func (s Spec) FileOwners() map[string]int {
 	return owners
 }
 
-// OwnedFile is a stored file and everyone it was stored for. An upload that
-// nothing has named yet has no owner.
+// OwnedFile is a stored file and everyone it was stored for. For is empty
+// while nothing has named an upload, and nil for a file recorded by a release
+// that didn't note owners.
 type OwnedFile struct {
 	FileRef
-	For map[string]int `json:"for,omitempty"`
+	For map[string]int `json:"for,omitzero"`
 }
 
 // MachineRestriction explains the first owner policy rule that excludes a host.
