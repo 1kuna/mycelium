@@ -156,15 +156,7 @@ func TestCutAroundAStartRunsTheCommandOnce(t *testing.T) {
 					}
 					step()
 				}
-				for i, h := range nodes {
-				h.w.mu.Lock()
-				for ref, at := range h.w.attempts {
-					t.Logf("seen at failure: node %d attempt %d phase %v", i, ref.Attempt, at.phase)
-				}
-				h.w.mu.Unlock()
-				t.Logf("seen at failure: node %d ran %d events %v", i, ran(h), h.ev.all())
-			}
-			t.Fatalf("never saw %s", what)
+				t.Fatalf("never saw %s", what)
 			}
 			for range 5 {
 				step()
