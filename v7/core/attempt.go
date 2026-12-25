@@ -378,7 +378,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 						q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
 						return
 					}
-					retry.Needs = contract.AddBytes(peak.Proven(), w.refusalSample(a.Machine).RAMReserve())
+					retry.Needs = contract.AddBytes(max(peak.Seen, peak.Expected), w.refusalSample(a.Machine).RAMReserve())
 				}
 				j.RAMRetries[a.Machine] = retry
 			}
@@ -1215,7 +1215,10 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	if !pk.OverE || !pk.Killed && !provenMemoryStop(a) || len(q.machines) == 0 {
 		return ""
 	}
-	from := pk.Proven()
+	from := max(pk.Bytes, pk.Expected)
+	if pk.Killed { // only what was read of its own memory proves a need: see Outgrew
+		from = pk.Seen
+	}
 	if from == 0 {
 		return ""
 	}

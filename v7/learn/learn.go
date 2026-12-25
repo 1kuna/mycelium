@@ -585,7 +585,7 @@ func (s *State) fold(o *contract.Observation) {
 		if pk.Killed && o.Outcome == contract.OutcomeHostFault && pk.Expected > 0 && pk.Bytes <= pk.Expected {
 			short = false // it kept to its size, and the machine ran out all the same
 		}
-		past, raised := pk.Proven(), contract.AddBytes(max(pk.Bytes, pk.Expected), max(pk.Bytes, pk.Expected))
+		past, raised := pk.Outgrew(), contract.AddBytes(max(pk.Bytes, pk.Expected), max(pk.Bytes, pk.Expected))
 		if kind != nil {
 			w := windowOf(s.Kinds, o.Program, fam, pool)
 			if accepted && pk.Clean {

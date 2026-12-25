@@ -407,8 +407,9 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 }
 
 // A job that kept to its size and was killed because its machine ran out of
-// memory needs no more than before. One that passed it does, and the kernel's
-// own count, which has the file cache in it, says only how much it may need.
+// memory needs no more than before. One that was read past it does. By the
+// kernel's own count, which has the file cache in it, it only may: the same
+// grant can do.
 func TestAKillInsideTheGrantTeachesNoSize(t *testing.T) {
 	m := machine("a", "fp1") // RAM reach 60 GiB
 	for _, c := range []struct {
@@ -418,7 +419,7 @@ func TestAKillInsideTheGrantTeachesNoSize(t *testing.T) {
 	}{
 		{"inside it", contract.PoolPeak{Bytes: 22 * gb, Expected: 24 * gb, Killed: true}, 9 * gb, 0, 9 * gb},
 		{"past it", contract.PoolPeak{Bytes: 26 * gb, Seen: 25 * gb, Expected: 24 * gb, OverE: true, Killed: true}, 52 * gb, 25 * gb, 52 * gb},
-		{"past it with what it read", contract.PoolPeak{Bytes: 58 * gb, Seen: 10 * gb, Expected: 24 * gb, OverE: true, Killed: true}, 60 * gb, 24 * gb, 116 * gb},
+		{"past it with what it read", contract.PoolPeak{Bytes: 58 * gb, Seen: 10 * gb, Expected: 24 * gb, OverE: true, Killed: true}, 60 * gb, 24*gb - 1, 116 * gb},
 	} {
 		ran, dies := obs(0, "a", contract.OutcomeAccepted, time.Hour), obs(1, "a", contract.OutcomeHostFault, time.Hour)
 		ran.Peaks, dies.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: 9 * gb, Clean: true}}, map[string]contract.PoolPeak{"ram": c.peak}
