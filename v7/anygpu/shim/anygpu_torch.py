@@ -268,7 +268,8 @@ def install(torch):
             try:
                 off, ref = error(x)
                 again = error([(a * (1 + (2**-10 if far_sum else 4 * eps) * signs(a, gen))).to(dtype) if is_t(a) else a for a in x])[0]
-                if (off * again).sum().abs() > .5 * off.norm() * again.norm(): continue      # rounding is new each time (for a long sum only after a larger move), a wrong operation makes the same error again
+                each = (lambda e: e.view(shape[0]).diff(dim=shape[1])) if "running" in far_sum else lambda e: e      # what each number added: a few running sums drift alike by chance
+                if (each(off) * each(again)).sum().abs() > .5 * each(off).norm() * each(again).norm(): continue      # rounding is new each time (for a long sum only after a larger move), a wrong operation makes the same error again
             except Exception: continue
             r = ref[0]; unit = torch.maximum(eps * r.abs(), (eps if known is COARSE else 2**-24) * sensitivity(run, x, {}, ref, 8)[0].sqrt())
             ok = off.isfinite() & (unit > 2 * torch.finfo(dtype).tiny)
@@ -674,7 +675,7 @@ def install(torch):
                     far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else 0
                     if bad and far > 1024: bad, room, slack = weigh(reach, loss, (torch.float32, long(far)), hidden, gone=gone)
                     if bad and name == "aten::cumsum" and not short and got[0].dim() and (n := (x := cargs[0]).shape[d := all_named["dim"]]) > 1024:
-                        bad, room, slack = weigh(reach, loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
+                        bad, room, slack = weigh([torch.maximum(y, flat64(r).square()) for y, r in zip(reach, ref)], loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
                         # Numbers much alike drift further, always to one side. Adding them up one by one explains that much, so nobody can tell.
                         if bad and bool(((flat64(got[0]) - ref[0]).abs() <= n * 2**-24 * flat64(x).abs().cumsum(d)).all()): bad, slack = "", [math.inf]
                     if bad and short and not single and all(x.dtype not in EPS or EPS[x.dtype] == EPS[own] for x in got):     # some GPUs also add up in the program's own format
