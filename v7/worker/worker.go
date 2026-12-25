@@ -206,10 +206,8 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
-	hostAt            time.Time // when the last host reading was taken
-	diskBytes         uint64    // moved by then
-	outside           outsideLog
-	back              recent
+	hostAt            time.Time  // when the last host reading was taken
+	diskBytes         uint64     // moved by then
 	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
@@ -247,10 +245,9 @@ type worker struct {
 	ownerHere         bool          // at the last host reading
 	refreshRAM        bool          // send the first reading taken after a reservation refusal
 	period            time.Duration
-	custodyProofs     bool                                      // learned from a successful queue check-in
-	counts            map[contract.AttemptRef]map[string]uint64 // what the queue last counted attempts for, where less than their grant
-	prevSession       string                                    // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool                                      // this session is on disk for the next worker process
+	custodyProofs     bool   // learned from a successful queue check-in
+	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	fetching          *releaseFetch
 	upgraded          bool
@@ -1112,10 +1109,6 @@ func (w *worker) cycle(ctx context.Context) {
 	w.blockedSaid = false
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	w.counts = map[contract.AttemptRef]map[string]uint64{}
-	for _, c := range reply.Counts {
-		w.counts[c.Ref] = c.Need
-	}
 	if sent := c.PreparationLog; sent != nil {
 		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
 		if len(w.prepLogs) > 0 {
@@ -1736,11 +1729,6 @@ func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
-	for i := range s.Pools {
-		if ram := &s.Pools[i]; ram.Name == "ram" {
-			ram.BackRate = w.back.rate(s.At, float64(ram.BackBytes))
-		}
-	}
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
@@ -1784,9 +1772,6 @@ func (w *worker) applyLocked(s contract.Sample) {
 				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
 					r.Cores, r.Wants = now.cores, &now.wants
 				}
-				if r.Disk != nil {
-					r.OnDisk = min(1, a.onDisk.rate(s.At, r.Disk.StoppedSeconds))
-				}
 			}
 			a.reading = r
 			if incomplete {
@@ -1823,7 +1808,6 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if dt := s.At.Sub(w.hostAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.hostAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
-	s.OutsideCPUs = w.outside.now(s, w.inventory.LogicalCPUs, w.jobCoresLocked(s))
 	w.freeGoneLocked(&s)
 	w.hostAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
