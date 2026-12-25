@@ -147,7 +147,11 @@ they stay until RAM is about to run out.
 
 A job past its grant learns from the stop: its next reservation is larger. One
 stopped inside its grant did nothing wrong. It spends no retry and starts again
-where there is room for all of it.
+where there is room for all of it. After three such stops in a row on one
+machine, nothing there is stopped for it any more, except once after each of
+ever longer waits, from 32 minutes on: the room it got didn't last. It still
+starts at once in room that is free. This is the rule for disk refusals too, and
+it never holds back production or interactive work.
 
 The planner steps in earlier for one case only. When jobs of unknown size are
 together on their way to more RAM than there is, it puts back the ones that have

@@ -39,7 +39,8 @@ type Refusal struct {
 	ContentBytes uint64 `json:"content_bytes,omitempty"`
 
 	// Kept counts the refusals of launches the machine had made disk room for,
-	// up to the last one, at KeptAt. See Presses.
+	// or the runs that ran out of RAM there, up to the last one, at KeptAt. See
+	// Presses.
 	Kept   int       `json:"kept,omitempty"`
 	KeptAt time.Time `json:"kept_at,omitzero"`
 }
@@ -51,6 +52,7 @@ const (
 	RefusedPlatform = "unsupported" // its packages can't be installed on this platform
 	RefusedCache    = "cache"       // it lacked RAM only because file cache held it
 
+	RefusedRoom = "room" // its runs there kept being stopped as the RAM ran out. It keeps the job off nothing: see Presses
 	RefusedOnce = "once" // turned down with nothing to wait for. It counts against the machine
 	RefusedDisk = "disk"
 	RefusedRAM  = "ram"
@@ -120,6 +122,22 @@ func (rs Refusals) With(r Refusal) Refusals {
 // Once counts a refusal by machine that leaves nothing to wait for.
 func (rs Refusals) Once(machine string, now time.Time) Refusals {
 	return rs.With(Refusal{Machine: machine, Kind: RefusedOnce, At: now, Times: rs.find(machine, "", RefusedOnce).Times + 1})
+}
+
+// RanShort counts a run on machine, granted at granted, that was stopped as the
+// machine ran out of RAM.
+func (rs Refusals) RanShort(machine string, granted, now time.Time) Refusals {
+	r := rs.find(machine, "", RefusedRoom)
+	if r.Presses(granted) {
+		r.Kept, r.KeptAt = r.Kept+1, now
+	}
+	r.Machine, r.Kind = machine, RefusedRoom
+	return rs.With(r)
+}
+
+// Press says whether machine may still make room for the job: see Presses.
+func (rs Refusals) Press(machine string, now time.Time) bool {
+	return rs.Disk(machine).Presses(now) && rs.find(machine, "", RefusedRoom).Presses(now)
 }
 
 func (rs Refusals) Without(gone func(Refusal) bool) Refusals {

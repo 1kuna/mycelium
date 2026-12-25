@@ -161,7 +161,9 @@ what happened in words.
   your program.
 - **Room for more important work:** On a machine that ran out of RAM, the
   worker stops the least important job, even one inside its reservation. It
-  spends no retry and starts again where all of it fits.
+  spends no retry and starts again where all of it fits. After three such stops
+  in a row there, other work is rarely stopped for it any more, and it starts
+  when room is free.
 - **Refused launch:** With logging enabled, `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no

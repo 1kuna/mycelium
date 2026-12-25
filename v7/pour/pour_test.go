@@ -3317,6 +3317,47 @@ func TestARefusalNeedsALargerOpening(t *testing.T) {
 	}
 }
 
+// A job whose runs keep being stopped as the RAM runs out pushes less important
+// work aside a few times, then ever more rarely. Room that is free is another
+// matter: it starts there at once.
+func TestWorkThatKeepsRunningOutStopsPushing(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		times         int
+		ago           time.Duration
+		alone         bool
+		stops, starts int
+	}{
+		"twice":                 {times: 2, stops: 1},
+		"three times":           {times: 3},
+		"three times, long ago": {times: 3, ago: 33 * time.Minute, stops: 1},
+		"four times, long ago":  {times: 4, ago: 33 * time.Minute},
+		"with the machine free": {times: 9, alone: true, starts: 1},
+	} {
+		w := newWorld(box("a", 8, 32, "linux"))
+		low := work("low", 10*time.Hour, 1, 20, "linux")
+		low.v.Priority, low.v.Preemptible = "low", true
+		j := work("big", time.Hour, 1, 20, "linux")
+		for _, x := range []*truth{low, j} {
+			w.seen[w.key(x, 0, "a")] = contract.Estimate{Duration: x.run[0], Spread: time.Minute, Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
+			w.peaks[fmt.Sprint(x.v.Work, "/", contract.VariantKey(x.v.Variants[0]))] = [2]uint64{x.ram, 0}
+		}
+		if !c.alone {
+			low.on, low.n = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1,
+				Expected: map[string]uint64{"ram": 20 * gb}, StartedAt: t0.Add(-time.Minute)}, 1
+			w.submit(low)
+		}
+		for i := range c.times {
+			at := w.now.Add(-c.ago - time.Duration(c.times-1-i)*24*time.Hour)
+			j.v.Refusals = j.v.Refusals.RanShort("a", at, at)
+		}
+		w.submit(j)
+		if pl := New().Plan(w.snapshot()); len(pl.Stops) != c.stops || len(pl.Starts) != c.starts {
+			t.Errorf("%s: %d stops and %d starts, want %d and %d (%+v)", name, len(pl.Stops), len(pl.Starts), c.stops, c.starts, pl.Reasons["big"])
+		}
+	}
+}
+
 // Work that ends before anyone can tell its size, or fails and teaches none,
 // still shows that more of it may run. Large work that follows a pause does
 // not profit from what small work showed before.

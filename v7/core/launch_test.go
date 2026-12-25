@@ -748,6 +748,48 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 	}
 }
 
+// Such stops are counted per machine, across starts, until a run there ends in
+// another way. Production is never held back by them, and a job that outgrew
+// its size gets a larger one next.
+func TestMemoryStopsInARowAreCounted(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		class string
+		peak  uint64
+		want  int
+	}{"experiment": {"experiment", 4, 2}, "production": {"production", 4, 0}, "outgrew its size": {"experiment", 99, 0}} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("x")
+			s.Class = c.class
+			j := e.submit(s)
+			run := func(res contract.AttemptResult) int {
+				res.Ref, res.Machine, res.Session, res.Released = e.start("m1", "s1"), "m1", "s1", true
+				must(t, e.q.Complete(e.ctx, res))
+				e.clock.Advance(time.Minute)
+				e.q.mu.Lock()
+				defer e.q.mu.Unlock()
+				for _, r := range e.q.jobs[j.ID].Refusals {
+					if r.Machine == "m1" && r.Kind == contract.RefusedRoom {
+						return r.Kept
+					}
+				}
+				return 0
+			}
+			short := contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopMemory,
+				Cause: &contract.Cause{Operation: "stop", Class: "planned", Code: string(contract.StopMemory)},
+				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: c.peak << 30, Expected: 8 << 30, OverE: c.peak > 8}}}
+			run(short)
+			if got := run(short); got != c.want {
+				t.Fatalf("counted %d of 2 stops, want %d", got, c.want)
+			}
+			if got := run(contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}}); got != 0 {
+				t.Fatalf("%d after a run that ended in another way", got)
+			}
+		})
+	}
+}
+
 // A sidecar that isn't ready in time is a launch that failed: the command
 // never started, so the job tries again, elsewhere first.
 // A lost GPU server is the machine's fault, until a job loses one every time.
