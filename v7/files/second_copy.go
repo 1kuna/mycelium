@@ -177,6 +177,9 @@ func (l *copyList) coldGone(key string) { l.change(key, func(f *fileCopies) { f.
 // been stored again meanwhile, and those need a copy of their own.
 func (l *copyList) expired(sha string) {
 	l.mu.Lock()
+	if l.touched != nil {
+		l.touched[sha] = true // even if unknown: the first scan after a start may have listed it
+	}
 	f := l.files[sha]
 	again := f != nil && f.hot
 	if f != nil {
@@ -368,6 +371,9 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 	if err := c.copyMissing(ctx, root, paused); err != nil {
 		return false, err
 	}
+	if !c.clock.Now().Before(l.nextScan) {
+		return true, nil
+	}
 	if len(l.unindexed) > 0 && !l.indexBusy {
 		return true, c.adoptNext(ctx, root, paused)
 	}
@@ -445,6 +451,9 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 		}
 		if l.floor != nil && l.floor.atFloor() {
 			return nil // no file fits
+		}
+		if !c.clock.Now().Before(l.nextScan) {
+			return nil // new files may never stop coming, and the scan is due
 		}
 		file, ok := c.nextMissing()
 		if !ok {
@@ -764,6 +773,11 @@ func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) 
 		f := &fileCopies{file: file}
 		here, there := hot.files[key], cold.files[key]
 		delete(cold.files, key)
+		if here == nil && file.wheel == "" {
+			if gone, _ := exists(c.hot.gonePath(file.SHA256)); gone {
+				continue // retention removed it, and its row goes when the sweep ends
+			}
+		}
 		f.hot = here != nil && here.Size() == file.SizeBytes
 		if here == nil && (local == nil || hot.partial) {
 			src, _, err := file.open(c.hot.root)
