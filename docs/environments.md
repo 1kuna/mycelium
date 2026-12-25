@@ -211,7 +211,8 @@ A `cpu` recipe serves CPU work on Linux and macOS, including a GPU host's CPU.
 target. Choose CPU with `needs.platform: cpu`; `platform: any` never turns GPU
 work into CPU work. A job whose platforms don't overlap its environment's
 recipes is refused with `job_environment_platform_mismatch`. Pixi locks can
-supply tools such as ffmpeg.
+supply tools such as ffmpeg. A tool that the lock's default environment installs
+is never asked of the machine, even if `needs.tools` lists it.
 
 ## Cache, placement and failures
 

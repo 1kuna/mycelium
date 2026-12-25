@@ -114,6 +114,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 			r := *recipe
 			r.Platform = t.Platform
 			v.Environment = &r
+			dropSuppliedTools(&v, r)
 			addBuildTools(&v, r)
 		}
 		// Preserve variant indexes for grants persisted before node-layer
@@ -349,6 +350,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 			r = extensionRecipe(r, e, t.Platform)
 			selectIsolatedRecipe(&r, s.Project)
 			v.Environment = &r
+			dropSuppliedTools(&v, r)
 			addBuildTools(&v, r)
 		}
 		seen := map[string]bool{ev.Execution.Main.Environment: true, "": true}

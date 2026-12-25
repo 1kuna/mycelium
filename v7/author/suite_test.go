@@ -298,6 +298,33 @@ func TestSuiteTools(t *testing.T) {
 	if _, err := narrowTargets(s.targets, "linux/arm64"); err == nil {
 		t.Fatal("accepted a system the project's lock doesn't cover")
 	}
+	// What the project's lock installs is never asked of the machine, wherever
+	// the lock is. A launcher it lacks is added to it, another tool is asked for.
+	lock := func(tools string) string {
+		return "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n" + tools + "packages: []\n"
+	}
+	const conda = "      - conda: https://conda.anaconda.org/conda-forge/linux-64/"
+	for _, tc := range []struct{ dir, lock, command, supplied, asked string }{
+		{"ci/", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"ci/", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "uv run --isolated python -c print(1)", "uv 0.9", ""},
+		{"", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "uv run --isolated python -c print(1)", "uv 0.9", ""},
+		{"ci/", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "ffmpeg -version", "", "ffmpeg"},
+		{"ci/", lock(conda + "ffmpeg-8.1-h82af818_0.conda\n"), "ffmpeg -version", "", ""},
+	} {
+		dir, _ := checkout(t, map[string]string{tc.dir + "pixi.lock": tc.lock, tc.dir + "pixi.toml": "[workspace]\nchannels = ['conda-forge']\nplatforms = ['linux-64']\n[dependencies]\nxz = '*'\n"})
+		t.Chdir(dir)
+		d := &Discovery{}
+		sub, _, err := Portable(ctx, PortableOptions{Command: strings.Fields(tc.command), OS: "linux", Project: "p", Discovery: d, Resolve: true}, contract.Overrides{})
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		made := string(sub.Spec.Environment.Files["pixi.toml"])
+		if strings.Join(d.Inferred.Supplied, ",") != tc.supplied || strings.Join(sub.Spec.Needs.Tools, ",") != tc.asked || len(d.Notes) != 0 ||
+			!strings.Contains(made, "xz") || strings.Contains(made, "uv") != (tc.supplied != "") {
+			t.Fatalf("%+v: supplied %v, asked for %v, notes %v, manifest %s", tc, d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes, made)
+		}
+	}
 }
 
 // A settings file stops a job only when it holds a secret. The tests' secrets

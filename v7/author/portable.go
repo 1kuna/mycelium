@@ -272,15 +272,20 @@ var pythonCommands = map[string]*regexp.Regexp{
 var requirementPin = regexp.MustCompile(`(?m)^([a-zA-Z0-9._-]+)(?:\[[^\]\n]*\])?==([0-9][^\s;,*]*)(?:[ \t]+--hash=\S+)*[ \t]*(?:[ \t]#.*)?\r?$`)
 
 // provided reports whether the frozen lock is known to install the tool.
-// Without that evidence the worker must supply it. uv.lock and pixi.lock
-// commands never required one, and changing that would change their keys.
+// Without that evidence the worker must supply it. A uv.lock command never
+// required one, and changing that would change its key. Of the tools a
+// pixi.lock may install, only those with a known package can be missing.
 func provided(e environment, tool string) bool {
 	family, _ := commandRuntime(tool)
-	switch e.LockFile {
-	case "uv.lock", "pixi.lock":
+	file := path.Base(filepath.ToSlash(e.LockFile))
+	switch file {
+	case "uv.lock":
 		return true
+	case "pixi.lock":
+		installs := env.PixiLockTools(e.Files[file])
+		return installs == nil || packages[tool] == "" || tool == "python3" /* every worker has one */ || installs.Supplies(contract.ExecutionTarget{}, tool)
 	case "package-lock.json":
-		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[e.LockFile], tool)
+		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[file], tool)
 	case "pylock.toml", "requirements.txt":
 		if family == "python" {
 			return true
@@ -292,8 +297,8 @@ func provided(e environment, tool string) bool {
 	if pin == nil {
 		return false
 	}
-	if e.LockFile == "requirements.txt" {
-		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[e.LockFile], []byte(" "))
+	if file == "requirements.txt" {
+		text := regexp.MustCompile(`\\\r?\n`).ReplaceAll(e.Files[file], []byte(" "))
 		return slices.ContainsFunc(requirementPin.FindAllSubmatch(text, -1), func(m [][]byte) bool {
 			return pin.MatchString(strings.ToLower(string(m[1])) + "==" + string(m[2]))
 		})
@@ -301,7 +306,7 @@ func provided(e environment, tool string) bool {
 	var lock struct {
 		Packages []struct{ Name, Version, Marker string }
 	}
-	if toml.Unmarshal(e.Files[e.LockFile], &lock) != nil {
+	if toml.Unmarshal(e.Files[file], &lock) != nil {
 		return false
 	}
 	for _, pkg := range lock.Packages {

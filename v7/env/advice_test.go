@@ -916,6 +916,46 @@ func TestResolveRespectsNPMNodeLayerPlatforms(t *testing.T) {
 	}
 }
 
+// Seventeen jobs were refused for lacking a tool on the machine that their own
+// lock installs.
+func TestLockedToolsAreNotAskedOfTheMachine(t *testing.T) {
+	spec := contract.Spec{Targets: []contract.ExecutionTarget{{OS: "linux", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}},
+		Needs: contract.ResourceNeeds{Tools: []string{"uv", "go", "python3.12", "python3.13", "cmake", "make"}},
+		Environment: contract.Environment{Backend: "pixi", LockFile: "ci/pixi.lock", Files: map[string][]byte{
+			"pixi.toml": []byte("[workspace]"),
+			"pixi.lock": []byte(`version: 7
+platforms: [{name: native, subdir: linux-64}, {name: osx-arm64}]
+environments:
+  default:
+    channels: []
+    packages:
+      native:
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/uv-0.9.30-h6dd6661_0.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/go-1.26.7-cgo_haf5475a_1.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/python-3.12.16-h5f976f7_0_cpython.conda
+      - pypi: https://files.pythonhosted.org/packages/ab/cmake-4.0.0-py3-none-manylinux_2_17_x86_64.whl
+      osx-arm64:
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/python-3.12.16-hd05a0c4_0_cpython.conda
+packages: []
+`)}}}
+	vs, err := Variants(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range vs {
+		want := []string{"python3.13", "make"}
+		if v.Target.OS == "darwin" {
+			want = []string{"uv", "go", "python3.13", "cmake", "make"}
+		}
+		if !slices.Equal(v.Tools, want) {
+			t.Errorf("%+v asks the machine for %v, want %v", v.Target, v.Tools, want)
+		}
+	}
+	if len(vs) != 2 || len(spec.Needs.Tools) != 6 {
+		t.Fatalf("%d variants, and the spec now lists %v", len(vs), spec.Needs.Tools)
+	}
+}
+
 func TestNPMNodeLayerPlacementUsesFrozenPlatforms(t *testing.T) {
 	spec := contract.Spec{Environment: contract.Environment{Backend: "npm", LockFile: "package-lock.json", Files: map[string][]byte{
 		"package.json":      []byte(`{}`),

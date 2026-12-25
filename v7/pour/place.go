@@ -1114,6 +1114,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var near *contract.Reason
 	var there *route
 	var never, short []string
+	lacks := map[string][]string{} // the machines without a tool
 	for _, r := range routes {
 		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
 			short = append(short, r.block.Detail)
@@ -1129,6 +1130,9 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		if r.never != "" {
 			if !slices.Contains(never, r.never) {
 				never = append(never, r.never)
+			}
+			if id := r.m.v.ID; !slices.Contains(lacks[r.never], id) {
+				lacks[r.never] = append(lacks[r.never], id)
 			}
 			continue
 		}
@@ -1149,6 +1153,12 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			return *near, nil
 		}
 		slices.Sort(never)
+		for i, why := range never {
+			if strings.HasPrefix(why, "missing tool ") {
+				slices.Sort(lacks[why])
+				never[i] += " on " + strings.Join(lacks[why], ", ")
+			}
+		}
 		return p.reason(contract.ReasonCantRunAnywhere, "", nil, strings.Join(never, "; ")), nil
 	}
 	m := best.r.m
