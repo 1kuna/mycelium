@@ -122,7 +122,8 @@ type marker struct {
 	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
-	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
+	CompiledHere        bool              `json:"compiled_here,omitempty"` // a package was compiled on this machine and may not run on another
+	RecipeKey           string            `json:"recipe_key,omitempty"`    // unscoped recipe for registered image protection
 }
 
 // check records one passed qualification and what it ran against.

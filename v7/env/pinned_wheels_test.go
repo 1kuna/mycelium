@@ -608,6 +608,41 @@ wheels = [
 			t.Fatalf("%q kept %v", tc.pins, got.packages[0]["wheels"])
 		}
 	}
+	// uv plans a linked wheel with the digest the server sent, whatever the
+	// author wrote.
+	const link = "https://download-r2.pytorch.org/whl/cpu/fixture_pkg-1.0%2Bcpu-py3-none-any.whl"
+	linked := fmt.Sprintf(`lock-version = "1.0"
+created-by = "uv"
+[[packages]]
+name = "fixture-pkg"
+version = "1.0"
+archive = {url = %q, hashes = {sha256 = %q}}
+`, link, a)
+	for line, want := range map[string]bool{
+		"fixture-pkg @ " + link:                                                                          true,
+		"fixture-pkg @ " + link + "#sha256=" + a:                                                         true,
+		"fixture-pkg @ " + link + "#sha256=" + b:                                                         false,
+		"fixture-pkg @ " + link + " --hash=sha256:" + a:                                                  true,
+		"fixture-pkg @ " + link + " --hash=sha256:" + b:                                                  false,
+		"fixture-pkg @ " + strings.Replace(link, "%2B", "+", 1) + "#sha256=" + a:                         false,
+		"other @ https://files.pythonhosted.org/o.whl#sha256=" + b + " ; sys_platform == 'other-system'": true,
+	} {
+		dir := t.TempDir()
+		mustWrite(t, filepath.Join(dir, wheelPlanFile), []byte(linked), 0600)
+		if _, err := readPinnedPlan(dir, line, false); (err == nil) != want {
+			t.Errorf("%q: %v", line, err)
+		}
+	}
+	for requirements, want := range map[string]bool{
+		"fixture @ " + link + "#sha256=" + a:                                          true,
+		"fixture @ " + link + "#md5=" + a[:32]:                                        false,
+		"fixture @ https://private.example/fixture.whl#sha256=" + a:                   false,
+		"fixture @ git+https://github.com/example/fixture@" + strings.Repeat("a", 40): true,
+	} {
+		if linkedRequirements(requirements) != want {
+			t.Errorf("linkedRequirements(%q) != %t", requirements, want)
+		}
+	}
 	for pins, want := range map[string]bool{
 		"fixture==1.0\n--extra-index-url https://download.pytorch.org/whl/cu128\n": true,
 		"fixture==1.0\n--no-binary :all:\n":                                        false,

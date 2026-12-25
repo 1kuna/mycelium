@@ -101,6 +101,10 @@ uses a volume like any other and uv downloads directly. When the environment
 itself can't fit, the build reports `build_disk_limit` and waits for a larger
 reservation, with its downloads kept.
 
+A requirements file whose other packages come from Git or a source archive
+installs the same way, after those few packages are built into wheels on a
+volume of their own.
+
 Any other build can run package code, so it gets a private writable volume
 that refuses writes past its reservation. It can use system tools, read-only
 build tools and the network. The worker sizes the volume from the same recipe's last
@@ -242,8 +246,9 @@ worker unpacks the archive, rewrites the paths for its own cache and
 checks the wheel records. It installs the image only if the result packs
 back to the same digest. A missing, expired or mismatched publication is
 a cache miss, and the worker builds. Images that refer to paths outside
-themselves, such as a system Python, aren't published. Fetched images
-count against the disk floor and are evicted like built ones.
+themselves, such as a system Python, aren't published. Nor are images with a
+package that was compiled during the build, which may not run on another
+processor or system version. Fetched images count against the disk floor and are evicted like built ones.
 
 Images in one cache store identical files once. Before a worker publishes
 an image, it hard-links each file whose path, mode and bytes match a file
