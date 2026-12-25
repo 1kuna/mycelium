@@ -54,7 +54,7 @@ const (
 // into every Python process of a job written for from ("cuda", "xpu" or "metal").
 // run names the job: noise runs of different names get different noise.
 func Install(dir, from string, mode Mode, run string) (map[string]string, error) {
-	code, reports := filepath.Join(dir, "shim"), filepath.Join(dir, "reports")
+	code, reports := filepath.Join(dir, "shim"), Reports(dir)
 	for _, d := range []string{code, reports} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -85,13 +85,23 @@ func Install(dir, from string, mode Mode, run string) (map[string]string, error)
 	return env, nil
 }
 
+// RoomFile, in Reports, holds two numbers of bytes: the memory a job was
+// granted, and what it holds now. A check takes only a share of the rest.
+const RoomFile = "room"
+
+// Reports is where the layer installed in dir writes.
+func Reports(dir string) string { return filepath.Join(dir, "reports") }
+
 // Report is what the layer saw across a job's processes.
 type Report struct {
 	Loaded   bool     `json:"loaded"`             // the layer ran in at least one process that used PyTorch
 	Refused  []string `json:"refused,omitempty"`  // what has no equivalent on this GPU
 	Mismatch []string `json:"mismatch,omitempty"` // operations that disagreed with the CPU
 	Checked  int      `json:"checked,omitempty"`
-	Random   int      `json:"random,omitempty"` // random draws, which differ between makers
+	Skipped  int      `json:"skipped,omitempty"` // calls a check was meant for that nothing could judge, or not within its share of memory and time
+	Kinds    int      `json:"kinds,omitempty"`   // of operations it was seen to use
+	Never    []string `json:"never,omitempty"`   // those of them no check said anything about
+	Random   int      `json:"random,omitempty"`  // random draws, which differ between makers
 	// Unchecked are operations nothing could judge, at least once.
 	Unchecked []string `json:"unchecked,omitempty"`
 	// Blank are operations that agreed, but gave the same number all over.
@@ -103,13 +113,11 @@ type Report struct {
 // have held a wrong answer.
 func ReadReport(dir string) (Report, error) {
 	var out Report
-	names, err := filepath.Glob(filepath.Join(dir, "reports", "*.json"))
+	names, err := filepath.Glob(filepath.Join(Reports(dir), "*.json"))
 	if err != nil {
 		return out, err
 	}
-	if cut, _ := filepath.Glob(filepath.Join(dir, "reports", "*.part")); len(cut) > 0 {
-		return out, errors.New("translation report: a process could not finish writing it")
-	}
+	kinds := map[string]int{}
 	for _, name := range names {
 		b, err := os.ReadFile(name)
 		if err != nil {
@@ -122,6 +130,7 @@ func ReadReport(dir string) (Report, error) {
 			Mismatch []struct{ Op, What string }
 			Skipped  map[string]int `json:"check_skipped"`
 			Blank    map[string]int `json:"blank"`
+			Kinds    map[string]int `json:"kinds"`
 		}
 		if err := json.Unmarshal(b, &r); err != nil {
 			return out, fmt.Errorf("translation report: %w", err)
@@ -136,15 +145,29 @@ func ReadReport(dir string) (Report, error) {
 		for _, m := range r.Mismatch {
 			out.Mismatch = append(out.Mismatch, m.Op+": "+m.What)
 		}
-		for op := range r.Skipped {
+		for op, n := range r.Kinds {
+			kinds[strings.TrimPrefix(op, "aten::")] += n
+		}
+		for op, n := range r.Skipped {
+			out.Skipped += n
 			out.Unchecked = append(out.Unchecked, strings.TrimPrefix(op, "aten::"))
 		}
 		for op := range r.Blank {
 			out.Blank = append(out.Blank, strings.TrimPrefix(op, "aten::"))
 		}
 	}
+	out.Kinds = len(kinds)
+	for op, n := range kinds {
+		if n == 0 {
+			out.Never = append(out.Never, op)
+		}
+	}
+	slices.Sort(out.Never)
 	slices.Sort(out.Unchecked)
 	slices.Sort(out.Blank)
 	out.Unchecked, out.Blank = slices.Compact(out.Unchecked), slices.Compact(out.Blank)
+	if cut, _ := filepath.Glob(filepath.Join(Reports(dir), "*.part")); len(cut) > 0 {
+		return out, errors.New("translation report: a process could not finish writing it")
+	}
 	return out, nil
 }

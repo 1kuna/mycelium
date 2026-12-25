@@ -64,6 +64,9 @@ for the project's retained jobs, then what failed or stalled and what to do.
 It also lists finished jobs that `must not be used`: they ran rebuilt for another
 GPU maker, and that form was found wrong later. Run them again as it says,
 then whatever used their results. In JSON, `rebuilt_by[].refused` says why.
+For a job that ran rebuilt, `myce status JOB_ID` also says how many of its GPU
+calls were checked, and which kinds of operations never were (`checks` in JSON).
+If much was never judged, don't take the result for a checked one.
 
 If a guest lane fails to answer a PATH check, the worker retries automatically.
 Check the guest service from the worker account if the failure persists.

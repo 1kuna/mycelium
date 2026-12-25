@@ -226,6 +226,30 @@ func (w *txn) formVerdict(job, machine, variant string, f contract.FormResult) {
 	}
 }
 
+// lateWrong takes a wrong answer from a run the queue no longer waits for. Its
+// result is worth nothing, but its form gave the answer all the same, and its
+// job may have gone on from a save made after that. The caller holds q.mu.
+func (q *Queue) lateWrong(r contract.AttemptResult) error {
+	a := q.attempts[store.AttemptID(r.Ref)]
+	if a == nil || a.Machine != r.Machine || r.Form == nil || r.Form.Mismatch == "" || formVersion(a) == "" {
+		return nil
+	}
+	j := q.jobs[r.Ref.Job]
+	if j == nil {
+		j = q.storedJob(r.Ref.Job)
+	}
+	if j == nil || j.Spec.Form != nil {
+		return nil
+	}
+	return q.tx(func(w *txn) error { w.wrongAnswer(j, a, r.Form.Mismatch); return nil })
+}
+
+// wrongAnswer is proof by itself: others of the kind stop now, not once this
+// job has succeeded as written.
+func (w *txn) wrongAnswer(j *store.Job, a *store.Attempt, what string) {
+	w.formVerdict(j.ID, a.Machine, a.VariantKey, contract.FormResult{Program: w.q.program(j), Version: formVersion(a), Refused: "a step gave a wrong answer there: " + what})
+}
+
 // withdrawForm sends back every job of the kind still running in a form that
 // has just been shown wrong or withdrawn, or that went on from a save made in it. They run
 // again as written. Production never runs in a form that needs checking, so
@@ -321,12 +345,16 @@ func (q *Queue) rebuilds(project string) bool {
 // runsRebuilt reports a job started in a rebuilt form before they were turned
 // off. It keeps that form until it ends, since its attempt names it by index.
 func (q *Queue) runsRebuilt(id string) bool {
+	return q.runs(id) && !contract.WrittenKey(q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: q.jobs[id].Attempt})].VariantKey)
+}
+
+func (q *Queue) runs(id string) bool {
 	j := q.jobs[id]
 	if j == nil {
 		return false
 	}
 	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt})]
-	return a != nil && a.EndedAt == nil && !contract.WrittenKey(a.VariantKey)
+	return a != nil && a.EndedAt == nil
 }
 
 // asWritten says why a job may start in no rebuilt form; "" means it may.

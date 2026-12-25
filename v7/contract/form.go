@@ -1,6 +1,8 @@
 package contract
 
 import (
+	"cmp"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -150,7 +152,8 @@ func (i Inventory) CanRunForm(v Variant) bool {
 	return v.Form == nil || v.Form.Kind == FormAway || slices.Contains(i.Forms, v.Form.Kind)
 }
 
-// FormReport is what the worker saw when it ran a derived form.
+// FormReport is what the worker saw when it ran a derived form. Of an ordinary
+// job it says how much of the work was checked, over every run its result came through.
 type FormReport struct {
 	Variant  string `json:"variant,omitempty"`  // VariantKeyOn the machine, set by the queue
 	Version  string `json:"version,omitempty"`  // of the feature that made the form; a proof belongs to it
@@ -158,11 +161,47 @@ type FormReport struct {
 	Mismatch string `json:"mismatch,omitempty"` // a step of the program that gave a wrong answer
 	Random   bool   `json:"random,omitempty"`   // it drew random numbers, which each GPU maker draws differently
 	Checked  int    `json:"checked,omitempty"`  // operations on this GPU that were compared with the processor's answer
+	Skipped  int    `json:"skipped,omitempty"`  // calls a check was meant for that could not be judged, or not within the job's memory and time
+	Kinds    int    `json:"kinds,omitempty"`    // of operations it was seen to use
+	// NeverJudged counts those of them no check said anything about, and Never names the first.
+	NeverJudged int      `json:"never_judged,omitempty"`
+	Never       []string `json:"never,omitempty"`
 	// Unchecked names operations nothing could judge. While there are any, the
 	// form is unproven, whatever its files say.
 	Unchecked []string `json:"unchecked,omitempty"`
 	// Blank names operations that agreed, but gave the same number all over.
 	Blank []string `json:"blank,omitempty"`
+}
+
+// After adds what an earlier run saw that this one went on from.
+func (r FormReport) After(p *FormReport) *FormReport {
+	if p == nil || p.Variant != r.Variant || p.Version != r.Version {
+		return &r
+	}
+	both := func(a, b []string) []string {
+		a = append(slices.Clone(a), b...)
+		slices.Sort(a)
+		a = slices.Compact(a)
+		return a[:min(len(a), 20)]
+	}
+	r.Mismatch, r.Refused, r.Random = cmp.Or(r.Mismatch, p.Mismatch), cmp.Or(r.Refused, p.Refused), r.Random || p.Random
+	r.Checked, r.Skipped, r.Kinds = r.Checked+p.Checked, r.Skipped+p.Skipped, max(r.Kinds, p.Kinds)
+	r.Never, r.Unchecked, r.Blank = both(r.Never, p.Never), both(r.Unchecked, p.Unchecked), both(r.Blank, p.Blank)
+	r.NeverJudged = max(r.NeverJudged, p.NeverJudged, len(r.Never)) // unjudged in one of its runs
+	return &r
+}
+
+// String says how much of a rebuilt job's work was checked.
+func (r FormReport) String() string {
+	never := ""
+	if r.NeverJudged > 0 {
+		never = " (" + strings.Join(r.Never, ", ")
+		if r.NeverJudged > len(r.Never) {
+			never += ", ..."
+		}
+		never += ")"
+	}
+	return fmt.Sprintf("rebuilt for this GPU: %d of its calls checked, %d left unchecked, %d of %d kinds of operations never judged%s", r.Checked, r.Skipped, r.NeverJudged, r.Kinds, never)
 }
 
 // FormResult is a verdict on one form of one kind of work.

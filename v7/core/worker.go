@@ -1389,6 +1389,9 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
 	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch, q.specOf(r.Ref.Job)
+	if err == contract.ErrStale {
+		err = cmp.Or(q.lateWrong(r), err)
+	}
 	q.mu.Unlock()
 	if err != nil {
 		return err

@@ -542,7 +542,11 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
 	}
-	if len(q.rebuildFor()) == 0 && !q.runsRebuilt(id) {
+	on := q.rebuildFor()
+	if f := s.Form; f != nil && err == nil && !q.runs(id) && (len(on) == 0 || f.Mode != contract.FormWritten && !slices.Contains(on, f.On)) {
+		v, err = nil, fieldErr("rebuild_off", "", "it is a piece of a check of rebuilt programs, which rebuild_for no longer allows on "+f.On)
+	}
+	if len(on) == 0 && !q.runsRebuilt(id) {
 		v = slices.DeleteFunc(v, func(v contract.Variant) bool { return v.Form != nil && v.Form.Check })
 	}
 	q.variants[id] = v

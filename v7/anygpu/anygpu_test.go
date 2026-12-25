@@ -212,15 +212,16 @@ func TestInstallAndReport(t *testing.T) {
 		t.Errorf("a program that never loaded the layer = %+v, %v", r, err)
 	}
 	for name, body := range map[string]string{
-		"1.json": `{"refused":["compiled NVIDIA kernels"],"checked":3,"random_ops":1,"check_skipped":{"aten::x":2},"blank":{"aten::eq":1},"mismatch":[{"op":"aten.x","what":"error 1"}]}`,
-		"2.json": `{"refused":["compiled NVIDIA kernels"],"checked":2,"blank":{"aten::eq":3},"mismatch":[]}`,
+		"1.json": `{"refused":["compiled NVIDIA kernels"],"checked":3,"random_ops":1,"check_skipped":{"aten::x":2},"kinds":{"aten::x":0,"aten::mm":3,"aten::randn":0},"blank":{"aten::eq":1},"mismatch":[{"op":"aten.x","what":"error 1"}]}`,
+		"2.json": `{"refused":["compiled NVIDIA kernels"],"checked":2,"kinds":{"aten::x":1},"blank":{"aten::eq":3},"mismatch":[]}`,
 	} {
 		if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], name), []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
 	r, err := ReadReport(dir)
-	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"x"}) || !slices.Equal(r.Blank, []string{"eq"}) {
+	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"x"}) || !slices.Equal(r.Blank, []string{"eq"}) ||
+		r.Skipped != 2 || r.Kinds != 3 || !slices.Equal(r.Never, []string{"randn"}) {
 		t.Errorf("report = %+v, %v", r, err)
 	}
 	for _, name := range []string{"3.json", "3.json.part"} { // a full disk, or a process that was killed while it wrote
@@ -228,8 +229,8 @@ func TestInstallAndReport(t *testing.T) {
 		if err := os.WriteFile(half, []byte(`{"mismatch":[{"op":"at`), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ReadReport(dir); err == nil {
-			t.Errorf("half a report in %s went unnoticed", name)
+		if r, err := ReadReport(dir); err == nil || name == "3.json.part" && len(r.Mismatch) != 1 {
+			t.Errorf("half a report in %s went unnoticed, or hid what others say: %+v, %v", name, r, err)
 		}
 		if err := os.Remove(half); err != nil {
 			t.Fatal(err)
@@ -385,6 +386,39 @@ func TestRunNoticesALaterError(t *testing.T) {
 			out, err := c.CombinedOutput()
 			r, readErr := ReadReport(dir)
 			if readErr != nil || (err != nil) != wrong || (len(r.Refused) > 0) != wrong || wrong && !strings.Contains(r.Refused[0], op) {
+				t.Errorf("%v, %+v, %v: %s", err, r, readErr, out)
+			}
+		})
+	}
+}
+
+// A check never breaks a right program, whatever its threads, shapes and
+// memory, and a wrong answer ends one whatever its threads and handlers do.
+func TestChecksInEveryKindOfProgram(t *testing.T) {
+	python := os.Getenv("ANYGPU_PYTHON")
+	if python == "" {
+		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
+	}
+	for how, wrong := range map[string]bool{"spread": false, "threads": false, "views": false, "room": false, "cpu": false, "caught": true, "thread": true} {
+		t.Run(how, func(t *testing.T) {
+			dir := t.TempDir()
+			env, err := Install(dir, "cuda", Run, "one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if how == "room" { // holds little, but the rest of its job nearly all
+				if err := os.WriteFile(filepath.Join(Reports(dir), RoomFile), []byte("8000000000 7000000000"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := exec.Command(python, "testdata/life.py", how)
+			c.Env = os.Environ()
+			for k, v := range env {
+				c.Env = append(c.Env, k+"="+v)
+			}
+			out, err := c.CombinedOutput()
+			r, readErr := ReadReport(dir)
+			if readErr != nil || (err != nil) != wrong || (len(r.Mismatch) > 0) != wrong || strings.Contains(string(out), "ended") == wrong {
 				t.Errorf("%v, %+v, %v: %s", err, r, readErr, out)
 			}
 		})

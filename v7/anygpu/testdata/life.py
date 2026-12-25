@@ -1,0 +1,50 @@
+"""Programs a check must not break, and wrong ones it must end whatever they do. life.py HOW, in a run that checks itself.
+right: spread, threads, views, room, cpu. wrong: caught, thread."""
+import os, queue, sys, threading, time, torch
+import anygpu_torch as shim
+how, began = sys.argv[1], time.time()
+def on(*shape): return torch.randn(*shape).cuda()
+def until(seconds): return time.time() - began < seconds
+def wrong(): shim.WRONG = "tanh", lambda y, *_: y * 1.5
+if how == "spread":                                                # tables of different sizes, spread over each other
+    batch, one = on(4, 3, 512, 512), on(3, 512, 512)
+    for _ in range(3):
+        one + batch, batch - one, torch.where(one > 0, batch, one), torch.lerp(one, batch, .3), one.maximum(batch), on(700, 1) * on(1, 700), batch.clone().copy_(one), on(3, 512, 512) + on(3, 3, 512, 512)
+        torch.baddbmm(on(1, 200, 200), on(20, 200, 200), on(20, 200, 200)), torch.addmm(on(1, 600), on(600, 600), on(600, 600)), torch.nn.functional.linear(on(400, 400), on(400, 400), on(400))
+        batch.softmax(0), torch.nn.functional.layer_norm(on(600, 600), (600, 600)), torch.addcdiv(on(512, 1), batch, batch.abs() + 1)
+    assert shim.R["checked"] >= 20, shim.R
+elif how == "threads":                                             # one for every request, as a server has, and some that work all the time
+    batch, one = on(4, 3, 256, 256), on(3, 256, 256)
+    def request(): return (one + batch).tanh().sum(0).softmax(-1).mean().item()
+    def always():
+        while shim.R["drawn"] < drawn + 3 and until(60): request()
+    steady = [threading.Thread(target=always) for _ in range(2)]
+    while until(40) and shim.R.get("drawn", 0) < 3: t = threading.Thread(target=request); t.start(); t.join()
+    drawn = shim.R.get("drawn", 0)
+    assert drawn, "nothing was drawn while every thread was short"
+    for t in steady: t.start()
+    for t in steady: t.join()
+    assert shim.R["drawn"] > drawn, shim.R
+elif how == "views":                                               # nothing here has an answer to check
+    x = torch.empty(100, 100, device="cuda")
+    while until(4): x.view(-1).reshape(100, 100).t()[3:]; x.normal_()
+elif how == "room":                                                # what a check of these would take is not there
+    small = shim.R["checked"]; torch.ones(100, 100, device="cuda").cumsum(0); assert shim.R["checked"] > small
+    x = torch.ones(8192, 8192, device="cuda"); q = on(1, 8, 3000, 64)
+    torch.nn.functional.scaled_dot_product_attention(q, q, q); x.cumsum(0).sum().item()
+    print(shim.R["check_skipped"]); assert len(shim.R["check_skipped"]) >= 3 and sum(shim.R["check_skipped"].values()) >= 3, shim.R
+elif how == "cpu":                                                 # work on the CPU alone is not watched for long
+    from torch.utils._python_dispatch import _len_torch_dispatch_stack
+    on(3) + 1; x = torch.ones(3)
+    for _ in range(3000): x = x * 1
+    assert not _len_torch_dispatch_stack()
+    x = torch.randn(100); x * 1; x.cuda() * 1, on(100).tanh(); assert shim.R["kinds"].get("aten::mul") and shim.R["kinds"].get("aten::tanh"), shim.R["kinds"]       # but the GPU's first calls still are
+elif how == "caught":                                              # as handling of too little memory often does
+    wrong()
+    while until(40):
+        try: on(100).tanh()
+        except BaseException: pass
+elif how == "thread":                                              # the rest waits for an answer that never comes
+    wrong(); answers = queue.Queue()
+    threading.Thread(target=lambda: answers.put(on(100).tanh())).start(); answers.get(timeout=40)
+print("ended")

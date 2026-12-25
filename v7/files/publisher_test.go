@@ -82,7 +82,7 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 	ref := contract.AttemptRef{Job: "job-1", Attempt: 3}
 	api := &fakeWorkerAPI{b: q.store, current: ref}
 	dir := t.TempDir()
-	pub := NewPublisher(q.t, api, "machine-a", "session-1", dir, ref).(*publisher)
+	pub := NewPublisher(q.t, api, "machine-a", "session-1", dir, ref, nil).(*publisher)
 	pub.poll = 10 * time.Millisecond
 	if err := pub.Restore(context.Background(), contract.Launch{Resumable: true}); err != nil {
 		t.Fatal(err)
@@ -138,7 +138,7 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 	// The next attempt, anywhere, resumes from the accepted generation.
 	next := t.TempDir()
 	resume := api.accepted
-	restorer := NewPublisher(q.t, api, "machine-b", "session-2", next, contract.AttemptRef{Job: "job-1", Attempt: 4})
+	restorer := NewPublisher(q.t, api, "machine-b", "session-2", next, contract.AttemptRef{Job: "job-1", Attempt: 4}, nil)
 	if err := restorer.Restore(context.Background(), contract.Launch{Resumable: true, Resume: &resume, SaveTime: 2 * time.Second}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +148,7 @@ func TestPublisherWithThePythonHelper(t *testing.T) {
 
 	// A save the queue no longer has pauses the job for its owner.
 	gone := contract.FileCheckpoint{Generation: 9, Files: contract.FileManifest{"generation-9/x": refOf([]byte("lost"))}}
-	err := NewPublisher(q.t, api, "m", "s", t.TempDir(), ref).Restore(context.Background(), contract.Launch{Resumable: true, Resume: &gone})
+	err := NewPublisher(q.t, api, "m", "s", t.TempDir(), ref, nil).Restore(context.Background(), contract.Launch{Resumable: true, Resume: &gone})
 	if causeCode(t, err).Code != "checkpoint_floor_missing" {
 		t.Fatalf("missing save: %v", err)
 	}
@@ -162,7 +162,7 @@ func TestPublisherStopsOnAStaleAttempt(t *testing.T) {
 		"generation": 1, "files": map[string]contract.FileRef{"generation-1/a": refOf([]byte("a")), "generation-1/b.tmp": refOf(nil)}}})
 	writeFile(t, dir+"/generation.json", data)
 	api := &fakeWorkerAPI{b: q.store, current: contract.AttemptRef{Job: "j", Attempt: 2}}
-	pub := NewPublisher(q.t, api, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 1}).(*publisher)
+	pub := NewPublisher(q.t, api, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 1}, nil).(*publisher)
 	pub.poll = time.Millisecond
 	err := pub.Run(context.Background())
 	if !errors.Is(err, contract.ErrStale) {
@@ -170,6 +170,31 @@ func TestPublisherStopsOnAStaleAttempt(t *testing.T) {
 	}
 	if _, err := os.Stat(dir + "/generation-1/a"); err != nil {
 		t.Fatal("a refused generation was deleted")
+	}
+}
+
+// While a wrong answer is on record nothing goes on from what the job saves,
+// also when that is found while the save is being sent, or after exit.
+func TestPublisherWithholdsASave(t *testing.T) {
+	q := newQueueSide(t)
+	dir := t.TempDir()
+	ref := contract.AttemptRef{Job: "j", Attempt: 1}
+	api := &fakeWorkerAPI{b: q.store, current: ref}
+	wrong := false
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref, func() bool { return wrong }).(*publisher)
+	for n := range 2 {
+		name := fmt.Sprintf("generation-%d/a", n+1)
+		writeFile(t, dir+"/"+name, []byte(name))
+		data, _ := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
+			"generation": n + 1, "files": map[string]contract.FileRef{name: refOf([]byte(name))}}})
+		writeFile(t, dir+"/generation.json", data)
+		if err := pub.publish(t.Context(), false); (err != nil) != wrong {
+			t.Fatalf("generation %d: %v", n+1, err)
+		}
+		wrong = true
+	}
+	if err := pub.Final(t.Context()); !errors.Is(err, contract.ErrCheckpointInvalid) || pub.accepted != 1 {
+		t.Fatalf("after exit: %v, accepted %d", err, pub.accepted)
 	}
 }
 
@@ -181,7 +206,7 @@ func TestPublisherSendsAnAcceptedSaveOnceOnAFullDisk(t *testing.T) {
 	dir := t.TempDir()
 	ref := contract.AttemptRef{Job: "j", Attempt: 1}
 	api := &fakeWorkerAPI{b: q.store, current: ref}
-	pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref, nil).(*publisher)
 	writeFile(t, dir+"/generation-1/a", []byte("old"))
 	writeFile(t, dir+"/generation-2/a", []byte("new"))
 	data, _ := json.Marshal(map[string]any{"protocol": contract.CheckpointProtocolFiles, "myce_checkpoint": map[string]any{
@@ -229,7 +254,7 @@ func TestPublisherSendsAgainWhatTheQueueLost(t *testing.T) {
 	dir := t.TempDir()
 	ref := contract.AttemptRef{Job: "j", Attempt: 1}
 	api := &fakeWorkerAPI{b: q.store, current: ref}
-	pub := NewPublisher(q.t, api, "m", "s", dir, ref).(*publisher)
+	pub := NewPublisher(q.t, api, "m", "s", dir, ref, nil).(*publisher)
 	same := refOf([]byte("same"))
 	save := func(gen int) {
 		name := fmt.Sprintf("generation-%d/a", gen)
@@ -279,7 +304,7 @@ func TestARestoreNeedsRoomForOneCopy(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer hold.Release()
-		if err := NewPublisher(cachedTransfer{from, s}, nil, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 2}).Restore(t.Context(), l); err != nil {
+		if err := NewPublisher(cachedTransfer{from, s}, nil, "m", "s", dir, contract.AttemptRef{Job: "j", Attempt: 2}, nil).Restore(t.Context(), l); err != nil {
 			t.Fatal(err)
 		}
 		if got, _ := os.ReadFile(dir + "/generation-1/a"); !bytes.Equal(got, save) {

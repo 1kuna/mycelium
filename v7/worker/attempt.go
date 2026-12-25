@@ -697,7 +697,7 @@ func (w *worker) launch(a *attempt) *contract.AttemptResult {
 	var staged uint64
 	var findings []error
 	if a.savesSomething() {
-		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+		a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session, func() bool { return foundWrong(a) })
 		n, err := w.restore(a)
 		if err != nil {
 			findings = append(findings, err)
@@ -1574,7 +1574,7 @@ func slicesIndex(devices []contract.Device, id string) int {
 func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 	if a.savesSomething() {
 		if a.pub == nil { // adopted after a restart: publish beside the running tree again
-			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session)
+			a.pub = w.cfg.Publish(a.ref, a.dirs.Checkpoint, w.session, func() bool { return foundWrong(a) })
 		}
 		var ctx context.Context
 		ctx, a.pubStop = context.WithCancel(a.ctx)
@@ -1590,10 +1590,26 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 		}()
 	}
 	done := a.proc.Done()
+	var look <-chan time.Time
+	if checksItself(a) {
+		look = w.clock.After(lookPeriod)
+	}
 	for {
 		select {
 		case exit := <-done:
 			return exit, true
+		case <-look:
+			look = w.clock.After(lookPeriod)
+			w.mu.Lock()
+			held := a.reading.Footprint["ram"]
+			w.mu.Unlock()
+			shareRoom(a, held)
+			if foundWrong(a) {
+				// The process that found it has ended. The rest of the program has no more to do either.
+				w.mu.Lock()
+				w.haltLocked(a, stopReq{cause: contract.StopForm, kill: true})
+				w.mu.Unlock()
+			}
 		case <-a.wall:
 			a.wall = nil
 			w.mu.Lock()
@@ -1633,7 +1649,12 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 // settle turns an exit into a result: publish the final save, then collect
 // and upload outputs (or keep_on_failure files). The result is recorded in
 // custody before delivery so a restart still sends it.
-func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult {
+func (w *worker) settle(a *attempt, exit contract.Exit) (result *contract.AttemptResult) {
+	defer func() {
+		if result == nil {
+			w.tellWrong(a)
+		}
+	}()
 	w.mu.Lock()
 	if exit.PutAway && a.stop == nil { // the stop that asked for it was taken back before it was done
 		a.stop = &stopReq{cause: contract.StopLeave, save: true}
@@ -1772,9 +1793,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
 		res.RefusedRAM = ramAtExit
 	}
-	if stop == nil {
-		w.formResult(a, &res)
-	}
+	w.formResult(a, &res) // also when it was being stopped: what it found holds, and a stopped job would go on in the same form
 	if a.pubDone != nil && !w.publishFinal(a, res.Outcome, res.Run) {
 		return nil
 	}

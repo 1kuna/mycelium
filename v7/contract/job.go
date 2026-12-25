@@ -128,6 +128,7 @@ type Job struct {
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
 	OutputRefs      FileManifest     `json:"output_refs,omitempty"`
 	RebuiltBy       []RebuiltBy      `json:"rebuilt_by,omitempty"` // the rebuilt forms its result came through; none for one made only by programs run as written
+	Checks          *FormReport      `json:"checks,omitempty"`     // how much of what it did rebuilt was checked on that GPU, once a run there ended
 	FilesExpired    bool             `json:"files_expired,omitempty"`
 	ResumeFiles     *FileCheckpoint  `json:"resume_files,omitempty"`
 	Checkpoint      string           `json:"checkpoint"` // always "": r6.77 required it and its projection emptied it

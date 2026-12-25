@@ -5,15 +5,15 @@ torch.mps, no other GPU present). Torch underneath gets the real one: cuda, xpu 
 
 ANYGPU_FROM    the GPU the program was written for: cuda (default), xpu or metal.
 
-ANYGPU=run     translate, and the first time each kind of operation runs on the GPU, run it on the CPU too and compare. A wrong
-               one stops the program. Once nothing new comes it looks no more, until the program calls something new.
+ANYGPU=run     translate, and run some operations on the CPU too and compare: the first of each kind, then drawn ones. A wrong
+               one ends the process there and then: a program could catch an exception, or only lose a thread to it.
 ANYGPU=check   also: draw random numbers the same way on every machine, compare to the end, and go on after a wrong operation.
                Works on the original CUDA machine as well.
 ANYGPU_JITTER  (check only) add noise the size of right rounding on this GPU, to learn how much the program's answer moves by itself.
-ANYGPU_LOG     folder for one JSON report per process.
+ANYGPU_LOG     folder for one JSON report per process, and for "room": the memory the job was granted and holds, in bytes.
 ANYGPU_FAULT   (test only) "name=0.01": make operations with that in their name 1% wrong on the GPU, to prove the check catches it.
 """
-import atexit, collections, functools, itertools, json, math, os, re, sys, threading, time, types
+import atexit, collections, ctypes, functools, itertools, json, math, os, re, sys, threading, time, traceback, types
 
 MODE = os.environ.get("ANYGPU", "run")
 CHECK = MODE == "check"
@@ -24,7 +24,7 @@ FAULT_BY = float(FAULT_BY or .05)
 LOG = os.environ.get("ANYGPU_LOG")
 WRONG = None        # (test only) an operation's name and what to do to its answer
 R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": 0, "check_skipped": {},
-     "mismatch": [], "cpu64": {}, "random_ops": 0, "notes": [], "errors": [], "gpu_ops": 0, "blank": {}}
+     "mismatch": [], "cpu64": {}, "random_ops": 0, "notes": [], "errors": [], "gpu_ops": 0, "blank": {}, "kinds": {}}
 T0 = time.time()
 
 
@@ -34,9 +34,15 @@ class Refused(RuntimeError):
 
 NATIVE = ("bitsandbytes",)   # libraries with their own code for every maker's GPU: they must see the real one to pick it
 
+END, ending, writing = os._exit, threading.Lock(), threading.RLock()
+
 def refuse(why):
     R["refused"].append(why)
-    raise Refused("any-gpu: this program can't run here: " + why)
+    if CHECK: raise Refused("any-gpu: this program can't run here: " + why)
+    # Nothing it does from here on counts, so nothing of it runs: no other thread, no handler, no save on the way out.
+    ending.acquire()                                               # for good: whoever comes second waits for the end
+    try: report(); os.write(2, f"{''.join(traceback.format_stack()[:-1])}any-gpu: this program can't run here: {why}\n".encode())
+    finally: END(1)
 
 
 def note(s):
@@ -113,7 +119,7 @@ def install(torch):
     class Names(TorchFunctionMode):
         def __torch_function__(self, f, types_, args=(), kw=None):
             kw = kw or {}
-            if not CHECK: look(f)
+            if not CHECK: look(f, args)
             if f == T_DEVICE: return VIRTUAL if getattr(args[0], "_anygpu", False) else virt(f(*args, **kw))
             if f == T_ISCUDA: return getattr(args[0], "_anygpu", False) or T_DEVICE(args[0]).type == real
             if f is TO_GPU:
@@ -258,8 +264,11 @@ def install(torch):
         except Exception as e: note(f"could not measure TF32 for {name} ({type(e).__name__})"); return 0
         ok = g.isfinite() & r.isfinite()
         return rms(g[ok] - r[ok]) / (rms(r[ok]) or 1)
-    MAX = 2**30                                                    # bytes copied for one check
+    MAX = 2**30                                                    # bytes copied for one check of ANYGPU=check, which has no other limit on its time
 
+    def finished():
+        """wait for the GPU. Apple's own call for it can crash a program whose other threads use the GPU (PyTorch 2.11); bringing a number back waits too"""
+        torch.zeros((), device=REAL).cpu() if real == "mps" else getattr(torch, real).synchronize()
     def is_t(x): return isinstance(x, Tensor)
     def on_gpu(x): return is_t(x) and T_DEVICE(x).type == real
     def cpu(x): return x.detach().cpu().clone() if is_t(x) else (Device("cpu") if type(x) is Device else x)
@@ -536,6 +545,47 @@ def install(torch):
 
     def sparse(xs): return any(is_t(x) and (x.layout is not torch.strided or x.is_nested) for x in xs)       # tables that list only what isn't zero, or have rows of different lengths
     def skipped(name): R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
+    def passed(name): R["checked"] += 1; R["kinds"][name] = R["kinds"].get(name, 0) + 1
+
+    # What one check may take. Of memory, half of what the job was granted and doesn't hold: it may want more itself meanwhile. Of
+    # time, no more than the run has earned by then, so that it never gives up more than SHARE of its time for one. Both are
+    # estimated before each stage, and a call that would need more is left alone and counted.
+    if sys.platform == "darwin":
+        libc, usage = ctypes.CDLL(None), (ctypes.c_uint64 * 12)()
+        def held(): return usage[9] if libc.proc_pid_rusage(os.getpid(), 0, usage) == 0 else 0      # its footprint, as the worker counts it
+    else:
+        def held():
+            with open("/proc/self/statm") as f: return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    def room():
+        try:
+            with open(os.path.join(LOG, "room")) as f: granted, tree = map(int, f.read().split())
+        except (OSError, TypeError, ValueError): granted, tree = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), 0
+        return (granted - max(tree, held())) / 2
+    def effort(op, named, x, count, made):
+        """(products it adds up, numbers in the table it makes on the way), from the
+        numbers count(table) of one that are worked out, and how many it made. x is its largest table"""
+        x = next((named[k] for k in ("mat1", "batch1", "mat", "x1", "input", "self") if is_t(named.get(k))), x)
+        if "scaled_dot_product" in op:
+            q = named["query"]; table = count(q) // max(q.shape[-1], 1) * named["key"].shape[-2]
+            return table * q.shape[-1] * (3 if "backward" in op else 1), table
+        if "conv" in op and is_t(named.get("weight")): return 4 * max(count(x), made) * math.prod(named["weight"].shape[1:]), 0      # in long numbers these are slower than a matrix product
+        if op == "linear_backward": return count(x) * named["weight"].shape[0], 0
+        if "rnn" in op or "lstm" in op or "gru" in op: return count(x) // max(x.shape[-1], 1) * sum(t.numel() for t in tree_flatten([v for k, v in named.items() if k in ("params", "weight")])[0] if is_t(t)), 0
+        if re.search("linalg|cholesky|solve|inverse|matrix_exp|logdet|geqrf|ormqr|svd|eig|(^|_)lu(_|$)", op): return 20 * count(x) * max(x.shape[-2:], default=1), 0
+        if re.search("mm$|mv$|linear|cdist|matmul|dot$", op): return made * (x.shape[-1] if x.dim() else 1), 0
+        if "pool" in op and named.get("kernel_size"): return made * math.prod(named["kernel_size"]), 0
+        if "ctc" in op: return 0, count(x)
+        return 0, 0
+    pace, slow = [], 1.0                                           # seconds for one product and for one number here, and how much longer checks took than that lately
+    def dear(stage, numbers, products, table, limit):
+        """whether a stage of a check would take too much: 0 the exact answer, 1 all that shows how far off a right one may be"""
+        if not pace:
+            x, y = torch.ones(256, 256, dtype=torch.float64), torch.ones(2**17, dtype=torch.float64)
+            def took(f): start = time.perf_counter(); f(); return time.perf_counter() - start
+            pace[:] = min(took(lambda: x @ x) for _ in range(3)) / 2**24, min(took(lambda: y.exp()) for _ in range(3)) / 2**17
+        if numbers * (44, 120)[stage] + table * (24, 64)[stage] > room(): return True, 0
+        need = products * pace[0] * (1.5, 8)[stage] + (numbers + table) * pace[1] * (6, 60)[stage]
+        return need * slow > limit, need
 
     # A run looks at the first call of each kind, and for the rest of its life at one drawn operation now and then, so that all of
     # that takes SHARE of its time. The draw goes through the operations in a random order, each once before any comes again: one
@@ -544,57 +594,80 @@ def install(torch):
     QUIET, PATIENCE = 2000, 60                                     # operations without a new kind; seconds of checking first calls in one run
     SHARE, WATCHED = .01, 15e-6                                    # of the run's time; what watching one operation costs, in seconds
     calls, mine, calm, spent, dice = set(), threading.local(), 0, 0.0, __import__("random").Random()     # its own dice: the program's give the same numbers with it
-    often, last, deck, drawn, due, glance, bill = collections.Counter(), {}, [], None, None, 0, 0.0
-    def look(f):
+    often, last, deck, drawn, due, glance, bill, said = collections.Counter(), {}, [], None, None, 0, 0.0, 0.0
+    judging = threading.Lock()                                     # one check at a time, whatever the program's threads do: each may take much memory
+    def look(f, args):
+        """at every torch call: whether to watch its operations"""
+        nonlocal drawn, due
+        try: watching(f, args)
+        except Exception as e: note(f"could not draw a check: {type(e).__name__}: {e}"[:200]); drawn, due = None, time.time() + PATIENCE      # never the program's problem
+    def watching(f, args):
         nonlocal calm, drawn, due, glance, bill
-        new, w = f not in calls, getattr(mine, "watch", None)
-        if new: calls.add(f); calm = 0
+        x = args[0] if args else None
+        if type(x) in (list, tuple) and x: x = x[0]
+        call = f, isinstance(x, Tensor) and T_DEVICE(x).type == real      # what it did on the CPU so far may be new to the GPU
+        new, w = call not in calls, getattr(mine, "watch", None)
+        if new: calls.add(call); calm = 0
+        elif not w: calm += 1
+        if due is None and drawn is None and (calm > QUIET or spent > PATIENCE): due = T0 + spent / max(R["checked"], 1) / SHARE * dice.uniform(.5, 1.5)
         if w:
             if drawn is None and (calm > QUIET or spent > PATIENCE) and _get_current_dispatch_mode() is w:
                 mine.watch = None; w.__exit__(None, None, None)
-                if due is None: due = T0 + spent / max(R["checked"], 1) / SHARE * dice.uniform(.5, 1.5)
             return
         glance -= 1
-        if glance <= 0 and due is not None:
+        if glance <= 0 and drawn is None and due is not None:
             glance = dice.randrange(1, 200)
-            if drawn is None and time.time() >= due and not _len_torch_dispatch_stack():
-                if not deck:                                        # last those not used lately, such as to set up
-                    deck.extend(often); dice.shuffle(deck); deck.sort(key=lambda k: last[k] > often.total() - QUIET)
-                one = deck.pop()                                    # and which of its calls among the next five hundred operations
-                drawn, bill = [one, dice.randrange(max(1, round(500 * often[one] / often.total()))), 5000], 0.0
-                calm = QUIET + 1; mine.watch = Watch(); mine.watch.__enter__(); return
-        if new and spent < PATIENCE and not _len_torch_dispatch_stack():     # never between the program's own modes
+            if time.time() >= due:
+                with lock:
+                    if drawn is None and not deck:                  # last those not used lately, such as to set up
+                        deck.extend(often); dice.shuffle(deck); deck.sort(key=lambda k: last[k] > often.total() - QUIET)
+                    if drawn is None and deck:                      # and which of its calls among the next five hundred operations
+                        one = deck.pop(); calm = QUIET + 1
+                        drawn, bill = [one, dice.randrange(max(1, round(500 * often[one] / max(1, often.total())))), 5000, False], 0.0
+                    elif drawn is None: due = time.time() + 1       # it has done nothing yet that can be checked
+        # Every thread looks out for the drawn one, not only the one that drew it, which may end first. Never between the program's own modes.
+        if (new and spent < PATIENCE or drawn is not None and not drawn[3]) and not _len_torch_dispatch_stack():
             mine.watch = Watch(); mine.watch.__enter__()
     def draw(f, flat):
         """is this call the drawn one?"""
-        nonlocal drawn, bill
         one = f, next((x.dtype for x in flat if is_t(x)), None)
         often[one] += 1; last[one] = often.total()
-        if drawn is None: return False
-        bill += WATCHED; drawn[2] -= 1
+        if drawn is None or drawn[3]: return False
         if one == drawn[0]:
             drawn[1] -= 1
-            if drawn[1] < 0: return True
-        if drawn[2] < 0: del often[drawn[0]]; settle()              # the program only used it earlier, such as to set up
+            if drawn[1] < 0: drawn[3] = True; return True          # taken: no other thread's
+        went_by()
         return False
+    def went_by():
+        nonlocal bill
+        bill += WATCHED; drawn[2] -= 1
+        if drawn[2] < 0: often.pop(drawn[0], None); settle()        # the program only used it earlier, such as to set up
     def settle():
-        nonlocal drawn, due
+        nonlocal drawn, due, said
         drawn, due = None, time.time() + bill / SHARE * dice.uniform(.5, 1.5)
+        if time.time() - said > 10: said = time.time(); report(".now")    # in case it is stopped without a word
 
-    def rows(f, named, x):
-        """What takes a few drawn rows of a large table, where the operation works on each row alone: they are all the processor
-        then has to work out."""
-        if not is_t(x) or x.dim() < 2 or x.layout is not torch.strided or x.numel() <= 2**17 or x.shape[0] < 2: return lambda t: t
-        op, n = f._schema.name[6:].strip("_"), x.shape[0]
-        product = op in ("mm", "addmm")
+    def rows(f, named, flat):
+        """(what takes a few drawn rows of a large table, how many numbers that leaves of one) where the operation works on each
+        row alone: they are all the processor then has to work out."""
+        op, tables = f._schema.name[6:].strip("_"), [t for t in flat if is_t(t)]
+        whole, x, product = ((lambda t: t), torch.numel), named.get("mat1", named.get("batch1", tables[0] if tables else None)), op in ("mm", "addmm")
+        if "_foreach_" in op or any(t.layout is not torch.strided for t in tables): return whole
+        if torch.Tag.pointwise in f.tags:                           # its tables may be spread over each other: only the whole answer's first dimension counts
+            shape = torch.broadcast_shapes(*(t.shape for t in tables))
+            x = next((t for t in tables if t.shape[:1] == shape[:1] and t.dim() == len(shape)), None)
+        if x is None or x.dim() < 2 or x.numel() <= 2**17 or x.shape[0] < 2: return whole
+        n = x.shape[0]
         if "softmax" in op: alone = named["dim"] % x.dim() != 0
         elif op == "native_layer_norm": alone = x.dim() > len(named["normalized_shape"])
-        else: alone = product or op in ("linear", "convolution", "bmm", "baddbmm", "to_copy", "copy") or "scaled_dot_product" in op or torch.Tag.pointwise in f.tags
-        if not alone: return lambda t: t
-        few = torch.tensor(sorted(dice.sample(range(n), max(1, n * 2**17 // x.numel()))))
+        elif "convolution" in op: alone = op == "convolution" and x.dim() == named["weight"].dim()
+        elif "scaled_dot_product" in op: alone = x.dim() > 2        # two dimensions are one sequence, whose rows see each other
+        else: alone = product or op in ("linear", "bmm", "baddbmm", "to_copy", "copy") or torch.Tag.pointwise in f.tags
         others = () if not product and op not in ("linear", "convolution", "native_layer_norm") else {id(t) for k, t in named.items() if is_t(t) and k not in ("self", "input", "mat1")}      # weights
-        if id(x) in others: return lambda t: t                      # a table times itself
-        return lambda t: t.index_select(0, few.to(t.device)) if t.dim() == x.dim() and t.shape[0] == n and id(t) not in others else t
+        if not alone or id(x) in others: return whole               # such as a table times itself
+        few = torch.tensor(sorted(dice.sample(range(n), max(1, n * 2**17 // x.numel()))))
+        cut = lambda t: t.dim() == x.dim() and t.shape[0] == n and id(t) not in others
+        return lambda t: t.index_select(0, few.to(t.device)) if cut(t) else t, lambda t: t.numel() // n * len(few) if cut(t) else t.numel()
 
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
@@ -605,7 +678,11 @@ def install(torch):
             nonlocal calm, spent, bill
             flat = tree_flatten((args, kw))[0]
             gpu = any(on_gpu(x) for x in flat) or any(type(x) is Device and x.type == real for x in flat)
-            if not gpu: return f(*args, **kw)
+            if not gpu:
+                calm += 1                                          # a stretch of work on the CPU alone needs no watch either
+                if drawn is not None:
+                    with lock: drawn is None or drawn[3] or went_by()
+                return f(*args, **kw)
             if torch.is_inference_mode_enabled() and torch._C._dispatch_has_kernel_for_dispatch_key(f.name(), "CompositeImplicitAutograd"):
                 with self: return f._op_dk(torch._C.DispatchKey.CompositeImplicitAutograd, *args, **kw)      # only then PyTorch hands over what it makes of several operations whole
             R["gpu_ops"] += 1
@@ -613,10 +690,13 @@ def install(torch):
             s = f._schema; att = "scaled_dot_product" in name
             if torch.Tag.nondeterministic_seeded in f.tags:         # many only because they can take dropout
                 given = {a.name: a.default_value for a in s.arguments} | dict(zip([a.name for a in s.arguments], args)) | kw
-                if not any(given.get(n, 1) == 0 for n in ("p", "dropout", "dropout_p", "train", "training")): return self.random(f, args, kw) if CHECK else self.go(f, args, kw)
+                if not any(given.get(n, 1) == 0 for n in ("p", "dropout", "dropout_p", "train", "training")):
+                    R["kinds"].setdefault(name, 0)
+                    return self.random(f, args, kw) if CHECK else self.go(f, args, kw)
             view = any(a.alias_info is not None and not a.alias_info.is_write for a in s.arguments)
             key, turn = None, False
             if not view and name.split("::")[1] not in NO_VALUE:
+                R["kinds"].setdefault(name, 0)
                 (key, more), planted = sig(f, flat), WRONG
                 key = key, planted
                 with lock:
@@ -628,8 +708,14 @@ def install(torch):
             calm = calm + 1 if key is None else 0
             if CHECK and key is not None: return self.judge(f, args, kw, flat, key, more)
             if key is None and not turn: return self.jit(name, self.go(f, args, kw), s)
-            getattr(torch, real).synchronize()                     # waiting for work the program had to do anyway is no cost of this
+            if not judging.acquire(blocking=False):                # another thread's is being checked: leave this one for the next call
+                with lock:
+                    if key is not None: known.discard(more)
+                    if turn and drawn is not None: drawn[3] = False
+                return self.go(f, args, kw)
+            finished()                                             # waiting for work the program had to do anyway is no cost of this
             began, before = time.time(), tuned
+            mine.limit = SHARE * (began - T0) if turn else (PATIENCE - spent) / 2
             if turn: key, more = "drawn", None; seen[key] = set()
             did = []
             try: return self.judge(f, args, kw, flat, key, more, did)
@@ -639,55 +725,73 @@ def install(torch):
                 skipped(name); note(f"could not check {name}: {type(e).__name__}: {e}"[:200])
                 return did[1] if did else self.go(f, args, kw)
             finally:
-                if turn: bill += time.time() - began - (tuned - before); spent += tuned - before; R["drawn"] = R.get("drawn", 0) + 1; settle()
+                judging.release()
+                if turn:
+                    with lock: bill += time.time() - began - (tuned - before); spent += tuned - before; R["drawn"] = R.get("drawn", 0) + 1; settle()
                 else: spent += time.time() - began
 
         def judge(self, f, args, kw, flat, key, more, did=()):
             """run the operation, and see whether its answer is right"""
+            nonlocal slow
             s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
             named = dict(zip([a.name for a in s.arguments], args)) | kw
-            if (sparse(flat) or sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
+            if (sparse(flat) or CHECK and sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
                     or name == "aten::_unique2" and not named.get("sorted", True)):
                 skipped(name)
                 return self.go(f, args, kw)
             did = did if type(did) is list else []
             apart = PIECES.match(name)
-            if apart:
-                a = cpu(args[0]); did.append(None); out = self.go(f, args, kw); did.append(out); all_out = tree_flatten(out)[0]
-                bad, sure = pieces(apart[1], a, named, all_out, name == "aten::svd")
-                if not bad and not sure: skipped(name)
-                return self.told(f, flat, key, more, out, bad, not bad and not sure, [(plain_level(x.dtype), 0, 0) for x in all_out if is_t(x)])
             whole = args, kw
             if not CHECK and "_foreach_" in name:                  # of a long list, some at random
                 n = len(args[0]); few = dice.sample(range(n), min(n, 8))
                 some = lambda x: [x[i] for i in few] if isinstance(x, (list, tuple)) and len(x) == n else x
                 args, kw = [some(x) for x in args], {k: some(x) for k, x in kw.items()}
-            memo, take = {}, (lambda x: x) if CHECK else rows(f, named, named.get("mat1", named.get("batch1", args[0] if args else None)))
+            tables = list({id(x): x for x in tree_flatten((args, kw))[0] if is_t(x)}.values())
+            take, count = ((lambda x: x), torch.numel) if CHECK or apart else rows(f, named, tables)
+            first, limit = max(tables, key=torch.numel, default=None), math.inf if CHECK else mine.limit
+            given = sum(map(count, tables))
+            def costly(stage, made):
+                products, table = effort(name[6:].strip("_"), named, first, count, made) if first is not None else (0, 0)
+                return dear(stage, given + made, products, table, limit)
+            if costly(0, 0)[0]:
+                skipped(name)
+                return self.go(f, *whole)
+            if apart:
+                a = cpu(args[0]); did.append(None); out = self.go(f, args, kw); did.append(out); all_out = tree_flatten(out)[0]
+                bad, sure = pieces(apart[1], a, named, all_out, name == "aten::svd")
+                if not bad and not sure: skipped(name)
+                return self.told(f, flat, key, more, out, bad, not bad and not sure, [(plain_level(x.dtype), 0, 0) for x in all_out if is_t(x)])
+            memo = {}
             def once(x):                      # keep "same tensor twice" the same on the CPU
                 if not is_t(x): return cpu(x)
                 return memo.setdefault(id(x), cpu(take(x)))
             cargs, ckw = tree_map(once, args), tree_map(once, kw)
             did.append(None)
             out = self.go(f, *whole); did.append(out)
-            if "copy" in name and named.get("non_blocking"): getattr(torch, real).synchronize()
+            if "copy" in name and named.get("non_blocking"): finished()
             fit = (lambda *a, **k: plain(s, a, k)) if att else OWN.get(name, f)
             wrote = [i for i, a in enumerate(s.arguments) if a.alias_info is not None and a.alias_info.is_write
                      or a.name in ("running_mean", "running_var") and "backward" not in name]     # PyTorch doesn't say that these are written
             got = outputs(some(out) if whole[0] is not args else out, args, kw, wrote, s)
-            got = [take(x) for x in got]
             if sparse(got): skipped(name); return self.jit(name, out, s)
             if name == "aten::cudnn_batch_norm": got = got[:1] + got[4:]
+            if att and "backward" not in name: got = got[:1]        # the rest is working room
+            made = sum(map(count, got)); over, need = costly(0, made)
+            if over: skipped(name); return self.jit(name, out, s)
+            got = [take(x) for x in got]
             run = lambda *a, **k: outputs(fit(*a, **k), a, k, wrote, s)
-            ref = exact(run, cargs, ckw)
+            start = time.perf_counter(); ref = exact(run, cargs, ckw); took = time.perf_counter() - start
+            if need > .005: slow = min(8, max(1, took / need, .7 * slow))     # the estimate is for processors with nothing else to do
             if ref is None:
                 skipped(name); return self.jit(name, out, s)
             same = lambda r: r.numel() == 0 or bool((r == r.flatten()[0]).all()) and (r.numel() > 1 or not r.any()) or r.is_floating_point() and not r.isfinite().any()
             cut, everything = (lambda xs: xs), run
             if not CHECK and len(got) == len(ref):
                 fine, closer = close(got, ref, {x.dtype for x in flat if is_t(x) and x.dtype in EPS})
-                if fine and not all(same(r) for r in ref): R["checked"] += 1; return out
+                if fine: return self.told(f, flat, key, more, out, "", all(same(r) for r in ref), [])
                 cut = lambda xs: [x if i is None or x is None else x.flatten()[i.to(x.device)] for x, i in zip(xs, closer)]
                 run = lambda *a, **k: cut(everything(*a, **k))
+            if costly(1, made)[0]: skipped(name); return self.jit(name, out, s)
             full, got, ref = ref, cut(got), cut(ref)
             want = exact(run, cargs, ckw, to=None)
             if want is None: want = [r.to(g.dtype) for g, r in zip(got, ref)]           # only in a longer format, as for layer norm's 16-bit gradient
@@ -748,14 +852,14 @@ def install(torch):
                 with lock:
                     blanks[key] = blanks.get(key, 0) + 1
                     if blanks[key] < SAMPLES: seen[key].discard(more)
-            else: R["checked"] += 1
+            else: passed(name)
             if JITTER:
                 amp[kind(name, out)] = [tuple(map(max, x, y)) for x, y in itertools.zip_longest(amp.get(kind(name, out), []), room, fillvalue=(0, 0, 0))]
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
-                try: CHECK or refuse(f"{f} gives a wrong answer here: {bad}")
-                finally: report(torch, real)                      # whatever becomes of this process
+                if not CHECK: refuse(f"{f} gives a wrong answer here: {bad}")
+                report()                                          # whatever becomes of this process
             return self.jit(name, out, f._schema)
 
         def go(self, f, args, kw):
@@ -861,13 +965,18 @@ def install(torch):
     end = os._exit
     def leave(status):                                              # how a child of multiprocessing ends
         said = False
-        try: said = report(torch, real)
+        try: said = report()
         finally: end(status if said else status or 1)
     os._exit = leave
     if hasattr(os, "register_at_fork"):                            # a copy starts its own account
-        os.register_at_fork(after_in_child=lambda: R.update(refused=[], mismatch=[], checked=0, gpu_ops=0, random_ops=0, check_skipped={}, blank={}))
+        def born():
+            global writing
+            nonlocal lock, judging, drawn
+            lock, judging, writing, drawn = threading.Lock(), threading.Lock(), threading.RLock(), None      # another thread of its parent may have held them
+            R.update(refused=[], mismatch=[], checked=0, gpu_ops=0, random_ops=0, check_skipped={}, blank={}, kinds={})
+        os.register_at_fork(after_in_child=born)
     def goodbye():
-        if report(torch, real): return
+        if report(): return
         sys.stdout.flush(); sys.stderr.flush(); end(1)               # nobody may take the result of a run that could not say what it saw
     atexit.register(goodbye)
     hook = sys.excepthook
@@ -986,15 +1095,17 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen):
         warnings.showwarning = sw
 
 
-def report(torch, real):
+def report(part=".part"):
+    """write down what this process saw. part ends the name of a file not yet whole: one left of any but ".now" may have held a wrong answer"""
     R["seconds"] = round(time.time() - T0, 2)
     if LOG and (R["gpu_ops"] or R["refused"] or R.get("crashed") or not CHECK):
         # Whole or not at all, and what is left of one that failed says so. It must not stop the program from ending.
         name = os.path.join(LOG, f"{os.getpid()}.json")
         try:
             os.makedirs(LOG, exist_ok=True)
-            with open(name + ".part", "w") as f: f.write(json.dumps(R, indent=1))
-            os.replace(name + ".part", name)
+            with writing:                                          # an older account must not replace a newer one
+                with open(name + part, "w") as f: f.write(json.dumps(R))     # in one go: other threads may be adding to it
+                os.replace(name + part, name)
         except Exception as e:
             sys.stderr.write(f"any-gpu: could not write what it saw: {e}\n"); return False
     return True

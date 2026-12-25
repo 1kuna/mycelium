@@ -57,12 +57,14 @@ type publisher struct {
 	pruneBefore int64                     // durable local acknowledgement; retry incomplete retirement
 	refused     int64                     // newest generation found invalid; never retried
 	seen        os.FileInfo
+	withhold    func() bool
 }
 
 // NewPublisher returns the publisher for attempt ref's checkpoint folder
-// dir, publishing to api as this machine session.
-func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef) Publisher {
-	return &publisher{t: t, api: api, machine: machine, session: session, dir: dir, ref: ref, poll: markerPoll}
+// dir, publishing to api as this machine session. While withhold (nil: never)
+// says so, nothing may go on from what the job saves, so nothing is published.
+func NewPublisher(t contract.Transfer, api contract.WorkerAPI, machine, session, dir string, ref contract.AttemptRef, withhold func() bool) Publisher {
+	return &publisher{t: t, api: api, machine: machine, session: session, dir: dir, ref: ref, poll: markerPoll, withhold: withhold}
 }
 
 // marker is generation.json.
@@ -229,6 +231,9 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		if err != nil {
 			return err
 		}
+	}
+	if p.withhold != nil && p.withhold() { // asked last: whatever is found after this came after the save
+		return errInvalidGeneration
 	}
 	ack, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{
 		Ref: p.ref, Machine: p.machine, Session: p.session, SaveSeconds: m.Body.SaveSeconds, Marker: markerRef,

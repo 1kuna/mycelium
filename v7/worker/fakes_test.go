@@ -775,14 +775,16 @@ func (h *harness) config() Config {
 		Transfer: h.xfer,
 		Sweeper:  fakeSweeper{},
 		Collect:  files.Collect,
-		Publish: func(_ contract.AttemptRef, dir, _ string) Publisher {
+		Publish: func(_ contract.AttemptRef, dir, _ string, _ func() bool) Publisher {
 			return fakePublisher{ev: h.ev, xfer: h.xfer, dir: dir}
 		},
 		Clock:   h.clock,
 		Version: "v7-test",
 	}
 	if h.publish != nil {
-		cfg.Publish = h.publish
+		cfg.Publish = func(ref contract.AttemptRef, dir, session string, _ func() bool) Publisher {
+			return h.publish(ref, dir, session)
+		}
 	}
 	if h.envs != nil {
 		cfg.Envs = h.envs

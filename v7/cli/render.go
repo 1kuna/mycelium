@@ -88,6 +88,9 @@ func statusLine(j contract.Job) string {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
+	if j.Checks != nil {
+		parts = append(parts, j.Checks.String())
+	}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
 		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
 	}

@@ -1,8 +1,11 @@
 package worker
 
 import (
+	"fmt"
 	"log"
+	"os"
 	"path/filepath"
+	"time"
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
@@ -40,6 +43,7 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 	if err != nil {
 		return nil, err
 	}
+	shareRoom(&attempt{ref: l.Ref, launch: *l, dirs: d}, 0)
 	return func(env map[string]string) {
 		for k, v := range layer {
 			if k == "PYTHONPATH" && env[k] != "" {
@@ -48,6 +52,78 @@ func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[strin
 			env[k] = v
 		}
 	}, nil
+}
+
+// lookPeriod is how often the worker reads what a rebuilt program says of
+// itself: a few small files.
+const lookPeriod = time.Second
+
+// checksItself reports a rebuilt program at its own work, which checks a few of
+// its steps as it goes. A piece of a FormCheck runs to its end whatever it finds.
+func checksItself(a *attempt) bool { return gpuForm(&a.launch) && a.launch.Variant.Form.Mode == "" }
+
+// foundWrong reports that nothing the program did counts any more: a step gave
+// a wrong answer, or it asked for something that GPU doesn't have.
+func foundWrong(a *attempt) bool {
+	if !checksItself(a) {
+		return false
+	}
+	r, _ := anygpu.ReadReport(formDir(a.dirs)) // one half written is read again a moment later, and once more when it has ended
+	return len(r.Mismatch)+len(r.Refused) > 0
+}
+
+// shareRoom tells the program how much memory it was granted and its whole
+// tree holds, so a check takes only what is left. The job can write in there, so
+// nothing here may follow a link out of its folder.
+func shareRoom(a *attempt, held uint64) {
+	granted := a.launch.Expected["ram"]
+	if limit := a.launch.MemoryLimit; limit > 0 && (granted == 0 || limit < granted) {
+		granted = limit
+	}
+	if granted == 0 {
+		return
+	}
+	root, err := os.OpenRoot(a.dirs.Scratch)
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	room, _ := filepath.Rel(a.dirs.Scratch, filepath.Join(anygpu.Reports(formDir(a.dirs)), anygpu.RoomFile))
+	part := room + ".now"
+	root.Remove(part) // left half written, or put there by the job
+	if err = root.WriteFile(part, fmt.Appendf(nil, "%d %d", granted, held), 0o644); err == nil {
+		err = root.Rename(part, room)
+	}
+	if err != nil {
+		log.Printf("worker: %v: tell its checks how much memory is left: %v", a.ref, err)
+	}
+}
+
+// tellWrong sends a wrong answer found in a run the queue has let go of, since
+// a job may have gone on elsewhere from what that run saved.
+func (w *worker) tellWrong(a *attempt) {
+	if w.ctx.Err() != nil || !foundWrong(a) {
+		return
+	}
+	w.mu.Lock()
+	res := w.baseResult(a)
+	w.mu.Unlock()
+	res.Outcome = contract.OutcomePlanned
+	if w.formResult(a, &res); res.Form.Mismatch == "" {
+		return
+	}
+	go func() {
+		for {
+			if err := w.cfg.API.Complete(w.ctx, res); err == nil || !retryable(err) {
+				return
+			}
+			select {
+			case <-w.ctx.Done():
+				return
+			case <-w.clock.After(w.currentPeriod()):
+			}
+		}
+	}()
 }
 
 // formResult adds what the translation saw to an exited attempt's result. A
@@ -62,7 +138,8 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 		log.Printf("worker: %v: %v", a.ref, err)
 		r.Refused = append(r.Refused, "what it saw there can't be read: "+err.Error())
 	}
-	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)], Blank: r.Blank[:min(len(r.Blank), 20)]}
+	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Skipped: r.Skipped, Kinds: r.Kinds, NeverJudged: len(r.Never),
+		Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)], Blank: r.Blank[:min(len(r.Blank), 20)], Never: r.Never[:min(len(r.Never), 20)]}
 	if len(r.Mismatch) > 0 {
 		res.Form.Mismatch = r.Mismatch[0]
 	}
@@ -79,6 +156,10 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	}
 	// A queue from before rebuilt forms places a host fault again, and as
 	// written, where it would fail the job for a fault of its own.
-	res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
+	res.Success, res.Outputs = false, nil
+	if res.Outcome == contract.OutcomeCancelled {
+		return // nothing runs again, but what it found holds for others
+	}
+	res.Outcome = contract.OutcomeHostFault
 	res.Cause = &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: res.Form.Refused}
 }

@@ -3423,6 +3423,10 @@
           ],
           "x-contract": "diagnostic"
         },
+        "checks": {
+          "$ref": "#/$defs/FormReport",
+          "x-contract": "diagnostic"
+        },
         "rebuilt_by": {
           "description": "The rebuilt forms its result came through, directly or further up; absent when only programs run as written made it.",
           "items": {
@@ -4744,6 +4748,73 @@
         "resolution_base",
         "cause"
       ],
+      "type": "object"
+    },
+    "FormReport": {
+      "description": "How much of a rebuilt job's work was checked against the processor's answer, over the runs its result came through. Present once such a run ended.",
+      "properties": {
+        "blank": {
+          "description": "Operations that agreed, but gave the same number all over at least once.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "checked": {
+          "description": "Calls compared with the processor's answer.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "kinds": {
+          "description": "Kinds of operations it was seen to use on that GPU.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mismatch": {
+          "description": "A step that gave a wrong answer.",
+          "type": "string"
+        },
+        "never": {
+          "description": "The first of the kinds no check said anything about.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "never_judged": {
+          "description": "How many of those kinds no check said anything about, in at least one of its runs.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "random": {
+          "description": "It drew random numbers, which each GPU maker draws differently.",
+          "type": "boolean"
+        },
+        "refused": {
+          "description": "Why it can't run there.",
+          "type": "string"
+        },
+        "skipped": {
+          "description": "Calls a check was meant for that could not be judged, or not within the job's memory and time.",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unchecked": {
+          "description": "Operations that could not be judged at least once.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "variant": {
+          "description": "The machine kind and GPU it ran on, and the GPU maker it was written for.",
+          "type": "string"
+        },
+        "version": {
+          "description": "The translation it ran under.",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "RebuiltBy": {

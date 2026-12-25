@@ -20,7 +20,7 @@ type Job struct {
 
 	Opening *contract.Opening `json:"opening,omitempty"`
 
-	FormReport *contract.FormReport `json:"form_report,omitempty"` // what a piece of a FormCheck saw
+	FormReport *contract.FormReport `json:"form_report,omitempty"` // what its runs in a derived form saw
 	FormFailed string               `json:"form_failed,omitempty"` // variant key of a derived form it failed in
 	FormWhy    string               `json:"form_why,omitempty"`    // empty when its failure there says nothing about the form
 	FormBy     string               `json:"form_by,omitempty"`     // version of the translation it failed under

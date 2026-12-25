@@ -300,6 +300,127 @@ func TestAWrongOperationFoundPartWay(t *testing.T) {
 	}
 }
 
+// A wrong operation counts whatever ended the run, and then nothing goes on
+// from what it saved: it may have been wrong since the last check that passed.
+func TestAWrongOperationInARunThatWasEnding(t *testing.T) {
+	t.Parallel()
+	found := &contract.FormReport{Version: anygpu.Version(), Checked: 40, Mismatch: "aten.tanh.default: off by 2%", Refused: "aten.tanh.default: off by 2%"}
+	refused := &contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: found.Refused}
+	for name, end := range map[string]func(*testing.T, *formRig, string){
+		"paused for other work": func(t *testing.T, f *formRig, id string) {
+			f.q.mu.Lock()
+			err := f.q.tx(func(w *txn) error {
+				f.q.applyStop(w, contract.Stop{Ref: f.live[f.macs[0]].Ref, Cause: contract.StopYield, Save: true})
+				return nil
+			})
+			f.q.mu.Unlock()
+			must(t, err)
+			f.end(t, f.macs[0], contract.AttemptResult{Outcome: contract.OutcomeHostFault, StopKind: contract.StopYield, Form: found, Cause: refused})
+		},
+		"cancelled": func(t *testing.T, f *formRig, id string) {
+			_, err := f.q.Cancel(t.Context(), id)
+			must(t, err)
+			f.end(t, f.macs[0], contract.AttemptResult{Outcome: contract.OutcomeCancelled, Form: found, Cause: refused})
+		},
+		"given up on": func(t *testing.T, f *formRig, id string) {
+			ref := f.live[f.macs[0]].Ref
+			f.q.mu.Lock()
+			err := f.q.tx(func(w *txn) error {
+				w.attempt(store.AttemptID(ref)).ExpiredAt = new(f.clock.Now())
+				f.q.endAttempt(w, w.attempt(store.AttemptID(ref)), contract.OutcomePlanned, nil, nil, nil)
+				return nil
+			})
+			f.q.mu.Unlock()
+			must(t, err)
+			if err := f.q.Complete(t.Context(), contract.AttemptResult{Ref: ref, Machine: f.macs[0].Machine, Session: f.macs[0].Session, Outcome: contract.OutcomePlanned, Form: found, Cause: refused}); !errors.Is(err, contract.ErrStale) {
+				t.Fatalf("a late result: %v", err)
+			}
+			delete(f.live, f.macs[0])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFormRig(t, 1)
+			earlier := f.rebuiltRun(t)
+			f.succeed(t, f.macs[0])
+			s := spec("python", "a.py", "--seed", "100")
+			s.Outputs = map[string]string{"out.json": "results"}
+			s.Resumable, s.Preemptible, s.CheckpointPolicy = true, true, "local_files"
+			id := f.queue(t, s).ID
+			f.runsOn(t, f.macs[0], id)
+			if !f.save(t, f.macs[0], 1, true).Accepted {
+				t.Fatal("setup: not saved")
+			}
+			end(t, f, id)
+			if j := f.stored(id); len(j.FormSaves) != 0 || j.Checkpoint != nil {
+				t.Errorf("it can go on from %+v, %+v", j.FormSaves, j.Checkpoint)
+			}
+			for range 4 {
+				f.round(t)
+			}
+			if d := f.live[f.macs[0]]; d != nil {
+				t.Errorf("rebuilt again: %+v", d.Ref)
+			}
+			if by := f.read(t, earlier).RebuiltBy; len(by) != 1 || !strings.Contains(by[0].Refused, "aten.tanh") {
+				t.Errorf("the earlier result is not marked: %+v", by)
+			}
+		})
+	}
+}
+
+// A rebuilt job's status says how much of it was checked, over the runs its
+// result came through and no others.
+func TestStatusSaysHowMuchWasChecked(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	id, mac := f.resumableRun(t), f.macs[0]
+	saw := func(checked int, never ...string) *contract.FormReport {
+		return &contract.FormReport{Checked: checked, Skipped: 1, Kinds: 30, NeverJudged: len(never), Never: never}
+	}
+	f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopYield, Form: saw(100)}) // nothing saved
+	f.runsOn(t, mac, id)
+	if !f.save(t, mac, 1, false).Accepted {
+		t.Fatal("setup: not saved")
+	}
+	f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopYield, Form: saw(7, "eig")})
+	f.runsOn(t, mac, id)
+	zero := 0
+	f.end(t, mac, contract.AttemptResult{Success: true, ExitCode: &zero, Outputs: f.blobs.keep(`{"p": [0.5]}`), Form: saw(5, "randn")})
+	c := f.read(t, id).Checks
+	if c == nil || c.Checked != 12 || c.Skipped != 2 || c.Kinds != 30 || c.NeverJudged != 2 || !slices.Equal(c.Never, []string{"eig", "randn"}) {
+		t.Fatalf("checks: %+v", c)
+	}
+	if says := "12 of its calls checked, 2 left unchecked, 2 of 30 kinds of operations never judged (eig, randn)"; !strings.Contains(c.String(), says) {
+		t.Errorf("%s; want %s", c, says)
+	}
+}
+
+// Turning rebuilds off also ends the checks of them that still wait.
+func TestTurningRebuildsOffEndsWaitingChecks(t *testing.T) {
+	t.Parallel()
+	for _, left := range [][]string{nil, {"cuda"}} {
+		f := newFormRig(t, 1)
+		parent := f.check(t, f.job(t))
+		f.cfg.RebuildFor = left
+		f.restart(t)
+		for range 12 {
+			f.round(t)
+			if d := f.live[f.macs[0]]; d != nil {
+				t.Fatalf("%v: a piece started rebuilt: %+v", left, d.Launch.Variant)
+			}
+			if f.live[f.home] != nil {
+				f.succeed(t, f.home)
+			}
+			f.q.startJudging(t.Context())
+			for f.q.judging.Load() {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if j := f.q.storedJob(parent); j.State != contract.StateFailed {
+			t.Errorf("%v: the check is %s: %s", left, j.State, j.Reason)
+		}
+	}
+}
+
 // occupyHome keeps the GPU jobs are written for busy with production.
 func (f *formRig) occupyHome(t *testing.T) {
 	t.Helper()

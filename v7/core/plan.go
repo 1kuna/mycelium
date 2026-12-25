@@ -823,6 +823,9 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, CutOff: wj.CutOff, GrantedAt: w.now,
 	}
+	if _, ok := wj.FormSaves[a.VariantKey]; !ok || contract.WrittenKey(a.VariantKey) {
+		wj.FormReport = nil // it begins anew, so what an earlier run saw is about nothing it will give
+	}
 	if !contract.WrittenKey(a.VariantKey) {
 		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}
 		if s, ok := wj.FormSaves[a.VariantKey]; ok {

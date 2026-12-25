@@ -1,11 +1,14 @@
 package worker
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -64,5 +67,98 @@ func TestFormReportDecides(t *testing.T) {
 				t.Errorf("result = %+v", res)
 			}
 		})
+	}
+}
+
+func rebuilt(l *contract.Launch) {
+	l.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}
+	l.Expected = map[string]uint64{"ram": 8 << 30}
+}
+
+const tanhWrong = `{"checked":3,"mismatch":[{"op":"aten.tanh","what":"off by 2%"}]}`
+
+// A step found wrong counts however the run ends: the program may go on
+// without the process that found it, be stopped for something else, be
+// cancelled, or be let go of by the queue. Its last save counts for nothing.
+func TestAWrongStepCountsHoweverTheRunEnds(t *testing.T) {
+	stop := func(cause contract.StopCause) contract.CheckinReply {
+		return contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Minute, Cause: cause}}}
+	}
+	for name, tc := range map[string]struct {
+		reply   *contract.CheckinReply
+		outcome contract.Outcome
+	}{
+		"the program goes on":    {nil, contract.OutcomeHostFault},
+		"it was being paused":    {new(stop(contract.StopPreempt)), contract.OutcomeHostFault},
+		"it was being cancelled": {new(stop(contract.StopCancel)), contract.OutcomeCancelled},
+		"the queue let it go":    {&contract.CheckinReply{Stale: []contract.AttemptRef{ref1}}, contract.OutcomeHostFault},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHarness(t)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, rebuilt)}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			if tc.reply != nil {
+				h.api.push(*tc.reply)
+				h.cycle()
+			}
+			reports := anygpu.Reports(formDir(h.runner.spec(0).Dirs))
+			if err := os.WriteFile(filepath.Join(reports, "7.json"), []byte(tanhWrong), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := h.runner.proc(0)
+			if tc.reply == nil {
+				h.until(func() bool { _, killed, _ := p.state(); return killed > 0 }, true)
+			}
+			p.exit(contract.Exit{Code: 0})
+			h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+			res, _ := h.api.result()
+			if res.Success || res.Outcome != tc.outcome || res.Form == nil || !strings.Contains(res.Form.Mismatch, "aten.tanh") {
+				t.Fatalf("result: %+v, %+v", res, res.Form)
+			}
+		})
+	}
+}
+
+// Its checks learn what the job was granted and holds, from a file that is
+// always whole, and the worker follows no link the job put there.
+func TestChecksLearnHowMuchMemoryIsLeft(t *testing.T) {
+	a := &attempt{dirs: contract.AttemptDirs{Scratch: t.TempDir()}}
+	rebuilt(&a.launch)
+	if _, err := installForm(&a.launch, a.dirs); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(anygpu.Reports(formDir(a.dirs)), anygpu.RoomFile)
+	read := func(granted, held uint64) {
+		t.Helper()
+		if b, err := os.ReadFile(file); err != nil || string(b) != fmt.Sprint(granted, " ", held) {
+			t.Errorf("%q, %v; want %d %d", b, err, granted, held)
+		}
+	}
+	read(8<<30, 0)
+	a.launch.MemoryLimit = 2 << 30
+	shareRoom(a, 5)
+	read(2<<30, 5)
+	outside := filepath.Join(t.TempDir(), "mine")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, file+".now"); err != nil {
+		t.Skip(err)
+	}
+	shareRoom(a, 6)
+	if b, _ := os.ReadFile(outside); string(b) != "keep" {
+		t.Errorf("wrote through a link: %q", b)
+	}
+	read(2<<30, 6)
+	if err := os.RemoveAll(anygpu.Reports(formDir(a.dirs))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Dir(outside), anygpu.Reports(formDir(a.dirs))); err != nil {
+		t.Fatal(err)
+	}
+	shareRoom(a, 7)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(outside), anygpu.RoomFile)); err == nil {
+		t.Error("wrote through a linked folder")
 	}
 }

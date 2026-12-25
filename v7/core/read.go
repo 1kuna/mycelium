@@ -785,7 +785,7 @@ func (q *Queue) record(j *store.Job) contract.Job {
 		CompletionTarget: j.Notify, Hold: j.LastHold, PieceHolds: j.PieceHolds,
 	}
 	if j.Spec.Check == nil { // nobody uses what a check makes
-		out.RebuiltBy = j.MadeRebuilt()
+		out.RebuiltBy, out.Checks = j.MadeRebuilt(), j.FormReport
 	}
 	out.PipelineTasks = j.PipelineTasks
 	if j.Pipeline != nil {

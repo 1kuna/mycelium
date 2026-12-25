@@ -59,13 +59,17 @@ Pieces of one run that do different work are different kinds. A job runs under
 the version of the translation it was placed for; if its worker is updated
 before it starts, it is placed again.
 
-Every job that runs rebuilt also checks each kind of GPU operation the first
-time it uses it, for at most a minute. After that it checks one drawn operation
-now and then, with the data of that moment, in about 1% of its time. Every
-operation the program uses gets its turn, in random order, before any comes again,
-so one that runs once in a step is checked as often as one that runs a hundred
-times. At a wrong one the job stops, the form is refused, and the job runs again as
-written. [How long that takes to find an error](#checks-in-every-rebuilt-job) depends
+Every job that runs rebuilt also checks its GPU operations as it goes: each kind
+the first time it is used, until those first checks have taken a minute, and after
+that one drawn operation now and then, with the data of that moment, in about 1% of
+its time. The operations it saw the program use get their turn in random order before
+any comes again, so one that runs once in a step is checked about as often as one
+that runs a hundred times. A wrong one ends the process at once, whatever its threads
+or error handling do, and the worker ends the rest of the job. The form is refused,
+nothing goes on from what the job had saved in it, and the job runs again as
+written. That also holds if it was just being paused, stopped or cancelled.
+A check that would take too much memory or time is left out and counted, and
+`myce status JOB_ID` says how much was checked. [How long that takes to find an error](#checks-in-every-rebuilt-job) depends
 on the program.
 
 A job that fails in a rebuilt form for any reason runs again as written, never in
@@ -142,7 +146,7 @@ What it doesn't promise:
   call and allows no more than that. If all of an answer can be lost, that call counts as not looked at.
 - **Some operations nothing can judge:** sparse tables, tables with rows of
   different lengths, `lstsq`, eigenvalues of matrices that aren't symmetric, an LSTM
-  that also drops values at random, and anything over 1 GB. A job that calls one never proves its form, even if its files match: the form
+  that also drops values at random, and in `myce check` anything over 1 GB. A checked job that calls one never proves its form, even if its files match: the form
   stays unproven, and the reason a job waits names the operation. Operations that
   only ever gave one value, such as zeros, did agree with the CPU and don't stand in
   the way; the reason names them if the form is refused.
@@ -172,11 +176,22 @@ during 15 minutes of training a small image network or a small transformer:
 - **Right operations weren't called wrong** in 51,000 drawn checks, in 32-bit, float16 and bfloat16
   on both makers.
 - **The cost** on Apple was 1.5% (give or take 0.6) for the image network and 1.0% (0.4) for the transformer.
-  First calls come on top: up to a minute of checking at the start.
+  First calls come on top: up to about a minute of checking at the start.
+- **No check may cost the job its memory or much time.** One takes at most half of the
+  memory the job was granted and doesn't hold at that moment, and no longer than 1% of the time the job
+  has run so far. Both are estimated before it starts, and a call that would need more is left out. So a job
+  with little memory to spare, or with very large tables, has less of its work checked.
+- **Status says how much was checked:** once a run has ended, `myce status JOB_ID` gives the calls that were
+  checked, those left unchecked, and how many of the kinds of operations it was seen to use were
+  never judged, with the first twenty names (`checks` in JSON). Random numbers and answers that are all one value count as
+  never judged. It can't count what it never saw: between checks nothing watches, and of
+  a job that is killed it knows what it had written down up to ten seconds or more before.
+- **An operation far rarer than one in 5,000 is seldom drawn.** A drawn check waits for that many
+  operations at most. Its first call is checked if it comes before the first minute of checking is used up.
 - **A real error:** PyTorch 2.11 gets Apple's `layer_norm` wrong by about 4% for numbers around
   0.001. A small test program that comes to such numbers later was stopped 11 to 22 seconds
   after they began. PyTorch 2.16 is right.
-- **Short jobs get little from this.** The first calls of each kind are always checked, but a job
+- **Short jobs get little from this.** The first calls of most kinds are checked, but a job
   that ends before a round has gone by has seen only some operations again: a few minutes for a
   small program on a free machine, half an hour or more for a large one or a busy machine.
   Many short jobs of a kind add up. The first to meet the error refuses the form for all, and

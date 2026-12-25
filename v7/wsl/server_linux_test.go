@@ -321,7 +321,7 @@ func TestGuestReservationDuringPrepare(t *testing.T) {
 				API: api, Runner: runner, Clock: contract.SystemClock{}, Prober: guestProbe{probe.Fake(4, 8, nil), short},
 				Envs: env.New(filepath.Join(cache, "env"), sweep, runner), Sweeper: sweep, Transfer: transfer,
 				Stager: files.NewStager(filepath.Join(cache, "inputs"), "", transfer, sweep), Collect: files.Collect,
-				Publish: func(contract.AttemptRef, string, string) worker.Publisher { return nil },
+				Publish: func(contract.AttemptRef, string, string, func() bool) worker.Publisher { return nil },
 			})
 			if err != nil || server.starts != 0 || !api.refusal.Cause.ReservationSuperseded() || api.refusal.RefusedSequence == 0 {
 				t.Fatalf("guest missed newer %s reading before release: err=%v starts=%d report=%+v", short, err, server.starts, api.refusal)

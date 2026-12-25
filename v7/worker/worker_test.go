@@ -2883,7 +2883,7 @@ func TestRestartWaitsForCheckpointPublisher(t *testing.T) {
 func TestRestartPublishesAdoptedExitsFinalSave(t *testing.T) {
 	h := newHarness(t)
 	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref, nil)
 	}
 	h.restart()
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
@@ -3641,7 +3641,7 @@ func (h *harness) saves() []contract.CheckpointPublication {
 func TestFinalSaveLocalFailureKeepsTheResult(t *testing.T) {
 	h := newHarness(t)
 	h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+		return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref, nil)
 	}
 	h.restart()
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable, func(l *contract.Launch) { l.Outputs = map[string]string{"r.txt": "r.txt"} })}})
@@ -3690,7 +3690,7 @@ func TestPlannedStopKeepsTheFinalSaveUntilPublished(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref, nil)
 			}
 			h.restart()
 			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, resumable)}})
@@ -4458,7 +4458,7 @@ func TestJobSymlinksNeverLeadAWorkerReadOutside(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t)
 			h.publish = func(ref contract.AttemptRef, dir, session string) Publisher {
-				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref)
+				return files.NewPublisher(h.xfer, h.api, "node-a", session, dir, ref, nil)
 			}
 			h.collect = func(dir string, launch contract.Launch) ([]string, error) {
 				names, err := files.Collect(dir, launch)
