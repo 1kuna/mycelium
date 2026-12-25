@@ -1,56 +1,43 @@
 package store
 
 import (
+	"bytes"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/internal/quietsql"
 )
 
-// The writer's connection is renewed after a failed commit. With no other one
-// open, SQLite would then fold the WAL into the file and start another, and
-// the next commit's pages would not be found.
-func TestARenewedWriterStillShips(t *testing.T) {
-	pages := 0
-	_, d := shipped(t, &Shipping{Begin: func() (func(Pages, error) error, error) {
-		return func(p Pages, err error) error { pages = len(p.No); return err }, nil
-	}})
-	defer d.Close()
-	for i := range 3 {
-		d.renewWriter()
-		if _, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "a", i) }); err != nil || pages == 0 {
-			t.Fatalf("shipped %d pages: %v", pages, err)
-		}
-	}
-}
-
-// SQLite reuses the WAL once all of it is in the database file. What another
-// program wrote could then be gone before anyone read it, and later pages would
-// be shipped to copies that lack it.
-func TestAnotherProgramsWriteEndsTheRun(t *testing.T) {
-	const write = "DELETE FROM settings WHERE id='b'; PRAGMA wal_checkpoint"
+// The queue has SQLite's write lock from one decision to the next, so another
+// program that finds the database can read it and no more. One can still get in
+// while a decision ends. The run then ends, and ships nothing of it.
+func TestNoOtherProgramWritesToTheRun(t *testing.T) {
+	const write = "DELETE FROM settings WHERE id='b'"
 	for name, tc := range map[string]struct {
-		does   string
-		renews bool // the queue's own connection, just before
-		ends   bool
+		does    string
+		meets   bool // the moment without the lock
+		refused bool
+		endsRun bool
 	}{
-		"writes":                      {write, false, true},
-		"writes to a new connection":  {write, true, true},
-		"empties the WAL":             {"PRAGMA wal_checkpoint(TRUNCATE)", false, true},
-		"reads":                       {"SELECT * FROM settings; PRAGMA wal_checkpoint", false, false},
-		"reads with a new connection": {"SELECT * FROM settings; PRAGMA wal_checkpoint", true, false},
+		"writes":                      {write, false, true, false},
+		"empties the WAL":             {"PRAGMA wal_checkpoint(TRUNCATE)", false, false, false}, // says busy in its row
+		"reads":                       {"SELECT * FROM settings; PRAGMA wal_checkpoint", false, false, false},
+		"writes in between":           {write + "; PRAGMA wal_checkpoint", true, false, true},
+		"writes and empties the WAL":  {write + "; PRAGMA wal_checkpoint(TRUNCATE)", true, false, true},
+		"changes its mind in between": {"PRAGMA cache_size=1; PRAGMA cache_spill=1; BEGIN; UPDATE settings SET data=zeroblob(length(data)); ROLLBACK", true, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sent := 0
+			var sent []Pages
 			_, d := shipped(t, &Shipping{Begin: func() (func(Pages, error) error, error) {
-				return func(_ Pages, err error) error {
+				return func(p Pages, err error) error {
 					if err == nil {
-						sent++
+						sent = append(sent, p)
 					}
 					return err
 				}, nil
@@ -58,23 +45,105 @@ func TestAnotherProgramsWriteEndsTheRun(t *testing.T) {
 			defer d.Close()
 			save(t, d, "a"+strings.Repeat("x", 100<<10))
 			save(t, d, "b")
-			before := sent
-			if tc.renews {
-				d.renewWriter()
+			before := len(sent)
+			if tc.meets { // a decision that has just been committed
+				tx, err := d.begin()
+				if err == nil {
+					err = (&Tx{tx: tx, write: true}).Put(Settings, "d", 1)
+				}
+				if err := errors.Join(err, tx.Commit()); err != nil {
+					t.Fatal(err)
+				}
 			}
 			other := quietsql.Open(sqliteDSN(d.path, "mode=rw"))
-			_, err := other.Exec(tc.does)
-			if err := errors.Join(err, other.Close()); err != nil {
+			other.SetMaxOpenConns(1)
+			_, err := other.Exec("PRAGMA busy_timeout=50; " + tc.does)
+			if err := other.Close(); err != nil {
 				t.Fatal(err)
 			}
-			_, err = d.Write(func(tx *Tx) error { return tx.Put(Settings, "c", 1) })
-			if ends := errors.Is(err, errUnsettled); ends != tc.ends || !ends && err != nil || ends != (sent == before) {
-				t.Errorf("sent %d: %v", sent-before, err)
+			if (err != nil) != tc.refused {
+				t.Fatalf("the other program: %v", err)
 			}
-			if tc.ends {
+			err = nil
+			if tc.meets {
+				if err = d.hold(); err == nil {
+					var p Pages
+					p, err = d.tail.next(d.path)
+					sent = append(sent, p)
+				}
+			}
+			if err == nil {
+				_, err = d.Write(func(tx *Tx) error { return tx.Put(Settings, "c", 1) })
+			}
+			if ends := errors.Is(err, errUnsettled); ends != tc.endsRun || !ends && err != nil || ends != (len(sent) == before) {
+				t.Fatalf("sent %d: %v", len(sent)-before, err)
+			}
+			if tc.endsRun {
 				<-d.Damaged()
+				return
+			}
+			// What was sent is the database.
+			var pages [][]byte
+			for _, p := range sent {
+				for i, no := range p.No {
+					for len(pages) < int(no) {
+						pages = append(pages, nil)
+					}
+					pages[no-1] = p.Data[i*int(p.PageSize) : (i+1)*int(p.PageSize)]
+				}
+				pages = pages[:min(len(pages), int(p.Size))]
+			}
+			copied := filepath.Join(t.TempDir(), "copy.db")
+			if err := os.WriteFile(copied, bytes.Join(pages, nil), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if seq, err := verifyFile(t.Context(), copied); err != nil || seq != d.Seq() {
+				t.Errorf("the copy holds decision %d, the queue %d: %v", seq, d.Seq(), err)
 			}
 		})
+	}
+}
+
+// A decision in the WAL that was never shipped ends the run too.
+func TestAFailedCommitEndsAShippedRun(t *testing.T) {
+	_, d := shipped(t, &Shipping{})
+	defer d.Close()
+	d.wmu.Lock()
+	tx, err := d.begin()
+	if err == nil {
+		err = tx.Commit() // so that the queue's own fails
+	}
+	if err == nil {
+		err = d.commit(tx, 1)
+	}
+	d.wmu.Unlock()
+	if !errors.Is(err, errUnsettled) {
+		t.Error(err)
+	}
+}
+
+// SQLite reuses the WAL only for a transaction that begins after all of it is
+// in the database file.
+func TestAShippedRunReusesItsWAL(t *testing.T) {
+	_, d := shipped(t, &Shipping{})
+	defer d.Close()
+	for i := range 40 {
+		save(t, d, "a"+strings.Repeat(string(rune('a'+i%26)), 2*checkpointPages<<10))
+		for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+			var busy, written, copied int
+			if err := d.r.QueryRow("PRAGMA wal_checkpoint(NOOP)").Scan(&busy, &written, &copied); err != nil {
+				t.Fatal(err)
+			} else if written-copied < checkpointPages || time.Now().After(deadline) {
+				break
+			}
+		}
+	}
+	info, err := os.Stat(d.path + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size := info.Size(); size > 40<<20 {
+		t.Errorf("the WAL grew to %d bytes", size)
 	}
 }
 
@@ -117,7 +186,7 @@ func TestTurningTheLogOnOrOffIsCutShort(t *testing.T) {
 	// The file is back in its place, and the folder still there.
 	try("folder", c.MakeDir())
 	try("ship", c.Ship("1"))
-	try("mark", recordDamage(c.Reading(), errors.New("found")))
+	try("mark", recordDamage(c.notes(), errors.New("found")))
 	try("rename", os.Rename(c.Copy("1"), path))
 	try("clean up", c.Plain(""))
 	if there, err := exists(path + damagedSuffix); !there {
@@ -166,11 +235,11 @@ func TestAnotherReaderLeavesTheWALAlone(t *testing.T) {
 	if err != nil {
 		t.Skip(err)
 	}
-	c, d := shipped(t, &Shipping{})
+	_, d := shipped(t, &Shipping{})
 	defer d.Close()
 	save(t, d, "a"+strings.Repeat("x", 5*checkpointPages<<10))
 	save(t, d, "b")
-	if out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", c.Reading()).CombinedOutput(); err != nil {
+	if out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", d.path).CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	if _, err := os.Stat(d.path + "-wal"); err != nil {

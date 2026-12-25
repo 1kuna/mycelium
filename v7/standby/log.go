@@ -44,12 +44,16 @@ func (l *raftLog) LastIndex() (uint64, error)  { return l.end("max") }
 
 // prove reads the whole log, which must go on from the starting point without
 // a gap. It returns the last entry that has pages for the file, or 0.
-func (l *raftLog) prove(start uint64) (pages uint64, err error) {
-	last, err := l.LastIndex()
-	if err != nil || last == 0 {
+func (l *raftLog) prove(start base) (pages uint64, err error) {
+	term, err := l.GetUint64([]byte("CurrentTerm"))
+	if err == nil && term < start.Term {
+		err = fmt.Errorf("%w: this is not the log that belongs to this copy", store.ErrCorrupt)
+	}
+	last, failed := l.LastIndex()
+	if err = errors.Join(err, failed); err != nil || last == 0 {
 		return 0, err
 	}
-	for i := start + 1; i <= last; i++ {
+	for i := start.Index + 1; i <= last; i++ {
 		var e raft.Log
 		if err := l.GetLog(i, &e); errors.Is(err, raft.ErrLogNotFound) {
 			return 0, fmt.Errorf("%w: entry %d of the log is missing", store.ErrCorrupt, i)

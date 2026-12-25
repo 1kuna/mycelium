@@ -41,7 +41,7 @@ const triedSuffix = ".rebuild-tried"
 // This happens before the queue serves, because it needs the database still.
 // It reads the rows it keeps, not the waste.
 func shrink(ctx context.Context, path string) (done bool, err error) {
-	defer func() { err = corrupt(err) }()
+	defer func() { err = Corrupt(err) }()
 	next, kept := path+".shrink", path+keptSuffix
 	if err := RemoveCopy(next); err != nil { // left by a crash
 		return false, err

@@ -27,7 +27,7 @@ var (
 	// ErrCorrupt means the database holds bytes the queue never wrote.
 	// Every later read and write returns it: a queue that guessed around a
 	// damaged row could run work twice.
-	ErrCorrupt error = damageError("store: queue database is corrupt; restore it from a backup")
+	ErrCorrupt error = damageError("store: queue database is corrupt")
 	// ErrInUse means another process already runs this queue.
 	ErrInUse = errors.New("store: another process is using this queue database")
 )
@@ -131,7 +131,7 @@ func (d *DB) check(err error) error {
 	if err == nil {
 		return nil
 	}
-	err = corrupt(err)
+	err = Corrupt(err)
 	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
 		if d.marks != "" && errors.Is(err, ErrCorrupt) {
 			// A restart must not serve again until it finds the same damage.
@@ -144,8 +144,8 @@ func (d *DB) check(err error) error {
 	return err
 }
 
-// corrupt marks damage that SQLite itself reports.
-func corrupt(err error) error {
+// Corrupt marks damage that SQLite itself reports.
+func Corrupt(err error) error {
 	var native *sqlite.Error
 	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)

@@ -44,15 +44,22 @@ func (d *DB) settle(next uint64, failed error) error {
 // renewWriter closes the writer's connection. A failed commit or rollback
 // can leave its transaction open, and closing it rolls that back.
 func (d *DB) renewWriter() {
-	d.version = 0
 	d.w.SetMaxIdleConns(0)
 	d.w.SetMaxIdleConns(1)
 }
 
-func (d *DB) rollback(tx *sql.Tx) {
-	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
+// rollback ends a decision that commit didn't.
+func (d *DB) rollback(tx *sql.Tx) error {
+	err := tx.Rollback()
+	if errors.Is(err, sql.ErrTxDone) {
+		return nil
+	}
+	if err != nil && d.shipping != nil {
+		return fmt.Errorf("%w: %w", errUnsettled, err)
+	} else if err != nil {
 		d.renewWriter()
 	}
+	return d.hold()
 }
 
 // checkpointPages is SQLite's own default interval.
@@ -89,9 +96,14 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 			if _, err = run("PASSIVE"); err == nil {
 				left, err = run("NOOP")
 			}
-			if err == nil && left > 0 && left < checkpointPages {
+			if err == nil && left < checkpointPages && (left > 0 || d.shipping != nil) {
 				d.wmu.Lock()
 				_, err = run("PASSIVE")
+				// SQLite decides when a transaction begins whether it may reuse
+				// the WAL, and the one that is held began before this.
+				if err == nil && d.held != nil {
+					err = d.rollback(d.held)
+				}
 				d.wmu.Unlock()
 			}
 		}

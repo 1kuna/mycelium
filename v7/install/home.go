@@ -99,22 +99,27 @@ func claim(identity string) error {
 	return writeFile(homePath(identity), []byte(is), 0o600)
 }
 
+// QueueDB is the installed queue's database.
+func QueueDB() (string, error) {
+	l, err := localLayout("", "queue")
+	if err != nil {
+		return "", err
+	}
+	prev, err := readPrevious(l.Config())
+	if err == nil && prev.DB == "" {
+		err = errors.New("no hub is installed here")
+	}
+	return prev.DB, err
+}
+
 // Claim makes this folder the original. db is the queue's database, by
 // default the installed one's.
 func Claim(db string, stdout io.Writer) error {
 	if db == "" {
-		l, err := localLayout("", "queue")
-		if err != nil {
-			return err
+		var err error
+		if db, err = QueueDB(); err != nil {
+			return fmt.Errorf("%w. Name its database: myce queue claim /PATH/TO/queue.db", err)
 		}
-		prev, err := readPrevious(l.Config())
-		if err != nil {
-			return err
-		}
-		if prev.DB == "" {
-			return errors.New("no hub is installed here. Name its database: myce queue claim /PATH/TO/queue.db")
-		}
-		db = prev.DB
 	}
 	if err := claim(IdentityPath(filepath.Dir(db))); err != nil {
 		return err

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -358,9 +359,9 @@ func TestAnOlderStartingPointNeverReplacesANewer(t *testing.T) {
 	must(t, at(60).Close())
 }
 
-// look starts another program that reads the database. It returns once that has
+// visit starts another program that reads the database. It returns once that has
 // it open, and the program stays until leave is called.
-func look(t *testing.T, path, mode string) (leave func()) {
+func visit(t *testing.T, path, mode string) (leave func()) {
 	t.Helper()
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -384,6 +385,17 @@ c.close()`, path, mode)
 	return func() { t.Helper(); must(t, errors.Join(in.Close(), cmd.Wait())) }
 }
 
+// lastRun is the database of the current or last run.
+func lastRun(t *testing.T, dir string) string {
+	t.Helper()
+	all, err := filepath.Glob(filepath.Join(dir, store.StandbyDir, "run-*", "queue.db"))
+	must(t, err)
+	if len(all) != 1 {
+		t.Fatalf("runs: %v", all)
+	}
+	return all[0]
+}
+
 // Whoever is last to close a SQLite database moves its WAL into the file. A
 // program that reads the queue's while the queue is down does that too, with
 // decisions the log may lack, and may still have it open at the next start.
@@ -403,7 +415,7 @@ func TestReadersChangeNothing(t *testing.T) {
 				put(t, q.db, key, bytes.Repeat([]byte{byte(run)}, 100_000))
 				put(t, q.db, "last", key)
 				must(t, q.Confirm())
-				leave = append(leave, look(t, c.Queue.Reading(), mode)) // stays over the next two stops
+				leave = append(leave, visit(t, lastRun(t, filepath.Dir(c.Queue.File())), mode)) // stays over the next two stops
 				if len(leave) > 2 {
 					leave[0]()
 					leave = leave[1:]
@@ -417,8 +429,8 @@ func TestReadersChangeNothing(t *testing.T) {
 				if dir == "" {
 					dir = filepath.Dir(c.Queue.File())
 				}
-				look(t, filepath.Join(dir, store.StandbyDir, "queue.db"), mode)() // comes and goes while the queue is down
-				leave = append(leave, look(t, filepath.Join(dir, store.StandbyDir, "queue.db"), mode))
+				visit(t, lastRun(t, dir), mode)() // comes and goes while the queue is down
+				leave = append(leave, visit(t, lastRun(t, dir), mode))
 				c.Queue = take(t, dir)
 				n, err = Start(c)
 				must(t, err)
@@ -577,6 +589,13 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 			t.Fatal("no copy arrived")
 		}
 	}
+	must(t, lead.Raft.Barrier(0).Error())
+	for deadline := time.Now().Add(30 * time.Second); n.Raft.AppliedIndex() < lead.Raft.AppliedIndex(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the copy stays behind")
+		}
+	}
+	must(t, n.Raft.Snapshot().Error()) // then nothing has to be replayed
 	must(t, n.Close())
 	c.Queue = take(t, dir)
 	copies, err := c.Queue.Copies()
@@ -585,6 +604,8 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 	must(t, err)
 	raw[3*4096] ^= 1
 	must(t, os.WriteFile(copies[0], raw, 0o600))
+	must(t, lead.db.Close())
+	must(t, lead.Close()) // or it could send a new copy first
 	n, err = Start(c)
 	must(t, err)
 	select {
@@ -596,6 +617,67 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 		t.Error(err)
 	}
 	must(t, n.Close())
-	must(t, lead.db.Close())
-	must(t, lead.Close())
+}
+
+// People and scripts look into the queue while it runs, after a power cut and
+// on a machine that only holds a copy, and change nothing by it.
+func TestLookingIntoTheQueue(t *testing.T) {
+	t.Parallel()
+	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
+	db := c.Queue.File()
+	see := func(db, want string, up bool) {
+		t.Helper()
+		must(t, Look(t.Context(), db, func(d *sql.DB, running bool) error {
+			var got string
+			err := d.QueryRow("SELECT data FROM settings WHERE id='last'").Scan(&got)
+			if got != `"`+want+`"` || running != up {
+				t.Errorf("shows %s, running %v: want %q", got, running, want)
+			}
+			if _, err := d.Exec("DELETE FROM settings"); err == nil {
+				t.Error("a look can write")
+			}
+			to := filepath.Join(t.TempDir(), "copy.db")
+			if _, copied := d.Exec("VACUUM INTO ?", to); copied != nil {
+				return errors.Join(err, copied)
+			}
+			_, copied := os.Stat(to)
+			return errors.Join(err, copied)
+		}))
+	}
+	plain, err := c.Queue.Open(contract.SystemClock{}, nil)
+	must(t, err)
+	put(t, plain, "last", "plain")
+	see(db, "plain", true)
+	must(t, plain.Close())
+	must(t, c.Queue.Close())
+	see(db, "plain", false)
+
+	c.Queue = take(t, filepath.Dir(db))
+	seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	q := &queue{Node: n}
+	q.lead(t)
+	put(t, q.db, "last", "one")
+	must(t, q.Confirm())
+	must(t, n.Raft.Snapshot().Error())
+	put(t, q.db, "big", bytes.Repeat([]byte("x"), 9<<20)) // several entries
+	put(t, q.db, "last", "two")
+	must(t, q.Confirm())
+	see(db, "two", true)
+
+	dir := freeze(t, c.Queue)
+	must(t, os.RemoveAll(filepath.Dir(lastRun(t, dir)))) // no copy of the log needs it
+	see(filepath.Join(dir, "queue.db"), "two", false)
+	see(filepath.Join(dir, "queue.db"), "two", false)
+	held := take(t, dir)
+	if err := Look(t.Context(), filepath.Join(dir, "queue.db"), nil); err == nil || !strings.Contains(err.Error(), "only holds a copy") {
+		t.Errorf("a copy whose queue runs elsewhere: %v", err)
+	}
+	must(t, held.Close())
+	must(t, q.db.Close())
+	must(t, q.Close())
+	if err := Look(t.Context(), filepath.Join(t.TempDir(), "queue.db"), nil); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("no queue: %v", err)
+	}
 }

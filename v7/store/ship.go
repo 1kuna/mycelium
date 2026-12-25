@@ -57,9 +57,9 @@ func (w *walTail) sum(b []byte, s0, s1 uint32) (uint32, uint32) {
 	return s0, s1
 }
 
-// next returns the pages of every commit after the last call. The caller
-// holds the writer, so no commit lands meanwhile. The checksum chain tells a
-// commit's frames from those a rolled back or earlier transaction left there.
+// next returns the pages of every commit after the last call. The caller holds
+// SQLite's write lock. The checksum chain tells a commit's frames from those an
+// earlier WAL left there, and only a commit's last frame says that it was one.
 func (w *walTail) next(path string) (p Pages, err error) {
 	if w.f == nil {
 		if w.f, err = os.Open(path + "-wal"); err != nil {
@@ -67,7 +67,7 @@ func (w *walTail) next(path string) (p Pages, err error) {
 		}
 	}
 	var h [32]byte
-	if _, err := w.f.ReadAt(h[:], 0); errors.Is(err, io.EOF) {
+	if _, err := w.f.ReadAt(h[:], 0); errors.Is(err, io.EOF) && w.offset == 0 {
 		return p, nil
 	} else if err != nil {
 		return p, err
@@ -83,10 +83,10 @@ func (w *walTail) next(path string) (p Pages, err error) {
 		}
 	}
 	p.PageSize = w.pageSize
-	at := map[uint32]int{}
+	at := map[uint32]int{} // where a page is in p
 	frame := make([]byte, 24+int(w.pageSize))
 	offset, s0, s1 := w.offset, w.s0, w.s1
-	var nos []uint32
+	var nos []uint32 // since the last commit
 	var data []byte
 	for {
 		if _, err := w.f.ReadAt(frame, offset); errors.Is(err, io.EOF) {
@@ -103,95 +103,92 @@ func (w *walTail) next(path string) (p Pages, err error) {
 			break
 		}
 		offset += int64(len(frame))
-		no := binary.BigEndian.Uint32(frame)
-		if i, ok := at[no]; ok {
-			copy(data[i*int(w.pageSize):], frame[24:])
-		} else {
-			at[no] = len(nos)
-			nos, data = append(nos, no), append(data, frame[24:]...)
+		nos, data = append(nos, binary.BigEndian.Uint32(frame)), append(data, frame[24:]...)
+		size := binary.BigEndian.Uint32(frame[4:])
+		if size == 0 {
+			continue
 		}
-		if size := binary.BigEndian.Uint32(frame[4:]); size != 0 { // a commit ends here
-			p.Size, p.No, p.Data = size, nos, data
-			w.offset, w.s0, w.s1 = offset, s0, s1
+		for i, no := range nos {
+			page := data[i*int(w.pageSize) : (i+1)*int(w.pageSize)]
+			if j, ok := at[no]; ok {
+				copy(p.Data[j*int(w.pageSize):], page)
+			} else {
+				at[no] = len(p.No)
+				p.No, p.Data = append(p.No, no), append(p.Data, page...)
+			}
 		}
+		p.Size, nos, data = size, nos[:0], data[:0]
+		w.offset, w.s0, w.s1 = offset, s0, s1
 	}
 	return p, nil
 }
 
-var errOutsider = errors.New("another program changed the queue's database while the queue ran; the next start drops that change")
-
-func dataVersion(c interface {
-	QueryRow(string, ...any) *sql.Row
-}) (v int64, err error) {
-	return v, c.QueryRow("PRAGMA data_version").Scan(&v)
-}
-
-// outsider refuses to go on once another program has changed a shipped
-// database. SQLite may have reused the WAL since, so the log could miss some of
-// that program's pages, and the queue's later ones wouldn't fit without them.
-//
-// SQLite counts for each connection what others commit. tx is nil just after a
-// commit, and holds the writer's lock before one. A new connection has to begin
-// its count under that lock, when the WAL shows whether anyone came between.
-func (d *DB) outsider(tx *sql.Tx) error {
-	if d.shipping == nil || tx != nil && d.version != 0 {
+// hold begins the transaction of the next decision at once, so that a shipped
+// queue has SQLite's write lock between decisions, and while it reads the pages
+// to ship. A program that waits for the lock can still get in during a commit,
+// before this. SQLite counts what other connections commit, and the run ends
+// then: the log must not get pages that build on another program's. The caller
+// holds wmu.
+func (d *DB) hold() error {
+	if d.shipping == nil {
 		return nil
 	}
-	var now int64
-	var err error
-	if tx == nil {
-		now, err = dataVersion(d.w)
-	} else {
-		var p Pages
-		if p, err = d.tail.next(d.path); err == nil && len(p.No) == 0 {
-			d.version, err = dataVersion(tx)
-			now = d.version
+	tx, err := d.w.Begin()
+	if err == nil {
+		var now int64
+		if err = tx.QueryRow("PRAGMA data_version").Scan(&now); err == nil && d.version != 0 && now != d.version {
+			err = errors.New("another program changed the queue's database while the queue ran; the next start drops that change")
 		}
+		d.version, d.held = now, tx
 	}
-	if err == nil && (now == 0 || now != d.version) {
-		err = errOutsider
+	if err != nil {
+		err = d.check(fmt.Errorf("%w: %w", errUnsettled, err))
 	}
 	return err
+}
+
+// begin starts a decision. The caller holds wmu.
+func (d *DB) begin() (*sql.Tx, error) {
+	if d.shipping == nil {
+		return d.w.Begin()
+	}
+	tx := d.held
+	if d.held = nil; tx == nil {
+		return nil, errUnsettled
+	}
+	return tx, nil
 }
 
 // commit ends the transaction of decision next, or of a change without one if
 // that is 0, and ships it. The caller holds the writer.
 func (d *DB) commit(tx *sql.Tx, next uint64) error {
-	var ship func(Pages, error) error
-	if d.shipping != nil {
-		var err error
-		if ship, err = d.shipping.Begin(); err != nil {
-			return err // nothing happened
+	if d.shipping == nil {
+		err := tx.Commit()
+		if err != nil && next != 0 {
+			return d.settle(next, err)
+		} else if err != nil {
+			d.renewWriter()
 		}
-	}
-	err := tx.Commit()
-	if err != nil && next != 0 {
-		err = d.settle(next, err)
-	} else if err != nil {
-		d.renewWriter()
-	}
-	if ship == nil {
 		return err
+	}
+	ship, err := d.shipping.Begin()
+	if err != nil {
+		return err // nothing happened
 	}
 	var p Pages
-	if !errors.Is(err, errUnsettled) {
-		var failed error
-		if p, failed = d.tail.next(d.path); failed == nil && len(p.No) == 0 && next != 0 && err == nil {
-			failed = errors.New("its pages are not there")
-		}
-		if failed == nil && err == nil {
-			failed = d.outsider(nil)
-		}
-		if failed != nil {
-			err = fmt.Errorf("%w: its pages: %w", errUnsettled, failed)
-		}
+	// A commit that fails can still be in the WAL. The log hasn't got it, so the
+	// next start is without it.
+	if err = tx.Commit(); err == nil {
+		err = d.hold()
 	}
-	if errors.Is(err, errUnsettled) {
-		ship(p, err)
-		return err
+	if err == nil {
+		p, err = d.tail.next(d.path)
 	}
-	if failed := ship(p, nil); failed != nil {
-		return fmt.Errorf("%w: ship: %w", errUnsettled, failed)
+	if err == nil && len(p.No) == 0 && next != 0 {
+		err = errors.New("its pages are not there")
 	}
-	return err
+	if err = ship(p, err); err != nil {
+		return fmt.Errorf("%w: ship: %w", errUnsettled, err)
+	}
+	return nil
 }
