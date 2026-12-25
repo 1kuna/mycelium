@@ -28,8 +28,8 @@ func ShareInputs(files contract.FileManifest) (SharedInputs, error) {
 	return SharedInputs{ID: hex.EncodeToString(sum[:]), Files: &contract.SharedFiles{Files: files}, data: data}, nil
 }
 
-// manifests is not one of the keyed tables, because their positions are part
-// of the paged projection's keys. Its rows carry the same checksum.
+// manifests is not one of the keyed tables: its ID is the digest of its data.
+// Its rows carry the same checksum.
 const manifests = "manifests"
 
 func (t *Tx) PutInputs(s SharedInputs) error {

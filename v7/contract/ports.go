@@ -105,11 +105,8 @@ type Queue interface {
 
 // View is a consistent read of current facts and the latest plan.
 type View struct {
-	// Approval for the execution kind at this snapshot. Legacy replicated
-	// placement relies on authored targets and leaves the lookup nil.
+	// Approval for the execution kind at this snapshot.
 	ApprovedKinds func(project, work string) []string `json:"-"`
-	// A queue-level refusal precedes worker placement for resident stages.
-	PipelineRestriction string `json:"-"`
 	// Qualification waits for these workers' next inventory. A nonempty
 	// list also asks the worker to check specific executables.
 	ToolChecks map[string][]string `json:"-"`
@@ -133,7 +130,6 @@ type View struct {
 
 type Event struct {
 	Seq      uint64    `json:"seq"`
-	Index    int       `json:"index,omitempty"` // zero-based within a replicated commit
 	At       time.Time `json:"at"`
 	Kind     string    `json:"kind"` // job | machine | alert | policy | receiver | submission
 	Job      string    `json:"job,omitempty"`
@@ -268,23 +264,13 @@ func (j Job) Completion(outcome WebhookOutcome, expires time.Time) CompletionDel
 	return CompletionDelivery{Project: j.Spec.Project, ReceiverName: j.CompletionTarget, Payload: event, Outcome: outcome, Expires: expires}
 }
 
-// DeliveryFence identifies the exact obligation and receiver selected before a POST.
-// It travels only between the queue and the local delivery loop.
-type DeliveryFence struct {
-	ID                 string
-	Row, Attempt, Term uint64
-	Digest             [32]byte
-	Receiver           string
-}
-
 type WebhookOutcome struct {
-	Fence     DeliveryFence `json:"-"`
-	Delivered bool          `json:"delivered,omitempty"`
-	Expired   bool          `json:"expired,omitempty"`
-	Failures  int           `json:"failures,omitempty"`
-	Error     string        `json:"error,omitempty"`
-	Receiver  string        `json:"receiver,omitempty"` // digest of the registration the failures were against
-	RetryAt   *time.Time    `json:"retry_at,omitempty"`
+	Delivered bool       `json:"delivered,omitempty"`
+	Expired   bool       `json:"expired,omitempty"`
+	Failures  int        `json:"failures,omitempty"`
+	Error     string     `json:"error,omitempty"`
+	Receiver  string     `json:"receiver,omitempty"` // digest of the registration the failures were against
+	RetryAt   *time.Time `json:"retry_at,omitempty"`
 }
 
 func (o WebhookOutcome) Settled() bool { return o.Delivered || o.Expired }
@@ -591,9 +577,7 @@ type Process interface {
 	Done() <-chan Exit
 	Terminate() error // SIGTERM the group (save point)
 	Kill() error      // SIGKILL the whole tree, exact
-	Freeze() error    // owner return (MY-65)
-	Thaw(background bool) error
-	// Background changes the priority alone, and resumes nothing. Processes that
+	// Background changes the priority alone. Processes that
 	// keep up to this many cores busy stay as they are, where they can be told
 	// apart.
 	Background(on bool, keep float64) error

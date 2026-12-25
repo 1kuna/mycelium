@@ -913,8 +913,9 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 	}
 }
 
-// ledgerQueue is a queue whose one worker, m1, lends 8 GiB from a real disk
-// ledger. checkin reports a minute later and does what the reply asks of it.
+// ledgerQueue is a queue whose one worker, m1, lends 8 GiB from a real
+// ledger of a disk with ample room, however full the machine's own is. checkin
+// reports a minute later and does what the reply asks of it.
 func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract.Sweeper, root string, checkin func(...contract.AttemptReport) *contract.Directive) {
 	const gib = 1 << 30
 	e = newEnv(t)
@@ -924,6 +925,7 @@ func ledgerQueue(t *testing.T, planner contract.Planner) (e *env, sweep contract
 	id, err := localfs.Volume(root)
 	must(t, err)
 	sweep = files.NewSweeper(8 * gib)
+	files.SetDisk(sweep, func(string) (uint64, uint64, error) { return 900 * gib, 1000 * gib, nil })
 	must(t, sweep.Trim(e.ctx, root, false))
 	return e, sweep, root, func(reports ...contract.AttemptReport) *contract.Directive {
 		t.Helper()

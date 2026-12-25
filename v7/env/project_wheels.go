@@ -65,7 +65,7 @@ func ProjectWheelFiles(lock string, files map[string][]byte) ([]contract.FileRef
 	if path.Base(lock) != wheelPlanFile {
 		return nil, nil
 	}
-	plan, err := parseWheelPlan(files[wheelPlanFile], true)
+	plan, err := parseWheelPlan(files[wheelPlanFile], true, false)
 	if err != nil {
 		return nil, invalid("job_environment_invalid", err.Error())
 	}

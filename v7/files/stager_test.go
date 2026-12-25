@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -240,6 +242,76 @@ func (q *queueSide) uploadedLaunch(t *testing.T, csv []byte) contract.Launch {
 	return contract.Launch{
 		Source: ptr(q.storeBytes(t, src.Bytes())),
 		Inputs: contract.FileManifest{"data/in.csv": q.storeBytes(t, csv), "cfg.json": q.storeBytes(t, []byte("{}"))},
+	}
+}
+
+// Inputs overlay a source sent in parts, even one whose name sorts before the
+// parts' names.
+func TestStageSourceInParts(t *testing.T) {
+	q := newQueueSide(t)
+	part := func(last bool, names ...string) contract.FileRef {
+		var out bytes.Buffer
+		tw := tar.NewWriter(&out)
+		var err error
+		for _, name := range names {
+			err = errors.Join(err, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: 6}))
+			_, werr := tw.Write([]byte("source"))
+			err = errors.Join(err, werr)
+		}
+		if err = errors.Join(err, tw.Flush()); last {
+			err = errors.Join(err, tw.WriteHeader(&tar.Header{Typeflag: tar.TypeXGlobalHeader,
+				PAXRecords: map[string]string{"MYCE.parts": "digest"}}), tw.Close())
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return q.storeBytes(t, out.Bytes())
+	}
+	source := part(true, "z.py")
+	inputs := contract.FileManifest{
+		contract.SourceBundle + ".000": part(false, ".claude/x", "a.py"),
+		contract.SourceBundle + ".001": part(false, "lib/b.py"),
+		".claude/x":                    q.storeBytes(t, []byte("input")),
+	}
+	want := map[string]string{".claude/x": "input", "a.py": "source", "lib/b.py": "source", "z.py": "source"}
+
+	var records bytes.Buffer
+	desc := manifest.Header{Launch: contract.Launch{Ref: contract.AttemptRef{Job: "job", Attempt: 1}}}
+	pinned := maps.Clone(inputs)
+	pinned[contract.SourceBundle] = source
+	for _, name := range slices.Sorted(maps.Keys(pinned)) {
+		if err := errors.Join(desc.Files[manifest.Shared].Add(int64(len(name)), sha256.Sum256([]byte(name)), pinned[name]),
+			manifest.WriteFile(&records, name, pinned[name])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	version, header, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin := desc.Launch
+	pin.Pin, pin.InputFile = &version, filepath.Join(t.TempDir(), "pin")
+	writeFile(t, pin.InputFile, append(header, records.Bytes()...))
+
+	for name, l := range map[string]contract.Launch{"launch": {Source: &source, Inputs: inputs}, "pinned": pin} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if _, err := NewStager(t.TempDir(), "", q.t, nil).Stage(context.Background(), l, dir); err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			err := fs.WalkDir(os.DirFS(dir), ".", func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() {
+					return err
+				}
+				data, err := os.ReadFile(filepath.Join(dir, p))
+				got[p] = string(data)
+				return err
+			})
+			if err != nil || !maps.Equal(got, want) {
+				t.Fatalf("work folder %v, want %v (%v)", got, want, err)
+			}
+		})
 	}
 }
 

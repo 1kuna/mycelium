@@ -240,7 +240,7 @@ func (p *pass) routeNow(j *job, vi int, m *machine) *route {
 // Both minimums constrain the same pool on a unified host, including
 // after measured peaks replace the first-run declaration.
 func (r *route) minimumRAM() uint64 {
-	if r.m.unified && r.v.Cards > 0 && !r.j.v.LegacyPlan {
+	if r.m.unified && r.v.Cards > 0 {
 		return max(r.v.MinHostBytes, r.v.MinDeviceBytes)
 	}
 	return r.v.MinHostBytes
@@ -249,7 +249,7 @@ func (r *route) minimumRAM() uint64 {
 func (r *route) sizeHost() {
 	v := r.v
 	minimum := r.minimumRAM()
-	if minimum > r.est.PeakHost && !r.j.v.LegacyPlan {
+	if minimum > r.est.PeakHost {
 		r.est.HostSource = contract.MemoryMinimum
 	}
 	lane, _ := r.m.v.Inventory.Lane(v.Target)
@@ -407,13 +407,13 @@ func (p *pass) jobNeedsPerson(j *job) bool {
 // routeTemplate resolves worker-specific needs and eligibility.
 func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e contract.Estimate) *route {
 	if v.HasEnvironment() {
-		selected := j.v.VariantForInventory(*v, m.v.Inventory)
+		selected := v.ForInventory(m.v.Inventory)
 		v = &selected
 	}
 	r := &route{j: j, m: m, vi: vi, v: v, est: e, jobSlot: m.usesDarwinJobSlot(j, v),
-		prepare: !v.Prepared(j.v.PrivateSetup(), m.v)}
+		prepare: !v.Prepared(j.v.Ephemeral, m.v)}
 	var pending string
-	r.ruled, pending = requirements(j.v, v, m, !j.v.LegacyPlan)
+	r.ruled, pending = requirements(j.v, v, m, true)
 	if r.ruled == "" {
 		r.ruled = v.FormBlocker(e)
 	}
@@ -538,16 +538,13 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 			r.block = &b
 			// A new resource sample cannot restore a disabled card.
 			// Keep this veto visible when deciding whether to wait for a stop.
-			if !j.v.LegacyPlan {
-				return r
-			}
-		} else {
-			r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
-			if !r.hasCardSet(r.cands) {
-				by := p.soon(m)
-				b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
-				r.block = &b
-			}
+			return r
+		}
+		r.cands = slices.DeleteFunc(r.cands, func(d *device) bool { return !d.d.Unified && d.pool == nil })
+		if !r.hasCardSet(r.cands) {
+			by := p.soon(m)
+			b := p.reason(contract.ReasonMemoryReading, m.v.ID, &by, r.placement(nil)+" needs current card memory readings")
+			r.block = &b
 		}
 	}
 	if pending != "" && r.block == nil {
@@ -637,7 +634,7 @@ func (p *pass) priceDevice(r *route, g gone, start time.Time) {
 	if r.est.DeviceTiming.Shared == 0 || len(r.devices) != 1 || r.wholeDev {
 		return
 	}
-	if r.j.v.LegacyPlan || r.est.DeviceTiming.Solo <= 0 {
+	if r.est.DeviceTiming.Solo <= 0 {
 		r.peers = r.m.devicePeers(r.devices[0], g)
 		r.est = deviceEstimate(r.est, r.peers)
 		return
@@ -712,7 +709,7 @@ func (p *pass) custodyBlock(r *route, other gone) *contract.Reason {
 // Collective receipts use the actual shard count, which is learned only
 // after sizing. A failed pair says nothing about either member in isolation.
 func (r *route) loadFailedSets() {
-	if r.width < 2 || r.v.Extension == "" || r.j.v.Recheck || r.j.v.LegacyPlan {
+	if r.width < 2 || r.v.Extension == "" || r.j.v.Recheck {
 		return
 	}
 	v := *r.v
@@ -795,7 +792,7 @@ func (r *route) sizeDevices() string {
 		if !lane.DeviceFor(*v, *d.d, r.j.v.PinDevice) {
 			continue
 		}
-		if r.j.v.ResidentStage && !r.j.v.LegacyPlan && (d.d.Identity == "" || d.d.Fingerprint == "") {
+		if r.j.v.ResidentStage && (d.d.Identity == "" || d.d.Fingerprint == "") {
 			unidentified = true
 			continue
 		}
@@ -1025,7 +1022,7 @@ func limitEstimate(j *contract.JobView, v contract.Variant, m *machine, e contra
 }
 
 func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.Estimate {
-	if !j.LegacyPlan && v.HasEnvironment() {
+	if v.HasEnvironment() {
 		v = v.ForInventory(m.v.Inventory)
 	}
 	host, device := v.DeclaredMemory(m.v.Inventory.KindFor(v.Target).MemoryLayout)
@@ -1042,7 +1039,7 @@ func coldEstimate(j *contract.JobView, v contract.Variant, m *machine) contract.
 	if e.DeclaredHost {
 		e.HostSource = contract.MemoryDeclared
 	}
-	if !v.Prepared(j.PrivateSetup(), m.v) {
+	if !v.Prepared(j.Ephemeral, m.v) {
 		e.Setup = contract.Unknown
 	}
 	return e
@@ -1259,7 +1256,7 @@ func (p *pass) placementTie(a, b *route) (int, string) {
 	if c := cmp.Compare(a.m.scarcity, b.m.scarcity); c != 0 {
 		return c, "least scarce machine"
 	}
-	verified := a.j.v.VerifiedOnly && !a.j.v.LegacyPlan && a.startable()
+	verified := a.j.v.VerifiedOnly && a.startable()
 	// Apply contention in the same order across all verified choices.
 	// A host-local comparison followed by a global price can form a cycle.
 	if verified || a.m == b.m && a.vi == b.vi {

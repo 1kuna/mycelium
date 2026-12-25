@@ -27,6 +27,7 @@ type claim struct {
 	at   time.Time // when the room is expected now
 	due  time.Time // when it was first expected
 	soon bool      // it is being cleared now, and may be free any moment
+	here bool      // a build's RAM, all of it free already: nothing has to go first
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -118,7 +119,7 @@ func (p *pass) place(j *job) {
 func (p *pass) roomy(j *job) []*route {
 	routes := p.routes(j)
 	hold := func(now bool) bool {
-		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && r.squeezed) })
+		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && !r.trial && r.holds && !(now && (r.squeezed || r.short)) })
 	}
 	// Where only an owner's own programs stand in the way, nobody can say when
 	// they leave. The job waits for that as long as it would run, and no more;
@@ -250,11 +251,12 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice, v.Allowed, v.Excluded,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
 		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
 	for i := range v.Variants {
 		x := &v.Variants[i]
@@ -285,8 +287,9 @@ func (h *hold) owes(j *job) bool {
 
 // atOnce says whether h's work gives way to j whatever it loses. Urgent work
 // starts as soon as it can, and low work whose progress can be kept makes way
-// for anything. Low work that would start over is weighed like any other:
-// near its end, waiting for it costs less than doing it again.
+// for anything, as does low work submitted for idle time only. Other low work
+// that would start over is weighed like any other: near its end, waiting for
+// it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
 	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
@@ -294,7 +297,7 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
 	}
-	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && p.keeps(h)
+	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.j.v.Spare || p.keeps(h))
 }
 
 func (p *pass) limit(v *contract.JobView) string {
@@ -469,7 +472,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
-		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.width > 0
+		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.unsized[1]
 	}
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)
@@ -526,7 +529,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 	}
 	leaves := p.grace(&contract.RunningAttempt{Machine: r.m.v.ID, Resumable: v.Resumable}, r.j)
 	for _, c := range r.m.claims {
-		if c.soon || leaves > p.bearable(c.r) {
+		if c.soon || leaves > p.bearable(c.r) || c.r.build { // a build can't call it back
 			return false
 		}
 		if c.at.After(p.now) || !r.m.noServer(c.r) {
@@ -584,6 +587,9 @@ func (m *machine) honors(n *hold, g gone) bool {
 
 // out says whether h will have left when c needs its room.
 func (c *claim) out(h *hold) bool {
+	if c.here {
+		return false
+	}
 	if c.soon {
 		return h.leaves
 	}
@@ -1098,10 +1104,13 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	}
 	var near *contract.Reason
 	var there *route
-	var never []string
+	var never, short []string
 	for _, r := range routes {
+		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
+			short = append(short, r.block.Detail)
+		}
 		if best != nil {
-			break
+			continue
 		}
 		if r.never == "" && r.trial {
 			if r = p.price(j, r.vi, r.m); worse(r) {
@@ -1123,6 +1132,11 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	if best == nil {
 		if near != nil {
 			there.m.wanted[there.width > 0], j.aim = true, aim{r: there}
+			if len(short) > 0 && near.Code == contract.ReasonMemoryHeadroom {
+				near.Detail = "no machine can start it now: " + strings.Join(short, "; ")
+			} else if len(short) > 0 {
+				near.Detail += "; " + strings.Join(short, "; ")
+			}
 			return *near, nil
 		}
 		slices.Sort(never)
@@ -1132,7 +1146,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
 		at := later(best.at, p.soon(m).Add(best.r.ready))
-		return p.reason(contract.ReasonPreparing, m.v.ID, &at, "its environment is being built"), best
+		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
 	if len(m.claims) > 0 {
@@ -1212,6 +1226,13 @@ func (p *pass) relieve() {
 		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
 			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
 			continue
+		}
+		building := false
+		for _, e := range m.v.Environments {
+			building = building || e.HeldRAM > 0
+		}
+		if building {
+			continue // its worker has the builds give theirs back first
 		}
 		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
 		causes := func(h *hold) bool { return short || h.over > 0 }

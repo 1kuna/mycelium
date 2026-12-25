@@ -36,6 +36,10 @@ type policyDoc struct {
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
+	// Not under hosts, which a queue from before this rule would ignore.
+	Machines map[string]struct {
+		Classes []string `yaml:"classes"`
+	} `yaml:"machines,omitempty"`
 	Models yaml.Node `yaml:"models,omitempty"`
 	Hosts  yaml.Node `yaml:"hosts,omitempty"`
 }
@@ -96,6 +100,20 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
+	for machine, rule := range d.Machines {
+		if strings.TrimSpace(machine) == "" || len(rule.Classes) == 0 {
+			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "machines", "a machine rule requires a machine ID and a nonempty list of job classes")
+		}
+		for _, class := range rule.Classes {
+			if !slices.Contains(contract.JobClasses(), class) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "machines."+machine+".classes", "unknown job class "+class)
+			}
+		}
+		if p.MachineClasses == nil {
+			p.MachineClasses = map[string][]string{}
+		}
+		p.MachineClasses[machine] = rule.Classes
+	}
 	return p, nil
 }
 
@@ -146,10 +164,6 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 
 // Parity lists production parity approvals (MY-19, MY-51).
 func (q *Queue) Parity(ctx context.Context) ([]contract.ParityApproval, error) {
-	return q.local().parity()
-}
-
-func (q queueView) parity() ([]contract.ParityApproval, error) {
 	var out []contract.ParityApproval
 	err := q.read(func(tx *store.Tx) error {
 		var err error
@@ -288,10 +302,10 @@ func (q *Queue) SetReceiver(ctx context.Context, project, name string, r contrac
 
 // Receiver returns a project's registered webhook receiver.
 func (q *Queue) Receiver(ctx context.Context, project, name string) (contract.Receiver, error) {
-	return q.local().receiver(project, name)
+	return q.receiver(project, name)
 }
 
-func (q queueView) receiver(project, name string) (contract.Receiver, error) {
+func (q *Queue) receiver(project, name string) (contract.Receiver, error) {
 	var r contract.Receiver
 	found := false
 	err := q.read(func(tx *store.Tx) (err error) {
@@ -396,10 +410,6 @@ func (q *Queue) extensions() ([]contract.Extension, error) {
 
 // IndexedFile identifies a blob from the same durable index retention uses.
 func (q *Queue) IndexedFile(sha string) (contract.FileRef, bool, error) {
-	return q.local().indexedFile(sha)
-}
-
-func (q queueView) indexedFile(sha string) (contract.FileRef, bool, error) {
 	var row store.File
 	var found bool
 	err := q.read(func(tx *store.Tx) error {
@@ -413,10 +423,6 @@ func (q queueView) indexedFile(sha string) (contract.FileRef, bool, error) {
 // OldestFiles snapshots age order without q.mu or any filesystem I/O in
 // the database transaction. The caller decides which copies reside locally.
 func (q *Queue) OldestFiles() ([]contract.FileRef, error) {
-	return q.local().oldestFiles()
-}
-
-func (q queueView) oldestFiles() ([]contract.FileRef, error) {
 	var refs []contract.FileRef
 	err := q.read(func(tx *store.Tx) error {
 		return tx.Scan(store.Files, "1 ORDER BY seen, id", nil, func(_ string, data []byte) error {
@@ -579,10 +585,6 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 
 func sweepExpired(file store.File, before time.Time) bool { return file.Seen.Before(before) }
 
-// condemnBatch is the index rows one write transaction deletes: a check-in's
-// commit waits behind at most one batch, not the whole expired backlog.
-const condemnBatch = 1000
-
 // held is every file a live job, attempt or extension holds, and the outputs
 // of every live fan-out parent's finished pieces. Caller holds q.mu.
 func (q *Queue) held() map[string]bool {
@@ -626,8 +628,8 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
-func (d decision) seeFile(ref contract.FileRef) error {
-	return d.change(func(w *txn) error {
+func (q *Queue) seeFile(ref contract.FileRef) error {
+	return q.tx(func(w *txn) error {
 		w.see = append(w.see, ref)
 		return nil
 	})
@@ -644,19 +646,24 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if q.cfg.Blobs == nil {
 		return false, nil
 	}
-	q.mu.Lock()
+	q.mu.RLock()
 	epoch := q.epoch
-	q.mu.Unlock()
+	q.mu.RUnlock()
 	ok, err := q.cfg.Blobs.Stat(ctx, ref)
 	if err != nil || !ok {
 		return false, err
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	// A sender asks again when the answer is slow. Committing for each request
+	// it gave up on would make the queue slower still.
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}
-	return true, q.local().seeFile(ref)
+	return true, q.seeFile(ref)
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
@@ -668,5 +675,5 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().seeFile(ref)
+	return q.seeFile(ref)
 }

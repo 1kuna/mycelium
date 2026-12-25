@@ -347,11 +347,10 @@ func TestSessionControlFailureRetainsCustody(t *testing.T) {
 	}
 	g.deliver = func(int, string, syscall.Signal) error { return syscall.EPERM }
 	p := newProcess(linuxHost{}, &plan{Dirs: contract.AttemptDirs{Root: t.TempDir()}}, g, sid, g.birth)
-	for _, err := range []error{p.Freeze(), p.Thaw(false), p.Kill()} {
-		var failure *contract.CauseError
-		if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
-			t.Fatalf("process control failure lost: %v", err)
-		}
+	err = p.Kill()
+	var failure *contract.CauseError
+	if !errors.Is(err, syscall.EPERM) || !errors.As(err, &failure) || failure.Cause.Code != "custody_unresolved" {
+		t.Fatalf("process control failure lost: %v", err)
 	}
 	p.watch(func() error { return nil })
 	if _, err := p.Reading(); !errors.Is(err, syscall.EPERM) {

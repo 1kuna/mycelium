@@ -114,8 +114,6 @@ def pr_suites(paths):
             tests.update(("v7/api", "v7/contract", "v7/scenario"))
         elif directory == "docs/schemas/examples" and path.endswith(".json"):
             tests.update(("v7/api", "v7/contract", "v7/scenario"))
-            if path == "docs/schemas/examples/error-job-unknown.json":
-                tests.add("v7/internal/paged")
         elif directory in {"v7/contract/pinned/schemas", "v7/contract/pinned/examples"} and path.endswith(".json"):
             sources.add("v7/contract/pinned")
         elif path.startswith("v7/author/testdata/"):
@@ -127,7 +125,7 @@ def pr_suites(paths):
         elif path.startswith("clients/python/"):
             tests.add("@python-client")
             if path.startswith("clients/python/src/"):
-                tests.update(("v7/internal/command", "v7/scenario"))
+                tests.add("v7/scenario")
             if path == "clients/python/src/mycelium/checkpoint.py":
                 tests.add("v7/files")
         elif path in {"examples/quickstart.yaml", "examples/quickstart-input/hello.txt"}:
@@ -147,16 +145,15 @@ def pr_suites(paths):
     if (sources | {name for name in tests if not name.startswith("@")}) - imports.keys():
         return None
     if sources:
-        # Scenario and dev also exercise behavior through subprocesses. The
-        # command producer check parses Go source directly.
+        # Scenario and dev also exercise behavior through subprocesses.
         tests.update(("v7/scenario", "v7/dev"))
-        if sources & {"v7/api", "v7/contract", "v7/files", "v7/install"}:
-            tests.add("v7/internal/command")
         while True:
             dependent = {name for name, deps in imports.items() if deps & sources}
             if dependent <= sources:
                 break
             sources.update(dependent)
+        if "v7/dev" in sources:
+            tests.add("@python-client")  # it runs its jobs on the `myce dev` queue
     return sorted(sources | tests)
 
 

@@ -80,7 +80,7 @@ type attempt struct {
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
 	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
-	unsure          bool          // the last change failed, or an earlier worker made it
+	unsure          bool          // the last change failed or was only now made, or an earlier worker made it
 	waitedBefore    time.Duration // for a processor, under earlier workers
 	waitedKept      time.Duration // and in all, as the next one will find it
 	cores           float64
@@ -343,7 +343,7 @@ func (w *worker) startLocked(l contract.Launch) {
 		privateLaunch(&l)
 	}
 	rec := record{Ref: l.Ref, Session: w.session, Launch: l, Pin: l.Pin, Granted: w.clock.Now(),
-		PrivateData: l.WorkerData == contract.WorkerDataEphemeral, JournalsQualification: true,
+		PrivateData:          l.WorkerData == contract.WorkerDataEphemeral,
 		PrivateInstallerLogs: true, ShieldsWheelCache: w.shieldsWheelCache}
 	name, ok := attemptName(l.Ref)
 	if ok {
@@ -354,7 +354,9 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-	} else if w.setupFreeLocked() < 0 {
+	} else if w.setupUsedLocked() > max(w.setupLimitLocked(), w.setupOffered) {
+		// The queue granted this within the limit it was told. A reading that
+		// went stale since only lowers what the next check-in offers.
 		a.cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}
 	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
@@ -1149,7 +1151,7 @@ func (w *worker) checked(a *attempt, began time.Time, err error) *contract.Attem
 	res.StartedAt, res.Run = &began, w.clock.Now().Sub(began)
 	if err != nil {
 		fmt.Fprintf(ours{a.spool}, "extension check failed: %v\n", err)
-		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed}
+		res.Outcome, res.Cause = contract.OutcomeJobFault, &contract.Cause{Operation: "qualification", Class: "job", Code: contract.CauseQualificationFailed, Reason: err.Error()}
 		return &res
 	}
 	fmt.Fprintln(ours{a.spool}, "extension check passed")
@@ -1584,7 +1586,7 @@ func (w *worker) supervise(a *attempt) (contract.Exit, bool) {
 			if left := a.launch.WallTime + a.reading.Waited - w.clock.Now().Sub(a.rec.StartedAt); left > 0 {
 				a.wall = w.clock.After(left)
 			} else {
-				w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable})
+				w.haltLocked(a, stopReq{wall: true, save: a.launch.Resumable, reason: fmt.Sprintf("the job was still running at its wall time limit of %v", a.launch.WallTime)})
 			}
 			w.mu.Unlock()
 		case <-w.ctx.Done():
@@ -1671,6 +1673,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
+		res.CPU = &contract.CPUUse{Seconds: reading.CPUSeconds, WaitedSeconds: reading.Waited.Seconds()}
 	}
 	res.Disk, res.Beside = reading.Disk, beside
 	if !exit.Signaled {
@@ -1917,10 +1920,11 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 	}
 	names, err := w.cfg.Collect(a.dirs.Work, a.launch)
 	if err != nil {
-		if cause, ok := files.CauseOf(err); ok && cause.Class == "host" {
+		cause, ok := files.CauseOf(err)
+		if ok && cause.Class == "host" {
 			return nil, false, &cause, err
 		}
-		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract", Reason: cause.Reason}, err
 	}
 	out := contract.FileManifest{}
 	cached := a.launch.CacheOutputs && len(names) > 0
@@ -1928,7 +1932,8 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		ref, adopted, err := w.putIn(a, a.dirs.Work, name, a.launch.CacheOutputs)
 		switch {
 		case jobsFile(err):
-			return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract"}, err
+			return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract",
+				Reason: fmt.Sprintf("the command exited with code 0, but its output %q was removed or replaced while it was being kept", name)}, err
 		case err != nil:
 			return nil, false, &contract.Cause{Operation: "outputs", Class: "host", Code: "output_upload"}, err
 		}

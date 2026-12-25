@@ -453,17 +453,15 @@ exit 4`)
 	}
 }
 
-type thawProbe struct {
+type yieldProbe struct {
 	group
 	gaveWay bool
 }
 
-func (p *thawProbe) thaw(background bool) error {
-	p.gaveWay = background
+func (p *yieldProbe) background(on bool, _ float64) error {
+	p.gaveWay = on
 	return nil
 }
-
-func (p *thawProbe) background(on bool, _ float64) error { return p.thaw(on) }
 
 // Adopted processes also use the launch plan saved by the first worker.
 // A job in the background was credited all the time it ran, and one that keeps
@@ -488,13 +486,10 @@ func TestOnlyTimeWithoutAProcessorIsCredited(t *testing.T) {
 	}
 }
 
-func TestSharedHostThawPolicy(t *testing.T) {
+func TestSharedHostPriorityPolicy(t *testing.T) {
 	for _, initial := range []bool{true, false} {
-		g := &thawProbe{gaveWay: !initial}
+		g := &yieldProbe{gaveWay: !initial}
 		p := &process{g: g, plan: &plan{Background: initial}}
-		if err := p.Thaw(false); err != nil || g.gaveWay != initial {
-			t.Fatalf("initial background=%v, thaw=%v: %v", initial, g.gaveWay, err)
-		}
 		if err := p.Background(true, 0); err != nil || !g.gaveWay {
 			t.Fatalf("initial background=%v, gave way=%v: %v", initial, g.gaveWay, err)
 		}
@@ -502,27 +497,6 @@ func TestSharedHostThawPolicy(t *testing.T) {
 			t.Fatalf("initial background=%v, back to %v: %v", initial, g.gaveWay, err)
 		}
 	}
-}
-
-func TestFreezeAndThaw(t *testing.T) {
-	s := spec(t, `i=0; while true; do i=$((i+1)); echo $i > count; sleep 0.02; done`)
-	proc := start(t, New(Config{}), s)
-	count := filepath.Join(s.Dirs.Work, "count")
-	read := func() string { b, _ := os.ReadFile(count); return string(b) }
-	waitFor(t, "progress", func() bool { return read() != "" })
-	if err := proc.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	time.Sleep(100 * time.Millisecond)
-	frozen := read()
-	time.Sleep(300 * time.Millisecond)
-	if read() != frozen {
-		t.Fatal("attempt progressed while frozen")
-	}
-	if err := proc.Thaw(true); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "progress after thaw", func() bool { return read() != frozen })
 }
 
 // Terminate reaches main as SIGTERM through the supervisor; main's own exit
@@ -803,7 +777,7 @@ func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
 		if err := json.Unmarshal([]byte(tc.record), &record); err != nil {
 			t.Fatal(err)
 		}
-		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code {
+		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code || c.Class == "job" && c.Reason != record.Cause {
 			t.Errorf("record %s gave %+v", tc.record, c)
 		}
 	}
@@ -1278,7 +1252,7 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 			zero := 0
 			s.Sidecars = []contract.Sidecar{{Name: "bad", Command: []string{"/bin/sh", "-c", tc.command}, Port: &zero, Readiness: &contract.Readiness{Path: "/", Timeout: tc.timeout}}}
 			e := waitExitOf(t, start(t, New(Config{}), s))
-			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || e.Cause.Reason != "" {
+			if e.Code != 125 || e.Cause == nil || e.Cause.Code != faultSidecar || e.Cause.DetailCode != tc.detail || !strings.HasPrefix(e.Cause.Reason, "sidecar bad ") {
 				t.Fatalf("exit %+v cause %+v", e, e.Cause)
 			}
 		})

@@ -1,0 +1,55 @@
+#!/usr/bin/env python3
+"""scripts/agent-usage.py counts use, not mentions, and prints no text."""
+import datetime
+import importlib.util
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = pathlib.Path(__file__).with_name("agent-usage.py")
+spec = importlib.util.spec_from_file_location("agent_usage", SCRIPT)
+usage = importlib.util.module_from_spec(spec)
+sys.dont_write_bytecode = True
+spec.loader.exec_module(usage)
+
+
+class AgentUsageTest(unittest.TestCase):
+    def test_counts_use_and_not_searches(self):
+        for text, want in (
+            ("cd x && myce status abc", ["status"]),
+            ("if ! A=1 ~/.local/bin/myce wait a; then", ["wait"]),
+            ('x = ["myce logs abc", "ls"]', ["logs"]),
+            ('ssh host "~/.local/bin/myce feedback review"', ["feedback"]),
+            ('rg -n "myce status" .', []),
+            ("grep 'myce run' docs", []),
+        ):
+            self.assertEqual(usage.commands(text), want, text)
+
+    def test_report_holds_counts_only(self):
+        job, now = "0123456789abcdef", datetime.datetime.now(datetime.timezone.utc)
+
+        def line(at, content, **message):
+            return json.dumps({"timestamp": at.isoformat(), "message": {"content": content, **message}})
+
+        def call(name, at):
+            return [line(at, [{"type": "tool_use", "id": name, "input": {"command": f"myce status {job}"}}], usage={"input_tokens": 1000}),
+                    line(at, [{"type": "tool_result", "tool_use_id": name, "content": "private words"}])]
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory, "someproject")
+            folder.mkdir()
+            recent = call("a", now) + call("old", now - datetime.timedelta(days=30))
+            (folder / "one.jsonl").write_text("\n".join(recent))
+            (folder / "fork.jsonl").write_text("\n".join(recent + call("b", now)))
+            out = subprocess.run([sys.executable, str(SCRIPT), "--root", directory], capture_output=True, text=True, check=True).stdout
+        counts = json.loads(out)["other_projects"]
+        self.assertEqual((counts["calls"], counts["jobs_seen"], counts["context_carried_median"]), (2, 1, 1000))
+        for private in (job, "private", "someproject"):
+            self.assertNotIn(private, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -189,7 +189,7 @@ func (p *pass) account(m *machine) {
 		a := &v.Running[i]
 		rd := readings[a.Ref]
 		delete(readings, a.Ref)
-		if a.Exited && !a.HoldExitedCompute && !a.Inactive && rd == nil {
+		if a.Exited && !a.Inactive && rd == nil {
 			continue // its processes are gone; only its result is still being settled
 		}
 		h := &hold{a: a, j: p.jobs[a.Ref.Job], need: map[string]int64{}, devs: a.Devices, whole: a.Whole, back: a.Backfill, beside: a.LetInBy, disk: m.disk.private[a.Ref]}
@@ -219,8 +219,8 @@ func (p *pass) account(m *machine) {
 			need, held := clamp(e), clamp(e)
 			if rd != nil {
 				foot, peak := clamp(rd.Footprint[name]), clamp(rd.HighWater[name])
-				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching {
-					if !answered {
+				if g, ok := rd.Growth[name]; ok && a.Guessed && !a.Launching && !slices.Contains(a.Stated, name) {
+					if !answered && foot > 0 { // one that has taken nothing yet says nothing
 						// As much again as it has is the most its past can promise.
 						need = foot + min(foot, int64(max(0, g)*ran.Seconds()))
 						if need-foot > foot/2 { // still climbing: it may well take what it was given
@@ -466,6 +466,9 @@ func (m *machine) fit(r *route, g gone) ([]string, bool) {
 		r.launch > 0 && m.launchRoom(r, g) < min(r.launch, m.empty) {
 		return nil, false
 	}
+	if r.build {
+		return nil, true
+	}
 	slots, crowd, limit := m.slots, 1, r.j.v.PlacementCost.HostLimit()
 	for _, h := range m.holds {
 		if g != nil && g(h) {
@@ -687,10 +690,23 @@ func (h *hold) guesses() bool {
 // where it would take more from the work already there than it adds. Work it
 // outranks shares its cores with it, which only slows that work. It may never
 // slow work that outranks it. A GPU job is worth its cores: its GPU would
-// otherwise sit still.
+// otherwise sit still. A job that lost its machine doesn't wait for a core: it
+// shares those that work of its own rank or lower uses, but not with others
+// that came this way, or one machine could get all that another had.
 func (m *machine) gains(r *route, g gone) bool {
 	idle, outranked := m.gets(r.j, m.spare(g), g), slices.ContainsFunc(m.holds, func(h *hold) bool { return (g == nil || !g(h)) && h.tier < r.j.tier })
 	want := min(r.cores, m.cores)
+	if r.j.v.CutOff {
+		left := m.cores
+		for _, h := range m.holds {
+			if (h.tier < r.j.tier || h.cutOff()) && (g == nil || !g(h)) {
+				left -= h.asks()
+			}
+		}
+		if want <= left+1e-9 {
+			return true
+		}
+	}
 	if least := float64(r.v.MinCPUCores); least > 0 && idle+1e-9 < min(least, m.cores) {
 		return false
 	}
@@ -733,17 +749,27 @@ func (m *machine) gets(j *job, n float64, g gone) float64 {
 	}
 	left := m.cores
 	for _, h := range m.holds {
-		switch {
-		case h.tier > j.tier || g != nil && g(h):
-		case h.wants != nil:
-			left -= *h.wants
-		case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
-			left -= max(h.cores, h.a.Cores)
-		default:
-			left -= h.cores
+		if h.tier <= j.tier && (g == nil || !g(h)) {
+			left -= h.asks()
 		}
 	}
 	return min(n, max(m.idle-m.lent, left))
+}
+
+// asks is how many cores h uses, or would if it didn't have to wait for them.
+func (h *hold) asks() float64 {
+	switch {
+	case h.wants != nil:
+		return *h.wants
+	case h.a != nil && !h.a.Paused: // it has hardly had a processor yet, so what it used says nothing
+		return max(h.cores, h.a.Cores)
+	}
+	return h.cores
+}
+
+// cutOff says whether h's job came here because its machine went silent.
+func (h *hold) cutOff() bool {
+	return h.a != nil && h.a.CutOff || h.a == nil && h.j != nil && h.j.v.CutOff
 }
 
 // spare is how many cores are unused once the work g marks is gone.
@@ -758,20 +784,15 @@ func (m *machine) spare(g gone) float64 {
 }
 
 // launches is how many more launches its worker would prepare once the work g
-// marks is gone: each of those still launching gives its place back, and a
-// worker prepares one for each core it has free. Cores count as free by what
-// stays there, because a reading lags behind work that has just left.
+// marks is gone: each of those still launching gives its place back.
 func (m *machine) launches(g gone) int {
-	n, idle := m.setups, m.cores
+	n := m.setups
 	for _, h := range m.holds {
-		switch {
-		case !g(h):
-			idle -= h.cores
-		case h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited:
+		if g(h) && (h.a == nil && h.j != nil && h.j.start == h || h.a != nil && h.a.Launching && !h.a.Exited) {
 			n++
 		}
 	}
-	return n + max(0, int(idle)-contract.SetupLimit(m.v.SetupPermits))
+	return n
 }
 
 func (m *machine) sated(limit string) bool {

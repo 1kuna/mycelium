@@ -426,7 +426,7 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeJobFault,
 			Comparison: contract.Comparison{Failed: &contract.FailedTrial{Fingerprint: m.Inventory.ComparisonFingerprint(v), Revision: trial.target.Revision, Job: id}},
 		}}, nil)
-		view.Estimator = learn.BuildCommitted(&failed, nil)
+		view.Estimator = learn.Build(&failed, nil, time.Now().AddDate(100, 0, 0))
 		if after := resolve(); after.Revision != trial.target.Revision || after.Comparison != "unverified" || !after.Eligible {
 			t.Fatalf("unchanged failure not recovered: %+v -> %+v", trial.target, after)
 		}
@@ -462,11 +462,11 @@ func TestResolveBindsComparisonToSelectedTools(t *testing.T) {
 			t.Fatal(err)
 		}
 		v := variants[0]
-		view.Estimator = learn.BuildCommitted(nil, []contract.Observation{{
+		view.Estimator = learn.Build(nil, []contract.Observation{{
 			Job: job, Work: spec.ComparisonWork(), Machine: m.ID, Platform: lane.Kind,
 			Variant: contract.VariantKeyOn(v, lane.Kind), Outcome: contract.OutcomeAccepted,
 			Comparison: contract.Comparison{Matched: true, Devices: devices, Fingerprint: m.Inventory.ComparisonFingerprint(v)},
-		}})
+		}}, time.Now().AddDate(100, 0, 0))
 	}
 	record("private-first")
 	lane.ToolVersions["nvcc"] = "unrelated"
@@ -707,7 +707,7 @@ func verifiedCardCosts(t *testing.T, shared bool) {
 	if err := json.Unmarshal(data, &restored); err != nil {
 		t.Fatal(err)
 	}
-	view.Estimator = learn.BuildCommitted(&restored, nil)
+	view.Estimator = learn.Build(&restored, nil, time.Now().AddDate(100, 0, 0))
 	body, _ := json.Marshal(resolveRequest{Spec: spec})
 	raw, err := Resolve(t.Context(), body, view)
 	if err != nil {

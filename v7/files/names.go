@@ -166,6 +166,7 @@ func (a *apart) archive(ctx context.Context, at string, gz bool) error {
 		}
 		name := path.Clean(h.Name)
 		switch {
+		case h.Typeflag == tar.TypeXGlobalHeader: // names no file
 		case name == "." || !cleanName(name): // refused where it is unpacked
 		case h.Typeflag == tar.TypeDir:
 			err = a.folder(name)

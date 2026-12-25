@@ -179,6 +179,14 @@ Within each band `myce run --priority urgent|normal|low` applies across all
 projects. Existing and unmarked work is normal. Low work must be resumable
 or explicitly permit restarting from scratch with `--preemptible`.
 
+Three names look alike:
+
+| Where | Name | Values | Means |
+|---|---|---|---|
+| Job file, project entry, submitted spec | `class` | `production`, `interactive`, `deadline`, `experiment` and [others](jobs.md) | What kind of work it is, which sets the band |
+| Job file, project entry, submitted spec | `job_priority` | `urgent`, `normal`, `low` | The order inside the band. `--priority`, `myce priority` and the priority endpoint below set this one |
+| Job file, submitted spec | `priority` | `production`, `deadline`, `experiment` | The old name for `class`. It never sets urgency. Write `class` instead |
+
 Change a live job and its pieces with
 `myce priority JOB_ID --project PROJECT --priority urgent`. A running one gets
 its new share of the processors at its worker's next check-in.
@@ -209,6 +217,22 @@ An eligible worker must pass the class list, any nonempty project-wide
 `allowed_machines` list, and the job's authored constraints.
 If these restrictions leave no common host, placement is refused.
 
+To say which job classes a machine takes, for every project, including one no
+policy names, add a `machines` rule:
+
+```yaml
+machines:
+  MACHINE:
+    classes: [production]
+```
+
+The machine starts no job of another class, and prepares no environment or
+files for one. The rule adds to the project rules and never loosens them. A
+job pinned to that machine is refused when it is submitted. One already queued
+waits, and `myce status` and `myce spec check --resolve` name the rule. A
+machine without a rule takes every class its projects allow. Extension checks
+follow the rule too, by the class they run as.
+
 Export policy with `myce policy get --yaml` and apply edits with
 `myce policy set POLICY.yaml --if-revision N`.
 The queue applies the current policy to queued jobs, fan-out pieces, retries,
@@ -225,13 +249,13 @@ exact release. Other work keeps using the rest of the host.
 
 A project approves, per work identity, the kinds of machine whose outputs
 matched its reference (MY-19, MY-51). Keep production targets explicit and
-limited to approved kinds. On the standalone and returned queues, production
+limited to approved kinds. Production
 jobs using a registered extension with several variants require an approval
 for the actual execution kind. A missing approval can leave the job queued
 with `parity_required`. Check the project, extension and kind, then record
 the comparison and repeat `myce wait` with the same IDs. Removing approval
 protects future starts while running attempts finish. Single-variant
-extensions, plain commands and legacy replicated placement still rely on
+extensions and plain commands still rely on
 authored target restrictions (#3123).
 
 In v8, `myce spec check --resolve` checks this approval before offering a

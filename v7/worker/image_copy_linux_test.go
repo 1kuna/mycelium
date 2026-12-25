@@ -173,7 +173,6 @@ exec %[4]q "$@"
 			q, err := core.Open(core.Config{
 				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 				Variants: env.Variants, Register: env.Register,
-				LegacyFingerprint: func(contract.Spec) string { return "" },
 			})
 			if err != nil {
 				t.Fatal(err)

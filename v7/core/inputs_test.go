@@ -111,10 +111,9 @@ func TestSharedInputsAreHeld(t *testing.T) {
 func TestDemandIsSentWhenItChanges(t *testing.T) {
 	e := newEnv(t)
 	e.blobs.add(ref(1), ref(2))
-	c := workerRound(0)
+	c := workerReport()
 	round := func() contract.CheckinReply {
 		t.Helper()
-		c.Round++
 		c.Sample.At = e.clock.Now()
 		reply, err := e.q.Checkin(e.ctx, c)
 		must(t, err)
@@ -192,7 +191,12 @@ func TestSharedInputsPriceTheSame(t *testing.T) {
 		j.TakeInputs(shared, test.own)
 		walked := *j
 		walked.Common = nil
-		if got, want := mountedInputs(j), mountedInputs(&walked); !reflect.DeepEqual(got, want) {
+		price := func(j *store.Job) (v contract.JobView) {
+			v.Inputs = inputKeys(j)
+			setDisk(&v, j)
+			return v
+		}
+		if got, want := price(j), price(&walked); !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: %+v, want %+v", name, got, want)
 		}
 	}

@@ -1,5 +1,11 @@
 # v7 scheduling and placement
 
+> [Admission](#admission) and the placement half of
+> [Waiting and release](#waiting-and-release) describe `v7/plan`, the planner kept
+> as the way back. The live planner is `v7/pour`, described in
+> [the spec](spec.md#24-placement-never-stuck-one-estimate-one-objective).
+> [Stopping holders](#stopping-holders) covers the queue and worker under both.
+
 The queue evaluates a consistent snapshot with an injected clock. It decides
 rank, memory, placement, release and idle accounting in one pass. Workers
 recheck custody and current memory before launching a grant. [v7 spec](spec.md#24-placement-never-stuck-one-estimate-one-objective)

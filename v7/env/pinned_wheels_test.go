@@ -334,7 +334,7 @@ func TestWheelBrokerRetriesInterruptedTransfer(t *testing.T) {
 		return res, err
 	})
 	get := func(c *Cache, unsized uint64) (statuses []int, server *wheelServer) {
-		plan, err := parseWheelPlan(registryPlan(registry.files), false)
+		plan, err := parseWheelPlan(registryPlan(registry.files), false, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -600,7 +600,7 @@ wheels = [
 	} {
 		dir := t.TempDir()
 		mustWrite(t, filepath.Join(dir, wheelPlanFile), []byte(plan), 0600)
-		got, err := readPinnedPlan(dir, tc.pins)
+		got, err := readPinnedPlan(dir, tc.pins, false)
 		if (err == nil) != (tc.want > 0) {
 			t.Fatalf("%q: %v", tc.pins, err)
 		}
@@ -634,6 +634,12 @@ func uvLockRecipe(wheels map[string][]byte) contract.EnvironmentRecipe {
 	lock += "[[package]]\nname = \"fixture\"\nversion = \"0\"\nsource = { virtual = \".\" }\n"
 	return contract.EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Files: map[string][]byte{
 		"pyproject.toml": []byte("[project]\nname = \"fixture\"\nversion = \"0\"\n"), "uv.lock": []byte(lock)}}
+}
+
+func withSourcePackage(r contract.EnvironmentRecipe) contract.EnvironmentRecipe {
+	r.Files["uv.lock"] = append(r.Files["uv.lock"], "[[package]]\nname = \"built\"\nversion = \"1.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n"+
+		"sdist = { url = \"https://files.pythonhosted.org/packages/built-1.0.tar.gz\", hash = \"sha256:"+strings.Repeat("0", 64)+"\" }\n"...)
+	return r
 }
 
 // pinnedWheelUV stands in for uv, which would need a registry index and a
@@ -691,11 +697,17 @@ func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 		"requirements.txt": pythonRequirements(fmt.Sprintf("small==1.0 --hash=sha256:%x\nlarge==1.0 --hash=sha256:%x\n",
 			sha256.Sum256(wheels[small]), sha256.Sum256(wheels[large]))),
 		"uv.lock": uvLockRecipe(wheels),
+		// One package with no wheel used to lose the downloads of all the others (#4037).
+		"uv.lock with a source package": withSourcePackage(uvLockRecipe(wheels)),
 	} {
 		t.Run(name, func(t *testing.T) {
 			registry := &wheelRegistry{files: wheels, stall: map[string]bool{large: true}}
 			useRegistry(t, registry)
-			pinnedWheelUV(t, registryPlan(wheels))
+			plan, onVolume := registryPlan(wheels), strings.Contains(name, "source")
+			if onVolume {
+				plan = append(plan, "[[packages]]\nname = \"built\"\nversion = \"1.0\"\nsdist = {url = \"https://files.pythonhosted.org/packages/built-1.0.tar.gz\"}\n"...)
+			}
+			pinnedWheelUV(t, plan)
 			c := isolatedWheelCache(t, files.NewSweeper(0))
 			selectIsolatedRecipe(&recipe, "fixture")
 			recipe = recipe.SelectImage()
@@ -715,8 +727,8 @@ func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 				found, _ := filepath.Glob(filepath.Join(c.root, "*", publicBuilds, recipe.Key, name))
 				return found
 			}
-			if len(builds("work")) != 1 || len(builds(buildVolumeBacking)) != 0 {
-				t.Errorf("wheels are installing on a build volume: %q", builds("*"))
+			if len(builds("work")) != 1 || (len(builds(buildVolumeBacking)) != 0) != onVolume {
+				t.Errorf("wheels alone need no build volume, and a source build does: %q", builds("*"))
 			}
 			cancel()
 			if err := <-done; !errors.Is(err, context.Canceled) {

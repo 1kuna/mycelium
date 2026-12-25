@@ -32,7 +32,7 @@ type stopReq struct {
 	grace        time.Duration // stop allowance from SIGTERM or the last observed save progress
 	wall         bool          // the job's own wall time ran out
 	reading      *contract.MemoryStopReading
-	reason       string // a memory stop's pool, footprint, E, free and reserve
+	reason       string // a memory stop's pool, footprint, E, free and reserve, or the wall time that ran out
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
 }
 
@@ -52,7 +52,7 @@ func (r *stopReq) outcome(peaks map[string]contract.PoolPeak) (contract.Outcome,
 		return contract.OutcomeJobFault, &contract.Cause{Operation: "memory", Class: "job",
 			Code: contract.CauseMemoryOverExpected, Reason: r.reason, RAMAtReserve: r.ramAtReserve}
 	case r.wall:
-		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded"}
+		return contract.OutcomeJobFault, &contract.Cause{Operation: "run", Class: "job", Code: "wall_time_exceeded", Reason: r.reason}
 	}
 	return contract.OutcomePlanned, &contract.Cause{Operation: "stop", Class: "planned", Code: string(r.cause)}
 }
@@ -330,8 +330,8 @@ func (w *worker) backgroundRule() {
 		if w.ownerHere {
 			keep, want = 0, true
 		}
-		same := a.background == want && a.keeps == keep && !a.unsure
-		if !a.live() || a.changing || same && keep == 0 {
+		same := a.background == want && a.keeps == keep
+		if !a.live() || a.changing || same && !a.unsure && keep == 0 {
 			continue
 		}
 		// It takes a look at every process of the tree, unless the same ones may
@@ -351,6 +351,9 @@ func (w *worker) backgroundRule() {
 			}
 			if a.unsure = false; !same {
 				w.backgroundRule() // it may be over by now
+				// It can miss a process that was just starting, for as long as
+				// that takes on a busy machine. The next reading looks again.
+				a.unsure = true
 			}
 		}()
 	}

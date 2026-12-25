@@ -78,8 +78,9 @@ Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 
-`needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). If the command uses only installed tools and
+`needs.tools` checks that executables exist. `xcodebuild` and the other tools
+that need a full Xcode count only on a Mac that has one, and the job gets its
+`DEVELOPER_DIR` even where the Command Line Tools are selected. If the command uses only installed tools and
 bundled scripts, omit the environment. For a library, SDK or rendering path,
 give the variant a qualification check and a recorded baseline. A worker
 where the check fails stays unqualified for that variant.
@@ -196,7 +197,9 @@ failures with the same `delivery_id`. See the
 with `myce result JOB_ID --out DIR`.
 An entry uses the adapter's project. For a one-off command, use
 `myce run --project PROJECT -- CMD` to look up the receiver in its registered
-project. Without `--project`, inline commands use `default`.
+project. Without `--project`, a command in a checkout uses
+[the checkout's project](../skills/mycelium/references/submit.md#run-a-project-command),
+and one outside a checkout uses `default`.
 Use `--output NAME` to make a file available to
 `myce result`. When you need to wait in the current shell, `myce run --wait`
 or `myce run --out DIR` takes precedence over the inherited `MYCE_NOTIFY`.
@@ -244,24 +247,15 @@ placement-blocked alerts. Switch those projects to a registered receiver.
 Receiver URLs are credentials. They live in the queue database's
 `receivers` table. Every SQLite file the queue opens for
 queue state (the database, its `-wal`, `-shm` and `-journal` files,
-shared-queue replicas, and cutover and rollback staging) is owner-only; the
+and cutover and rollback staging) is owner-only; the
 queue sets their mode to `0600` on open. At startup it sets the configured and
 resolved database parent directories and the default `.uploads`, `.files` and
 `.joining` roots to mode `0700`. It removes ACLs from these paths, including
 Linux default ACLs that new state would inherit. If the queue cannot tighten
 a path, the startup error identifies the path and its owner when known.
 Backups and copies carry the same secrets
-([backups](operations.md#queue-backup-restore-and-relocation)). In the
-[shared queue](design-queue-consensus.md), protect every replica, Raft
-log, migration journal and snapshot as a credential. Keep URLs out of
-diagnostics and logs.
-
-Before activation, verify that every member can apply receiver registrations
-and both submission and completion delivery records. Compare registrations,
-outstanding deliveries and retry state at the seal. Require the same formats
-on join and rejoin. Route registration to the leader. Only the ready leader
-dispatches committed obligations. A retry after handover uses the same
-`delivery_id`.
+([backups](operations.md#queue-backup-restore-and-relocation)). Keep URLs out
+of diagnostics and logs.
 
 ## Queue health notification
 

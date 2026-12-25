@@ -648,7 +648,7 @@ func TestFiles(t *testing.T) {
 		s.SharedInputs = map[string]contract.SharedInput{"corpus": {SHA256: corpus.SHA256, SizeBytes: corpus.SizeBytes}}
 		f.submit(s)
 		f.clock.Advance(100 * 3600e9)
-		gone, err := f.node.Queue.(contract.FileSweep).CondemnFiles(f.ctx, f.clock.Now().Add(-72*3600e9))
+		gone, err := f.node.Queue.CondemnFiles(f.ctx, f.clock.Now().Add(-72*3600e9))
 		if err != nil || len(gone) != 0 {
 			t.Fatalf("condemned %v %v", gone, err)
 		}

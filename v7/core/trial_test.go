@@ -30,13 +30,17 @@ type contentBlobs struct {
 }
 
 func (b contentBlobs) Open(_ context.Context, r contract.FileRef) (io.ReadCloser, error) {
+	b.mu.Lock() // the queue compares in the background
+	defer b.mu.Unlock()
 	return io.NopCloser(bytes.NewReader(b.data[r.SHA256])), nil
 }
 
 func (b contentBlobs) keep(s string) contract.FileManifest {
 	sum := sha256.Sum256([]byte(s))
 	r := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(s))}
+	b.mu.Lock()
 	b.data[r.SHA256] = []byte(s)
+	b.mu.Unlock()
 	b.add(r)
 	return contract.FileManifest{"out.json": r}
 }
@@ -90,9 +94,8 @@ func TestFormTrial(t *testing.T) {
 	}
 	e.cfg.Variants = formVariants
 	e.cfg.Planner, e.cfg.Learn = trialPlanner{pour.New()}, learn.Build
-	must(t, e.q.Close())
 	r := &rig{env: e}
-	r.open(t)
+	r.restart(t)
 	home, mac := gpuStation(r, "home", "linux", "amd64", "xpu"), gpuStation(r, "mac", "darwin", "arm64", "metal")
 	home.report(t)
 	mac.report(t)
@@ -121,7 +124,7 @@ func TestFormTrial(t *testing.T) {
 	verdict := func(work string) contract.FormResult {
 		t.Helper()
 		must(t, r.q.judgeTrials(t.Context()))
-		est := learn.BuildCommitted(r.q.learned, r.q.obs)
+		est := learn.Build(r.q.learned, r.q.obs, time.Now().AddDate(100, 0, 0))
 		s := spec("python", work)
 		s.Outputs = map[string]string{"out.json": "results"}
 		vs, _ := formVariants(s, nil)
@@ -239,9 +242,8 @@ func TestPourProvesThenUsesAForm(t *testing.T) {
 				Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}},
 		}, nil
 	}
-	must(t, e.q.Close())
 	r := &rig{env: e}
-	r.open(t)
+	r.restart(t)
 	home, mac := gpuStation(r, "home", "linux", "amd64", "xpu"), gpuStation(r, "mac", "darwin", "arm64", "metal")
 	home.report(t)
 	mac.report(t)
@@ -611,8 +613,7 @@ func newFormRig(t *testing.T, macs int, others ...contract.Variant) *formRig {
 		return append(append(out, contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1, Exclusive: true,
 			Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}}), others...), nil
 	}
-	must(t, e.q.Close())
-	f.open(t)
+	f.restart(t)
 	f.home = gpuStation(f.rig, "home", "linux", "amd64", "xpu")
 	f.home.report(t)
 	for i := range macs {
@@ -952,6 +953,11 @@ func TestAStuckCheckStartsOver(t *testing.T) {
 	if d == nil || d.Launch.Trial != contract.TrialCheck || len(f.q.trials) != 1 || f.q.trials[0].Job != d.Ref.Job {
 		t.Fatalf("no new check: %+v, pending %+v", d, f.q.trials)
 	}
+	// A round starts judging in the background. One that runs late would judge
+	// the result below itself.
+	for f.q.judging.Load() {
+		time.Sleep(time.Millisecond)
+	}
 	before := f.q.usage
 	f.succeed(t, f.macs[0])
 	if len(f.q.usage) != len(before) || f.q.usage[f.q.jobs[first].Spec.Project].Seconds != 0 {
@@ -1098,7 +1104,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 				t.Fatalf("asked for again at once: %+v, %+v, plan %+v", r.Recipe, f.q.obs, f.q.plan.Builds["mac0"])
 			}
 			vs, _ := f.cfg.Variants(spec("python", "a.py"), nil)
-			est := learn.BuildCommitted(f.q.learned, f.q.obs).Estimate(contract.EstimateInput{Program: f.q.program(f.q.jobs[second])}, vs[1],
+			est := learn.Build(f.q.learned, f.q.obs, time.Now().AddDate(100, 0, 0)).Estimate(contract.EstimateInput{Program: f.q.program(f.q.jobs[second])}, vs[1],
 				contract.MachineView{ID: "mac0", Inventory: f.q.machines["mac0"].rec.Inventory})
 			if (est.Refused != "") != tc.refused || est.TryAfter.IsZero() != tc.refused {
 				t.Fatalf("refused %q, next try %v", est.Refused, est.TryAfter)
@@ -1138,9 +1144,8 @@ func TestAFormIsNoReasonToWait(t *testing.T) {
 	t.Parallel()
 	for _, planner := range []contract.Planner{plan.New(), pour.New()} {
 		f := newFormRig(t, 1)
-		must(t, f.q.Close())
 		f.cfg.Planner = planner
-		f.open(t)
+		f.restart(t)
 		f.home, f.macs[0] = gpuStation(f.rig, "home", "linux", "amd64", "xpu"), gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
 		mac := f.macs[0]
 		mac.Inventory.RAMBytes *= 4

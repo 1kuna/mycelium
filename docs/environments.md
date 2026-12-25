@@ -45,7 +45,8 @@ bubblewrap on eligible Linux workers.
 
 `myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 Without an environment, the command uses the worker's installed tools; list
-them in `needs.tools`.
+them in `needs.tools`. Mycelium supplies
+`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them.
 
 ## Reuse prebuilt Python wheels
 
@@ -269,14 +270,16 @@ Binding sets `MYCE_ENVIRONMENT_DIR` (`ROOT`). uv and binary recipes set
 `VIRTUAL_ENV=ROOT/venv` and prepend `ROOT/venv/bin` and `ROOT/bin` to `PATH`;
 Pixi applies the activation `pixi shell-hook` reported after install: its
 `PATH` entries, `CONDA_PREFIX`, `[activation.env]` and what package activation
-scripts set, such as a toolchain outside `bin/`. Then `PREFIX/lib`,
-`PREFIX/lib64`, `ROOT/lib` and `ROOT/lib64` are prepended to
-`LD_LIBRARY_PATH` on Linux or `DYLD_LIBRARY_PATH` on macOS (`PREFIX` is
-`ROOT/venv` or Pixi's `CONDA_PREFIX`). macOS strips `DYLD_*` when a protected
-system executable such as `/bin/sh` runs, so a payload that launches one may
-lose them. The job also gets `run.env`, device selectors and the `MYCE_*`
-attempt variables ([what a job sees](jobs.md#what-a-job-sees)); activation
-can't override worker controls. Environment builds keep
+scripts set, such as a toolchain outside `bin/`. On a Linux worker that has its
+own `LD_LIBRARY_PATH`, such as one with a GPU toolkit, `PREFIX/lib`,
+`PREFIX/lib64`, `ROOT/lib` and `ROOT/lib64` come before the worker's folders
+(`PREFIX` is `ROOT/venv` or Pixi's `CONDA_PREFIX`), so the toolkit can't replace
+a library the environment locked. Elsewhere the variable stays unset. A
+`LD_LIBRARY_PATH` set in `run.env` comes first, and one in an extension's `env`
+replaces the whole path. The job also gets
+`run.env`, device selectors and the `MYCE_*` attempt variables
+([what a job sees](jobs.md#what-a-job-sees)); activation can't override worker
+controls. Environment builds keep
 the operator's uv index, mirror and concurrency settings (`UV_INDEX`,
 `UV_DEFAULT_INDEX`, `UV_EXTRA_INDEX_URL`, `UV_LINK_MODE` and similar), but never
 uv credentials, and drop any index setting containing `@`.

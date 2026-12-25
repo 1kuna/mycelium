@@ -24,10 +24,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 	if a.submitted.Pipeline != nil {
 		return q.submitPipeline(ctx, a)
 	}
-	local := q.local()
 	q.mu.Lock()
-	if j, err := local.replay(a); j != nil || err != nil {
-		return local.readJob(j, err)
+	if j, err := q.replay(a); j != nil || err != nil {
+		return q.readJob(j, err)
 	}
 	q.mu.Unlock()
 	if err := q.prepareSubmission(ctx, a); err != nil {
@@ -38,7 +37,7 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		defer q.planMu.Unlock()
 	}
 	for {
-		rows, err := local.producerRows(a.spec.After)
+		rows, err := q.producerRows(a.spec.After)
 		if err != nil {
 			return contract.Job{}, err
 		}
@@ -47,9 +46,9 @@ func (q *Queue) Submit(ctx context.Context, r contract.SubmitRequest) (contract.
 		} else {
 			q.mu.Lock()
 		}
-		j, err := local.admit(a, rows)
+		j, err := q.admit(a, rows)
 		if err != errProducerChanged {
-			return local.readJob(j, err)
+			return q.readJob(j, err)
 		}
 		q.mu.Unlock()
 	}
@@ -84,9 +83,9 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_drain_seconds",
 			"drain requires non-saving replicas and 1 to 1800 seconds"))
 	}
-	if submitted.ReplicaSpare && !(r.Replicas || r.QueueReplicas) {
+	if submitted.ReplicaSpare && !(r.Replicas || r.QueueReplicas) && !(submitted.JobPriority == "low" && submitted.Preemptible) {
 		foldErr = contract.ValidationErrors(foldErr, fieldErr("job_spec_invalid", "replica_spare",
-			"only replicas can be limited to spare room"))
+			"only replicas and low, preemptible jobs can be limited to spare room"))
 	}
 	keyErr := submitted.ValidateSubmissionKey()
 	fp := submissionFingerprint(r, store.Fingerprint(submitted))
@@ -115,10 +114,10 @@ func (q *Queue) prepareSubmission(ctx context.Context, a *admission) error {
 func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	r, submitted, foldErr, keyErr := a.request, a.submitted, a.foldErr, a.keyErr
 	spec, specErr := submitted.PrepareJob()
-	q.mu.Lock()
+	q.mu.RLock()
 	ext, extErr := q.resolveExtension(&spec)
 	epoch := q.epoch
-	q.mu.Unlock()
+	q.mu.RUnlock()
 
 	// The independent checks all run, and filesystem work stays outside q.mu.
 	var variants []contract.Variant
@@ -133,12 +132,12 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	// Immediate admission checks placement under the commit lock with learned
 	// peaks. A static check here would reject jobs on first-run hints alone.
 	if !r.Replicas && foldErr == nil && specErr == nil && extErr == nil && variantsErr == nil && len(variants) > 0 {
-		q.mu.Lock()
+		q.mu.RLock()
 		feasibleErr = q.checkPossible(spec, variants)
 		if feasibleErr == nil && r.QueueReplicas {
 			feasibleErr = q.checkLoadable(spec, variants)
 		}
-		q.mu.Unlock()
+		q.mu.RUnlock()
 	}
 	files := stored(spec)
 	filesErr := q.statAll(ctx, "files", false, files)
@@ -163,7 +162,7 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 
 var errProducerChanged = errors.New("producer finished during admission")
 
-func (q decision) admit(a *admission, rows map[string]*store.Job) (*store.Job, error) {
+func (q *Queue) admit(a *admission, rows map[string]*store.Job) (*store.Job, error) {
 	if j, err := q.replay(a); j != nil || err != nil {
 		return j, err
 	}
@@ -172,7 +171,7 @@ func (q decision) admit(a *admission, rows map[string]*store.Job) (*store.Job, e
 	}
 	spec, r, fp := a.spec, a.request, a.fp
 	var j *store.Job
-	err := q.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		w.rows = rows
 		// Check the current registration under the same lock as the job
 		// commit, since a receiver can change its event type.
@@ -209,7 +208,7 @@ func (q decision) admit(a *admission, rows map[string]*store.Job) (*store.Job, e
 	return j, err
 }
 
-func (q queueView) checkCompletionTarget(project, target string) error {
+func (q *Queue) checkCompletionTarget(project, target string) error {
 	if target == "" {
 		return nil
 	}
@@ -233,7 +232,7 @@ func completionTarget(project, target string, receiver contract.Receiver, regist
 // against once its producer has left memory: the producer and, when that
 // fan-out has finished, the piece the edge selects. A live producer is
 // read from memory instead.
-func (q queueView) producerRows(a *contract.PieceDependency) (map[string]*store.Job, error) {
+func (q *Queue) producerRows(a *contract.PieceDependency) (map[string]*store.Job, error) {
 	rows := map[string]*store.Job{}
 	if a == nil {
 		return rows, nil
@@ -279,9 +278,8 @@ func (q *Queue) rowsCurrent(rows map[string]*store.Job) bool {
 }
 
 // replay finds the job a keyed submit whose key is already bound or
-// reserved answers with. spec is the folded spec as submitted. A binding
-// imported from r6.77 is matched by r6.77's own as-submitted fingerprint.
-func (q decision) replay(a *admission) (*store.Job, error) {
+// reserved answers with. spec is the folded spec as submitted.
+func (q *Queue) replay(a *admission) (*store.Job, error) {
 	spec, fp := a.submitted, a.fp
 	if a.keyErr != nil || a.foldErr != nil || spec.SubmissionKey == "" {
 		return nil, nil
@@ -292,32 +290,21 @@ func (q decision) replay(a *admission) (*store.Job, error) {
 		return nil, err
 	case j == nil:
 		// Cancelled before submission: the key binds to a cancelled job.
-		err = q.change(func(w *txn) error {
+		err = q.tx(func(w *txn) error {
 			j = bindCancelled(sub, newID(), fp, w.now)
 			w.create(j)
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutSubmission(sub) })
 			return nil
 		})
 	default:
-		var legacy string
-		if sub.CancelledAt == nil && sub.Legacy != "" {
-			legacy = q.cfg.LegacyFingerprint(spec)
-		}
-		if err := checkRetry(sub, fp, legacy); err != nil {
-			return nil, err
+		if sub.CancelledAt == nil && sub.Fingerprint != fp {
+			return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
 		}
 		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
 			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
 		}
 	}
 	return j, err
-}
-
-func checkRetry(sub *store.Submission, fp, legacy string) error {
-	if sub.CancelledAt == nil && (sub.Legacy != "" && sub.Legacy != legacy || sub.Legacy == "" && sub.Fingerprint != fp) {
-		return apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
-	}
-	return nil
 }
 
 func bindCancelled(sub *store.Submission, id, fp string, now time.Time) *store.Job {
@@ -328,7 +315,7 @@ func bindCancelled(sub *store.Submission, id, fp string, now time.Time) *store.J
 
 // submission resolves a key and its exact job in one snapshot. Only an
 // absent row permits a new binding. A reservation has no job yet.
-func (q queueView) submission(project, key string) (*store.Submission, *store.Job, error) {
+func (q *Queue) submission(project, key string) (*store.Submission, *store.Job, error) {
 	var s *store.Submission
 	var j *store.Job
 	err := q.read(func(tx *store.Tx) error {
@@ -406,7 +393,7 @@ func unknownExtension(s contract.Spec) error {
 
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
-	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileReconciliationPending)
+	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
 }
 
 // statAll checks that every file is in the store. A file the store never
@@ -757,8 +744,8 @@ func pinsOf(s contract.Spec) (host, device string) {
 // compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
-	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
-	v.LegacyPlan = q.legacyPlacement
+	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines,
+		Closed: q.policy.Closed(s.EffectiveClass()), PinHost: host, PinDevice: device}
 	setDisk(&v, &store.Job{Spec: s})
 	return v
 }
@@ -767,10 +754,8 @@ func (q *Queue) staticMachine(m *machine) contract.MachineView {
 	inv := admissionInventory(&m.rec)
 	mv := contract.MachineView{ID: m.rec.ID, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role}
 	// Use the same image evidence as placement when checking the storage
-	// ceiling. Legacy replay predates the isolated image selection here.
-	if !q.legacyPlacement {
-		mv.Ready, mv.BuildStaging = m.ready, m.buildStaging
-	}
+	// ceiling.
+	mv.Ready, mv.BuildStaging = m.ready, m.buildStaging
 	return mv
 }
 
@@ -780,7 +765,13 @@ func (q *Queue) staticMachine(m *machine) contract.MachineView {
 func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) error {
 	j := q.staticJob(s)
 	if j.Allowed != nil && !slices.ContainsFunc(j.Allowed, func(m string) bool { return !slices.Contains(j.Excluded, m) }) {
-		return apiErr(400, contract.CodeNoQualifiedTarget, "no machine satisfies the job and project machine restrictions")
+		why := "no machine satisfies the job and project machine restrictions"
+		for _, m := range s.AllowedMachines {
+			if j.Closed[m] != "" {
+				why += "; " + j.Closed[m]
+			}
+		}
+		return apiErr(400, contract.CodeNoQualifiedTarget, why)
 	}
 	if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
 		return apiErr(400, contract.CodeNoQualifiedTarget, "needs.platform excludes every way to run this job")

@@ -193,44 +193,11 @@ func (g *sessionGroup) signal(sig syscall.Signal, pids []int) error {
 	return custodyError(failed)
 }
 
-// freeze stops every member, rescanning until a pass finds no new one, so a
-// fork racing the first pass is stopped too.
-func (g *sessionGroup) freeze() error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	stopped := map[int]string{}
-	for {
-		pids, err := g.scan()
-		if err != nil {
-			return err
-		}
-		fresh := false
-		for _, pid := range pids {
-			if birth := g.known[pid]; stopped[pid] != birth {
-				if err := g.deliver(pid, birth, syscall.SIGSTOP); err != nil {
-					return custodyError(err)
-				}
-				stopped[pid], fresh = birth, true
-			}
-		}
-		if !fresh {
-			return nil
-		}
-	}
-}
-
-func (g *sessionGroup) thaw(background bool) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	g.split = split{}
-	return setTreeBackground(background, nil, g.scan, func(pid int) error { return g.signal(syscall.SIGCONT, []int{pid}) })
-}
-
 func (g *sessionGroup) background(on bool, keep float64) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.split.change(on, keep, &g.used, func(stay map[int]bool) error {
-		return setTreeBackground(on, stay, g.scan, func(int) error { return nil })
+		return setTreeBackground(on, stay, g.scan)
 	})
 }
 
@@ -262,7 +229,7 @@ func (s *split) change(on bool, keep float64, used *usageLedger, set func(stay m
 }
 
 // setTreeBackground moves a tree into the background, but for those that stay,
-// or out of it, and resumes it. A process forked meanwhile starts with what its parent had before the
+// or out of it. A process forked meanwhile starts with what its parent had before the
 // change, and one that is becoming another program can lose the change. It
 // would keep that for good, so this looks until two scans in a row find none;
 // a fork may be missing from the first. That takes a few scans. The caller
@@ -271,7 +238,7 @@ func (s *split) change(on bool, keep float64, used *usageLedger, set func(stay m
 // What a process that stays starts is outside the background too, and there may
 // always be another. So beside those that stay, only the processes of the first
 // scan have to be right. A newer one that turns out busy is moved later.
-func setTreeBackground(on bool, stay map[int]bool, scan func() ([]int, error), resume func(int) error) error {
+func setTreeBackground(on bool, stay map[int]bool, scan func() ([]int, error)) error {
 	var failed error
 	first := map[int]bool{}
 	for clean, scans := 0, 0; clean < 2; clean, scans = clean+1, scans+1 {
@@ -283,16 +250,16 @@ func setTreeBackground(on bool, stay map[int]bool, scan func() ([]int, error), r
 			return errors.Join(failed, err)
 		}
 		for _, pid := range pids {
-			err, background := resume(pid), on && !stay[pid]
+			background := on && !stay[pid]
 			first[pid] = first[pid] || scans == 0
 			if is, look := inBackground(pid); look != nil || is != background {
-				change := setBackground(pid, background)
-				if err = cmp.Or(err, change); look == nil && change == nil && (first[pid] || len(stay) == 0) {
+				err := setBackground(pid, background)
+				if look == nil && err == nil && (first[pid] || len(stay) == 0) {
 					clean = -1
 				}
-			}
-			if err != nil && err != syscall.ESRCH && failed == nil {
-				failed = err
+				if err != nil && err != syscall.ESRCH && failed == nil {
+					failed = err
+				}
 			}
 		}
 	}

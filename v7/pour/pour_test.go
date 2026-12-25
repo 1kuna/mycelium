@@ -345,8 +345,8 @@ func (w *world) obey(pl contract.Plan) {
 			j.begun = w.now
 		}
 		j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: j.n}, Variant: st.Variant, Machine: st.Machine, Devices: st.Devices, Whole: st.Whole,
-			Cores: st.Cores, Prepare: st.Prepare, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy,
-			Guessed: st.MemorySources["ram"] == contract.MemoryGuess}
+			Cores: st.Cores, Prepare: st.Prepare, Expected: st.Expected, StartedAt: w.now, Resumable: j.v.Resumable, LastSave: w.now, Class: j.v.Class, Backfill: st.Backfill, LetInBy: st.LetInBy}
+		j.on.SizedFrom(st.MemorySources)
 		if j.vain {
 			j.on.LastSave = time.Time{}
 		}
@@ -1404,6 +1404,7 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		move            string // how it could go on elsewhere
 		saved           bool
 		saves           time.Duration // what a job like it took to save
+		spare           bool          // it was submitted for idle time only
 		gives           bool
 	}{
 		"just begun":                           {ran: time.Hour, gives: true},
@@ -1414,6 +1415,8 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 		"ten minutes from done":                {ran: 290 * time.Minute},
 		"but it can be frozen in time":         {ran: 290 * time.Minute, move: contract.MoveProgram, gives: true},
 		"but it can be frozen where it stands": {ran: 4 * time.Hour, move: contract.MoveProgram, gives: true},
+		"but it is for idle time only":         {ran: 290 * time.Minute, spare: true, gives: true},
+		"and other low work wants its room":    {ran: 4 * time.Hour, spare: true, priority: "low", gives: true},
 		"but for urgent work":                  {ran: 4 * time.Hour, priority: "urgent", gives: true},
 		"but for production":                   {ran: 4 * time.Hour, class: "production", gives: true},
 	} {
@@ -1424,7 +1427,7 @@ func TestLowWorkIsNotThrownAwayNearItsEnd(t *testing.T) {
 			w.submit(j)
 		}
 		low := work("low", 5*time.Hour, 8, 12, "linux")
-		low.v.Priority, low.v.Preemptible, low.v.Resumable = "low", true, c.move == contract.MoveSaves
+		low.v.Priority, low.v.Preemptible, low.v.Resumable, low.v.Spare = "low", true, c.move == contract.MoveSaves, c.spare
 		add(low)
 		if c.saves > 0 {
 			k := w.key(low, 0, "a")
@@ -2302,6 +2305,118 @@ func TestLentCoresGoToNewWork(t *testing.T) {
 	}
 }
 
+// A job whose machine went silent goes on beside work that uses every core,
+// ahead of what waits there, but not where work that outranks it uses them all.
+func TestACutOffJobSharesTheCores(t *testing.T) {
+	t.Parallel()
+	for class, cut := range map[string]bool{"experiment": true, "test": true, "production": false} {
+		w := newWorld(box("a", 8, 64, "linux"))
+		for i := range 8 {
+			j := work(fmt.Sprintf("busy%d", i), time.Hour, 1, 1, "linux")
+			j.v.Class, j.n = class, 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: 1, Threads: 1,
+				Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute)}
+			w.submit(j)
+		}
+		waits, lost := work("a-waits", time.Hour, 1, 1, "linux"), work("lost", time.Hour, 1, 1, "linux")
+		w.submit(waits, lost)
+		s := w.snapshot()
+		s.Machines[0].Sample.FreeCPUs = 0
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Fatalf("%s: started on a full machine: %+v", class, pl.Starts)
+		}
+		lost.v.CutOff, lost.v.Resumable = true, true
+		s = w.snapshot()
+		s.Machines[0].Sample.FreeCPUs = 0
+		pl := New().Plan(s)
+		if got := len(pl.Starts) == 1 && pl.Starts[0].Job == "lost"; got != cut || !cut && len(pl.Starts) > 0 || len(pl.Stops) > 0 {
+			t.Fatalf("beside %s work: starts %+v, stops %+v, reason %+v", class, pl.Starts, pl.Stops, pl.Reasons["lost"])
+		}
+		for i := range s.Machines[0].Running { // work that outranks it has come since
+			s.Machines[0].Running[i].Class = "production"
+		}
+		for i := range s.Jobs {
+			if s.Jobs[i].Running != nil {
+				s.Jobs[i].Class = "production"
+			}
+		}
+		for _, st := range pl.Starts {
+			if lacks, _ := New().(contract.Deliverer).Delivery(s.Now, s.Policy, s.Machines[0], s.Jobs).Check(st); lacks != "" {
+				t.Fatalf("beside %s work: planned, then refused at handover: %s", class, lacks)
+			}
+		}
+	}
+}
+
+// All that a big machine ran may come at once. Those jobs together get one
+// machine's worth of cores where they land, over as many plans as it takes,
+// and none that work which outranks them uses.
+func TestCutOffJobsDontBuryAMachine(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		class      string
+		busy, lost int
+		cores      float64
+		starts     int
+	}{
+		{"experiment", 8, 40, 1, 8},
+		{"experiment", 8, 20, 8, 1},
+		{"experiment", 8, 20, 3, 2},
+		{"production", 7, 1, 8, 0},
+		{"production", 7, 20, 1, 1},
+		{"production", 4, 20, 2, 2},
+	} {
+		w := newWorld(box("a", 8, 256, "linux"))
+		run := func(j *truth, class string, cores float64, cut bool) {
+			j.n = 1
+			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: cores, Threads: int(cores),
+				Expected: map[string]uint64{"ram": gb}, StartedAt: t0.Add(-time.Minute), CutOff: cut}
+		}
+		for i := range c.busy {
+			j := work(fmt.Sprintf("busy%d", i), time.Hour, 1, 1, "linux")
+			j.v.Class = c.class
+			run(j, c.class, 1, false)
+			w.submit(j)
+		}
+		for i := range c.lost {
+			j := work(fmt.Sprintf("lost%d", i), time.Hour, c.cores, 1, "linux")
+			j.v.CutOff, j.v.Resumable, j.v.Variants[0].FirstRunHost = true, true, gb
+			w.submit(j)
+		}
+		starts := 0
+		for range c.lost + 1 {
+			s := w.snapshot()
+			s.Machines[0].Sample.FreeCPUs = max(0, float64(8-c.busy)-float64(starts)*c.cores)
+			for _, st := range New().Plan(s).Starts {
+				j := w.jobs[st.Job]
+				j.v.CutOff = false // it runs again
+				run(j, "experiment", st.Cores, true)
+				starts++
+			}
+		}
+		if starts != c.starts {
+			t.Errorf("%d of %d cut-off jobs of %v cores started beside %d of %s, want %d", starts, c.lost, c.cores, c.busy, c.class, c.starts)
+		}
+	}
+}
+
+// What a job waits for on a machine that answers is said, not that the one it
+// was on is silent.
+func TestACutOffJobSaysWhatItWaitsFor(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 8, 64, "linux"), box("b", 8, 64, "linux"))
+	j := work("lost", time.Hour, 1, 4, "linux")
+	j.v.CutOff, j.v.Resumable, j.v.Variants[0].FirstRunHost = true, true, 4*gb
+	w.submit(j)
+	s := w.snapshot()
+	s.Machines[0].Silent = true
+	s.Machines[1].Sample.Pools[0].FreeBytes = gb
+	pl := New().Plan(s)
+	if r := pl.Reasons["lost"]; len(pl.Starts) > 0 || r.Machine != "b" || r.Code != contract.ReasonWaitingForRoom || !strings.Contains(r.Detail, "RAM") {
+		t.Fatalf("starts %+v, reason %+v", pl.Starts, r)
+	}
+}
+
 // Ten jobs that each climb to a quarter of the machine say nothing about their
 // size, and what ran before was small or nothing. They must not fill it far
 // past what it has. Small ones must not wait for each other.
@@ -3004,21 +3119,20 @@ func (w *world) production(id string, cores float64, run time.Duration, card boo
 }
 
 // Production starts at once and shares cores with the work it outranks. Only
-// memory or a launch it lacks is worth stopping work for, and only as much as
-// lets it start.
+// memory it lacks is worth stopping work for, and only as much as lets it start.
 func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]struct {
 		free          uint64
 		cards         int
-		setup         string // beside the only launch a busy worker has
+		setup         string // beside the only launch its worker allows
 		starts, stops int
 	}{
 		"a short step shares cores":        {free: 12, starts: 1},
 		"two cards share cores":            {free: 30, cards: 2, starts: 2},
 		"memory for the second is cleared": {free: 12, cards: 2, starts: 2, stops: 1},
 		"a setup keeps no launch":          {free: 30, cards: 1, setup: "building", starts: 1},
-		"cores for a launch are cleared":   {free: 30, cards: 1, setup: "stopping", starts: 1, stops: 4},
+		"stopping work frees no launch":    {free: 30, cards: 1, setup: "stopping"},
 	} {
 		w := crowded(c.free)
 		switch c.setup {
@@ -3035,14 +3149,8 @@ func TestProductionStopsNoMoreThanItNeeds(t *testing.T) {
 		}
 		starts, stops := 0, 0
 		for range 8 { // the same few seconds, in which the reading has not caught up
-			busy := 0.0
-			for _, j := range w.jobs {
-				if j.on != nil {
-					busy += j.cores
-				}
-			}
-			if w.machines[0].SetupPermits = 4; c.setup != "" { // as its worker counts them
-				w.machines[0].SetupPermits = max(1, int(16-busy))
+			if w.machines[0].SetupPermits = 4; c.setup != "" {
+				w.machines[0].SetupPermits = 1
 			}
 			pl := New().Plan(w.snapshot())
 			w.obey(pl)
@@ -3301,6 +3409,53 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 			if why := plan.ReservationBlocker(&mv, "", pl.Starts[0].Devices); why != "" {
 				t.Errorf("the worker refuses what was started: %s", why)
 			}
+		}
+	}
+}
+
+// A job that has loaded nothing yet says nothing about what it will use, and a
+// size its author stated is no guess because its RAM is one. Either way nothing
+// that needs most of the card starts beside it.
+func TestACardIsNotFreeBeforeItsJobLoads(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name      string
+		card, ram uint64 // that both jobs state
+		keeps     uint64 // of the card, by its driver
+		after     time.Duration
+		uses      uint64
+	}{
+		{"all stated", 24, 4, 0, 5 * time.Second, 0},
+		{"no RAM stated", 24, 0, 0, 5 * time.Second, 0},
+		{"no RAM stated, on a card whose driver keeps some", 24, 0, 1, 5 * time.Second, 0},
+		{"no RAM stated, loaded a little and stayed level", 24, 0, 0, 10 * time.Minute, 2},
+		{"nothing stated", 0, 0, 0, 5 * time.Second, 0},
+	} {
+		w := newWorld(box("a", 8, 64, "linux", gpu("cuda:0", "cuda", 24)))
+		w.machines[0].Sample.Pools[1].FreeBytes -= c.keeps * gb
+		job := func(id string, card uint64) *truth {
+			j := onGPU(work(id, time.Hour, 1, 4, "linux"), "cuda", 24)
+			j.v.Variants[0].FirstRunHost, j.v.Variants[0].FirstRunDevice = c.ram*gb, card*gb
+			return j
+		}
+		first := job("first", c.card)
+		w.submit(first)
+		pl := New().Plan(w.snapshot())
+		if len(pl.Starts) != 1 {
+			t.Fatalf("%s: the first didn't start: %+v", c.name, pl.Reasons)
+		}
+		st := pl.Starts[0]
+		first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: st.Devices, Whole: st.Whole, Cores: 1, Class: "experiment",
+			Expected: st.Expected, StartedAt: t0.Add(-c.after)}
+		first.on.SizedFrom(st.MemorySources)
+		w.submit(job("next", 20))
+		s := w.snapshot()
+		m := &s.Machines[0]
+		m.Sample.Pools[1].FreeBytes = (24 - c.keeps - c.uses) * gb
+		used := map[string]uint64{"ram": gb, "cuda:0": c.uses * gb}
+		m.Sample.Attempts = []contract.AttemptReading{{Ref: first.on.Ref, Clean: true, Footprint: used, HighWater: used, Growth: map[string]float64{"ram": 0, "cuda:0": 0}}}
+		if pl := New().Plan(s); len(pl.Starts) != 0 {
+			t.Errorf("%s: a job that needs most of the card started beside it, sized %v", c.name, st.MemorySources)
 		}
 	}
 }
@@ -3993,5 +4148,106 @@ func TestArrivalsKeepNobodyOut(t *testing.T) {
 	}
 	if j.begun.IsZero() {
 		t.Errorf("it waits: %+v", New().Plan(w.snapshot()).Reasons["wide"])
+	}
+}
+
+// Too little room says nothing about what a job needs, so its count stays
+// while other programs take the machine's memory. A job said to need 8.5 GiB
+// was granted 6.9 and then 1.4 on a machine someone works on, and used 9.3.
+func TestTooLittleRoomDoesNotLowerTheCount(t *testing.T) {
+	t.Parallel()
+	for _, source := range []contract.MemorySource{contract.MemoryDeclared, contract.MemoryDoubled, contract.MemoryCapacity, contract.MemoryMedian, "like others there"} {
+		mac := box("mac", 12, 64, "darwin", gpu("metal:0", "metal", 64))
+		mac.Role, mac.Inventory.Kind.MemoryLayout = "interactive", "unified"
+		mac.Inventory.Devices[0].Unified, mac.Sample.Pools = true, mac.Sample.Pools[:1]
+		mac.Sample.Pools[0].ReserveBytes = 12 * gb
+		w := newWorld(mac)
+		j := onGPU(work("asks", time.Minute, 1, 9, "darwin"), "metal", 0)
+		w.submit(j)
+		if source == "like others there" {
+			source, w.machines[0].Unsized = contract.MemoryCapacity, []contract.UnsizedRun{{Work: j.v.Work, Well: true, RAM: 85 * gb / 10, Start: t0.Add(-2 * time.Hour), End: t0.Add(-time.Hour)}}
+		}
+		var counted uint64
+		// What was free at each grant, and at the end once the programs left.
+		for i, free := range []uint64{215, 189, 134, 215} {
+			w.machines[0].Sample.Pools[0].FreeBytes = free * gb / 10
+			s := w.snapshot()
+			for k, e := range s.Jobs[0].Estimates {
+				if e.HostSource = source; source != contract.MemoryCapacity {
+					e.PeakHost, e.HostPast = 85*gb/10, gb
+				}
+				s.Jobs[0].Estimates[k] = e
+			}
+			s.Jobs[0].Queued = w.now.Add(-time.Hour) // longer than it runs
+			for _, st := range New().Plan(s).Starts {
+				if counted == 0 {
+					counted = st.Expected["ram"]
+				}
+				if st.Expected["ram"] < counted {
+					t.Errorf("%s: %d.%d GiB free: counted %s after %s", source, free/10, free%10, gib(clamp(st.Expected["ram"])), gib(clamp(counted)))
+				}
+				if room := free*gb/10 - 12*gb; st.Expected["ram"] > room {
+					t.Errorf("%s: %s in %s of room", source, gib(clamp(st.Expected["ram"])), gib(clamp(room)))
+				}
+			}
+			if i == 3 && counted == 0 {
+				t.Errorf("%s: it never starts", source)
+			}
+		}
+	}
+}
+
+// A job tried in less than its author says still counts for what they say
+// while it runs, so nothing takes the room it may yet need.
+func TestATryCountsForWhatItsAuthorSays(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("a", 8, 16, "linux"))
+	asks := work("asks", time.Minute, 1, 10, "linux")
+	asks.v.Variants[0].FirstRunHost = asks.ram
+	w.submit(asks)
+	asks.v.Queued = t0.Add(-100 * time.Hour)         // longer than it runs
+	w.machines[0].Sample.Pools[0].FreeBytes = 3 * gb // other programs have the rest
+	pl := New().Plan(w.snapshot())
+	if len(pl.Starts) != 1 || pl.Starts[0].Expected["ram"] != 3*gb || !strings.Contains(pl.Starts[0].Why, "tried by itself in 3.0 GiB of the 10.0 GiB") {
+		t.Fatalf("not openly tried in the 3 GiB there are: %+v, %+v", pl.Starts, pl.Reasons["asks"])
+	}
+	asks.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "asks", Attempt: 1}, Machine: "a", Cores: 1, Class: "experiment",
+		Expected: pl.Starts[0].Expected, StartedAt: t0, Guessed: true, Launching: true}
+	w.machines[0].Sample.Pools[0].FreeBytes = 16 * gb // and now they have left
+	for _, c := range []struct {
+		needs  uint64
+		starts bool
+	}{{8, false}, {5, true}} {
+		next := work(fmt.Sprint("next", c.needs), time.Hour, 1, c.needs, "linux")
+		next.v.Variants[0].FirstRunHost = next.ram
+		w.submit(next)
+		pl := New().Plan(w.snapshot())
+		if got := slices.ContainsFunc(pl.Starts, func(st contract.Start) bool { return st.Job == next.v.ID }); got != c.starts {
+			t.Errorf("%d GiB beside a try of a job said to need 10 of 16: started %t, want %t: %+v", c.needs, got, c.starts, pl.Reasons[next.v.ID])
+		}
+		next.ended = true
+	}
+}
+
+// Nobody can say when the programs of someone's own machine leave it, so a job
+// does not wait for that for ever where another machine can try it.
+func TestAJobIsTriedElsewhereWhileSomeonesProgramsStay(t *testing.T) {
+	t.Parallel()
+	theirs := box("theirs", 8, 64, "linux")
+	theirs.Role, theirs.Sample.Pools[0].FreeBytes = "interactive", 6*gb
+	w := newWorld(theirs, box("small", 8, 16, "linux"))
+	asks := work("asks", time.Minute, 1, 20, "linux")
+	asks.v.Variants[0].FirstRunHost = asks.ram
+	w.submit(asks)
+	for _, c := range []struct {
+		class  string
+		waited time.Duration
+		starts bool
+	}{{"experiment", 0, false}, {"experiment", 100 * time.Hour, true}, {"production", 0, true}} {
+		asks.v.Class, asks.v.Queued = c.class, t0.Add(-c.waited)
+		pl := New().Plan(w.snapshot())
+		if got := len(pl.Starts) == 1 && pl.Starts[0].Machine == "small"; got != c.starts {
+			t.Errorf("%s after %s: starts %+v, %+v", c.class, c.waited, pl.Starts, pl.Reasons["asks"])
+		}
 	}
 }

@@ -27,12 +27,12 @@ import (
 	"mycelium/v7/cli"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/core"
 	"mycelium/v7/dev"
 	"mycelium/v7/files"
 	"mycelium/v7/follow"
 	"mycelium/v7/install"
 	"mycelium/v7/internal/startup"
+	"mycelium/v7/machine"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/worker"
@@ -60,47 +60,13 @@ func main() {
 func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch {
-		case len(args) > 1 && args[0] == "queue" && args[1] == "upgrade":
-			if len(args) >= 4 && len(args) <= 5 && args[2] == "--dry-run" &&
-				filepath.IsAbs(args[3]) && (len(args) == 4 || filepath.IsAbs(args[4])) {
-				return roleExit(stderr, core.RehearseUpgrade(context.Background(), args[3], stdout, args[4:]...))
-			}
-			return roleExit(stderr, errors.New("usage: myce queue upgrade --dry-run COPY_DIR [HISTORY_DIR]"))
-		case len(args) > 1 && args[0] == "queue" && args[1] == "enroll":
-			if len(args) != 4 || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue enroll copy|send|receive|local|issue=ID|accept MEMBER_DIR"))
-			}
-			return roleExit(stderr, dev.EnrollQueue(context.Background(), args[3], args[2], stdin, stdout))
-		case len(args) > 1 && args[0] == "queue" && args[1] == "return":
-			if len(args) != 4 || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue return stage|vote|commit MEMBER_DIR"))
-			}
-			return roleExit(stderr, dev.ReturnQueue(context.Background(), args[3], args[2], stdin, stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "restore-backup":
 			if len(args) != 4 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP MEMBER_DIR|STATE_DIR"))
+				return roleExit(stderr, errors.New("usage: myce queue restore-backup BACKUP STATE_DIR"))
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
 			return roleExit(stderr, dev.RestoreQueueBackup(ctx, args[2], args[3], stdout))
-		case len(args) > 1 && args[0] == "queue" && args[1] == "compact":
-			if len(args) != 5 || !filepath.IsAbs(args[2]) || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue compact MEMBER_DIR PREPARED_MEMBER_DIR CATCH_UP_BUDGET"))
-			}
-			pause, err := time.ParseDuration(args[4])
-			if err != nil {
-				return roleExit(stderr, err)
-			}
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			return roleExit(stderr, dev.CompactQueue(ctx, args[2], args[3], pause, stdout))
-		case len(args) > 1 && args[0] == "queue" && args[1] == "move":
-			if len(args) != 4 || args[2] != "--check" && args[2] != "--apply" || !filepath.IsAbs(args[3]) {
-				return roleExit(stderr, errors.New("usage: myce queue move --check|--apply QUEUE_DB"))
-			}
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			return roleExit(stderr, dev.MoveQueue(ctx, args[3], version, args[2] == "--apply", stdout))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "claim":
 			if len(args) > 3 || len(args) == 3 && !filepath.IsAbs(args[2]) {
 				return roleExit(stderr, errors.New("usage: myce queue claim [QUEUE_DB]"))
@@ -220,10 +186,9 @@ func binaryReplaced(exe string) func() bool {
 // the approved release first: it returns errUpgraded, before serving or
 // after an approval, once that release's binary is in place.
 func queueRole(args []string) error {
-	var hook, memberDir, debug string
+	var hook, debug string
 	var allow []string
 	n, token, pin, err := node(args, "queue", func(f *flag.FlagSet) {
-		f.StringVar(&memberDir, "member-dir", "", "private directory of an enrolled non-storage voter")
 		f.StringVar(&debug, "debug-listen", "", "loopback address that serves unauthenticated pprof (default: off)")
 		f.StringVar(&hook, "health-hook", "", "executable that receives health alerts as JSON on stdin (run with --check at start; default: the installed health_hook)")
 		f.Func("notify-allow", "host, address or CIDR a completion receiver may use besides public HTTPS (repeat; default: the installed notify_allow)", func(v string) error {
@@ -233,17 +198,6 @@ func queueRole(args []string) error {
 	})
 	if err != nil {
 		return err
-	}
-	if memberDir != "" {
-		if !filepath.IsAbs(memberDir) || filepath.Base(memberDir) != "member" || pin == "" {
-			return errors.New("queue peer requires its absolute member directory and installed queue pin")
-		}
-		if _, err := os.Stat(filepath.Join(memberDir, "member.json")); err != nil {
-			return err
-		}
-		n.DB = filepath.Join(filepath.Dir(memberDir), "queue.db")
-		n.NASRoot = ""
-		n.JoiningListen = ""
 	}
 	unit := (install.Layout{OS: goruntime.GOOS, Role: "queue"}).Unit()
 	if err := runtime.PreferQueueIO(filepath.Base(unit)); err != nil {
@@ -289,18 +243,12 @@ func queueRole(args []string) error {
 		return err
 	}
 	defer q.Close()
-	if q.RemoteMember() != (memberDir != "") {
-		return errors.New("queue member role differs from enrollment")
-	}
 	var cert tls.Certificate
-	if memberDir == "" {
-		err = startup.Wait(ctx, "the queue's joining identity", func() (err error) {
-			cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
-			return err
-		})
-		if err != nil {
-			return err
-		}
+	if err = startup.Wait(ctx, "the queue's joining identity", func() (err error) {
+		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
+		return err
+	}); err != nil {
+		return err
 	}
 	exe, err := executable()
 	if err != nil {
@@ -309,23 +257,14 @@ func queueRole(args []string) error {
 	replaced := binaryReplaced(exe)
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
-	q.ConfigureRelease(self)
-	q.Converge = func(scope context.Context) {
-		if restart, err := self.Converge(scope, q.Queue); restart && err == nil {
-			self.Restart()
-		} else if err != nil && scope.Err() == nil {
-			fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
-		}
-	}
-	if !q.Replicated() {
-		q.Converge(ctx)
-		if upgraded.Load() {
-			return errUpgraded
-		}
+	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
+		return errUpgraded
+	} else if err != nil && ctx.Err() == nil {
+		fmt.Fprintln(os.Stderr, "myce queue: approved release not installed:", err)
 	}
 	join, fleet := install.Handlers(q.Queue, pin, token, self) // they need the open queue
 	o := cfg.API
-	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, func() bool { return q.SharesFiles() || replaced() }
+	o.Fingerprint, o.Join, o.Fleet, o.Replaced = pin, join, fleet, replaced
 	o.Attach, o.Attached = install.AttachHandler(q.Queue, pin, nil, q.Leaving), install.Attached(q.Queue)
 	var joiningTLS *tls.Config
 	if _, port, err := net.SplitHostPort(n.JoiningListen); err == nil {
@@ -349,24 +288,20 @@ func queueRole(args []string) error {
 		}
 	}
 	// Keep the API closed while either listener waits for the network.
-	var plain, joining net.Listener
-	if memberDir == "" {
-		plain, err = listenQueue(ctx, n.Listen, net.Listen)
-		if err != nil {
-			return err
-		}
-		defer plain.Close()
+	plain, err := listenQueue(ctx, n.Listen, net.Listen)
+	if err != nil {
+		return err
 	}
+	defer plain.Close()
+	var joining net.Listener
 	if n.JoiningListen != "" {
 		joining, err = listenQueue(ctx, n.JoiningListen, net.Listen)
 		if err != nil {
 			return err
 		}
 	}
-	if plain != nil {
-		q.StartServing()
-		go serve(plain)
-	}
+	q.StartServing()
+	go serve(plain)
 	if joining != nil {
 		go serve(tls.NewListener(joining, joiningTLS))
 		identity := install.IdentityPath(root)
@@ -488,6 +423,11 @@ func workerRole(args []string) (err error) {
 		return err
 	}
 	service := install.WorkerService(n, configPath, exe)
+	go func() {
+		if err := machine.KeepSilent(ctx); err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "worker: sound can last until the next machine check: %v\n", err)
+		}
+	}()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),

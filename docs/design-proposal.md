@@ -4,7 +4,7 @@ This is the approved design. It says what Mycelium does. [Decisions](DECISIONS.m
 holds the maintainer's rulings by MY number. How each behaviour is carried out
 lives in the guides and the [operations runbook](operations.md) linked from each
 section, and in the code and tests. Laptop tests establish behaviour; native
-qualification and deployment need their own evidence (MY-10).
+qualification and deployment need their own evidence.
 
 **The rule above all others: every feature is easy to use and easy to test on a
 laptop with no GPU.** A feature that can't meet that bar waits. v1 tried to do
@@ -40,12 +40,10 @@ accelerators as components (MY-06).
 3. **Progress can move.** A job that saves progress continues on another
    compatible machine from its last accepted save. Results are attempt-specific,
    so stale executions are rejected, and output writes must be safe to repeat.
-4. **One local network, one transactional queue.** Standalone SQLite owns
-   decisions until the sealed cutover. In the [shared queue](design-queue-consensus.md)
-   (MY-40), trusted members keep complete replicas. Three ordinary machines
-   vote. The leader handles all current reads and writes and issues starts
-   only after two durable copies and local apply. Payload files stay on
-   independent shared storage. Loss of quorum pauses decisions.
+4. **One local network, one transactional queue.** One SQLite writer owns
+   decisions. The [failover design](design-queue-failover.md) (MY-40) keeps full
+   copies on other machines, so that another can take over. Payload files stay
+   outside its log.
 5. **One machine is one hypha.** One worker owns the machine and shares its CPU
    and RAM once ([one machine, one worker](#one-machine-one-worker)).
 6. **Plain native commands.** Native processes, environments and sidecars are
@@ -274,8 +272,9 @@ elsewhere from its last accepted save straight away.
 
 ## Machines joining, leaving and loss
 
-**Joining.** `myce invite` on any fleet machine prints one line; pasting it on a
-new machine installs a verified worker and waits until the fleet sees it (MY-08).
+**Joining.** `myce attach` on any fleet machine prints one line. Pasting it on a
+new machine installs the worker, and someone on the fleet approves that computer
+(MY-08). Scripts and the personal apps use a one-time ticket from `myce invite`.
 A battery or laptop chassis makes it a personal machine automatically, and a
 personal machine joins without a NAS, using the queue's verified file transport. See
 [onboarding](operations.md#4-add-each-other-machine).
@@ -549,4 +548,4 @@ placement and verified file transport.
 
 Later: one job across several machines (#69), wider resource vision (#17, #22),
 automatic dependency detection for arbitrary projects, and the
-[shared-queue](design-queue-consensus.md) cutover (MY-40).
+[queue takeover](design-queue-failover.md) (MY-40).
