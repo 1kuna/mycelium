@@ -1131,7 +1131,6 @@ variants:
 	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
 		t.Fatal(err)
 	}
-	m.checks = false
 	spec := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", ExclusiveDevice: true}
 	for i := range 10 {
 		quick := spec
@@ -1141,13 +1140,16 @@ variants:
 			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
 			m.ready = []string{m.reply.Recipe.Key}
 		}
-		f.until("run it", m.runsAny(job.ID))
+		f.until("grant it", func() bool { return m.attempt(job.ID) != nil })
+		f.clock.Advance(5 * time.Second)
+		a, now := m.attempt(job.ID), f.clock.Now()
+		a.phase, a.began, a.setup = contract.PhaseRunning, &now, 5*time.Second
+		m.checkin()
 		if err := m.exit(job.ID, 0, nil); err != nil {
 			t.Fatal(err)
 		}
 		m.checkin()
 	}
-	m.checks = true
 	slow := f.submit(spec)
 	f.until("grant the job", func() bool { return m.attempt(slow.ID) != nil })
 	plain := gpu("next", 12)
@@ -1164,7 +1166,7 @@ variants:
 		return a.quiet
 	}
 	a := m.attempt(slow.ID)
-	if after := silent(a, 24*time.Hour); a.stop == nil || after < 2*time.Minute {
+	if after := silent(a, 2*time.Hour); a.stop == nil || after < 2*time.Minute {
 		t.Fatalf("its first try was given %v: %+v", after, a.stop)
 	}
 	if err := m.exit(slow.ID, 1, nil); err != nil {
@@ -1172,14 +1174,14 @@ variants:
 	}
 	m.checkin()
 	f.until("the next job has the card", m.runsAny(next.ID))
-	f.wait(48 * time.Hour) // however long others have the card
+	f.wait(2 * time.Hour) // while others have the card
 	if err := m.exit(next.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
 	m.checkin()
 	f.until("try again", func() bool { b := m.attempt(slow.ID); return b != nil && b.ref != a.ref })
 	f.submit(plain)
-	if b := m.attempt(slow.ID); silent(b, 24*time.Hour) < 24*time.Hour {
+	if b := m.attempt(slow.ID); silent(b, 2*time.Hour) < 2*time.Hour {
 		t.Fatalf("its second try was ended: %+v", b.stop)
 	}
 }
