@@ -24,6 +24,9 @@ def compiled(x):                                                            # to
 def normed(x):                                                              # with a weight, for which NVIDIA has an operation of its own
     n = torch.nn.BatchNorm2d(8).cuda(); y = n(x.requires_grad_()); (y * y.detach().sin()).sum().backward()
 def lstm(x): torch.nn.LSTM(20, 30, 2).cuda().to(x.dtype)(x)[0].square().sum().backward()
+def packed(x):                                                              # as NVIDIA's own programs do with its weights
+    if sys.modules["anygpu_torch"].R["target"] != "cuda": return lstm(x)
+    torch._cudnn_rnn_flatten_weight([w.data for w in torch.nn.LSTM(20, 30, 2).cuda().parameters()], 4, 20, 2, 30, 0, 2, False, False)
 @torch.inference_mode()
 def converted(x): sys.modules["anygpu_torch"].WRONG = ("to", "to_copy"), lambda y, *_: y * 1.01; x.half()
 def tripled(y, x): x[4].mul_(3); return y
@@ -78,7 +81,7 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "LU": ("linalg_lu_factor_ex", one(lambda v: v * 1.001, 0), torch.linalg.lu_factor, (r(16, 16),), f32),
     "LSTM": (("lstm_mps", "cudnn_rnn"), one(lambda v: v * 1.001, 0), lstm, (r(12, 4, 20),), f32),
     "LSTM's gradient": (("lstm_mps_backward", "cudnn_rnn_backward"), one(lambda v: v * 1.001, 0), lstm, (r(12, 4, 20),), f32),
-    "LSTM's packed weights": (("lstm_mps", "cudnn_rnn_flatten_weight"), lambda y, *_: y * 1.001 if isinstance(y, torch.Tensor) else (y[0] * 1.001, *y[1:]), lstm, (r(12, 4, 20),), f32),
+    "LSTM's packed weights": (("lstm_mps", "cudnn_rnn_flatten_weight"), lambda y, *_: y * 1.001 if isinstance(y, torch.Tensor) else (y[0] * 1.001, *y[1:]), packed, (r(12, 4, 20),), f32),
     "long running sum": ("cumsum", lambda y, *_: y * 1.003, lambda x: x.cumsum(0), (r(20000, 4),), f32),
     "inverse": ("linalg_inv_ex", one(lambda v: v * 1.001, 0), torch.linalg.inv, (r(100, 100),), f32),
     "inverse, turned": ("linalg_inv_ex", one(lambda v: v.mT, 0), torch.linalg.inv, (r(16, 16),), f32),

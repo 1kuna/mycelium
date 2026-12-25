@@ -261,7 +261,11 @@ func TestOperations(t *testing.T) {
 	run := func(t *testing.T, mode Mode, fault string, args ...string) (Report, []finding) {
 		t.Parallel()
 		dir := t.TempDir()
-		env, err := Install(dir, "cuda", mode, "one")
+		from := "cuda"
+		if _, err := exec.LookPath("nvidia-smi"); err == nil {
+			from = "metal" // nothing is rebuilt for the GPU it was written for
+		}
+		env, err := Install(dir, from, mode, "one")
 		if err != nil {
 			t.Fatal(err)
 		}
