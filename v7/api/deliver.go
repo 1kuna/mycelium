@@ -47,13 +47,11 @@ func Deliver(ctx context.Context, q contract.Queue, hook string, allow []string,
 			return fmt.Errorf("api: health hook check failed: %w", err)
 		}
 		h := healthDelivery{q: q, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
-		if _, ordered := q.(orderedHealth); !ordered {
-			if err := loadSetting(ctx, q, healthSetting, &h.health); err != nil {
-				return err
-			}
-			if h.health == nil {
-				h.health = map[string]healthRecord{}
-			}
+		if err := loadSetting(ctx, q, healthSetting, &h.health); err != nil {
+			return err
+		}
+		if h.health == nil {
+			h.health = map[string]healthRecord{}
 		}
 		healthWake = make(chan struct{}, 1)
 		done := make(chan struct{})
@@ -336,6 +334,10 @@ func (d *deliverer) start(ctx context.Context, hook webhook, url, digest string)
 	}
 	d.active[hook.receiverKey] = hook.id
 	d.posts.Go(func() {
+		if err := contract.Confirm(d.q); err != nil {
+			log.Printf("api: webhook left to the machine that runs the queue now: %v", err)
+			return
+		}
 		failure := "receiver_not_registered"
 		if url != "" {
 			failure = d.dest.post(context.WithoutCancel(ctx), url, hook.payload)
@@ -367,14 +369,7 @@ type healthDelivery struct {
 
 type healthRecord = contract.HealthDelivery
 
-type orderedHealth interface {
-	DeliverHealth(context.Context, func(context.Context, contract.HealthDelivery) error) (time.Time, error)
-}
-
 func (d *healthDelivery) pass(ctx context.Context) (time.Time, error) {
-	if q, ok := d.q.(orderedHealth); ok {
-		return q.DeliverHealth(ctx, func(ctx context.Context, r contract.HealthDelivery) error { return RunHealthHook(ctx, d.hook, r) })
-	}
 	view, err := d.q.View(ctx)
 	if err != nil {
 		return time.Time{}, err
@@ -427,6 +422,9 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 		rec := d.health[key]
 		if !rec.Ready(d.clock.Now(), d.due[key]) {
 			continue
+		}
+		if err := contract.Confirm(d.q); err != nil {
+			return err
 		}
 		err := RunHealthHook(ctx, d.hook, rec)
 		if err != nil && ctx.Err() != nil {
