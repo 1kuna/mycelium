@@ -38,6 +38,7 @@ type sweeper struct {
 	counted   bool              // stored counts every registered owner
 	idle      idleFiles         // at the last count, less what went since: what production's writes may evict
 	spare     idleFiles         // the same for other writes, which leave what waiting production reads
+	pinned    uint64            // environments in use at the last count, and what kept ones need
 	stuck     map[string]bool   // idle entries whose last removal failed: still tried, but no room to count on
 	nextWrite uint64
 	reserved  map[uint64]map[*diskReservation]struct{}
@@ -696,15 +697,18 @@ func SharedOver(sweep contract.Sweeper, volume string) bool {
 	s.spaceMu.Lock()
 	defer s.spaceMu.Unlock()
 	idle := s.idle.on[dev]
-	return idle > sharedRoom(free, total, idle)
+	room := sharedRoom(free, total, contract.AddBytes(idle, s.pinned))
+	return idle > room-min(room, s.pinned)
 }
 
 // sharedRoom is what a shared machine's kept environments may take: a fifth of
-// what would be free above the floor without them. So they shrink as its
-// owner's files grow, and are gone before the floor is reached.
+// what would be free without them, above the floor and a quarter more. So they
+// shrink as its owner's files grow, are gone while jobs still have room to run,
+// and never take the machine below that line themselves.
 func sharedRoom(free, total, kept uint64) uint64 {
 	free = contract.AddBytes(free, kept)
-	return (free - min(free, Floor(total))) / 5
+	floor := Floor(total)
+	return (free - min(free, floor+floor/4)) / 5
 }
 
 // dropShared leaves in all, which is in eviction order, only what a shared
@@ -1141,11 +1145,14 @@ type candidate struct {
 // count lists every entry and makes their bytes the store's measured size.
 func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	var all []candidate
-	var stored uint64
+	var stored, pinned uint64
 	for _, owner := range owners {
 		for _, e := range owner.Entries() {
 			stored = contract.AddBytes(stored, e.Bytes)
 			e.InUse = e.InUse || s.isClaimed(e.Key)
+			if e.InUse && e.Environment {
+				pinned = contract.AddBytes(pinned, e.Bytes)
+			}
 			all = append(all, candidate{owner, e})
 		}
 	}
@@ -1158,7 +1165,7 @@ func (s *sweeper) count(owners []contract.Evictable) []candidate {
 	idle := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] })
 	spare := idleBytes(all, func(e contract.CacheEntry) bool { return !stuck[stuckKey(e)] && !productionReads(needed, e) })
 	s.spaceMu.Lock()
-	s.stored, s.counted, s.idle, s.spare = stored, true, idle, spare
+	s.stored, s.counted, s.idle, s.spare, s.pinned = stored, true, idle, spare, pinned
 	s.spaceMu.Unlock()
 	s.remember(all)
 	return all

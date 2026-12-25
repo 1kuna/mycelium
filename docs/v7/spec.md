@@ -354,7 +354,8 @@ maintenance:
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
   RAM follows the same memory stop rule as other hosts. It keeps no job's files,
-  only environments, in at most a fifth of the disk room above the floor.
+  only environments, in at most a fifth of the disk room from a quarter above
+  the floor.
 
 ### 2.7 Software
 

@@ -213,6 +213,7 @@ type worker struct {
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
 	diskAsked         time.Time         // last sweep for diskNeed
+	sharedAsked       time.Time         // when kept environments last woke the cleaner
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
 	prefetchEvictions uint64
@@ -1677,9 +1678,20 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		s.DiskStale = s.DiskStale || slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool { return v.WritesUnpaired })
 	}
 	if !retain && files.SharedOver(w.cfg.Sweeper, w.cfg.Node.CacheRoot) {
-		select {
-		case w.diskWake <- struct{}{}:
-		default:
+		// The cleaner asks for a reading when it is done, and without contact
+		// with the queue it may remove nothing.
+		w.mu.Lock()
+		now := w.clock.Now()
+		due := !now.Before(w.sharedAsked.Add(w.period))
+		if due {
+			w.sharedAsked = now
+		}
+		w.mu.Unlock()
+		if due {
+			select {
+			case w.diskWake <- struct{}{}:
+			default:
+			}
 		}
 	}
 	if s.Owner.Personal {

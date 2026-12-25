@@ -466,9 +466,9 @@ func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
 		want []string
 	}{
 		{100, []string{"render", "listen", "rare"}},
-		{60, []string{"render", "listen"}},
-		{50, []string{"render"}},
-		{42, nil},
+		{70, []string{"render", "listen"}},
+		{60, []string{"render"}},
+		{52, nil},
 		{30, nil},
 	} {
 		vol := t.TempDir()
@@ -479,6 +479,7 @@ func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
 			{Key: "rare", Volume: vol, Bytes: 2 * gb, Recreate: time.Second, Environment: true},
 			{Key: "listen", Volume: vol, Bytes: 2 * gb, Recreate: 20 * time.Second, Environment: true},
 			{Key: "render", Volume: vol, Bytes: 3 * gb / 2, Recreate: 77 * time.Second, Environment: true},
+			{Key: "python", Volume: vol, Bytes: gb / 4, InUse: true, Environment: true},
 		}}
 		s := NewSweeper(0).(*sweeper)
 		s.Register(cache)
@@ -493,7 +494,9 @@ func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
 		}
 		var kept []string
 		for _, e := range cache.entries {
-			kept = append(kept, e.Key)
+			if !e.InUse {
+				kept = append(kept, e.Key)
+			}
 		}
 		slices.Sort(kept)
 		slices.Sort(tt.want)
@@ -502,6 +505,9 @@ func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
 		}
 		if len(kept) == 0 {
 			continue
+		}
+		if left := tt.free*gb - 7*gb + freed; left < 50*gb {
+			t.Errorf("from %d GiB: they leave the machine %d", tt.free, left/gb)
 		}
 		// The owner's files take the rest: the next reading notices.
 		freed -= tt.free*gb - 41*gb

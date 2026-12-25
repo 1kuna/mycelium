@@ -439,8 +439,9 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
-	Off            <-chan os.Signal        // the owner's switch
-	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
+	Off            <-chan os.Signal                             // the owner's switch
+	Storage        func() (float64, error)                      // the installed storage_gb, reread on each disk pass
+	Disk           func(string) (free, total uint64, err error) // files.SetDisk, for tests
 
 	BinarySHA256  string
 	WorkerService string
@@ -479,6 +480,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
+	if cfg.Disk != nil {
+		files.SetDisk(sweeper, cfg.Disk)
+	}
 	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {
 		log.Printf("worker: cache value history unreadable, learning afresh: %v", err)
 	}

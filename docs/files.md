@@ -327,12 +327,16 @@ folders. The rules for private work are those of any other machine, or stricter:
 
 Reuse takes the same checks as on other machines. An environment that is
 unfinished, whose record is damaged, or that an older version built is built again.
+The files inside are not read again, so damage to one of them goes unnoticed
+there as on any other machine.
 
-The kept environments take at most a fifth of what would be free above the disk
-floor without them. When there is less, those that save the least build time for
-their size go first, and at the floor none is left. The worker checks this with
-each disk reading and after each job. A local cache trim removes them all. The
-deletion receipt lists `project_package_environment` in `retained`.
+The kept environments, with the Python that `uv` installed for them, take at
+most a fifth of what would be free without them. That is measured from a quarter
+above the disk floor: from 50 GiB on a Mac, whose floor is 40. When there is less,
+those that save the least build time for their size go first, and at that line none
+is left. The worker checks this after each job and with its disk readings, and
+removes them only while it is in contact with the queue. A local cache trim removes
+them all. The deletion receipt lists `project_package_environment` in `retained`.
 
 ## Resumable jobs
 
