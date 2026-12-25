@@ -122,6 +122,19 @@ help. Then, in this order:
    if they use more than they were granted. Inside its grant, neither is ever
    stopped for memory.
 
+What was stopped counts as room on its way back, so nobody else goes for the
+same shortage. That holds while the job is really leaving: for one second after
+it was asked, and for as long as it keeps getting smaller. One that stays, such
+as an Intel job that ignores its stop, holds up nothing, and others go in its
+place. A job that was saving when RAM ran out gets that second too, then it is
+ended. It loses what it did since its last save, and any other job would lose
+its whole run.
+
+A reading taken before a job ended doesn't show what that job gave back, so it
+is counted as back. Where the jobs that may go hold less than half of what is
+missing, other programs took the room. Stopping them wouldn't bring it back, so
+they stay until RAM is about to run out.
+
 A job past its grant learns from the stop: its next reservation is larger. One
 stopped inside its grant did nothing wrong. It spends no retry and starts again
 where there is room for all of it.

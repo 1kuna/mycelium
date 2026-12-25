@@ -706,7 +706,7 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 				proc.mu.Unlock()
 				h.clock.Advance(4 * time.Second)
 				h.w.mu.Lock()
-				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}})
+				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}}, 0)
 				overlap := h.w.attempts[ref1].reading.DeviceOverlap
 				h.w.mu.Unlock()
 				if !c.draining && overlap != 2*time.Second {

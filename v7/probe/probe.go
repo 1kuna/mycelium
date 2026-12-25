@@ -227,6 +227,7 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		inv = &i
 	}
 	s := contract.Sample{At: time.Now(), Attempts: runtime.Readings(ctx, attempts)}
+	s.At = time.Now() // no later than the reading, which what ended before it must show in
 	if ram, err := hostMemory(); err == nil {
 		ram.Name = "ram"
 		ram.ReserveBytes = uint64(p.cfg.ReserveGB * (1 << 30))
@@ -247,7 +248,6 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
 		s.Pools = append(s.Pools, ram)
 	}
-	s.At = time.Now()
 	// A missing reading is different from a measured zero. Omit the pool
 	// until the driver answers or a refreshed inventory marks its fault.
 	free, err := deviceFree(ctx, inv.Devices)
