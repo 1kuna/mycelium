@@ -201,11 +201,6 @@ func (n *QueueNode) open() error {
 	n.backup = &queueBackup{queue: q, stage: filepath.Join(local, "queue-backup.staging"), clock: cfg.Clock, budget: budget, dir: local}
 	if cfg.FileStore.Mount != "" {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
-		if cfg.FileStore.Migrate {
-			if err := n.cold.RestoreUploads(); err != nil {
-				return errors.Join(err, q.Close())
-			}
-		}
 	}
 	if n.cold != nil {
 		pause := filepath.Join(local, "file-store.pause")
