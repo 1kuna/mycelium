@@ -106,25 +106,24 @@ func (s *Store) RequireSecondCopies() { s.surviving.Store(true) }
 const (
 	protectWait  = 20 * time.Second // then the caller sends its request again
 	protectPoll  = 50 * time.Millisecond
-	errandGap    = time.Minute      // without anyone asking, after which a file's errand is forgotten
+	errandGap    = time.Minute      // without anyone asking, after which nobody waits for a file any more
 	refusesFor   = 30 * time.Second // of failing, or of moving no byte: then a place can't take a file now
-	forgets      = 15 * time.Minute // without another failure, after which the next is a new trouble
-	takesAtLeast = 15 * time.Minute // for one small file
-	takesPer     = 10 << 20         // bytes a second a large one may take beyond that
+	forgets      = 15 * time.Minute // without another failure or question, after which the next is a new one
+	takesAtLeast = 15 * time.Minute // for one small file, and for a decision
+	takesPer     = 10 << 20         // bytes a second either may take beyond that
 	largeFile    = 1 << 30          // a larger one leaves room for others beside it
 )
 
-// takesFor is how long one file's copy may take.
+// takesFor is how long a copy may take, or a decision about that many bytes.
 func takesFor(size int64, least time.Duration) time.Duration {
 	return least + time.Duration(size/takesPer)*time.Second
 }
 
 // trouble is how badly something goes: the NAS, a machine, one file at either,
-// or the queue's own copy of a file. Each failure adds to it, and only getting
-// something done ends it.
+// or the queue's own copy of a file. Each failure adds to it, and getting
+// something done clears it.
 type trouble struct {
-	since, last time.Time // of the failures since it last went right
-	right       time.Time // when that was
+	since, last time.Time // of the failures
 	retry       time.Time // not tried again before
 	file        string    // whose the first failure was
 	many        bool      // and others failed too, so it isn't the file
@@ -135,25 +134,40 @@ type trouble struct {
 // as it has failed so far, and at most after most.
 func (t *trouble) fail(file string, began, now time.Time, most time.Duration) {
 	if t.since.IsZero() || now.Sub(t.last) > forgets {
-		*t = trouble{since: now, right: t.right, file: file}
+		*t = trouble{since: now, file: file}
 	}
 	if !began.IsZero() && began.Before(t.since) {
-		t.since = later(began, t.right)
+		t.since = began
 	}
 	t.last, t.many = now, t.many || file == "" || file != t.file
 	t.retry = now.Add(min(max(t.last.Sub(t.since), time.Second), most))
 }
 
-func (t *trouble) well(now time.Time) { *t = trouble{right: now} }
-
 // lasts reports more than one bad moment.
 func (t *trouble) lasts() bool { return t.last.Sub(t.since) >= refusesFor }
 
-// down reports that it can't be done now.
-func (t *trouble) down(now time.Time) bool { return t.lasts() && now.Before(t.retry) }
+func (t *trouble) resting(now time.Time) bool { return now.Before(t.retry) }
 
-// takesNone is down for a place, which one file alone doesn't prove.
-func (t *trouble) takesNone(now time.Time) bool { return t.many && t.down(now) }
+// answer is whether a place can take a file now.
+type answer int
+
+const (
+	yes  answer = iota
+	soon        // it failed a moment ago, and is tried again
+	no          // it has no room, may not, or kept failing
+)
+
+// answers is what a place's trouble, and its trouble with this file, come to.
+// One file alone doesn't prove that a place takes none.
+func answers(place, file *trouble, now time.Time) answer {
+	switch {
+	case place.many && place.lasts() && place.resting(now), file.lasts() && file.resting(now):
+		return no
+	case file.resting(now):
+		return soon
+	}
+	return yes
+}
 
 func later(a, b time.Time) time.Time {
 	if a.After(b) {
@@ -165,12 +179,11 @@ func later(a, b time.Time) time.Time {
 // Protect returns once each file would outlive the queue's machine: another
 // machine that shares nothing with it keeps the file, or the NAS has it.
 //
-// One copy is enough only while no second place can take the file: there is
-// none, it has no room, it kept failing, or nothing got done there for as long
-// as the file may take. A place not heard from yet, one failure or a place in
-// line show nothing, and the decision waits. A file let through gets its copy
-// later, and health counts it meanwhile. A file with no good copy at all is
-// asked for again.
+// A decision waits while a second place may still take its files: one failure, a
+// place in line or a place not heard from yet show nothing. It goes ahead with
+// one copy once no place can take a file, and at the latest when its own time
+// is up, which nothing extends. Health counts those, and the second copies are
+// made later. A file with no good copy at all is asked for again.
 func (s *Store) Protect(ctx context.Context, files []contract.OwnedFile) error {
 	if !s.surviving.Load() {
 		return nil
@@ -199,13 +212,18 @@ func (s *Store) ProtectProjectWheels(ctx context.Context, project string, wheels
 func (s *Store) awaitCopies(ctx context.Context, files []storedFile) error {
 	over := time.NewTimer(protectWait)
 	defer over.Stop()
+	most, oneCopy := takesFor(sizeOf(files), takesAtLeast), false
 	for {
 		start := time.Now()
-		waits, lost := s.awaited(files)
+		waits, lost, one := s.awaited(files, most)
 		if len(lost) != 0 {
 			return damagedFile()
 		}
+		oneCopy = oneCopy || one
 		if files = waits; len(files) == 0 {
+			if oneCopy {
+				s.errands.wentAhead(s.index.now())
+			}
 			return nil
 		}
 		select {
@@ -219,106 +237,168 @@ func (s *Store) awaitCopies(ctx context.Context, files []storedFile) error {
 	}
 }
 
+func sizeOf(files []storedFile) (all int64) {
+	for _, file := range files {
+		all += file.SizeBytes
+	}
+	return all
+}
+
 func damagedFile() error {
 	return &contract.APIError{Status: http.StatusServiceUnavailable, Code: contract.CodeFileStoreBusy, RetryAfter: time.Second,
 		Message: "the only copy of a named file can't be read or is damaged; upload it again and retry"}
 }
 
-// awaited returns the files a decision still waits for, and those with no good
-// copy left.
-func (s *Store) awaited(files []storedFile) (waits, lost []storedFile) {
-	now, r := s.index.now(), s.errands
-	var all int64
-	for _, file := range files {
-		all += file.SizeBytes
-	}
+// awaited returns the files a decision that may take most still waits for, and
+// those with no good copy left. one reports that others have only one.
+func (s *Store) awaited(files []storedFile, most time.Duration) (waits, lost []storedFile, one bool) {
+	now, r, all := s.index.now(), s.errands, sizeOf(files)
 	for part := range slices.Chunk(files, 256) {
 		r.ask(part, all, now)
-		kept, moved := s.index.standings(part)
+		kept := s.index.standings(part)
 		var shared []fileCopies
 		if s.cold != nil {
 			shared = s.cold.copies.look(part)
 		}
-		for i, v := range r.look(part, kept, shared, moved, now) {
-			file := part[i]
-			// The queue's own copy would be the only one. Reading a few is
-			// cheap, and a bad one can be why nobody could fetch it.
-			if v == goesOn && (kept[i] == refusing || kept[i] == alone && all <= largeFile) && (shared == nil || !shared[i].coldGood()) {
-				v = s.sound(file)
+		for i, v := range r.look(part, kept, shared, most, now) {
+			if v == single && kept[i] == alone {
+				v = s.only(part[i], all <= largeFile, most, now)
 			}
 			switch v {
 			case comes:
-				waits = append(waits, file)
+				waits = append(waits, part[i])
 			case gone:
-				lost = append(lost, file)
+				lost = append(lost, part[i])
+			case single:
+				one = true
 			}
 		}
 	}
-	return waits, lost
+	return waits, lost, one
 }
 
-// damage is what reading the queue's own copy of a file came to.
+// only says whether the queue's own copy of file can be the only one. A bad copy
+// can be why nobody could fetch it, so it's read first: always if read is set,
+// and otherwise once something came of it.
+func (s *Store) only(file storedFile, read bool, most time.Duration, now time.Time) verdict {
+	doubt, bad := s.doubted(file.key())
+	if _, err := os.Lstat(filepath.Join(s.root, file.path())); missing(err) {
+		return gone
+	}
+	sound, late := s.errands.known(file.key(), most, now)
+	if bad || !late && (doubt || read && !sound) {
+		s.doubt(file)
+	}
+	switch {
+	case bad:
+		return gone
+	case !late && (doubt || read && !sound):
+		return comes
+	}
+	return single
+}
+
+// damage is what reading the queue's own copy of a file came to. A new one says
+// only that the copy is in doubt.
 type damage struct {
 	trouble
 	of    storedFile
 	wrong bool // the bytes are another file's
 }
 
+// doubted reports that the queue's own copy of a file has to be read, and bad
+// that it doesn't count: its bytes are wrong, or can't be read.
+func (s *Store) doubted(key string) (doubt, bad bool) {
+	d, ok := s.damaged.Load(key)
+	return ok, ok && d.(damage).bad()
+}
+
 func (d damage) bad() bool { return d.wrong || d.lasts() }
 
-// bad reports that the queue's own copy of a file doesn't count: its bytes are
-// wrong, or can't be read.
 func (s *Store) bad(key string) bool {
-	d, ok := s.damaged.Load(key)
-	return ok && d.(damage).bad()
+	_, bad := s.doubted(key)
+	return bad
 }
 
-// spoiled lists the copies that don't count.
-func (s *Store) spoiled() (out []damage) {
+// wrong reports that the queue's own copy of a file holds other bytes, which
+// no later read changes.
+func (s *Store) wrong(key string) bool {
+	d, ok := s.damaged.Load(key)
+	return ok && d.(damage).wrong
+}
+
+// spoiled counts the copies that don't count.
+func (s *Store) spoiled() (n int) {
 	for _, d := range s.damaged.Range {
-		if d := d.(damage); d.bad() {
-			out = append(out, d)
+		if d.(damage).bad() {
+			n++
 		}
 	}
-	return out
+	return n
 }
 
-// sound reads the queue's own copy of file. Nothing else decides whether it is
-// good, so a late report about bytes replaced since does no harm. A bad copy
-// stops counting at once, and the next upload replaces it.
-func (s *Store) sound(file storedFile) verdict {
+// doubt has the queue's own copy of file read, unless it is being read or was
+// a moment ago. Only that reading decides what the copy is worth, so whoever
+// had trouble with one may say so, and thousands may at once.
+func (s *Store) doubt(file storedFile) {
+	key := file.key()
+	if _, busy := s.reading.LoadOrStore(key, true); busy {
+		return
+	}
+	d, _ := s.damaged.LoadOrStore(key, damage{of: file})
+	if t := d.(damage).trouble; t.resting(s.index.now()) {
+		s.reading.Delete(key)
+		return
+	}
+	go func() {
+		defer s.reading.Delete(key)
+		lane := &s.readers[slot(file.SizeBytes)]
+		lane.Lock()
+		defer lane.Unlock()
+		s.read(file)
+	}()
+}
+
+// read reads the queue's own copy of a file in doubt. A bad copy stops counting
+// at once, and the next upload replaces it.
+func (s *Store) read(file storedFile) {
 	key, path := file.key(), filepath.Join(s.root, file.path())
 	info, err := os.Lstat(path)
-	if missing(err) {
-		return gone
-	}
 	if err == nil {
-		err = verifyPart(path, file.FileRef)
+		if err = error(ErrIntegrity); !s.wrong(key) { // which no reading changes
+			err = verifyPart(path, file.FileRef)
+		}
 	}
 	lock := s.placement(file.SHA256)
 	lock.Lock()
 	defer lock.Unlock()
-	if now, statErr := os.Lstat(path); info != nil && (statErr != nil || !os.SameFile(info, now)) {
-		return comes // replaced meanwhile
+	if now, _ := os.Lstat(path); (info == nil) != (now == nil) || info != nil && !os.SameFile(info, now) {
+		s.damaged.Delete(key) // replaced meanwhile
+		return
 	}
 	was, known := s.damaged.Load(key)
-	if err == nil {
-		if known {
-			s.damaged.Delete(key)
+	if !known {
+		return
+	}
+	d := was.(damage)
+	isBad := d.bad()
+	switch {
+	case missing(err):
+		s.damaged.Delete(key)
+	case err == nil:
+		s.damaged.Delete(key)
+		if isBad {
 			s.counts(file)
 		}
-		return goesOn
-	}
-	d := damage{of: file, wrong: errors.Is(err, ErrIntegrity)}
-	if known {
-		d.trouble = was.(damage).trouble
-	}
-	d.fail(key, time.Time{}, s.index.now(), errandGap)
-	s.damaged.Store(key, d)
-	if !d.bad() {
-		return comes
-	}
-	if !known || !was.(damage).bad() {
+		s.errands.sound(key)
+		return
+	default:
+		d.wrong = errors.Is(err, ErrIntegrity)
+		d.fail(key, time.Time{}, s.index.now(), errandGap)
+		s.damaged.Store(key, d)
+		if isBad || !d.bad() {
+			return
+		}
 		log.Printf("queue: the stored copy of %s is damaged, so it's replaced when it is uploaded again: %v", key, err)
 	}
 	if s.cold != nil {
@@ -327,16 +407,12 @@ func (s *Store) sound(file storedFile) verdict {
 	if file.wheel == "" {
 		s.index.removed(file.SHA256, false)
 	}
-	return gone
 }
 
-// lookAgain reads the copies that couldn't be read, either those in doubt or
-// those that don't count any more: the disk may have come round.
-func (s *Store) lookAgain(bad bool) {
+// lookAgain has the copies in doubt read again: the disk may have come round.
+func (s *Store) lookAgain() {
 	for _, d := range s.damaged.Range {
-		if d := d.(damage); !d.wrong && d.bad() == bad {
-			s.sound(d.of)
-		}
+		s.doubt(d.(damage).of)
 	}
 }
 
@@ -351,9 +427,10 @@ func (s *Store) counts(file storedFile) {
 	}
 }
 
-// lost reports that the queue's copy of a blob is bad and no other is known.
+// lost reports that the queue's copy of a blob holds other bytes and no other
+// copy is known.
 func (s *Store) lost(sha string) bool {
-	if !s.bad(sha) || s.index.kept(sha) {
+	if !s.wrong(sha) || s.index.kept(sha) {
 		return false
 	}
 	if s.cold == nil {
@@ -370,7 +447,8 @@ func (s *Store) lost(sha string) bool {
 type verdict int
 
 const (
-	goesOn verdict = iota // it has its copies, or nothing can take one now
+	goesOn verdict = iota // it has its copies
+	single                // it has one, and goes ahead with it
 	comes                 // a copy comes, or may
 	gone                  // no good copy is left
 )
@@ -380,15 +458,13 @@ type standing int
 
 const (
 	alone     standing = iota // no other machine has it or can take it
-	refusing                  // the same, after those that could kept failing
 	elsewhere                 // one other machine has it, and no second can take it
 	coming                    // it can be copied, is being copied, or nobody knows yet
 	safely                    // it has its copies
 )
 
-// standings says where files are with the other machines, and when one of those
-// last got a copy done.
-func (x *index) standings(files []storedFile) ([]standing, time.Time) {
+// standings says where files are with the other machines.
+func (x *index) standings(files []storedFile) []standing {
 	out := make([]standing, len(files))
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -408,21 +484,20 @@ func (x *index) standings(files []storedFile) ([]standing, time.Time) {
 			out[i] = coming
 		}
 	}
-	return out, x.moved
+	return out
 }
 
 func (x *index) standing(ref contract.FileRef) standing {
-	now, failed := x.now(), false
 	hs := x.holdersOf(ref.SHA256, ref.SizeBytes, true, false)
 	if safe(hs) {
 		return safely
 	}
-	for i, h := range hs {
-		if m := x.machines[h.Machine]; m != nil { // one that failed a moment ago is asked again
-			f := m.failed[ref.SHA256]
-			if hs[i].Failing = m.trouble.takesNone(now) || f != nil && f.down(now); hs[i].Failing {
-				hs[i].Keeping, failed = false, true
-			}
+	for i := range hs {
+		switch hs[i].Trouble {
+		case soon: // it is asked again
+			hs[i].Trouble = yes
+		case no:
+			hs[i].Keeping = false
 		}
 	}
 	has := slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine != storeName && h.counts() })
@@ -431,14 +506,12 @@ func (x *index) standing(ref contract.FileRef) standing {
 		PlaceCopies(uint64(ref.SizeBytes), false, hs).Keep != "":
 		return coming
 	case x.comesBack(ref.SHA256, hs):
-		if x.fetchBack(ref.SHA256); !x.back[ref.SHA256].down(now) {
+		if b := x.fetchBack(ref); !b.lasts() || !b.resting(x.now()) {
 			return coming
 		}
 		return elsewhere
 	case has:
 		return elsewhere
-	case failed:
-		return refusing
 	}
 	return alone
 }
@@ -459,17 +532,34 @@ func (l *copyList) look(files []storedFile) []fileCopies {
 	return out
 }
 
+// inLine is a file that waits for its turn at a place.
+type inLine struct {
+	since time.Time // when it was first asked for
+	all   int64     // the bytes the smallest decision waits for
+	size  int64
+}
+
+// before orders the files that wait. The decision with the least to copy goes
+// first, so a small result doesn't wait behind a huge submission. Every fourth
+// turn goes to the file that has waited longest, so that one gets its turn too.
+func (e *inLine) before(o *inLine, turn int) int {
+	if turn%4 == 0 {
+		return e.since.Compare(o.since)
+	}
+	return cmp.Or(cmp.Compare(e.all, o.all), cmp.Compare(e.size, o.size), e.since.Compare(o.since))
+}
+
 // errand is one file that decisions wait for. Its copy goes to the share ahead
 // of everything else, at full speed and beside the driver, which may be reading
 // a folder or a large file for minutes.
 type errand struct {
-	file        storedFile
-	since, last time.Time // when a decision first asked, and last
-	all         int64     // the bytes the smallest decision waits for
+	file storedFile
+	inLine
+	last  time.Time // when a decision last asked
+	sound bool      // the queue's own copy was read right since
 
 	// On the share: one step copies the file or reads its copy back.
 	step  step
-	began time.Time
 	moved atomic.Int64 // during a step: when a byte last went to the share or came back
 	there trouble
 }
@@ -482,19 +572,9 @@ const (
 	moving
 )
 
-// stuck reports a step that stands still or has taken far too long.
+// stuck reports a step that stands still.
 func (e *errand) stuck(now time.Time) bool {
-	return e.step == moving && (now.Sub(time.Unix(0, e.moved.Load())) >= refusesFor || now.Sub(e.began) >= takesFor(e.file.SizeBytes, takesAtLeast))
-}
-
-// before orders the files that wait. The decision with the least to copy goes
-// first, so a small result doesn't wait behind a huge submission. Every fourth
-// turn goes to the file that has waited longest, so that one gets its turn too.
-func (e *errand) before(o *errand, turn int) int {
-	if turn%4 == 0 {
-		return e.since.Compare(o.since)
-	}
-	return cmp.Or(cmp.Compare(e.all, o.all), cmp.Compare(e.file.SizeBytes, o.file.SizeBytes), e.since.Compare(o.since))
+	return e.step == moving && now.Sub(time.Unix(0, e.moved.Load())) >= refusesFor
 }
 
 const errandRunners = 4
@@ -510,10 +590,11 @@ type errands struct {
 	wake   chan struct{}
 	swept  time.Time
 
-	nas     trouble
-	full    int64 // the smallest file it had no room for
-	fullAt  time.Time
-	oneCopy time.Time // when a place that didn't get it done last let a decision through
+	nas    trouble
+	full   int64 // the smallest file it had no room for
+	fullAt time.Time
+	went   int // decisions that went ahead with one copy of a file
+	wentAt time.Time
 }
 
 // ask notes that a decision waits for files, which are part of all bytes.
@@ -521,23 +602,22 @@ func (r *errands) ask(files []storedFile, all int64, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if now.Sub(r.swept) > errandGap {
-		maps.DeleteFunc(r.files, func(_ string, e *errand) bool { return e.step == idle && now.Sub(e.last) > errandGap })
+		maps.DeleteFunc(r.files, func(_ string, e *errand) bool { return e.step == idle && now.Sub(e.last) > forgets })
 		r.swept = now
 	}
 	for _, file := range files {
 		e := r.files[file.key()]
-		if e == nil || e.step == idle && now.Sub(e.last) > errandGap {
-			e = &errand{file: file, since: now, all: all}
+		if e == nil || e.step == idle && now.Sub(e.last) > forgets {
+			e = &errand{file: file, inLine: inLine{now, all, file.SizeBytes}}
 			r.files[file.key()] = e
 		}
 		e.last, e.all = now, min(e.all, all)
 	}
 }
 
-// look says what a decision does about each file, and lines up those the share
-// needs. shared is empty without a share. moved is when another machine last got
-// a copy done.
-func (r *errands) look(files []storedFile, kept []standing, shared []fileCopies, moved, now time.Time) []verdict {
+// look says what a decision that may take most does about each file, and lines
+// up those the share needs. shared is empty without a share.
+func (r *errands) look(files []storedFile, kept []standing, shared []fileCopies, most time.Duration, now time.Time) []verdict {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]verdict, len(files))
@@ -553,52 +633,66 @@ func (r *errands) look(files []storedFile, kept []standing, shared []fileCopies,
 			out[i] = comes
 			continue
 		}
-		most := takesFor(file.SizeBytes, takesAtLeast)
-		if kept[i] == coming && now.Sub(later(e.since, moved)) < most {
-			out[i] = comes
-		}
-		if shared != nil {
-			if f := shared[i]; !f.hot && f.cold == nil {
-				if kept[i] == alone || kept[i] == refusing {
-					out[i] = gone
-				}
-				continue
-			}
-			takes, room := r.takes(now), !r.hasNoRoom(file.SizeBytes, now)
-			if room && e.step == idle && !now.Before(e.there.retry) && (takes || len(r.line) < errandRunners) {
+		may := kept[i] == coming
+		if shared != nil && (shared[i].hot || shared[i].cold != nil) {
+			takes := r.takes(e, shared[i].cold == nil, now)
+			if e.step == idle && !e.there.resting(now) && (takes == yes || len(r.line) < errandRunners) { // a few see whether it takes files again
 				e.step = lined
 				r.line = append(r.line, e)
 			}
-			if takes && room && !e.there.down(now) && !e.stuck(now) && now.Sub(later(e.since, r.nas.right)) < most {
-				out[i] = comes
-			}
+			may = may || takes != no
 		}
-		if out[i] == goesOn && (shared != nil || kept[i] == coming || kept[i] == refusing) {
-			r.oneCopy = now
+		if out[i] = single; may && now.Sub(e.since) < most {
+			out[i] = comes
 		}
 	}
 	r.signal()
 	return out
 }
 
-// renew forgets what came of a file's bytes before they were stored again.
+// takes reports whether the NAS can take e's file. The caller holds r.mu.
+func (r *errands) takes(e *errand, needsRoom bool, now time.Time) answer {
+	if e.stuck(now) || r.hangs(now) || needsRoom && r.hasNoRoom(e.size, now) {
+		return no
+	}
+	return answers(&r.nas, &e.there, now)
+}
+
+func (r *errands) hangs(now time.Time) bool {
+	return len(r.moving) == errandRunners && !slices.ContainsFunc(r.moving, func(e *errand) bool { return !e.stuck(now) })
+}
+
+// known reports whether the queue's own copy of a file was read right since a
+// decision asked, and whether one that may take most is out of time.
+func (r *errands) known(key string, most time.Duration, now time.Time) (sound, late bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	e := r.files[key]
+	return e != nil && e.sound, e != nil && now.Sub(e.since) >= most
+}
+
+func (r *errands) sound(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if e := r.files[key]; e != nil {
+		e.sound = true
+	}
+}
+
+func (r *errands) wentAhead(now time.Time) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.went, r.wentAt = r.went+1, now
+}
+
+// renew hears that a file's bytes were stored again, which forgets what came of
+// them before.
 func (r *errands) renew(key string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if e := r.files[key]; e != nil {
-		e.there = trouble{}
+		e.there, e.sound = trouble{}, true
 	}
-}
-
-// takes reports whether the NAS takes files. The caller holds r.mu.
-func (r *errands) takes(now time.Time) bool {
-	stuck := 0
-	for _, e := range r.moving {
-		if e.stuck(now) {
-			stuck++
-		}
-	}
-	return stuck < errandRunners && !r.nas.takesNone(now)
 }
 
 func (r *errands) hasNoRoom(size int64, now time.Time) bool {
@@ -609,21 +703,17 @@ func (r *errands) hasNoRoom(size int64, now time.Time) bool {
 func (r *errands) failedAt(now time.Time) time.Time {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if !r.takes(now) {
+	if r.hangs(now) || answers(&r.nas, &trouble{}, now) == no {
 		return now
 	}
 	return r.nas.last
 }
 
-// passing says that decisions go ahead with one copy because no other place got
-// theirs done.
-func (r *errands) passing(now time.Time) string {
+// health adds the decisions that went ahead with one copy.
+func (r *errands) health(out *contract.FileCopiesHealth) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.oneCopy.IsZero() || now.Sub(r.oneCopy) > forgets {
-		return ""
-	}
-	return "some decisions went ahead with one copy of a file, because no other place took it in time"
+	out.OneCopyDecisions, out.LastOneCopyDecision = r.went, r.wentAt
 }
 
 // inOrder sorts files that wait for a machine: those a decision waits for
@@ -634,7 +724,7 @@ func (r *errands) inOrder(files []string, turn int) {
 	slices.SortFunc(files, func(a, b string) int {
 		switch x, y := r.files[a], r.files[b]; {
 		case x != nil && y != nil:
-			return cmp.Or(x.before(y, turn), cmp.Compare(a, b))
+			return cmp.Or(x.before(&y.inLine, turn), cmp.Compare(a, b))
 		case x != nil:
 			return -1
 		case y != nil:
@@ -644,12 +734,12 @@ func (r *errands) inOrder(files []string, turn int) {
 	})
 }
 
-// wanted reports whether a decision waits for a blob.
+// wanted reports whether a decision waits for a blob, or just did.
 func (r *errands) wanted(sha string, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e := r.files[sha]
-	return e != nil && now.Sub(e.last) <= errandGap
+	return e != nil && now.Sub(e.last) <= forgets
 }
 
 // signal wakes a runner if there is work. The caller holds r.mu.
@@ -678,7 +768,7 @@ func (r *errands) begin(now time.Time) *errand {
 	defer r.mu.Unlock()
 	large := 0
 	for _, e := range r.moving {
-		if e.file.SizeBytes > largeFile && !e.stuck(now) {
+		if e.size > largeFile && !e.stuck(now) {
 			large++
 		}
 	}
@@ -691,7 +781,7 @@ func (r *errands) begin(now time.Time) *errand {
 	})
 	next := -1
 	for i, e := range r.line {
-		if (large < errandRunners/2 || e.file.SizeBytes <= largeFile) && (next < 0 || e.before(r.line[next], r.turn) < 0) {
+		if (large < errandRunners/2 || e.size <= largeFile) && (next < 0 || e.before(&r.line[next].inLine, r.turn) < 0) {
 			next = i
 		}
 	}
@@ -702,7 +792,7 @@ func (r *errands) begin(now time.Time) *errand {
 	r.line = slices.Delete(r.line, next, next+1)
 	r.turn++
 	r.signal()
-	e.step, e.began = moving, now
+	e.step = moving
 	e.moved.Store(now.UnixNano())
 	r.moving = append(r.moving, e)
 	return e
@@ -758,14 +848,14 @@ func (c *ColdTier) heard(file storedFile, away bool, err error) {
 	var full *nasFloorError
 	var source sourceError
 	if errors.As(err, &source) {
-		c.hot.sound(file)
+		c.hot.doubt(file)
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch {
 	case good:
-		r.nas.well(now)
+		r.nas = trouble{}
 	case errors.As(err, &full):
 		if !r.hasNoRoom(file.SizeBytes, now) {
 			r.full = file.SizeBytes
@@ -808,9 +898,10 @@ func (c *ColdTier) saveNow(ctx context.Context, e *errand, paused func() bool) (
 // CopiesHealth counts the files by their copies where there is no NAS.
 func (s *Store) CopiesHealth() contract.FileCopiesHealth {
 	c := s.Holdings().Copies
-	out := contract.FileCopiesHealth{State: "ready", Reason: cmp.Or(s.errands.passing(s.index.now()), c.Waiting),
+	out := contract.FileCopiesHealth{State: "ready", Reason: c.Waiting,
 		Counts: &contract.FileCopyCounts{Files: c.Safe + c.Under + c.None, OneCopy: c.Under, QueueDiskOnly: c.Under,
-			QueueDiskOnlyBytes: c.UnderBytes, NoCopy: c.None, Unreadable: len(s.spoiled())}}
+			QueueDiskOnlyBytes: c.UnderBytes, NoCopy: c.None, Unreadable: s.spoiled()}}
+	s.errands.health(&out)
 	switch {
 	case !s.index.placing():
 		out.State, out.Counts, out.Reason = "waiting", nil, "there is no NAS, and no other machine lends room for second copies"

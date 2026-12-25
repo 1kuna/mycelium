@@ -380,7 +380,7 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 		l.report("waiting", trouble)
 	case l.floor != nil:
 		l.report("waiting", l.floor)
-	case l.partial || l.unsettled() || len(c.hot.spoiled()) > 0 || len(l.unindexed)+len(l.rowless) > 0:
+	case l.partial || l.unsettled() || c.hot.spoiled() > 0 || len(l.unindexed)+len(l.rowless) > 0:
 		l.report("waiting", errors.New("some files failed"))
 	case held > 0:
 		l.report("copying", nil) // settles next minute
@@ -407,7 +407,7 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	}
 	l.nextMinute = now.Add(time.Minute)
 	l.floor, l.indexBusy = nil, false
-	c.hot.lookAgain(false)
+	c.hot.lookAgain()
 	var rowless, ready []contract.FileRef
 	for _, ref := range l.rowless {
 		if l.proven.knows(blobFile(ref)) {
@@ -702,7 +702,6 @@ func (c *ColdTier) returnWheel(ctx context.Context, root *os.Root, file storedFi
 // its files are looked up by name.
 func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) error {
 	l := &c.copies
-	c.hot.lookAgain(true)
 	l.mu.Lock()
 	l.touched = map[string]bool{}
 	l.mu.Unlock()
@@ -1138,12 +1137,10 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 	l := &c.copies
 	l.mu.Lock()
 	out := contract.FileCopiesHealth{State: l.state, Reason: l.reason, LastCopied: l.lastCopied}
-	if why := c.hot.errands.passing(c.clock.Now()); why != "" && out.Reason == "" {
-		out.Reason = why
-	}
+	c.hot.errands.health(&out)
 	var single []fileCopies
 	counts := contract.FileCopyCounts{Files: len(l.files), Unindexed: len(l.unindexed) + len(l.rowless)}
-	counts.Unreadable = len(c.hot.spoiled())
+	counts.Unreadable = c.hot.spoiled()
 	for _, f := range l.files {
 		if !f.hot || !f.coldGood() {
 			single = append(single, *f)
