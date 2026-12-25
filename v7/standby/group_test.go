@@ -43,7 +43,6 @@ type fleet struct {
 	leader   string
 	line     string
 	group    *Group
-	starts   int
 	full     bool                     // no machine has room to run the queue
 	off      map[string]time.Duration // how far a machine's clock is off
 }
@@ -58,8 +57,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
-	f.starts++
-	c := Config{ID: fmt.Sprintf("%s/%d", machine, f.starts), Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
+	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}

@@ -204,6 +204,7 @@ func Start(c Config) (*Node, error) {
 	if n.file, n.logs, starts, err = c.files(); err != nil {
 		return nil, err
 	}
+	n.cfg.ID = c.ID
 	starts.fail = n.fail
 	if n.file.lost != nil {
 		n.spoil(n.file.lost)
