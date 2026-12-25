@@ -154,7 +154,7 @@ func (r Refusal) Stands(m *MachineView, now time.Time) bool {
 	case r.launch():
 		return r.Holds(m.Worker(), now)
 	case r.Kind == RefusedRAM && len(r.Need) > 0: // it waits for a larger opening, not for a later reading
-		return false
+		return r.delayed(m)
 	case r.Kind == RefusedDisk || r.Kind == RefusedRAM:
 		return r.early(m) || len(r.Need) == 0 && r.short(m)
 	}
