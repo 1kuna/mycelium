@@ -55,6 +55,25 @@ func TestReplicatedRoundRateLimit(t *testing.T) {
 	}
 }
 
+// The queue decided nothing yet, so even a call that isn't safe to repeat is
+// sent again.
+func TestACallWaitsForFileCopies(t *testing.T) {
+	var calls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprintf(w, `{"code":%q}`, contract.CodeFileCopyPending)
+			return
+		}
+		fmt.Fprint(w, `{"id":"j"}`)
+	})
+	job, err := testClient(t, mux).Submit(t.Context(), contract.Spec{Name: "t"}, "")
+	if err != nil || job.ID != "j" || calls.Load() != 2 {
+		t.Fatalf("job %q after %d calls: %v", job.ID, calls.Load(), err)
+	}
+}
+
 func TestCheckinReturnsControlBeforeRetry(t *testing.T) {
 	for _, round := range []uint64{0, 1} {
 		t.Run(fmt.Sprint(round), func(t *testing.T) {

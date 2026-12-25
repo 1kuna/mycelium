@@ -37,6 +37,7 @@ func (n *QueueNode) openStandby(ctx context.Context, config *core.Config) error 
 		return err
 	}
 	config.Shipping, err = n.standby.Lead(ctx)
+	config.Confirm = n.standby.Confirm
 	return err
 }
 

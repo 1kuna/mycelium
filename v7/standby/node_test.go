@@ -83,7 +83,7 @@ func freeze(t *testing.T, q *store.Claim) string {
 		name, _ := filepath.Rel(from, path)
 		at := filepath.Join(to, store.StandbyDir, name)
 		switch {
-		case name == "probe": // comes and goes
+		case errors.Is(err, fs.ErrNotExist): // some come and go
 			return nil
 		case err != nil:
 			return err
@@ -94,7 +94,12 @@ func freeze(t *testing.T, q *store.Claim) string {
 			return errors.Join(err, os.Symlink(link, at))
 		}
 		raw, err := os.ReadFile(path)
-		return errors.Join(err, os.WriteFile(at, raw, 0o600))
+		if err == nil {
+			err = os.WriteFile(at, raw, 0o600)
+		} else if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+		return err
 	}))
 	link, err := os.Readlink(filepath.Join(filepath.Dir(q.Dir()), "queue.db"))
 	must(t, err)
