@@ -218,7 +218,9 @@ keep up to date, and a project that becomes private later was never readable.
 The pages use AES-256 in XTS mode, as disk encryption does. The page's number is
 part of it, so a page can't be moved to another place. An old version of a page,
 put back in the same place, would decrypt; the page checksums that the members
-agree on find that. These stay readable:
+agree on find that. The same content on the same page gives the same bytes, so
+who has two versions of a page can see which 16-byte pieces of it changed, and
+not what they say. These stay readable:
 
 | What | Why |
 | --- | --- |
