@@ -475,6 +475,25 @@ func TestOneThatWillNotLeaveHoldsUpNothing(t *testing.T) {
 		r.read(yieldTime)
 		r.want("then no more", 0, 1)
 	})
+	t.Run("production past its grant waits for a killed one", func(t *testing.T) {
+		for _, xpu := range []bool{false, true} { // which is only asked, so it may stay
+			r := newRoomCase(t, []uint64{12 << 10, 13 << 10}, func(i int, l *contract.Launch) { jobs(xpu)(2*i, l) })
+			end := r.slow()
+			r.free, r.warn = 1<<10, true
+			r.read(time.Hour)
+			r.want("short", 0)
+			r.read(yieldTime)
+			if xpu {
+				r.want("the Intel job stays", 0, 1)
+			} else {
+				r.want("the killed one is still there", 0)
+				r.free = 100
+				r.read(yieldTime)
+				r.want("RAM is about to run out", 0, 1)
+			}
+			end()
+		}
+	})
 	t.Run("it saves", func(t *testing.T) {
 		r := newRoomCase(t, []uint64{12 << 10, 6 << 10, 10 << 10}, func(i int, l *contract.Launch) {
 			jobs(false)(i, l)

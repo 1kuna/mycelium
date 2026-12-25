@@ -566,7 +566,7 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 	warned := ram.Pressure || ram.OSWarning
 	now, leaving, freed := w.clock.Now(), back, uint64(0)
 	var lower, waitedOn []use
-	grew := false
+	grew, ending := false, false
 	for _, r := range s.Attempts {
 		a := w.attempts[r.Ref]
 		if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil {
@@ -578,7 +578,11 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 			leaving = contract.AddBytes(leaving, u.foot)
 			continue
 		}
-		if !ok || a.stop != nil && a.stop.kill { // there is no more to ask of it
+		if a.stop != nil && a.stop.kill { // there is no more to ask of it
+			ending = ending || !a.xpu
+			continue
+		}
+		if !ok {
 			continue
 		}
 		counted := grant
@@ -607,7 +611,9 @@ func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
 		lower = slices.DeleteFunc(lower, func(u use) bool { return u.past == 0 })
 	}
 	line := lower
-	if len(lower) == 0 && leaving == 0 {
+	// A killed job goes, however long it takes, so it is waited for before
+	// anyone waited on loses a run. Not once there is no time left.
+	if len(lower) == 0 && leaving == 0 && (soon || !ending) {
 		line = waitedOn
 	}
 	slices.SortFunc(line, func(x, y use) int {
