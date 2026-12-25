@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 )
 
 // Shipping copies each commit's changed pages to the machines that stand by
@@ -16,6 +17,9 @@ type Shipping struct {
 	// File is the database, made for this run alone. The log's own copy is
 	// elsewhere, so nothing another program does to this one outlives the run.
 	File string
+	// Made is the time of the file's last change, set to one long past before
+	// any other program could open it. So whatever changes the file moves it.
+	Made time.Time
 	// Begin counts a commit before anyone can see it. The writer waits until it
 	// has called ship, once, with the pages or with why they can't be told.
 	Begin func() (ship func(Pages, error) error, err error)
@@ -127,7 +131,8 @@ func (w *walTail) next(path string) (p Pages, err error) {
 // queue has SQLite's write lock between decisions, and while it reads the pages
 // to ship. A program that waits for the lock can still get in during a commit,
 // before this. SQLite counts what other connections commit, and the run ends
-// then: the log must not get pages that build on another program's. The caller
+// then: the log must not get pages that build on another program's. The first
+// hold has no count to compare, so the file must be as it was made. The caller
 // holds wmu.
 func (d *DB) hold() error {
 	if d.shipping == nil {
@@ -136,8 +141,14 @@ func (d *DB) hold() error {
 	tx, err := d.w.Begin()
 	if err == nil {
 		var now int64
-		if err = tx.QueryRow("PRAGMA data_version").Scan(&now); err == nil && d.version != 0 && now != d.version {
-			err = errors.New("another program changed the queue's database while the queue ran; the next start drops that change")
+		same := false
+		if err = tx.QueryRow("PRAGMA data_version").Scan(&now); err == nil && d.version != 0 {
+			same = now == d.version
+		} else if err == nil {
+			same, err = d.shipping.untouched()
+		}
+		if err == nil && !same {
+			err = errors.New("another program changed the queue's database; the next start drops that change")
 		}
 		d.version, d.held = now, tx
 	}
@@ -145,6 +156,17 @@ func (d *DB) hold() error {
 		err = d.check(fmt.Errorf("%w: %w", errUnsettled, err))
 	}
 	return err
+}
+
+// untouched reports whether nobody has written to the file since it was made.
+// SQLite's write lock must be held: a commit is then in the WAL or in the file.
+func (s *Shipping) untouched() (bool, error) {
+	wal, err := os.Stat(s.File + "-wal")
+	if err != nil {
+		return false, err
+	}
+	file, err := os.Stat(s.File)
+	return err == nil && wal.Size() == 0 && file.ModTime().Equal(s.Made), err
 }
 
 // begin starts a decision. The caller holds wmu.

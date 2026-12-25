@@ -273,18 +273,11 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	if s != nil {
 		sync = "OFF"
 	}
-	d, err := openDatabase(name, clock, sync)
-	if err != nil {
-		stop()
+	d := &DB{clock: clock, path: path, marks: marks, sync: sync, shipping: s,
+		ctx: ctx, stop: stop, committed: make(chan struct{}, 1), damaged: make(chan struct{})}
+	if err := d.connect(name); err != nil {
+		d.Close()
 		return nil, err
-	}
-	d.path, d.marks, d.sync = path, marks, sync
-	d.ctx, d.stop, d.committed = ctx, stop, make(chan struct{}, 1)
-	if d.shipping = s; s != nil {
-		if err := d.hold(); err != nil {
-			d.Close()
-			return nil, err
-		}
 	}
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
@@ -320,25 +313,14 @@ func createPrivate(path string) error {
 }
 
 func sqlitePath(path string) (string, error) {
-	if filepath.VolumeName(path) != "" {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return "", err
-		}
-		path = filepath.ToSlash(abs)
-		if !strings.HasPrefix(path, "/") {
-			path = "/" + path // SQLite expects file:///C:/..., not file://C:...
-		}
+	path, err := filepath.Abs(path) // SQLite takes file:NAME for a host
+	if path = filepath.ToSlash(path); !strings.HasPrefix(path, "/") {
+		path = "/" + path // SQLite expects file:///C:/..., not file://C:...
 	}
-	return path, nil
+	return path, err
 }
 
-func createSchema(w *sql.DB) error {
-	tx, err := w.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func createSchema(tx *sql.Tx) error {
 	if err := addChecksums(tx); err != nil {
 		return err
 	}
@@ -347,7 +329,7 @@ func createSchema(w *sql.DB) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func sqliteDSN(path, query string) string {
@@ -355,29 +337,40 @@ func sqliteDSN(path, query string) string {
 	return u.String()
 }
 
-func openDatabase(path string, clock contract.Clock, sync string) (*DB, error) {
+// connect opens the database, and brings its tables up to date as the first
+// change of the run.
+func (d *DB) connect(name string) error {
 	// See DB.checkpoint for wal_autocheckpoint.
 	//
 	// Any connection that reads while a commit lands can take SQLite's
 	// writer lock for a moment, to read the WAL's index again. SQLite
 	// waits for it only at the start of a transaction: one that has read
 	// before its first write fails at once. Hence immediate.
-	w := quietsql.Open(sqliteDSN(path, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous("+sync+")&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
-	w.SetMaxOpenConns(1)
+	d.w = quietsql.Open(sqliteDSN(name, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous("+d.sync+")&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
+	d.w.SetMaxOpenConns(1)
+	d.r = quietsql.Open(sqliteDSN(name, "mode=ro&_pragma=query_only(1)"))
+	if err := d.hold(); err != nil {
+		return err
+	}
+	tx, err := d.begin()
+	if err != nil {
+		return fmt.Errorf("store schema: %w", err)
+	}
 	// One commit, so a fresh database pays one sync rather than one per statement.
-	if err := createSchema(w); err != nil {
-		w.Close()
-		return nil, fmt.Errorf("store schema: %w", err)
+	if err = createSchema(tx); err == nil {
+		if err = tx.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&d.seq); errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
 	}
-	r := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
-	d := &DB{w: w, r: r, clock: clock, damaged: make(chan struct{})}
-	var seq sql.NullInt64
-	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		d.Close()
-		return nil, err
+	if err != nil {
+		tx.Rollback()
+	} else {
+		err = d.commit(tx, 0)
 	}
-	d.seq = uint64(seq.Int64)
-	return d, nil
+	if err != nil {
+		return fmt.Errorf("store schema: %w", err)
+	}
+	return nil
 }
 
 func (d *DB) Close() error {
@@ -838,5 +831,5 @@ func OpenReader(path string) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	return quietsql.Open(sqliteDSN(name, "mode=ro")), nil
+	return sql.Open("sqlite", sqliteDSN(name, "mode=ro")) // a look may be interrupted
 }

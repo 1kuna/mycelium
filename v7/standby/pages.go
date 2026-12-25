@@ -254,16 +254,27 @@ func (p *pageFile) copyTo(w io.Writer, rest func(time.Time, int) error) error {
 }
 
 // run makes the database that SQLite works on while this machine leads.
-func (p *pageFile) run() (string, error) {
-	file, err := p.queue.NewRun()
-	if err != nil {
-		return "", err
+// Until it is whole and has the time that store.Shipping asks for, its mode
+// keeps other programs out.
+func (p *pageFile) run() (file string, made time.Time, err error) {
+	if file, err = p.queue.NewRun(); err != nil {
+		return "", made, err
 	}
-	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0)
 	if err != nil {
-		return "", err
+		return "", made, err
 	}
-	return f.Name(), errors.Join(p.copyTo(f, nil), f.Close())
+	if err = errors.Join(p.copyTo(f, nil), f.Close()); err == nil {
+		err = os.Chtimes(file, time.Time{}, time.Unix(1e9, 0))
+	}
+	if err != nil {
+		return "", made, err
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		return "", made, err
+	}
+	return file, info.ModTime(), os.Chmod(file, 0o600)
 }
 
 // due reports whether a restart would have much to replay. It syncs most of

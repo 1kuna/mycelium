@@ -70,6 +70,8 @@ first and then the vote.
    a decision is committed. The leader takes it again before it reads the pages
    to ship, and asks SQLite whether another program committed meanwhile. If so,
    it ends before it ships or confirms the commit, and the change is dropped.
+   The same goes for a change made before the leader first has the lock: the
+   new database must still be exactly as the leader made it.
    A leader that loses its place exits, drops what was never confirmed, and
    comes back as a standby.
 5. A member keeps a checksum of every page and saves them with its synced point.
