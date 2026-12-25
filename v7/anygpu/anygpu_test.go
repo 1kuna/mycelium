@@ -235,9 +235,9 @@ func TestOperations(t *testing.T) {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
 	type finding struct{ Op, What, Inputs any }
-	run := func(t *testing.T, fault string, args ...string) (checked int, found []finding) {
+	run := func(t *testing.T, mode Mode, fault string, args ...string) (checked int, found []finding) {
 		t.Parallel()
-		env, err := Install(t.TempDir(), "cuda", Check, "one")
+		env, err := Install(t.TempDir(), "cuda", mode, "one")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -265,7 +265,7 @@ func TestOperations(t *testing.T) {
 	}
 	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01", "softmax=0.0001"} {
 		t.Run(fault, func(t *testing.T) {
-			checked, found := run(t, fault, "testdata/operations.py")
+			checked, found := run(t, Check, fault, "testdata/operations.py")
 			if checked < 100 {
 				t.Fatalf("only %d operations were checked", checked)
 			}
@@ -289,13 +289,14 @@ func TestOperations(t *testing.T) {
 			}
 		})
 	}
+	t.Run("noise", func(t *testing.T) { run(t, Noise, "", "testdata/noise.py") })
 	names, err := exec.Command(python, "testdata/wrong.py").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for name := range strings.Lines(string(names)) {
 		t.Run(name, func(t *testing.T) {
-			if _, found := run(t, "", "testdata/wrong.py", strings.TrimSpace(name)); len(found) == 0 {
+			if _, found := run(t, Check, "", "testdata/wrong.py", strings.TrimSpace(name)); len(found) == 0 {
 				t.Error("it passed")
 			}
 		})
