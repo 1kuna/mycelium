@@ -345,7 +345,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		}
 		q.retryLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedLaunch, Reason: detail, Worker: w.workerOf(a)})
 		q.requeue(w, j, detail)
-	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
+	case outcome == contract.OutcomeHostFault && buildRefusal && cause.PackagesRefused():
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case outcome == contract.OutcomeHostFault && buildRefusal:
 		q.retryEnvironmentBuild(w, j, a.Machine, []string{a.VariantKey}, cause)
@@ -462,18 +462,50 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 // refuseEnvironment keeps a job off a machine whose platform its packages
 // don't support. Repeating the install there can't help, so the job waits for
 // a machine that hasn't refused it, and fails once every machine has (MY-75).
+// Packages that can't be solved at all are refused for every machine at once.
 func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
 	for _, key := range variants {
 		q.refuseLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Kind: contract.RefusedPlatform, Reason: finding, At: w.now, Worker: w.machine(machine).Worker()})
 	}
 	j.Cause = cause
+	if cause.DetailCode == contract.BuildDiagnosticUnsolvable {
+		q.refuseLocks(w, j, machine, variants, finding)
+		if q.unsupportedEverywhere(w, j) {
+			q.finish(w, j, contract.StateFailed, cause.DetailCode, finding+
+				". Change the pinned packages or the Python version, update the lock and resubmit")
+			return
+		}
+	}
 	if q.unsupportedEverywhere(w, j) {
 		q.finish(w, j, contract.StateFailed, cause.DetailCode, finding+
 			", and no other machine can run this job; use a version that supports one of them and resubmit")
 		return
 	}
 	q.requeue(w, j, "environment can't be installed on "+machine+cause.BuildTiming()+": "+finding)
+}
+
+// refuseLocks keeps the job from trying the locks of the variants refused on
+// machine anywhere else. A variant with another lock can still run.
+func (q *Queue) refuseLocks(w *txn, j *store.Job, machine string, refused []string, finding string) {
+	var bad []contract.Variant
+	for _, v := range q.variants[j.ID] {
+		if slices.Contains(refused, contract.VariantKeyOn(v, w.machine(machine).Inventory.KindFor(v.Target))) {
+			bad = append(bad, v)
+		}
+	}
+	for id, known := range q.machines {
+		m := &known.rec
+		if updated := w.machines[id]; updated != nil {
+			m = updated
+		}
+		for _, v := range q.variants[j.ID] {
+			if slices.ContainsFunc(bad, v.SameLocks) {
+				q.holdRoute(w, j, id, contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target)), contract.LaunchFailure{Session: m.Session,
+					Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: finding, Unsupported: true})
+			}
+		}
+	}
 }
 
 // unsupportedEverywhere reports whether every machine large enough for the

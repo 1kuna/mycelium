@@ -350,7 +350,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Cause, report.RetryAt = failure, nil
 			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
-			report.Cause = environmentFailure(failure, err)
+			report.Cause = environmentFailure(failure, err, p.logs)
 			if report.Cause.DetailCode == contract.BuildDiagnosticLockVersion {
 				report.Cause.BuildRepair = true
 			}

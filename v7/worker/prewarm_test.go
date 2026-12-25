@@ -377,7 +377,7 @@ func TestPreparationInstallerEvidence(t *testing.T) {
 
 func TestBuildSetupErrorOmitsWorkerPath(t *testing.T) {
 	err := &os.PathError{Op: "mkdir", Path: "private", Err: syscall.EACCES}
-	cause := environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err)
+	cause := environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, true)
 	if cause.DetailCode != contract.BuildDiagnosticSetup || cause.Reason != contract.BuildDiagnosticReason(contract.BuildDiagnosticSetup) {
 		t.Fatalf("expected a fixed setup diagnostic: %+v", cause)
 	}

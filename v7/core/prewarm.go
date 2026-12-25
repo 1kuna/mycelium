@@ -144,7 +144,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 			// next placement without consuming an infrastructure retry.
 			w.job(jid).Cause = failure
 			w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
-		case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
+		case failure.PackagesRefused():
 			q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 		case failure.Code == contract.CauseEnvironmentBuildFailed:
 			if detail := failure.BuildRepairDetail(); detail != "" {

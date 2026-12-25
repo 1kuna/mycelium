@@ -271,8 +271,18 @@ The reason includes the installer exit code when available. If the worker
 recognizes only the exit, it reports `installer_exit`. When a package has no
 build for the machine's platform, it reports `package_platform_unsupported`.
 That machine isn't offered the job again. The job runs on a machine that can
-install the packages, or fails with that code when there is none. The worker logs the
-last 4 KiB of installer output locally. With job logging enabled,
+install the packages, or fails with that code when there is none.
+
+When the installer finds that the packages can't be installed as pinned, the
+job fails on its first try with `packages_unsolvable`. Examples are a pin that
+needs a newer Python, a version that doesn't exist, two pins that conflict, and
+an npm or Pixi lock that doesn't match its manifest. The status gives the
+installer's reason, unless the job sets `logs: none`. Change the packages or the
+Python version, update the lock and resubmit. A job whose other variant has a
+different lock still tries that one. An index that is unreachable, refuses the
+request or returns an error isn't such a finding, so the install is retried.
+
+The worker logs the last 4 KiB of installer output locally. With job logging enabled,
 `myce logs JOB` shows that tail, including preparation failures at attempt
 zero. Anyone with the fleet token can read job logs. Set `logs: none` to
 keep the installer output on the worker.

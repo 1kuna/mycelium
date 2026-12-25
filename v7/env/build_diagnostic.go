@@ -103,6 +103,13 @@ func installerFailure(key string, err error, output installerOutput, lock instal
 			}
 		}
 	}
+	var exit *buildStepExit
+	if IsInstallerExit(err) && errors.As(err, &exit) {
+		if verdict := resolverVerdict(exit.exit.Code, output.tail); verdict != nil {
+			verdict.err = err
+			return buildFailure(contract.CauseEnvironmentBuildFailed, verdict.detail, verdict)
+		}
+	}
 	if errors.Is(err, exec.ErrNotFound) {
 		detail = contract.BuildDiagnosticMissingTool
 	} else if detail == contract.BuildDiagnosticInstaller && !IsInstallerExit(err) {
