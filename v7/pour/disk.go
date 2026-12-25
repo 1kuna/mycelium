@@ -221,12 +221,38 @@ func (m *machine) diskAfter(g gone) disk {
 			d.freed = contract.AddBytes(d.freed, h.disk)
 		}
 	}
-	for key, c := range d.copies {
-		// Another job there that reads the same file writes it in its place.
-		if g != nil && slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a != nil && h.a.Ref == c.by && g(h) }) &&
-			!slices.ContainsFunc(m.holds, func(h *hold) bool { return !g(h) && h.caches(key) }) {
-			d.dropped = contract.AddBytes(d.dropped, c.bytes)
+	if g != nil {
+		for key, c := range d.copies {
+			if m.drops(key, c, g) {
+				d.dropped = contract.AddBytes(d.dropped, c.bytes)
+				d = d.without(key)
+			}
 		}
+	}
+	return d
+}
+
+// drops says whether a copy goes with the work g marks. Another job there
+// that reads the same file writes it in its place.
+func (m *machine) drops(key string, c copying, g gone) bool {
+	return !slices.ContainsFunc(m.holds, func(h *hold) bool { return !g(h) && (h.a != nil && h.a.Ref == c.by || h.caches(key)) })
+}
+
+// dropCopies has whoever still wants a file write it all, once the work
+// copying it leaves.
+func (m *machine) dropCopies() {
+	for key, c := range m.disk.copies {
+		if m.drops(key, c, func(h *hold) bool { return h.leaves }) {
+			m.disk, m.base = m.disk.without(key), m.base.without(key)
+		}
+	}
+}
+
+// without is d once nobody is writing key any more.
+func (d disk) without(key string) disk {
+	if _, ok := d.coming[key]; ok {
+		d.coming = maps.Clone(d.coming)
+		delete(d.coming, key)
 	}
 	return d
 }

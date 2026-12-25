@@ -165,6 +165,7 @@ func (p *pass) newMachine(v *contract.MachineView, i int) *machine {
 		m.setups-- // a canceled installer keeps its permit until it exits
 	}
 	p.account(m)
+	m.dropCopies()
 	m.empty = m.free("ram", func(*hold) bool { return true })
 	m.base = m.disk
 	m.block = p.blockOf(m)

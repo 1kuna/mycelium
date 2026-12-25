@@ -122,14 +122,14 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 // is there, and work started meanwhile would take the disk it was about to use.
 func (p *pass) holdDisk(j *job, r *route) {
 	if j.v.Class == "production" {
-		r.m.disk = r.m.disk.spend(r.writes)
+		r.m.disk, r.m.base = r.m.disk.spend(r.writes), r.m.base.spend(r.writes)
 	}
 }
 
 // clearDisk stops less urgent work on one of the machines where production
 // lacks only disk to have its environment built.
 func (p *pass) clearDisk(j *job, short []*route) {
-	if j.v.Class != "production" || p.now.Before(j.v.ReplacementUntil) {
+	if j.v.Class != "production" {
 		return
 	}
 	for _, r := range short {
@@ -159,8 +159,10 @@ func (p *pass) clearDisk(j *job, short []*route) {
 				out = slices.Insert(out, i, h)
 			}
 		}
-		for _, h := range out {
-			p.stop(h, contract.StopPreempt, j, choice{})
+		if !p.now.Before(j.v.ReplacementUntil) { // or what it asked for last is still on its way
+			for _, h := range out {
+				p.stop(h, contract.StopPreempt, j, choice{})
+			}
 		}
 		p.holdDisk(j, r)
 		return
