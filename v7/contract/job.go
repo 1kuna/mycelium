@@ -161,6 +161,9 @@ type Job struct {
 	// WaitedSeconds is how much of its run the command was ready to go on
 	// while other work had the processors. Its wall_time leaves this out.
 	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
+	// StaysWhy is why the running job can't move to another machine. Only a
+	// machine that moves jobs says so.
+	StaysWhy string `json:"stays_why,omitempty"`
 }
 
 // Stall is evidence that a running job has stopped working: it has been

@@ -1055,28 +1055,28 @@ func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int)
 	return left[use] >= 0
 }
 
+// settingUp says whether a machine that keeps reporting is still preparing j's
+// attempt: it installs an environment or repeats an extension's check first.
+func (q *Queue) settingUp(w *txn, j *store.Job) bool {
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	if j.State != contract.StateRunning || a == nil || !a.Prepare || a.StartedAt != nil || !a.Live() {
+		return false
+	}
+	m := q.machines[a.Machine]
+	return m != nil && w.now.Sub(m.lastSeen) <= m.allowance() &&
+		(a.Phase == "" || a.Phase == contract.PhaseStaging || a.Phase == contract.PhasePreparing)
+}
+
 func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
 	}
-	state := p.Environments[j.ID].State
-	var build *store.BuildWait
-	if j.State == contract.StateQueued && j.CancelledAt == nil {
-		build = q.activeBuildWait(w, p, j)
-	}
-	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
-		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
-	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
-	// The release before this one can't read a build's receipt, so going back to
-	// it would lose the pause. Move the saved deadline on before much is at stake.
-	save := j.StartWait != nil && build != nil && w.now.Sub(*j.StartWait) >= min(time.Minute, j.StartBy.Sub(*j.StartWait)/2)
-	if j.StartWait != nil && (!wait || !sameBuild || save) {
-		j = w.job(j.ID)
-		q.endStartWait(j, w.now)
-	}
-	if wait && j.StartWait == nil && !w.now.After(*j.StartBy) {
-		j = w.job(j.ID)
-		j.StartWait, j.StartBuildWait = tptr(w.now), build
+	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && pausesWindow(p.Reasons[j.ID].Code) || q.settingUp(w, j))
+	switch {
+	case !wait && j.StartWait != nil:
+		q.endStartWait(w.job(j.ID), w.now)
+	case wait && j.StartWait == nil && !w.now.After(*j.StartBy):
+		w.job(j.ID).StartWait = tptr(w.now)
 	}
 }
 

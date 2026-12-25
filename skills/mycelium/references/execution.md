@@ -80,8 +80,8 @@ job waiting on that worker without spending a retry or recording a failed check.
 Only a lock the worker can verify becomes a reusable image. That means exact
 pins with SHA-256 hashes (`uv pip compile --generate-hashes`), a `uv.lock`,
 full Git commits or hashed archives. With any other lock, each attempt
-installs the whole environment into its own folder after the grant, and the
-install counts against the start window. While it runs,
+installs the whole environment into its own folder after the grant. That
+pauses a relative start window. While it runs,
 `environment_view.reason` starts with
 `installing the environment for this attempt only:` and names what the lock
 lacks. Plain `myce status` shows it on its `Environment:` line.

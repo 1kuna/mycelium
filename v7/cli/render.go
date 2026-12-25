@@ -97,6 +97,9 @@ func statusLine(j contract.Job) string {
 	if j.Stall == nil && j.StartedAt != nil && j.WaitedSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("Other work had the processors for %s of its run", time.Duration(j.WaitedSeconds)*time.Second))
 	}
+	if j.State == contract.StateRunning && j.StaysWhy != "" && !strings.Contains(reason, j.StaysWhy) {
+		parts = append(parts, "It can't move to another machine: "+j.StaysWhy)
+	}
 	if j.State == contract.StateFailed && j.CPU != nil {
 		got := "It got " + span(seconds(j.CPU.Seconds)) + " of processor time"
 		if j.CPU.WaitedSeconds >= 1 {

@@ -74,6 +74,9 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	if v.State != contract.StateRunning || v.CarryTo != "" || v.Running.Stopping || v.Running.Resumable || v.Running.StaysWhy != "it uses io_uring" {
 		t.Fatalf("after: %+v %+v", v, v.Running)
 	}
+	if j := e.job(id); j.StaysWhy != "it uses io_uring" {
+		t.Fatalf("status doesn't say why it stays: %+v", j)
+	}
 	if err := e.complete("a", "s1", ref, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)
 	}

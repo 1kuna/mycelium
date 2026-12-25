@@ -25,6 +25,7 @@ type View struct {
 	mu     sync.Mutex
 	dirs   map[string]*Listing
 	opened map[string]bool
+	own    []string // the job's own folders
 	why    string
 	closed bool // why is something home keeps to itself
 	stop   func()
