@@ -195,15 +195,23 @@ func ReapInheritedChildren() error { return nil }
 func (r *launchMember) start() error { return r.cmd.Start() }
 func (r *launchMember) release()     {}
 
-// Darwin can refuse a signal while the last process is already exiting.
-// Only defer the decision for the launcher's own, still-reserved leader.
-func exitingLeader(pgid int) bool {
-	k, err := unix.SysctlKinfoProc("kern.proc.pid", pgid)
-	if err != nil || k.Eproc.Pgid != int32(pgid) || k.Proc.P_flag&workingOnExit == 0 {
+// launchGroupExiting reports that every member of the group has exited or is
+// exiting. The kernel no longer signals such a process, and it can't fork.
+func launchGroupExiting(pgid int) bool {
+	pids, err := listPids(procPgrpOnly, uint32(pgid))
+	if err != nil || !slices.Contains(pids, pgid) {
 		return false
 	}
-	pids, err := listPids(procPgrpOnly, uint32(pgid))
-	return err == nil && len(pids) == 1 && pids[0] == pgid
+	for _, pid := range pids {
+		k, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+		if err == nil && k.Eproc.Pgid == int32(pgid) && k.Proc.P_flag&workingOnExit != 0 {
+			continue
+		}
+		if alive, err := sameProcess(pid, ""); err != nil || alive {
+			return false
+		}
+	}
+	return true
 }
 
 // Darwin's killpg1 skips zombies and returns EPERM when it finds no
