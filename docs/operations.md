@@ -2108,6 +2108,39 @@ the owner changes to `operator`. Follow `next` by draining the host with
 The worker keeps the RAM reserved until both the stop call and the installer
 tree finish. Confirm quiescence before changing the profile or resuming.
 
+### Keep a computer's network quiet for a while
+
+Something on a shared Wi-Fi or a thin link can need steady timing for a few
+minutes, such as live video between two devices. On the computer whose uploads
+get in its way, run:
+
+```sh
+myce quiet 20m               # submissions from this computer share 5 MB/s
+myce quiet 20m --rate 0.5    # megabytes a second, from 0.1
+myce quiet                   # show it
+myce quiet off
+```
+
+It slows the files that `myce` and the Python client of this account submit
+from this computer. Together they stay within the rate, and running uploads
+follow within a tenth of a second. Jobs are still submitted. An upload held up
+for more than a second says why and until when on stderr, also with `--id-only`
+or `--summary`. Run it again to extend it or change the rate; the latest call
+wins. It ends by itself at the time given, at most an hour away, even if the
+program that asked has died or the computer restarted.
+
+These are not slowed:
+
+- Results and saves that this computer's worker sends. A finished job would
+  hold its cores and memory until they arrive. If that traffic is too much,
+  turn the worker off first: `myce host off --wait HOST`.
+- Files that only this computer has and another one needs. While it is quiet,
+  another computer or the queue sends every file it also has.
+- Downloads.
+- `myce` and Python clients older than this command.
+
+On Windows each Python process keeps the rate by itself.
+
 ### Network and discovery
 
 Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
