@@ -29,6 +29,8 @@ import (
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
+	"mycelium/v7/standby"
+	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
 
@@ -41,7 +43,8 @@ var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string // the queue database
+	DB          string          // the queue database
+	Standby     *standby.Config // send every commit through a log that other machines can hold; nil keeps the queue to itself
 	FileStore   FileStoreConfig
 	Clock       contract.Clock
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
@@ -61,6 +64,8 @@ type QueueNode struct {
 	Handler      http.Handler
 	cfg          QueueConfig
 	backup       *queueBackup
+	claim        *store.Claim
+	standby      *standby.Node // nil for a queue that keeps to itself
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
@@ -71,24 +76,43 @@ type QueueNode struct {
 
 // NewQueue opens the queue database and its configured file store.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
+	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}}
+	if err := n.open(); err != nil {
+		if n.claim != nil {
+			err = errors.Join(err, n.release())
+		}
+		return nil, err
+	}
+	return n, nil
+}
+
+func (n *QueueNode) open() error {
+	cfg := n.cfg
 	newPlanner := planners[cfg.Planner]
 	if newPlanner == nil {
-		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
+		return fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
 	}
 	local := filepath.Dir(cfg.DB)
 	var watch func(contract.Snapshot, contract.Plan)
 	if cfg.Shadow != "" {
 		beside := planners[cfg.Shadow]
 		if beside == nil {
-			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
+			return fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
 		}
 		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
 	}
 	if err := cfg.FileStore.validate(local); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.MkdirAll(local, 0o700); err != nil {
-		return nil, err
+		return err
+	}
+	if err := noMember(local); err != nil {
+		return err
+	}
+	var err error
+	if n.claim, err = store.Take(cfg.DB); err != nil { // before anything here changes a file
+		return err
 	}
 	root, floor := local, uint64(0)
 	if cfg.FileStore.Mount == "" {
@@ -97,7 +121,6 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			root = cfg.FileStore.Root
 		}
 	}
-	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}}
 	host := "queue"
 	if cfg.API.Local != nil && cfg.API.Local.Host != "" {
 		host = cfg.API.Local.Host
@@ -115,7 +138,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		return n.Queue.FileReused(ctx, ref)
 	}))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	n.pressure = blobs.Pressure()
 	var storeHost string
@@ -128,7 +151,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	}
 	checkInputs := files.CheckInputs(cfg.NASRoot)
 	config := core.Config{
-		DB: cfg.DB, Clock: cfg.Clock, Blobs: blobs,
+		DB: cfg.DB, Claim: n.claim, Clock: cfg.Clock, Blobs: blobs,
 		CheckInputs: func(ctx context.Context, s contract.Spec) []error {
 			findings := checkInputs(ctx, s)
 			refs, err := env.ProjectWheelFiles(s.Environment.LockFile, s.Environment.Files)
@@ -157,12 +180,12 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		FileRetention: cfg.Retention,
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
-	if err := noMember(local); err != nil {
-		return nil, err
+	if err := n.openStandby(context.Background(), &config); err != nil {
+		return err
 	}
 	q, err := core.Open(config)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
@@ -171,8 +194,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 		if cfg.FileStore.Migrate {
 			if err := n.cold.RestoreUploads(); err != nil {
-				n.Close()
-				return nil, err
+				return errors.Join(err, q.Close())
 			}
 		}
 	}
@@ -186,7 +208,7 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 		}
 	}
 	n.Handler = n.HandlerWith(cfg.API)
-	return n, nil
+	return nil
 }
 
 // noMember refuses to start beside a queue of the replicated kind that never
@@ -215,7 +237,11 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	o.RecordRetention = n.Queue.RecordRetentionHealth
 	o.Pipeline, o.CheckinHints = n.Queue, n.Queue
-	return api.Handler(n.Queue, n.Blobs, o)
+	h := api.Handler(n.Queue, n.Blobs, o)
+	if n.standby != nil {
+		return n.standby.Door(h)
+	}
+	return h
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a
@@ -268,11 +294,17 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	// Stop on a corrupt database. The restart checks it all again, and
 	// refuses to open until it is restored.
 	damaged := n.Queue.Damaged()
+	var lost <-chan struct{}
+	if n.standby != nil {
+		lost = n.standby.Failed()
+	}
 	clock := n.cfg.Clock
 	for {
 		select {
 		case <-damaged:
 			return n.Queue.DamageErr()
+		case <-lost:
+			return n.standby.Err()
 		case <-ctx.Done():
 			joined.Wait()
 			return errors.Join(deliverErr, sweepErr)
@@ -362,7 +394,7 @@ func hiddenPaths(home string, n contract.NodeConfig) (roots, credentials []strin
 }
 
 // Close closes the queue database.
-func (n *QueueNode) Close() error { return n.Queue.Close() }
+func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.release()) }
 
 func (n *QueueNode) StartServing() { n.Queue.StartServing() }
 

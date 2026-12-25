@@ -393,6 +393,12 @@ func RestoreQueueBackup(ctx context.Context, backup, dir string, out io.Writer) 
 	if err := noMember(dir); err != nil {
 		return err
 	}
+	// A start would replay the log over the restored queue.
+	if _, err := os.Lstat(filepath.Join(dir, store.StandbyDir)); err == nil {
+		return fmt.Errorf("%s holds a queue's log; restore into an empty directory", dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	fmt.Fprintf(out, "Restoring queue backup from %s at sequence %d.\n", time.Unix(0, h.At).UTC().Format(time.RFC3339), h.Sequence)
 	if err := store.Restore(ctx, filepath.Join(dir, "queue.db"), h.Sequence, func(f *os.File) error {
 		digest, err := h.digest(io.TeeReader(in, f))

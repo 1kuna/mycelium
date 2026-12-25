@@ -80,8 +80,6 @@ type Job struct {
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
 
-	// Limit immediate placement retries across grants and leader changes.
-
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
 	// CancelAcked is when a cancel first reached this job after it had

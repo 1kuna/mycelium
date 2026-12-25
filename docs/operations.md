@@ -1540,8 +1540,8 @@ untouched and `queue.db.rebuild-tried` beside it. Starts within the next hour
 serve at the old size. A later start after a clean stop tries again; remove
 that file to try sooner.
 
-If `queue.db` is a symlink, all these files are beside the database it points
-to. A link to a missing file refuses to start.
+If you made `queue.db` a symlink, all these files are beside the database it
+points to. A link to a missing file refuses to start.
 
 ### Schedule queue backups
 
@@ -1572,6 +1572,35 @@ before the restore. Move the old `queue-backup.db` aside once the restored
 queue is verified, and backups continue. Decisions made
 after the backup are lost: reconcile worker custody and external files before
 exposing the queue to workers.
+
+### Send the queue's commits through a log
+
+`"standbys": true` in the queue's `config.json` is the first part of
+[a queue that survives its own machine](design-queue-failover.md). It's off by
+default and doesn't add a second machine yet, so it protects nothing by itself.
+Use it on generated data until the other build steps are in.
+
+The database then moves into `standby/`, beside where it was. Each commit is
+synced to a log there before any reply leaves, so `standby/queue.db` alone may
+miss recent decisions. Never delete or edit anything in that folder.
+
+`queue.db` becomes a link that leads nowhere. Offline commands and releases that
+don't know the log refuse to open it, because a decision written without the log
+would be lost. To go back to such a release, first remove the setting and
+restart the queue. That copies the log into the database, puts it back as
+`queue.db` and removes the folder. Then install the older release.
+
+If the queue refuses to start because `standby/queue.db` holds a queue and
+`queue.db` doesn't lead there, someone put another file in its place or removed
+the link. Move away the one that isn't yours. To put the link back, run
+`ln -s standby/needs-a-newer-myce/queue.db queue.db` in the queue's folder.
+Restore a backup into an empty directory, as above.
+
+If the disk fills up, the queue ends and starts again until there is room. What
+it confirmed is kept.
+
+The setting needs a disk that can hold links, so it doesn't work on Windows
+without the right to make them.
 
 ### Open a queue from before the plain database
 
