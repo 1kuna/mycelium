@@ -2535,7 +2535,7 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 	}
 }
 
-func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
+func TestEnvironmentHeadroomWaitPausesStartWindow(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
@@ -2555,7 +2555,7 @@ func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 	e.clock.Advance(31 * time.Second)
 	e.checkin("m1", "s1")
 	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" || got.InfrastructureRetries != 0 {
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 {
 		t.Fatalf("after the start window: state %s, diagnostic %q, retries %d", got.State, got.DiagnosticCode, got.InfrastructureRetries)
 	}
 }
