@@ -42,8 +42,9 @@ derived variant is never first choice by default: it has to be shown.
    as an area. Black-and-white masks are judged by the share of pixels that
    flips, with the noise measured over a numbered set of them. Small numbers
    are judged apart from large ones beside them. An answer that says next to
-   nothing, or a trial that ran nothing on the GPU, settles nothing: the form
-   is tried again later, after a wait that doubles.
+   nothing, a trial that ran nothing on the GPU, or one that could not write down
+   all it saw, as on a full disk, settles nothing: the form is tried again
+   later, after a wait that doubles.
 4. An agreeing form is shown: later jobs of the same project and kind of work
    may run in it on that kind of GPU, priced from its measured setup and run
    times. A disagreeing one is refused, and so is one whose answer
@@ -129,17 +130,28 @@ What it doesn't promise:
 - **Numbers too small for their format say nothing.** Training in float16 without a loss
   scaler gives gradients below what float16 can hold, and a right GPU then loses
   part or all of them, as the original one would. The check works out how much can be lost in each
-  call and allows no more than that. If all of an answer can be lost, that call counts as not looked at.
+  call. Where that is more than a tenth of an answer, the answer isn't judged. Each output of an operation
+  counts by itself: a gradient that can be judged doesn't speak for one beside it that can't. Up to eight
+  more calls get the chance to show each. For attention over 1,000 positions in float16, with
+  gradients of 0.0001, an error of up to 6% in the query's gradient still counts as checked;
+  with gradients of 0.00001 on NVIDIA nothing does.
 - **Some operations nothing can judge:** sparse tables, tables with rows of
   different lengths, `lstsq`, eigenvalues of matrices that aren't symmetric, an LSTM
-  that also drops values at random, and anything over 1 GB. A job that calls one never proves its form, even if its files match: the form
+  that also drops values at random, and anything over 1 GB. A checked job that calls one, or that has an
+  answer no call could judge, never proves its form, even if its files match: the form
   stays unproven, and the reason a job waits names the operation. Operations that
   only ever gave one value, such as zeros, did agree with the CPU and don't stand in
   the way; the reason names them if the form is refused.
+- **Long running sums differ between makers.** NVIDIA adds up a `cumsum` over any dimension but the last one number
+  after the other, so rounding adds up too: by up to 0.05% over a million numbers in 32-bit. The check measures that for the call's own
+  length and layout, and leaves unjudged what only such adding explains. In 16 bits NVIDIA's
+  long running sums are off by 0.1% to 100% where Apple's are right, so a form that uses them is refused.
 - **Matrices taken apart have several right answers.** SVD, `eigh`, QR and LU are
   judged by whether their pieces make the matrix again, have right angles, and
   give the right singular values or eigenvalues. That finds errors above about
   0.0001% of the largest number for each row the matrix has: 0.01% at 64 rows.
+- **An inverse or a solution is judged by whether it solves the equations.** Where a matrix nearly has none, right answers
+  differ widely, also between processors.
 
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
