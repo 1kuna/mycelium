@@ -113,6 +113,34 @@ func TestSnapshotWorktree(t *testing.T) {
 	}
 }
 
+// A linked worktree runs under its project's name, declared or not.
+func TestWorktreeProject(t *testing.T) {
+	made, _ := checkout(t, map[string]string{"a.py": "print(1)\n", ".gitignore": ".mycelium/\n"})
+	home, tree := filepath.Join(t.TempDir(), "My App"), filepath.Join(t.TempDir(), "t3-0abc")
+	if err := os.Rename(made, home); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "-C", home, "worktree", "add", "-q", tree).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	t.Chdir(tree)
+	project := func() string {
+		t.Helper()
+		sub, _, err := Portable(context.Background(), PortableOptions{Command: []string{"python3", "a.py"}, Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return sub.Spec.Project
+	}
+	if got := project(); got != "my-app" {
+		t.Fatalf("inferred %q", got)
+	}
+	writeFiles(t, home, map[string]string{".mycelium/adapter.yaml": "project: declared\n"})
+	if got := project(); got != "declared" {
+		t.Fatalf("declared %q", got)
+	}
+}
+
 func TestSuiteTools(t *testing.T) {
 	ctx := context.Background()
 	bin := t.TempDir()
@@ -177,6 +205,23 @@ func TestSuiteTools(t *testing.T) {
 	}
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
 		t.Fatal(err)
+	}
+	// Workers have no launchers, so --lock none and a saved entry get one too.
+	// Any other tool stays the worker's own.
+	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
+	tree, _, err := worktree(ctx, bare, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ command, supplied string }{{"uv run a.py", "uv 0.9"}, {"ffmpeg -version", ""}} {
+		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "")
+		if err != nil || strings.Join(s.supplied, ",") != tc.supplied || s.note != "" {
+			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
+		}
+	}
+	e := spec{Run: runSpec{Command: []string{"sh", "-c", "uv run a.py"}}, Needs: needs{Tools: []string{"uv", "ffmpeg"}}}
+	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
+		t.Fatalf("entry: %+v %v", e, err)
 	}
 	// A script without an extension names an exact Python.
 	dir, _ = checkout(t, map[string]string{"tools/run": "#!/bin/sh\nexec uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
@@ -452,6 +497,7 @@ func TestReturnFiles(t *testing.T) {
 // A rerun replaces what an earlier run left, here or outside the project. An
 // older run collected late doesn't, and an edit always stays.
 func TestLandAgain(t *testing.T) {
+	t.Setenv("COPYFILE_DISABLE", "1") // Keep macOS extended attributes out of the fixture.
 	ctx := context.Background()
 	dir, _ := checkout(t, map[string]string{".gitignore": "out/\n"})
 	other := t.TempDir()

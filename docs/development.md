@@ -34,7 +34,7 @@ path under the race detector.
 go test -race -count=1 ./v7/scenario -run '^TestRestart$'
 ```
 
-Before merging, run the [quick gate and merge checks](#local-merge-proof).
+Before merging, follow the [merge checks](#local-merge-proof).
 
 ## Laptop test gates
 
@@ -52,7 +52,8 @@ Pass `quick BASE` to include a wider batch. Skill or Python client edits also
 run the client suite.
 
 Full runs the Go suite under the race detector, the Python client suite and
-the reusable CI listener tests. Run it once per release batch.
+the reusable CI listener tests. Use it when you want the whole suite in one
+place. A release doesn't need it, because a deploy reads `main`'s CI results.
 
 Gate summaries list the slowest top-level tests. On Linux they also report
 write bytes and cancelled writes per package, including child processes
@@ -135,14 +136,14 @@ commit that was replaced while waiting can't be deployed; deploy a newer one.
 
 To run one shard, use `scripts/gate-checks.sh release --shard 1/4 ./v7/core`.
 
-Run the full gate before a release batch. For deployment, use the
+For deployment, use the
 [v7 deploy command](operations.md#deploy-a-v7-hotfix).
 
 ### Local merge proof
 
-Under the [merge rules](DECISIONS.md#my-41), merge when quick, the change's
-targeted tests and required checks pass. Safety-critical changes also need
-an independent review of the final head (MY-77). Just before
+Under the [merge rules](DECISIONS.md#my-41), merge when the tests that cover
+the change and CI pass. Changes with irreversible effects also need an
+independent review of the final head (MY-77). Just before
 merging, `scripts/gate-merge-check.sh` checks that the branch doesn't revert
 newer main changes (`--allow-reverts` for an intended revert) and that the
 would-be merge builds and vets.

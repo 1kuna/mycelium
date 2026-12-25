@@ -720,7 +720,7 @@ func TestAFailedDiskIsNoticed(t *testing.T) {
 		t.Skip(err)
 	}
 	defer syscall.Unmount(base+"/m", syscall.MNT_DETACH)
-	if why, err := diskTrouble(filepath.Base(loop)); why != "" || err != nil {
+	if why, err := (&kernel{device: filepath.Base(loop)}).trouble(); why != "" || err != nil {
 		t.Fatalf("a disk that works: %q, %v", why, err)
 	}
 	if err := f.turn(true); err != nil {
@@ -729,7 +729,7 @@ func TestAFailedDiskIsNoticed(t *testing.T) {
 	if err := os.WriteFile(base+"/m/f", make([]byte, 32<<20), 0o600); err != nil {
 		t.Logf("the program was told: %v", err)
 	}
-	why, err := diskTrouble(filepath.Base(loop))
+	why, err := (&kernel{device: filepath.Base(loop)}).trouble()
 	if t.Logf("%q", why); why == "" || err != nil {
 		t.Errorf("a disk that lost something passes for one that works: %v, %v", err, f.seen)
 	}

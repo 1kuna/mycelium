@@ -62,6 +62,7 @@ new `--key`.
   run names a missing tool and prints the command that declares it. `uv.lock`
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
+- **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
 
@@ -131,6 +132,8 @@ new `--key`.
   on submission (`--id-only` and `--summary` submissions omit the note).
   To choose for one command, add `--lock requirements.txt` or `--lock none`
   before `--`, for example `myce run --lock none --wait -- bash run.sh`.
+  With `none`, Myce still supplies `uv`, `uvx`, `node`, `npm` and `npx` when the
+  command names them, because workers don't carry them.
   Myce asks for this when a shell command could use either a Python or an
   npm lock. Repeat it with `--resolve`, `--qualify` and any retry.
   With `requirements.txt`, `pylock.toml` or `package-lock.json`, the worker
@@ -329,7 +332,8 @@ have grown.
 ## Environments
 
 Without an environment the command uses the worker's installed tools; list
-them in `needs.tools` so placement skips machines without them. For exact
+them in `needs.tools` so placement skips machines without them. Mycelium supplies
+`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them. For exact
 versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
 other lock with `--lock`, such as `myce init --lock requirements.txt -- COMMAND`.
 

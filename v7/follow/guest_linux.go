@@ -167,9 +167,7 @@ func (k *kernel) follow(over chan struct{}) {
 	}
 }
 
-// diskTrouble is what the kernel has said of a disk that failed.
-func diskTrouble(device string) (string, error) { return (&kernel{device: device}).trouble() }
-
+// trouble is what the kernel has said of a disk that failed.
 func (k *kernel) trouble() (string, error) {
 	unix.Sync()
 	return k.read()

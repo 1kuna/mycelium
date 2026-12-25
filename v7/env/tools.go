@@ -35,9 +35,10 @@ type ToolCheck struct {
 }
 
 type ToolProbe struct {
-	mu    sync.Mutex
-	files map[string]toolFile
-	sdks  map[string][]compilerSDK
+	mu        sync.Mutex
+	files     map[string]toolFile
+	sdks      map[string][]compilerSDK
+	developer func() string // a Mac's full Xcode developer folder, "" without one
 }
 
 type compilerSDK struct {
@@ -53,7 +54,32 @@ func NativeToolProbe() ToolProbe {
 			[]string{os.Getenv("ONEAPI_ROOT"), "/opt/intel/oneapi"},
 		)
 	}
+	if runtime.GOOS == "darwin" {
+		return ToolProbe{developer: func() string {
+			return xcodeDeveloper("/var/db/xcode_select_link", "/Applications/Xcode.app/Contents/Developer")
+		}}
+	}
 	return ToolProbe{}
+}
+
+// Every Mac has these in /usr/bin, but there they only start the copy in a
+// full Xcode, and fail without one.
+var xcodeTools = []string{"actool", "agvtool", "genstrings", "ibtool", "xcodebuild", "xctrace"}
+
+// xcodeDeveloper is the first of the folders that holds a full Xcode: the one
+// chosen with xcode-select, or else the usual place. The Command Line Tools
+// may stay chosen for everything else on the machine.
+func xcodeDeveloper(folders ...string) string {
+	for _, dir := range folders {
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			continue
+		}
+		if _, err := exec.LookPath(filepath.Join(dir, "usr/bin/xcodebuild")); err == nil {
+			return dir
+		}
+	}
+	return ""
 }
 
 func linuxToolProbe(cuda, intel []string) ToolProbe {
@@ -72,6 +98,9 @@ func linuxToolProbe(cuda, intel []string) ToolProbe {
 func (p *ToolProbe) lookup(name string) (string, compilerSDK) {
 	path, err := exec.LookPath(name)
 	if err == nil {
+		if p.xcodeLauncher(name, path) && p.developer() == "" {
+			return "", compilerSDK{}
+		}
 		return path, compilerSDK{}
 	}
 	if errors.Is(err, exec.ErrNotFound) {
@@ -87,10 +116,17 @@ func (p *ToolProbe) lookup(name string) (string, compilerSDK) {
 	return "", compilerSDK{}
 }
 
+func (p *ToolProbe) xcodeLauncher(name, path string) bool {
+	return p.developer != nil && slices.Contains(xcodeTools, name) && filepath.Dir(path) == "/usr/bin"
+}
+
 // Activate adds only the fallback used for a requested compiler. Keep
 // the worker's explicit paths first and other attempts independent.
 func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 	for _, name := range tools {
+		if path, _ := p.lookup(name); p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
+			job["DEVELOPER_DIR"] = p.developer()
+		}
 		if _, ok := p.sdks[name]; !ok {
 			continue
 		}
@@ -171,7 +207,13 @@ func (p *ToolProbe) version(ctx context.Context, name, path string, verify bool)
 	}
 	h := sha256.New()
 	h.Write([]byte(path + "\x00"))
-	for _, part := range toolParts(name, real) {
+	parts := toolParts(name, real)
+	if p.xcodeLauncher(name, path) {
+		// The launcher is the same under every Xcode.
+		dir := p.developer()
+		parts = append(parts, filepath.Join(dir, "usr/bin/xcodebuild"), filepath.Join(filepath.Dir(dir), "version.plist"))
+	}
+	for _, part := range parts {
 		sum := p.digest(ctx, part, verify)
 		if sum == "" {
 			return ""
