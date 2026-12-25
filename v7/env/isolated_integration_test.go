@@ -133,7 +133,7 @@ func nativeIsolatedSourceRecipe(t *testing.T, r contract.EnvironmentRecipe) cont
 	if err != nil || len(variants) != 1 {
 		t.Fatalf("compile native build variant: %v, %v", variants, err)
 	}
-	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true,
+	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, UnhashedImages: true,
 		Kind: contract.MachineKind{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platforms: []string{"cpu"}}}
 	return *variants[0].ForInventory(inv).Environment
 }
