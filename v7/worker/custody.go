@@ -235,7 +235,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 			return removeAttemptTree(a.dirs.Work)
 		}
 		// The queue has some of the log, and what comes next follows it.
-		return removeAllBut(a.dirs.Root, "log", contract.LogSentFile, contract.LogApartFile)
+		return removeAllBut(a.dirs.Root, "log", contract.LogSentFile, contract.LogAheadFile, contract.LogApartFile)
 	}
 	return w.retryCustody(a, func() error {
 		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {

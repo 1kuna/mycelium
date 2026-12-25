@@ -21,7 +21,7 @@ import (
 // queue has it. Offline, nothing is lost and memory doesn't grow; after a
 // worker restart the sent offset carries on from the file beside it.
 type spool struct {
-	path, sentPath string
+	path, sentPath, aheadPath string
 
 	mu   sync.Mutex // appends
 	f    *os.File
@@ -36,7 +36,7 @@ type spool struct {
 }
 
 func openSpool(root string) (*spool, error) {
-	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), apart: filepath.Join(root, contract.LogApartFile), tail: filepath.Join(root, contract.LogTailFile)}
+	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), aheadPath: filepath.Join(root, contract.LogAheadFile), apart: filepath.Join(root, contract.LogApartFile), tail: filepath.Join(root, contract.LogTailFile)}
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
@@ -54,6 +54,9 @@ func openSpool(root string) (*spool, error) {
 		if err == nil && n >= 0 && n <= s.size {
 			s.sent = n
 		}
+	}
+	if data, err := os.ReadFile(s.aheadPath); err == nil {
+		s.ahead, _ = strconv.ParseInt(string(data), 10, 64)
 	}
 	return s, nil
 }
@@ -276,6 +279,9 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 				// The file lost output that the queue has. What it holds
 				// now was written later, so it follows that.
 				s.ahead = cursor - (s.sent - s.base)
+				if err := replaceFile(s.aheadPath, []byte(strconv.FormatInt(s.ahead, 10)), (*os.File).Sync); err != nil {
+					log.Printf("worker: log spool: lost output: %v", err)
+				}
 				continue
 			}
 		}

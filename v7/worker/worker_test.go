@@ -3068,6 +3068,30 @@ func TestRestartBeforeStartKeepsTheLogInStep(t *testing.T) {
 	})
 }
 
+// The worker can restart again after it noticed that a log lost output. What
+// the job writes from then on still follows what the queue has.
+func TestLostLogStaysInStepAfterAnotherRestart(t *testing.T) {
+	root, had := t.TempDir(), strings.Repeat("o", 45)
+	api := &fakeAPI{stale: map[contract.AttemptRef]bool{}, logs: []string{had}, logBytes: map[contract.AttemptRef]int64{ref1: 45}, session: "s"}
+	want := had
+	for _, text := range []string{"Terminated\n", strings.Repeat("n", 60) + "\n", "last\n"} {
+		s, err := openSpool(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Write([]byte(text))
+		w := &worker{session: "s"}
+		w.cfg.API = api
+		if err := w.flushAttempt(t.Context(), &attempt{ref: ref1, spool: s}, true); err != nil {
+			t.Fatal(err)
+		}
+		s.close()
+		if want += text; strings.Join(api.logs, "") != want {
+			t.Fatalf("logs %q, want %q", api.logs, want)
+		}
+	}
+}
+
 type installerRecoveryRunner struct {
 	*fakeRunner
 	step    string
