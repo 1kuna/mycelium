@@ -865,6 +865,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, CutOff: wj.CutOff, GrantedAt: w.now,
+		RAMRoom: w.refusalSample(st.Machine).UsableRAM(),
 	}
 	if !contract.WrittenKey(a.VariantKey) {
 		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}

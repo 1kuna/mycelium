@@ -678,7 +678,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
-		presses := j.v.Refusals.Disk(r.m.v.ID).Presses(p.now)
+		presses := j.v.Refusals.Press(r.m.v.ID, p.now)
 		if !presses {
 			outs = nil
 		}

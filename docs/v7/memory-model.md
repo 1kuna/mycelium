@@ -147,7 +147,14 @@ they stay until RAM is about to run out.
 
 A job past its grant learns from the stop: its next reservation is larger. One
 stopped inside its grant did nothing wrong. It spends no retry and starts again
-where there is room for all of it.
+where there is room for all of it. After three such stops in a row on one
+machine, other programs there come and go too much for it. It then waits longer
+before each next try, from 1 minute up to 64, and other work is stopped for it
+only once 32 minutes have passed since its last stop there, later 64. Its status
+says so, and what its owner can do. Clearly more room than it has tried there
+ends the wait and starts the count again. So does a run there that ends in any
+other way, unless it was stopped for more important work. Production and
+interactive work are not counted. Work with a deadline is, like any other.
 
 The planner steps in earlier for one case only. When jobs of unknown size are
 together on their way to more RAM than there is, it puts back the ones that have

@@ -642,7 +642,7 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 	if p.RetryRAM != nil {
 		// Uncommitted builder RAM cannot exceed the pool's usable room.
 		// Admission also subtracts the reservations held on that worker.
-		if room := sample.usableRAM(); room == 0 || p.WaitingForBuildRAM(sample, room) {
+		if room := sample.UsableRAM(); room == 0 || p.WaitingForBuildRAM(sample, room) {
 			return true
 		}
 	}

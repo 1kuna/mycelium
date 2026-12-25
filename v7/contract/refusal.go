@@ -42,6 +42,10 @@ type Refusal struct {
 	// up to the last one, at KeptAt. See Presses.
 	Kept   int       `json:"kept,omitempty"`
 	KeptAt time.Time `json:"kept_at,omitzero"`
+
+	// Stopped marks runs the worker stopped as the RAM ran out, though the job
+	// kept to its size. It stays when the job starts there again: see StoppedAfter.
+	Stopped bool `json:"stopped,omitempty"`
 }
 
 // The kinds of Refusal. The launch kinds replace each other.
@@ -120,6 +124,11 @@ func (rs Refusals) With(r Refusal) Refusals {
 // Once counts a refusal by machine that leaves nothing to wait for.
 func (rs Refusals) Once(machine string, now time.Time) Refusals {
 	return rs.With(Refusal{Machine: machine, Kind: RefusedOnce, At: now, Times: rs.find(machine, "", RefusedOnce).Times + 1})
+}
+
+// Press says whether machine may still make room for the job: see Presses.
+func (rs Refusals) Press(machine string, now time.Time) bool {
+	return rs.Disk(machine).Presses(now) && rs.RAM(machine).Presses(now)
 }
 
 func (rs Refusals) Without(gone func(Refusal) bool) Refusals {
@@ -206,13 +215,19 @@ func (r Refusal) Again(last Refusal) Refusal {
 	return r
 }
 
+// few is how many failures in a row may be bad luck.
+const few = 3
+
 // Presses says whether the machine may still make room for this work: stop
 // other work for it, or keep disk free for it. After a few refusals that did
 // not help, so it leaves the others alone and only takes room that is free. It
 // presses once more after each of ever longer waits, or room that others always
-// use would never come to it.
+// use would never come to it. Runs stopped as the RAM ran out count the same,
+// but wait 64 minutes at most: see StoppedAfter.
 func (r Refusal) Presses(now time.Time) bool {
-	const few = 3
+	if r.Stopped {
+		return r.Times < few || now.After(r.At.Add(maxDiskDelay<<min(r.Times-few, 1)))
+	}
 	return r.Kept < few || now.After(r.KeptAt.Add(maxDiskDelay<<min(r.Kept-few, 6)))
 }
 
@@ -232,21 +247,57 @@ const ownRAMDelay = 15 * time.Second
 
 // Freed adds what the refused try itself held, which is free again. A kernel
 // kill can take other jobs with it, and the next try needs the machine emptied,
-// so each kill in a row doubles the delay, up to 64 minutes: a job that no
-// machine can hold soon leaves them alone, and one that can run loses no night
-// to it.
+// so each kill in a row doubles the delay.
 func (r Refusal) Freed(ram uint64) Refusal {
 	if ram > 0 {
-		r.Tried, r.After = map[string]uint64{"ram": AddBytes(r.Tried["ram"], ram)}, ownRAMDelay<<min(max(0, r.Times-1), 8)
+		r.Tried, r.After = map[string]uint64{"ram": AddBytes(r.Tried["ram"], ram)}, doubling(r.Times)
 	}
 	return r
 }
 
-// Next is what the owner of a job that the kernel keeps killing for memory can
-// do. One kill asks nothing of them.
+// doubling is the delay after times runs in a row ended for memory, 64 minutes
+// at most: a job that no machine can hold soon leaves the others alone, and one
+// that can run loses no night to it.
+func doubling(times int) time.Duration { return ownRAMDelay << min(max(0, times-1), 8) }
+
+// StoppedAfter counts r, a run the worker stopped as the RAM ran out though the
+// job kept to its size, after last. It had room to start in. Other programs that
+// come and go let it start each time and never finish, and others are stopped
+// for it. So from the third in a row the delay doubles, and Presses holds.
+// Clearly more room than the job has tried there starts the count again.
+func (r Refusal) StoppedAfter(last Refusal, room uint64) Refusal {
+	if !last.Stopped {
+		last = Refusal{}
+	}
+	if !clearlyMore(room, last.Tried["ram"]) {
+		r.Times = last.Times
+	}
+	r.Times++
+	r.Stopped, r.Tried = true, map[string]uint64{"ram": max(room, last.Tried["ram"])}
+	if r.Times >= few {
+		r.After = doubling(r.Times)
+	}
+	return r
+}
+
+// NotLaunched is the count r after a launch there was refused for RAM. That run
+// never began, so it neither adds to the count nor ends it.
+func (r Refusal) NotLaunched(refused Refusal) Refusal {
+	r.At, r.After = refused.At, doubling(r.Times)
+	r.Tried = map[string]uint64{"ram": max(r.Tried["ram"], refused.Tried["ram"])}
+	return r
+}
+
+func clearlyMore(room, tried uint64) bool { return room > AddBytes(tried, max(tried/8, 1<<30)) }
+
+// Next is what the owner of a job that keeps ending for memory can do. One kill
+// or two stops ask nothing of them.
 func (r Refusal) Next() string {
-	if r.Kind != RefusedRAM || r.Times < 2 {
+	switch {
+	case r.Kind != RefusedRAM || r.Times < 2 || r.Stopped && r.Times < few:
 		return ""
+	case r.Stopped:
+		return "other programs on that machine leave too little room for it: use a machine with more memory, or make the job smaller. If they close, it starts by itself"
 	}
 	return "it probably uses more memory than it was given: cancel it, then lower its memory use or batch size, or state a larger memory_gb if a machine has more. If other programs filled the machine, wait"
 }
@@ -340,7 +391,8 @@ func (s Sample) ram() (usable uint64, open bool) {
 	return min(p.Ceiling(), p.FreeBytes-min(p.FreeBytes, p.AdmissionReserve())), !p.BlocksStart()
 }
 
-func (s Sample) usableRAM() uint64 {
+// UsableRAM is the RAM work could start in now.
+func (s Sample) UsableRAM() uint64 {
 	if usable, open := s.ram(); open {
 		return usable
 	}
@@ -408,9 +460,12 @@ func (r Refusal) delayed(m *MachineView) bool {
 		return false
 	}
 	if r.Kind == RefusedRAM {
+		if r.Stopped {
+			return !clearlyMore(m.Sample.UsableRAM(), r.Tried["ram"])
+		}
 		// After a kernel kill, more room can be what else filled the machine and
 		// then let go, and it may do so again.
-		return len(r.Need) > 0 || m.Sample.usableRAM() <= r.Tried["ram"]
+		return len(r.Need) > 0 || m.Sample.UsableRAM() <= r.Tried["ram"]
 	}
 	if !at.After(r.At.Add(time.Minute)) {
 		return true
@@ -422,7 +477,7 @@ func (r Refusal) delayed(m *MachineView) bool {
 	return !slices.ContainsFunc(m.Sample.Disk, func(v DiskVolume) bool {
 		_, refused := r.Need[v.ID]
 		tried, known := r.Tried[v.ID]
-		return known && (refused || len(r.Need) == 0 && tried == fullest) && v.free() > AddBytes(tried, max(tried/8, 1<<30))
+		return known && (refused || len(r.Need) == 0 && tried == fullest) && clearlyMore(v.free(), tried)
 	})
 }
 
@@ -437,7 +492,7 @@ func (r Refusal) short(m *MachineView) bool {
 		return slices.ContainsFunc(m.Sample.Disk, func(v DiskVolume) bool { return missing[v.ID] > v.free() })
 	}
 	if r.Kind == RefusedRAM {
-		return m.Sample.usableRAM() <= r.Room["ram"]
+		return m.Sample.UsableRAM() <= r.Room["ram"]
 	}
 	return !slices.ContainsFunc(m.Sample.Disk, func(v DiskVolume) bool { return m.Sample.staged(v) && v.RoomBytes > r.Room[v.ID] })
 }
