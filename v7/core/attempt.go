@@ -443,27 +443,16 @@ func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, deta
 	q.holdRoute(w, j, machine, variant, hold)
 }
 
-// maxHungChecks is how often in a row a job's check may hang on a machine
-// before its cards there wait for an operator.
-const maxHungChecks = 3
-
-// retryHung keeps a job off the cards its check hung on, and sends it to others
-// at once if there are any. A hang can come hours after the last, once other
-// work has used the card, so only a launch or a new worker ends the row.
+// retryHung keeps a job off the cards its check hung on for a while, and sends
+// it to others at once if there are any. A later try on the same cards is
+// allowed to finish (hung).
 func (q *Queue) retryHung(w *txn, j *store.Job, a *store.Attempt, detail string) {
-	m := w.machine(a.Machine)
+	m, last := w.machine(a.Machine), j.LaunchFailures[a.Machine][a.VariantKey]
 	hold := contract.LaunchFailure{Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Hung: true, Devices: slices.Clone(a.Devices)}
-	last := j.LaunchFailures[a.Machine][a.VariantKey]
-	if last.Hung && last.Session == hold.Session && last.Version == hold.Version && last.Fingerprint == hold.Fingerprint {
+	if last.Hung {
 		hold.Devices = slices.Compact(slices.Sorted(slices.Values(slices.Concat(hold.Devices, last.Devices))))
-		last.Until = &w.now
-	} else {
-		last = contract.LaunchFailure{}
 	}
-	if hold.RetryAfter(last, w.now); hold.Failures >= maxHungChecks {
-		hold.Until = nil
-		hold.Detail = fmt.Sprintf("%d checks in a row hung here. The last: %s", hold.Failures, detail)
-	}
+	hold.RetryAfter(last, w.now)
 	q.holdRoute(w, j, a.Machine, a.VariantKey, hold)
 }
 

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -110,34 +111,31 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 
 func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
 
-// hung says whether a's extension check has stopped working. Then nothing is
-// lost by ending it, and the planner gives its room to work of its rank or
-// higher that waits for it. The silence must exceed what stall allows a
-// command, measured against setups of the same work, else any, and against the
-// time this one worked or a check-in takes.
+// hung says whether a's extension check seems to have stopped working. Then
+// the planner may give its room to work of its rank or higher that waits for
+// it. The silence must exceed what stall allows a command, measured against
+// setups of the same work, and against the time this one worked or a check-in
+// takes.
+//
+// Silence is no proof, so it sets a job aside only once on the same cards. The
+// next try there may take as long as it needs.
 func (q *Queue) hung(j *store.Job, a *store.Attempt, now time.Time) bool {
 	silent := q.reading(a).Quiet
 	if silent == 0 || a.Stop != nil || a.EndedAt != nil || !q.settingUp(j, a, now) {
 		return false
 	}
+	last := j.LaunchFailures[a.Machine][a.VariantKey]
+	if last.Hung && !slices.ContainsFunc(a.Devices, func(id string) bool { return !slices.Contains(last.Devices, id) }) {
+		return false
+	}
 	longest := max(q.window(a.Machine), now.Sub(a.GrantedAt)-silent)
-	work := q.work(j)
-	var same, other time.Duration
-	runs, others := 1, 1 // with this one
+	work, runs := q.work(j), 1 // with this one
 	for _, o := range q.obs {
-		took := o.Setup - o.Staging
-		switch {
-		case o.Outcome != contract.OutcomeAccepted || o.Prepared || took <= 0:
-		case o.Work == work:
-			same, runs = max(same, took), runs+1
-		default:
-			other, others = max(other, took), others+1
+		if took := o.Setup - o.Staging; o.Work == work && o.Outcome == contract.OutcomeAccepted && !o.Prepared && took > 0 {
+			longest, runs = max(longest, took), runs+1
 		}
 	}
-	if runs == 1 {
-		same, runs = other, others
-	}
-	return silent.Seconds() > max(longest, same).Seconds()*max(2, 20/float64(runs))
+	return silent.Seconds() > longest.Seconds()*max(2, 20/float64(runs))
 }
 
 // leaveStuckChecks lets a job go on elsewhere when its hung check doesn't end.

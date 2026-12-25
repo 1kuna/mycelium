@@ -57,10 +57,10 @@ it sets up, for how long and how long a check has been silent. A check that
 shows no sign of work for far longer than the same work's setups took gives way
 (`setup_stalled`) once work of the same or higher rank waits for its card or
 memory. The job then tries again by itself, on another card or machine if one
-fits. After three hangs in a row on a machine it leaves those cards alone, and
-with no other place to go it waits as `launch_failure` for an operator. A check
-that still works, or that nobody waits for, is left alone: cancel it yourself
-if its silence shows that it hangs.
+fits. Silence is no proof, so it gives way only once on the same cards: its next
+try there may take as long as it needs. That one, and a check that still works
+or that nobody waits for, is left alone: cancel it yourself if its silence shows
+that it hangs.
 
 ### Find the outcome later
 

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1101,9 +1102,10 @@ variants:
 	}
 }
 
-// A check that hangs every time once got more patience each time, 83 hours by
-// the third. Now each try gets the same, and the third ends with an operator.
-func TestCheckThatAlwaysHangsWaitsForAnOperator(t *testing.T) {
+// A check that only takes long looks hung. Quick checks of other work once cut
+// its patience to half a minute, and being ended three times left its job for
+// an operator. Now it gives way once, and its next try on that card finishes.
+func TestSlowCheckGivesWayOnce(t *testing.T) {
 	t.Parallel()
 	host := smallGPU
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
@@ -1129,44 +1131,55 @@ variants:
 	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
 		t.Fatal(err)
 	}
-	hangs := f.submit(contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", ExclusiveDevice: true})
-	f.until("offer the image", func() bool { return m.reply.Recipe != nil })
-	m.ready = []string{m.reply.Recipe.Key}
+	m.checks = false
+	spec := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", ExclusiveDevice: true}
+	for i := range 10 {
+		quick := spec
+		quick.Name, quick.Args = "quick", []string{strconv.Itoa(i)}
+		job := f.submit(quick)
+		if i == 0 {
+			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+			m.ready = []string{m.reply.Recipe.Key}
+		}
+		f.until("run it", m.runsAny(job.ID))
+		if err := m.exit(job.ID, 0, nil); err != nil {
+			t.Fatal(err)
+		}
+		m.checkin()
+	}
+	m.checks = true
+	slow := f.submit(spec)
+	f.until("grant the job", func() bool { return m.attempt(slow.ID) != nil })
 	plain := gpu("next", 12)
 	plain.Class, plain.ExclusiveDevice = "production", true
-	var took []int
-	for try := range 3 {
-		f.wait(5 * time.Minute) // past the pause after the last one
-		a := m.attempt(hangs.ID)
-		if a == nil || a.phase != contract.PhasePreparing {
-			t.Fatalf("try %d didn't begin: %+v", try+1, f.job(hangs.ID).Hold)
-		}
-		next := f.submit(plain)
-		minutes := 0
-		for ; a.stop == nil && minutes < 7*24*60; minutes++ {
-			f.clock.Advance(time.Minute)
-			a.quiet += time.Minute
+	next := f.submit(plain)
+	silent := func(a *held, most time.Duration) time.Duration {
+		for a.stop == nil && a.quiet < most {
+			f.clock.Advance(10 * time.Second)
+			a.quiet += 10 * time.Second
 			m.checkin()
 			f.tick()
 			m.checkin()
 		}
-		took = append(took, minutes)
-		if err := m.exit(hangs.ID, 1, nil); err != nil {
-			t.Fatal(err)
-		}
-		m.checkin()
-		f.until("the next job has the card", m.runsAny(next.ID))
-		f.wait(2 * time.Hour) // a row goes on however long others have the card
-		if err := m.exit(next.ID, 0, nil); err != nil {
-			t.Fatal(err)
-		}
-		m.checkin()
+		return a.quiet
 	}
-	if slices.Max(took) > took[0]*3/2 {
-		t.Fatalf("the tries kept the card for %v minutes", took)
+	a := m.attempt(slow.ID)
+	if after := silent(a, 24*time.Hour); a.stop == nil || after < 2*time.Minute {
+		t.Fatalf("its first try was given %v: %+v", after, a.stop)
 	}
-	f.wait(3 * time.Hour)
-	if got := f.job(hangs.ID); got.Hold == nil || got.Hold.Kind != contract.ReasonLaunchFailure || !strings.Contains(got.Hold.Detail, "3 checks in a row hung here") || !strings.Contains(got.Hold.Detail, "cuda:0") {
-		t.Fatalf("after three hangs: %s %+v", got.State, got.Hold)
+	if err := m.exit(slow.ID, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.checkin()
+	f.until("the next job has the card", m.runsAny(next.ID))
+	f.wait(48 * time.Hour) // however long others have the card
+	if err := m.exit(next.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.checkin()
+	f.until("try again", func() bool { b := m.attempt(slow.ID); return b != nil && b.ref != a.ref })
+	f.submit(plain)
+	if b := m.attempt(slow.ID); silent(b, 24*time.Hour) < 24*time.Hour {
+		t.Fatalf("its second try was ended: %+v", b.stop)
 	}
 }
