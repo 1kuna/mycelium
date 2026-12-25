@@ -17,6 +17,12 @@ In the prototype, with a 1.27 GB database, another machine took over 3.5 to
 6.6 seconds after a kill, and a planned move paused the queue for about a
 quarter of a second. A submission took 3 to 11 ms longer than today.
 
+Since then a start also makes its working database from a proven copy
+([item 4](#how-it-works)). For the same 1.27 GB that adds about half a second to
+a planned move on one machine. It adds about 6.5 s to a start on another, where
+the system lets little unwritten data pile up. If that proves too long, a standby
+can keep the working database ready.
+
 ## What it gives
 
 | Question | Answer |

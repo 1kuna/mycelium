@@ -518,3 +518,46 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 		}
 	}
 }
+
+// A standby says that its copy is damaged before the queue needs it.
+func TestAStandbyFindsItsOwnDamage(t *testing.T) {
+	t.Parallel()
+	first := Config{ID: "0", Listen: address(t), Queue: take(t, t.TempDir())}
+	seed(t, first)
+	n, err := Start(first)
+	must(t, err)
+	lead := &queue{Node: n}
+	lead.lead(t)
+	put(t, lead.db, "old", bytes.Repeat([]byte("x"), 100_000))
+	dir := t.TempDir()
+	c := Config{ID: "1", Listen: address(t), Queue: take(t, dir), Joins: true}
+	n, err = Start(c)
+	must(t, err)
+	must(t, lead.Raft.AddNonvoter("1", raft.ServerAddress(c.Listen), 0, 0).Error())
+	for deadline := time.Now().Add(30 * time.Second); !n.file.proven(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no copy arrived")
+		}
+	}
+	must(t, n.Close())
+	c.Queue = take(t, dir)
+	copies, err := c.Queue.Copies()
+	must(t, err)
+	raw, err := os.ReadFile(copies[0])
+	must(t, err)
+	raw[3*4096] ^= 1
+	must(t, os.WriteFile(copies[0], raw, 0o600))
+	n, err = Start(c)
+	must(t, err)
+	select {
+	case <-n.Failed():
+	case <-time.After(30 * time.Second):
+		t.Fatal("a damaged standby goes on")
+	}
+	if err := n.Err(); !errors.Is(err, store.ErrCorrupt) {
+		t.Error(err)
+	}
+	must(t, n.Close())
+	must(t, lead.db.Close())
+	must(t, lead.Close())
+}
