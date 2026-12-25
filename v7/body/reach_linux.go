@@ -169,8 +169,14 @@ func (v *View) stale() string {
 			}
 		}
 		for _, n := range a.of {
-			if n != "" && is(a.l, n) != is(now, n) {
-				return filepath.Join(a.dir, n)
+			p, at := filepath.Join(a.dir, n), is(now, n)
+			// A job that was put away and woke has its own folders here. The ones it
+			// had on its machine are gone.
+			if at == absent && slices.ContainsFunc(v.own, func(o string) bool { return Under(o, p) }) {
+				continue
+			}
+			if n != "" && is(a.l, n) != at {
+				return p
 			}
 		}
 	}
