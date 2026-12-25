@@ -430,7 +430,8 @@ func (p *pageFile) Snapshot() (raft.FSMSnapshot, error) {
 	return copyState{copyID(p.f.Name()), p.pageSize, slices.Clone(p.sums)}, nil
 }
 
-// Restore follows a received copy, which the store already put in place.
+// Restore follows a received copy, which the store already put in place. There is
+// no way back from that, so it ends the process if it can't.
 func (p *pageFile) Restore(in io.ReadCloser) error {
 	in.Close()
 	b, err := (&baseStore{queue: p.queue}).load()
@@ -443,7 +444,10 @@ func (p *pageFile) Restore(in io.ReadCloser) error {
 		p.mu.Unlock()
 		err = removeOthers(p.queue, b.Copy)
 	}
-	return err
+	if err != nil {
+		log.Fatalf("standby: %v", err)
+	}
+	return nil
 }
 
 // removeOthers removes copies that never became this machine's or no longer
@@ -575,12 +579,10 @@ func (b *baseStore) take(received base) error {
 	} else if at != nil && at.Index == received.Index && last > received.Index {
 		return errHere
 	}
-	// After a crash in between, raftLog.follow does the last step.
-	if err := b.save(received); err != nil {
-		return err
-	}
-	if err := b.log.clear(&received.SnapshotMeta); err != nil {
-		return err
+	// After a crash in between, raftLog.follow does the last step. So this ends the
+	// process if the disk fails: it would go on with the copy that was replaced.
+	if err := errors.Join(b.save(received), b.log.clear(&received.SnapshotMeta)); err != nil {
+		log.Fatalf("standby: %v", err)
 	}
 	b.noted.Store(nil)
 	if last >= received.Index { // raft would go on believing that it has these entries

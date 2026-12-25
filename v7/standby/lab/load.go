@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -47,6 +48,8 @@ type load struct {
 	leads    map[uint64]string // which member answered in each term
 	took     map[string][]time.Duration
 	jobs     map[string]string // submission key to confirmed job ID
+	sending  string            // the submission that waits for its confirmation
+	doubled  map[string]bool   // jobs reported as started without one
 	starts   map[string][]string
 	accepted map[string]int // job to the attempt whose result was confirmed
 	wrong    []string
@@ -61,7 +64,7 @@ type load struct {
 }
 
 func newLoad(nodes []string) *load {
-	return &load{nodes: nodes, machines: "w", key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
+	return &load{nodes: nodes, machines: "w", key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, doubled: map[string]bool{}, starts: map[string][]string{},
 		accepted: map[string]int{}, leads: map[uint64]string{}, stop: make(chan struct{}), lastGood: time.Now(), timeout: 2 * time.Second, runs: 3,
 		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, ResponseHeaderTimeout: 30 * time.Second}}}
 }
@@ -101,6 +104,8 @@ func (l *load) answered(kind, at string, term, known uint64) {
 	}
 }
 
+var errStopped = errors.New("stopped")
+
 type refused struct {
 	status int
 	body   string
@@ -116,7 +121,7 @@ func (l *load) call(kind, route string, in, out any) error {
 	for try := 0; ; try++ {
 		select {
 		case <-l.stop:
-			return errors.New("stopped")
+			return errStopped
 		default:
 		}
 		l.mu.Lock()
@@ -212,6 +217,15 @@ func (l *load) probe(at string) {
 	}
 }
 
+func (l *load) stopped() bool {
+	select {
+	case <-l.stop:
+		return true
+	default:
+		return false
+	}
+}
+
 func (l *load) sleep(d time.Duration) bool {
 	select {
 	case <-l.stop:
@@ -222,7 +236,6 @@ func (l *load) sleep(d time.Duration) bool {
 }
 
 func (l *load) submitter() {
-	r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 1))
 	for i := 0; l.sleep(l.submits); i++ {
 		l.mu.Lock()
 		paused := l.paused
@@ -233,17 +246,19 @@ func (l *load) submitter() {
 		key := fmt.Sprintf("%s-%d", l.key, i)
 		s := map[string]any{"name": "lab", "project": "lab", "submission_key": key,
 			"run": map[string]any{"command": []string{"true", key}}, "needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}, "memory_gb": 0.1}}
+		l.mu.Lock()
+		l.sending = key
+		l.mu.Unlock()
 		var j contract.Job
 		if err := l.call("submit", contract.RouteSubmit, s, &j); err != nil {
-			if err.Error() != "stopped" {
+			if !errors.Is(err, errStopped) {
 				l.say("submit: %v", err)
 				return
 			}
 			continue
 		}
-		_ = r
 		l.mu.Lock()
-		l.jobs[key] = j.ID
+		l.jobs[key], l.sending = j.ID, ""
 		l.gap = max(l.gap, time.Since(l.lastGood))
 		l.lastGood = time.Now()
 		l.mu.Unlock()
@@ -274,7 +289,7 @@ func (l *load) worker(id string) {
 		}
 		var out contract.CheckinReply
 		if err := l.call("checkin", contract.RouteCheckin, c, &out); err != nil {
-			if err.Error() != "stopped" {
+			if !errors.Is(err, errStopped) {
 				l.say("check-in: %v", err)
 				return
 			}
@@ -326,7 +341,7 @@ func (l *load) worker(id string) {
 				var no refused
 				if errors.As(err, &no) && strings.Contains(no.Error(), contract.CodeRequestStale) {
 					h.sent = true
-				} else if err.Error() != "stopped" {
+				} else if !errors.Is(err, errStopped) {
 					l.say("result of %v refused: %v", ref, err)
 					l.tell(ref.Job)
 					delete(held, ref)
@@ -341,8 +356,59 @@ func (l *load) worker(id string) {
 	}
 }
 
+// unconfirmed lists the started jobs that no submission was told of, and the
+// submission that could still be.
+func (l *load) unconfirmed() (jobs map[string]bool, sending string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	jobs = map[string]bool{}
+	for id := range l.starts {
+		jobs[id] = !l.doubled[id]
+	}
+	for _, id := range l.jobs {
+		delete(jobs, id)
+	}
+	maps.DeleteFunc(jobs, func(_ string, is bool) bool { return !is })
+	return jobs, l.sending
+}
+
+// doubles reports submissions that the queue took twice: only one of the jobs
+// is ever confirmed.
+func (l *load) doubles() {
+	was, sending := l.unconfirmed()
+	if len(was) == 0 {
+		return
+	}
+	for now := sending; now != "" && now == sending; { // its confirmation is on its way
+		if !l.sleep(20 * time.Millisecond) {
+			return
+		}
+		_, now = l.unconfirmed()
+	}
+	still, _ := l.unconfirmed()
+	for id := range was {
+		if !still[id] {
+			continue
+		}
+		var j contract.Job
+		if err := l.call("job", "GET /api/jobs/"+id, nil, &j); err != nil {
+			if !errors.Is(err, errStopped) {
+				l.say("started job %s: %v", id, err)
+			}
+			continue
+		}
+		if strings.HasPrefix(j.Spec.SubmissionKey, l.key+"-") { // or an earlier load ended before it heard
+			l.say("job %s started, and submission %s was told of another", id, j.Spec.SubmissionKey)
+			l.mu.Lock()
+			l.doubled[id] = true
+			l.mu.Unlock()
+		}
+	}
+}
+
 // check compares the queue with every confirmation given so far.
 func (l *load) check() (jobs, results int) {
+	l.doubles()
 	l.mu.Lock()
 	ids, accepted := map[string]string{}, map[string]int{}
 	for k, id := range l.jobs {
@@ -364,7 +430,9 @@ func (l *load) check() (jobs, results int) {
 		wg.Go(func() {
 			defer func() { <-room }()
 			var j contract.Job
-			if err := l.call("job", "GET /api/jobs/"+id+"?view=status", nil, &j); err != nil {
+			if err := l.call("job", "GET /api/jobs/"+id+"?view=status", nil, &j); errors.Is(err, errStopped) {
+				return
+			} else if err != nil {
 				l.say("confirmed job %s: %v", id, err)
 				return
 			}
@@ -430,7 +498,7 @@ func (l *load) pause() time.Duration {
 			gap = l.gap
 		}
 		l.mu.Unlock()
-		if last.After(asked) || time.Since(asked) > 5*time.Minute {
+		if last.After(asked) || time.Since(asked) > 5*time.Minute || l.stopped() {
 			return gap
 		}
 	}
@@ -479,9 +547,11 @@ type seen struct {
 
 // watch loads members on machines of their own while someone else breaks them.
 // A line on stdin names a fault that begins, and an empty one says that it's
-// over. It then waits until work is confirmed again and checks everything.
+// over. It then waits until work is confirmed again and checks everything. Once
+// stdin is closed it checks a last time, and ends within limit whatever runs.
 func watch(fs *flag.FlagSet, args []string) error {
 	nodes, workers := fs.String("nodes", "", "HTTP addresses"), fs.Int("workers", 20, "")
+	limit := fs.Duration("limit", 3*time.Minute, "how long the last check may take once stdin is closed")
 	submits, file := fs.Duration("submits", 200*time.Millisecond, ""), fs.String("seen", "", "what was confirmed, kept from one watch to the next")
 	fs.Parse(args)
 	l := newLoad(strings.Split(*nodes, ","))
@@ -504,28 +574,46 @@ func watch(fs *flag.FlagSet, args []string) error {
 	for _, at := range l.nodes { // two that answer as the queue at once show here first
 		l.wg.Go(func() { l.probe(at) })
 	}
+	lines := make(chan string, 64)
+	stop := sync.OnceFunc(func() { close(l.stop) })
+	go func() {
+		for in := bufio.NewScanner(os.Stdin); in.Scan(); {
+			lines <- in.Text()
+		}
+		close(lines)
+		time.AfterFunc(*limit, stop)
+	}()
 	name := ""
-	for in := bufio.NewScanner(os.Stdin); in.Scan(); {
-		if in.Text() != "" {
-			name = in.Text()
+	for line := range lines {
+		if line != "" {
+			name = line
 			l.reset()
 			continue
 		}
 		pause := l.pause()
 		jobs, results := l.check()
+		if l.stopped() {
+			break
+		}
 		fmt.Printf("%s %-28s pause %-9s checked %d jobs, %d results, wrong %d\n%s", time.Now().Format(time.TimeOnly), name, pause.Round(time.Millisecond), jobs, results, len(l.wrong), l.report())
 	}
 	l.mu.Lock()
 	l.paused = true
 	l.mu.Unlock()
-	time.Sleep(8 * time.Second)
+	l.sleep(8 * time.Second)
 	jobs, results := l.check()
-	close(l.stop)
+	cut := l.stopped()
+	stop()
 	l.wg.Wait()
 	fmt.Printf("%d jobs and %d results confirmed, wrong %d\n", jobs, results, len(l.wrong))
-	if raw, err = json.Marshal(seen{l.jobs, l.accepted}); err == nil {
-		err = os.WriteFile(*file, raw, 0o600)
+	if err = nil; cut {
+		err = fmt.Errorf("NOT CHECKED: the queue didn't answer to the end of the last check within %s", *limit)
 	}
+	raw, bad := json.Marshal(seen{l.jobs, l.accepted})
+	if bad == nil {
+		bad = os.WriteFile(*file, raw, 0o600)
+	}
+	err = errors.Join(err, bad)
 	if len(l.wrong) != 0 {
 		err = errors.Join(err, errors.New("something confirmed is lost or contradicted"))
 	}

@@ -176,7 +176,7 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 		id   *tls.Certificate
 		line string
 	}{{identity(t), f.line}, {f.id, "another"}, {f.id, ""}} {
-		l, err := newLink("127.0.0.1:0", *stranger.id, func() (string, error) { return stranger.line, nil })
+		l, err := newLink("127.0.0.1:0", *stranger.id, "", func() (string, error) { return stranger.line, nil })
 		must(t, err)
 		defer l.Close()
 		if c, err := l.Dial(raft.ServerAddress(f.members["b"].cfg.Listen), time.Second); err == nil {
@@ -592,6 +592,9 @@ func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
 		if time.Since(start) > 10*time.Second {
 			t.Fatal("home gives no key")
 		}
+	}
+	if b.answers(raft.ServerAddress(c.Listen)) {
+		t.Error("home looks as if it could take the lead")
 	}
 	cancel()
 	<-done

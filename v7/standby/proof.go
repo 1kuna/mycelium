@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 
 	"mycelium/v7/localfs"
@@ -12,7 +13,7 @@ import (
 )
 
 // A machine may use its name, and vote, only if it can prove that its log holds
-// all it ever confirmed and every vote it gave.
+// all it ever confirmed and every vote it gave. The name is in the log too.
 //
 // Each change of the log counts one up, and the same transaction writes a record
 // of what the log then is. The record goes to a file outside the log's folder
@@ -25,7 +26,10 @@ type record struct {
 	Stable     uint32 // checksum of the votes and all else that isn't an entry
 }
 
-var recordKey = []byte("Record")
+var (
+	recordKey = []byte("Record")
+	nameKey   = []byte("Name")
+)
 
 const (
 	recordSize = 32
@@ -171,8 +175,11 @@ func (l *raftLog) proven(path string) (first bool, err error) {
 	return false, fmt.Errorf("%w: %w", store.ErrCorrupt, err)
 }
 
-// begin starts to keep a proof.
-func (l *raftLog) begin(path string) (err error) {
+// begin starts to keep a proof, for the machine with this name.
+func (l *raftLog) begin(path, name string) (err error) {
+	if _, err := l.db.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", nameKey, []byte(name)); err != nil {
+		return err
+	}
 	if l.now, err = recordOf(l.db); err != nil {
 		return err
 	}
@@ -188,6 +195,9 @@ func (l *raftLog) begin(path string) (err error) {
 }
 
 // change makes one change of the log, and returns once it is on disk and proven.
+// If the disk fails while it commits, the process ends: raft would go on without
+// a change that the next start may find here. That start sorts it out, as after
+// any crash.
 func (l *raftLog) change(do func(*sql.Tx) error) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -211,8 +221,11 @@ func (l *raftLog) change(do func(*sql.Tx) error) error {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		log.Fatalf("standby: %v", err)
 	}
 	l.now = now
-	return l.proof.write(now)
+	if err := l.proof.write(now); err != nil {
+		log.Fatalf("standby: %v", err)
+	}
+	return nil
 }

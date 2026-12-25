@@ -85,10 +85,16 @@ the last entry and a checksum of the votes into the log, then syncs the same rec
 to that file, and only then does the change count as made. Raft answers another
 machine after that, so nothing anyone heard of is missing from the proof. An
 ordinary crash can only leave the file one change behind the log, which is fine. A
-write cut short harms one of the file's two slots, and the other is whole. A log
+write cut short harms one of the file's two slots, and the other is whole. If the
+disk fails between the two, the process ends, because Raft would go on without a
+change that the next start finds. A log
 that is behind the file, or isn't what its own record says, has lost something. A
 missing file proves nothing. A log from a version without the file gets one at the
 first start.
+
+The machine's name is in the log too, so it's proven with the rest. The file `id`
+only repeats it for an older release, and is written again if it's lost. A home
+never deletes a copy unless the same queue runs elsewhere at that moment.
 
 So a member whose copy is gone or damaged still votes if its log is proven. The log
 also notes where the copy begins and who the members were. With two voters left the

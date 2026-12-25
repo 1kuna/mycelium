@@ -20,8 +20,8 @@ import (
 )
 
 // raftLog keeps the replicated log and this member's vote in a SQLite file of
-// its own. A call returns once its change is synced, with one sync for each
-// batch.
+// its own. A call returns once its change is synced, with two syncs for each
+// batch: the log's and the proof's.
 type raftLog struct {
 	db   *sql.DB
 	base *baseStore

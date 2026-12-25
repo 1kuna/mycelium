@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/hashicorp/raft"
 
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/store"
 )
 
@@ -41,9 +43,9 @@ func promised(t *testing.T, l *raftLog) string {
 
 // lived is a machine's files at some moments of its life, the last of which is
 // a crash with entries and a vote that are only in the log's WAL.
-func lived(t *testing.T) (c Config, moments []map[string][]byte, knows string) {
+func lived(t *testing.T) (moments []map[string][]byte, knows string) {
 	t.Helper()
-	c = Config{ID: "home", Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
+	c := Config{ID: "home", Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
 	seed(t, c)
 	dir := filepath.Dir(c.Queue.Dir())
 	keep := func() {
@@ -99,7 +101,7 @@ func lived(t *testing.T) (c Config, moments []map[string][]byte, knows string) {
 	keep()
 	knows = promised(t, logs)
 	must(t, errors.Join(logs.Close(), c.Queue.Close()))
-	return c, moments, knows
+	return moments, knows
 }
 
 // The rule: a machine takes part under its name only with all it ever confirmed
@@ -108,7 +110,7 @@ func lived(t *testing.T) (c Config, moments []map[string][]byte, knows string) {
 // the proof was put back to an earlier state together with the log.
 func TestOnlyAWholeLogTakesPart(t *testing.T) {
 	t.Parallel()
-	c, moments, knows := lived(t)
+	moments, knows := lived(t)
 	final := moments[len(moments)-1]
 	t.Log(knows)
 	copies := func(files map[string][]byte) (names []string) {
@@ -124,9 +126,9 @@ func TestOnlyAWholeLogTakesPart(t *testing.T) {
 		t.Fatalf("no crash: %v", final)
 	}
 	harms := []string{"whole", "gone", "flipped", "cut", "old"}
-	files := []string{log, wal, store.ProofFile, start, copies(final)[0]}
+	files := []string{log, wal, store.ProofFile, start, copies(final)[0], "standby/id"}
 	var accepted, refused atomic.Int64
-	try := func(r *rand.Rand, seed uint64, how [5]string) {
+	try := func(r *rand.Rand, seed uint64, how [6]string) {
 		now, old := map[string][]byte{}, map[string]int{}
 		for name, raw := range final {
 			now[name] = raw
@@ -163,8 +165,7 @@ func TestOnlyAWholeLogTakesPart(t *testing.T) {
 		for name, raw := range now {
 			must(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), raw, 0o600))
 		}
-		c := c
-		c.Queue = take(t, dir)
+		c := Config{Queue: take(t, dir)}
 		defer c.Queue.Close()
 		_, logs, _, err := c.files()
 		if err != nil {
@@ -179,6 +180,9 @@ func TestOnlyAWholeLogTakesPart(t *testing.T) {
 		}
 		defer logs.Close()
 		accepted.Add(1)
+		if id, err := os.ReadFile(idPath(c.Queue)); c.ID != "home" || string(id) != "home" || err != nil {
+			t.Errorf("seed %d, %v: its name is %q, and the file has %q, %v", seed, how, c.ID, id, err)
+		}
 		if has := promised(t, logs); has != knows {
 			if how[2] == "old" && how[0] != "whole" || how[2] == "old" && how[1] != "whole" {
 				return // both put back
@@ -186,13 +190,13 @@ func TestOnlyAWholeLogTakesPart(t *testing.T) {
 			t.Errorf("seed %d, %v from %v: it takes part, and knows only: %s", seed, how, old, has)
 		}
 	}
-	var all [][5]string
-	for i := range 5 * 5 * 5 * 5 * 5 {
-		all = append(all, [5]string{harms[i%5], harms[i/5%5], harms[i/25%5], harms[i/125%5], harms[i/625]})
+	var all [][6]string
+	for i := range 5 * 5 * 5 * 5 * 5 * 5 {
+		all = append(all, [6]string{harms[i%5], harms[i/5%5], harms[i/25%5], harms[i/125%5], harms[i/625%5], harms[i/3125]})
 	}
 	if os.Getenv("EVERY_HARM") == "" {
 		rand.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
-		all = all[:len(all)/8]
+		all = all[:len(all)/40]
 	}
 	var tries sync.WaitGroup
 	for part := range slices.Chunk(all, len(all)/8+1) { // each waits for the disk most of the time
@@ -266,8 +270,43 @@ func TestACrashIsNoLoss(t *testing.T) {
 		if first, err := l.proven(q.Proof()); err != nil || !first {
 			t.Fatalf("an earlier version's log: %v %v", first, err)
 		}
-		must(t, l.begin(q.Proof()))
+		must(t, l.begin(q.Proof(), "home"))
 		reopen("after an upgrade")
+	}
+}
+
+// If the disk refuses the proof after the log has a change, the process ends.
+// Raft would go on without the change, which the next start finds here.
+func TestAFailedProofEndsTheProcess(t *testing.T) {
+	if dir := os.Getenv("FAILED_PROOF"); dir != "" {
+		c := Config{Queue: take(t, dir)}
+		_, l, _, err := c.files()
+		must(t, err)
+		last, err := l.LastIndex()
+		must(t, err)
+		must(t, l.proof.f.Close()) // no write reaches it
+		err = l.StoreLogs([]*raft.Log{{Index: last + 1, Term: 9, Type: raft.LogNoop}, {Index: last + 2, Term: 9, Type: raft.LogNoop}})
+		t.Fatalf("it goes on: %v", err)
+	}
+	t.Parallel()
+	_, l := starts(t)
+	q := l.base.queue
+	last, err := l.LastIndex()
+	must(t, err)
+	must(t, errors.Join(l.Close(), q.Close()))
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAFailedProofEndsTheProcess$")
+	cmd.Env = append(os.Environ(), "FAILED_PROOF="+filepath.Dir(q.Dir()))
+	testhost.InheritSlot(cmd)
+	if said, err := cmd.CombinedOutput(); err == nil || strings.Contains(string(said), "it goes on") || !strings.Contains(string(said), "standby: ") {
+		t.Fatalf("%v: %s", err, said)
+	}
+	again := Config{Queue: take(t, filepath.Dir(q.Dir()))}
+	defer again.Queue.Close()
+	_, l, _, err = again.files()
+	must(t, err)
+	defer l.Close()
+	if now, err := l.LastIndex(); now != last+2 || err != nil {
+		t.Errorf("the log ends at %d and not %d: %v", now, last+2, err)
 	}
 }
 

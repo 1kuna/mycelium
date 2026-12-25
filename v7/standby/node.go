@@ -13,6 +13,7 @@
 package standby
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/tls"
@@ -82,7 +83,9 @@ func (c Config) newID() string {
 }
 
 func logPath(q *store.Claim) string { return filepath.Join(q.Dir(), "log.db") }
-func idPath(q *store.Claim) string  { return filepath.Join(q.Dir(), "id") }
+
+// idPath holds the name for a release that keeps none in the log.
+func idPath(q *store.Claim) string { return filepath.Join(q.Dir(), "id") }
 
 // Node is one machine's member.
 type Node struct {
@@ -134,7 +137,7 @@ func Seed(c Config, file string) error {
 	if err := errors.Join(localfs.WriteDurable(idPath(c.Queue), []byte(c.ID)), SetLineage(c.Queue, rand.Text())); err != nil {
 		return err
 	}
-	logs, err := newLog(c.Queue)
+	logs, err := newLog(c.Queue, c.ID)
 	if err != nil {
 		return err
 	}
@@ -175,25 +178,22 @@ func Start(c Config) (*Node, error) {
 	}
 	if c.Joins {
 		// A new member names itself once, and keeps the name with its copy.
-		if _, err := os.Stat(idPath(c.Queue)); errors.Is(err, os.ErrNotExist) {
+		if left, err := c.left(); err != nil {
+			return nil, err
+		} else if !left {
 			if err := Forget(c.Queue); err != nil { // it may have been cut short
 				return nil, err
 			}
-			logs, err := newLog(c.Queue)
+			logs, err := newLog(c.Queue, c.newID())
 			if err != nil {
 				return nil, err
 			}
 			if err := logs.Close(); err != nil {
 				return nil, err
 			}
-			if err := localfs.WriteDurable(idPath(c.Queue), []byte(c.newID())); err != nil {
-				return nil, err
-			}
 		}
 	}
-	if err := c.fill(); err != nil {
-		return nil, err
-	}
+	c.fill()
 	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), serving: make(chan struct{}), probe: probe}
 	if _, err := os.Stat(badPath(c.Queue)); err == nil {
 		n.bad.Store(true)
@@ -215,7 +215,7 @@ func Start(c Config) (*Node, error) {
 	} else if c.Identity == nil {
 		trans, err = raft.NewTCPTransport(c.Listen, nil, 3, 5*time.Second, log.Writer())
 	} else {
-		if n.link, err = newLink(c.Listen, *c.Identity, func() (string, error) { return Lineage(c.Queue) }); err == nil {
+		if n.link, err = newLink(c.Listen, *c.Identity, "", func() (string, error) { return Lineage(c.Queue) }); err == nil {
 			trans = raft.NewNetworkTransport(n.link, 3, 5*time.Second, log.Writer())
 		}
 	}
@@ -256,9 +256,9 @@ func (c Config) raft() *raft.Config {
 	return rc
 }
 
-// newLog puts an empty log and its proof in place of any that is here. Until this
-// machine has a name, neither counts.
-func newLog(q *store.Claim) (*raftLog, error) {
+// newLog puts an empty log and its proof in place of any that is here, for a
+// machine with a new name.
+func newLog(q *store.Claim, name string) (*raftLog, error) {
 	for _, path := range []string{logPath(q), logPath(q) + "-wal", logPath(q) + "-shm", q.Proof()} {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -268,14 +268,27 @@ func newLog(q *store.Claim) (*raftLog, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := errors.Join(logs.begin(q.Proof()), localfs.SyncParent(logPath(q))); err != nil {
+	if err := errors.Join(logs.begin(q.Proof(), name), localfs.SyncParent(logPath(q))); err != nil {
 		return nil, errors.Join(err, logs.Close())
 	}
 	return logs, nil
 }
 
-// files opens what a member keeps, without taking part.
-func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err error) {
+// left reports whether a member's files, or some of them, are here.
+func (c Config) left() (bool, error) {
+	copies, err := c.Queue.Copies()
+	for _, path := range []string{logPath(c.Queue), c.Queue.Proof(), filepath.Join(c.Queue.Dir(), baseName)} {
+		if _, bad := os.Stat(path); bad == nil {
+			return true, err
+		} else if !errors.Is(bad, os.ErrNotExist) {
+			err = errors.Join(err, bad)
+		}
+	}
+	return len(copies) != 0, err
+}
+
+// files opens what a member keeps, without taking part, and learns its name.
+func (c *Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err error) {
 	f = &pageFile{queue: c.Queue}
 	starts = &baseStore{queue: c.Queue, live: f}
 	if logs, err = openLog(c.Queue); err != nil {
@@ -284,7 +297,15 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 	logs.base, starts.log = starts, logs
 	first, err := logs.proven(c.Queue.Proof())
 	if first {
-		err = logs.begin(c.Queue.Proof())
+		name, bad := os.ReadFile(idPath(c.Queue))
+		if bad != nil || len(name) == 0 {
+			err = fmt.Errorf("%w: %s is missing or empty", store.ErrCorrupt, idPath(c.Queue))
+		} else {
+			err = logs.begin(c.Queue.Proof(), string(name))
+		}
+	}
+	if err == nil {
+		err = c.named(logs)
 	}
 	var noted *raft.SnapshotMeta
 	if err == nil {
@@ -315,6 +336,22 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 		return nil, nil, nil, errors.Join(damaged(err), logs.Close(), f.close())
 	}
 	return f, logs, starts, nil
+}
+
+// named takes the name from the log, which is proven.
+func (c *Config) named(logs *raftLog) error {
+	name, err := logs.Get(nameKey)
+	if err == nil && len(name) == 0 {
+		err = fmt.Errorf("%w: the log has no name", store.ErrCorrupt)
+	}
+	if err != nil {
+		return err
+	}
+	c.ID = string(name)
+	if was, err := os.ReadFile(idPath(c.Queue)); err == nil && bytes.Equal(was, name) {
+		return nil
+	}
+	return localfs.WriteDurable(idPath(c.Queue), name)
 }
 
 // damaged says what to do. Only a person can know that no other machine holds
@@ -349,7 +386,7 @@ func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 	return removeOthers(c.Queue, at.Copy)
 }
 
-func (c *Config) fill() error {
+func (c *Config) fill() {
 	if c.Silence == 0 {
 		c.Silence = defaultSilence
 	}
@@ -359,12 +396,6 @@ func (c *Config) fill() error {
 	if c.Trailing == 0 {
 		c.Trailing = defaultTrailing
 	}
-	if c.ID != "" {
-		return nil
-	}
-	id, err := os.ReadFile(idPath(c.Queue))
-	c.ID = string(id)
-	return err
 }
 
 // Known are the members this machine last heard of, read before it takes part.
@@ -376,9 +407,12 @@ func Known(c Config) (servers []raft.Server, self raft.ServerID, err error) {
 	} else if !shipped {
 		return nil, "", os.ErrNotExist
 	}
-	if err := c.fill(); err != nil {
+	if left, err := c.left(); err != nil {
 		return nil, "", err
+	} else if c.Joins && !left {
+		return nil, "", os.ErrNotExist
 	}
+	c.fill()
 	f, logs, base, err := c.files()
 	if err != nil {
 		return c.heard(), raft.ServerID(c.ID), err
@@ -427,11 +461,13 @@ func SetLineage(q *store.Claim, name string) error {
 	return localfs.WriteDurable(lineagePath(q), []byte(name))
 }
 
-// Forget removes this machine's copy, so that it can begin another. Its name
-// goes first: a member that forgot its votes must not vote under it again.
+// Forget removes this machine's copy, so that it can begin another. What proves
+// its log goes first: a member that forgot its votes must not vote under its name
+// again. The group's name stays, so that a home that is cut short here still
+// knows which queue may replace its copy.
 func Forget(q *store.Claim) error {
-	if err := os.Remove(idPath(q)); err == nil {
-		err = localfs.SyncParent(idPath(q))
+	if err := os.Remove(q.Proof()); err == nil {
+		err = localfs.SyncParent(q.Proof())
 		if err != nil {
 			return err
 		}
@@ -443,11 +479,19 @@ func Forget(q *store.Claim) error {
 		return err
 	}
 	for _, e := range all {
-		if e.Name() != "link" && e.Name() != store.StandbyMark {
+		if e.Name() != "lineage" && e.Name() != store.StandbyMark {
 			err = errors.Join(err, os.RemoveAll(filepath.Join(q.Dir(), e.Name())))
 		}
 	}
 	return errors.Join(err, localfs.SyncParent(idPath(q)))
+}
+
+// ForgetGroup does so for a queue that no longer runs.
+func ForgetGroup(q *store.Claim) error {
+	if err := Forget(q); err != nil {
+		return err
+	}
+	return SetLineage(q, "") // last: an old copy without it could join another queue
 }
 
 // Failed is closed once the queue on this machine must end. Err says why.

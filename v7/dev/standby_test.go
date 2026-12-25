@@ -2,6 +2,7 @@ package dev
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -48,6 +51,77 @@ func TestStandbyOnAndOff(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir)); (err == nil) != on {
 			t.Errorf("log folder with the log %v: %v", on, err)
 		}
+	}
+}
+
+// Whatever its home loses in standby/, the queue either starts with its jobs, or
+// stops and leaves the rest as it is. No other machine has a copy here.
+func TestHomeKeepsTheOnlyCopy(t *testing.T) {
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue", "queue.db"), Clock: contract.SystemClock{}, Standby: &StandbyConfig{}}
+	n, err := NewQueue(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := submitStandby(t, n, "one")
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Then it listens for others, and asks them. None answers.
+	member := *cfg.Standby
+	member.Listen, member.Package.Joining, member.Silence = "127.0.0.1:0", ":1", 200*time.Millisecond
+	cfg.Standby = &member
+	dir := filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir)
+	for _, lost := range []struct {
+		names  string
+		starts bool
+	}{{"id", true}, {"lineage", true}, {"log.db", false}, {"../standby.proof", false}, {"base", false}, {"id log.db base", false}} {
+		t.Run(lost.names, func(t *testing.T) {
+			whole := filepath.Join(t.TempDir(), "whole")
+			if err := os.CopyFS(whole, os.DirFS(dir)); err != nil {
+				t.Fatal(err)
+			}
+			proof, err := os.ReadFile(filepath.Join(dir, "..", store.ProofFile))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range strings.Fields(lost.names) {
+				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			cfg := cfg
+			if lost.starts {
+				ctx = t.Context()
+			}
+			s, err := StandBy(ctx, cfg)
+			if (err == nil) != lost.starts {
+				t.Errorf("starts: %v", err)
+			}
+			if err == nil {
+				if err := s.Release(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if all, err := filepath.Glob(filepath.Join(dir, "copy-*.db")); len(all) != 1 {
+				t.Fatalf("copies: %v %v", all, err)
+			}
+			if lost.starts {
+				return
+			}
+			if err := errors.Join(os.RemoveAll(dir), os.CopyFS(dir, os.DirFS(whole)), os.WriteFile(filepath.Join(dir, "..", store.ProofFile), proof, 0o600)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	cfg.Standby = &StandbyConfig{}
+	if n, err = NewQueue(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if _, err := n.Queue.Job(t.Context(), id); err != nil {
+		t.Error(err)
 	}
 }
 

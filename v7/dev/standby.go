@@ -364,7 +364,7 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	broken := err
 	switch {
 	case errors.Is(err, store.ErrCorrupt):
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist) && !m.home:
 		m.c.Joins, broken = true, nil // it has no copy yet
 	case err != nil:
 		return nil, nil, err
@@ -416,7 +416,7 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 				return nil, nil, ctx.Err()
 			}
 			log.Printf("queue: this computer's copy is of a queue that no longer runs, so it gets a new one")
-			if err := standby.Forget(m.c.Queue); err != nil {
+			if err := standby.ForgetGroup(m.c.Queue); err != nil {
 				return nil, nil, err
 			}
 			m.c.Joins = true
@@ -447,7 +447,7 @@ func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error
 		if err == nil && told.Lineage != line {
 			err = errors.New("the queue that runs elsewhere isn't the one this copy is of")
 			if !m.home {
-				return standby.Forget(m.c.Queue)
+				return standby.ForgetGroup(m.c.Queue)
 			}
 		}
 		if err == nil {

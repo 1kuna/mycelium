@@ -566,7 +566,7 @@ func starts(t *testing.T) (*baseStore, *raftLog) {
 	q := take(t, t.TempDir())
 	must(t, q.MakeDir())
 	b := &baseStore{queue: q, live: &pageFile{queue: q}, fail: func(error) {}}
-	l, err := newLog(q)
+	l, err := newLog(q, "home")
 	must(t, err)
 	t.Cleanup(func() { l.Close(); q.Close() })
 	l.base, b.log = b, l

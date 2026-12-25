@@ -36,7 +36,8 @@ const keyProtocol = "mycelium-standby-key/"
 
 var errStranger = errors.New("standby: not a member of this queue")
 
-func newLink(addr string, id tls.Certificate, lineage func() (string, error)) (*link, error) {
+// newLink listens for both protocols, or for only one.
+func newLink(addr string, id tls.Certificate, only string, lineage func() (string, error)) (*link, error) {
 	l, err := net.Listen("tcp", addr)
 	if err != nil {
 		return nil, err
@@ -61,7 +62,7 @@ func newLink(addr string, id tls.Certificate, lineage func() (string, error)) (*
 			},
 		}, nil
 	}
-	serve := &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return config("") }}
+	serve := &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return config(only) }}
 	in := &link{Listener: tls.NewListener(l, serve), config: config, over: make(chan struct{}),
 		heard: map[string]chan net.Conn{linkProtocol: make(chan net.Conn), keyProtocol: make(chan net.Conn)}}
 	go in.hear()
@@ -148,9 +149,10 @@ func (l *link) giveKey(members func() []raft.Server, key func() string) {
 }
 
 // GiveKey does only that until ctx ends, for a home that can't take part. The
-// others may all have started anew, and wait for the key, as it does for them.
+// others may all have started anew, and wait for the key, as it does for them. To
+// raft it isn't there, so nobody hands it the lead.
 func GiveKey(ctx context.Context, c Config, members []raft.Server) {
-	l, err := newLink(c.Listen, *c.Identity, func() (string, error) { return Lineage(c.Queue) })
+	l, err := newLink(c.Listen, *c.Identity, keyProtocol, func() (string, error) { return Lineage(c.Queue) })
 	if err != nil {
 		log.Printf("standby: %v", err)
 		return
