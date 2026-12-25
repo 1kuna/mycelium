@@ -151,7 +151,7 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
 		return false, err
 	}
-	return direct("the worker could not keep a wheel this install needs")
+	return direct(fmt.Sprintf("the worker could not keep a wheel this install needs: %v", failure))
 }
 
 // sourceWheels are the packages of a requirements file that have no wheel,
