@@ -181,6 +181,13 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 			err = json.Unmarshal(data, &cfg)
 		}
 		if err == nil {
+			// A setting this release doesn't know may be a misspelled limit
+			// on what is rebuilt, so then nothing is.
+			strict := json.NewDecoder(bytes.NewReader(data))
+			strict.DisallowUnknownFields()
+			if e := strict.Decode(new(contract.NodeConfig)); e != nil {
+				cfg.Unknown, cfg.RebuildFor = strings.TrimPrefix(e.Error(), "json: unknown field "), []string{}
+			}
 			return cfg, nil
 		}
 		last = err

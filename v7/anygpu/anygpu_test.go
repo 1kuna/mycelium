@@ -3,6 +3,8 @@ package anygpu
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/png"
@@ -220,6 +222,84 @@ func TestInstallAndReport(t *testing.T) {
 	r, err := ReadReport(dir)
 	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 {
 		t.Errorf("report = %+v, %v", r, err)
+	}
+}
+
+// The layer calls an ordinary operation right on this machine's GPU, and a
+// wrong one wrong, in each number format and in every way one once passed. It
+// needs a GPU and a Python with PyTorch:
+// ANYGPU_PYTHON=.../bin/python go test -run Operations ./v7/anygpu
+func TestOperations(t *testing.T) {
+	python := os.Getenv("ANYGPU_PYTHON")
+	if python == "" {
+		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
+	}
+	type finding struct{ Op, What, Inputs any }
+	run := func(t *testing.T, mode Mode, fault string, args ...string) (checked int, found []finding) {
+		t.Parallel()
+		env, err := Install(t.TempDir(), "cuda", mode, "one")
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := exec.Command(python, args...)
+		c.Env = append(os.Environ(), "ANYGPU_FAULT="+fault)
+		for k, v := range env {
+			c.Env = append(c.Env, k+"="+v)
+		}
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		names, _ := filepath.Glob(filepath.Join(env["ANYGPU_LOG"], "*.json"))
+		for _, name := range names {
+			var report struct {
+				Checked  int
+				Mismatch []finding
+			}
+			b, err := os.ReadFile(name)
+			if err := errors.Join(err, json.Unmarshal(b, &report)); err != nil {
+				t.Fatal(err)
+			}
+			checked, found = checked+report.Checked, append(found, report.Mismatch...)
+		}
+		return checked, found
+	}
+	for _, fault := range []string{"", "softmax=0.01", "softmax=-0.01", "mean=0.01", "linear=0.01", "silu=0.01", "softmax=0.0001"} {
+		t.Run(fault, func(t *testing.T) {
+			checked, found := run(t, Check, fault, "testdata/operations.py")
+			if checked < 100 {
+				t.Fatalf("only %d operations were checked", checked)
+			}
+			if fault == "" {
+				if len(found) != 0 {
+					t.Errorf("right operations were called wrong: %v", found)
+				}
+				return
+			}
+			name, _, _ := strings.Cut(fault, "=")
+			inputs := []string{"float32", "torch.float16", "bfloat16"}
+			if fault == "softmax=0.0001" { // over a long list, where the CPU itself loses a hundred times what a GPU does
+				inputs = []string{"32000), 'torch.float32"}
+			}
+			for _, form := range inputs {
+				if !slices.ContainsFunc(found, func(m finding) bool {
+					return strings.Contains(fmt.Sprint(m.Op), name) && strings.Contains(fmt.Sprint(m.Inputs), form)
+				}) {
+					t.Errorf("a wrong %s in %s passed", name, form)
+				}
+			}
+		})
+	}
+	t.Run("noise", func(t *testing.T) { run(t, Noise, "", "testdata/noise.py") })
+	names, err := exec.Command(python, "testdata/wrong.py").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range strings.Lines(string(names)) {
+		t.Run(name, func(t *testing.T) {
+			if _, found := run(t, Check, "", "testdata/wrong.py", strings.TrimSpace(name)); len(found) == 0 {
+				t.Error("it passed")
+			}
+		})
 	}
 }
 

@@ -13,6 +13,7 @@ const (
 type QueueSettings struct {
 	Planner       string        `json:"planner,omitempty"`
 	RebuildFor    []string      `json:"rebuild_for,omitzero"`
+	RebuildOnly   []string      `json:"rebuild_projects,omitzero"`
 	Shadow        string        `json:"shadow,omitempty"`
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`
 	FileRetention time.Duration `json:"file_retention,omitempty"`
@@ -20,11 +21,11 @@ type QueueSettings struct {
 }
 
 func (n *NodeConfig) Settings() QueueSettings {
-	return QueueSettings{n.Planner, n.RebuildFor, n.Shadow, n.NotifyAllow, n.FileRetention, nil}
+	return QueueSettings{n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow, n.NotifyAllow, n.FileRetention, nil}
 }
 
 func (n *NodeConfig) Use(s QueueSettings) {
-	n.Planner, n.RebuildFor, n.Shadow, n.NotifyAllow, n.FileRetention = s.Planner, s.RebuildFor, s.Shadow, s.NotifyAllow, s.FileRetention
+	n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow, n.NotifyAllow, n.FileRetention = s.Planner, s.RebuildFor, s.RebuildOnly, s.Shadow, s.NotifyAllow, s.FileRetention
 }
 
 // QueueHolder is one machine that holds the queue, for status and health.

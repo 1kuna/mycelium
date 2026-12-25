@@ -225,6 +225,9 @@ func queueRole(args []string) error {
 			go srv.Serve(l)
 		}
 	}
+	if n.Unknown != "" {
+		fmt.Fprintf(os.Stderr, "queue: config.json has a setting this release doesn't know, %s, so no job is rebuilt for another GPU until that is corrected or removed\n", n.Unknown)
+	}
 	root := filepath.Dir(n.DB)
 	var cert tls.Certificate
 	if err = startup.Wait(ctx, "the queue's joining identity", func() (err error) {
@@ -271,7 +274,7 @@ func queueRole(args []string) error {
 			allow, cfg.FileStore = n.NotifyAllow, at.SharedStore(n.NASRoot, settings.Store)
 			member.Package.Settings = settings
 		}
-		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.Shadow
+		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.RebuildOnly, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow
 		q, err = at.Open(cfg)
 		return err
 	})
