@@ -400,7 +400,7 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	l.floor, l.indexBusy = nil, false
 	var rowless, ready []contract.FileRef
 	for _, ref := range l.rowless {
-		if !c.restoring.Load() && l.proven.knows(blobFile(ref)) {
+		if l.proven.knows(blobFile(ref)) {
 			ready = append(ready, ref)
 		} else {
 			rowless = append(rowless, ref) // not read back right: waits for the scan
@@ -784,9 +784,6 @@ func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) 
 		if !strings.HasPrefix(key, wheelsFolder) {
 			l.unindexed = append(l.unindexed, contract.FileRef{SHA256: key, SizeBytes: info.Size()})
 		}
-	}
-	if c.restoring.Load() { // the former store's expiries come first
-		l.unindexed, l.rowless = nil, l.unindexed
 	}
 	if l.refusals > loggedRefusals {
 		log.Printf("queue: %d copies failed since the last comparison", l.refusals)

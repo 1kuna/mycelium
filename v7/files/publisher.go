@@ -190,7 +190,7 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		return err
 	}
 	if !final {
-		if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointSending), data, time.Time{}, checkpointStatusMode); err != nil {
+		if err := writeAtomicMode(filepath.Join(p.dir, contract.CheckpointSending), data, checkpointStatusMode); err != nil {
 			return err
 		}
 	}
@@ -276,7 +276,7 @@ func (p *publisher) acknowledge(gen int64, markerRef contract.FileRef, files con
 // owed, and only then retires the generations below it.
 func (p *publisher) recordAccepted() error {
 	if p.unrecorded != nil {
-		if err := writeAtomicAt(filepath.Join(p.dir, contract.CheckpointAccepted), p.unrecorded, time.Time{}, checkpointStatusMode); err != nil {
+		if err := writeAtomicMode(filepath.Join(p.dir, contract.CheckpointAccepted), p.unrecorded, checkpointStatusMode); err != nil {
 			return err
 		}
 		p.unrecorded, p.pruneBefore = nil, p.accepted
