@@ -871,3 +871,24 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 }
 
 func killFile(i, size int) []byte { return []byte(strings.Repeat(strconv.Itoa(100+i), size/3)) }
+
+// Health counts from records it took earlier, while copies are checked.
+func TestCheckingACopyLeavesRecordsAlreadyReadAlone(t *testing.T) {
+	s, c, _, _ := secondCopies(t)
+	ref := store(t, s, "contents")
+	copyAll(t, c)
+	c.copies.proven.drop(blobFile(ref))
+	c.copies.change(ref.SHA256, func(f *fileCopies) { f.cold = &coldCopy{info: f.cold.info, ready: f.cold.ready} })
+	before := c.copies.get(ref.SHA256)
+	root, err := c.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := c.readBack(t.Context(), root, blobFile(ref), noPause); err != nil {
+		t.Fatal(err)
+	}
+	if before.coldGood() || !c.copies.get(ref.SHA256).coldGood() {
+		t.Fatal("the check changed a record read before it")
+	}
+}
