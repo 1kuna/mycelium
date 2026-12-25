@@ -798,6 +798,54 @@ func TestInterruptedIsolatedInstallKeepsDownloadedBytes(t *testing.T) {
 	}
 }
 
+// compileExit ends the compile of an image as a machine that ran out of
+// something does, and runs every other step for real.
+type compileExit struct {
+	*runtime.Runner
+	exit contract.Exit
+}
+
+func (r compileExit) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
+	if !slices.Contains(s.Command, compileImage) {
+		return r.Runner.Start(ctx, s)
+	}
+	p := &scriptedProc{done: make(chan contract.Exit, 1)}
+	p.end(r.exit)
+	return p, nil
+}
+
+func TestStoppedCompileKeepsTheInstall(t *testing.T) {
+	requireBuildVolume(t)
+	need(t, "curl")
+	wheels := map[string][]byte{"small-1.0-py3-none-any.whl": fixtureWheel(t, "small"), "large-1.0-py3-none-any.whl": fixtureWheel(t, "large")}
+	useRegistry(t, &wheelRegistry{files: wheels})
+	pinnedWheelUV(t, registryPlan(wheels))
+	recipe := uvLockRecipe(wheels)
+	selectIsolatedRecipe(&recipe, "fixture")
+	recipe = recipe.SelectImage()
+	lost := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseContactLost}
+	for name, tc := range map[string]struct {
+		exit contract.Exit
+		lost bool
+	}{
+		"out of memory": {exit: contract.Exit{Code: 137, Signaled: true, OOM: true}},
+		"disk full":     {exit: contract.Exit{Code: 1, DiskFull: true}},
+		"contact lost":  {exit: contract.Exit{Code: 1, Cause: lost}, lost: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := isolatedWheelCache(t, files.NewSweeper(0))
+			c.project.run = compileExit{c.project.run.(*runtime.Runner), tc.exit}
+			act, err := c.Prepare(t.Context(), contract.EnvRequest{Recipe: recipe})
+			if (err != nil) != tc.lost {
+				t.Fatalf("prepare = %v", err)
+			}
+			if err == nil {
+				c.Release(act.Key)
+			}
+		})
+	}
+}
+
 // A wheel can unpack to far more than any lock says. The installer writes to
 // the machine's own disk, so it must not get an archive the machine has not
 // reserved room to unpack.

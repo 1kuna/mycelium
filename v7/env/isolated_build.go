@@ -835,8 +835,44 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	var used uint64
+	if mounted != nil {
+		free, _, err := localfs.Usage(volume)
+		if err != nil {
+			return marker{}, err
+		}
+		used = staging - min(staging, free)
+		wheels, err := wheelsBuiltHere(ctx, environ["UV_CACHE_DIR"])
+		if err != nil {
+			return marker{}, err
+		}
+		m.CompiledHere = compiledHere(wheels)
+	}
+	if runtime.GOOS == "linux" {
+		// Drop the cache's names after measuring staging. Verification
+		// must still reject every remaining hard link in the image.
+		if err := os.RemoveAll(filepath.Join(work, "downloads")); err != nil {
+			return marker{}, err
+		}
+	}
+	// Check names and file types before any privileged read of a build result.
+	check := func() error {
+		phase("verify")
+		err := validateIsolatedTree(ctx, image)
+		if err == nil {
+			err = checkWheelRecords(ctx, image, m)
+		}
+		if err != nil {
+			return buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return marker{}, err
+	}
 	phase("compile")
-	// An image that has no room for its bytecode is published without it.
+	// The image is complete. Whatever the compile runs out of, it is published
+	// with the bytecode it has.
 	copies, need := uint64(0), uint64(0) // reserved for the published copy, and what it takes with bytecode
 	if mounted != nil {
 		copies = staging
@@ -859,38 +895,15 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		m.CPUSeconds += reading.CPUSeconds
 	}
 	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) || hostRefusal(err) && !errors.Is(err, files.ErrNoRoom) {
+		var refused *contract.CauseError
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) ||
+			errors.As(err, &refused) && refused.Cause.Code == contract.CauseContactLost {
 			return marker{}, err
 		}
 		fmt.Fprintf(logs, "environment %s: compiling stopped, so some files have no bytecode: %v\n", short(r.Key), err)
 	}
-	phase("verify")
-	var used uint64
-	if mounted != nil {
-		free, _, err := localfs.Usage(volume)
-		if err != nil {
-			return marker{}, err
-		}
-		used = staging - min(staging, free)
-		wheels, err := wheelsBuiltHere(ctx, environ["UV_CACHE_DIR"])
-		if err != nil {
-			return marker{}, err
-		}
-		m.CompiledHere = compiledHere(wheels)
-	}
-	if runtime.GOOS == "linux" {
-		// Drop the cache's names after measuring staging. Verification
-		// must still reject every remaining hard link in the image.
-		if err := os.RemoveAll(filepath.Join(work, "downloads")); err != nil {
-			return marker{}, err
-		}
-	}
-	// Check names and file types before any privileged read of a build result.
-	if err = validateIsolatedTree(ctx, image); err == nil {
-		err = checkWheelRecords(ctx, image, m)
-	}
-	if err != nil {
-		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+	if err := check(); err != nil {
+		return marker{}, err
 	}
 	phase("relocate")
 	dst := c.envDir(r.Key)
@@ -1166,14 +1179,15 @@ func allocationBytes(size uint64) uint64 {
 // notices a source file the attempt edits. Files that arrived compiled carry a
 // source time the published copy won't have, so they are compiled again.
 // Packages ship templates that do not compile, and an image works without
-// bytecode, so only a build that has to stop fails on this.
+// bytecode, so only a build that has to stop fails on this. Each worker takes
+// about 45 MiB, and more than eight save little.
 const compileImage = `import compileall, multiprocessing, os, py_compile, sys
 from concurrent.futures import ProcessPoolExecutor
 def compiled(name):
     return compileall.compile_file(name, force=True, quiet=1, stripdir=sys.argv[1], prependdir=sys.argv[2],
         invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
 names = [os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files if f.endswith(".py")]
-with ProcessPoolExecutor(mp_context=multiprocessing.get_context("fork")) as pool:
+with ProcessPoolExecutor(min(8, os.cpu_count() or 1), mp_context=multiprocessing.get_context("fork")) as pool:
     if not all(list(pool.map(compiled, names, chunksize=16))):
         print("the files named above have no bytecode")`
 

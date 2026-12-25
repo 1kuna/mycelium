@@ -107,9 +107,9 @@ installs the same way, after those few packages are built into wheels on a
 volume of their own.
 
 The build then compiles the image's Python files, so jobs don't compile their
-imports at every start. An image that has no room for the compiled files is
-published without them. Images built before this change keep working as they
-are.
+imports at every start. The installed image is checked first, so running out of
+disk or memory while compiling only leaves files without bytecode. Images built
+before this change keep working as they are.
 
 Any other build can run package code, so it gets a private writable volume
 that refuses writes past its reservation. It can use system tools, read-only
