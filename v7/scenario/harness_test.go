@@ -352,6 +352,7 @@ type held struct {
 	run       time.Duration // run time its result reports; 0 = a minute
 	staged    uint64
 	staging   time.Duration
+	quiet     time.Duration // how long its check has shown no work
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -371,6 +372,9 @@ func (m *machine) sample() contract.Sample {
 	cards := map[string]uint64{}
 	var readings []contract.AttemptReading
 	for _, a := range m.attempts {
+		if a.phase == contract.PhasePreparing {
+			readings = append(readings, contract.AttemptReading{Ref: a.ref, SetupQuiet: a.quiet})
+		}
 		if a.phase != contract.PhaseRunning && a.phase != contract.PhaseSaving && a.phase != contract.PhaseFrozen {
 			continue
 		}

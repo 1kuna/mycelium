@@ -75,6 +75,24 @@ func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Du
 	return a.quiet.observe(n)
 }
 
+// observeCheck does the same for an extension's check. An installer is left
+// out: it can wait for another job's build, and holds no driver to hang in. A
+// check can load every core and then go on slowly, so its earlier pace asks
+// for no more than a twentieth of one core. Caller holds w.mu.
+func (a *attempt) observeCheck(now time.Time, r contract.AttemptReading) time.Duration {
+	if a.stop != nil || !r.Metered {
+		a.check = quiet{}
+		return 0
+	}
+	n := signs{at: now, cpu: r.CPUSeconds, waited: r.Waited, disk: r.Disk.Bytes(), devices: r.DeviceWork}
+	if a.spool != nil {
+		n.output = a.spool.length()
+	}
+	silent := a.check.observe(n)
+	a.check.pace = min(a.check.pace, 1)
+	return silent
+}
+
 // keepWaited leaves the next worker how long a job has waited for a processor,
 // which its wall time leaves out. Without it that limit comes sooner.
 func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {

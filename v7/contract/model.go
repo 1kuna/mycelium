@@ -573,7 +573,10 @@ type AttemptReading struct {
 	// disk or device activity, output, progress report or save, and under a
 	// twentieth of the CPU it used while working. 0 also means a signal the
 	// worker could not read, so silence is never assumed.
-	Quiet      time.Duration `json:"quiet,omitempty"`
+	Quiet time.Duration `json:"quiet,omitempty"`
+	// SetupQuiet is the same for an extension's check before the command. It
+	// has its own name because older queues would call Quiet a stall there.
+	SetupQuiet time.Duration `json:"setup_quiet,omitempty"`
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
