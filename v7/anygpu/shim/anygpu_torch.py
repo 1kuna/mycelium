@@ -897,7 +897,7 @@ def install(torch):
                     if bad and "conv" in name and inner[1] is SUMS: bad, room, slack = weigh(reach, loss, (torch.float32, CONVS), hidden, gone=gone)
                     far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else 0
                     if bad and far > 1024: bad, room, slack = weigh(reach, loss, (torch.float32, long(far)), hidden, gone=gone)
-                    if bad and name == "aten::cumsum" and not short and got[0].dim() and (n := (x := cargs[0]).shape[d := all_named["dim"]]) > 1024:
+                    if bad and name == "aten::cumsum" and not short and got[0].dim() and (n := (x := cargs[0]).shape[(d := all_named["dim"])]) > 1024:
                         bad, room, slack = weigh([torch.maximum(y, flat64(r).square()) for y, r in zip(reach, ref)], loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
                         # Numbers much alike drift further, always to one side. Adding them up one by one explains that much, so nobody can tell.
                         if bad and bool(((flat64(got[0]) - ref[0]).abs() <= n * 2**-24 * cut([flat64(x).abs().cumsum(d)])[0]).all()): bad, slack = "", [math.inf]
