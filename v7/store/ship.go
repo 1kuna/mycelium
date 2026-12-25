@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -11,17 +10,17 @@ import (
 )
 
 // Shipping copies each commit's changed pages to the machines that stand by
-// (#1176). The WAL then needs no sync of its own: a restart throws it away and
-// replays the shipped pages, which a majority has synced.
+// (#1176). The database itself then needs no sync: the next start makes another
+// from the shipped pages, which a majority has synced.
 type Shipping struct {
+	// File is the database, made for this run alone. The log's own copy is
+	// elsewhere, so nothing another program does to this one outlives the run.
+	File string
 	// Begin counts a commit before anyone can see it. The writer waits until it
 	// has called ship, once, with the pages or with why they can't be told.
 	Begin func() (ship func(Pages, error) error, err error)
 	// Settle returns a wait for every commit begun so far to reach a majority.
 	Settle func() (wait func() error)
-	// Based says the database file holds everything shipped, synced. The
-	// writer waits during the call.
-	Based func() error
 }
 
 // Pages are whole database pages as one or more commits left them.
@@ -156,48 +155,4 @@ func (d *DB) commit(tx *sql.Tx, next uint64) error {
 		return fmt.Errorf("%w: ship: %w", errUnsettled, failed)
 	}
 	return err
-}
-
-// checkpointShipped is checkpoint for a shipped database. The file may only
-// receive what a majority has: a read transaction stops SQLite's copy at the
-// commits that were settled before it.
-func (d *DB) checkpointShipped(run func(string) (int, error)) error {
-	d.wmu.Lock()
-	// Not d.ctx: Close cancels that, and the guard would go while a pass runs.
-	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
-	if err != nil {
-		d.wmu.Unlock()
-		return err
-	}
-	var n int
-	err = tx.QueryRow("SELECT count(*) FROM meta").Scan(&n)
-	settled := d.shipping.Settle()
-	d.wmu.Unlock()
-	if err == nil {
-		err = settled()
-	}
-	if err == nil {
-		_, err = run("PASSIVE")
-	}
-	if err = errors.Join(err, tx.Rollback()); err != nil {
-		return err
-	}
-	if err := d.file.Sync(); err != nil { // most of the work, before anyone waits for it
-		return err
-	}
-	d.wmu.Lock()
-	defer d.wmu.Unlock()
-	if err := d.shipping.Settle()(); err != nil {
-		return err
-	}
-	if _, err := run("PASSIVE"); err != nil {
-		return err
-	}
-	if left, err := run("NOOP"); err != nil || left != 0 {
-		return err // a reader holds an older state; next time
-	}
-	if err := d.file.Sync(); err != nil {
-		return err
-	}
-	return d.shipping.Based()
 }

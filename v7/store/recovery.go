@@ -57,17 +57,13 @@ func (d *DB) rollback(tx *sql.Tx) {
 // checkpointPages is SQLite's own default interval.
 const checkpointPages = 1000
 
-// shippedPages is the same for a shipped queue, whose checkpoint also moves
-// the point a restart replays from.
-const shippedPages = 4000
-
 // checkpoint copies committed pages from the WAL into the database on a
 // connection of its own. By default SQLite does this inside whichever commit
 // crosses the interval, so one decision would pay for a thousand pages and
 // two more syncs.
 func (d *DB) checkpoint(ctx context.Context, path string) {
 	defer d.background.Done()
-	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous(FULL)"))
+	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous("+d.sync+")"))
 	defer c.Close()
 	c.SetMaxOpenConns(1)
 	run := func(mode string) (left int, err error) {
@@ -82,11 +78,7 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 		case <-d.committed:
 		}
 		left, err := run("NOOP")
-		if d.shipping != nil {
-			if err == nil && left >= shippedPages {
-				err = d.checkpointShipped(run)
-			}
-		} else if err == nil && left >= checkpointPages {
+		if err == nil && left >= checkpointPages {
 			// A pass counts the pages written before it began. Ask again for
 			// those that landed meanwhile: SQLite reuses the WAL only once
 			// nothing is left, and steady commits would never allow that, so

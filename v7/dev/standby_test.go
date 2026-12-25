@@ -60,7 +60,11 @@ func TestASecondQueueLeavesTheFirstAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := []string{submitStandby(t, first, "before")}
-	wal, err := os.Stat(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir, "queue.db-wal"))
+	running, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir, "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wal, err := os.Stat(running + "-wal")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +81,7 @@ func TestASecondQueueLeavesTheFirstAlone(t *testing.T) {
 	if _, err := os.Stat(upload); err != nil {
 		t.Errorf("the running queue's upload: %v", err)
 	}
-	if now, err := os.Stat(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir, "queue.db-wal")); err != nil || !os.SameFile(wal, now) {
+	if now, err := os.Stat(running + "-wal"); err != nil || !os.SameFile(wal, now) {
 		t.Errorf("the running queue's WAL was replaced: %v", err)
 	}
 	ids = append(ids, submitStandby(t, first, "after"))

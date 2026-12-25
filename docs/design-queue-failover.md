@@ -17,6 +17,12 @@ In the prototype, with a 1.27 GB database, another machine took over 3.5 to
 6.6 seconds after a kill, and a planned move paused the queue for about a
 quarter of a second. A submission took 3 to 11 ms longer than today.
 
+Since then a start also makes its working database from a proven copy
+([item 4](#how-it-works)). For the same 1.27 GB that adds about half a second to
+a planned move on one machine. It adds about 6.5 s to a start on another, where
+the system lets little unwritten data pile up. If that proves too long, a standby
+can keep the working database ready.
+
 ## What it gives
 
 | Question | Answer |
@@ -56,25 +62,31 @@ first and then the vote.
 3. Standbys write the pages into their copy in log order. Writing a page twice
    does no harm, so after a power cut a member replays from its last synced
    point.
-4. The leader's database file receives a page only after a majority has it. A
-   leader that loses its place exits, drops what was never confirmed, and
-   comes back as a standby.
-5. A new member, or one away too long, gets a copy of the live file and then
+4. The leader writes such a copy too. SQLite never opens it. At each start the
+   leader makes a new working database from it, in a new folder, and removes the
+   last one. SQLite as its last user moves its own log into the file, so a
+   program that reads the database after a crash changes it. That can no longer
+   reach what the next start builds on. A leader that loses its place exits,
+   drops what was never confirmed, and comes back as a standby.
+5. A member keeps a checksum of every page and saves them with its synced point.
+   Log entries carry one too. A leader proves every page while it makes its
+   working database, and a standby reads its copy once a day. A file that isn't
+   what the log left stops the start with a message that names it.
+6. A new member, or one away too long, gets a copy of the live file and then
    the log from there.
-6. A large commit goes through the log in 4 MB pieces. A standby writes none of
+7. A large commit goes through the log in 4 MB pieces. A standby writes none of
    it before it has the last one. If the leader dies halfway, the next leader's
    first entry makes everyone drop the pieces.
-7. Once a second, the leader creates, syncs and removes a small file. If the
+8. Once a second, the leader creates, syncs and removes a small file. If the
    disk refuses it, or takes over 5 s, the queue ends there and another machine
    takes over. Without this, a leader with a stuck disk would still be heard,
    and nobody would replace it.
-
-8. A process claims the queue's folder before it changes any file there, so a
+9. A process claims the queue's folder before it changes any file there, so a
    second one started by mistake is refused and does no harm.
-9. The database lives in `standby/` beside its log, and `queue.db` is a link
-   that leads nowhere. A release that doesn't know the log refuses to start. If
-   it opened the file, both it and the log could hold confirmed decisions the
-   other lacks, and no later start could keep both.
+10. The queue lives in `standby/` beside its log, and `queue.db` is a link
+    that leads nowhere. A release that doesn't know the log refuses to start. If
+    it opened the file, both it and the log could hold confirmed decisions the
+    other lacks, and no later start could keep both.
 
 Two things leave the queue without passing the HTTP door, so they wait for the
 majority themselves:
