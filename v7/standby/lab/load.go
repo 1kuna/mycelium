@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -363,7 +364,7 @@ func (l *load) check() (jobs, results int) {
 
 // fold turns the log off and looks for everything confirmed in the database.
 func (l *load) fold(dir string) error {
-	q, _, err := openQueue(dir, nil)
+	q, _, err := openQueue(dir, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -453,4 +454,61 @@ func loadMain(fs *flag.FlagSet, args []string) error {
 		os.Exit(1)
 	}
 	return nil
+}
+
+// seen is what an earlier watch had confirmed.
+type seen struct {
+	Jobs     map[string]string
+	Accepted map[string]int
+}
+
+// watch loads members on machines of their own while someone else breaks them.
+// A line on stdin names a fault that begins, and an empty one says that it's
+// over. It then waits until work is confirmed again and checks everything.
+func watch(fs *flag.FlagSet, args []string) error {
+	nodes, workers := fs.String("nodes", "", "HTTP addresses"), fs.Int("workers", 20, "")
+	submits, file := fs.Duration("submits", 200*time.Millisecond, ""), fs.String("seen", "", "what was confirmed, kept from one watch to the next")
+	fs.Parse(args)
+	l := newLoad(strings.Split(*nodes, ","))
+	l.workers, l.every, l.submits = *workers, time.Second, *submits
+	raw, err := os.ReadFile(*file)
+	if err == nil {
+		s := seen{l.jobs, l.accepted}
+		err = json.Unmarshal(raw, &s)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, at := range l.nodes { // never a real queue
+		if s := get("http://" + at + "/lab/here"); s != "lab" {
+			return fmt.Errorf("%s is not a lab node", at)
+		}
+	}
+	l.run()
+	name := ""
+	for in := bufio.NewScanner(os.Stdin); in.Scan(); {
+		if in.Text() != "" {
+			name = in.Text()
+			l.reset()
+			continue
+		}
+		pause := l.pause()
+		jobs, results := l.check()
+		fmt.Printf("%s %-28s pause %-9s checked %d jobs, %d results, wrong %d\n%s", time.Now().Format(time.TimeOnly), name, pause.Round(time.Millisecond), jobs, results, len(l.wrong), l.report())
+	}
+	l.mu.Lock()
+	l.paused = true
+	l.mu.Unlock()
+	time.Sleep(8 * time.Second)
+	jobs, results := l.check()
+	close(l.stop)
+	l.wg.Wait()
+	fmt.Printf("%d jobs and %d results confirmed, wrong %d\n", jobs, results, len(l.wrong))
+	if raw, err = json.Marshal(seen{l.jobs, l.accepted}); err == nil {
+		err = os.WriteFile(*file, raw, 0o600)
+	}
+	if len(l.wrong) != 0 {
+		err = errors.Join(err, errors.New("something confirmed is lost or contradicted"))
+	}
+	return err
 }

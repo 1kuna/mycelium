@@ -34,11 +34,11 @@ const token = "lab-token-lab-token-lab-token-lab"
 func main() {
 	log.SetFlags(log.Lmicroseconds)
 	if len(os.Args) < 2 {
-		log.Fatal("lab gen|node|load|bench|cuts|fuse")
+		log.Fatal("lab gen|node|load|watch|bench|cuts|fuse")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	must(map[string]func(*flag.FlagSet, []string) error{
-		"gen": gen, "node": node, "load": loadMain, "bench": bench, "cuts": cuts, "fuse": fuseMain, "sh": script,
+		"gen": gen, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "fuse": fuseMain, "sh": script,
 	}[os.Args[1]](fs, os.Args[2:]))
 }
 
@@ -59,10 +59,10 @@ func copied(dir string) string {
 	return all[0]
 }
 
-func openQueue(dir string, member *dev.StandbyConfig) (*dev.QueueNode, http.Handler, error) {
+func openQueue(dir string, member, leaves *dev.StandbyConfig) (*dev.QueueNode, http.Handler, error) {
 	start := time.Now()
 	o := api.Options{Token: token, Release: "lab"}
-	q, err := dev.NewQueue(dev.QueueConfig{DB: database(dir), Clock: contract.SystemClock{}, Retention: 72 * time.Hour, API: o, Standby: member})
+	q, err := dev.NewQueue(dev.QueueConfig{DB: database(dir), Clock: contract.SystemClock{}, Retention: 72 * time.Hour, API: o, Standby: member, Leaves: leaves})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -79,6 +79,7 @@ func node(fs *flag.FlagSet, args []string) error {
 	raftAddr, httpAddr := fs.String("raft", "", ""), fs.String("http", "", "")
 	seed, plain := fs.Bool("seed", false, "first member"), fs.Bool("plain", false, "")
 	silence, trailing := fs.Duration("silence", 2*time.Second, ""), fs.Uint64("trailing", 2048, "")
+	leave := fs.Bool("leave", false, "with -plain: end the copies of the other members first")
 	fs.Parse(args)
 	must(os.MkdirAll(filepath.Dir(database(*dir)), 0o700))
 	var handler atomic.Pointer[http.Handler]
@@ -91,7 +92,10 @@ func node(fs *flag.FlagSet, args []string) error {
 		w.WriteHeader(http.StatusMisdirectedRequest)
 	})
 	mux.HandleFunc("/lab/here", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "lab") })
-	var member *dev.StandbyConfig
+	var member, leaves *dev.StandbyConfig
+	if *leave {
+		leaves = &dev.StandbyConfig{Config: standby.Config{ID: *id, Listen: *raftAddr}}
+	}
 	if !*plain {
 		member = &dev.StandbyConfig{Config: standby.Config{ID: *id, Listen: *raftAddr, Joins: !*seed, Silence: *silence, Trailing: *trailing}}
 		member.Started = func(n *standby.Node) {
@@ -111,7 +115,7 @@ func node(fs *flag.FlagSet, args []string) error {
 			})
 			mux.HandleFunc("/lab/move", func(w http.ResponseWriter, r *http.Request) {
 				start := time.Now()
-				err := n.Move("")
+				err := n.Move(raft.ServerID(r.URL.Query().Get("to")))
 				log.Printf("MOVED in %s: %v", time.Since(start), err)
 				fmt.Fprintln(w, err)
 				if err == nil {
@@ -125,7 +129,7 @@ func node(fs *flag.FlagSet, args []string) error {
 		}
 	}
 	go func() { must(http.ListenAndServe(*httpAddr, mux)) }()
-	q, h, err := openQueue(*dir, member)
+	q, h, err := openQueue(*dir, member, leaves)
 	if err != nil {
 		return err
 	}
