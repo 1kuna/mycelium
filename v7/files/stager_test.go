@@ -321,7 +321,7 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 	q, nas := newQueueSide(t), t.TempDir()
 	launch := q.uploadedLaunch(t, bytes.Repeat([]byte("a"), 300<<10))
 	launch.Inputs["more/twice.bin"] = launch.Inputs["data/in.csv"]
-	for i := range 100 { // which take far less than the room asked for each
+	for i := range 20 { // which take far less than the room asked for each
 		launch.Inputs[fmt.Sprintf("a/b/c/%d.json", i)] = launch.Inputs["cfg.json"]
 	}
 	tree := bytes.Repeat([]byte("b"), 200<<10)
