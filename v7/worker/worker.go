@@ -216,9 +216,11 @@ type worker struct {
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
 	prefetchEvictions uint64
-	prefetchHint      string // coalesce an uninterrupted series of successful hints
-	prefetchActive    string // may still be finishing after a hint was withdrawn
-	prefetchStop      context.CancelFunc
+	prefetchHint      string             // coalesce an uninterrupted series of successful hints
+	prefetchActive    string             // may still be finishing after a hint was withdrawn
+	prefetchStop      context.CancelFunc // for another job's
+	prefetching       context.Context    // of every fetch, replaced ones too
+	prefetchEnd       context.CancelFunc
 	darwinRepair      contract.DarwinRepair
 	repairFault       string // last account repair result; only the repair loop uses it
 	repairAccounts    []contract.AttemptRef
@@ -1177,10 +1179,10 @@ func (w *worker) cycle(ctx context.Context) {
 	private := w.noRetainedData
 	canPrefetch := !private && reply.Off == "" && !reply.Leaving
 	if !canPrefetch {
-		if w.prefetchStop != nil {
-			w.prefetchStop()
+		if w.prefetching != nil {
+			w.prefetchEnd()
 		}
-		w.prefetchHint, w.prefetchActive, w.prefetchStop = "", "", nil
+		w.prefetchHint, w.prefetchActive, w.prefetchStop, w.prefetching = "", "", nil, nil
 	}
 	trim := private && (!previous || len(reply.ReleaseAcks)+len(reply.DeletionAcks) > 0)
 	w.mu.Unlock()
@@ -1260,18 +1262,20 @@ func (w *worker) cycle(ctx context.Context) {
 }
 
 // prefetch stages the inputs of the waiting job the queue expects here
-// next, so it starts with nothing to fetch (#3378). One runs at a time; a
-// different job replaces it, and a job that leaves the plan finishes its
-// fetch, since it may be starting here.
+// next, so it starts with nothing to fetch (#3378). A different job replaces
+// it, though an input on its way from the NAS still arrives, and a job that
+// leaves the plan finishes its fetch, since it may be starting here.
 func (w *worker) prefetch(ctx context.Context, job string) {
 	stager, ok := w.cfg.Stager.(interface {
-		Prefetch(context.Context, contract.Launch) error
+		Prefetch(ctx, next context.Context, l contract.Launch) error
+		Idle(context.Context)
 		Evictions() uint64
 	})
 	jobs, known := w.cfg.API.(contract.PrefetchSource)
 	if !ok || !known {
 		return
 	}
+	w.wg.Go(func() { stager.Idle(ctx) })
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if job == "" {
@@ -1288,7 +1292,11 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 	if w.prefetchStop != nil {
 		w.prefetchStop()
 	}
-	run, stop := context.WithCancel(ctx)
+	if w.prefetching == nil {
+		w.prefetching, w.prefetchEnd = context.WithCancel(ctx)
+	}
+	all := w.prefetching
+	run, stop := context.WithCancel(all)
 	w.prefetchHint, w.prefetchEvictions = job, evictions
 	w.prefetchActive, w.prefetchStop = job, stop
 	req := contract.PrefetchRequest{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Job: job}
@@ -1296,7 +1304,7 @@ func (w *worker) prefetch(ctx context.Context, job string) {
 		defer stop()
 		inputs, err := jobs.FetchPrefetch(run, req)
 		if err == nil {
-			err = stager.Prefetch(run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
+			err = stager.Prefetch(all, run, contract.Launch{Inputs: inputs.Inputs, Source: inputs.Source, SharedInputs: inputs.SharedInputs, Models: inputs.Models})
 		}
 		w.mu.Lock()
 		// Replacement cancels run under this lock, even if the queue

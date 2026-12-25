@@ -6076,13 +6076,14 @@ func (a prefetchAPI) FetchPrefetch(_ context.Context, r contract.PrefetchRequest
 
 type prefetchStager struct {
 	fakeStager
-	fetch func(context.Context, contract.Launch) error
+	fetch func(ctx, next context.Context, l contract.Launch) error
 }
 
-func (prefetchStager) Evictions() uint64 { return 0 }
+func (prefetchStager) Idle(context.Context) {}
+func (prefetchStager) Evictions() uint64    { return 0 }
 
-func (s prefetchStager) Prefetch(ctx context.Context, l contract.Launch) error {
-	return s.fetch(ctx, l)
+func (s prefetchStager) Prefetch(ctx, next context.Context, l contract.Launch) error {
+	return s.fetch(ctx, next, l)
 }
 
 func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
@@ -6092,10 +6093,10 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 		source := h.xfer.ref("source")
 		inputs := contract.PrefetchInputs{Inputs: contract.FileManifest{"model.bin": model}, Source: &source}
 		h.w.cfg.API = prefetchAPI{h.api, inputs}
-		var calls []context.Context
+		var calls, all []context.Context
 		finishFirst := make(chan struct{})
-		h.w.cfg.Stager = prefetchStager{fetch: func(ctx context.Context, l contract.Launch) error {
-			calls = append(calls, ctx)
+		h.w.cfg.Stager = prefetchStager{fetch: func(whole, ctx context.Context, l contract.Launch) error {
+			calls, all = append(calls, ctx), append(all, whole)
 			switch len(calls) {
 			case 1:
 				<-finishFirst
@@ -6130,11 +6131,19 @@ func TestCheckinStartsPrefetchOfTheWaitingJob(t *testing.T) {
 		if calls[0].Err() == nil || calls[1].Err() == nil {
 			t.Fatal("superseded transfers were not cancelled")
 		}
+		if all[0].Err() != nil {
+			t.Fatal("a superseded copy from the NAS would lose its input")
+		}
 		check("waiting", false, 3)
 		check("other", false, 4)
 		check("other", true, 4)
 		if calls[3].Err() == nil {
 			t.Fatal("private worker continued prefetch")
+		}
+		for _, ctx := range all {
+			if ctx.Err() == nil {
+				t.Fatal("private worker continued a superseded copy")
+			}
 		}
 		check("other", false, 5)
 		h.api.push(contract.CheckinReply{Off: "maintenance", Prefetch: "other"})
