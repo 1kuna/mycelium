@@ -297,6 +297,7 @@ func TestDeliveryCountsWhatThePlanCounted(t *testing.T) {
 	uses := map[string]uint64{"ram": 1 << 30}
 	w.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: uses, HighWater: uses, Clean: true}}
 	w.Sample.Pools[0].FreeBytes = 23 << 30
+	w.Sample.Relieves = true
 	var counts []contract.Sized
 	for range 4 { // it stays level
 		r.clock.Advance(5 * time.Second)
@@ -307,7 +308,7 @@ func TestDeliveryCountsWhatThePlanCounted(t *testing.T) {
 		t.Errorf("the worker is told to count %+v", counts)
 	}
 	next := spec("next")
-	next.Class, next.Needs.CPUCores, next.Needs.HostMemoryGB = "production", 1, 18
+	next.Needs.CPUCores, next.Needs.HostMemoryGB = 1, 18
 	id := r.queue(t, next).ID
 	live := []contract.AttemptReport{run}
 	for range 3 {
