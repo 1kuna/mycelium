@@ -555,13 +555,16 @@ def install(torch):
             room, any_order = [], name == "aten::topk" and named.get("sorted", True) is False
             if any_order: got[0], want[0], ref[0] = (x[0].detach().cpu().sort(named.get("dim", -1)).values for x in (got, want, ref))
             loss = [(flat64(w) - flat64(r)).square() for w, r in zip(want, ref)]
+            if "cudnn_rnn" in name:                                 # NVIDIA works out tanh and sigmoid, which give up to 1, to about 0.00001 there
+                least = [5e-6 * (flat64(r).abs().max() if "backward" in name and r.numel() else 1 + flat64(r).abs()) for r in ref]
+                loss = [torch.maximum(x, y ** 2) if x.numel() else x for x, y in zip(loss, least)]
             reach = hidden = None
             if own is None and ref and ref[0].is_floating_point() and ref[0].numel(): hidden = [flat64(x).abs().max().expand(x.shape) if x.is_floating_point() and x.numel() else None for x in ref]   # made from a range
             if not bad:
                 if own and not any_order: reach = sensitivity(run, cargs, ckw, ref, 1)
                 bad, room = compare(name, got, want, ref, reach, loss, inner, hidden)
                 if bad and own and not any_order:          # by chance one try can miss how much an input matters, so look closer
-                    reach, loss = sensitivity(run, cargs, ckw, ref, 8), own_loss(run, cargs, ckw, loss)
+                    reach, loss = sensitivity(run, cargs, ckw, ref, 8), [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
                     many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
                     single = torch.Tag.pointwise in f.tags and "backward" not in name
                     size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]
@@ -640,7 +643,7 @@ def install(torch):
             """Drawn on the CPU from one stream, so every machine gets the same numbers."""
             R["random_ops"] += 1
             g = kw.get("generator"); kw2 = {k: v for k, v in kw.items()}
-            if any(a.name == "generator" for a in f._schema.arguments): kw2["generator"] = g if g is not None else cpu_gen
+            if any(a.name == "generator" for a in f._schema.arguments): kw2["generator"] = g if g is not None and g.device.type == "cpu" else cpu_gen      # NVIDIA's LSTM brings the GPU's own
             write = [a.name for a in f._schema.arguments if a.alias_info is not None and a.alias_info.is_write]
             old = None
             if "generator" not in kw2: old = torch.get_rng_state(); torch.set_rng_state(cpu_gen.get_state())
