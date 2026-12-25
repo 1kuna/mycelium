@@ -263,6 +263,20 @@ variants:
 // used up their start window before the command began.
 func TestProductionStartsPastStagingWorkAndAnOldCardCheck(t *testing.T) {
 	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		jobs int
+		ram  float64 // GB each, of 64
+		room uint64  // on the disk
+	}{
+		{"disk", 3, 18, 78 * gib},
+		{"all the RAM", 4, 16, 400 * gib},
+	} {
+		t.Run(tc.name, func(t *testing.T) { productionStartsPastStagingWork(t, tc.jobs, tc.ram, tc.room) })
+	}
+}
+
+func productionStartsPastStagingWork(t *testing.T, jobs int, ram float64, room uint64) {
 	host := xpuHost
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)
@@ -282,8 +296,8 @@ func TestProductionStartsPastStagingWorkAndAnOldCardCheck(t *testing.T) {
 	}
 	built := false
 	m.volume = func() contract.DiskVolume { // each copy is half written
-		v := contract.DiskVolume{ID: "root", Roots: []string{"/"}, StateRoot: true, CacheRoot: true, TotalBytes: 200 * gib, LentBytes: 160 * gib,
-			RoomBytes: 78*gib - copying()*input/2, Idle: &contract.IdleDisk{}}
+		v := contract.DiskVolume{ID: "root", Roots: []string{"/"}, StateRoot: true, CacheRoot: true, TotalBytes: 800 * gib, LentBytes: 700 * gib,
+			RoomBytes: room - copying()*input/2, Idle: &contract.IdleDisk{}}
 		if built {
 			v.RoomBytes -= min(v.RoomBytes, environment)
 		}
@@ -298,7 +312,7 @@ func TestProductionStartsPastStagingWorkAndAnOldCardCheck(t *testing.T) {
 	low := map[string]bool{}
 	submitLow := func() {
 		n := len(low)
-		s := sized(command(fmt.Sprint("experiment ", n)), 18)
+		s := sized(command(fmt.Sprint("experiment ", n)), ram)
 		s.Preemptible = true
 		s.SharedInputs = map[string]contract.SharedInput{"data": {NAS: fmt.Sprint("data-", n), SHA256: strings.Repeat(fmt.Sprintf("%02x", n+1), 32), SizeBytes: int64(input)}}
 		low[f.submit(s).ID] = true
@@ -331,10 +345,10 @@ func TestProductionStartsPastStagingWorkAndAnOldCardCheck(t *testing.T) {
 		}
 		t.Fatalf("never: %s", what)
 	}
-	for range 3 {
+	for range jobs {
 		submitLow()
 	}
-	until("less urgent copies take the disk and RAM", func() bool { return copying() == 3 })
+	until("less urgent copies take the disk and RAM", func() bool { return copying() == uint64(jobs) })
 	for range 3 { // ready to take whatever those give back
 		submitLow()
 	}
@@ -370,8 +384,14 @@ variants:
 	m.buildStaging = map[string]uint64{image: environment / 2} // it is there twice while published
 	j := f.submit(s)
 	until("build production's environment", func() bool { return m.reply.Recipe != nil })
-	if n := copying(); n != 2 {
-		t.Fatalf("%d copies were left beside production's build, want 2", n)
+	kept := 0
+	for _, a := range m.attempts {
+		if a.stop == nil {
+			kept++
+		}
+	}
+	if kept != jobs-1 {
+		t.Fatalf("%d copies were left beside production's build, want %d", kept, jobs-1)
 	}
 	recipe := m.reply.Recipe
 	m.environments = map[string]contract.EnvironmentPreparation{recipe.Key: {State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID}}
