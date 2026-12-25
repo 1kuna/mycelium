@@ -185,7 +185,7 @@ func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 8 * mib}
 	dir := t.TempDir()
 	failure := errors.New("interrupted download")
-	_, _, err := stager.file(t.Context(), ref, dir, func(dest string) error {
+	_, _, err := stager.file(t.Context(), ref, dir, func(_ context.Context, dest string) error {
 		if err := os.WriteFile(dest, []byte("partial"), 0600); err != nil {
 			return err
 		}
@@ -221,7 +221,7 @@ func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
 	stager := NewStager(volume, "", nil, s)
 	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 1}
 	dir := t.TempDir()
-	_, _, err = stager.file(t.Context(), ref, dir, func(string) error {
+	_, _, err = stager.file(t.Context(), ref, dir, func(context.Context, string) error {
 		t.Fatal("admitted an input whose block and metadata do not fit")
 		return nil
 	})
