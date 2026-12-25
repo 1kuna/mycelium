@@ -967,7 +967,7 @@ func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
 	if e.Cause == nil || e.Cause.Class != "host" || e.Cause.Code != faultSuper {
 		t.Fatalf("exit %+v cause %+v", e, e.Cause)
 	}
-	if got := logs.String(); got != "mycelium: "+e.Cause.Code+"\n" {
+	if got := logs.String(); got != "mycelium: "+e.Cause.Code+": is a directory\n" {
 		t.Fatalf("supervisor setup log %q", got)
 	}
 	if _, err := os.Stat(filepath.Join(s.Dirs.Work, "ran")); err == nil {

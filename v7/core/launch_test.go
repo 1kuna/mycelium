@@ -308,6 +308,24 @@ func TestCacheNotFreedWaits(t *testing.T) {
 	}
 }
 
+// The next person to look has the queue's record, not the worker's log.
+func TestALostStartSaysWhy(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	j := e.submit(spec("x"))
+	ref := e.start("m1", "s1")
+	cause := &contract.Cause{Operation: "launch", Class: "host", Code: "launcher_failed", DetailCode: "signal_refused", Reason: "operation not permitted"}
+	if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: ref, Machine: "m1", Session: "s1", Released: true, Outcome: contract.OutcomeHostFault, Cause: cause}); err != nil {
+		t.Fatal(err)
+	}
+	history, err := e.q.Ledger(e.ctx, j.ID, 0, -1, 100)
+	if err != nil || !slices.ContainsFunc(history.Entries, func(h contract.LedgerEntry) bool {
+		return h.Reason == "lost: launch host launcher_failed: signal_refused: operation not permitted"
+	}) {
+		t.Fatalf("history %+v, %v", history, err)
+	}
+}
+
 // A refused launch closes its route for a while, longer each time in a row.
 // A restarted worker is tried at once, and a launch that works starts afresh.
 func TestLaunchFaultRetriesLaterEachTime(t *testing.T) {
