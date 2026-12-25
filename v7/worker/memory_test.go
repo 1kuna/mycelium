@@ -162,6 +162,7 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 			if kind != "xpu" {
 				h.until(func() bool { _, kill, _ := a.state(); return kill == 1 }, false)
 			}
+			set(reserve+100*memoryGiB, false, true) // it gives that back
 			term, kill, _ := a.state()
 			if kind == "xpu" {
 				if term != 1 || kill != 0 {
