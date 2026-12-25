@@ -493,6 +493,8 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 	}
 	p := &pace{}
 	restarted, reuse := false, cache
+	land := landingOf(ctx)
+	before := land.at()
 	var cut *cutter
 	if keep {
 		cut = newCutter()
@@ -559,6 +561,7 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 			if restarted || ctx.Err() != nil {
 				return err
 			}
+			land.to(before)
 			restarted, reuse = true, nil // the second try reads every byte
 			if keep {
 				close(cut.in)
@@ -723,7 +726,7 @@ func (t *transfer) fetch(ctx context.Context, p *pace, src source, endpoint stri
 	ctx, stop := context.WithCancel(ctx)
 	defer stop() // ends the chunk list's request with this attempt
 	list := t.chunkList(ctx, src, ref, cache, offset)
-	out := downloadWriter{t, f, newDrain(f, offset), cut}
+	out := downloadWriter{t, f, newDrain(f, offset), cut, landingOf(ctx)}
 	var window []chunkAt // listed chunks from offset on
 	for offset < ref.SizeBytes {
 		if len(window) == 0 {
@@ -890,6 +893,7 @@ type downloadWriter struct {
 	f *os.File
 	d *drain
 	c *cutter
+	l *landing
 }
 
 func (w downloadWriter) Write(b []byte) (int, error) {
@@ -903,6 +907,7 @@ func (w downloadWriter) Write(b []byte) (int, error) {
 	if w.c != nil {
 		w.c.add(b)
 	}
+	w.l.add(n)
 	return n, nil
 }
 

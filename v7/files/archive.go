@@ -75,7 +75,7 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 			if err != nil {
 				return err
 			}
-			n, err := io.Copy(out, tr)
+			n, err := io.Copy(out, landingReader{ctx, tr})
 			written += n
 			if cerr := out.Close(); err == nil {
 				err = cerr
