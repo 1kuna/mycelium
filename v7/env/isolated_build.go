@@ -890,7 +890,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	if err == nil {
 		var reading contract.AttemptReading
-		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot}, environ, req, lock)
+		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot, compileSeconds}, environ, req, lock)
 		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
 		m.CPUSeconds += reading.CPUSeconds
 	}
@@ -1182,14 +1182,26 @@ func allocationBytes(size uint64) uint64 {
 // bytecode, so only a build that has to stop fails on this. Each worker takes
 // about 45 MiB, and more than eight save little.
 const compileImage = `import compileall, multiprocessing, os, py_compile, sys
-from concurrent.futures import ProcessPoolExecutor
-def compiled(name):
-    return compileall.compile_file(name, force=True, quiet=1, stripdir=sys.argv[1], prependdir=sys.argv[2],
-        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
-names = [os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files if f.endswith(".py")]
+from concurrent.futures import ProcessPoolExecutor, wait
+def compiled(names):
+    return all([compileall.compile_file(name, force=True, quiet=1, stripdir=sys.argv[1], prependdir=sys.argv[2],
+        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH) for name in names])
+names = sorted((os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files if f.endswith(".py")),
+    key=lambda name: ("site-packages" in name, name))
 with ProcessPoolExecutor(min(8, os.cpu_count() or 1), mp_context=multiprocessing.get_context("fork")) as pool:
-    if not all(list(pool.map(compiled, names, chunksize=16))):
-        print("the files named above have no bytecode")`
+    work = [pool.submit(compiled, names[i:i+16]) for i in range(0, len(names), 16)]
+    done, late = wait(work, timeout=float(sys.argv[3]))
+    pool.shutdown(cancel_futures=True)
+    if not all([w.result() for w in done]):
+        print("the files named above have no bytecode")
+    if late:
+        print("compiled", len(done), "of", len(work), "parts in the time a build has for it")`
+
+// The first job waits for the compile. Each start saves about two seconds of
+// processor time, and half of all environments start 14 times within a day, so
+// more than this would not pay off. An idle machine needs 2 to 12 seconds. The
+// standard library, which every start imports, comes first.
+const compileSeconds = "30"
 
 // withBytecode adds the room that the image's compiled files can take.
 func withBytecode(ctx context.Context, image string, bytes uint64) (uint64, error) {
