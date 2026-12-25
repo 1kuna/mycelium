@@ -130,12 +130,26 @@ def clean_commit() -> str:
     return run('git', 'rev-parse', 'HEAD').strip()
 
 
-def check_ci(commit, out, deadline):
-    """Require main-quick's release evidence for this exact commit on main.
+def descends(commit, ancestor):
+    code = subprocess.run(['git', 'merge-base', '--is-ancestor', ancestor, commit]).returncode
+    if code not in (0, 1):
+        raise ValueError(f'git cannot compare {commit} with {ancestor!r}')
+    return code == 0
+
+
+def on_main(commit):
+    run('git', 'fetch', '--quiet', 'origin', 'main')
+    return descends('origin/main', ancestor=commit)
+
+
+def check_ci(commit, out, deadline, main=True):
+    """Require main-quick's release evidence for this exact commit: from its
+    push to main, or from a run started by hand if it is not on main.
     Nothing here talks to the queue being replaced."""
+    started = ['--event', 'push', '--branch', 'main'] if main else ['--event', 'workflow_dispatch']
     gh = ['gh', 'run', '--repo', '1kuna/mycelium']
     while True:
-        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', '--event', 'push', '--branch', 'main',
+        runs = json.loads(run(*gh, 'list', '--workflow', 'main-quick.yml', *started,
                               '--commit', commit, '--limit', '1', '--json', 'databaseId'))
         if runs:
             number = runs[0]['databaseId']
@@ -312,7 +326,8 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
         if target['publisher'] != publisher:
             raise ValueError('publisher changed for an existing release intent')
     else:
-        target = dict(version=f"v7.0.{datetime.now(timezone.utc):%Y%m%d%H%M%S}-g{commit[:9]}", publisher=publisher)
+        target = dict(version=f"v7.0.{datetime.now(timezone.utc):%Y%m%d%H%M%S}-g{commit[:9]}", publisher=publisher,
+                      main=on_main(commit))
         save(intent, target)
     version = target['version']
     auth = ['--config', cfg['myce_config']] if cfg.get('myce_config') else []
@@ -339,7 +354,7 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
                 check_real_mac(evidence)
                 if proof:
                     proof.result()
-                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT)
+                check_ci(commit, evidence, time.monotonic() + CI_TIMEOUT, target.get('main', True))
             t = mark('tests', t)
             target.update(artifacts={f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in out.glob('myce-*')})
             save(intent, target)
@@ -367,6 +382,11 @@ def deploy_locked(cfg, timeout, root, *, prepare_only, outage):
             raise ValueError(f'{version} published, approval stopped: restore queue authority and rerun')
         if before.get('hyphas') and not before.get('machines'):
             raise ValueError('queue omitted machine freshness before approval')
+        if not target.get('main', True):
+            # A release branch must not drop what is live. Its version ends in its commit.
+            live = str(before.get('queue_release')).rpartition('-g')[2]
+            if not descends(commit, live):
+                raise ValueError(f'{commit} is not on main and does not contain the live version ({live})')
         roster = target.setdefault('roster', {})
         expected = set(target.get('expected', [])) | fresh_workers(before)
         target['expected'] = sorted(expected)
