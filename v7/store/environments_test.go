@@ -219,8 +219,11 @@ func TestAFailedMoveTriesAgain(t *testing.T) {
 		t.Fatalf("moved without room: %s", raw)
 	}
 	write(t, d, func(tx *Tx) error { _, err := tx.tx.Exec("DROP TRIGGER full"); return err })
-	d.background.Wait()
-	if _, raw := readJob(t, d, "a"); strings.Contains(raw, "toml") {
-		t.Fatalf("did not move: %s", raw)
+	for start := time.Now(); ; time.Sleep(10 * time.Millisecond) {
+		if _, raw := readJob(t, d, "a"); !strings.Contains(raw, "toml") {
+			return
+		} else if time.Since(start) > 30*time.Second {
+			t.Fatalf("did not move: %s", raw)
+		}
 	}
 }
