@@ -70,7 +70,7 @@ func (f *fleet) start(machine string, seeds bool) {
 		if q.db != nil {
 			q.db.Close()
 		}
-		n.Close()
+		q.Close() // or the one that runs in its place by now
 	})
 	if seeds {
 		f.lead(machine)
@@ -515,7 +515,8 @@ func TestABadCopyIsReplaced(t *testing.T) {
 					t.Errorf("home gives the key %q", key)
 				}
 				f.lead("b")
-			} else if name == "is damaged" { // prove, which finds it, runs once a day
+			}
+			if strings.HasPrefix(name, "is damaged") { // prove, which finds it, runs once a day
 				home.spoil(home.file.copyTo(io.Discard, nil))
 			}
 			if got := get(t, b.db, "a"); got != "kept" {
@@ -529,6 +530,7 @@ func TestABadCopyIsReplaced(t *testing.T) {
 				if time.Since(start) > time.Minute {
 					t.Fatal("home keeps its bad copy")
 				}
+				put(t, b.db, "b", start) // copies are compared as of a write
 			}
 			f.goesOn()
 			f.becomes("b home", "")

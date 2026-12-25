@@ -248,18 +248,9 @@ not what they say. These stay readable:
 | The fleet token and the joining identity | Without them it can't become the queue. The runbook says [when to replace them](operations.md#run-the-queue-on-more-than-one-machine) |
 
 Encrypted pages don't compress, so what is sent is larger: 59 KB for each entry
-instead of 23 KB. The database keeps its size. The largest cost is at a takeover: a
-start reads every job's record, and decrypts it at a few hundred MB a second. On one
-busy computer with all three members and 19,370 jobs:
-
-| Longest time without a confirmed submission | Leader killed | Planned move |
-| --- | --- | --- |
-| 4.1 GB, not encrypted | 6.6–9.0 s | 2.7–3.1 s |
-| 4.1 GB, of which 2.4 GB are lock files repeated in each job | 13–25 s | 9–32 s |
-| 1.5 GB, the same jobs without them | 4.8–8.7 s | 2.2–3.1 s |
-
-So before another machine may take over, a queue like the second should keep each lock
-once. Turning the setting on took 33–40 s, 10 s without the locks, and off 21 s.
+instead of 23 KB. The database keeps its size. Decrypting costs little: 4–10% of
+the new leader's CPU time in the 20 s around a [takeover](#takeover). Turning the
+setting on took 33–40 s at 4.1 GB and 10 s at 1.5 GB, and turning it off 21 s and 8 s.
 
 The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The database names the key it needs, so a
@@ -378,9 +369,31 @@ three members again ran on one computer:
 | Planned move | 1.3–1.9 s, 3 times | 0.5–0.6 s, 3 times |
 | Turning the log on | 36 s | |
 
-On three machines each has a disk of its own, so this has to be measured there. If
-a slow disk still makes it too long, a standby can keep that database ready ahead
-of time.
+Encrypted, with 19,370 jobs and all three members on one computer, the time went
+here:
+
+| | Linux, busy disk, 4.1 GB | The same, 1.9 GB | Small Mac, 4.1 GB | Small Mac, 1.9 GB |
+| --- | --- | --- | --- | --- |
+| Elected, until it has every entry and the key | Under 0.1 s | 0.01–1.1 s | Under 0.1 s | Under 0.1 s |
+| Making the working database | 7.4–14.4 s | 1.4–8.8 s | 1.2–1.6 s | 0.6–0.9 s |
+| Opening it | 0.02–0.06 s | 0.02–0.05 s | 0.02–0.05 s | 0.01–0.03 s |
+| **Longest time without a confirmed submission**, leader killed | 13–21 s | 8.0–8.6 s | 5.9–6.7 s | 5.5–6.8 s |
+| The same, planned move | 6.6–19 s | 5.1–10.7 s | 2.0–2.6 s | 0.8–0.9 s |
+
+So nearly all of what a takeover adds to the vote is one write of the whole file.
+A CPU profile shows about 2 s of work in the 12 s that it took at 4.1 GB. The
+rest is waiting for the disk, since every 32 MB are synced before the next, so
+that the log's own syncs aren't held up. A Mac clones the file and only reads
+it. What a start loads into memory hardly counts: it reads only unfinished jobs.
+The full check of the database used to begin right after a takeover, and doubled
+the new leader's CPU time in those 20 s. Every page was just proven, so it now waits
+10 minutes. That didn't make the takeover itself shorter.
+
+The time therefore grows with the file and shrinks with a faster disk. Storing
+each set of environment files once halves the file. Do that before another
+machine may take over. On three machines each has a disk of its own, so this has
+to be measured there. If a slow disk still makes it too long, a standby can keep
+that database ready ahead of time.
 
 ### Power cuts and splits
 
