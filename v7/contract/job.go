@@ -780,6 +780,7 @@ const (
 	CodeFileStoreCapacity  = "file_store_capacity" // HTTP 507
 	CodeFileCopyPending    = "file_copy_pending"   // HTTP 503: named files are still being copied to a second machine; nothing was decided, send it again
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: a named file was removed, is being removed or is damaged; upload it again
+	CodeFileDamaged        = "file_damaged"        // HTTP 422: the only copy of a file is damaged; asking again doesn't help
 	CodeAuthRequired       = "authentication_required"
 	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped
 	CodeCheckpointPolicy   = "checkpoint_policy_unsupported"

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -90,14 +91,16 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f, info, gone, err := s.find(sha, -1)
-	var storage *contract.APIError
-	if r.Method == http.MethodHead && errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
+	if f != nil {
+		defer f.Close()
+	}
+	if r.Method == http.MethodHead {
 		// Senders with the bytes can restore a hot copy. GET still
 		// reports the outage to callers who need the queue's copy.
 		err = nil
-	}
-	if f != nil {
-		defer f.Close()
+		if _, doubt := s.damaged.Load(sha); doubt {
+			f = nil
+		}
 	}
 	if f == nil && !gone {
 		// Neither the store nor its cold tier has the bytes. A file the
@@ -107,6 +110,15 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 			s.relayBlob(w, r, sha)
 			return
 		}
+	}
+	if err != nil {
+		if at, statErr := os.Lstat(s.blobPath(sha)); statErr == nil {
+			s.sound(blobFile(contract.FileRef{SHA256: sha, SizeBytes: at.Size()}))
+		}
+	}
+	if f == nil && !gone && r.Method != http.MethodHead && s.lost(sha) {
+		writeError(w, http.StatusUnprocessableEntity, contract.CodeFileDamaged, "the only copy of this file is damaged; upload it again")
+		return
 	}
 	if f != nil && r.Method == http.MethodHead && s.reused != nil {
 		var ok bool
