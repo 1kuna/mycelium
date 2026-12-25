@@ -79,5 +79,3 @@ func clocks() (time.Duration, time.Duration) { return 0, 0 }
 func ownerProcesses(context.Context, []contract.Process) []contract.ProcessMemory {
 	return nil
 }
-
-func ownCPUSeconds() float64 { return 0 }

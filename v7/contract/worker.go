@@ -250,6 +250,13 @@ const CauseGuestUnsuited = "guest_unsuited"
 // could not run before are tried again.
 const GuestVersion = 6
 
+// GuestUnsuited is the cause with CauseGuestUnsuited. It names this program's
+// version, as the queue's may be another, and so may the worker's: a guest
+// stays on the release it was started with.
+func GuestUnsuited(operation, reason string) Cause {
+	return Cause{Operation: operation, Class: "host", Code: CauseGuestUnsuited, Reason: reason, GuestVersion: GuestVersion}
+}
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"
@@ -525,7 +532,6 @@ type CheckinReply struct {
 	CustodyProofs  bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
 	DeletionAcks   []AttemptRef      `json:"deletion_acks,omitempty"`
 	Directives     []Directive       `json:"directives"`
-	Counts         []Sized           `json:"counts,omitempty"`  // running attempts that count for less than their grant, so that its worker counts them alike
 	Period         time.Duration     `json:"period"`            // next check-in, measured from queue load
 	Off            string            `json:"off,omitempty"`     // host maintenance reason
 	Leaving        bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing

@@ -67,7 +67,7 @@ func TestNamesThatThisDiskMerges(t *testing.T) {
 		dir := t.TempDir()
 		at := filepath.Join(dir, "source.tar")
 		packed(t, at, names)
-		a, err := newApart(dir, "host", contract.CauseGuestUnsuited)
+		a, err := newApart(dir, contract.GuestUnsuited("input_staging", ""))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,7 +94,7 @@ func TestNamesThatThisDiskMerges(t *testing.T) {
 		}
 		if said != nil {
 			merged++
-			if c, ok := CauseOf(said); !ok || c.Code != contract.CauseGuestUnsuited || c.Reason == "" {
+			if c, ok := CauseOf(said); !ok || c.Code != contract.CauseGuestUnsuited || c.Reason == "" || c.GuestVersion != contract.GuestVersion {
 				t.Errorf("%+q: %v", names, said)
 			}
 		}

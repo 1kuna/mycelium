@@ -96,13 +96,13 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 	return st
 }
 
+// privateInputs is where an ephemeral attempt with this work folder caches.
+func privateInputs(dir string) string { return filepath.Join(filepath.Dir(dir), "scratch", "inputs") }
+
 // Stage stages l into the work folder dir: the source bundle unpacked,
 // each uploaded and dependency input copied to its destination (the job may
 // change its copy), and each shared input and model snapshot verified in the
 // cache and named in Env.
-// privateInputs is where an ephemeral attempt with this work folder caches.
-func privateInputs(dir string) string { return filepath.Join(filepath.Dir(dir), "scratch", "inputs") }
-
 func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
 	s.staging.RLock()
 	defer s.staging.RUnlock()
@@ -570,8 +570,8 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 				if c, ok := CauseOf(err); ok && c.Code == contract.CauseGuestUnsuited {
 					return "", 0, err
 				}
-				return "", 0, &contract.CauseError{Err: err, Cause: contract.Cause{Operation: "input_staging", Class: "host", Code: contract.CauseGuestUnsuited,
-					Reason: "this machine can't tell whether a shared folder it has kept every name"}}
+				return "", 0, &contract.CauseError{Err: err, Cause: contract.GuestUnsuited("input_staging",
+					"this machine can't tell whether a shared folder it has kept every name")}
 			}
 		}
 	}
@@ -959,7 +959,8 @@ func (s *Stager) read(ctx context.Context, key string, produced time.Duration, b
 // reservation, evicting only entries nobody reads (#3378). Staging the job
 // later finds them cached. Once next ends, another job is fetched for first:
 // an input on its way from the NAS still arrives, since who is next can change
-// every few seconds and a large one would never end. ctx ends that too.
+// every few seconds and a large one would never end. ctx ends that too, and so
+// does a job that lacks the room it holds.
 func (s *Stager) Prefetch(ctx, next context.Context, l contract.Launch) error {
 	if s.private || l.WorkerData == contract.WorkerDataEphemeral {
 		return nil
@@ -980,7 +981,15 @@ func (s *Stager) Prefetch(ctx, next context.Context, l contract.Launch) error {
 		}
 		restore := sync.OnceFunc(localfs.BackgroundIO())
 		defer restore()
-		_, _, err := one(context.WithValue(WithBackground(ctx), aheadKey{}, &ahead{hurry: restore}))
+		ctx, end := context.WithCancel(ctx)
+		defer end()
+		a := &ahead{hurry: restore, end: end, gone: make(chan struct{})}
+		defer close(a.gone)
+		a.replaced = func() bool {
+			wanted, _, _ := s.giveWay.state(a.entry)
+			return next.Err() != nil && !wanted
+		}
+		_, _, err := one(context.WithValue(WithBackground(ctx), aheadKey{}, a))
 		errs = append(errs, err)
 	}
 	if l.Source != nil {

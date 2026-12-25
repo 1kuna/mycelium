@@ -155,8 +155,11 @@ func TestMachineClasses(t *testing.T) {
 	stuck := r.queue(t, pinned).ID // first, so that the other may not share its answer
 	r.clock.Advance(time.Second)
 	open := r.queue(t, s).ID
-	_, err := r.SetPolicy(ctx, []byte("version: 1\nmachines: {worker: {classes: [production]}}"), 0)
+	p, err := r.SetPolicy(ctx, []byte("version: 1\nmachines: {worker: {classes: [production]}}"), 0)
 	must(t, err)
+	if p.Warning != "" {
+		t.Errorf("a machine that joined is called unknown: %s", p.Warning)
+	}
 	const why = "the policy lets worker take only production jobs, and this one is test"
 	named := func() {
 		t.Helper()
@@ -191,6 +194,13 @@ func TestMachineClasses(t *testing.T) {
 	w.report(t) // whichever machine is better, the closed one may take it
 	if view, err := r.View(ctx); err != nil || len(previewSpec(t, view, s).Resolved) != 2 {
 		t.Errorf("production job %s can't use both machines: %v", production, err)
+	}
+
+	r.clock.Advance(24 * time.Hour) // both machines are offline
+	p, err = r.SetPolicy(ctx, []byte("version: 1\nmachines: {worker: {classes: [production]}, wroker: {classes: [production]}}"), 1)
+	must(t, err)
+	if !strings.Contains(p.Warning, "no machine named wroker has joined") || !strings.Contains(p.Warning, "Joined: peer, worker") {
+		t.Errorf("a misspelled machine: %q", p.Warning)
 	}
 }
 
