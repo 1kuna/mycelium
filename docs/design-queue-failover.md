@@ -148,9 +148,9 @@ again, which replaces the damaged bytes. If the sender is a pipeline stage, whic
 has deleted its files by then, the item runs again.
 
 A download of wrong bytes with no other copy fails at once with `file_damaged`.
-After a read error it's tried again, because a disk may recover. Before a decision goes ahead with only the queue's copy, that
-copy is read, unless the decision's files are over 1 GiB together and no machine
-failed to fetch it.
+After a read error it's tried again, because a disk may recover. Before a decision
+goes ahead with only the queue's copy, that copy is read, unless the decision's
+files are over 1 GiB together and no machine failed to fetch it.
 
 **Between machines.** Members talk over TLS with the queue's own certificate,
 which each of them holds and checks. A machine becomes a member through its
@@ -163,7 +163,9 @@ programs on a member reach the queue at the same local address as before.
 
 **What a member takes in.** While the queue runs away from home, new files and
 feedback reports land there. Files count as confirmed by the same rule as at
-home. Once the queue is home again, the member hands both back.
+home. Files whose owner doesn't allow that machine stay there only until the
+NAS has a copy that was read back. Once the queue is home again, the member hands
+the rest back.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
@@ -173,8 +175,8 @@ always do.
 
 The copied database holds those jobs' records too. Whatever carries content is
 encrypted in it: printed output, arguments, environment values, failure text
-and receiver URLs. That covers projects with a `stored_on` rule and jobs with
-`worker_data: ephemeral`.
+and receiver URLs. That covers production jobs, projects with a `stored_on` rule
+and jobs with `worker_data: ephemeral`. Receiver URLs are encrypted for every job.
 
 The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The other members get it from the queue
@@ -366,8 +368,8 @@ database, so nothing ran it. The last release before the removal has the tag
 `replicated-queue-last`. It can still
 [read and move an old database](operations.md#open-a-queue-from-before-the-plain-database).
 
-The new code is `v7/standby`, `v7/store/ship.go` and small hooks in the store,
-about 1,000 lines so far. It reuses none of the old code.
+The new code is `v7/standby`, `ship.go` and `seal.go` in `v7/store`, and parts of
+`v7/dev` and `v7/install`. It reuses none of the old code.
 
 ## The fault test
 

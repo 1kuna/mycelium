@@ -1656,8 +1656,9 @@ queue. Find out on the other machines, because this one's list of them can be ou
 of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
-  confirmed. The queue runs there. This machine needs a new copy from them, which
-  a later build step sets up.
+  confirmed. The queue runs there. Once this machine reaches it, it discards the
+  damaged copy and gets a new one by itself. If it keeps saying that its copy is
+  damaged, check that it can reach the queue, then run `myce queue rejoin` on it.
 - **Nobody does, for certain.** Keep the folder, and
   [restore a backup](#schedule-queue-backups) into an empty directory.
 
