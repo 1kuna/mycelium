@@ -484,7 +484,7 @@ def install(torch):
         op, n = f._schema.name[6:].strip("_"), x.shape[0]
         if "softmax" in op: alone = named["dim"] % x.dim() != 0
         elif op == "native_layer_norm": alone = x.dim() > len(named["normalized_shape"])
-        else: alone = op in ("linear", "convolution", "bmm", "to_copy", "copy") or torch.Tag.pointwise in f.tags
+        else: alone = op in ("linear", "convolution", "bmm", "to_copy", "copy") or "scaled_dot_product" in op or torch.Tag.pointwise in f.tags
         if not alone: return lambda t: t
         few = torch.tensor(sorted(dice.sample(range(n), max(1, n * 2**17 // x.numel()))))
         others = () if op not in ("linear", "convolution", "native_layer_norm") else {id(t) for k, t in named.items() if is_t(t) and t is not x}      # weights
