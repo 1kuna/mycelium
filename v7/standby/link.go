@@ -127,7 +127,8 @@ func (l *link) dial(protocol string, to raft.ServerAddress, timeout time.Duratio
 	return (&tls.Dialer{Config: c}).DialContext(ctx, "tcp", string(to))
 }
 
-// giveKey hands the key to the members that ask, if this machine keeps it.
+// giveKey hands the key to the members that ask. Without it on this machine they
+// hear so at once.
 func (n *Node) giveKey() {
 	for {
 		c, err := n.link.accept(keyProtocol)
@@ -136,7 +137,7 @@ func (n *Node) giveKey() {
 		}
 		c.SetDeadline(time.Now().Add(2 * time.Second))
 		from, _, _ := net.SplitHostPort(c.RemoteAddr().String())
-		if slices.ContainsFunc(n.Servers(), func(s raft.Server) bool {
+		if n.cfg.Key != nil && slices.ContainsFunc(n.Servers(), func(s raft.Server) bool {
 			at, _, _ := net.SplitHostPort(string(s.Address))
 			return at == from
 		}) {

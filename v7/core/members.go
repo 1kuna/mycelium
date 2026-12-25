@@ -56,6 +56,13 @@ func (q *Queue) QueueHolders(room uint64) []HolderMachine {
 	return out
 }
 
+// MayStore reports whether everyone a file was stored for lets machine keep it.
+func (q *Queue) MayStore(owners map[string]int, machine string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	return q.policy.Stores(owners, machine)
+}
+
 // FilesBarredFrom lists the files whose owners don't let machine store them.
 func (q *Queue) FilesBarredFrom(machine string) (map[string]bool, error) {
 	all, err := q.OwnedFiles()

@@ -398,7 +398,7 @@ func bench(fs *flag.FlagSet, args []string) error {
 	delay, d := fs.String("delay", "", "one way, such as 0.2ms"), fs.Duration("for", time.Minute, "")
 	modes, workers := fs.String("modes", "plain,standby", ""), fs.Int("workers", 20, "")
 	fails := fs.Int("fails", 5, "takeovers to time")
-	silence := fs.String("silence", "2s", "")
+	silence, profile := fs.String("silence", "2s", ""), fs.Duration("profile", 0, "how much of the first takeover to profile, on both that are left")
 	fs.Parse(args)
 	isolate()
 	c := newCluster(*root, 3, *delay)
@@ -433,6 +433,13 @@ func bench(fs *flag.FlagSet, args []string) error {
 				l.reset()
 				if i%2 == 0 {
 					old.cut()
+					for _, m := range c.m {
+						if i == 0 && *profile > 0 && m != old {
+							go func() {
+								must(os.WriteFile(m.log()+".cpu", []byte(get(fmt.Sprintf("http://%s/debug/pprof/profile?seconds=%.0f", m.http(), profile.Seconds()))), 0o600))
+							}()
+						}
+					}
 					time.Sleep(25 * time.Second)
 					old.power()
 				} else {

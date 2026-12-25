@@ -20,8 +20,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -49,7 +51,7 @@ func main() {
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	must(map[string]func(*flag.FlagSet, []string) error{
-		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
+		"gen": gen, "inline": inline, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
 	}[os.Args[1]](fs, os.Args[2:]))
 }
 
@@ -120,6 +122,7 @@ func node(fs *flag.FlagSet, args []string) error {
 		}
 		w.WriteHeader(http.StatusMisdirectedRequest)
 	})
+	mux.Handle("/debug/pprof/", http.DefaultServeMux)
 	mux.HandleFunc("/lab/here", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "lab") })
 	var part *dev.StandbyConfig
 	if !*plain || *leave {
@@ -189,13 +192,28 @@ func node(fs *flag.FlagSet, args []string) error {
 		}()
 	}
 	q.Serving()
-	err = q.Run(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	err = q.Run(ctx)
 	log.Printf("ENDS %v", err)
 	time.AfterFunc(3*time.Second, func() {
 		buf := make([]byte, 1<<20)
 		log.Fatalf("HANGS\n%s", buf[:runtime.Stack(buf, true)])
 	})
 	return errors.Join(err, q.Close())
+}
+
+// inline readies a plain queue for the release before environments were shared.
+func inline(fs *flag.FlagSet, args []string) error {
+	dir := fs.String("dir", "", "")
+	fs.Parse(args)
+	db, err := store.Open(database(*dir), contract.SystemClock{})
+	if err != nil {
+		return err
+	}
+	jobs, err := store.InlineEnvironments(context.Background(), db)
+	log.Printf("put the environment files back into %d jobs", jobs)
+	return errors.Join(err, db.Close())
 }
 
 // works is the member's worker. It takes no jobs, asks whether to hold a copy,

@@ -73,6 +73,13 @@ right. It hands the lead on once, unless it ran the queue last. So a machine
 whose disk was put back to an older state doesn't win over the one that has
 everything.
 
+The same goes for a member whose copy is gone, or whose `base` file, which says
+where that copy begins, is damaged. What it promised the others is in its log and
+not in the copy, and the log also notes where the copy begins and who the members
+were. So it still votes. With two voters left the other one gets the queue, and
+sends it a new copy. If its log is damaged too, it can't take part, and of two
+voters [the other one waits for the owner](operations.md#run-the-queue-on-more-than-one-machine).
+
 A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
 
@@ -199,8 +206,14 @@ programs on a member reach the queue at the same local address as before.
 **What a member takes in.** While the queue runs away from home, new files and
 feedback reports land there. Files count as confirmed by the same rule as at
 home. Files whose owner doesn't allow that machine stay there only until the
-NAS has a copy that was read back. Once the queue is home again, the member hands
-the rest back.
+NAS has a copy that was read back. If the NAS can't be reached either, such work is
+refused with `file_stays_home` before it is decided, and an upload that came with it
+is deleted within minutes. A job without files still goes in, and a finished one's
+worker keeps the result and asks again until home or the NAS is back. Other work
+goes on.
+
+As soon as another machine runs the queue, the member sends it every file, wheel
+and feedback report it took in and deletes them, with uploads that never ended.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
@@ -229,6 +242,8 @@ not what they say. These stay readable:
 | Which page numbers a commit changed, how many, and their checksums | The members apply and check pages without the key |
 | Terms, positions, times and the members' names and addresses, in `log.db` and `base` | The members agree by these |
 | `settings.json`: planner and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
+| Checksums of each page before encryption, in SQLite's write-ahead log on a machine that runs the queue or did last | SQLite computes them. They're no key to unknown text, but can confirm a guess of a whole page. They aren't sent to other members |
+| Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until the member hands them back |
 | The service's own log: IDs of jobs, machine names, hashes of files, sizes | To find out what went wrong |
 | The fleet token and the joining identity | Without them it can't become the queue. The runbook says [when to replace them](operations.md#run-the-queue-on-more-than-one-machine) |
 

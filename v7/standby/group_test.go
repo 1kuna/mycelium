@@ -122,8 +122,27 @@ func (f *fleet) run() (moveTo raft.ServerID) {
 	return moveTo
 }
 
+// becomes lets the group live on until it has these members, however slow this
+// computer is.
+func (f *fleet) becomes(votes, copies string) {
+	f.t.Helper()
+	for start := time.Now(); ; {
+		f.run()
+		if v, c := f.has(); v == votes && c == copies || time.Since(start) > time.Minute {
+			break
+		}
+	}
+	f.want(votes, copies)
+}
+
 func (f *fleet) want(votes, copies string) {
 	f.t.Helper()
+	if v, c := f.has(); v != votes || c != copies {
+		f.t.Fatalf("votes: %s, copies: %s; want %s and %s", v, c, votes, copies)
+	}
+}
+
+func (f *fleet) has() (votes, copies string) {
 	var v, c []string
 	for _, m := range f.machines {
 		for _, s := range f.group.Node.Servers() {
@@ -134,9 +153,7 @@ func (f *fleet) want(votes, copies string) {
 			}
 		}
 	}
-	if got := strings.Join(v, " "); got != votes || strings.Join(c, " ") != copies {
-		f.t.Fatalf("votes: %s, copies: %s; want %s and %s", got, strings.Join(c, " "), votes, copies)
-	}
+	return strings.Join(v, " "), strings.Join(c, " ")
 }
 
 // The group finds its members, replaces one that dies, and goes home.
@@ -145,14 +162,12 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	f := newFleet(t, "home", "b")
 	f.machines = append(f.machines, Machine{"laptop", false, true})
 	f.start("home", true)
-	f.run()
-	f.want("home", "b") // two machines: one decides, the other has a copy
+	f.becomes("home", "b") // two machines: one decides, the other has a copy
 
 	f.machines = append(f.machines, Machine{"future", true, true}, Machine{"c", true, true}, Machine{"d", true, true})
 	f.off["future"] = 96 * time.Hour
 	put(t, f.members["home"].db, "a", "kept")
-	f.run()
-	f.want("home b c", "")
+	f.becomes("home b c", "")
 
 	// A program without the queue's identity gets nowhere.
 	// Nor does a member of another queue that has it.
@@ -173,11 +188,9 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 
 	must(t, f.members["b"].Raft.Shutdown().Error()) // it dies
 	delete(f.members, "b")
-	f.run()
-	f.want("home b c", "") // perhaps only for a moment
+	f.becomes("home b c", "") // perhaps only for a moment
 	f.later()
-	f.run()
-	f.want("home c d", "")
+	f.becomes("home c d", "")
 
 	// Its home goes away for a moment, and gets the queue back.
 	home := f.members["home"]
@@ -220,11 +233,9 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	for i := range f.machines {
 		f.machines[i].Fit = f.machines[i].ID == "home" || f.machines[i].ID == "c"
 	}
-	f.run()
-	f.want("home c", "") // the home will, once the queue is there
+	f.becomes("home c", "") // the home will, once the queue is there
 	f.full = true
-	f.run()
-	f.want("c", "home") // unless it can't
+	f.becomes("c", "home") // unless it can't
 	f.members["c"].db.Close()
 	for _, q := range f.members {
 		must(t, q.Close())
@@ -276,8 +287,7 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 		t.Parallel()
 		f := newFleet(t, "home", "b", "c")
 		f.start("home", true)
-		f.run()
-		f.want("home b c", "")
+		f.becomes("home b c", "")
 		f.kill("c")
 		f.machines[1].Fit = false
 		f.group.Step()
@@ -288,8 +298,7 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 			t.Parallel()
 			f := newFleet(t, "x", "b", "c")
 			f.start("x", true)
-			f.run()
-			f.want("x b c", "")
+			f.becomes("x b c", "")
 			f.machines = append(f.machines, Machine{"home", true, true})
 			f.start("home", false)
 			f.report()
@@ -307,8 +316,7 @@ func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
 			t.Parallel()
 			f := newFleet(t, "home", "b", "c")
 			f.start("home", true)
-			f.run()
-			f.want("home b c", "")
+			f.becomes("home b c", "")
 			f.kill(dead)
 			home := f.members["home"]
 			must(t, home.db.Close())
@@ -361,8 +369,7 @@ func TestAnotherLeads(t *testing.T) {
 			t.Parallel()
 			f := newFleet(t, "home", "b", "c")
 			f.start("home", true)
-			f.run()
-			f.want("home b c", "")
+			f.becomes("home b c", "")
 			b, c := f.members["b"], f.members["c"]
 			spoil(b.Node)
 			must(t, f.members["home"].Raft.Shutdown().Error())
@@ -384,11 +391,9 @@ func TestAnotherLeads(t *testing.T) {
 func pair(t *testing.T) *fleet {
 	f := newFleet(t, "b", "home", "c")
 	f.start("b", true)
-	f.run()
-	f.want("b home c", "")
+	f.becomes("b home c", "")
 	f.machines[2].Fit = false
-	f.run()
-	f.want("b home", "")
+	f.becomes("b home", "")
 	return f
 }
 
@@ -412,8 +417,7 @@ func TestHomeKeepsItsVote(t *testing.T) {
 			t.Parallel()
 			f := pair(t)
 			upset(f)
-			f.run()
-			f.want("b home", "")
+			f.becomes("b home", "")
 			var to raft.ServerID
 			for range 5 {
 				if to = f.run(); to != "" {
@@ -436,8 +440,9 @@ func TestHomeKeepsItsVote(t *testing.T) {
 }
 
 // With two votes left, home's copy is bad: it differs, or a page of it doesn't
-// match its checksum. The other's stays, home gets a new one, and the queue goes
-// on, also if both just started and home is the one that is elected.
+// match its checksum, or it's gone, or the file that says where it begins is. The
+// other's stays, home gets a new one, and the queue goes on, also if both just
+// started and home is the one that is elected.
 func TestABadCopyIsReplaced(t *testing.T) {
 	t.Parallel()
 	differs := func(t *testing.T, home *queue) {
@@ -448,40 +453,57 @@ func TestABadCopyIsReplaced(t *testing.T) {
 		must(t, home.file.copyTo(io.Discard, nil)) // its own check finds nothing
 		must(t, home.Raft.Snapshot().Error())
 	}
-	damaged := func(t *testing.T, home *queue) {
-		must(t, home.Raft.Snapshot().Error()) // or a restart would mend it from the log
-		f, err := os.OpenFile(home.File(), os.O_RDWR, 0)
+	overwrite := func(t *testing.T, path string, at int64) {
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
 		must(t, err)
-		_, err = f.WriteAt([]byte("not what the queue wrote"), 4096+100)
+		_, err = f.WriteAt([]byte("not what the queue wrote"), at)
 		must(t, errors.Join(err, f.Close()))
 	}
+	damaged := func(t *testing.T, home *queue) {
+		must(t, home.Raft.Snapshot().Error()) // or a restart would mend it from the log
+		overwrite(t, home.File(), 4096+100)
+	}
 	for name, c := range map[string]struct {
-		upset   func(*testing.T, *queue)
-		restart bool
-	}{"differs": {differs, false}, "is damaged": {damaged, false}, "differs, and both restart": {differs, true}, "is damaged, and both restart": {damaged, true}} {
+		upset func(*testing.T, *queue)
+		// off damages what a member that runs has in memory, while home is off.
+		off func(t *testing.T, base, copy string)
+	}{
+		"differs":                               {upset: differs},
+		"is damaged":                            {upset: damaged},
+		"differs, and both restart":             {differs, func(*testing.T, string, string) {}},
+		"is damaged, and both restart":          {damaged, func(*testing.T, string, string) {}},
+		"is gone, and both restart":             {off: func(t *testing.T, _, copy string) { must(t, os.Remove(copy)) }},
+		"has a damaged start, and both restart": {off: func(t *testing.T, base, _ string) { overwrite(t, base, 10) }},
+		"has no start, and both restart":        {off: func(t *testing.T, base, _ string) { must(t, os.Remove(base)) }},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			f := pair(t)
 			b, home := f.members["b"], f.members["home"]
 			put(t, b.db, "a", "kept")
-			f.run()
-			for start := time.Now(); home.file.at() != b.file.at(); time.Sleep(10 * time.Millisecond) {
-				if time.Since(start) > 10*time.Second {
-					t.Fatal("home doesn't follow")
+			must(t, errors.Join(b.Confirm(), b.Raft.Barrier(0).Error())) // b's own copy has it
+			for start := time.Now(); home.file.at() != b.file.at() || !home.vouched(); f.run() {
+				if time.Since(start) > time.Minute {
+					t.Fatal("home doesn't follow, or nobody told it that its copy is the same")
 				}
 			}
-			c.upset(t, home)
+			if c.upset != nil {
+				c.upset(t, home)
+			}
 			was := home.ID()
-			if c.restart {
+			if c.off != nil {
 				must(t, b.db.Close())
 				b.db = nil
-				for name, q := range f.members {
+				for _, name := range []string{"home", "b"} {
+					q := f.members[name]
+					copy := q.File()
 					must(t, q.Close())
 					again := q.cfg
 					again.Queue, again.Joins = take(t, filepath.Dir(again.Queue.File())), name == "home"
 					if name == "b" {
 						again.Silence *= 4 // home is elected
 					} else {
+						c.off(t, filepath.Join(again.Queue.Dir(), baseName), copy)
 						again.Key = func() string { return "the key" }
 					}
 					n, err := Start(again)
@@ -493,24 +515,63 @@ func TestABadCopyIsReplaced(t *testing.T) {
 					t.Errorf("home gives the key %q", key)
 				}
 				f.lead("b")
-			} else if !home.vouched() {
-				t.Error("nobody told home that its copy was the same")
-			}
-			for start := time.Now(); strings.HasPrefix(name, "is damaged") && !home.bad.Load(); time.Sleep(10 * time.Millisecond) { // it reads its copy 5 s after its start
-				if time.Since(start) > 30*time.Second {
-					t.Fatal("home doesn't find its damage")
-				}
+			} else if name == "is damaged" { // prove, which finds it, runs once a day
+				home.spoil(home.file.copyTo(io.Discard, nil))
 			}
 			if got := get(t, b.db, "a"); got != "kept" {
 				t.Fatalf("the queue has %q", got)
 			}
-			f.run()
-			f.goesOn()
-			if home := f.members["home"]; home.ID() == was || home.bad.Load() || home.file.at().digest != b.file.at().digest {
-				t.Error("home keeps its bad copy")
+			replaced := func() bool {
+				home := f.members["home"]
+				return home.ID() != was && !home.bad.Load() && home.file.at().digest == b.file.at().digest
 			}
-			f.want("b home", "")
+			for start := time.Now(); !replaced(); f.run() {
+				if time.Since(start) > time.Minute {
+					t.Fatal("home keeps its bad copy")
+				}
+			}
+			f.goesOn()
+			f.becomes("b home", "")
 		})
+	}
+}
+
+// One that lost its copy and has nobody to get another from doesn't run.
+func TestALoneMachineNeedsItsCopy(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home")
+	f.start("home", true)
+	home := f.members["home"]
+	copy := home.File()
+	must(t, home.db.Close())
+	home.db = nil
+	must(t, home.Close())
+	must(t, os.Remove(copy))
+	c := home.cfg
+	c.Queue = take(t, filepath.Dir(c.Queue.File()))
+	n, err := Start(c)
+	must(t, err)
+	home.Node = n
+	if _, err := n.Lead(t.Context()); !errors.Is(err, store.ErrCorrupt) {
+		t.Errorf("it leads without its copy: %v", err)
+	}
+}
+
+// Only home gives the key. Asking another member leaves nothing open there.
+func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b", "c")
+	f.start("home", true)
+	f.becomes("home b c", "")
+	home, b := f.members["home"], f.members["b"]
+	for range 20 {
+		c, err := home.link.dial(keyProtocol, raft.ServerAddress(b.cfg.Listen), 5*time.Second)
+		must(t, err)
+		defer c.Close()
+		must(t, c.SetDeadline(time.Now().Add(10*time.Second)))
+		if said, err := io.ReadAll(c); len(said) != 0 || err != nil { // the other side closed it
+			t.Fatalf("it says %q, %v", said, err)
+		}
 	}
 }
 
@@ -581,8 +642,7 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, "home", "b", "c")
 	f.start("home", true)
-	f.run()
-	f.want("home b c", "")
+	f.becomes("home b c", "")
 	n := f.members["home"]
 	for range 30 {
 		last, over := make(chan struct{}), make(chan struct{})

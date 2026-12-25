@@ -199,6 +199,9 @@ func Start(c Config) (*Node, error) {
 		return nil, err
 	}
 	starts.fail = n.fail
+	if n.file.lost != nil {
+		n.spoil(n.file.lost)
+	}
 	rc := c.raft()
 	var trans raft.Transport
 	if c.Listen == "" {
@@ -224,7 +227,7 @@ func Start(c Config) (*Node, error) {
 	ctx, n.stop = context.WithCancel(context.Background())
 	go n.follow(ctx)
 	go n.prove(ctx)
-	if n.link != nil && c.Key != nil {
+	if n.link != nil {
 		go n.giveKey()
 	}
 	if c.Started != nil {
@@ -251,19 +254,29 @@ func (c Config) raft() *raft.Config {
 func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err error) {
 	f = &pageFile{queue: c.Queue}
 	starts = &baseStore{queue: c.Queue, live: f}
-	at, err := starts.load()
-	if err != nil {
-		return nil, nil, nil, damaged(err)
-	}
 	if logs, err = openLog(logPath(c.Queue)); err != nil {
 		return nil, nil, nil, damaged(err)
 	}
 	logs.base, starts.log = starts, logs
-	if at != nil {
-		err = damaged(c.resume(f, logs, *at))
+	noted, err := logs.noted()
+	if err == nil {
+		var at *base
+		if at, err = starts.load(); err == nil && at != nil {
+			err = c.resume(f, logs, *at)
+		} else if err == nil && noted != nil {
+			err = fmt.Errorf("%w: %s is missing", store.ErrCorrupt, baseName)
+		}
+	}
+	if err = store.Corrupt(err); errors.Is(err, store.ErrCorrupt) && noted != nil {
+		// The log is what this machine promised the others. With all of it here, it
+		// still votes, hands the lead on, and gets a new copy as for any bad one.
+		if _, _, bad := logs.prove(base{SnapshotMeta: *noted}); bad == nil {
+			starts.noted.Store(noted)
+			f.lost, err = err, nil
+		}
 	}
 	if err != nil {
-		return nil, nil, nil, errors.Join(err, logs.Close(), f.close())
+		return nil, nil, nil, errors.Join(damaged(err), logs.Close(), f.close())
 	}
 	return f, logs, starts, nil
 }
@@ -282,6 +295,9 @@ func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 	last, newer, err := logs.prove(at)
 	if err == nil {
 		err = logs.follow(&at.SnapshotMeta)
+	}
+	if err == nil {
+		err = logs.note(&at.SnapshotMeta) // a crash can come before the one in baseSink.Close
 	}
 	if err != nil {
 		return err
@@ -468,6 +484,8 @@ func (n *Node) spoil(err error) {
 func (n *Node) vouched() bool {
 	if n.same.Load() {
 		return true
+	} else if n.bad.Load() {
+		return false
 	}
 	raw, err := os.ReadFile(servedPath(n.cfg.Queue))
 	term, bad := strconv.ParseUint(string(raw), 10, 64)
@@ -639,6 +657,9 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 // takes makes what this leader works on, or only proves its copy. It reports
 // whether an error is one that another machine may not have.
 func (n *Node) takes(serves bool) (waits bool, err error) {
+	if err := n.file.missing(); err != nil {
+		return false, err
+	}
 	if n.bad.Load() && !n.alone() {
 		return true, errors.New("its copy of the queue isn't the right one")
 	}

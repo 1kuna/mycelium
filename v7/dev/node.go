@@ -175,6 +175,11 @@ func (n *QueueNode) open() error {
 						Message: "upload the project wheel with SHA-256 " + ref.SHA256 + " and the locked size before submitting"})
 				}
 			}
+			if len(refs) != 0 {
+				if err := blobs.Takes(s.FileOwners()); err != nil {
+					return append(findings, err)
+				}
+			}
 			if len(findings) == missing {
 				if err := blobs.ProtectProjectWheels(ctx, s.Project, slices.Collect(maps.Keys(checked))); err != nil {
 					findings = append(findings, err)
@@ -197,6 +202,9 @@ func (n *QueueNode) open() error {
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
 	if n.standby != nil {
 		blobs.RequireSecondCopies()
+		if !n.standing.home {
+			blobs.Visits(func(owners map[string]int) bool { return q.MayStore(owners, cfg.Standby.Machine) })
+		}
 	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
 	n.backup = &queueBackup{queue: q, stage: filepath.Join(local, "queue-backup.staging"), clock: cfg.Clock, budget: budget, dir: local}

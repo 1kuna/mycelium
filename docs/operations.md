@@ -1722,8 +1722,10 @@ queue. Find out on the other machines, because this one's list of them can be ou
 of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
-  confirmed. The queue runs there. Once this machine reaches it, it discards the
-  damaged copy and gets a new one by itself. If it keeps saying that its copy is
+  confirmed. The queue runs there, or as soon as this machine votes, which it
+  still does unless `log.db` is damaged too. Once this machine reaches it, it discards the
+  damaged copy and gets a new one by itself. If only one other machine is left and
+  this one can't vote, [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine). If it keeps saying that its copy is
   damaged, check that it can reach the queue.
 - **Nobody does, for certain.** Keep the folder, and
   [restore a backup](#schedule-queue-backups) into an empty directory.

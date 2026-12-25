@@ -350,9 +350,21 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 	return true, os.Remove(d.marks + damagedSuffix)
 }
 
+// provenFor is how long the full check waits if every page was just found to be
+// what the queue last wrote. The machine that takes over then has more urgent
+// work, and the check reads and decrypts several times the size of the file.
+const provenFor = 10 * time.Minute
+
 // verify is the full check while the queue runs, at low disk priority.
-func (d *DB) verify(ctx context.Context) {
+func (d *DB) verify(ctx context.Context, after time.Duration) {
 	defer d.background.Done()
+	if after > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-diskClock.After(after):
+		}
+	}
 	defer localfs.BackgroundIO()()
 	start := d.clock.Now()
 	if err := d.Verify(ctx); err == nil {

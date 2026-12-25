@@ -1411,3 +1411,83 @@ func TestADamagedOnlyCopyEndsInAClearAnswer(t *testing.T) {
 		})
 	}
 }
+
+// On a machine that only helps the queue out, a private file waits for the NAS,
+// and is refused while that takes none. Another file goes ahead.
+func TestAVisitorKeepsNoPrivateFile(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.RequireSecondCopies()
+	open := contract.Spec{Project: "open"}.FileOwners()
+	s.Visits(func(owners map[string]int) bool { return maps.Equal(owners, open) })
+	go c.Run(t.Context(), noPause)
+	private := owned("private", store(t, s, "private"))
+	if err := errors.Join(s.Takes(private[0].For), s.Protect(t.Context(), private)); err != nil {
+		t.Fatalf("the share takes it: %v", err)
+	}
+	c.flush = func(*os.Root, string) error { return errors.New("no share") }
+	stays := func(err error) bool {
+		var api *contract.APIError
+		return errors.As(err, &api) && api.Code == contract.CodeFileStaysHome
+	}
+	protect := func(files []contract.OwnedFile) error {
+		done := make(chan error, 1)
+		go func() { done <- s.Protect(t.Context(), files) }()
+		for {
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(protectPoll):
+				clock.Advance(refusesFor / 10)
+			}
+		}
+	}
+	if err := protect(owned("private", store(t, s, "another"))); !stays(err) {
+		t.Errorf("kept without the share: %v", err)
+	}
+	if err := protect(owned("open", store(t, s, "anyone's"))); err != nil {
+		t.Error(err)
+	}
+	s.cold = nil
+	if err := s.Takes(private[0].For); !stays(err) {
+		t.Errorf("taken without a share: %v", err)
+	}
+	if err := s.Takes(open); err != nil {
+		t.Error(err)
+	}
+}
+
+// Home gets everything a helper took in, and nothing stays there.
+func TestEverythingIsHandedBack(t *testing.T) {
+	home, err := OpenStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	helper, err := OpenStore(root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, bad := store(t, helper, "a file"), store(t, helper, "a damaged one")
+	wheel := refOf([]byte("a wheel"))
+	if err := errors.Join(
+		os.WriteFile(helper.blobPath(bad.SHA256), []byte("other bytes"), 0o600),
+		os.WriteFile(helper.uploadPath(bad.SHA256), []byte("half"), 0o600),
+		helper.putProjectWheel(t.Context(), strings.NewReader("a wheel"), helper.projectWheelPath(wheelScope("p"), wheel.SHA256), wheel),
+	); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(home.Handler())
+	defer srv.Close()
+	if err := HandBack(t.Context(), root, NewTransfer(srv.URL, "", srv.Client())); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := home.Stat(t.Context(), file); !ok || err != nil {
+		t.Errorf("home has no file: %v", err)
+	}
+	if ok, err := home.ProjectWheelPresent("p", wheel); !ok || err != nil {
+		t.Errorf("home has no wheel: %v", err)
+	}
+	if left, err := os.ReadDir(root); len(left) != 0 || err != nil {
+		t.Errorf("still there: %v %v", left, err)
+	}
+}

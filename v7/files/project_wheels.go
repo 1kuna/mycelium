@@ -155,6 +155,11 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 
 // PutProjectWheel uploads a package independently of any job or input files.
 func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, project string, f *os.File) (contract.FileRef, error) {
+	t := &transfer{base: base, token: token, hc: hc}
+	return t.putWheel(ctx, func(sha string) string { return projectWheelURL(project, sha) }, f)
+}
+
+func (t *transfer) putWheel(ctx context.Context, path func(sha string) string, f *os.File) (contract.FileRef, error) {
 	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
@@ -162,10 +167,8 @@ func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, p
 	if ref.SizeBytes == 0 {
 		return ref, ErrIntegrity
 	}
-	t := &transfer{base: base, token: token, hc: hc}
-	path := projectWheelURL(project, ref.SHA256)
 	header := map[string]string{"Content-Type": "application/octet-stream"}
-	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path, io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)
+	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path(ref.SHA256), io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)
 	if err != nil {
 		return ref, err
 	}

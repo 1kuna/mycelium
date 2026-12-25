@@ -442,6 +442,16 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	take := func(project string, ref contract.FileRef) error {
+		return f.call("https://queue", contract.RouteSubmit, contract.Spec{Name: "with a file", Project: project, SubmissionKey: "file",
+			Run: contract.RunSpec{Command: []string{"true"}}, Files: contract.FileManifest{"in": ref}}, nil)
+	}
+	if err := take("open", ref); err != nil {
+		t.Errorf("other work doesn't go on: %v", err)
+	}
+	if err := take("private", ref); err == nil || !strings.Contains(err.Error(), contract.CodeFileStaysHome) {
+		t.Errorf("a private file is kept on a member: %v", err)
+	}
 	note := feedback.Report{Observation: feedback.Observation{Outcome: "Upload a file", Observed: "It worked while the queue was away from home", Impact: "None"}, Version: "test", Submission: "one"}
 	if err := f.call("https://queue", "POST "+feedback.Path, note, nil); err != nil {
 		t.Fatal(err)

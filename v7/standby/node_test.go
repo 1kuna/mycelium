@@ -410,7 +410,6 @@ func TestTakeover(t *testing.T) {
 	old.db.Close()
 }
 
-// A leader that dies halfway through a large commit leaves nothing of it.
 // Of three machines one was away for long, another dies, and the queue's restarts
 // before it can tell that all it had written is confirmed.
 func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
@@ -465,6 +464,7 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 	must(t, errors.Join(ahead.Close(), away.Close()))
 }
 
+// A leader that dies halfway through a large commit leaves nothing of it.
 func TestHalfCommit(t *testing.T) {
 	t.Parallel()
 	q := take(t, t.TempDir())
@@ -755,6 +755,7 @@ func TestReadersChangeNothing(t *testing.T) {
 	for run := range 4 {
 		name := fmt.Sprint(run)
 		put(t, q.db, name, bytes.Repeat([]byte{byte(run)}, 100_000))
+		visit(t, lastRun(t, filepath.Dir(c.Queue.File())), key)() // comes and goes while the queue runs
 		put(t, q.db, "last", name)
 		must(t, q.Confirm())
 		leave = append(leave, visit(t, lastRun(t, filepath.Dir(c.Queue.File())), key)) // stays over the next two stops

@@ -445,9 +445,7 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 	}
 	var statErr error
 	if verify {
-		if statErr = q.statAll(ctx, "outputs", true, r.Outputs); statErr == nil {
-			statErr = q.protect(ctx, spec, r.Outputs)
-		}
+		statErr = q.checkHeld(ctx, "outputs", spec, r.Outputs)
 		var api *contract.APIError
 		if errors.As(statErr, &api) && api.Code == contract.CodeFileStoreBusy {
 			// The worker has deleted its own copy, so the item runs again.

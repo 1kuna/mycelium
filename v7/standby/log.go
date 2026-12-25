@@ -3,6 +3,7 @@ package standby
 import (
 	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -113,10 +114,50 @@ func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	return err
 }
 
-// clear drops every entry, but keeps the vote.
-func (l *raftLog) clear() error {
-	_, err := l.db.Exec("DELETE FROM log")
+// clear drops every entry for the starting point at, but keeps the vote.
+func (l *raftLog) clear(at *raft.SnapshotMeta) error {
+	tx, err := l.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("DELETE FROM log"); err != nil {
+		return err
+	}
+	if err := note(tx, at); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// startKey is where the log keeps what raft must know of the starting point: its
+// place and the members then. The log is of use without the copy, but not
+// without that. The entries that follow the noted one are always here.
+var startKey = []byte("Start")
+
+func (l *raftLog) note(at *raft.SnapshotMeta) error { return note(l.db, at) }
+
+func note(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, at *raft.SnapshotMeta) error {
+	raw, err := json.Marshal(at)
+	if err == nil {
+		_, err = db.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", startKey, binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
+	}
 	return err
+}
+
+// noted is nil before there was a starting point.
+func (l *raftLog) noted() (*raft.SnapshotMeta, error) {
+	raw, err := l.Get(startKey)
+	if err != nil || raw == nil {
+		return nil, err
+	}
+	end, at := len(raw)-4, &raft.SnapshotMeta{}
+	if end < 0 || pageSum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
+		return nil, fmt.Errorf("%w: the log's note of where it begins is not what the queue wrote there", store.ErrCorrupt)
+	}
+	return at, json.Unmarshal(raw[:end], at)
 }
 
 // has reports whether the log holds this very entry.
@@ -151,7 +192,7 @@ func (l *raftLog) follow(at *raft.SnapshotMeta) error {
 	if _, old, err := l.old(at); err != nil || !old {
 		return err
 	}
-	return l.clear()
+	return l.clear(at)
 }
 
 func (l *raftLog) StoreLog(e *raft.Log) error { return l.StoreLogs([]*raft.Log{e}) }
