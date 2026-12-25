@@ -248,7 +248,7 @@ func TestLearnsDeviceOverlap(t *testing.T) {
 		w.finish(t, contract.AttemptResult{Ref: ref, Released: true,
 			Success: true, ExitCode: &exit, Run: duration, DeviceOverlap: &overlap,
 			Setup: 1500 * time.Millisecond, Staging: time.Second, StagedBytes: 42,
-			Disk: &contract.DiskUse{ReadBytes: 7, WriteBytes: 9}, Beside: &contract.Load{Cores: 3},
+			Disk: &contract.DiskUse{ReadBytes: 7, WriteBytes: 9}, Beside: &contract.Load{Cores: 3}, CPU: &contract.CPUUse{Seconds: 5, WaitedSeconds: 2},
 		})
 	}
 	r.restart(t)
@@ -263,8 +263,8 @@ func TestLearnsDeviceOverlap(t *testing.T) {
 	if o := r.lastObs(); o.DeviceOverlap == nil || *o.DeviceOverlap != 30*time.Second {
 		t.Fatalf("measured overlap after restart: %v", o.DeviceOverlap)
 	}
-	if job.Disk.Bytes() != 16 || job.Beside == nil || job.Beside.Cores != 3 {
-		t.Fatalf("lost contention evidence after restart: %+v, %+v", job.Disk, job.Beside)
+	if job.Disk.Bytes() != 16 || job.Beside == nil || job.Beside.Cores != 3 || job.CPU == nil || *job.CPU != (contract.CPUUse{Seconds: 5, WaitedSeconds: 2}) {
+		t.Fatalf("lost contention evidence after restart: %+v, %+v, %+v", job.Disk, job.Beside, job.CPU)
 	}
 	w.Inventory = inventory
 	w.report(t)
