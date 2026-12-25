@@ -25,6 +25,8 @@ type Shipping struct {
 	Begin func() (ship func(Pages, error) error, err error)
 	// Settle returns a wait for every commit begun so far to reach a majority.
 	Settle func() (wait func() error)
+	// Seal hides private work in the copies.
+	Seal *Seal
 }
 
 // Pages are whole database pages as one or more commits left them.

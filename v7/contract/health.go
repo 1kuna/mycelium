@@ -262,7 +262,8 @@ type HealthReport struct {
 	RecordRetention *RecordRetentionHealth `json:"record_retention,omitempty"`
 	QueueBackup     *QueueBackupHealth     `json:"queue_backup,omitempty"`
 	FileCopies      *FileCopiesHealth      `json:"file_copies,omitempty"`
-	Reliability     *Reliability           `json:"reliability,omitempty"` // absent from project health
+	Holders         []QueueHolder          `json:"queue_holders,omitempty"` // the machines that hold the queue
+	Reliability     *Reliability           `json:"reliability,omitempty"`   // absent from project health
 }
 
 // RecordRetentionHealth describes the current or most recent retention pass.

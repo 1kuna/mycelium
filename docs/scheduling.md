@@ -206,8 +206,19 @@ waits, and `myce status` and `myce spec check --resolve` name the rule. A
 machine without a rule takes every class its projects allow. Extension checks
 follow the rule too, by the class they run as.
 
-A release from before `stored_on` or `machines` opens the queue without them:
-it starts jobs and keeps files as it did before, and setting a policy there
+With [a queue that survives its own machine](design-queue-failover.md), other
+machines hold full copies of it. A `queue` rule limits that:
+
+```yaml
+queue:
+  never: [MACHINE]
+```
+
+A machine under `never` holds no copy, and gives up one it has. The queue's
+home always keeps its own.
+
+A release from before `stored_on`, `machines` or `queue` opens the queue
+without them: it starts jobs and keeps files as it did before, and setting a policy there
 drops the rules. The next release that knows them applies them again.
 
 Export policy with `myce policy get --yaml` and apply edits with

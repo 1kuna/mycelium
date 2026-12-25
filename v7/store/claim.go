@@ -4,12 +4,15 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"mycelium/v7/contract"
+	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
 )
 
@@ -144,11 +147,11 @@ func Running(path string) (string, error) {
 	return strings.TrimSuffix(all[0], "-wal"), nil
 }
 
-// markName is in every folder of ours, so that nothing is done to another one
+// StandbyMark is in every folder of ours, so that nothing is done to another one
 // that has its name.
-const markName = "mycelium-queue"
+const StandbyMark = "mycelium-queue"
 
-func (c *Claim) mark() string { return filepath.Join(c.Dir(), markName) }
+func (c *Claim) mark() string { return filepath.Join(c.Dir(), StandbyMark) }
 
 // MakeDir makes Dir. One that a start left when it was cut short will do.
 func (c *Claim) MakeDir() error {
@@ -170,15 +173,18 @@ func (c *Claim) MakeDir() error {
 	return errors.Join(f.Sync(), f.Close(), localfs.SyncParent(c.mark()), localfs.SyncParent(c.Dir()))
 }
 
-// removeDir takes the mark last.
+// removeDir takes what says that the rest is left over last.
 func (c *Claim) removeDir() error {
 	all, err := os.ReadDir(c.Dir())
 	for _, e := range all {
-		if e.Name() != markName {
+		if e.Name() != StandbyMark && e.Name() != filepath.Base(c.changing()) {
 			err = errors.Join(err, os.RemoveAll(filepath.Join(c.Dir(), e.Name())))
 		}
 	}
 	if err != nil {
+		return err
+	}
+	if err := os.Remove(c.changing()); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return os.RemoveAll(c.Dir())
@@ -197,22 +203,118 @@ func (c *Claim) Shipped() (bool, error) {
 	return filepath.ToSlash(to) == shippedLink, err
 }
 
-// Ship makes the closed database the copy id in Dir, where its log is ready.
-// One rename decides: before it the plain file is the queue, after it Dir is.
-func (c *Claim) Ship(id string) error {
-	if info, err := os.Stat(c.path + "-wal"); err == nil && info.Size() != 0 {
-		return fmt.Errorf("store: %s is open elsewhere", c.path)
-	}
-	if err := syncFile(c.path); err != nil {
+// changing is there while the queue moves into Dir or out of it. Whichever of
+// the two the database's name leads to is then the whole queue, and the other
+// one is left over.
+func (c *Claim) changing() string { return filepath.Join(c.Dir(), "changing") }
+
+// Settled forgets a Ship that was cut short after it had decided.
+func (c *Claim) Settled() error {
+	if err := os.Remove(c.changing()); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
 		return err
 	}
-	if err := os.Link(c.path, c.Copy(id)); err != nil {
+	return errors.Join(localfs.SyncParent(c.changing()), os.RemoveAll(c.staged()))
+}
+
+// staged is the folder where a rewritten queue is made.
+func (c *Claim) staged() string { return filepath.Join(c.Dir(), "staged") }
+
+// Rewrite makes a changed copy of the closed database from, for Ship or Plain
+// to put in place whole. Until then a crash or a full disk costs nothing. The
+// copy has no trace of what change replaced.
+func (c *Claim) Rewrite(from string, clock contract.Clock, change func(*DB) error) (file string, err error) {
+	if err := c.MakeDir(); err != nil {
+		return "", err
+	}
+	if err := os.RemoveAll(c.staged()); err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, os.RemoveAll(c.staged()))
+		}
+	}()
+	if err := os.Mkdir(c.staged(), 0o700); err != nil {
+		return "", err
+	}
+	if pending, err := pendingWAL(from); err != nil || pending {
+		return "", errors.Join(err, fmt.Errorf("store: %s is open elsewhere", from))
+	}
+	info, err := os.Stat(from)
+	if err != nil {
+		return "", err
+	}
+	work, file := filepath.Join(c.staged(), "work.db"), filepath.Join(c.staged(), "queue.db")
+	if err := RoomFor(3*uint64(info.Size())+64<<20, work); err != nil { // the copy, its WAL and the result
+		return "", err
+	}
+	if localfs.Clone(from, work) != nil {
+		if err := copyFile(from, work); err != nil {
+			return "", err
+		}
+	}
+	d, err := openLocked(work, work, clock, nil, true)
+	if err != nil {
+		return "", err
+	}
+	err = change(d)
+	if err == nil {
+		_, err = d.w.Exec("VACUUM INTO ?", file)
+	}
+	if err = errors.Join(err, d.Close()); err != nil {
+		return "", err
+	}
+	// A run may not change its database's header, which has the journal's kind.
+	name, err := sqlitePath(file)
+	if err != nil {
+		return "", err
+	}
+	made := quietsql.Open(sqliteDSN(name, "mode=rw"))
+	if _, err := made.Exec("PRAGMA journal_mode=WAL"); err != nil {
+		return "", errors.Join(err, made.Close())
+	}
+	if err := made.Close(); err != nil {
+		return "", err
+	}
+	if err := errors.Join(os.Chmod(file, 0o600), RemoveCopy(work)); err != nil {
+		return "", err
+	}
+	return file, syncFile(file)
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
+}
+
+// Ship makes file the copy id in Dir, where its log is ready, and that the
+// queue. One rename decides.
+func (c *Claim) Ship(file, id string) error {
+	if pending, err := pendingWAL(c.path); err != nil || pending {
+		return errors.Join(err, fmt.Errorf("store: %s is open elsewhere", c.path))
+	}
+	if err := localfs.WriteDurable(c.changing(), nil); err != nil {
+		return err
+	}
+	if err := localfs.RenameDurable(file, c.Copy(id)); err != nil {
 		return err
 	}
 	if err := c.link(shippedLink, c.path); err != nil {
 		return err
 	}
-	return c.moveMarks(c.path, c.notes())
+	return errors.Join(c.moveMarks(c.path, c.notes()), c.Settled())
 }
 
 // Join prepares Dir for a copy from another machine.
@@ -252,46 +354,41 @@ func (c *Claim) link(to, path string) error {
 	return localfs.RenameDurable(next, path)
 }
 
-// Plain makes the finished copy the plain database again and removes Dir. For a
-// queue that is plain already, it removes what a Ship or Plain left when it was
-// cut short.
-func (c *Claim) Plain(copy string) error {
-	shipped, err := c.Shipped()
-	if err != nil {
-		return err
-	}
-	if shipped {
-		if err := syncFile(copy); err != nil {
+// Plain makes file the plain database and removes Dir. One rename decides.
+// Without a file it removes what a Ship or Plain left when it was cut short
+// beside a plain queue.
+func (c *Claim) Plain(file string) error {
+	if file != "" {
+		if err := localfs.WriteDurable(c.changing(), nil); err != nil {
 			return err
 		}
-		if err := localfs.RenameDurable(copy, c.path); err != nil {
+		if err := localfs.RenameDurable(file, c.path); err != nil {
 			return err
 		}
 	}
 	if ours, err := exists(c.mark()); err != nil || !ours {
 		return err
 	}
-	copies, err := c.Copies()
-	if err != nil {
+	if left, err := exists(c.changing()); err != nil {
 		return err
-	}
-	for _, copy := range copies {
-		data, err := os.Lstat(copy)
-		if err != nil {
-			return err
-		}
-		// Ship makes two names for one file. Two files are two queues.
-		if plain, err := os.Lstat(c.path); err != nil || !os.SameFile(plain, data) {
-			return fmt.Errorf("store: %s holds a queue, but %s doesn't lead there: move away the one that isn't yours", c.Dir(), c.path)
-		}
-	}
-	if len(copies) == 0 {
+	} else if left {
 		if err := c.moveMarks(c.notes(), c.path); err != nil {
 			return err
 		}
+	} else if copies, err := c.Copies(); err != nil {
+		return err
+	} else if len(copies) != 0 {
+		return fmt.Errorf("store: %s holds a queue, but %s doesn't lead there: move away the one that isn't yours", c.Dir(), c.path)
 	}
-	return c.removeDir()
+	if err := c.removeDir(); err != nil {
+		return fmt.Errorf("%w: %w", ErrLeftOver, err)
+	}
+	return nil
 }
+
+// ErrLeftOver says that the plain queue is whole, and a folder it has no use
+// for couldn't be removed.
+var ErrLeftOver = errors.New("store: what an earlier log left can't be removed")
 
 // moveMarks keeps what is known about the database beside it.
 func (c *Claim) moveMarks(from, to string) error {

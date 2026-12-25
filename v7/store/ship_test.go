@@ -241,26 +241,51 @@ func TestTurningTheLogOnOrOffIsCutShort(t *testing.T) {
 	}
 	open("")
 
-	// Two names for one file, and the link not yet there. The file goes on as
-	// it was.
-	try("folder", c.MakeDir())
-	try("second name", os.Link(path, c.Copy("1")))
+	rewrite := func(from, value string) string {
+		t.Helper()
+		file, err := c.Rewrite(from, contract.SystemClock{}, func(d *DB) error {
+			_, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "a", value) })
+			return err
+		})
+		try("rewrite", err)
+		return file
+	}
+
+	// The copy is there, and the link not yet. The file goes on as it was.
+	file := rewrite(path, "never")
+	try("changing", os.WriteFile(c.changing(), nil, 0o600))
+	try("copy", os.Rename(file, c.Copy("1")))
 	open("+")
 	try("clean up", c.Plain(""))
 	open("++")
 
+	// The link is there, and the rest of the move to come.
+	try("ship", c.Ship(rewrite(path, "shipped"), "1"))
+	try("changing", os.WriteFile(c.changing(), nil, 0o600))
+	try("settle", c.Settled())
+	if there, err := exists(c.changing()); there || err != nil {
+		t.Errorf("a finished move still counts as cut short: %v", err)
+	}
+
 	// The file is back in its place, and the folder still there.
-	try("folder", c.MakeDir())
-	try("ship", c.Ship("1"))
 	try("mark", recordDamage(c.notes(), errors.New("found")))
-	try("rename", os.Rename(c.Copy("1"), path))
+	file = rewrite(c.Copy("1"), "plain")
+	try("changing", os.WriteFile(c.changing(), nil, 0o600))
+	try("rename", os.Rename(file, path))
 	try("clean up", c.Plain(""))
 	if there, err := exists(path + damagedSuffix); !there {
 		t.Errorf("the next start would trust a database that was found damaged: %v", err)
 	}
-	open("+++")
+	open("plain")
 	if there, _ := exists(c.Dir()); there {
 		t.Error("the folder is still there")
+	}
+
+	// Two queues, and nothing says which is left over.
+	try("ship", c.Ship(rewrite(path, "mine"), "1"))
+	try("put another there", errors.Join(os.Remove(path), os.WriteFile(path, []byte("another"), 0o600)))
+	if err := c.Plain(""); err == nil {
+		t.Error("a queue was thrown away")
 	}
 }
 

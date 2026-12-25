@@ -956,3 +956,18 @@ func TestNewFilesDoNotHoldBackTheScan(t *testing.T) {
 		t.Fatalf("want one scan in an hour and a half of copying, and every file copied: %d scans, %+v", scans, n)
 	}
 }
+
+// A machine that helps the queue out gives up what it may not keep, with room
+// to spare, once the share has it.
+func TestVisitingFilesLeaveOnceTheShareHasThem(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	may, mayNot := store(t, s, "may stay"), store(t, s, "someone's private work")
+	c.Visited(func() (map[string]bool, error) { return map[string]bool{mayNot.SHA256: true}, nil })
+	copyAll(t, c)
+	assertHot(t, s, mayNot, true)
+	clock.Advance(coldMinAge + time.Minute)
+	copyAll(t, c)
+	assertHot(t, s, mayNot, false)
+	assertHot(t, s, may, true)
+	readBlob(t, s, mayNot, "someone's private work")
+}

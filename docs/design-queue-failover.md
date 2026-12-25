@@ -40,16 +40,31 @@ can keep the working database ready.
 | Machines | What happens |
 | --- | --- |
 | 1 | Works alone, as today. |
-| 2 | The second holds a full copy but has no vote. **No automatic takeover**: neither machine can tell a dead partner from a cut cable, so automatic takeover could make two queues. A person who knows the first machine is off starts the second with one command. If the copy's machine dies instead, the queue carries on alone, and what it confirms meanwhile is on one disk only. |
-| 3 or more | Three voters, five in a large fleet. One can die (two of five) and the queue carries on by itself. |
+| 2 | The second holds a full copy but has no vote, so **the queue stops when its home does** and carries on when it's back. Neither machine can tell a dead partner from a cut cable, and guessing could make two queues. If the home's disk is lost, its owner [starts a new queue from the copy](operations.md#run-the-queue-on-more-than-one-machine). If the copy's machine dies instead, the queue carries on alone. |
+| 3 or more | Three voters. One can die and the queue carries on by itself. |
 
 A third small machine that's always on gives a two-computer fleet automatic
 takeover. A file on a NAS isn't a safe replacement for that vote.
 
-The queue picks its members from machines that are always awake and have disk
-room. It avoids machines someone works on. An owner can rule a machine out, and
-then it's never a member. When a member leaves for good, another gets a copy
-first and then the vote.
+The queue picks its members from machines that are on and have disk room, those
+that lend storage first. It never picks one someone works on, or a Windows PC.
+An owner can [rule a machine out](scheduling.md), and then it's never a member.
+When a member has been gone for ten minutes, another gets a copy first and then
+the vote.
+
+The machine where the queue began is its home. When it's back and has been up
+to date for a minute, the queue moves back there, because the file store is
+there. It has to have room for the queue first. After a move that failed, the
+next one waits twice as long.
+
+Every change of the voters asks first whether most of those who stay were heard
+in the last few seconds. So no change stops a queue that a majority could keep
+running. Of two members that are left, the home keeps its vote, and gets it back
+if it lost it while its disk hung. Before a machine gets a vote or the queue
+moves to it, its copy must be the leader's: each tells a checksum of its whole
+copy as of its last entry. A member whose copy differs gets a new one.
+A machine whose clock most others disagree with is never a member,
+since deadlines would pass at once if the queue ran there.
 
 ## How it works
 
@@ -86,7 +101,13 @@ first and then the vote.
 8. Once a second, the leader creates, syncs and removes a small file. If the
    disk refuses it, or takes over 5 s, the queue ends there and another machine
    takes over. Without this, a leader with a stuck disk would still be heard,
-   and nobody would replace it.
+   and nobody would replace it. The rule for the time before that is the same:
+   whoever leads has to get on, and answer as the queue, within 30 seconds of its
+   last progress, or it ends. Each time that happens it gets twice as long the
+   next time, and for a while it hands the lead on if it wins the vote again. It
+   also does that if it lacks the key to private work. A machine that hands the
+   lead on, or loses it before it answers as the queue, stands by again without a
+   restart: the next leader may need its vote, and the key it has in memory.
 9. A process claims the queue's folder before it changes any file there, so a
    second one started by mistake is refused and does no harm.
 10. The queue lives in `standby/` beside its log, and `queue.db` is a link
@@ -145,9 +166,28 @@ again, which replaces the damaged bytes. If the sender is a pipeline stage, whic
 has deleted its files by then, the item runs again.
 
 A download of wrong bytes with no other copy fails at once with `file_damaged`.
-After a read error it's tried again, because a disk may recover. Before a decision goes ahead with only the queue's copy, that
-copy is read, unless the decision's files are over 1 GiB together and no machine
-failed to fetch it.
+After a read error it's tried again, because a disk may recover. Before a decision
+goes ahead with only the queue's copy, that copy is read, unless the decision's
+files are over 1 GiB together and no machine failed to fetch it.
+
+**Between machines.** Members talk over TLS with the queue's own certificate,
+which each of them holds and checks. The connection also names the group they
+belong to, which is made up at random when the setting is turned on. So a machine
+that still has a queue from before, or from another copy, can't connect. A machine becomes a member through its
+worker: it asks the queue every ten seconds, and the answer carries what it
+needs. Nobody sets anything up there.
+
+**Finding the queue.** Each reply lists the addresses of all members. Workers
+and commands remember them and try them all when one doesn't answer. Only a
+finished TLS handshake counts as an answer, because the system takes connections
+for a process that hangs. Local
+programs on a member reach the queue at the same local address as before.
+
+**What a member takes in.** While the queue runs away from home, new files and
+feedback reports land there. Files count as confirmed by the same rule as at
+home. Files whose owner doesn't allow that machine stay there only until the
+NAS has a copy that was read back. Once the queue is home again, the member hands
+the rest back.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
@@ -155,13 +195,19 @@ to the machines named, and to the queue's own NAS. Without such a rule, files of
 production jobs go only to the NAS. Files of jobs with `worker_data: ephemeral`
 always do.
 
-The copied database holds those jobs' records too, so whatever carries content
-must not be readable on the other members: printed output, arguments,
-environment values, failure text and receiver URLs. A queue that takes over
-without that content still carries the jobs on or restarts them by the usual
-rules, and status says what is missing. Pages are copied whole, so these fields
-have to be encrypted with a key that only the allowed places hold. That isn't
-built yet, and the live queue isn't copied before it is.
+The copied database holds those jobs' records too. Whatever carries content is
+encrypted in it: printed output, arguments, environment values, failure text
+and receiver URLs. That covers production jobs, projects with a `stored_on` rule
+and jobs with `worker_data: ephemeral`. Receiver URLs are encrypted for every job.
+
+The key is stored in two places only: beside the database at the queue's home,
+and in the NAS folder of its files. The database names the key it needs, so a
+wrong one is never used and never replaces the right one. The other members get it from the queue
+over TLS and keep it in memory, so after a takeover private jobs carry on as
+usual. If all members restart at once, one without the key can win the vote. It
+hands the queue to a member that has the key, or waits until it can read it
+from the NAS or the home is back. Without a NAS, lose the home and restart both
+others, and the key is gone unless the owner kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
@@ -171,7 +217,7 @@ database, about 1.3 GB, instead of a share of it.
 
 | Approach | Loses a confirmed decision | Two queues possible | Takes over by itself | Normal cost | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| **SQLite pages through Raft** | No | No | Yes, 3.5–6.6 s | One sync on a second machine | Recommended |
+| **SQLite pages through Raft** | No | No | Yes, [within half a minute](#takeover) | One sync on a second machine | Recommended |
 | SQLite log to a warm standby, with a lease | Up to the shipping delay, unless replies wait for the standby | Yes, if clocks drift or a machine freezes past its lease, unless a third party votes | Only with a third party | Same once replies wait | Making it safe rebuilds Raft by hand |
 | Repair the earlier replicated queue | No | No | Yes | Every lookup walks hashed pages | Its storage was the slow part. Without that, it becomes the first row |
 | [Litestream](https://litestream.io/tips/) (Apache-2.0) | About 1 s by default | It doesn't decide who leads | No | None | Good backup, not takeover |
@@ -249,6 +295,29 @@ part worse than real and the network part better.
 Two seconds of that is waiting to be sure. A shorter silence would take over
 sooner, but a busy machine could then lose its place for no reason.
 
+Those figures are the prototype's. The product now makes a new working database
+before it leads, which means writing the whole queue once. With three members on
+one busy computer and its one disk:
+
+| At 1.27 GB | Longest time without a confirmed submission |
+| --- | --- |
+| Leader killed, 6 times | 14.2–28.0 s |
+| Planned move, 6 times | 7.0–11.1 s |
+| Turning the log on, which also encrypts private work | 108 s, once |
+
+On a fast disk, or a file system that can clone a file, it's a few seconds. All
+three members again ran on one computer:
+
+| At 1.27 GB | Linux, fast disk without cloning | Small Mac, which clones |
+| --- | --- | --- |
+| Leader killed | 5.0–5.8 s, 3 times | 2.9–5.5 s, 6 times |
+| Planned move | 1.3–1.9 s, 3 times | 0.5–0.6 s, 3 times |
+| Turning the log on | 36 s | |
+
+On three machines each has a disk of its own, so this has to be measured there. If
+a slow disk still makes it too long, a standby can keep that database ready ahead
+of time.
+
 ### Power cuts and splits
 
 Each member had its own network and a disk that, on a power cut, throws away a
@@ -315,13 +384,22 @@ marker without syncing it. A power cut soon after could leave the marker empty,
 and the queue then refused to start. Each new leader hit this in turn, and the
 group kept electing for over a minute. #4057 fixed it.
 
+The members of the lab first skipped the product's own joining and reports, and
+two reviews then found faults there that the lab had missed. Now they join,
+report and leave as real ones do. It also hangs a disk during the copy, starts the
+home before its network, rules a member out while another is down, and cuts each
+link one way.
+
 ## Not proven
 
 - Real machines, real power cuts, a Mac as a member, or real Wi-Fi. Members ran
   on one Linux computer.
+- Clocks that are wrong by the same amount on most machines: they outvote the
+  right one. What is deleted by age then goes by their clock too, unless the
+  queue's home disagrees and no more than one other machine agrees.
 - Files waiting for a real NAS under real load. The tests use local folders.
-- Encrypted member traffic, automatic member choice, and clients finding the
-  new queue by themselves. The prototype's load driver knew all three addresses.
+- Installing a member beside a live queue on real machines. The tests run three
+  members on one computer.
 - Days of running, and upgrades between versions.
 
 ## Build steps
@@ -332,10 +410,10 @@ group kept electing for over a minute. #4057 fixed it.
 | 2. Remove the old replicated queue and its storage format | Merged first | Existing behaviour holds without it |
 | 3. Ship pages through the log, with no other members | `"standbys": true` in the queue's `config.json` | Same answers as before, and a clean restart after a cut. Removing the line folds the log back into a plain database |
 | 4. Make hooks, deletions, backups and file confirmation wait | Part of the same setting | Nothing leaves the queue that a takeover could undo |
-| 5. Add encrypted member traffic and private fields, member choice and client addressing | Next | Machines agree with no setup |
+| 5. Add encrypted member traffic and private fields, member choice and client addressing | Part of the same setting | Machines agree with no setup |
 | 6. Run the fault test on three real machines, a Mac among them, with a generated database | | Takeover and speed on real disks and networks |
-| 7. Copy the live queue to two standbys that can't take over yet, and watch the delay | | Normal speed in real use |
-| 8. Turn on takeover, make a planned move, then pull the plug | | The goal |
+| 7. Copy the live queue to one standby, which can't take over, and watch the delay | `queue.never` in the policy, for all others | Normal speed in real use |
+| 8. Allow a third machine, make a planned move, then pull the plug | | The goal |
 
 ## Code removed
 
@@ -345,8 +423,8 @@ database, so nothing ran it. The last release before the removal has the tag
 `replicated-queue-last`. It can still
 [read and move an old database](operations.md#open-a-queue-from-before-the-plain-database).
 
-The new code is `v7/standby`, `v7/store/ship.go` and small hooks in the store,
-about 1,000 lines so far. It reuses none of the old code.
+The new code is `v7/standby`, `ship.go` and `seal.go` in `v7/store`, and parts of
+`v7/dev` and `v7/install`. It reuses none of the old code.
 
 ## The fault test
 

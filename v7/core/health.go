@@ -183,8 +183,8 @@ func (q *Queue) CapacityHistory(from, through time.Time) ([]contract.CapacityMis
 	return out, err
 }
 
-func (q *Queue) pruneCapacity(db pruningStore) error {
-	cutoff := q.clock.Now().Add(-contract.CapacityWindow)
+func (q *Queue) pruneCapacity(db pruningStore, now time.Time) error {
+	cutoff := now.Add(-contract.CapacityWindow)
 	for {
 		var n int64
 		_, err := db.Write(func(tx *store.Tx) (err error) {

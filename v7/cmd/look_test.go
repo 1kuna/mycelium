@@ -54,6 +54,9 @@ func TestALookOnlyReads(t *testing.T) {
 	if after, err := look("read", count); err != nil || after != before {
 		t.Errorf("%q became %q: %v", before, after, err)
 	}
+	if _, err := look("read", "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n) SELECT zeroblob(1<<20) FROM n"); err == nil {
+		t.Error("an answer may take all memory")
+	}
 	if _, err := os.Stat("copy.db"); err == nil {
 		t.Error("read made a copy")
 	}
