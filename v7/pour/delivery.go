@@ -98,7 +98,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 // holdsBeside is fit without asking whether r's processor use pays.
 func (m *machine) holdsBeside(r *route) bool {
 	free := *m
-	free.idle = free.cores * float64(len(m.holds)+2)
+	free.idle, free.passing = free.cores*float64(len(m.holds)+2), 0
 	free.agreed = true
 	free.v = &contract.MachineView{Inventory: m.v.Inventory}
 	_, ok := free.fit(r, nil)
@@ -112,9 +112,15 @@ func (d *delivery) ResendFits(expected map[string]uint64, whole bool, devices []
 	if m.tight || m.pools["ram"] == nil {
 		return false
 	}
-	for name := range expected {
+	for name, e := range expected {
 		pl := m.pools[name]
-		if pl == nil || pl.free < 0 && !(whole && slices.Contains(devices, name)) {
+		if pl != nil && name == "ram" {
+			if !pl.Holds(clamp(e), clamp(e)) {
+				return false
+			}
+			continue
+		}
+		if pl == nil || pl.Free < 0 && !(whole && slices.Contains(devices, name)) {
 			return false
 		}
 	}

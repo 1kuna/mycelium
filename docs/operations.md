@@ -864,9 +864,29 @@ share of urgent production, since someone waits for its room.
 A share divides the disk or processors only while others want them, so
 yielding work can still use all of an idle machine.
 
+Jobs may ask for more cores than the host has, because a quiet job's cores go to
+others. The worker then gives each job cores of its own while there are any: by
+rank, and within a rank first to GPU jobs, then to jobs that state `cpu_cores`,
+then by age. A job that states its cores owns that many. One that gets none has
+`cpu.idle` set to 1 and runs only while no other job wants the processor. That
+changes as jobs come and go.
+
+Programs that Mycelium doesn't run come first, on any computer. The cores they
+used over the last fifteen seconds are not offered to jobs, so a dip of a second
+or two doesn't let more in. Neither is the RAM they hold, nor what they have
+compressed or swapped out, as far as they would take it back while the job runs
+and the memory reserve doesn't cover it. A computer busy with other
+work so takes fewer jobs, or none, and takes more again as that work ends.
+Production and interactive jobs still start there, and nothing that runs is
+stopped for it.
+
+A job that only waits for the disk keeps its cores, though they look idle. More
+jobs beside it would make the disk slower for all of them.
+
 macOS has no such shares. There, while jobs that outrank others keep whole
 cores busy, the others that the fast cores can't hold beside them run in the
-background, and return to normal once the cores are free. Jobs that use the
+background, and return to normal once the cores are free. A job without cores of
+its own ranks behind those of its rank that have some. Jobs that use the
 GPU stay as they are. The disk is not divided.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in
@@ -1629,14 +1649,26 @@ sqlite3 'file:/PATH/TO/standby/queue.db?mode=ro' 'SELECT count(*) FROM jobs'
 ```
 
 That link leads to the database of the current run, or of the last one. The next
-start replaces it, so nothing a program does there can reach the queue's own
-copy. After a crash it may show decisions that were never confirmed. Open it
+start replaces it, so nothing a program does there reaches the queue's own copy.
+If a program changes the database while the queue runs, the queue ends at its next
+decision, before it confirms that one, and starts again without the change. With
+1.3 GB that took about 9 s on the test machine, or another machine takes over.
+After a crash it may show decisions that were never confirmed. Open it
 again after a restart. Never open `copy-*.db` or `log.db` with another program.
 
 If a start says that the queue database is corrupt and names a page, the starting
 point or the log, a file in `standby/` isn't what the queue left. It won't run on
-that. Keep the folder as it is, look for a failing disk, and
-[restore a backup](#schedule-queue-backups) into an empty directory.
+that, and leaves the folder as it is. Look for a failing disk. What to do next
+depends on who else holds the queue:
+
+- **Another machine does.** Don't restore a backup: it's older than what they
+  confirmed. The queue runs there. This machine needs a new copy from them, which
+  a later build step sets up.
+- **Nobody does.** Keep the folder, and
+  [restore a backup](#schedule-queue-backups) into an empty directory.
+
+Any other error, such as a missing permission, says nothing about the data. Fix
+what it names and start the queue again.
 
 `queue.db` becomes a link that leads nowhere. Offline commands and releases that
 don't know the log refuse to open it, because a decision written without the log

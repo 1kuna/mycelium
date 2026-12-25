@@ -240,22 +240,29 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 			break
 		}
 	}
-	var readings []contract.AttemptReading
-	for _, attempt := range attempts {
-		var r contract.AttemptReading
-		var err error
-		if p, ok := attempt.(*process); ok {
-			r, err = p.reading(cuda)
-		} else {
-			r, err = attempt.Reading()
-		}
-		if r.Ref == (contract.AttemptRef{}) {
-			r.Ref = attempt.Ref()
-		}
-		r.Incomplete = err != nil
-		r.Clean = r.Clean && !r.Incomplete
-		readings = append(readings, r)
+	// All at once: free memory is read next, and what a job takes in between
+	// counts twice. One after another, twenty jobs took a tenth of a second,
+	// in which one that loads a file takes half a GiB.
+	readings := make([]contract.AttemptReading, len(attempts))
+	var all sync.WaitGroup
+	for i, attempt := range attempts {
+		all.Go(func() {
+			var r contract.AttemptReading
+			var err error
+			if p, ok := attempt.(*process); ok {
+				r, err = p.reading(cuda)
+			} else {
+				r, err = attempt.Reading()
+			}
+			if r.Ref == (contract.AttemptRef{}) {
+				r.Ref = attempt.Ref()
+			}
+			r.Incomplete = err != nil
+			r.Clean = r.Clean && !r.Incomplete
+			readings[i] = r
+		})
 	}
+	all.Wait()
 	return readings
 }
 

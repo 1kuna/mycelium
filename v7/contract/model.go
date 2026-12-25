@@ -328,12 +328,15 @@ type Pool struct {
 	SliceBytes              uint64 `json:"slice_bytes,omitempty"`
 	InteractiveReserveBytes uint64 `json:"interactive_reserve_bytes,omitempty"`
 
-	Name          string `json:"pool"` // "ram" or a Device.ID
-	CapacityBytes uint64 `json:"capacity_bytes"`
-	FreeBytes     uint64 `json:"free_bytes"`           // raw available memory
-	ReserveBytes  uint64 `json:"reserve_bytes"`        // ruled RAM reserve
-	Pressure      bool   `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
-	OSWarning     bool   `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
+	Name          string  `json:"pool"` // "ram" or a Device.ID
+	CapacityBytes uint64  `json:"capacity_bytes"`
+	FreeBytes     uint64  `json:"free_bytes"`           // raw available memory
+	ReserveBytes  uint64  `json:"reserve_bytes"`        // ruled RAM reserve
+	AwayBytes     uint64  `json:"away_bytes,omitempty"` // what programs hold beyond RAM: compressed or swapped out, less the RAM that takes
+	BackRate      float64 `json:"back_rate,omitempty"`  // bytes of that they take back each second
+	BackBytes     uint64  `json:"-"`                    // what they have taken back since boot
+	Pressure      bool    `json:"pressure,omitempty"`   // the probe found no room for new starts, whatever FreeBytes says
+	OSWarning     bool    `json:"os_warning,omitempty"` // raw memory warning or stall from the OS, reported only
 }
 
 // OthersCache is the part of FreeBytes that is file cache the worker cannot
@@ -427,6 +430,8 @@ type Sample struct {
 	Pools          []Pool          `json:"pools"`
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
+	OutsideCPUs    float64         `json:"outside_cpus,omitempty"`          // cores that programs which are no job here kept busy lately, see worker/cores.go
+	OwnCPUSeconds  float64         `json:"-"`                               // the worker process itself, since it started
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
 	DiskBytes      uint64          `json:"-"`                               // physical bytes moved since boot, for the worker's own rates
 	DiskRate       float64         `json:"disk_bytes_per_second,omitempty"` // over the last interval, by everything on the host
@@ -534,6 +539,8 @@ type DiskUse struct {
 	Reads        uint64  `json:"reads,omitempty"`  // operations, where the kernel counts them
 	Writes       uint64  `json:"writes,omitempty"` // operations, where the kernel counts them
 	StallSeconds float64 `json:"stall_seconds,omitempty"`
+	// StoppedSeconds is the part of that in which nothing else of it ran.
+	StoppedSeconds float64 `json:"stopped_seconds,omitempty"`
 }
 
 func (d *DiskUse) Bytes() uint64 {
@@ -575,6 +582,7 @@ type AttemptReading struct {
 
 	Cores   float64            `json:"cores,omitempty"`   // cores it uses now, where a pause of seconds is not yet a change; 0 says so only beside Wants
 	Wants   *float64           `json:"wants,omitempty"`   // cores it would use now if it never waited for one; nil until the worker can tell
+	OnDisk  float64            `json:"on_disk,omitempty"` // share of its time now in which it does nothing but wait for a disk
 	Rate    *float64           `json:"rate,omitempty"`    // its own rate of work; nil means the worker cannot say
 	Growth  map[string]float64 `json:"growth,omitempty"`  // pool -> bytes per second
 	Frozen  bool               `json:"frozen,omitempty"`  // the worker froze it under memory pressure
@@ -2004,8 +2012,7 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
-// Sized is what a running attempt that began as a guess was counted at when
-// a start beside it was decided.
+// Sized is what a running attempt that began as a guess counts for.
 type Sized struct {
 	Ref  AttemptRef        `json:"ref"`
 	Need map[string]uint64 `json:"need"`
@@ -2024,7 +2031,6 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
-	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now
