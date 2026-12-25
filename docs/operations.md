@@ -1635,7 +1635,10 @@ myce queue copy /ABSOLUTE/PATH/TO/new.db
 ```
 
 `read` prints rows as `sqlite3` does, with `|` between columns. `copy` makes a file
-that any SQLite program can open, for longer work. Both only read. They work
+that any SQLite program can open, for longer work. It's refused if it would fill
+the disk. `read` holds its rows in memory and prints them at the end. While a
+query runs, the queue can't reuse its write-ahead log, so use a copy for slow
+ones. Both only read. They work
 while the queue runs on this computer, and while it's off. When it's off, they say
 so, and may show a last decision that was never confirmed. The queue can't start
 until such a command ends. On a computer that only

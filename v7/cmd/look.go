@@ -1,7 +1,7 @@
 package main
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -12,6 +12,10 @@ import (
 
 	"mycelium/v7/install"
 	"mycelium/v7/standby"
+	"mycelium/v7/store"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // lookAtQueue answers a query of the queue's database on this computer, as
@@ -44,6 +48,13 @@ func lookAtQueue(ctx context.Context, what string, args []string, stdout, stderr
 }
 
 func copyQueue(ctx context.Context, d *sql.DB, to string) error {
+	var size uint64
+	if err := d.QueryRowContext(ctx, "SELECT page_count*page_size FROM pragma_page_count, pragma_page_size").Scan(&size); err != nil {
+		return err
+	}
+	if err := store.RoomFor(size, to); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -57,8 +68,20 @@ func copyQueue(ctx context.Context, d *sql.DB, to string) error {
 	return err
 }
 
+// printRows prints only once it has let go of the database: the running queue
+// can't reuse its write-ahead log while a slow reader of the output holds it.
 func printRows(ctx context.Context, d *sql.DB, query string, stdout io.Writer) error {
-	rows, err := d.QueryContext(ctx, query)
+	c, err := d.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	// Opened for reading only, SQLite would still write to a database that the
+	// query attaches.
+	if _, err := sqlite.Limit(c, sqlite3.SQLITE_LIMIT_ATTACHED, 0); err != nil {
+		return err
+	}
+	rows, err := c.QueryContext(ctx, query)
 	if err != nil {
 		return err
 	}
@@ -67,7 +90,7 @@ func printRows(ctx context.Context, d *sql.DB, query string, stdout io.Writer) e
 	if err != nil {
 		return err
 	}
-	out := bufio.NewWriter(stdout)
+	var out bytes.Buffer
 	values, into := make([]sql.RawBytes, len(names)), make([]any, len(names))
 	for i := range values {
 		into[i] = &values[i]
@@ -84,5 +107,9 @@ func printRows(ctx context.Context, d *sql.DB, query string, stdout io.Writer) e
 		}
 		out.WriteByte('\n')
 	}
-	return errors.Join(rows.Err(), out.Flush())
+	if err := errors.Join(rows.Err(), rows.Close(), c.Close()); err != nil {
+		return err
+	}
+	_, err = out.WriteTo(stdout)
+	return err
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,13 +37,17 @@ func TestNoOtherProgramWritesToTheRun(t *testing.T) {
 			var sent []Pages
 			_, d := shipped(t, &Shipping{Begin: func() (func(Pages, error) error, error) {
 				return func(p Pages, err error) error {
-					if err == nil {
+					if err == nil && len(p.No) > 0 {
 						sent = append(sent, p)
 					}
 					return err
 				}, nil
 			}})
 			defer d.Close()
+			start, err := os.ReadFile(d.path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			save(t, d, "a"+strings.Repeat("x", 100<<10))
 			save(t, d, "b")
 			before := len(sent)
@@ -57,7 +62,7 @@ func TestNoOtherProgramWritesToTheRun(t *testing.T) {
 			}
 			other := quietsql.Open(sqliteDSN(d.path, "mode=rw"))
 			other.SetMaxOpenConns(1)
-			_, err := other.Exec("PRAGMA busy_timeout=50; " + tc.does)
+			_, err = other.Exec("PRAGMA busy_timeout=50; " + tc.does)
 			if err := other.Close(); err != nil {
 				t.Fatal(err)
 			}
@@ -82,8 +87,8 @@ func TestNoOtherProgramWritesToTheRun(t *testing.T) {
 				<-d.Damaged()
 				return
 			}
-			// What was sent is the database.
-			var pages [][]byte
+			// What was sent makes the first database the last.
+			pages := slices.Collect(slices.Chunk(start, int(sent[0].PageSize)))
 			for _, p := range sent {
 				for i, no := range p.No {
 					for len(pages) < int(no) {
@@ -102,6 +107,67 @@ func TestNoOtherProgramWritesToTheRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The queue's log must have all that the run builds on: also what another
+// program does before the run has the lock, and the run's own new tables.
+func TestARunStartsFromWhatTheLogHas(t *testing.T) {
+	const change = "DROP INDEX changes_at_seq"
+	for name, tc := range map[string]struct {
+		does         string
+		stays, fails bool
+	}{
+		"nothing":            {"", true, false},
+		"reads":              {"SELECT * FROM settings", false, false},
+		"reads and stays":    {"SELECT * FROM settings", true, false},
+		"writes":             {change, false, true},
+		"writes and stays":   {change, true, true},
+		"writes, checkpoint": {change + "; PRAGMA wal_checkpoint(TRUNCATE)", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pages := 0
+			s := &Shipping{Begin: func() (func(Pages, error) error, error) {
+				return func(p Pages, err error) error { pages += len(p.No); return err }, nil
+			}}
+			c := made(t, s)
+			other := quietsql.Open(sqliteDSN(s.File, "mode=rw"))
+			defer other.Close()
+			other.SetMaxOpenConns(1)
+			if _, err := other.Exec(tc.does); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.stays {
+				other.Close()
+			}
+			d, err := c.Open(contract.SystemClock{}, s)
+			if err == nil {
+				defer d.Close()
+			}
+			if fails := errors.Is(err, errUnsettled); fails != tc.fails || !fails && err != nil || pages != 0 {
+				t.Errorf("sent %d pages: %v", pages, err)
+			}
+		})
+	}
+	t.Run("new tables", func(t *testing.T) {
+		pages := 0
+		s := &Shipping{Begin: func() (func(Pages, error) error, error) {
+			return func(p Pages, err error) error { pages += len(p.No); return err }, nil
+		}}
+		c := made(t, s)
+		old := quietsql.Open(sqliteDSN(s.File, "mode=rw"))
+		_, err := old.Exec(change)
+		if err := errors.Join(err, old.Close(), os.Chtimes(s.File, s.Made, s.Made)); err != nil {
+			t.Fatal(err)
+		}
+		d, err := c.Open(contract.SystemClock{}, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer d.Close()
+		if pages == 0 {
+			t.Error("the log hasn't got the index that the start made")
+		}
+	})
 }
 
 // A decision in the WAL that was never shipped ends the run too.
@@ -201,7 +267,30 @@ func TestTurningTheLogOnOrOffIsCutShort(t *testing.T) {
 // shipped opens a queue whose log is the test's.
 func shipped(t *testing.T, s *Shipping) (*Claim, *DB) {
 	t.Helper()
+	c := made(t, s)
+	d, err := c.Open(contract.SystemClock{}, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, d
+}
+
+// made makes the database of a run whose log is the test's.
+func made(t *testing.T, s *Shipping) *Claim {
+	t.Helper()
 	c, err := Take(filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	d, err := c.Open(contract.SystemClock{}, nil)
+	if err == nil {
+		err = d.Close()
+	}
+	var plain []byte
+	if err == nil {
+		plain, err = os.ReadFile(c.File())
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,16 +298,11 @@ func shipped(t *testing.T, s *Shipping) (*Claim, *DB) {
 		s.Begin = func() (func(Pages, error) error, error) { return func(_ Pages, err error) error { return err }, nil }
 	}
 	s.File, s.Settle = filepath.Join(t.TempDir(), "queue.db"), func() func() error { return func() error { return nil } }
-	err = c.MakeDir()
-	var d *DB
-	if err == nil {
-		d, err = c.Open(contract.SystemClock{}, s)
-	}
-	if err != nil {
+	s.Made = time.Unix(1e9, 0)
+	if err := errors.Join(c.MakeDir(), os.WriteFile(s.File, plain, 0o600), os.Chtimes(s.File, s.Made, s.Made)); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { c.Close() })
-	return c, d
+	return c
 }
 
 func save(t *testing.T, d *DB, value string) {

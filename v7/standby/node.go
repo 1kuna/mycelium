@@ -408,7 +408,7 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	if err := n.lead(ctx); err != nil {
 		return nil, err
 	}
-	file, err := n.file.run()
+	file, made, err := n.file.run()
 	if err != nil {
 		return nil, damaged(err)
 	}
@@ -424,7 +424,7 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	go n.append(pending)
 	go n.settle(pending)
 	go n.watchDisk()
-	return &store.Shipping{File: file, Begin: n.begin, Settle: n.Settle}, nil
+	return &store.Shipping{File: file, Made: made, Begin: n.begin, Settle: n.Settle}, nil
 }
 
 // begin runs under the queue's lock before each commit, which is then handed
