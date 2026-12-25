@@ -44,6 +44,8 @@ for form, small in ((torch.float32, 1), (torch.float16, 1), (torch.float16, 1e-6
         q, k, v = (r(2, n, 100, 32).to(form).cuda().requires_grad_() for n in (8, heads, heads))
         for mask in (None, (torch.rand(2, 1, 100, 100) > .3).cuda()): F.scaled_dot_product_attention(q, k, v, mask, enable_gqa=heads != 8).backward((r(2, 8, 100, 32) * small).to(form).cuda())
 q, k, v = (r(1, 6, 1, 64) + r(1, 6, n, 64, k=.05) for n in (1500,) * 3); F.scaled_dot_product_attention(q.cuda(), k.cuda(), v.cuda())      # rounding adds up over a long, even sum
+torch.manual_seed(5); x = r(64, 16, 32, 32).cuda(); w = r(32, 16, 3, 3).cuda().requires_grad_(); (F.conv2d(x, w, padding=1) * r(64, 32, 32, 32).cuda()).sum().backward()       # and in a weight's gradient over many positions
+g = (2 * torch.rand(2, 20, 20, 2) - 1).cuda().requires_grad_(); F.grid_sample(r(2, 8, 30, 30).cuda().requires_grad_(), g, align_corners=True).square().sum().backward()
 for f in (F.silu, F.gelu, F.mish):                                 # what is below 1e-38 on the way may be lost, and then counts x times
     x = (-50 * torch.rand(20000)).cuda().requires_grad_(); f(x).backward((10 ** (torch.rand(20000).double() * 30 - 44)).float().cuda())
 (r(200, 200).cuda() @ (10 ** (torch.rand(200, 200).double() * 6 - 41)).float().cuda())
