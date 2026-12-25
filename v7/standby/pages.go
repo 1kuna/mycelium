@@ -189,7 +189,23 @@ const baseName = "base.json"
 // baseStore records from which entry on the log must be replayed. A copy sent
 // to a new or long absent machine is the live file. Pages in it may be newer
 // than the recorded entry, and the entries that follow bring the rest there.
-type baseStore struct{ dir string }
+type baseStore struct {
+	dir  string
+	live *pageFile // its descriptor reads the file: closing another would drop SQLite's locks
+	mu   sync.Mutex
+}
+
+var errOlder = errors.New("standby: a newer starting point is already here")
+
+// newer refuses to go back: the log is only kept from the last point on.
+// The caller holds mu.
+func (b *baseStore) newer(m raft.SnapshotMeta) error {
+	all, err := b.List()
+	if err == nil && len(all) == 1 && all[0].Index > m.Index {
+		err = errOlder
+	}
+	return err
+}
 
 func (b *baseStore) file() string { return filepath.Join(b.dir, "queue.db") }
 
@@ -221,19 +237,14 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 	if len(all) == 0 {
 		return nil, nil, os.ErrNotExist
 	}
-	f, err := os.Open(b.file())
+	b.live.mu.Lock()
+	defer b.live.mu.Unlock()
+	info, err := b.live.f.Stat()
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := f.Stat()
-	if err != nil {
-		return nil, nil, errors.Join(err, f.Close())
-	}
 	all[0].Size = info.Size()
-	return all[0], struct {
-		io.Reader
-		io.Closer
-	}{io.LimitReader(f, info.Size()), f}, nil
+	return all[0], io.NopCloser(io.NewSectionReader(b.live.f, 0, info.Size())), nil
 }
 
 func (b *baseStore) Create(v raft.SnapshotVersion, index, term uint64, c raft.Configuration, ci uint64, _ raft.Transport) (raft.SnapshotSink, error) {
@@ -262,6 +273,13 @@ func (s *baseSink) Close() error {
 		if err := errors.Join(s.f.Sync(), s.f.Close()); err != nil {
 			return err
 		}
+	}
+	s.b.mu.Lock()
+	defer s.b.mu.Unlock()
+	if err := s.b.newer(s.m); err != nil {
+		return err
+	}
+	if s.f != nil {
 		if err := localfs.RenameDurable(s.f.Name(), s.b.file()); err != nil {
 			return err
 		}

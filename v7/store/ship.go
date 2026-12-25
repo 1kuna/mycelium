@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/binary"
 	"errors"
@@ -162,7 +163,8 @@ func (d *DB) commit(tx *sql.Tx, next uint64) error {
 // commits that were settled before it.
 func (d *DB) checkpointShipped(run func(string) (int, error)) error {
 	d.wmu.Lock()
-	tx, err := d.r.BeginTx(d.ctx, &sql.TxOptions{ReadOnly: true})
+	// Not d.ctx: Close cancels that, and the guard would go while a pass runs.
+	tx, err := d.r.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		d.wmu.Unlock()
 		return err
@@ -180,12 +182,7 @@ func (d *DB) checkpointShipped(run func(string) (int, error)) error {
 	if err = errors.Join(err, tx.Rollback()); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(d.path, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if err := f.Sync(); err != nil { // most of the work, before anyone waits for it
+	if err := d.file.Sync(); err != nil { // most of the work, before anyone waits for it
 		return err
 	}
 	d.wmu.Lock()
@@ -199,7 +196,7 @@ func (d *DB) checkpointShipped(run func(string) (int, error)) error {
 	if left, err := run("NOOP"); err != nil || left != 0 {
 		return err // a reader holds an older state; next time
 	}
-	if err := f.Sync(); err != nil {
+	if err := d.file.Sync(); err != nil {
 		return err
 	}
 	return d.shipping.Based()
