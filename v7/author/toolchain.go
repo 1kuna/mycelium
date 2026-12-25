@@ -18,11 +18,20 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"gopkg.in/yaml.v3"
 
-	"mycelium/v7/env"
 	"mycelium/v7/localfs"
 )
 
-var packages = env.ToolPackages
+// packages names the conda-forge package for a tool a project may call.
+// Workers aren't expected to have these. A shell, Git, make and a C compiler
+// come with the machine. Plain "go" can't build C code, which the race detector
+// needs, so Go is the package that can.
+var packages = map[string]string{
+	"uv": "uv", "uvx": "uv", "node": "nodejs", "npm": "nodejs", "npx": "nodejs", "pnpm": "pnpm", "yarn": "yarn",
+	"bun": "bun", "deno": "deno", "go": "go-cgo", "cargo": "rust", "rustc": "rust", "java": "openjdk", "ruby": "ruby",
+	"ffmpeg": "ffmpeg", "ffprobe": "ffmpeg", "magick": "imagemagick", "sqlite3": "sqlite", "jq": "jq", "rg": "ripgrep",
+	"pdfinfo": "poppler", "pdftotext": "poppler", "pdftoppm": "poppler", "nginx": "nginx",
+	"cmake": "cmake", "ninja": "ninja", "just": "just", "python": "python", "python3": "python",
+}
 
 // ToolPackage names the conda-forge package for a tool, or "".
 func ToolPackage(tool string) string { return packages[tool] }
@@ -385,6 +394,9 @@ func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 	}, os.Rename)
 }
 
+var pixiPlatforms = map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
+	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
+
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []target {
 	var m struct {
@@ -395,8 +407,7 @@ func lockTargets(manifest []byte) []target {
 	}
 	var out []target
 	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
-		if t, ok := map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
-			"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}[p]; ok {
+		if t, ok := pixiPlatforms[p]; ok {
 			out = append(out, t)
 		}
 	}
@@ -417,7 +428,13 @@ type suite struct {
 	git         bool
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock string) (suite, error) {
+// supplies reports a tool that Mycelium put in the generated lock.
+func (s *suite) supplies(tool string) bool {
+	pkg := strings.TrimSuffix(packages[tool], "-cgo") + " "
+	return pkg != " " && slices.ContainsFunc(s.supplied, func(name string) bool { return strings.HasPrefix(name, pkg) })
+}
+
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
@@ -482,20 +499,23 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 			return s, err
 		}
 		s.targets = lockTargets(manifest)
-		s.addLaunchers(ctx, root, environment{Backend: "pixi", LockFile: cmp.Or(file, s.lock)}, tools, dirs)
+		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
+			s.addLaunchers(ctx, root, environment{Backend: "pixi", LockFile: cmp.Or(file, s.lock)}, tools, dirs, on)
+		}
 	}
 	return s, nil
 }
 
 // addLaunchers adds the launchers the command names to the project's Pixi lock
-// if that doesn't install them. Workers don't carry them either.
-func (s *suite) addLaunchers(ctx context.Context, root string, locked environment, tools map[string]bool, dirs []string) {
+// if that doesn't install them on the kinds of machine the job can use. Workers
+// don't carry them either.
+func (s *suite) addLaunchers(ctx context.Context, root string, locked environment, tools map[string]bool, dirs []string, on []target) {
 	if attachLock(&locked, root) != nil {
 		return // refused with its remedy when the lock is read
 	}
 	missing := map[string]bool{}
 	for _, tool := range launched {
-		if tools[tool] && !provided(locked, tool) {
+		if tools[tool] && !provided(locked, tool, on) {
 			missing[tool] = true
 		}
 	}

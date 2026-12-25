@@ -21,6 +21,7 @@ import (
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
+	"gopkg.in/yaml.v3"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
@@ -275,15 +276,15 @@ var requirementPin = regexp.MustCompile(`(?m)^([a-zA-Z0-9._-]+)(?:\[[^\]\n]*\])?
 // Without that evidence the worker must supply it. A uv.lock command never
 // required one, and changing that would change its key. Of the tools a
 // pixi.lock may install, only those with a known package can be missing.
-func provided(e environment, tool string) bool {
+func provided(e environment, tool string, on []target) bool {
 	family, _ := commandRuntime(tool)
 	file := path.Base(filepath.ToSlash(e.LockFile))
 	switch file {
 	case "uv.lock":
 		return true
 	case "pixi.lock":
-		installs := env.PixiLockTools(e.Files[file])
-		return installs == nil || packages[tool] == "" || tool == "python3" /* every worker has one */ || installs.Supplies(contract.ExecutionTarget{}, tool)
+		// Every worker has a python3.
+		return packages[tool] == "" || tool == "python3" || pixiInstalls(e.Files[file], packages[tool], on)
 	case "package-lock.json":
 		return family == "node" || tool == "npm" || tool == "npx" || npmBin(e.Files[file], tool)
 	case "pylock.toml", "requirements.txt":
@@ -315,6 +316,49 @@ func provided(e environment, tool string) bool {
 		}
 	}
 	return false
+}
+
+var condaPackage = regexp.MustCompile(`^(.+)-[^-]+-[^-]+\.(?:conda|tar\.bz2)$`)
+
+// pixiInstalls reports that the default environment, the one a command gets,
+// has the package on every platform in the lock that the job can use. A lock can
+// have several for one kind of machine, and any of them may be the one installed.
+func pixiInstalls(lock []byte, pkg string, on []target) bool {
+	var l struct {
+		Platforms    []struct{ Name, Subdir string }
+		Environments map[string]struct {
+			Packages map[string][]struct{ Conda, Pypi string }
+		}
+	}
+	if yaml.Unmarshal(lock, &l) != nil {
+		return false
+	}
+	covered := 0
+	for platform, packages := range l.Environments["default"].Packages {
+		for _, p := range l.Platforms {
+			if p.Name == platform && p.Subdir != "" {
+				platform = p.Subdir
+			}
+		}
+		is, ok := pixiPlatforms[platform]
+		if !ok || len(on) > 0 && !slices.ContainsFunc(on, func(t target) bool {
+			return (t.OS == "" || t.OS == is.OS) && (t.Arch == "" || t.Arch == is.Arch)
+		}) {
+			continue
+		}
+		covered++
+		if !slices.ContainsFunc(packages, func(p struct{ Conda, Pypi string }) bool {
+			if m := condaPackage.FindStringSubmatch(path.Base(p.Conda)); m != nil {
+				return m[1] == strings.TrimSuffix(pkg, "-cgo") || m[1] == pkg
+			}
+			// These wheels hold the program itself.
+			name, _, _ := strings.Cut(path.Base(p.Pypi), "-")
+			return name == pkg && slices.Contains([]string{"uv", "cmake", "ninja"}, name)
+		}) {
+			return false
+		}
+	}
+	return covered > 0
 }
 
 // npm links the bin entries of top-level packages. Packages it may skip on
@@ -982,7 +1026,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, archive string, files map[
 				if path.IsAbs(d.tool) && (family == "python" || node) && s.Environment.LockFile != "" {
 					return fmt.Errorf("absolute interpreter bypasses the project lock, invoke %s %s or use #!/usr/bin/env %s", tool, name, tool)
 				}
-				if !provided(s.Environment, d.tool) {
+				if !provided(s.Environment, d.tool, s.Targets) {
 					requireTool(s, tool)
 				}
 			}
