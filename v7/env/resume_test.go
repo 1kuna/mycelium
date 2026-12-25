@@ -95,7 +95,7 @@ func (r *stepRunner) Start(_ context.Context, s contract.ProcessSpec) (contract.
 			return nil, err
 		}
 	}
-	if r.install != nil {
+	if r.install != nil && !slices.Contains(s.Command, compileImage) {
 		if err := r.install(s); err != nil {
 			return nil, err
 		}

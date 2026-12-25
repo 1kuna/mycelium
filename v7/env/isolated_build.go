@@ -835,7 +835,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
-	phase("verify")
 	var used uint64
 	if mounted != nil {
 		free, _, err := localfs.Usage(volume)
@@ -857,11 +856,54 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	// Check names and file types before any privileged read of a build result.
-	if err = validateIsolatedTree(ctx, image); err == nil {
-		err = checkWheelRecords(ctx, image, m)
+	check := func() error {
+		phase("verify")
+		err := validateIsolatedTree(ctx, image)
+		if err == nil {
+			err = checkWheelRecords(ctx, image, m)
+		}
+		if err != nil {
+			return buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+		}
+		return nil
+	}
+	if err := check(); err != nil {
+		return marker{}, err
+	}
+	phase("compile")
+	// The image is complete. Whatever the compile runs out of, it is published
+	// with the bytecode it has.
+	copies, need := uint64(0), uint64(0) // reserved for the published copy, and what it takes with bytecode
+	if mounted != nil {
+		copies = staging
+		if need, _, err = isolatedPublishBytes(ctx, image, nil); err != nil {
+			return marker{}, err
+		}
+	}
+	if need, err = withBytecode(ctx, image, need); err != nil {
+		return marker{}, err
+	}
+	if need > copies {
+		if err = files.Grow(write, hold, map[string]uint64{publish: need - copies}); err == nil {
+			copies = need
+		}
+	}
+	if err == nil {
+		var reading contract.AttemptReading
+		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot, compileSeconds}, environ, req, lock)
+		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
+		m.CPUSeconds += reading.CPUSeconds
 	}
 	if err != nil {
-		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
+		var refused *contract.CauseError
+		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) ||
+			errors.As(err, &refused) && refused.Cause.Code == contract.CauseContactLost {
+			return marker{}, err
+		}
+		fmt.Fprintf(logs, "environment %s: compiling stopped, so some files have no bytecode: %v\n", short(r.Key), err)
+	}
+	if err := check(); err != nil {
+		return marker{}, err
 	}
 	phase("relocate")
 	dst := c.envDir(r.Key)
@@ -906,7 +948,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		c.recordBytes(r.Key, max(measured, copyBytes))
 		return m, nil
 	}
-	if copyBytes > staging && files.Grow(write, hold, map[string]uint64{publish: copyBytes - staging}) != nil {
+	if copyBytes > copies && files.Grow(write, hold, map[string]uint64{publish: copyBytes - copies}) != nil {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
 		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
@@ -1126,6 +1168,55 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 func allocationBytes(size uint64) uint64 {
 	const block = 16 << 10
 	return contract.AddBytes(contract.AddBytes(size, block-1)/block*block, block)
+}
+
+// Attempts run from views that are thrown away, so an image without bytecode
+// is compiled again at every start. compileImage does the work of python -m
+// compileall, whose own workers either start a fresh Python each, slow while the
+// standard library has no bytecode, or need a socket in a temporary directory
+// too deep for a socket's name. The path it records is neutral: Python replaces
+// it on import, and the files can be shared and moved. A checked hash still
+// notices a source file the attempt edits. Files that arrived compiled carry a
+// source time the published copy won't have, so they are compiled again.
+// Packages ship templates that do not compile, and an image works without
+// bytecode, so only a build that has to stop fails on this. Each worker takes
+// about 45 MiB, and more than eight save little.
+const compileImage = `import compileall, multiprocessing, os, py_compile, sys
+from concurrent.futures import ProcessPoolExecutor, wait
+def compiled(names):
+    return all([compileall.compile_file(name, force=True, quiet=1, stripdir=sys.argv[1], prependdir=sys.argv[2],
+        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH) for name in names])
+names = sorted((os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files if f.endswith(".py")),
+    key=lambda name: ("site-packages" in name, name))
+with ProcessPoolExecutor(min(8, os.cpu_count() or 1), mp_context=multiprocessing.get_context("fork")) as pool:
+    work = [pool.submit(compiled, names[i:i+16]) for i in range(0, len(names), 16)]
+    done, late = wait(work, timeout=float(sys.argv[3]))
+    pool.shutdown(cancel_futures=True)
+    if not all([w.result() for w in done]):
+        print("the files named above have no bytecode")
+    if late:
+        print("compiled", len(done), "of", len(work), "parts in the time a build has for it")`
+
+// The first job waits for the compile. Each start saves about two seconds of
+// processor time, and half of all environments start 14 times within a day, so
+// starting more files after this would not pay off. Those under way still
+// finish. An idle machine needs 2 to 12 seconds. The standard library, which
+// every start imports, comes first.
+const compileSeconds = "30"
+
+// withBytecode adds the room that the image's compiled files can take.
+func withBytecode(ctx context.Context, image string, bytes uint64) (uint64, error) {
+	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
+		if err := errors.Join(err, ctx.Err()); err != nil || !entry.Type().IsRegular() || filepath.Ext(name) != ".py" {
+			return err
+		}
+		info, err := entry.Info()
+		if err == nil {
+			bytes = contract.AddBytes(bytes, allocationBytes(uint64(info.Size())))
+		}
+		return err
+	})
+	return bytes, err
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

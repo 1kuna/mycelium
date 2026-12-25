@@ -106,6 +106,13 @@ A requirements file whose other packages come from Git or a source archive
 installs the same way, after those few packages are built into wheels on a
 volume of their own.
 
+The build then compiles the image's Python files, so jobs don't compile their
+imports at every start. The installed image is checked first, so running out of
+disk or memory while compiling only leaves files without bytecode. So does a
+busy machine: because a job is waiting, no more files are started after 30
+seconds, and only those already being compiled are finished.
+Images built before this change keep working as they are.
+
 Any other build can run package code, so it gets a private writable volume
 that refuses writes past its reservation. It can use system tools, read-only
 build tools and the network. The worker sizes the volume from the same recipe's last
