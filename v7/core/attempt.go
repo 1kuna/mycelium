@@ -505,8 +505,8 @@ func (q *Queue) refuseLocks(w *txn, j *store.Job, machine string, refused []stri
 		}
 		for _, v := range q.variants[j.ID] {
 			if slices.ContainsFunc(bad, v.SameLocks) {
-				q.holdRoute(w, j, id, contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target)), contract.LaunchFailure{Session: m.Session,
-					Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: finding, Unsupported: true})
+				q.refuseLaunch(w, j, contract.Refusal{Machine: id, Variant: contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target)),
+					Kind: contract.RefusedPlatform, Reason: finding, At: w.now, Worker: m.Worker()})
 			}
 		}
 	}
