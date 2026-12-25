@@ -321,23 +321,36 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 	q, nas := newQueueSide(t), t.TempDir()
 	launch := q.uploadedLaunch(t, bytes.Repeat([]byte("a"), 300<<10))
 	launch.Inputs["more/twice.bin"] = launch.Inputs["data/in.csv"]
+	for i := range 100 { // which take far less than the room asked for each
+		launch.Inputs[fmt.Sprintf("a/b/c/%d.json", i)] = launch.Inputs["cfg.json"]
+	}
 	tree := bytes.Repeat([]byte("b"), 200<<10)
 	writeFile(t, nas+"/tree/one.bin", tree)
 	launch.SharedInputs = map[string]contract.SharedInput{"tree": {NAS: "tree", Manifest: contract.FileManifest{"one.bin": refOf(tree)}}}
 	const total = 1000 * gib
-	for _, warm := range []bool{false, true} {
+	for _, warm := range []string{"", "cached", "replayed private"} {
+		if warm == "replayed private" {
+			launch.WorkerData = contract.WorkerDataEphemeral
+		}
 		stage := func(lent, room uint64) (written, held uint64, err error) {
-			root, work := t.TempDir(), t.TempDir()
-			if warm {
-				if _, err := NewStager(root, nas, q.t, nil).Stage(t.Context(), launch, t.TempDir()); err != nil {
+			root, home := t.TempDir(), t.TempDir()
+			work := filepath.Join(home, "work")
+			if warm != "" {
+				if _, err := NewStager(root, nas, q.t, nil).Stage(t.Context(), launch, work); err != nil {
 					t.Fatal(err)
 				}
+				if err := os.RemoveAll(work); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Mkdir(work, 0o755); err != nil {
+				t.Fatal(err)
 			}
 			sweep := NewSweeper(lent).(*sweeper)
 			s := NewStager(root, nas, q.t, sweep)
 			clones := s.clones(work)
 			used := func() uint64 {
-				n := treeBytes(root)
+				n := treeBytes(root) + treeBytes(filepath.Join(home, "scratch"))
 				if !clones {
 					n += treeBytes(work)
 				}
@@ -354,25 +367,15 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 			_, err = s.Stage(t.Context(), launch, work)
 			return written, held, err
 		}
-		for room := uint64(64 << 10); ; room += 64 << 10 {
-			if written, _, err := stage(0, room); err == nil {
-				if written > room {
-					t.Errorf("warm %t: staged in %d bytes of disk, but owed %d", warm, room, written)
-				}
-				break
-			} else if !errors.Is(err, ErrNoRoom) || room > 8*mib {
-				t.Fatal(err)
-			}
+		written, held, err := stage(0, gib)
+		if err != nil {
+			t.Fatal(err)
 		}
-		for lent := uint64(64 << 10); ; lent += 64 << 10 {
-			if _, held, err := stage(lent, gib); err == nil {
-				if held > lent {
-					t.Errorf("warm %t: staged in a reservation of %d, but owed %d", warm, lent, held)
-				}
-				break
-			} else if !errors.Is(err, ErrNoRoom) || lent > 8*mib {
-				t.Fatal(err)
-			}
+		if _, _, err := stage(0, written-1); !errors.Is(err, ErrNoRoom) {
+			t.Errorf("%q: owed %d of disk, but staged in less: %v", warm, written, err)
+		}
+		if _, _, err := stage(held-1, gib); !errors.Is(err, ErrNoRoom) {
+			t.Errorf("%q: owed %d of the reservation, but staged in less: %v", warm, held, err)
 		}
 	}
 }

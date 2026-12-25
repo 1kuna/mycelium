@@ -41,7 +41,7 @@ func (w *worker) promiseDisk(a *attempt) error {
 		}
 		need = contract.AddBytes(need, held)
 	}
-	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, max(need, l.Variant.MinScratch)); err != nil || l.DiskBytes == 0 {
+	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, max(need, l.Variant.MinScratch, 1)); err != nil || l.DiskBytes == 0 {
 		return err
 	}
 	hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.DiskBytes)
@@ -52,24 +52,36 @@ func (w *worker) promiseDisk(a *attempt) error {
 	return nil
 }
 
-// claim keeps the disk's sweep off what a launch will use, from when it is
-// accepted. Its stores hold what it reads once the launch is over.
+// claim keeps the disk's sweep off what a launch will read from the shared
+// caches, from when it is accepted. Its stores hold that once the launch is over.
+// An image named after the wheels its build picks, and the cache of an extension
+// that runs on the host's own tools, have no name yet and are left out.
 func (w *worker) claim(l *contract.Launch) (release func()) {
-	keys := contract.InputKeys(nil, l.SharedInputs, l.Models)
-	if l.Source != nil {
-		keys = append(keys, contract.FileKey(*l.Source))
-	}
-	if err := launch.Inputs(*l, func(_ string, ref contract.FileRef) error {
+	var keys []string
+	add := func(_ string, ref contract.FileRef) error {
 		keys = append(keys, contract.FileKey(ref))
 		return nil
-	}); err != nil {
-		log.Printf("worker: %v: its list of inputs: %v", l.Ref, err)
 	}
-	if r := l.Variant.Environment; r != nil {
-		keys = append(keys, env.Keys(*r)...)
+	if l.Resume != nil {
+		keys = contract.InputKeys(l.Resume.Files, nil, nil)
 	}
-	for _, r := range l.Variant.SidecarEnvironments {
-		keys = append(keys, env.Keys(r)...)
+	if l.WorkerData != contract.WorkerDataEphemeral { // which fetches its own copies
+		keys = append(keys, contract.InputKeys(nil, l.SharedInputs, nil)...)
+		if l.Source != nil {
+			add("", *l.Source)
+		}
+		if err := launch.Inputs(*l, add); err != nil {
+			log.Printf("worker: %v: its list of inputs: %v", l.Ref, err)
+		}
+	}
+	if !l.NoRetainedData { // else it shares nothing
+		keys = append(keys, contract.InputKeys(nil, nil, l.Models)...)
+		if r := l.Variant.Environment; r != nil {
+			keys = append(keys, env.Keys(*r)...)
+		}
+		for _, r := range l.Variant.SidecarEnvironments {
+			keys = append(keys, env.Keys(r)...)
+		}
 	}
 	return files.Claim(w.cfg.Sweeper, keys)
 }

@@ -100,6 +100,9 @@ func NewStager(cacheRoot, nasRoot string, t contract.Transfer, s contract.Sweepe
 // each uploaded and dependency input copied to its destination (the job may
 // change its copy), and each shared input and model snapshot verified in the
 // cache and named in Env.
+// privateInputs is where an ephemeral attempt with this work folder caches.
+func privateInputs(dir string) string { return filepath.Join(filepath.Dir(dir), "scratch", "inputs") }
+
 func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (contract.Staged, error) {
 	s.staging.RLock()
 	defer s.staging.RUnlock()
@@ -110,7 +113,7 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 	if l.WorkerData == contract.WorkerDataEphemeral {
 		// Nothing fetched for this attempt enters the shared cache. The work
 		// folder and this cache are siblings under the same custody root.
-		private := &Stager{private: true, root: filepath.Join(filepath.Dir(dir), "scratch", "inputs"),
+		private := &Stager{private: true, root: privateInputs(dir),
 			nas: s.nas, giveWay: s.giveWay, t: s.t, sweep: s.sweep, hub: s.hub, moved: s.moved, chunks: s.chunks, locks: map[string]*entry{}}
 		for _, sub := range []string{"files", "trees", "uses", "tmp"} {
 			if err := os.MkdirAll(filepath.Join(private.root, sub), 0700); err != nil {
@@ -205,6 +208,11 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 // against. It leaves out what only a download tells, and what another launch is
 // fetching.
 func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (written, held uint64, err error) {
+	root := s.root
+	private := l.WorkerData == contract.WorkerDataEphemeral
+	if private {
+		root = privateInputs(dir)
+	}
 	dir = existing(dir)
 	here, err := device(dir)
 	if err != nil {
@@ -214,7 +222,6 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 	if err != nil {
 		return 0, 0, err
 	}
-	private := l.WorkerData == contract.WorkerDataEphemeral
 	clones := s.clones(dir)
 	var fetched, largest uint64
 	seen := map[string]bool{}
@@ -224,22 +231,20 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 			return false
 		}
 		seen[key] = true
-		if !private {
-			lock := s.keyLock(key)
-			if !lock.TryAcquire(1) {
-				return false
+		lock := s.keyLock(key)
+		if !lock.TryAcquire(1) {
+			return false
+		}
+		defer lock.Release(1)
+		for _, path := range []string{filepath.Join(root, key), keptPath(root, path.Base(key))} {
+			if _, err := os.Stat(path); err == nil {
+				return true
 			}
-			defer lock.Release(1)
-			for _, path := range []string{filepath.Join(s.root, key), keptPath(s.root, path.Base(key))} {
-				if _, err := os.Stat(path); err == nil {
-					return true
-				}
-			}
-			if cache == here {
-				fetched = contract.AddBytes(fetched, bytes)
-			}
-		} else {
+		}
+		if private {
 			largest = max(largest, bytes)
+		} else if cache == here {
+			fetched = contract.AddBytes(fetched, bytes)
 		}
 		if private || cache == here {
 			written = contract.AddBytes(written, bytes)
@@ -252,18 +257,18 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 		if !contract.SourcePart(dest) {
 			bytes, err := fileDiskBytes(dir, dest, size)
 			if largest = max(largest, bytes); !clones {
-				written = contract.AddBytes(written, bytes)
+				written = contract.AddBytes(written, size)
 			}
 			return err
 		}
 		if !cached {
 			return nil
 		}
-		bytes, err := archiveDiskBytes(ctx, filepath.Join(s.root, contract.FileKey(ref)), dir, false, ref.SizeBytes)
+		bytes, content, err := archiveDiskBytes(ctx, filepath.Join(root, contract.FileKey(ref)), dir, false, ref.SizeBytes)
 		if err != nil {
 			return ctx.Err() // staging says what is wrong with it
 		}
-		written, largest = contract.AddBytes(written, bytes), max(largest, bytes)
+		written, largest = contract.AddBytes(written, content), max(largest, bytes)
 		return nil
 	}
 	if l.Source != nil {
@@ -356,7 +361,7 @@ func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir stri
 	if err != nil {
 		return n, err
 	}
-	bytes, err := archiveDiskBytes(ctx, path, dir, false, ref.SizeBytes)
+	bytes, _, err := archiveDiskBytes(ctx, path, dir, false, ref.SizeBytes)
 	if err != nil {
 		return n, fail("input_staging", "invalid", "", err)
 	}
@@ -525,7 +530,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 			if err := s.apart(guest, tmp, func(a *apart) error { return a.archive(ctx, archive, gz) }); err != nil {
 				return 0, err
 			}
-			bytes, err = archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
+			bytes, _, err = archiveDiskBytes(ctx, archive, tmp, gz, in.UnpackedBytes)
 			if err != nil {
 				return 0, fail("input_staging", "invalid", "", err)
 			}
