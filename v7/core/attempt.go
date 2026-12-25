@@ -379,6 +379,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 				retry := j.RAMRetries[a.Machine]
 				retry.Held = peak.Bytes
 				if peak.Killed {
+					retry.Held = max(peak.Bytes, peak.Expected) // it may have died before it was read
 					if msg := q.memoryExceedsFleet(j, a); msg != "" {
 						q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
 						return
