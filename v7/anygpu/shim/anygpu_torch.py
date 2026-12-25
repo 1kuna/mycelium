@@ -210,13 +210,19 @@ def install(torch):
     # may have that: no other operation gets this much.
     CONVS = [(A.convolution, (2, c, n, n), (c // k, c, 3, 3), None, [1, 1], [1, 1], *plain2d[3:]) for c, n, k in ((64, 20, 2), (64, 16, 1), (128, 32, 1), (256, 14, 1))]
     CONVS += [(A.convolution_backward, (2, 64, 32, 32), (2, 64, 32, 32), (64, 64, 3, 3), None, [1, 1], [1, 1], *plain2d[3:], [False, True, False])]
-    LONG = {n: [(A.mm, (256, m), (m, 256)) for m in (n, n * 3 // 2)] for n in (2**k for k in range(10, 17))}      # rounding adds up over a long sum, and more over a longer one
+    LONG = {}                                                       # rounding adds up over a long sum, and more over a longer one
+    def long(what, n):
+        """right long sums of at least about n numbers, in products or in the gradient of a convolution's weights"""
+        n = 2 ** min(17, max(10, n.bit_length() - 1)); wide = min(256, max(32, 2**20 // n))
+        if what == "conv": made = [(A.convolution_backward, (n // 1024, c, 32, 32), (n // 1024, c, 32, 32), (c, c, 3, 3), None, [1, 1], [1, 1], *plain2d[3:], [False, True, False]) for c in (4, 16)]
+        else: made = [(A.mm, (wide, m), (m, wide)) for m in (n, n * 3 // 2)]
+        return LONG.setdefault((what, n), made)
     level, tuned = {}, 0.0                                         # and the seconds that took: once in a run, so no drawn check pays for it
     def steps(dtype, known=SUMS):
         """(typical, worst) rounding of a right operation here, in steps: of all its numbers together, and of its worst one."""
         if known is SUMS and dtype is not torch.float32: return 1, 1                  # worked out in 32 bits and rounded once: a step at most
-        long = next((n for n, x in LONG.items() if x is known), 0)
-        key = str(dtype)[6:] + (" sums" if known is COARSE else " convolutions" if known is CONVS else f" sums of {long}" if long else "")
+        far_sum = next((f" {what} of {n}" for (what, n), x in LONG.items() if x is known), "")
+        key = str(dtype)[6:] + (" sums" if known is COARSE else " convolutions" if known is CONVS else far_sum)
         if key in level: return level[key]
         nonlocal tuned; start = time.time()
         gen, typical, worst, eps = torch.Generator().manual_seed(0), [], [], EPS[dtype]
@@ -230,7 +236,7 @@ def install(torch):
                 ref = exact(run, x, {}); return flat64(here(f._qualified_op_name, run(*(a.to(REAL) if is_t(a) else a for a in x)), x)[0]) - ref[0], ref
             try:
                 off, ref = error(x)
-                again = error([(a * (1 + (2**-10 if long else 4 * eps) * signs(a, gen))).to(dtype) if is_t(a) else a for a in x])[0]
+                again = error([(a * (1 + (2**-10 if far_sum else 4 * eps) * signs(a, gen))).to(dtype) if is_t(a) else a for a in x])[0]
                 if (off * again).sum().abs() > .5 * off.norm() * again.norm(): continue      # rounding is new each time (for a long sum only after a larger move), a wrong operation makes the same error again
             except Exception: continue
             r = ref[0]; unit = torch.maximum(eps * r.abs(), (eps if known is COARSE else 2**-24) * sensitivity(run, x, {}, ref, 8)[0].sqrt())
@@ -462,12 +468,14 @@ def install(torch):
             leaves = [x.detach().requires_grad_() for x in inputs]; got = [(y, g) for y, g in zip(run(*leaves), grads) if g is not None]
             return torch.autograd.grad([y for y, _ in got], leaves, [g.reshape(y.shape) for y, g in got], allow_unused=True)
     def pool_backward(grad, x, *how): return slopes(lambda x: [A.max_pool2d(x, *how)], [x], [grad])[0]          # only Apple's GPU has it as one operation
+    def grid_sampler(x, grid): return A.grid_sampler_2d(x, grid, 0, 0, True)                                    # NVIDIA's own, of this one kind
+    def grid_sampler_backward(x, grid, grad): return A.grid_sampler_2d_backward(grad, x, grid, 0, 0, True, [True, True])
     def cudnn_rnn_backward(x, params, stride, whole, h, c, out, gy, gh, gc, *rest):
         *rest, state, room, mask = rest; lstm = c is not None
         g = slopes(lambda x, h, *p: cudnn_rnn(x, p[lstm:], stride, whole, h, p[0] if lstm else None, *rest), [x, h, *([c] if lstm else []), *params], (gy, gh, gc))
         return [*g[:2 + lstm], *(g[2 + lstm:] if mask[3] else [])]       # those of the inputs come whether asked for or not
     def lstm_mps_backward(gy, gh, gc, z, cells, x, layers, h, params, *rest): return slopes(lambda x, h, c, *p: lstm_mps(x, [h, c], p, *rest), [x, *h, *params], (gy, gh, gc))
-    OWN = {"aten::linear_backward": linear_backward, "aten::histc": histc, "aten::_grouped_mm": grouped_mm, "aten::max_pool2d_backward": pool_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward, "aten::_lstm_mps": lstm_mps,
+    OWN = {"aten::linear_backward": linear_backward, "aten::histc": histc, "aten::cudnn_grid_sampler": grid_sampler, "aten::cudnn_grid_sampler_backward": grid_sampler_backward, "aten::_grouped_mm": grouped_mm, "aten::max_pool2d_backward": pool_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward, "aten::_lstm_mps": lstm_mps,
            "aten::lstm_mps_backward": lstm_mps_backward, "aten::_cudnn_rnn": cudnn_rnn, "aten::_cudnn_rnn_backward": cudnn_rnn_backward}           # one maker's own, and what is the same
     def pieces(op, a, given, out, old):
         """A matrix taken apart has many right answers, of other signs or in another order, but the pieces of each make the matrix again,
@@ -721,8 +729,8 @@ def install(torch):
                     if att and "backward" in name: hidden = cut([flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)])
                     bad, room = compare(name, got, want, ref, reach, loss, inner, hidden, single=single, gone=gone)
                     if bad and "conv" in name and inner[1] is SUMS: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, CONVS), hidden, gone=gone)
-                    far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0)
-                    if bad and re.search("mm|linear|attention", name) and far > 1024: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, next((x for n, x in LONG.items() if n * 2 > far), LONG[2**16])), hidden, gone=gone)
+                    far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else flat[0].numel() // flat[0].shape[1] if "convolution_backward" in name else 0
+                    if bad and far > 1024: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, long("conv" if "conv" in name else "sums", far)), hidden, gone=gone)
                     if bad and short and not single and all(x.dtype not in EPS or EPS[x.dtype] == EPS[own] for x in got):     # some GPUs also add up in the program's own format
                         if hidden: reach = [x if h is None else torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
                         bad, room = compare(name, got, want, ref, reach, loss, (own.to_real(), COARSE), coarse=True, gone=gone)
