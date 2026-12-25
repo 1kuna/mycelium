@@ -132,14 +132,21 @@ func (t *transfer) GetEnvironmentImage(ctx context.Context, id string) (image co
 
 // untilAnswered repeats ask until the queue replies: a slow or restarting
 // queue says nothing about whether an image exists, and a wrong guess costs
-// a full build. A refusal is an answer.
+// a full build. A refusal is an answer. A reply that something is wrong for now
+// gets five tries, about 15 seconds unless the queue asks for longer waits, so
+// a queue in trouble cannot hold up a build for good.
 func untilAnswered(ctx context.Context, ask func(*pace) error) error {
 	p := &pace{}
-	for {
+	for troubled := 0; ; {
 		err := ask(p)
-		var refused *contract.APIError
-		if err == nil || errors.As(err, &refused) || !retryable(err) {
+		if err == nil || !retryable(err) {
 			return err
+		}
+		var reply *contract.APIError
+		if errors.As(err, &reply) {
+			if troubled++; troubled == 5 {
+				return err
+			}
 		}
 		if err := p.wait(ctx, err); err != nil {
 			return err
@@ -159,7 +166,7 @@ func (t *transfer) getEnvironmentImage(ctx context.Context, p *pace, id string) 
 		return image, false, nil
 	case http.StatusOK:
 		if err := json.NewDecoder(io.LimitReader(resp.Body, jsonLimit)).Decode(&image); err != nil {
-			return image, false, err
+			return image, false, &contract.APIError{Status: http.StatusBadGateway, Code: "request_failed", Message: "the reply is not an environment image record: " + err.Error()}
 		}
 		if !image.Published() {
 			return image, true, nil
