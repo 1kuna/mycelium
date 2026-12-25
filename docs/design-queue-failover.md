@@ -100,7 +100,8 @@ since deadlines would pass at once if the queue ran there.
    and nobody would replace it. The rule for the time before that is the same:
    whoever leads has to get on, and answer as the queue, within 30 seconds of its
    last progress, or it ends. Each time that happens it gets twice as long the
-   next time, and for a while lets others go first.
+   next time, and for a while it hands the lead on if it
+   wins the vote again.
 9. A process claims the queue's folder before it changes any file there, so a
    second one started by mistake is refused and does no harm.
 10. The queue lives in `standby/` beside its log, and `queue.db` is a link

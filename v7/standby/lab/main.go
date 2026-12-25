@@ -189,13 +189,12 @@ func works(dir, id, pin string, seats []string) {
 	c, err := client.New(client.Config{Queue: "https://queue", Token: token, HTTP: &http.Client{Transport: t}, RetryOutput: io.Discard})
 	must(err)
 	inv := contract.Inventory{Kind: contract.MachineKind{OS: runtime.GOOS, Arch: runtime.GOARCH, Platforms: []string{"cpu"}}, LogicalCPUs: 1, RAMBytes: 1 << 30, Fingerprint: "fp"}
-	session := fmt.Sprintf("%s-%d", id, time.Now().UnixNano())
 	for ; ; time.Sleep(standby.ReportEvery) {
 		ctx, cancel := context.WithTimeout(context.Background(), standby.AskEvery)
 		var fs syscall.Statfs_t
 		err := syscall.Statfs(dir, &fs)
 		free := fs.Bavail * uint64(fs.Bsize)
-		in := contract.Checkin{Machine: id, Session: session, Inventory: &inv, Attempts: []contract.AttemptReport{},
+		in := contract.Checkin{Machine: id, Session: id + "-lab", Inventory: &inv, Attempts: []contract.AttemptReport{},
 			Sample: contract.Sample{At: time.Now(), DiskAt: time.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes}}, Disk: []contract.DiskVolume{{StateRoot: true, FreeBytes: free}}}}
 		if err == nil {
 			_, err = c.Checkin(ctx, in)

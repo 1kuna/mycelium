@@ -79,11 +79,12 @@ func idPath(q *store.Claim) string  { return filepath.Join(q.Dir(), "id") }
 
 // Node is one machine's member.
 type Node struct {
-	Raft *raft.Raft
-	cfg  Config
-	file *pageFile
-	logs *raftLog
-	stop context.CancelFunc
+	before tries // when it began to lead
+	Raft   *raft.Raft
+	cfg    Config
+	file   *pageFile
+	logs   *raftLog
+	stop   context.CancelFunc
 
 	queue chan store.Pages // committed, not yet in the log
 	mu    sync.Mutex
@@ -178,9 +179,6 @@ func Start(c Config) (*Node, error) {
 	}
 	starts.fail = n.fail
 	rc := c.raft()
-	if c.Listen != "" && c.tries().rests() { // whoever may do better goes first
-		rc.HeartbeatTimeout, rc.ElectionTimeout = 4*rc.HeartbeatTimeout, 4*rc.ElectionTimeout
-	}
 	var trans raft.Transport
 	if c.Listen == "" {
 		_, trans = raft.NewInmemTransport("")
@@ -378,6 +376,7 @@ func (n *Node) fail(err error) {
 type tries struct {
 	Failed int
 	At     time.Time
+	Passed bool // it handed the lead on once since
 }
 
 func triesPath(q *store.Claim) string { return filepath.Join(q.Dir(), "tries") }
@@ -448,15 +447,30 @@ func (n *Node) watchStart(within time.Duration) {
 func (n *Node) begin() {
 	n.gotOn()
 	go n.watchDisk()
-	t := n.cfg.tries()
-	go n.watchStart(serveWithin << min(t.Failed, 6))
-	raw, err := json.Marshal(tries{t.Failed + 1, time.Now()})
+	n.before = n.cfg.tries()
+	go n.watchStart(serveWithin << min(n.before.Failed, 6))
+	n.tried(tries{Failed: n.before.Failed + 1, At: time.Now()})
+}
+
+func (n *Node) tried(t tries) {
+	raw, err := json.Marshal(t)
 	if err == nil {
 		err = localfs.WriteDurable(triesPath(n.cfg.Queue), raw)
 	}
 	if err != nil {
 		log.Printf("standby: %v", err)
 	}
+}
+
+// HandOn has another member lead, since this one can't serve well now. That
+// doesn't count as a failure to.
+func (n *Node) HandOn() error {
+	err := n.Move("")
+	if err == nil {
+		n.before.Passed = true
+		n.tried(n.before)
+	}
+	return err
 }
 
 // lead waits until this machine leads and its copy holds everything the
@@ -488,6 +502,9 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 		return nil, err
 	}
 	n.gotOn()
+	if n.before.rests() && !n.before.Passed && !n.alone() && n.HandOn() == nil {
+		return nil, errors.New("another machine runs the queue: this one failed to lately")
+	}
 	file, made, err := n.file.run(n.gotOn)
 	if err != nil {
 		return nil, damaged(err)

@@ -325,3 +325,21 @@ func TestABrokenMachineMakesWay(t *testing.T) {
 	}
 	t.Error("a sound machine never gets a copy")
 }
+
+// One that failed as the leader lately hands the lead on, and votes at once.
+func TestAnotherLeadsAfterAFailure(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b", "c")
+	f.start("home", true)
+	f.run()
+	f.want("home b c", "")
+	b, c := f.members["b"], f.members["c"]
+	b.tried(tries{Failed: 3, At: time.Now()})
+	must(t, f.members["home"].Raft.Shutdown().Error())
+	start := time.Now()
+	go b.Lead(t.Context())
+	c.lead(t)
+	if took := time.Since(start); took > 10*f.members["c"].cfg.Silence {
+		t.Errorf("after %s", took)
+	}
+}

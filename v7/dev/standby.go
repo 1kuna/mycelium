@@ -509,7 +509,7 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 		if !said {
 			log.Printf("queue: this computer leads. Another one takes the queue, or it waits for the NAS or the queue's first computer: %v", err)
 		}
-		if n.Move("") == nil {
+		if n.HandOn() == nil {
 			return n, nil, errors.New("another machine runs the queue, which has the key to private work")
 		}
 		select {
