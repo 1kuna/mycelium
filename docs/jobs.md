@@ -287,7 +287,8 @@ Production that sets `start_window` or `start_by` must start within it.
 Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or for
 Mycelium to prepare the job's environment before the grant doesn't use the
 relative window, whether that environment waits for room, is being built or
-waits to be tried again. The window also pauses while waiting for busy
+waits to be tried again. Nor does the setup of a grant that still installs its
+environment or repeats its extension's check. The window also pauses while waiting for busy
 capacity, for disk room, or for a host or card an operator turned off, including a withdrawn offer's release.
 An operator withdrawal pauses the window for up to one hour.
 A host or card that returns sooner gives the release a fresh window, and

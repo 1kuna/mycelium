@@ -1855,7 +1855,8 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
-	if j.StartBy != nil && j.Starts == 0 {
+	// A relative window waits for a setup, whose length nobody knows yet.
+	if j.StartBy != nil && j.Starts == 0 && !(a.Prepare && j.Spec.StartBy == nil) {
 		l.StartBy = q.startBy(j, q.clock.Now())
 	}
 	if !mv.Inventory.RetainsData(0) {
