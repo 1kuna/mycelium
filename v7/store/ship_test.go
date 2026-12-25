@@ -159,9 +159,16 @@ func TestStoppingDuringACheckpointKeepsUnloggedCommitsOut(t *testing.T) {
 		t.Error("the file holds a commit the log lacks")
 	}
 	close(second)
-	close(<-waits) // Close's own
-	if err := <-closed; err != nil {
-		t.Fatal(err)
+	for { // Close's own
+		select {
+		case last := <-waits:
+			close(last)
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
 	}
 }
 
