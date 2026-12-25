@@ -26,7 +26,6 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/core"
 	"mycelium/v7/feedback"
 	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
@@ -55,6 +54,7 @@ type Standing struct {
 	node     *standby.Node // nil for a queue that keeps to itself
 	shipping *store.Shipping
 	home     bool
+	keys     *keys
 }
 
 // StandBy takes the queue's folder and returns once this machine may run the
@@ -87,8 +87,7 @@ func StandBy(ctx context.Context, cfg QueueConfig) (*Standing, error) {
 	return s, nil
 }
 
-// standsAlone makes the queue a plain file with nothing sealed in it, whatever
-// it was before.
+// standsAlone makes the queue a plain file, whatever it was before.
 func standsAlone(ctx context.Context, cfg QueueConfig, claim *store.Claim) error {
 	shipped, err := claim.Shipped()
 	if err != nil {
@@ -111,7 +110,7 @@ func standsAlone(ctx context.Context, cfg QueueConfig, claim *store.Claim) error
 		if err != nil {
 			return err
 		}
-		return unseal(ctx, cfg, claim, file, k)
+		return plain(claim, file, k)
 	}
 	// Another one may run the queue by now. This one hands on what is asked here
 	// until it has the queue back.
@@ -128,56 +127,22 @@ func standsAlone(ctx context.Context, cfg QueueConfig, claim *store.Claim) error
 	if err != nil {
 		return err
 	}
-	return unseal(ctx, cfg, claim, file, k)
+	return plain(claim, file, k)
 }
 
-func unseal(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, k *keys) error {
-	id, err := store.KeyID(file)
-	if err != nil {
+// plain makes the copy in file the plain queue again.
+func plain(claim *store.Claim, file string, k *keys) error {
+	if err := k.open(file); err != nil {
 		return err
 	}
-	seal, err := k.find(id)
-	if err != nil {
-		return err
-	}
-	return open(ctx, cfg, claim, file, seal)
-}
-
-// open makes the queue in file plain and readable.
-func open(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, seal *store.Seal) error {
-	next, err := rewrite(ctx, cfg, claim, file, seal, true)
+	next, err := claim.Rewrite(file, nil)
 	if err != nil {
 		return err
 	}
 	return claim.Plain(next)
 }
 
-// plain has do open the plain database. A backup made with the log on needs its
-// key first, and is then made readable.
-func plain[T any](ctx context.Context, cfg QueueConfig, claim *store.Claim, do func() (T, error)) (T, error) {
-	v, err := do()
-	var needs *store.NeedsKey
-	if !errors.As(err, &needs) {
-		return v, err
-	}
-	seal, err := (&keys{cfg: cfg, home: true}).find(needs.ID)
-	if err == nil {
-		err = open(ctx, cfg, claim, claim.File(), seal)
-	}
-	if err != nil {
-		return v, err
-	}
-	return do()
-}
-
-func rewrite(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, seal *store.Seal, open bool) (string, error) {
-	return claim.Rewrite(file, cfg.Clock, func(db *store.DB) error {
-		db.SealWith(seal)
-		return core.SealAll(ctx, db, open)
-	})
-}
-
-// keys finds the key to private work. It is kept beside the database at the
+// keys finds the key to the copies of the queue. It is kept beside the database at the
 // queue's home and on the NAS, there under its ID. A member has it in memory
 // only. The database says which key it needs, so a wrong or damaged one is never
 // used, nor kept over the right one.
@@ -190,18 +155,29 @@ type keys struct {
 }
 
 func (k *keys) set(s *store.Seal) { k.mu.Lock(); k.here = s; k.mu.Unlock() }
+func (k *keys) now() *store.Seal  { k.mu.Lock(); defer k.mu.Unlock(); return k.here }
 
-func (k *keys) atHome() string { return filepath.Join(filepath.Dir(k.cfg.DB), contract.PrivateWorkKey) }
+func (k *keys) atHome() string { return filepath.Join(filepath.Dir(k.cfg.DB), contract.QueueKey) }
 
-func nasKey(id string) string { return contract.PrivateWorkKey + "." + id }
+func nasKey(id string) string { return contract.QueueKey + "." + id }
 
-// find returns the key with this ID, and puts it back at home if it isn't there.
-func (k *keys) find(id string) (*store.Seal, error) {
+// open finds the key of the database in file, for all that opens it here.
+func (k *keys) open(file string) error {
+	id, err := store.KeyID(file)
+	if err == nil {
+		err = k.find(id)
+	}
+	return err
+}
+
+// find gets the key with this ID, and puts it back at home if it isn't there.
+func (k *keys) find(id string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	seal, missing := readKey(k.atHome(), id)
 	if missing == nil {
-		return seal, nil
+		k.here = seal
+		return nil
 	}
 	if seal = k.here; seal == nil || seal.ID() != id {
 		err := missing
@@ -214,16 +190,17 @@ func (k *keys) find(id string) (*store.Seal, error) {
 			}
 		}
 		if err != nil {
-			return nil, fmt.Errorf("queue: the key to its private work is missing: %w", err)
+			return fmt.Errorf("queue: the key to its database is missing: %w", err)
 		}
 	}
 	if k.home {
-		log.Printf("queue: this computer has the key to private work again (%v)", missing)
+		log.Printf("queue: this computer has the key to the queue's database again (%v)", missing)
 		if err := localfs.WriteDurable(k.atHome(), []byte(seal.Key())); err != nil {
-			return nil, err
+			return err
 		}
 	}
-	return seal, nil
+	k.here = seal
+	return nil
 }
 
 // nasSeal reads the key on the NAS, whose mount can hang.
@@ -262,14 +239,14 @@ func readKey(path, id string) (*store.Seal, error) {
 	return seal, err
 }
 
-// toSeal is the key for a plain queue, a new one if there is none yet.
+// toSeal is the key for the copies of a plain queue, a new one if there is none yet.
 func (k *keys) toSeal() (*store.Seal, error) {
 	seal, err := readKey(k.atHome(), "")
 	if err == nil {
 		return seal, nil
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		log.Printf("queue: private work gets a new key: %v", err)
+		log.Printf("queue: the copies get a new key: %v", err)
 	}
 	if seal, err = store.NewSeal(store.NewSealKey()); err != nil {
 		return nil, err
@@ -292,12 +269,13 @@ func (s *Standing) standBy(ctx context.Context, cfg QueueConfig) error {
 		return err
 	}
 	k := &keys{cfg: cfg, home: s.home}
+	s.keys = k
 	if !c.Joins && !shipped {
 		if err := standsAlone(ctx, cfg, s.claim); err != nil {
 			return err
 		}
 		// This creates or checks it, and folds in its WAL.
-		db, err := plain(ctx, cfg, s.claim, func() (*store.DB, error) { return s.claim.Open(cfg.Clock, nil) })
+		db, err := s.claim.Open(cfg.Clock, nil)
 		if err != nil {
 			return err
 		}
@@ -308,7 +286,7 @@ func (s *Standing) standBy(ctx context.Context, cfg QueueConfig) error {
 		if err != nil {
 			return err
 		}
-		file, err := rewrite(ctx, cfg, s.claim, s.claim.File(), seal, false)
+		file, err := s.claim.Rewrite(s.claim.File(), seal)
 		if err != nil {
 			return err
 		}
@@ -485,21 +463,16 @@ type led struct {
 // lead takes part until this machine runs the queue. A node comes back with an
 // error too, once it started.
 func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *store.Shipping, error) {
-	var seal *store.Seal
-	// Without the key it could read only part of its records. It can have missed
-	// it if every machine started anew at once.
+	// It can have missed the key if every machine started anew at once.
 	c.Lacks = func(file string) error {
-		id, err := store.KeyID(file)
-		if err != nil {
-			return err
-		}
-		if seal, err = m.keys.find(id); err == nil || m.home {
+		err := m.keys.open(file)
+		if err == nil || m.home {
 			return err
 		}
 		// The home may be up, but with a copy that can't run the queue.
 		if given, bad := store.NewSeal(m.at().AskKey()); bad == nil {
 			m.keys.set(given)
-			seal, err = m.keys.find(id)
+			err = m.keys.open(file)
 		}
 		return err
 	}
@@ -521,9 +494,6 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 		return n, nil, n.Leads(ctx)
 	}
 	shipping, err := n.Lead(ctx)
-	if err == nil {
-		shipping.Seal = seal
-	}
 	return n, shipping, err
 }
 
@@ -714,12 +684,12 @@ func (m *member) handOn(ctx context.Context, reach http.RoundTripper) {
 }
 
 // SharedStore finds the queue's files on this machine's own mount of the same
-// NAS. The key to private work there shows that it is the same.
+// NAS. The queue's key there shows that it is the same.
 func (s *Standing) SharedStore(nas string, at *contract.SeatStore) (c FileStoreConfig) {
-	if nas == "" || at == nil || s.shipping == nil || s.shipping.Seal == nil {
+	if nas == "" || at == nil || s.shipping == nil {
 		return c
 	}
-	key := s.shipping.Seal.ID()
+	key := s.keys.now().ID()
 	mount, err := answers(func() (string, error) {
 		mount := filepath.Clean(nas)
 		here, err := localfs.Device(mount)

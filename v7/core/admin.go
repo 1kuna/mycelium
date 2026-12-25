@@ -131,10 +131,6 @@ func (q *Queue) usePolicy(p contract.Policy) {
 	if b, ok := q.cfg.Blobs.(copyKeeper); ok {
 		b.UsePolicy(p)
 	}
-	if seal := q.db.Seal(); seal != nil {
-		_, private := sealRule(p)
-		seal.Rule(private)
-	}
 }
 
 // withoutNewerRules is a valid doc less the rules that came after the first v7

@@ -2,13 +2,10 @@ package core
 
 import (
 	"cmp"
-	"context"
 	"maps"
 	"slices"
-	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/store"
 )
 
 // HolderMachine is one that could hold a copy of the queue (#1176).
@@ -72,70 +69,4 @@ func (q *Queue) FilesBarredFrom(machine string) (map[string]bool, error) {
 		}
 	}
 	return out, err
-}
-
-// sealedSetting is the rule the stored rows were last sealed by.
-const sealedSetting = "core.sealed"
-
-// sealRule names the projects whose work is private: an owner who says where a
-// project's files may be kept means its records too.
-func sealRule(p contract.Policy) (names []string, private func(string) bool) {
-	on := p.StoredOn
-	return slices.Sorted(maps.Keys(on)), func(project string) bool { _, ruled := on[project]; return ruled }
-}
-
-// SealAll rewrites a database that is on its way (store.Claim.Rewrite): private
-// work sealed before its first copy, or, with open set, readable again after the last.
-func SealAll(ctx context.Context, db *store.DB, open bool) error {
-	var doc store.PolicyDoc
-	if err := db.Read(func(tx *store.Tx) error { _, err := tx.Get(store.Policies, "policy", &doc); return err }); err != nil {
-		return err
-	}
-	p, err := parsePolicy([]byte(doc.Text()))
-	if err != nil {
-		return err
-	}
-	names, private := sealRule(p)
-	db.Seal().Rule(private)
-	if err := db.Reseal(ctx, open); err != nil {
-		return err
-	}
-	_, err = db.Write(func(tx *store.Tx) error {
-		if open {
-			return tx.Delete(store.Settings, sealedSetting)
-		}
-		return tx.Put(store.Settings, sealedSetting, names)
-	})
-	return err
-}
-
-// KeepSealed seals what a new rule covers, beside the queue's work. Copies made
-// before keep the text until its pages are written again, which this does.
-func (q *Queue) KeepSealed(ctx context.Context) error {
-	if q.db.Seal() == nil {
-		return nil
-	}
-	for {
-		q.mu.Lock()
-		names, _ := sealRule(q.policy)
-		q.mu.Unlock()
-		var was []string
-		if err := q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Settings, sealedSetting, &was); return err }); err != nil {
-			return err
-		}
-		if !slices.Equal(names, was) {
-			if err := q.db.Reseal(ctx, false); err != nil {
-				return err
-			}
-			if _, err := q.db.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, sealedSetting, names) }); err != nil {
-				return err
-			}
-			continue
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-q.clock.After(10 * time.Second):
-		}
-	}
 }

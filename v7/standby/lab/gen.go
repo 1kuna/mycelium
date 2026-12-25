@@ -106,7 +106,7 @@ func gen(fs *flag.FlagSet, args []string) error {
 }
 
 // sound opens a member's file as a queue and checks every page and row.
-func sound(dir string) error {
+func sound(dir, key string) error {
 	// The file has taken every entry, so it can be read as a plain queue. Only
 	// the log may write to it, and opening a queue writes.
 	raw, err := os.ReadFile(copied(dir))
@@ -126,6 +126,22 @@ func sound(dir string) error {
 	if err != nil {
 		return err
 	}
-	_, err = c.Rewrite(path, contract.SystemClock{}, func(db *store.DB) error { return db.Verify(context.Background()) }) // which needs no key
-	return errors.Join(err, c.Close())
+	raw, err = os.ReadFile(key)
+	if err == nil {
+		_, err = store.NewSeal(string(raw))
+	}
+	if err == nil {
+		path, err = c.Rewrite(path, nil)
+	}
+	if err = errors.Join(err, c.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(path, filepath.Join(tmp, "queue.db")); err != nil {
+		return err
+	}
+	db, err := store.Open(filepath.Join(tmp, "queue.db"), contract.SystemClock{})
+	if err != nil {
+		return err
+	}
+	return errors.Join(db.Verify(context.Background()), db.Close())
 }

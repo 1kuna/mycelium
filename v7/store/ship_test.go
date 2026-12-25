@@ -60,7 +60,7 @@ func TestNoOtherProgramWritesToTheRun(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			other := quietsql.Open(sqliteDSN(d.path, "mode=rw"))
+			other := quietsql.Open(sqliteDSN(d.seal, d.path, "mode=rw"))
 			other.SetMaxOpenConns(1)
 			_, err = other.Exec("PRAGMA busy_timeout=50; " + tc.does)
 			if err := other.Close(); err != nil {
@@ -130,7 +130,7 @@ func TestARunStartsFromWhatTheLogHas(t *testing.T) {
 				return func(p Pages, err error) error { pages += len(p.No); return err }, nil
 			}}
 			c := made(t, s)
-			other := quietsql.Open(sqliteDSN(s.File, "mode=rw"))
+			other := quietsql.Open(sqliteDSN(sealedBy(t, s.File), s.File, "mode=rw"))
 			defer other.Close()
 			other.SetMaxOpenConns(1)
 			if _, err := other.Exec(tc.does); err != nil {
@@ -154,7 +154,7 @@ func TestARunStartsFromWhatTheLogHas(t *testing.T) {
 			return func(p Pages, err error) error { pages += len(p.No); return err }, nil
 		}}
 		c := made(t, s)
-		old := quietsql.Open(sqliteDSN(s.File, "mode=rw"))
+		old := quietsql.Open(sqliteDSN(sealedBy(t, s.File), s.File, "mode=rw"))
 		_, err := old.Exec(change)
 		if err := errors.Join(err, old.Close(), os.Chtimes(s.File, s.Made, s.Made)); err != nil {
 			t.Fatal(err)
@@ -243,11 +243,12 @@ func TestTurningTheLogOnOrOffIsCutShort(t *testing.T) {
 
 	rewrite := func(from, value string) string {
 		t.Helper()
-		file, err := c.Rewrite(from, contract.SystemClock{}, func(d *DB) error {
-			_, err := d.Write(func(tx *Tx) error { return tx.Put(Settings, "a", value) })
-			return err
-		})
+		file, err := c.Rewrite(from, nil)
 		try("rewrite", err)
+		d, err := openLocked(file, file, contract.SystemClock{}, nil)
+		try("open the copy", err)
+		_, err = d.Write(func(tx *Tx) error { return tx.Put(Settings, "a", value) })
+		try("change the copy", errors.Join(err, d.Close()))
 		return file
 	}
 
@@ -300,6 +301,24 @@ func shipped(t *testing.T, s *Shipping) (*Claim, *DB) {
 	return c, d
 }
 
+func sealedBy(t *testing.T, closed string) *Seal {
+	t.Helper()
+	seal, err := sealOf(closed)
+	if err != nil || seal == nil {
+		t.Fatal(seal, err)
+	}
+	return seal
+}
+
+func sealedCopy(c *Claim, seal *Seal) ([]byte, error) {
+	file, err := c.Rewrite(c.File(), seal)
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(file)
+	return data, errors.Join(err, os.RemoveAll(c.staged()))
+}
+
 // made makes the database of a run whose log is the test's.
 func made(t *testing.T, s *Shipping) *Claim {
 	t.Helper()
@@ -312,9 +331,12 @@ func made(t *testing.T, s *Shipping) *Claim {
 	if err == nil {
 		err = d.Close()
 	}
-	var plain []byte
+	var sealed []byte
 	if err == nil {
-		plain, err = os.ReadFile(c.File())
+		var seal *Seal
+		if seal, err = NewSeal(NewSealKey()); err == nil {
+			sealed, err = sealedCopy(c, seal)
+		}
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -324,7 +346,7 @@ func made(t *testing.T, s *Shipping) *Claim {
 	}
 	s.File, s.Settle = filepath.Join(t.TempDir(), "queue.db"), func() func() error { return func() error { return nil } }
 	s.Made = time.Unix(1e9, 0)
-	if err := errors.Join(c.MakeDir(), os.WriteFile(s.File, plain, 0o600), os.Chtimes(s.File, s.Made, s.Made)); err != nil {
+	if err := errors.Join(c.MakeDir(), os.WriteFile(s.File, sealed, 0o600), os.Chtimes(s.File, s.Made, s.Made)); err != nil {
 		t.Fatal(err)
 	}
 	return c
@@ -337,8 +359,8 @@ func save(t *testing.T, d *DB, value string) {
 	}
 }
 
-// Another program that reads the running queue's database must not be the last
-// to leave it, or it takes away the WAL that the commits are read from.
+// Another program that tries the running queue's database must not take away the
+// WAL that the commits are read from.
 func TestAnotherReaderLeavesTheWALAlone(t *testing.T) {
 	python, err := exec.LookPath("python3")
 	if err != nil {
@@ -348,7 +370,7 @@ func TestAnotherReaderLeavesTheWALAlone(t *testing.T) {
 	defer d.Close()
 	save(t, d, "a"+strings.Repeat("x", 5*checkpointPages<<10))
 	save(t, d, "b")
-	if out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", d.path).CombinedOutput(); err != nil {
+	if out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", d.path).CombinedOutput(); err == nil || !strings.Contains(string(out), "file is not a database") {
 		t.Fatalf("%v: %s", err, out)
 	}
 	if _, err := os.Stat(d.path + "-wal"); err != nil {

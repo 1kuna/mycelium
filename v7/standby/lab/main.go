@@ -169,7 +169,7 @@ func node(fs *flag.FlagSet, args []string) error {
 					}
 				}
 				json.NewEncoder(w).Encode(map[string]any{"id": *id, "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
-					"term": n.Raft.CurrentTerm(), "entries": n.Shipped().Commits, "bytes": n.Shipped().Bytes, "packed": n.Shipped().Packed, "stats": n.Raft.Stats()})
+					"term": n.Raft.CurrentTerm(), "entries": n.Shipped().Commits, "bytes": n.Shipped().Bytes, "stats": n.Raft.Stats()})
 			})
 		}
 	}

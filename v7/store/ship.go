@@ -25,8 +25,6 @@ type Shipping struct {
 	Begin func() (ship func(Pages, error) error, err error)
 	// Settle returns a wait for every commit begun so far to reach a majority.
 	Settle func() (wait func() error)
-	// Seal hides private work in the copies.
-	Seal *Seal
 }
 
 // Pages are whole database pages as one or more commits left them.
@@ -46,6 +44,7 @@ type walTail struct {
 	s0, s1   uint32
 	pageSize uint32
 	order    binary.ByteOrder
+	seal     *Seal // of the pages, which leave as they are in the WAL
 }
 
 func (w *walTail) sum(b []byte, s0, s1 uint32) (uint32, uint32) {
@@ -91,6 +90,10 @@ func (w *walTail) next(path string) (p Pages, err error) {
 	p.PageSize = w.pageSize
 	at := map[uint32]int{} // where a page is in p
 	frame := make([]byte, 24+int(w.pageSize))
+	plain := frame[24:] // what the checksum is of
+	if w.seal != nil {
+		plain = make([]byte, w.pageSize)
+	}
 	offset, s0, s1 := w.offset, w.s0, w.s1
 	var nos []uint32 // since the last commit
 	var data []byte
@@ -104,7 +107,11 @@ func (w *walTail) next(path string) (p Pages, err error) {
 			break
 		}
 		s0, s1 = w.sum(frame[:8], s0, s1)
-		s0, s1 = w.sum(frame[24:], s0, s1)
+		if w.seal != nil {
+			copy(plain, frame[24:])
+			w.seal.open(binary.BigEndian.Uint32(frame), plain)
+		}
+		s0, s1 = w.sum(plain, s0, s1)
 		if s0 != binary.BigEndian.Uint32(frame[16:]) || s1 != binary.BigEndian.Uint32(frame[20:]) {
 			break
 		}

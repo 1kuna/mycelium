@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bufio"
 	"cmp"
 	"errors"
 	"fmt"
@@ -11,8 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"mycelium/v7/contract"
-	"mycelium/v7/internal/quietsql"
 	"mycelium/v7/localfs"
 )
 
@@ -222,10 +221,10 @@ func (c *Claim) Settled() error {
 // staged is the folder where a rewritten queue is made.
 func (c *Claim) staged() string { return filepath.Join(c.Dir(), "staged") }
 
-// Rewrite makes a changed copy of the closed database from, for Ship or Plain
-// to put in place whole. Until then a crash or a full disk costs nothing. The
-// copy has no trace of what change replaced.
-func (c *Claim) Rewrite(from string, clock contract.Clock, change func(*DB) error) (file string, err error) {
+// Rewrite makes a copy of the closed database from, sealed with to or plain
+// without it, for Ship or Plain to put in place whole. Until then a crash or a
+// full disk costs nothing.
+func (c *Claim) Rewrite(from string, to *Seal) (file string, err error) {
 	if err := c.MakeDir(); err != nil {
 		return "", err
 	}
@@ -247,56 +246,26 @@ func (c *Claim) Rewrite(from string, clock contract.Clock, change func(*DB) erro
 	if err != nil {
 		return "", err
 	}
-	work, file := filepath.Join(c.staged(), "work.db"), filepath.Join(c.staged(), "queue.db")
-	if err := RoomFor(3*uint64(info.Size())+64<<20, work); err != nil { // the copy, its WAL and the result
+	file = filepath.Join(c.staged(), "queue.db")
+	if err := RoomFor(uint64(info.Size())+64<<20, file); err != nil {
 		return "", err
 	}
-	if localfs.Clone(from, work) != nil {
-		if err := copyFile(from, work); err != nil {
-			return "", err
-		}
-	}
-	d, err := openLocked(work, work, clock, nil, true)
+	in, err := OpenPlain(from)
 	if err != nil {
 		return "", err
-	}
-	err = change(d)
-	if err == nil {
-		_, err = d.w.Exec("VACUUM INTO ?", file)
-	}
-	if err = errors.Join(err, d.Close()); err != nil {
-		return "", err
-	}
-	// A run may not change its database's header, which has the journal's kind.
-	name, err := sqlitePath(file)
-	if err != nil {
-		return "", err
-	}
-	made := quietsql.Open(sqliteDSN(name, "mode=rw"))
-	if _, err := made.Exec("PRAGMA journal_mode=WAL"); err != nil {
-		return "", errors.Join(err, made.Close())
-	}
-	if err := made.Close(); err != nil {
-		return "", err
-	}
-	if err := errors.Join(os.Chmod(file, 0o600), RemoveCopy(work)); err != nil {
-		return "", err
-	}
-	return file, syncFile(file)
-}
-
-func copyFile(from, to string) error {
-	in, err := os.Open(from)
-	if err != nil {
-		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(to, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Close())
+	read, write := bufio.NewReaderSize(in, 1<<20), bufio.NewWriterSize(f, 1<<20)
+	if to != nil {
+		err = to.sealTo(write, read)
+	} else {
+		_, err = io.Copy(write, read)
+	}
+	return file, errors.Join(err, write.Flush(), f.Sync(), f.Close())
 }
 
 // Ship makes file the copy id in Dir, where its log is ready, and that the
@@ -398,12 +367,4 @@ func (c *Claim) moveMarks(from, to string) error {
 		}
 	}
 	return nil
-}
-
-func syncFile(path string) error {
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/install"
 	"mycelium/v7/standby"
 	"mycelium/v7/store"
@@ -24,11 +27,12 @@ func lookAtQueue(ctx context.Context, what string, args []string, stdout, stderr
 	f := flag.NewFlagSet("queue "+what, flag.ContinueOnError)
 	f.SetOutput(stderr)
 	db := f.String("db", "", "the queue's database (default: the installed queue's)")
+	key := f.String("key", "", "the key to a queue that several computers hold (default: "+contract.QueueKey+" beside the database)")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 1 {
-		return errors.New("usage: myce queue read [--db QUEUE_DB] SQL, or myce queue copy [--db QUEUE_DB] FILE")
+		return errors.New("usage: myce queue read [--db QUEUE_DB] [--key FILE] SQL, or myce queue copy [--db QUEUE_DB] [--key FILE] FILE")
 	}
 	if *db == "" {
 		var err error
@@ -36,7 +40,16 @@ func lookAtQueue(ctx context.Context, what string, args []string, stdout, stderr
 			return fmt.Errorf("%w. Name its database with --db", err)
 		}
 	}
-	return standby.Look(ctx, *db, func(d *sql.DB, running bool) error {
+	from := cmp.Or(*key, filepath.Join(filepath.Dir(*db), contract.QueueKey))
+	if text, err := os.ReadFile(from); err == nil {
+		_, err = store.NewSeal(string(text))
+		if err != nil {
+			return fmt.Errorf("%s: %w", from, err)
+		}
+	} else if *key != "" || !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	err := standby.Look(ctx, *db, func(d *sql.DB, running bool) error {
 		if !running {
 			fmt.Fprintln(stderr, "The queue is off. This is what its files hold. The last decisions may not have been confirmed.")
 		}
@@ -45,6 +58,10 @@ func lookAtQueue(ctx context.Context, what string, args []string, stdout, stderr
 		}
 		return printRows(ctx, d, f.Arg(0), stdout)
 	})
+	if errors.Is(err, store.ErrSealed) {
+		err = fmt.Errorf("%w. The queue's home has it beside its database, and the NAS in the folder of the queue's files, as %s.ID. Name that file with --key", err, contract.QueueKey)
+	}
+	return err
 }
 
 func copyQueue(ctx context.Context, d *sql.DB, to string) error {
@@ -60,7 +77,10 @@ func copyQueue(ctx context.Context, d *sql.DB, to string) error {
 		return err
 	}
 	if err = f.Close(); err == nil {
-		_, err = d.ExecContext(ctx, "VACUUM INTO ?", to)
+		var file string
+		if file, err = store.Readable(to); err == nil {
+			_, err = d.ExecContext(ctx, "VACUUM INTO ?", file)
+		}
 	}
 	if err != nil {
 		err = errors.Join(err, os.Remove(to))
