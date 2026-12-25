@@ -1295,7 +1295,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			// Speculative preparation must leave the floor free after the
 			// installer exits. Its writes are now charged as physical space.
 			hold.Finish()
-			if err := files.CheckHeadroom(ctx, c.sweep, c.root, 0); err != nil {
+			if err := files.RestoreFloor(ctx, c.sweep, c.root); err != nil {
 				return marker{}, err
 			}
 		}

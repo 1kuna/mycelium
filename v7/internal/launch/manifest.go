@@ -137,6 +137,25 @@ func (c *cursor) next() error {
 	return c.got.Add(int64(size), sha256.Sum256(name), c.ref)
 }
 
+// Inputs visits every file l stages, from its description when that is on disk.
+func Inputs(l contract.Launch, visit func(string, contract.FileRef) error) error {
+	if l.Pin == nil {
+		for dest, ref := range l.Inputs {
+			if err := visit(dest, ref); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	pin, err := os.Open(l.InputFile)
+	if err != nil {
+		return err
+	}
+	defer pin.Close()
+	_, err = Read(pin, *l.Pin, visit)
+	return err
+}
+
 // Read verifies a pin with bounded memory. A second pass during staging
 // merges the piece's overrides with the shared files and dependencies.
 // Keep one record per range regardless of the number of files.
