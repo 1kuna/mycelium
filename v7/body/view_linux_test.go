@@ -189,7 +189,16 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		"(echo >/dev/udp/127.0.0.1/" + udp + ") 2>/dev/null; exit 0":  "udp " + udp,
 		"(echo >/dev/tcp/127.0.0.1/1) 2>/dev/null; exit 0":            "", // nobody listens at home either
 		"while [ ! -e " + home + "/later ]; do sleep .1; done":        home + "/later",
+		"sleep 2 # and its own folder goes":                           "",
 	} {
+		own := own
+		if strings.Contains(script, "own folder goes") { // as after a save, when it wakes on the same machine
+			at := t.TempDir() + "/attempt-1"
+			if own = at + "/work"; os.MkdirAll(own, 0o755) != nil {
+				t.Fatal("no folder")
+			}
+			time.AfterFunc(time.Second, func() { _, _ = os.RemoveAll(at), os.MkdirAll(own, 0o700) })
+		}
 		if reaches == home+"/later" { // only here: it must not be there before this one looks
 			time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
 		}
