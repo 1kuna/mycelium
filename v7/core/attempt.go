@@ -634,7 +634,7 @@ func (w *txn) waitForRoom(j *store.Job, a *store.Attempt, cause *contract.Cause,
 	r.Machine, r.Reason = a.Machine, cmp.Or(cause.Reason, causeText(cause))
 	if kind == contract.RefusedRAM {
 		if peak.Killed { // the opening it had was too small
-			r.Need = map[string]uint64{"ram": contract.AddBytes(peak.Proven(), sample.RAMReserve())}
+			r.Need = map[string]uint64{"ram": contract.AddBytes(max(peak.Seen, peak.Expected), sample.RAMReserve())}
 		}
 		j.Refusals = j.Refusals.With(r.Freed(peak.Bytes))
 		return
@@ -1160,7 +1160,10 @@ func (q *Queue) memoryExceedsFleet(j *store.Job, a *store.Attempt) string {
 	if !pk.OverE || !pk.Killed && !provenMemoryStop(a) || len(q.machines) == 0 {
 		return ""
 	}
-	from := pk.Proven()
+	from := max(pk.Bytes, pk.Expected)
+	if pk.Killed { // only what was read of its own memory proves a need: see Outgrew
+		from = pk.Seen
+	}
 	if from == 0 {
 		return ""
 	}

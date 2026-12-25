@@ -90,8 +90,11 @@ attempt measured over its reservation, can raise the next estimate. The raise
 is twice what the attempt ran out at, which is only a guess: a machine that
 has less, but more than that, may still try. A kernel kill inside the grant
 says the machine ran out, not that the job needs more, so its size stays.
-At a kernel kill the peak is the kernel's count, with file cache in it. What
-the job is known to need is then its grant or its highest reading.
+At a kernel kill the peak is the kernel's count, with file cache in it. Only a
+reading of the job's own memory shows what it needs. One read past its grant
+needs more than that reading. Otherwise other programs may have filled the
+machine, so the job may run again with the same grant and isn't ended for its
+size.
 Ordinary command exits leave RAM learning alone. The device estimator uses
 the maximum measured assigned-card peak multiplied by the number of
 assigned cards. Individual card readings remain available in attempt history.

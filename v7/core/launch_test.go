@@ -1472,6 +1472,10 @@ func TestAKilledJobRunsAgainOrEnds(t *testing.T) {
 		{"past its grant", 20, 24, 21, 20, 24},
 		{"past its grant, by the count with file cache in it", 20, 24, 31, 20, 24},
 		{"past all the largest machine has", 28, 28, 29, 28, 0},
+		{"given all of it, using little, with big files read", 28, 28, 31, 5, 28},
+		{"the same with no size stated", 0, 28, 31, 5, 28},
+		{"no size stated, using little", 0, 28, 6, 5, 28},
+		{"no size stated, past all there is", 0, 28, 31, 29, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -1479,6 +1483,9 @@ func TestAKilledJobRunsAgainOrEnds(t *testing.T) {
 			e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
 				v, err := cpuVariants(s, x)
 				v[0].MinHostBytes = tc.asks * gib
+				if tc.asks == 0 {
+					v[0].CPUCores = 8 // all of it, so it may have all the memory too
+				}
 				return v, err
 			}
 			e.reopen()
@@ -1503,8 +1510,8 @@ func TestAKilledJobRunsAgainOrEnds(t *testing.T) {
 				return nil
 			}
 			d := next(time.Minute)
-			if d == nil || d.Launch.Expected["ram"] != tc.asks*gib {
-				t.Fatalf("first start: %+v", d.Launch)
+			if d == nil || tc.asks > 0 && d.Launch.Expected["ram"] != tc.asks*gib {
+				t.Fatalf("first start: %+v", d)
 			}
 			say(running(d.Ref))
 			grant := d.Launch.Expected["ram"]

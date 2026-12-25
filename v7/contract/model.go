@@ -786,13 +786,17 @@ type PoolPeak struct {
 	Seen     uint64 `json:"seen,omitempty"`   // with Killed, the most a reading showed: Bytes is the kernel's count, with file cache in it
 }
 
-// Proven is what the run is known to have needed. The kernel's count at a kill
-// holds file cache too, so there only the grant and the readings are sure.
-func (p PoolPeak) Proven() uint64 {
-	if p.Killed && p.Expected > 0 {
-		return max(p.Seen, p.Expected)
+// Outgrew is what the run is known to need more than. The kernel's count at a
+// kill holds file cache too. Unless a reading of the job's own memory reached
+// its grant, others may have filled the machine, and the same grant can do.
+func (p PoolPeak) Outgrew() uint64 {
+	switch {
+	case !p.Killed || p.Expected == 0: // an old record has no grant
+		return max(p.Bytes, p.Expected)
+	case p.Seen >= p.Expected:
+		return p.Seen
 	}
-	return max(p.Bytes, p.Expected)
+	return p.Expected - 1
 }
 
 // ReadyKey is the Ready entry a machine reports once an extension variant
