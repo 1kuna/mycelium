@@ -1749,6 +1749,26 @@ it confirmed is kept.
 The setting needs a disk that can hold links, so it doesn't work on Windows
 without the right to make them.
 
+### Go back from environment files that are stored once
+
+A release that stores each environment's files once
+([#4164](https://github.com/1kuna/mycelium/issues/4164)) moves those in older job
+records as it runs, and logs `stored the environment files of N jobs once each`
+when it's done. The next restart gives the space back to the disk. Do that
+restart before you turn standby computers on, because their copies are as large as the file.
+
+The release before it can't read such records. It refuses to start instead of
+running jobs without their files. To go back, stop the queue, run this with the
+newer `myce`, as the user the queue runs as, then install the older release:
+
+```sh
+myce queue inline-environments
+```
+
+It either changes every record or none, and needs free disk for twice the files
+it puts back. A queue held by several computers
+[goes back to its plain file](#run-the-queue-on-more-than-one-machine) first.
+
 ### Open a queue from before the plain database
 
 Releases up to the tag `replicated-queue-last` could keep the queue in a

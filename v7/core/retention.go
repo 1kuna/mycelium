@@ -304,7 +304,8 @@ func (q *Queue) expireJobs(db pruningStore, status *contract.RecordRetentionHeal
 		}
 		q.publishRetentionStatus(*status)
 		if seen < pruneBatch {
-			return nil
+			_, err := db.Write((*store.Tx).ExpireShared)
+			return err
 		}
 	}
 }
@@ -368,11 +369,6 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 			}
 		}
 		removed = len(family)
-		if root.Inputs != "" {
-			if err := tx.ExpireInputs(root.Inputs); err != nil {
-				return err
-			}
-		}
 		if root.Spec.SubmissionKey == "" {
 			return nil
 		}

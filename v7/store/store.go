@@ -329,7 +329,12 @@ func createSchema(tx *sql.Tx) error {
 			return err
 		}
 	}
-	return nil
+	var jobs bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs)").Scan(&jobs); err != nil || jobs {
+		return err // see ShareEnvironments
+	}
+	_, err := tx.Exec(environmentIndex)
+	return err
 }
 
 func sqliteDSN(seal *Seal, path, query string) string {
@@ -620,7 +625,8 @@ type Tx struct {
 	write   bool
 	changes []Change
 
-	manifests map[string]*contract.SharedFiles
+	manifests    map[string]*contract.SharedFiles
+	environments map[string]map[string][]byte
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -669,6 +675,8 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 func changeData(v any) json.RawMessage {
 	var said any
 	switch v := v.(type) {
+	case storedJob:
+		return changeData(&v.Job)
 	case Job:
 		return changeData(&v)
 	case *Job:

@@ -21,22 +21,28 @@ type SharedInputs struct {
 
 func ShareInputs(files contract.FileManifest) (SharedInputs, error) {
 	data, err := json.Marshal(files)
-	if err != nil {
-		return SharedInputs{}, err
-	}
-	sum := sha256.Sum256(data)
-	return SharedInputs{ID: hex.EncodeToString(sum[:]), Files: &contract.SharedFiles{Files: files}, data: data}, nil
+	return SharedInputs{ID: contentID(data), Files: &contract.SharedFiles{Files: files}, data: data}, err
 }
 
-// manifests is not one of the keyed tables: its ID is the digest of its data.
-// Its rows carry the same checksum.
+func contentID(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// manifests holds what several jobs have in common once: input manifests and
+// the files of environments. It is not one of the keyed tables: its ID is the
+// digest of its data. Its rows carry the same checksum.
 const manifests = "manifests"
 
 func (t *Tx) PutInputs(s SharedInputs) error {
 	if !t.write {
 		return errReadOnly
 	}
-	_, err := t.tx.Exec(`INSERT INTO `+manifests+`(id, data) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, s.ID, s.data)
+	return t.putContent(s.ID, s.data)
+}
+
+func (t *Tx) putContent(id string, data []byte) error {
+	_, err := t.tx.Exec(`INSERT INTO `+manifests+`(id, data) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, id, data)
 	return err
 }
 
@@ -61,31 +67,85 @@ func (t *Tx) inputs(id string) (*contract.SharedFiles, error) {
 	return m, nil
 }
 
-// ExpireInputs removes a manifest once no job row names it.
-func (t *Tx) ExpireInputs(id string) error {
+// ExpireShared removes what no job row names any more. A job names it from the
+// transaction that stores it, so none can be on its way.
+func (t *Tx) ExpireShared() error {
 	if !t.write {
 		return errReadOnly
 	}
-	_, err := t.tx.Exec(`DELETE FROM `+manifests+` WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE `+jobInputs+`=?)`, id, id)
+	if shared, err := sharesEnvironments(t.tx); err != nil || !shared {
+		return err // until every row is moved, only a read of them all could tell
+	}
+	_, err := t.tx.Exec(`DELETE FROM ` + manifests + ` WHERE NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE ` + jobInputs + `=manifests.id)
+		AND NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_environment WHERE ` + jobEnvironment + `=manifests.id)`)
 	return err
 }
 
 const jobInputs = "json_extract(data, '$.inputs')"
 
-// storedRow is a job as stored, with only the inputs it does not share.
-func storedRow(j *Job) *Job {
-	if j.Inputs == "" {
-		return j
-	}
-	row := *j
-	row.Spec.Files = j.OwnInputs
-	return &row
+// storedJob is a job as stored, with only the inputs it does not share. The
+// environment's files are the ID of their row in manifests, or the files
+// themselves in a row from an earlier release. A release that knows only the
+// latter can't read the former, and must not: it would run the job without them.
+type storedJob struct {
+	Job
+	Spec storedSpec `json:"spec"`
 }
 
-// DecodeJob reads a stored job, with the inputs it shares.
+type storedSpec struct {
+	contract.Spec
+	Environment storedEnvironment `json:"environment,omitempty"`
+}
+
+type storedEnvironment struct {
+	contract.Environment
+	Files json.RawMessage `json:"files,omitempty"`
+}
+
+func storedRow(j *Job) storedJob {
+	row := storedJob{Job: *j, Spec: storedSpec{Spec: j.Spec}}
+	if j.Inputs != "" {
+		row.Spec.Files = j.OwnInputs
+	}
+	row.Spec.Environment.Environment = j.Spec.Environment
+	if j.EnvironmentID != "" {
+		row.Spec.Environment.Files = json.RawMessage(`"` + j.EnvironmentID + `"`)
+	}
+	return row
+}
+
+// decodeRow reads a stored job without what it shares.
+func decodeRow(data []byte) (*Job, json.RawMessage, error) {
+	var row storedJob
+	err := json.Unmarshal(data, &row)
+	j := row.Job
+	j.Spec = row.Spec.Spec
+	j.Spec.Environment = row.Spec.Environment.Environment
+	return &j, row.Spec.Environment.Files, err
+}
+
+// DecodeSummary reads a stored job without its input and environment files,
+// which are most of it.
+func DecodeSummary(data []byte) (*Job, error) {
+	j, _, err := decodeRow(data)
+	j.Spec.Files = nil
+	return j, err
+}
+
+// DecodeJob reads a stored job, with the inputs and environment files it shares.
 func (t *Tx) DecodeJob(data []byte) (*Job, error) {
-	j := new(Job)
-	if err := json.Unmarshal(data, j); err != nil || j.Inputs == "" {
+	j, files, err := decodeRow(data)
+	if err != nil {
+		return j, err
+	}
+	if len(files) > 0 && files[0] != '"' {
+		err = json.Unmarshal(files, &j.Spec.Environment.Files)
+	} else if len(files) > 0 {
+		if err = json.Unmarshal(files, &j.EnvironmentID); err == nil {
+			j.Spec.Environment.Files, err = t.environment(j.EnvironmentID)
+		}
+	}
+	if err != nil || j.Inputs == "" {
 		return j, err
 	}
 	common, err := t.inputs(j.Inputs)
