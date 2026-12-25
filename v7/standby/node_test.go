@@ -24,6 +24,7 @@ import (
 	"github.com/hashicorp/raft"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/store"
 )
 
@@ -696,6 +697,7 @@ func visit(t *testing.T, path, key string) (leave func()) {
 	t.Helper()
 	cmd := exec.Command(os.Args[0], "-test.run=^TestReader$")
 	cmd.Env = append(os.Environ(), "READER_FILE="+path, "READER_KEY="+key)
+	testhost.InheritSlot(cmd)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	must(t, err)
