@@ -352,8 +352,7 @@ type held struct {
 	run       time.Duration // run time its result reports; 0 = a minute
 	staged    uint64
 	staging   time.Duration
-	setup     time.Duration // after staging, before its command
-	quiet     time.Duration // how long its setup has shown no work
+	quiet     time.Duration // how long its check has shown no work
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -374,7 +373,7 @@ func (m *machine) sample() contract.Sample {
 	var readings []contract.AttemptReading
 	for _, a := range m.attempts {
 		if a.phase == contract.PhasePreparing {
-			readings = append(readings, contract.AttemptReading{Ref: a.ref, Quiet: a.quiet})
+			readings = append(readings, contract.AttemptReading{Ref: a.ref, SetupQuiet: a.quiet})
 		}
 		if a.phase != contract.PhaseRunning && a.phase != contract.PhaseSaving && a.phase != contract.PhaseFrozen {
 			continue
@@ -561,7 +560,7 @@ func (m *machine) exit(job string, exitCode int, outputs map[string]string) erro
 		m.f.t.Fatalf("%s holds no attempt of %s", m.id, job)
 	}
 	res := contract.AttemptResult{Ref: a.ref, Machine: m.id, Session: m.session, ExitCode: &exitCode, Released: true, Run: cmp.Or(a.run, time.Minute), StartedAt: a.began,
-		Setup: a.staging + a.setup, Staging: a.staging, StagedBytes: a.staged,
+		Setup: a.staging, Staging: a.staging, StagedBytes: a.staged,
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: a.foot, Expected: a.launch.Expected["ram"], Clean: true}}}
 	switch {
 	case a.stop != nil && exitCode != 0:

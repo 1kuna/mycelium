@@ -51,16 +51,11 @@ kept a job from a processor isn't silence and doesn't count toward its
 bound as silence does, the job is reported like a stalled one, but there is
 nothing wrong with it: it goes on as the others finish.
 
-A setup is different: nothing is lost by ending it. While a granted job still
-installs its environment or repeats its extension's check, `reason` says what
-it sets up, for how long and how long a check has been silent. A check that
-shows no sign of work for far longer than the same work's setups took gives way
-(`setup_stalled`) once work of the same or higher rank waits for its card or
-memory. The job then tries again by itself, on another card or machine if one
-fits. Silence is no proof, so it gives way only once on the same cards: its next
-try there may take as long as it needs. That one, and a check that still works
-or that nobody waits for, is left alone: cancel it yourself if its silence shows
-that it hangs.
+While a granted job still installs its environment or repeats its extension's
+check, `reason` says what it sets up, for how long, and how long a check has
+shown no sign of work. That is never called a stall, and nothing ends the check
+by itself: if it is silent for longer than it should take, cancel the job and
+resubmit it. A silent check can still be working, for example on a slow read.
 
 ### Find the outcome later
 

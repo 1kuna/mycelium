@@ -296,7 +296,6 @@ func (q *Queue) snapshot() contract.Snapshot {
 		a := q.attempts[id]
 		j := q.jobs[a.Ref.Job]
 		ra := q.attemptView(a)
-		ra.Hung = q.hung(j, a, now)
 		if a.StartedAt != nil {
 			if j != nil && a.EndedAt == nil {
 				through := now
@@ -922,9 +921,6 @@ func (q *Queue) applyStop(w *txn, sp contract.Stop) {
 	}
 	stop := store.StopOrder{Cause: sp.Cause, Save: sp.Save && saves(j, wa), Grace: sp.Grace,
 		For: sp.For, To: sp.To, RAMAtReserve: sp.Cause == contract.StopMemory}
-	if sp.Cause == contract.StopSetup {
-		stop.Quiet = q.reading(wa).Quiet
-	}
 	w.orderStop(wa, stop)
 	if wa.Unsent {
 		q.releaseAttempt(w, wa, nil)
@@ -1005,7 +1001,6 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 			q.applyStop(w, sp)
 		}
 		q.stopForProduction(w)
-		q.leaveStuckChecks(w)
 		q.dropFormSaves(w)
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
@@ -1062,12 +1057,11 @@ func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int)
 // settingUp says whether a machine that keeps reporting is still preparing j's
 // attempt: it installs an environment or repeats an extension's check first.
 func (q *Queue) settingUp(j *store.Job, a *store.Attempt, now time.Time) bool {
-	if j == nil || a == nil || j.Attempt != a.Ref.Attempt || !a.Prepare || a.StartedAt != nil || !a.Live() {
+	if j.State != contract.StateRunning || a == nil || !a.Prepare || a.StartedAt != nil || !a.Live() {
 		return false
 	}
-	ending := j.State == contract.StateStopping && a.Stop != nil && a.Stop.Cause == contract.StopSetup
 	m := q.machines[a.Machine]
-	return (j.State == contract.StateRunning || ending) && m != nil && now.Sub(m.lastSeen) <= m.allowance() &&
+	return m != nil && now.Sub(m.lastSeen) <= m.allowance() &&
 		(a.Phase == "" || a.Phase == contract.PhaseStaging || a.Phase == contract.PhasePreparing)
 }
 
@@ -1075,10 +1069,8 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
 	}
-	code := p.Reasons[j.ID].Code
-	again := code == contract.ReasonRetrying && j.Cause != nil && j.Cause.Code == contract.CauseSetupStalled
-	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && (pausesWindow(code) || again) ||
-		q.settingUp(j, w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})), w.now))
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && pausesWindow(p.Reasons[j.ID].Code) || q.settingUp(j, a, w.now))
 	switch {
 	case !wait && j.StartWait != nil:
 		q.endStartWait(w.job(j.ID), w.now)

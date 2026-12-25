@@ -81,11 +81,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
-	stalled := outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopSetup && a.StartedAt == nil
-	if stalled {
-		cause = &contract.Cause{Operation: "setup", Class: "host", Code: contract.CauseSetupStalled,
-			Reason: "its check of " + q.setupOf(a) + " hung, silent for " + a.Stop.Quiet.Round(time.Second).String() + " while other work needed the room"}
-	}
 	formFault, asReported := q.formFault(a, outcome, cause), outcome
 	if formFault != "" {
 		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
@@ -276,11 +271,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
 		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
-	case stalled:
-		j.Cause = cause
-		recordRefusal(j, a.Machine)
-		q.retryHung(w, j, a, cause.Reason)
-		q.requeue(w, j, cause.Reason)
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
 		if j.Checkpoint.Whole() { // only a guest could have woken it
@@ -441,19 +431,6 @@ func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, deta
 	}
 	hold.RetryAfter(last, w.now)
 	q.holdRoute(w, j, machine, variant, hold)
-}
-
-// retryHung keeps a job off the cards its check hung on for a while, and sends
-// it to others at once if there are any. A later try on the same cards is
-// allowed to finish (hung).
-func (q *Queue) retryHung(w *txn, j *store.Job, a *store.Attempt, detail string) {
-	m, last := w.machine(a.Machine), j.LaunchFailures[a.Machine][a.VariantKey]
-	hold := contract.LaunchFailure{Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Hung: true, Devices: slices.Clone(a.Devices)}
-	if last.Hung {
-		hold.Devices = slices.Compact(slices.Sorted(slices.Values(slices.Concat(hold.Devices, last.Devices))))
-	}
-	hold.RetryAfter(last, w.now)
-	q.holdRoute(w, j, a.Machine, a.VariantKey, hold)
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {

@@ -510,7 +510,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		}
 		done := w.trackSupervisor(a, spec)
 		w.mu.Lock()
-		a.check, a.checking, a.reading.Quiet = quiet{}, spec.Check, 0
+		a.check, a.checking, a.reading.SetupQuiet = quiet{}, spec.Check, 0
 		w.mu.Unlock()
 		return func() {
 			w.mu.Lock()

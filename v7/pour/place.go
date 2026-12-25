@@ -292,7 +292,7 @@ func (h *hold) owes(j *job) bool {
 // it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
-	case urgent(j) || h.a != nil && (h.a.Trial || h.a.Hung) || j.lent(h): // the trial's own job may have finished and gone
+	case urgent(j) || h.a != nil && h.a.Trial || j.lent(h): // the trial's own job may have finished and gone
 		return true
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
@@ -837,9 +837,8 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		return l, true
 	}
 	switch {
-	case j.tier > h.tier || h.a.Class == "production" && !h.a.Hung:
+	case h.a.Class == "production" || j.tier > h.tier:
 		return l, false
-	case h.a.Hung: // it does nothing, and its command has not begun
 	case j.v.Class == "production" && j.tier < h.tier:
 	case !h.restarts(j):
 		return l, false
@@ -1000,8 +999,6 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 		stopped = true
 		cause := contract.StopYield
 		switch {
-		case h.a.Hung:
-			cause = contract.StopSetup
 		case h.tier > j.tier && urgent(j):
 			cause = contract.StopPreempt
 		case h.tier > j.tier || h.back:
@@ -1030,11 +1027,10 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 
 func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	grace := p.grace(h.a, h.j)
-	save := h.a.Resumable && cause != contract.StopSetup // its command has not begun
-	if (cause == contract.StopMemory || cause == contract.StopSetup) && !save {
+	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
 	}
-	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: save, Grace: grace}
+	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace}
 	if j != nil {
 		s.For = j.v.ID
 		s.Replacement = j.v.Class == "production" && (!j.v.ReplacementUntil.IsZero() || p.overdue(j))

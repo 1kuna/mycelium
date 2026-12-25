@@ -79,10 +79,10 @@ func (e steps) Prepare(ctx context.Context, req contract.EnvRequest) (contract.A
 	}
 }
 
-// The queue ends a check that stopped working. Its order can arrive after the
-// check went on, or in the next step, and must then stop nothing. An installer
-// can wait for another job's build, so its silence is never reported.
-func TestOnlyASilentCheckEndsForHanging(t *testing.T) {
+// Status says how long a check has been silent. An installer can wait for another
+// job's build, so its silence is never reported, and an older queue would take
+// either for a command's.
+func TestOnlyACheckReportsItsSilence(t *testing.T) {
 	h := newHarness(t)
 	envs := steps{next: make(chan bool), runs: make(chan struct{}), tree: newProc(contract.AttemptRef{Job: "env-step"}, contract.AttemptDirs{}, h.ev)}
 	h.w.cfg.Envs = envs
@@ -90,12 +90,6 @@ func TestOnlyASilentCheckEndsForHanging(t *testing.T) {
 		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "env"}
 	})}})
 	h.cycle()
-	stopping := func() bool {
-		h.w.mu.Lock()
-		defer h.w.mu.Unlock()
-		a := h.w.attempts[ref1]
-		return a == nil || a.stop != nil
-	}
 	step := func(check bool) {
 		envs.next <- check
 		<-envs.runs
@@ -112,12 +106,9 @@ func TestOnlyASilentCheckEndsForHanging(t *testing.T) {
 	}
 	silent := func(want time.Duration) {
 		t.Helper()
-		if got := h.api.last().Sample.Attempts; len(got) != 1 || got[0].Quiet != want {
+		if got := h.api.last().Sample.Attempts; len(got) != 1 || got[0].SetupQuiet != want || got[0].Quiet != 0 {
 			t.Fatalf("the queue heard %+v, want %v of silence", got, want)
 		}
-	}
-	order := func(quiet time.Duration) {
-		h.w.apply(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Cause: contract.StopSetup, Quiet: quiet}}})
 	}
 	step(false)
 	for range 6 {
@@ -133,24 +124,8 @@ func TestOnlyASilentCheckEndsForHanging(t *testing.T) {
 		minute(0)
 	}
 	silent(5 * time.Minute)
-	step(true)
-	if order(5 * time.Minute); stopping() {
-		t.Fatal("a new check ended for the silence of the last step")
-	}
+	step(true) // the next check starts afresh
 	minute(0)
 	minute(0)
 	silent(time.Minute)
-	if order(5 * time.Minute); stopping() {
-		t.Fatal("a new check ended for an order meant for the last step")
-	}
-	for range 4 {
-		minute(0)
-	}
-	if order(5 * time.Minute); !stopping() {
-		t.Fatal("a silent check was kept")
-	}
-	h.until(func() bool { _, done := h.api.result(); return done }, false)
-	if r, _ := h.api.result(); r.Outcome != contract.OutcomePlanned || r.Cause == nil || r.Cause.Code != contract.CauseSetupStalled {
-		t.Fatalf("it ended %s with %+v", r.Outcome, r.Cause)
-	}
 }

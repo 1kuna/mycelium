@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -960,160 +959,14 @@ func (c *versionedImageCache) Remove(_ context.Context, key string) error {
 	return nil
 }
 
-// A card check that never returned kept its card and memory for good, and the
-// next production job waited behind it. It gives way once that job needs the
-// room. A check that still works, or that nobody waits for, is left alone.
-func TestHungCheckGivesWayToWaitingWork(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		name  string
-		cards int
-		stuck bool // in its driver, where no signal reaches it
-		back  bool // it worked again before the order to end it arrived
-	}{{name: "only card", cards: 1}, {name: "two cards", cards: 2}, {name: "two cards, stuck", cards: 2, stuck: true}, {name: "works again", cards: 1, back: true}} {
-		t.Run(tc.name, func(t *testing.T) {
-			host := twoGPU
-			host.devices = host.devices[:tc.cards]
-			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
-			f := newFleet(t, host)
-			f.planner = "pour"
-			f.restart()
-			m := f.machine("two-gpu-a")
-			ext := contract.Extension{Files: map[string][]byte{
-				"extension.yaml": []byte(`
-name: checked
-version: "1"
-purpose: check a card before production starts
-variants:
-  - target: {os: linux, arch: amd64, platform: cuda}
-    environments:
-      main: {lock_file: requirements.txt, python: "3.12"}
-    execution:
-      main: {command: [true-command], environment: main}
-`),
-				"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
-			}}
-			if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
-				t.Fatal(err)
-			}
-			end := func(id string, code int) {
-				t.Helper()
-				if err := m.exit(id, code, nil); err != nil {
-					t.Fatal(err)
-				}
-				m.checkin()
-			}
-			s := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", StartWindow: "20s", ExclusiveDevice: true}
-			past := f.submit(s) // its command took a minute, which says nothing about a check
-			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
-			m.ready = []string{m.reply.Recipe.Key}
-			f.until("run it once", m.runsAny(past.ID))
-			end(past.ID, 0)
-
-			m.checks = true
-			first := f.submit(s)
-			f.until("grant the job", func() bool { return m.attempt(first.ID) != nil })
-			a := m.attempt(first.ID)
-			plain := gpu("next", 20)
-			plain.Class, plain.ExclusiveDevice = "production", true
-			var other contract.Job
-			if tc.cards == 2 {
-				other = f.submit(plain)
-				f.until("fill the other card", m.runsAny(other.ID))
-			}
-			hang := func(a *held, most int) int {
-				t.Helper()
-				for i := 0; ; i++ {
-					if a.stop != nil || i == most {
-						return i
-					}
-					f.clock.Advance(time.Minute)
-					a.quiet += time.Minute
-					m.checkin()
-					f.tick()
-					m.checkin()
-				}
-			}
-			if hang(a, 120); a.stop != nil {
-				t.Fatalf("ended for nobody: %+v", a.stop)
-			}
-			got := f.job(first.ID)
-			if want := "setting up checked on " + a.launch.Devices[0] + " for 2h0m"; !strings.HasPrefix(got.Reason, want) || !strings.HasSuffix(got.Reason, ", silent for 2h0m0s") {
-				t.Fatalf("status says %q, want %q", got.Reason, want)
-			}
-			if got.Stall != nil {
-				t.Fatalf("a check is judged by how long commands run: %s", got.Stall)
-			}
-			a.quiet = 0
-			m.checkin()
-			next := f.submit(plain)
-			for range 300 { // slow, but it goes on
-				a.quiet = 30 * time.Second
-				f.step()
-			}
-			if a.stop != nil {
-				t.Fatal("a check that still worked was ended")
-			}
-			if hang(a, 30*24*60); a.stop == nil {
-				t.Fatal("the next job still waits after a month")
-			}
-			if a.stop.Cause != contract.StopSetup || a.stop.Save {
-				t.Fatalf("stopped with %+v", a.stop)
-			}
-			if tc.back { // the order found it at work, so the worker let it be
-				a.stop, a.quiet = nil, time.Second
-				m.checkin()
-				a.stop = nil
-				f.step()
-				if got := f.job(first.ID); got.State != contract.StateRunning || got.Attempt != 1 || a.stop != nil {
-					t.Fatalf("after working again: %s, attempt %d, stop %+v", got.State, got.Attempt, a.stop)
-				}
-				return
-			}
-			if tc.stuck {
-				a.localStop = contract.StopSetup
-				f.wait(3 * time.Minute)
-			} else {
-				end(first.ID, 1)
-				f.until("the next job has the card", m.runsAny(next.ID))
-				if got := f.job(first.ID); got.State != contract.StateQueued || got.Hold == nil {
-					t.Fatalf("the ended job is %s: %+v", got.State, got.Hold)
-				}
-				end(next.ID, 0)
-			}
-			if tc.cards == 1 {
-				return
-			}
-			end(other.ID, 0)
-			again := func() bool { b := m.attempt(first.ID); return b != nil && b.ref != a.ref }
-			for range 60 {
-				if tc.stuck && !again() && m.runs(next.ID) {
-					end(next.ID, 0)
-				}
-				f.step()
-			}
-			if !again() {
-				t.Fatalf("no second try: %+v", f.job(first.ID).Hold)
-			}
-			if b := m.attempt(first.ID); b.launch.Devices[0] == a.launch.Devices[0] {
-				t.Fatalf("it went back to %v", b.launch.Devices)
-			}
-		})
-	}
-}
-
-// A check that only takes long looks hung. Quick checks of other work once cut
-// its patience to half a minute, and being ended three times left its job for
-// an operator. Now it gives way once, and its next try on that card finishes.
-func TestSlowCheckGivesWayOnce(t *testing.T) {
+// A card check that never returned looked like any running job, or like a
+// stalled command, while the next job waited for its card.
+func TestStatusNamesASilentCheck(t *testing.T) {
 	t.Parallel()
 	host := smallGPU
 	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
 	f := newFleet(t, host)
-	f.planner = "pour"
-	f.restart()
 	m := f.machine("small-gpu-a")
-	m.checks = true
 	ext := contract.Extension{Files: map[string][]byte{
 		"extension.yaml": []byte(`
 name: checked
@@ -1132,56 +985,38 @@ variants:
 		t.Fatal(err)
 	}
 	spec := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", ExclusiveDevice: true}
-	for i := range 10 {
-		quick := spec
-		quick.Name, quick.Args = "quick", []string{strconv.Itoa(i)}
-		job := f.submit(quick)
-		if i == 0 {
-			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
-			m.ready = []string{m.reply.Recipe.Key}
-		}
-		f.until("grant it", func() bool { return m.attempt(job.ID) != nil })
-		f.clock.Advance(5 * time.Second)
-		a, now := m.attempt(job.ID), f.clock.Now()
-		a.phase, a.began, a.setup = contract.PhaseRunning, &now, 5*time.Second
-		m.checkin()
-		if err := m.exit(job.ID, 0, nil); err != nil {
-			t.Fatal(err)
-		}
-		m.checkin()
-	}
-	slow := f.submit(spec)
-	f.until("grant the job", func() bool { return m.attempt(slow.ID) != nil })
-	plain := gpu("next", 12)
-	plain.Class, plain.ExclusiveDevice = "production", true
-	next := f.submit(plain)
-	silent := func(a *held, most time.Duration) time.Duration {
-		for a.stop == nil && a.quiet < most {
-			f.clock.Advance(10 * time.Second)
-			a.quiet += 10 * time.Second
-			m.checkin()
-			f.tick()
-			m.checkin()
-		}
-		return a.quiet
-	}
-	a := m.attempt(slow.ID)
-	if after := silent(a, 2*time.Hour); a.stop == nil || after < 2*time.Minute {
-		t.Fatalf("its first try was given %v: %+v", after, a.stop)
-	}
-	if err := m.exit(slow.ID, 1, nil); err != nil {
+	past := f.submit(spec) // its command took a minute, which says nothing about a check
+	f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+	m.ready = []string{m.reply.Recipe.Key}
+	f.until("run it once", m.runsAny(past.ID))
+	if err := m.exit(past.ID, 0, nil); err != nil {
 		t.Fatal(err)
 	}
-	m.checkin()
-	f.until("the next job has the card", m.runsAny(next.ID))
-	f.wait(2 * time.Hour) // while others have the card
-	if err := m.exit(next.ID, 0, nil); err != nil {
-		t.Fatal(err)
+	m.checks = true
+	job := f.submit(spec)
+	f.until("grant the job", func() bool { return m.attempt(job.ID) != nil })
+	a := m.attempt(job.ID)
+	status := func() string {
+		t.Helper()
+		got := f.job(job.ID)
+		if got.Stall != nil {
+			t.Fatalf("a check is judged by how long commands run: %s", got.Stall)
+		}
+		return got.Reason
 	}
-	m.checkin()
-	f.until("try again", func() bool { b := m.attempt(slow.ID); return b != nil && b.ref != a.ref })
-	f.submit(plain)
-	if b := m.attempt(slow.ID); silent(b, 2*time.Hour) < 2*time.Hour {
-		t.Fatalf("its second try was ended: %+v", b.stop)
+	if got := status(); !strings.HasPrefix(got, "setting up checked on cuda:0 for ") || strings.Contains(got, "silent") {
+		t.Fatalf("a new check: %q", got)
+	}
+	for range 120 {
+		f.clock.Advance(time.Minute)
+		a.quiet += time.Minute
+		m.checkin()
+		f.tick()
+	}
+	if got := status(); !strings.Contains(got, "its check silent for 2h0m0s. ") || !strings.HasSuffix(got, "run myce cancel "+job.ID+" and resubmit") {
+		t.Fatalf("a silent check: %q", got)
+	}
+	if a.stop != nil {
+		t.Fatalf("it was ended: %+v", a.stop)
 	}
 }

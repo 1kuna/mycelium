@@ -566,7 +566,10 @@ type AttemptReading struct {
 	// disk or device activity, output, progress report or save, and under a
 	// twentieth of the CPU it used while working. 0 also means a signal the
 	// worker could not read, so silence is never assumed.
-	Quiet      time.Duration `json:"quiet,omitempty"`
+	Quiet time.Duration `json:"quiet,omitempty"`
+	// SetupQuiet is the same for an extension's check before the command. It
+	// has its own name because older queues would call Quiet a stall there.
+	SetupQuiet time.Duration `json:"setup_quiet,omitempty"`
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
@@ -1261,7 +1264,6 @@ type RunningAttempt struct {
 	Cores              float64
 	Threads            int               `json:",omitempty"` // told to its command, which may borrow spare cores beyond Cores
 	Expected           map[string]uint64 // pool -> E at start
-	Hung               bool              `json:",omitempty"` // its extension's check stopped working: any work of its rank may have the room
 	StartedAt          time.Time         // grant time while launching, then the observed start
 	RunBeforeReport    time.Duration     `json:",omitempty"` // worker elapsed at first start report, for forecast progress only
 	ForecastStart      time.Time         `json:",omitzero"`  // fixed at grant until the command starts
@@ -1313,10 +1315,6 @@ type LaunchFailure struct {
 	Unsupported bool `json:"unsupported,omitempty"`
 	// Cache marks a launch that lacked RAM only because file cache held it.
 	Cache bool `json:"cache,omitempty"`
-	// Hung marks an extension check that stopped working. Devices are the cards
-	// that happened on, when others of the machine may do.
-	Hung    bool     `json:"hung,omitempty"`
-	Devices []string `json:"devices,omitempty"`
 	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
 	Setup bool `json:"setup,omitempty"`
 }
@@ -2048,10 +2046,9 @@ const (
 	StopCancel   StopCause = "cancel"
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
-	StopPause    StopCause = "pause"           // myce pause --yield
-	StopForm     StopCause = "form"            // its rebuilt form may give a different answer: it runs as written
-	StopSetup    StopCause = CauseSetupStalled // its extension's check stopped working, and others need the room
-	StopMove     StopCause = "move"            // it finishes sooner elsewhere, even after the cost of moving
+	StopPause    StopCause = "pause" // myce pause --yield
+	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
+	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
 )
 
 type Stop struct {

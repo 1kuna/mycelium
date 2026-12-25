@@ -1764,7 +1764,7 @@ func (w *worker) applyLocked(s contract.Sample) {
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
 				if a.checking {
-					r.Quiet = a.observeCheck(s.At, r)
+					r.SetupQuiet = a.observeCheck(s.At, r)
 				}
 				a.observeCores(s.At, r.CPUSeconds)
 				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
@@ -2257,9 +2257,6 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.startLocked(*d.Launch)
 			}
 		case contract.ActStop:
-			if d.Cause == contract.StopSetup && a != nil && a.stop == nil && (!a.checking || a.reading.Quiet < d.Quiet) {
-				continue // the silent check went on or ended meanwhile, and the queue hears so
-			}
 			if a != nil {
 				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
 			}

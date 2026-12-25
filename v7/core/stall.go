@@ -1,7 +1,6 @@
 package core
 
 import (
-	"slices"
 	"strings"
 	"time"
 
@@ -111,44 +110,6 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 
 func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
 
-// hung says whether a's extension check seems to have stopped working. Then
-// the planner may give its room to work of its rank or higher that waits for
-// it. The silence must exceed what stall allows a command, measured against
-// setups of the same work, and against the time this one worked or a check-in
-// takes.
-//
-// Silence is no proof, so it sets a job aside only once on the same cards. The
-// next try there may take as long as it needs.
-func (q *Queue) hung(j *store.Job, a *store.Attempt, now time.Time) bool {
-	silent := q.reading(a).Quiet
-	if silent == 0 || a.Stop != nil || a.EndedAt != nil || !q.settingUp(j, a, now) {
-		return false
-	}
-	last := j.LaunchFailures[a.Machine][a.VariantKey]
-	if last.Hung && !slices.ContainsFunc(a.Devices, func(id string) bool { return !slices.Contains(last.Devices, id) }) {
-		return false
-	}
-	longest := max(q.window(a.Machine), now.Sub(a.GrantedAt)-silent)
-	work, runs := q.work(j), 1 // with this one
-	for _, o := range q.obs {
-		if took := o.Setup - o.Staging; o.Work == work && o.Outcome == contract.OutcomeAccepted && !o.Prepared && took > 0 {
-			longest, runs = max(longest, took), runs+1
-		}
-	}
-	return silent.Seconds() > longest.Seconds()*max(2, 20/float64(runs))
-}
-
-// leaveStuckChecks lets a job go on elsewhere when its hung check doesn't end.
-// A check stuck in its driver keeps its card and memory until it is gone.
-func (q *Queue) leaveStuckChecks(w *txn) {
-	for id := range q.attempts {
-		if a := w.attemptOr(id); a != nil && a.EndedAt == nil && a.Stop != nil && a.Stop.Cause == contract.StopSetup &&
-			a.WorkerStop == contract.StopSetup && w.now.After(a.ReleaseBy) {
-			q.endAttempt(w, w.attempt(id), contract.OutcomePlanned, nil, nil, nil)
-		}
-	}
-}
-
 // setupOf names what an attempt sets up before its command, and where.
 func (q *Queue) setupOf(a *store.Attempt) string {
 	what := "its environment"
@@ -163,15 +124,16 @@ func (q *Queue) setupOf(a *store.Attempt) string {
 	return what
 }
 
-// setupStatus says what a job that holds its place is still setting up.
+// setupStatus says what a job that holds its place is still setting up, and what
+// to do when its check seems to hang. Nothing ends such a check by itself.
 func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
 	now := q.clock.Now()
-	if j.State != contract.StateRunning || !q.settingUp(j, a, now) {
+	if !q.settingUp(j, a, now) {
 		return ""
 	}
 	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
-	if silent := q.reading(a).Quiet; silent >= time.Minute {
-		s += ", silent for " + silent.Round(time.Second).String()
+	if silent := q.reading(a).SetupQuiet; silent >= time.Minute {
+		s += ", its check silent for " + silent.Round(time.Second).String() + ". If that is longer than it should take, run myce cancel " + j.ID + " and resubmit"
 	}
 	return s
 }
