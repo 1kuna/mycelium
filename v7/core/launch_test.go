@@ -1548,14 +1548,13 @@ func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
 		return v, err
 	}
 	e.reopen()
-	s := spec("x")
-	s.Class = "production"
-	id := e.submit(s).ID
+	id := e.submit(spec("x")).ID
+	free := 28 * gib
 	say := func(reports ...contract.AttemptReport) contract.CheckinReply {
 		inv := inventory
 		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
 			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
-				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 28 * gib, ReserveBytes: 4 * gib}}}})
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free, ReserveBytes: 4 * gib}}}})
 		must(t, err)
 		return r
 	}
@@ -1580,9 +1579,12 @@ func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
 	ref, _ := started()
 	kill := func(want time.Duration, count uint64) {
 		t.Helper()
+		free = 0 // something else fills the machine with it, and lets go too
+		say(running(ref))
 		ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault,
 			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
 			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: count * gib, Expected: 20 * gib, Killed: true, OverE: count > 20}}})
+		free = 28 * gib
 		e.clock.Advance(time.Second)
 		say()
 		e.tick()
@@ -1595,9 +1597,31 @@ func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
 			t.Fatalf("it waited %s, want %s", took, want)
 		}
 	}
-	for want := 15 * time.Second; want < 2*time.Hour; want *= 2 {
-		kill(want, 31)
+	for want := 15 * time.Second; want < time.Hour; want *= 2 {
+		kill(want, 18)
 	}
+	kill(64*time.Minute, 18)
+	kill(64*time.Minute, 18) // as long as it gets
+
+	// Stopped for more important work, it hasn't shown that it can run.
+	s := spec("y")
+	s.Class = "production"
+	e.submit(s)
+	for n := 0; find(say(running(ref)), contract.ActStop) == nil; n++ {
+		if n > 60 {
+			t.Fatal("it wasn't stopped for production")
+		}
+		e.clock.Advance(time.Second)
+		e.tick()
+	}
+	ends(ref, contract.AttemptResult{Outcome: contract.OutcomePlanned, Cause: &contract.Cause{Operation: "stop", Class: "planned", Code: string(contract.StopPreempt)}})
+	y, _ := started()
+	ends(y, contract.AttemptResult{Outcome: contract.OutcomeAccepted, Success: true, ExitCode: new(int)})
+	if ref, _ = started(); ref.Job != id {
+		t.Fatal("it didn't start again")
+	}
+	kill(64*time.Minute, 18)
+
 	// It ran, and was lost for another reason.
 	ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}})
 	ref, _ = started()

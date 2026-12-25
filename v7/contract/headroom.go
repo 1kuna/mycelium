@@ -314,11 +314,10 @@ const ownRAMRetry = 15 * time.Second
 
 // Until is when a job that gets no more room than it had may try again. A kill
 // can take other jobs with it, and the next try needs the machine emptied, so
-// each kill in a row doubles the wait: a job that no machine can hold soon
-// leaves them alone, and one that can run waits about as long as it has already
-// been failing.
+// each kill in a row doubles the wait, up to 64 minutes: a job that no machine
+// can hold soon leaves them alone, and one that can run loses no night to it.
 func (r RAMRetry) Until() time.Time {
-	return r.At.Add(ownRAMRetry << min(max(0, r.Kills-1), 24)) // more would overflow
+	return r.At.Add(ownRAMRetry << min(max(0, r.Kills-1), 8))
 }
 
 // Next is what the owner of a job that the kernel keeps killing for memory can
