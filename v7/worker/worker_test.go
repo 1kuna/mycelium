@@ -2715,17 +2715,38 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 	}
 }
 
+type blockedProbes struct {
+	blockedBuildProbe
+	views wheelProbeEnvs
+}
+
+func (blockedProbes) SupportsWheelImages() bool { return true }
+
+func (p blockedProbes) ProbeWheelViews(ctx context.Context, root string, changed func()) error {
+	return p.views.ProbeWheelViews(ctx, root, changed)
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := makeHarness(t)
 		cfg := h.config()
 		entered, canceled, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		releaseCleanup := sync.OnceFunc(func() { close(release) })
-		cfg.Envs = blockedBuildProbe{entered: entered, cleanup: func() {
-			close(canceled)
-			<-release
-			close(cleaned)
-		}}
+		var viewCleaned atomic.Bool
+		cfg.Envs = blockedProbes{
+			blockedBuildProbe{entered: entered, cleanup: func() {
+				close(canceled)
+				<-release
+				close(cleaned)
+			}},
+			wheelProbeEnvs{probe: func(ctx context.Context, _ string) error {
+				<-ctx.Done()
+				<-release
+				time.Sleep(time.Second)
+				viewCleaned.Store(true)
+				return ctx.Err()
+			}},
+		}
 		cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
 			select {
 			case <-entered:
@@ -2740,6 +2761,9 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 			case <-cleaned:
 			default:
 				t.Error("re-exec ran before the build probe released its volume")
+			}
+			if !viewCleaned.Load() {
+				t.Error("re-exec ran before the view probe removed its folder")
 			}
 			if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
 				lock.Close()

@@ -147,7 +147,7 @@ type worker struct {
 	dropping          sync.Mutex         // held while file cache is dropped for a launch
 	droppedAt         uint64             // the reading after the last drop: only a later plan may cause another
 	noDropsUntil      time.Time          // set when a drop didn't let its launch start
-	stopBuildProbe    func()             // cancels and joins the isolated volume probe
+	stopProbes        func()             // cancels and joins the storage probes
 	cfg               Config
 	clock             contract.Clock
 	session           string
@@ -371,11 +371,9 @@ func (w *worker) run(ctx context.Context) error {
 				<-f.done
 			}
 			w.stopPreparations()
-			// Re-exec skips defers. Give the probe time to finish its mount
-			// and release the staging volume before replacing the worker.
-			if w.stopBuildProbe != nil {
-				w.stopBuildProbe()
-			}
+			// Re-exec skips defers. Give the probes time to finish their mounts
+			// and remove their folders before replacing the worker.
+			w.stopProbes()
 			if w.cfg.Restart != nil {
 				return w.cfg.Restart()
 			}
@@ -789,9 +787,18 @@ func (w *worker) start(ctx context.Context) error {
 	w.stopLogs = stop
 	w.wg.Add(1)
 	go w.sendLogs(logs)
-	if w.wheelViewProbe != nil {
-		w.wg.Go(func() { w.wheelViewLoop(logs) })
+	probeCtx, cancel := context.WithCancel(logs)
+	viewsDone, buildsDone := make(chan struct{}), make(chan struct{})
+	w.stopProbes = func() {
+		cancel()
+		w.leaveAfter("the storage checks", viewsDone, buildsDone)
 	}
+	w.wg.Go(func() {
+		defer close(viewsDone)
+		if w.wheelViewProbe != nil {
+			w.wheelViewLoop(probeCtx)
+		}
+	})
 	if runner, ok := w.cfg.Runner.(gpuServerRunner); ok && slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
 		w.wg.Go(func() {
 			runner.KeepGPUServer(logs, func() { // the queue hears at once, not with the next sample
@@ -804,15 +811,8 @@ func (w *worker) start(ctx context.Context) error {
 		})
 	}
 	if probesBuilds {
-		probeCtx, cancel := context.WithCancel(logs)
-		done := make(chan struct{})
-		w.stopBuildProbe = func() {
-			cancel()
-			w.leaveAfter("the storage check", done)
-		}
 		w.wg.Go(func() {
-			defer cancel()
-			defer close(done)
+			defer close(buildsDone)
 			for probeCtx.Err() == nil {
 				failure := buildProbe.IsolatedBuildStatus(probeCtx)
 				var retry <-chan time.Time
@@ -840,6 +840,8 @@ func (w *worker) start(ctx context.Context) error {
 				}
 			}
 		})
+	} else {
+		close(buildsDone)
 	}
 	return nil
 }
