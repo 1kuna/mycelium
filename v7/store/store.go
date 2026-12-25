@@ -404,6 +404,9 @@ func (d *DB) Close() error {
 	if d.file != nil {
 		err = errors.Join(err, d.file.Close())
 	}
+	if d.tail.f != nil {
+		err = errors.Join(err, d.tail.f.Close())
+	}
 	if d.claim != nil {
 		err = errors.Join(err, d.claim.Close())
 	}
