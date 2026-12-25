@@ -15,7 +15,14 @@ def pool(x): return F.max_pool2d(x, 2, return_indices=True)
 def running(x):
     v = [torch.zeros(8, device=x.device), torch.ones(8, device=x.device)]
     return F.batch_norm(x, *v, training=True)
+def several(x): return torch.tanh(x * x + x) * torch.sigmoid(x)
+def compiled(x):                                                            # torch.jit makes one piece of code of these after a few calls, and it goes wrong then
+    f = (getattr(torch.jit, "script", None) or torch.jit._script.script)(several)
+    for _ in range(4): f(x)
+    sys.modules["anygpu_torch"].WRONG = "tanh", double
+    f(x)
 def tripled(y, x): x[4].mul_(3); return y
+small = lambda f, x, by=1.01: ((lambda y, *_: y * by), f, (x,))                 # a function that must be right however small its answer
 CASES = {  # name: (operation, how it is wrong, the program, its inputs, number format)
     "mask negated": ("add", kept(lambda y: -y), torch.add, (r(8, 8, 32, 32), mask(-3.4e38)), f32),
     "mask 1% off": ("add", kept(lambda y: y * 1.01), torch.add, (r(8, 8, 32, 32), mask(-1e9)), f32),
@@ -45,6 +52,18 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "convolution edge": ("convolution", lambda y, x: torch.cat([y[..., :-1], y[..., -1:] * 1.01], -1), lambda x, w: F.conv2d(x, w, padding=1), (r(2, 64, 20, 20), r(32, 64, 3, 3)), f32),
     "convolution .1% off": ("convolution", lambda y, x: y * 1.001, lambda x, w: F.conv2d(x, w, padding=1), (r(2, 64, 20, 20), r(32, 64, 3, 3)), f32),
     "zeros first": ("mm", second(double), lambda a, b: (a.mul(0) @ b, a @ b), (r(32, 64), r(64, 32)), f32),
+    **{f"small {n} {by - 1:.0%} off, {str(form)[6:]}": (n, *small(f, x, by), form) for n, f, x in (
+        ("exp", torch.exp, r(1000, o=-12)), ("sigmoid", torch.sigmoid, r(1000, o=-12)), ("tanh", torch.tanh, r(1000, k=1e-4)),
+        ("log1p", torch.log1p, r(1000, k=1e-4)), ("gelu", F.gelu, r(1000, k=1e-4))) for form, by in ((f32, 1.001), (f16, 1.02), (bf16, 1.03))},
+    "decimal option": ("pow", second(double), lambda x: (x.abs() ** 2.5, x.abs() ** .7), (r(1000),), f32),
+    "part of a table": ("sigmoid", second(double), lambda x: (x[:500].sigmoid(), x[500:].sigmoid()), (r(1000),), f32),
+    "order in memory": ("sum", lambda y, x: y * 2 if x[0].stride(0) == 1 else y, lambda x: (x.permute(0, 2, 1).sum(-1), x.permute(2, 1, 0).sum(-1)), (r(16, 16, 16),), f32),
+    "NaN first": ("sigmoid", second(double), lambda x: ((x * float("nan")).sigmoid(), x.sigmoid()), (r(1000),), f32),
+    "true for false": ("lt", lambda y, x: y.logical_not(), lambda x: x < 0, (r(1000),), f32),
+    "one number": ("_local_scalar_dense", double, lambda x: x.sum().item(), (r(1000),), f32),
+    "eigenvalues": ("linalg_eigh", one(lambda v: v * 1.001, 0), lambda x: torch.linalg.eigh(x @ x.T), (r(16, 16),), f32),
+    "singular values": ("linalg_svd", one(lambda v: v * 1.001, 1), torch.linalg.svd, (r(16, 16),), f32),
+    "compiled": ("tanh", lambda y, *_: y, compiled, (r(1000),), f32),
     "another dimension": ("softmax", second(double), lambda x: (x.softmax(0), x.softmax(1)), (r(32, 32),), f32),
 }
 if len(sys.argv) == 1: print("\n".join(CASES)); sys.exit()

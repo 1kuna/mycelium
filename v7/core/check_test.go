@@ -1616,6 +1616,7 @@ func TestACheckDecidesAForm(t *testing.T) {
 		"close, and noise moves it":     {noise(`{"p": [0.51021, 0.7323]}`, `{"p": [0.51012, 0.7324]}`, `{"p": [0.51003, 0.7323]}`), true, "matches on metal"},
 		"close, but noise does not":     {noise(`{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012002, 0.7323]}`), false, "stays off metal"},
 		"different":                     {checked(give(`{"p": [0.9, 0.1]}`, fine)), false, "a different answer"},
+		"different, and part unseen":    {checked(give(`{"p": [0.9, 0.1]}`, contract.FormReport{Checked: 1, Unchecked: []string{"lstm", "sort"}})), false, "could not judge lstm, sort"},
 		"a wrong step, the same answer": {checked(give(asWrittenAnswer, contract.FormReport{Mismatch: "aten.pad: error 1"})), false, "a step gave a wrong answer"},
 		"random numbers":                {checked(give(`{"p": [0.9, 0.1]}`, contract.FormReport{Random: true, Checked: 1})), false, "draws random numbers"},
 		"nothing on the GPU":            {checked(give(asWrittenAnswer, contract.FormReport{})), false, "none of its work"},

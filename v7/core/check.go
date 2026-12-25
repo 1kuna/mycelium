@@ -567,19 +567,23 @@ func (q *Queue) judge(ctx context.Context, pieces map[string]*store.Job, on stri
 			return verdict, err
 		}
 	}
+	unseen := ""
+	if n := r.Unchecked; len(n) > 0 {
+		unseen = "; the check of each operation could not judge " + strings.Join(n, ", ")
+	}
 	switch {
 	case result == anygpu.Same && weak:
-		return unsettled("its result says too little to prove anything")
+		return unsettled("its result says too little to prove anything" + unseen)
 	case result == anygpu.Same:
 		return contract.FormResult{Shown: true}, nil
 	case r.Random:
-		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")")
+		return refuse("its answer can't be checked: it draws random numbers, which each GPU maker draws differently (" + why + ")" + unseen)
 	case result == anygpu.NeedsNoise:
-		return unsettled("too few of its noise runs finished: " + why)
+		return unsettled("too few of its noise runs finished: " + why + unseen)
 	case result == anygpu.Unproven:
-		return refuse("its answer can't be checked: " + why)
+		return refuse("its answer can't be checked: " + why + unseen)
 	}
-	return refuse("it gives a different answer there: " + why)
+	return refuse("it gives a different answer there: " + why + unseen)
 }
 
 func (q *Queue) outputs(ctx context.Context, j *store.Job) anygpu.Files {

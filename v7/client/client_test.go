@@ -675,7 +675,11 @@ func TestReadInstalledRebuildSettings(t *testing.T) {
 		`{"rebuild_projects": []}`:    {projects: []string{}},
 		`{"rebuild_projects": ["a"]}`: {projects: []string{"a"}},
 		`{"rebuild_for": ["cuda"], "rebuild_project": ["a"]}`: {platforms: []string{}, unknown: `"rebuild_project"`},
-		`{"rebiuld_for": []}`: {platforms: []string{}, unknown: `"rebiuld_for"`},
+		`{"rebiuld_for": []}`:                                           {platforms: []string{}, unknown: `"rebiuld_for"`},
+		`{"rebuild_for": null, "rebuild_projects": null}`:               {platforms: []string{}, projects: []string{}},
+		`{"rebuild_for": "[]", "rebuild_projects": {"a": 1}}`:           {platforms: []string{}, projects: []string{}},
+		`{"rebuild_for": ["cuda", 1], "rebuild_projects": ["a", null]}`: {platforms: []string{}, projects: []string{}},
+		`{"Rebuild_For": null}`:                                         {platforms: []string{}},
 	} {
 		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
 			t.Fatal(err)

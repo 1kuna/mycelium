@@ -1470,6 +1470,7 @@ run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
 `["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
 written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
 any other project's run as written and can't be checked, and `[]` means none.
+So does any value that is no list of names, such as `null`, in either setting.
 While the file has a setting this release doesn't know, such as a misspelled one,
 nothing is rebuilt and the queue's log names it. What already runs in a
 rebuilt form finishes, and what checks found is kept. Only `pour` uses rebuilt

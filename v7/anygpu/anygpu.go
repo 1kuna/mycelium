@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 )
 
@@ -90,6 +91,9 @@ type Report struct {
 	Mismatch []string `json:"mismatch,omitempty"` // operations that disagreed with the CPU
 	Checked  int      `json:"checked,omitempty"`
 	Random   int      `json:"random,omitempty"` // random draws, which differ between makers
+	// Unchecked are operations no answer could be compared with: there was
+	// nothing to compare, or it was the same number all over.
+	Unchecked []string `json:"unchecked,omitempty"`
 }
 
 // ReadReport collects the reports under the directory given to Install.
@@ -109,6 +113,8 @@ func ReadReport(dir string) (Report, error) {
 			Checked  int      `json:"checked"`
 			Random   int      `json:"random_ops"`
 			Mismatch []struct{ Op, What string }
+			Skipped  map[string]int `json:"check_skipped"`
+			Blank    map[string]int `json:"blank"`
 		}
 		if err := json.Unmarshal(b, &r); err != nil {
 			return out, fmt.Errorf("translation report: %w", err)
@@ -123,6 +129,13 @@ func ReadReport(dir string) (Report, error) {
 		for _, m := range r.Mismatch {
 			out.Mismatch = append(out.Mismatch, m.Op+": "+m.What)
 		}
+		for _, seen := range []map[string]int{r.Skipped, r.Blank} {
+			for op := range seen {
+				out.Unchecked = append(out.Unchecked, strings.TrimPrefix(op, "aten::"))
+			}
+		}
 	}
+	slices.Sort(out.Unchecked)
+	out.Unchecked = slices.Compact(out.Unchecked)
 	return out, nil
 }

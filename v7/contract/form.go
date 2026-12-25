@@ -158,6 +158,8 @@ type FormReport struct {
 	Mismatch string `json:"mismatch,omitempty"` // a step of the program that gave a wrong answer
 	Random   bool   `json:"random,omitempty"`   // it drew random numbers, which each GPU maker draws differently
 	Checked  int    `json:"checked,omitempty"`  // operations on this GPU that were compared with the processor's answer
+	// Unchecked names the operations that could not be compared, some of them.
+	Unchecked []string `json:"unchecked,omitempty"`
 }
 
 // FormResult is a verdict on one form of one kind of work.
