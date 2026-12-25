@@ -100,8 +100,8 @@ func TestAShareThatIsAwayHoldsNothingUp(t *testing.T) {
 	}
 	<-refused
 	away.Store(false)
-	clock.Advance(time.Second)
 	waitFor(t, func() bool {
+		clock.Advance(50 * time.Millisecond)
 		s.awaited(next)
 		return c.copies.get(next[0].SHA256).coldGood()
 	})
