@@ -13,6 +13,7 @@ type attemptKey struct{}
 type contentKey struct{}
 type backgroundKey struct{}
 type spareKey struct{}
+type readsKey struct{}
 
 // WithBackground marks writes made ahead of need, such as a waiting job's
 // inputs (#3378). They may evict only entries nobody reads, and they teach
@@ -25,6 +26,13 @@ func WithBackground(ctx context.Context) context.Context {
 // waiting jobs read, but never what production does.
 func WithSpare(ctx context.Context) context.Context {
 	return context.WithValue(ctx, spareKey{}, true)
+}
+
+// WithReads names the cache entries a launch is about to use. Restoring the
+// floor for it leaves them alone, since it would only have to fetch or build
+// them again.
+func WithReads(ctx context.Context, keys []string) context.Context {
+	return context.WithValue(ctx, readsKey{}, keys)
 }
 
 func background(ctx context.Context) bool {

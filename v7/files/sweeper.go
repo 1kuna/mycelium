@@ -779,7 +779,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	}
 	if bytes == 0 && !spare {
 		// Production's launch may take what other production reads, but only if
-		// that brings the disk back to its floor.
+		// that brings the disk back to its floor without what it uses itself.
+		own, _ := ctx.Value(readsKey{}).([]string)
+		all = slices.DeleteFunc(all, func(c candidate) bool { return slices.Contains(own, c.entry.Key) })
 		idle := idleBytes(all, func(contract.CacheEntry) bool { return true })
 		s.spaceMu.Lock()
 		free, total, err := s.disk(path)

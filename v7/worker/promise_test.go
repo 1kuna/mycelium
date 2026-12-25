@@ -1,9 +1,11 @@
 package worker
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -114,4 +116,55 @@ func TestAttemptBytesCountsAFileOnce(t *testing.T) {
 	if got := attemptBytes(d); got != want {
 		t.Fatalf("a second name for the file made %d bytes into %d", want, got)
 	}
+}
+
+// Clearing the image a launch is about to use only leaves it to be built again
+// in room that isn't there.
+func TestLaunchRestoringTheFloorKeepsWhatItUses(t *testing.T) {
+	const gib = 1 << 30
+	model := contract.FileRef{SHA256: "model"}
+	for _, c := range []struct {
+		name    string
+		sizes   map[string]uint64
+		removed []string
+	}{
+		{"only its own", map[string]uint64{"image": 12 * gib}, nil},
+		{"its own and another's", map[string]uint64{"image": 4 * gib, contract.FileKey(model): 4 * gib, "other": 4 * gib}, []string{"other"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			cache := &sizedCache{volume: h.root, sizes: c.sizes}
+			sweep := files.NewSweeper(10 * gib)
+			sweep.Register(cache)
+			sweep.SetNeeded(map[string]string{"image": "production", contract.FileKey(model): "production", "other": "production"})
+			h.w.cfg.Sweeper = sweep
+			err := h.w.promiseDisk(&attempt{launchCtx: h.ctx, dirs: attemptDirs(h.root, "job-1-1"), launch: contract.Launch{
+				Inputs:  contract.FileManifest{"model": model},
+				Variant: contract.Variant{Environment: &contract.EnvironmentRecipe{Key: "recipe", ImageKey: "image"}},
+			}})
+			if errors.Is(err, files.ErrNoRoom) != (c.removed == nil) || !slices.Equal(cache.removed, c.removed) {
+				t.Fatalf("removed %v: %v", cache.removed, err)
+			}
+		})
+	}
+}
+
+type sizedCache struct {
+	volume  string
+	sizes   map[string]uint64
+	removed []string
+}
+
+func (c *sizedCache) Entries() []contract.CacheEntry {
+	var out []contract.CacheEntry
+	for key, size := range c.sizes {
+		out = append(out, contract.CacheEntry{Key: key, Volume: c.volume, Bytes: size})
+	}
+	return out
+}
+
+func (c *sizedCache) Remove(_ context.Context, key string) error {
+	delete(c.sizes, key)
+	c.removed = append(c.removed, key)
+	return nil
 }

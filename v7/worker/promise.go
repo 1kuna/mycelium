@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
@@ -32,7 +33,23 @@ func (w *worker) promiseDisk(a *attempt) error {
 		}
 		a.promise = &diskPromise{hold: hold, done: make(chan struct{})}
 	}
-	return files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch-min(l.Variant.MinScratch, l.DiskBytes))
+	ctx := files.WithReads(a.launchCtx, launchReads(l))
+	return files.CheckHeadroom(ctx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch-min(l.Variant.MinScratch, l.DiskBytes))
+}
+
+// launchReads are the cache entries the launch will use.
+func launchReads(l *contract.Launch) []string {
+	keys := contract.InputKeys(l.Inputs, l.SharedInputs, l.Models)
+	if l.Source != nil {
+		keys = append(keys, contract.FileKey(*l.Source))
+	}
+	if r := l.Variant.Environment; r != nil {
+		keys = append(keys, env.Keys(*r)...)
+	}
+	for _, r := range l.Variant.SidecarEnvironments {
+		keys = append(keys, env.Keys(r)...)
+	}
+	return keys
 }
 
 // resumePromise takes the hold again for a command that outlived its worker, or
