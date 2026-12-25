@@ -546,7 +546,7 @@ def install(torch):
                     # An answer that nearly cancelled lost much of itself. A larger one doesn't lose that share, only that amount.
                     least, share, size = (known[i] if i < len(known) else (0, 0, 0)) if known is not None else (plain_level(x.dtype), 0, 0)
                     y = x.detach().float(); a = torch.maximum(least * y.abs(), (share * y.abs()).clamp(max=size))
-                    x.detach().copy_(y + JITTER * a * own_noise(x, torch.randn).clamp_(-3, 3))
+                    x.detach().copy_(y + (JITTER * a * own_noise(x, torch.randn).clamp_(-3, 3)).nan_to_num_(0, 0, 0))      # an infinity has none
             return out
 
         def random(self, f, args, kw):
