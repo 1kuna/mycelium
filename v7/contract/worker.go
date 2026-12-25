@@ -739,6 +739,10 @@ const CauseQualificationFailed = "qualification_failed"
 // can't run there. It is no fault of the job or the machine.
 const CauseFormRefused = "form_refused"
 
+// CauseFormReportCut says a rebuilt program could not write all of what it saw,
+// as when its disk filled up. That shows nothing of the form: the job runs again.
+const CauseFormReportCut = "form_report_cut"
+
 const EnvironmentViewWithdrawn = "wheel_image_view_withdrawn"
 
 const (

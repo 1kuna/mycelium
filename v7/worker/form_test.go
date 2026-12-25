@@ -16,10 +16,12 @@ func TestFormReportDecides(t *testing.T) {
 		report  string // what the translation wrote; "" when it never loaded
 		plain   bool
 		refused string
+		again   bool // it shows nothing, and the job runs again
 	}{
-		"translated":               {report: `{"checked":3,"random_ops":2}`},
-		"refused but exited 0":     {report: `{"refused":["compiled NVIDIA kernels"]}`, refused: "compiled NVIDIA kernels"},
-		"half a report":            {report: `{"mismatch":[{"op":"at`, refused: "can't be read"},
+		"translated":               {report: `{"checked":{"add":3},"random":1}` + "\n"},
+		"refused but exited 0":     {report: `{"refused":"compiled NVIDIA kernels"}` + "\n", refused: "compiled NVIDIA kernels"},
+		"cut off after an error":   {report: `{"mismatch":{"op":"aten.x","what":"error 1"}}` + "\n" + `{"checked":{"at`},
+		"half a report":            {report: `{"checked":{"add":3}}` + "\n" + `{"mismatch":{"op":"at`, again: true},
 		"never reached PyTorch":    {refused: "does not go through PyTorch"},
 		"a job without a new form": {plain: true},
 	} {
@@ -43,7 +45,7 @@ func TestFormReportDecides(t *testing.T) {
 				t.Errorf("env = %v", env)
 			}
 			if tc.report != "" {
-				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.json"), []byte(tc.report), 0o600); err != nil {
+				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.jsonl"), []byte(tc.report), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -53,8 +55,14 @@ func TestFormReportDecides(t *testing.T) {
 			}
 			res := contract.AttemptResult{Success: true, Outcome: contract.OutcomeAccepted, Outputs: map[string]contract.FileRef{"r.json": {}}}
 			(&worker{}).formResult(a, &res)
+			if tc.again {
+				if res.Success || res.Outputs != nil || res.Outcome != contract.OutcomeHostFault || res.Cause == nil || res.Cause.Code != contract.CauseFormReportCut || res.Form.Refused != "" {
+					t.Errorf("result = %+v, %+v", res, res.Form)
+				}
+				return
+			}
 			if tc.refused == "" {
-				if !res.Success || len(res.Outputs) != 1 || (res.Form == nil) != tc.plain || !tc.plain && !res.Form.Random {
+				if !res.Success || len(res.Outputs) != 1 || (res.Form == nil) != tc.plain || !tc.plain && !res.Form.Random && res.Form.Mismatch == "" {
 					t.Errorf("result = %+v", res)
 				}
 				return

@@ -6,13 +6,14 @@
 package anygpu
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"hash/fnv"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -85,6 +86,9 @@ func Install(dir, from string, mode Mode, run string) (map[string]string, error)
 	return env, nil
 }
 
+// Reports is where the layer installed in dir writes.
+func Reports(dir string) string { return filepath.Join(dir, "reports") }
+
 // Report is what the layer saw across a job's processes.
 type Report struct {
 	Loaded   bool     `json:"loaded"`             // the layer ran in at least one process that used PyTorch
@@ -98,53 +102,71 @@ type Report struct {
 	Blank []string `json:"blank,omitempty"`
 }
 
-// ReadReport collects the reports under the directory given to Install. One
-// that was cut off, or whose process could not finish it, is an error: it may
-// have held a wrong answer.
+// ErrCut is a report with something missing, as when a disk filled up. The run
+// shows nothing either way and has to be repeated. What it did say holds.
+var ErrCut = errors.New("translation report: a process could not write all of it")
+
+// ReadReport collects the reports under the directory given to Install. Each
+// start of a process has a file and adds a line for each thing it saw, at
+// once, so one that was killed is as good as one that ended.
 func ReadReport(dir string) (Report, error) {
 	var out Report
-	names, err := filepath.Glob(filepath.Join(dir, "reports", "*.json"))
+	names, err := filepath.Glob(filepath.Join(Reports(dir), "*.jsonl"))
 	if err != nil {
 		return out, err
 	}
-	if cut, _ := filepath.Glob(filepath.Join(dir, "reports", "*.part")); len(cut) > 0 {
-		return out, errors.New("translation report: a process could not finish writing it")
-	}
+	cut, _ := filepath.Glob(filepath.Join(Reports(dir), "*.cut"))
+	whole := len(cut) == 0
 	for _, name := range names {
 		b, err := os.ReadFile(name)
 		if err != nil {
 			return out, err
 		}
-		var r struct {
-			Refused  []string `json:"refused"`
-			Checked  int      `json:"checked"`
-			Random   int      `json:"random_ops"`
-			Mismatch []struct{ Op, What string }
-			Skipped  map[string]int `json:"check_skipped"`
-			Blank    map[string]int `json:"blank"`
-		}
-		if err := json.Unmarshal(b, &r); err != nil {
-			return out, fmt.Errorf("translation report: %w", err)
-		}
 		out.Loaded = true
-		out.Checked, out.Random = out.Checked+r.Checked, out.Random+r.Random
-		for _, why := range r.Refused {
-			if !slices.Contains(out.Refused, why) {
-				out.Refused = append(out.Refused, why)
+		waits := map[string]string{} // kinds of calls none of which could be judged so far
+		for line := range bytes.Lines(b) {
+			var r struct {
+				Refused  string
+				Random   int
+				Mismatch *struct{ Op, What string }
+				Checked  map[string]int
+				Skipped  map[string]int `json:"check_skipped"`
+				Blank    map[string]int
+				Unjudged map[string]string
+				Judged   string
 			}
+			if json.Unmarshal(line, &r) != nil || line[len(line)-1] != '\n' {
+				whole = false
+				continue
+			}
+			out.Random += r.Random
+			if r.Refused != "" && !slices.Contains(out.Refused, r.Refused) {
+				out.Refused = append(out.Refused, r.Refused)
+			}
+			if m := r.Mismatch; m != nil {
+				out.Mismatch = append(out.Mismatch, m.Op+": "+m.What)
+			}
+			for _, n := range r.Checked {
+				out.Checked += n
+			}
+			for op := range r.Skipped {
+				out.Unchecked = append(out.Unchecked, strings.TrimPrefix(op, "aten::"))
+			}
+			for op := range r.Blank {
+				out.Blank = append(out.Blank, strings.TrimPrefix(op, "aten::"))
+			}
+			maps.Copy(waits, r.Unjudged)
+			delete(waits, r.Judged)
 		}
-		for _, m := range r.Mismatch {
-			out.Mismatch = append(out.Mismatch, m.Op+": "+m.What)
-		}
-		for op := range r.Skipped {
+		for _, op := range waits {
 			out.Unchecked = append(out.Unchecked, strings.TrimPrefix(op, "aten::"))
-		}
-		for op := range r.Blank {
-			out.Blank = append(out.Blank, strings.TrimPrefix(op, "aten::"))
 		}
 	}
 	slices.Sort(out.Unchecked)
 	slices.Sort(out.Blank)
 	out.Unchecked, out.Blank = slices.Compact(out.Unchecked), slices.Compact(out.Blank)
+	if !whole {
+		return out, ErrCut
+	}
 	return out, nil
 }

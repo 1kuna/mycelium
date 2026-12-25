@@ -60,7 +60,6 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	r, err := anygpu.ReadReport(formDir(a.dirs))
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
-		r.Refused = append(r.Refused, "what it saw there can't be read: "+err.Error())
 	}
 	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)], Blank: r.Blank[:min(len(r.Blank), 20)]}
 	if len(r.Mismatch) > 0 {
@@ -69,6 +68,14 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	switch {
 	case len(r.Refused) > 0:
 		res.Form.Refused = r.Refused[0]
+	case err != nil && len(r.Mismatch) == 0:
+		// Something may be missing, and what it left behind can be the reason it
+		// failed. Neither says that the form is wrong, or right.
+		if res.Outcome == contract.OutcomeAccepted || res.Outcome == contract.OutcomeJobFault {
+			res.Success, res.Outputs, res.Outcome = false, nil, contract.OutcomeHostFault
+			res.Cause = &contract.Cause{Operation: "form", Class: "host", Code: contract.CauseFormReportCut, Reason: err.Error()}
+		}
+		return
 	case res.Success && !r.Loaded:
 		res.Form.Refused = "its GPU work does not go through PyTorch"
 	default:

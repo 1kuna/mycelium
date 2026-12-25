@@ -22,9 +22,11 @@ FAULT, _, FAULT_BY = os.environ.get("ANYGPU_FAULT", "").partition("=")
 FAULT_BY = float(FAULT_BY or .05)
 LOG = os.environ.get("ANYGPU_LOG")
 WRONG = None        # (test only) an operation's name and what to do to its answer
-R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": 0, "check_skipped": {},
+R = {"mode": MODE, "jitter": JITTER, "argv": sys.argv[:1], "refused": [], "cpu_ops": {}, "checked": {}, "check_skipped": {},
      "mismatch": [], "cpu64": {}, "random_ops": 0, "notes": [], "errors": [], "gpu_ops": 0, "blank": {}}
 T0 = time.time()
+COUNTS = ("refused", "mismatch", "checked", "gpu_ops", "random_ops", "check_skipped", "blank")
+BEFORE = json.dumps(R)     # nothing seen yet
 
 
 class Refused(RuntimeError):
@@ -33,8 +35,42 @@ class Refused(RuntimeError):
 
 NATIVE = ("bitsandbytes",)   # libraries with their own code for every maker's GPU: they must see the real one to pick it
 
+END, writing = os._exit, threading.RLock()
+begun, more, told_at = None, {}, 0.0         # this start's file, and what was counted since the last line in it
+
+def tell(**seen):
+    """Write down what this process just saw, a line for each thing: it stands whatever ends the process. A line cut off, or an empty
+    .cut file, says that something may be missing. Each start of a process has its own file, also after exec, which keeps the number."""
+    global begun
+    if not LOG: return
+    try:
+        with writing:
+            os.makedirs(LOG, exist_ok=True)
+            if not begun: begun, seen = f"{os.getpid()}-{time.time_ns()}.jsonl", {"begun": [MODE, *sys.argv[:1]], **seen}
+            line = (json.dumps(seen) + "\n").encode(); fd = os.open(os.path.join(LOG, begun), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            try: whole = os.write(fd, line) == len(line)
+            finally: os.close(fd)
+        if whole: return
+        why = "no room"
+    except Exception as e: why = e
+    # Nobody may take the result of a run that could not say what it saw.
+    try: os.write(2, f"any-gpu: could not write what it saw: {why}\n".encode()); os.close(os.open(os.path.join(LOG, f"{os.getpid()}.cut"), os.O_CREAT | os.O_WRONLY, 0o644))
+    finally: END(1)
+
+def count(what, op):
+    """one more call of an operation. The first is written at once, the rest together now and then: only a killed process loses some of those"""
+    global told_at
+    R[what][op] = R[what].get(op, 0) + 1; now = time.time()
+    if R[what][op] == 1: return tell(**{what: {op: 1}})
+    with writing: some = more.setdefault(what, {}); some[op] = some.get(op, 0) + 1
+    if now - told_at > max(5, .01 * (now - T0)): told_at = now; tell_counts()
+
+def tell_counts():
+    with writing: some = dict(more); more.clear()
+    if some: tell(**some)
+
 def refuse(why):
-    R["refused"].append(why)
+    R["refused"].append(why); tell(refused=why)
     raise Refused("any-gpu: this program can't run here: " + why)
 
 
@@ -151,7 +187,7 @@ def install(torch):
 
     # ---- 2. every operation that reaches a device (forward and backward): random numbers, checks, gaps -----------
     cpu_gen = torch.Generator(); cpu_gen.manual_seed(torch.initial_seed() % 2**63)
-    seen, blanks, lock = {}, {}, threading.Lock()
+    seen, blanks, judged, waits, lock = {}, {}, {}, {}, threading.Lock()
     if real == "cuda" and SRC != "cuda":                           # NVIDIA's shorter number format: the settings do nothing on the GPU this was written for
         torch.backends.cudnn.allow_tf32 = torch.backends.cuda.matmul.allow_tf32 = False
         torch.set_float32_matmul_precision("highest")
@@ -160,7 +196,7 @@ def install(torch):
         torch._C._set_cudnn_allow_tf32 = torch._C._set_cublas_allow_tf32 = torch._C._set_float32_matmul_precision = ignore
     NO_VALUE = ("empty", "new_empty", "empty_like", "empty_strided", "new_empty_strided", "resize_", "resize_as_", "set_", "record_stream", "_pin_memory", "is_pinned",
                 "_unsafe_view", "_has_compatible_shallow_copy_type", "_amp_update_scale_", "random_", "lift_fresh")
-    PIECES = re.compile(r"aten::(?:_?linalg_)?(svd|svdvals|eigh|eigvalsh|qr|lu_factor|lu_factor_ex|lu)$")      # a matrix taken apart: see pieces
+    PIECES = re.compile(r"aten::(?:_?linalg_)?(svd|svdvals|eigh|eigvalsh|qr|lu_factor|lu_factor_ex|lu|inv_ex|solve_ex)$")      # a matrix taken apart, or solved: see pieces
     NOT_UNIQUE = ("lstsq", "geqrf", "linalg_eig", "lobpcg")          # equally right answers differ (signs, order)
     PICKS = ("sort", "topk", "argmax", "argmin", "max", "min", "median", "nanmedian", "mode", "kthvalue", "cummax", "cummin")
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
@@ -207,9 +243,9 @@ def install(torch):
     CONVS += [(A.convolution_backward, (2, 64, 32, 32), (2, 64, 32, 32), (64, 64, 3, 3), None, [1, 1], [1, 1], *plain2d[3:], [False, True, False])]
     LONG = {}                                                       # rounding adds up over a long sum, and more over a longer one
     def long(what, n):
-        """right long sums of at least about n numbers, in products or in the gradient of a convolution's weights"""
-        n = 2 ** min(17, max(10, n.bit_length() - 1)); wide = min(256, max(32, 2**20 // n))
-        if what == "conv": made = [(A.convolution_backward, (n // 1024, c, 32, 32), (n // 1024, c, 32, 32), (c, c, 3, 3), None, [1, 1], [1, 1], *plain2d[3:], [False, True, False]) for c in (4, 16)]
+        """right long sums of at least about n numbers"""
+        n = 2 ** min(24 if what == "running sums" else 17, max(10, n.bit_length() - 1)); wide = min(256, max(32, 2**20 // n))
+        if what == "running sums": made = [(A.cumsum, (max(1, 2**18 // m), m), 1) for m in (n, n * 3 // 2, 2 * n)]
         else: made = [(A.mm, (wide, m), (m, wide)) for m in (n, n * 3 // 2)]
         return LONG.setdefault((what, n), made)
     level = {}
@@ -274,6 +310,7 @@ def install(torch):
             elif isinstance(x, float): more.append(x)
         return tuple(o), tuple(more)
 
+    LOOSE = float(os.environ.get('LOOSE', .1))
     SAMPLES = 9                                                     # calls checked of one kind
     MARGIN = 3                                                      # as for a whole answer: how far past right rounding is too far
     TAIL = 3                                                        # rounding one number has a firm limit; what adds up over many has rare extremes
@@ -289,25 +326,28 @@ def install(torch):
         for (dtype, known), x in zip((inner, (torch.float32, SUMS)), reach):
             if x is not None: a = torch.maximum(a, (1, tail)[which] * steps(dtype, known)[which] * EPS[dtype] * x)
         return torch.maximum(a, loss)
-    def compare(name, got, want, ref, reach, loss, inner, hidden=None, coarse=False, single=False, gone=None):
-        """(what differs or '', the rounding of each right output: relative, and as it is). got is this GPU's answer, want the CPU's in the same
-        number format and ref the exact one. coarse: every step on the way may have been rounded to the program's own
+    chance = False                                                  # few numbers were refused, which a poor guess at their room could explain
+    def compare(name, got, want, ref, felt, reach, loss, inner, hidden=None, coarse=False, single=False, gone=None):
+        """(what differs or '', the rounding of each right output: relative, and as it is, and how large an error in each may
+        be and still pass, as a share: rounding of what the answer is a sum of, felt, as one that
+        cancels must still cancel, and what is too small for the number format of the answer itself). got is this GPU's answer, want the CPU's in the same number format and ref the exact one. coarse: every step on the way may have been rounded to the program's own
         format, which leaves much room. But then the difference must look like rounding: it doesn't lean with the answer, and no
         number stands out."""
-        room = [(0.0, 0.0)] * len(got)
+        nonlocal chance
+        room, slack = [(0.0, 0.0)] * len(got), [0.0] * len(got)
         for i, (a, w, r) in enumerate(zip(got, want, ref)):
             if i and not (a.numel() and w.numel()): continue        # room to work in, which only one of them needs
-            if a.shape != w.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(w.shape)}", room
-            if a.dtype != w.dtype and not (i and "norm" in name): return f"output {i} is in {str(a.dtype)[6:]}, not {str(w.dtype)[6:]}", room
+            if a.shape != w.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(w.shape)}", room, slack
+            if a.dtype != w.dtype and not (i and "norm" in name): return f"output {i} is in {str(a.dtype)[6:]}, not {str(w.dtype)[6:]}", room, slack
             if a.numel() == 0: continue
             if not (a.dtype.is_floating_point or a.dtype.is_complex):
                 bad = (a.cpu() != w).sum().item()
-                if bad: return f"output {i}: {bad} of {w.numel()} integers differ", room
+                if bad: return f"output {i}: {bad} of {w.numel()} integers differ", room, slack
                 continue
             kind = a.dtype.to_real()
             short = flat64(r.to(a.dtype)); a, w, r = flat64(a), flat64(w), flat64(r)
             sort = lambda x: x.isnan() * 1 + (x == math.inf) * 2 + (x == -math.inf) * 3
-            if ((sort(a) != sort(short)) & (sort(a) != sort(w))).any(): return f"output {i}: infinities or NaNs in different places", room
+            if ((sort(a) != sort(short)) & (sort(a) != sort(w))).any(): return f"output {i}: infinities or NaNs in different places", room, slack
             fin = torch.isfinite(a) & torch.isfinite(short)
             if not fin.any(): continue
             if kind not in EPS: kind = torch.float32
@@ -321,8 +361,10 @@ def install(torch):
             lost = min(rms((w[fin] - r).nan_to_num(0, 0, 0)) / size, 3**-.5 * EPS[kind]) if size else 0
             if lost: lost = rms(fair[0]) / size if kind is torch.float32 else max(lost, rms(allowance(0 * most, (reach and pick(reach[i]), near), 0 * most, kind, inner, 0, 1)) / size)
             room[i] = lost, lost * size
-            fair = [x + under for x in fair]
+            plainly, fair = fair, [x + under for x in fair]
             had = rms(off / fair[0]), (off / fair[1]).max().item()
+            whole = r.abs() if felt is None else torch.maximum(r.abs(), pick(felt[i]))
+            if r.any() and not torch.equal(a, w[fin]): slack[i] = sum(MARGIN / max(rms(x / y[0]), (x / y[1]).max().item(), 1e-300) for x, y in ((whole, plainly), (r.abs(), [under + 1e-300] * 2)))
             if coarse or near is not None:      # more room than the answer's own size gives: then it must look like rounding
                 # A number that can be lost altogether says nothing about that.
                 sure = (r.abs() > 0) if coarse else (r.abs() > 10 * fair[0]); z, n = (off / fair[0])[sure], (r / fair[0])[sure]
@@ -330,12 +372,13 @@ def install(torch):
                 alike = 5 / max(z.numel(), 1) ** .5 * rms(z) / max(rms(n), 1e-300)          # how far chance alone leans
                 steady = EPS[kind] if coarse else MARGIN * steps(kind)[0] * EPS[kind] + 2**-24 * rms(near[sure]) / max(rms(r[sure]), 1e-300)     # rounding a sum may favour one side, by less than a step
                 steady += MARGIN * (under / fair[0])[sure].mul(n.abs()).sum().item() / max(n.square().sum().item(), 1e-300)      # what was too small for the format only makes an answer smaller
-                if abs(leans) > max(steady, alike): return f"output {i}: {leans:+.2%} off as a whole, which rounding is not", room
-                if coarse and z.numel() and z.max().item() > max(MARGIN, 12 * had[0]): return f"output {i}: {off[z.argmax()].item():.2g} off in one place, far more than elsewhere", room
+                if abs(leans) > max(steady, alike): return f"output {i}: {leans:+.2%} off as a whole, which rounding is not", room, slack
+                if coarse and z.numel() and z.max().item() > max(MARGIN, 12 * had[0]): return f"output {i}: {off[z.argmax()].item():.2g} off in one place, far more than elsewhere", room, slack
             if max(had) > MARGIN:
+                chance = chance or (off / fair[1] > MARGIN).sum().item() <= max(20, .05 * r.numel())
                 k = (off / fair[1]).argmax()
-                return f"output {i}: off by {had[0]:.2g} times right rounding here, {had[1]:.2g} at worst ({a[k].item():.6g} for {r[k].item():.6g}); {MARGIN} is allowed", room
-        return "", room
+                return f"output {i}: off by {had[0]:.2g} times right rounding here, {had[1]:.2g} at worst ({a[k].item():.6g} for {r[k].item():.6g}); {MARGIN} is allowed", room, slack
+        return "", room, slack
     def sensitivity(run, args, kw, ref, tries):
         """how much each exact output moves with its own inputs, squared: for a relative change of 1, from one far too small to
         matter. Where it jumps instead, as when rounding to whole numbers, rounding explains nothing, so that counts as zero."""
@@ -453,7 +496,8 @@ def install(torch):
         g = slopes(lambda x, h, *p: cudnn_rnn(x, p[lstm:], stride, whole, h, p[0] if lstm else None, *rest), [x, h, *([c] if lstm else []), *params], (gy, gh, gc))
         return [*g[:2 + lstm], *(g[2 + lstm:] if mask[3] else [])]       # those of the inputs come whether asked for or not
     def lstm_mps_backward(gy, gh, gc, z, cells, x, layers, h, params, *rest): return slopes(lambda x, h, c, *p: lstm_mps(x, [h, c], p, *rest), [x, *h, *params], (gy, gh, gc))
-    OWN = {"aten::linear_backward": linear_backward, "aten::histc": histc, "aten::cudnn_grid_sampler": grid_sampler, "aten::cudnn_grid_sampler_backward": grid_sampler_backward, "aten::_grouped_mm": grouped_mm, "aten::max_pool2d_backward": pool_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward, "aten::_lstm_mps": lstm_mps,
+    def cudnn_flat(weights, *how): return torch.cat([x.flatten() for x in weights])       # in an order of NVIDIA's own; the layer that reads them is judged itself
+    OWN = {"aten::_cudnn_rnn_flatten_weight": cudnn_flat, "aten::linear_backward": linear_backward, "aten::histc": histc, "aten::cudnn_grid_sampler": grid_sampler, "aten::cudnn_grid_sampler_backward": grid_sampler_backward, "aten::_grouped_mm": grouped_mm, "aten::max_pool2d_backward": pool_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward, "aten::_lstm_mps": lstm_mps,
            "aten::lstm_mps_backward": lstm_mps_backward, "aten::_cudnn_rnn": cudnn_rnn, "aten::_cudnn_rnn_backward": cudnn_rnn_backward}           # one maker's own, and what is the same
     def pieces(op, a, given, out, old):
         """A matrix taken apart has many right answers, of other signs or in another order, but the pieces of each make the matrix again,
@@ -477,6 +521,16 @@ def install(torch):
         elif op == "qr":
             q, r = map(up, xs); checks = [("triangle", r.tril(-1), big)]
             checks += [("product", q @ r - a, big), ("right angles", turned(q), 3)] if q.numel() else [("product", r.mH @ r - a.mH @ a, big.square() * 3)]
+        elif op in ("inv_ex", "solve_ex"):                          # a right answer can be far off where the matrix nearly has none, on any processor, but it solves the equations
+            x = up(xs[0]); b = up(given["B"]) if op == "solve_ex" else torch.eye(n, dtype=a.dtype).expand(a.shape)
+            if not x.isfinite().all(): return "", False
+            line = b.dim() == 1 or b.dim() < a.dim() and b.shape == a.shape[:-1]
+            if line: x, b = x[..., None], b[..., None]
+            if not given.get("left", True): a, x, b = a.mT, x.mT, b.mT
+            miss = lambda a, x: ((a @ x - b).abs() / L.vector_norm(x, dim=-2, keepdim=True).clamp(min=torch.finfo(torch.float64).tiny)).amax((-2, -1))[..., None]
+            off = miss(a, x)
+            if op == "inv_ex": off = torch.minimum(off, miss(a.mT, x.mT))      # each way to get one is only good from one side
+            checks = [("answer", off, big[..., None] / (7 * max(n, 4) ** .5))]              # in steps, less than a third of the root of the size
         else:
             p, l, u = xs if op == "lu" else torch.lu_unpack(xs[0].detach().cpu(), xs[1].cpu()); p, l, u = map(up, (p, l, u))
             if not p.numel(): return "", False
@@ -513,7 +567,7 @@ def install(torch):
     def own_noise(x, draw): return draw(x.shape, dtype=torch.float32, device=x.device, generator=noise)
 
     def sparse(xs): return any(is_t(x) and (x.layout is not torch.strided or x.is_nested) for x in xs)       # tables that list only what isn't zero, or have rows of different lengths
-    def skipped(name): R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
+    def skipped(name): count("check_skipped", name)
 
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
@@ -521,12 +575,14 @@ def install(torch):
                 return self.each(f, args, kw or {})
 
         def each(self, f, args, kw):
+            nonlocal chance
             flat = tree_flatten((args, kw))[0]
             gpu = any(on_gpu(x) for x in flat) or any(type(x) is Device and x.type == real for x in flat)
             if not gpu: return f(*args, **kw)
             if torch.is_inference_mode_enabled() and torch._C._dispatch_has_kernel_for_dispatch_key(f.name(), "CompositeImplicitAutograd"):
                 with self: return f._op_dk(torch._C.DispatchKey.CompositeImplicitAutograd, *args, **kw)      # only then PyTorch hands over what it makes of several operations whole
             R["gpu_ops"] += 1
+            if CHECK and R["gpu_ops"] == 1: tell()
             name = f._schema.name
             if not CHECK: return self.go(f, args, kw)
             s = f._schema; att = "scaled_dot_product" in name
@@ -571,7 +627,7 @@ def install(torch):
             if ref is None:
                 skipped(name); return self.jit(name, out, s)
             if want is None: want = [r.to(g.dtype) for g, r in zip(got, ref)]           # only in a longer format, as for layer norm's 16-bit gradient
-            if att or "_rnn" in name or "lstm_mps" in name or name == "aten::_linalg_solve_ex": got = got[:1 if "solve" in name else len(ref)]     # the rest is working room, or how it got there
+            if att or "_rnn" in name or "lstm_mps" in name: got = got[:len(ref)]     # the rest is working room, or how it got there
             got, want, ref = list(got), list(want), list(ref)
             all_named = dict(zip([a.name for a in s.arguments], cargs)) | ckw
             bad = positions(name[6:], all_named, got, want, ref)
@@ -583,19 +639,25 @@ def install(torch):
             own = max((x.dtype for x in flat if is_t(x) and x.dtype in EPS), key=EPS.get, default=None)
             short = own and own.to_real() is not torch.float32
             inner = (own.to_real(), COARSE) if short and "backward" in name else (torch.float32, SUMS)
-            room, any_order = [], name == "aten::topk" and named.get("sorted", True) is False
+            room, slack, any_order = [], [], name == "aten::_cudnn_rnn_flatten_weight" or name == "aten::topk" and named.get("sorted", True) is False
             if any_order: got[0], want[0], ref[0] = (x[0].detach().cpu().sort(named.get("dim", -1)).values for x in (got, want, ref))
             loss = [(flat64(w) - flat64(r)).square() for w, r in zip(want, ref)]
             if "cudnn_rnn" in name:                                 # NVIDIA works out tanh and sigmoid, which give up to 1, to about 0.00001 there
                 least = [5e-6 * (flat64(r).abs().max() if "backward" in name and r.numel() else 1 + flat64(r).abs()) for r in ref]
                 loss = [torch.maximum(x, y ** 2) if x.numel() else x for x, y in zip(loss, least)]
-            reach = hidden = gone = None
+            felt = reach = hidden = gone = None
+            weigh = lambda *a, **k: compare(name, got, want, ref, felt, *a, **k)
             if own is None and ref and ref[0].is_floating_point() and ref[0].numel(): hidden = [flat64(x).abs().max().expand(x.shape) if x.is_floating_point() and x.numel() else None for x in ref]   # made from a range
             if not bad:
-                if own and not any_order: reach = sensitivity(run, cargs, ckw, ref, 1)
-                bad, room = compare(name, got, want, ref, reach, loss, inner, hidden)
-                if bad and own and not any_order:          # by chance one try can miss how much an input matters, so look closer
-                    reach, loss = sensitivity(run, cargs, ckw, ref, 8), [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
+                if own and not any_order: felt = reach = sensitivity(run, cargs, ckw, ref, 1)
+                bad, room, slack = weigh(reach, loss, inner, hidden)
+                # By chance a few tries can miss how much an input matters, so look closer, and closer still before refusing a few
+                # numbers: where two inputs matter and pull apart, one in 256 gets no room from 8 tries.
+                for tries in (8, 64):
+                    if not bad or not own or any_order or tries > 8 and not chance: break
+                    chance = False
+                    felt = reach = sensitivity(run, cargs, ckw, ref, tries)
+                    if tries == 8: loss = [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
                     many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
                     single = torch.Tag.pointwise in f.tags and "backward" not in name
                     size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]
@@ -606,35 +668,45 @@ def install(torch):
                         reach = [torch.where(x.sqrt() > 2.1 * flat64(r).abs(), x, 0) for x, r in zip(reach, ref)]
                         if "lerp" in name: reach = [x.square() for x in size]      # Apple works this out in the program's own format
                     if att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
-                    bad, room = compare(name, got, want, ref, reach, loss, inner, hidden, single=single, gone=gone)
-                    if bad and "conv" in name and inner[1] is SUMS: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, CONVS), hidden, gone=gone)
-                    far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else flat[0].numel() // flat[0].shape[1] if "convolution_backward" in name else 0
-                    if bad and far > 1024: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, long("conv" if "conv" in name else "sums", far)), hidden, gone=gone)
+                    bad, room, slack = weigh(reach, loss, inner, hidden, single=single, gone=gone)
+                    if bad and "conv" in name and inner[1] is SUMS: bad, room, slack = weigh(reach, loss, (torch.float32, CONVS), hidden, gone=gone)
+                    what, far = ("running sums", x.shape[all_named["dim"]]) if name == "aten::cumsum" and (x := flat[0]).dim() else ("sums", max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else 0)
+                    if bad and far > 1024: bad, room, slack = weigh(reach, loss, (torch.float32, long(what, far)), hidden, gone=gone)
                     if bad and short and not single and all(x.dtype not in EPS or EPS[x.dtype] == EPS[own] for x in got):     # some GPUs also add up in the program's own format
                         if hidden: reach = [x if h is None else torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
-                        bad, room = compare(name, got, want, ref, reach, loss, (own.to_real(), COARSE), coarse=True, gone=gone)
+                        bad, room, slack = weigh(reach, loss, (own.to_real(), COARSE), coarse=True, gone=gone)
             same = lambda r: r.numel() == 0 or bool((r == r.flatten()[0]).all()) and (r.numel() > 1 or not r.any()) or r.is_floating_point() and not r.isfinite().any()
-            blank = not bad and all(same(r) or gone and gone[i] is not None and bool((flat64(r).abs() <= gone[i]).all()) for i, r in enumerate(ref))      # or all of it may be lost
+            blank = not bad and all(map(same, ref))
+            lost = {i for i, x in enumerate(slack) if x > LOOSE and i < len(ref) and not same(ref[i])}      # an error that large would have passed
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
                 room = [(max(least, min(rel, plain_level(x.dtype))), rel, size) for (rel, size), x in zip(room, got)]
-            return self.told(f, flat, key, more, out, bad, blank, room)
+            return self.told(f, flat, key, more, out, bad, blank, room, lost, len(ref))
 
-        def told(self, f, flat, key, more, out, bad, blank, room):
+        def told(self, f, flat, key, more, out, bad, blank, room, lost=(), n=1):
             """write down what a check found"""
             name = f._schema.name
             if blank:                         # all one value, such as zeros or NaN: a wrong operation could give that too, so look at the next one as well
-                R["blank"][name] = R["blank"].get(name, 0) + 1
+                count("blank", name)
                 with lock:
                     blanks[key] = blanks.get(key, 0) + 1
                     if blanks[key] < SAMPLES: seen[key].discard(more)
-            else: R["checked"] += 1
+            else:                             # each output has to be judged by one call of its kind, or the kind is not
+                with lock:
+                    good = judged.setdefault(key, set()); good |= set(range(n)) - set(lost); open_ = set(lost) - good; was = waits.get(key)
+                    if open_:
+                        tries = waits[key] = (was or 0) + 1
+                        if tries < SAMPLES: seen[key].discard(more)
+                    elif was: del waits[key]
+                if open_ and not was: tell(unjudged={str(hash(key)): name})
+                if was and not open_: tell(judged=str(hash(key)))
+                if not lost: count("checked", name)
             if JITTER:
                 amp[kind(name, out)] = [tuple(map(max, x, y)) for x, y in itertools.zip_longest(amp.get(kind(name, out), []), room, fillvalue=(0, 0, 0))]
             if bad:
-                R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
+                R["mismatch"].append(wrong := {"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
-                report(torch, real)                               # whatever becomes of this process
+                tell(mismatch=wrong)
             return self.jit(name, out, f._schema)
 
         def go(self, f, args, kw):
@@ -675,6 +747,7 @@ def install(torch):
         def random(self, f, args, kw):
             """Drawn on the CPU from one stream, so every machine gets the same numbers."""
             R["random_ops"] += 1
+            if R["random_ops"] == 1: tell(random=1)
             g = kw.get("generator"); kw2 = {k: v for k, v in kw.items()}
             if any(a.name == "generator" for a in f._schema.arguments): kw2["generator"] = g if g is not None and g.device.type == "cpu" else cpu_gen      # NVIDIA's LSTM brings the GPU's own
             write = [a.name for a in f._schema.arguments if a.alias_info is not None and a.alias_info.is_write]
@@ -737,25 +810,27 @@ def install(torch):
                 setattr(torch._C, n, lambda on=False: False)
     if away:
         away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen)
-    end = os._exit
     def leave(status):                                              # how a child of multiprocessing ends
-        said = False
-        try: said = report(torch, real)
-        finally: end(status if said else status or 1)
+        goodbye(); END(status)
     os._exit = leave
     if hasattr(os, "register_at_fork"):                            # a copy starts its own account
-        os.register_at_fork(after_in_child=lambda: R.update(refused=[], mismatch=[], checked=0, gpu_ops=0, random_ops=0, check_skipped={}, blank={}))
+        def born():
+            global begun, writing
+            begun, writing = None, threading.RLock(); more.clear(); R.update({k: v for k, v in json.loads(BEFORE).items() if k in COUNTS})
+        os.register_at_fork(after_in_child=born)
     def goodbye():
-        if report(torch, real): return
-        sys.stdout.flush(); sys.stderr.flush(); end(1)               # nobody may take the result of a run that could not say what it saw
+        tell_counts()
+        if begun: tell(end=R)                                       # the rest is only for whoever looks into it
+    if not CHECK: tell()
     atexit.register(goodbye)
+    def refused(why): R["refused"].append(why); tell(refused=why)
     hook = sys.excepthook
     def excepthook(t, e, tb):
         s = str(e)
         if t is not Refused:
-            if isinstance(e, NotImplementedError) and real.upper() in s: R["refused"].append(s.split(".")[0][:200])
-            elif isinstance(e, (ModuleNotFoundError,)): R["refused"].append(s)
-            else: R["crashed"] = f"{t.__name__}: {s[:300]}"
+            if isinstance(e, NotImplementedError) and real.upper() in s: refused(s.split(".")[0][:200])
+            elif isinstance(e, (ModuleNotFoundError,)): refused(s)
+            else: R["crashed"] = f"{t.__name__}: {s[:300]}"; tell(crashed=R["crashed"])
         hook(t, e, tb)
     sys.excepthook = excepthook
 
@@ -863,17 +938,3 @@ def away_patches(torch, real, REAL, dev, virt, T_DEVICE, cpu_gen):
             if "fall back to run on the CPU" in s: R["cpu_ops"][s.split("'")[1]] = 1
             show(m, *a, **k)
         warnings.showwarning = sw
-
-
-def report(torch, real):
-    R["seconds"] = round(time.time() - T0, 2)
-    if LOG and (R["gpu_ops"] or R["refused"] or R.get("crashed") or not CHECK):
-        # Whole or not at all, and what is left of one that failed says so. It must not stop the program from ending.
-        name = os.path.join(LOG, f"{os.getpid()}.json")
-        try:
-            os.makedirs(LOG, exist_ok=True)
-            with open(name + ".part", "w") as f: f.write(json.dumps(R, indent=1))
-            os.replace(name + ".part", name)
-        except Exception as e:
-            sys.stderr.write(f"any-gpu: could not write what it saw: {e}\n"); return False
-    return True

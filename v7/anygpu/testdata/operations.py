@@ -49,4 +49,9 @@ g = (2 * torch.rand(2, 20, 20, 2) - 1).cuda().requires_grad_(); F.grid_sample(r(
 for f in (F.silu, F.gelu, F.mish):                                 # what is below 1e-38 on the way may be lost, and then counts x times
     x = (-50 * torch.rand(20000)).cuda().requires_grad_(); f(x).backward((10 ** (torch.rand(20000).double() * 30 - 44)).float().cuda())
 (r(200, 200).cuda() @ (10 ** (torch.rand(200, 200).double() * 6 - 41)).float().cuda())
+torch.manual_seed(6)                                               # a matrix solved by another way is far off where it nearly has no answer, and right all the same
+for n in (10, 100, 300):
+    a = r(n, n).cuda(); torch.linalg.inv(a); torch.linalg.solve(a, r(n).cuda()); torch.linalg.solve(a, r(2, n).cuda(), left=False); torch.linalg.solve(a.expand(3, n, n), r(3, n, 2).cuda())
+torch.rand(10**7).cuda().cumsum(0)                                 # one long sum
+x = torch.ones(20, 4000) * .58; x[0] -= .0005; x[12] += .0004; x.cuda().std(0)        # only two of these numbers matter, which a few tries can miss
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program
