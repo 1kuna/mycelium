@@ -622,6 +622,30 @@ func TestLearnedValuePersistsAcrossRestart(t *testing.T) {
 	}
 }
 
+// Copies for less urgent jobs once left too little room for what they had still
+// to write. Each check of the floor then evicted, until production's own images
+// were gone too, and its next job had to wait for them (Dec 24).
+func TestRestoringTheFloorKeepsWhatProductionReads(t *testing.T) {
+	vol, freed := t.TempDir(), uint64(0)
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "image", ProtectionKey: "registered", Volume: vol, Bytes: 8 * gib},
+		{Key: "queued", Volume: vol, Bytes: 8 * gib},
+		{Key: "idle", Volume: vol, Bytes: 8 * gib},
+	}}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"registered": "production", "queued": "experiment"})
+	free := uint64(40 * gib)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) + free + freed, 1000 * gib, nil }
+	if _, err := s.Need(WithSpare(t.Context()), vol, 40*gib); err != nil {
+		t.Fatal(err)
+	}
+	free = 0 // other programs took it, or the copy counts what it wrote twice
+	if err := CheckHeadroom(t.Context(), s, vol, 0); !errors.Is(err, ErrNoRoom) || !reflect.DeepEqual(cache.removed, []string{"idle", "queued"}) {
+		t.Fatalf("restoring the floor removed %v: %v", cache.removed, err)
+	}
+}
+
 // A write ahead of need takes only entries nobody reads: never a running
 // attempt's, never one queued work reads, and it gives up instead.
 func TestPrefetchEvictsOnlyEntriesNobodyReads(t *testing.T) {
