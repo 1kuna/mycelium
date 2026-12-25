@@ -255,7 +255,7 @@ func (j *job) shaped() string {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice, v.Allowed, v.Excluded,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice, v.Allowed, v.Excluded, v.Closed,
 		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
 	for i := range v.Variants {
 		x := &v.Variants[i]
