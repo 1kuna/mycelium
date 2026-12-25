@@ -32,7 +32,7 @@ type members struct {
 }
 
 func newMembers(n *QueueNode) (*members, error) {
-	m := &members{c: *n.cfg.Standby, seal: n.standing.shipping.Seal, cold: n.cold}
+	m := &members{c: *n.cfg.Standby, seal: n.standing.keys.now(), cold: n.cold}
 	m.group = &standby.Group{Node: n.standby, Home: n.standing.home, Now: time.Now, Machines: func() []standby.Machine {
 		room := uint64(2 << 30) // for the log and a while of growth, beside the copy, its replacement and the database it would work on
 		if info, err := os.Stat(n.standing.shipping.File); err == nil {
@@ -74,7 +74,7 @@ func (m *members) run(ctx context.Context) {
 			kept = time.Now()
 			err := m.cold.Keep(nasKey(m.seal.ID()), []byte(m.seal.Key()))
 			if done = err == nil; !done {
-				log.Printf("queue: the NAS doesn't have the key to private work yet: %v", err)
+				log.Printf("queue: the NAS doesn't have the key to the queue's copies yet: %v", err)
 			}
 		}
 		if to := m.group.Step(); to != "" {
@@ -137,7 +137,7 @@ func seatRoutes(m *members) http.Handler {
 				out.Copy = m.group.Hear(in, from.IP, here.IP)
 			}
 			out.Settings, out.Lineage = &m.c.Package.Settings, m.line
-			if r.TLS != nil {
+			if r.TLS != nil && m.group.Member(in.ID) {
 				out.Key = m.seal.Key()
 			}
 		}

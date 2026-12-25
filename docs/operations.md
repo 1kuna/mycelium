@@ -1625,15 +1625,15 @@ good,** start a new queue from a copy that's left:
    one that was never confirmed.
 3. On the machine that will run the queue, put that file into an empty queue
    folder as `queue.db`, with the key to private work, below, as
-   `private-work.key`. Workers follow it if it also has the old joining identity,
+   `queue.key`. Workers follow it if it also has the old joining identity,
    which every member keeps in `joining/identity.json`.
    [A consistent restore](#consistent-copy-and-restore) lists
    the rest.
 4. If a lost machine comes back, run `myce uninstall --role queue` on it. It
    won't join the new queue, and members of the old one can't connect to it.
 
-The key to private work is `private-work.key` beside the database at the
-queue's home, and `private-work.key.ID` in the NAS folder of its files. The
+The key to private work is `queue.key` beside the database at the
+queue's home, and `queue.key.ID` in the NAS folder of its files. The
 database knows the ID of the key it needs, so a damaged or wrong file at home is
 replaced from the NAS, and the one there is never overwritten by another.
 Without a NAS, keep a copy of that file somewhere safe: if the home's disk is

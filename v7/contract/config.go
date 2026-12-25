@@ -59,7 +59,7 @@ const StateFormat = "v7"
 // FileStoreConfigName is the optional queue file-store configuration beside the database.
 const FileStoreConfigName = "file-store.json"
 
-// PrivateWorkKey is the key to private work. It is kept beside the database on
-// the machine where the queue began, and in the NAS folder of its files.
-// Another member has it only in memory.
-const PrivateWorkKey = "private-work.key"
+// QueueKey is the file with the key to the queue's copies (store.Seal). It is
+// kept beside the database on the machine where the queue began, and in the NAS
+// folder of its files. Another member has it only in memory.
+const QueueKey = "queue.key"

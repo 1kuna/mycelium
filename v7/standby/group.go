@@ -168,6 +168,14 @@ func (g *Group) TimeIsRight() bool {
 	return agree >= 2 && 2*agree > len(off)
 }
 
+// Member reports whether id belongs to the group and may stay.
+func (g *Group) Member(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.begin()
+	return slices.ContainsFunc(g.Node.Servers(), func(s raft.Server) bool { return s.ID == raft.ServerID(id) }) && g.fit(g.Machines(), raft.ServerID(id))
+}
+
 // Ask answers a machine that reports whether it holds a copy, and its clock: it
 // should begin one, remove it, or go on as it is.
 func (g *Group) Ask(machine string, holds bool, clock time.Time) (begin, end bool) {

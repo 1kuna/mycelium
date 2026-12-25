@@ -2,11 +2,12 @@ package store
 
 import (
 	"bytes"
-	"encoding/json"
+	"database/sql"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -14,211 +15,166 @@ import (
 	"mycelium/v7/contract"
 )
 
-// Nothing a private job says may be read from the file, and the queue reads
-// back just what it wrote.
-func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "queue.db")
-	now := time.Unix(1_800_000_000, 0).UTC()
+// Nothing the queue writes on another machine, or sends it, may be readable:
+// what jobs say, and also names, keys, paths, table names and what was deleted.
+// The queue reads back just what it wrote, and any SQLite program can once the
+// owner turns this off.
+func TestASealedQueueSaysNothing(t *testing.T) {
 	key, err := NewSeal(NewSealKey())
 	if err != nil {
 		t.Fatal(err)
 	}
-	key.Rule(func(project string) bool { return project == "private" })
-	ctx := t.Context()
-
-	job := func(project string) *Job {
-		say := func(what string) string { return "said-by-" + project + "-" + what }
-		class := ""
-		if project == "sold" {
-			class = "production" // which is private whoever's it is
-		}
-		return &Job{
-			ID: "job-" + project, State: contract.StateQueued,
-			Spec: contract.Spec{
-				Class:   class,
-				Project: project, Name: "kept", Args: []string{say("args")}, Reason: say("reason"),
-				Run:            contract.RunSpec{Command: []string{say("command")}, Env: map[string]string{"A": say("env")}, Sidecars: []contract.Sidecar{{Name: say("sidecar")}}, MemoryGB: 2},
-				ExtensionCheck: json.RawMessage(`{"a":"` + say("check") + `"}`),
-				Pipeline: &contract.PipelineSpec{Stages: []contract.PipelineStage{
-					{Name: "one", Job: contract.Spec{Run: contract.RunSpec{Command: []string{say("stage")}}}}, {Name: "two"},
-				}},
-			},
-			Reason: say("ended") + `"sealed":"`, NeedsYou: say("needs"),
-			Cause:          &contract.Cause{Class: "command_exit", Reason: say("cause")},
-			LastHold:       &contract.Hold{Reason: say("hold"), Clears: "later", Detail: say("detail")},
-			PieceHolds:     []contract.PieceHold{{Count: 1}, {Count: 2, Hold: contract.Hold{Detail: say("piece")}}},
-			LaunchFailures: map[string]map[string]contract.LaunchFailure{"m": {"v": {Session: "s", Detail: say("launch")}}},
+	c, err := Take(filepath.Join(t.TempDir(), "queue.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	write := func(d *DB, n int) {
+		t.Helper()
+		secret := func(what string) string { return fmt.Sprintf("secret-%s-%d-", what, n) + strings.Repeat("x", 3000) }
+		if _, err := d.Write(func(tx *Tx) error {
+			job := &Job{ID: fmt.Sprint("secret-id-", n), State: contract.StateQueued, Spec: contract.Spec{Project: "secret-project", Name: secret("name"), SubmissionKey: secret("key"),
+				Run: contract.RunSpec{Command: []string{secret("command")}, Env: map[string]string{"sealed": secret("env")}}}}
+			_, err := tx.Append(Logs, LogRow{Job: job.ID, Attempt: 1, Text: secret("log")}, job.ID, int64(n))
+			return errors.Join(err, tx.PutJob(job), tx.Put(Receivers, secret("receiver"), contract.Receiver{URL: secret("url")}))
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	projects := []string{"private", "public", "sold"}
-	secrets := func(project string) (n int) {
-		t.Helper()
-		for _, suffix := range []string{"", "-wal"} {
-			data, err := os.ReadFile(path + suffix)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+	first, err := c.Open(contract.SystemClock{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(first, 0)
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(c.File())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	run := filepath.Join(dir, "queue.db")
+	copied, err := c.Rewrite(c.File(), key)
+	if err == nil {
+		err = os.Rename(copied, run)
+	}
+	made := time.Unix(1e9, 0)
+	if err := errors.Join(err, os.Chtimes(run, made, made)); err != nil {
+		t.Fatal(err)
+	}
+	var sent bytes.Buffer
+	d, err := c.openShipped(contract.SystemClock{}, &Shipping{File: run, Made: made,
+		Begin: func() (func(Pages, error) error, error) {
+			return func(p Pages, err error) error { sent.Write(p.Data); return err }, nil
+		},
+		Settle: func() func() error { return func() error { return nil } }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const rows = 400 // enough to use the WAL again
+	for n := 1; n < rows; n++ {
+		write(d, n)
+		if n%3 == 0 { // freed pages, and rows that move
+			if _, err := d.Write(func(tx *Tx) error {
+				_, err := tx.Exec(Logs, "job=?", fmt.Sprint("secret-id-", n-1))
+				return err
+			}); err != nil {
 				t.Fatal(err)
 			}
-			n += bytes.Count(data, []byte("said-by-"+project))
+		}
+	}
+	backup := filepath.Join(dir, "backup.db")
+	if _, err := d.Backup(t.Context(), backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Verify(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	// As sorting much would, had it to use the disk.
+	if _, err := d.r.Exec("SELECT data FROM (SELECT data FROM logs UNION ALL SELECT data FROM jobs) ORDER BY data"); err != nil {
+		t.Error(err)
+	}
+	said := func(what string, data []byte) (n int) {
+		for _, word := range []string{"secret", "CREATE", "jobs", "queued", sqliteIs} {
+			if at := bytes.Index(data, []byte(word)); at >= 0 {
+				n++
+				if what != "" {
+					t.Errorf("%s says %q at %d", what, word, at)
+				}
+			}
 		}
 		return n
 	}
-	open := func(with *Seal) *DB {
-		t.Helper()
-		d, err := openLocked(path, path, contract.SystemClock{}, nil, true) // on its way to another file
+	if said("", before) != 5 {
+		t.Fatal("the test looks for the wrong words")
+	}
+	if sent.Len() < rows*sealedPage {
+		t.Fatalf("only %d bytes were sent", sent.Len())
+	}
+	said("what is sent", sent.Bytes())
+	names, err := filepath.Glob(filepath.Join(dir, "*"))
+	if err != nil || len(names) != 4 { // with the WAL and its index
+		t.Fatal(names, err)
+	}
+	for _, name := range names {
+		data, err := os.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		d.SealWith(with)
-		return d
+		said(filepath.Base(name), data)
 	}
-	write := func(d *DB, project string) {
-		t.Helper()
-		j := job(project)
-		if _, err := d.Write(func(tx *Tx) error {
-			return errors.Join(
-				tx.PutJob(j),
-				tx.PutAttempt(&Attempt{Ref: contract.AttemptRef{Job: j.ID, Attempt: 1}, StaysWhy: "said-by-" + project}),
-				tx.Ledger(j.ID, contract.LedgerEntry{At: now, Kind: "state", Reason: "said-by-" + project}),
-				tx.Observe(contract.Observation{Job: j.ID, At: now, NoGuest: "said-by-" + project}),
-				tx.Put(Receivers, project+"/r", contract.Receiver{URL: "http://said-by-" + project}),
-				func() error {
-					_, err := tx.Append(Logs, LogRow{Job: j.ID, Attempt: 1, At: now, Text: "said-by-" + project, Tail: true}, j.ID, now.UnixNano())
-					return err
-				}(),
-			)
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	reads := func(d *DB) {
-		t.Helper()
-		if err := d.Read(func(tx *Tx) error {
-			for _, project := range projects {
-				want := job(project)
-				got, err := tx.Job(want.ID)
-				if err != nil {
-					return err
-				}
-				if !reflect.DeepEqual(got, want) {
-					a, _ := json.Marshal(got)
-					b, _ := json.Marshal(want)
-					t.Errorf("read\n%s\nwant\n%s", a, b)
-				}
-				for _, table := range []string{Attempts, Logs, Ledger, Observations, Receivers} {
-					found := 0
-					if err := tx.Scan(table, "", nil, func(_ string, data []byte) error {
-						found += strings.Count(string(data), "said-by-"+project)
-						return nil
-					}); err != nil {
-						return err
-					}
-					if found != 1 {
-						t.Errorf("%s: %s is there %d times", table, project, found)
-					}
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Written before anyone sealed, then sealed, compacted and written again.
-	d := open(nil)
-	for _, project := range projects {
-		write(d, project)
-	}
-	if secrets("private") == 0 {
-		t.Fatal("the test looks for the wrong text")
-	}
-	d.SealWith(key)
-	if err := d.Reseal(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	reads(d)
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if id, err := KeyID(path); id != key.ID() || err != nil {
-		t.Fatalf("the database asks for the key %q, want %q: %v", id, key.ID(), err)
-	}
-	c, err := Take(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	compact, err := c.Rewrite(path, contract.SystemClock{}, func(*DB) error { return nil })
-	if err == nil {
-		err = c.Plain(compact)
-	}
-	if err := errors.Join(err, c.Close()); err != nil {
-		t.Fatal(err)
-	}
-	if n, clear := secrets("private")+secrets("sold"), secrets("public"); n != 0 || clear == 0 {
-		t.Fatalf("private text is in the file %d times, public text %d", n, clear)
-	}
 
-	// Another process with the same key.
-	again, err := NewSeal(key.Key())
-	if err != nil {
-		t.Fatal(err)
+	// Without the key it is refused, and not taken for a damaged one.
+	sealsMu.Lock()
+	delete(seals, key.ID())
+	sealsMu.Unlock()
+	if _, err := OpenReader(run); !errors.Is(err, ErrSealed) {
+		t.Errorf("opened without the key: %v", err)
 	}
-	again.Rule(func(project string) bool { return project == "private" })
-	d = open(again)
-	reads(d)
-	write(d, "fresh")
-	if data, _ := os.ReadFile(path + "-wal"); bytes.Contains(data, []byte("http://said-by-fresh")) {
-		t.Fatal("a receiver's address is in the file")
+	if _, err := OpenPlain(run); !errors.Is(err, ErrSealed) {
+		t.Errorf("read without the key: %v", err)
 	}
-	if _, err := d.Write(func(tx *Tx) error { return errors.Join(tx.PutJob(job("private")), tx.PutJob(job("sold"))) }); err != nil {
-		t.Fatal(err)
+	if id, err := KeyID(run); id != key.ID() || err != nil {
+		t.Fatalf("it asks for the key %q, want %q: %v", id, key.ID(), err)
 	}
-	if n := secrets("private") + secrets("sold"); n != 0 {
-		t.Fatalf("a rewritten job's text is in the file %d times", n)
-	}
-	// The owner names another project private, while the queue runs.
-	again.Rule(func(string) bool { return true })
-	if err := d.Reseal(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	reads(d)
-	if err := d.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if n := secrets("public"); n != 0 {
-		t.Fatalf("text sealed later is in the file %d times", n)
-	}
+	seals[key.ID()] = key
 
-	// Without the key it says so. With it, everything can be made readable.
-	var needs *NeedsKey
-	if d, err := Open(path, contract.SystemClock{}); !errors.As(err, &needs) || needs.ID != key.ID() {
-		if t.Errorf("opened without the key: %v", err); err == nil {
-			d.Close()
-		}
-	}
-	d = open(again)
-	if err := d.Reseal(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-	d.SealWith(nil)
-	reads(d)
-	if err := d.Close(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func BenchmarkSealedLog(b *testing.B) {
-	key, err := NewSeal(NewSealKey())
-	if err != nil {
-		b.Fatal(err)
-	}
-	row, _ := json.Marshal(LogRow{Job: "j", Text: strings.Repeat("x", 4<<10)})
-	for b.Loop() {
-		sealed, err := key.seal(Logs, row)
+	// Readable again, for a program that knows nothing of this.
+	for _, file := range []string{run, backup} {
+		plain, err := c.Rewrite(file, nil)
 		if err != nil {
-			b.Fatal(err)
+			t.Fatal(err)
 		}
-		if _, err := key.unseal(Logs, sealed); err != nil {
-			b.Fatal(err)
+		db, err := sql.Open("sqlite", "file:"+plain)
+		if err != nil {
+			t.Fatal(err)
 		}
+		var check string
+		var jobs, last int
+		if err := errors.Join(db.QueryRow("PRAGMA integrity_check").Scan(&check),
+			db.QueryRow("SELECT count(*), max(json_extract(data,'$.spec.run.env.sealed') LIKE 'secret-env-399-%') FROM jobs").Scan(&jobs, &last), db.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if check != "ok" || jobs != rows || last != 1 {
+			t.Errorf("%s: %s, %d jobs of %d, the last one %d", filepath.Base(file), check, jobs, rows, last)
+		}
+	}
+	// A copy of what nobody changed is the same file.
+	copied, err = c.Rewrite(c.File(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := OpenPlain(copied)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if after, err := io.ReadAll(r); err != nil || !bytes.Equal(before, after) {
+		t.Errorf("the queue isn't what it was: %v", err)
 	}
 }

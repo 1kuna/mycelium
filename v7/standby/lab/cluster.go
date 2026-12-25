@@ -162,7 +162,6 @@ type nodeState struct {
 	Term      uint64
 	Entries   uint64
 	Bytes     uint64
-	Packed    uint64
 }
 
 func (m *machine) state() (s nodeState) {
@@ -426,7 +425,7 @@ func bench(fs *flag.FlagSet, args []string) error {
 		fmt.Printf("== %s, one-way delay %q, %d workers\n%s", mode, *delay, *workers, l.report())
 		if !c.plain {
 			n := max(after.Entries-before.Entries, 1)
-			fmt.Printf("  shipped %.1f entries/s, %.1f KB each, %.1f KB compressed\n", float64(n)/d.Seconds(), float64(after.Bytes-before.Bytes)/float64(n)/1e3, float64(after.Packed-before.Packed)/float64(n)/1e3)
+			fmt.Printf("  shipped %.1f entries/s, %.1f KB each\n", float64(n)/d.Seconds(), float64(after.Bytes-before.Bytes)/float64(n)/1e3)
 			l.timeout = time.Second
 			var took, moves []time.Duration
 			for i := range *fails * 2 {
@@ -764,7 +763,7 @@ func compare(c *cluster, l *load) string {
 			l.say("standby files differ at entry %d: %v", a.Applied, err)
 			return "standby files DIFFER"
 		}
-		if err := sound(others[0].behind()); err != nil {
+		if err := sound(others[0].behind(), filepath.Join(c.m[0].behind(), "queue", contract.QueueKey)); err != nil {
 			l.say("standby file is damaged: %v", err)
 			return "standby file DAMAGED"
 		}

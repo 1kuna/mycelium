@@ -18,7 +18,7 @@ import (
 // checks the copy's structure and every row, which checks the database too.
 // Decisions continue during the copy. The path should be on a local disk: the
 // WAL cannot be reused until the copy ends. Close ends a backup and waits for
-// it. The copy is not synced.
+// it. The copy is not synced. It is sealed as the database is (see OpenPlain).
 func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	d.copying.RLock()
 	defer d.copying.RUnlock()
@@ -62,7 +62,7 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	err = conn.Raw(func(raw any) error {
 		copier, err := quietsql.Raw(raw).(interface {
 			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(sqliteDSN(path, "mode=rwc&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"))
+		}).NewBackup(sqliteDSN(d.seal, path, "mode=rwc&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"))
 		if err != nil {
 			return err
 		}
@@ -100,16 +100,20 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 
 // verifyFile checks a closed copy and leaves it as one file, without a WAL.
 func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
-	c, err := checker(path, "mode=rw&_pragma=synchronous(OFF)") // the caller syncs a copy it keeps
+	seal, err := sealOf(path)
+	if err != nil {
+		return 0, err
+	}
+	c, err := checker(seal, path, "mode=rw&_pragma=synchronous(OFF)") // the caller syncs a copy it keeps
 	if err != nil {
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, c.Close()) }()
 	var mode string
-	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode=MEMORY").Scan(&mode); err != nil {
 		return 0, err
 	}
-	if mode != "delete" {
+	if mode != "memory" {
 		return 0, fmt.Errorf("store: copy is still in %s mode", mode)
 	}
 	// Nothing writes to a copy, so one statement can check all of it.
@@ -170,7 +174,7 @@ func Restore(ctx context.Context, path string, want uint64, fill func(*os.File) 
 }
 
 func renewGeneration(ctx context.Context, path string) error {
-	c := quietsql.Open(sqliteDSN(path, "mode=rw"))
+	c := quietsql.Open(sqliteDSN(nil, path, "mode=rw"))
 	_, err := c.ExecContext(ctx, "INSERT INTO meta(key,value) VALUES('generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", randomID())
 	return errors.Join(err, c.Close())
 }

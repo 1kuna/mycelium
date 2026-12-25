@@ -121,7 +121,7 @@ type Node struct {
 }
 
 // Traffic counts what was shipped.
-type Traffic struct{ Commits, Bytes, Packed uint64 }
+type Traffic struct{ Commits, Bytes uint64 }
 
 func (n *Node) Shipped() Traffic { n.mu.Lock(); defer n.mu.Unlock(); return n.traffic }
 
@@ -711,17 +711,14 @@ func (n *Node) append(pending chan<- sentCommit) {
 			return
 		case p := <-n.queue:
 			var c sentCommit
-			packed := 0
 			for raw := range encode(p) { // none for a commit without pages
-				packed += len(raw)
 				c = append(c, n.Raft.Apply(raw, 0))
 			}
 			n.mu.Lock()
-			if packed > 0 {
+			if len(c) > 0 {
 				n.traffic.Commits++
 			}
 			n.traffic.Bytes += uint64(len(p.Data))
-			n.traffic.Packed += uint64(packed)
 			n.mu.Unlock()
 			select {
 			case pending <- c:

@@ -2,46 +2,56 @@ package store
 
 import (
 	"bytes"
-	"context"
 	"crypto/aes"
-	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
-	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 
-	"mycelium/v7/contract"
+	"golang.org/x/crypto/xts"
 )
 
-// Seal hides what private work says from whoever finds a copy of the database
-// (#1176): its output, commands, settings, failure texts and receiver
-// addresses. The rest of a row stays readable, so SQLite can still select by
-// it. A machine that only stands by has the key in memory at most.
+// Seal encrypts a queue's database page by page, so that a copy on another
+// machine says nothing to who finds it (#1176): no row, no index, no freed
+// page. SQLite works on such a file through the VFS in sealed.go. A page is the
+// same bytes in the database, in SQLite's WAL and in the log that the members
+// share, so what a commit wrote is sent as it is.
+//
+// XTS is what disk encryption uses. It keeps a page's size and ties the page to
+// its number. It doesn't show that someone changed a page: the checksums of the
+// rows and of the pages are for that.
 type Seal struct {
-	key  string // as in its file
-	salt []byte
-	own  cipher.AEAD
-
-	mu     sync.Mutex
-	others map[string]cipher.AEAD // by salt
-
-	rule atomic.Pointer[func(project string) bool]
+	key   string // as in its file
+	id    [sealID]byte
+	xts   *xts.Cipher
+	vfs   string
+	files map[sealedKind]uintptr // SQLite's methods for them, under sealsMu
 }
 
 const (
-	sealSalt    = 16
-	sealedField = "sealed"
+	sealedPage = 4096 // the only page size of a sealed database
+	sealID     = 12
+	// Instead of SQLite's own 16 bytes, a sealed file begins with this and the
+	// ID of its key. 16 bytes follow as they are: the size of a page, format
+	// versions, the count of changes and the count of pages.
+	sealMagic = "myq1"
+	pageHead  = 32
+	sqliteIs  = "SQLite format 3\x00"
+)
+
+// ErrSealed means that this process wasn't given the key (NewSeal).
+var ErrSealed = errors.New("store: this copy of the queue is encrypted, and its key isn't here")
+
+var (
+	sealsMu sync.Mutex
+	seals   = map[string]*Seal{} // by ID
 )
 
 // NewSealKey makes a key, as text for a file.
@@ -51,535 +61,167 @@ func NewSealKey() string {
 	return hex.EncodeToString(key)
 }
 
-// NewSeal uses a key's text. Each process seals with a key derived for it
-// alone, so that random nonces never run out.
+// NewSeal uses a key's text. From then on this process can open the databases
+// that have it.
 func NewSeal(key string) (*Seal, error) {
-	s := &Seal{key: strings.TrimSpace(key), salt: make([]byte, sealSalt), others: map[string]cipher.AEAD{}}
-	rand.Read(s.salt)
-	var err error
-	s.own, err = s.derive(s.salt)
-	return s, err
-}
-
-func (s *Seal) derive(salt []byte) (cipher.AEAD, error) {
-	raw, err := hex.DecodeString(s.key)
+	key = strings.TrimSpace(key)
+	raw, err := hex.DecodeString(key)
 	if err != nil || len(raw) != 32 {
-		return nil, errors.New("store: the key to private work is unreadable")
+		return nil, errors.New("store: the queue's key is unreadable")
 	}
-	key, err := hkdf.Key(sha256.New, raw, salt, "mycelium private fields 1", 32)
+	s := &Seal{key: key, files: map[sealedKind]uintptr{}}
+	id := sha256.Sum256([]byte("mycelium queue key " + key))
+	copy(s.id[:], id[:])
+	sealsMu.Lock()
+	defer sealsMu.Unlock()
+	if was := seals[s.ID()]; was != nil {
+		return was, nil
+	}
+	pages, err := hkdf.Key(sha256.New, raw, nil, "mycelium queue pages 1", 64)
 	if err != nil {
 		return nil, err
 	}
-	b, err := aes.NewCipher(key)
-	if err != nil {
+	if s.xts, err = xts.NewCipher(aes.NewCipher, pages); err != nil {
 		return nil, err
 	}
-	return cipher.NewGCMWithRandomNonce(b)
+	if err := s.register(); err != nil {
+		return nil, err
+	}
+	seals[s.ID()] = s
+	return s, nil
 }
 
 // Key is the key's text.
 func (s *Seal) Key() string { return s.key }
 
 // ID tells keys apart and gives nothing of the key away.
-func (s *Seal) ID() string {
-	sum := sha256.Sum256([]byte("mycelium private work " + s.key))
-	return hex.EncodeToString(sum[:16])
-}
+func (s *Seal) ID() string { return hex.EncodeToString(s.id[:]) }
 
-// keySetting holds the ID of the key that a database's private work has.
-const keySetting = "store.key"
-
-// NeedsKey refuses a database whose private work is sealed.
-type NeedsKey struct{ ID string }
-
-func (e *NeedsKey) Error() string {
-	return "store: this database holds sealed private work, and its key is not here"
-}
-
-// hasKey asks through the connections that the run goes on with. Another one
-// would fold in the WAL as it closed, and with it the trace of a crash.
-func (d *DB) hasKey() error {
-	if d.seal != nil || d.scratch {
-		return nil
+// seal encrypts page no in place.
+func (s *Seal) seal(no uint32, page []byte) {
+	if no == 1 {
+		copy(page, sealMagic)
+		copy(page[len(sealMagic):], s.id[:])
+		page = page[pageHead:]
 	}
-	var id string
-	if err := d.Read(func(tx *Tx) error { _, err := tx.Get(Settings, keySetting, &id); return err }); err != nil || id == "" {
-		return err
-	}
-	return &NeedsKey{id}
+	s.xts.Encrypt(page, page, uint64(no))
 }
 
-// KeyID says which key the database in file needs, or "" for none. It reads the
-// file alone, so it is only for one that has no WAL: a copy that the log wrote.
-// Nothing may write to it meanwhile, and nothing of it changes.
-func KeyID(file string) (id string, err error) {
-	if info, err := os.Stat(file); errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+// open decrypts page no in place. One that was never written stays empty.
+func (s *Seal) open(no uint32, page []byte) {
+	if no == 1 {
+		copy(page, sqliteIs)
+		page = page[pageHead:]
+	} else if binary.LittleEndian.Uint64(page) == 0 && bytes.Count(page, []byte{0}) == len(page) {
+		return
+	}
+	s.xts.Decrypt(page, page, uint64(no))
+}
+
+// KeyID says which key the closed database in file needs, or "" for a plain one.
+// If this process had it open, closing it here would end SQLite's locks on it:
+// https://www.sqlite.org/howtocorrupt.html#_posix_advisory_locks_canceled_by_a_separate_thread_doing_close_
+func KeyID(file string) (string, error) {
+	f, err := os.Open(file)
+	if errors.Is(err, os.ErrNotExist) {
 		return "", nil // it is yet to be made
-	}
-	name, err := sqlitePath(file)
-	if err != nil {
+	} else if err != nil {
 		return "", err
 	}
-	d, err := sql.Open("sqlite", sqliteDSN(name, "mode=ro&immutable=1"))
-	if err != nil {
+	defer f.Close()
+	return keyID(f)
+}
+
+func keyID(f io.ReaderAt) (string, error) {
+	head := make([]byte, len(sealMagic)+sealID)
+	if _, err := f.ReadAt(head, 0); err != nil && !errors.Is(err, io.EOF) {
 		return "", err
 	}
-	defer d.Close()
-	var data []byte
-	err = d.QueryRow("SELECT data FROM settings WHERE id=?", keySetting).Scan(&data)
-	if errors.Is(err, sql.ErrNoRows) || err != nil && strings.Contains(err.Error(), "no such table") {
-		return "", nil
+	if id, ok := bytes.CutPrefix(head, []byte(sealMagic)); ok {
+		return hex.EncodeToString(id), nil
 	}
+	return "", nil
+}
+
+func sealWith(id string) (*Seal, error) {
+	sealsMu.Lock()
+	defer sealsMu.Unlock()
+	s := seals[id]
+	if s == nil && id != "" {
+		return nil, fmt.Errorf("%w (ID %s)", ErrSealed, id)
+	}
+	return s, nil
+}
+
+// sealOf is the key of the closed database in file, or nil for a plain one.
+func sealOf(file string) (*Seal, error) {
+	id, err := KeyID(file)
+	if err != nil {
+		return nil, err
+	}
+	return sealWith(id)
+}
+
+// plainFile reads a database as if it were never sealed.
+type plainFile struct {
+	io.Closer
+	in   io.Reader
+	seal *Seal
+	no   uint32
+	page []byte
+	rest []byte
+}
+
+// OpenPlain reads the closed database in file, decrypted if it is sealed.
+func OpenPlain(file string) (io.ReadCloser, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return nil, err
+	}
+	id, err := keyID(f)
+	var seal *Seal
 	if err == nil {
-		err = json.Unmarshal(data, &id)
-	}
-	return id, Corrupt(err)
-}
-
-// Rule says whose projects are private. Production jobs always are, and jobs
-// whose data must not outlive them on a machine.
-func (s *Seal) Rule(private func(project string) bool) { s.rule.Store(&private) }
-
-func (s *Seal) ruled(project string) bool {
-	f := s.rule.Load()
-	return f == nil || (*f)(project) // before anyone said, all are
-}
-
-func (s *Seal) hides(j contract.Spec) bool {
-	return j.WorkerData != "" || j.EffectiveClass() == "production" || s.ruled(j.Project)
-}
-
-func (s *Seal) close(table string, plain []byte) string {
-	return base64.StdEncoding.EncodeToString(append(slices.Clone(s.salt), s.own.Seal(nil, nil, plain, []byte(table))...))
-}
-
-func (s *Seal) open(table, box string) ([]byte, error) {
-	raw, err := base64.StdEncoding.DecodeString(box)
-	if err != nil || len(raw) < sealSalt {
-		return nil, errors.New("store: a sealed value is unreadable")
-	}
-	salt, with := raw[:sealSalt], s.own
-	if !bytes.Equal(salt, s.salt) {
-		s.mu.Lock()
-		if with = s.others[string(salt)]; with == nil {
-			if with, err = s.derive(salt); err == nil {
-				s.others[string(salt)] = with
-			}
-		}
-		s.mu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-	}
-	plain, err := with.Open(nil, nil, raw[sealSalt:], []byte(table))
-	if err != nil {
-		return nil, fmt.Errorf("store: private work sealed with another key: %w", err)
-	}
-	return plain, nil
-}
-
-// sealedFields are the parts of each table's rows that say what private work
-// is, says or produces. "*" stands for every entry of a list or object.
-var sealedFields = func() map[string][][]string {
-	job := `spec.args spec.run.command spec.run.env spec.run.sidecars spec.run.workdir spec.execution spec.environment.files spec.extension_check
-		spec.fan_out.pieces.*.args spec.reason spec.requirement_reasons cause.reason reason last_hold.reason last_hold.detail last_hold.next piece_holds.*.*.reason
-		piece_holds.*.*.detail piece_holds.*.*.next launch_failures.*.*.detail form_why no_guest needs_you pause.reason`
-	for _, stage := range strings.Fields(job) {
-		if rest, ok := strings.CutPrefix(stage, "spec."); ok && !strings.HasPrefix(rest, "fan_out") {
-			job += " spec.pipeline.stages.*.job." + rest
-		}
-	}
-	out := map[string][][]string{}
-	for table, paths := range map[string]string{
-		Jobs:         job,
-		Attempts:     "cause.reason stays_why environment_view.reason",
-		Logs:         "text raw",
-		Ledger:       "reason",
-		Observations: "no_guest form.refused",
-		Receivers:    "url",
-		// A build belongs to no project, so these are sealed for every one, and
-		// so are receivers, which any job of their project can use.
-		Machines: "preparations.*.fault.log preparations.*.fault.cause.reason load_failures.*.*.detail",
-	} {
-		for _, path := range strings.Fields(paths) {
-			out[table] = append(out[table], strings.Split(path, "."))
-		}
-	}
-	out[Settings] = [][]string{{}} // whole
-	return out
-}()
-
-// textSettings hold what failed programs said.
-var textSettings = map[string]bool{"core.learned": true, "core.trials": true}
-
-// take moves what paths name out of the JSON value at raw. It returns the rest
-// and what it took, both nil when there was nothing.
-func take(raw json.RawMessage, paths [][]string) (rest, taken json.RawMessage, err error) {
-	kids := map[string][][]string{}
-	for _, p := range paths {
-		if len(p) == 0 {
-			return nil, raw, nil
-		}
-		kids[p[0]] = append(kids[p[0]], p[1:])
-	}
-	get, put, err := parts(raw)
-	if err != nil || get == nil {
-		return nil, nil, err
-	}
-	out := map[string]json.RawMessage{}
-	for name, below := range kids {
-		names := []string{name}
-		if name == "*" {
-			names = slices.Collect(get.keys())
-		}
-		for _, name := range names {
-			v, ok := get.at(name)
-			if !ok || string(v) == "null" {
-				continue
-			}
-			left, some, err := take(v, below)
-			if err != nil {
-				return nil, nil, err
-			}
-			if some != nil {
-				out[name] = some
-				put(name, left)
-			}
-		}
-	}
-	if len(out) == 0 {
-		return nil, nil, nil
-	}
-	if taken, err = json.Marshal(out); err != nil {
-		return nil, nil, err
-	}
-	rest, err = get.join()
-	return rest, taken, err
-}
-
-// container is a JSON object or list whose entries stay as they were written.
-type container struct {
-	object map[string]json.RawMessage
-	list   []json.RawMessage
-}
-
-func parts(raw json.RawMessage) (c *container, put func(string, json.RawMessage), err error) {
-	c = &container{}
-	switch raw = bytes.TrimSpace(raw); {
-	case len(raw) > 0 && raw[0] == '{':
-		err = json.Unmarshal(raw, &c.object)
-	case len(raw) > 0 && raw[0] == '[':
-		err = json.Unmarshal(raw, &c.list)
-	default:
-		return nil, nil, nil
-	}
-	return c, c.put, err
-}
-
-func (c *container) keys() func(func(string) bool) {
-	return func(yield func(string) bool) {
-		for i := range c.list {
-			if !yield(strconv.Itoa(i)) {
-				return
-			}
-		}
-		for k := range c.object {
-			if !yield(k) {
-				return
-			}
-		}
-	}
-}
-
-func (c *container) at(name string) (json.RawMessage, bool) {
-	if c.list != nil {
-		i, err := strconv.Atoi(name)
-		if err != nil || i < 0 || i >= len(c.list) {
-			return nil, false
-		}
-		return c.list[i], true
-	}
-	v, ok := c.object[name]
-	return v, ok
-}
-
-// put with nothing removes an entry of an object, and empties one of a list.
-func (c *container) put(name string, v json.RawMessage) {
-	if c.list != nil {
-		if i, err := strconv.Atoi(name); err == nil && i >= 0 && i < len(c.list) {
-			if v == nil {
-				v = json.RawMessage("null")
-			}
-			c.list[i] = v
-		}
-	} else if v == nil {
-		delete(c.object, name)
-	} else {
-		c.object[name] = v
-	}
-}
-
-func (c *container) join() (json.RawMessage, error) {
-	if c.list != nil {
-		return json.Marshal(c.list)
-	}
-	return json.Marshal(c.object)
-}
-
-// give puts back what take took from the same value.
-func give(raw, taken json.RawMessage, paths [][]string) (json.RawMessage, error) {
-	kids := map[string][][]string{}
-	for _, p := range paths {
-		if len(p) == 0 {
-			return taken, nil
-		}
-		kids[p[0]] = append(kids[p[0]], p[1:])
-	}
-	c, put, err := parts(raw)
-	if err != nil {
-		return nil, err
-	}
-	var some map[string]json.RawMessage
-	if err := json.Unmarshal(taken, &some); err != nil {
-		return nil, err
-	}
-	for name, v := range some {
-		was, _ := c.at(name)
-		next, err := give(was, v, append(slices.Clone(kids[name]), kids["*"]...))
-		if err != nil {
-			return nil, err
-		}
-		put(name, next)
-	}
-	return c.join()
-}
-
-// seal hides the private parts of a row about to be written.
-func (s *Seal) seal(table string, data []byte) ([]byte, error) {
-	rest, taken, err := take(data, sealedFields[table])
-	if err != nil || taken == nil {
-		return data, err
-	}
-	var row map[string]json.RawMessage
-	if rest != nil {
-		err = json.Unmarshal(rest, &row)
-	} else {
-		row = map[string]json.RawMessage{}
+		seal, err = sealWith(id)
 	}
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, f.Close())
 	}
-	if row[sealedField], err = json.Marshal(s.close(table, taken)); err != nil {
-		return nil, err
+	if seal == nil {
+		return f, nil
 	}
-	return json.Marshal(row)
+	return &plainFile{Closer: f, in: f, seal: seal, page: make([]byte, sealedPage)}, nil
 }
 
-var sealedMark = []byte(`"` + sealedField + `":"`)
-
-// unseal is a stored row as it was given. Text can't hold the mark: its quotes
-// are escaped.
-func (s *Seal) unseal(table string, data []byte) ([]byte, error) {
-	if s == nil { // nothing is sealed: see hasKey
-		return data, nil
+func (p *plainFile) Read(b []byte) (int, error) {
+	if len(p.rest) == 0 {
+		if _, err := io.ReadFull(p.in, p.page); err != nil {
+			return 0, err
+		}
+		p.no++
+		p.seal.open(p.no, p.page)
+		p.rest = p.page
 	}
-	if len(sealedFields[table]) == 0 || !bytes.Contains(data, sealedMark) {
-		return data, nil
-	}
-	var row map[string]json.RawMessage
-	if err := json.Unmarshal(data, &row); err != nil || row[sealedField] == nil {
-		return data, nil // the reader reports what it can't decode
-	}
-	var box string
-	if err := json.Unmarshal(row[sealedField], &box); err != nil {
-		return nil, err
-	}
-	taken, err := s.open(table, box)
-	if err != nil {
-		return nil, err
-	}
-	delete(row, sealedField)
-	rest, err := json.Marshal(row)
-	if err != nil {
-		return nil, err
-	}
-	return give(rest, taken, sealedFields[table])
+	n := copy(b, p.rest)
+	p.rest = p.rest[n:]
+	return n, nil
 }
 
-// private reports whether a row of table with these index columns belongs to
-// private work.
-func (t *Tx) private(table, id string, v any, cols []any) (bool, error) {
-	if len(sealedFields[table]) == 0 {
-		return false, nil
-	}
-	job := id
-	switch table {
-	case Machines, Receivers:
-		return true, nil
-	case Settings:
-		return textSettings[id], nil
-	case Jobs:
-		if j, ok := v.(*Job); ok {
-			return t.seal.hides(j.Spec), nil
+// sealTo writes the plain database that in gives.
+func (s *Seal) sealTo(out io.Writer, in io.Reader) error {
+	page := make([]byte, sealedPage)
+	for no := uint32(1); ; no++ {
+		if _, err := io.ReadFull(in, page); errors.Is(err, io.EOF) && no > 1 {
+			return nil
+		} else if err != nil {
+			return err
 		}
-	case Attempts, Logs, Ledger:
-		job, _ = cols[0].(string)
-	case Observations:
-		if o, ok := v.(contract.Observation); ok {
-			job = o.Job
+		// https://www.sqlite.org/fileformat2.html#page_size
+		if no == 1 && (string(page[:len(sqliteIs)]) != sqliteIs || binary.BigEndian.Uint16(page[16:]) != sealedPage) {
+			return fmt.Errorf("store: only a database with pages of %d bytes can be encrypted", sealedPage)
+		}
+		s.seal(no, page)
+		if _, err := out.Write(page); err != nil {
+			return err
 		}
 	}
-	return t.privateJob(job)
 }
-
-// privateJob looks a job's row up once in each transaction. One without a row
-// counts as private.
-func (t *Tx) privateJob(id string) (bool, error) {
-	if known, ok := t.privates[id]; ok {
-		return known, nil
-	}
-	var j Job // only what says so
-	err := t.tx.QueryRow("SELECT project, coalesce(json_extract(data, '$.spec.worker_data'), ''), coalesce(json_extract(data, '$.spec.class'), ''), coalesce(json_extract(data, '$.spec.priority'), '') FROM jobs WHERE id=?", id).
-		Scan(&j.Spec.Project, &j.Spec.WorkerData, &j.Spec.Class, &j.Spec.Priority)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-	private := err != nil || t.seal.hides(j.Spec)
-	if t.privates == nil {
-		t.privates = map[string]bool{}
-	}
-	t.privates[id] = private
-	return private, nil
-}
-
-// stored is v as its row holds it.
-func (t *Tx) stored(table, id string, v any, cols []any) ([]byte, error) {
-	data, err := json.Marshal(v)
-	if err != nil || t.seal == nil {
-		return data, err
-	}
-	private, err := t.private(table, id, v, cols)
-	if err != nil || !private {
-		return data, err
-	}
-	return t.seal.seal(table, data)
-}
-
-// Reseal writes every row as the rule now has it: private work sealed, or, when
-// open is set, everything readable again. It takes a few rows at a time, so
-// decisions go on between, and overwrites what it replaces.
-func (d *DB) Reseal(ctx context.Context, open bool) error {
-	for table := range sealedFields {
-		key := "id"
-		if _, ok := appended[table]; ok {
-			key = "n"
-		}
-		var last any
-		for more := true; more; {
-			start := diskClock.Now()
-			var size int64
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if _, err := d.Write(func(t *Tx) (err error) {
-				if _, err := t.tx.Exec("PRAGMA secure_delete=1"); err != nil {
-					return err
-				}
-				last, size, more, err = t.reseal(table, key, last, open)
-				_, undone := t.tx.Exec("PRAGMA secure_delete=0")
-				return errors.Join(err, undone)
-			}); err != nil {
-				return fmt.Errorf("store: seal %s: %w", table, err)
-			}
-			if d.shipping == nil {
-				continue // nobody waits for it
-			}
-			if err := Yield(ctx, start, size); err != nil {
-				return err
-			}
-		}
-	}
-	_, err := d.Write(func(t *Tx) error {
-		if open {
-			return t.Delete(Settings, keySetting)
-		}
-		return t.Put(Settings, keySetting, d.seal.ID())
-	})
-	return err
-}
-
-func (t *Tx) reseal(table, key string, after any, open bool) (last any, size int64, more bool, err error) {
-	const each = 200
-	job := "''"
-	switch table {
-	case Attempts, Logs, Ledger:
-		job = "job"
-	case Observations:
-		job = "coalesce(json_extract(data, '$.job'), '')"
-	case Jobs:
-		job = "id"
-	}
-	where, args := "1", []any{}
-	if after != nil {
-		where, args = key+">?", []any{after}
-	}
-	rows, err := t.tx.Query("SELECT "+key+", data, "+job+", "+t.intact(table, "")+" FROM "+table+" WHERE "+where+" ORDER BY "+key+" LIMIT "+strconv.Itoa(each), args...)
-	if err != nil {
-		return nil, 0, false, err
-	}
-	type row struct {
-		key  any
-		job  string
-		data []byte
-	}
-	var all []row
-	for rows.Next() {
-		var r row
-		var intact bool
-		if err = rows.Scan(&r.key, &r.data, &r.job, &intact); err == nil && !intact {
-			err = corruptRow(table, fmt.Sprint(r.key))
-		}
-		if err != nil {
-			break
-		}
-		all = append(all, r)
-	}
-	if err = errors.Join(err, rows.Err(), rows.Close()); err != nil || len(all) == 0 {
-		return nil, 0, false, err
-	}
-	for _, r := range all {
-		size += int64(len(r.data))
-		sealed := bytes.Contains(r.data, sealedMark)
-		private := table == Machines || table == Receivers
-		if table == Settings {
-			private = textSettings[fmt.Sprint(r.key)]
-		} else if !private && !open {
-			if private, err = t.privateJob(r.job); err != nil {
-				return nil, 0, false, err
-			}
-		}
-		if private = private && !open; private == sealed {
-			continue
-		}
-		next, err := t.seal.unseal(table, r.data)
-		if err == nil && private {
-			next, err = t.seal.seal(table, next)
-		}
-		if err != nil {
-			return nil, 0, false, err
-		}
-		if bytes.Equal(next, r.data) {
-			continue // nothing in it to hide
-		}
-		if _, err := t.affected("UPDATE "+table+" SET data=? WHERE "+key+"=?", next, r.key); err != nil {
-			return nil, 0, false, err
-		}
-	}
-	return all[len(all)-1].key, size, len(all) == each, nil
-}
-
-// SealWith sets the key of a database opened alone, before it is read.
-func (d *DB) SealWith(s *Seal) { d.seal = s }
-
-// Seal is what private work is sealed with, nil when nothing is.
-func (d *DB) Seal() *Seal { return d.seal }

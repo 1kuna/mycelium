@@ -321,6 +321,10 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	if err := f.call("http://"+net.JoinHostPort(b.is.IP, hereAt), contract.RoutePing, nil, nil); err != nil {
 		t.Errorf("a standby doesn't hand its machine's programs on: %v", err)
 	}
+	name := func(s *seat) string {
+		id, _ := os.ReadFile(filepath.Join(filepath.Dir(s.is.DB), "standby", "id"))
+		return string(id)
+	}
 	submit := func() (job contract.Job, err error) {
 		err = f.call("https://queue", contract.RouteSubmit, contract.Spec{Name: "one", Project: "private", SubmissionKey: "one",
 			Run: contract.RunSpec{Command: []string{"true", "the-secret-argument"}}}, &job)
@@ -329,6 +333,12 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	job, err := submit()
 	if err != nil {
 		t.Fatal(err)
+	}
+	for id, member := range map[string]bool{"b/of-old": false, "": false, name(b): true} { // the token alone gets no key
+		var told contract.SeatReply
+		if err := f.call("https://queue", contract.RouteSeatReport, standby.Report{ID: id}, &told); err != nil || (told.Key != "") != member {
+			t.Errorf("the queue gave %q the key %q: %v", id, told.Key, err)
+		}
 	}
 	there := func() { // the same submission finds its job
 		t.Helper()
@@ -347,14 +357,16 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := disk.WriteAt([]byte("not what the queue wrote"), 2*4096+100); err != nil {
+	size, err := disk.Seek(0, io.SeekEnd)
+	if err != nil {
 		t.Fatal(err)
 	}
-	disk.Close()
-	name := func(s *seat) string {
-		id, _ := os.ReadFile(filepath.Join(filepath.Dir(s.is.DB), "standby", "id"))
-		return string(id)
+	for at := int64(4096); at < size; at += 4096 { // the log still has some of the pages, and mends them
+		if _, err := disk.WriteAt([]byte("not what the queue wrote"), at+100); err != nil {
+			t.Fatal(err)
+		}
 	}
+	disk.Close()
 	was := name(b)
 	b.start()
 	f.until("b begins again", func() bool { return name(b) != was })
@@ -411,8 +423,8 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 		if err != nil || d.IsDir() || !d.Type().IsRegular() {
 			return nil
 		}
-		if data, _ := os.ReadFile(path); d.Name() == contract.PrivateWorkKey || bytes.Contains(data, []byte("the-secret-argument")) {
-			t.Errorf("private work or its key is readable on a member: %s", path)
+		if data, _ := os.ReadFile(path); d.Name() == contract.QueueKey || slices.ContainsFunc([]string{"the-secret-argument", "private", "submission_key"}, func(word string) bool { return bytes.Contains(data, []byte(word)) }) {
+			t.Errorf("the queue or its key is readable on a member: %s", path)
 		}
 		return nil
 	})

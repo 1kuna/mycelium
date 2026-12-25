@@ -1,6 +1,7 @@
 package standby
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -16,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,20 +47,26 @@ func take(t *testing.T, dir string) *store.Claim {
 	return q
 }
 
-func seed(t *testing.T, c Config) {
+// seed starts the log of a new queue, and returns its key.
+func seed(t *testing.T, c Config) string {
 	t.Helper()
+	seal, err := store.NewSeal(store.NewSealKey())
+	must(t, err)
 	db, err := c.Queue.Open(contract.SystemClock{}, nil)
 	must(t, err)
 	must(t, db.Close())
-	file, err := c.Queue.Rewrite(c.Queue.File(), contract.SystemClock{}, func(*store.DB) error { return nil })
+	file, err := c.Queue.Rewrite(c.Queue.File(), seal)
 	must(t, err)
 	must(t, Seed(c, file))
+	return seal.Key()
 }
 
 // end makes the queue a plain one again.
 func end(t *testing.T, q *store.Claim) {
 	t.Helper()
 	file, err := End(t.Context(), Config{Queue: q})
+	must(t, err)
+	file, err = q.Rewrite(file, nil)
 	must(t, err)
 	must(t, q.Plain(file))
 }
@@ -177,6 +185,151 @@ func address(t *testing.T) string {
 	defer l.Close()
 	return l.Addr().String()
 }
+
+// What another machine holds, and what it is sent, must say nothing of what the
+// queue does: not while it stands by, nor when it leads, nor of what was
+// deleted. One that left gets nothing new. The link is plain here, so that the
+// test sees what the members say inside TLS.
+func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
+	t.Parallel()
+	home := Config{ID: "home", Listen: address(t), Queue: take(t, t.TempDir())}
+	other := Config{ID: "other", Listen: address(t), Queue: take(t, t.TempDir()), Joins: true}
+	seed(t, home)
+	n, err := Start(home)
+	must(t, err)
+	old := &queue{Node: n}
+	old.lead(t)
+	write := func(q *queue, from, to int) {
+		for i := from; i < to; i++ {
+			_, err := q.db.Write(func(tx *store.Tx) error {
+				id := fmt.Sprintf("secret-id-%d", i)
+				_, err := tx.Append(store.Logs, store.LogRow{Job: id, Text: strings.Repeat("secret-log ", 500)}, id, int64(i))
+				return errors.Join(err, tx.Delete(store.Jobs, fmt.Sprintf("secret-id-%d", i-5)),
+					tx.PutJob(&store.Job{ID: id, Spec: contract.Spec{Project: "secret-project", Name: "secret-name", SubmissionKey: "secret-key-" + id, Run: contract.RunSpec{Command: []string{"/secret/path"}}}}))
+			})
+			must(t, err)
+		}
+		must(t, q.Confirm())
+	}
+	write(old, 0, 100)
+
+	// Everything between the two goes through here.
+	var said safeBuffer
+	through := func(to string) string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		must(t, err)
+		t.Cleanup(func() { l.Close() })
+		go func() {
+			for {
+				in, err := l.Accept()
+				if err != nil {
+					return
+				}
+				out, err := net.Dial("tcp", to)
+				if err != nil {
+					in.Close()
+					continue
+				}
+				for _, c := range [][2]net.Conn{{in, out}, {out, in}} {
+					go func() { io.Copy(io.MultiWriter(c[0], &said), c[1]); c[0].Close() }()
+				}
+			}
+		}()
+		return l.Addr().String()
+	}
+	n, err = Start(other)
+	must(t, err)
+	next := &queue{Node: n}
+	must(t, old.Raft.AddVoter("home", raft.ServerAddress(through(home.Listen)), 0, 0).Error())
+	must(t, old.Raft.AddVoter("other", raft.ServerAddress(through(other.Listen)), 0, 0).Error())
+	write(old, 100, 200)
+
+	// While one of the two was away the other had no majority, so either may lead.
+	leads := func(back *queue, id raft.ServerID) {
+		for by := raft.ServerID(""); by != id; time.Sleep(50 * time.Millisecond) {
+			if _, by = back.Raft.LeaderWithID(); by == back.ID() {
+				back.Move(id)
+			}
+		}
+	}
+	level := func() {
+		for next.Raft.AppliedIndex() < old.Raft.CommitIndex() {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	silent := func(what string, data []byte) {
+		t.Helper()
+		for _, word := range []string{"secret", "CREATE", "queued", "SQLite format"} {
+			if at := bytes.Index(data, []byte(word)); at >= 0 && !((word == "CREATE" || word == "SQLite format") && strings.HasPrefix(what, "log.db")) {
+				t.Errorf("%s says %q", what, data[max(0, at-20):min(len(data), at+60)])
+			}
+		}
+	}
+	files := func() (bytes int) {
+		t.Helper()
+		must(t, filepath.WalkDir(filepath.Dir(other.Queue.Dir()), func(path string, e fs.DirEntry, err error) error {
+			if err != nil || !e.Type().IsRegular() {
+				return err
+			}
+			data, err := os.ReadFile(path)
+			silent(e.Name(), data)
+			bytes += len(data)
+			return err
+		}))
+		return bytes
+	}
+	level()
+	if held, sent := files(), len(said.all()); held < 1<<20 || sent < 1<<20 {
+		t.Fatalf("it holds %d bytes and was sent %d", held, sent)
+	}
+	must(t, old.db.Close())
+	must(t, old.Move("other"))
+	must(t, old.Close())
+	home.Queue, home.Joins = take(t, filepath.Dir(home.Queue.File())), true
+	n, err = Start(home)
+	must(t, err)
+	old = &queue{Node: n}
+	leads(old, "other")
+	next.lead(t)
+	write(next, 200, 300)
+	files()
+	silent("the link", said.all())
+
+	// It hands the queue back and leaves.
+	must(t, next.db.Close())
+	must(t, next.Move("home"))
+	must(t, next.Close())
+	other.Queue = take(t, filepath.Dir(other.Queue.File()))
+	n, err = Start(other)
+	must(t, err)
+	next = &queue{Node: n}
+	leads(next, "home")
+	old.lead(t)
+	must(t, old.Confirm())
+	level()
+	must(t, old.Raft.RemoveServer("other", 0, 0).Error())
+	was, last := len(said.all()), next.Raft.LastIndex()
+	write(old, 300, 400)
+	if sent := len(said.all()) - was; sent > 64<<10 || next.Raft.LastIndex() > last+1 {
+		t.Errorf("a machine that left was sent %d bytes, and has %d new entries", sent, next.Raft.LastIndex()-last)
+	}
+	must(t, old.db.Close())
+	must(t, errors.Join(old.Close(), next.Close()))
+}
+
+type safeBuffer struct {
+	mu sync.Mutex
+	b  []byte
+}
+
+func (s *safeBuffer) Write(b []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.b = append(s.b, b...)
+	return len(b), nil
+}
+
+func (s *safeBuffer) all() []byte { s.mu.Lock(); defer s.mu.Unlock(); return bytes.Clone(s.b) }
 
 func TestTakeover(t *testing.T) {
 	t.Parallel()
@@ -537,19 +690,12 @@ func TestACopyReplacesALogThatWentAnotherWay(t *testing.T) {
 	last(0)
 }
 
-// visit starts another program that reads the database. It returns once that has
-// it open, and the program stays until leave is called.
-func visit(t *testing.T, path, mode string) (leave func()) {
+// visit starts another process that reads the database as myce does. It returns
+// once that has it open, and the process stays until leave is called.
+func visit(t *testing.T, path, key string) (leave func()) {
 	t.Helper()
-	python, err := exec.LookPath("python3")
-	if err != nil {
-		t.Skip(err)
-	}
-	cmd := exec.Command(python, "-c", `import sqlite3,sys
-c=sqlite3.connect("file:"+sys.argv[1]+"?mode="+sys.argv[2],uri=True)
-print(c.execute("SELECT count(*) FROM meta").fetchone()[0],flush=True)
-sys.stdin.read()
-c.close()`, path, mode)
+	cmd := exec.Command(os.Args[0], "-test.run=^TestReader$")
+	cmd.Env = append(os.Environ(), "READER_FILE="+path, "READER_KEY="+key)
 	cmd.Stderr = os.Stderr
 	in, err := cmd.StdinPipe()
 	must(t, err)
@@ -557,10 +703,26 @@ c.close()`, path, mode)
 	must(t, err)
 	must(t, cmd.Start())
 	t.Cleanup(func() { cmd.Process.Kill() })
-	if _, err := out.Read(make([]byte, 1)); err != nil {
-		t.Fatalf("the reader opened nothing: %v", err)
+	if said, err := bufio.NewReader(out).ReadString('\n'); said != "open\n" {
+		t.Fatalf("the reader opened nothing: %q %v", said, err)
 	}
 	return func() { t.Helper(); must(t, errors.Join(in.Close(), cmd.Wait())) }
+}
+
+// TestReader is visit's process.
+func TestReader(t *testing.T) {
+	if os.Getenv("READER_FILE") == "" {
+		t.Skip("only for visit")
+	}
+	_, err := store.NewSeal(os.Getenv("READER_KEY"))
+	must(t, err)
+	db, err := store.OpenReader(os.Getenv("READER_FILE"))
+	must(t, err)
+	var rows int
+	must(t, db.QueryRow("SELECT count(*) FROM meta").Scan(&rows))
+	fmt.Println("open")
+	io.Copy(io.Discard, os.Stdin)
+	must(t, db.Close())
 }
 
 // lastRun is the database of the current or last run.
@@ -574,69 +736,65 @@ func lastRun(t *testing.T, dir string) string {
 	return all[0]
 }
 
-// Whoever is last to close a SQLite database moves its WAL into the file. A
-// program that reads the queue's while the queue is down does that too, with
-// decisions the log may lack, and may still have it open at the next start.
+// Whoever is last to close a SQLite database can move its WAL into the file, with
+// decisions the log may lack. A command that reads the queue's while the queue is
+// down may be that, and may still have it open at the next start.
 func TestReadersChangeNothing(t *testing.T) {
-	for _, mode := range []string{"rw", "ro"} {
-		t.Run(mode, func(t *testing.T) {
-			t.Parallel()
-			c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
-			seed(t, c)
-			n, err := Start(c)
-			must(t, err)
-			q := &queue{Node: n}
-			q.lead(t)
-			var leave []func()
-			for run := range 4 {
-				key := fmt.Sprint(run)
-				put(t, q.db, key, bytes.Repeat([]byte{byte(run)}, 100_000))
-				put(t, q.db, "last", key)
-				must(t, q.Confirm())
-				leave = append(leave, visit(t, lastRun(t, filepath.Dir(c.Queue.File())), mode)) // stays over the next two stops
-				if len(leave) > 2 {
-					leave[0]()
-					leave = leave[1:]
-				}
-				old, dir := q, ""
-				if run%2 == 0 { // the power goes
-					dir = freeze(t, c.Queue)
-				}
-				must(t, old.db.Close())
-				must(t, old.Close())
-				if dir == "" {
-					dir = filepath.Dir(c.Queue.File())
-				}
-				visit(t, lastRun(t, dir), mode)() // comes and goes while the queue is down
-				leave = append(leave, visit(t, lastRun(t, dir), mode))
-				c.Queue = take(t, dir)
-				n, err = Start(c)
-				must(t, err)
-				q = &queue{Node: n}
-				q.lead(t)
-				if got := get(t, q.db, "last"); got != key {
-					t.Fatalf("holds %q, want %q", got, key)
-				}
-				must(t, q.db.Verify(t.Context()))
-			}
-			for _, leave := range leave {
-				leave()
-			}
-			put(t, q.db, "last", "end")
-			must(t, q.db.Close())
-			must(t, q.Close())
-			c.Queue = take(t, filepath.Dir(c.Queue.File()))
-			end(t, c.Queue)
-			db, err := c.Queue.Open(contract.SystemClock{}, nil)
-			must(t, err)
-			if got := get(t, db, "last"); got != "end" {
-				t.Errorf("the plain queue holds %q", got)
-			}
-			must(t, db.Verify(t.Context()))
-			must(t, db.Close())
-			must(t, c.Queue.Close())
-		})
+	t.Parallel()
+	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
+	key := seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	q := &queue{Node: n}
+	q.lead(t)
+	var leave []func()
+	for run := range 4 {
+		name := fmt.Sprint(run)
+		put(t, q.db, name, bytes.Repeat([]byte{byte(run)}, 100_000))
+		put(t, q.db, "last", name)
+		must(t, q.Confirm())
+		leave = append(leave, visit(t, lastRun(t, filepath.Dir(c.Queue.File())), key)) // stays over the next two stops
+		if len(leave) > 2 {
+			leave[0]()
+			leave = leave[1:]
+		}
+		old, dir := q, ""
+		if run%2 == 0 { // the power goes
+			dir = freeze(t, c.Queue)
+		}
+		must(t, old.db.Close())
+		must(t, old.Close())
+		if dir == "" {
+			dir = filepath.Dir(c.Queue.File())
+		}
+		visit(t, lastRun(t, dir), key)() // comes and goes while the queue is down
+		leave = append(leave, visit(t, lastRun(t, dir), key))
+		c.Queue = take(t, dir)
+		n, err = Start(c)
+		must(t, err)
+		q = &queue{Node: n}
+		q.lead(t)
+		if got := get(t, q.db, "last"); got != name {
+			t.Fatalf("holds %q, want %q", got, name)
+		}
+		must(t, q.db.Verify(t.Context()))
 	}
+	for _, leave := range leave {
+		leave()
+	}
+	put(t, q.db, "last", "end")
+	must(t, q.db.Close())
+	must(t, q.Close())
+	c.Queue = take(t, filepath.Dir(c.Queue.File()))
+	end(t, c.Queue)
+	db, err := c.Queue.Open(contract.SystemClock{}, nil)
+	must(t, err)
+	if got := get(t, db, "last"); got != "end" {
+		t.Errorf("the plain queue holds %q", got)
+	}
+	must(t, db.Verify(t.Context()))
+	must(t, db.Close())
+	must(t, c.Queue.Close())
 }
 
 // A start refuses files that are not what the queue left, and says so.
@@ -813,11 +971,15 @@ func TestLookingIntoTheQueue(t *testing.T) {
 				t.Error("a look can write")
 			}
 			to := filepath.Join(t.TempDir(), "copy.db")
-			if _, copied := d.Exec("VACUUM INTO ?", to); copied != nil {
+			file, _ := store.Readable(to)
+			if _, copied := d.Exec("VACUUM INTO ?", file); copied != nil {
 				return errors.Join(err, copied)
 			}
-			_, copied := os.Stat(to)
-			return errors.Join(err, copied)
+			copied, failed := os.ReadFile(to)
+			if !bytes.HasPrefix(copied, []byte("SQLite format 3")) {
+				t.Error("no other program can read the copy")
+			}
+			return errors.Join(err, failed)
 		}))
 	}
 	plain, err := c.Queue.Open(contract.SystemClock{}, nil)
