@@ -318,7 +318,7 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	case !validSHA(sha):
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 	case r.Method == http.MethodHead:
-		st, err := s.uploadOffset(sha)
+		st, err := s.readUpload(sha)
 		if err != nil {
 			uploadReadFailure(w, err)
 			return
@@ -332,38 +332,6 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
 	}
-}
-
-func (s *Store) uploadOffset(sha string) (uploadState, error) {
-	lock := &s.states[shardNumber(sha)]
-	lock.Lock()
-	defer lock.Unlock()
-	if s.uploadRestoring(sha) {
-		return uploadState{}, unavailable()
-	}
-	return s.readUploadLocked(sha)
-}
-
-func (s *Store) uploadRestoring(sha string) bool {
-	if s.cold == nil {
-		return false
-	}
-	_, pending := s.cold.uploads.Load(sha)
-	return pending
-}
-
-// Recheck after acquiring the writer in case the maintenance pass discovered
-// this legacy digest while the request was waiting for an older writer.
-func (s *Store) acquireUpload(r *http.Request, sha string) (context.Context, func(), error) {
-	if s.uploadRestoring(sha) {
-		return nil, nil, unavailable()
-	}
-	ctx, release, err := s.acquire(r.Context(), sha, r.Header.Get(joinUpload) == "1")
-	if err == nil && s.uploadRestoring(sha) {
-		release()
-		return nil, nil, unavailable()
-	}
-	return ctx, release, err
 }
 
 func uploadReadFailure(w http.ResponseWriter, err error) {
@@ -391,7 +359,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	_, release, err := s.acquireUpload(r, ref.SHA256)
+	_, release, err := s.acquire(r.Context(), ref.SHA256, r.Header.Get(joinUpload) == "1")
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -432,7 +400,7 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	ctx, release, err := s.acquireUpload(r, sha)
+	ctx, release, err := s.acquire(r.Context(), sha, r.Header.Get(joinUpload) == "1")
 	if err != nil {
 		writeFailure(w, err)
 		return

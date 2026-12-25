@@ -60,7 +60,6 @@ func TestQueueFileStoreConfigurationSurvivesRestart(t *testing.T) {
 	// A bare mountpoint must not prevent the database/control loop from
 	// starting or turn a file-backed submission into an unknown digest.
 	cfg.FileStore.Mount = filepath.Dir(shared)
-	cfg.FileStore.Migrate = true
 	q, err = NewQueue(cfg)
 	if err != nil {
 		t.Fatal(err)
