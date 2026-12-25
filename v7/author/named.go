@@ -584,17 +584,6 @@ func (n *named) places(outputs []string) []string {
 	return keep
 }
 
-// carried lists the scripts the command names that aren't in the snapshot.
-func (n *named) carried() []string {
-	var out []string
-	for _, name := range slices.Sorted(maps.Keys(n.scripts)) {
-		if !n.files[name] {
-			out = append(out, n.scripts[name])
-		}
-	}
-	return out
-}
-
 // LocalFile reports a file only this machine has.
 func LocalFile(name string) bool {
 	info, err := os.Stat(name)

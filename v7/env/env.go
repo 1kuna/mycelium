@@ -1697,7 +1697,7 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		// Each project has its own image of a recipe, and myce extension
 		// check runs under a project of its own. The id covers the
 		// extension's locks, this machine and the cards, so a pass on any of
-		// those images is this one's too. Keep it when the other is evicted.
+		// those images is this one's too.
 		others, _ := filepath.Glob(filepath.Join(images.root, imageChecksDir, "*", id+".json"))
 		for _, other := range others {
 			if ch, ok := readPass(other); ok {
@@ -2123,8 +2123,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 	return out
 }
 
-// Remove evicts one environment that nothing holds. Its checks go with it,
-// so the next use rebuilds and requalifies.
+// Remove evicts one environment that nothing holds. An image's card checks
+// stay: they cover the extension, this machine and the cards, so the same
+// image built again needs no new check.
 func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
@@ -2170,5 +2171,5 @@ func (c *Cache) removeEnvironment(key string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(os.RemoveAll(trash), os.RemoveAll(filepath.Join(c.root, imageChecksDir, key)))
+	return os.RemoveAll(trash)
 }

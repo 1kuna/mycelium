@@ -16,8 +16,16 @@ type disk struct {
 	have         map[string]bool   // cache keys already there
 	coming       map[string]uint64 // cache keys being written, at their largest size, or read
 	private      map[contract.AttemptRef]uint64
-	freed        uint64          // on state, by work that is gone or leaves
-	kept         map[string]kept // by volume
+	copies       map[string]copying // cache keys an attempt is writing now
+	freed        uint64             // on state, by work that is gone or leaves
+	dropped      uint64             // on cache, by copies whose writers leave
+	kept         map[string]kept    // by volume
+}
+
+// copying is a cache copy its attempt has not finished. It goes with the attempt.
+type copying struct {
+	by    contract.AttemptRef
+	bytes uint64
 }
 
 // kept is what this pass wants kept for waiting production, which its worker
@@ -56,7 +64,7 @@ type writes struct {
 }
 
 func newDisk(m *contract.MachineView) disk {
-	d := disk{freed: m.DiskLeaving, vols: map[string]vol{}, have: map[string]bool{}, coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}}
+	d := disk{freed: m.DiskLeaving, vols: map[string]vol{}, have: map[string]bool{}, coming: map[string]uint64{}, private: map[contract.AttemptRef]uint64{}, copies: map[string]copying{}}
 	var least *contract.DiskVolume
 	for i := range m.Sample.Disk {
 		v := &m.Sample.Disk[i]
@@ -84,6 +92,9 @@ func newDisk(m *contract.MachineView) disk {
 			on.spent = contract.AddBytes(on.spent, w.Remaining)
 			if w.Content != "" && v.ID == d.cache {
 				d.coming[w.Content] = contract.AddBytes(d.coming[w.Content], w.Peak)
+				if w.Owner.Job != "" {
+					d.copies[w.Content] = copying{w.Owner, contract.AddBytes(d.copies[w.Content].bytes, w.Peak)}
+				}
 			} else if w.Content == "" && w.Owner.Job != "" && v.ID == d.state {
 				d.private[w.Owner] = contract.AddBytes(d.private[w.Owner], w.Peak)
 			}
@@ -210,7 +221,48 @@ func (m *machine) diskAfter(g gone) disk {
 			d.freed = contract.AddBytes(d.freed, h.disk)
 		}
 	}
+	if g != nil {
+		for key, c := range d.copies {
+			if m.drops(key, c, g) {
+				d.dropped = contract.AddBytes(d.dropped, c.bytes)
+				d = d.without(key)
+			}
+		}
+	}
 	return d
+}
+
+// drops says whether a copy goes with the work g marks. Another job there
+// that reads the same file writes it in its place.
+func (m *machine) drops(key string, c copying, g gone) bool {
+	return !slices.ContainsFunc(m.holds, func(h *hold) bool { return !g(h) && (h.a != nil && h.a.Ref == c.by || h.caches(key)) })
+}
+
+// dropCopies has whoever still wants a file write it all, once the work
+// copying it leaves.
+func (m *machine) dropCopies() {
+	for key, c := range m.disk.copies {
+		if m.drops(key, c, func(h *hold) bool { return h.leaves }) {
+			m.disk, m.base = m.disk.without(key), m.base.without(key)
+		}
+	}
+}
+
+// without is d once nobody is writing key any more.
+func (d disk) without(key string) disk {
+	if _, ok := d.coming[key]; ok {
+		d.coming = maps.Clone(d.coming)
+		delete(d.coming, key)
+	}
+	return d
+}
+
+func (h *hold) caches(key string) bool {
+	if h.j == nil || h.j.v.SetupDisk == nil {
+		return false
+	}
+	_, ok := h.j.v.SetupDisk.Cache[key]
+	return ok
 }
 
 // later says whether there is room for r's job once unused files are evicted
@@ -222,13 +274,17 @@ func (d disk) later(r *route, now bool) bool {
 			idle = v.idle.ForProduction
 		}
 		idle -= min(idle, d.reads(r.writes, id))
+		freed := uint64(0)
 		if id == d.state {
-			freed := d.freed
-			if idle == 0 { // or evicting files makes up for that already
-				freed -= min(freed, v.over)
-			}
-			idle = contract.AddBytes(idle, freed)
+			freed = d.freed
 		}
+		if id == d.cache {
+			freed = contract.AddBytes(freed, d.dropped)
+		}
+		if idle == 0 { // or evicting files makes up for that already
+			freed -= min(freed, v.over)
+		}
+		idle = contract.AddBytes(idle, freed)
 		if n := d.added(r.writes, id); n > 0 && (now && v.unsettled || contract.AddBytes(d.taken(id, r.writes.spare), n) > contract.AddBytes(v.free, idle)) {
 			return false
 		}
@@ -239,7 +295,7 @@ func (d disk) later(r *route, now bool) bool {
 // waits says how r's job gets the disk it lacks here.
 func (d disk) waits(r *route) string {
 	evicts := d
-	evicts.freed = 0
+	evicts.freed, evicts.dropped = 0, 0
 	switch {
 	case evicts.later(r, false):
 		return "needs more disk: the sweep evicts cache nobody is using"

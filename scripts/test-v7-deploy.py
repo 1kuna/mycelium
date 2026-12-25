@@ -46,7 +46,7 @@ class ReleaseTests(unittest.TestCase):
             def run(*args):
                 if "--verify-only" not in args:
                     return approve(*args)
-            with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", build=build, sign=DEFAULT,
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda:"commit", on_main=lambda _: True, build=build, sign=DEFAULT,
                                 check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
                                 status=status, run=run), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -68,7 +68,7 @@ class ReleaseTests(unittest.TestCase):
             cfg = dict(ledger=tmp, publisher_url='https://example.test')
             mac = Mock()
             mac.system.return_value, mac.machine.return_value = 'Darwin', 'arm64'
-            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', build=DEFAULT,
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: 'commit', on_main=lambda _: True, build=DEFAULT,
                                 sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT,
                                 publish=fake_publish, status=Mock(return_value=dict(queue_release='old')),
                                 run=DEFAULT) as calls, contextlib.redirect_stderr(io.StringIO()):
@@ -195,7 +195,7 @@ esac
                 mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
                 down = Mock(side_effect=AssertionError("queue contacted before publishing"))
                 with patch.multiple(deploy, platform=mac, build=DEFAULT, sign=DEFAULT, prove=DEFAULT,
-                                    clean_commit=Mock(return_value="commit"), status=down,
+                                    clean_commit=Mock(return_value="commit"), on_main=lambda _: True, status=down,
                                     run=Mock(side_effect=['[{"databaseId": 7}]', json.dumps(evidence)]),
                                     publish=Mock(side_effect=RuntimeError("published"))), \
                         patch.object(deploy.subprocess, "run", Mock(return_value=Mock(returncode=code))) as gate, \
@@ -226,7 +226,7 @@ esac
             mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
             unavailable = Mock(side_effect=AssertionError("contacted queue"))
             verifier = Mock()
-            with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", build=DEFAULT,
+            with patch.multiple(deploy, platform=mac, clean_commit=lambda: "commit", on_main=lambda _: True, build=DEFAULT,
                                 sign=DEFAULT, check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
                                 status=unavailable, run=verifier), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(deploy.deploy(dict(ledger=tmp, publisher_url="https://example.test"),
@@ -243,15 +243,20 @@ esac
             return ['[{"databaseId": 7}]', json.dumps({"headSha": head, "status": run, "conclusion": outcome, "jobs": [
                 {"name": name, "status": status, "conclusion": conclusion} for name in names]})]
 
-        with patch.object(deploy, "run", side_effect=reply()):
-            deploy.check_ci("commit", io.StringIO(), 0)
         # A failed need skips the release job; a renamed job never appears.
         # Main drops a waiting run when a newer commit lands.
-        for bad, error in ((reply(head="other"), "not for"), (reply(conclusion="skipped"), "no passing"),
-                           (reply(names=["windows-commands"]), "no passing"),
-                           (reply(names=[], outcome="cancelled"), "deploy a newer commit")):
-            with patch.object(deploy, "run", side_effect=bad), self.assertRaisesRegex(ValueError, error):
-                deploy.check_ci("commit", io.StringIO(), float("inf"))
+        for main, started in ((True, ("push", "--branch", "main")), (False, ("workflow_dispatch",))):
+            with patch.object(deploy, "run", side_effect=reply()) as run:
+                deploy.check_ci("commit", io.StringIO(), 0, main)
+            query = run.call_args_list[0].args
+            first = query.index("--event") + 1
+            self.assertEqual(query[first:first + len(started) + 2], (*started, "--commit", "commit"))
+            for bad, error in ((reply(head="other"), "not for"), (reply(conclusion="skipped"), "no passing"),
+                               (reply(conclusion="failure"), "no passing"),
+                               (reply(names=["windows-commands"]), "no passing"),
+                               (reply(names=[], outcome="cancelled"), "deploy a newer commit")):
+                with patch.object(deploy, "run", side_effect=bad), self.assertRaisesRegex(ValueError, error):
+                    deploy.check_ci("commit", io.StringIO(), float("inf"), main)
         # GitHub lists the release job only once the jobs it needs finish.
         replies = ["[]", *reply(names=["windows-commands"], run="in_progress"),
                    *reply(status="in_progress", conclusion="", run="in_progress"), *reply()]
@@ -260,6 +265,53 @@ esac
         self.assertEqual(sleep.call_count, 3)
         with patch.object(deploy, "run", return_value="[]"), self.assertRaisesRegex(ValueError, "never started"):
             deploy.check_ci("commit", io.StringIO(), 0)
+
+    def test_a_release_branch_must_contain_the_live_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", *args], cwd=tmp,
+                                      check=True, text=True, capture_output=True).stdout.strip()
+
+            def commit(name, *parent):
+                git("checkout", "-q", *(["--detach", *parent] if parent else ["--orphan", "main"]))
+                git("commit", "-q", "--allow-empty", "-m", name)
+                return git("rev-parse", "HEAD")
+
+            git("init", "-q")
+            live = commit("live")
+            newer = commit("newer", live)
+            git("branch", "-f", "main", newer)
+            git("remote", "add", "origin", tmp)
+            branch = commit("fixes on the live version", live)
+            mac = Mock()
+            mac.system.return_value, mac.machine.return_value = "Darwin", "arm64"
+            cfg = dict(publisher_url="https://example.test")
+            here = os.getcwd()
+            self.addCleanup(os.chdir, here)
+            os.chdir(tmp)
+            real = deploy.run
+            for head, running, main, error in (
+                    (branch, f"v7.0.1-g{live[:9]}", False, None), (branch, f"v7.0.2-g{newer[:9]}", False, "does not contain"),
+                    (branch, "v7.0.3-g0123456789", False, "cannot compare"), (branch, None, False, "cannot compare"),
+                    (newer, f"v7.0.4-g{branch[:9]}", True, None)):
+                approved = []
+
+                def run(*args, **kw):
+                    if args[0] == "git":
+                        return real(*args, **kw)
+                    approved.extend(["approved"] if "--verify-only" not in args else [])
+
+                with self.subTest(running=running), tempfile.TemporaryDirectory() as ledger, \
+                        patch.multiple(deploy, platform=mac, clean_commit=lambda: head, build=DEFAULT, sign=DEFAULT,
+                                       check_ci=DEFAULT, check_real_mac=DEFAULT, prove=DEFAULT, publish=fake_publish,
+                                       status=Mock(return_value=dict(queue_release=running)), run=run,
+                                       convergence=Mock(return_value=dict(queue=dict(version="new", converged_s=1),
+                                                                          all_converged=True, machines=[]))) as calls, \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaisesRegex(ValueError, error) if error else contextlib.nullcontext():
+                        self.assertEqual(deploy.deploy(dict(cfg, ledger=ledger), 1), 0)
+                    self.assertEqual(calls["check_ci"].call_args.args[3], main)
+                    self.assertEqual(approved, [] if error else ["approved"])
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):

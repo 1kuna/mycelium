@@ -79,7 +79,7 @@ func (s *Stager) model(ctx context.Context, m contract.ModelSnapshot, dir string
 			return s.public.model(ctx, m, dir, guest)
 		}
 	}
-	return s.tree(ctx, key, dir, 0, func(tmp string, reserve func(uint64) error) (uint64, error) {
+	return s.tree(ctx, key, dir, 0, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 		return s.hub.snapshot(ctx, m, tmp, func(files []sibling) error {
 			return s.apart(guest, tmp, func(a *apart) error {
 				for _, f := range files {
@@ -228,7 +228,7 @@ func (h hub) fetch(ctx context.Context, m contract.ModelSnapshot, f sibling, des
 		if !validRef(ref) {
 			return mismatch(errors.New("the hub lists an invalid digest"))
 		}
-		if err := copyVerified(res.Body, dest, ref); errors.Is(err, ErrIntegrity) {
+		if err := copyVerified(landingReader{ctx, res.Body}, dest, ref); errors.Is(err, ErrIntegrity) {
 			return mismatch(err)
 		} else if err != nil {
 			return fail("input_staging", "io_error", "", err)
