@@ -260,8 +260,7 @@ type AttemptReport struct {
 	LaunchProofSHA256 string `json:"launch_proof_sha256,omitempty"`
 
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
-	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
-	RefusedRAM      *RAMRetry          `json:"refused_ram,omitempty"`      // RAM reading at the allocation refusal
+	Refused         *Refusal           `json:"refused,omitempty"`          // the room it read when disk or RAM ran short
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
@@ -632,8 +631,7 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 	if p.RetryRAM != nil {
 		// Uncommitted builder RAM cannot exceed the pool's usable room.
 		// Admission also subtracts the reservations held on that worker.
-		ram := sample.RAMRetry("")
-		if ram.Blocked || p.WaitingForBuildRAM(sample, ram.Usable) {
+		if room := sample.usableRAM(); room == 0 || p.WaitingForBuildRAM(sample, room) {
 			return true
 		}
 	}
@@ -950,8 +948,7 @@ type AttemptResult struct {
 	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	StopKind        StopCause           `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
-	RefusedDisk     *DiskRetry          `json:"refused_disk,omitempty"`
-	RefusedRAM      *RAMRetry           `json:"refused_ram,omitempty"`
+	Refused         *Refusal            `json:"refused,omitempty"`
 	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
 	ExitCode        *int                `json:"exit_code,omitempty"`

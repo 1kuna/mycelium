@@ -154,7 +154,7 @@ func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
 	}
 	h.cycle()
 	report, ok := h.report(ref1)
-	if !ok || report.Phase != contract.PhaseExited || report.RefusedDisk == nil || report.Cause == nil || report.Cause.Code != contract.CauseDiskHeadroom {
+	if !ok || report.Phase != contract.PhaseExited || report.Refused == nil || report.Cause == nil || report.Cause.Code != contract.CauseDiskHeadroom {
 		t.Errorf("missing exit or disk hold during blocked settlement: %+v", report)
 	}
 	close(api.resume)

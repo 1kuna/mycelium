@@ -54,19 +54,15 @@ type Job struct {
 	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
 	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
-	// Refused counts each machine's host-side launch refusals for this job
-	// since its last start there.
-	Refused        map[string]int                               `json:"refused,omitempty"`
-	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
+	// Refusals are why machines could not take this job, each until it starts there.
+	Refusals contract.Refusals `json:"refusals,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
 	// Thrown is what stops for other work cost it since its last save.
 	Thrown time.Duration `json:"thrown,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
-	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
-	OutputLosses    int                           `json:"output_losses,omitempty"` // attempts whose outputs could not be read
-	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
-	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
+	GPUServerLosses int `json:"gpu_server_losses,omitempty"`
+	OutputLosses    int `json:"output_losses,omitempty"` // attempts whose outputs could not be read
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`
@@ -462,11 +458,16 @@ type Machine struct {
 	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
-	// LoadFailures outlives each engine that failed, so its recipe isn't tried here again.
-	LoadFailures map[contract.WorkKey]map[string]contract.LaunchFailure `json:"load_failures,omitempty"`
+	// Refusals outlive each engine that failed to load, so its recipe isn't tried here again.
+	Refusals map[contract.WorkKey]contract.Refusals `json:"refusals,omitempty"`
 }
 
-// UnmarshalJSON also reads the one receipt a machine had room for before.
+func (m *Machine) Worker() contract.WorkerID {
+	return contract.WorkerID{Session: m.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint}
+}
+
+// UnmarshalJSON also reads the one receipt a machine had room for before, and
+// why engines failed to load in its old form.
 func (m *Machine) UnmarshalJSON(data []byte) error {
 	type plain Machine
 	row := struct {
@@ -478,6 +479,13 @@ func (m *Machine) UnmarshalJSON(data []byte) error {
 	}
 	if row.Preparation != nil && len(m.Preparations) == 0 {
 		m.Preparations = []*Preparation{row.Preparation}
+	}
+	if len(m.Refusals) == 0 {
+		old, err := readOldRefusals(data)
+		if err != nil {
+			return err
+		}
+		m.Refusals = old.ofMachine()
 	}
 	return nil
 }

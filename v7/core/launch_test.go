@@ -119,8 +119,8 @@ func TestDiskRecoveryBeforeRefusalDelivery(t *testing.T) {
 	// recovered volume, while the refusal still describes the full one.
 	checkin(e.clock.Now(), room, contract.AttemptReport{
 		Ref: first.Ref, Phase: contract.PhaseRefused,
-		Cause:       &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom},
-		RefusedDisk: &contract.DiskRetry{At: refusedAt, Room: map[string]uint64{"worker": 0}},
+		Cause:   &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom},
+		Refused: &contract.Refusal{Kind: contract.RefusedDisk, At: refusedAt, Room: map[string]uint64{"worker": 0}},
 	})
 	e.reopen()
 	e.clock.Advance(time.Second)
@@ -545,18 +545,18 @@ func TestRAMRecoveryBeforeRefusalDelivery(t *testing.T) {
 				t.Fatal("missing initial grant")
 			}
 			e.clock.Advance(time.Second)
-			refused := &contract.RAMRetry{At: e.clock.Now(), Usable: 1 << 30, Blocked: true}
+			refused := &contract.Refusal{Kind: contract.RefusedRAM, At: e.clock.Now(), Room: map[string]uint64{"ram": 0}}
 			e.clock.Advance(time.Second)
 			c.Sample.At = e.clock.Now()
 			cause := &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom}
 			if via == "refusal" {
-				c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause, RefusedRAM: refused}}
+				c.Attempts = []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: cause, Refused: refused}}
 				check()
 				c.Attempts = nil
 			} else {
 				check()
 				if err := e.q.Complete(e.ctx, contract.AttemptResult{Ref: first.Ref, Machine: c.Machine, Session: c.Session,
-					Released: true, Outcome: contract.OutcomeHostFault, Cause: cause, RefusedRAM: refused}); err != nil {
+					Released: true, Outcome: contract.OutcomeHostFault, Cause: cause, Refused: refused}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -743,7 +743,7 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 	}
 	e.q.mu.Lock()
 	defer e.q.mu.Unlock()
-	if got := e.q.jobs[j.ID].RAMRetries["m1"]; got.Needs != 11<<30 || got.Waiting(contract.Sample{}) {
+	if got := e.q.jobs[j.ID].Refusals.RAM("m1"); got.Need["ram"] != 11<<30 || got.Stands(&contract.MachineView{Sample: contract.Sample{At: got.At.Add(time.Second)}}, e.clock.Now()) {
 		t.Fatalf("retry %+v, want it to need 11 GiB there", got)
 	}
 }
@@ -890,8 +890,8 @@ func TestRefusedLaunchAsksForRoom(t *testing.T) {
 			if !errors.Is(refusal, files.ErrNoRoom) {
 				t.Fatal(refusal)
 			}
-			retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
-			reports := []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+			retry := contract.Refusal{Kind: contract.RefusedDisk, At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+			reports := []contract.AttemptReport{{Ref: first.Ref, Phase: contract.PhaseRefused, Refused: &retry,
 				Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
 			for minute := range 60 {
 				if start(reports...) != nil {
@@ -1100,13 +1100,13 @@ func TestRepeatedRefusalsSlowDown(t *testing.T) {
 					if !errors.Is(refusal, files.ErrNoRoom) {
 						t.Fatal(refusal)
 					}
-					retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+					retry := contract.Refusal{Kind: contract.RefusedDisk, At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
 					if need == "unknown" {
 						for id := range retry.Need {
 							retry.Need[id] = 1
 						}
 					}
-					reports = []contract.AttemptReport{{Ref: got.Ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+					reports = []contract.AttemptReport{{Ref: got.Ref, Phase: contract.PhaseRefused, Refused: &retry,
 						Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}}
 				}
 				if launches == 0 || launches > most {
@@ -1117,8 +1117,8 @@ func TestRepeatedRefusalsSlowDown(t *testing.T) {
 	}
 }
 
-func refusedDisk(ref contract.AttemptRef, retry contract.DiskRetry) contract.AttemptReport {
-	return contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused, RefusedDisk: &retry,
+func refusedDisk(ref contract.AttemptRef, retry contract.Refusal) contract.AttemptReport {
+	return contract.AttemptReport{Ref: ref, Phase: contract.PhaseRefused, Refused: &retry,
 		Cause: &contract.Cause{Operation: "start", Class: "host", Code: contract.CauseDiskHeadroom}}
 }
 
@@ -1150,7 +1150,7 @@ func TestDelayedProductionKeepsItsRoom(t *testing.T) {
 				for _, v := range files.SampleWrites(sweep, nil) {
 					need[v.ID] = 5 * gib
 				}
-				reports = append(reports, refusedDisk(got.Ref, contract.DiskRetry{At: e.clock.Now(), Need: need}))
+				reports = append(reports, refusedDisk(got.Ref, contract.Refusal{Kind: contract.RefusedDisk, At: e.clock.Now(), Need: need}))
 			}
 			checkin(reports...)
 			checkin() // the reply that follows the plan
@@ -1198,7 +1198,7 @@ func TestOtherWorkStartsBesideKeptRoom(t *testing.T) {
 				for _, v := range files.SampleWrites(sweep, nil) {
 					need[v.ID] = 5 * gib
 				}
-				reports = append(reports, refusedDisk(got.Ref, contract.DiskRetry{At: e.clock.Now(), Need: need}))
+				reports = append(reports, refusedDisk(got.Ref, contract.Refusal{Kind: contract.RefusedDisk, At: e.clock.Now(), Need: need}))
 			}
 			large, small := submit("experiment", 4*gib), submit("experiment", 3*gib)
 			sizes := map[string]uint64{production: 5 * gib, large: 4 * gib, small: 3 * gib}
@@ -1306,7 +1306,7 @@ func TestRefusalsCostOtherWorkLittle(t *testing.T) {
 						if d.Action != contract.ActStart {
 							continue
 						}
-						retry := sample.DiskRetry("")
+						retry := sample.OutOfDisk("")
 						if d.Ref.Job == production {
 							retry.Need = map[string]uint64{id: c.production}
 							reports = append(reports, refusedDisk(d.Ref, retry))
@@ -1354,7 +1354,7 @@ func TestRefusedInputArrives(t *testing.T) {
 				must(t, err)
 				refusal := files.CheckHeadroom(files.WithWriteContent(e.ctx, "files/shared"), sweep, root, 6*gib)
 				hold.Release()
-				retry := contract.DiskRetry{At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
+				retry := contract.Refusal{Kind: contract.RefusedDisk, At: e.clock.Now(), Need: files.RefusedNeed(refusal)}
 				retry.Content, retry.ContentBytes = files.RefusedContent(refusal)
 				store.entries = []contract.CacheEntry{{Key: "files/shared", Volume: root, Bytes: 6 * gib, InUse: inUse}}
 				e.cached = []string{"files/shared"}
@@ -1401,8 +1401,8 @@ func TestWhatAGuestCantRunGoesElsewhere(t *testing.T) {
 			e.checkin("a", "s1", r)
 		}
 		j := e.stored(id)
-		if j.State.Terminal() || j.Losses != 0 || j.NoGuest != why.Reason || len(j.LaunchFailures) != 0 || len(j.Refused) != 0 {
-			t.Errorf("started %t: %s, %d losses, %q, %v", started, j.State, j.Losses, j.NoGuest, j.LaunchFailures)
+		if j.State.Terminal() || j.Losses != 0 || j.NoGuest != why.Reason || len(j.Refusals) != 0 {
+			t.Errorf("started %t: %s, %d losses, %q, %v", started, j.State, j.Losses, j.NoGuest, j.Refusals)
 		}
 		// Nor does the next one with the same program try a guest.
 		if _, err := e.q.Cancel(e.ctx, id); err != nil {
@@ -1454,11 +1454,11 @@ func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 				must(t, err)
 				return r
 			}
-			fails := func(d *contract.Directive, read *contract.RAMRetry) {
+			fails := func(d *contract.Directive, read *contract.Refusal) {
 				say(20<<30-300<<20, running(d.Ref)) // what it holds comes back, and is no more room than it had
 				must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Second,
 					Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the worker needs more RAM"},
-					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}, RefusedRAM: read}))
+					Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 300 << 20, Expected: d.Launch.Expected["ram"], Clean: true}}, Refused: read}))
 			}
 			next := func(free uint64) *contract.Directive {
 				e.clock.Advance(time.Second)
@@ -1483,7 +1483,7 @@ func TestStartedJobWithoutMemoryWaits(t *testing.T) {
 			if d == nil {
 				t.Fatal("it waits although the machine has more room than when it failed")
 			}
-			fails(d, &contract.RAMRetry{At: e.clock.Now(), Usable: 22 << 30})
+			fails(d, &contract.Refusal{Kind: contract.RefusedRAM, At: e.clock.Now(), Room: map[string]uint64{"ram": 22 << 30}})
 			for range 60 {
 				if next(21<<30) != nil {
 					t.Fatal("it started again with less room than when it failed")

@@ -2180,9 +2180,8 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 				elsewhere++
 			case broken:
 				key := contract.VariantKey(j.v.Variants[0])
-				f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
-				f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
-				j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+				f := contract.Refusal{Machine: "a", Variant: key, Kind: contract.RefusedSetup, Reason: "the installer could not start", At: w.now, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}
+				j.v.Refusals = j.v.Refusals.With(f.Again(j.v.Refusals.Launch("a", key)))
 				j.on, j.done, failed = nil, 0, failed+1
 			}
 		}
@@ -2239,9 +2238,8 @@ func TestReadyEnvironmentsDoNotShowThatSetupsWork(t *testing.T) {
 			for _, j := range w.jobs {
 				if j.on != nil && j.on.Prepare {
 					key := contract.VariantKey(j.v.Variants[0])
-					f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
-					f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
-					j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+					f := contract.Refusal{Machine: "a", Variant: key, Kind: contract.RefusedSetup, Reason: "the installer could not start", At: w.now, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}
+					j.v.Refusals = j.v.Refusals.With(f.Again(j.v.Refusals.Launch("a", key)))
 					j.on, j.done, failed = nil, 0, failed+1
 				}
 			}
@@ -2271,8 +2269,8 @@ func TestShortJobsShowThatSetupsWork(t *testing.T) {
 		j.v.Variants[0].FirstRunHost = gb
 		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i)}
 		if i < 12 {
-			j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {contract.VariantKey(j.v.Variants[0]): {
-				Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true, Failures: 1, Until: &until}}}
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(j.v.Variants[0]), Kind: contract.RefusedSetup, Reason: "the installer could not start",
+				At: until.Add(-time.Minute), After: time.Minute, Times: 1, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
 		}
 		w.submit(j)
 	}
@@ -3413,7 +3411,7 @@ func TestARefusalNeedsALargerOpening(t *testing.T) {
 		}
 		j := work("big", time.Hour, 1, 8, "linux")
 		j.v.Variants[0].FirstRunHost = 8 * gb
-		j.v.RAMRetries = map[string]contract.RAMRetry{"a": {Needs: c.needs * gb}}
+		j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": c.needs * gb}}}
 		w.submit(j)
 		if pl := New().Plan(w.snapshot()); len(pl.Starts) != c.starts {
 			t.Errorf("%s: %d starts, want %d (%+v)", name, len(pl.Starts), c.starts, pl.Reasons["big"])
@@ -3490,10 +3488,9 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 			first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
 				Expected: map[string]uint64{"ram": 60 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
 		}
-		until := t0.Add(32 * time.Minute)
 		key := contract.VariantKeyOn(next.v.Variants[0], m.Inventory.KindFor(next.v.Variants[0].Target))
 		if c.refused {
-			next.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: {Session: "a", Fingerprint: "fp", Until: &until, Failures: 6, Cache: true}}}
+			next.v.Refusals = contract.Refusals{{Machine: "a", Variant: key, Kind: contract.RefusedCache, At: t0, After: 32 * time.Minute, Times: 6, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
 		}
 		s := w.snapshot()
 		pl := New().Plan(s)
