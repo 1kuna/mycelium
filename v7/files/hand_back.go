@@ -132,19 +132,30 @@ func (s *Store) takeBack(next http.Handler) http.Handler {
 	})
 }
 
-// onNAS opens the share's copy, or returns nil without one.
+// onNAS opens the share's copy if it was read back whole and is still that file.
 func (s *Store) onNAS(sha, scope string) (*os.File, error) {
 	if s.cold == nil {
 		return nil, nil
 	}
-	if scope == "" {
-		f, _, err := s.cold.find(sha, -1)
-		return f, err
+	file := blobFile(contract.FileRef{SHA256: sha})
+	if scope != "" {
+		file = wheelFile(filepath.Join(wheelsFolder, scope, sha), 0)
+	}
+	good, _ := s.cold.copies.cold(file.key())
+	if !good.checked {
+		return nil, nil
 	}
 	root, err := s.cold.open()
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-	return root.Open(filepath.Join(wheelsFolder, scope, sha))
+	f, err := root.Open(file.path())
+	if err != nil {
+		return nil, err
+	}
+	if info, err := f.Stat(); err != nil || !sameCopy(good.info, info) {
+		return nil, errors.Join(err, f.Close())
+	}
+	return f, nil
 }

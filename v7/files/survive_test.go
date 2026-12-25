@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1525,8 +1526,8 @@ func TestEverythingIsHandedBack(t *testing.T) {
 		}
 		return w
 	}
-	const open, private, both = "open", "private", "private, and on the NAS"
-	projects := []string{open, private, both}
+	const open, private, both, rotten = "open", "private", "private, and on the NAS", "private, and no longer good on the NAS"
+	projects := []string{open, private, both, rotten}
 	file, wheels := map[string]contract.FileRef{}, map[string]contract.FileRef{}
 	for _, project := range projects {
 		file[project], wheels[project] = store(t, helper, "a file: "+project), wheel(project, "a wheel: "+project)
@@ -1551,13 +1552,28 @@ func TestEverythingIsHandedBack(t *testing.T) {
 		}
 		return nil, nil
 	})
-	store(t, next, "a file: "+both)
-	if err := next.putProjectWheel(t.Context(), strings.NewReader("a wheel: "+both), next.projectWheelPath(WheelScope(both), wheels[both].SHA256), wheels[both]); err != nil {
-		t.Fatal(err)
+	for _, project := range []string{both, rotten} {
+		store(t, next, "a file: "+project)
+		if err := next.putProjectWheel(t.Context(), strings.NewReader("a wheel: "+project), next.projectWheelPath(WheelScope(project), wheels[project].SHA256), wheels[project]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	copyAll(t, c)
 	copyAll(t, c)
-	if err := errors.Join(os.Remove(next.blobPath(file[both].SHA256)), os.Remove(next.projectWheelPath(WheelScope(both), wheels[both].SHA256))); err != nil {
+	for _, project := range []string{both, rotten} {
+		if err := errors.Join(os.Remove(next.blobPath(file[project].SHA256)), os.Remove(next.projectWheelPath(WheelScope(project), wheels[project].SHA256))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share, err := c.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer share.Close()
+	if err := errors.Join(
+		share.WriteFile(blobPath("", file[rotten].SHA256), bytes.Repeat([]byte("x"), int(file[rotten].SizeBytes)), 0o600),
+		share.WriteFile(filepath.Join(wheelsFolder, WheelScope(rotten), wheels[rotten].SHA256), nil, 0o600),
+	); err != nil {
 		t.Fatal(err)
 	}
 	there := func(s *Store, project string) (n int) {
@@ -1571,15 +1587,15 @@ func TestEverythingIsHandedBack(t *testing.T) {
 	srv := httptest.NewServer(next.Handler())
 	defer srv.Close()
 	err = HandBack(t.Context(), root, NewTransfer(srv.URL, "", srv.Client()))
-	if err == nil || !strings.HasPrefix(err.Error(), "3 files wait") {
-		t.Errorf("two private files and an unnamed one should wait: %v", err)
+	if err == nil || !strings.HasPrefix(err.Error(), "5 files wait") {
+		t.Errorf("four private files and an unnamed one should wait: %v", err)
 	}
-	for project, want := range map[string][2]int{open: {0, 2}, private: {2, 0}, both: {0, 0}} {
+	for project, want := range map[string][2]int{open: {0, 2}, private: {2, 0}, both: {0, 0}, rotten: {2, 0}} {
 		if got := [2]int{there(helper, project), there(next, project)}; got != want {
 			t.Errorf("%s: %d of 2 here and %d there, want %v", project, got[0], got[1], want)
 		}
 	}
-	if left, _ := filepath.Glob(filepath.Join(root, "*", "*", "*")); len(left) != 3 {
+	if left, _ := filepath.Glob(filepath.Join(root, "*", "*", "*")); len(left) != 5 {
 		t.Errorf("left: %v", left)
 	}
 
