@@ -41,20 +41,27 @@ func settled(s *Store, refs ...contract.FileRef) (waits, lost []storedFile, one 
 		files[i] = blobFile(ref)
 	}
 	for {
+		before, _, _ := s.awaited(files, takesFor(sizeOf(files), takesAtLeast))
+		read := readings(s)
 		waits, lost, one = s.awaited(files, takesFor(sizeOf(files), takesAtLeast))
-		reads := false
+		if !read && !readings(s) && len(waits) == len(before) {
+			return waits, lost, one
+		}
+	}
+}
+
+// readings waits until no copy of the queue's own is being read, and reports
+// whether one was.
+func readings(s *Store) (any bool) {
+	for {
+		busy := false
 		for range s.reading.Range {
-			reads = true
+			busy = true
 		}
-		if !reads {
-			waits, lost, one = s.awaited(files, takesFor(sizeOf(files), takesAtLeast))
-			for range s.reading.Range {
-				reads = true
-			}
-			if !reads {
-				return waits, lost, one
-			}
+		if !busy {
+			return any
 		}
+		any = true
 		time.Sleep(time.Millisecond)
 	}
 }

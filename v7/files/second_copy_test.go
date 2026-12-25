@@ -62,6 +62,7 @@ func copyAll(t *testing.T, c *ColdTier) {
 		if again, err = c.pass(t.Context(), noPause); err != nil {
 			t.Fatal(err)
 		}
+		readings(c.hot)
 	}
 }
 
