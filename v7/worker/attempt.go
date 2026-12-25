@@ -354,7 +354,9 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-	} else if w.setupFreeLocked() < 0 {
+	} else if w.setupUsedLocked() > max(w.setupLimitLocked(), w.setupOffered) {
+		// The queue granted this within the limit it was told. A reading that
+		// went stale since only lowers what the next check-in offers.
 		a.cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}
 	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
@@ -1671,6 +1673,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
+		res.CPU = &contract.CPUUse{Seconds: reading.CPUSeconds, WaitedSeconds: reading.Waited.Seconds()}
 	}
 	res.Disk, res.Beside = reading.Disk, beside
 	if !exit.Signaled {
