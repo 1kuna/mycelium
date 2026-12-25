@@ -83,9 +83,10 @@ views until a fresh probe succeeds after restart.
 If the protected copy cannot be attached, `environment_not_ready` leaves the
 job waiting on that worker without spending a retry or recording a failed check.
 
-Only a lock the worker can verify becomes a reusable image. That means exact
+Only a lock that fixes what it installs becomes a reusable image. That means exact
 pins with SHA-256 hashes (`uv pip compile --generate-hashes`), a `uv.lock`,
-full Git commits or hashed archives. With any other lock, each attempt
+full Git commits over HTTPS or hashed archives. Exact pins and wheel links from PyPI or
+PyTorch need no hash. With any other lock, each attempt
 installs the whole environment into its own folder after the grant. That
 pauses a relative start window. While it runs,
 `environment_view.reason` starts with

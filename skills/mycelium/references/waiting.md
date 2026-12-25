@@ -280,6 +280,9 @@ the loss in its history. A command failure still ends the job.
   `package_platform_unsupported` means a package has no build for that machine's
   platform. The job goes to another machine, or fails if none can run it. Use a
   version that supports the platform and resubmit.
+  `packages_unsolvable` means the packages can't be installed as pinned on any
+  machine, so the job fails on its first try. Change the pins or the Python
+  version, update the lock and resubmit.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
   An installer that exhausts its background RAM allocation can retry when a
   fresh reading supports a larger allocation.
