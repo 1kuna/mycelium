@@ -184,6 +184,41 @@ func TestASilentConnectionIsGivenUp(t *testing.T) {
 	}
 }
 
+// A guest that says nothing more is given up. One that speaks now and then isn't, nor is
+// one that nobody listens to, as this machine is busy with what it said last.
+func TestAGuestThatHangsIsNoticed(t *testing.T) {
+	silence = 600 * time.Millisecond
+	defer func() { silence = 2 * time.Minute }()
+	r, w := io.Pipe()
+	defer w.Close()
+	over, lost := make(chan struct{}), make(chan struct{})
+	defer close(over)
+	l := &listener{Reader: r}
+	go l.watch(over, func() { close(lost); r.Close() })
+	go func() {
+		for range 10 {
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte("x"))
+		}
+	}()
+	b := make([]byte, 1)
+	for i := range 10 {
+		if _, err := l.Read(b); err != nil {
+			t.Fatalf("given up after %d words", i)
+		}
+	}
+	time.Sleep(2 * silence)
+	select {
+	case <-lost:
+		t.Fatal("given up while nobody listened")
+	default:
+	}
+	if _, err := l.Read(b); err == nil {
+		t.Fatal("it said nothing, and that was read")
+	}
+	<-lost
+}
+
 // Project wheels are kept from jobs, but one that borrowed an environment made
 // of them sees that one, on the same way as on the machine itself.
 func TestABorrowedProjectEnvironmentIsSeen(t *testing.T) {
