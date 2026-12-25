@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -45,10 +44,7 @@ type ColdTier struct {
 	clock       contract.Clock
 	budget      *NASCopyBudget
 	space       nasSpace
-	mutations   sync.Map      // digests undergoing expiry or final demotion mutations
-	reclaimed   chan struct{} // wake upload recovery when a hot name is freed
-	restoring   atomic.Bool
-	uploads     sync.Map // legacy digests awaiting handback
+	mutations   sync.Map // digests undergoing expiry or final demotion mutations
 	copies      copyList
 	open        func() (*os.Root, error)
 	disk        func(*os.Root) (uint64, uint64, error)
@@ -65,8 +61,7 @@ type coldCopy struct {
 // WithColdTier attaches the configured secondary volume before serving.
 func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, clock contract.Clock, budget *NASCopyBudget) *ColdTier {
 	c := &ColdTier{hot: s, path: path, mount: mount, floor: floor, index: index, clock: clock,
-		budget: budget, reclaimed: make(chan struct{}, 1),
-		disk: coldUsage, flush: flushColdFile}
+		budget: budget, disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
 		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget, t)
@@ -141,29 +136,23 @@ func syncDirectory(root *os.Root, name string) error {
 	return errors.Join(dir.Sync(), dir.Close())
 }
 
-func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, error) {
 	ref, ok, err := c.index.IndexedFile(sha)
 	if !ok || err != nil || size >= 0 && ref.SizeBytes != size {
-		return nil, nil, false, err
+		return nil, nil, err
 	}
 	root, err := c.open()
 	if err != nil {
-		return nil, nil, false, unavailable()
+		return nil, nil, unavailable()
 	}
 	defer root.Close()
 	f, info, err := openColdBlob(root, sha, ref.SizeBytes)
-	if f == nil && err == nil && c.restoring.Load() {
-		// The former release marked an expired file before its row went.
-		if gone, err := c.expiredMarker(root, sha); gone || err != nil {
-			return nil, nil, gone, err
-		}
-	}
 	if err != nil || f == nil {
 		// The index says the queue accepted these bytes. Readers need
 		// to distinguish a lost cold copy from an unknown digest.
-		return nil, nil, false, unavailable()
+		return nil, nil, unavailable()
 	}
-	return f, info, false, nil
+	return f, info, nil
 }
 
 func openColdBlob(root *os.Root, sha string, size int64) (*os.File, os.FileInfo, error) {
@@ -176,39 +165,6 @@ func openColdBlob(root *os.Root, sha string, size int64) (*os.File, os.FileInfo,
 	}
 	f, info, _, err := checkedBlob(f, size)
 	return f, info, err
-}
-
-func (c *ColdTier) expiredMarker(root *os.Root, sha string) (bool, error) {
-	_, err := root.Lstat(blobPath("", sha) + ".expired")
-	if missing(err) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-// restoreReplacement checks the bytes behind an old cold marker. The
-// caller owns the digest's cold mutation slot through settlement.
-func (c *ColdTier) restoreReplacement(ctx context.Context, ref contract.FileRef) (bool, error) {
-	root, err := c.open()
-	if err != nil {
-		return false, err
-	}
-	defer root.Close()
-	path := blobPath("", ref.SHA256)
-	_, err = c.readCopy(ctx, root, blobFile(ref), nil)
-	if missing(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if err := root.Remove(path + ".expired"); err != nil && !missing(err) {
-		return false, err
-	}
-	if err := syncDirectory(root, filepath.Dir(path)); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // Read both counters together so concurrent unlinks stay in one report.
@@ -229,9 +185,6 @@ func (c *ColdTier) reportExpiry() {
 // Run drives the tier independently of queue state, expiry, and uploads.
 func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	defer c.reportExpiry()
-	if c.restoring.Load() {
-		go c.runUploadRestoration(ctx)
-	}
 	for ctx.Err() == nil {
 		c.reportExpiry()
 		again := false
@@ -331,10 +284,6 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			continue // the rest can still make room
 		}
 		if removed {
-			select {
-			case c.reclaimed <- struct{}{}:
-			default:
-			}
 			count++
 			reclaimed += ref.SizeBytes
 		}
@@ -371,13 +320,6 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 	}
 	defer src.Close()
 	path := file.path()
-	if c.restoring.Load() {
-		// Keep a fresh hot copy authoritative over any legacy tombstone
-		// while the cutover still consults the old expiry markers.
-		if gone, err := c.expiredMarker(root, ref.SHA256); gone || err != nil {
-			return false, false, err
-		}
-	}
 	current, err := c.shared(root, file)
 	if err != nil {
 		return false, false, err

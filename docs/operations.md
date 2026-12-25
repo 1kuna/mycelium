@@ -1120,7 +1120,7 @@ long as that MiB took to reach the share's storage, so it slows down when the
 disk or share is busy. Only copies that make room for waiting uploads skip the
 rests. Set
 `nas_copy_bytes_per_second` in the same file for a fixed ceiling as well. One
-budget covers these copies, the queue backup and legacy upload recovery. The
+budget covers these copies and the queue backup. The
 queue reads it at startup, and an omitted or zero value sets no ceiling. Use
 the [shared disk gates](#share-a-queue-hosts-disk-with-a-worker) to choose it
 before the first backlog is copied.
@@ -1131,9 +1131,7 @@ Have these ready before you start. The configuration files come from your
 private inventory:
 
 - `queue-backup.db`, from the backup directory on the independent mount;
-- `file-store.json`, without `"migrate": true`. That setting belongs to a
-  finished cutover and would import old upload sessions and expiry markers
-  again;
+- `file-store.json`;
 - `queue-backup.json`, so backups continue.
 
 A `queue-backup.bin` belongs to the retired replicated queue, and this release

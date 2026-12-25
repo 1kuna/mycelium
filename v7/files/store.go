@@ -165,7 +165,7 @@ func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error
 	if f != nil || gone || err != nil || s.cold == nil {
 		return f, info, gone, err
 	}
-	f, info, gone, err = s.cold.find(sha, size)
+	f, info, err = s.cold.find(sha, size)
 	// A local publication or expiry may have landed during a share read.
 	if local, stat, expired, localErr := s.openLocal(sha, size); local != nil || expired || localErr != nil {
 		if f != nil {
@@ -173,7 +173,7 @@ func (s *Store) find(sha string, size int64) (*os.File, os.FileInfo, bool, error
 		}
 		return local, stat, expired, localErr
 	}
-	return f, info, gone, err
+	return f, info, false, err
 }
 
 func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
@@ -212,100 +212,6 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 		}
 	}
 	return false, err
-}
-
-// LocalExpiryMarker reads the old store tombstone during queue startup.
-func (s *Store) LocalExpiryMarker(sha string) (bool, error) {
-	if !validSHA(sha) {
-		return false, ErrIntegrity
-	}
-	return exists(s.gonePath(sha))
-}
-
-// RestoreLegacyReplacement probes a replacement hidden by a legacy
-// marker. Cold I/O runs without the publication lock. The final hot
-// check and ordered settlement serialize with same-digest uploads.
-func (s *Store) RestoreLegacyReplacement(ctx context.Context, ref contract.FileRef, allowCold bool, current func() (bool, error), settle func(bool) error) (needsCold bool, err error) {
-	if !validRef(ref) {
-		return false, ErrIntegrity
-	}
-	sha := ref.SHA256
-	if s.cold != nil {
-		if _, busy := s.cold.mutations.LoadOrStore(sha, struct{}{}); busy {
-			return false, unavailable()
-		}
-		defer s.cold.mutations.Delete(sha)
-	}
-	path := s.blobPath(sha)
-	var hot os.FileInfo
-	f, err := os.Open(path)
-	if err == nil {
-		hot, err = verifyBlobFile(ctx, f, ref, nil, nil, nil)
-		err = errors.Join(err, f.Close())
-	}
-	corruptHot := errors.Is(err, ErrIntegrity) && hot != nil && hot.Mode().IsRegular()
-	if err != nil && !missing(err) && (!corruptHot || s.cold == nil) {
-		return false, err
-	}
-	var cold bool
-	probedCold := (hot == nil || corruptHot) && s.cold != nil
-	if probedCold {
-		if !allowCold {
-			return true, nil
-		}
-		cold, err = s.cold.restoreReplacement(ctx, ref)
-		if err != nil {
-			return false, err
-		}
-		if corruptHot && !cold {
-			return false, ErrIntegrity
-		}
-	}
-	release, err := s.lockPublication(ctx, sha)
-	if err != nil {
-		return false, err
-	}
-	defer release()
-	if ok, err := current(); err != nil || !ok {
-		return false, err
-	}
-	lock := s.placement(sha)
-	lock.Lock()
-	now, err := os.Stat(path)
-	present := cold
-	switch {
-	case err == nil:
-		// A new hot name takes precedence over any cold copy. Verify
-		// that exact inode on the next pass before making it readable.
-		if hot == nil || !os.SameFile(hot, now) || !hot.ModTime().Equal(now.ModTime()) || hot.Size() != now.Size() {
-			err = unavailable()
-		} else if corruptHot {
-			// The verified cold copy can serve reads once this exact
-			// corrupt inode stops shadowing it.
-			err = s.removeStored(sha)
-		} else {
-			present = true
-		}
-	case missing(err):
-		err = nil
-	}
-	if err == nil && present {
-		marker := s.gonePath(sha)
-		err = unlink(marker)
-		if err == nil {
-			err = localfs.SyncParent(marker)
-		}
-	}
-	lock.Unlock()
-	if err != nil {
-		return false, err
-	}
-	if !present {
-		if peer, _ := s.index.elsewhere(sha, ref.SizeBytes); peer || s.cold != nil && !probedCold {
-			return false, unavailable()
-		}
-	}
-	return false, settle(present)
 }
 
 func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error) {
@@ -670,10 +576,6 @@ func (s *Store) readUploadLocked(sha string) (uploadState, error) {
 	if err := s.syncHotName(path); err != nil {
 		return uploadState{}, err
 	}
-	return decodeUpload(data, sha)
-}
-
-func decodeUpload(data []byte, sha string) (uploadState, error) {
 	var st uploadState
 	if err := json.Unmarshal(data, &st); err != nil || st.SHA256 != sha || st.Offset < 0 || st.Offset > st.Size {
 		return uploadState{}, errors.New("upload state is unreadable")
@@ -682,16 +584,12 @@ func decodeUpload(data []byte, sha string) (uploadState, error) {
 }
 
 func (s *Store) writeUpload(st uploadState) error {
-	return s.writeUploadAt(st, time.Time{})
-}
-
-func (s *Store) writeUploadAt(st uploadState, modified time.Time) error {
 	lock := &s.states[shardNumber(st.SHA256)]
 	lock.Lock()
 	defer lock.Unlock()
 	path := s.statePath(st.SHA256)
 	data, _ := json.Marshal(st)
-	if err := writeAtomicAt(path, data, modified, 0600); err != nil {
+	if err := writeAtomic(path, data); err != nil {
 		s.unsynced.Store(path, true)
 		return err
 	}
@@ -720,24 +618,15 @@ func (s *Store) uploads() ([]uploadState, error) {
 }
 
 func (s *Store) clearUpload(sha string) {
-	_ = removeUpload(os.Remove, s.uploadPath(sha))
+	// Remove the state first so a retry never sees a session whose bytes
+	// have already been removed. Both files may already be absent.
+	if err := os.Remove(s.statePath(sha)); err == nil || missing(err) {
+		_ = os.Remove(s.uploadPath(sha))
+	}
 }
 
 func (s *Store) savePrefix(next uploadState, _ int64, _ hash.Hash) error {
 	return s.writeUpload(next)
-}
-
-func removeUpload(remove func(string) error, path string) error {
-	// Remove the state first so a retry never sees a session whose bytes
-	// have already been removed. Both files may already be absent.
-	if err := remove(path + ".state"); err != nil && !missing(err) {
-		return err
-	}
-	err := remove(path)
-	if missing(err) {
-		return nil
-	}
-	return err
 }
 
 // createUpload opens a session, or keeps the one already open for the same
