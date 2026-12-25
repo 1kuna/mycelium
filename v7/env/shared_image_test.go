@@ -374,4 +374,18 @@ func TestSecondProjectLinksTheFirstProjectsImage(t *testing.T) {
 	if _, ok := c.linkTwin(t.Context(), contract.EnvRequest{Recipe: second}, io.Discard); ok || exists(c.envDir(second.Key)) {
 		t.Fatal("linked an image whose data names its own path")
 	}
+
+	// A damaged image must not spread to another project.
+	for name, damage := range map[string]func(string) error{
+		"missing file":     os.Remove,
+		"changed contents": func(path string) error { return os.WriteFile(path, []byte("damaged = True\n"), 0644) },
+	} {
+		c, _, first, second = setup(t)
+		if err := damage(filepath.Join(c.envDir(first.Key), module)); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.linkTwin(t.Context(), contract.EnvRequest{Recipe: second}, io.Discard); ok || exists(c.envDir(second.Key)) {
+			t.Fatalf("linked an image with a %s", name)
+		}
+	}
 }

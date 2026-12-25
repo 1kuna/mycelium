@@ -103,6 +103,13 @@ func (c *Cache) installTwin(ctx context.Context, req contract.EnvRequest, twin m
 	if _, err := packImage(ctx, image, source, io.Discard); err != nil {
 		return marker{}, err
 	}
+	// Damage must not spread. The check of a public image also reads every
+	// package file's contents.
+	whole := twin
+	whole.Public = true
+	if err := checkWheelRecords(ctx, image, whole); err != nil {
+		return marker{}, err
+	}
 	m := twin
 	m.Key, m.PrepareID = key, ""
 	if req.BuildReceipt != nil {
@@ -111,8 +118,10 @@ func (c *Cache) installTwin(ctx context.Context, req contract.EnvRequest, twin m
 	if err := c.publishImageTree(ctx, image, m, logs); err != nil {
 		return marker{}, err
 	}
-	// A later rebuild needs the room the twin's build did.
-	return m, c.recordBytes(key, max(c.measuredBytes(key), c.measuredBytes(twin.Key), m.Bytes))
+	// A later rebuild needs the room the twin's build did. Without that record
+	// it only starts from its own estimate.
+	c.recordBytes(key, max(c.measuredBytes(key), c.measuredBytes(twin.Key), m.Bytes))
+	return m, nil
 }
 
 // linkImage makes dst a tree of links to source's files, except for its
