@@ -79,6 +79,14 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	c.copies.asked.under = map[string]bool{}
 	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
+	s.index.mu.Lock()
+	defer s.index.mu.Unlock()
+	s.index.onShare = func(sha string, size int64) bool {
+		c.copies.mu.Lock()
+		defer c.copies.mu.Unlock()
+		f := c.copies.files[blobFile(contract.FileRef{SHA256: sha, SizeBytes: size}).key()]
+		return f != nil && f.coldGood()
+	}
 	return c
 }
 

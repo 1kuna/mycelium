@@ -689,6 +689,70 @@ func (q *Queue) held() map[string]bool {
 	return held
 }
 
+// nameOlderFiles finds whose the files are that an earlier release recorded,
+// which didn't note it. One that no job here holds counts as unnamed.
+func (q *Queue) nameOlderFiles() error {
+	older := map[string]store.File{}
+	name := func(owners map[string]int, files []contract.FileRef) {
+		for _, f := range files {
+			if row, ok := older[f.SHA256]; ok {
+				maps.Copy(row.For, owners)
+			}
+		}
+	}
+	err := q.db.Read(func(tx *store.Tx) error {
+		err := tx.Scan(store.Files, "json_type(CAST(data AS TEXT), '$.for') IS NULL", nil, func(sha string, data []byte) error {
+			var row store.File
+			err := json.Unmarshal(data, &row)
+			row.For = map[string]int{}
+			older[sha] = row
+			return err
+		})
+		if err != nil || len(older) == 0 {
+			return err
+		}
+		specs := map[string]contract.Spec{}
+		err = tx.Jobs("1", nil, func(j *store.Job) error {
+			specs[j.ID] = j.Spec
+			files := append(refs(stored(j.Spec)), refs(j.OwnInputs)...)
+			files = append(append(files, refs(j.Outputs)...), j.SavedFiles()...)
+			if j.Dependency != nil {
+				files = append(files, refs(j.Dependency.Files)...)
+			}
+			name(j.Spec.FileOwners(), files)
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		return tx.Attempts("1", nil, func(a *store.Attempt) error {
+			if s, ok := specs[a.Ref.Job]; ok {
+				name(s.FileOwners(), append(refs(a.Kept), a.Sending...))
+			}
+			return nil
+		})
+	})
+	if err != nil || len(older) == 0 {
+		return err
+	}
+	for _, e := range q.exts {
+		name(map[string]int{contract.OwnerFleet: 1}, extensionFiles(e))
+	}
+	for part := range slices.Chunk(slices.Sorted(maps.Keys(older)), pruneBatch) {
+		if _, err := q.db.Write(func(tx *store.Tx) error {
+			for _, sha := range part {
+				if err := tx.Put(store.Files, sha, older[sha], older[sha].Seen.UnixNano()); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func atoi64(s string) int64 {
 	n, _ := strconv.ParseInt(s, 10, 64)
 	return n

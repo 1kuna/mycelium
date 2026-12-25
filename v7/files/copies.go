@@ -184,9 +184,10 @@ type copies struct {
 	host      string                            // the queue's own machine; "" while the store keeps no copies
 	own       map[string]int64                  // the store's own files
 	refs      map[string]int64                  // the files the queue's index references, wherever their bytes are
-	owners    map[string]map[string]int         // whose each of those files is: nil if it was recorded before owners were, empty if nothing named it yet
+	owners    map[string]map[string]int         // whose each of those files is: empty if nothing named it yet
 	naming    naming                            // what the queue said about that since
 	policy    *contract.Policy                  // where owners let their files be stored
+	onShare   func(sha string, size int64) bool // whether the NAS has a verified copy; nil without one
 	slow      map[string]wait                   // files a decision waits for, and since when
 	listing   map[string]struct{}               // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{}               // digests retention removed and nothing stored again
@@ -650,7 +651,8 @@ func (x *index) file(sha string) (size int64, covered bool) {
 }
 
 // mayDrop reports whether machine may drop sha now: retention removed the
-// file, or two other machines on different hosts keep it. Only machines
+// file, two other machines on different hosts keep it, or its owner allows no
+// copy there and another one is good, on the share too. Only machines
 // whose current list the queue holds count here, so a copy another machine
 // has since dropped never stands in for one.
 func (x *index) mayDrop(sha, machine string) bool {
@@ -663,7 +665,8 @@ func (x *index) mayDrop(sha, machine string) bool {
 			hs[i].Present = false
 		}
 	}
-	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
+	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine) ||
+		slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && x.onShare != nil && x.onShare(sha, size)
 }
 
 // holdersOf lists the store and every machine that holds or is fetching
@@ -673,9 +676,7 @@ func (x *index) mayDrop(sha, machine string) bool {
 func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
 	var hs []CopyHolder
 	owners := x.owners[sha]
-	_, indexed := x.refs[sha]
-	older := indexed && owners == nil // recorded before owners were
-	unnamed := len(owners) == 0 && !older
+	unnamed := len(owners) == 0
 	var standby map[string]string
 	if at := x.standby.Load(); at != nil {
 		standby = *at
@@ -742,6 +743,10 @@ func (x *index) decide(sha string) {
 			delete(h.keeping, sha)
 			x.fetched(h, sha)
 			all[i].Keeping = false
+		}
+		if c.Barred && c.Kept { // mayDrop decides, at each report until then
+			h := x.machines[c.Machine]
+			h.review = set(h.review, sha)
 		}
 	}
 	d := PlaceCopies(uint64(size), condemned, all)

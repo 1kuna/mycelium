@@ -176,14 +176,17 @@ If these restrictions leave no common host, placement is refused.
 Set `projects.PROJECT.stored_on` to a list of machine IDs to say which other
 machines may keep the project's files as second copies. The queue's own file
 store, its disk and its NAS, always keeps them. An empty list, `[]`, leaves only
-that. Leave it out to let any machine that lends storage keep them. Files that
-several projects share go only where all of them allow it, and a kept copy that
-a new rule forbids is dropped once an allowed one exists. Files of jobs with
-`worker_data: ephemeral` are never kept on other machines. The rule doesn't
+that. Leave it out to let any machine that lends storage keep them, except
+files of production jobs: those stay with the queue unless `stored_on` names a
+machine. Files of jobs with `worker_data: ephemeral` always do. A file that
+several jobs or projects use goes only where all of them allow it, and an
+uploaded file goes nowhere until a job names it. A kept copy that isn't allowed,
+or no longer is, is dropped once the queue's disk, its NAS or an allowed machine
+has a good one. The rule doesn't
 change where jobs run: use `allowed_machines` for that. A machine that ran a
 job can still have its files in its cache until the cache needs the room.
-A file recorded before the queue noted whose files are whose could be any
-project's, so it goes only to machines that every `stored_on` list allows.
+An earlier release didn't note whose files are whose. The queue finds that in
+its jobs when it starts, and leaves the rest as uploads that nobody named.
 
 To say which job classes a machine takes, for every project, including one no
 policy names, add a `machines` rule:

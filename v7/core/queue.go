@@ -278,7 +278,7 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := q.checkImport(); err != nil {
+	if err := errors.Join(q.checkImport(), q.nameOlderFiles()); err != nil {
 		db.Close()
 		return nil, err
 	}

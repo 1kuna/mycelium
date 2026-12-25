@@ -95,8 +95,9 @@ counts the files with one copy.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
-to the machines named, and to the queue's own NAS. Files of jobs with
-`worker_data: ephemeral` go only to the NAS.
+to the machines named, and to the queue's own NAS. Without such a rule, files of
+production jobs go only to the NAS. Files of jobs with `worker_data: ephemeral`
+always do.
 
 The copied database holds those jobs' records too, so whatever carries content
 must not be readable on the other members: printed output, arguments,

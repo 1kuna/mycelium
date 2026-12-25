@@ -112,18 +112,30 @@ func TestAFileKeepsItsOwners(t *testing.T) {
 		t.Fatalf("seen %s, want %s", row.Seen, want)
 	}
 
-	// A release from before owners wrote none, which isn't the same as an
-	// upload nobody has named.
-	before, upload := ref(2), ref(3)
-	e.blobs.add(before, upload)
+	// A release from before owners noted none. The next start finds them in
+	// its jobs.
+	production, nobodys := ref(2), ref(3)
+	e.blobs.add(production, nobodys)
+	s := spec("true")
+	s.Project, s.Class, s.Files = "d", "production", contract.FileManifest{"in": production}
+	e.submit(s)
 	_, err := e.q.db.Write(func(tx *store.Tx) error {
-		return tx.Put(store.Files, before.SHA256, store.File{OwnedFile: contract.OwnedFile{FileRef: before}, Seen: e.clock.Now()}, e.clock.Now().UnixNano())
+		for _, f := range []contract.FileRef{f, production, nobodys} {
+			if err := tx.Put(store.Files, f.SHA256, store.File{OwnedFile: contract.OwnedFile{FileRef: f}, Seen: row.Seen}, row.Seen.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	must(t, err)
-	must(t, e.q.FileStored(e.ctx, before))
-	must(t, e.q.FileStored(e.ctx, upload))
-	if all := recorded(); all[before] != nil || all[upload] == nil || len(all[upload]) != 0 {
-		t.Fatalf("before %v, upload %v", all[before], all[upload])
+	e.reopen()
+	all := recorded()
+	if !maps.Equal(all[f], want) || !maps.Equal(all[production], s.FileOwners()) || len(s.FileOwners()) != 2 || all[nobodys] == nil || len(all[nobodys]) != 0 {
+		t.Fatalf("files after the update %+v", all)
+	}
+	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
+	if want := t0.Add(time.Second); !row.Seen.Equal(want) {
+		t.Fatalf("seen %s, want %s", row.Seen, want)
 	}
 }
 
@@ -158,6 +170,11 @@ func TestStorageRules(t *testing.T) {
 		}
 		return all
 	}
+	production := func(project string) map[string]int {
+		return contract.Spec{Project: project, Class: "production"}.FileOwners()
+	}
+	mixed := production("unruled")
+	maps.Copy(mixed, owners("open"))
 	private := contract.Spec{Project: "open", WorkerData: contract.WorkerDataEphemeral}.FileOwners()
 	for _, tc := range []struct {
 		owners    map[string]int
@@ -170,6 +187,11 @@ func TestStorageRules(t *testing.T) {
 		{owners("unruled"), true, true},
 		{map[string]int{contract.OwnerFleet: 1}, true, true},
 		{private, false, false},
+		{production("some"), true, false},
+		{production("none"), false, false},
+		{production("open"), false, false},
+		{production("unruled"), false, false},
+		{mixed, false, false},
 	} {
 		if near, far := b.policy.Stores(tc.owners, "near"), b.policy.Stores(tc.owners, "far"); near != tc.near || far != tc.far {
 			t.Errorf("%v: near %v, far %v", tc.owners, near, far)

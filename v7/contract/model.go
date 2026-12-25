@@ -1638,26 +1638,24 @@ type Policy struct {
 	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
-	StoredOn             map[string][]string            `json:",omitempty"` // projects whose files other machines may not all keep
+	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files
 }
 
 // Stores reports whether machine may keep a file for longer than its own jobs
-// need it, given everyone the file was stored for. The queue's own file store
-// keeps every file and isn't asked.
+// need it, given everyone the file was stored for. The strictest of them
+// decides. Files of production work go only where its project names the
+// machine, so a rule nobody wrote leaves them with the queue. The queue's own
+// file store, its disk and its NAS, keeps every file and isn't asked.
 func (p Policy) Stores(owners map[string]int, machine string) bool {
-	if owners == nil { // it may be any project's
-		for _, on := range p.StoredOn {
-			if !slices.Contains(on, machine) {
-				return false
-			}
-		}
-	}
 	for owner := range owners {
 		if owner == ownerPrivate {
 			return false
 		}
-		project, ok := strings.CutPrefix(owner, ownerProject)
-		if on, ruled := p.StoredOn[project]; ok && ruled && !slices.Contains(on, machine) {
+		project, production := strings.CutPrefix(owner, ownerProduction)
+		if !production {
+			project = strings.TrimPrefix(owner, ownerProject)
+		}
+		if on, ruled := p.StoredOn[project]; (ruled || production) && owner != OwnerFleet && !slices.Contains(on, machine) {
 			return false
 		}
 	}
@@ -1666,14 +1664,18 @@ func (p Policy) Stores(owners map[string]int, machine string) bool {
 
 // Whose a stored file is. Names from a project carry its prefix.
 const (
-	ownerProject = "project:"
-	ownerPrivate = "private"
-	OwnerFleet   = "fleet" // extensions, which every project may use
+	ownerProject    = "project:"
+	ownerProduction = "production:" // the project's production work
+	ownerPrivate    = "private"
+	OwnerFleet      = "fleet" // extensions, which every project may use
 )
 
 // FileOwners says whose this job's files are.
 func (s Spec) FileOwners() map[string]int {
 	owners := map[string]int{ownerProject + s.Project: 1}
+	if s.EffectiveClass() == "production" {
+		owners[ownerProduction+s.Project] = 1
+	}
 	if s.WorkerData == WorkerDataEphemeral {
 		owners[ownerPrivate] = 1
 	}
@@ -1681,8 +1683,7 @@ func (s Spec) FileOwners() map[string]int {
 }
 
 // OwnedFile is a stored file and everyone it was stored for. For is empty
-// while nothing has named an upload, and nil for a file recorded by a release
-// that didn't note owners.
+// while nothing has named an upload.
 type OwnedFile struct {
 	FileRef
 	For map[string]int `json:"for,omitzero"`

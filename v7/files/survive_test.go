@@ -315,23 +315,55 @@ func TestAWheelWaitsForItsCopyOnTheShare(t *testing.T) {
 
 // Files from before owners were recorded keep getting second copies, where
 // every project's rule allows them. An upload nothing named yet waits.
-func TestFilesRecordedBeforeOwnersGetACopy(t *testing.T) {
+// Nothing has to be set for production work: its files stay with the queue,
+// and a copy made elsewhere before anyone knew goes.
+func TestProductionFilesStayWithTheQueue(t *testing.T) {
 	f := newFleet(t)
 	s := f.q.store
+	s.UsePolicy(contract.Policy{StoredOn: map[string][]string{"ruled": {"approved"}}})
 	f.join("approved", lent, false)
 	f.join("other", lent, true)
 	f.settle(nil)
-	s.stored = nil
-	s.UsePolicy(contract.Policy{StoredOn: map[string][]string{"strict": {"approved"}}})
-	before, unnamed := f.publish("other", pattern(100)), f.publish("other", pattern(200))
-	s.index.referenced([]contract.OwnedFile{{FileRef: before}, {FileRef: unnamed, For: map[string]int{}}})
-	late := f.publish("other", pattern(300)) // after the index was read
+	s.stored = nil // named below, not on arrival
+	production := func(project string, files ...contract.FileRef) (all []contract.OwnedFile) {
+		for _, file := range files {
+			all = append(all, contract.OwnedFile{FileRef: file, For: contract.Spec{Project: project, Class: "production"}.FileOwners()})
+		}
+		return all
+	}
+	upload, plain, shared, ruled := f.publish("other", pattern(100)), f.publish("other", pattern(200)), f.publish("other", pattern(300)), f.publish("other", pattern(400))
+	s.Named(owned("open", plain, shared))
+	s.Named(production("ruled", ruled))
 	f.settle(nil)
-	f.want(before.SHA256, "approved", "queue-host")
-	f.want(unnamed.SHA256, "queue-host")
-	f.want(late.SHA256, "queue-host")
-	s.index.referenced([]contract.OwnedFile{{FileRef: before}, {FileRef: unnamed, For: map[string]int{}}}) // read before late had its row
-	s.UsePolicy(contract.Policy{})
+	f.want(upload.SHA256, "queue-host")
+	f.want(plain.SHA256, "other", "queue-host")
+	f.want(shared.SHA256, "other", "queue-host")
+	f.want(ruled.SHA256, "approved", "queue-host")
+
+	s.Named(production("open", upload, shared))
 	f.settle(nil)
-	f.want(late.SHA256, "queue-host")
+	f.want(upload.SHA256, "queue-host")
+	f.want(plain.SHA256, "other", "queue-host")
+	f.want(shared.SHA256, "queue-host")
+
+	// The queue's own copy can have moved to the NAS.
+	onShare := false
+	s.index.mu.Lock()
+	s.index.onShare = func(sha string, _ int64) bool { return onShare && sha == plain.SHA256 }
+	s.index.mu.Unlock()
+	s.index.removed(plain.SHA256, false)
+	if err := os.Remove(s.blobPath(plain.SHA256)); err != nil {
+		t.Fatal(err)
+	}
+	s.Named(production("open", plain))
+	for range 3 { // it is asked about at each report, so this never settles
+		if _, err := f.workers["other"].r.once(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		s.index.settle()
+	}
+	f.want(plain.SHA256, "other")
+	onShare = true
+	f.settle(nil)
+	f.want(plain.SHA256)
 }
