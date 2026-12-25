@@ -4,14 +4,17 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"mycelium/v7/localfs"
 )
 
-// StandbyDir is the folder beside queue.db that holds a shipped queue: its log
-// and the database itself.
+// StandbyDir is the folder beside queue.db that holds a shipped queue: its
+// log, the copy the log writes, and the database of the current run.
 const StandbyDir = "standby"
 
 // shippedLink then stands where the database was. It leads nowhere, so a
@@ -29,8 +32,8 @@ type Claim struct {
 	lock *localfs.HeldLock
 }
 
-// Take claims the queue database at path, which need not exist yet.
-func Take(path string) (*Claim, error) {
+// find follows path to the queue database, which need not exist yet.
+func find(path string) (*Claim, error) {
 	// SQLite keeps its files beside the real database, and a rebuild replaces
 	// it: neither may meet a symlink instead.
 	real, followed := path, false
@@ -62,7 +65,15 @@ func Take(path string) (*Claim, error) {
 			return nil, fmt.Errorf("store: open %s: %w", path, err)
 		}
 	}
-	c.lock, err = lockDatabase(real)
+	return c, nil
+}
+
+// Take claims the queue database at path, which need not exist yet.
+func Take(path string) (*Claim, error) {
+	c, err := find(path)
+	if err == nil {
+		c.lock, err = lockDatabase(c.path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -71,9 +82,67 @@ func Take(path string) (*Claim, error) {
 
 func (c *Claim) Close() error { return c.lock.Close() }
 
-// Dir is the queue's folder of a shipped queue, and Data its database there.
-func (c *Claim) Dir() string  { return filepath.Join(filepath.Dir(c.path), StandbyDir) }
-func (c *Claim) Data() string { return filepath.Join(c.Dir(), "queue.db") }
+// File is a plain queue's database.
+func (c *Claim) File() string { return c.path }
+
+// Dir is the folder of a shipped queue.
+func (c *Claim) Dir() string { return filepath.Join(filepath.Dir(c.path), StandbyDir) }
+
+// Copy names a copy of the queue there that only the log writes. SQLite never
+// opens it. A copy from another machine arrives under another id.
+func (c *Claim) Copy(id string) string { return filepath.Join(c.Dir(), "copy-"+id+".db") }
+
+// Copies lists them. More than one is there while a newer one takes over.
+func (c *Claim) Copies() ([]string, error) {
+	names, err := fs.Glob(os.DirFS(c.Dir()), "copy-*.db")
+	for i, name := range names {
+		names[i] = filepath.Join(c.Dir(), name)
+	}
+	return names, err
+}
+
+// notes is the name beside which a shipped queue's checks keep what they found.
+func (c *Claim) notes() string { return filepath.Join(c.Dir(), "queue.db") }
+
+const runPrefix = "run-"
+
+// NewRun makes a folder for the database that SQLite works on while this
+// machine leads. Its name is new each time, so a program that still has an
+// earlier run's database open can do nothing to this one's.
+func (c *Claim) NewRun() (file string, err error) {
+	dir, err := os.MkdirTemp(c.Dir(), runPrefix)
+	return filepath.Join(dir, "queue.db"), err
+}
+
+// EndRuns removes the databases of earlier runs.
+func (c *Claim) EndRuns() {
+	all, err := filepath.Glob(filepath.Join(c.Dir(), runPrefix+"*"))
+	for _, dir := range all {
+		err = errors.Join(err, os.RemoveAll(dir))
+	}
+	if err != nil {
+		log.Printf("queue: cannot remove an earlier run's database: %v", err)
+	}
+}
+
+// Running is the database of the queue at path, which another process runs.
+func Running(path string) (string, error) {
+	c, err := find(path)
+	if err != nil {
+		return "", err
+	}
+	if shipped, err := c.Shipped(); err != nil || !shipped {
+		return c.path, err
+	}
+	all, err := filepath.Glob(filepath.Join(c.Dir(), runPrefix+"*", "queue.db-wal")) // there once it is open
+	if err != nil {
+		return "", err
+	}
+	if len(all) != 1 { // or an earlier run's could not be removed
+		return "", errors.New("the queue doesn't run on this computer now, which only holds a copy. Ask the one that runs it, or try again if this one is starting")
+	}
+	return strings.TrimSuffix(all[0], "-wal"), nil
+}
 
 // markName is in every folder of ours, so that nothing is done to another one
 // that has its name.
@@ -115,7 +184,7 @@ func (c *Claim) removeDir() error {
 	return os.RemoveAll(c.Dir())
 }
 
-// Shipped reports whether the queue's database is Data, and not a plain file.
+// Shipped reports whether the queue is in Dir, and not a plain file.
 func (c *Claim) Shipped() (bool, error) {
 	info, err := os.Lstat(c.path)
 	if errors.Is(err, os.ErrNotExist) || err == nil && info.Mode()&os.ModeSymlink == 0 {
@@ -128,22 +197,22 @@ func (c *Claim) Shipped() (bool, error) {
 	return filepath.ToSlash(to) == shippedLink, err
 }
 
-// Ship moves the closed database into Dir, where its log is ready. One rename
-// decides: before it the plain file is the queue, after it Data is.
-func (c *Claim) Ship() error {
+// Ship makes the closed database the copy id in Dir, where its log is ready.
+// One rename decides: before it the plain file is the queue, after it Dir is.
+func (c *Claim) Ship(id string) error {
 	if info, err := os.Stat(c.path + "-wal"); err == nil && info.Size() != 0 {
 		return fmt.Errorf("store: %s is open elsewhere", c.path)
 	}
 	if err := syncFile(c.path); err != nil {
 		return err
 	}
-	if err := os.Link(c.path, c.Data()); err != nil {
+	if err := os.Link(c.path, c.Copy(id)); err != nil {
 		return err
 	}
-	if err := c.link(); err != nil {
+	if err := c.link(shippedLink, c.path); err != nil {
 		return err
 	}
-	return c.moveMarks(c.path, c.Data())
+	return c.moveMarks(c.path, c.notes())
 }
 
 // Join prepares Dir for a copy from another machine.
@@ -151,7 +220,11 @@ func (c *Claim) Join() error {
 	if shipped, err := c.Shipped(); err != nil || shipped {
 		return err
 	}
-	for _, path := range []string{c.path, c.Data()} {
+	copies, err := c.Copies()
+	if err != nil {
+		return err
+	}
+	for _, path := range append(copies, c.path) {
 		if there, err := exists(path); err != nil {
 			return err
 		} else if there {
@@ -161,50 +234,61 @@ func (c *Claim) Join() error {
 	if err := c.MakeDir(); err != nil {
 		return err
 	}
-	return c.link()
+	return c.link(shippedLink, c.path)
 }
 
-func (c *Claim) link() error {
+// link puts a link at path in one step, whatever is there.
+func (c *Claim) link(to, path string) error {
 	next := filepath.Join(c.Dir(), "link")
 	if err := os.Remove(next); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.Symlink(filepath.FromSlash(shippedLink), next); err != nil {
+	if err := os.Symlink(filepath.FromSlash(to), next); err != nil {
 		return err
 	}
-	if err := localfs.SyncParent(c.Data()); err != nil {
+	if err := localfs.SyncParent(next); err != nil {
 		return err
 	}
-	return localfs.RenameDurable(next, c.path)
+	return localfs.RenameDurable(next, path)
 }
 
-// Plain makes the closed database a plain file again and removes Dir. It also
-// removes what a Ship or Plain left when it was cut short.
-func (c *Claim) Plain() error {
+// Plain makes the finished copy the plain database again and removes Dir. For a
+// queue that is plain already, it removes what a Ship or Plain left when it was
+// cut short.
+func (c *Claim) Plain(copy string) error {
 	shipped, err := c.Shipped()
 	if err != nil {
 		return err
 	}
 	if shipped {
-		if err := syncFile(c.Data()); err != nil {
+		if err := syncFile(copy); err != nil {
 			return err
 		}
-		if err := localfs.RenameDurable(c.Data(), c.path); err != nil {
+		if err := localfs.RenameDurable(copy, c.path); err != nil {
 			return err
 		}
 	}
 	if ours, err := exists(c.mark()); err != nil || !ours {
 		return err
 	}
-	if data, err := os.Lstat(c.Data()); err == nil {
+	copies, err := c.Copies()
+	if err != nil {
+		return err
+	}
+	for _, copy := range copies {
+		data, err := os.Lstat(copy)
+		if err != nil {
+			return err
+		}
 		// Ship makes two names for one file. Two files are two queues.
 		if plain, err := os.Lstat(c.path); err != nil || !os.SameFile(plain, data) {
-			return fmt.Errorf("store: %s holds a queue, but %s doesn't lead there: move away the one that isn't yours", c.Data(), c.path)
+			return fmt.Errorf("store: %s holds a queue, but %s doesn't lead there: move away the one that isn't yours", c.Dir(), c.path)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	} else if err := c.moveMarks(c.Data(), c.path); err != nil {
-		return err
+	}
+	if len(copies) == 0 {
+		if err := c.moveMarks(c.notes(), c.path); err != nil {
+			return err
+		}
 	}
 	return c.removeDir()
 }

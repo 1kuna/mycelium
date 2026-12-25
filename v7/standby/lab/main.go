@@ -51,7 +51,13 @@ func must(err error) {
 func database(dir string) string { return filepath.Join(dir, "queue", "queue.db") }
 
 // copied is a member's own copy of it.
-func copied(dir string) string { return filepath.Join(dir, "queue", store.StandbyDir, "queue.db") }
+func copied(dir string) string {
+	all, err := filepath.Glob(filepath.Join(dir, "queue", store.StandbyDir, "copy-*.db"))
+	if err != nil || len(all) != 1 {
+		log.Fatalf("copies of the queue in %s: %v %v", dir, all, err)
+	}
+	return all[0]
+}
 
 func openQueue(dir string, member *standby.Config) (*dev.QueueNode, http.Handler, error) {
 	start := time.Now()

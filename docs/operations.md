@@ -1589,17 +1589,59 @@ their files are on the NAS or kept by another machine. Only the NAS keeps a
 second copy of project wheels. If nothing can take a file, nothing waits, and
 `myce health` counts the files with one copy.
 
-The database then moves into `standby/`, beside where it was. Each commit is
-synced to a log there before any reply leaves, so `standby/queue.db` alone may
-miss recent decisions. Never delete or edit anything in that folder.
+The queue then moves into `standby/`, beside where it was. Each commit is synced
+to a log there before any reply leaves. The log writes a copy of the queue,
+`copy-*.db`, with a checksum for every page. At each start the queue proves every
+page of that copy and makes its working database from it, so the folder needs
+room for the database twice, plus the log. Never delete or edit anything there.
+
+To look into the queue's data, whether or not this setting is on, use:
+
+```sh
+myce queue read 'SELECT count(*) FROM jobs'
+myce queue copy /ABSOLUTE/PATH/TO/new.db
+```
+
+`read` prints rows as `sqlite3` does, with `|` between columns. `copy` makes a file
+that any SQLite program can open, for longer work. It's refused if it would fill
+the disk. `read` holds its rows in memory and prints them at the end. While a
+query runs, the queue can't reuse its write-ahead log, so use a copy for slow
+ones. Both only read. They work
+while the queue runs on this computer, and while it's off. When it's off, they say
+so, and may show a last decision that was never confirmed. The queue can't start
+until such a command ends. On a computer that only
+holds a copy of a running queue, they say that the queue runs elsewhere. Run them as the
+user the queue runs as. Name a queue that isn't installed with `--db QUEUE_DB`.
+
+Don't open any file in `standby/` with another program. The queue keeps SQLite's
+write lock between decisions, so a program that writes to its working database
+usually gets "database is locked". One that waits can still get in as a decision
+ends, which is likely on a Mac. The queue then ends before it confirms that
+decision. The next start is without the change, and works on a new database in
+another folder, which that program doesn't have open.
+
+If a start says that this machine's copy of the queue is damaged, a file in
+`standby/` isn't what the queue left. It won't run on that, and leaves the folder
+as it is. Look for a failing disk. What to do next depends on who else holds the
+queue. Find out on the other machines, because this one's list of them can be out
+of date:
+
+- **Another machine does.** Don't restore a backup: it's older than what they
+  confirmed. The queue runs there. This machine needs a new copy from them, which
+  a later build step sets up.
+- **Nobody does, for certain.** Keep the folder, and
+  [restore a backup](#schedule-queue-backups) into an empty directory.
+
+An error about a missing permission, a full disk or a file that is in use isn't
+about damage. Fix what it names and start the queue again.
 
 `queue.db` becomes a link that leads nowhere. Offline commands and releases that
 don't know the log refuse to open it, because a decision written without the log
 would be lost. To go back to such a release, first remove the setting and
-restart the queue. That copies the log into the database, puts it back as
+restart the queue. That brings the copy up to date, proves it, puts it back as
 `queue.db` and removes the folder. Then install the older release.
 
-If the queue refuses to start because `standby/queue.db` holds a queue and
+If the queue refuses to start because `standby/` holds a queue and
 `queue.db` doesn't lead there, someone put another file in its place or removed
 the link. Move away the one that isn't yours. To put the link back, run
 `ln -s standby/needs-a-newer-myce/queue.db queue.db` in the queue's folder.

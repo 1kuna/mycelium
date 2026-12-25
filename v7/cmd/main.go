@@ -73,6 +73,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, errors.New("usage: myce queue claim [QUEUE_DB]"))
 			}
 			return roleExit(stderr, install.Claim(append(args, "")[2], stdout))
+		case len(args) > 1 && args[0] == "queue" && (args[1] == "read" || args[1] == "copy"):
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, lookAtQueue(ctx, args[1], args[2:], stdout, stderr))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {

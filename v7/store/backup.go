@@ -53,13 +53,8 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 		FROM pragma_page_count, pragma_page_size`).Scan(&seq, &pages, &pageSize); err != nil {
 		return 0, d.check(err)
 	}
-	// Filling the disk would stop the live queue.
-	free, _, err := localfs.Usage(filepath.Dir(path))
-	if err != nil {
+	if err := RoomFor(pages*pageSize, path); err != nil {
 		return 0, err
-	}
-	if size := pages * pageSize; free <= size {
-		return 0, fmt.Errorf("store: a backup needs %d free bytes beside the queue, and %d are free", size, free)
 	}
 	if err := createPrivate(path); err != nil {
 		return 0, err
@@ -82,6 +77,13 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	})
 	if err := errors.Join(err, tx.Rollback()); err != nil {
 		return 0, d.check(err)
+	}
+	// Another program's change ends the run (see hold), and may be in the copy.
+	d.wmu.Lock()
+	err = d.usable()
+	d.wmu.Unlock()
+	if err != nil {
+		return 0, err
 	}
 	copied, err := verifyFile(ctx, path)
 	if err == nil && copied != seq {
@@ -182,4 +184,14 @@ func RemoveCopy(path string) (failed error) {
 		}
 	}
 	return failed
+}
+
+// RoomFor refuses a copy of the queue that would fill the disk it goes to,
+// which can be the live queue's.
+func RoomFor(size uint64, path string) error {
+	free, _, err := localfs.Usage(filepath.Dir(path))
+	if err == nil && free <= size {
+		err = fmt.Errorf("a copy of the queue needs %d free bytes at %s, and %d are free", size, filepath.Dir(path), free)
+	}
+	return err
 }
