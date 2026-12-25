@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/author"
@@ -136,46 +137,49 @@ func status(ctx context.Context, s stdio, args []string) error {
 func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, asJSON bool) error {
 	var open []string
 	var problems []error
-	for _, id := range ids {
-		var raw []byte
-		if err := c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &raw); err != nil {
-			if len(ids) == 1 || ctx.Err() != nil {
+	// Overlap lookups, keeping replies bounded and rendering in argument order.
+	for batch := range slices.Chunk(ids, 12) {
+		replies := jobStatusReplies(ctx, c, batch)
+		for i, id := range batch {
+			if err := replies[i].err; err != nil {
+				if len(ids) == 1 || ctx.Err() != nil {
+					return err
+				}
+				problems = append(problems, fmt.Errorf("%s: %w", id, err)) // the others still have answers
+				continue
+			}
+			if asJSON {
+				if err := printRaw(s.out, replies[i].raw); err != nil {
+					return err
+				}
+				continue
+			}
+			var j contract.Job
+			if err := json.Unmarshal(replies[i].raw, &j); err != nil {
 				return err
 			}
-			problems = append(problems, fmt.Errorf("%s: %w", id, err)) // the others still have answers
-			continue
-		}
-		if asJSON {
-			if err := printRaw(s.out, raw); err != nil {
+			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
 			}
-			continue
-		}
-		var j contract.Job
-		if err := json.Unmarshal(raw, &j); err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
-			return err
-		}
-		if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
-			if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
-				return err
+			if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
+				if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
+					return err
+				}
+			} else if guidance := jobGuidance(j); guidance != "" {
+				if _, err := fmt.Fprintln(s.err, guidance); err != nil {
+					return err
+				}
 			}
-		} else if guidance := jobGuidance(j); guidance != "" {
-			if _, err := fmt.Fprintln(s.err, guidance); err != nil {
-				return err
+			if !j.State.Terminal() {
+				open = append(open, j.ID)
 			}
-		}
-		if !j.State.Terminal() {
-			open = append(open, j.ID)
-		}
-		// Placement advice is for a look at one job that has no machine yet, and
-		// statusLine already printed comparisons in the variant advice.
-		if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
-			j.Portability.Comparisons = nil
-			if err := printPortability(s.out, j.Portability); err != nil {
-				return err
+			// Placement advice is for a look at one job that has no machine yet, and
+			// statusLine already printed comparisons in the variant advice.
+			if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+				j.Portability.Comparisons = nil
+				if err := printPortability(s.out, j.Portability); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -183,6 +187,28 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 		fmt.Fprintf(s.err, "To hear when it ends, run this once in the background: myce wait %s\n", strings.Join(open, " "))
 	}
 	return errors.Join(problems...)
+}
+
+type jobStatusReply struct {
+	raw []byte
+	err error
+}
+
+func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []jobStatusReply {
+	replies := make([]jobStatusReply, len(ids))
+	get := func(i int, id string) {
+		replies[i].err = c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw)
+	}
+	if len(ids) == 1 {
+		get(0, ids[0])
+		return replies
+	}
+	var pending sync.WaitGroup
+	for i, id := range ids {
+		pending.Go(func() { get(i, id) })
+	}
+	pending.Wait()
+	return replies
 }
 
 // projectOutcome is the one lookup for an agent that lost its wait or its

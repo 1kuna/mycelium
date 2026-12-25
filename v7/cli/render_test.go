@@ -61,8 +61,9 @@ func TestStatusAnswersForSeveralJobs(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, diagnostic)
 	}
 	out, _, code = runCLI(t, url, "", "status", "--json", "going", "broke")
-	if code != 0 || strings.Count(out, "\n") != 2 {
-		t.Fatalf("one document per line, exit %d: %s", code, out)
+	first, second, _ := strings.Cut(out, "\n")
+	if code != 0 || strings.Count(out, "\n") != 2 || !strings.Contains(first, `"id":"going"`) || !strings.Contains(second, `"id":"broke"`) {
+		t.Fatalf("one document per line in argument order, exit %d: %s", code, out)
 	}
 	out, diagnostic, code = runCLI(t, url, "", "status", "gone", "going")
 	if code != 1 || !strings.Contains(out, "going running") || !strings.Contains(diagnostic, "gone: ") {
