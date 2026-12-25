@@ -165,13 +165,20 @@ exec %[4]q "$@"
 					_ = os.Remove(mountError)
 				})
 			}
-			h := newHarness(t)
+			// The real supervisor compares the worker's start deadline with
+			// host uptime. Use that clock on both sides of the check-in.
+			clock := contract.SystemClock{}
+			h := makeHarness(t)
+			h.prober.clock = clock
+			cfg := h.config()
+			cfg.Clock = clock
+			h.bootWith(cfg)
 			h.prober.set(func(s *contract.Sample) {
 				s.FreeCPUs = 8
 				s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
 			})
 			q, err := core.Open(core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: clock, Planner: pour.New(),
 				Variants: env.Variants, Register: env.Register,
 			})
 			if err != nil {
