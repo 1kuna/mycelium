@@ -73,13 +73,18 @@ func (t *Tx) ExpireShared() error {
 	if !t.write {
 		return errReadOnly
 	}
-	if shared, err := sharesEnvironments(t.tx); err != nil || !shared {
-		return err // until every row is moved, only a read of them all could tell
+	var indexed bool
+	if err := t.tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='jobs_environment')").Scan(&indexed); err != nil || !indexed {
+		return err // only a read of every row could tell
 	}
-	_, err := t.tx.Exec(`DELETE FROM ` + manifests + ` WHERE NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE ` + jobInputs + `=manifests.id)
-		AND NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_environment WHERE ` + jobEnvironment + `=manifests.id)`)
+	_, err := t.tx.Exec(unnamedContent)
 	return err
 }
+
+// The plus signs take the column's type off, or SQLite can't look its value up
+// in either index and reads the whole index for every row.
+const unnamedContent = `DELETE FROM ` + manifests + ` WHERE NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE ` + jobInputs + `=+manifests.id)
+	AND NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_environment WHERE ` + jobEnvironment + `=+manifests.id)`
 
 const jobInputs = "json_extract(data, '$.inputs')"
 

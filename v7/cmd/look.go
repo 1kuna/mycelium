@@ -88,29 +88,6 @@ func copyQueue(ctx context.Context, d *sql.DB, to string) error {
 	return err
 }
 
-// inlineEnvironments readies a stopped queue for the release before the one that
-// stores each environment's files once.
-func inlineEnvironments(ctx context.Context, path string, stdout io.Writer) (err error) {
-	if path == "" {
-		if path, err = install.QueueDB(); err != nil {
-			return fmt.Errorf("%w. Name its database: myce queue inline-environments /PATH/TO/queue.db", err)
-		}
-	}
-	if _, err := os.Stat(path); err != nil {
-		return err // opening it would make one
-	}
-	d, err := store.Open(path, contract.SystemClock{})
-	if err != nil {
-		return err
-	}
-	jobs, err := store.InlineEnvironments(ctx, d)
-	if err := errors.Join(err, d.Close()); err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(stdout, "%d job records hold their environment's files again. Install the earlier release now: starting this one moves them back.\n", jobs)
-	return err
-}
-
 const maxLook = 64 << 20
 
 // printRows prints only once it has let go of the database: the running queue
