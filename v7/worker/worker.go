@@ -245,9 +245,10 @@ type worker struct {
 	ownerHere         bool          // at the last host reading
 	refreshRAM        bool          // send the first reading taken after a reservation refusal
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
+	custodyProofs     bool                                      // learned from a successful queue check-in
+	counts            map[contract.AttemptRef]map[string]uint64 // what the queue last counted attempts for, where less than their grant
+	prevSession       string                                    // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool                                      // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	fetching          *releaseFetch
 	upgraded          bool
@@ -1109,6 +1110,10 @@ func (w *worker) cycle(ctx context.Context) {
 	w.blockedSaid = false
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
+	w.counts = map[contract.AttemptRef]map[string]uint64{}
+	for _, c := range reply.Counts {
+		w.counts[c.Ref] = c.Need
+	}
 	if sent := c.PreparationLog; sent != nil {
 		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
 		if len(w.prepLogs) > 0 {
@@ -2014,6 +2019,7 @@ func (w *worker) checkin() contract.Checkin {
 		Attempts:           []contract.AttemptReport{},
 		NeededVersion:      w.neededVersion,
 	}
+	c.Sample.Relieves = true
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = w.stoppingLocked() > 0
 	c.Environments = maps.Clone(w.prepReports)

@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -149,6 +150,7 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				incomplete bool
 			}{{reserve + 17*memoryGiB, false, false}, {reserve + 17*memoryGiB, true, false}, {reserve, false, true}} {
 				set(reading.free, reading.pressure, reading.incomplete)
+				h.clock.Advance(10 * time.Second) // it goes slowly
 				h.cycle()
 				if term, kill, _ := a.state(); term != 0 || kill != 0 {
 					t.Fatalf("stopped on a roomy or incomplete reading: TERM=%d KILL=%d", term, kill)
@@ -193,6 +195,118 @@ func TestShortRAMStopsOnlyOverExpected(t *testing.T) {
 				!strings.Contains(res.Cause.Reason, "footprint 84.39 GiB over its expected 84.00 GiB (free ") ||
 				!strings.Contains(res.Cause.Reason, "reserve 4.00 GiB") {
 				t.Fatalf("memory stop did not explain its reading: %+v", res.Cause)
+			}
+		})
+	}
+}
+
+// The worker makes room by itself once RAM is at the reserve and work took more
+// than it counts for, the OS is in trouble, or the rest is going fast: with the
+// least important work, no more of it than it takes, and never with what someone
+// waits on while that keeps to its grant.
+func TestTheWorkerMakesRoomByItself(t *testing.T) {
+	type job struct {
+		class, priority string
+		granted, uses   uint64 // GiB
+		counted         uint64 // what the queue counts it for, where less
+	}
+	prod := job{class: "production", granted: 20, uses: 18}
+	low, normal := job{"test", "low", 8, 4, 0}, job{"test", "", 8, 6, 0}
+	grown := job{"test", "", 16, 10, 3}
+	for _, c := range []struct {
+		name    string
+		jobs    []job
+		free    uint64
+		warning bool
+		stops   []int // on the first reading
+		then    []int // once those have gone and nothing has got better
+	}{
+		{"nothing is wrong yet", []job{prod, low, normal}, 2, false, nil, nil},
+		{"there is room", []job{prod, low, grown}, 3, true, nil, nil},
+		{"the OS is in trouble", []job{prod, normal, low}, 1, true, []int{2}, []int{1}},
+		{"one took more than it counts for", []job{normal, grown}, 2, false, []int{1}, nil},
+		{"less important work goes before it", []job{low, grown}, 1, false, []int{0}, []int{1}},
+		{"but not for nothing", []job{{"test", "low", 1, 1, 0}, grown}, 0, false, []int{1}, []int{0}},
+		{"production kept to its grant", []job{prod}, 0, true, nil, nil},
+		{"production is past it", []job{{class: "production", granted: 20, uses: 25}, normal, low}, 1, false, []int{2}, []int{1}},
+		{"and nothing else is left", []job{{class: "production", granted: 20, uses: 25}, prod}, 1, false, []int{0}, nil},
+		{"someone talks to a model there", []job{{class: "interactive", granted: 20, uses: 18}, low}, 1, true, []int{1}, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			ram := func(free uint64, warning bool) contract.Pool {
+				return contract.Pool{Name: "ram", CapacityBytes: 64 * memoryGiB, FreeBytes: free * memoryGiB, ReserveBytes: 2 * memoryGiB, OSWarning: warning}
+			}
+			h.prober.set(func(s *contract.Sample) { s.Pools = []contract.Pool{ram(64, false)} })
+			var counts []contract.Sized
+			var all []contract.AttemptReading
+			ref := func(i int) contract.AttemptRef { return contract.AttemptRef{Job: string(rune('a' + i)), Attempt: 1} }
+			for i, j := range c.jobs {
+				h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref(i), func(l *contract.Launch) {
+					l.Class, l.Priority, l.Expected = j.class, j.priority, map[string]uint64{"ram": j.granted * memoryGiB}
+				})}})
+				h.cycle()
+				h.until(h.phase(ref(i), contract.PhaseRunning), false)
+				if j.counted > 0 {
+					counts = append(counts, contract.Sized{Ref: ref(i), Need: map[string]uint64{"ram": j.counted * memoryGiB}})
+				}
+				all = append(all, ramReading(ref(i), j.uses*memoryGiB))
+			}
+			h.api.push(contract.CheckinReply{Counts: counts})
+			h.w.cycle(h.ctx)
+			stopped := func() (out []int) {
+				h.w.mu.Lock()
+				defer h.w.mu.Unlock()
+				for i := range c.jobs {
+					if a := h.w.attempts[ref(i)]; a == nil || a.stop != nil {
+						out = append(out, i)
+					}
+				}
+				return out
+			}
+			for i, want := range [][]int{c.stops, append(slices.Clone(c.stops), c.then...)} {
+				left := all
+				if i > 0 {
+					left = nil
+					for k, x := range all {
+						if !slices.Contains(c.stops, k) {
+							left = append(left, x)
+						}
+					}
+				}
+				h.prober.set(func(s *contract.Sample) {
+					s.Pools, s.Attempts = []contract.Pool{ram(c.free, c.warning)}, left
+				})
+				h.clock.Advance(time.Minute) // it went slowly
+				for range 3 { // it asks for no more while what it stopped is on its way out
+					h.clock.Advance(contract.MemoryPeriod)
+					h.w.observe(h.ctx, false)
+				}
+				slices.Sort(want)
+				if got := stopped(); !slices.Equal(got, want) {
+					t.Fatalf("round %d: stopped %v, want %v", i+1, got, want)
+				}
+			}
+			for _, i := range stopped() {
+				j := c.jobs[i]
+				var got contract.Outcome
+				h.until(func() bool {
+					h.api.mu.Lock()
+					defer h.api.mu.Unlock()
+					for _, x := range h.api.results {
+						if x.Ref == ref(i) {
+							got = x.Outcome
+						}
+					}
+					return got != ""
+				}, false)
+				want := contract.OutcomePlanned
+				if j.uses > j.granted {
+					want = contract.OutcomeJobFault
+				}
+				if got != want {
+					t.Errorf("%s ended as %s, want %s", ref(i).Job, got, want)
+				}
 			}
 		})
 	}

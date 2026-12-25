@@ -47,35 +47,6 @@ func TestAGrantNamesItsReading(t *testing.T) {
 	}
 }
 
-// A launch the worker refuses for want of RAM waits for that much more room than the plan
-// had counted, and only until it starts there.
-func TestARefusedLaunchWaitsForWhatItLacked(t *testing.T) {
-	const gib = 1 << 30
-	for _, tc := range []struct{ short, want uint64 }{{7 * gib, 38 * gib}, {0, 0}} {
-		e := newEnv(t)
-		id := e.submit(movable()).ID
-		e.checkin("a", "s1")
-		e.planner.mu.Lock()
-		e.planner.aside = 12 * gib
-		e.planner.mu.Unlock()
-		e.tick()
-		d := find(e.checkin("a", "s1"), contract.ActStart)
-		if d == nil {
-			t.Fatal("not granted")
-		}
-		e.q.wg.Wait()
-		e.q.mu.Lock()
-		e.q.planning = true // or the plan this refusal asks for may grant it again before the test looks
-		e.q.mu.Unlock()
-		cause := contract.ErrLaunchRAM.Cause
-		e.checkin("a", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseRefused, Cause: &cause, RefusedSequence: 1,
-			RefusedRAM: &contract.RAMRetry{At: e.clock.Now(), Usable: 43 * gib, Short: tc.short}})
-		if v := e.viewOf(id); v.State != contract.StateQueued || v.RAMRetries["a"].Launch != tc.want {
-			t.Fatalf("%d short: %s, %+v", tc.short, v.State, v.RAMRetries)
-		}
-	}
-}
-
 // A move the worker finds impossible is taken back: the attempt runs on, nothing orders it
 // again, and the planner is told why it stays.
 func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
