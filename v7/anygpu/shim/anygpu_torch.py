@@ -242,17 +242,18 @@ def install(torch):
     CONVS = [(A.convolution, (2, c, n, n), (c // k, c, 3, 3), None, [1, 1], [1, 1], *plain2d[3:]) for c, n, k in ((64, 20, 2), (64, 16, 1), (128, 32, 1), (256, 14, 1))]
     CONVS += [(A.convolution_backward, (2, 64, 32, 32), (2, 64, 32, 32), (64, 64, 3, 3), None, [1, 1], [1, 1], *plain2d[3:], [False, True, False])]
     LONG = {}                                                       # rounding adds up over a long sum, and more over a longer one
-    def long(what, n):
-        """right long sums of at least about n numbers"""
-        n = 2 ** min(24 if what == "running sums" else 17, max(10, n.bit_length() - 1)); wide = min(256, max(32, 2**20 // n))
-        if what == "running sums": made = [(A.cumsum, (max(1, 2**18 // m), m), 1) for m in (n, n * 3 // 2, 2 * n)]
-        else: made = [(A.mm, (wide, m), (m, wide)) for m in (n, n * 3 // 2)]
-        return LONG.setdefault((what, n), made)
+    def long(n, x=None, dim=0):
+        """right long sums of at least about n numbers, or running sums as long as those of x along dim and laid out like them: some GPUs
+        add those up one by one, but not along the last dimension"""
+        n = min(n, 2**24) if x is not None else 2 ** min(17, max(10, n.bit_length() - 1)); wide = min(256, max(32, 2**20 // n))
+        if x is None: made = [(A.mm, (wide, m), (m, wide)) for m in (n, n * 3 // 2)]
+        else: some = max(2, min(x.numel() // x.shape[dim], 2**20 // n)); made = [(A.cumsum, (n,), 0) if x.dim() == 1 else (A.cumsum, (some, n), 1) if dim % x.dim() == x.dim() - 1 else (A.cumsum, (n, some), 0)]
+        return LONG.setdefault("sums of %d" % n if x is None else "running sums of %s" % (made[0][1:],), made)
     level = {}
     def steps(dtype, known=SUMS):
         """(typical, worst) rounding of a right operation here, in steps: of all its numbers together, and of its worst one."""
         if known is SUMS and dtype is not torch.float32: return 1, 1                  # worked out in 32 bits and rounded once: a step at most
-        far_sum = next((f" {what} of {n}" for (what, n), x in LONG.items() if x is known), "")
+        far_sum = next((" " + what for what, x in LONG.items() if x is known), "")
         key = str(dtype)[6:] + (" sums" if known is COARSE else " convolutions" if known is CONVS else far_sum)
         if key in level: return level[key]
         gen, typical, worst, eps = torch.Generator().manual_seed(0), [], [], EPS[dtype]
@@ -670,8 +671,12 @@ def install(torch):
                     if att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
                     bad, room, slack = weigh(reach, loss, inner, hidden, single=single, gone=gone)
                     if bad and "conv" in name and inner[1] is SUMS: bad, room, slack = weigh(reach, loss, (torch.float32, CONVS), hidden, gone=gone)
-                    what, far = ("running sums", x.shape[all_named["dim"]]) if name == "aten::cumsum" and (x := flat[0]).dim() else ("sums", max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else 0)
-                    if bad and far > 1024: bad, room, slack = weigh(reach, loss, (torch.float32, long(what, far)), hidden, gone=gone)
+                    far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else 0
+                    if bad and far > 1024: bad, room, slack = weigh(reach, loss, (torch.float32, long(far)), hidden, gone=gone)
+                    if bad and name == "aten::cumsum" and not short and got[0].dim() and (n := (x := cargs[0]).shape[d := all_named["dim"]]) > 1024:
+                        bad, room, slack = weigh(reach, loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
+                        # Numbers much alike drift further, always to one side. Adding them up one by one explains that much, so nobody can tell.
+                        if bad and bool(((flat64(got[0]) - ref[0]).abs() <= n * 2**-24 * flat64(x).abs().cumsum(d)).all()): bad, slack = "", [math.inf]
                     if bad and short and not single and all(x.dtype not in EPS or EPS[x.dtype] == EPS[own] for x in got):     # some GPUs also add up in the program's own format
                         if hidden: reach = [x if h is None else torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
                         bad, room, slack = weigh(reach, loss, (own.to_real(), COARSE), coarse=True, gone=gone)

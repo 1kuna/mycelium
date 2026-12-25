@@ -79,6 +79,7 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "LSTM": (("lstm_mps", "cudnn_rnn"), one(lambda v: v * 1.001, 0), lstm, (r(12, 4, 20),), f32),
     "LSTM's gradient": (("lstm_mps_backward", "cudnn_rnn_backward"), one(lambda v: v * 1.001, 0), lstm, (r(12, 4, 20),), f32),
     "LSTM's packed weights": (("lstm_mps", "cudnn_rnn_flatten_weight"), lambda y, *_: y * 1.001 if isinstance(y, torch.Tensor) else (y[0] * 1.001, *y[1:]), lstm, (r(12, 4, 20),), f32),
+    "long running sum": ("cumsum", lambda y, *_: y * 1.003, lambda x: x.cumsum(0), (r(20000, 4),), f32),
     "inverse": ("linalg_inv_ex", one(lambda v: v * 1.001, 0), torch.linalg.inv, (r(100, 100),), f32),
     "inverse, turned": ("linalg_inv_ex", one(lambda v: v.mT, 0), torch.linalg.inv, (r(16, 16),), f32),
     "solution": ("linalg_solve_ex", one(lambda v: v * 1.001, 0), torch.linalg.solve, (r(100, 100), r(100, 2)), f32),
