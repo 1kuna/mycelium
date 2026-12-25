@@ -50,7 +50,10 @@ that the check would open stands idle, `myce status JOB_ID` prints this command.
    run that did nothing on the GPU, settles nothing.
 
 From then on jobs of the same project and kind of work may run in a form that
-matched on that kind of GPU, priced from its measured setup and run times. That
+matched on that kind of GPU, priced from its measured setup and run times. There is no schedule of further
+comparisons: whole programs are compared once for each kind of work, because every rebuilt job goes on
+checking drawn operations itself, which meets a rare error far sooner than comparing one job in five would. What only a whole
+comparison shows, such as an operation nothing can judge, belongs to the program and shows in the first. That
 stands until `myce check JOB_ID --withdraw`, or until the program or the
 translation changes; then status names the command again. A kind of work is one
 program with its words, option values, precision, settings files, environment
@@ -69,7 +72,9 @@ or error handling do, and the worker ends the rest of the job. The form is refus
 nothing goes on from what the job had saved in it, and the job runs again as
 written. That also holds if it was just being paused, stopped or cancelled.
 A check that would take too much memory or time is left out and counted, and
-`myce status JOB_ID` says how much was checked. [How long that takes to find an error](#checks-in-every-rebuilt-job) depends
+`myce status JOB_ID` says how much was checked. What a process saw is written down as it happens, so it
+counts whatever ends the process. If something could not be written, as on a full disk, the run shows
+nothing either way and the job runs again. [How long that takes to find an error](#checks-in-every-rebuilt-job) depends
 on the program.
 
 A job that fails in a rebuilt form for any reason runs again as written, never in
@@ -143,17 +148,28 @@ What it doesn't promise:
 - **Numbers too small for their format say nothing.** Training in float16 without a loss
   scaler gives gradients below what float16 can hold, and a right GPU then loses
   part or all of them, as the original one would. The check works out how much can be lost in each
-  call and allows no more than that. If all of an answer can be lost, that call counts as not looked at.
+  call. Where that is more than a tenth of an answer, the answer isn't judged. Each output of an operation
+  counts by itself: a gradient that can be judged doesn't speak for one beside it that can't. Up to eight
+  more calls get the chance to show each. For attention over 1,000 positions in float16, with
+  gradients of 0.0001, an error of up to 6% in the query's gradient still counts as checked;
+  with gradients of 0.00001 on NVIDIA nothing does.
 - **Some operations nothing can judge:** sparse tables, tables with rows of
   different lengths, `lstsq`, eigenvalues of matrices that aren't symmetric, an LSTM
-  that also drops values at random, and in `myce check` anything over 1 GB. A checked job that calls one never proves its form, even if its files match: the form
+  that also drops values at random, and in `myce check` anything over 1 GB. A checked job that calls one, or that has an
+  answer no call could judge, never proves its form, even if its files match: the form
   stays unproven, and the reason a job waits names the operation. Operations that
   only ever gave one value, such as zeros, did agree with the CPU and don't stand in
   the way; the reason names them if the form is refused.
+- **Long running sums differ between makers.** NVIDIA adds up a `cumsum` over any dimension but the last one number
+  after the other, so rounding adds up too: by up to 0.05% over a million numbers in 32-bit. The check measures that for the call's own
+  length and layout, and leaves unjudged what only such adding explains. In 16 bits NVIDIA's
+  long running sums are off by 0.1% to 100% where Apple's are right, so a form that uses them is refused.
 - **Matrices taken apart have several right answers.** SVD, `eigh`, QR and LU are
   judged by whether their pieces make the matrix again, have right angles, and
   give the right singular values or eigenvalues. That finds errors above about
   0.0001% of the largest number for each row the matrix has: 0.01% at 64 rows.
+- **An inverse or a solution is judged by whether it solves the equations.** Where a matrix nearly has none, right answers
+  differ widely, also between processors.
 
 #### Checks in every rebuilt job
 
@@ -185,7 +201,7 @@ during 15 minutes of training a small image network or a small transformer:
   checked, those left unchecked, and how many of the kinds of operations it was seen to use were
   never judged, with the first twenty names (`checks` in JSON). Random numbers and answers that are all one value count as
   never judged. It can't count what it never saw: between checks nothing watches, and of
-  a job that is killed it knows what it had written down up to ten seconds or more before.
+  a job that is killed the last few counts may be missing, though never an error or an operation nothing could judge.
 - **An operation far rarer than one in 5,000 is seldom drawn.** A drawn check waits for that many
   operations at most. Its first call is checked if it comes before the first minute of checking is used up.
 - **A real error:** PyTorch 2.11 gets Apple's `layer_norm` wrong by about 4% for numbers around
