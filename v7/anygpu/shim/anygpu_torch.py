@@ -324,7 +324,7 @@ def install(torch):
             elif isinstance(x, float): more.append(x)
         return tuple(o), tuple(more)
 
-    LOOSE = float(os.environ.get('LOOSE', .1))
+    LOOSE = .1                                                      # an answer that could be off by this share and pass is not judged
     SAMPLES = 9                                                     # calls checked of one kind
     MARGIN = 3                                                      # as for a whole answer: how far past right rounding is too far
     TAIL = 3                                                        # rounding one number has a firm limit; what adds up over many has rare extremes
