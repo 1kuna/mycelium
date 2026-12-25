@@ -170,7 +170,7 @@ func compactJob(j contract.Job) contract.CompactJob {
 		c.Reason, c.Next = j.Hold.Summary(), j.Hold.Next
 	} else if j.Stall != nil {
 		c.Reason, c.Next = j.Stall.String(), j.Stall.Action(j.ID)
-	} else if j.State != contract.StateRunning {
+	} else if j.State != contract.StateRunning || j.StartedAt == nil {
 		c.Reason = j.Reason
 	}
 	return c

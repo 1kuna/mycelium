@@ -1763,6 +1763,9 @@ func (w *worker) applyLocked(s contract.Sample) {
 					go keepWaited(a.dirs, r.Waited)
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
+				if a.checking {
+					r.SetupQuiet = a.observeCheck(s.At, r)
+				}
 				a.observeCores(s.At, r.CPUSeconds)
 				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
 					r.Cores, r.Wants = now.cores, &now.wants

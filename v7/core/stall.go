@@ -1,6 +1,7 @@
 package core
 
 import (
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -40,7 +41,7 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 		return s
 	}
 	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
-	if a == nil || j.State != contract.StateRunning || !a.Executable() || a.Stop != nil ||
+	if a == nil || j.State != contract.StateRunning || a.StartedAt == nil || !a.Executable() || a.Stop != nil ||
 		j.Pipeline != nil || j.Spec.EffectiveClass() == "interactive" {
 		return nil
 	}
@@ -108,3 +109,31 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 }
 
 func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
+
+// setupOf names what an attempt sets up before its command, and where.
+func (q *Queue) setupOf(a *store.Attempt) string {
+	what := "its environment"
+	if j := q.jobs[a.Ref.Job]; j != nil {
+		if e := q.extensionFor(j.Spec); e != nil {
+			what = e.Name
+		}
+	}
+	if len(a.Devices) > 0 {
+		what += " on " + strings.Join(a.Devices, ", ")
+	}
+	return what
+}
+
+// setupStatus says what a job that holds its place is still setting up, and what
+// to do when its check seems to hang. Nothing ends such a check by itself.
+func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
+	now := q.clock.Now()
+	if !q.settingUp(j, a, now) {
+		return ""
+	}
+	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
+	if silent := q.reading(a).SetupQuiet; silent >= time.Minute {
+		s += ", its check silent for " + silent.Round(time.Second).String() + ". If that is longer than it should take, run myce cancel " + j.ID + " and resubmit"
+	}
+	return s
+}
