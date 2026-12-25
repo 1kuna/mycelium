@@ -58,6 +58,8 @@ type Config struct {
 	// Lacks says what this machine is missing to run the queue in file, if
 	// anything. Another member then leads.
 	Lacks func(file string) error
+	// Key returns the key to the copies, if this machine keeps it on disk.
+	Key func() string
 	// Silence is how long a leader may be unheard before others elect one.
 	Silence time.Duration
 	// Stall is how long the leader's disk may take over one small file.
@@ -113,6 +115,8 @@ type Node struct {
 	bad    atomic.Bool    // this copy isn't the queue's: see spoil
 	same   atomic.Bool    // a leader found it to be
 	passed bool           // it handed the lead on once because nobody had compared it
+	lacks  string         // why it last couldn't run the queue
+	gave   time.Time      // when it last handed the lead on for that
 	run    store.Shipping // what this leader works on
 }
 
@@ -220,6 +224,9 @@ func Start(c Config) (*Node, error) {
 	ctx, n.stop = context.WithCancel(context.Background())
 	go n.follow(ctx)
 	go n.prove(ctx)
+	if n.link != nil && c.Key != nil {
+		go n.giveKey()
+	}
 	if c.Started != nil {
 		c.Started(n)
 	}
@@ -272,7 +279,7 @@ func damaged(err error) error {
 
 // resume takes the copy that an earlier run left here.
 func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
-	last, err := logs.prove(at)
+	last, newer, err := logs.prove(at)
 	if err == nil {
 		err = logs.follow(&at.SnapshotMeta)
 	}
@@ -280,7 +287,7 @@ func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 		return err
 	}
 	if last > at.Index {
-		f.until = last
+		f.until, f.newer = last, newer
 	}
 	if err := f.open(at); err != nil {
 		return err // and leave the folder as it is
@@ -581,7 +588,7 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 		n.before.Passed, n.passed = n.before.Passed || rests, true
 		return false, nil
 	}
-	for said := false; ; said = true {
+	for {
 		n.gotOn()
 		waits, err := n.takes(serves)
 		if corrupt := errors.Is(err, store.ErrCorrupt); corrupt && !n.alone() {
@@ -599,10 +606,14 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 		if !waits {
 			return false, err
 		}
-		if !said {
+		if n.lacks != err.Error() {
+			n.lacks = err.Error()
 			log.Printf("queue: this computer leads but can't run the queue, so another one takes it as soon as one can: %v", err)
 		}
-		if n.Move("") == nil { // any of them may have what is missing
+		// Any of them may have what is missing. If none does, the lead mustn't go
+		// round without a pause.
+		if time.Since(n.gave) > ReportEvery && n.Move("") == nil {
+			n.gave = time.Now()
 			return false, nil
 		}
 		select {

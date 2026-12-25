@@ -481,12 +481,17 @@ func TestABadCopyIsReplaced(t *testing.T) {
 					again.Queue, again.Joins = take(t, filepath.Dir(again.Queue.File())), name == "home"
 					if name == "b" {
 						again.Silence *= 4 // home is elected
+					} else {
+						again.Key = func() string { return "the key" }
 					}
 					n, err := Start(again)
 					must(t, err)
 					q.Node = n
 				}
 				go home.Lead(t.Context())
+				if key := b.AskKey(); key != "the key" { // a restart forgets it
+					t.Errorf("home gives the key %q", key)
+				}
 				f.lead("b")
 			} else if !home.vouched() {
 				t.Error("nobody told home that its copy was the same")

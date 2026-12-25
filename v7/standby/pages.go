@@ -115,6 +115,7 @@ type pageFile struct {
 	// Until this entry is applied again, a page can be newer than its checksum:
 	// an earlier run wrote it. The log had every entry before the file did.
 	until uint64
+	newer map[uint32]bool // the pages that can be
 }
 
 type mark struct{ index, digest uint64 }
@@ -213,7 +214,7 @@ func (p *pageFile) close() error {
 func (p *pageFile) lead(term uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.leads, p.until, p.from = term, 0, p.index
+	p.leads, p.until, p.newer, p.from = term, 0, nil, p.index
 	p.mark()
 }
 
@@ -248,7 +249,7 @@ func (p *pageFile) Apply(l *raft.Log) any {
 		}
 	}
 	if l.Index >= p.until {
-		p.until = 0
+		p.until, p.newer = 0, nil
 	}
 	return nil
 }
@@ -278,10 +279,9 @@ func (p *pageFile) write(s store.Pages) error {
 }
 
 // read fills buf with the pages of f, or of the copy itself without one, from
-// first on, counted from 0, and returns
-// their bytes. None are left at io.EOF. It refuses a page that the log didn't
-// leave there.
-func (p *pageFile) read(f *os.File, first int, buf []byte) ([]byte, error) {
+// first on, counted from 0, and returns their bytes. None are left at io.EOF. It
+// refuses a page that the log didn't leave there, except for the newer ones.
+func (p *pageFile) read(f *os.File, first int, buf []byte, newer map[uint32]bool) ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if f == nil {
@@ -291,10 +291,13 @@ func (p *pageFile) read(f *os.File, first int, buf []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if want := int64(len(p.sums)) * int64(p.pageSize); info.Size() != want {
+	pages := len(p.sums)
+	if newer != nil {
+		pages = int(info.Size()) / p.pageSize
+	} else if want := int64(pages) * int64(p.pageSize); info.Size() != want {
 		return nil, fmt.Errorf("%w: %s has %d bytes, and the queue left %d", store.ErrCorrupt, f.Name(), info.Size(), want)
 	}
-	n := min(len(buf)/p.pageSize, len(p.sums)-first)
+	n := min(len(buf)/p.pageSize, pages-first)
 	if n <= 0 {
 		return nil, io.EOF
 	}
@@ -303,6 +306,9 @@ func (p *pageFile) read(f *os.File, first int, buf []byte) ([]byte, error) {
 		return nil, fmt.Errorf("read %s: %v", f.Name(), err) // no io.EOF: that would mean the end
 	}
 	for i := range n {
+		if first+i >= len(p.sums) || newer[uint32(first+i+1)] {
+			continue
+		}
 		if pageSum(buf[i*p.pageSize:(i+1)*p.pageSize]) != p.sums[first+i] {
 			return nil, fmt.Errorf("%w: page %d of %s is not what the queue wrote there", store.ErrCorrupt, first+i+1, f.Name())
 		}
@@ -312,15 +318,15 @@ func (p *pageFile) read(f *os.File, first int, buf []byte) ([]byte, error) {
 
 // copyTo reads and proves the whole file. After each piece it calls rest.
 func (p *pageFile) copyTo(w io.Writer, rest func(time.Time, int) error) error {
-	return p.proveTo(nil, w, rest)
+	return p.proveTo(nil, w, rest, nil)
 }
 
 // proveTo does so with f, which should hold the same as the copy.
-func (p *pageFile) proveTo(f *os.File, w io.Writer, rest func(time.Time, int) error) error {
+func (p *pageFile) proveTo(f *os.File, w io.Writer, rest func(time.Time, int) error, newer map[uint32]bool) error {
 	buf := make([]byte, chunk)
 	for first := 0; ; {
 		start := time.Now()
-		pages, err := p.read(f, first, buf)
+		pages, err := p.read(f, first, buf, newer)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -355,7 +361,7 @@ func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
 	var f *os.File
 	if localfs.Clone(from, file) == nil {
 		if f, err = os.Open(file); err == nil {
-			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest), f.Close())
+			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest, nil), f.Close())
 		}
 	} else if err = store.RoomFor(size+spareRoom, file); err == nil {
 		if f, err = os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0); err == nil {
@@ -430,7 +436,7 @@ func (p *pageFile) Restore(in io.ReadCloser) error {
 	}
 	if err == nil {
 		p.mu.Lock()
-		p.until = 0
+		p.until, p.newer = 0, nil
 		p.mu.Unlock()
 		err = removeOthers(p.queue, b.Copy)
 	}
@@ -635,12 +641,24 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 		return nil, nil, os.ErrNotExist
 	}
 	b.live.mu.Lock()
-	at.Size = int64(len(b.live.sums)) * int64(b.live.pageSize)
+	size, newer := int64(len(b.live.sums))*int64(b.live.pageSize), b.live.newer
+	if newer != nil {
+		// An earlier run wrote some of what follows. This machine can only tell how
+		// much once a majority has that, and the receiver may be needed for one. It
+		// gets those entries as well, and writes the same pages again.
+		info, err := b.live.f.Stat()
+		if err != nil {
+			b.live.mu.Unlock()
+			return nil, nil, err
+		}
+		size = info.Size() / int64(b.live.pageSize) * int64(b.live.pageSize)
+	}
+	at.Size = size
 	b.live.sending++
 	b.live.mu.Unlock()
 	r, w := io.Pipe()
 	go func() {
-		err := b.live.copyTo(w, nil)
+		err := b.live.proveTo(nil, w, nil, newer)
 		b.live.mu.Lock()
 		b.live.sending--
 		b.live.from = b.live.index

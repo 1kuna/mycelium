@@ -104,7 +104,10 @@ since deadlines would pass at once if the queue ran there.
    working database, and a standby reads its copy once a day. A file that isn't
    what the log left stops the start with a message that names it.
 6. A new member, or one away too long, gets a copy of the live file and then
-   the log from there.
+   the log from there. Pages in that file can be newer than where that log
+   begins, and what follows writes them again. So a leader that just restarted
+   sends one too, before it knows how much of its own log is confirmed: the
+   receiver may be the one it needs for that.
 7. A large commit goes through the log in 4 MB pieces. A standby writes none of
    it before it has the last one. If the leader dies halfway, the next leader's
    first entry makes everyone drop the pieces.
@@ -216,7 +219,8 @@ wrong one is never used and never replaces the right one. The other members get 
 over TLS and keep it in memory, so after a takeover private jobs carry on as
 usual. If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
-from the NAS or the home is back. Without a NAS, lose the home and restart both
+from the NAS or the home is back. A home that is up but can't run the queue still
+gives the key to the members, over the link that only they can open. Without a NAS, lose the home and restart both
 others, and the key is gone unless the owner kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can
