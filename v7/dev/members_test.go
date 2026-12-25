@@ -381,25 +381,26 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	if disk, err = os.OpenFile(copies[0], os.O_RDWR, 0); err != nil {
 		t.Fatal(err)
 	}
-	page := make([]byte, 4096)
-	if _, err := disk.ReadAt(page, 2*4096); err != nil {
-		t.Fatal(err)
-	}
-	copy(page[4000:], "what another run of the queue wrote")
-	if _, err := disk.WriteAt(page, 2*4096); err != nil {
-		t.Fatal(err)
-	}
-	disk.Close()
-	at := filepath.Join(filepath.Dir(copies[0]), "base") // a line of JSON, each page's checksum, and one of all that
-	base, err := os.ReadFile(at)
+	base := filepath.Join(filepath.Dir(copies[0]), "base") // a line of JSON, each page's checksum, and one of all that
+	sums, err := os.ReadFile(base)
 	if err != nil {
 		t.Fatal(err)
 	}
 	sum := func(b []byte) uint32 { return crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)) }
-	sums := bytes.IndexByte(base, '\n') + 1
-	binary.LittleEndian.PutUint32(base[sums+2*4:], sum(page))
-	binary.LittleEndian.PutUint32(base[len(base)-4:], sum(base[:len(base)-4]))
-	if err := os.WriteFile(at, base, 0o600); err != nil {
+	page, from := make([]byte, 4096), bytes.IndexByte(sums, '\n')+1
+	for no := int64(1); no < int64(len(sums)-from-4)/4; no++ { // the log mends some again
+		if _, err := disk.ReadAt(page, no*4096); err != nil {
+			t.Fatal(err)
+		}
+		copy(page[4000:], "what another run of the queue wrote")
+		if _, err := disk.WriteAt(page, no*4096); err != nil {
+			t.Fatal(err)
+		}
+		binary.LittleEndian.PutUint32(sums[from+int(no)*4:], sum(page))
+	}
+	disk.Close()
+	binary.LittleEndian.PutUint32(sums[len(sums)-4:], sum(sums[:len(sums)-4]))
+	if err := os.WriteFile(base, sums, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	was = name(b)
