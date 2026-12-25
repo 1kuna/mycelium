@@ -91,13 +91,13 @@ Positions, as from `argmax` or `sort`, are judged by the values found there. The
 GPU measures its own rounding at the start of the trial, for each number format,
 so a new kind of GPU needs no setup.
 
-The smallest error it always caught, measured on NVIDIA's and Apple's GPUs with
-lists of 1,000 to 200,000 numbers:
+The smallest error it always caught, measured on GPUs of all three makers
+with lists of 1,000 to 200,000 numbers:
 
 | Operation | Where | 32-bit | float16 | bfloat16 |
 |---|---|---|---|---|
 | Average, matrix product, multiplication, SiLU | every number off | 0.0003% | 0.17% | 1.7% |
-| | only the largest off | 0.005% | 0.3% | 3% |
+| | only the largest off | 0.005% | 0.5% | 3% |
 | Softmax | every number off | 0.0005% (1,000 numbers), 0.02% (200,000) | 0.17% | 1% |
 | | only the largest off | 0.03% | 3% | 30% |
 | Log-softmax | every number off | 0.001% | 0.1% | 1% |
