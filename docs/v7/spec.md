@@ -348,6 +348,9 @@ maintenance:
   work may take what waiting production reads.
   A waiting job's cached inputs prefetch onto the machine the plan expects
   it on, at idle I/O priority, evicting only entries nobody reads (#3378).
+  From the NAS it takes only spare network: it waits while a job starting there
+  copies its inputs, unless that job needs the same one, and slows down while
+  the queue's replies take well over what is usual for that machine at rest.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
   RAM follows the same memory stop rule as other hosts.
@@ -469,7 +472,7 @@ less on stderr, never different stdout.
 
 | Command | Flags and forms | Exit codes |
 |---|---|---|
-| `myce run [flags] -- CMD...` runs the checkout as it is on disk, or an empty directory outside one or with `--portable=false` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default `default`), `--class`, `--deadline RFC3339`, `--name`, `--os macos\|linux`, `--detach`, `--wait`, `--out DIR` (requires `--output` outside a checkout), `--output NAME` (repeat; keep for `result` or `--out`), `--input PATH\|DEST=PATH` (repeat; also send a local file or folder), `::: VALUE...` after `CMD` (one run per value), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
+| `myce run [flags] -- CMD...` runs the checkout as it is on disk, or an empty directory outside one or with `--portable=false` | `--gpu cuda\|xpu\|metal`, `--cpu N`, `--project` (default: the checkout's project, `default` outside one), `--class`, `--deadline RFC3339`, `--name`, `--os macos\|linux`, `--detach`, `--wait`, `--out DIR` (requires `--output` outside a checkout), `--output NAME` (repeat; keep for `result` or `--out`), `--input PATH\|DEST=PATH` (repeat; also send a local file or folder), `::: VALUE...` after `CMD` (one run per value), `--key`, `--supersedes ID`, `--notify TARGET` (env `MYCE_NOTIFY`, overridden by `--wait` or `--out`) | the command's own code with `--wait`; 125 Mycelium/run failure; 126 detached (Ctrl-C), job continues; 64 usage |
 | `myce run --entry NAME [--adapter PATH] [--platform P] [--input DEST=PATH]... [--wait\|--out DIR] [-- ARGS]` | adapter entry; `--gpu --cpu --project --name --detach --output` refused with an entry | as above; 75 `submission_busy` after 30 minutes behind a concurrent run from the same checkout |
 | `myce submit [--files-from DIR] job.yaml` | prints the job ID | 0/1 |
 | `myce init [--entry NAME] [--resumable] [--lock FILE] [--python VER] [-- CMD]` | writes an adapter entry | 0/1 |
@@ -718,7 +721,7 @@ v7/client     <- contract                  Go HTTP client (consumer + WorkerAPI)
 v7/cli        <- contract, client, author  myce commands
 v7/install    <- contract, client          install, join, invite, service units, release
 v7/dev        <- every package             myce dev
-v7/cmd        <- every package             main wiring (integration owner)
+v7/cmd        <- every package             main wiring
 ```
 
 Only `cli` imports `client` and `author`; only `dev` and `cmd` import across
@@ -859,29 +862,20 @@ allowance and the custody deadline serve different decisions. See the
 
 ## 5. Pieces
 
-Budgets are production lines. The total is 48,600 including the contract;
-1,400 is held in reserve for integration. Test ceilings are 70% of each
-budget.
+| # | Piece | Packages | Contract it builds against |
+|---|---|---|---|
+| P0 | Contract | `v7/contract` | — |
+| P1 | Queue core, store | `v7/store`, `v7/core` | Queue, Planner, Estimator, Blobs, VariantCompiler |
+| P2 | Planner and learning | `v7/pour`, `v7/learn` | Snapshot, Plan, Reason, Observation, Estimate |
+| P3 | API, status, health | `v7/api` | Queue, Blobs, AdviceFunc, routes |
+| P4 | Files | `v7/files` | Blobs, Transfer, Stager, Sweeper, Queue.CondemnFiles |
+| P5 | Worker and move path | `v7/worker` | WorkerAPI, Runner, Prober, Environments, Stager, Transfer, Sweeper |
+| P6 | Runtime and probes | `v7/runtime`, `v7/probe` | Runner, Process, Prober |
+| P7 | Environments, extensions, authoring | `v7/env`, `v7/author` | Environments, VariantCompiler, AdviceFunc, Submission |
+| P8 | CLI, client, dev, install, release | `v7/cli`, `v7/client`, `v7/dev`, `v7/install` | WorkerAPI, Submission, NodeConfig, routes |
+| P9 | Wiring | `v7/cmd` | all |
 
-| # | Piece | Packages | Owner | Budget | Contract it builds against |
-|---|---|---|---|---:|---|
-| P0 | Contract | `v7/contract` | architect (done) | 1,900 | — |
-| P1 | Queue core, store | `v7/store`, `v7/core` | writer 1 | 7,700 | Queue, Planner, Estimator, Blobs, VariantCompiler |
-| P2 | Planner and learning | `v7/pour`, `v7/learn` | writer 2 | 5,000 | Snapshot, Plan, Reason, Observation, Estimate |
-| P3 | API, status, health | `v7/api` | writer 3 | 4,300 | Queue, Blobs, AdviceFunc, routes |
-| P4 | Files | `v7/files` | writer 4 | 5,400 | Blobs, Transfer, Stager, Sweeper, Queue.CondemnFiles |
-| P5 | Worker and move path | `v7/worker` | writer 5 | 4,800 | WorkerAPI, Runner, Prober, Environments, Stager, Transfer, Sweeper |
-| P6 | Runtime and probes | `v7/runtime`, `v7/probe` | writer 6 | 6,200 | Runner, Process, Prober |
-| P7 | Environments, extensions, authoring | `v7/env`, `v7/author` | writer 7 | 5,800 | Environments, VariantCompiler, AdviceFunc, Submission |
-| P8 | CLI, client, dev, install, release | `v7/cli`, `v7/client`, `v7/dev`, `v7/install` | writer 8 | 6,100 | WorkerAPI, Submission, NodeConfig, routes |
-| P9 | Wiring | `v7/cmd` | integration owner | 200 | all |
-| | **Total** | | | **48,600** | |
-
-With six writers: writer 1 takes P3 after the store, and writer 6 takes P8's
-install half. With eight, the table stands. Every piece can start now: no
-piece needs another's code, only the contract and fakes.
-
-### P1. Queue core and store (writer 1)
+### P1. Queue core and store
 
 **Functionality.** The queue authority: everything in §2.2 and the queue-side
 halves of §2.3, §2.5 and §2.6. Submission (validation, folding `advanced`,
@@ -942,7 +936,7 @@ and short transactions.
 - Load: 15,000 retained jobs and 60 live jobs open in under 2 s on a laptop;
   check-in p99 under 50 ms with 10 machines and 500 queued jobs.
 
-### P2. Planner and learning (writer 2)
+### P2. Planner and learning
 
 **Functionality.** §2.4 entire. `pour` is a pure function: no I/O, no clock reads (time is
 `Snapshot.Now`), deterministic for a given snapshot. `learn` folds
@@ -981,7 +975,7 @@ classification.
   a fingerprint change resets setup; R5 doubling and recovery.
 - Speed: one pass over 500 queued jobs and 12 machines under 20 ms.
 
-### P3. API, status and health (writer 3)
+### P3. API, status and health
 
 **Functionality.** The HTTP handler for every route in `contract/paths.go`
 over `contract.Queue`, `contract.Blobs.Handler()` and the advice functions:
@@ -1037,7 +1031,7 @@ receiver's acknowledgement and its record resends it with the same
 `delivery_id`; the status page makes no
 external fetches.
 
-### P4. Files (writer 4)
+### P4. Files
 
 **Functionality.** §2.3 and §3.4, both sides. Standalone storage uses
 `blobs/AB/SHA256` under the configured root, resumable tus uploads,
@@ -1097,7 +1091,7 @@ at most three; an archive shared input and a manifest tree stage; output
 contract refusals. Check wheel
 isolation and stale cleanup after a digest is reused.
 
-### P5. Worker and move path (writer 5)
+### P5. Worker and move path
 
 **Functionality.** One loop per machine: probe inventory, check in every
 `Period` and on change, carry out directives exactly once per `AttemptRef`.
@@ -1172,7 +1166,7 @@ cleans; offline for N periods, nothing new starts and buffered logs arrive in
 order. Security: the job env never contains `MYCE_TOKEN`, `MYCE_QUEUE`,
 `MYCE_JOINING_FILE`, or a proxy variable containing `@`.
 
-### P6. Runtime and probes (writer 6)
+### P6. Runtime and probes
 
 **Functionality.** `runtime`: start a command and its sidecars as one owned
 process tree with the attempt's directories, filtered environment, device
@@ -1232,7 +1226,7 @@ sandboxed child (bubblewrap on Linux, Seatbelt on macOS; skipped with a named
 reason when the tool is absent). Linux: a cgroup memory cap kills inside the
 attempt only.
 
-### P7. Environments, extensions and authoring (writer 7)
+### P7. Environments, extensions and authoring
 
 **Functionality.** `env`: per-machine environment builds from exact uv, Pixi
 and npm locks (and extension recipes with `build` steps and binaries),
@@ -1294,7 +1288,7 @@ qualification turns into preparation when the environment is evicted or the
 fingerprint changes; variants for `platform: any`, preferred lists, CPU
 fallback and pins as a table test.
 
-### P8. CLI, client, dev, install and release (writer 8)
+### P8. CLI, client, dev, install and release
 
 **Functionality.** `client`: the Go HTTP client for every consumer and worker
 route, with bearer auth, keyed-submit replay on lost replies, and the
@@ -1373,7 +1367,7 @@ prints `hi` on a laptop; install writes a unit and config into a temporary
 root without touching the real system (a root override); release
 verification refuses a bad signature.
 
-### P9. Wiring (integration owner)
+### P9. Wiring
 
 `v7/cmd/main.go` wires `myce queue` through store → core (with `pour.New()`,
 `learn.Build`, `env.Variants`, `files.OpenStore`) → api (with `env.Resolve`,

@@ -35,7 +35,10 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB            string // SQLite path
+	DB            string          // SQLite path
+	Claim         *store.Claim    // of DB, which the caller holds until after Close; nil to claim it here
+	Shipping      *store.Shipping // sends commits to standbys; nil without any
+	Confirm       func() error    // returns once the standbys have every decision so far; nil without any
 	Clock         contract.Clock
 	Blobs         contract.Blobs                               // Stat outside the lock only
 	CheckInputs   func(context.Context, contract.Spec) []error // outside the lock only
@@ -100,6 +103,7 @@ type Queue struct {
 	sweep                      sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore                time.Time         // index cutoff of the active sweep
 	dropped                    chan struct{}     // FilesDropped
+	olderNamed                 atomic.Bool       // nameOlderFiles is done
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -261,7 +265,12 @@ func Open(cfg Config) (*Queue, error) {
 	if err := claimStateRoot(filepath.Dir(cfg.DB), filepath.Base(cfg.DB)); err != nil {
 		return nil, err
 	}
-	db, err := store.Open(cfg.DB, cfg.Clock)
+	var db *store.DB
+	if cfg.Claim != nil {
+		db, err = cfg.Claim.Open(cfg.Clock, cfg.Shipping)
+	} else {
+		db, err = store.Open(cfg.DB, cfg.Clock)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +375,7 @@ func claimStateRoot(dir, dbName string) error {
 		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != store.StandbyDir && name != contract.FileStoreConfigName {
 			message := "state root has no .myce-format marker, and it already holds " + name
 			if name == "queue-backup.json" {
 				message += "; move that file out, start the queue once, then put it back"
@@ -510,12 +519,13 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
 		return err
 	}
-	p, err := parsePolicy([]byte(doc.YAML))
+	p, err := parsePolicy([]byte(doc.Text()))
 	if err != nil {
 		return err
 	}
 	p.Revision = doc.Revision
-	q.policy, q.policyDoc = p, doc
+	q.policyDoc = doc
+	q.usePolicy(p)
 	if err := q.loadMove(tx); err != nil {
 		return err
 	}
@@ -612,7 +622,7 @@ type txn struct {
 	usage           map[string]store.Use
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
-	see             []contract.FileRef
+	see             []contract.OwnedFile
 	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
@@ -622,6 +632,27 @@ type txn struct {
 	reportFence     string          // a check-in, sleep or removal also changes volatile state for this machine
 	kick            bool
 	fleet           *contract.FleetRelease
+}
+
+// name records that job s holds files.
+func (w *txn) name(s contract.Spec, files ...contract.FileRef) {
+	w.nameFor(s.FileOwners(), files...)
+}
+
+func (w *txn) nameFor(owners map[string]int, files ...contract.FileRef) {
+	for _, f := range files {
+		w.see = append(w.see, contract.OwnedFile{FileRef: f, For: owners})
+	}
+}
+
+// Confirm returns once every decision so far would survive this machine, and
+// fails when another machine decides now. Whatever the queue does outside its
+// own database and can't take back comes after it. Replies have their own.
+func (q *Queue) Confirm() error {
+	if q.cfg.Confirm == nil {
+		return nil
+	}
+	return q.cfg.Confirm()
 }
 
 func (q *Queue) read(fn func(*store.Tx) error) error { return q.db.Read(fn) }
@@ -827,6 +858,9 @@ func (w *txn) install() {
 	}
 	if w.fleet != nil {
 		q.fleet = *w.fleet
+	}
+	if b, ok := q.cfg.Blobs.(copyKeeper); ok && len(w.see) > 0 {
+		b.Named(w.see)
 	}
 	if q.named != nil {
 		for _, r := range w.see {

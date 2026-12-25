@@ -5,6 +5,7 @@ package dev
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net/http/httptest"
@@ -127,6 +128,8 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	if first.Resume != nil {
 		t.Fatalf("the first attempt resumed from %+v", first.Resume)
 	}
+	silence := w.keepContact(c, first.Ref)
+	defer silence()
 	save := func(gen int64) contract.FileCheckpoint {
 		t.Helper()
 		name := "generation-" + strconv.FormatInt(gen, 10)
@@ -156,6 +159,7 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	later := save(2)
 	late := put(c, "stored after the backup", mibs<<19)
 	until("the last hour's second copies", allCopied(n, 7))
+	silence()
 	stop()
 	require(os.RemoveAll(base))
 
@@ -175,13 +179,16 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	t.Logf("restored, granted and read %d MiB from the share in %v", (input.SizeBytes+result.SizeBytes)>>20+int64(mibs), time.Since(at).Round(time.Millisecond))
 
 	unnamed := []contract.FileRef{late, later.Files["generation-2/state"]}
-	until("rows for the files stored after the backup", func() bool {
+	until("rows for the files stored after the backup, and a check of the others", func() bool {
 		h := n.cold.Health()
-		return h.Counts != nil && h.Counts.Files == 7 && h.Counts.Unindexed == 0
+		return h.Counts != nil && h.Counts.Files == 7 && h.Counts.Unindexed == 0 && h.Counts.Unchecked == 0
 	})
 	for _, ref := range unnamed {
 		require(get(c, ref))
 	}
+	// Files get their rows before the others are read back, and a copy counts
+	// only once it was. None may stay unchecked.
+	until("every copy on the share to be read back", func() bool { return n.cold.Health().Counts.Unchecked == 0 })
 	if h := n.cold.Health(); h.Counts.NoCopy != 0 || h.Counts.NASOnly != 7 {
 		t.Fatalf("health after the restore: %+v", h.Counts)
 	}
@@ -224,20 +231,62 @@ func (w *restoreWorker) start(c *client.Client, job string) contract.Launch {
 	return contract.Launch{}
 }
 
+// keepContact checks in while the attempt runs, as a worker does. The queue
+// takes a silent machine for lost, however slowly the disk stores its files.
+func (w *restoreWorker) keepContact(c *client.Client, ref contract.AttemptRef) (stop func()) {
+	ctx, cancel := context.WithCancel(w.t.Context())
+	done := make(chan struct{})
+	began := w.clock.Now()
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(contract.IdlePeriod):
+			}
+			in := w.report(contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &began})
+			if _, err := c.Checkin(ctx, in); err != nil && ctx.Err() == nil && !unanswered(err) {
+				w.t.Errorf("check-in: %v", err)
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+// unanswered reports a check-in the queue was too slow to answer. A worker
+// follows it with another.
+func unanswered(err error) bool {
+	var api *contract.APIError
+	return errors.As(err, &api) && api.Code == contract.CodeQueueStalled
+}
+
 func (w *restoreWorker) checkin(c *client.Client, held ...contract.AttemptReport) contract.CheckinReply {
 	w.t.Helper()
+	for {
+		reply, err := c.Checkin(w.t.Context(), w.report(held...))
+		if unanswered(err) {
+			continue
+		}
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		w.sent = true
+		return reply
+	}
+}
+
+func (w *restoreWorker) report(held ...contract.AttemptReport) contract.Checkin {
 	in := contract.Checkin{Machine: "worker", Session: w.session, PreviousSession: w.previous, Ledger: "ledger", LedgerComplete: true, Attempts: held,
 		Sample: contract.Sample{At: w.clock.Now(), FreeCPUs: 16, Owner: contract.OwnerPresence{LendingOn: true, OnExternal: true, Cool: true},
 			Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, RoomBytes: 1 << 40, LentBytes: 1 << 41}},
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 60 << 30}}}}
 	if !w.sent {
-		w.sent = true
 		in.Inventory = &contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 16, RAMBytes: 64 << 30, Fingerprint: "restore", Chassis: "server", Containment: "none", Role: "node"}
 	}
-	reply, err := c.Checkin(w.t.Context(), in)
-	if err != nil {
-		w.t.Fatal(err)
-	}
-	return reply
+	return in
 }

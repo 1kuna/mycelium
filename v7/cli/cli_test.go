@@ -125,6 +125,10 @@ func TestCLIGolden(t *testing.T) {
 			started := time.Now().Add(-time.Hour)
 			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].QuietSeconds = &started, 2460
 		}, stdout: "job2aaaa running for 1h0m · attempt 2 on m1. No CPU, disk, GPU or output for 41m0s, which earlier runs do not show to be a stall\n"},
+		{name: "status job stays", args: []string{"status", "job2"}, setup: func(f *fakeAPI) {
+			started := time.Now().Add(-time.Hour)
+			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].StaysWhy = &started, "it has a sidecar"
+		}, stdout: "job2aaaa running for 1h0m · attempt 2 on m1. It can't move to another machine: it has a sidecar\n"},
 		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
 			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},

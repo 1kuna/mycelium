@@ -197,7 +197,9 @@ failures with the same `delivery_id`. See the
 with `myce result JOB_ID --out DIR`.
 An entry uses the adapter's project. For a one-off command, use
 `myce run --project PROJECT -- CMD` to look up the receiver in its registered
-project. Without `--project`, inline commands use `default`.
+project. Without `--project`, a command in a checkout uses
+[the checkout's project](../skills/mycelium/references/submit.md#run-a-project-command),
+and one outside a checkout uses `default`.
 Use `--output NAME` to make a file available to
 `myce result`. When you need to wait in the current shell, `myce run --wait`
 or `myce run --out DIR` takes precedence over the inherited `MYCE_NOTIFY`.

@@ -223,7 +223,7 @@ func TestAReferencedFileWithNoCopyIsCountedAndNamed(t *testing.T) {
 	kept := f.publish("a", pattern(1<<20))
 	gone := refOf(pattern(1 << 10)) // referenced, its bytes on no machine: a cold file, or one whose holders are away
 	x := f.q.store.index
-	x.referenced([]contract.FileRef{kept, gone})
+	x.referenced([]contract.OwnedFile{{FileRef: kept}, {FileRef: gone}})
 	f.settle(nil)
 	c := f.q.store.Holdings().Copies
 	if c.Safe != 1 || c.Under != 0 || c.None != 1 || c.NoneBytes != gone.SizeBytes || !slices.Equal(c.NoneSample, []string{gone.SHA256}) {

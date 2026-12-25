@@ -197,6 +197,39 @@ func TestSecondProcessRefused(t *testing.T) {
 	}
 }
 
+// A ".." in a link means the folder above where the links before it lead.
+func TestALinkedQueueIsTheOneTheSystemOpens(t *testing.T) {
+	root := t.TempDir()
+	home, real := filepath.Join(root, "home"), filepath.Join(root, "real", "queue.db")
+	for _, dir := range []string{home, filepath.Join(root, "real", "deep")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{real, filepath.Join(root, "queue.db")} { // the second is where a plain join leads
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(home, "queue.db")
+	if err := errors.Join(os.Symlink(filepath.Join("real", "deep"), filepath.Join(root, "alias")),
+		os.Symlink(filepath.FromSlash("../alias/../queue.db"), link)); err != nil {
+		t.Skip(err) // Windows may not allow it
+	}
+	want, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := Take(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if c.path != want {
+		t.Fatalf("claimed %s, want %s", c.path, want)
+	}
+}
+
 // A process being started holds a copy of every open file until it runs its
 // own program. That copy must not keep a closed queue locked.
 func TestReopenWhileProcessesStart(t *testing.T) {

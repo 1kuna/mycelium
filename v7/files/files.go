@@ -126,21 +126,16 @@ func treeBytes(path string) uint64 {
 // writeAtomic writes data to path through a synced temporary file and a
 // rename, then syncs the folder: a reader sees the old bytes or the new.
 func writeAtomic(path string, data []byte) error {
-	return writeAtomicAt(path, data, time.Time{}, 0600)
+	return writeAtomicMode(path, data, 0600)
 }
 
-func writeAtomicAt(path string, data []byte, mtime time.Time, mode os.FileMode) error {
+func writeAtomicMode(path string, data []byte, mode os.FileMode) error {
 	return localfs.PublishTemp(path, ".myce-*.tmp", func(tmp *os.File) error {
 		if _, err := tmp.Write(data); err != nil {
 			return err
 		}
 		if mode != 0600 {
 			if err := tmp.Chmod(mode); err != nil {
-				return err
-			}
-		}
-		if !mtime.IsZero() {
-			if err := os.Chtimes(tmp.Name(), mtime, mtime); err != nil {
 				return err
 			}
 		}

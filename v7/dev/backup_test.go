@@ -22,6 +22,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
 	"mycelium/v7/internal/testhost"
+	"mycelium/v7/store"
 )
 
 func plainNode(t *testing.T, dir string) *QueueNode {
@@ -134,13 +135,15 @@ func TestPlainBackupRestores(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(recovery, "queue.db")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a failed restore left a queue: %v", err)
 	}
-	// A start would open the member instead of the restored queue.
-	member := filepath.Join(recovery, "member")
-	require(os.Mkdir(member, 0o700))
-	if err := RestoreQueueBackup(ctx, image, recovery, io.Discard); err == nil {
-		t.Fatal("restored a queue beside a member")
+	// A start would open these instead of the restored queue.
+	for _, name := range []string{"member", store.StandbyDir} {
+		beside := filepath.Join(recovery, name)
+		require(os.Mkdir(beside, 0o700))
+		if err := RestoreQueueBackup(ctx, image, recovery, io.Discard); err == nil {
+			t.Fatalf("restored a queue beside %s", name)
+		}
+		require(os.Remove(beside))
 	}
-	require(os.Remove(member))
 	require(RestoreQueueBackup(ctx, image, recovery, io.Discard))
 	r := plainNode(t, recovery)
 	value, err := r.Queue.Setting(ctx, "marker")

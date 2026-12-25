@@ -22,7 +22,7 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
 		j := q.jobs[a.Ref.Job]
-		if j == nil || a.EndedAt != nil || a.ExpiredAt != nil || a.CanMove != contract.MoveProgram || !copied(j) || j.Checkpoint.Attempt != a.Ref.Attempt {
+		if j == nil || a.EndedAt != nil || a.ExpiredAt != nil || a.CanMove != contract.MoveProgram || !j.Checkpoint.Whole() || j.Checkpoint.Attempt != a.Ref.Attempt {
 			continue
 		}
 		if room == nil {
@@ -79,9 +79,6 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 
 // standbyMark sets a copied job's ID apart from the number of its copy.
 const standbyMark = "@"
-
-// copied reports a job whose last save is the whole running program.
-func copied(j *store.Job) bool { return j.Spec.SavesWhole() && j.Checkpoint.Whole() }
 
 // standbyInputs is what a machine standing by for a copied job fetches.
 func standbyInputs(j *store.Job) contract.PrefetchInputs {

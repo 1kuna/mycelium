@@ -102,7 +102,7 @@ func TestColdTierRestartAtEveryDemotionStep(t *testing.T) {
 			forceCold(s)
 			switch step {
 			case "partial write":
-				writeFile(t, filepath.Join(filepath.Dir(blobPath(c.path, ref.SHA256)), partialCopy), []byte("incomplete"))
+				writeFile(t, filepath.Join(filepath.Dir(blobPath(c.path, ref.SHA256)), partialCopy+".former"), []byte("incomplete"))
 			default:
 				runCold(t, c, 0)
 				if step != "final name" {
@@ -374,7 +374,7 @@ func TestColdTierRetentionDuringPacedCopy(t *testing.T) {
 	go func() {
 		defer close(finished)
 		c.Run(ctx, func() bool {
-			if _, err := os.Stat(filepath.Join(filepath.Dir(blobPath(c.path, copying.SHA256)), partialCopy)); err == nil {
+			if half, _ := filepath.Glob(filepath.Join(filepath.Dir(blobPath(c.path, copying.SHA256)), partialCopy+"*")); len(half) > 0 {
 				block.Do(func() {
 					close(started)
 					select {

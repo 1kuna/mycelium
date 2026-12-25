@@ -174,7 +174,10 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
-// inGuest is whether a machine that may save jobs whole runs this one in a guest.
+// inGuest is whether a machine that may save jobs whole runs this one in a
+// guest. A queue from before Spec.Stays set SavesWhole for all of these too, and
+// a job it launched can start again from its record. Go by SavesWhole alone once
+// no such queue is left.
 func inGuest(l *contract.Launch, devices []contract.Device) bool {
 	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
 }
@@ -201,12 +204,8 @@ func (a *attempt) leaving() (move, why string) {
 		return contract.MoveSaves, ""
 	case a.launch.NoRetainedData:
 		return "", "this machine keeps nothing of its jobs"
-	case len(a.launch.Devices) != 0:
-		return "", "a program on a GPU can't be frozen whole, and it keeps no saves"
-	case a.launch.SavesWhole && a.launch.Variant.Network:
-		return "", "it uses the network, and would have another address where it carries on"
 	}
-	return "", "it runs directly on this machine and keeps no saves"
+	return "", cmp.Or(a.launch.StaysWhy, "it runs directly on this machine and keeps no saves")
 }
 
 // stuck reports a killed setup step that only the kernel still holds.
@@ -354,7 +353,9 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-	} else if w.setupFreeLocked() < 0 {
+	} else if w.setupUsedLocked() > max(w.setupLimitLocked(), w.setupOffered) {
+		// The queue granted this within the limit it was told. A reading that
+		// went stale since only lowers what the next check-in offers.
 		a.cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}
 	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
@@ -893,7 +894,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
-	if l.SavesWhole {
+	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
@@ -1671,6 +1672,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
+		res.CPU = &contract.CPUUse{Seconds: reading.CPUSeconds, WaitedSeconds: reading.Waited.Seconds()}
 	}
 	res.Disk, res.Beside = reading.Disk, beside
 	if !exit.Signaled {

@@ -473,9 +473,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		if changed := w.machines[c.Machine]; changed != nil {
 			rec = changed
 		}
-		if m != nil {
-			q.recordBuildProgress(w, rec, c, m.allowance())
-		}
 		q.settlePreparations(w, rec, c)
 		rec = cmp.Or(w.machines[c.Machine], rec)
 		builds := q.selectedBuilds(w, rec, c, custodyIncomplete)
@@ -734,14 +731,13 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 			// A replacement worker must advertise its own staging recovery.
 			rec.Inventory.TargetedIsolatedStaging = false
 			rec.Leaving, rec.Previous = false, nil
-			// The installers are gone. Stop start-window credit immediately,
-			// but let a successor deliver a published marker even if its
+			// The installers are gone, but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
 			for _, p := range rec.Preparations {
 				if p.Fault != nil {
 					continue
 				}
-				ended := p.End(w.now)
+				ended := p.End()
 				if !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
 					ended.Ended, ended.Recovering = false, true
 				}
@@ -1395,13 +1391,16 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	err, epoch := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch
+	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch, q.specOf(r.Ref.Job)
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	files := resultFiles(r)
 	statErr := q.statAll(ctx, "outputs", true, files)
+	if statErr == nil {
+		statErr = q.protect(ctx, spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
@@ -1440,8 +1439,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		if r.StartedAt != nil {
 			q.started(w, a, *r.StartedAt, 0) // the command began and ended between two check-ins
 		}
-		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
+		w.name(j.Spec, refs(r.Kept)...)
 		a.ResultTransferred = true
 		outcome := r.Outcome
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt {
@@ -1548,12 +1547,16 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	q.mu.Lock()
 	ack, ok, err := check()
 	epoch = q.epoch
+	spec := q.specOf(p.Ref.Job)
 	q.mu.Unlock()
 	if !ok {
 		return ack, err
 	}
 	files := checkpointFiles(p)
 	statErr := q.statAll(ctx, "checkpoint", true, files)
+	if statErr == nil {
+		statErr = q.protect(ctx, spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1604,8 +1607,10 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 	}
 	// A job that keeps its own saves may call its files what it likes.
 	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
-	if program && !s.SavesWhole() {
-		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
+	if program {
+		if why := s.Stays(&contract.Launch{WorkerData: s.WorkerData}, ""); why != "" {
+			return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole: "+why)
+		}
 	}
 	err := q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
@@ -1632,7 +1637,7 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 				}
 			}
 		}
-		w.see = append(w.see, refs(files)...)
+		w.name(j.Spec, refs(files)...)
 		return nil
 	})
 	if err != nil {
@@ -1795,7 +1800,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	q.mu.Lock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !copied(j)) || !standing && !q.prefetchable(j, r.Machine) {
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
@@ -1859,7 +1864,8 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
-	if j.StartBy != nil && j.Starts == 0 {
+	// A relative window waits for a setup, whose length nobody knows yet.
+	if j.StartBy != nil && j.Starts == 0 && !(a.Prepare && j.Spec.StartBy == nil) {
 		l.StartBy = q.startBy(j, q.clock.Now())
 	}
 	if !mv.Inventory.RetainsData(0) {
@@ -1888,10 +1894,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
+	l.StaysWhy = s.Stays(&l, j.NoGuest)
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
 		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxMoves) {
-			l.SavesWhole = s.SavesWhole() && v.Isolation != "unsandboxed" && !ephemeral && j.NoGuest == "" && v.Form == nil
+			l.SavesWhole = l.StaysWhy == ""
 		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target

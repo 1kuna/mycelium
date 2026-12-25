@@ -1007,9 +1007,7 @@ func TestScarceYieldSurvivesRestart(t *testing.T) {
 	e.checkin("m1", "s1", contract.AttemptReport{Ref: ref, Phase: contract.PhaseReleased, Started: true, StartedAt: &t0})
 	check := func(want string) {
 		t.Helper()
-		e.q.mu.Lock()
-		s := e.q.snapshot()
-		e.q.mu.Unlock()
+		s := e.snapshot()
 		if got := s.Jobs[0].YieldTo; got != want {
 			t.Fatalf("yielded to %q, want %q", got, want)
 		}
@@ -1087,13 +1085,13 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 			Outputs: contract.FileManifest{"out.txt": ref(7)}, OutputsCached: true, Run: time.Minute,
 		}))
 		if r.Job == pieceA {
-			m := e.q.snapshot().Machines[0]
+			m := e.snapshot().Machines[0]
 			key := contract.FileKey(ref(7))
 			if !m.RecentInputs[key] || slices.Contains(m.Cached, key) {
 				t.Fatal("expected transfer credit without disk credit")
 			}
 			e.checkin("m1", "s1")
-			if e.q.snapshot().Machines[0].RecentInputs[key] {
+			if e.snapshot().Machines[0].RecentInputs[key] {
 				t.Fatal("result hint survived the next cache inventory")
 			}
 		}
@@ -1155,7 +1153,7 @@ func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
 	if got := e.job(child.ID); got.Dependency.State != "ready" {
 		t.Fatalf("gather dependency: %+v", got.Dependency)
 	}
-	for _, m := range e.q.snapshot().Machines {
+	for _, m := range e.snapshot().Machines {
 		if !maps.Equal(m.RecentInputs, expected[m.ID]) {
 			t.Errorf("worker %s has hints %v, expected %v", m.ID, m.RecentInputs, expected[m.ID])
 		}
@@ -1732,9 +1730,7 @@ func TestRecordedDelivery(t *testing.T) {
 		defer e.q.planMu.Unlock()
 		for _, c := range reports {
 			check(c)
-			e.q.mu.Lock()
-			recorded = append(recorded, e.q.snapshot())
-			e.q.mu.Unlock()
+			recorded = append(recorded, e.snapshot())
 		}
 	}()
 	e.tick()
@@ -1791,9 +1787,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 		defer e.q.planMu.Unlock()
 		e.checkin("a", "s")
 		e.checkin("b", "s")
-		e.q.mu.Lock()
-		recorded = e.q.snapshot()
-		e.q.mu.Unlock()
+		recorded = e.snapshot()
 	}()
 	grants := pour.New().Plan(recorded).Starts
 	if len(grants) != 2 || grants[0].Machine == grants[1].Machine {
@@ -1983,9 +1977,7 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	if retry := find(check(4<<30), contract.ActStart); retry == nil || retry.Launch.DeviceIdentities["cuda:0"] != "original" {
 		t.Fatalf("lost reply changed the physical grant: %+v", retry)
 	}
-	e.q.mu.Lock()
-	snap := e.q.snapshot()
-	e.q.mu.Unlock()
+	snap := e.snapshot()
 	if len(snap.Machines) != 1 || len(snap.Machines[0].Running) != 1 || !snap.Machines[0].Running[0].Whole {
 		t.Fatalf("running %+v", snap.Machines)
 	}
@@ -2535,7 +2527,7 @@ func TestHeadroomRefusalKeepsRetryBudget(t *testing.T) {
 	}
 }
 
-func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
+func TestEnvironmentHeadroomWaitPausesStartWindow(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
@@ -2555,7 +2547,7 @@ func TestEnvironmentHeadroomWaitCountsAgainstStartWindow(t *testing.T) {
 	e.clock.Advance(31 * time.Second)
 	e.checkin("m1", "s1")
 	e.tick()
-	if got := e.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" || got.InfrastructureRetries != 0 {
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.InfrastructureRetries != 0 {
 		t.Fatalf("after the start window: state %s, diagnostic %q, retries %d", got.State, got.DiagnosticCode, got.InfrastructureRetries)
 	}
 }
@@ -4038,12 +4030,7 @@ func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
 	e.q.planMu.Lock()
 	defer e.q.planMu.Unlock()
 	e.submit(spec("one"))
-	snapshot := func() contract.Snapshot {
-		e.q.mu.Lock()
-		defer e.q.mu.Unlock()
-		return e.q.snapshot()
-	}
-	before := snapshot()
+	before := e.snapshot()
 	for _, r := range []contract.HostOff{
 		{Machine: "m1", Off: true}, {Machine: "m1", Action: "profile", InteractiveReserveGB: 8},
 		{Machine: "m1", Action: "clear_profile"}, {Machine: "m1"},
@@ -4052,7 +4039,7 @@ func TestUnsharedPlacementAfterProfileRemoval(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	after := snapshot()
+	after := e.snapshot()
 	if !reflect.DeepEqual(before.Machines, after.Machines) {
 		t.Fatalf("profile leaked into unshared placement inputs: before=%+v after=%+v", before.Machines, after.Machines)
 	}

@@ -24,17 +24,15 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 			s.expireUploads(cutoff)
 		}
 	}
-	if ordered, ok := q.(interface {
-		ExpireFiles(context.Context, time.Time) error
-	}); ok {
-		return ordered.ExpireFiles(ctx, cutoff)
-	}
 	local, ok := q.(contract.FileSweep)
 	if !ok {
 		return errors.New("queue has no retention driver")
 	}
 	refs, err := local.CondemnFiles(ctx, cutoff)
 	if err != nil {
+		return err
+	}
+	if err := contract.Confirm(q); err != nil {
 		return err
 	}
 	var errs []error

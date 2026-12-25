@@ -46,6 +46,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 		return "this guest runs plain commands only", ""
 	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
 		return "no sandbox", ""
+	case j.Closed[m.ID] != "": // also for a form that may leave a pin
+		return j.Closed[m.ID], ""
 	case slices.Contains(j.Excluded, m.ID):
 		return "its author excluded it", ""
 	case v.MinCPUCores > inv.LogicalCPUs:

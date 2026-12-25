@@ -11,15 +11,15 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
   environment build or data; the only bound is the room the host actually
   has (free space above its floor, or its Mycelium storage reservation).
 
-- Implementer's reading for #3024, 2026-12-11. A relative production start
-  window pauses during a required build while the queue has fresh evidence
-  that the worker is running its installer. Waiting for the build slot,
-  disk headroom or a retry consumes the window. Production preparation can
+- Implementer's reading, 2026-12-24, replacing the one for #3024. A relative
+  production start window pauses while Mycelium has the job's environment
+  still to prepare: waiting for a build slot, RAM or disk, building in any
+  phase, or waiting to retry. It also pauses after a grant that still has an
+  environment to install or an extension's check to repeat. It binds on a
+  silent machine, a machine that can't run the job, and any other grant. Production preparation can
   take the slot from a lower class once its own disk, RAM and retry checks
   pass. A build needs no idle CPU core, because it shares the processors at
-  the priority of the job it is for (#4037, 2026-12-24). A build keeps
-  its receipt while the installer runs, and earns pause credit while the
-  queue has fresh evidence from that receipt. Busy capacity pauses the
+  the priority of the job it is for (#4037, 2026-12-24). Busy capacity pauses the
   relative window under the existing placement rules. An absolute
   `start_by` and `give_up_at` continue to run.
 
@@ -196,6 +196,12 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Spread queue state across fleet machines. Make decisions transactional so two machines cannot start the same attempt and losing one machine preserves the whole queue. Simplest and best first. [Design](design-queue-failover.md). (MY-40)
 - The split queue's first members are the large unified-memory node and a dedicated small Mac, not the agents' host, whose disk is nearly always full. The goal is spreading load across every machine instead of piling it on one. (MY-40, 2026-12-13)
 - Contention between the queue and jobs on one machine is fixed by spreading the queue across machines, never by adding hardware such as a dedicated queue disk. (MY-40, 2026-12-13)
+- Orchestrator's reading, not the maintainer's words (2026-12-24, [#1176](https://github.com/1kuna/mycelium/issues/1176)):
+  - Three machines each keep a full copy of the queue. No one machine then holds the state, which is what MY-40 asks for.
+  - A result waits until its files are on two machines. A project's data rules come first: if they allow no second place, today's behaviour stays and status says so.
+  - With two computers, a person starts the second queue.
+  - A project's owner can name the only places its data may be stored. Other machines may process it briefly. The copies of the queue follow the same rule.
+  - The queue picks its members itself. It avoids machines someone works on and ones short of disk, and an owner can rule a machine out.
 
 <details><summary>Sources</summary>
 

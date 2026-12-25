@@ -631,7 +631,7 @@ func TestEnvironmentViewRetriesWhenCapabilityReturns(t *testing.T) {
 		at := e.clock.Now()
 		must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: start.Ref, Machine: "m1", Session: "s1", Success: true, ExitCode: new(int),
 			Outcome: contract.OutcomeAccepted, StartedAt: &at, Released: true, Run: time.Second}))
-		return e.q.snapshot().Machines[0].SetUp
+		return e.snapshot().Machines[0].SetUp
 	}
 	if up := ran(retry); len(up) != 0 {
 		t.Fatalf("its environment was ready, yet it counts as set up: %v", up)

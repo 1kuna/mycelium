@@ -123,12 +123,18 @@ func TestWorktreeProject(t *testing.T) {
 	if out, err := exec.Command("git", "-C", home, "worktree", "add", "-q", tree).CombinedOutput(); err != nil {
 		t.Fatalf("%v %s", err, out)
 	}
+	roots, from := temporaryFolders, senders
+	t.Cleanup(func() { temporaryFolders, senders = roots, from })
+	temporaryFolders = nil // where the fixtures are
 	t.Chdir(tree)
 	project := func() string {
 		t.Helper()
 		sub, _, err := Portable(context.Background(), PortableOptions{Command: []string{"python3", "a.py"}, Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if status := CheckoutProject(t.Context()); status != sub.Spec.Project {
+			t.Fatalf("submitted as %q, status looks for %q", sub.Spec.Project, status)
 		}
 		return sub.Spec.Project
 	}
@@ -138,6 +144,35 @@ func TestWorktreeProject(t *testing.T) {
 	writeFiles(t, home, map[string]string{".mycelium/adapter.yaml": "project: declared\n"})
 	if got := project(); got != "declared" {
 		t.Fatalf("declared %q", got)
+	}
+
+	// A clone goes by what it was cloned from, whatever its folder is called.
+	// A copy in a temporary folder that says nothing goes by who sent it, and
+	// never by its folder.
+	source, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
+	scratch, setOrigin := checkout(t, map[string]string{"a.py": "print(1)\n"})
+	setOrigin("remote", "add", "origin", "https://example.invalid/me/Real-App.git")
+	t.Chdir(scratch)
+	temporaryFolders, senders = []string{scratch, source}, func() []string { return []string{scratch, source, tree} }
+	for _, tc := range []struct{ url, want string }{
+		{"https://example.invalid/me/Real-App.git", "real-app"},
+		{"git@example.invalid:Real-App.git", "real-app"},
+		{"file://" + filepath.ToSlash(home) + "/.git", "declared"},
+		{home, "declared"},
+		{source, "declared"}, // itself a temporary copy
+	} {
+		setOrigin("remote", "set-url", "origin", tc.url)
+		if got := project(); got != tc.want {
+			t.Errorf("clone of %s filed under %q, want %q", tc.url, got, tc.want)
+		}
+	}
+	setOrigin("remote", "remove", "origin")
+	if got := project(); got != "declared" {
+		t.Errorf("a temporary copy filed under %q", got)
+	}
+	senders = func() []string { return []string{scratch, t.TempDir()} }
+	if got := project(); got != "default" {
+		t.Errorf("an unknown temporary folder filed under %q", got)
 	}
 }
 
@@ -184,6 +219,16 @@ func TestSuiteTools(t *testing.T) {
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
 	}
+	// A script sent beside the project counts too, and so does one it starts.
+	tree, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := t.TempDir()
+	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
+		t.Fatalf("sent scripts: %+v, %v", s, err)
+	}
 	// go.mod decides, even where this machine has an older Go. With no way to
 	// supply it, nothing is sent.
 	mod, _ := checkout(t, map[string]string{"go.mod": "module x\n\ngo 1.26.7\n", "tools.sh": "go test ./...\n"})
@@ -209,7 +254,7 @@ func TestSuiteTools(t *testing.T) {
 	// Workers have no launchers, so --lock none and a saved entry get one too.
 	// Any other tool stays the worker's own.
 	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
-	tree, _, err := worktree(ctx, bare, source{}, false)
+	tree, _, err = worktree(ctx, bare, source{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -35,6 +35,12 @@ new `--key`.
   match such as `token.txt` is harmless, send it with `--input DEST=PATH`. Production jobs
   take code only from commits. The job sees a fresh Git repository with one commit, so
   commands that need the project's history can't run this way yet.
+- **Project.** The work is filed under the project its adapter declares, or
+  else the repository the checkout was cloned from, or else its folder. A
+  worktree or clone needs no flag. A copy made in a temporary folder, with
+  neither, is filed under the project of the session that sent it, or under
+  `default` when that is unknown, and a note says which. `--project NAME`
+  always wins. Use it when you review another project's code from a copy.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. That includes ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
@@ -281,7 +287,7 @@ fetch each succeeded job’s verified outputs in the same call.
 
 For a completion wake, pass `--notify TARGET` (or set `MYCE_NOTIFY`) to
 `myce run` or `myce submit`. For an inline command, use `--project PROJECT`
-for the receiver's project. The inline default is `default`. Python's `submit`, `submit_yaml`,
+for the receiver's project. Python's `submit`, `submit_yaml`,
 `submit_and_wait`, `run` and `run_entry` take `notify="TARGET"`; use `submit`
 or `run_entry(..., wait=False)` to hand back with the job ID.
 [Completion wakes](../t3-binding.md)

@@ -433,7 +433,7 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 	}
 	q.mu.Lock()
 	err := q.checkPipelineSettlement(r)
-	verify, epoch := pipelinePublishes(q.jobs[r.Ref.Job], r, q.clock.Now()), q.epoch
+	verify, epoch, spec := pipelinePublishes(q.jobs[r.Ref.Job], r, q.clock.Now()), q.epoch, q.specOf(r.Ref.Job)
 	q.mu.Unlock()
 	if err == errPipelineSettled {
 		return nil
@@ -443,7 +443,9 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 	}
 	var statErr error
 	if verify {
-		statErr = q.statAll(ctx, "outputs", true, r.Outputs)
+		if statErr = q.statAll(ctx, "outputs", true, r.Outputs); statErr == nil {
+			statErr = q.protect(ctx, spec, r.Outputs)
+		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()

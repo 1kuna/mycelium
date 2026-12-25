@@ -56,6 +56,7 @@ type coldCopy struct {
 	info    fs.FileInfo
 	ready   time.Time
 	checked bool // its bytes had the right SHA-256
+	read    bool // and that was seen by reading it back, since the queue started
 }
 
 // WithColdTier attaches the configured secondary volume before serving.
@@ -64,11 +65,18 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 		budget: budget, disk: coldUsage, flush: flushColdFile}
 	c.open = c.openVolume
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, t *turn) error {
-		return verifyColdFile(ctx, root, path, ref, c.mount != "", c.budget, t)
+		budget := c.budget
+		if t != nil && t.rests == nil {
+			budget = nil // a decision waits for it
+		}
+		return verifyColdFile(ctx, root, path, ref, c.mount != "", budget, t)
 	}
 	c.copies.files, c.copies.wake = map[string]*fileCopies{}, make(chan struct{}, 1)
 	c.copies.proven.path = filepath.Join(s.root, provenName)
 	s.cold = c
+	s.index.mu.Lock()
+	defer s.index.mu.Unlock()
+	s.index.onShare = c.copies.readBack
 	return c
 }
 
@@ -128,14 +136,6 @@ func checkVolume(root *os.Root, path, mountPath string) error {
 	return nil
 }
 
-func syncDirectory(root *os.Root, name string) error {
-	dir, err := root.Open(name)
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
-}
-
 func (c *ColdTier) find(sha string, size int64) (*os.File, os.FileInfo, error) {
 	ref, ok, err := c.index.IndexedFile(sha)
 	if !ok || err != nil || size >= 0 && ref.SizeBytes != size {
@@ -185,6 +185,9 @@ func (c *ColdTier) reportExpiry() {
 // Run drives the tier independently of queue state, expiry, and uploads.
 func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	defer c.reportExpiry()
+	for range errandRunners {
+		go c.runErrands(ctx, paused)
+	}
 	for ctx.Err() == nil {
 		c.reportExpiry()
 		again := false
@@ -192,7 +195,9 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 			c.copies.report("paused", nil)
 		} else {
 			var err error
-			if again, err = c.pass(ctx, paused); err != nil && ctx.Err() == nil {
+			again, err = c.pass(ctx, paused)
+			c.hot.errands.heard(err == nil, c.clock.Now())
+			if err != nil && ctx.Err() == nil {
 				c.copies.report("waiting", err)
 				log.Printf("queue: cold tier deferred: %v", err)
 				again = false
@@ -362,7 +367,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 	}
 
 	c.copies.coldGone(ref.SHA256)
-	prepared, err = c.save(ctx, root, src, info, file, current, paused, func() bool { return c.hot.Demand() == 0 })
+	prepared, err = c.save(ctx, root, src, info, file, current, paused, speed{rests: func() bool { return c.hot.Demand() == 0 }})
 	return prepared, false, err
 }
 
@@ -370,14 +375,14 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 // was hashed as it was written. One already there under the final name may
 // have gone bad since, so it doesn't count until it has been read back, and
 // neither does the replacement of one that failed.
-func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info fs.FileInfo, file storedFile, current fs.FileInfo, paused, rests func() bool) (bool, error) {
+func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info fs.FileInfo, file storedFile, current fs.FileInfo, paused func() bool, at speed) (bool, error) {
 	if rotten := c.copies.get(file.key()).rotten; rotten != nil && current != nil && sameCopy(rotten, current) {
 		current = nil
 	}
 	made := current == nil || current.Size() != file.SizeBytes
 	if made {
 		var err error
-		current, err = c.copy(ctx, root, src, info, file, paused, rests)
+		current, err = c.copy(ctx, root, src, info, file, paused, at)
 		if err != nil || current == nil {
 			return false, err
 		}
@@ -391,8 +396,11 @@ func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info f
 		return false, err
 	}
 	after, err := c.shared(root, file)
-	if err != nil || after == nil || !os.SameFile(current, after) {
+	if err != nil || after == nil {
 		return false, err
+	}
+	if !samePlace(current, after) {
+		return false, errCopyChanged
 	}
 	var checked bool
 	if made {
@@ -407,16 +415,17 @@ func (c *ColdTier) save(ctx context.Context, root *os.Root, src *os.File, info f
 	return true, nil
 }
 
-func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, original fs.FileInfo, file storedFile, paused, rests func() bool) (fs.FileInfo, error) {
+func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, original fs.FileInfo, file storedFile, paused func() bool, at speed) (fs.FileInfo, error) {
 	if err := c.checkVolume(root); err != nil {
 		return nil, err
 	}
 	// The unfinished copy stays in the file's own folder, so no folder can
-	// fail more files than it holds. Only this driver uses this name.
+	// fail more files than it holds. Its name is this copy's alone: others may
+	// be copying the same file, in this queue or in one it took over from.
 	path := file.path()
-	tmp := filepath.Join(filepath.Dir(path), partialCopy)
-	if err := root.Remove(tmp); err != nil && !missing(err) {
-		return nil, err
+	tmp, budget := filepath.Join(filepath.Dir(path), partialCopy+"."+randomName()), c.budget
+	if at.rests == nil {
+		budget = nil
 	}
 	release, err := c.space.reserve(uint64(file.SizeBytes), c.floor, func() (uint64, uint64, error) {
 		return c.disk(root)
@@ -434,10 +443,10 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	}
 	defer root.Remove(tmp)
 	h := sha256.New()
-	turn := newTurn(ctx, c.clock, src, rests)
+	turn := newTurn(ctx, c.clock, src, at)
 	defer turn.end()
 	// Draining keeps the share's own pace in what the turn measures.
-	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h)), c.budget.reader(ctx, turn.reader(coldSource{src, paused})))
+	n, err := io.Copy(turn.writer(io.MultiWriter(drainingFile{newDrain(f, 0)}, h)), budget.reader(ctx, turn.reader(coldSource{src, paused})))
 	if err == nil && (n != file.SizeBytes || hex.EncodeToString(h.Sum(nil)) != file.SHA256) {
 		err = sourceError{ErrIntegrity}
 	}
@@ -447,8 +456,19 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err == nil {
 		err = turn.rest()
 	}
+	var hashed fs.FileInfo
+	if err == nil {
+		hashed, err = f.Stat()
+	}
 	if err := errors.Join(err, f.Close()); err != nil {
 		return nil, err
+	}
+	written, err := root.Lstat(tmp)
+	if err != nil {
+		return nil, err
+	}
+	if !samePlace(hashed, written) || written.Size() != file.SizeBytes {
+		return nil, errCopyChanged
 	}
 	if _, busy := c.mutations.LoadOrStore(file.key(), struct{}{}); busy {
 		return nil, nil
@@ -479,7 +499,11 @@ func (c *ColdTier) copy(ctx context.Context, root *os.Root, src *os.File, origin
 	if err := root.Rename(tmp, path); err != nil {
 		return nil, err
 	}
-	return c.shared(root, file)
+	published, err := c.shared(root, file)
+	if err == nil && (published == nil || !samePlace(written, published)) {
+		return nil, errCopyChanged // only the bytes hashed above are known to be right
+	}
+	return published, err
 }
 
 type coldSource struct {

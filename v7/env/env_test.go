@@ -466,6 +466,7 @@ esac
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("LD_LIBRARY_PATH", "")
 	c, runner, _ := newCache(t)
 	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json",
 		Files: map[string][]byte{
@@ -486,6 +487,9 @@ esac
 		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
 		act.Env["CONDA_PREFIX"] != prefix {
 		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
+	}
+	if libs := act.Env["LD_LIBRARY_PATH"]; libs != "" {
+		t.Fatalf("a worker without library folders gave the job %q", libs)
 	}
 }
 
@@ -980,11 +984,17 @@ func TestPassCountsForEveryProjectsImage(t *testing.T) {
 	if live == checked || runs != 0 {
 		t.Fatalf("the live project checked %d times after a pass", runs)
 	}
-	if err := os.RemoveAll(checked); err != nil { // evicted with its image
-		t.Fatal(err)
+	for _, checks := range []string{checked, live} {
+		image := filepath.Base(checks)
+		if err := os.MkdirAll(c.project.envDir(image), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.project.Remove(t.Context(), image); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, runs = qualify("live", nil); runs != 0 {
-		t.Fatal("the pass went with the other project's image")
+		t.Fatal("the pass went with the evicted images")
 	}
 	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Recheck = true }); runs != 1 {
 		t.Fatal("an explicit check reused a pass")

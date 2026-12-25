@@ -47,9 +47,9 @@ var pythonRequest = regexp.MustCompile(`--python[ =]+["']?(3\.[0-9]+(\.[0-9]+)?)
 
 // namedTools lists the tools the command names, itself or in the scripts it
 // starts. The rest of the source says nothing about this command: a tool in
-// there may belong to another one. files are the job's own, scripts the ones
-// it gets beside them. It also returns the text of the shell scripts.
-func namedTools(root string, files, command, scripts []string) (map[string]bool, string, error) {
+// there may belong to another one. files are the project's, inputs the ones sent
+// beside them. It also returns the text of the shell scripts.
+func namedTools(root string, files, command []string, inputs map[string]string) (map[string]bool, string, error) {
 	found := map[string]bool{}
 	for _, word := range strings.Fields(strings.Join(command, " ")) {
 		if packages[word] != "" || python3Minor.MatchString(word) {
@@ -62,21 +62,26 @@ func namedTools(root string, files, command, scripts []string) (map[string]bool,
 		}
 	}
 	asked(strings.Join(command, " "))
-	read, said := slices.Clone(scripts), ""
+	var read []string
+	said := ""
 	name := func(word string) {
-		if word = path.Clean(filepath.ToSlash(word)); slices.Contains(files, word) && !slices.Contains(read, word) {
+		if word = path.Clean(filepath.ToSlash(word)); (inputs[word] != "" || slices.Contains(files, word)) && !slices.Contains(read, word) {
 			read = append(read, word)
 		}
 	}
 	for _, word := range command {
 		name(word)
+		for _, word := range shellWord.FindAllString(word, -1) { // sh -c "bash run.sh"
+			name(word)
+		}
 	}
 	for i := 0; i < len(read); i++ { // a shell script can start others
-		info, err := os.Stat(under(root, read[i]))
+		file := under(root, cmp.Or(inputs[read[i]], read[i]))
+		info, err := os.Stat(file)
 		if err != nil || !info.Mode().IsRegular() || info.Size() > maxDocument {
 			continue
 		}
-		data, err := os.ReadFile(under(root, read[i]))
+		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, "", err
 		}
@@ -391,14 +396,14 @@ type suite struct {
 	git         bool
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command, scripts []string, chosen, lock string) (suite, error) {
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return s, err
 	}
 	files := strings.Split(string(out), "\x00")
-	tools, said, err := namedTools(root, files, command, scripts)
+	tools, said, err := namedTools(root, files, command, inputs)
 	if err != nil {
 		return s, err
 	}
@@ -460,20 +465,20 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 	return s, nil
 }
 
-// adapterProject keeps a plain command under the name the project's saved
-// entries use, so its history, share and policy stay together.
 // CheckoutProject is the project that work sent from the current folder is
-// filed under: the adapter's, else the checkout's own name. It is empty
-// outside a checkout.
+// filed under. It is empty outside a checkout.
 func CheckoutProject(ctx context.Context) string {
 	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return ""
 	}
 	root := strings.TrimRight(string(top), "\r\n")
-	return cmp.Or(adapterProject(root), inferredProject(root))
+	name, _ := projectName(root)
+	return name
 }
 
+// adapterProject keeps a plain command under the name the project's saved
+// entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
 	var a struct {
 		Project string `yaml:"project"`
@@ -487,21 +492,6 @@ func adapterProject(root string) string {
 		return ""
 	}
 	return a.Project
-}
-
-// mainCheckout is the folder a linked worktree belongs to, or dir itself. A
-// worktree's own folder is named for one task, and the project's share and
-// policy go by the project's name.
-func mainCheckout(dir string) string {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").Output()
-	own, common, two := strings.Cut(strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n"), "\n")
-	if err != nil || !two || own == common {
-		return dir
-	}
-	if filepath.Base(common) == ".git" {
-		return filepath.Dir(common)
-	}
-	return strings.TrimSuffix(common, ".git") // a bare repository
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry

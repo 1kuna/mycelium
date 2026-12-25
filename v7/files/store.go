@@ -47,6 +47,8 @@ type Store struct {
 	pressure   chan struct{}
 	peerToken  string // what holders answer to that report no key of their own
 	index      *index
+	surviving  atomic.Bool // RequireSecondCopies
+	errands    errands
 	imageMu    sync.Mutex // environment image records, never their archives
 
 	mu       sync.Mutex // the upload writer table
@@ -83,7 +85,8 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
-	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex()}
+	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex(),
+		errands: errands{files: map[string]*errand{}, wake: make(chan struct{}, 1)}}
 	for _, o := range opts {
 		o(s)
 	}
