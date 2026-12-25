@@ -230,13 +230,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case a.StartedAt == nil:
 	case o.Peaks["ram"].Killed:
 		j.MemoryKills++
-	case ranShort(a):
-		if !o.Peaks["ram"].OverE && j.Spec.Class != "production" && j.Spec.Class != "interactive" { // else its next size is larger, and may do
-			j.Refusals = j.Refusals.RanShort(a.Machine, a.GrantedAt, w.now)
-		}
-	case a.Stop == nil || !priorityStop(a.Stop.Cause): // else it hasn't shown that it can run
+	case !ranShort(a) && (a.Stop == nil || !priorityStop(a.Stop.Cause)): // else it hasn't shown that it can run
 		j.MemoryKills = 0
-		j.Refusals = j.Refusals.Without(func(r contract.Refusal) bool { return r.Machine == a.Machine && r.Kind == contract.RefusedRoom })
+		j.Refusals = j.Refusals.Without(func(r contract.Refusal) bool { return r.Machine == a.Machine && r.Stopped })
 	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
@@ -410,6 +406,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if a.StartedAt != nil && ranShort(a) {
 			if short, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
 				short.Machine = a.Machine
+				// A job past its size gets a larger one next. Production is only
+				// stopped for that.
+				if !a.Peaks["ram"].OverE && a.Class != "production" && a.Class != "interactive" {
+					if short = short.StoppedAfter(j.Refusals.RAM(a.Machine), a.RAMRoom); short.Next() != "" {
+						short.Reason = fmt.Sprintf("it was stopped %d times in a row as the machine ran out of memory, though it kept to its size of %s", short.Times, gibBytes(a.Expected["ram"]))
+					}
+				}
 				j.Refusals = j.Refusals.With(short)
 			}
 		}
@@ -525,7 +528,7 @@ func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
 	j.SidecarFailures = 0
 	of := func(machine string) func(contract.Refusal) bool {
 		return func(r contract.Refusal) bool {
-			return r.Machine == machine && (r.Variant == "" || r.Variant == a.VariantKey) && r.Kind != contract.RefusedRoom // that is about runs
+			return r.Machine == machine && (r.Variant == "" || r.Variant == a.VariantKey) && !r.Stopped // that counts runs
 		}
 	}
 	j.Refusals = j.Refusals.Without(of(a.Machine))
@@ -658,7 +661,11 @@ func (w *txn) waitForRoom(j *store.Job, a *store.Attempt, cause *contract.Cause,
 				cause.Reason = r.Reason
 			}
 		}
-		j.Refusals = j.Refusals.With(r.Freed(peak.Bytes))
+		r = r.Freed(peak.Bytes)
+		if last := j.Refusals.RAM(a.Machine); last.Stopped && !peak.Killed {
+			r = last.NotLaunched(r)
+		}
+		j.Refusals = j.Refusals.With(r)
 		return
 	}
 	// What the launch itself took comes back, and is no more room than it had.

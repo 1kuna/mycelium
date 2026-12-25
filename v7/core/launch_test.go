@@ -2,6 +2,7 @@ package core
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -748,43 +749,83 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 	}
 }
 
-// Such stops are counted per machine, across starts, until a run there ends in
-// another way. Production is never held back by them, and a job that outgrew
-// its size gets a larger one next.
+// Stops of a job within its size are counted per machine, across starts, until a
+// run there ends in another way. From the third the wait grows, and its owner is
+// told why. Production is never held back, and a job that outgrew its size gets
+// a larger one next.
 func TestMemoryStopsInARowAreCounted(t *testing.T) {
 	t.Parallel()
+	size, free := uint64(8<<30), uint64(30<<30)
+	short := func(peak uint64) contract.AttemptResult {
+		return contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopMemory,
+			Cause:        &contract.Cause{Operation: "stop", Class: "planned", Code: string(contract.StopMemory)},
+			MemoryAtStop: &contract.MemoryStopReading{Pools: map[string]contract.StopPool{"ram": {FootprintBytes: &size, FreeBytes: 2 << 30, ReserveBytes: 3 << 30}}},
+			Peaks:        map[string]contract.PoolPeak{"ram": {Bytes: peak, Expected: size, OverE: peak > size}}}
+	}
+	stop, outgrew := short(size/2), short(2*size)
+	noRoom := contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom}}
+	lost := contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}}
+	type run struct {
+		free uint64
+		res  contract.AttemptResult
+	}
+	three := []run{{free, stop}, {free, stop}, {free, stop}}
 	for name, c := range map[string]struct {
-		class string
-		peak  uint64
-		want  int
-	}{"experiment": {"experiment", 4, 2}, "production": {"production", 4, 0}, "outgrew its size": {"experiment", 99, 0}} {
+		class  string
+		runs   []run
+		times  int
+		stands time.Duration // the wait, once the owner is told
+	}{
+		"twice":                                  {runs: three[:2], times: 2},
+		"three times":                            {runs: three, times: 3, stands: time.Minute},
+		"nine times":                             {runs: slices.Concat(three, three, three), times: 9, stands: 64 * time.Minute},
+		"production":                             {class: "production", runs: three},
+		"interactive":                            {class: "interactive", runs: three},
+		"outgrew its size":                       {runs: append(slices.Clone(three), run{free, outgrew})},
+		"then ended in another way":              {runs: append(slices.Clone(three), run{free, lost})},
+		"then a launch was refused":              {runs: append(slices.Clone(three), run{free, noRoom}), times: 3, stands: time.Minute},
+		"with far more room":                     {runs: append(slices.Clone(three), run{2 * free, stop}), times: 1},
+		"with less room, then as much as before": {runs: append(slices.Clone(three), run{free / 2, stop}, run{free, stop}), times: 5, stands: 4 * time.Minute},
+	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			e := newEnv(t)
 			s := spec("x")
-			s.Class = c.class
+			s.Class = cmp.Or(c.class, s.Class)
 			j := e.submit(s)
-			run := func(res contract.AttemptResult) int {
-				res.Ref, res.Machine, res.Session, res.Released = e.start("m1", "s1"), "m1", "s1", true
-				must(t, e.q.Complete(e.ctx, res))
-				e.clock.Advance(time.Minute)
-				e.q.mu.Lock()
-				defer e.q.mu.Unlock()
-				for _, r := range e.q.jobs[j.ID].Refusals {
-					if r.Machine == "m1" && r.Kind == contract.RefusedRoom {
-						return r.Kept
-					}
+			for _, r := range c.runs {
+				check := func(reports ...contract.AttemptReport) contract.CheckinReply {
+					inv := inventory
+					inv.RAMBytes = 128 << 30
+					got, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+						Sample: contract.Sample{At: e.clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: r.free}}, FreeCPUs: 8}})
+					must(t, err)
+					return got
 				}
-				return 0
+				check()
+				e.tick()
+				d := find(check(), contract.ActStart)
+				if d == nil {
+					t.Fatal("no start")
+				}
+				if r.res.Cause.Operation != "launch" {
+					check(running(d.Ref))
+				}
+				if at := r.res.MemoryAtStop; at != nil {
+					r.res.MemoryAtStop = &contract.MemoryStopReading{At: e.clock.Now(), Pools: at.Pools}
+				}
+				r.res.Ref, r.res.Machine, r.res.Session, r.res.Released = d.Ref, "m1", "s1", true
+				must(t, e.q.Complete(e.ctx, r.res))
+				e.clock.Advance(65 * time.Minute)
 			}
-			short := contract.AttemptResult{Outcome: contract.OutcomePlanned, StopKind: contract.StopMemory,
-				Cause: &contract.Cause{Operation: "stop", Class: "planned", Code: string(contract.StopMemory)},
-				Peaks: map[string]contract.PoolPeak{"ram": {Bytes: c.peak << 30, Expected: 8 << 30, OverE: c.peak > 8}}}
-			run(short)
-			if got := run(short); got != c.want {
-				t.Fatalf("counted %d of 2 stops, want %d", got, c.want)
+			e.reopen()
+			got := e.stored(j.ID).Refusals.RAM("m1")
+			if !got.Stopped {
+				got.Times = 0
 			}
-			if got := run(contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}}); got != 0 {
-				t.Fatalf("%d after a run that ended in another way", got)
+			told := strings.Contains(got.Next(), "other programs") && strings.Contains(got.Reason, "in a row")
+			if got.Times != c.times || told != (c.stands > 0) || told && got.After != c.stands {
+				t.Fatalf("counted %d stops, want %d: it waits %v, want %v, because %q. Next: %q", got.Times, c.times, got.After, c.stands, got.Reason, got.Next())
 			}
 		})
 	}

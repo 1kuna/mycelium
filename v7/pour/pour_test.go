@@ -3327,12 +3327,15 @@ func TestWorkThatKeepsRunningOutStopsPushing(t *testing.T) {
 		ago           time.Duration
 		alone         bool
 		stops, starts int
+		told          bool
 	}{
 		"twice":                 {times: 2, stops: 1},
-		"three times":           {times: 3},
+		"three times":           {times: 3, told: true},
+		"after its wait":        {times: 3, ago: 31 * time.Minute, told: true},
 		"three times, long ago": {times: 3, ago: 33 * time.Minute, stops: 1},
-		"four times, long ago":  {times: 4, ago: 33 * time.Minute},
-		"with the machine free": {times: 9, alone: true, starts: 1},
+		"four times, long ago":  {times: 4, ago: 33 * time.Minute, told: true},
+		"many times, long ago":  {times: 99, ago: 65 * time.Minute, stops: 1},
+		"with the machine free": {times: 3, ago: 2 * time.Minute, alone: true, starts: 1},
 	} {
 		w := newWorld(box("a", 8, 32, "linux"))
 		low := work("low", 10*time.Hour, 1, 20, "linux")
@@ -3348,12 +3351,14 @@ func TestWorkThatKeepsRunningOutStopsPushing(t *testing.T) {
 			w.submit(low)
 		}
 		for i := range c.times {
-			at := w.now.Add(-c.ago - time.Duration(c.times-1-i)*24*time.Hour)
-			j.v.Refusals = j.v.Refusals.RanShort("a", at, at)
+			r := contract.Refusal{Machine: "a", Kind: contract.RefusedRAM, Reason: "it was stopped", At: w.now.Add(-c.ago - time.Duration(c.times-1-i)*24*time.Hour), Need: map[string]uint64{"ram": 21 * gb}}
+			j.v.Refusals = j.v.Refusals.With(r.StoppedAfter(j.v.Refusals.RAM("a"), 22*gb))
 		}
 		w.submit(j)
 		if pl := New().Plan(w.snapshot()); len(pl.Stops) != c.stops || len(pl.Starts) != c.starts {
 			t.Errorf("%s: %d stops and %d starts, want %d and %d (%+v)", name, len(pl.Stops), len(pl.Starts), c.stops, c.starts, pl.Reasons["big"])
+		} else if why := pl.Reasons["big"]; c.told != (strings.Contains(why.Next, "other programs on that machine") && strings.HasPrefix(why.Detail, "it was stopped")) {
+			t.Errorf("%s: its owner reads %+v", name, why)
 		}
 	}
 }
