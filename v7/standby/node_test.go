@@ -460,6 +460,14 @@ func TestACopyReplacesALogThatWentAnotherWay(t *testing.T) {
 	last(10)
 	must(t, l.follow(&raft.SnapshotMeta{Index: 5, Term: 2}))
 	last(0)
+
+	// What follows a missing entry may be confirmed, so it isn't dropped.
+	fill()
+	must(t, l.DeleteRange(5, 5))
+	must(t, l.follow(&raft.SnapshotMeta{Index: 5, Term: 1}))
+	last(10)
+	must(t, l.follow(&raft.SnapshotMeta{Index: 11, Term: 1}))
+	last(0)
 }
 
 // look starts another program that reads the database. It returns once that has

@@ -79,12 +79,17 @@ func (s *Seal) derive(salt []byte) (cipher.AEAD, error) {
 // Key is the key's text.
 func (s *Seal) Key() string { return s.key }
 
-// Rule says whose projects are private, besides jobs that say so themselves.
+// Rule says whose projects are private. Production jobs always are, and jobs
+// whose data must not outlive them on a machine.
 func (s *Seal) Rule(private func(project string) bool) { s.rule.Store(&private) }
 
 func (s *Seal) ruled(project string) bool {
 	f := s.rule.Load()
 	return f == nil || (*f)(project) // before anyone said, all are
+}
+
+func (s *Seal) hides(j contract.Spec) bool {
+	return j.WorkerData != "" || j.EffectiveClass() == "production" || s.ruled(j.Project)
 }
 
 func (s *Seal) close(table string, plain []byte) string {
@@ -135,7 +140,8 @@ var sealedFields = func() map[string][][]string {
 		Ledger:       "reason",
 		Observations: "no_guest form.refused",
 		Receivers:    "url",
-		// A build belongs to no project, so these are sealed for every one.
+		// A build belongs to no project, so these are sealed for every one, and
+		// so are receivers, which any job of their project can use.
 		Machines: "preparations.*.fault.log preparations.*.fault.cause.reason load_failures.*.*.detail",
 	} {
 		for _, path := range strings.Fields(paths) {
@@ -353,16 +359,13 @@ func (t *Tx) private(table, id string, v any, cols []any) (bool, error) {
 	}
 	job := id
 	switch table {
-	case Machines:
+	case Machines, Receivers:
 		return true, nil
 	case Settings:
 		return textSettings[id], nil
-	case Receivers:
-		project, _, _ := strings.Cut(id, "/")
-		return t.seal.ruled(project), nil
 	case Jobs:
 		if j, ok := v.(*Job); ok {
-			return t.seal.ruled(j.Spec.Project) || j.Spec.WorkerData != "", nil
+			return t.seal.hides(j.Spec), nil
 		}
 	case Attempts, Logs, Ledger:
 		job, _ = cols[0].(string)
@@ -380,12 +383,13 @@ func (t *Tx) privateJob(id string) (bool, error) {
 	if known, ok := t.privates[id]; ok {
 		return known, nil
 	}
-	var project, data string
-	err := t.tx.QueryRow("SELECT project, coalesce(json_extract(data, '$.spec.worker_data'), '') FROM jobs WHERE id=?", id).Scan(&project, &data)
+	var j Job // only what says so
+	err := t.tx.QueryRow("SELECT project, coalesce(json_extract(data, '$.spec.worker_data'), ''), coalesce(json_extract(data, '$.spec.class'), ''), coalesce(json_extract(data, '$.spec.priority'), '') FROM jobs WHERE id=?", id).
+		Scan(&j.Spec.Project, &j.Spec.WorkerData, &j.Spec.Class, &j.Spec.Priority)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	private := err != nil || data != "" || t.seal.ruled(project)
+	private := err != nil || t.seal.hides(j.Spec)
 	if t.privates == nil {
 		t.privates = map[string]bool{}
 	}
@@ -485,12 +489,9 @@ func (t *Tx) reseal(table, key string, after any, open bool) (last any, size int
 	for _, r := range all {
 		size += int64(len(r.data))
 		sealed := bytes.Contains(r.data, sealedMark)
-		private := table == Machines
+		private := table == Machines || table == Receivers
 		if table == Settings {
 			private = textSettings[fmt.Sprint(r.key)]
-		} else if table == Receivers {
-			project, _, _ := strings.Cut(fmt.Sprint(r.key), "/")
-			private = t.seal.ruled(project)
 		} else if !private && !open {
 			if private, err = t.privateJob(r.job); err != nil {
 				return nil, 0, false, err

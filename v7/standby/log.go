@@ -108,19 +108,26 @@ func (l *raftLog) clear() error {
 
 // has reports whether the log holds this very entry.
 func (l *raftLog) has(i, term uint64) (bool, error) {
-	var n int
-	err := l.db.QueryRow("SELECT count(*) FROM log WHERE i=? AND term=?", i, term).Scan(&n)
-	return n != 0, err
+	was, err := l.term(i)
+	return was != 0 && was == term, err
 }
 
-// follow drops a log that doesn't go on from the starting point. A received
-// copy replaced that just before a crash.
+// term is that of an entry, or 0 without one.
+func (l *raftLog) term(i uint64) (term uint64, err error) {
+	err = l.db.QueryRow("SELECT coalesce(max(term), 0) FROM log WHERE i=?", i).Scan(&term)
+	return term, err
+}
+
+// follow drops a log that is older than the starting point, or went another
+// way. A received copy replaced that just before a crash. A log that goes on
+// after the starting point stays, though an entry may be missing: what follows
+// can be confirmed, and prove reports a gap.
 func (l *raftLog) follow(at *raft.SnapshotMeta) error {
-	first, err := l.FirstIndex()
-	if err != nil || first == 0 || at == nil || first == at.Index+1 {
+	last, err := l.LastIndex()
+	if err != nil || last == 0 || at == nil {
 		return err
 	}
-	if goesOn, err := l.has(at.Index, at.Term); err != nil || goesOn {
+	if was, err := l.term(at.Index); err != nil || last >= at.Index && (was == 0 || was == at.Term) {
 		return err
 	}
 	return l.clear()

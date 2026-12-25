@@ -28,9 +28,14 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 
 	job := func(project string) *Job {
 		say := func(what string) string { return "said-by-" + project + "-" + what }
+		class := ""
+		if project == "sold" {
+			class = "production" // which is private whoever's it is
+		}
 		return &Job{
 			ID: "job-" + project, State: contract.StateQueued,
 			Spec: contract.Spec{
+				Class: class,
 				Project: project, Name: "kept", Args: []string{say("args")}, Reason: say("reason"),
 				Run:            contract.RunSpec{Command: []string{say("command")}, Env: map[string]string{"A": say("env")}, Sidecars: []contract.Sidecar{{Name: say("sidecar")}}, MemoryGB: 2},
 				ExtensionCheck: json.RawMessage(`{"a":"` + say("check") + `"}`),
@@ -45,7 +50,7 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 			LaunchFailures: map[string]map[string]contract.LaunchFailure{"m": {"v": {Session: "s", Detail: say("launch")}}},
 		}
 	}
-	projects := []string{"private", "public"}
+	projects := []string{"private", "public", "sold"}
 	secrets := func(project string) (n int) {
 		t.Helper()
 		for _, suffix := range []string{"", "-wal"} {
@@ -134,7 +139,7 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if n, clear := secrets("private"), secrets("public"); n != 0 || clear == 0 {
+	if n, clear := secrets("private")+secrets("sold"), secrets("public"); n != 0 || clear == 0 {
 		t.Fatalf("private text is in the file %d times, public text %d", n, clear)
 	}
 
@@ -146,10 +151,14 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 	again.Rule(func(project string) bool { return project == "private" })
 	d = open(again)
 	reads(d)
-	if _, err := d.Write(func(tx *Tx) error { return tx.PutJob(job("private")) }); err != nil {
+	write(d, "fresh")
+	if data, _ := os.ReadFile(path + "-wal"); bytes.Contains(data, []byte("http://said-by-fresh")) {
+		t.Fatal("a receiver's address is in the file")
+	}
+	if _, err := d.Write(func(tx *Tx) error { return errors.Join(tx.PutJob(job("private")), tx.PutJob(job("sold"))) }); err != nil {
 		t.Fatal(err)
 	}
-	if n := secrets("private"); n != 0 {
+	if n := secrets("private") + secrets("sold"); n != 0 {
 		t.Fatalf("a rewritten job's text is in the file %d times", n)
 	}
 	// The owner names another project private, while the queue runs.
