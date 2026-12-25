@@ -46,10 +46,10 @@ func emptyDisk(t *testing.T, dir string) {
 
 func serve(t *testing.T, l Lend) *Donor {
 	t.Helper()
-	return serveFor(t.Context(), l)
+	return serveFor(t.Context(), l, unsaid)
 }
 
-func serveFor(ctx context.Context, l Lend) *Donor {
+func serveFor(ctx context.Context, l Lend, loanDuration time.Duration) *Donor {
 	told := make(chan contract.Body, 1)
 	l.Report = func(_ context.Context, b contract.Body) error {
 		select {
@@ -58,7 +58,7 @@ func serveFor(ctx context.Context, l Lend) *Donor {
 		}
 		return nil
 	}
-	go func() { _ = Serve(ctx, l) }()
+	go func() { _ = serveWithLoanDuration(ctx, l, loanDuration) }()
 	b := <-told
 	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
 	return Open(b)
@@ -471,13 +471,11 @@ func TestALongFetchKeepsItsLoan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func(was time.Duration) { unsaid = was }(unsaid)
-	unsaid = 5 * time.Second
 	junk := make([]byte, body.Chunk)
 	_, _ = rand.Read(junk)
 	write(t, root+"/envs/a/big", string(junk))
 	envs := &lent{held: map[string]int{}}
-	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/envs"}, Envs: envs})
+	d := serveFor(t.Context(), Lend{State: root + "/state", Open: []string{root + "/envs"}, Envs: envs}, 5*time.Second)
 	way, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
