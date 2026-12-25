@@ -72,7 +72,7 @@ func (p *pass) whyNot(r *route) contract.Reason {
 	case r.block != nil:
 		return *r.block
 	case r.trial:
-		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, "this form has not matched a known-good result yet")
+		return p.reason(contract.ReasonPreparing, r.m.v.ID, &at, strings.TrimSuffix("this form has not matched a known-good result yet: "+r.est.Unsettled, ": "))
 	}
 	if why := r.diskShort(); why != "" {
 		return p.reason(contract.ReasonDiskHeadroom, r.m.v.ID, nil, why)

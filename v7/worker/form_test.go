@@ -19,6 +19,7 @@ func TestFormReportDecides(t *testing.T) {
 	}{
 		"translated":               {report: `{"checked":3,"random_ops":2}`},
 		"refused but exited 0":     {report: `{"refused":["compiled NVIDIA kernels"]}`, refused: "compiled NVIDIA kernels"},
+		"half a report":            {report: `{"mismatch":[{"op":"at`, refused: "can't be read"},
 		"never reached PyTorch":    {refused: "does not go through PyTorch"},
 		"a job without a new form": {plain: true},
 	} {

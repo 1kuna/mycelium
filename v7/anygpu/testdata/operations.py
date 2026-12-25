@@ -20,5 +20,15 @@ for form in (torch.float32, torch.float16, torch.bfloat16):
         try: y = f(*x)
         except RuntimeError: continue                              # not in this number format
         (y.float() * torch.linspace(-1, 1, y.numel(), device=y.device).view_as(y)).sum().backward()
-torch.nn.LSTM(20, 30, 2).cuda()(r(12, 4, 20).cuda())[0].square().mean().backward()    # NVIDIA has it as one operation, and the CPU does not
+for layer in (torch.nn.LSTM, torch.nn.GRU):                          # some GPUs have these as one operation, and the CPU does not
+    for how in ({}, {"bidirectional": True, "batch_first": True}, {"bias": False, "num_layers": 2}): layer(20, 30, **how).cuda()(r(12, 4, 20).cuda())[0].square().mean().backward()
+for n in (4, 16, 64):                                              # taken apart, with vectors whose signs each GPU chooses
+    for _ in range(10):
+        x = r(n, n).cuda(); torch.linalg.svd(x); torch.linalg.eigh(x @ x.T); torch.linalg.qr(x); torch.linalg.lu_factor(x)
+layer = torch.nn.TransformerEncoderLayer(32, 4, 64, batch_first=True)
+with torch.inference_mode(): torch.nn.TransformerEncoder(layer, 2).cuda().eval()(r(2, 9, 32).cuda(), src_key_padding_mask=torch.arange(9).cuda().expand(2, 9) > 6)
+torch.tensor([1.5, float("-inf"), 3e30] * 9).cuda().long()                 # T5 does this: infinity is no whole number, so each GPU gives another
+if hasattr(torch.cuda.get_device_properties(0), "major"): torch.cuda.get_device_properties(0).memory_clock_rate       # transformers reads it to run a mixture of experts
+torch.manual_seed(4)                                               # a large layer whose first inputs are far larger than the many others
+wide = torch.nn.Linear(12544, 512); wide.cuda()(torch.cat([5 * torch.rand(300, 98), .01 * torch.rand(300, 12446)], 1).cuda())
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program

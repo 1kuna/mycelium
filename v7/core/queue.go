@@ -44,7 +44,7 @@ type Config struct {
 	Show          func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
 	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
 	Variants      contract.VariantCompiler
-	RebuildFor    []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
+	RebuildFor    []string // GPU platforms jobs may be rebuilt for
 	RebuildOnly   []string // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Portability   contract.JobPortabilityFunc
 	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest

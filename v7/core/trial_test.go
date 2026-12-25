@@ -93,7 +93,7 @@ func TestFormTrial(t *testing.T) {
 		}, nil
 	}
 	e.cfg.Variants = formVariants
-	e.cfg.Planner, e.cfg.Learn = trialPlanner{pour.New()}, learn.Build
+	e.cfg.Planner, e.cfg.Learn, e.cfg.RebuildFor = trialPlanner{pour.New()}, learn.Build, bothMakers
 	r := &rig{env: e}
 	r.restart(t)
 	home, mac := gpuStation(r, "home", "linux", "amd64", "xpu"), gpuStation(r, "mac", "darwin", "arm64", "metal")
@@ -234,7 +234,7 @@ func TestPourProvesThenUsesAForm(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
 	blobs := contentBlobs{e.blobs, map[string][]byte{}}
-	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn = blobs, pour.New(), learn.Build
+	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn, e.cfg.RebuildFor = blobs, pour.New(), learn.Build, bothMakers
 	e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 		return []contract.Variant{
 			{Target: contract.ExecutionTarget{OS: "linux", Platform: "xpu"}, Cards: 1, CPUCores: 1, Exclusive: true},
@@ -393,6 +393,32 @@ func TestTrialVerdicts(t *testing.T) {
 		got, _, err = e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Failed: "the extension's own check does not pass there"})
 		if err != nil || got.Shown || !strings.Contains(got.Refused, "own check") {
 			t.Errorf("failed there = %+v, %v", got, err)
+		}
+	})
+	t.Run("nothing could judge a part", func(t *testing.T) {
+		e := newEnv(t)
+		blobs := contentBlobs{e.blobs, map[string][]byte{}}
+		e.q.cfg.Blobs = blobs
+		_, err := e.q.db.Write(func(tx *store.Tx) error {
+			for _, id := range []string{"source", "run"} {
+				if err := tx.PutJob(&store.Job{ID: id, State: contract.StateSucceeded, Outputs: blobs.keep(`{"p":0.51234,"text":"the same words in both"}`)}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		must(t, err)
+		for _, tc := range []struct {
+			report contract.FormReport
+			shown  bool
+		}{
+			{contract.FormReport{Checked: 9, Unchecked: []string{"_cudnn_rnn"}}, false},
+			{contract.FormReport{Checked: 9, Blank: []string{"zeros_like"}}, true},
+		} {
+			got, _, err := e.q.judge(t.Context(), store.Trial{Job: "run", Source: "source", Report: &tc.report})
+			if err != nil || got.Refused != "" || got.Shown != tc.shown || !tc.shown && !strings.Contains(got.Unsettled, "_cudnn_rnn") {
+				t.Errorf("%+v = %+v, %v", tc.report, got, err)
+			}
 		}
 	})
 	for _, tc := range []struct {
@@ -601,11 +627,13 @@ type formRig struct {
 	seed  int
 }
 
+var bothMakers = []string{"cuda", "metal"}
+
 func newFormRig(t *testing.T, macs int, others ...contract.Variant) *formRig {
 	t.Helper()
 	e := newEnv(t)
 	f := &formRig{rig: &rig{env: e}, blobs: contentBlobs{e.blobs, map[string][]byte{}}, live: map[*station]*contract.Directive{}}
-	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn = f.blobs, pour.New(), learn.Build
+	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn, e.cfg.RebuildFor = f.blobs, pour.New(), learn.Build, bothMakers
 	e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
 		out := []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Platform: "xpu"}, Cards: 1, CPUCores: 1, Exclusive: true}}
 		if s.Class == "production" {
@@ -878,16 +906,16 @@ func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error
 	return nil, errors.New("the file is gone")
 }
 
-// Intel waits for its own proof that rebuilt programs work there, and a
+// Nothing is rebuilt until the queue's owner says for which GPUs, and a
 // planner that can't use rebuilt forms is given none.
-func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
+func TestRebuiltOnlyWhenAsked(t *testing.T) {
 	t.Parallel()
 	f := newFormRig(t, 1)
 	for _, tc := range []struct {
 		planner contract.Planner
 		on      []string
 		want    []string
-	}{{pour.New(), nil, []string{"cuda", "metal"}}, {pour.New(), []string{"xpu"}, []string{"xpu"}}, {pour.New(), []string{}, []string{}}, {plan.New(), []string{"metal"}, nil}} {
+	}{{pour.New(), nil, nil}, {pour.New(), []string{"xpu"}, []string{"xpu"}}, {pour.New(), []string{}, []string{}}, {plan.New(), []string{"metal"}, nil}} {
 		f.q.cfg.Planner, f.q.cfg.RebuildFor = tc.planner, tc.on
 		if got := f.q.rebuildFor(); !slices.Equal(got, tc.want) {
 			t.Errorf("rebuild_for %v: %v, want %v", tc.on, got, tc.want)

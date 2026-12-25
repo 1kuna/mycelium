@@ -60,8 +60,9 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	r, err := anygpu.ReadReport(formDir(a.dirs))
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
+		r.Refused = append(r.Refused, "what it saw there can't be read: "+err.Error())
 	}
-	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)]}
+	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)], Blank: r.Blank[:min(len(r.Blank), 20)]}
 	if len(r.Mismatch) > 0 {
 		res.Form.Mismatch = r.Mismatch[0]
 	}

@@ -1050,11 +1050,12 @@ type Estimate struct {
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	FormLeft int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
-	Refused  string    `json:"refused,omitempty"`   // why this form can never run this work here
-	TryAfter time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
-	Checking bool      `json:"-"`                   // a try of this form has yet to be judged
-	KindRuns uint64    `json:"-"`                   // jobs of its kind that ended well as written
+	FormLeft  int       `json:"form_left,omitempty"` // results real work may still take from a Form.Check form before its next check; 0 = it may only be tried
+	Refused   string    `json:"refused,omitempty"`   // why this form can never run this work here
+	Unsettled string    `json:"unsettled,omitempty"` // why the last try of this form showed nothing
+	TryAfter  time.Time `json:"-"`                   // tries of this form settled nothing, so the next waits until then
+	Checking  bool      `json:"-"`                   // a try of this form has yet to be judged
+	KindRuns  uint64    `json:"-"`                   // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1191,7 +1192,7 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt; none unless asked for
 	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against

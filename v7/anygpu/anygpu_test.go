@@ -220,8 +220,20 @@ func TestInstallAndReport(t *testing.T) {
 		}
 	}
 	r, err := ReadReport(dir)
-	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"eq", "x"}) {
+	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"x"}) || !slices.Equal(r.Blank, []string{"eq"}) {
 		t.Errorf("report = %+v, %v", r, err)
+	}
+	for _, name := range []string{"3.json", "3.json.part"} { // a full disk, or a process that was killed while it wrote
+		half := filepath.Join(env["ANYGPU_LOG"], name)
+		if err := os.WriteFile(half, []byte(`{"mismatch":[{"op":"at`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadReport(dir); err == nil {
+			t.Errorf("half a report in %s went unnoticed", name)
+		}
+		if err := os.Remove(half); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

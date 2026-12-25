@@ -1466,8 +1466,8 @@ settings in the queue host's `config.json` name a planner:
   works on the last one.
 
 `"rebuild_for"` names the GPU platforms that jobs written for another maker may
-run on in a [rebuilt form](scheduling.md#gpu-forms). The default is
-`["cuda", "metal"]`; add `"xpu"` for Intel, or use `[]` to run every job as
+run on in a [rebuilt form](scheduling.md#gpu-forms). It takes
+`"cuda"`, `"metal"` and `"xpu"`; without it, or with `[]`, every job runs as
 written. `"rebuild_projects": ["name"]` limits it to the jobs of those projects:
 any other project's run as written and are never checked, and `[]` means none.
 So does any value that is no list of names, such as `null`, in either setting.

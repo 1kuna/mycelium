@@ -258,10 +258,10 @@ func trialLife(t *testing.T, seed int, seen map[string]int, report func(kind, wh
 		case op == 6 && r.IntN(3) == 0:
 			note("restart")
 			if r.IntN(3) == 0 {
-				if f.cfg.RebuildFor == nil {
+				if len(f.cfg.RebuildFor) > 0 {
 					f.cfg.RebuildFor = []string{}
 				} else {
-					f.cfg.RebuildFor = nil
+					f.cfg.RebuildFor = bothMakers
 				}
 			}
 			f.restart(t)

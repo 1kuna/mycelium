@@ -126,19 +126,24 @@ What it doesn't promise:
 - **A few functions lose very small answers on any GPU:** `expm1`, `erfc`,
   softplus, log-sigmoid, ELU, mish and the far tail of GELU add or subtract 1 on the
   way. Below about 0.000001 their answers aren't judged in 32-bit.
-- **Some operations have no answer to compare with:** decompositions with
-  several right answers (of SVD and `eigh` the singular values and eigenvalues
-  are compared), sparse tables, and what the CPU doesn't have. Inputs and outputs
-  over 1 GB are skipped too. If a form is refused or unproven, the reason names what
-  could not be judged, also operations that only ever gave one value.
+- **Some operations nothing can judge:** sparse tables, tables with rows of
+  different lengths, `lstsq`, eigenvalues of matrices that aren't symmetric, an LSTM
+  that also drops values at random, and anything over 1 GB. A job that calls one never proves its form, even if its files match: the form
+  stays unproven, and the reason a job waits names the operation. Operations that
+  only ever gave one value, such as zeros, did agree with the CPU and don't stand in
+  the way; the reason names them if the form is refused.
+- **Matrices taken apart have several right answers.** SVD, `eigh`, QR and LU are
+  judged by whether their pieces make the matrix again, have right angles, and
+  give the right singular values or eigenvalues. That finds errors above about
+  0.0001% of the largest number for each row the matrix has: 0.01% at 64 rows.
 
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each
 piece of a fan-out is judged alone. Services and other work without an end
 get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
-The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
-when added. `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, and `torch.jit` doesn't join operations into one, in trials and in real
+The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: none unless listed
+(`cuda`, `metal`, `xpu`). `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, and `torch.jit` doesn't join operations into one, in trials and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
