@@ -482,6 +482,16 @@ func (r *route) allows(ids []string) bool {
 	return !slices.Contains(r.m.v.Ready, contract.FailedKey(on)+"/"+contract.CheckDeviceSet(ids))
 }
 
+// avoid leaves the route the cards it did not fail on, if there are enough.
+func (r *route) avoid(failed []string) bool {
+	rest := slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool { return slices.Contains(failed, c.d.ID) })
+	if len(rest) < r.width {
+		return false
+	}
+	r.cards = rest
+	return true
+}
+
 // blocked is what keeps a route from starting now although it could later.
 func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *contract.Reason {
 	j, v, m := r.j.v, r.v, r.m
@@ -519,6 +529,7 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
 			return x
 		case f.Cache && m.uncached(r): // it needs no cache freed now
+		case len(f.Devices) > 0 && r.width > 0 && r.avoid(f.Devices): // another card may do
 		case f.Until != nil:
 			if f.Failures > 1 {
 				f.Detail = fmt.Sprintf("failed %d times in a row. %s", f.Failures, f.Detail)

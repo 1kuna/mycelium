@@ -539,20 +539,20 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim, all = true, true
 		}
 		w.mu.Unlock()
-		sweep := func(ctx context.Context, path string, bytes uint64) {
-			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
+		check := func(err error) {
+			if err != nil && ctx.Err() == nil {
 				log.Printf("worker: storage reservation: %v", err)
 			}
 		}
 		for _, vol := range disk {
 			if len(vol.Roots) > 0 {
 				// The floor comes first: a request that can't be met evicts nothing.
-				sweep(ctx, vol.Roots[0], 0)
+				check(files.RestoreFloor(ctx, w.cfg.Sweeper, vol.Roots[0]))
 				if bytes := production[vol.ID]; bytes > 0 {
-					sweep(ctx, vol.Roots[0], bytes)
+					check(files.CheckHeadroom(ctx, w.cfg.Sweeper, vol.Roots[0], bytes))
 				}
 				if bytes := need[vol.ID]; bytes > 0 {
-					sweep(files.WithSpare(ctx), vol.Roots[0], bytes)
+					check(files.CheckHeadroom(files.WithSpare(ctx), w.cfg.Sweeper, vol.Roots[0], bytes))
 				}
 			}
 		}
@@ -562,7 +562,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
 				return slices.Contains(vol.Roots, root)
 			}) {
-				sweep(ctx, root, 0)
+				check(files.RestoreFloor(ctx, w.cfg.Sweeper, root))
 			}
 		}
 		if trim {
@@ -1755,6 +1755,9 @@ func (w *worker) applyLocked(s contract.Sample) {
 					go keepWaited(a.dirs, r.Waited)
 				}
 				r.Quiet = a.observeQuiet(s.At, r)
+				if a.settingUp {
+					r.Quiet = a.observeSetup(s.At, r)
+				}
 				a.observeCores(s.At, r.CPUSeconds)
 				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
 					r.Cores, r.Wants = now.cores, &now.wants
@@ -2246,6 +2249,9 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				w.startLocked(*d.Launch)
 			}
 		case contract.ActStop:
+			if d.Cause == contract.StopSetup && a != nil && a.stop == nil && (!a.settingUp || a.reading.Quiet == 0) {
+				continue // its setup went on meanwhile, and the queue hears so
+			}
 			if a != nil {
 				w.haltLocked(a, stopReq{cause: d.Cause, save: d.Save, grace: d.Grace})
 			}

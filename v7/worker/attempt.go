@@ -92,6 +92,8 @@ type attempt struct {
 	saveProgress    contract.SaveProgress
 	saveAdvancedAt  time.Time
 	quiet           quiet
+	setup           quiet // of the environment step that runs now
+	settingUp       bool  // an environment step runs: an installer or an extension's check
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
@@ -506,7 +508,16 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				return handoff()
 			}
 		}
-		return w.trackSupervisor(a, spec)
+		done := w.trackSupervisor(a, spec)
+		w.mu.Lock()
+		a.setup, a.settingUp = quiet{}, true
+		w.mu.Unlock()
+		return func() {
+			w.mu.Lock()
+			a.settingUp = false
+			w.mu.Unlock()
+			done()
+		}
 	}
 	if a.launch.NoRetainedData {
 		req.AttemptOnly = true

@@ -75,6 +75,23 @@ func (a *attempt) observeQuiet(now time.Time, r contract.AttemptReading) time.Du
 	return a.quiet.observe(n)
 }
 
+// observeSetup does the same for a step of the attempt's setup. A step can
+// load every core and then wait on one download, so its earlier pace asks for
+// no more than a twentieth of one core. Caller holds w.mu.
+func (a *attempt) observeSetup(now time.Time, r contract.AttemptReading) time.Duration {
+	if a.stop != nil || !r.Metered {
+		a.setup = quiet{}
+		return 0
+	}
+	n := signs{at: now, cpu: r.CPUSeconds, waited: r.Waited, disk: r.Disk.Bytes(), devices: r.DeviceWork}
+	if a.spool != nil {
+		n.output = a.spool.length()
+	}
+	silent := a.setup.observe(n)
+	a.setup.pace = min(a.setup.pace, 1)
+	return silent
+}
+
 // keepWaited leaves the next worker how long a job has waited for a processor,
 // which its wall time leaves out. Without it that limit comes sooner.
 func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {

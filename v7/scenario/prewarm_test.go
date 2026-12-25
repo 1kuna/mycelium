@@ -958,3 +958,106 @@ func (c *versionedImageCache) Remove(_ context.Context, key string) error {
 	*c = slices.DeleteFunc(*c, func(e contract.CacheEntry) bool { return e.Key == key })
 	return nil
 }
+
+// A card check that never returned kept its card and memory for good, and the
+// next production job waited behind it. One that still works is left alone.
+func TestSetupThatStoppedWorkingEndsAndTriesAgain(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name  string
+		cards int
+		stuck bool // in its driver, where no signal reaches it
+		back  bool // it worked again before the order to end it arrived
+	}{{name: "only card", cards: 1}, {name: "two cards", cards: 2}, {name: "two cards, stuck", cards: 2, stuck: true}, {name: "works again", cards: 1, back: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cards := tc.cards
+			host := twoGPU
+			host.devices = host.devices[:cards]
+			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+			f := newFleet(t, host)
+			f.planner = "pour"
+			f.restart()
+			m := f.machine("two-gpu-a")
+			m.checks = true
+			ext := contract.Extension{Files: map[string][]byte{
+				"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: check a card before production starts
+variants:
+  - target: {os: linux, arch: amd64, platform: cuda}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+				"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+			}}
+			if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+				t.Fatal(err)
+			}
+			s := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", StartWindow: "20s", ExclusiveDevice: true}
+			first := f.submit(s)
+			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+			m.ready = []string{m.reply.Recipe.Key}
+			f.until("grant the job", func() bool { return m.attempt(first.ID) != nil })
+			a := m.attempt(first.ID)
+			for range 300 { // slow, but it goes on
+				a.quiet = 30 * time.Second
+				f.step()
+			}
+			if a.stop != nil {
+				t.Fatal("a check that still worked was ended")
+			}
+			if got, want := f.job(first.ID).Reason, "setting up extension checked's environment and check on "+a.launch.Devices[0]+" for 5m"; !strings.HasPrefix(got, want) {
+				t.Fatalf("status says %q, want %q", got, want)
+			}
+			s.Name, s.StartWindow = "next", ""
+			var next contract.Job
+			if cards == 1 {
+				next = f.submit(s)
+			}
+			for i := 0; a.stop == nil; i++ {
+				if i == 720 {
+					t.Fatalf("still held after 12 silent hours: %s", f.job(first.ID).Reason)
+				}
+				f.clock.Advance(time.Minute)
+				a.quiet += time.Minute
+				m.checkin()
+				f.tick()
+				m.checkin()
+			}
+			if a.stop.Cause != contract.StopSetup || a.stop.Save {
+				t.Fatalf("stopped with %+v", a.stop)
+			}
+			if tc.back { // the order found it at work, so the worker let it be
+				a.stop, a.quiet = nil, 0
+				m.checkin()
+				a.stop = nil
+				f.step()
+				if got := f.job(first.ID); got.State != contract.StateRunning || got.Attempt != 1 || a.stop != nil {
+					t.Fatalf("after working again: %s, attempt %d, stop %+v", got.State, got.Attempt, a.stop)
+				}
+				return
+			}
+			if tc.stuck {
+				a.localStop = contract.StopSetup
+				f.wait(2 * time.Minute)
+			} else if err := m.exit(first.ID, 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			m.checkin()
+			if cards == 1 {
+				f.until("the next job has the card", func() bool { return m.attempt(next.ID) != nil })
+				if got := f.job(first.ID); got.State != contract.StateQueued || got.Hold == nil || !strings.Contains(got.Hold.Detail, "showed no CPU, disk, GPU or output for") {
+					t.Fatalf("the ended job is %s: %+v", got.State, got.Hold)
+				}
+				return
+			}
+			f.until("the other card gets a try", func() bool { b := m.attempt(first.ID); return b != nil && b.ref != a.ref })
+			if b := m.attempt(first.ID); b.launch.Devices[0] == a.launch.Devices[0] {
+				t.Fatalf("it went back to %v", b.launch.Devices)
+			}
+		})
+	}
+}

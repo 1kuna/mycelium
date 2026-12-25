@@ -81,6 +81,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			outcome = contract.OutcomePlanned // the command never began
 		}
 	}
+	stalled := outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopSetup && a.StartedAt == nil
+	if stalled {
+		cause = &contract.Cause{Operation: "setup", Class: "host", Code: contract.CauseSetupStalled,
+			Reason: q.setupOf(a) + " showed no CPU, disk, GPU or output for " + a.Stop.Quiet.Round(time.Second).String()}
+	}
 	formFault, asReported := q.formFault(a, outcome, cause), outcome
 	if formFault != "" {
 		outcome = contract.OutcomePlanned // the form's limit, not the job's or the machine's fault
@@ -184,6 +189,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
 	}
+	if stalled {
+		o.Quiet = a.Stop.Quiet // its next try gets longer
+	}
 	if unsuited {
 		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), contract.GuestVersion
 	}
@@ -271,6 +279,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			w.formVerdict(j.ID, a.Machine, q.work(j), j.FormFailed, contract.FormResult{Program: q.program(j), Version: j.FormBy, Refused: j.FormWhy})
 		}
 		q.finish(w, j, contract.StateSucceeded, "", "")
+	case stalled:
+		j.Cause = cause
+		recordRefusal(j, a.Machine)
+		q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false, a.Devices...)
+		q.requeue(w, j, cause.Reason)
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
 		if j.Checkpoint.Whole() { // only a guest could have woken it
@@ -421,7 +434,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 
 // retryRoute keeps a job off a machine it could not start on, longer each
 // time in a row. Nothing the worker reports shows whether the fault cleared.
-func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string, setup bool) {
+// With cards it keeps off only those, and any it already avoids there.
+func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string, setup bool, cards ...string) {
 	m := w.machine(machine)
 	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Setup: setup,
 		Cache: j.Cause != nil && j.Cause.DetailCode == contract.DetailCacheNotFreed}
@@ -429,6 +443,10 @@ func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, deta
 	if replicaEngine(j) {
 		last = m.LoadFailures[q.work(j)][variant]
 	}
+	if last.Holds(hold.Session, hold.Version, hold.Fingerprint, w.now) && len(cards) > 0 {
+		cards = slices.Compact(slices.Sorted(slices.Values(slices.Concat(cards, last.Devices))))
+	}
+	hold.Devices = cards
 	hold.RetryAfter(last, w.now)
 	q.holdRoute(w, j, machine, variant, hold)
 }

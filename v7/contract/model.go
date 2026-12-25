@@ -1312,6 +1312,8 @@ type LaunchFailure struct {
 	Unsupported bool `json:"unsupported,omitempty"`
 	// Cache marks a launch that lacked RAM only because file cache held it.
 	Cache bool `json:"cache,omitempty"`
+	// Devices are the cards it failed on, when others of the machine may do.
+	Devices []string `json:"devices,omitempty"`
 	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
 	Setup bool `json:"setup,omitempty"`
 }
@@ -1990,9 +1992,10 @@ const (
 	StopCancel   StopCause = "cancel"
 	StopSplit    StopCause = "split" // network-split duplicate (keep the newest save)
 	StopPipeline StopCause = "resident_retire"
-	StopPause    StopCause = "pause" // myce pause --yield
-	StopForm     StopCause = "form"  // its rebuilt form may give a different answer: it runs as written
-	StopMove     StopCause = "move"  // it finishes sooner elsewhere, even after the cost of moving
+	StopPause    StopCause = "pause"           // myce pause --yield
+	StopForm     StopCause = "form"            // its rebuilt form may give a different answer: it runs as written
+	StopSetup    StopCause = CauseSetupStalled // its environment or card check stopped working
+	StopMove     StopCause = "move"            // it finishes sooner elsewhere, even after the cost of moving
 )
 
 type Stop struct {

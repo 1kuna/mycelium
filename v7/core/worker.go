@@ -466,6 +466,10 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 			if _, ok := reported[id]; !ok || a == nil || a.Machine != c.Machine || a.Session != c.Session || !a.Executable() {
 				continue
 			}
+			if a.Stop != nil && a.Stop.Cause == contract.StopSetup && r.Quiet == 0 && !reported[id].Stopping {
+				a = w.attempt(id)
+				w.withdrawStop(a, "its setup went on")
+			}
 			if peaks := mergePeakSamples(a.PeakSamples, r.HighWater, a.Expected); !maps.Equal(peaks, a.PeakSamples) {
 				w.attempt(id).PeakSamples = peaks
 			}
@@ -805,7 +809,7 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	}
 	if r.StaysWhy != "" && !r.Stopping && alive && (a.Stop != nil && a.Stop.Save && !mustEnd(a.Stop.Cause) || a.Stop == nil && !a.WorkerStopAt.IsZero()) {
 		a = w.attempt(id)
-		w.withdrawStop(a)
+		w.withdrawStop(a, a.StaysWhy)
 	}
 	localStop := r.Stopping && a.Stop == nil && a.WorkerStopAt.IsZero()
 	if r.Stopping && (localStop || r.StopKind != "" && a.WorkerStop != r.StopKind || a.MemoryAtStop == nil && r.MemoryAtStop != nil) {
@@ -956,7 +960,7 @@ func mustEnd(c contract.StopCause) bool {
 
 // withdrawStop takes back a stop that found the work can't be saved. The attempt runs on
 // where it is, and its view says why it stays.
-func (w *txn) withdrawStop(a *store.Attempt) {
+func (w *txn) withdrawStop(a *store.Attempt, why string) {
 	a.Stop, a.ReleaseBy, a.Replacement, a.MemoryAtStop = nil, time.Time{}, nil, nil
 	a.WorkerStop, a.WorkerStopAt, a.WorkerStopGrace, a.WorkerSaveProgress = "", time.Time{}, 0, contract.SaveProgress{}
 	if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt && !j.State.Terminal() {
@@ -964,7 +968,7 @@ func (w *txn) withdrawStop(a *store.Attempt) {
 		if j.State == contract.StateStopping {
 			j.State = contract.StateRunning
 		}
-		w.note(j.ID, "stays on "+a.Machine+": "+a.StaysWhy)
+		w.note(j.ID, "stays on "+a.Machine+": "+why)
 	}
 }
 

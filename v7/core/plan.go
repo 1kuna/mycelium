@@ -1001,6 +1001,7 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 			q.applyStop(w, sp)
 		}
 		q.stopForProduction(w)
+		q.endStalledSetups(w)
 		q.dropFormSaves(w)
 		for id, j := range q.jobs {
 			// Keep the original turn through an unconfirmed launch. Only
@@ -1058,7 +1059,8 @@ func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int)
 // attempt: it installs an environment or repeats an extension's check first.
 func (q *Queue) settingUp(w *txn, j *store.Job) bool {
 	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
-	if j.State != contract.StateRunning || a == nil || !a.Prepare || a.StartedAt != nil || !a.Live() {
+	ending := a != nil && a.Stop != nil && a.Stop.Cause == contract.StopSetup && j.State == contract.StateStopping
+	if j.State != contract.StateRunning && !ending || a == nil || !a.Prepare || a.StartedAt != nil || !a.Live() {
 		return false
 	}
 	m := q.machines[a.Machine]
@@ -1070,7 +1072,9 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
 	}
-	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && pausesWindow(p.Reasons[j.ID].Code) || q.settingUp(w, j))
+	code := p.Reasons[j.ID].Code
+	again := code == contract.ReasonRetrying && j.Cause != nil && j.Cause.Code == contract.CauseSetupStalled
+	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && (pausesWindow(code) || again) || q.settingUp(w, j))
 	switch {
 	case !wait && j.StartWait != nil:
 		q.endStartWait(w.job(j.ID), w.now)

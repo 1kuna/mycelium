@@ -242,6 +242,10 @@ func SetupLimit(configured int) int {
 
 const CauseSetupBusy = "setup_busy"
 
+// CauseSetupStalled ends an attempt whose environment or card check showed no
+// more sign of work. It says nothing about the job or its environment.
+const CauseSetupStalled = "setup_stalled"
+
 // CauseGuestUnsuited says that a job needs what only a real machine of its kind
 // has. The queue keeps it out of guests from then on, and counts no failure.
 const CauseGuestUnsuited = "guest_unsuited"

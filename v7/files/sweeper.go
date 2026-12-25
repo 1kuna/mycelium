@@ -257,6 +257,12 @@ func CheckHeadroom(ctx context.Context, s contract.Sweeper, volume string, bytes
 	return err
 }
 
+// RestoreFloor frees what the volume lacks of its floor. That is for no write of
+// production's, which asks for its own room, so it keeps what production reads.
+func RestoreFloor(ctx context.Context, s contract.Sweeper, volume string) error {
+	return CheckHeadroom(WithSpare(ctx), s, volume, 0)
+}
+
 func (s *sweeper) Reserve(ctx context.Context, writes ...contract.DiskWrite) (contract.DiskReservation, error) {
 	reservation, volume, err := newDiskReservation(writes)
 	if err != nil {
@@ -697,9 +703,8 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	}
 	refusal := noWriteRoom{path: path, need: bytes}
 	spare, _ := ctx.Value(spareKey{}).(bool)
-	// A pass that only restores the floor or the store's size is for no write of
-	// production's, which asks for its own room.
-	spare = spare || mode == sweepAhead || bytes == 0
+	// Without a reservation it only restores the floor or the store's size.
+	spare = spare || mode == sweepAhead || reserve == nil
 	// fits also reports whether the reservation, not this volume's free
 	// space, is what is short.
 	fits := func() (bool, bool, error) {
