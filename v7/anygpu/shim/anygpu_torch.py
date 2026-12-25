@@ -165,7 +165,8 @@ def install(torch):
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
     EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8,
            torch.complex64: 2**-24, torch.complex32: 2**-11}                              # one rounding step, relative
-    amp = R.setdefault("noise", {})                                                       # operation: the rounding each output of a right one has here, relative
+    amp = R.setdefault("noise", {})                                                       # operation and number format: the rounding each output of a right one has here, relative
+    def kind(name, out): return " ".join([name, *(str(x.dtype)[6:] for x in tree_flatten(out)[0] if is_t(x))][:2])
     def rms(x): return x.square().mean().sqrt().item() if x.numel() else 0.0
     def outputs(out, args, kw, wrote, schema):                      # what an operation gave: its results, and what it wrote in place
         put = [args[i] if i < len(args) else kw.get(schema.arguments[i].name) for i in wrote]
@@ -296,7 +297,9 @@ def install(torch):
             off = (a - r).abs(); off[(a == 0) & (r.abs() < torch.finfo(kind).tiny)] = 0      # a GPU may turn the smallest numbers into zero
             near = hidden[i][fin] if hidden and hidden[i] is not None else None
             fair = [allowance(most, (reach and pick(reach[i]), near), pick(loss[i]), kind, inner, k, 1 if single else TAIL) for k in (0, 1)]
-            if size: room[i] = rms(fair[0]) / size
+            # What right rounding typically does to these numbers, for the noise runs: nothing to a copy, and in 16 bits less than the most it can.
+            lost = min(rms((w[fin] - r).nan_to_num(0, 0, 0)) / size, 3**-.5 * EPS[kind]) if size else 0
+            if lost: room[i] = rms(fair[0]) / size if kind is torch.float32 else max(lost, rms(allowance(0 * most, (reach and pick(reach[i]), near), 0 * most, kind, inner, 0, 1)) / size)
             had = rms(off / fair[0]), (off / fair[1]).max().item()
             if coarse:
                 z, n = off / fair[0], r / fair[0]; leans = (((a - r) / fair[0]) * n).sum().item() / max(n.square().sum().item(), 1e-300)
@@ -483,7 +486,7 @@ def install(torch):
             else: R["checked"] += 1
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
-                amp[name] = [max(x, y, least) for x, y in itertools.zip_longest(amp.get(name, []), room, fillvalue=0)]
+                amp[kind(name, out)] = [max(x, y, least) for x, y in itertools.zip_longest(amp.get(kind(name, out), []), room, fillvalue=0)]
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
@@ -513,10 +516,12 @@ def install(torch):
         def jit(self, name, out, schema):
             """Noise the size of right rounding for this operation here. What this GPU gave for it plays no part: a wrong operation
             must not widen its own margin."""
-            if not JITTER or not (name in amp or any(n in name for n in NOISY)): return out
-            for x, known in itertools.zip_longest([x for x in tree_flatten(out)[0] if is_t(x)], amp.get(name, []), fillvalue=0):
+            if not JITTER: return out
+            seen_here = amp.get(kind(name, out))
+            if seen_here is None and not any(n in name for n in NOISY): return out
+            for x, known in itertools.zip_longest([x for x in tree_flatten(out)[0] if is_t(x)], seen_here or [], fillvalue=0):
                 if is_t(x) and x.is_floating_point() and x.dtype in EPS and on_gpu(x):
-                    a = JITTER * max(known, steps(x.dtype)[0] * EPS[x.dtype])
+                    a = JITTER * (known if seen_here is not None else steps(x.dtype)[0] * EPS[x.dtype] * (1 if x.dtype is torch.float32 else 3**-.5))      # spread evenly within one step
                     x.detach().copy_(x.detach().float() * (1 + a * own_noise(x, torch.randn).clamp_(-3, 3)))
             return out
 

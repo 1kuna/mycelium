@@ -91,7 +91,20 @@ Positions, as from `argmax` or `sort`, are judged by the values found there. The
 GPU measures its own rounding at the start of the trial, for each number format,
 so a new kind of GPU needs no setup.
 
-@@LIMITS@@
+The smallest error it always caught, measured on NVIDIA's and Apple's GPUs with
+lists of 1,000 to 200,000 numbers:
+
+| Operation | Where | 32-bit | float16 | bfloat16 |
+|---|---|---|---|---|
+| Average, matrix product, multiplication, SiLU | every number off | 0.0003% | 0.17% | 1.7% |
+| | only the largest off | 0.005% | 0.3% | 3% |
+| Softmax | every number off | 0.0005% (1,000 numbers), 0.02% (200,000) | 0.17% | 1% |
+| | only the largest off | 0.03% | 3% | 30% |
+| Log-softmax | every number off | 0.001% | 0.1% | 1% |
+| | only the largest off | 0.003% | 0.3% | 3% |
+
+A smaller error passes the check of the operation. It then has to pass the
+comparison of the whole program's answer.
 
 What it doesn't promise:
 
@@ -104,7 +117,7 @@ What it doesn't promise:
   number of dimensions, rough sizes and options such as `dim`. If its answer is
   all one value, such as zeros, up to eight more are checked.
 - **Some operations have no answer to compare with:** decompositions with
-  several right answers, such as SVD, and what the CPU doesn't have. The trial's
+  several right answers, such as SVD, sparse tables, and what the CPU doesn't have. The trial's
   report lists them as skipped, and as `blank` those that only ever gave one value.
   Inputs and outputs over 1 GB are skipped too.
 
