@@ -1642,6 +1642,7 @@ type Policy struct {
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
 	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files
+	Warning              string                         `json:"-"`          // what SetPolicy found odd in it
 }
 
 // Stores reports whether machine may keep a file for longer than its own jobs

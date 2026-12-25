@@ -553,6 +553,7 @@ type QueueProgress struct {
 type PolicyDocument struct {
 	Revision uint64 `json:"revision"`
 	YAML     string `json:"yaml"`
+	Warning  string `json:"warning,omitempty"` // only in the reply of PUT
 }
 
 // PolicyUpdate is PUT /api/policy. ExpectedRevision is required.
