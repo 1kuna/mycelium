@@ -104,6 +104,7 @@ type Node struct {
 	link    *link        // nil in the lab
 	step    atomic.Int64 // when this leader last got on, in Unix nanoseconds
 	serving chan struct{}
+	probing sync.Mutex // one probe at a time: they share a file
 }
 
 // Traffic counts what was shipped.
@@ -404,6 +405,17 @@ func (n *Node) Ready() bool {
 	return size > 0 && store.RoomFor(size+spareRoom, n.cfg.Queue.Copy("")) == nil && !n.cfg.tries().rests()
 }
 
+// Report is what this machine tells the leader of itself.
+func (n *Node) Report() Report {
+	at := n.file.at()
+	return Report{ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest}
+}
+
+// Differs ends a member whose copy isn't the leader's.
+func (n *Node) Differs() {
+	n.fail(fmt.Errorf("%w: it differs from the one of the computer that runs the queue. Was this computer's disk put back to an earlier state?", store.ErrCorrupt))
+}
+
 const spareRoom = 256 << 20 // for the first of the running queue's WAL
 
 // serveWithin is how long a leader may go without getting on before it serves.
@@ -527,9 +539,7 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 		if !said {
 			log.Printf("queue: this computer leads but can't run the queue, so another one takes it as soon as one can: %v", err)
 		}
-		// Any of them may have what is missing.
-		others := slices.DeleteFunc(n.Servers(), func(s raft.Server) bool { return s.ID == n.ID() || s.Suffrage != raft.Voter })
-		if len(others) > 0 && n.Move(others[mrand.IntN(len(others))].ID) == nil {
+		if n.Move("") == nil { // any of them may have what is missing
 			return false, nil
 		}
 		select {
@@ -755,7 +765,11 @@ func (n *Node) watchDisk(over <-chan struct{}) {
 	path := filepath.Join(n.cfg.Queue.Dir(), "probe")
 	done := make(chan error, 1)
 	for {
-		go func() { done <- probe(path) }()
+		go func() {
+			n.probing.Lock()
+			defer n.probing.Unlock()
+			done <- probe(path)
+		}()
 		stalled := time.NewTimer(n.cfg.Stall)
 		var err error
 		select {
@@ -799,19 +813,30 @@ func probe(path string) error {
 	return errors.Join(err, f.Sync(), f.Close(), os.Remove(path))
 }
 
-// Move hands the queue to another member, the most up to date one if to is
-// empty. New decisions wait meanwhile. The caller then exits.
+// Move hands the queue to another member, any that votes if to is empty. New
+// decisions wait meanwhile. The caller then exits. One that doesn't answer isn't
+// tried: raft could wait for it much longer than it says, and take no decision
+// while it does.
 func (n *Node) Move(to raft.ServerID) error {
+	all := n.Servers()
+	at := slices.IndexFunc(all, func(s raft.Server) bool { return s.ID == to })
+	if to == "" {
+		mrand.Shuffle(len(all), func(i, j int) { all[i], all[j] = all[j], all[i] })
+		at = slices.IndexFunc(all, func(s raft.Server) bool {
+			return s.ID != n.ID() && s.Suffrage == raft.Voter && n.answers(s.Address)
+		})
+	} else if at >= 0 && !n.answers(all[at].Address) {
+		at = -1
+	}
+	if at < 0 {
+		return errors.New("standby: no other machine answers")
+	}
 	n.mu.Lock()
 	n.hold = true
 	n.mu.Unlock()
 	err := n.Settle()()
 	if err == nil {
-		if at := n.addressOf(to); at != "" {
-			err = n.Raft.LeadershipTransferToServer(to, at).Error()
-		} else {
-			err = n.Raft.LeadershipTransfer().Error()
-		}
+		err = n.Raft.LeadershipTransferToServer(all[at].ID, all[at].Address).Error()
 	}
 	if err != nil {
 		n.mu.Lock()

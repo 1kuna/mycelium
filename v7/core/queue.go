@@ -50,6 +50,7 @@ type Config struct {
 	RebuildFor    []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
 	Portability   contract.JobPortabilityFunc
 	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	TimeIsRight   func() bool                                          // whether other machines bear this one's clock out; not under the lock; nil without any
 	FileRetention time.Duration                                        // default 72h; 0 keeps everything
 	StoreHost     string                                               // worker colocated with the queue file store
 	StoreVolume   func() string                                        // cached filesystem identity; no I/O under q.mu
@@ -99,11 +100,12 @@ type Queue struct {
 	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
 	fence                      map[string]uint64 // file -> epoch of its last condemnation change
 	epoch                      uint64            // rises with every CondemnFiles call
-	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep                      sync.Mutex        // serializes changes to the active file sweep
-	sweepBefore                time.Time         // index cutoff of the active sweep
-	dropped                    chan struct{}     // FilesDropped
-	olderNamed                 atomic.Bool       // nameOlderFiles is done
+	aged                       agedClock
+	named                      map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep                      sync.Mutex      // serializes changes to the active file sweep
+	sweepBefore                time.Time       // index cutoff of the active sweep
+	dropped                    chan struct{}   // FilesDropped
+	olderNamed                 atomic.Bool     // nameOlderFiles is done
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -279,7 +281,7 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := q.checkImport(); err != nil {
+	if err := errors.Join(q.checkImport(), q.loadAge()); err != nil {
 		db.Close()
 		return nil, err
 	}

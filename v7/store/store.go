@@ -279,6 +279,9 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping, scratch b
 		d.Close()
 		return nil, err
 	}
+	if err := d.hasKey(); err != nil {
+		return nil, errors.Join(err, d.Close())
+	}
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
 	checked, err := d.checkOpened(ctx, suspect)
@@ -539,6 +542,16 @@ func (t *Tx) Changes(after uint64, limit int) ([]Commit, error) {
 		return nil, err
 	}
 	return readChanges(rows, limit)
+}
+
+// LastAt is when the last recorded decision was, or a time long past without one.
+func (t *Tx) LastAt() (time.Time, error) {
+	var at int64
+	err := t.tx.QueryRow("SELECT at FROM changes ORDER BY seq DESC LIMIT 1").Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return time.Unix(0, at), err
 }
 
 func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {

@@ -2,6 +2,7 @@ package standby
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
@@ -103,10 +104,70 @@ type pageFile struct {
 	since    int           // bytes written since the last starting point
 	part     []store.Pages // of a commit whose last entry is still to come
 	partTerm uint64
-	last     bool // nobody will send the rest of it
+	digest   uint64 // of all of sums
+	index    uint64 // the entry that digest is as of
+	// What a leader compares the others' digests with: its own, as of each
+	// entry since from. A copy it sends can hold pages of several.
+	marks   []mark
+	from    uint64
+	sending int
 	// Until this entry is applied again, a page can be newer than its checksum:
 	// an earlier run wrote it. The log had every entry before the file did.
 	until uint64
+}
+
+type mark struct{ index, digest uint64 }
+
+const keptMarks = 4096
+
+// mix is one page's part in the digest: they are combined with exclusive or.
+func mix(at int, sum uint32) uint64 { // splitmix64
+	x := uint64(at)<<32 | uint64(sum)
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return x ^ x>>31
+}
+
+// size cuts sums, or fills them up with empty pages.
+func (p *pageFile) size(pages int) {
+	for blank := pageSum(make([]byte, p.pageSize)); len(p.sums) < pages; {
+		p.digest ^= mix(len(p.sums), blank)
+		p.sums = append(p.sums, blank)
+	}
+	for i := pages; i < len(p.sums); i++ {
+		p.digest ^= mix(i, p.sums[i])
+	}
+	p.sums = p.sums[:pages]
+}
+
+func (p *pageFile) mark() {
+	if len(p.marks) >= 2*keptMarks {
+		p.marks = append(p.marks[:0], p.marks[keptMarks:]...)
+	}
+	p.marks = append(p.marks, mark{p.index, p.digest})
+}
+
+// at is how far this copy is, and what it then holds.
+func (p *pageFile) at() mark { p.mu.Lock(); defer p.mu.Unlock(); return mark{p.index, p.digest} }
+
+// same reports whether another machine's copy is what this leader's was at the
+// same entry, if that can be told. A copy that was sent counts from an entry
+// that may not be one with pages.
+func (p *pageFile) same(other mark) (same, known bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	next, exact := slices.BinarySearchFunc(p.marks, other.index, func(m mark, index uint64) int { return cmp.Compare(m.index, index) })
+	if !exact {
+		next--
+	}
+	if next < 0 {
+		return false, false
+	}
+	if p.marks[next].digest == other.digest {
+		return true, true
+	}
+	past := exact || next < len(p.marks)-1 // or this copy may be behind the other
+	return false, past && p.sending == 0 && other.index >= p.from
 }
 
 var castagnoli = crc32.MakeTable(crc32.Castagnoli)
@@ -131,6 +192,10 @@ func (p *pageFile) open(b base) error {
 		p.f.Close()
 	}
 	p.f, p.pageSize, p.sums, p.part, p.since = f, b.PageSize, b.sums, nil, 0
+	p.index, p.digest = b.Index, 0
+	for i, sum := range p.sums {
+		p.digest ^= mix(i, sum)
+	}
 	return nil
 }
 
@@ -144,7 +209,12 @@ func (p *pageFile) close() error {
 }
 
 // lead follows once every entry that was kept has been applied.
-func (p *pageFile) lead(term uint64) { p.mu.Lock(); p.leads, p.until = term, 0; p.mu.Unlock() }
+func (p *pageFile) lead(term uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.leads, p.until, p.from = term, 0, p.index
+	p.mark()
+}
 
 // proven reports whether every page must match its checksum by now.
 func (p *pageFile) proven() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.f != nil && p.until == 0 }
@@ -171,7 +241,10 @@ func (p *pageFile) Apply(l *raft.Log) any {
 				log.Fatalf("standby: %v", err)
 			}
 		}
-		p.part = nil
+		p.part, p.index = nil, l.Index
+		if p.leads != 0 {
+			p.mark()
+		}
 	}
 	if l.Index >= p.until {
 		p.until = 0
@@ -184,18 +257,18 @@ func (p *pageFile) write(s store.Pages) error {
 	if size != p.pageSize {
 		return fmt.Errorf("a page of %d bytes among those of %d", size, p.pageSize)
 	}
-	for blank := pageSum(make([]byte, size)); len(p.sums) < int(s.Size); {
-		p.sums = append(p.sums, blank)
-	}
+	p.size(max(len(p.sums), int(s.Size)))
 	for i, no := range s.No {
 		page := s.Data[i*size : (i+1)*size]
 		if _, err := p.f.WriteAt(page, int64(no-1)*int64(size)); err != nil {
 			return err
 		}
-		p.sums[no-1] = pageSum(page)
+		sum := pageSum(page)
+		p.digest ^= mix(int(no-1), p.sums[no-1]) ^ mix(int(no-1), sum)
+		p.sums[no-1] = sum
 	}
 	p.since += len(s.Data)
-	p.sums = p.sums[:s.Size]
+	p.size(int(s.Size))
 	info, err := p.f.Stat()
 	if want := int64(s.Size) * int64(size); err == nil && info.Size() != want {
 		err = p.f.Truncate(want)
@@ -336,7 +409,7 @@ func (p *pageFile) Snapshot() (raft.FSMSnapshot, error) {
 	if p.f == nil {
 		return nil, errors.New("no copy is here yet")
 	}
-	if len(p.part) != 0 && !p.last {
+	if len(p.part) != 0 {
 		return nil, errors.New("a commit is half here")
 	}
 	if p.until != 0 {
@@ -562,9 +635,17 @@ func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
 	}
 	b.live.mu.Lock()
 	at.Size = int64(len(b.live.sums)) * int64(b.live.pageSize)
+	b.live.sending++
 	b.live.mu.Unlock()
 	r, w := io.Pipe()
-	go func() { w.CloseWithError(b.live.copyTo(w, nil)) }()
+	go func() {
+		err := b.live.copyTo(w, nil)
+		b.live.mu.Lock()
+		b.live.sending--
+		b.live.from = b.live.index
+		b.live.mu.Unlock()
+		w.CloseWithError(err)
+	}()
 	// The file can grow meanwhile. The entries that follow bring the rest.
 	return &at.SnapshotMeta, struct {
 		io.Reader

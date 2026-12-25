@@ -2,10 +2,13 @@ package dev
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -45,6 +48,54 @@ func TestStandbyOnAndOff(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir)); (err == nil) != on {
 			t.Errorf("log folder with the log %v: %v", on, err)
 		}
+	}
+}
+
+// A crash can leave the database's file half brought up to date: its log has the
+// rest. The queue starts with the log neither on nor ever used.
+func TestAHalfFinishedCheckpointStarts(t *testing.T) {
+	cfg := QueueConfig{DB: filepath.Join(t.TempDir(), "queue", "queue.db"), Clock: contract.SystemClock{}}
+	n, err := NewQueue(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := submitStandby(t, n, "one")
+	crashed := filepath.Join(t.TempDir(), "queue", "queue.db")
+	if err := os.CopyFS(filepath.Dir(crashed), os.DirFS(filepath.Dir(cfg.DB))); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wal, err := os.ReadFile(crashed + "-wal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int(binary.BigEndian.Uint32(wal[8:]))
+	pages := map[uint32][]byte{}
+	for at := 32; at+24+size <= len(wal); at += 24 + size {
+		pages[binary.BigEndian.Uint32(wal[at:])] = wal[at+24 : at+24+size]
+	}
+	order := slices.Sorted(maps.Keys(pages)) // as SQLite brings them over
+	f, err := os.OpenFile(crashed, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, no := range order[:len(order)/2] {
+		if _, err := f.WriteAt(pages[no], int64(no-1)*int64(size)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.DB = crashed
+	if n, err = NewQueue(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	if _, err := n.Queue.Job(t.Context(), id); err != nil {
+		t.Error(err)
 	}
 }
 

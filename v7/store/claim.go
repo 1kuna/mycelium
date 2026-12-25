@@ -240,6 +240,9 @@ func (c *Claim) Rewrite(from string, clock contract.Clock, change func(*DB) erro
 	if err := os.Mkdir(c.staged(), 0o700); err != nil {
 		return "", err
 	}
+	if pending, err := pendingWAL(from); err != nil || pending {
+		return "", errors.Join(err, fmt.Errorf("store: %s is open elsewhere", from))
+	}
 	info, err := os.Stat(from)
 	if err != nil {
 		return "", err
@@ -299,8 +302,8 @@ func copyFile(from, to string) error {
 // Ship makes file the copy id in Dir, where its log is ready, and that the
 // queue. One rename decides.
 func (c *Claim) Ship(file, id string) error {
-	if info, err := os.Stat(c.path + "-wal"); err == nil && info.Size() != 0 {
-		return fmt.Errorf("store: %s is open elsewhere", c.path)
+	if pending, err := pendingWAL(c.path); err != nil || pending {
+		return errors.Join(err, fmt.Errorf("store: %s is open elsewhere", c.path))
 	}
 	if err := localfs.WriteDurable(c.changing(), nil); err != nil {
 		return err
@@ -377,8 +380,15 @@ func (c *Claim) Plain(file string) error {
 	} else if len(copies) != 0 {
 		return fmt.Errorf("store: %s holds a queue, but %s doesn't lead there: move away the one that isn't yours", c.Dir(), c.path)
 	}
-	return c.removeDir()
+	if err := c.removeDir(); err != nil {
+		return fmt.Errorf("%w: %w", ErrLeftOver, err)
+	}
+	return nil
 }
+
+// ErrLeftOver says that the plain queue is whole, and a folder it has no use
+// for couldn't be removed.
+var ErrLeftOver = errors.New("store: what an earlier log left can't be removed")
 
 // moveMarks keeps what is known about the database beside it.
 func (c *Claim) moveMarks(from, to string) error {

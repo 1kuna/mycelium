@@ -1032,7 +1032,7 @@ func (q *Queue) resolve(w *txn, id string) {
 		q.finish(w, w.job(id), contract.StateFailed, contract.CodeResultRebuilt, rebuiltResult(a.Job, u.rebuilt))
 		return
 	}
-	if u.kept != nil && q.cfg.FileRetention > 0 && q.clock.Now().After(u.kept.Add(q.cfg.FileRetention)) {
+	if u.kept != nil && q.cfg.FileRetention > 0 && q.agedNow().After(u.kept.Add(q.cfg.FileRetention)) {
 		q.finish(w, w.job(id), contract.StateFailed, contract.CodeResultExpired, "producer outputs expired")
 		return
 	}
@@ -1192,7 +1192,7 @@ func (q *Queue) upstream(w *txn, a *contract.PieceDependency) edge {
 
 // expired reports a terminal job whose files passed retention (MY-47).
 func (q *Queue) expired(j *store.Job) bool {
-	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.clock.Now().After(j.FinishedAt.Add(q.cfg.FileRetention))
+	return q.cfg.FileRetention > 0 && j.FinishedAt != nil && q.agedNow().After(j.FinishedAt.Add(q.cfg.FileRetention))
 }
 
 // memoryExceedsFleet reports an actionable error when a proven RAM stop's

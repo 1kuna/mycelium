@@ -89,8 +89,29 @@ func (s *Seal) ID() string {
 // keySetting holds the ID of the key that a database's private work has.
 const keySetting = "store.key"
 
-// KeyID says which key the database in file needs, or "" for none. Nothing may
-// write to it meanwhile, and nothing of it changes.
+// NeedsKey refuses a database whose private work is sealed.
+type NeedsKey struct{ ID string }
+
+func (e *NeedsKey) Error() string {
+	return "store: this database holds sealed private work, and its key is not here"
+}
+
+// hasKey asks through the connections that the run goes on with. Another one
+// would fold in the WAL as it closed, and with it the trace of a crash.
+func (d *DB) hasKey() error {
+	if d.seal != nil || d.scratch {
+		return nil
+	}
+	var id string
+	if err := d.Read(func(tx *Tx) error { _, err := tx.Get(Settings, keySetting, &id); return err }); err != nil || id == "" {
+		return err
+	}
+	return &NeedsKey{id}
+}
+
+// KeyID says which key the database in file needs, or "" for none. It reads the
+// file alone, so it is only for one that has no WAL: a copy that the log wrote.
+// Nothing may write to it meanwhile, and nothing of it changes.
 func KeyID(file string) (id string, err error) {
 	if info, err := os.Stat(file); errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
 		return "", nil // it is yet to be made
@@ -356,20 +377,18 @@ func (s *Seal) seal(table string, data []byte) ([]byte, error) {
 
 var sealedMark = []byte(`"` + sealedField + `":"`)
 
-var errSealed = errors.New("store: this database holds sealed private work, and its key is not here")
-
 // unseal is a stored row as it was given. Text can't hold the mark: its quotes
 // are escaped.
 func (s *Seal) unseal(table string, data []byte) ([]byte, error) {
+	if s == nil { // nothing is sealed: see hasKey
+		return data, nil
+	}
 	if len(sealedFields[table]) == 0 || !bytes.Contains(data, sealedMark) {
 		return data, nil
 	}
 	var row map[string]json.RawMessage
 	if err := json.Unmarshal(data, &row); err != nil || row[sealedField] == nil {
 		return data, nil // the reader reports what it can't decode
-	}
-	if s == nil {
-		return nil, errSealed
 	}
 	var box string
 	if err := json.Unmarshal(row[sealedField], &box); err != nil {

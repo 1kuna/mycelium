@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"strings"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
+
+	"mycelium/v7/store"
 )
 
 func identity(t *testing.T) *tls.Certificate {
@@ -79,7 +82,7 @@ func (f *fleet) start(machine string, seeds bool) {
 func (f *fleet) later() {
 	f.now = f.now.Add(goneFor)
 	for name, q := range f.members {
-		f.group.heard[raft.ServerID(q.cfg.ID)] = heard{Report{Applied: q.Raft.AppliedIndex(), Home: name == "home", Ready: true}, f.now}
+		f.group.heard[raft.ServerID(q.cfg.ID)] = heard{Report: Report{Applied: q.Raft.AppliedIndex(), Home: name == "home", Ready: true}, at: f.now, same: true}
 	}
 	for _, m := range f.machines {
 		f.group.asked[m.ID] = f.now
@@ -241,7 +244,9 @@ func (f *fleet) report() {
 		}
 		_, port, _ := net.SplitHostPort(q.cfg.Listen)
 		p, _ := net.LookupPort("tcp", port)
-		f.group.Hear(Report{ID: q.cfg.ID, Port: p, Applied: q.Raft.AppliedIndex(), Home: name == "home", Ready: !f.full}, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+		r := q.Report()
+		r.Port, r.Home, r.Ready, r.Now = p, name == "home", !f.full, f.now.Add(f.off[name])
+		f.group.Hear(r, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
 	}
 }
 
@@ -364,4 +369,169 @@ func TestAnotherLeads(t *testing.T) {
 			must(t, b.Err())
 		})
 	}
+}
+
+// pair is b, which runs the queue, and its home, once the owner wanted none on
+// the third.
+func pair(t *testing.T) *fleet {
+	f := newFleet(t, "b", "home", "c")
+	f.start("b", true)
+	f.run()
+	f.want("b home c", "")
+	f.machines[2].Fit = false
+	f.run()
+	f.want("b home", "")
+	return f
+}
+
+// With two members left, the home keeps its vote or gets it back, so that the
+// queue can go there and the copies can end.
+func TestHomeKeepsItsVote(t *testing.T) {
+	t.Parallel()
+	for name, upset := range map[string]func(*fleet){
+		"the other one leads anew": func(f *fleet) {
+			f.group = &Group{Node: f.group.Node, Machines: f.group.Machines, Now: f.group.Now}
+			f.group.Step()
+			f.want("b home", "") // it wasn't heard yet
+		},
+		"home's disk stalls": func(f *fleet) {
+			f.now = f.now.Add(2 * silentFor)
+			f.group.Step()
+			f.want("b", "home") // b goes on alone
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := pair(t)
+			upset(f)
+			f.run()
+			f.want("b home", "")
+			var to raft.ServerID
+			for range 5 {
+				if to = f.run(); to != "" {
+					break
+				}
+			}
+			home, b := f.members["home"], f.members["b"]
+			if MachineOf(to) != "home" {
+				t.Fatalf("the queue doesn't go home, but to %q", to)
+			}
+			must(t, b.db.Close())
+			b.db = nil
+			must(t, b.Move(to))
+			// Its owner turned the copies off there.
+			must(t, home.Leads(t.Context()))
+			_, err := home.End()
+			must(t, err)
+		})
+	}
+}
+
+// Two copies at one point of the log that differ: the leader's stays, and the
+// queue doesn't move to the other.
+func TestACopyThatDiffers(t *testing.T) {
+	t.Parallel()
+	f := pair(t)
+	put(t, f.members["b"].db, "a", "kept")
+	f.run()
+	home := f.members["home"]
+	for start := time.Now(); home.file.at() != f.members["b"].file.at(); time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("home doesn't follow")
+		}
+	}
+	home.file.mu.Lock() // as an old image of its disk could
+	err := home.file.write(store.Pages{Size: uint32(len(home.file.sums)), PageSize: uint32(home.file.pageSize), No: []uint32{2}, Data: make([]byte, home.file.pageSize)})
+	home.file.mu.Unlock()
+	must(t, err)
+	must(t, home.file.copyTo(io.Discard, nil)) // its own check finds nothing
+	at := net.IPv4(127, 0, 0, 1)
+	if r := home.Report(); !f.group.Hear(r, at, at) {
+		t.Error("home keeps a copy that differs")
+	}
+	for range 5 {
+		if to := f.run(); to != "" {
+			t.Fatalf("the queue moves to %s", to)
+		}
+	}
+}
+
+func TestCopiesAreCompared(t *testing.T) {
+	t.Parallel()
+	p := &pageFile{marks: []mark{{5, 50}, {7, 70}, {9, 90}}, from: 6}
+	for _, c := range []struct {
+		other       mark
+		same, known bool
+	}{
+		{mark{7, 70}, true, true},
+		{mark{7, 50}, false, true},   // it missed what came last
+		{mark{8, 70}, true, true},    // entry 8 has no pages
+		{mark{8, 90}, false, true},   // and nothing newer is there yet
+		{mark{12, 90}, true, true},   // nor has entry 12, or it isn't here yet
+		{mark{12, 99}, false, false}, // which would explain this
+		{mark{5, 70}, false, false},  // a copy sent at entry 6 has pages of any before
+		{mark{3, 30}, false, false},
+	} {
+		if same, known := p.same(c.other); same != c.same || known != c.known {
+			t.Errorf("%v: %v %v", c.other, same, known)
+		}
+	}
+}
+
+// Whether a clock that is far past the queue's last decision can be believed.
+func TestTheTimeIsRight(t *testing.T) {
+	t.Parallel()
+	const right, wrong = time.Second, -8 * 24 * time.Hour // as this machine sees them
+	now := time.Unix(1_800_000_000, 0)
+	for name, c := range map[string]struct {
+		leads  bool // from home
+		home   time.Duration
+		others []time.Duration
+		want   bool
+	}{
+		"home alone":                      {leads: true, want: true},
+		"home, and most differ":           {leads: true, others: []time.Duration{right, wrong, wrong}},
+		"away, as home has it":            {home: right, others: []time.Duration{wrong}, want: true},
+		"away, home and most differ":      {home: wrong, others: []time.Duration{right, wrong}},
+		"two that are wrong alike":        {home: wrong, others: []time.Duration{right}},
+		"away without home":               {others: []time.Duration{right, right, wrong}, want: true},
+		"away without home, one of three": {others: []time.Duration{right, wrong}},
+		"away and alone":                  {},
+	} {
+		g := &Group{Node: &Node{cfg: Config{ID: "here/1"}}, Home: c.leads, Now: func() time.Time { return now }}
+		g.begin()
+		if g.TimeIsRight() {
+			t.Errorf("%s: believed before anyone was heard", name)
+		}
+		g.began = now.Add(-time.Minute)
+		if c.home != 0 {
+			g.heard["home/1"] = heard{Report: Report{Home: true, Now: now.Add(c.home)}, at: now}
+		}
+		for i, off := range c.others {
+			m := fmt.Sprint("m", i)
+			g.asked[m], g.clocks[m] = now, off
+		}
+		if got := g.TimeIsRight(); got != c.want {
+			t.Errorf("%s: %v", name, got)
+		}
+	}
+}
+
+// A machine that leads again at once tries its disk while the try of its last
+// lead still runs.
+func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b", "c")
+	f.start("home", true)
+	f.run()
+	f.want("home b c", "")
+	n := f.members["home"]
+	for range 30 {
+		over := make(chan struct{})
+		go n.watchDisk(over)
+		time.Sleep(time.Millisecond)
+		close(over)
+	}
+	time.Sleep(200 * time.Millisecond)
+	must(t, n.Err())
 }

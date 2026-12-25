@@ -74,7 +74,10 @@ func StandBy(ctx context.Context, cfg QueueConfig) (*Standing, error) {
 	}
 	s := &Standing{claim: claim}
 	if cfg.Standby == nil {
-		err = standsAlone(ctx, cfg, claim)
+		if err = standsAlone(ctx, cfg, claim); errors.Is(err, store.ErrLeftOver) {
+			log.Printf("queue: %v", err)
+			err = nil
+		}
 	} else {
 		err = s.standBy(ctx, cfg)
 	}
@@ -92,18 +95,7 @@ func standsAlone(ctx context.Context, cfg QueueConfig, claim *store.Claim) error
 		return err
 	}
 	if !shipped {
-		if err := claim.Plain(""); err != nil {
-			return err
-		}
-		id, err := store.KeyID(claim.File()) // of a backup made with the log on
-		if err != nil || id == "" {
-			return err
-		}
-		seal, err := (&keys{cfg: cfg, home: true}).find(id)
-		if err != nil {
-			return err
-		}
-		return open(ctx, cfg, claim, claim.File(), seal)
+		return claim.Plain("")
 	}
 	c := standby.Config{Queue: claim}
 	alone, err := standby.Alone(c)
@@ -158,6 +150,24 @@ func open(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string,
 		return err
 	}
 	return claim.Plain(next)
+}
+
+// plain has do open the plain database. A backup made with the log on needs its
+// key first, and is then made readable.
+func plain[T any](ctx context.Context, cfg QueueConfig, claim *store.Claim, do func() (T, error)) (T, error) {
+	v, err := do()
+	var needs *store.NeedsKey
+	if !errors.As(err, &needs) {
+		return v, err
+	}
+	seal, err := (&keys{cfg: cfg, home: true}).find(needs.ID)
+	if err == nil {
+		err = open(ctx, cfg, claim, claim.File(), seal)
+	}
+	if err != nil {
+		return v, err
+	}
+	return do()
 }
 
 func rewrite(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, seal *store.Seal, open bool) (string, error) {
@@ -286,7 +296,8 @@ func (s *Standing) standBy(ctx context.Context, cfg QueueConfig) error {
 		if err := standsAlone(ctx, cfg, s.claim); err != nil {
 			return err
 		}
-		db, err := s.claim.Open(cfg.Clock, nil) // creates or checks it, and folds in its WAL
+		// This creates or checks it, and folds in its WAL.
+		db, err := plain(ctx, cfg, s.claim, func() (*store.DB, error) { return s.claim.Open(cfg.Clock, nil) })
 		if err != nil {
 			return err
 		}
@@ -560,8 +571,9 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 			var told contract.SeatReply
 			line, err := standby.Lineage(m.c.Queue)
 			if err == nil {
-				err = m.call(tell, reach, contract.RouteSeatReport, standby.Report{ID: string(node.ID()), Port: port, Applied: node.Raft.AppliedIndex(),
-					Lineage: line, Home: m.home, Ready: node.Ready()}, &told)
+				said := node.Report()
+				said.Port, said.Lineage, said.Home = port, line, m.home
+				err = m.call(tell, reach, contract.RouteSeatReport, said, &told)
 			}
 			cancel()
 			switch {
@@ -589,6 +601,9 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 					}
 				}
 				continue
+			}
+			if err == nil && told.Differs {
+				node.Differs()
 			}
 			if err == nil && told.Key != "" {
 				if seal, err := store.NewSeal(told.Key); err == nil {

@@ -66,6 +66,7 @@ type SeatReply struct {
 	Key      string         `json:"key,omitempty"` // to private work, which the member keeps in memory only
 	Settings *QueueSettings `json:"settings,omitempty"`
 	Lineage  string         `json:"lineage,omitempty"`
+	Differs  bool           `json:"differs,omitempty"` // the member's copy isn't the queue's: get another
 }
 
 // SeatStore is where on the NAS the queue keeps its files, seen from the

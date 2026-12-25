@@ -9,9 +9,11 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math/big"
 	"net"
@@ -354,6 +356,41 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 		return string(id)
 	}
 	was := name(b)
+	b.start()
+	f.until("b begins again", func() bool { return name(b) != was })
+	f.holds("home", "b", "c")
+
+	// So is one that passes its own check and isn't the queue's, as an old image
+	// of the disk could be.
+	b.stop(syscall.SIGTERM)
+	if copies, _ = filepath.Glob(filepath.Join(filepath.Dir(b.is.DB), "standby", "copy-*.db")); len(copies) != 1 {
+		t.Fatalf("b holds %v", copies)
+	}
+	if disk, err = os.OpenFile(copies[0], os.O_RDWR, 0); err != nil {
+		t.Fatal(err)
+	}
+	page := make([]byte, 4096)
+	if _, err := disk.ReadAt(page, 2*4096); err != nil {
+		t.Fatal(err)
+	}
+	copy(page[4000:], "what another run of the queue wrote")
+	if _, err := disk.WriteAt(page, 2*4096); err != nil {
+		t.Fatal(err)
+	}
+	disk.Close()
+	at := filepath.Join(filepath.Dir(copies[0]), "base") // a line of JSON, each page's checksum, and one of all that
+	base, err := os.ReadFile(at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := func(b []byte) uint32 { return crc32.Checksum(b, crc32.MakeTable(crc32.Castagnoli)) }
+	sums := bytes.IndexByte(base, '\n') + 1
+	binary.LittleEndian.PutUint32(base[sums+2*4:], sum(page))
+	binary.LittleEndian.PutUint32(base[len(base)-4:], sum(base[:len(base)-4]))
+	if err := os.WriteFile(at, base, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	was = name(b)
 	b.start()
 	f.until("b begins again", func() bool { return name(b) != was })
 	f.holds("home", "b", "c")

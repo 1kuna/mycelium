@@ -558,7 +558,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
 		before = time.Time{} // keep everything that wasn't dropped
-	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
+	} else if kept := q.agedNow().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
 	}
 	if dropped := store.Dropped.Add(1); before.Before(dropped) {

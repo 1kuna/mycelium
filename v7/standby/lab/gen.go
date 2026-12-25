@@ -104,9 +104,10 @@ func sound(dir string) error {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		return err
 	}
-	db, err := store.Open(path, contract.SystemClock{})
+	c, err := store.Take(path)
 	if err != nil {
 		return err
 	}
-	return errors.Join(db.Verify(context.Background()), db.Close())
+	_, err = c.Rewrite(path, contract.SystemClock{}, func(db *store.DB) error { return db.Verify(context.Background()) }) // which needs no key
+	return errors.Join(err, c.Close())
 }

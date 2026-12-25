@@ -64,7 +64,7 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 	}
 	open := func(with *Seal) *DB {
 		t.Helper()
-		d, err := Open(path, contract.SystemClock{})
+		d, err := openLocked(path, path, contract.SystemClock{}, nil, true) // on its way to another file
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,11 +189,13 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 	}
 
 	// Without the key it says so. With it, everything can be made readable.
-	d = open(nil)
-	if err := d.Read(func(tx *Tx) error { _, err := tx.Job("job-private"); return err }); !errors.Is(err, errSealed) {
-		t.Errorf("read without the key: %v", err)
+	var needs *NeedsKey
+	if d, err := Open(path, contract.SystemClock{}); !errors.As(err, &needs) || needs.ID != key.ID() {
+		if t.Errorf("opened without the key: %v", err); err == nil {
+			d.Close()
+		}
 	}
-	d.SealWith(again)
+	d = open(again)
 	if err := d.Reseal(ctx, true); err != nil {
 		t.Fatal(err)
 	}

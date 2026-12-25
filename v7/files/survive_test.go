@@ -334,7 +334,7 @@ func TestRetentionRemovesNothingItsQueueCannotConfirm(t *testing.T) {
 	s, _, _, clock := secondCopies(t)
 	ref := store(t, s, "still wanted there")
 	q := &deposed{refs: []contract.FileRef{ref}}
-	if err := Sweep(t.Context(), q, s, time.Hour, clock); err == nil || q.finished {
+	if err := Sweep(t.Context(), q, s, time.Hour, clock.Now()); err == nil || q.finished {
 		t.Fatalf("swept: %v, finished %v", err, q.finished)
 	}
 	assertHot(t, s, ref, true)

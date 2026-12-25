@@ -188,8 +188,9 @@ func (n *QueueNode) open() error {
 	}
 	if n.standby != nil {
 		config.Shipping, config.Confirm = n.standing.shipping, n.standby.Confirm
+		config.TimeIsRight = func() bool { return n.members.group.TimeIsRight() }
 	}
-	q, err := core.Open(config)
+	q, err := plain(ctx, cfg, n.standing.claim, func() (*core.Queue, error) { return core.Open(config) })
 	if err != nil {
 		return err
 	}
@@ -364,7 +365,15 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 		case <-soon:
 			soon, retention = nil, 0
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, retention, n.cfg.Clock); err != nil {
+		var now time.Time
+		var err error
+		if retention > 0 {
+			now, err = n.Queue.DeletionTime()
+		}
+		if err == nil {
+			err = files.Sweep(ctx, n.Queue, n.Blobs, retention, now)
+		}
+		if err != nil {
 			if ctx.Err() == nil {
 				log.Printf("queue: file retention: %v", err)
 			}

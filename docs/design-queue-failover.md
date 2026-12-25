@@ -59,7 +59,11 @@ next one waits twice as long.
 
 Every change of the voters asks first whether most of those who stay were heard
 in the last few seconds. So no change stops a queue that a majority could keep
-running. A machine whose clock most others disagree with is never a member,
+running. Of two members that are left, the home keeps its vote, and gets it back
+if it lost it while its disk hung. Before a machine gets a vote or the queue
+moves to it, its copy must be the leader's: each tells a checksum of its whole
+copy as of its last entry. A member whose copy differs gets a new one.
+A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
 
 ## How it works
@@ -391,7 +395,8 @@ link one way.
 - Real machines, real power cuts, a Mac as a member, or real Wi-Fi. Members ran
   on one Linux computer.
 - Clocks that are wrong by the same amount on most machines: they outvote the
-  right one.
+  right one. What is deleted by age then goes by their clock too, unless the
+  queue's home disagrees and no more than one other machine agrees.
 - Files waiting for a real NAS under real load. The tests use local folders.
 - Installing a member beside a live queue on real machines. The tests run three
   members on one computer.

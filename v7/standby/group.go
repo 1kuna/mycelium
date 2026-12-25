@@ -29,12 +29,16 @@ type Machine struct {
 
 // Report is what a member tells the leader every couple of seconds.
 type Report struct {
-	ID      string `json:"id"`
-	Port    int    `json:"port"` // where it hears the others
-	Applied uint64 `json:"applied"`
-	Lineage string `json:"lineage,omitempty"`
-	Home    bool   `json:"home,omitempty"`  // the queue belongs there
-	Ready   bool   `json:"ready,omitempty"` // it could run the queue now
+	ID      string    `json:"id"`
+	Port    int       `json:"port"` // where it hears the others
+	Applied uint64    `json:"applied"`
+	Lineage string    `json:"lineage,omitempty"`
+	Home    bool      `json:"home,omitempty"`  // the queue belongs there
+	Ready   bool      `json:"ready,omitempty"` // it could run the queue now
+	Now     time.Time `json:"now,omitzero"`    // its clock
+	// At is the last entry in its copy, and Digest what the copy then holds.
+	At     uint64 `json:"at"`
+	Digest uint64 `json:"digest"`
 }
 
 // ReportEvery is how often. A member unheard for silentFor isn't up to date,
@@ -76,7 +80,9 @@ type order struct {
 
 type heard struct {
 	Report
-	at time.Time
+	at      time.Time
+	same    bool // its copy was found to be the leader's
+	differs bool // or not to be
 }
 
 // MachineOf is the machine of a member's ID, which has a random part: one that
@@ -125,6 +131,40 @@ func (g *Group) wrongClock(machine string) bool {
 		}
 	}
 	return 2*disagree > others
+}
+
+// TimeIsRight reports whether this machine's clock can be believed after the
+// queue seems to have been off for long: the home's clock shows the same time,
+// and at least as many others do as don't, or without the home most do.
+func (g *Group) TimeIsRight() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.begin()
+	if g.Now().Sub(g.began) < 2*AskEvery {
+		return false
+	}
+	off, home := map[string]time.Duration{}, g.Home
+	for m, d := range g.clocks {
+		if g.Now().Sub(g.asked[m]) <= 6*AskEvery {
+			off[m] = d
+		}
+	}
+	for id, h := range g.heard {
+		if !h.Now.IsZero() && g.heardLately(id) {
+			off[MachineOf(id)] = h.Now.Sub(h.at)
+			home = home || h.Home && off[MachineOf(id)].Abs() <= clockOff
+		}
+	}
+	agree := 0
+	for _, d := range off {
+		if d.Abs() <= clockOff {
+			agree++
+		}
+	}
+	if home {
+		return 2*agree >= len(off)
+	}
+	return agree >= 2 && 2*agree > len(off)
 }
 
 // Ask answers a machine that reports whether it holds a copy, and its clock: it
@@ -203,35 +243,51 @@ func (g *Group) fit(fleet []Machine, id raft.ServerID) bool {
 }
 
 // Hear takes a member's report from the address it came from, sent to the
-// address here. One that belongs to the group and isn't in it yet joins.
-func (g *Group) Hear(r Report, from, here net.IP) {
+// address here. One that belongs to the group and isn't in it yet joins. One
+// whose copy differs from this machine's should get another, unless the queue
+// can't go on without it meanwhile.
+func (g *Group) Hear(r Report, from, here net.IP) (another bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.begin()
 	id := raft.ServerID(r.ID)
 	servers := g.Node.Servers()
-	g.heard[id] = heard{r, g.Now()}
+	now := heard{Report: r, at: g.Now()}
+	if was := g.heard[id]; g.heardLately(id) && r.At >= was.At {
+		now.same, now.differs = was.same, was.differs
+	}
+	if same, known := g.Node.file.same(mark{r.At, r.Digest}); known {
+		if !same && !now.differs {
+			log.Printf("queue: the copy on %s isn't the one here, although both are at entry %d", MachineOf(id), r.At)
+		}
+		now.same, now.differs = same, !same
+	}
+	g.heard[id] = now
+	if now.differs && g.without(id) {
+		return true
+	}
 	if _, port, err := net.SplitHostPort(g.Node.cfg.Listen); err == nil && here != nil {
 		g.place(servers, g.self(), net.JoinHostPort(here.String(), port))
 	}
 	at := net.JoinHostPort(from.String(), strconv.Itoa(r.Port))
 	if g.place(servers, id, at) {
-		return
+		return false
 	}
 	for _, s := range servers {
 		if s.ID != g.self() && MachineOf(s.ID) == MachineOf(id) { // it lost its copy and begins another
 			if !g.leaves("begins again among", s.ID) {
-				return
+				return false
 			}
 			servers = g.Node.Servers()
 		}
 	}
 	if !r.Home && !slices.Contains(g.pick(servers), MachineOf(id)) {
-		return
+		return false
 	}
 	if g.did("joins", id, g.Node.Raft.AddNonvoter(id, raft.ServerAddress(at), 0, changeWait)) {
 		delete(g.ordered, MachineOf(id))
 	}
+	return false
 }
 
 const changeWait = 10 * time.Second
@@ -339,6 +395,8 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 		}
 	case len(vote) == 2 && len(wait) > 0:
 		g.votes(wait[0])
+	case len(vote) == 1 && len(servers) == 2 && len(wait) == 1 && g.heard[wait[0]].Home && g.heard[wait[0]].Ready:
+		g.votes(wait[0]) // it lost its vote below, and the queue goes back there
 	case len(vote) == 2 && len(servers) == 2:
 		// Nobody is left to be the third. One that decides alone is safer than
 		// two that both must live.
@@ -347,7 +405,8 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 			other = vote[1]
 		}
 		// The home, which has the key to private work on its disk, if it can.
-		if home := g.heard[other]; !g.anyoneElse(fleet, servers) && !g.gone(other) && !(home.Home && home.Ready && g.heardLately(other)) {
+		// One not heard yet since this machine leads may be the home.
+		if home, known := g.heard[other]; known && !g.anyoneElse(fleet, servers) && !g.gone(other) && !(home.Home && home.Ready && g.heardLately(other)) {
 			g.onlyCopies(other)
 		}
 	case len(vote) >= Members:
@@ -403,7 +462,7 @@ func (g *Group) anyoneElse(fleet []Machine, servers []raft.Server) bool {
 
 func (g *Group) upToDate(id raft.ServerID) bool {
 	h, ok := g.heard[id]
-	return ok && g.heardLately(id) && h.Applied+behind >= g.Node.Raft.CommitIndex()
+	return ok && h.same && g.heardLately(id) && h.Applied+behind >= g.Node.Raft.CommitIndex()
 }
 
 // Stayed says that the move Step asked for failed. The next one waits longer.

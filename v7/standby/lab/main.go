@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -44,11 +45,11 @@ const token = "lab-token-lab-token-lab-token-lab"
 func main() {
 	log.SetFlags(log.Lmicroseconds)
 	if len(os.Args) < 2 {
-		log.Fatal("lab gen|node|load|watch|bench|cuts|fuse")
+		log.Fatal("lab gen|node|load|watch|bench|cuts|restarts|fuse")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	must(map[string]func(*flag.FlagSet, []string) error{
-		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "fuse": fuseMain, "sh": script,
+		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
 	}[os.Args[1]](fs, os.Args[2:]))
 }
 
@@ -92,7 +93,23 @@ func node(fs *flag.FlagSet, args []string) error {
 	leave := fs.Bool("leave", false, "with -plain: end the copies of the other members first")
 	joining, seats := fs.String("joining", "", "where the members' queue answers with its identity"), fs.String("seats", "", "those addresses of all members")
 	identity := fs.String("identity", "", "that identity, which every member has")
+	until := fs.String("until", "", "file with the Unix time at which this node ends for good, with status 0")
 	fs.Parse(args)
+	if *until != "" {
+		ends := func() {
+			raw, err := os.ReadFile(*until)
+			if at, bad := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); err != nil || bad != nil || time.Now().Unix() >= at {
+				log.Printf("ENDS: its time is up")
+				os.Exit(0)
+			}
+		}
+		ends()
+		go func() {
+			for range time.Tick(2 * time.Second) {
+				ends()
+			}
+		}()
+	}
 	must(os.MkdirAll(filepath.Dir(database(*dir)), 0o700))
 	var handler atomic.Pointer[http.Handler]
 	mux := http.NewServeMux()

@@ -1597,6 +1597,18 @@ members, which of them vote, and how far behind each one is. To keep a machine
 out, set a [`queue` rule](scheduling.md). A machine whose clock is more than two
 minutes off most others holds no copy.
 
+If the queue was off for over a day, or a clock is wrong, a start finds this
+computer's clock far past the last time the queue knew. Nothing is then deleted
+for its age by that clock until the queue's home, or most of the computers that
+report, show the same time. Until then only the time that passes counts, so
+clean-up goes on by itself, later.
+
+**Never put a member's disk back to an earlier image and let it rejoin.** Such a
+copy passes its own check, but the machine has forgotten decisions it helped to
+confirm. If the queue already runs on another member, that one notices that the
+copies differ and has this one replaced. If this one gets to run the queue first,
+what it forgot can be lost.
+
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
 carries on when the home is back. The copy then serves if the home's disk is
