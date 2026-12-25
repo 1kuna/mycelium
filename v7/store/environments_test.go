@@ -29,6 +29,17 @@ func sharedRows(t *testing.T, d *DB) (n int) {
 	return n
 }
 
+func expireContent(t *testing.T, d *DB) (parts [][]string) {
+	t.Helper()
+	if err := d.Read(func(tx *Tx) (err error) { parts, err = tx.UnnamedContent(2); return err }); err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range parts {
+		write(t, d, func(tx *Tx) error { return tx.ExpireContent(part) })
+	}
+	return parts
+}
+
 // asBefore leaves the database as the release before #4164 did.
 func asBefore(t *testing.T, d *DB, jobs ...*Job) {
 	t.Helper()
@@ -86,7 +97,7 @@ func TestEnvironmentFilesAreStoredOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A scan per set stopped a queue with 19,370 jobs for 3 s.
-	rows, err := d.r.Query("EXPLAIN QUERY PLAN " + unnamedContent)
+	rows, err := d.r.Query("EXPLAIN QUERY PLAN DELETE FROM manifests WHERE " + unnamed)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +110,8 @@ func TestEnvironmentFilesAreStoredOnce(t *testing.T) {
 		}
 	}
 	for i, left := range []int{2, 1, 0} {
-		write(t, d, func(tx *Tx) error { return errors.Join(tx.Delete(Jobs, jobs[i].ID), tx.ExpireShared()) })
+		write(t, d, func(tx *Tx) error { return tx.Delete(Jobs, jobs[i].ID) })
+		expireContent(t, d)
 		if n := sharedRows(t, d); n != left {
 			t.Fatalf("%d sets of files after %d of 3 jobs went, want %d", n, i+1, left)
 		}
@@ -128,7 +140,7 @@ func TestEnvironmentFilesMove(t *testing.T) {
 			t.Fatalf("an old row reads as %+v", got)
 		}
 	}
-	write(t, d, (*Tx).ExpireShared)
+	expireContent(t, d)
 	if n := sharedRows(t, d); n != 1 {
 		t.Fatal("removed shared rows before every job was moved")
 	}
@@ -163,7 +175,7 @@ func TestEnvironmentFilesMove(t *testing.T) {
 	}
 	d = openTest(t, path)
 	write(t, d, func(tx *Tx) error { return tx.putContent("nobody", []byte("{}")) })
-	write(t, d, (*Tx).ExpireShared)
+	expireContent(t, d)
 	if n := sharedRows(t, d); n != 4 {
 		t.Fatalf("%d shared rows for 3 environments and a list of inputs", n)
 	}
@@ -191,7 +203,7 @@ func TestLargeEnvironmentsMoveFewAtATime(t *testing.T) {
 	defer d.Close()
 	var jobs []*Job
 	for i := range 3 {
-		jobs = append(jobs, environmentJob(fmt.Sprint(i), strings.Repeat("x", moveBytes)))
+		jobs = append(jobs, environmentJob(fmt.Sprint(i), strings.Repeat("x", contentBytes)))
 	}
 	asBefore(t, d, jobs...)
 	if batch, _, _, err := d.oldEnvironments(t.Context(), -1); err != nil || len(batch) != 1 {
@@ -199,6 +211,29 @@ func TestLargeEnvironmentsMoveFewAtATime(t *testing.T) {
 	}
 	if n, err := d.shareEnvironments(t.Context()); err != nil || n != 3 {
 		t.Fatalf("moved %d of 3, %v", n, err)
+	}
+}
+
+// A write removes little of what no job names, and nothing that a job has named
+// since it was found.
+func TestUnnamedContentGoesInParts(t *testing.T) {
+	d := openTest(t, filepath.Join(t.TempDir(), "queue.db"))
+	defer d.Close()
+	large := strings.Repeat("x", contentBytes)
+	write(t, d, func(tx *Tx) (err error) {
+		for i := range 3 {
+			err = errors.Join(err, tx.putContent(fmt.Sprint("large", i), []byte(large)), tx.putContent(fmt.Sprint("small", i), []byte("{}")))
+		}
+		return err
+	})
+	if parts := expireContent(t, d); len(parts) < 4 || sharedRows(t, d) != 0 {
+		t.Fatalf("removed %v, left %d", parts, sharedRows(t, d))
+	}
+	job := environmentJob("a", "lock")
+	job.NameEnvironment()
+	write(t, d, func(tx *Tx) error { return errors.Join(tx.PutJob(job), tx.ExpireContent([]string{job.EnvironmentID})) })
+	if sharedRows(t, d) != 1 {
+		t.Fatal("removed a job's environment")
 	}
 }
 

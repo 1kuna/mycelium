@@ -107,12 +107,13 @@ func (t *Tx) environment(id string) (files map[string][]byte, err error) {
 	return files, nil
 }
 
-// A write moves up to moveBatch jobs, or moveBytes of them and the rest of the
-// last one: a decision waits for that long.
-const (
-	moveBatch = 10
-	moveBytes = 2 << 20
-)
+// A write moves up to moveBatch jobs, or contentBytes of them and the rest of
+// the last one: a decision waits for that long.
+const moveBatch = 10
+
+// contentBytes bounds what one write moves or removes. SQLite reads every page
+// of what it removes.
+const contentBytes = 2 << 20
 
 // moveRetry is how long a move that failed, on a full disk say, waits.
 var moveRetry = 10 * time.Minute
@@ -209,7 +210,7 @@ func (d *DB) oldEnvironments(ctx context.Context, after int64) (batch []oldEnvir
 		return nil, after, 0, err
 	}
 	defer rows.Close()
-	for size < moveBytes && rows.Next() {
+	for size < contentBytes && rows.Next() {
 		var old oldEnvironment
 		var id string
 		var held int64

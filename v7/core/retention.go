@@ -304,10 +304,25 @@ func (q *Queue) expireJobs(db pruningStore, status *contract.RecordRetentionHeal
 		}
 		q.publishRetentionStatus(*status)
 		if seen < pruneBatch {
-			_, err := db.Write((*store.Tx).ExpireShared)
-			return err
+			return expireContent(db)
 		}
 	}
+}
+
+// expireContent removes the inputs and environment files that no job names.
+func expireContent(db pruningStore) error {
+	var parts [][]string
+	err := db.Read(func(tx *store.Tx) (err error) {
+		parts, err = tx.UnnamedContent(pruneBatch)
+		return err
+	})
+	for _, part := range parts {
+		if err != nil {
+			break
+		}
+		_, err = db.Write(func(tx *store.Tx) error { return tx.ExpireContent(part) })
+	}
+	return err
 }
 
 // expireFamily deletes a job and its pieces in one transaction. It checks
