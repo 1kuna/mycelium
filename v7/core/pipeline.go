@@ -1,7 +1,9 @@
 package core
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -446,6 +448,11 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 		if statErr = q.statAll(ctx, "outputs", true, r.Outputs); statErr == nil {
 			statErr = q.protect(ctx, spec, r.Outputs)
 		}
+		var api *contract.APIError
+		if errors.As(statErr, &api) && api.Code == contract.CodeFileStoreBusy {
+			// The worker has deleted its own copy, so the item runs again.
+			r.Abandoned, r.Error = true, "the stored copy of its result was lost or damaged"
+		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -487,7 +494,7 @@ func (q *Queue) settlePipeline(r contract.PipelineSettlement) error {
 		case j.Pause != nil:
 			q.pause(w, j, *j.Pause)
 		case r.Abandoned:
-			q.requeue(w, j, "resident stopped before accepting the item")
+			q.requeue(w, j, cmp.Or(r.Error, "resident stopped before accepting the item"))
 		case r.Error != "":
 			q.finish(w, j, contract.StateFailed, "pipeline_task_failed", r.Error)
 		default:

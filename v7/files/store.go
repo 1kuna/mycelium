@@ -47,8 +47,10 @@ type Store struct {
 	pressure   chan struct{}
 	peerToken  string // what holders answer to that report no key of their own
 	index      *index
-	damaged    sync.Map    // file key → damage: files here that couldn't be read back; an upload replaces them
-	surviving  atomic.Bool // RequireSecondCopies
+	damaged    sync.Map      // file key → damage: files here to be read, or that couldn't be; an upload replaces them
+	reading    sync.Map      // file key → true: those being read
+	readers    [2]sync.Mutex // one small and one large file at a time
+	surviving  atomic.Bool   // RequireSecondCopies
 	errands    *errands
 	imageMu    sync.Mutex // environment image records, never their archives
 
@@ -87,7 +89,7 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
 	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex()}
-	s.errands = s.index.asks
+	s.errands, s.index.doubt = s.index.asks, s.doubt
 	for _, o := range opts {
 		o(s)
 	}

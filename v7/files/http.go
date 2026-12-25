@@ -111,14 +111,17 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err != nil {
-		if at, statErr := os.Lstat(s.blobPath(sha)); statErr == nil {
-			s.sound(blobFile(contract.FileRef{SHA256: sha, SizeBytes: at.Size()}))
+	if f == nil && !gone && r.Method != http.MethodHead {
+		doubt, _ := s.doubted(sha)
+		if at, statErr := os.Lstat(s.blobPath(sha)); statErr == nil && (doubt || err != nil) {
+			s.doubt(blobFile(contract.FileRef{SHA256: sha, SizeBytes: at.Size()}))
 		}
-	}
-	if f == nil && !gone && r.Method != http.MethodHead && s.lost(sha) {
-		writeError(w, http.StatusUnprocessableEntity, contract.CodeFileDamaged, "the only copy of this file is damaged; upload it again")
-		return
+		if s.lost(sha) { // only wrong bytes stay wrong
+			writeError(w, http.StatusUnprocessableEntity, contract.CodeFileDamaged, "the only copy of this file is damaged; upload it again")
+			return
+		} else if doubt && err == nil {
+			err = unavailable()
+		}
 	}
 	if f != nil && r.Method == http.MethodHead && s.reused != nil {
 		var ok bool
