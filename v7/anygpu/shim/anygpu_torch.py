@@ -304,11 +304,13 @@ def install(torch):
         for (dtype, known), x in zip((inner, (torch.float32, SUMS)), reach):
             if x is not None: a = torch.maximum(a, (1, tail)[which] * steps(dtype, known)[which] * EPS[dtype] * x)
         return torch.maximum(a, loss)
+    least_off = math.inf                                            # how far past right rounding the last refused answer was, by the kindest measure
     def compare(name, got, want, ref, reach, loss, inner, hidden=None, coarse=False, single=False, gone=None):
         """(what differs or '', the rounding of each right output: relative, and as it is). got is this GPU's answer, want the CPU's in the same
         number format and ref the exact one. coarse: every step on the way may have been rounded to the program's own
         format, which leaves much room. But then the difference must look like rounding: it doesn't lean with the answer, and no
         number stands out."""
+        nonlocal least_off
         room = [(0.0, 0.0)] * len(got)
         for i, (a, w, r) in enumerate(zip(got, want, ref)):
             if i and not (a.numel() and w.numel()): continue        # room to work in, which only one of them needs
@@ -348,6 +350,7 @@ def install(torch):
                 if abs(leans) > max(steady, alike): return f"output {i}: {leans:+.2%} off as a whole, which rounding is not", room
                 if coarse and z.numel() and z.max().item() > max(MARGIN, 12 * had[0]): return f"output {i}: {off[z.argmax()].item():.2g} off in one place, far more than elsewhere", room
             if max(had) > MARGIN:
+                least_off = min(least_off, max(had))
                 k = (off / fair[1]).argmax()
                 return f"output {i}: off by {had[0]:.2g} times right rounding here, {had[1]:.2g} at worst ({a[k].item():.6g} for {r[k].item():.6g}); {MARGIN} is allowed", room
         return "", room
@@ -732,7 +735,7 @@ def install(torch):
 
         def judge(self, f, args, kw, flat, key, more, did=()):
             """run the operation, and see whether its answer is right"""
-            nonlocal slow
+            nonlocal slow, least_off
             s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
             named = dict(zip([a.name for a in s.arguments], args)) | kw
             if (sparse(flat) or CHECK and sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
@@ -818,8 +821,13 @@ def install(torch):
             if not bad:
                 if own and not any_order: reach = sensitivity(run, cargs, ckw, ref, 1)
                 bad, room = compare(name, got, want, ref, reach, loss, inner, hidden)
-                if bad and own and not any_order:          # by chance one try can miss how much an input matters, so look closer
-                    reach, loss = sensitivity(run, cargs, ckw, ref, 8), [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
+                # By chance a few tries can miss how much an input matters, so look closer, and closer still before refusing what
+                # that could explain: of a thousand numbers, 8 tries give the unluckiest a third of its room.
+                for tries in (8, 64):
+                    if not bad or not own or any_order or tries > 8 and least_off > 5 * MARGIN: break
+                    least_off = math.inf
+                    reach = sensitivity(run, cargs, ckw, ref, tries)
+                    if tries == 8: loss = [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
                     many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
                     single = torch.Tag.pointwise in f.tags and "backward" not in name
                     size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(full)]

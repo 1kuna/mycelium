@@ -1,5 +1,5 @@
 """Programs a check must not break, and wrong ones it must end whatever they do. life.py HOW, in a run that checks itself.
-right: spread, threads, views, room, cpu. wrong: caught, thread."""
+right: spread, threads, views, room, cpu, rare. wrong: caught, thread."""
 import os, queue, sys, threading, time, torch
 import anygpu_torch as shim
 how, began = sys.argv[1], time.time()
@@ -39,6 +39,16 @@ elif how == "cpu":                                                 # work on the
     for _ in range(3000): x = x * 1
     assert not _len_torch_dispatch_stack()
     x = torch.randn(100); x * 1; x.cuda() * 1, on(100).tanh(); assert shim.R["kinds"].get("aten::mul") and shim.R["kinds"].get("aten::tanh"), shim.R["kinds"]       # but the GPU's first calls still are
+elif how == "rare":                                                # a few numbers of many lose what right rounding rarely does, but may
+    on(100).tanh(); worst = shim.R["rounding"]["float32"][1]; gen = torch.Generator().manual_seed(0)
+    def lose(y, args, *_):
+        if y.shape != (512, 512): return y
+        a, b = (x.cpu().double() for x in args[:2]); at = torch.randint(2**18, (100,), generator=gen)
+        most = 3 * 3 * worst * 2**-24 * (2 * a.square() @ b.square()).sqrt()
+        y = y.cpu().double(); y.view(-1)[at] = ((a @ b) + .6 * most).view(-1)[at]
+        return y.float().to(args[0].device)
+    shim.WRONG = "mm", lose
+    checked = shim.R["checked"]; on(512, 64) @ on(64, 512); assert shim.R["checked"] > checked
 elif how == "caught":                                              # as handling of too little memory often does
     wrong()
     while until(40):

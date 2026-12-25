@@ -399,7 +399,7 @@ func TestChecksInEveryKindOfProgram(t *testing.T) {
 	if python == "" {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
-	for how, wrong := range map[string]bool{"spread": false, "threads": false, "views": false, "room": false, "cpu": false, "caught": true, "thread": true} {
+	for how, wrong := range map[string]bool{"spread": false, "threads": false, "views": false, "room": false, "cpu": false, "rare": false, "caught": true, "thread": true} {
 		t.Run(how, func(t *testing.T) {
 			dir := t.TempDir()
 			env, err := Install(dir, "cuda", Run, "one")

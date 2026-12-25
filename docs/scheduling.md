@@ -173,8 +173,8 @@ during 15 minutes of training a small image network or a small transformer:
   of kinds of operations. A round of all kinds took about a minute of run time on Apple and 3 to 4 minutes on
   the NVIDIA machine. When other work there wanted twice the cores it has, a round took up to
   half an hour. A larger program needs longer. So does an error in only one call of many.
-- **Right operations weren't called wrong** in 51,000 drawn checks, in 32-bit, float16 and bfloat16
-  on both makers.
+- **Calling a right operation wrong is rare, but happens.** Of about 70,000 drawn checks, in 32-bit, float16 and
+  bfloat16, one did: one number of a convolution's gradient, on Apple. Its cause is fixed. The job then runs again as written.
 - **The cost** on Apple was 1.5% (give or take 0.6) for the image network and 1.0% (0.4) for the transformer.
   First calls come on top: up to about a minute of checking at the start.
 - **No check may cost the job its memory or much time.** One takes at most half of the
