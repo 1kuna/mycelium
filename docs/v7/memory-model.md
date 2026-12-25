@@ -111,8 +111,9 @@ help. Then, in this order:
 2. The least important jobs go, only as many as make up for the shortage. Among
    equals, those furthest past what they count for go first, then those that can
    resume, then the youngest.
-3. Production and interactive jobs go only when nothing else is left, and only
-   if they use more than they were granted. Inside its grant, neither is ever
+3. Production and interactive jobs go only when nothing else is left, not even
+   a killed job that has yet to end, and only if they use more than they were
+   granted. They don't wait for that job once RAM is about to run out. Inside its grant, neither is ever
    stopped for memory.
 
 What was stopped counts as room on its way back, so nobody else goes for the
