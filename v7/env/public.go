@@ -188,6 +188,12 @@ func publicWheelFinding(r contract.EnvironmentRecipe) string {
 	}
 }
 
+// Keys are the names a recipe's environment can have in the cache, before a
+// build of unpinned requirements names one after the wheels it picked.
+func Keys(r contract.EnvironmentRecipe) []string {
+	return []string{r.Key, r.ImageKey, publicRecipeKey(r)}
+}
+
 func publicRecipeKey(r contract.EnvironmentRecipe) string {
 	r.PublicPackages = false
 	if r.WheelProject != "" {

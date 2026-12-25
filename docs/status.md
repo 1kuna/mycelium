@@ -130,6 +130,7 @@ a `reason` it is unknown). Mycelium doesn't predict completion (MY-49).
 percent. `stall` means a running job has shown no sign of work for far longer
 than finished runs of the same project and name took. The job
 keeps running ([how it is judged](../skills/mycelium/references/waiting.md#stalled-or-slow)).
+Before the command starts, `reason` says what the job is setting up and for how long.
 `myce status --project PROJECT --since 24h` counts a project's jobs and lists
 what failed or stalled, and the results whose [rebuilt form](scheduling.md#gpu-forms)
 was found wrong later.

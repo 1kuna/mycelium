@@ -14,6 +14,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
+	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
 
@@ -201,7 +202,7 @@ func logRoomHolds(snap contract.Snapshot, before, after map[string]contract.Reas
 			continue
 		}
 		mv := &snap.Machines[i]
-		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(plan.Room(mv), len(mv.Running)))
+		log.Printf("queue: job %s held for room on %s: %s; %s", id, r.Machine, r.Detail, mv.Sample.RAMEvidence(room.RAM(mv, snap.Now), len(mv.Running)))
 	}
 }
 
@@ -863,7 +864,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	a := &store.Attempt{
 		Ref: contract.AttemptRef{Job: wj.ID, Attempt: wj.Attempt}, Machine: st.Machine, Session: m.rec.Session,
 		Variant: st.Variant, VariantKey: contract.VariantKeyOn(v, kind), Target: v.Target.On(kind), Devices: st.Devices, Whole: st.Whole, Cores: st.Cores,
-		Expected: st.Expected, Aside: st.Aside, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
+		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, CutOff: wj.CutOff, GrantedAt: w.now,
 	}
@@ -1056,13 +1057,12 @@ func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int)
 
 // settingUp says whether a machine that keeps reporting is still preparing j's
 // attempt: it installs an environment or repeats an extension's check first.
-func (q *Queue) settingUp(w *txn, j *store.Job) bool {
-	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+func (q *Queue) settingUp(j *store.Job, a *store.Attempt, now time.Time) bool {
 	if j.State != contract.StateRunning || a == nil || !a.Prepare || a.StartedAt != nil || !a.Live() {
 		return false
 	}
 	m := q.machines[a.Machine]
-	return m != nil && w.now.Sub(m.lastSeen) <= m.allowance() &&
+	return m != nil && now.Sub(m.lastSeen) <= m.allowance() &&
 		(a.Phase == "" || a.Phase == contract.PhaseStaging || a.Phase == contract.PhasePreparing)
 }
 
@@ -1070,7 +1070,8 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
 	}
-	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && pausesWindow(p.Reasons[j.ID].Code) || q.settingUp(w, j))
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && pausesWindow(p.Reasons[j.ID].Code) || q.settingUp(j, a, w.now))
 	switch {
 	case !wait && j.StartWait != nil:
 		q.endStartWait(w.job(j.ID), w.now)

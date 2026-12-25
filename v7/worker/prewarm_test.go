@@ -1280,7 +1280,7 @@ type weightedTree struct {
 	shares chan int
 }
 
-func (p weightedTree) SetShare(share int) error { p.shares <- share; return nil }
+func (p weightedTree) SetShare(share int, _ float64) error { p.shares <- share; return nil }
 func (weightedTree) Reading() (contract.AttemptReading, error) {
 	return contract.AttemptReading{}, nil
 }

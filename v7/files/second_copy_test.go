@@ -871,3 +871,64 @@ func TestCheckingACopyLeavesRecordsAlreadyReadAlone(t *testing.T) {
 		t.Fatal("the check changed a record read before it")
 	}
 }
+
+// scanIndex calls scanned just after a scan read the rows.
+type scanIndex struct {
+	*copyIndex
+	scanned func()
+}
+
+func (i scanIndex) OldestFiles() ([]contract.FileRef, error) {
+	refs, err := i.copyIndex.OldestFiles()
+	i.scanned()
+	return refs, err
+}
+
+// A sweep removes files one by one and their rows together at its end. A
+// queue that just started runs its first scan beside one.
+func TestFirstScanBesideASweepForgetsWhatTheSweepRemoves(t *testing.T) {
+	s, c, index, _ := secondCopies(t)
+	before, during := store(t, s, "before"), store(t, s, "during")
+	store(t, s, "kept")
+	lost := store(t, s, "lost")
+	copyAll(t, c)
+	remove := func(ref contract.FileRef) {
+		if err := s.Remove(t.Context(), ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file that goes missing by itself must still count as lost.
+	if err := errors.Join(s.removeStored(lost.SHA256), os.Remove(blobPath(c.path, lost.SHA256))); err != nil {
+		t.Fatal(err)
+	}
+	clear(c.copies.files) // the queue restarts
+	remove(before)
+	c.index = scanIndex{index, func() { remove(during) }}
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	if n := counts(t, c); n.Files != 2 || n.NoCopy != 1 || n.OneCopy != 0 {
+		t.Fatalf("want one kept file and one lost: %+v", n)
+	}
+}
+
+func TestNewFilesDoNotHoldBackTheScan(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	copyAll(t, c)
+	scans := 0
+	c.index = scanIndex{index, func() { scans++ }}
+	flush, more := c.flush, 3
+	c.flush = func(root *os.Root, path string) error {
+		if more > 0 { // another file lands while each is copied
+			more--
+			clock.Advance(scanEvery / 2)
+			store(t, s, fmt.Sprint("new ", more))
+		}
+		return flush(root, path)
+	}
+	store(t, s, "first")
+	copyAll(t, c)
+	if n := counts(t, c); scans != 1 || n.Files != 4 || n.OneCopy != 0 {
+		t.Fatalf("want one scan in an hour and a half of copying, and every file copied: %d scans, %+v", scans, n)
+	}
+}

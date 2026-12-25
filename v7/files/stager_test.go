@@ -315,6 +315,71 @@ func TestStageSourceInParts(t *testing.T) {
 	}
 }
 
+// A launch is refused on Owes before anything is evicted, so it may never ask
+// for more than staging then gets by with.
+func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
+	q, nas := newQueueSide(t), t.TempDir()
+	launch := q.uploadedLaunch(t, bytes.Repeat([]byte("a"), 300<<10))
+	launch.Inputs["more/twice.bin"] = launch.Inputs["data/in.csv"]
+	for i := range 20 { // which take far less than the room asked for each
+		launch.Inputs[fmt.Sprintf("a/b/c/%d.json", i)] = launch.Inputs["cfg.json"]
+	}
+	tree := bytes.Repeat([]byte("b"), 200<<10)
+	writeFile(t, nas+"/tree/one.bin", tree)
+	launch.SharedInputs = map[string]contract.SharedInput{"tree": {NAS: "tree", Manifest: contract.FileManifest{"one.bin": refOf(tree)}}}
+	const total = 1000 * gib
+	for _, warm := range []string{"", "cached", "replayed private"} {
+		if warm == "replayed private" {
+			launch.WorkerData = contract.WorkerDataEphemeral
+		}
+		stage := func(lent, room uint64) (written, held uint64, err error) {
+			root, home := t.TempDir(), t.TempDir()
+			work := filepath.Join(home, "work")
+			if warm != "" {
+				if _, err := NewStager(root, nas, q.t, nil).Stage(t.Context(), launch, work); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.RemoveAll(work); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Mkdir(work, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sweep := NewSweeper(lent).(*sweeper)
+			s := NewStager(root, nas, q.t, sweep)
+			clones := s.clones(work)
+			used := func() uint64 {
+				n := treeBytes(root) + treeBytes(filepath.Join(home, "scratch"))
+				if !clones {
+					n += treeBytes(work)
+				}
+				return n
+			}
+			before := used()
+			sweep.disk = func(string) (uint64, uint64, error) {
+				return Floor(total) + room - min(room, used()-min(used(), before)), total, nil
+			}
+			written, held, err = s.Owes(t.Context(), launch, work)
+			if err != nil || written == 0 || held == 0 {
+				t.Fatalf("owes %d and %d: %v", written, held, err)
+			}
+			_, err = s.Stage(t.Context(), launch, work)
+			return written, held, err
+		}
+		written, held, err := stage(0, gib)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := stage(0, written-1); !errors.Is(err, ErrNoRoom) {
+			t.Errorf("%q: owed %d of disk, but staged in less: %v", warm, written, err)
+		}
+		if _, _, err := stage(held-1, gib); !errors.Is(err, ErrNoRoom) {
+			t.Errorf("%q: owed %d of the reservation, but staged in less: %v", warm, held, err)
+		}
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)

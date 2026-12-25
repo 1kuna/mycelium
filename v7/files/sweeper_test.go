@@ -646,6 +646,28 @@ func TestRestoringTheFloorKeepsWhatProductionReads(t *testing.T) {
 	}
 }
 
+// A production launch whose files are all here asks for no bytes, but the disk
+// must be at its floor. It was refused while another job's image could go.
+func TestProductionLaunchWithNothingToWriteRestoresTheFloor(t *testing.T) {
+	vol, freed := t.TempDir(), uint64(0)
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{{Key: "image", Volume: vol, Bytes: 8 * gib}}}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"image": "production"})
+	short := uint64(30 * gib)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) - short + freed, 1000 * gib, nil }
+	if err := CheckHeadroom(t.Context(), s, vol, 1); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
+		t.Fatalf("removed %v for a launch that still can't fit: %v", cache.removed, err)
+	}
+	short = 5 * gib
+	if err := CheckHeadroom(WithSpare(t.Context()), s, vol, 1); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
+		t.Fatalf("other work's launch removed %v: %v", cache.removed, err)
+	}
+	if err := CheckHeadroom(t.Context(), s, vol, 1); err != nil || !reflect.DeepEqual(cache.removed, []string{"image"}) {
+		t.Fatalf("production's launch removed %v: %v", cache.removed, err)
+	}
+}
+
 // A write ahead of need takes only entries nobody reads: never a running
 // attempt's, never one queued work reads, and it gives up instead.
 func TestPrefetchEvictsOnlyEntriesNobodyReads(t *testing.T) {

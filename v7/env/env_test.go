@@ -685,7 +685,11 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	checks := func() int {
 		n := 0
 		for _, s := range r.started() {
-			if s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+			check := s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh")
+			if s.Check != check {
+				t.Fatalf("%q is a check: %t", s.Command, s.Check) // only a check is watched for hanging
+			}
+			if check {
 				if s.Record == nil || s.Dirs.Root != req.QualificationRoot {
 					t.Fatal("check omitted its attempt-local custody journal")
 				}

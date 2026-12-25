@@ -14,7 +14,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/plan"
+	"mycelium/v7/room"
 )
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
@@ -62,7 +62,7 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 		phase = "registry_wait"
 	}
 	mv := w.memoryViewLocked(sample)
-	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, ramEvidence(&mv))
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, w.ramEvidence(&mv))
 	p.yielded = map[string]string{"ram": "other work needed its RAM", "disk": "the cache volume was nearly full"}[reason]
 	p.cancel(cause)
 }
@@ -480,7 +480,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 		return 0
 	}
 	mv := w.memoryViewLocked(s)
-	return plan.Room(&mv)
+	return room.RAM(&mv, w.clock.Now())
 }
 
 // shortOfRAM has p's build wait for more room than it ran short with.
@@ -499,8 +499,8 @@ func (w *worker) shareBuild(p *preparation) {
 	tree, share, same := p.tree, p.share, p.treeShare == p.share
 	p.treeShare = share
 	w.mu.Unlock()
-	if weighted, ok := tree.(interface{ SetShare(int) error }); ok && !same {
-		if err := weighted.SetShare(share); err != nil {
+	if weighted, ok := tree.(interface{ SetShare(int, float64) error }); ok && !same {
+		if err := weighted.SetShare(share, 1); err != nil {
 			log.Printf("worker: environment %.12q: share: %v", p.key, err)
 		}
 	}
@@ -584,7 +584,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 			held, reckoned = contract.AddBytes(held, p.usedRAM), contract.AddBytes(reckoned, 2*max(p.usedRAM, p.shortRAM))
 		}
 	}
-	short, room := s.Pools[i].AtAdmissionReserve(), plan.Room(&mv)
+	short, room := s.Pools[i].AtAdmissionReserve(), room.RAM(&mv, now)
 	soon := !short && !s.MemoryStale && room > 0 && running > 1 && float64(room) <= w.ramFalls*yieldTime.Seconds()
 	if !short && !soon && (s.MemoryStale || room > 0) {
 		w.ramYield = time.Time{}
