@@ -83,6 +83,8 @@ type Cache struct {
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
+	downloadSizes sync.Map // download cache folder -> measuredDownloads
+
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
 	viewMu      sync.Mutex // serializes capability proofs
@@ -2094,6 +2096,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			out = append(out, downloads)
 		}
 	}
+	out = append(out, c.packageDownloads()...)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
@@ -2118,7 +2121,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := range out {
-		out[i].InUse = c.recovered > 0 || c.inUse[out[i].Key] > 0
+		out[i].InUse = out[i].InUse || c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
 	return out
 }
@@ -2129,6 +2132,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
+	}
+	if slices.Contains(packageDownloads, key) {
+		return c.removePackageDownloads(key)
 	}
 	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(strings.TrimSuffix(digest, partialWheel)) {
 		return c.removePublicWheel(key)
