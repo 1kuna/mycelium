@@ -743,7 +743,7 @@ func TestMemoryStopNeedsALargerOpening(t *testing.T) {
 	}
 	e.q.mu.Lock()
 	defer e.q.mu.Unlock()
-	if got := e.q.jobs[j.ID].Refusals.RAM("m1"); got.Need["ram"] != 11<<30 || got.Stands(&contract.MachineView{Sample: contract.Sample{At: got.At.Add(time.Second)}}, e.clock.Now()) {
+	if got := e.q.jobs[j.ID].Refusals.RAM("m1"); got.Need["ram"] != 11<<30 || got.Stands(&contract.MachineView{}, e.clock.Now()) {
 		t.Fatalf("retry %+v, want it to need 11 GiB there", got)
 	}
 }
