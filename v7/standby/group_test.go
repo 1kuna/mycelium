@@ -58,7 +58,14 @@ func (f *fleet) start(machine string, seeds bool) {
 	}
 	n, err := Start(c)
 	must(f.t, err)
-	f.members[machine] = &queue{Node: n}
+	q := &queue{Node: n}
+	f.members[machine] = q
+	f.t.Cleanup(func() { // before its folder goes
+		if q.db != nil {
+			q.db.Close()
+		}
+		n.Close()
+	})
 	if seeds {
 		f.lead(machine)
 		f.line, err = Lineage(c.Queue)
