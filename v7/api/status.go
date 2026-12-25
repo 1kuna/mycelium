@@ -6,12 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -770,6 +772,10 @@ func (s *server) statusView(ctx context.Context) (contract.View, error) {
 	return v, err
 }
 
+var statusGzipWriters = sync.Pool{
+	New: func() any { return gzip.NewWriter(io.Discard) },
+}
+
 func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	o, err := parseStatusQuery(r.URL.Query())
 	if err != nil {
@@ -791,9 +797,13 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	for _, enc := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
 		if strings.EqualFold(strings.TrimSpace(strings.SplitN(enc, ";", 2)[0]), "gzip") {
 			w.Header().Set("Content-Encoding", "gzip")
-			z := gzip.NewWriter(w)
+			z := statusGzipWriters.Get().(*gzip.Writer)
+			z.Reset(w)
 			_, _ = z.Write(data)
 			_ = z.Close()
+			// Drop the response writer reference even after a failed write.
+			z.Reset(io.Discard)
+			statusGzipWriters.Put(z)
 			return
 		}
 	}
