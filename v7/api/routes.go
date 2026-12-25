@@ -683,7 +683,7 @@ func (s *server) setPolicy(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: string(doc)})
+	reply(w, contract.PolicyDocument{Revision: p.Revision, YAML: string(doc), Warning: p.Warning})
 }
 
 func (s *server) parity(w http.ResponseWriter, r *http.Request) {

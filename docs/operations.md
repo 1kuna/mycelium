@@ -1891,12 +1891,16 @@ machines:
   MACHINE: {classes: [production]}
 ```
 
-`MACHINE` is its ID as `myce spec check --resolve` prints it. The queue does not check that a machine
-by that name exists, so confirm with `myce spec check --resolve` that an experiment
-is refused there. Work already running there finishes. To undo it, remove the rule.
-A queue from before this setting refuses the policy with `field machines not found`,
-and will not open with one stored: **remove the rule before going back to such a
-release**. [Project placement policy](scheduling.md#job-priority-and-owner-policy)
+`MACHINE` is its ID as `myce spec check --resolve` prints it. `myce policy set`
+warns when no machine by that name has joined; one that is only offline counts
+as joined. Confirm with `myce spec check --resolve` that an experiment is
+refused there. Work already running there finishes. To undo it, remove the rule.
+
+A queue from before this setting starts with the rule stored but **ignores it**,
+so the machine takes every class again. Setting a policy there drops the rule
+for good. After going forward again, check `myce policy get --yaml` and put the
+rule back if it is gone.
+[Project placement policy](scheduling.md#job-priority-and-owner-policy)
 
 ### Disk
 

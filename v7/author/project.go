@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // projectName is the project that work in the checkout at root belongs to: the
@@ -24,6 +25,25 @@ func projectName(root string) (name, note string) {
 	if repo != "" || !temporary(mainCheckout(home)) {
 		return strings.ToLower(inferredProject(home)), ""
 	}
+	// A sender may be in a folder on a network share that stalled, and then
+	// nothing that looks there can be stopped, only left behind.
+	sender := make(chan string, 1)
+	go func() { sender <- senderProject() }()
+	select {
+	case name = <-sender:
+	case <-time.After(senderWait):
+	}
+	if name != "" {
+		return name, "this temporary folder names no project, so the work is filed under " + name + ", which it was sent from; --project NAME changes that"
+	}
+	return "default", "this temporary folder names no project, so the work is filed under default; --project NAME files it under yours"
+}
+
+// senderWait is far longer than the lookup takes on working disks.
+const senderWait = 2 * time.Second
+
+// senderProject is the project of the nearest sender that is in one, or "".
+func senderProject() string {
 	own, _ := os.UserHomeDir()
 	for _, dir := range senders() {
 		top, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output()
@@ -31,10 +51,10 @@ func projectName(root string) (name, note string) {
 		if err != nil || from == "" || from == own || temporary(from) {
 			continue
 		}
-		name, _ = projectName(from)
-		return name, "this temporary folder names no project, so the work is filed under " + name + ", which it was sent from; --project NAME changes that"
+		name, _ := projectName(from)
+		return name
 	}
-	return "default", "this temporary folder names no project, so the work is filed under default; --project NAME files it under yours"
+	return ""
 }
 
 // repository follows clones of folders on this computer to the first repository
@@ -121,8 +141,9 @@ var senders = func() []string {
 	}
 	folder := map[string]string{}
 	if runtime.GOOS == "darwin" && len(pids) > 0 {
-		// It exits 1 when it may not read one of them.
-		out, _ := exec.Command("/usr/sbin/lsof", "-a", "-d", "cwd", "-Fn", "-p", strings.Join(pids, ",")).Output()
+		// It exits 1 when it may not read one of them. Without -b it looks at
+		// every mounted share first.
+		out, _ := exec.Command("/usr/sbin/lsof", "-b", "-w", "-a", "-d", "cwd", "-Fn", "-p", strings.Join(pids, ",")).Output()
 		pid := ""
 		for line := range strings.Lines(string(out)) {
 			switch line = strings.TrimRight(line, "\n"); line[:min(1, len(line))] {
