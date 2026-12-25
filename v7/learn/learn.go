@@ -389,24 +389,35 @@ func Build(prior *State, obs []contract.Observation, now time.Time) contract.Est
 	for _, o := range sorted {
 		e.fold(o)
 	}
-	e.usual, e.elsewhere = map[string]lately{}, map[string]map[string]lately{}
+	usual := map[string]lately{}
+	e.elsewhere = map[string]map[string]lately{}
 	for _, k := range slices.Sorted(maps.Keys(e.Builds)) {
 		if parts := strings.Split(k, "\x00"); len(parts) == 3 {
 			here := buildKey(parts[0], parts[1], "")
-			e.usual[here] = append(e.usual[here], e.Builds[k]...)
+			usual[here] = append(usual[here], e.Builds[k]...)
 			if e.elsewhere[parts[2]] == nil {
 				e.elsewhere[parts[2]] = map[string]lately{}
 			}
 			e.elsewhere[parts[2]][parts[0]] = append(e.elsewhere[parts[2]][parts[0]], e.Builds[k]...)
 		}
 	}
+	e.usual = make(map[string]build, len(usual))
+	for here, all := range usual {
+		e.usual[here] = build{all.middle(), len(all)}
+	}
 	return e
 }
 
 type estimator struct {
 	*State
-	usual     map[string]lately            // machine and fingerprint -> all its builds
+	usual     map[string]build             // machine and fingerprint -> the middle of all its builds
 	elsewhere map[string]map[string]lately // recipe -> machine -> its builds there
+}
+
+// build is how many seconds a build takes, going by that many of them.
+type build struct {
+	seconds float64
+	of      int
 }
 
 // lately is how many seconds the last horizon builds took, oldest first. Their
@@ -431,10 +442,8 @@ func (e *estimator) buildTime(m *contract.MachineView, r *contract.EnvironmentRe
 		}
 	}
 	if len(took) == 0 {
-		took = e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
-	}
-	if len(took) == 0 {
-		return 0, false
+		usual := e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
+		return usual.seconds, usual.of > 0
 	}
 	return took.middle(), true
 }
@@ -444,14 +453,14 @@ func (e *estimator) buildTime(m *contract.MachineView, r *contract.EnvironmentRe
 func (e *estimator) setupSure(ephemeral bool, v contract.Variant, m contract.MachineView) time.Duration {
 	total := 0.0
 	for _, r := range v.LaunchBuilds(ephemeral, &m) {
-		took := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]
-		if len(took) == 0 {
-			took = e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
+		took := e.usual[buildKey(m.ID, m.Inventory.Fingerprint, "")]
+		if own := e.Builds[buildKey(m.ID, m.Inventory.Fingerprint, r.Key)]; len(own) > 0 {
+			took = build{own.middle(), len(own)}
 		}
-		if len(took) < 2 {
+		if took.of < 2 {
 			return 0
 		}
-		total += took.middle()
+		total += took.seconds
 	}
 	return secs(total)
 }

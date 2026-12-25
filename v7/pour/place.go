@@ -417,6 +417,7 @@ func prefer(a, b *choice) int {
 	busy := func(c *choice) float64 { return -c.r.m.idle / max(1, c.r.m.cores) }
 	return cmp.Or(
 		falseFirst(a.back, b.back),
+		falseFirst(!x.j.gathers(x), !y.j.gathers(y)),                         // other work left there for it
 		falseFirst(x.m.v.Role == "interactive", y.m.v.Role == "interactive"), // someone may be using it
 		falseFirst(x.squeezed, y.squeezed),
 		falseFirst(x.away, y.away),
@@ -758,9 +759,11 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			best = &o
 			continue
 		}
+		// The least important work makes way first, but not where j gets its
+		// room so much later that the next pass would clear another machine too.
 		tiers := cmp.Compare(best.tier, o.tier)
-		if o.kept || best.kept {
-			tiers = 0 // work already left there for it
+		if o.kept || best.kept || tiers < 0 && o.total/2 > best.total || tiers > 0 && best.total/2 > o.total {
+			tiers = 0 // by then work has already left there for it
 		}
 		if cmp.Or(tiers, cmp.Compare(o.total, best.total)) < 0 {
 			best = &o
@@ -769,26 +772,25 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if best == nil || coming <= best.finish+best.r.spread {
 		return false
 	}
-	alternative, lost := wait, best.cost
+	alternative, sure := wait, time.Duration(0)
 	if now.r != nil {
-		alternative = now.finish
+		alternative, sure = now.finish, min(now.r.ready, now.r.est.SetupSure)
 		if len(now.r.v.LaunchBuilds(isPrivate(j.v, now.r.v), now.r.m.v)) > 0 {
-			// Work is lost only for time that builds there have really taken.
-			// What it lost before counts too: such jobs come again and again.
-			alternative -= max(0, now.r.ready-now.r.est.SetupSure)
-			for _, l := range best.out {
-				if l.h.a != nil && l.h.j != nil && urgent(j) && !p.keeps(l.h) {
-					lost += l.h.j.v.Thrown
-				}
-			}
+			alternative -= now.r.ready - sure // work is lost only for time that builds there have really taken
 		}
 	}
 	if len(best.out) > 0 || now.r != nil {
 		gain := alternative - best.finish
-		if now.r != nil && gain <= lost+best.r.spread {
+		// Room that work was stopped for is worth waiting for unless starting
+		// now is clearly sooner. Before anything stops it is the other way round.
+		lost, side := best.cost, time.Duration(1)
+		if best.kept && len(best.out) == 0 {
+			side = -1
+		}
+		if now.r != nil && gain <= lost+side*best.r.spread {
 			// A run that is only guessed is the same guess on both machines, so
 			// what tells them apart is how soon each has it started.
-			if now.r.known || best.r.known || now.r.est.SetupSure-best.starts <= lost+p.bearable(best.r) {
+			if now.r.known || best.r.known || sure-best.starts <= lost+side*p.bearable(best.r) {
 				return false // starting now is as good
 			}
 		}
@@ -877,9 +879,11 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		}
 	}
 	l.cost = p.loss(h)
-	if !urgent(j) && !p.keeps(h) {
+	if !p.keeps(h) {
 		// What it lost before counts too. Each stop may be worth it by itself,
 		// but work that comes again and again would keep it from ever finishing.
+		// So all it can lose is what one job could gain, and that includes
+		// urgent work, unless that has no other room to start in now.
 		l.cost += h.j.v.Thrown
 	}
 	if l.to.r != nil {
