@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -158,7 +159,7 @@ func (n *QueueNode) open() error {
 			if err != nil {
 				return findings // the variant compiler reports malformed wheel plans
 			}
-			checked := make(map[contract.FileRef]bool, len(refs))
+			checked, missing := make(map[contract.FileRef]bool, len(refs)), len(findings)
 			for _, ref := range refs {
 				if checked[ref] {
 					continue
@@ -172,6 +173,11 @@ func (n *QueueNode) open() error {
 				if !present {
 					findings = append(findings, &contract.APIError{Status: 400, Code: "job_environment_invalid",
 						Message: "upload the project wheel with SHA-256 " + ref.SHA256 + " and the locked size before submitting"})
+				}
+			}
+			if len(findings) == missing {
+				if err := blobs.ProtectProjectWheels(ctx, s.Project, slices.Collect(maps.Keys(checked))); err != nil {
+					findings = append(findings, err)
 				}
 			}
 			return findings
@@ -188,15 +194,13 @@ func (n *QueueNode) open() error {
 		return err
 	}
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
+	if n.standby != nil {
+		blobs.RequireSecondCopies()
+	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
 	n.backup = &queueBackup{queue: q, stage: filepath.Join(local, "queue-backup.staging"), clock: cfg.Clock, budget: budget, dir: local}
 	if cfg.FileStore.Mount != "" {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
-		if cfg.FileStore.Migrate {
-			if err := n.cold.RestoreUploads(); err != nil {
-				return errors.Join(err, q.Close())
-			}
-		}
 	}
 	if n.cold != nil {
 		pause := filepath.Join(local, "file-store.pause")
@@ -232,6 +236,8 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.QueueBackup = n.backup.health
 	if n.cold != nil {
 		o.FileCopies = n.cold.Health
+	} else if n.standby != nil {
+		o.FileCopies = n.store.CopiesHealth
 	}
 	o.Queue = contract.QueueID(n.Queue.ID())
 	o.FeedbackDir = state.InboxDir(n.cfg.DB)
@@ -286,7 +292,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		defer joined.Done()
 		n.pruneRecords(ctx)
 	}()
-	n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
+	n.store.KeepCopies(ctx, n.host, n.Queue.OwnedFiles)
 	if n.secondCopies != nil {
 		go n.secondCopies(ctx)
 	}

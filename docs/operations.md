@@ -1148,7 +1148,7 @@ long as that MiB took to reach the share's storage, so it slows down when the
 disk or share is busy. Only copies that make room for waiting uploads skip the
 rests. Set
 `nas_copy_bytes_per_second` in the same file for a fixed ceiling as well. One
-budget covers these copies, the queue backup and legacy upload recovery. The
+budget covers these copies and the queue backup. The
 queue reads it at startup, and an omitted or zero value sets no ceiling. Use
 the [shared disk gates](#share-a-queue-hosts-disk-with-a-worker) to choose it
 before the first backlog is copied.
@@ -1159,9 +1159,7 @@ Have these ready before you start. The configuration files come from your
 private inventory:
 
 - `queue-backup.db`, from the backup directory on the independent mount;
-- `file-store.json`, without `"migrate": true`. That setting belongs to a
-  finished cutover and would import old upload sessions and expiry markers
-  again;
+- `file-store.json`;
 - `queue-backup.json`, so backups continue.
 
 A `queue-backup.bin` belongs to the retired replicated queue, and this release
@@ -1605,6 +1603,11 @@ exposing the queue to workers.
 [a queue that survives its own machine](design-queue-failover.md). It's off by
 default and doesn't add a second machine yet, so it protects nothing by itself.
 Use it on generated data until the other build steps are in.
+
+Results, saves, submissions and extension registrations then also wait until
+their files are on the NAS or kept by another machine. Only the NAS keeps a
+second copy of project wheels. If nothing can take a file, nothing waits, and
+`myce health` counts the files with one copy.
 
 The database then moves into `standby/`, beside where it was. Each commit is
 synced to a log there before any reply leaves, so `standby/queue.db` alone may

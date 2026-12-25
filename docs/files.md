@@ -376,18 +376,11 @@ A command in another language writes the same layout itself:
 
 ### Older checkpoint formats
 
-New submissions use only `checkpoint: local_files`. A resumable plain command
+Submissions use only `checkpoint: local_files`. A resumable plain command
 without it, or with `checkpoint: local_first`, is refused with
 `checkpoint_policy_unsupported`. `local_files` doesn't cover pieces, `after:`
 stages, extensions or `worker_data` jobs yet; those still declare
-`resumable: true` with no checkpoint policy. Queued and paused work
-accepted in an older format keeps its writer: on its next start on a current
-worker, Mycelium verifies the old save and launches the command with the
-checkpoint layout it expects. A conversion that fits in the queue store
-publishes before launch. If it exceeds the store's available capacity, the
-command starts from verified local staging and the conversion publishes to the
-NAS after startup. The previous NAS save remains the resume point until
-publication is accepted. The next release drops this conversion.
+`resumable: true` with no checkpoint policy.
 
 ### Where a resume runs
 

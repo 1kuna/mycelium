@@ -1432,13 +1432,16 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	err, epoch := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch
+	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch, q.specOf(r.Ref.Job)
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	files := resultFiles(r)
 	statErr := q.statAll(ctx, "outputs", true, files)
+	if statErr == nil {
+		statErr = q.protect(ctx, spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
@@ -1477,8 +1480,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		if r.StartedAt != nil {
 			q.started(w, a, *r.StartedAt, 0) // the command began and ended between two check-ins
 		}
-		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
+		w.name(j.Spec, refs(r.Kept)...)
 		a.ResultTransferred = true
 		outcome := r.Outcome
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt {
@@ -1585,12 +1588,16 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	q.mu.Lock()
 	ack, ok, err := check()
 	epoch = q.epoch
+	spec := q.specOf(p.Ref.Job)
 	q.mu.Unlock()
 	if !ok {
 		return ack, err
 	}
 	files := checkpointFiles(p)
 	statErr := q.statAll(ctx, "checkpoint", true, files)
+	if statErr == nil {
+		statErr = q.protect(ctx, spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1671,7 +1678,7 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 				}
 			}
 		}
-		w.see = append(w.see, refs(files)...)
+		w.name(j.Spec, refs(files)...)
 		return nil
 	})
 	if err != nil {

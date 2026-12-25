@@ -316,7 +316,7 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 
 // exchange gives each attempt its own progress watch. Only replay-safe
 // requests are resent after an ambiguous failure. A 429 is a refusal and
-// can be retried even for writes.
+// can be retried even for writes, and so can one that waits for file copies.
 func (c *Client) exchange(ctx context.Context, r request, read func(*http.Response) error) error {
 	delay := c.period
 	reported := false
@@ -333,7 +333,7 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if errors.As(err, &api) {
 			retryAfter = api.RetryAfter
 		}
-		rateLimited := api != nil && api.Status == http.StatusTooManyRequests
+		rateLimited := api != nil && (api.Status == http.StatusTooManyRequests || api.Code == contract.CodeFileCopyPending)
 		if r.singleAttempt {
 			return err
 		}

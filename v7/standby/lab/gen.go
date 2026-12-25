@@ -66,7 +66,7 @@ func gen(fs *flag.FlagSet, args []string) error {
 				}
 				for range 4 {
 					f := contract.FileRef{SHA256: hash(r), SizeBytes: 1000}
-					if err := tx.Put(store.Files, f.SHA256, store.File{FileRef: f, Seen: now}, now.UnixNano()); err != nil {
+					if err := tx.Put(store.Files, f.SHA256, store.File{OwnedFile: contract.OwnedFile{FileRef: f}, Seen: now}, now.UnixNano()); err != nil {
 						return err
 					}
 				}

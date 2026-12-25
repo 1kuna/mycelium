@@ -2,7 +2,8 @@
 """A stand-in for llama-server and llama-fit-params with known best settings.
 
 One device lock makes turns share the accelerator. Decoding several turns at
-once costs more than taking them in order, ubatch 1024 is fastest, and ubatch
+once costs more than taking them in order, every slot slows each turn, so the
+best settings win at every width, ubatch 1024 is fastest, and ubatch
 2048 is faster still but corrupts answers. FAKE_GATE is a local port: each turn
 connects and waits there until the test hangs up.
 """
@@ -33,7 +34,7 @@ def main():
     batch, model = int(option("--batch-size", 2048)), option("--alias")
     key = Path(option("--api-key-file")).read_text().strip()
     slots, active, lock = threading.Semaphore(parallel), [0], threading.Lock()
-    cost = {512: 0.08, 1024: 0.04, 2048: 0.02}.get(ubatch, 0.15) * (1 if batch == 2048 else 1.5)
+    cost = {512: 0.08, 1024: 0.04, 2048: 0.02}.get(ubatch, 0.15) * (1 if batch == 2048 else 1.5) * (1 + parallel / 4)
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):

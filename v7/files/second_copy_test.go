@@ -559,27 +559,6 @@ func TestProjectWheelsSurviveTheQueueDisk(t *testing.T) {
 	}
 }
 
-// An empty disk makes "migrate" import the former release's expiry markers
-// again. Files the index still names must stay readable.
-func TestOldExpiryMarkersDoNotHideIndexedFiles(t *testing.T) {
-	s, c, index, _ := secondCopies(t)
-	ref := refOf([]byte("still named"))
-	index.coldInventory = append(index.coldInventory, ref)
-	writeFile(t, blobPath(c.path, ref.SHA256), []byte("still named"))
-	writeFile(t, blobPath(c.path, ref.SHA256)+".expired", nil)
-	if err := os.MkdirAll(filepath.Join(c.path, "uploads"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.RestoreUploads(); err != nil {
-		t.Fatal(err)
-	}
-	readBlob(t, s, ref, "still named")
-	if err := c.restoreUploads(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	readBlob(t, s, ref, "still named")
-}
-
 func TestDetachedShareNeverUnlinksLocalFiles(t *testing.T) {
 	s, c, _, clock := secondCopies(t)
 	ref := store(t, s, "must stay local")
@@ -745,7 +724,7 @@ func TestBackgroundCopyYields(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer src.Close()
-		turn := newTurn(t.Context(), clock, src, func() bool { return !urgent })
+		turn := newTurn(t.Context(), clock, src, speed{rests: func() bool { return !urgent }})
 		defer turn.end()
 		r := slowReader{strings.NewReader(strings.Repeat("x", 4*mib)), clock, takes}
 		if _, err := io.CopyBuffer(turn.writer(struct{ io.Writer }{io.Discard}), NewNASCopyBudget(rate, clock).reader(t.Context(), turn.reader(r)), make([]byte, 32<<10)); err != nil {
@@ -792,7 +771,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 			if os.Getenv("MYCE_TEST_COPY_HOLD") == "" {
 				return false
 			}
-			names, _ := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
+			names, _ := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy+"*"))
 			for _, name := range names {
 				if info, err := os.Stat(name); err == nil && info.Size() > 0 {
 					os.Stdout.WriteString("copying\n")
@@ -819,7 +798,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 		}
 	}
 	var partials, unlinked int
-	for round := 0; round < 40 && unlinked < files; round++ {
+	for round := 0; round < 40 && unlinked < files || unlinked == 0 && round < 120; round++ { // a slow machine gets longer
 		cmd := exec.Command(os.Args[0], "-test.run=^TestKilledQueueLosesNoFile$")
 		cmd.Env = append(os.Environ(), "MYCE_TEST_COPY_ROOT="+root)
 		said := "ready\n"
@@ -845,7 +824,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 		}
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		left, err := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
+		left, err := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy+"*"))
 		if err != nil {
 			t.Fatal(err)
 		}

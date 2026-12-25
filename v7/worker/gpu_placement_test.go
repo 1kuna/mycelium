@@ -96,6 +96,7 @@ func TestGPUPlacementThroughCheckins(t *testing.T) {
 			// launched. The sampler sees no memory from an exited tree.
 			step := func() {
 				t.Helper()
+				h.recorded()
 				h.clock.Advance(time.Second)
 				w.mu.Lock()
 				sample := contract.Sample{FreeCPUs: 16,
