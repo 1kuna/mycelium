@@ -181,6 +181,58 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 	}
 }
 
+// Granted work held all the RAM while production had no environment. Its build
+// needs some to begin, and nothing gave way for it (Dec 24).
+func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		held  []string // 16 GiB each of 64
+		short uint64   // GiB its last build ran short with
+		stops []string
+	}{
+		{name: "work that has not begun", held: []string{"runs", "begins", "runs", "begins"}, stops: []string{"job-1"}},
+		{name: "else what can begin again", held: []string{"runs", "firm", "firm", "firm"}, stops: []string{"job-0"}},
+		{name: "not what would lose its work", held: []string{"firm", "firm", "firm", "firm"}},
+		{name: "nor other production", held: []string{"production", "production", "production", "production"}},
+		{name: "one on its way out is enough", held: []string{"stopping", "begins", "begins", "begins"}},
+		{name: "as many as it takes", held: []string{"runs", "begins", "begins", "begins"}, short: 20, stops: []string{"job-1", "job-2"}},
+		{name: "none while there is room", held: []string{"begins", "begins", "begins"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := box("a", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+			m.Prewarm = true
+			if tc.short > 0 {
+				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: tc.short * gb, RetryRAM: &contract.BuildRAMWait{Room: tc.short * gb}}}
+			}
+			w := newWorld(m)
+			for i, kind := range tc.held {
+				j := work(fmt.Sprint("job-", i), time.Hour, 1, 16, "linux")
+				j.v.Preemptible, j.v.Priority = kind != "firm", "low"
+				class := "experiment"
+				if kind == "production" {
+					class, j.v.Class, j.v.Priority = "production", "production", ""
+				}
+				j.n, j.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: class, Cores: 1, Threads: 1,
+					Launching: kind == "begins", Stopping: kind == "stopping", ReleaseBy: t0.Add(time.Minute), Expected: map[string]uint64{"ram": 16 * gb}, StartedAt: t0.Add(-time.Minute)}
+				w.submit(j)
+			}
+			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+			next.v.Class = "production"
+			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+			w.submit(next)
+			pl := New().Plan(w.snapshot())
+			var stops []string
+			for _, s := range pl.Stops {
+				stops = append(stops, s.Ref.Job)
+			}
+			slices.Sort(stops)
+			if !slices.Equal(stops, tc.stops) || (pl.Build("a", "env") != nil) != (len(tc.held) == 3) {
+				t.Errorf("stops %v, want %v; builds %+v; reason %+v", stops, tc.stops, pl.Builds["a"], pl.Reasons["next"])
+			}
+		})
+	}
+}
+
 // A machine that can't give a build more RAM than it ran short with is out of
 // its job's way, and the status says so.
 func TestGivenUpBuildGoesElsewhere(t *testing.T) {
