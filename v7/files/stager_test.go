@@ -952,7 +952,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 		synctest.Wait()
 		return r
 	}
-	quick := func(int) bool { return false }
+	quick := func(n int) bool { return n == 1 } // but for the first, so the second is waited for
 	stage := func(t *testing.T, r *rig, l contract.Launch) {
 		t.Helper()
 		if _, err := r.Stage(t.Context(), l, t.TempDir()); err != nil {
@@ -995,16 +995,38 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
-		"pieces grow on a quiet link and shrink on a full one": func(t *testing.T) {
+		"asks rarely with spare network and after each MiB on a full link": func(t *testing.T) {
 			reply := make(chan struct{})
 			close(reply)
 			r := start(t, reply, quick)
-			if err := <-r.done; err != nil || r.asked > 12 {
+			if err := <-r.done; err != nil || r.asked > 2+size/askEvery {
 				t.Fatalf("quiet: %v, asked %d times for %d MiB", err, r.asked, size/mib)
 			}
 			r = start(t, reply, func(int) bool { return true })
 			if err := <-r.done; err != nil || r.asked != size/mib {
 				t.Fatalf("full: %v, asked %d times for %d MiB", err, r.asked, size/mib)
+			}
+		},
+		"waits for a reply only once it is late": func(t *testing.T) {
+			reply := make(chan bool)
+			g := &giveWay{changed: make(chan struct{}), ask: func(context.Context) bool { return <-reply }}
+			took := func() chan bool {
+				done := make(chan bool, 1)
+				go func() { g.took(t.Context(), &entry{}, askEvery); done <- g.full }()
+				synctest.Wait()
+				return done
+			}
+			if done := took(); len(done) != 1 || <-done {
+				t.Fatal("waited for a reply that wasn't late")
+			}
+			time.Sleep(fullLink + 1)
+			done := took()
+			if len(done) != 0 {
+				t.Fatal("went on although the reply was late")
+			}
+			reply <- true
+			if !<-done {
+				t.Fatal("a late reply left the link counted as spare")
 			}
 		},
 		"a replaced copy arrives and a stopped one ends": func(t *testing.T) {

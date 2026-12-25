@@ -18,8 +18,8 @@ import (
 const (
 	// fullLink is how late a reply shows a full link: the delay a background
 	// transfer may add at most (RFC 6817).
-	fullLink   = 100 * time.Millisecond
-	largePiece = 8 * mib
+	fullLink = 100 * time.Millisecond
+	askEvery = 8 * mib // with spare network
 )
 
 type startingKey struct{}
@@ -40,8 +40,8 @@ type entry struct {
 // giveWay keeps copies from the NAS made ahead of need out of the way of what
 // can't wait. They stand aside while a job starting here copies its inputs,
 // except for the one it needs, which goes on at full speed. Otherwise they take
-// turns, and ask the queue for a small reply with every piece: while replies
-// come late the link is full, and the pieces are small and wait for them.
+// turns, and keep asking the queue for a small reply. Once one is late the link
+// is full, and they wait for a reply after each MiB until one is in time.
 type giveWay struct {
 	ask  func(context.Context) (late bool) // nil without a queue
 	turn chan struct{}
@@ -51,12 +51,14 @@ type giveWay struct {
 	changed  chan struct{} // closed when starting or an entry's wanted changes
 
 	// Of whoever has the turn.
-	piece, read int
-	reply       chan bool
+	full  bool
+	read  int // since asking
+	asked time.Time
+	reply chan bool // nil once it came
 }
 
 func newGiveWay(t contract.Transfer) *giveWay {
-	g := &giveWay{turn: make(chan struct{}, 1), changed: make(chan struct{}), piece: mib}
+	g := &giveWay{turn: make(chan struct{}, 1), changed: make(chan struct{}), full: true}
 	if queue, ok := t.(*transfer); ok {
 		g.ask = queue.late
 	}
@@ -126,9 +128,9 @@ func (r *givingWay) Read(p []byte) (int, error) {
 		if mine {
 			defer func() { <-r.g.turn }()
 			// The kernel reads several MiB ahead, too much for a full link.
-			if alone := r.g.piece == mib; alone != r.alone {
-				r.alone = alone
-				readAhead(r.f, !alone)
+			if r.alone != r.g.full {
+				r.alone = r.g.full
+				readAhead(r.f, !r.alone)
 			}
 			n, err := r.f.Read(p)
 			r.g.took(r.ctx, r.a.entry, n)
@@ -162,35 +164,41 @@ func (g *giveWay) await(ctx context.Context, e *entry) (mine bool, err error) {
 	}
 }
 
-// took counts n bytes read, and after each piece waits for the reply asked for
-// when the piece began.
+// took counts n bytes read, and waits for the queue's reply on a full link.
 func (g *giveWay) took(ctx context.Context, e *entry, n int) {
 	if n == 0 {
 		return
 	}
 	if g.ask == nil {
-		g.piece = largePiece
+		g.full = false
 		return
 	}
-	if g.reply == nil {
+	g.read += n
+	if g.reply == nil && (g.full || g.read >= askEvery) {
 		reply := make(chan bool, 1)
-		g.reply = reply
+		g.reply, g.asked, g.read = reply, time.Now(), n
 		go func() { reply <- g.ask(context.WithoutCancel(ctx)) }()
 	}
-	if g.read += n; g.read < g.piece {
+	if g.reply == nil || g.full && g.read < mib {
 		return
 	}
+	if !g.full && time.Since(g.asked) <= fullLink {
+		select {
+		case g.full = <-g.reply:
+			g.reply = nil
+		default:
+		}
+		return
+	}
+	g.full = true
 	for {
 		wanted, _, changed := g.state(e)
 		if wanted {
 			return
 		}
 		select {
-		case late := <-g.reply:
-			g.reply, g.read = nil, 0
-			if g.piece = min(2*g.piece, largePiece); late {
-				g.piece = mib
-			}
+		case g.full = <-g.reply:
+			g.reply = nil
 			return
 		case <-changed:
 		case <-ctx.Done():
