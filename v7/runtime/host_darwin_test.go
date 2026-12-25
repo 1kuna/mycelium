@@ -105,6 +105,56 @@ func TestDarwinCommandExitWithDyingHelper(t *testing.T) {
 	}
 }
 
+// A process can stay marked as exiting for good, stuck in the kernel. How the
+// command ended is reported all the same: nothing waits for it here.
+func TestDarwinConfirmsWithoutWaitingForExits(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 50 { // it has to be caught while it is still exiting
+		leader := &launchMember{cmd: exec.Command("/usr/bin/true")}
+		leader.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := leader.start(); err != nil {
+			t.Fatal(err)
+		}
+		leader.observeAsync()
+		<-leader.done // and left waitable, which reserves its group
+		pgid := leader.cmd.Process.Pid
+		helper := exec.Command(self)
+		helper.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=heavy")
+		helper.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pgid: pgid}
+		out, err := helper.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := helper.Start(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := out.Read(make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if launchGroupExiting(pgid) {
+			t.Fatal("a running helper counted as exiting")
+		}
+		helper.Process.Kill()
+		for !launchGroupExiting(pgid) {
+		}
+		leader.checkExit = true
+		err = leader.confirmSignals()
+		caught := !launchGroupGone(pgid, syscall.EPERM)
+		helper.Wait()
+		leader.cmd.Wait()
+		if err != nil {
+			t.Fatalf("an exiting helper hid the command's result: %v", err)
+		}
+		if caught {
+			return
+		}
+	}
+	t.Fatal("it waited for the helper every time")
+}
+
 func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	state := t.TempDir()
 	t.Chdir(state) // restore the working directory after the helper's fchdir

@@ -675,11 +675,11 @@ func (r *launchMember) confirmSignals() error {
 	if r.observeErr != nil {
 		return syscall.EPERM
 	}
-	// A browser's processes can still be on their way out after the command.
-	for pgid := r.cmd.Process.Pid; !launchGroupGone(pgid, syscall.EPERM); time.Sleep(time.Millisecond) {
-		if !launchGroupExiting(pgid) {
-			return syscall.EPERM
-		}
+	// Whatever is still exiting can neither run nor fork, so the command's
+	// result stands. Nothing waits for it here: it may be stuck in the kernel.
+	// The attempt's own clean-up still ends all that could run.
+	if pgid := r.cmd.Process.Pid; !launchGroupGone(pgid, syscall.EPERM) && !launchGroupExiting(pgid) {
+		return syscall.EPERM
 	}
 	return nil
 }
