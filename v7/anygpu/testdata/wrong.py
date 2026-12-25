@@ -21,6 +21,8 @@ def compiled(x):                                                            # to
     for _ in range(4): f(x)
     sys.modules["anygpu_torch"].WRONG = "tanh", double
     f(x)
+def normed(x):                                                              # with a weight, for which NVIDIA has an operation of its own
+    n = torch.nn.BatchNorm2d(8).cuda(); y = n(x.requires_grad_()); (y * y.detach().sin()).sum().backward()
 def tripled(y, x): x[4].mul_(3); return y
 small = lambda f, x, by=1.01: ((lambda y, *_: y * by), f, (x,))                 # a function that must be right however small its answer
 CASES = {  # name: (operation, how it is wrong, the program, its inputs, number format)
@@ -49,6 +51,8 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "index_copy zeros": ("index_copy_", lambda y, x: y.zero_(), lambda x, y: x.clone().index_copy_(0, torch.arange(4, device=x.device), y), (r(32, 50), r(4, 50)), f32),
     "copy 1% off": ("copy_", lambda y, x: y.mul_(1.01), lambda x: torch.zeros(32, 50, device=x.device, dtype=f16).copy_(x), (r(32, 50),), f32),
     "running variance": ("batch_norm", tripled, running, (r(8, 8, 10, 10),), f32),
+    "batch norm": ("batch_norm", one(lambda v: v * 1.001, 0), normed, (r(8, 8, 20, 20),), f32),
+    "batch norm's gradient": ("batch_norm_backward", one(lambda v: v * 1.001, 0), normed, (r(8, 8, 20, 20),), f32),
     "convolution edge": ("convolution", lambda y, x: torch.cat([y[..., :-1], y[..., -1:] * 1.01], -1), lambda x, w: F.conv2d(x, w, padding=1), (r(2, 64, 20, 20), r(32, 64, 3, 3)), f32),
     "convolution .1% off": ("convolution", lambda y, x: y * 1.001, lambda x, w: F.conv2d(x, w, padding=1), (r(2, 64, 20, 20), r(32, 64, 3, 3)), f32),
     "zeros first": ("mm", second(double), lambda a, b: (a.mul(0) @ b, a @ b), (r(32, 64), r(64, 32)), f32),

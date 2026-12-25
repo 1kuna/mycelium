@@ -456,8 +456,8 @@ def install(torch):
             if drawn is None and time.time() >= due and not _len_torch_dispatch_stack():
                 if not deck:                                        # last those not used lately, such as to set up
                     deck.extend(often); dice.shuffle(deck); deck.sort(key=lambda k: last[k] > often.total() - QUIET)
-                one = deck.pop()                                    # and which of its calls among the next thousand operations
-                drawn, bill = [one, dice.randrange(max(1, round(1000 * often[one] / often.total()))), 5000], 0.0
+                one = deck.pop()                                    # and which of its calls among the next five hundred operations
+                drawn, bill = [one, dice.randrange(max(1, round(500 * often[one] / often.total()))), 5000], 0.0
                 calm = QUIET + 1; mine.watch = Watch(); mine.watch.__enter__(); return
         if new and spent < PATIENCE and not _len_torch_dispatch_stack():     # never between the program's own modes
             mine.watch = Watch(); mine.watch.__enter__()
@@ -476,6 +476,19 @@ def install(torch):
     def settle():
         nonlocal drawn, due
         drawn, due = None, time.time() + bill / SHARE * dice.uniform(.5, 1.5)
+
+    def rows(f, named, x):
+        """What takes a few drawn rows of a large table, where the operation works on each row alone: they are all the processor
+        then has to work out."""
+        if not is_t(x) or x.dim() < 2 or x.layout is not torch.strided or x.numel() <= 2**17 or x.shape[0] < 2: return lambda t: t
+        op, n = f._schema.name[6:].strip("_"), x.shape[0]
+        if "softmax" in op: alone = named["dim"] % x.dim() != 0
+        elif op == "native_layer_norm": alone = x.dim() > len(named["normalized_shape"])
+        else: alone = op in ("linear", "convolution", "bmm", "to_copy", "copy") or torch.Tag.pointwise in f.tags
+        if not alone: return lambda t: t
+        few = torch.tensor(sorted(dice.sample(range(n), max(1, n * 2**17 // x.numel()))))
+        others = () if op not in ("linear", "convolution", "native_layer_norm") else {id(t) for k, t in named.items() if is_t(t) and t is not x}      # weights
+        return lambda t: t.index_select(0, few.to(t.device)) if t.dim() == x.dim() and t.shape[0] == n and id(t) not in others else t
 
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
@@ -510,12 +523,18 @@ def install(torch):
             getattr(torch, real).synchronize()                     # waiting for work the program had to do anyway is no cost of this
             began = time.time()
             if turn: key, more = "drawn", None; seen[key] = set()
-            try: return self.judge(f, args, kw, flat, key, more)
+            did = []
+            try: return self.judge(f, args, kw, flat, key, more, did)
+            except Refused: raise
+            except Exception as e:                                 # the program must not fail because of the check
+                if did == [None]: raise                            # its own operation did
+                skipped(name); note(f"could not check {name}: {type(e).__name__}: {e}"[:200])
+                return did[1] if did else self.go(f, args, kw)
             finally:
                 if turn: bill += time.time() - began; R["drawn"] = R.get("drawn", 0) + 1; settle()
                 else: spent += time.time() - began
 
-        def judge(self, f, args, kw, flat, key, more):
+        def judge(self, f, args, kw, flat, key, more, did=()):
             """run the operation, and see whether its answer is right"""
             s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
             named = dict(zip([a.name for a in s.arguments], args)) | kw
@@ -528,17 +547,19 @@ def install(torch):
                 n = len(args[0]); few = dice.sample(range(n), min(n, 8))
                 some = lambda x: [x[i] for i in few] if isinstance(x, (list, tuple)) and len(x) == n else x
                 args, kw = [some(x) for x in args], {k: some(x) for k, x in kw.items()}
-            memo = {}
+            memo, take = {}, (lambda x: x) if CHECK else rows(f, named, args[0] if args else None)
             def once(x):                      # keep "same tensor twice" the same on the CPU
                 if not is_t(x): return cpu(x)
-                return memo.setdefault(id(x), cpu(x))
+                return memo.setdefault(id(x), cpu(take(x)))
             cargs, ckw = tree_map(once, args), tree_map(once, kw)
-            out = self.go(f, *whole)
+            did = did if type(did) is list else []; did.append(None)
+            out = self.go(f, *whole); did.append(out)
             if "copy" in name and named.get("non_blocking"): getattr(torch, real).synchronize()
             fit = (lambda *a, **k: plain(s, a, k)) if att else {"aten::linear_backward": linear_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward}.get(name, f)
             wrote = [i for i, a in enumerate(s.arguments) if a.alias_info is not None and a.alias_info.is_write
                      or a.name in ("running_mean", "running_var") and "backward" not in name]     # PyTorch doesn't say that these are written
             got = outputs(some(out) if whole[0] is not args else out, args, kw, wrote, s)
+            got = [take(x) for x in got]
             if sparse(got): skipped(name); return self.jit(name, out, s)
             part = slice(SPECTRUM[name], SPECTRUM[name] + 1) if name in SPECTRUM else slice(None)
             got = got[part]
