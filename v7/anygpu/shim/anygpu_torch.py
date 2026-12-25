@@ -470,7 +470,8 @@ def install(torch):
                             inner, hidden = (own.to_real(), SUMS), [size + reach[0].sqrt()] * len(ref)
                             reach = [torch.where(x.sqrt() > 2.1 * flat64(r).abs(), x, 0) for x, r in zip(reach, ref)]
                         if "lerp" in name: reach = [(flat64(cargs[0]).abs() + flat64(cargs[1]).abs()).square()]      # Apple goes from one towards the other, all in the program's own format
-                    elif name == "aten::_log_softmax": hidden = [flat64(cargs[0]).abs() + (flat64(cargs[0]) - flat64(ref[0])).abs()]      # x minus the logarithm of a sum, nearly equal where one is almost certain
+                    elif name == "aten::_log_softmax": hidden = [1 + flat64(cargs[0]).abs() + (flat64(cargs[0]) - flat64(ref[0])).abs()]      # x minus the logarithm of a sum, nearly equal where one is almost certain
+                    elif "sumexp" in name: hidden = [1 + flat64(ref[0]).abs()]        # rounding the sum moves its logarithm by as much, however small that is
                     elif att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
                     bad, room = compare(name, got, want, ref, reach, loss, inner, hidden, single=single)
                     if bad and "conv" in name and inner[1] is SUMS: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, CONVS), hidden)

@@ -7,6 +7,7 @@ OPS = [
     (F.scaled_dot_product_attention, r(2, 4, 40, 32), r(2, 4, 40, 32), r(2, 4, 40, 32)),
     (lambda q, k, v: F.scaled_dot_product_attention(q, k, v, is_causal=True), r(2, 4, 30, 32, k=5), r(2, 4, 30, 32, k=5), r(2, 4, 30, 32)),
     (lambda x: x.softmax(-1), r(64, 2)), (lambda x: x.softmax(-1), r(24, 500, k=30)), (lambda x: x.softmax(-1), r(4, 32000, k=3)), (lambda x: x.log_softmax(-1).logsumexp(-1), r(24, 500, k=5)), (lambda x: torch.cat((x, x.logsumexp(-1, True) + torch.linspace(6, 24, 86).to(x)[:, None]), 1).log_softmax(-1), r(86, 49152, k=6, o=-40)),
+    (lambda x: (x.logsumexp(-1), x.log_softmax(-1))[1], torch.cat((-torch.logspace(-1, -9, 40)[:, None], r(40, 1500, o=-15)), 1)),      # one is almost certain
     (lambda x: x.mean(-1), r(24, 5000)), (lambda x: x.mean(-1), r(64, 3)), (lambda x: x.mean((-1, -2)), r(4, 8, 40, 40, o=7)), (lambda x: x.sum(-1), r(24, 3000)), (lambda x: x.std(-1), r(24, 1000, o=3)),
     (lambda x: F.layer_norm(x, (384,)), r(24, 384, o=3)), (lambda x: F.group_norm(x, 4), r(2, 32, 20, 20)), (lambda x: x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6), r(24, 384)),
     (lambda x: F.gelu(x, approximate="tanh"), r(24, 300, k=3)), (F.silu, r(24, 300, k=3)), (torch.sigmoid, r(24, 300, k=4)), (torch.exp, r(24, 300, k=2)), (torch.cos, r(24, 300, k=300)),
