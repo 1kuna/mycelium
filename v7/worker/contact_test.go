@@ -139,6 +139,9 @@ func TestCutAroundAStartRunsTheCommandOnce(t *testing.T) {
 			nodes := []*harness{a}
 			step := func() {
 				t.Helper()
+				for _, h := range nodes {
+					h.recorded()
+				}
 				clock.Advance(contract.IdlePeriod)
 				if err := q.Tick(t.Context()); err != nil {
 					t.Fatal(err)
