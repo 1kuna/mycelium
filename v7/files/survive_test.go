@@ -171,6 +171,7 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	s, c, _, _ := secondCopies(t)
 	s.RequireSecondCopies()
 	s.disk = roomy
+	c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
 	data := string(pattern(1 << 20))
 	ref := store(t, s, data)
 	half, again, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
@@ -195,7 +196,11 @@ func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- s.Protect(t.Context(), owned("open", ref)) }()
-	<-half
+	select {
+	case <-half:
+	case err := <-done:
+		t.Fatalf("decided before a copy began: %v", err)
+	}
 	if err := scanNow(t, c); err != nil {
 		t.Fatal(err)
 	}
