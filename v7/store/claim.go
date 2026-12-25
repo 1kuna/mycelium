@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -34,17 +35,20 @@ func Take(path string) (*Claim, error) {
 	// it: neither may meet a symlink instead.
 	real, followed := path, false
 	for range 40 {
-		dir, err := filepath.EvalSymlinks(filepath.Dir(real))
+		// Split and the plain join below keep a "..", which means the folder
+		// above where the links before it lead.
+		dir, name := filepath.Split(real)
+		dir, err := filepath.EvalSymlinks(cmp.Or(dir, "."))
 		if err != nil {
 			return nil, fmt.Errorf("store: open %s: %w", path, err)
 		}
-		real = filepath.Join(dir, filepath.Base(real))
+		real = filepath.Join(dir, name)
 		to, err := os.Readlink(real)
 		if err != nil || filepath.ToSlash(to) == shippedLink {
 			break
 		}
 		if !filepath.IsAbs(to) {
-			to = filepath.Join(dir, to)
+			to = dir + string(filepath.Separator) + to
 		}
 		real, followed = to, true
 	}
