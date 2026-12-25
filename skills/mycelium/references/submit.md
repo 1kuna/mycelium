@@ -181,7 +181,8 @@ new `--key`.
   check their service `PATH` first. They also find `nvcc` under `CUDA_HOME`,
   `CUDA_PATH` or `/usr/local/cuda`, and `icpx` under `ONEAPI_ROOT` or
   `/opt/intel/oneapi`. Only attempts requesting the compiler get its
-  extra paths. If `tool_path_conflict` names a tool, remove the job's
+  extra paths, and a locked environment with another SYCL version than the
+  installed `icpx` only sees that compiler if the job requests it. If `tool_path_conflict` names a tool, remove the job's
   PATH override or the conflicting command in its locked environment.
   The resolve report lists a single recipe under `discovery.inferred.native_build`
   or multiple recipes under `discovery.inferred.native_builds`. A CPU source

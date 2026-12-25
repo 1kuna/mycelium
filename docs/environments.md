@@ -276,7 +276,10 @@ own `LD_LIBRARY_PATH`, such as one with a GPU toolkit, `PREFIX/lib`,
 (`PREFIX` is `ROOT/venv` or Pixi's `CONDA_PREFIX`), so the toolkit can't replace
 a library the environment locked. Elsewhere the variable stays unset. A
 `LD_LIBRARY_PATH` set in `run.env` comes first, and one in an extension's `env`
-replaces the whole path. The job also gets
+replaces the whole path. An installed oneAPI compiler (`icpx`) stays off a job's
+`PATH` when the environment locks another version of SYCL, because PyTorch would
+build with it for the wrong one. A job that lists `icpx` under `tools`, or sets
+the paths in `run.env`, still gets it. The job also gets
 `run.env`, device selectors and the `MYCE_*` attempt variables
 ([what a job sees](jobs.md#what-a-job-sees)); activation can't override worker
 controls. Environment builds keep
