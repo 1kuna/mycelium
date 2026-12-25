@@ -964,6 +964,7 @@ type AttemptResult struct {
 	StagedBytes     uint64              `json:"staged_bytes"`
 	EnvironmentView *EnvironmentView    `json:"environment_view,omitempty"`
 	CPUCores        float64             `json:"cpu_cores"`
+	CPU             *CPUUse             `json:"cpu,omitempty"`
 	Disk            *DiskUse            `json:"disk,omitempty"`
 	Beside          *Load               `json:"beside,omitempty"` // everything else on the machine during the run
 	Released        bool                `json:"released"`         // processes, devices and memory released exactly

@@ -99,7 +99,9 @@ Linux workers with the I/O controller add operations and the seconds the
 attempt was stalled on disk. `beside` is what everything else on the machine
 used during the run: busy cores, and disk bytes per second where the host
 counts them. It includes staging, builds and services as well as other jobs.
-Use both to tell a slow job from a busy machine. The last few seconds before
+`cpu` is the processor time the command received (`seconds`) and how long it
+stood ready while other work had the processors (`waited_seconds`); a failed
+job's status says it in words. Use all three to tell a slow job from a busy machine. The last few seconds before
 exit can be missing, and very short runs omit `beside`.
 
 The same hold appears on batch and single-job waits, in health’s `waiting`

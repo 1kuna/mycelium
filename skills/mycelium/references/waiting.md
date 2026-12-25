@@ -241,7 +241,8 @@ the loss in its history. A command failure still ends the job.
   outside both intervals. Missing timing means unknown.
 - For a run slower than usual, compare `disk` (what the job itself moved and,
   on Linux, its `stall_seconds`) with `beside` (busy cores and disk traffic
-  from everything else on the machine during the run).
+  from everything else on the machine during the run), and see in `cpu` how
+  much processor time it got and how long it waited for more.
 - `device_exclusive`: `true` when it holds those devices alone, `false` when
   it can share them; absent before a grant.
 - `release_confirmed: true`: the attempt provably released its machine.

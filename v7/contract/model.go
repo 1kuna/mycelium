@@ -1392,6 +1392,7 @@ type JobView struct {
 	Spare         bool          `json:",omitempty"` // placed after all other waiting jobs, displacing nothing
 	Allowed       []string      // project and job allow-lists, intersected; nil = any
 	Excluded      []string
+	Closed        map[string]string `json:",omitempty"` // machines the policy closes to its class, with why (Policy.Closed)
 	PinHost       string
 	PinDevice     string
 	CheckIdentity string
@@ -1443,7 +1444,7 @@ func (j *JobView) Resumes(v *Variant, k MachineKind) bool {
 // PinnedOff reports a placement field that keeps the job off this slot.
 func (j *JobView) PinnedOff(machine, slot string) bool {
 	return j.PinHost != "" && j.PinHost != machine || j.PinDevice != "" && j.PinDevice != slot ||
-		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine)
+		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine) || j.Closed[machine] != ""
 }
 
 type SetupDisk struct {
@@ -1636,10 +1637,14 @@ type Policy struct {
 	Allow                map[string][]string
 	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
+	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
 }
 
 // MachineRestriction explains the first owner policy rule that excludes a host.
 func (p Policy) MachineRestriction(project, class, machine string) string {
+	if why := p.closed(class, machine); why != "" {
+		return why
+	}
 	if allow, ok := p.Allow[project]; ok && !slices.Contains(allow, machine) {
 		return "outside the project's machine allow-list"
 	}
@@ -1649,21 +1654,43 @@ func (p Policy) MachineRestriction(project, class, machine string) string {
 	return ""
 }
 
+// closed says why machine takes no jobs of this class, whatever their project.
+func (p Policy) closed(class, machine string) string {
+	takes, ruled := p.MachineClasses[machine]
+	class = cmp.Or(class, "experiment")
+	if !ruled || slices.Contains(takes, class) {
+		return ""
+	}
+	return "the policy lets " + machine + " take only " + strings.Join(takes, " and ") + " jobs, and this one is " + class
+}
+
+// Closed lists the machines that take no jobs of this class, with why.
+func (p Policy) Closed(class string) map[string]string {
+	var out map[string]string
+	for machine := range p.MachineClasses {
+		if why := p.closed(class, machine); why != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[machine] = why
+		}
+	}
+	return out
+}
+
 // AllowedMachines intersects owner policy and authored selectors. A nil list
 // means unrestricted. An empty intersection must keep its non-nil slice.
 func (p Policy) AllowedMachines(s Spec) []string {
 	class := s.EffectiveClass()
-	projectMachines, projectRestricted := p.Allow[s.Project]
-	classMachines, classRestricted := p.ClassAllow[s.Project][class]
 	allowed := s.AllowedMachines
-	if !projectRestricted && !classRestricted {
-		return allowed
+	if allowed == nil {
+		allowed = p.Allow[s.Project]
 	}
 	if allowed == nil {
-		if !projectRestricted {
-			return classMachines
-		}
-		allowed = projectMachines
+		allowed = p.ClassAllow[s.Project][class]
+	}
+	if allowed == nil {
+		return nil
 	}
 	return slices.DeleteFunc(slices.Clone(allowed), func(machine string) bool {
 		return p.MachineRestriction(s.Project, class, machine) != ""
