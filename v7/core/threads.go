@@ -4,6 +4,7 @@ import (
 	"math"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
 
@@ -42,10 +43,7 @@ func (q *Queue) setThreads(w *txn, granted []*store.Attempt) {
 // it is taken to use every thread it was told to.
 func (q *Queue) spareCores(w *txn, m *machine) float64 {
 	inv := admissionInventory(&m.rec)
-	capacity := float64(inv.LogicalCPUs)
-	if inv.Role == "interactive" && inv.SliceCores > 0 {
-		capacity = min(capacity, inv.SliceCores)
-	}
+	_, capacity := room.Cores(&inv, m.sample.OutsideCPUs)
 	settled := map[contract.AttemptRef]bool{}
 	for _, r := range m.sample.Attempts {
 		settled[r.Ref] = true

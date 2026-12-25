@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/room"
 )
 
 // StaticFit says why m could not hold j as v as it was declared, with nothing
@@ -35,7 +36,7 @@ func StaticFit(j *contract.JobView, v *contract.Variant, m *contract.MachineView
 		}
 		lacks = append(lacks, fmt.Sprintf("needs %s %s, exceeds %s after reserve; add a larger target", gib(clamp(host)), scope, gib(clamp(ram))))
 	}
-	if float64(max(v.MinCPUCores, v.CPUCores)) > lentCores(m) {
+	if lends, _ := room.Cores(&m.Inventory, 0); float64(max(v.MinCPUCores, v.CPUCores)) > lends {
 		lacks = append(lacks, "too few cores")
 	}
 	built := v.ForInventory(m.Inventory)

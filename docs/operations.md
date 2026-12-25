@@ -864,9 +864,29 @@ share of urgent production, since someone waits for its room.
 A share divides the disk or processors only while others want them, so
 yielding work can still use all of an idle machine.
 
+Jobs may ask for more cores than the host has, because a quiet job's cores go to
+others. The worker then gives each job cores of its own while there are any: by
+rank, and within a rank first to GPU jobs, then to jobs that state `cpu_cores`,
+then by age. A job that states its cores owns that many. One that gets none has
+`cpu.idle` set to 1 and runs only while no other job wants the processor. That
+changes as jobs come and go.
+
+Programs that Mycelium doesn't run come first, on any computer. The cores they
+used over the last fifteen seconds are not offered to jobs, so a dip of a second
+or two doesn't let more in. Neither is the RAM they hold, nor what they have
+compressed or swapped out, as far as they would take it back while the job runs
+and the memory reserve doesn't cover it. A computer busy with other
+work so takes fewer jobs, or none, and takes more again as that work ends.
+Production and interactive jobs still start there, and nothing that runs is
+stopped for it.
+
+A job that only waits for the disk keeps its cores, though they look idle. More
+jobs beside it would make the disk slower for all of them.
+
 macOS has no such shares. There, while jobs that outrank others keep whole
 cores busy, the others that the fast cores can't hold beside them run in the
-background, and return to normal once the cores are free. Jobs that use the
+background, and return to normal once the cores are free. A job without cores of
+its own ranks behind those of its rank that have some. Jobs that use the
 GPU stay as they are. The disk is not divided.
 
 A cap such as `IOWriteBandwidthMax` holds the worker's dirty data in

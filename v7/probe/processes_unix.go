@@ -6,6 +6,9 @@ import (
 	"context"
 	"os"
 	"os/exec"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/runtime"
@@ -24,4 +27,13 @@ func ownerProcesses(ctx context.Context, attempts []contract.Process) []contract
 		return nil
 	}
 	return topProcesses(raw, excluded)
+}
+
+// ownCPUSeconds is what this process has used, with every thread it has.
+func ownCPUSeconds() float64 {
+	var u unix.Rusage
+	if unix.Getrusage(unix.RUSAGE_SELF, &u) != nil {
+		return 0
+	}
+	return time.Duration(u.Utime.Nano() + u.Stime.Nano()).Seconds()
 }

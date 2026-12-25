@@ -176,7 +176,10 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 		fmt.Fprintf(&text, "Oldest ready job %s has waited %s.\n", w.ID, report.Now.Sub(w.Since).Round(time.Second))
 	}
 	for _, o := range report.Openings {
-		fmt.Fprintf(&text, "%s protected for %s (generation %d). %d of %d holders still charged.", o.ID, report.Now.Sub(o.Since).Round(time.Second), o.Generation, o.StillCharged, o.Holders)
+		fmt.Fprintf(&text, "%s has had room kept for it for %s.", o.ID, report.Now.Sub(o.Since).Round(time.Second))
+		if o.Holders > 0 {
+			fmt.Fprintf(&text, " %d of %d holders still charged (generation %d).", o.StillCharged, o.Holders, o.Generation)
+		}
 		if o.LastFinish != nil {
 			fmt.Fprintf(&text, " Most recent holder completion %s ago.", report.Now.Sub(*o.LastFinish).Round(time.Second))
 		}
