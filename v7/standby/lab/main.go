@@ -51,7 +51,7 @@ func main() {
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	must(map[string]func(*flag.FlagSet, []string) error{
-		"gen": gen, "inline": inline, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
+		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
 	}[os.Args[1]](fs, os.Args[2:]))
 }
 
@@ -201,19 +201,6 @@ func node(fs *flag.FlagSet, args []string) error {
 		log.Fatalf("HANGS\n%s", buf[:runtime.Stack(buf, true)])
 	})
 	return errors.Join(err, q.Close())
-}
-
-// inline readies a plain queue for the release before environments were shared.
-func inline(fs *flag.FlagSet, args []string) error {
-	dir := fs.String("dir", "", "")
-	fs.Parse(args)
-	db, err := store.Open(database(*dir), contract.SystemClock{})
-	if err != nil {
-		return err
-	}
-	jobs, err := store.InlineEnvironments(context.Background(), db)
-	log.Printf("put the environment files back into %d jobs", jobs)
-	return errors.Join(err, db.Close())
 }
 
 // works is the member's worker. It takes no jobs, asks whether to hold a copy,
