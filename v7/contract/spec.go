@@ -12,13 +12,39 @@ import (
 
 const WorkerDataEphemeral = "ephemeral"
 
-// SavesWhole reports whether a job that keeps no saves may be saved whole by
-// the machine it runs on. Such a save holds its memory, its settings and the
-// files it opened, so production and private work is never saved that way. Nor
-// is a job that says it is unsandboxed. One that says nothing may use its
-// machine's files and network too: its guest notices, and it starts over there.
-func (s *Spec) SavesWhole() bool {
-	return !s.Resumable && s.EffectiveClass() != "production" && s.WorkerData == "" && s.Isolation != "unsandboxed"
+// Stays says why a job that is run as l can't be frozen whole and moved, "" if
+// it can. The queue asks this once for each launch, and every later step goes
+// by the answer. noGuest is why a guest couldn't run it before.
+//
+// Such a save holds the job's memory, its settings and the files it opened, so
+// production and private work is never saved that way. A job that doesn't say it
+// is unsandboxed may use its machine's files and network too: its guest notices
+// that while it runs, and it starts over there.
+func (s *Spec) Stays(l *Launch, noGuest string) string {
+	v := &l.Variant
+	switch {
+	case s.EffectiveClass() == "production":
+		return "production work is never saved whole"
+	case l.WorkerData != "":
+		return "its data must not outlive it on a machine"
+	case s.Resumable:
+		return "it keeps saves of its own"
+	case s.Isolation == "unsandboxed" || v.Isolation == "unsandboxed":
+		return "it runs unsandboxed"
+	case len(l.Devices) != 0:
+		return "a program on a GPU can't be frozen whole, and it keeps no saves"
+	case v.Network:
+		return "it uses the network, and would have another address where it carries on"
+	case v.Sidecars || len(v.SidecarEnvironments) != 0:
+		return "it has a sidecar"
+	case l.Extension != nil || l.Check:
+		return "it has an extension"
+	case v.Form != nil:
+		return "it runs in a rebuilt form"
+	case noGuest != "":
+		return "a guest can't run it: " + noGuest
+	}
+	return ""
 }
 
 // TrialIdentity lets a retry find a pending or failed qualification.

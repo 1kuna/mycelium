@@ -174,7 +174,10 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
-// inGuest is whether a machine that may save jobs whole runs this one in a guest.
+// inGuest is whether a machine that may save jobs whole runs this one in a
+// guest. A queue from before Spec.Stays set SavesWhole for all of these too, and
+// a job it launched can start again from its record. Go by SavesWhole alone once
+// no such queue is left.
 func inGuest(l *contract.Launch, devices []contract.Device) bool {
 	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
 }
@@ -201,12 +204,8 @@ func (a *attempt) leaving() (move, why string) {
 		return contract.MoveSaves, ""
 	case a.launch.NoRetainedData:
 		return "", "this machine keeps nothing of its jobs"
-	case len(a.launch.Devices) != 0:
-		return "", "a program on a GPU can't be frozen whole, and it keeps no saves"
-	case a.launch.SavesWhole && a.launch.Variant.Network:
-		return "", "it uses the network, and would have another address where it carries on"
 	}
-	return "", "it runs directly on this machine and keeps no saves"
+	return "", cmp.Or(a.launch.StaysWhy, "it runs directly on this machine and keeps no saves")
 }
 
 // stuck reports a killed setup step that only the kernel still holds.
@@ -895,7 +894,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
-	if l.SavesWhole {
+	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
