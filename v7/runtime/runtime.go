@@ -58,6 +58,9 @@ type Config struct {
 	// them. A hidden root keeps open what attempts use inside it: the state
 	// root, their own folders and grants, and this executable.
 	Hide []string
+	// Enclosing is the folder of the job this worker itself runs in, if any.
+	// It stays open inside a hidden root: it is that job's own.
+	Enclosing string
 	// Credentials are explicit secret files and directories, including
 	// legacy paths. Directory exceptions never override their protection.
 	Credentials []string

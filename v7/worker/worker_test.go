@@ -1716,6 +1716,32 @@ func TestCoresNow(t *testing.T) {
 	}
 }
 
+// Other programs that use a computer in bursts leave it no cores between two of
+// them. Once they have ended, theirs are free within the time a job's use takes
+// to settle. What jobs and the worker itself use is not theirs.
+func TestOtherProgramsUseIsAveraged(t *testing.T) {
+	const cpus, jobs, own = 16, 4.0, 1.0
+	start, l, spent := time.Unix(1e9, 0), outsideLog{}, 0.0
+	for s := range 120 {
+		others := 11.0
+		if s%4 == 3 {
+			others = 3 // a dip
+		}
+		if s >= 60 {
+			others = 0
+		}
+		spent += own
+		from, to := start.Add(time.Duration(s)*time.Second), start.Add(time.Duration(s+1)*time.Second)
+		got := l.now(contract.Sample{At: to, CPUFrom: from, CPUTo: to, FreeCPUs: cpus - others - jobs - own, OwnCPUSeconds: spent}, cpus, jobs)
+		if again := l.now(contract.Sample{At: to, CPUFrom: from, CPUTo: to, OwnCPUSeconds: spent}, cpus, jobs); again != got {
+			t.Fatalf("after %d s the same reading counted twice: %.1f, then %.1f", s+1, got, again)
+		}
+		if s >= 15 && s < 60 && math.Abs(got-9) > 1 || s >= 60+15 && got > 0.01 {
+			t.Errorf("after %d s others are said to use %.1f cores", s+1, got)
+		}
+	}
+}
+
 // Idle cores are an average over the last stretch that was measured. A job that
 // has just ended must not count there, or the one waiting for its room seems not
 // to fit, other work gets in, and that is stopped a moment later. Nor does it
@@ -2030,7 +2056,7 @@ func TestRunningJobIsServedByItsNewPriority(t *testing.T) {
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.runner.adopt[ref1] = h.runner.proc(0)
-	share := fmt.Sprintf("share %d", contract.Share("experiment", "low"))
+	share := fmt.Sprintf("share %d for 2", contract.Share("experiment", "low"))
 	for i := range 2 {
 		for _, want := range []string{"normal", "low"} {
 			h.cycle()
@@ -2047,6 +2073,60 @@ func TestRunningJobIsServedByItsNewPriority(t *testing.T) {
 			h.restart()
 		}
 	}
+}
+
+// A job that states its cores gets them whenever it wants them, also when small
+// jobs came while it, or nothing, used them. They borrow what it leaves, and one
+// has a core of its own again once there is one.
+func TestStatedCoresComeFirst(t *testing.T) {
+	h := newHarness(t) // eight cores
+	var procs []*fakeProc
+	has := map[string]float64{}
+	run := func(id string, edit func(*contract.Launch)) {
+		ref := contract.AttemptRef{Job: id, Attempt: 1}
+		h.clock.Advance(time.Second)
+		h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref, func(l *contract.Launch) {
+			l.Cores = 1
+			edit(l)
+		})}})
+		h.cycle()
+		h.until(h.phase(ref, contract.PhaseRunning), false)
+		procs = append(procs, h.runner.proc(len(procs)))
+	}
+	check := func(when string, want map[string]float64) {
+		t.Helper()
+		h.cycle()
+		h.w.mu.Lock()
+		defer h.w.mu.Unlock()
+		clear(has)
+		for ref, a := range h.w.attempts {
+			if a.live() {
+				has[ref.Job] = a.share.own
+			}
+		}
+		if !maps.Equal(has, want) {
+			t.Fatalf("%s: own cores %v, want %v", when, has, want)
+		}
+	}
+	plain := func(*contract.Launch) {}
+	stated := func(n int) func(*contract.Launch) {
+		return func(l *contract.Launch) { l.Variant.CPUCores = n }
+	}
+	for _, id := range []string{"a", "b", "c"} {
+		run(id, plain)
+	}
+	check("alone", map[string]float64{"a": 1, "b": 1, "c": 1})
+	run("suite", stated(6)) // it was measured at one core
+	check("beside a suite", map[string]float64{"a": 1, "b": 1, "c": 0, "suite": 6})
+	run("card", func(l *contract.Launch) { l.Devices = []string{"fake:0"} })
+	check("beside GPU work", map[string]float64{"a": 1, "b": 0, "c": 0, "suite": 6, "card": 1})
+	run("second", stated(4)) // the first keeps its six
+	check("beside another", map[string]float64{"a": 0, "b": 0, "c": 0, "suite": 6, "card": 1, "second": 1})
+	run("prod", func(l *contract.Launch) { l.Class, l.Cores = "production", 4 })
+	check("beside production", map[string]float64{"a": 0, "b": 0, "c": 0, "suite": 3, "card": 1, "second": 0, "prod": 4})
+	procs[3].exit(contract.Exit{})
+	h.until(func() bool { return !h.phase(contract.AttemptRef{Job: "suite", Attempt: 1}, contract.PhaseRunning)() }, false)
+	check("once it is done", map[string]float64{"a": 0, "b": 0, "c": 0, "card": 1, "second": 3, "prod": 4})
 }
 
 func TestRestartAdoptsLiveAttempt(t *testing.T) {
@@ -2082,7 +2162,7 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 		t.Fatal("busy binary did not hand off")
 	}
 	h.restart()
-	if got := h.ev.all(); !slices.Contains(got, fmt.Sprintf("share %d", contract.Share("production", "urgent"))) {
+	if got := h.ev.all(); !slices.Contains(got, fmt.Sprintf("share %d for 2", contract.Share("production", "urgent"))) {
 		t.Fatalf("adopted attempt did not regain its launch's share: %v", got)
 	}
 	h.clock.Advance(75 * time.Second) // contact expired, a peer grant can still be withdrawn
@@ -2715,17 +2795,38 @@ func TestStoppedWorkerChecksExtensionSetupCustody(t *testing.T) {
 	}
 }
 
+type blockedProbes struct {
+	blockedBuildProbe
+	views wheelProbeEnvs
+}
+
+func (blockedProbes) SupportsWheelImages() bool { return true }
+
+func (p blockedProbes) ProbeWheelViews(ctx context.Context, root string, changed func()) error {
+	return p.views.ProbeWheelViews(ctx, root, changed)
+}
+
 func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := makeHarness(t)
 		cfg := h.config()
 		entered, canceled, release, cleaned := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 		releaseCleanup := sync.OnceFunc(func() { close(release) })
-		cfg.Envs = blockedBuildProbe{entered: entered, cleanup: func() {
-			close(canceled)
-			<-release
-			close(cleaned)
-		}}
+		var viewCleaned atomic.Bool
+		cfg.Envs = blockedProbes{
+			blockedBuildProbe{entered: entered, cleanup: func() {
+				close(canceled)
+				<-release
+				close(cleaned)
+			}},
+			wheelProbeEnvs{probe: func(ctx context.Context, _ string) error {
+				<-ctx.Done()
+				<-release
+				time.Sleep(time.Second)
+				viewCleaned.Store(true)
+				return ctx.Err()
+			}},
+		}
 		cfg.Upgrade = func(ctx context.Context, _ contract.ReleaseTarget) error {
 			select {
 			case <-entered:
@@ -2740,6 +2841,9 @@ func TestUpgradeKeepsCustodyLockUntilReexec(t *testing.T) {
 			case <-cleaned:
 			default:
 				t.Error("re-exec ran before the build probe released its volume")
+			}
+			if !viewCleaned.Load() {
+				t.Error("re-exec ran before the view probe removed its folder")
 			}
 			if lock, err := lockCustody(cfg.Node.StateRoot); err == nil {
 				lock.Close()

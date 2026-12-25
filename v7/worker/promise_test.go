@@ -129,12 +129,14 @@ func TestAcceptedLaunchKeepsWhatItWillUse(t *testing.T) {
 		name    string
 		lent    uint64
 		peer    bool // another launch here already waits to use the other image
+		private bool // it fetches its own input, so the cached one may go
 		removed []string
 		refused bool
 	}{
 		{name: "still short without the other image", lent: 20 * mib, refused: true},
 		{name: "room without the other image", lent: 21 * mib, removed: []string{"other"}},
-		{name: "the other image is spoken for", lent: 21 * mib, peer: true, refused: true},
+		{name: "the other image is spoken for", lent: 21*mib + 1, peer: true, refused: true},
+		{name: "a private launch leaves the cached input", lent: 22 * mib, peer: true, private: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := makeHarness(t)
@@ -154,6 +156,9 @@ func TestAcceptedLaunchKeepsWhatItWillUse(t *testing.T) {
 			launch := func(ref contract.AttemptRef, image string, inputs contract.FileManifest) contract.Directive {
 				return start(ref, func(l *contract.Launch) {
 					l.Class, l.Inputs = "production", inputs
+					if c.private {
+						l.WorkerData = contract.WorkerDataEphemeral
+					}
 					l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe of " + image, ImageKey: image}
 				})
 			}
@@ -172,8 +177,8 @@ func TestAcceptedLaunchKeepsWhatItWillUse(t *testing.T) {
 			if got := images.gone(); !slices.Equal(got, c.removed) {
 				t.Fatalf("removed %v, want %v", got, c.removed)
 			}
-			if got := stager.Cached(); !slices.Equal(got, []string{contract.FileKey(inputs["data"])}) {
-				t.Fatalf("its input went: %v", got)
+			if got := stager.Cached(); slices.Contains(got, contract.FileKey(inputs["data"])) == c.private {
+				t.Fatalf("cached inputs: %v", got)
 			}
 		})
 	}

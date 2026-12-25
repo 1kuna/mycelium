@@ -114,6 +114,71 @@ func (g coreSpan) during(from, to time.Time) float64 {
 	return g.cores * float64(end.Sub(start)) / float64(to.Sub(from))
 }
 
+// recent tells how fast something that adds up grows now: over as long as a
+// job's own use of the cores is judged by. A shorter stretch is chance.
+type recent []recentMark
+
+type recentMark struct {
+	at  time.Time
+	sum float64
+}
+
+func (l *recent) rate(at time.Time, sum float64) float64 {
+	const span = contract.SilentPeriods * contract.IdlePeriod
+	if n := len(*l); n > 0 && at.Sub((*l)[n-1].at) >= span {
+		*l = nil // nothing was read for that long
+	}
+	if n := len(*l); n == 0 || at.After((*l)[n-1].at) {
+		*l = append(*l, recentMark{at, sum})
+	}
+	for len(*l) > 2 && at.Sub((*l)[1].at) >= span {
+		*l = (*l)[1:]
+	}
+	first, last := (*l)[0], (*l)[len(*l)-1]
+	if first == last {
+		return 0
+	}
+	return (last.sum - first.sum) / last.at.Sub(first.at).Seconds()
+}
+
+// outsideLog tells how many cores other programs keep busy. A machine full of
+// short commands has a few cores idle for a moment again and again. Those are
+// not there for a job.
+type outsideLog struct {
+	recent
+	spent, own float64 // core-seconds of theirs, and of the worker itself, by to
+	to         time.Time
+}
+
+// now adds s, in whose stretch jobs used that many cores.
+func (l *outsideLog) now(s contract.Sample, cpus int, jobs float64) float64 {
+	if s.CPUTo.After(l.to) {
+		if !l.to.IsZero() {
+			l.spent += (float64(cpus)-s.FreeCPUs-jobs)*s.CPUTo.Sub(l.to).Seconds() - (s.OwnCPUSeconds - l.own)
+		}
+		l.to, l.own = s.CPUTo, s.OwnCPUSeconds
+	}
+	return max(0, l.rate(l.to, l.spent)) // one reading can credit a job with what it used just before
+}
+
+// jobCoresLocked is how many cores the jobs' commands used in s's stretch.
+func (w *worker) jobCoresLocked(s contract.Sample) (cores float64) {
+	for _, r := range s.Attempts {
+		a := w.attempts[r.Ref]
+		switch took := s.CPUTo.Sub(s.CPUFrom).Seconds(); {
+		case a == nil || a.phase != contract.PhaseRunning || r.Incomplete || took <= 0:
+		case a.beside.seconds == 0: // its first reading
+			cores += min(r.CPUSeconds/took, float64(w.inventory.LogicalCPUs))
+		default:
+			cores += a.beside.used
+		}
+	}
+	for _, g := range w.gone {
+		cores += g.during(s.CPUFrom, s.CPUTo)
+	}
+	return cores
+}
+
 // freeCoresLocked frees the cores of a's command, which ended at end. How many
 // cores are idle is an average over the last reading, so it still counts
 // there. A job waiting for that room would seem not to fit yet, and other work

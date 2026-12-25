@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/room"
 )
 
 // Model one concurrent job per host. Enumerate every subset and assignment
@@ -147,21 +148,21 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 			t.Errorf("CPU work consumed the shared launch reservation: %+v", tight.Starts)
 		}
 		ram.ReclaimableBytes -= 6 * gb
-		room := planChecked(t, s)
-		if len(room.Starts) != 2 || room.Starts[0].Job != job.ID || room.Starts[1].Job != cpu.ID {
-			t.Fatalf("both should fit with 6 GiB left: %+v", room.Starts)
+		both := planChecked(t, s)
+		if len(both.Starts) != 2 || both.Starts[0].Job != job.ID || both.Starts[1].Job != cpu.ID {
+			t.Fatalf("both should fit with 6 GiB left: %+v", both.Starts)
 		}
 		ram.ReclaimableBytes++
 		d := NewDelivery(t0, s.Policy, m, s.Jobs)
-		if why, _ := d.Check(room.Starts[0]); why != "" {
+		if why, _ := d.Check(both.Starts[0]); why != "" {
 			t.Fatal(why)
 		}
-		if why, _ := d.Check(room.Starts[1]); !strings.Contains(why, "immediately free") {
+		if why, _ := d.Check(both.Starts[1]); !strings.Contains(why, "immediately free") {
 			t.Errorf("late CPU offer invalidated an earlier grant: %q", why)
 		}
 		// The next pass sees the launch as a real grant. Preview and
 		// placement must still agree until the worker reports its start.
-		st := room.Starts[0]
+		st := both.Starts[0]
 		host := m
 		host.Running = append(slices.Clone(m.Running), contract.RunningAttempt{
 			Ref: contract.AttemptRef{Job: job.ID, Attempt: 1}, Machine: m.ID, Class: job.Class,
@@ -170,7 +171,7 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 		a := &host.Running[1]
 		next := job
 		next.State, next.Running = contract.StateRunning, a
-		if why := ReservationBlocker(&host, "", st.Devices); why != "" {
+		if why := room.Refuses(&host, a.Ref, "", st.Devices, t0); why != "" {
 			t.Fatalf("worker cannot accept the protected grant: %s", why)
 		}
 		if why := ResourceWait(&contract.View{At: t0}, host, cpu, cpu.Variants[0], contract.Estimate{}); !strings.Contains(why, "immediately free") {
@@ -180,7 +181,7 @@ func TestUnifiedCUDAOverlapNeedsFreeRAM(t *testing.T) {
 			t.Fatal("granted CPU work before the shared launch")
 		}
 		a.Stopping = true
-		if why, _ := NewDelivery(t0, s.Policy, host, []contract.JobView{peer, next, cpu}).Check(room.Starts[1]); !strings.Contains(why, "immediately free") {
+		if why, _ := NewDelivery(t0, s.Policy, host, []contract.JobView{peer, next, cpu}).Check(both.Starts[1]); !strings.Contains(why, "immediately free") {
 			t.Fatal("treated a stop request as proof the pending launch had ended")
 		}
 		a.Stopping = false

@@ -147,7 +147,7 @@ type worker struct {
 	dropping          sync.Mutex         // held while file cache is dropped for a launch
 	droppedAt         uint64             // the reading after the last drop: only a later plan may cause another
 	noDropsUntil      time.Time          // set when a drop didn't let its launch start
-	stopBuildProbe    func()             // cancels and joins the isolated volume probe
+	stopProbes        func()             // cancels and joins the storage probes
 	cfg               Config
 	clock             contract.Clock
 	session           string
@@ -206,8 +206,10 @@ type worker struct {
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
-	hostAt            time.Time  // when the last host reading was taken
-	diskBytes         uint64     // moved by then
+	hostAt            time.Time // when the last host reading was taken
+	diskBytes         uint64    // moved by then
+	outside           outsideLog
+	back              recent
 	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
@@ -245,9 +247,10 @@ type worker struct {
 	ownerHere         bool          // at the last host reading
 	refreshRAM        bool          // send the first reading taken after a reservation refusal
 	period            time.Duration
-	custodyProofs     bool   // learned from a successful queue check-in
-	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool   // this session is on disk for the next worker process
+	custodyProofs     bool                                      // learned from a successful queue check-in
+	counts            map[contract.AttemptRef]map[string]uint64 // what the queue last counted attempts for, where less than their grant
+	prevSession       string                                    // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool                                      // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	fetching          *releaseFetch
 	upgraded          bool
@@ -371,11 +374,9 @@ func (w *worker) run(ctx context.Context) error {
 				<-f.done
 			}
 			w.stopPreparations()
-			// Re-exec skips defers. Give the probe time to finish its mount
-			// and release the staging volume before replacing the worker.
-			if w.stopBuildProbe != nil {
-				w.stopBuildProbe()
-			}
+			// Re-exec skips defers. Give the probes time to finish their mounts
+			// and remove their folders before replacing the worker.
+			w.stopProbes()
 			if w.cfg.Restart != nil {
 				return w.cfg.Restart()
 			}
@@ -541,20 +542,20 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim, all = true, true
 		}
 		w.mu.Unlock()
-		check := func(err error) {
-			if err != nil && ctx.Err() == nil {
+		sweep := func(ctx context.Context, path string, bytes uint64) {
+			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
 				log.Printf("worker: storage reservation: %v", err)
 			}
 		}
 		for _, vol := range disk {
 			if len(vol.Roots) > 0 {
 				// The floor comes first: a request that can't be met evicts nothing.
-				check(files.RestoreFloor(ctx, w.cfg.Sweeper, vol.Roots[0]))
+				sweep(ctx, vol.Roots[0], 0)
 				if bytes := production[vol.ID]; bytes > 0 {
-					check(files.CheckHeadroom(ctx, w.cfg.Sweeper, vol.Roots[0], bytes))
+					sweep(ctx, vol.Roots[0], bytes)
 				}
 				if bytes := need[vol.ID]; bytes > 0 {
-					check(files.CheckHeadroom(files.WithSpare(ctx), w.cfg.Sweeper, vol.Roots[0], bytes))
+					sweep(files.WithSpare(ctx), vol.Roots[0], bytes)
 				}
 			}
 		}
@@ -564,7 +565,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
 				return slices.Contains(vol.Roots, root)
 			}) {
-				check(files.RestoreFloor(ctx, w.cfg.Sweeper, root))
+				sweep(ctx, root, 0)
 			}
 		}
 		if trim {
@@ -789,9 +790,18 @@ func (w *worker) start(ctx context.Context) error {
 	w.stopLogs = stop
 	w.wg.Add(1)
 	go w.sendLogs(logs)
-	if w.wheelViewProbe != nil {
-		w.wg.Go(func() { w.wheelViewLoop(logs) })
+	probeCtx, cancel := context.WithCancel(logs)
+	viewsDone, buildsDone := make(chan struct{}), make(chan struct{})
+	w.stopProbes = func() {
+		cancel()
+		w.leaveAfter("the storage checks", viewsDone, buildsDone)
 	}
+	w.wg.Go(func() {
+		defer close(viewsDone)
+		if w.wheelViewProbe != nil {
+			w.wheelViewLoop(probeCtx)
+		}
+	})
 	if runner, ok := w.cfg.Runner.(gpuServerRunner); ok && slices.ContainsFunc(inv.Devices, contract.Device.UnifiedCUDA) {
 		w.wg.Go(func() {
 			runner.KeepGPUServer(logs, func() { // the queue hears at once, not with the next sample
@@ -804,15 +814,8 @@ func (w *worker) start(ctx context.Context) error {
 		})
 	}
 	if probesBuilds {
-		probeCtx, cancel := context.WithCancel(logs)
-		done := make(chan struct{})
-		w.stopBuildProbe = func() {
-			cancel()
-			w.leaveAfter("the storage check", done)
-		}
 		w.wg.Go(func() {
-			defer cancel()
-			defer close(done)
+			defer close(buildsDone)
 			for probeCtx.Err() == nil {
 				failure := buildProbe.IsolatedBuildStatus(probeCtx)
 				var retry <-chan time.Time
@@ -840,6 +843,8 @@ func (w *worker) start(ctx context.Context) error {
 				}
 			}
 		})
+	} else {
+		close(buildsDone)
 	}
 	return nil
 }
@@ -1107,6 +1112,10 @@ func (w *worker) cycle(ctx context.Context) {
 	w.blockedSaid = false
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
+	w.counts = map[contract.AttemptRef]map[string]uint64{}
+	for _, c := range reply.Counts {
+		w.counts[c.Ref] = c.Need
+	}
 	if sent := c.PreparationLog; sent != nil {
 		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
 		if len(w.prepLogs) > 0 {
@@ -1727,6 +1736,11 @@ func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
+	for i := range s.Pools {
+		if ram := &s.Pools[i]; ram.Name == "ram" {
+			ram.BackRate = w.back.rate(s.At, float64(ram.BackBytes))
+		}
+	}
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
@@ -1770,6 +1784,9 @@ func (w *worker) applyLocked(s contract.Sample) {
 				if now := a.coreLog.now(a.rec.StartedAt, s.At, r); now != nil {
 					r.Cores, r.Wants = now.cores, &now.wants
 				}
+				if r.Disk != nil {
+					r.OnDisk = min(1, a.onDisk.rate(s.At, r.Disk.StoppedSeconds))
+				}
 			}
 			a.reading = r
 			if incomplete {
@@ -1806,6 +1823,7 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 	if dt := s.At.Sub(w.hostAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.hostAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
+	s.OutsideCPUs = w.outside.now(s, w.inventory.LogicalCPUs, w.jobCoresLocked(s))
 	w.freeGoneLocked(&s)
 	w.hostAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
