@@ -3,7 +3,6 @@ package core
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -735,11 +734,8 @@ func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
 	if cache.rows == nil || len(dirty) != 0 {
 		err := q.read(func(tx *store.Tx) error {
 			save := func(id string, data []byte) error {
-				j := new(store.Job)
-				err := json.Unmarshal(data, j)
-				// Views read names, projects, classes and checkpoints, never a
-				// finished job's input files, which are most of its bytes.
-				j.Spec.Files = nil
+				// Views read names, projects, classes and checkpoints.
+				j, err := store.DecodeSummary(data)
 				cache.rows[id] = j
 				return err
 			}

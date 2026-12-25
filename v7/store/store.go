@@ -94,6 +94,9 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
 	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
+	// The next release sets these once no job holds its environment's files
+	// itself (#4164). This one's jobs do, so it must look at them all again.
+	out = append(out, `DROP INDEX IF EXISTS jobs_environment`, `DELETE FROM meta WHERE key='environments'`)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }
@@ -620,7 +623,8 @@ type Tx struct {
 	write   bool
 	changes []Change
 
-	manifests map[string]*contract.SharedFiles
+	manifests    map[string]*contract.SharedFiles
+	environments map[string]map[string][]byte
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")

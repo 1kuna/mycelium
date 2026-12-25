@@ -82,10 +82,77 @@ func storedRow(j *Job) *Job {
 	return &row
 }
 
-// DecodeJob reads a stored job, with the inputs it shares.
+// storedJob is a job as stored. Its environment's files are there, or the ID of
+// their row in manifests: the next release stores each set once (#4164), and
+// this one reads that so a queue can come back from it.
+type storedJob struct {
+	Job
+	Spec storedSpec `json:"spec"`
+}
+
+type storedSpec struct {
+	contract.Spec
+	Environment storedEnvironment `json:"environment,omitempty"`
+}
+
+type storedEnvironment struct {
+	contract.Environment
+	Files json.RawMessage `json:"files,omitempty"`
+}
+
+// decodeRow reads a stored job without what it shares.
+func decodeRow(data []byte) (*Job, json.RawMessage, error) {
+	var row storedJob
+	err := json.Unmarshal(data, &row)
+	j := row.Job
+	j.Spec = row.Spec.Spec
+	j.Spec.Environment = row.Spec.Environment.Environment
+	return &j, row.Spec.Environment.Files, err
+}
+
+// DecodeSummary reads a stored job without its input and environment files,
+// which are most of it.
+func DecodeSummary(data []byte) (*Job, error) {
+	j, _, err := decodeRow(data)
+	j.Spec.Files = nil
+	return j, err
+}
+
+// environment reads a set of files once per transaction, so jobs loaded
+// together share it in memory too. Nobody may change it.
+func (t *Tx) environment(id string) (files map[string][]byte, err error) {
+	if files, ok := t.environments[id]; ok {
+		return files, nil
+	}
+	data, err := t.row(manifests, "id=?", id)
+	if err == nil {
+		err = json.Unmarshal(data, &files)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("store: environment files %s: %w", id, err)
+	}
+	if t.environments == nil {
+		t.environments = map[string]map[string][]byte{}
+	}
+	t.environments[id] = files
+	return files, nil
+}
+
+// DecodeJob reads a stored job, with the inputs and environment files it shares.
 func (t *Tx) DecodeJob(data []byte) (*Job, error) {
-	j := new(Job)
-	if err := json.Unmarshal(data, j); err != nil || j.Inputs == "" {
+	j, files, err := decodeRow(data)
+	if err != nil {
+		return j, err
+	}
+	if len(files) > 0 && files[0] != '"' {
+		err = json.Unmarshal(files, &j.Spec.Environment.Files)
+	} else if len(files) > 0 {
+		var id string
+		if err = json.Unmarshal(files, &id); err == nil {
+			j.Spec.Environment.Files, err = t.environment(id)
+		}
+	}
+	if err != nil || j.Inputs == "" {
 		return j, err
 	}
 	common, err := t.inputs(j.Inputs)
