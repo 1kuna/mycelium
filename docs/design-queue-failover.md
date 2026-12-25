@@ -196,7 +196,7 @@ database, about 1.3 GB, instead of a share of it.
 
 | Approach | Loses a confirmed decision | Two queues possible | Takes over by itself | Normal cost | Verdict |
 | --- | --- | --- | --- | --- | --- |
-| **SQLite pages through Raft** | No | No | Yes, 3.5–6.6 s | One sync on a second machine | Recommended |
+| **SQLite pages through Raft** | No | No | Yes, [within half a minute](#takeover) | One sync on a second machine | Recommended |
 | SQLite log to a warm standby, with a lease | Up to the shipping delay, unless replies wait for the standby | Yes, if clocks drift or a machine freezes past its lease, unless a third party votes | Only with a third party | Same once replies wait | Making it safe rebuilds Raft by hand |
 | Repair the earlier replicated queue | No | No | Yes | Every lookup walks hashed pages | Its storage was the slow part. Without that, it becomes the first row |
 | [Litestream](https://litestream.io/tips/) (Apache-2.0) | About 1 s by default | It doesn't decide who leads | No | None | Good backup, not takeover |
@@ -273,6 +273,19 @@ part worse than real and the network part better.
 
 Two seconds of that is waiting to be sure. A shorter silence would take over
 sooner, but a busy machine could then lose its place for no reason.
+
+Those figures are the prototype's. The product now makes a new working database
+before it leads, which means writing the whole queue once. With three members on
+one busy computer and its one disk:
+
+| At 1.27 GB | Longest time without a confirmed submission |
+| --- | --- |
+| Leader killed, 6 times | 14.2–28.0 s |
+| Planned move, 6 times | 7.0–11.1 s |
+| Turning the log on, which also encrypts private work | 108 s, once |
+
+On three machines each has a disk of its own, so this has to be measured there. If
+it's still too slow, a standby can keep that database ready ahead of time.
 
 ### Power cuts and splits
 
