@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -515,15 +516,21 @@ func (m *Machine) SetBuild(p *Preparation) {
 // File is one entry of the file reference index. Seen is the latest time a
 // holder named the file or a holder finished; retention compares it.
 type File struct {
-	contract.FileRef
+	contract.OwnedFile
 	Seen time.Time `json:"seen"`
 }
 
 // PolicyDoc is the owner policy document and its revision.
 type PolicyDoc struct {
 	Revision uint64 `json:"revision"`
-	YAML     string `json:"yaml"`
+	// Every release so far refuses to open a queue whose YAML has a rule it
+	// doesn't know. YAML leaves the newer rules out and Full has them all.
+	YAML string `json:"yaml"`
+	Full string `json:"full,omitempty"`
 }
+
+// Text is the document as its owner wrote it.
+func (p PolicyDoc) Text() string { return cmp.Or(p.Full, p.YAML) }
 
 // Use is one project's decayed slot-seconds for fair share.
 type Use struct {
@@ -647,17 +654,28 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
-// SeeFiles records that a holder named refs at time at.
-func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
+// SeeFiles records that holders named refs at time at. A file keeps every
+// owner it was ever named for.
+func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	if !t.write {
 		return errReadOnly
 	}
 	var rows []File
-	named := map[string]bool{"": true}
+	named := map[string]int{}
 	for _, r := range refs {
-		if !named[r.SHA256] {
-			named[r.SHA256] = true
-			rows = append(rows, File{FileRef: r, Seen: at})
+		if r.SHA256 == "" {
+			continue
+		}
+		i, ok := named[r.SHA256]
+		if r.For == nil {
+			r.For = nobody
+		}
+		if !ok {
+			named[r.SHA256] = len(rows)
+			rows = append(rows, File{OwnedFile: r, Seen: at})
+		} else if was := rows[i].For; !maps.Equal(was, r.For) {
+			rows[i].For = maps.Clone(r.For)
+			maps.Copy(rows[i].For, was)
 		}
 	}
 	if len(rows) == 0 {
@@ -667,9 +685,16 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 	if err != nil {
 		return err
 	}
+	// Storing the bytes of a file again names nobody, so it changes nothing
+	// about whose the file is.
+	// A row from an earlier release says that its owners weren't noted.
+	const had = `CASE WHEN json_type(CAST(files.data AS TEXT), '$.for') IS NULL THEN json_set(CAST(files.data AS TEXT), '$.for', json('{"` + contract.OwnersEarlier + `":1}')) ELSE CAST(files.data AS TEXT) END`
+	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
-		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
+		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
+			THEN json_patch(`+had+`, `+sent+`)
+			ELSE json_patch(`+sent+`, `+had+`) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
 }
 
@@ -677,12 +702,26 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 // however recently they were named.
 func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 	for _, r := range refs {
-		if err := t.Put(Files, r.SHA256, File{FileRef: r, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+		var row File
+		ok, err := t.Get(Files, r.SHA256, &row)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			row.For = nobody
+		} else if row.For == nil {
+			row.For = map[string]int{contract.OwnersEarlier: 1}
+		}
+		row.FileRef, row.Seen = r, Dropped // whose it was still counts if something names it again
+		if err := t.Put(Files, r.SHA256, row, Dropped.UnixNano()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
+
+// nobody owns an upload until something names it.
+var nobody = map[string]int{}
 
 // Dropped is when a file nobody will want again was last seen.
 var Dropped = time.Unix(0, 1).UTC()

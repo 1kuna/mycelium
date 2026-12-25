@@ -77,7 +77,17 @@ func get(t *testing.T, db *store.DB, key string) (v string) {
 func freeze(t *testing.T, q *store.Claim) string {
 	t.Helper()
 	to := t.TempDir()
-	must(t, os.CopyFS(filepath.Join(to, store.StandbyDir), os.DirFS(q.Dir())))
+	must(t, os.Mkdir(filepath.Join(to, store.StandbyDir), 0o700))
+	files, err := os.ReadDir(q.Dir())
+	must(t, err)
+	for _, f := range files {
+		if f.Name() == "probe" { // comes and goes every second
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(q.Dir(), f.Name()))
+		must(t, err)
+		must(t, os.WriteFile(filepath.Join(to, store.StandbyDir, f.Name()), data, 0o600))
+	}
 	link, err := os.Readlink(filepath.Join(filepath.Dir(q.Dir()), "queue.db"))
 	must(t, err)
 	must(t, os.Symlink(link, filepath.Join(to, "queue.db")))

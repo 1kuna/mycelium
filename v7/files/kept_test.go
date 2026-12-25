@@ -38,6 +38,11 @@ func newFleet(t *testing.T) *fleet {
 	x.now = func() time.Time { return f.now }
 	x.host = "queue-host"
 	x.listed(f.q.store.list())
+	close(x.lent)
+	f.q.store.stored = func(ref contract.FileRef) error {
+		f.q.store.Named([]contract.OwnedFile{{FileRef: ref, For: contract.Spec{Project: "open"}.FileOwners()}})
+		return nil
+	}
 	return f
 }
 

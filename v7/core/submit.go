@@ -144,11 +144,19 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	if fileStoreUnavailable(filesErr) {
 		return filesErr
 	}
+	if filesErr == nil {
+		if err := q.protect(ctx, spec, files); err != nil {
+			return err
+		}
+	}
 	var inputErrs []error
 	if q.cfg.CheckInputs != nil {
 		inputErrs = q.cfg.CheckInputs(ctx, spec)
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
+	if notYet(preflight) {
+		return preflight
+	}
 	if r.Replicas || r.QueueReplicas {
 		if err := validateReplicas(spec, preflight); err != nil {
 			return err
@@ -391,6 +399,13 @@ func unknownExtension(s contract.Spec) error {
 	return fieldErr("extension_unknown", "extension", fmt.Sprintf("extension %q is not registered", cmp.Or(s.Extension, s.ExtensionDigest)))
 }
 
+// notYet reports a finding that says nothing about the job, only that the
+// file store can't answer yet, so the sender asks again.
+func notYet(err error) bool {
+	var e *contract.APIError
+	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileCopyPending)
+}
+
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
 	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
@@ -402,6 +417,39 @@ func fileStoreUnavailable(err error) bool {
 // told to upload them again and retry. Call without q.mu.
 func (q *Queue) statAll(ctx context.Context, field string, held bool, files contract.FileManifest) error {
 	return statAll(ctx, q.cfg.Blobs, field, held, files)
+}
+
+// copyKeeper is a file store that keeps second copies on other machines.
+type copyKeeper interface {
+	Named([]contract.OwnedFile)
+	UsePolicy(contract.Policy)
+	Protect(context.Context, []contract.OwnedFile) error
+}
+
+// specOf is a live job's spec. Caller holds q.mu.
+func (q *Queue) specOf(id string) contract.Spec {
+	if j := q.jobs[id]; j != nil {
+		return j.Spec
+	}
+	return contract.Spec{}
+}
+
+// protect returns once files, which s is about to hold, would survive the
+// queue's machine. Call without q.mu, before the decision that names them.
+func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
+	return q.protectFor(ctx, s.FileOwners(), refs(files))
+}
+
+func (q *Queue) protectFor(ctx context.Context, owners map[string]int, files []contract.FileRef) error {
+	b, ok := q.cfg.Blobs.(copyKeeper)
+	if !ok || len(files) == 0 {
+		return nil
+	}
+	named := make([]contract.OwnedFile, 0, len(files))
+	for _, ref := range files {
+		named = append(named, contract.OwnedFile{FileRef: ref, For: owners})
+	}
+	return b.Protect(ctx, named)
 }
 
 func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool, files contract.FileManifest) error {
@@ -532,7 +580,7 @@ func (q *Queue) createJobs(w *txn, jobs []*store.Job) *store.Job {
 		w.create(j)
 	}
 	parent := jobs[0]
-	w.see = append(w.see, refs(stored(parent.Spec))...)
+	w.name(parent.Spec, refs(stored(parent.Spec))...)
 	if parent.Spec.After != nil {
 		w.walk(jobTask{ID: parent.ID, Op: resolveDependency})
 	}
