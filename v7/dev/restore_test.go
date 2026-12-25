@@ -5,6 +5,7 @@ package dev
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net/http/httptest"
@@ -242,7 +243,7 @@ func (w *restoreWorker) keepContact(c *client.Client, ref contract.AttemptRef) (
 			case <-time.After(contract.IdlePeriod):
 			}
 			in := w.report(contract.AttemptReport{Ref: ref, Phase: contract.PhaseRunning, Started: true, StartedAt: &began})
-			if _, err := c.Checkin(ctx, in); err != nil && ctx.Err() == nil {
+			if _, err := c.Checkin(ctx, in); err != nil && ctx.Err() == nil && !unanswered(err) {
 				w.t.Errorf("check-in: %v", err)
 			}
 		}
@@ -253,13 +254,26 @@ func (w *restoreWorker) keepContact(c *client.Client, ref contract.AttemptRef) (
 	}
 }
 
+// unanswered reports a check-in the queue was too slow to answer. A worker
+// follows it with another.
+func unanswered(err error) bool {
+	var api *contract.APIError
+	return errors.As(err, &api) && api.Code == contract.CodeQueueStalled
+}
+
 func (w *restoreWorker) checkin(c *client.Client, held ...contract.AttemptReport) contract.CheckinReply {
 	w.t.Helper()
-	reply, err := c.Checkin(w.t.Context(), w.report(held...))
-	if err != nil {
-		w.t.Fatal(err)
+	for {
+		reply, err := c.Checkin(w.t.Context(), w.report(held...))
+		if unanswered(err) {
+			continue
+		}
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		w.sent = true
+		return reply
 	}
-	return reply
 }
 
 func (w *restoreWorker) report(held ...contract.AttemptReport) contract.Checkin {
@@ -268,7 +282,6 @@ func (w *restoreWorker) report(held ...contract.AttemptReport) contract.Checkin 
 			Disk:  []contract.DiskVolume{{ID: "root", Roots: []string{"/"}, TotalBytes: 1 << 42, FreeBytes: 1 << 41, RoomBytes: 1 << 40, LentBytes: 1 << 41}},
 			Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 60 << 30}}}}
 	if !w.sent {
-		w.sent = true
 		in.Inventory = &contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 16, RAMBytes: 64 << 30, Fingerprint: "restore", Chassis: "server", Containment: "none", Role: "node"}
 	}
