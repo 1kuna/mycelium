@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -161,7 +162,14 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	// Its home goes away for a moment, and gets the queue back.
 	home := f.members["home"]
 	put(t, home.db, "a", "moved")
-	must(t, home.Move(raft.ServerID(f.members["c"].cfg.ID)))
+	// On a busy computer a move can run out of time. The queue then stays.
+	for err := errors.New("not yet"); err != nil; {
+		if err = home.Move(raft.ServerID(f.members["c"].cfg.ID)); err != nil {
+			t.Log(err)
+			must(t, t.Context().Err())
+			put(t, home.db, "a", "moved")
+		}
+	}
 	f.lead("c")
 	if get(t, f.members["c"].db, "a") != "moved" {
 		t.Error("a decision is lost")

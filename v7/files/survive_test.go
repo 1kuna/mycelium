@@ -118,9 +118,13 @@ func TestAShareThatIsAwayHoldsNothingUp(t *testing.T) {
 	open := c.open
 	var away atomic.Bool
 	away.Store(true)
-	refused := make(chan struct{}, 100)
+	refused, again := make(chan struct{}, 100), make(chan struct{})
+	var tries atomic.Int32
 	c.open = func() (*os.Root, error) {
 		if away.Load() {
+			if tries.Add(1) == 2 {
+				<-again
+			}
 			refused <- struct{}{}
 			return nil, unavailable()
 		}
@@ -137,6 +141,7 @@ func TestAShareThatIsAwayHoldsNothingUp(t *testing.T) {
 	if waits(s, first) != 1 {
 		t.Fatal("gave up after one refusal")
 	}
+	close(again)
 	<-refused
 	next := store(t, s, "the next one")
 	waitFor(t, func() bool { return waits(s, first) == 0 })
