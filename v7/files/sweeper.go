@@ -292,7 +292,7 @@ func CheckHeadroom(ctx context.Context, s contract.Sweeper, volume string, bytes
 
 // CheckReach refuses bytes that volume could not take even with every idle entry
 // gone. It evicts nothing, and leaves the storage reservation out.
-func CheckReach(sweep contract.Sweeper, volume string, bytes uint64) error {
+func CheckReach(ctx context.Context, sweep contract.Sweeper, volume string, bytes uint64) error {
 	s, ok := sweep.(*sweeper)
 	if !ok {
 		return nil
@@ -323,6 +323,9 @@ func CheckReach(sweep contract.Sweeper, volume string, bytes uint64) error {
 	if err != nil || bytes <= reach {
 		return err
 	}
+	if s.endReplaced(ctx, dev) {
+		return CheckReach(ctx, sweep, volume, bytes)
+	}
 	return fail("disk", "storage_full", "", &noWriteRoom{path: path, need: bytes, room: left})
 }
 
@@ -342,7 +345,11 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 	if background(ctx) {
 		mode = sweepAhead
 	}
+	reservation.ahead, _ = ctx.Value(aheadKey{}).(*ahead)
 	dev, err := s.sweep(ctx, volume, mode, reservation)
+	if mode == sweepWrite && reservation.receipt.Peak > 0 && errors.Is(err, ErrNoRoom) && s.endReplaced(ctx, dev) {
+		dev, err = s.sweep(ctx, volume, mode, reservation)
+	}
 	if mode == sweepWrite {
 		var refused uint64
 		if errors.Is(err, ErrNoRoom) {
@@ -361,6 +368,42 @@ func (s *sweeper) reserve(ctx context.Context, volume string, reservation *diskR
 		return nil, err
 	}
 	return &heldDiskReservation{sweep: s, volume: volume, device: dev, reservation: reservation}, nil
+}
+
+const endingCopy = 5 * time.Second // deleting what it wrote takes far less
+
+// endReplaced ends the copies made ahead for jobs that are no longer next, and
+// reports whether there were any. One that a launch here will use goes on. What
+// they had still to write is free even if a read from the NAS is stuck.
+func (s *sweeper) endReplaced(ctx context.Context, dev uint64) bool {
+	var ended []*ahead
+	s.mu.RLock()
+	s.spaceMu.Lock()
+	for d, holds := range s.reserved {
+		for hold := range holds {
+			a := hold.ahead
+			if a == nil || hold.finished || d != dev && s.lent == 0 || s.claimed[hold.receipt.Content] > 0 || !a.replaced() {
+				continue
+			}
+			a.end()
+			ended = append(ended, a)
+			hold.receipt.Peak -= hold.receipt.Remaining
+			hold.receipt.Remaining, hold.finished = 0, true
+		}
+	}
+	s.spaceMu.Unlock()
+	s.mu.RUnlock()
+	stuck := time.After(endingCopy)
+	for _, a := range ended {
+		select {
+		case <-a.gone:
+		case <-stuck:
+			return true
+		case <-ctx.Done():
+			return true
+		}
+	}
+	return len(ended) > 0
 }
 
 // heldBy is what an attempt holds on dev for itself. Another try starts

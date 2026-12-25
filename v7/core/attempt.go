@@ -184,8 +184,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
 	}
-	if unsuited {
-		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), contract.GuestVersion
+	if unsuited && cause.GuestVersion != 0 { // one that doesn't name its version speaks for this job only
+		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), cause.GuestVersion
 	}
 	if len(o.Peaks) > 0 {
 		o.MemoryWork = memoryWork(j)

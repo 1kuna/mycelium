@@ -36,7 +36,7 @@ func (w *worker) promiseDisk(a *attempt) error {
 		if err != nil {
 			log.Printf("worker: %v: what staging has to write: %v", a.ref, err)
 		}
-		if err := files.CheckReach(w.cfg.Sweeper, a.dirs.Root, contract.AddBytes(need, written)); err != nil {
+		if err := files.CheckReach(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, contract.AddBytes(need, written)); err != nil {
 			return err
 		}
 		need = contract.AddBytes(need, held)

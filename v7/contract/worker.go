@@ -250,6 +250,13 @@ const CauseGuestUnsuited = "guest_unsuited"
 // could not run before are tried again.
 const GuestVersion = 6
 
+// GuestUnsuited is the cause with CauseGuestUnsuited. It names this program's
+// version, as the queue's may be another, and so may the worker's: a guest
+// stays on the release it was started with.
+func GuestUnsuited(operation, reason string) Cause {
+	return Cause{Operation: operation, Class: "host", Code: CauseGuestUnsuited, Reason: reason, GuestVersion: GuestVersion}
+}
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"

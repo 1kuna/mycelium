@@ -462,7 +462,10 @@ func TestNewFilesGoBeforeReadingOldOnesBack(t *testing.T) {
 	writeFile(t, blobPath(c.path, old.SHA256), []byte(strings.Repeat("o", 4*mib)))
 	var fresh contract.FileRef
 	var armed bool
-	c.clock = landingClock{clock, &armed, func() { fresh = store(t, s, "new result") }}
+	c.clock = landingClock{clock, &armed, func() {
+		clock.Advance(scanEvery) // the next scan is due as well
+		fresh = store(t, s, "new result")
+	}}
 	verify := c.verify
 	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
 		armed = ref == old
@@ -909,6 +912,22 @@ func TestFirstScanBesideASweepForgetsWhatTheSweepRemoves(t *testing.T) {
 	}
 	if n := counts(t, c); n.Files != 2 || n.NoCopy != 1 || n.OneCopy != 0 {
 		t.Fatalf("want one kept file and one lost: %+v", n)
+	}
+}
+
+func TestSlowScansLeaveTimeToCopy(t *testing.T) {
+	s, c, index, clock := secondCopies(t)
+	scans := 0
+	c.index = scanIndex{index, func() {
+		clock.Advance(2 * scanEvery)
+		if scans++; scans > 1 {
+			t.Fatal("scanned again before copying anything")
+		}
+	}}
+	store(t, s, "new")
+	copyAll(t, c)
+	if n := counts(t, c); n.Files != 1 || n.OneCopy != 0 {
+		t.Fatalf("nothing was copied after a scan of two hours: %+v", n)
 	}
 }
 

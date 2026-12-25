@@ -174,6 +174,15 @@ func TestWorktreeProject(t *testing.T) {
 	if got := project(); got != "default" {
 		t.Errorf("an unknown temporary folder filed under %q", got)
 	}
+
+	// A sender on a share that stalled is left behind.
+	asked, share := make(chan bool, 1), make(chan bool)
+	defer close(share)
+	senders = func() []string { asked <- true; <-share; return nil }
+	if got, _ := projectName(scratch); got != "default" {
+		t.Errorf("beside a stalled share it is filed under %q", got)
+	}
+	<-asked
 }
 
 func TestSuiteTools(t *testing.T) {

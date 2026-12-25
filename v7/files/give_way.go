@@ -23,8 +23,11 @@ type aheadKey struct{}
 
 // ahead is one input copied ahead of need.
 type ahead struct {
-	entry *entry // once its lock is held
-	hurry func() // ends the copy's low disk priority
+	entry    *entry      // once its lock is held
+	hurry    func()      // ends the copy's low disk priority
+	replaced func() bool // another job is copied for now, and none here needs it
+	end      func()
+	gone     chan struct{} // closed once it ended and what it left is deleted
 }
 
 // entry is one cache entry's lock, and how many starting jobs need it.
