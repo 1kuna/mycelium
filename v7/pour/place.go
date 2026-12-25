@@ -1031,7 +1031,9 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 		s.To = to.r.m.v.ID
 		to.r.m.add(to.r, to.devs, p.now.Add(p.leaves(h))) // nobody else takes its place there
 	}
-	h.leaves, h.end = true, p.now.Add(p.leaves(h)+p.byID[h.a.Machine].v.Allowance)
+	m := p.byID[h.a.Machine]
+	h.leaves, h.end = true, p.now.Add(p.leaves(h)+m.v.Allowance)
+	m.dropCopies()
 	p.out.Stops = append(p.out.Stops, s)
 }
 

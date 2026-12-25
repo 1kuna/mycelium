@@ -259,11 +259,13 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 		copying       int    // jobs copying 20 GiB each, half of it written
 		granted       bool   // the last of them has reserved nothing yet
 		retry         bool   // the build can't be offered this moment
+		same          bool   // the next job in line reads what the first of them is copying
 		stops, starts int
 		builds        int
 	}{
 		{name: "one copy gives way", free: 45, copying: 3, stops: 1},
 		{name: "as many as it takes", free: 32, copying: 3, stops: 2},
+		{name: "nor for a job that wants the same file", free: 45, copying: 3, same: true, stops: 1},
 		{name: "a copy about to begin", free: 45, copying: 1, granted: true, stops: 1},
 		{name: "nothing takes its place", free: need + 10, retry: true},
 		{name: "nor beside its build", free: need + 10, builds: 1},
@@ -297,7 +299,11 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
 			next.v.Class = "production"
 			next.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: need * gb}
-			w.submit(next, copies("another"))
+			another := copies("another")
+			if tc.same {
+				another.v.SetupDisk = &contract.SetupDisk{Cache: map[string]uint64{"files/copy-0": 20 * gb}}
+			}
+			w.submit(next, another)
 			pl := New().Plan(w.snapshot())
 			if len(pl.Stops) != tc.stops || len(pl.Starts) != tc.starts || len(pl.Builds["a"]) != tc.builds {
 				t.Errorf("stops %+v, want %d; starts %+v, want %d; builds %+v, want %d; reasons %+v", pl.Stops, tc.stops, pl.Starts, tc.starts, pl.Builds["a"], tc.builds, pl.Reasons)
