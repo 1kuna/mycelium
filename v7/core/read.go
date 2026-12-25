@@ -348,6 +348,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
 		current(&out, j.NewestSave(), cur)
+		if out.Reason == "" {
+			out.Reason = q.setupStatus(j, cur)
+		}
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}

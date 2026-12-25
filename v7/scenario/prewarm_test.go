@@ -958,3 +958,65 @@ func (c *versionedImageCache) Remove(_ context.Context, key string) error {
 	*c = slices.DeleteFunc(*c, func(e contract.CacheEntry) bool { return e.Key == key })
 	return nil
 }
+
+// A card check that never returned looked like any running job, or like a
+// stalled command, while the next job waited for its card.
+func TestStatusNamesASilentCheck(t *testing.T) {
+	t.Parallel()
+	host := smallGPU
+	host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+	f := newFleet(t, host)
+	m := f.machine("small-gpu-a")
+	ext := contract.Extension{Files: map[string][]byte{
+		"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: check a card before production starts
+variants:
+  - target: {os: linux, arch: amd64, platform: cuda}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+		"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+	}}
+	if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+		t.Fatal(err)
+	}
+	spec := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", ExclusiveDevice: true}
+	past := f.submit(spec) // its command took a minute, which says nothing about a check
+	f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+	m.ready = []string{m.reply.Recipe.Key}
+	f.until("run it once", m.runsAny(past.ID))
+	if err := m.exit(past.ID, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.checks = true
+	job := f.submit(spec)
+	f.until("grant the job", func() bool { return m.attempt(job.ID) != nil })
+	a := m.attempt(job.ID)
+	status := func() string {
+		t.Helper()
+		got := f.job(job.ID)
+		if got.Stall != nil {
+			t.Fatalf("a check is judged by how long commands run: %s", got.Stall)
+		}
+		return got.Reason
+	}
+	if got := status(); !strings.HasPrefix(got, "setting up checked on cuda:0 for ") || strings.Contains(got, "silent") {
+		t.Fatalf("a new check: %q", got)
+	}
+	for range 120 {
+		f.clock.Advance(time.Minute)
+		a.quiet += time.Minute
+		m.checkin()
+		f.tick()
+	}
+	if got := status(); !strings.Contains(got, "its check silent for 2h0m0s. ") || !strings.HasSuffix(got, "run myce cancel "+job.ID+" and resubmit") {
+		t.Fatalf("a silent check: %q", got)
+	}
+	if a.stop != nil {
+		t.Fatalf("it was ended: %+v", a.stop)
+	}
+}

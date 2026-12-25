@@ -51,6 +51,12 @@ kept a job from a processor isn't silence and doesn't count toward its
 bound as silence does, the job is reported like a stalled one, but there is
 nothing wrong with it: it goes on as the others finish.
 
+While a granted job still installs its environment or repeats its extension's
+check, `reason` says what it sets up, for how long, and how long a check has
+shown no sign of work. That is never called a stall, and nothing ends the check
+by itself: if it is silent for longer than it should take, cancel the job and
+resubmit it. A silent check can still be working, for example on a slow read.
+
 ### Find the outcome later
 
 `myce status --project PROJECT [--since DURATION]` prints one line of counts
