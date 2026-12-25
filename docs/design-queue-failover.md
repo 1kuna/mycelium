@@ -89,16 +89,24 @@ majority themselves:
   files go to the NAS at full speed, ahead of the ordinary copying. After 20 s
   the caller is told to ask again, and it does so by itself.
 
-If no second place can take a file, the queue answers as it does today, and
-`myce health` counts the files with one copy. Each file has its own limits, so
-one that hangs doesn't change the wait for another. A decision goes ahead
-without a file's copy when:
+A decision goes ahead with one copy of a file only once it's shown that no
+second place can take it now. `myce health` counts those files, and they get
+their copy later. For the NAS and for each machine that may keep the file, one
+of these has to hold:
 
-- the file moved no byte to or from the NAS for 30 s
-- its copy on the NAS failed four times, or the NAS has no room for it
-- the NAS refused every file, or hung on four at once, for 30 s
-- it waited 15 minutes, plus a second for each 10 MiB
-- there is no NAS, and no machine that may keep the file has room
+- there is no such place, or it has no room for the file
+- it failed at the file again and again for 30 s
+- the NAS refused every file for 30 s, or four copies hang there
+- the file's own copy moved no byte to or from the NAS for 30 s
+- the file's own copy took over 15 minutes, plus a second for each 10 MiB
+
+One failure, a place in line, or a machine the queue hasn't heard from since it
+started show nothing, so the decision waits. Files don't use up each other's
+time.
+
+The queue's own copy can be the bad one. If no good copy is left, the decision
+is refused with `file_store_busy`, and the sender uploads the file again, which
+replaces the damaged bytes.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -158,6 +159,29 @@ func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
 	}
 }
 
+// askHolder asks a machine for a file it holds.
+func (s *Store) askHolder(ctx context.Context, h contract.FileHolder, method, sha string, from http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, h.URL+blobsPath+sha, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
+	for _, name := range []string{"Range", "If-Range", acceptHeader} {
+		if v := from.Get(name); v != "" {
+			req.Header.Set(name, v)
+		}
+	}
+	res, err := (&http.Client{Transport: contract.PinnedTransport(h.Pin)}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+		res.Body.Close()
+		return nil, fmt.Errorf("%s answered %s", h.Machine, res.Status)
+	}
+	return res, nil
+}
+
 // relayBlob answers for a file the store handed to the machines that keep
 // it, by passing the request to one of them.
 // The caller verifies the digest as it does for the store's bytes.
@@ -183,22 +207,8 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	if present {
 		for _, h := range s.index.Holders(sha, "") {
-			req, err := http.NewRequestWithContext(r.Context(), r.Method, h.URL+blobsPath+sha, nil)
+			res, err := s.askHolder(r.Context(), h, r.Method, sha, r.Header)
 			if err != nil {
-				continue
-			}
-			req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
-			for _, name := range []string{"Range", "If-Range", acceptHeader} {
-				if v := r.Header.Get(name); v != "" {
-					req.Header.Set(name, v)
-				}
-			}
-			res, err := (&http.Client{Transport: contract.PinnedTransport(h.Pin)}).Do(req)
-			if err != nil {
-				continue
-			}
-			if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-				res.Body.Close()
 				continue
 			}
 			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control", encodingHeader} {

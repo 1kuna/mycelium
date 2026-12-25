@@ -192,16 +192,20 @@ func (l *copyList) expired(sha string) {
 	}
 }
 
-// readBack reports whether the share's copy of a blob was read back right, and
-// has that done if it wasn't.
-func (l *copyList) readBack(sha string) bool {
+// readAgain is how long a copy that was read back stands in for the last other
+// one.
+const readAgain = 5 * time.Minute
+
+// readBack is the share's shareCheck. It has the copy read back if it must be.
+func (l *copyList) readBack(sha string, only bool, now time.Time) (good, there bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	f := l.files[sha]
 	if f == nil || f.cold == nil {
-		return false
+		return false, false
 	}
-	if !f.cold.read && !f.reread {
+	good = !f.cold.read.IsZero() && (!only || now.Sub(f.cold.read) <= readAgain)
+	if !good && !f.reread {
 		f.reread = true
 		l.unchecked = append(l.unchecked, f.file)
 		select {
@@ -209,7 +213,7 @@ func (l *copyList) readBack(sha string) bool {
 		default:
 		}
 	}
-	return f.cold.read
+	return good, true
 }
 
 func (l *copyList) get(key string) fileCopies {
@@ -261,15 +265,22 @@ func (l *copyList) distrust(file storedFile, info fs.FileInfo) {
 }
 
 // refuse puts one file off after a failure on either disk: once until next
-// minute, then until the next scan. A local copy that can't be read stops
-// counting as one.
-func (l *copyList) refuse(file storedFile, err error) {
+// minute, then until the next scan. A local copy with wrong bytes stops counting
+// as one at once, and one that can't be read after the second failure.
+func (c *ColdTier) refuse(file storedFile, err error) {
+	if badSource(err) {
+		c.hot.damage(file)
+	}
+	l := &c.copies
 	if l.refusals++; l.refusals <= loggedRefusals {
 		log.Printf("queue: could not copy %s to the share or make room of it: %v", file.key(), err)
 	}
 	var source sourceError
-	bad := errors.As(err, &source)
-	l.change(file.key(), func(f *fileCopies) { f.tries, f.bad = f.tries+1, f.bad || bad })
+	local := errors.As(err, &source)
+	l.change(file.key(), func(f *fileCopies) {
+		f.tries++
+		f.bad = f.bad || local && f.tries >= 2
+	})
 	l.hold(file)
 }
 
@@ -455,7 +466,7 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 			l.floor = floor
 			l.hold(file) // a smaller file may still fit
 		case err != nil:
-			l.refuse(file, err)
+			c.refuse(file, err)
 		default:
 			l.hold(file) // it expired or changed, which next minute settles
 		}
@@ -469,12 +480,23 @@ func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, 
 	}
 	if src == nil {
 		c.copies.hotGone(file.key())
-		return false, nil
+	} else {
+		defer src.Close()
 	}
-	defer src.Close()
 	current, err := c.shared(root, file)
 	if err != nil {
 		return false, err
+	}
+	if src == nil {
+		_, known := c.copies.cold(file.key())
+		removed := false // by retention, which removes the share's copy last
+		if file.wheel == "" {
+			removed, _ = exists(c.hot.gonePath(file.SHA256))
+		}
+		if !known && !removed && current != nil && current.Size() == file.SizeBytes { // no scan has come to it
+			c.copies.copied(file, coldCopy{info: current, ready: c.clock.Now().Add(coldMinAge), checked: c.copies.proven.has(file, current)})
+		}
+		return false, nil
 	}
 	return c.save(ctx, root, src, info, file, current, paused, at)
 }
@@ -612,7 +634,7 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	c.copies.change(file.key(), func(f *fileCopies) {
 		if f.cold != nil && sameCopy(f.cold.info, before) {
 			checked := *f.cold // others may still read the record this replaces
-			checked.checked, checked.read = true, true
+			checked.checked, checked.read = true, c.clock.Now()
 			f.cold, f.tries, f.reread = &checked, 0, false
 		}
 	})

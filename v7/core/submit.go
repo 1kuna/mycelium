@@ -406,9 +406,11 @@ func notYet(err error) bool {
 	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileCopyPending)
 }
 
+// fileStoreUnavailable reports that the store can't give a file now. It may
+// answer later, or wants the file uploaded again.
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
-	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
+	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileStoreBusy)
 }
 
 // statAll checks that every file is in the store. A file the store never

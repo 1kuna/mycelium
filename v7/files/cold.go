@@ -55,8 +55,8 @@ type ColdTier struct {
 type coldCopy struct {
 	info    fs.FileInfo
 	ready   time.Time
-	checked bool // its bytes had the right SHA-256
-	read    bool // and that was seen by reading it back, since the queue started
+	checked bool      // its bytes had the right SHA-256
+	read    time.Time // when it was last seen by reading it back, since the queue started
 }
 
 // WithColdTier attaches the configured secondary volume before serving.
@@ -76,7 +76,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	s.cold = c
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
-	s.index.onShare = c.copies.readBack
+	s.index.onShare = func(sha string, only bool) (good, there bool) { return c.copies.readBack(sha, only, clock.Now()) }
 	return c
 }
 
@@ -285,7 +285,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
-			c.copies.refuse(blobFile(ref), err)
+			c.refuse(blobFile(ref), err)
 			continue // the rest can still make room
 		}
 		if removed {

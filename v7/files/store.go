@@ -47,6 +47,7 @@ type Store struct {
 	pressure   chan struct{}
 	peerToken  string // what holders answer to that report no key of their own
 	index      *index
+	damaged    sync.Map    // files here, by key, whose bytes are wrong or can't be read; an upload replaces them
 	surviving  atomic.Bool // RequireSecondCopies
 	errands    errands
 	imageMu    sync.Mutex // environment image records, never their archives
@@ -187,6 +188,9 @@ func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, 
 }
 
 func (s *Store) openStored(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
+	if _, bad := s.damaged.Load(sha); bad {
+		return nil, nil, false, nil
+	}
 	f, info, gone, err := openBlob(s.root, sha, size)
 	if f != nil {
 		if err := s.syncHotName(s.blobPath(sha)); err != nil {
@@ -208,8 +212,11 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !gone {
 		// The store handed this file to the machines that keep it. A cold
 		// tier that lacks the bytes says nothing about them.
-		if present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes); present {
+		present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes)
+		if present {
 			return true, nil
+		} else if _, bad := s.damaged.Load(ref.SHA256); bad {
+			return false, damagedFile()
 		} else if known && err == nil {
 			return false, unavailable()
 		}
@@ -360,6 +367,7 @@ func (s *Store) removeStored(sha string) error {
 		return err
 	}
 	s.unsynced.Delete(s.blobPath(sha))
+	s.damaged.Delete(sha)
 	s.index.removed(sha, false)
 	if s.cold != nil {
 		s.cold.copies.hotGone(sha)
@@ -400,6 +408,7 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) err
 	if err := s.install(ref, path, replace); err != nil {
 		return err
 	}
+	s.damaged.Delete(sha)
 	s.index.landed(ref)
 	if s.cold != nil {
 		s.cold.copies.landed(blobFile(ref))
@@ -409,6 +418,9 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) err
 
 func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
 	sha := ref.SHA256
+	if _, bad := s.damaged.Load(sha); bad {
+		replace = true
+	}
 	if !replace {
 		f, _, _, err := openBlob(s.root, sha, ref.SizeBytes)
 		if f != nil {
