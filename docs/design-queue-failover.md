@@ -76,9 +76,19 @@ everything.
 The same goes for a member whose copy is gone, or whose `base` file, which says
 where that copy begins, is damaged. What it promised the others is in its log and
 not in the copy, and the log also notes where the copy begins and who the members
-were. So it still votes. With two voters left the other one gets the queue, and
-sends it a new copy. If its log is damaged too, it can't take part, and of two
-voters [the other one waits for the owner](operations.md#run-the-queue-on-more-than-one-machine).
+were. So it still votes, unless something here shows that the log lost a part of
+that: a `base` it can read that is ahead of the log, a log that ends before the
+place it notes, or a later term in the file that says when this machine last ran
+the queue. With two voters left the other one gets the queue, and sends it a new
+copy. A member with a damaged or old log can't take part, and of two voters
+[the other one waits for the owner](operations.md#run-the-queue-on-more-than-one-machine).
+
+A log that is old as a whole looks like a good one if nothing newer is left beside
+it: when all of `standby/` was put back, or the log was and the newer files are
+gone. Then this machine has forgotten votes and entries that it promised. Its
+vote can make a queue that lacks confirmed work, or give one term two leaders.
+No check here finds that, and Raft allows for no such disk. So
+[nobody may put that folder back](operations.md#send-the-queues-commits-through-a-log).
 
 A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
@@ -212,8 +222,12 @@ is deleted within minutes. A job without files still goes in, and a finished one
 worker keeps the result and asks again until home or the NAS is back. Other work
 goes on.
 
-As soon as another machine runs the queue, the member sends it every file, wheel
-and feedback report it took in and deletes them, with uploads that never ended.
+As soon as another machine runs the queue, the member sends it what it took in and
+deletes that, with damaged files and uploads that never ended. The queue's home
+takes everything. If yet another member runs the queue, it takes the files and
+wheels that their owners let it keep. The others stay where they are until home is
+back or the NAS has them. A file that no job has named yet stays too, because
+nobody knows whose it is. The member asks every minute.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
@@ -243,7 +257,7 @@ not what they say. These stay readable:
 | Terms, positions, times and the members' names and addresses, in `log.db` and `base` | The members agree by these |
 | `settings.json`: planner and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
 | Checksums of each page before encryption, in SQLite's write-ahead log on a machine that runs the queue or did last | SQLite computes them. They're no key to unknown text, but can confirm a guess of a whole page. They aren't sent to other members |
-| Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until the member hands them back |
+| Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until home, the NAS or a member that may keep them has them |
 | The service's own log: IDs of jobs, machine names, hashes of files, sizes | To find out what went wrong |
 | The fleet token and the joining identity | Without them it can't become the queue. The runbook says [when to replace them](operations.md#run-the-queue-on-more-than-one-machine) |
 

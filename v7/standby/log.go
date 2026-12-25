@@ -1,6 +1,7 @@
 package standby
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -61,8 +62,17 @@ func (l *raftLog) prove(start base) (pages uint64, newer map[uint32]bool, err er
 		err = fmt.Errorf("%w: this is not the log that belongs to this copy", store.ErrCorrupt)
 	}
 	last, old, failed := l.old(&start.SnapshotMeta)
-	if err = errors.Join(err, failed); err != nil || old {
+	if err == nil && failed == nil && last == 0 {
+		old, failed = l.elsewhere(&start.SnapshotMeta)
+	}
+	if err = errors.Join(err, failed); err != nil {
 		return 0, nil, err
+	}
+	if old {
+		if taking, err := l.Get(takingKey); err != nil || bytes.Equal(taking, place(&start.SnapshotMeta)) {
+			return 0, nil, err // what a crash in take leaves, and follow puts right
+		}
+		return 0, nil, fmt.Errorf("%w: the log is older than this copy", store.ErrCorrupt)
 	}
 	newer = map[uint32]bool{}
 	for i := start.Index + 1; i <= last; i++ {
@@ -114,6 +124,25 @@ func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	return err
 }
 
+// takingKey is there from before a received copy's starting point replaces the
+// last one until the log follows. Only then is a log without the entries up to
+// the starting point no sign of a disk that lost some or was put back.
+var takingKey = []byte("Taking")
+
+func place(at *raft.SnapshotMeta) []byte {
+	return binary.BigEndian.AppendUint64(binary.BigEndian.AppendUint64(nil, at.Index), at.Term)
+}
+
+// elsewhere reports that a log without entries isn't the one that was emptied
+// for this starting point, nor that of a queue that only begins.
+func (l *raftLog) elsewhere(at *raft.SnapshotMeta) (bool, error) {
+	noted, err := l.noted()
+	if noted == nil {
+		return at.Index > 1, err
+	}
+	return noted.Index != at.Index || noted.Term != at.Term, err
+}
+
 // clear drops every entry for the starting point at, but keeps the vote.
 func (l *raftLog) clear(at *raft.SnapshotMeta) error {
 	tx, err := l.db.Begin()
@@ -144,6 +173,9 @@ func note(db interface {
 	if err == nil {
 		_, err = db.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", startKey, binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
 	}
+	if err == nil {
+		_, err = db.Exec("DELETE FROM stable WHERE k=?", takingKey)
+	}
 	return err
 }
 
@@ -173,7 +205,7 @@ func (l *raftLog) term(i uint64) (term uint64, err error) {
 }
 
 // old reports a log that is older than the starting point, or went another way.
-// A received copy replaced that just before a crash. A log that goes on after
+// A log that goes on after
 // the starting point isn't old, though an entry may be missing: what follows
 // can be confirmed, and prove reports a gap.
 func (l *raftLog) old(at *raft.SnapshotMeta) (last uint64, old bool, err error) {

@@ -1723,13 +1723,29 @@ of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
   confirmed. The queue runs there, or as soon as this machine votes, which it
-  still does unless `log.db` is damaged too. Once this machine reaches it, it
+  still does unless `log.db` is damaged too or older than the other files here.
+  Once this machine reaches it, it
   discards the damaged copy and gets a new one by itself. If only one other
   machine is left and this one can't vote,
   [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine).
   If it keeps saying that its copy is damaged, check that it can reach the queue.
 - **Nobody does, for certain.** Keep the folder, and
   [restore a backup](#schedule-queue-backups) into an empty directory.
+
+**Never put `standby/` or a file in it back from an image, a snapshot or a
+backup**, on any machine of the queue. `log.db` holds what this machine promised the
+others. An older one that sits beside newer files is refused, but if everything
+there is equally old, or the newer files are missing, nothing shows it. This
+machine then votes without what it promised, and confirmed work can be lost. If a
+disk was put back:
+
+1. Keep the queue on this machine off. If it already started, stop it.
+2. If another machine holds the queue, delete `log.db`, `log.db-wal` and `log.db-shm` in
+   `standby/` here, and start it. It then refuses to vote, and gets a new copy as
+   above. If the only other one waits for this vote,
+   [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine).
+3. If nobody does, what was put back is a backup like any other. What was confirmed
+   after it is gone.
 
 An error about a missing permission, a full disk or a file that is in use isn't
 about damage. Fix what it names and start the queue again.

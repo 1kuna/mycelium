@@ -260,17 +260,26 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 	logs.base, starts.log = starts, logs
 	noted, err := logs.noted()
 	if err == nil {
-		var at *base
-		if at, err = starts.load(); err == nil && at != nil {
-			err = c.resume(f, logs, *at)
-		} else if err == nil && noted != nil {
-			err = fmt.Errorf("%w: %s is missing", store.ErrCorrupt, baseName)
-		}
+		err = c.led(logs)
+	}
+	if err != nil {
+		return nil, nil, nil, errors.Join(damaged(err), logs.Close())
+	}
+	at, err := starts.load()
+	if err == nil && at != nil {
+		err = c.resume(f, logs, *at)
+	} else if err == nil && noted != nil {
+		err = fmt.Errorf("%w: %s is missing", store.ErrCorrupt, baseName)
 	}
 	if err = store.Corrupt(err); errors.Is(err, store.ErrCorrupt) && noted != nil {
-		// The log is what this machine promised the others. With all of it here, it
-		// still votes, hands the lead on, and gets a new copy as for any bad one.
-		if _, _, bad := logs.prove(base{SnapshotMeta: *noted}); bad == nil {
+		// The log is what this machine promised the others. If nothing here shows
+		// that some of it is gone, it still votes, hands the lead on, and gets a new
+		// copy as for any bad one.
+		_, _, bad := logs.prove(base{SnapshotMeta: *noted})
+		if bad == nil && at != nil {
+			_, _, bad = logs.prove(*at)
+		}
+		if bad == nil && f.f == nil {
 			starts.noted.Store(noted)
 			f.lost, err = err, nil
 		}
@@ -279,6 +288,23 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 		return nil, nil, nil, errors.Join(damaged(err), logs.Close(), f.close())
 	}
 	return f, logs, starts, nil
+}
+
+// led refuses a log from before this machine last ran the queue.
+func (c Config) led(logs *raftLog) error {
+	raw, err := os.ReadFile(servedPath(c.Queue))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var served, term uint64
+	if err == nil {
+		term, err = logs.GetUint64([]byte("CurrentTerm"))
+		served, _ = strconv.ParseUint(string(raw), 10, 64)
+	}
+	if err == nil && term < served {
+		err = fmt.Errorf("%w: the log ends in term %d, and this machine ran the queue in term %d", store.ErrCorrupt, term, served)
+	}
+	return err
 }
 
 // damaged says what to do. Only a person can know that no other machine holds
@@ -290,9 +316,13 @@ func damaged(err error) error {
 	return err
 }
 
-// resume takes the copy that an earlier run left here.
+// resume takes the copy that an earlier run left here. It changes nothing until
+// it knows that the copy and the log are here.
 func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 	last, newer, err := logs.prove(at)
+	if err == nil {
+		err = f.open(at)
+	}
 	if err == nil {
 		err = logs.follow(&at.SnapshotMeta)
 	}
@@ -304,9 +334,6 @@ func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 	}
 	if last > at.Index {
 		f.until, f.newer = last, newer
-	}
-	if err := f.open(at); err != nil {
-		return err // and leave the folder as it is
 	}
 	c.Queue.EndRuns()
 	return removeOthers(c.Queue, at.Copy)
