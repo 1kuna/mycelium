@@ -792,7 +792,8 @@ func pinsOf(s contract.Spec) (host, device string) {
 // compatibility checks used by placement. Caller holds q.mu.
 func (q *Queue) staticJob(s contract.Spec) contract.JobView {
 	host, device := pinsOf(s)
-	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines, PinHost: host, PinDevice: device}
+	v := contract.JobView{ResidentStage: s.AuthoringOrigin == "pipeline_replica", Allowed: q.policy.AllowedMachines(s), Excluded: s.ExcludedMachines,
+		Closed: q.policy.Closed(s.EffectiveClass()), PinHost: host, PinDevice: device}
 	setDisk(&v, &store.Job{Spec: s})
 	return v
 }
@@ -812,7 +813,13 @@ func (q *Queue) staticMachine(m *machine) contract.MachineView {
 func (q *Queue) checkPossible(s contract.Spec, variants []contract.Variant) error {
 	j := q.staticJob(s)
 	if j.Allowed != nil && !slices.ContainsFunc(j.Allowed, func(m string) bool { return !slices.Contains(j.Excluded, m) }) {
-		return apiErr(400, contract.CodeNoQualifiedTarget, "no machine satisfies the job and project machine restrictions")
+		why := "no machine satisfies the job and project machine restrictions"
+		for _, m := range s.AllowedMachines {
+			if j.Closed[m] != "" {
+				why += "; " + j.Closed[m]
+			}
+		}
+		return apiErr(400, contract.CodeNoQualifiedTarget, why)
 	}
 	if !slices.ContainsFunc(variants, func(v contract.Variant) bool { return !v.PlatformConflict }) {
 		return apiErr(400, contract.CodeNoQualifiedTarget, "needs.platform excludes every way to run this job")

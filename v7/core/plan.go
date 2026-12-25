@@ -506,7 +506,7 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses}
 	s := j.Spec
-	v.Allowed, v.Excluded = q.policy.AllowedMachines(s), s.ExcludedMachines
+	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
 	v.PinHost, v.PinDevice = pinsOf(s)
 	v.PlacementCost = s.PlacementCost
 	v.Recheck = len(s.ExtensionCheck) > 0

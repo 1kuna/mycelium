@@ -3,8 +3,12 @@ package files
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -159,4 +163,169 @@ func TestRetentionRemovesNothingItsQueueCannotConfirm(t *testing.T) {
 		t.Fatalf("swept: %v, finished %v", err, q.finished)
 	}
 	assertHot(t, s, ref, true)
+}
+
+// A comparison of both disks rebuilds what the queue knows of each file while
+// a decision's copy may be halfway.
+func TestAScanLeavesADecisionsCopyAlone(t *testing.T) {
+	s, c, _, _ := secondCopies(t)
+	s.RequireSecondCopies()
+	data := string(pattern(1 << 20))
+	ref := store(t, s, data)
+	half, again, finish := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var checks atomic.Int64
+	paused := func() bool { // looked at before a copy and before each of its reads
+		switch checks.Add(1) {
+		case 3:
+			close(half)
+			<-finish
+		case 6: // a second copy of the file, unless the first went on
+			select {
+			case <-finish:
+			default:
+				close(again)
+				<-t.Context().Done()
+			}
+		}
+		return false
+	}
+	for range askedCopiers {
+		go c.serveAsked(t.Context(), paused)
+	}
+	done := make(chan error, 1)
+	go func() { done <- s.Protect(t.Context(), owned("open", ref)) }()
+	<-half
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-again:
+	case <-time.After(4 * protectPoll):
+	}
+	close(finish)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(blobPath(c.path, ref.SHA256)); err != nil || string(got) != data {
+		t.Fatalf("the share has %d of %d bytes, %v", len(got), len(data), err)
+	}
+}
+
+// Only the bytes that were hashed count, whoever else writes to the folder.
+func TestACopyChangedAsItWasPublishedDoesNotCount(t *testing.T) {
+	s, c, _, _ := secondCopies(t)
+	ref := store(t, s, "the right bytes")
+	open := c.flush
+	c.flush = func(root *os.Root, path string) error {
+		writeFile(t, filepath.Join(c.path, path+".other"), []byte("the wrong bytes"))
+		if err := root.Rename(path+".other", path); err != nil {
+			return err
+		}
+		return open(root, path)
+	}
+	copyAll(t, c)
+	if f := c.copies.get(ref.SHA256); f.coldGood() {
+		t.Fatal("counted a copy that isn't the one it checked")
+	}
+}
+
+func TestReadingACopyBackIsProgress(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.RequireSecondCopies()
+	ref := store(t, s, "found on the share")
+	copyAll(t, c)
+	c.copies.proven.drop(blobFile(ref))
+	if err := os.Chtimes(blobPath(c.path, ref.SHA256), clock.Now(), clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	c.verify = func(_ *os.Root, _ string, _ contract.FileRef, _ context.Context, turn *turn) error {
+		for range 5 {
+			clock.Advance(shareStalled - time.Second)
+			if _, err := turn.writer(io.Discard).Write([]byte("x")); err != nil {
+				return err
+			}
+			if safe, coming := c.outlives(blobFile(ref)); safe || !coming {
+				t.Errorf("safe %v, coming %v while it is read", safe, coming)
+			}
+		}
+		return nil
+	}
+	go c.serveAsked(t.Context(), noPause)
+	if err := s.Protect(t.Context(), owned("open", ref)); err != nil {
+		t.Fatal(err)
+	}
+	if !c.copies.get(ref.SHA256).coldGood() {
+		t.Fatal("went ahead before the copy was read back")
+	}
+}
+
+func TestAWaitThatWasGivenUpStartsAnew(t *testing.T) {
+	f := newFleet(t)
+	f.join("other", lent, false)
+	f.settle(nil)
+	x := f.q.store.index
+	ref := f.publish("other", pattern(100))
+	coming := func(after time.Duration) bool {
+		f.now = f.now.Add(after)
+		x.mu.Lock()
+		for _, h := range x.machines {
+			h.reported = f.now
+		}
+		x.mu.Unlock()
+		_, coming := x.outlives(ref)
+		return coming
+	}
+	coming(0)
+	if !coming(keeperWait + time.Second) {
+		t.Fatal("a new decision paid for the time an abandoned one waited")
+	}
+	for range keeperWait / (30 * time.Second) {
+		coming(30 * time.Second)
+	}
+	if coming(time.Second) {
+		t.Fatal("a machine that never finishes held the decision up for good")
+	}
+}
+
+func TestAWheelWaitsForItsCopyOnTheShare(t *testing.T) {
+	s, c, _, _ := secondCopies(t)
+	s.RequireSecondCopies()
+	data := "a wheel"
+	ref := refOf([]byte(data))
+	if err := s.putProjectWheel(t.Context(), strings.NewReader(data), s.projectWheelPath(wheelScope("p"), ref.SHA256), ref); err != nil {
+		t.Fatal(err)
+	}
+	go c.serveAsked(t.Context(), noPause)
+	if err := s.ProtectProjectWheels(t.Context(), "p", []contract.FileRef{ref}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(c.path, wheelsFolder, wheelScope("p"), ref.SHA256)); err != nil || string(got) != data {
+		t.Fatalf("the share has %q, %v", got, err)
+	}
+}
+
+// Files from before owners were recorded keep getting second copies, where
+// every project's rule allows them. An upload nothing named yet waits.
+func TestFilesRecordedBeforeOwnersGetACopy(t *testing.T) {
+	f := newFleet(t)
+	s := f.q.store
+	f.join("approved", lent, false)
+	f.join("other", lent, true)
+	f.settle(nil)
+	s.stored = nil
+	s.UsePolicy(contract.Policy{StoredOn: map[string][]string{"strict": {"approved"}}})
+	before, unnamed := f.publish("other", pattern(100)), f.publish("other", pattern(200))
+	s.index.referenced([]contract.OwnedFile{{FileRef: before}, {FileRef: unnamed, For: map[string]int{}}})
+	late := f.publish("other", pattern(300)) // after the index was read
+	f.settle(nil)
+	f.want(before.SHA256, "approved", "queue-host")
+	f.want(unnamed.SHA256, "queue-host")
+	f.want(late.SHA256, "queue-host")
+	s.index.referenced([]contract.OwnedFile{{FileRef: before}, {FileRef: unnamed, For: map[string]int{}}}) // read before late had its row
+	s.UsePolicy(contract.Policy{})
+	f.settle(nil)
+	f.want(late.SHA256, "queue-host")
 }

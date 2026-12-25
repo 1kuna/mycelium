@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"maps"
+	"reflect"
 	"testing"
 	"time"
 
@@ -44,6 +45,16 @@ func TestNothingIsDecidedBeforeItsFilesWouldSurvive(t *testing.T) {
 	if len(e.q.jobs) != 0 {
 		t.Fatal("the refused job exists")
 	}
+	x := contract.Extension{Name: "x", Version: "1", Digest: ref(3).SHA256, Assets: contract.FileManifest{"a": input}}
+	if _, err := e.q.AddExtension(e.ctx, x); code(err) != contract.CodeFileCopyPending {
+		t.Fatalf("registered before its files were safe: %v", err)
+	}
+	b.pending = false
+	_, err := e.q.AddExtension(e.ctx, x)
+	must(t, err)
+	b.pending = true // registered already
+	_, err = e.q.AddExtension(e.ctx, x)
+	must(t, err)
 	b.pending = false
 	j := e.submit(s)
 	r := e.start("m", "s")
@@ -82,16 +93,51 @@ func TestAFileKeepsItsOwners(t *testing.T) {
 		e.submit(s)
 	}
 	must(t, e.q.FileStored(e.ctx, f))
-	files, err := e.q.OwnedFiles()
-	must(t, err)
+	recorded := func() map[contract.FileRef]map[string]int {
+		files, err := e.q.OwnedFiles()
+		must(t, err)
+		all := map[contract.FileRef]map[string]int{}
+		for _, f := range files {
+			all[f.FileRef] = f.For
+		}
+		return all
+	}
 	want := map[string]int{"project:a": 1, "project:b": 1, "project:c": 1}
-	if len(files) != 1 || files[0].FileRef != f || !maps.Equal(files[0].For, want) {
-		t.Fatalf("files %+v", files)
+	if all := recorded(); len(all) != 1 || !maps.Equal(all[f], want) {
+		t.Fatalf("files %+v", all)
 	}
 	var row store.File
 	must(t, e.q.read(func(tx *store.Tx) error { _, err := tx.Get(store.Files, f.SHA256, &row); return err }))
 	if want := t0.Add(time.Second); !row.Seen.Equal(want) {
 		t.Fatalf("seen %s, want %s", row.Seen, want)
+	}
+
+	// A release from before owners wrote none, which isn't the same as an
+	// upload nobody has named.
+	before, upload := ref(2), ref(3)
+	e.blobs.add(before, upload)
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		return tx.Put(store.Files, before.SHA256, store.File{OwnedFile: contract.OwnedFile{FileRef: before}, Seen: e.clock.Now()}, e.clock.Now().UnixNano())
+	})
+	must(t, err)
+	must(t, e.q.FileStored(e.ctx, before))
+	must(t, e.q.FileStored(e.ctx, upload))
+	if all := recorded(); all[before] != nil || all[upload] == nil || len(all[upload]) != 0 {
+		t.Fatalf("before %v, upload %v", all[before], all[upload])
+	}
+}
+
+func TestASubmissionWaitsForItsWheels(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	pending := apiErr(503, contract.CodeFileCopyPending, "still being copied")
+	e.q.cfg.CheckInputs = func(context.Context, contract.Spec) []error { return []error{pending} }
+	// A receiver hears of a job refused for good, not of one to send again.
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: spec("true"), NotifyTarget: "t"}); code(err) != contract.CodeFileCopyPending {
+		t.Fatalf("submitted before its wheels were safe: %v", err)
+	}
+	if len(e.q.jobs) != 0 {
+		t.Fatal("the refused job exists")
 	}
 }
 
@@ -128,5 +174,23 @@ func TestStorageRules(t *testing.T) {
 		if near, far := b.policy.Stores(tc.owners, "near"), b.policy.Stores(tc.owners, "far"); near != tc.near || far != tc.far {
 			t.Errorf("%v: near %v, far %v", tc.owners, near, far)
 		}
+	}
+}
+
+// Releases refuse a rule they don't know, so they get the policy without it.
+func TestAnEarlierReleaseOpensAPolicyWithNewerRules(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	doc := "version: 1\n# why\nprojects:\n  some: {stored_on: [near], max_concurrent: 2}\nmachines: {m: {classes: [production]}}\n"
+	p, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
+	must(t, err)
+	e.reopen()
+	after, text, err := e.q.Policy(e.ctx)
+	must(t, err)
+	if string(text) != doc || !reflect.DeepEqual(after, p) || len(p.MachineClasses) != 1 || len(p.StoredOn) != 1 {
+		t.Fatalf("reopened with %q\n%+v, want %+v", text, after, p)
+	}
+	if want := "version: 1\n# why\nprojects:\n    some: {max_concurrent: 2}\n"; e.q.policyDoc.YAML != want {
+		t.Fatalf("an earlier release reads %q", e.q.policyDoc.YAML)
 	}
 }

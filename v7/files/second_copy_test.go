@@ -792,7 +792,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 			if os.Getenv("MYCE_TEST_COPY_HOLD") == "" {
 				return false
 			}
-			names, _ := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
+			names, _ := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy+"*"))
 			for _, name := range names {
 				if info, err := os.Stat(name); err == nil && info.Size() > 0 {
 					os.Stdout.WriteString("copying\n")
@@ -845,7 +845,7 @@ func TestKilledQueueLosesNoFile(t *testing.T) {
 		}
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		left, err := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy))
+		left, err := filepath.Glob(filepath.Join(root, "nas", "blobs", "*", partialCopy+"*"))
 		if err != nil {
 			t.Fatal(err)
 		}

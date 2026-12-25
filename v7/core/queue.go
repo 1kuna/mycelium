@@ -518,7 +518,7 @@ func (q *Queue) load(tx *store.Tx) error {
 	if _, err := tx.Get(store.Policies, "policy", &doc); err != nil {
 		return err
 	}
-	p, err := parsePolicy([]byte(doc.YAML))
+	p, err := parsePolicy([]byte(doc.Text()))
 	if err != nil {
 		return err
 	}

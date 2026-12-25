@@ -142,7 +142,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		return contract.Submission{}, nil, refusal(64, "run a project command from the root of its Git checkout"+map[bool]string{true: ": cd " + up}[up != ""])
 	}
 	if cmd.Project == "" {
-		cmd.Project = adapterProject(root)
+		cmd.Project = projectName(root)
 	}
 	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
@@ -186,7 +186,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	command, lock = suite.command, suite.lock
 	const without = ", or add --lock none before -- to use the worker's own tools"
-	e, inferred, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
+	e, _, err := discoverCommand(root, InitOptions{Command: command, Outputs: cmd.Outputs,
 		Lock: cmp.Or(lock, "none"), Python: python, Resumable: cmd.Resumable})
 	if errors.Is(err, errPythonVersion) {
 		return contract.Submission{}, nil, refusal(64, fmt.Sprintf("portable command: cannot tell the Python version for %s, commit a .python-version file such as 3.12, set requires-python in pyproject.toml, start the command with python3.X", lock)+without)
@@ -207,9 +207,6 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	if err := e.fold(); err != nil {
 		return contract.Submission{}, nil, refusal(64, err.Error())
-	}
-	if cmd.Project == "" {
-		cmd.Project = strings.ToLower(inferred) // projects declare theirs in lowercase
 	}
 	if cmd.Discovery == nil {
 		cmd.Discovery = &Discovery{}

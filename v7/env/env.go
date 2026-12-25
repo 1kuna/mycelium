@@ -786,16 +786,18 @@ func activation(dir string, m marker) contract.Activation {
 	if bin := env["PATH"]; bin != "" {
 		env["PATH"] = joinPath(bin, os.Getenv("PATH"))
 	}
-	if runtime.GOOS == "linux" {
+	if host := os.Getenv("LD_LIBRARY_PATH"); runtime.GOOS == "linux" && host != "" {
 		// The loader searches LD_LIBRARY_PATH before a library's own RUNPATH,
 		// so a GPU toolkit installed on the worker would replace the version
 		// this environment locked. The worker's folders stay as a fallback.
+		// Without any, nothing can come first, and the environment's folders
+		// would only put its libraries under the system's own programs.
 		prefix := cmp.Or(env["CONDA_PREFIX"], env["VIRTUAL_ENV"], dir)
 		dirs := []string{filepath.Join(prefix, "lib"), filepath.Join(prefix, "lib64")}
 		if prefix != dir {
 			dirs = append(dirs, filepath.Join(dir, "lib"), filepath.Join(dir, "lib64"))
 		}
-		env["LD_LIBRARY_PATH"] = joinPath(append(dirs, env["LD_LIBRARY_PATH"], os.Getenv("LD_LIBRARY_PATH"))...)
+		env["LD_LIBRARY_PATH"] = joinPath(append(dirs, env["LD_LIBRARY_PATH"], host)...)
 	}
 	return contract.Activation{Key: m.Key, Dir: dir, Env: env, Build: m.Build}
 }

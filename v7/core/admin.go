@@ -37,6 +37,9 @@ type policyDoc struct {
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
+	Machines map[string]struct {
+		Classes []string `yaml:"classes"`
+	} `yaml:"machines,omitempty"`
 	Models yaml.Node `yaml:"models,omitempty"`
 	Hosts  yaml.Node `yaml:"hosts,omitempty"`
 }
@@ -103,6 +106,20 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 			p.Limits[name] = pp.MaxConcurrent
 		}
 	}
+	for machine, rule := range d.Machines {
+		if strings.TrimSpace(machine) == "" || len(rule.Classes) == 0 {
+			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "machines", "a machine rule requires a machine ID and a nonempty list of job classes")
+		}
+		for _, class := range rule.Classes {
+			if !slices.Contains(contract.JobClasses(), class) {
+				return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "machines."+machine+".classes", "unknown job class "+class)
+			}
+		}
+		if p.MachineClasses == nil {
+			p.MachineClasses = map[string][]string{}
+		}
+		p.MachineClasses[machine] = rule.Classes
+	}
 	return p, nil
 }
 
@@ -111,6 +128,38 @@ func (q *Queue) usePolicy(p contract.Policy) {
 	if b, ok := q.cfg.Blobs.(copyKeeper); ok {
 		b.UsePolicy(p)
 	}
+}
+
+// withoutNewerRules is a valid doc less the rules that came after the first v7
+// releases, or "" when it has none. A rule added to policyDoc belongs here too.
+func withoutNewerRules(doc []byte) string {
+	var root yaml.Node
+	if yaml.Unmarshal(doc, &root) != nil || len(root.Content) == 0 {
+		return ""
+	}
+	removed := false
+	drop := func(m *yaml.Node, key string) {
+		for i := 0; i+1 < len(m.Content); i += 2 {
+			if m.Content[i].Value == key {
+				m.Content, removed = slices.Delete(m.Content, i, i+2), true
+				return
+			}
+		}
+	}
+	policy := root.Content[0]
+	drop(policy, "machines")
+	for i := 0; i+1 < len(policy.Content); i += 2 {
+		if policy.Content[i].Value == "projects" {
+			for j := 1; j < len(policy.Content[i+1].Content); j += 2 {
+				drop(policy.Content[i+1].Content[j], "stored_on")
+			}
+		}
+	}
+	out, err := yaml.Marshal(&root)
+	if !removed || err != nil {
+		return ""
+	}
+	return string(out)
 }
 
 func (q *Queue) policyAllows(s contract.Spec, machine string) bool {
@@ -125,7 +174,7 @@ func (q *Queue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
 }
 
 func (q *Queue) policyYAML() []byte {
-	doc := q.policyDoc.YAML
+	doc := q.policyDoc.Text()
 	if doc == "" {
 		doc = DefaultPolicy
 	}
@@ -144,6 +193,9 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 		return contract.Policy{}, apiErr(409, contract.CodePolicyRevision, fmt.Sprintf("policy revision changed; current revision %d", q.policyDoc.Revision))
 	}
 	next := store.PolicyDoc{Revision: q.policyDoc.Revision + 1, YAML: string(doc)}
+	if older := withoutNewerRules(doc); older != "" {
+		next.YAML, next.Full = older, next.YAML
+	}
 	err = q.tx(func(w *txn) error {
 		w.kick = true
 		w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Put(store.Policies, "policy", next) })

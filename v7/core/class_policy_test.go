@@ -41,6 +41,11 @@ func TestProjectClassPolicyValidation(t *testing.T) {
 			}
 		})
 	}
+	for _, rule := range []string{"{classes: [prodcution]}", "{classes: []}", "{}", "{allow: [production]}"} {
+		if _, err := parsePolicy([]byte("version: 1\nprojects: {}\nmachines:\n  worker: " + rule)); code(err) != contract.CodeRequestInvalid {
+			t.Errorf("accepted machine rule %s: %v", rule, err)
+		}
+	}
 	p, err := parsePolicy([]byte(classMachinePolicy))
 	must(t, err)
 	for _, tc := range []struct {
@@ -134,19 +139,75 @@ func TestProjectClassPolicy(t *testing.T) {
 	}
 }
 
+// A machine that takes only some classes refuses the rest from any project,
+// also one no policy names.
+func TestMachineClasses(t *testing.T) {
+	t.Parallel()
+	r := liveRig(t)
+	ctx := t.Context()
+	w := r.station("worker")
+	w.report(t)
+	s := spec("suite")
+	s.Project, s.Class = "nobody-listed-this", "test"
+	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
+	pinned := s
+	pinned.AllowedMachines = []string{"worker"}
+	stuck := r.queue(t, pinned).ID // first, so that the other may not share its answer
+	r.clock.Advance(time.Second)
+	open := r.queue(t, s).ID
+	_, err := r.SetPolicy(ctx, []byte("version: 1\nmachines: {worker: {classes: [production]}}"), 0)
+	must(t, err)
+	const why = "the policy lets worker take only production jobs, and this one is test"
+	named := func() {
+		t.Helper()
+		r.plan(t)
+		w.idle(t)
+		view, err := r.View(ctx)
+		must(t, err)
+		for _, id := range []string{stuck, open} {
+			if got := view.Plan.Reasons[id]; got.Code != contract.ReasonCantRunAnywhere || !strings.Contains(got.Detail, why) {
+				t.Errorf("the reason does not name the rule: %+v", got)
+			}
+		}
+		if got := previewSpec(t, view, s); len(got.Resolved) != 0 || len(got.Targets) != 1 || got.Targets[0].Reason != why {
+			t.Errorf("resolve does not name the rule: %+v", got)
+		}
+	}
+	named()
+	if _, err := r.Submit(ctx, contract.SubmitRequest{Spec: pinned}); code(err) != contract.CodeNoQualifiedTarget || !strings.Contains(err.Error(), why) {
+		t.Errorf("a pin to a closed machine: %v", err)
+	}
+	r.restart(t)
+	named()
+	peer := r.station("peer")
+	peer.report(t)
+	r.plan(t)
+	if got := peer.start(t); got.Job != open {
+		t.Errorf("the open machine started %v", got)
+	}
+	s.Class = "production"
+	production := r.queue(t, s).ID
+	r.plan(t)
+	w.report(t) // whichever machine is better, the closed one may take it
+	if view, err := r.View(ctx); err != nil || len(previewSpec(t, view, s).Resolved) != 2 {
+		t.Errorf("production job %s can't use both machines: %v", production, err)
+	}
+}
+
 // Files and an environment being prepared ahead of a job stop at once when
 // a policy or a parity ruling takes the machine away, and start again when
 // it comes back.
 func TestStagingWithdrawal(t *testing.T) {
 	t.Parallel()
-	for _, by := range []string{"policy", "parity"} {
+	for by, policy := range map[string]string{"policy": classMachinePolicy, "machine classes": "version: 1\nmachines: {worker: {classes: [experiment]}}", "parity": ""} {
 		t.Run(by, func(t *testing.T) {
-			testStagingWithdrawal(t, liveRig(t), by == "parity")
+			testStagingWithdrawal(t, liveRig(t), policy)
 		})
 	}
 }
 
-func testStagingWithdrawal(t *testing.T, r *rig, parity bool) {
+func testStagingWithdrawal(t *testing.T, r *rig, policy string) {
+	parity := policy == ""
 	ctx := t.Context()
 	w := r.station("worker")
 	w.Prewarm, w.PrewarmReceipts, w.SetupPermits = true, true, 1
@@ -232,7 +293,7 @@ func testStagingWithdrawal(t *testing.T, r *rig, parity bool) {
 		}
 	}
 	if !parity {
-		_, err = r.SetPolicy(ctx, []byte(classMachinePolicy), 0)
+		_, err = r.SetPolicy(ctx, []byte(policy), 0)
 		must(t, err)
 		withdrawn()
 		_, err = r.SetPolicy(ctx, []byte(DefaultPolicy), 1)

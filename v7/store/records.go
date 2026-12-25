@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -307,6 +308,7 @@ type Attempt struct {
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
 	Disk              *contract.DiskUse            `json:"disk,omitempty"`
 	Beside            *contract.Load               `json:"beside,omitempty"`
+	CPU               *contract.CPUUse             `json:"cpu,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
@@ -545,8 +547,14 @@ type File struct {
 // PolicyDoc is the owner policy document and its revision.
 type PolicyDoc struct {
 	Revision uint64 `json:"revision"`
-	YAML     string `json:"yaml"`
+	// Every release so far refuses to open a queue whose YAML has a rule it
+	// doesn't know. YAML leaves the newer rules out and Full has them all.
+	YAML string `json:"yaml"`
+	Full string `json:"full,omitempty"`
 }
+
+// Text is the document as its owner wrote it.
+func (p PolicyDoc) Text() string { return cmp.Or(p.Full, p.YAML) }
 
 // Use is one project's decayed slot-seconds for fair share.
 type Use struct {

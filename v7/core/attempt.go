@@ -164,7 +164,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		o.ReadyEnvironment = o.Prepared && a.ReadyEnvironment
 		a.Peaks = res.Peaks
 		o.Disk, o.Beside = res.Disk, res.Beside
-		a.Disk, a.Beside = res.Disk, res.Beside
+		a.Disk, a.Beside, a.CPU = res.Disk, res.Beside, res.CPU
 		if res.Setup > 0 && res.Staging >= 0 && res.Staging <= res.Setup {
 			a.WorkerSetup = &contract.WorkerSetup{
 				StagingSeconds:     res.Staging.Seconds(),
