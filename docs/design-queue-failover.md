@@ -76,27 +76,43 @@ first and then the vote.
    it opened the file, both it and the log could hold confirmed decisions the
    other lacks, and no later start could keep both.
 
-Two things that leave the queue without passing the HTTP door must wait for the
-majority too. Build step 4 covers them:
+Two things leave the queue without passing the HTTP door, so they wait for the
+majority themselves:
 
-- **Notices and deletions.** Completion hooks, health hooks and file deletion.
-- **Files.** The log holds the queue's database, not job outputs. A result,
-  save or submission should be confirmed once its files are on two machines.
-  The worker that made them usually counts as one, and the existing
-  second-copy code does the rest. Confirming at once would leave a window as
-  long as that copy takes, in which one dead disk loses a confirmed file.
-  Closing it costs one copy's time, only for files that no other machine has.
+- **Notices, deletions and backups.** Before a completion hook, a health hook, a
+  file deletion or a backup, the leader confirms everything decided so far. If
+  another machine leads by then, nothing is sent or removed.
+- **Files.** The log holds the queue's database, not job outputs. The queue
+  answers a result, save or submission once the files it names would outlive
+  this machine: the NAS has them, or a worker that lends storage keeps them.
+  The worker that made them usually counts, so nothing is sent twice. These
+  files go to the NAS at full speed, ahead of the ordinary copying. After 20 s
+  the caller is told to ask again, and it does so by itself.
 
-**Data that may not be stored elsewhere.** An owner can say that a project's
-data is stored only in named places. Its files then get their second copy only
-there. The copied database holds that project's job records too, so whatever
-carries content must not be readable on the other members: printed output,
-arguments, environment values, failure text and receiver URLs. The same goes
-for every job with `worker_data: ephemeral`. A queue that takes over without
-that content still carries the jobs on or restarts them by the usual rules, and
-status says what is missing. Pages are copied whole, so these fields have to be
-encrypted with a key that only the named places hold. Nothing is built yet, and
-the live queue isn't copied before it is.
+If no second place can take a file, the queue answers as it does today, and
+`myce health` counts the files with one copy. Each file has its own limits, so
+one that hangs doesn't change the wait for another. A decision goes ahead
+without a file's copy when:
+
+- the file moved no byte to or from the NAS for 30 s
+- its copy on the NAS failed four times, or the NAS has no room for it
+- the NAS refused every file, or hung on four at once, for 30 s
+- it waited 15 minutes, plus a second for each 10 MiB
+- there is no NAS, and no machine that may keep the file has room
+
+**Data that may not be stored elsewhere.** An owner can say
+[where a project's files are kept](scheduling.md). Second copies then go only
+to the machines named, and to the queue's own NAS. Without such a rule, files of
+production jobs go only to the NAS. Files of jobs with `worker_data: ephemeral`
+always do.
+
+The copied database holds those jobs' records too, so whatever carries content
+must not be readable on the other members: printed output, arguments,
+environment values, failure text and receiver URLs. A queue that takes over
+without that content still carries the jobs on or restarts them by the usual
+rules, and status says what is missing. Pages are copied whole, so these fields
+have to be encrypted with a key that only the allowed places hold. That isn't
+built yet, and the live queue isn't copied before it is.
 
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
@@ -254,7 +270,7 @@ group kept electing for over a minute. #4057 fixed it.
 
 - Real machines, real power cuts, a Mac as a member, or real Wi-Fi. Members ran
   on one Linux computer.
-- Hooks, deletions and files waiting for the majority.
+- Files waiting for a real NAS under real load. The tests use local folders.
 - Encrypted member traffic, automatic member choice, and clients finding the
   new queue by themselves. The prototype's load driver knew all three addresses.
 - Days of running, and upgrades between versions.
@@ -266,8 +282,8 @@ group kept electing for over a minute. #4057 fixed it.
 | 1. Sync the folder marker | Merged (#4057) | A power cut can't keep the queue from starting |
 | 2. Remove the old replicated queue and its storage format | Merged first | Existing behaviour holds without it |
 | 3. Ship pages through the log, with no other members | `"standbys": true` in the queue's `config.json` | Same answers as before, and a clean restart after a cut. Removing the line folds the log back into a plain database |
-| 4. Make hooks, deletions and file confirmation wait for the majority | Next | Nothing leaves the queue that a takeover could undo |
-| 5. Add encrypted member traffic, member choice and client addressing | | Machines agree with no setup |
+| 4. Make hooks, deletions, backups and file confirmation wait | Part of the same setting | Nothing leaves the queue that a takeover could undo |
+| 5. Add encrypted member traffic and private fields, member choice and client addressing | Next | Machines agree with no setup |
 | 6. Run the fault test on three real machines, a Mac among them, with a generated database | | Takeover and speed on real disks and networks |
 | 7. Copy the live queue to two standbys that can't take over yet, and watch the delay | | Normal speed in real use |
 | 8. Turn on takeover, make a planned move, then pull the plug | | The goal |

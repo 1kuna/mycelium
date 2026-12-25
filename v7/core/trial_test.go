@@ -1934,7 +1934,7 @@ func TestFormSavesAreReleased(t *testing.T) {
 			extra := f.blobs.keep("the other form's save")["out.json"]
 			s.Files, s.Marker = contract.FileManifest{"generation-9/checkpoint": extra}, extra
 			j.FormSaves = map[string]store.FormSave{metalForm: j.FormSaves[metalForm], cudaForm: s}
-			w.see = append(w.see, extra)
+			w.see = append(w.see, contract.OwnedFile{FileRef: extra})
 			return nil
 		}))
 		f.q.mu.Unlock()

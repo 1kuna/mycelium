@@ -344,6 +344,9 @@ func (b *queueBackup) write(ctx context.Context, open func(context.Context) *buf
 	if seq, err = b.queue.Backup(ctx, b.stage); err != nil {
 		return at, 0, err
 	}
+	if err := b.queue.Confirm(); err != nil { // a backup never holds what didn't happen
+		return at, 0, err
+	}
 	in, err := os.Open(b.stage)
 	if err != nil {
 		return at, 0, err

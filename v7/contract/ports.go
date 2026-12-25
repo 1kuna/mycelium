@@ -820,3 +820,12 @@ type FileSweep interface {
 	// condemnation. Rows for failed unlinks survive for the next sweep.
 	FinishFileSweep(ctx context.Context, removed []FileRef) error
 }
+
+// Confirm waits until what q decided so far can no longer be lost. Call it
+// before anything outside the queue that can't be taken back.
+func Confirm(q any) error {
+	if c, ok := q.(interface{ Confirm() error }); ok {
+		return c.Confirm()
+	}
+	return nil
+}
