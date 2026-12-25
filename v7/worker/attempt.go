@@ -866,7 +866,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 					Reason: "the extension qualification check failed on this route. Fix the extension or the machine, then run myce extension check"}, err), nil
 			}
 			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			return w.refuse(a, environmentFailure(cause, err), err), nil
+			return w.refuse(a, environmentFailure(cause, err, l.Logs != "none"), err), nil
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil), nil
@@ -874,7 +874,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
-			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
+			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -2359,7 +2359,8 @@ func causeOf(err error, code string) *contract.Cause {
 	return first
 }
 
-func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
+// logs says whether the reason may quote the installer.
+func environmentFailure(cause *contract.Cause, err error, logs bool) *contract.Cause {
 	if cause.LaunchFaultCode() != "" || cause.Code == contract.CauseFormRefused {
 		return cause
 	}
@@ -2386,6 +2387,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	}
 	if exit, _ := env.InstallerEvidence(err); exit != "" {
 		cause.Reason += " (" + exit + ")"
+	}
+	if why := env.ResolverReason(err); logs && why != "" {
+		cause.Reason += ": " + why
 	}
 	return cause
 }

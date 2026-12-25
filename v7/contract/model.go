@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
@@ -879,6 +880,18 @@ func (v Variant) AllowsNodeTarget(t ExecutionTarget) bool {
 
 func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
+}
+
+// SameLocks reports whether v and o install the same frozen packages.
+func (v Variant) SameLocks(o Variant) bool {
+	same := func(a, b EnvironmentRecipe) bool {
+		return a.Key == b.Key || a.Retarget == b.Retarget && a.Backend == b.Backend && a.Environment == b.Environment && a.Python == b.Python &&
+			a.LockFile == b.LockFile && maps.EqualFunc(a.Files, b.Files, bytes.Equal) && a.FilesRef == nil && b.FilesRef == nil
+	}
+	if v.Environment == nil || o.Environment == nil {
+		return v.Environment == o.Environment && slices.EqualFunc(v.SidecarEnvironments, o.SidecarEnvironments, same)
+	}
+	return same(*v.Environment, *o.Environment) && slices.EqualFunc(v.SidecarEnvironments, o.SidecarEnvironments, same)
 }
 
 // ForInventory selects the isolated image and its cold staging estimate

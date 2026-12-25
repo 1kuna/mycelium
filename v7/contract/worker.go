@@ -649,6 +649,13 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
 }
 
+// PackagesRefused reports an installer's verdict on the job's own packages,
+// for this platform or for any. Installing them again here can't help.
+func (c *Cause) PackagesRefused() bool {
+	return c != nil && c.Code == CauseEnvironmentBuildFailed &&
+		(c.DetailCode == BuildDiagnosticPlatform || c.DetailCode == BuildDiagnosticUnsolvable)
+}
+
 // BuildRepairDetail describes a background failure requiring repair. Repeating the
 // build in the same worker session has no evidence of improvement.
 func (c *Cause) BuildRepairDetail() string {
@@ -793,6 +800,7 @@ const (
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
 	BuildDiagnosticPlatform     = "package_platform_unsupported"
+	BuildDiagnosticUnsolvable   = "packages_unsolvable"
 )
 
 // BuildDiagnosticReason is the public description of an environment build finding.
@@ -826,6 +834,8 @@ func BuildDiagnosticReason(code string) string {
 		return "the environment build exceeded its two-hour limit"
 	case BuildDiagnosticPlatform:
 		return "a required package has no build for this machine's platform"
+	case BuildDiagnosticUnsolvable:
+		return "the installer found that the job's packages can't be installed as pinned"
 	default:
 		return "the worker could not complete environment setup"
 	}
