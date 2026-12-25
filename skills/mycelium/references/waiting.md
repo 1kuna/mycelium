@@ -150,9 +150,11 @@ what happened in words.
 - **Memory stop** (`memory_over_expected`): the attempt went over its
   reservation while the machine's RAM was at its reserve. The job moves with
   the same ID, spends no retry and requeues with double the reservation.
-  When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
-  working set. Card memory never triggers a stop; an allocation past a card
-  fails inside your program.
+  When no machine has that much, it gets the most one has, if that is more
+  than it ran out at. A job that ran out with all the largest machine can give
+  fails with `memory_exceeds_fleet`; shrink the working set. A job the kernel
+  killed inside its reservation keeps its size and runs again. Card memory
+  never triggers a stop; an allocation past a card fails inside your program.
 - **Refused launch:** With logging enabled, `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no

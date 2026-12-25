@@ -304,8 +304,7 @@ type RAMRetry struct {
 	Short  uint64 `json:"short,omitempty"`
 	Launch uint64 `json:"launch,omitempty"`
 
-	// Held is what the job itself held, if it ran before it failed for memory
-	// and was not killed for its size.
+	// Held is what the job itself held, if it ran before it failed for memory.
 	Held uint64 `json:"held,omitempty"`
 }
 
@@ -329,6 +328,16 @@ func (r *MemoryStopReading) RanOut(reason string) (RAMRetry, bool) {
 	return RAMRetry{At: r.At, Reason: reason, Needs: AddBytes(*ram.FootprintBytes, max(ram.FreeBytes, ram.ReserveBytes))}, true
 }
 
+// RAMReserve is what the machine keeps free of its RAM.
+func (s Sample) RAMReserve() uint64 {
+	for _, p := range s.Pools {
+		if p.Name == "ram" {
+			return p.AdmissionReserve()
+		}
+	}
+	return 0
+}
+
 func (s Sample) RAMRetry(reason string) RAMRetry {
 	retry := RAMRetry{At: s.At, Blocked: true, Reason: reason}
 	for _, p := range s.Pools {
@@ -342,8 +351,8 @@ func (s Sample) RAMRetry(reason string) RAMRetry {
 }
 
 func (r RAMRetry) Waiting(sample Sample) bool {
-	if r.Needs > 0 || r.Launch > 0 {
-		return false // it waits for a larger opening, not a later reading
+	if r.Needs > 0 || r.Launch > 0 { // it waits for a larger opening, not a later reading
+		return r.Held > 0 && sample.At.Before(r.At.Add(ownRAMRetry))
 	}
 	if sample.MemoryStale || !sample.At.After(r.At) {
 		return true

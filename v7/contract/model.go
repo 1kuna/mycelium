@@ -791,6 +791,16 @@ type PoolPeak struct {
 	Clean    bool   `json:"clean"`
 	OverE    bool   `json:"over_e,omitempty"` // high-water exceeded the grant (R5)
 	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+	Seen     uint64 `json:"seen,omitempty"`   // with Killed, the most a reading showed: Bytes is the kernel's count, with file cache in it
+}
+
+// Proven is what the run is known to have needed. The kernel's count at a kill
+// holds file cache too, so there only the grant and the readings are sure.
+func (p PoolPeak) Proven() uint64 {
+	if p.Killed && p.Expected > 0 {
+		return max(p.Seen, p.Expected)
+	}
+	return max(p.Bytes, p.Expected)
 }
 
 // ReadyKey is the Ready entry a machine reports once an extension variant

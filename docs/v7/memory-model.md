@@ -76,8 +76,13 @@ can raise the next charge, never lower it. A model engine is no exception: one
 released before it did much work peaks below what the next one will need.
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
-OOM kill, a verified RAM shortage stop over the grant, or a failed card
-attempt measured over its reservation can raise the next estimate.
+OOM kill or a verified RAM shortage stop over the grant, or a failed card
+attempt measured over its reservation, can raise the next estimate. The raise
+is twice what the attempt ran out at, which is only a guess: a machine that
+has less, but more than that, may still try. A kernel kill inside the grant
+says the machine ran out, not that the job needs more, so its size stays.
+At a kernel kill the peak is the kernel's count, with file cache in it. What
+the job is known to need is then its grant or its highest reading.
 Ordinary command exits leave RAM learning alone. The device estimator uses
 the maximum measured assigned-card peak multiplied by the number of
 assigned cards. Individual card readings remain available in attempt history.
@@ -91,7 +96,9 @@ the reserve. The queue can order a memory stop when RAM cannot cover its
 commitments. A verified overshoot can raise the reservation for the next
 attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
-reading taken after release before more work starts.
+reading taken after release before more work starts. After a kernel kill the
+job waits on that machine for more room than it had, or for all the machine
+has with no other Mycelium work there.
 
 An OS memory warning can also mean no room for new starts. The probe decides
 that once, when it reads the pool:

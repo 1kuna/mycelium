@@ -582,6 +582,10 @@ func (s *State) fold(o *contract.Observation) {
 	}
 	for pool, pk := range o.Peaks {
 		short := !accepted && (pk.Killed || o.Outcome == contract.OutcomeJobFault && pk.OverE) // it was stopped for wanting more
+		if pk.Killed && o.Outcome == contract.OutcomeHostFault && pk.Expected > 0 && pk.Bytes <= pk.Expected {
+			short = false // it kept to its size, and the machine ran out all the same
+		}
+		past, raised := pk.Proven(), contract.AddBytes(max(pk.Bytes, pk.Expected), max(pk.Bytes, pk.Expected))
 		if kind != nil {
 			w := windowOf(s.Kinds, o.Program, fam, pool)
 			if accepted && pk.Clean {
@@ -589,8 +593,8 @@ func (s *State) fold(o *contract.Observation) {
 				if pk.Bytes >= w.From {
 					w.Raised, w.From = 0, 0
 				}
-			} else if past := max(pk.Bytes, pk.Expected); short && contract.AddBytes(past, past) > w.kindNeeds(kind.Runs) {
-				w.From, w.Raised, w.Since = past, contract.AddBytes(past, past), kind.Runs
+			} else if short && raised > w.kindNeeds(kind.Runs) {
+				w.From, w.Raised, w.Since = past, raised, kind.Runs
 			}
 		}
 		w := windowOf(s.Windows, o.MemoryWork, fam, pool)
@@ -607,11 +611,11 @@ func (s *State) fold(o *contract.Observation) {
 				s.Firsts[fam+"\x00"+pool] = append(s.Firsts[fam+"\x00"+pool], pk.Bytes)
 			}
 		case short:
-			w.From = max(pk.Bytes, pk.Expected)
 			if pk.Expected == 0 { // historical observations did not carry the grant
-				w.From = max(w.From, w.current())
+				past = max(past, w.current())
+				raised = contract.AddBytes(past, past)
 			}
-			w.Raised = w.From + min(w.From, ^uint64(0)-w.From)
+			w.From, w.Raised = past, raised
 		}
 	}
 }
