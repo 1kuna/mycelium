@@ -927,6 +927,29 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 	}
 }
 
+// An experiment that was planned after a production job took the room that had
+// just been cleared for it, and sent it to a machine that had to build first.
+func TestLowerWorkDoesNotPutOffAStart(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
+	w.machines[0].Role = "interactive"
+	first, second := work("first", time.Minute, 4, 12, "linux"), work("second", time.Hour, 4, 12, "linux")
+	first.v.Class, second.v.Excluded = "production", []string{"mine"}
+	for _, j := range []*truth{first, second} {
+		w.submit(j)
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		for m, ready := range map[string]time.Duration{"mine": 95 * time.Second, "node": 0} {
+			w.seen[w.key(j, 0, m)] = contract.Estimate{Duration: 10 * time.Minute, Spread: 10 * time.Minute, Setup: ready, Success: 1, Cores: 4, SaveTime: contract.Unknown}
+		}
+	}
+	s := w.snapshot()
+	pl := New().Plan(s)
+	mustHold(t, s, pl)
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != "first" || pl.Starts[0].Machine != "node" {
+		t.Fatalf("starts %+v, want first on node", pl.Starts)
+	}
+}
+
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
