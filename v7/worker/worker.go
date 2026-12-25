@@ -541,20 +541,20 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim, all = true, true
 		}
 		w.mu.Unlock()
-		check := func(err error) {
-			if err != nil && ctx.Err() == nil {
+		sweep := func(ctx context.Context, path string, bytes uint64) {
+			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
 				log.Printf("worker: storage reservation: %v", err)
 			}
 		}
 		for _, vol := range disk {
 			if len(vol.Roots) > 0 {
 				// The floor comes first: a request that can't be met evicts nothing.
-				check(files.RestoreFloor(ctx, w.cfg.Sweeper, vol.Roots[0]))
+				sweep(ctx, vol.Roots[0], 0)
 				if bytes := production[vol.ID]; bytes > 0 {
-					check(files.CheckHeadroom(ctx, w.cfg.Sweeper, vol.Roots[0], bytes))
+					sweep(ctx, vol.Roots[0], bytes)
 				}
 				if bytes := need[vol.ID]; bytes > 0 {
-					check(files.CheckHeadroom(files.WithSpare(ctx), w.cfg.Sweeper, vol.Roots[0], bytes))
+					sweep(files.WithSpare(ctx), vol.Roots[0], bytes)
 				}
 			}
 		}
@@ -564,7 +564,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			if root != "" && !slices.ContainsFunc(disk, func(vol contract.DiskVolume) bool {
 				return slices.Contains(vol.Roots, root)
 			}) {
-				check(files.RestoreFloor(ctx, w.cfg.Sweeper, root))
+				sweep(ctx, root, 0)
 			}
 		}
 		if trim {

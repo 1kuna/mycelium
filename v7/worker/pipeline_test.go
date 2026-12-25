@@ -77,7 +77,7 @@ func TestPipelineRestartAfterItemDeletion(t *testing.T) {
 type pipelineDiskFull struct{ fakeSweeper }
 
 func (s pipelineDiskFull) Need(ctx context.Context, path string, size uint64) (contract.DiskReservation, error) {
-	if size > 0 {
+	if size >= 10 { // its item's input, not the launch
 		return nil, files.ErrNoRoom
 	}
 	return s.fakeSweeper.Need(ctx, path, size)

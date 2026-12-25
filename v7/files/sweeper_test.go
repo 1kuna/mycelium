@@ -641,7 +641,7 @@ func TestRestoringTheFloorKeepsWhatProductionReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	free = 0 // other programs took it, or the copy counts what it wrote twice
-	if err := RestoreFloor(t.Context(), s, vol); !errors.Is(err, ErrNoRoom) || !reflect.DeepEqual(cache.removed, []string{"idle", "queued"}) {
+	if err := CheckHeadroom(t.Context(), s, vol, 0); !errors.Is(err, ErrNoRoom) || !reflect.DeepEqual(cache.removed, []string{"idle", "queued"}) {
 		t.Fatalf("restoring the floor removed %v: %v", cache.removed, err)
 	}
 }
@@ -656,14 +656,14 @@ func TestProductionLaunchWithNothingToWriteRestoresTheFloor(t *testing.T) {
 	s.SetNeeded(map[string]string{"image": "production"})
 	short := uint64(30 * gib)
 	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) - short + freed, 1000 * gib, nil }
-	if err := CheckHeadroom(t.Context(), s, vol, 0); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
+	if err := CheckHeadroom(t.Context(), s, vol, 1); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
 		t.Fatalf("removed %v for a launch that still can't fit: %v", cache.removed, err)
 	}
 	short = 5 * gib
-	if err := CheckHeadroom(WithSpare(t.Context()), s, vol, 0); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
+	if err := CheckHeadroom(WithSpare(t.Context()), s, vol, 1); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
 		t.Fatalf("other work's launch removed %v: %v", cache.removed, err)
 	}
-	if err := CheckHeadroom(t.Context(), s, vol, 0); err != nil || !reflect.DeepEqual(cache.removed, []string{"image"}) {
+	if err := CheckHeadroom(t.Context(), s, vol, 1); err != nil || !reflect.DeepEqual(cache.removed, []string{"image"}) {
 		t.Fatalf("production's launch removed %v: %v", cache.removed, err)
 	}
 }
