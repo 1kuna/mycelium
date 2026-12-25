@@ -158,8 +158,11 @@ type FormReport struct {
 	Mismatch string `json:"mismatch,omitempty"` // a step of the program that gave a wrong answer
 	Random   bool   `json:"random,omitempty"`   // it drew random numbers, which each GPU maker draws differently
 	Checked  int    `json:"checked,omitempty"`  // operations on this GPU that were compared with the processor's answer
-	// Unchecked names the operations that could not be compared, some of them.
+	// Unchecked names operations nothing could judge. While there are any, the
+	// form is unproven, whatever its files say.
 	Unchecked []string `json:"unchecked,omitempty"`
+	// Blank names operations that agreed, but gave the same number all over.
+	Blank []string `json:"blank,omitempty"`
 }
 
 // FormResult is a verdict on one form of one kind of work.
@@ -194,7 +197,7 @@ func (v Variant) FormBlocker(e Estimate) string {
 	case e.Refused != "":
 		return e.Refused
 	case v.Form.Check && !e.Shown:
-		return "not yet shown to give the same answer there"
+		return strings.TrimSuffix("not yet shown to give the same answer there: "+e.Unsettled, ": ")
 	}
 	return ""
 }

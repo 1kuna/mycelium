@@ -1053,9 +1053,10 @@ type Estimate struct {
 	SaveTime           time.Duration `json:"save_time"` // measured save; Unknown with none
 	FetchRate          float64       `json:"-"`         // bytes a second files have reached this machine at; 0 when none have
 
-	Shown    bool   `json:"shown,omitempty"`   // a check of this Form.Check form matched
-	Refused  string `json:"refused,omitempty"` // why this form can never run this work here
-	KindRuns uint64 `json:"-"`                 // jobs of its kind that ended well as written
+	Shown     bool   `json:"shown,omitempty"`     // a check of this Form.Check form matched
+	Refused   string `json:"refused,omitempty"`   // why this form can never run this work here
+	Unsettled string `json:"unsettled,omitempty"` // why the last check of this form showed nothing
+	KindRuns  uint64 `json:"-"`                   // jobs of its kind that ended well as written
 }
 
 // OnDevices starts from an unoccupied card. Placement can then apply
@@ -1192,7 +1193,7 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	RebuildFor []string `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	RebuildFor []string `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt; none unless asked for
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.

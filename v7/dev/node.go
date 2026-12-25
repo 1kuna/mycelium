@@ -52,7 +52,7 @@ type QueueConfig struct {
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
 	Planner     string        // "plan" for the old planner
-	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
+	RebuildFor  []string      // platforms jobs may be rebuilt for
 	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS

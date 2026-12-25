@@ -10,6 +10,7 @@ import (
 	"embed"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"os"
@@ -91,17 +92,23 @@ type Report struct {
 	Mismatch []string `json:"mismatch,omitempty"` // operations that disagreed with the CPU
 	Checked  int      `json:"checked,omitempty"`
 	Random   int      `json:"random,omitempty"` // random draws, which differ between makers
-	// Unchecked are operations no answer could be compared with: there was
-	// nothing to compare, or it was the same number all over.
+	// Unchecked are operations nothing could judge, at least once.
 	Unchecked []string `json:"unchecked,omitempty"`
+	// Blank are operations that agreed, but gave the same number all over.
+	Blank []string `json:"blank,omitempty"`
 }
 
-// ReadReport collects the reports under the directory given to Install.
+// ReadReport collects the reports under the directory given to Install. One
+// that was cut off, or whose process could not finish it, is an error: it may
+// have held a wrong answer.
 func ReadReport(dir string) (Report, error) {
 	var out Report
 	names, err := filepath.Glob(filepath.Join(dir, "reports", "*.json"))
 	if err != nil {
 		return out, err
+	}
+	if cut, _ := filepath.Glob(filepath.Join(dir, "reports", "*.part")); len(cut) > 0 {
+		return out, errors.New("translation report: a process could not finish writing it")
 	}
 	for _, name := range names {
 		b, err := os.ReadFile(name)
@@ -129,13 +136,15 @@ func ReadReport(dir string) (Report, error) {
 		for _, m := range r.Mismatch {
 			out.Mismatch = append(out.Mismatch, m.Op+": "+m.What)
 		}
-		for _, seen := range []map[string]int{r.Skipped, r.Blank} {
-			for op := range seen {
-				out.Unchecked = append(out.Unchecked, strings.TrimPrefix(op, "aten::"))
-			}
+		for op := range r.Skipped {
+			out.Unchecked = append(out.Unchecked, strings.TrimPrefix(op, "aten::"))
+		}
+		for op := range r.Blank {
+			out.Blank = append(out.Blank, strings.TrimPrefix(op, "aten::"))
 		}
 	}
 	slices.Sort(out.Unchecked)
-	out.Unchecked = slices.Compact(out.Unchecked)
+	slices.Sort(out.Blank)
+	out.Unchecked, out.Blank = slices.Compact(out.Unchecked), slices.Compact(out.Blank)
 	return out, nil
 }

@@ -743,7 +743,7 @@ func (e *estimator) Estimate(input contract.EstimateInput, v contract.Variant, m
 			version = cmp.Or(m.Inventory.FormVersion, anygpu.Version())
 		}
 		f := e.Forms[formKey(cmp.Or(input.Program, work), vk, lane.From, version)]
-		out.Shown, out.Refused = f.Shown, f.Refused
+		out.Shown, out.Refused, out.Unsettled = f.Shown, f.Refused, f.Unsettled
 	}
 	if exact != nil && len(exact.Comparisons) > 0 {
 		current := m.Inventory.ComparisonFingerprint(v)

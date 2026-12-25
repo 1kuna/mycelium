@@ -22,6 +22,7 @@ func TestFormReportDecides(t *testing.T) {
 		"refused but exited 0":     {report: `{"refused":["compiled NVIDIA kernels"]}`, mode: contract.FormChecked, refused: "compiled NVIDIA kernels"},
 		"never reached PyTorch":    {mode: contract.FormChecked, refused: "does not go through PyTorch"},
 		"wrong, and killed":        {report: `{"checked":3,"random_ops":2,"mismatch":[{"op":"aten.tanh","what":"off by 2%"}]}`, refused: "aten.tanh: off by 2%"},
+		"half a report":            {report: `{"mismatch":[{"op":"at`, mode: contract.FormChecked, refused: "can't be read"},
 		"a job without a new form": {plain: true},
 	} {
 		t.Run(name, func(t *testing.T) {

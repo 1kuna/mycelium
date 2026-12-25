@@ -297,24 +297,20 @@ func (q *Queue) dropFormSaves(w *txn) {
 		}
 		all := takenBack(j, fed) != ""
 		for form, s := range j.FormSaves {
-			if all || q.cfg.RebuildFor != nil && !slices.Contains(q.cfg.RebuildFor, s.Target.Platform) {
+			if all || !slices.Contains(q.cfg.RebuildFor, s.Target.Platform) {
 				w.dropFormSave(w.job(id), form)
 			}
 		}
 	}
 }
 
-// rebuildFor is the GPU platforms this queue runs rebuilt programs on. Intel
-// waits until they have been seen to work there: its PyTorch lacks parts that
-// programs written for NVIDIA ask for.
+// rebuildFor is the GPU platforms this queue runs rebuilt programs on: only
+// those its owner listed.
 func (q *Queue) rebuildFor() []string {
 	if _, ok := q.cfg.Planner.(contract.Rebuilder); !ok {
 		return nil
 	}
-	if q.cfg.RebuildFor != nil {
-		return q.cfg.RebuildFor
-	}
-	return []string{"cuda", "metal"}
+	return q.cfg.RebuildFor
 }
 
 // rebuilds reports whether a project's jobs may run in rebuilt forms at all.
@@ -571,12 +567,15 @@ func (q *Queue) judge(ctx context.Context, pieces map[string]*store.Job, on stri
 		}
 	}
 	unseen := ""
-	if n := r.Unchecked; len(n) > 0 {
+	if n := append(slices.Clone(r.Unchecked), r.Blank...); len(n) > 0 {
 		unseen = "; the check of each operation could not judge " + strings.Join(n, ", ")
 	}
 	switch {
 	case result == anygpu.Same && weak:
 		return unsettled("its result says too little to prove anything" + unseen)
+	case result == anygpu.Same && len(r.Unchecked) > 0:
+		// Files that match by chance or hide an error say nothing about the next job's.
+		return unsettled("its result matches, but nothing could judge " + strings.Join(r.Unchecked, ", "))
 	case result == anygpu.Same:
 		return contract.FormResult{Shown: true}, nil
 	case r.Random:

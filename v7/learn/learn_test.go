@@ -158,7 +158,7 @@ func TestFormVersionsStayApart(t *testing.T) {
 	if e := on("old"); e.Shown || e.Refused != "wrong" {
 		t.Errorf("old = shown %t, refused %q", e.Shown, e.Refused)
 	}
-	if e := on("slow"); e.Refused != "" || e.Shown {
+	if e := on("slow"); e.Refused != "" || e.Unsettled != "no network" || e.Shown {
 		t.Errorf("a failed download = refused %q, shown %t", e.Refused, e.Shown)
 	}
 }

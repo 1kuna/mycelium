@@ -139,11 +139,13 @@ type formRig struct {
 	seed  int
 }
 
+var bothMakers = []string{"cuda", "metal"}
+
 func newFormRig(t *testing.T, macs int, others ...contract.Variant) *formRig {
 	t.Helper()
 	e := newEnv(t)
 	f := &formRig{rig: &rig{env: e}, blobs: contentBlobs{e.blobs, map[string][]byte{}}, live: map[*station]*contract.Directive{}}
-	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn = f.blobs, pour.New(), learn.Build
+	e.cfg.Blobs, e.cfg.Planner, e.cfg.Learn, e.cfg.RebuildFor = f.blobs, pour.New(), learn.Build, bothMakers
 	e.cfg.Variants = func(s contract.Spec, _ *contract.Extension) ([]contract.Variant, error) {
 		out := []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Platform: "xpu"}, Cards: 1, CPUCores: 1, Exclusive: true}}
 		if s.Class == "production" {
@@ -397,16 +399,16 @@ func TestRebuiltFormsForSomeProjects(t *testing.T) {
 	}
 }
 
-// Intel waits for its own proof that rebuilt programs work there, and a
+// Nothing is rebuilt until the owner says for which GPUs, and a
 // planner that can't use rebuilt forms is given none.
-func TestRebuiltForIntelOnlyWhenAsked(t *testing.T) {
+func TestRebuiltOnlyWhenAsked(t *testing.T) {
 	t.Parallel()
 	f := newFormRig(t, 1)
 	for _, tc := range []struct {
 		planner contract.Planner
 		on      []string
 		want    []string
-	}{{pour.New(), nil, []string{"cuda", "metal"}}, {pour.New(), []string{"xpu"}, []string{"xpu"}}, {pour.New(), []string{}, []string{}}, {plan.New(), []string{"metal"}, nil}} {
+	}{{pour.New(), nil, nil}, {pour.New(), []string{"xpu"}, []string{"xpu"}}, {pour.New(), []string{}, []string{}}, {plan.New(), []string{"metal"}, nil}} {
 		f.q.cfg.Planner, f.q.cfg.RebuildFor = tc.planner, tc.on
 		if got := f.q.rebuildFor(); !slices.Equal(got, tc.want) {
 			t.Errorf("rebuild_for %v: %v, want %v", tc.on, got, tc.want)
@@ -1648,6 +1650,8 @@ func TestACheckDecidesAForm(t *testing.T) {
 		"close, but noise does not":     {noise(`{"p": [0.51012001, 0.7323]}`, `{"p": [0.51012002, 0.7323]}`), false, "stays off metal"},
 		"different":                     {checked(give(`{"p": [0.9, 0.1]}`, fine)), false, "a different answer"},
 		"different, and part unseen":    {checked(give(`{"p": [0.9, 0.1]}`, contract.FormReport{Checked: 1, Unchecked: []string{"lstm", "sort"}})), false, "could not judge lstm, sort"},
+		"equal, but a part unjudged":    {checked(give(asWrittenAnswer, contract.FormReport{Checked: 9, Unchecked: []string{"_cudnn_rnn"}})), false, "nothing could judge _cudnn_rnn"},
+		"equal, with zeros on the way":  {checked(give(asWrittenAnswer, contract.FormReport{Checked: 9, Blank: []string{"zeros_like"}})), true, "matches on metal"},
 		"a wrong step, the same answer": {checked(give(asWrittenAnswer, contract.FormReport{Mismatch: "aten.pad: error 1"})), false, "a step gave a wrong answer"},
 		"random numbers":                {checked(give(`{"p": [0.9, 0.1]}`, contract.FormReport{Random: true, Checked: 1})), false, "draws random numbers"},
 		"nothing on the GPU":            {checked(give(asWrittenAnswer, contract.FormReport{})), false, "none of its work"},
@@ -1676,7 +1680,7 @@ func TestACheckDecidesAForm(t *testing.T) {
 			f.restart(t)
 			f.home.report(t)
 			f.macs[0].report(t)
-			settled := tc.shown || tc.why != "none of its work"
+			settled := tc.shown || tc.why != "none of its work" && !strings.HasPrefix(tc.why, "nothing could judge")
 			if _, err := f.q.Check(t.Context(), src, contract.CheckRequest{}); (err != nil) != settled {
 				t.Fatalf("asked again: %v", err)
 			}

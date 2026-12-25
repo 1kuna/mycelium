@@ -220,8 +220,20 @@ func TestInstallAndReport(t *testing.T) {
 		}
 	}
 	r, err := ReadReport(dir)
-	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"eq", "x"}) {
+	if err != nil || !r.Loaded || r.Checked != 5 || r.Random != 1 || len(r.Refused) != 1 || len(r.Mismatch) != 1 || !slices.Equal(r.Unchecked, []string{"x"}) || !slices.Equal(r.Blank, []string{"eq"}) {
 		t.Errorf("report = %+v, %v", r, err)
+	}
+	for _, name := range []string{"3.json", "3.json.part"} { // a full disk, or a process that was killed while it wrote
+		half := filepath.Join(env["ANYGPU_LOG"], name)
+		if err := os.WriteFile(half, []byte(`{"mismatch":[{"op":"at`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ReadReport(dir); err == nil {
+			t.Errorf("half a report in %s went unnoticed", name)
+		}
+		if err := os.Remove(half); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -352,7 +364,12 @@ func TestRunNoticesALaterError(t *testing.T) {
 	if python == "" {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
-	for how, wrong := range map[string]bool{"right": false, "wrong": true} {
+	broken, err := exec.Command(python, "testdata/later.py", "broken").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for how, op := range map[string]string{"right": "", "wrong": "tanh", "real": "layer_norm"} {
+		wrong := op != "" && (how != "real" || strings.TrimSpace(string(broken)) == "True")
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
@@ -367,7 +384,7 @@ func TestRunNoticesALaterError(t *testing.T) {
 			}
 			out, err := c.CombinedOutput()
 			r, readErr := ReadReport(dir)
-			if readErr != nil || (err != nil) != wrong || strings.Contains(strings.Join(r.Refused, ""), "tanh") != wrong {
+			if readErr != nil || (err != nil) != wrong || (len(r.Refused) > 0) != wrong || wrong && !strings.Contains(r.Refused[0], op) {
 				t.Errorf("%v, %+v, %v: %s", err, r, readErr, out)
 			}
 		})

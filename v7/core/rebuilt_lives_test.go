@@ -253,7 +253,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 		}
 		seen["saved"]++
 		if st != f.home {
-			had[formOf[st]], mayDrop[formOf[st]] = gen, f.cfg.RebuildFor != nil
+			had[formOf[st]], mayDrop[formOf[st]] = gen, len(f.cfg.RebuildFor) == 0
 			return
 		}
 		written = gen
@@ -362,7 +362,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 		case op == 8:
 			note("restart")
 			if r.IntN(4) == 0 {
-				if f.cfg.RebuildFor == nil {
+				if len(f.cfg.RebuildFor) > 0 {
 					f.cfg.RebuildFor = []string{}
 					for _, st := range f.macs {
 						if d := f.live[st]; d != nil && d.Ref.Job == id {
@@ -371,7 +371,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 					}
 					mayDrop[metalForm], mayDrop[cudaForm] = true, true
 				} else {
-					f.cfg.RebuildFor = nil
+					f.cfg.RebuildFor = bothMakers
 				}
 				note("rebuild for %v", f.cfg.RebuildFor)
 			}
@@ -442,7 +442,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 			return
 		}
 	}
-	f.cfg.RebuildFor = nil
+	f.cfg.RebuildFor = bothMakers
 	for _, st := range all {
 		_, err := f.q.SetHostOff(t.Context(), contract.HostOff{Machine: st.Machine, Reason: "test"})
 		must(t, err)

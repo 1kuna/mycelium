@@ -23,6 +23,9 @@ def compiled(x):                                                            # to
     f(x)
 def normed(x):                                                              # with a weight, for which NVIDIA has an operation of its own
     n = torch.nn.BatchNorm2d(8).cuda(); y = n(x.requires_grad_()); (y * y.detach().sin()).sum().backward()
+def lstm(x): torch.nn.LSTM(20, 30, 2).cuda().to(x.dtype)(x)[0].square().sum().backward()
+@torch.inference_mode()
+def converted(x): sys.modules["anygpu_torch"].WRONG = ("to", "to_copy"), lambda y, *_: y * 1.01; x.half()
 def tripled(y, x): x[4].mul_(3); return y
 small = lambda f, x, by=1.01: ((lambda y, *_: y * by), f, (x,))                 # a function that must be right however small its answer
 CASES = {  # name: (operation, how it is wrong, the program, its inputs, number format)
@@ -51,6 +54,7 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "index_copy zeros": ("index_copy_", lambda y, x: y.zero_(), lambda x, y: x.clone().index_copy_(0, torch.arange(4, device=x.device), y), (r(32, 50), r(4, 50)), f32),
     "copy 1% off": ("copy_", lambda y, x: y.mul_(1.01), lambda x: torch.zeros(32, 50, device=x.device, dtype=f16).copy_(x), (r(32, 50),), f32),
     "running variance": ("batch_norm", tripled, running, (r(8, 8, 10, 10),), f32),
+    "pool's gradient": ("max_pool2d_backward" if torch.backends.mps.is_built() else "max_pool2d_with_indices_backward", lambda y, *_: y * 1.001, lambda x: (F.max_pool2d(x.requires_grad_(), 3, 2, 1) ** 2).sum().backward(), (r(2, 4, 16, 16).relu(),), f32),
     "batch norm": ("batch_norm", one(lambda v: v * 1.001, 0), normed, (r(8, 8, 20, 20),), f32),
     "batch norm's gradient": ("batch_norm_backward", one(lambda v: v * 1.001, 0), normed, (r(8, 8, 20, 20),), f32),
     "convolution edge": ("convolution", lambda y, x: torch.cat([y[..., :-1], y[..., -1:] * 1.01], -1), lambda x, w: F.conv2d(x, w, padding=1), (r(2, 64, 20, 20), r(32, 64, 3, 3)), f32),
@@ -67,6 +71,16 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "one number": ("_local_scalar_dense", double, lambda x: x.sum().item(), (r(1000),), f32),
     "eigenvalues": ("linalg_eigh", one(lambda v: v * 1.001, 0), lambda x: torch.linalg.eigh(x @ x.T), (r(16, 16),), f32),
     "singular values": ("linalg_svd", one(lambda v: v * 1.001, 1), torch.linalg.svd, (r(16, 16),), f32),
+    "eigenvectors": ("linalg_eigh", one(torch.zeros_like, 1), lambda x: torch.linalg.eigh(x @ x.T), (r(16, 16),), f32),
+    "singular vectors": ("linalg_svd", one(torch.zeros_like, 0), torch.linalg.svd, (r(16, 16),), f32),
+    "singular vectors in another order": ("linalg_svd", one(lambda v: v.flip(-2), 2), torch.linalg.svd, (r(16, 16),), f32),
+    "QR": ("linalg_qr", one(lambda v: v * 1.001, 1), torch.linalg.qr, (r(16, 16),), f32),
+    "LU": ("linalg_lu_factor_ex", one(lambda v: v * 1.001, 0), torch.linalg.lu_factor, (r(16, 16),), f32),
+    "LSTM": (("lstm_mps", "cudnn_rnn"), one(lambda v: v * 1.001, 0), lstm, (r(12, 4, 20),), f32),
+    "LSTM's gradient": (("lstm_mps_backward", "cudnn_rnn_backward"), one(lambda v: v * 1.001, 0), lstm, (r(12, 4, 20),), f32),
+    "answer in 16 bits": ("mm", lambda y, *_: y.half(), torch.mm, (r(32, 64), r(64, 32)), f32),
+    "conversion in inference mode": ("-", None, converted, (r(1000),), f32),
+    "wave on a small copy": ("to_copy", lambda y, *_: y * (1 + 5e-3 * torch.sin(y * 9)), lambda x: x.float(), (r(1000, k=.01),), f16),
     "compiled": ("tanh", lambda y, *_: y, compiled, (r(1000),), f32),
     "another dimension": ("softmax", second(double), lambda x: (x.softmax(0), x.softmax(1)), (r(32, 32),), f32),
 }
