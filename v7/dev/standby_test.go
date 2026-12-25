@@ -60,7 +60,7 @@ func TestASecondQueueLeavesTheFirstAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := []string{submitStandby(t, first, "before")}
-	running, err := filepath.EvalSymlinks(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir, "queue.db"))
+	running, err := store.Running(cfg.DB)
 	if err != nil {
 		t.Fatal(err)
 	}
