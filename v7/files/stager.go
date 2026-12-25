@@ -256,7 +256,7 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 }
 
 func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string, names *apart) (uint64, error) {
-	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ref))
 	if err != nil {
 		return n, err
 	}
@@ -293,7 +293,7 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if err := names.add(dest); err != nil {
 		return 0, err
 	}
-	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ref))
 	if err != nil {
 		return n, err
 	}
@@ -345,7 +345,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		return "", 0, fail("input_staging", "storage_unavailable", "", errors.New("this machine has no NAS root"))
 	}
 	key := contract.SharedInputKey(in)
-	var build func(string, func(uint64) error) (uint64, error)
+	var build func(context.Context, string, func(uint64) error) (uint64, error)
 	var names func(*apart) error // names every file of the tree
 	var bytes uint64
 	var err error
@@ -353,23 +353,23 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 	case len(in.Manifest) > 0:
 		bytes, err = manifestDiskBytes(s.root, in.Manifest)
 		names = func(a *apart) error { return a.manifest(in.Manifest) }
-		build = func(tmp string, _ func(uint64) error) (uint64, error) {
+		build = func(ctx context.Context, tmp string, _ func(uint64) error) (uint64, error) {
 			if err := s.apart(guest, tmp, names); err != nil {
 				return 0, err
 			}
-			return s.copyTree(in.NAS, in.Manifest, tmp)
+			return s.copyTree(ctx, in.NAS, in.Manifest, tmp)
 		}
 	case in.ManifestFile != "":
 		bytes, err = fileDiskBytes(s.root, "tmp/manifest", uint64(max(ref.SizeBytes, 0)))
 		names = func(a *apart) error {
-			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
+			m, err := s.readManifest(ctx, in.ManifestFile, ref, in.UnpackedBytes)
 			if err != nil {
 				return err
 			}
 			return a.manifest(m)
 		}
-		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
-			m, err := s.readManifest(in.ManifestFile, ref, in.UnpackedBytes)
+		build = func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
+			m, err := s.readManifest(ctx, in.ManifestFile, ref, in.UnpackedBytes)
 			if err != nil {
 				return 0, err
 			}
@@ -383,7 +383,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 			if err := reserve(bytes); err != nil {
 				return 0, err
 			}
-			n, err := s.copyTree(in.NAS, m, tmp)
+			n, err := s.copyTree(ctx, in.NAS, m, tmp)
 			return n + uint64(ref.SizeBytes), err
 		}
 	case in.Archive != "":
@@ -398,27 +398,26 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 				return err
 			}
 			defer release()
-			if err := s.fetchInput(ctx, in.NAS, ref)(at); err != nil {
+			if err := s.fetchInput(in.NAS, ref)(ctx, at); err != nil {
 				return err
 			}
 			return a.archive(ctx, at, in.Archive == "tar.gz")
 		}
-		build = func(tmp string, reserve func(uint64) error) (uint64, error) {
+		build = func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
 			archive := tmp + ".archive"
 			bytes, err := fileDiskBytes(tmp, "archive", uint64(max(ref.SizeBytes, 0)))
 			if err != nil {
 				return 0, err
 			}
-			var hold contract.DiskReservation
-			if s.sweep != nil {
-				hold, err = s.sweep.Need(s.content(ctx, key), tmp, bytes)
-				if err != nil {
-					return 0, fail("input_staging", "storage_full", "", err)
-				}
+			hold, err := s.need(s.content(ctx, key), tmp, bytes)
+			if err != nil {
+				return 0, err
+			}
+			if hold != nil {
 				defer hold.Release()
 			}
 			defer os.Remove(archive)
-			if err := s.fetchInput(ctx, in.NAS, ref)(archive); err != nil {
+			if err := s.fetchInput(in.NAS, ref)(withLanding(ctx, hold, bytes), archive); err != nil {
 				return 0, err
 			}
 			// The verified archive needs no further writes. Free space already
@@ -446,7 +445,7 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 		if !validRef(ref) {
 			return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 		}
-		return s.file(ctx, ref, dir, s.fetchInput(ctx, in.NAS, ref))
+		return s.file(ctx, ref, dir, s.fetchInput(in.NAS, ref))
 	}
 	if err != nil {
 		return "", 0, err
@@ -475,8 +474,8 @@ func (s *Stager) shared(ctx context.Context, in contract.SharedInput, dir string
 			}
 		}
 	}
-	return s.tree(ctx, key, dir, bytes, func(tmp string, reserve func(uint64) error) (uint64, error) {
-		n, err := build(tmp, reserve)
+	return s.tree(ctx, key, dir, bytes, func(ctx context.Context, tmp string, reserve func(uint64) error) (uint64, error) {
+		n, err := build(ctx, tmp, reserve)
 		if err == nil {
 			err = note()
 		}
@@ -496,20 +495,22 @@ func (s *Stager) apart(guest bool, at string, names func(*apart) error) error {
 
 // fetchInput writes one verified file from the NAS, or from the queue
 // store when the input names no NAS path.
-func (s *Stager) fetchInput(ctx context.Context, nasPath string, ref contract.FileRef) func(string) error {
+func (s *Stager) fetchInput(nasPath string, ref contract.FileRef) func(context.Context, string) error {
 	if nasPath == "" {
-		return s.fromQueue(ctx, ref)
+		return s.fromQueue(ref)
 	}
-	return func(dest string) error { return s.fromNAS(nasPath, ref, dest) }
+	return func(ctx context.Context, dest string) error { return s.fromNAS(ctx, nasPath, ref, dest) }
 }
 
-func (s *Stager) fromNAS(rel string, ref contract.FileRef, dest string) error {
+func (s *Stager) fromNAS(ctx context.Context, rel string, ref contract.FileRef, dest string) error {
 	f, err := openNAS(s.nas, rel)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	if err := copyVerified(f, dest, ref); errors.Is(err, ErrIntegrity) {
+	if err := copyVerified(landingReader{ctx, f}, dest, ref); ctx.Err() != nil {
+		return ctx.Err()
+	} else if errors.Is(err, ErrIntegrity) {
 		return nameInput(fmt.Sprintf("NAS path %q", rel), fail("input_staging", "integrity", "", err))
 	} else if err != nil {
 		return fail("input_staging", "io_error", "", err)
@@ -539,8 +540,8 @@ func openNAS(root, rel string) (*os.File, error) {
 	return nil, nameInput(fmt.Sprintf("NAS path %q", rel), fail("input_staging", class, "", err))
 }
 
-func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(string) error {
-	return func(dest string) error {
+func (s *Stager) fromQueue(ref contract.FileRef) func(context.Context, string) error {
+	return func(ctx context.Context, dest string) error {
 		var err error
 		if t, ok := s.t.(*transfer); ok {
 			err = t.get(ctx, blobsPath+ref.SHA256, ref, dest, true, s.chunks, !s.private)
@@ -562,13 +563,13 @@ func (s *Stager) fromQueue(ctx context.Context, ref contract.FileRef) func(strin
 
 // readManifest reads a tree's manifest file from the NAS, verified by its
 // identity and bounded by the declared unpacked size.
-func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) (contract.FileManifest, error) {
+func (s *Stager) readManifest(ctx context.Context, rel string, ref contract.FileRef, unpacked int64) (contract.FileManifest, error) {
 	tmp := filepath.Join(s.root, "tmp", randomName())
 	defer os.Remove(tmp)
 	if !validRef(ref) {
 		return nil, fail("input_staging", "invalid", "", ErrIntegrity)
 	}
-	if err := s.fromNAS(rel, ref, tmp); err != nil {
+	if err := s.fromNAS(ctx, rel, ref, tmp); err != nil {
 		return nil, err
 	}
 	data, err := os.ReadFile(tmp)
@@ -583,7 +584,7 @@ func (s *Stager) readManifest(rel string, ref contract.FileRef, unpacked int64) 
 }
 
 // copyTree copies every file a manifest names from NAS/root/NAME to dest/NAME.
-func (s *Stager) copyTree(rel string, m contract.FileManifest, dest string) (uint64, error) {
+func (s *Stager) copyTree(ctx context.Context, rel string, m contract.FileManifest, dest string) (uint64, error) {
 	var n uint64
 	var findings []error
 	for _, name := range slices.Sorted(maps.Keys(m)) {
@@ -593,7 +594,9 @@ func (s *Stager) copyTree(rel string, m contract.FileManifest, dest string) (uin
 				fail("input_staging", "invalid", "", errors.New("manifest names need a clean relative path and a valid file reference"))))
 			continue
 		}
-		if err := s.fromNAS(path.Join(rel, name), ref, filepath.Join(dest, filepath.FromSlash(name))); err != nil {
+		if err := s.fromNAS(ctx, path.Join(rel, name), ref, filepath.Join(dest, filepath.FromSlash(name))); ctx.Err() != nil {
+			return n, ctx.Err()
+		} else if err != nil {
 			findings = append(findings, err)
 			continue
 		}
@@ -663,14 +666,23 @@ func (s *Stager) reserveFile(ctx context.Context, volume, name string, size uint
 
 // reserve holds room on path's volume until the writer and cleanup finish.
 func (s *Stager) reserve(ctx context.Context, path string, bytes uint64) (func(), error) {
+	hold, err := s.need(ctx, path, bytes)
+	if hold == nil {
+		return func() {}, err
+	}
+	return hold.Release, nil
+}
+
+// need is reserve's hold, or nil without a sweep to ask.
+func (s *Stager) need(ctx context.Context, path string, bytes uint64) (contract.DiskReservation, error) {
 	if s.sweep == nil {
-		return func() {}, nil
+		return nil, nil
 	}
 	hold, err := s.sweep.Need(ctx, path, bytes)
 	if err != nil {
 		return nil, fail("input_staging", "storage_full", "", err)
 	}
-	return hold.Release, nil
+	return hold, nil
 }
 
 // verifiedFile runs under the file key lock. An unreadable file or a
@@ -737,14 +749,14 @@ func (s *Stager) cachedFile(ctx context.Context, path string, ref contract.FileR
 		return false, err
 	}
 	defer f.Close()
-	err = s.installFile(ctx, ref, path, func(dest string) error {
-		return copyVerifiedFile(contextReader{ctx, f}, dest, ref)
+	err = s.installFile(ctx, ref, path, func(ctx context.Context, dest string) error {
+		return copyVerifiedFile(landingReader{ctx, f}, dest, ref)
 	})
 	return err == nil, err
 }
 
 // file returns the cached file for ref, fetching it on a miss.
-func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fetch func(string) error) (string, uint64, error) {
+func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fetch func(context.Context, string) error) (string, uint64, error) {
 	if !validRef(ref) {
 		return "", 0, fail("input_staging", "invalid", "", ErrIntegrity)
 	}
@@ -785,19 +797,25 @@ func (s *Stager) file(ctx context.Context, ref contract.FileRef, dir string, fet
 }
 
 // installFile publishes one verified copy under the caller's file key lock.
-func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path string, fetch func(string) error) error {
-	release, err := s.reserveFile(s.content(ctx, contract.FileKey(ref)), s.root, "tmp/file/data", uint64(ref.SizeBytes))
+func (s *Stager) installFile(ctx context.Context, ref contract.FileRef, path string, fetch func(context.Context, string) error) error {
+	bytes, err := fileDiskBytes(s.root, "tmp/file/data", uint64(ref.SizeBytes))
 	if err != nil {
 		return err
 	}
-	defer release()
+	hold, err := s.need(s.content(ctx, contract.FileKey(ref)), s.root, bytes)
+	if err != nil {
+		return err
+	}
+	if hold != nil {
+		defer hold.Release()
+	}
 	work, err := os.MkdirTemp(filepath.Join(s.root, "tmp"), "file-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(work) // includes the transfer's .myce-part on error
 	tmp := filepath.Join(work, "data")
-	if err := fetch(tmp); err != nil {
+	if err := fetch(withLanding(ctx, hold, bytes), tmp); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp, 0o444); err != nil {
@@ -839,7 +857,7 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 	defer os.RemoveAll(dir)
 	var errs []error
 	if l.Source != nil {
-		_, _, err := s.file(ctx, *l.Source, dir, s.fromQueue(ctx, *l.Source))
+		_, _, err := s.file(ctx, *l.Source, dir, s.fromQueue(*l.Source))
 		errs = append(errs, err)
 	}
 	for _, dest := range slices.Sorted(maps.Keys(l.Inputs)) {
@@ -847,7 +865,7 @@ func (s *Stager) Prefetch(ctx context.Context, l contract.Launch) error {
 		if !validRef(ref) {
 			continue
 		}
-		_, _, err := s.file(ctx, ref, dir, s.fromQueue(ctx, ref))
+		_, _, err := s.file(ctx, ref, dir, s.fromQueue(ref))
 		errs = append(errs, err)
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {
@@ -910,7 +928,7 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 // tree returns the cached tree for key, building it on a miss. bytes is
 // the room asked of the sweep first; a build that learns its size later asks
 // itself.
-func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(string, func(uint64) error) (uint64, error)) (string, uint64, error) {
+func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build func(context.Context, string, func(uint64) error) (uint64, error)) (string, uint64, error) {
 	lock := s.keyLock(key)
 	if err := lock.Acquire(ctx, 1); err != nil {
 		return "", 0, err
@@ -928,16 +946,18 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	}
 	s.moved.misses.Add(1)
 	start := time.Now()
-	var releases []func()
+	var holds []contract.DiskReservation
 	defer func() {
-		for _, release := range releases {
-			release()
+		for _, hold := range holds {
+			hold.Release()
 		}
 	}()
+	writing := withLanding(ctx, nil, 0)
 	reserve := func(bytes uint64) error {
-		release, err := s.reserve(s.content(ctx, key), s.root, bytes)
-		if err == nil {
-			releases = append(releases, release)
+		hold, err := s.need(s.content(ctx, key), s.root, bytes)
+		if hold != nil {
+			holds = append(holds, hold)
+			landingOf(writing).move(hold, bytes)
 		}
 		return err
 	}
@@ -961,7 +981,7 @@ func (s *Stager) tree(ctx context.Context, key, dir string, bytes uint64, build 
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return "", 0, err
 	}
-	n, err := build(tmp, reserve)
+	n, err := build(writing, tmp, reserve)
 	if err != nil {
 		return "", 0, err
 	}
