@@ -177,7 +177,10 @@ def install(torch):
         if isinstance(out, (bool, int, float)): out = torch.tensor(out, dtype=args[0].dtype if type(out) is float else None)      # .item(): a number for the program itself
         given = [x for x in tree_flatten(out)[0] if is_t(x)]
         return given + [x for x in {id(x): x for x in put if is_t(x)}.values() if all(x is not y for y in given)]
-    def signs(x, gen): return 2.0 * torch.randint(0, 2, x.shape, generator=gen) - 1
+    def signs(x, gen):
+        """a random 1 or -1 for every number of x: each random number has 63 of them, as drawing takes most of a check's time"""
+        n = x.numel(); many = torch.randint(-2**63, 2**63 - 1, (n // 63 + 1, 1), generator=gen) >> torch.arange(63) & 1
+        return many.flatten()[:n].view(x.shape).to(torch.float64).mul_(2).sub_(1)
     def exact(run, args, kw, step=0, to=torch.float64, seed=1):
         """run's outputs from its arguments in a longer number format, as good as exact, or in their own (to=None); with step,
         every value moved up or down by that much first. None where the CPU can't."""
@@ -185,7 +188,7 @@ def install(torch):
         longer = {d: d if to is None else torch.complex128 if d.is_complex else to for d in EPS}
         def one(x):
             y = x.to(longer.get(x.dtype, x.dtype), copy=True)
-            return y * (1 + step * signs(y, gen).to(torch.float64)) if step and x.dtype in longer else y
+            return y.mul_(signs(y, gen).mul_(step).add_(1)) if step and x.dtype in longer else y
         def once(x):
             if is_t(x): return memo.setdefault(id(x), one(x)) if id(x) not in memo else memo[id(x)]
             return longer.get(x, x) if isinstance(x, torch.dtype) else x
@@ -208,13 +211,14 @@ def install(torch):
     CONVS = [(A.convolution, (2, c, n, n), (c // k, c, 3, 3), None, [1, 1], [1, 1], *plain2d[3:]) for c, n, k in ((64, 20, 2), (64, 16, 1), (128, 32, 1), (256, 14, 1))]
     CONVS += [(A.convolution_backward, (2, 64, 32, 32), (2, 64, 32, 32), (64, 64, 3, 3), None, [1, 1], [1, 1], *plain2d[3:], [False, True, False])]
     LONG = {n: [(A.mm, (256, m), (m, 256)) for m in (n, n * 3 // 2)] for n in (2**k for k in range(10, 17))}      # rounding adds up over a long sum, and more over a longer one
-    level = {}
+    level, tuned = {}, 0.0                                         # and the seconds that took: once in a run, so no drawn check pays for it
     def steps(dtype, known=SUMS):
         """(typical, worst) rounding of a right operation here, in steps: of all its numbers together, and of its worst one."""
         if known is SUMS and dtype is not torch.float32: return 1, 1                  # worked out in 32 bits and rounded once: a step at most
         long = next((n for n, x in LONG.items() if x is known), 0)
         key = str(dtype)[6:] + (" sums" if known is COARSE else " convolutions" if known is CONVS else f" sums of {long}" if long else "")
         if key in level: return level[key]
+        nonlocal tuned; start = time.time()
         gen, typical, worst, eps = torch.Generator().manual_seed(0), [], [], EPS[dtype]
         for (f, *shape), far in itertools.product(known, (0, 3)):  # numbers around zero, and far from it
             x = [(torch.randn(a, generator=gen) + far).to(dtype) if type(a) is tuple else a for a in shape]
@@ -234,7 +238,7 @@ def install(torch):
             if not ok.any(): continue
             off = (off / unit)[ok].abs(); typical.append(rms(off)); worst.append(off.max().item())
         level[key] = [max(1, sorted(xs)[len(xs) * 9 // 10]) if xs else 1 for xs in (typical, worst)]
-        R.setdefault("rounding", {})[key] = [round(x, 3) for x in level[key]]
+        R.setdefault("rounding", {})[key] = [round(x, 3) for x in level[key]]; tuned += time.time() - start
         return level[key]
     def here(name, out, args):                                      # (test only) with the planted error
         if WRONG and name.split("::")[1].endswith(WRONG[0]): out = WRONG[1](out[0], args); out = [out]
@@ -574,12 +578,14 @@ def install(torch):
         then has to work out."""
         if not is_t(x) or x.dim() < 2 or x.layout is not torch.strided or x.numel() <= 2**17 or x.shape[0] < 2: return lambda t: t
         op, n = f._schema.name[6:].strip("_"), x.shape[0]
+        product = op in ("mm", "addmm")
         if "softmax" in op: alone = named["dim"] % x.dim() != 0
         elif op == "native_layer_norm": alone = x.dim() > len(named["normalized_shape"])
-        else: alone = op in ("linear", "convolution", "bmm", "to_copy", "copy") or "scaled_dot_product" in op or torch.Tag.pointwise in f.tags
+        else: alone = product or op in ("linear", "convolution", "bmm", "baddbmm", "to_copy", "copy") or "scaled_dot_product" in op or torch.Tag.pointwise in f.tags
         if not alone: return lambda t: t
         few = torch.tensor(sorted(dice.sample(range(n), max(1, n * 2**17 // x.numel()))))
-        others = () if op not in ("linear", "convolution", "native_layer_norm") else {id(t) for k, t in named.items() if is_t(t) and t is not x}      # weights
+        others = () if not product and op not in ("linear", "convolution", "native_layer_norm") else {id(t) for k, t in named.items() if is_t(t) and k not in ("self", "input", "mat1")}      # weights
+        if id(x) in others: return lambda t: t                      # a table times itself
         return lambda t: t.index_select(0, few.to(t.device)) if t.dim() == x.dim() and t.shape[0] == n and id(t) not in others else t
 
     class Watch(TorchDispatchMode):
@@ -615,7 +621,7 @@ def install(torch):
             if CHECK and key is not None: return self.judge(f, args, kw, flat, key, more)
             if key is None and not turn: return self.jit(name, self.go(f, args, kw), s)
             getattr(torch, real).synchronize()                     # waiting for work the program had to do anyway is no cost of this
-            began = time.time()
+            began, before = time.time(), tuned
             if turn: key, more = "drawn", None; seen[key] = set()
             did = []
             try: return self.judge(f, args, kw, flat, key, more, did)
@@ -625,7 +631,7 @@ def install(torch):
                 skipped(name); note(f"could not check {name}: {type(e).__name__}: {e}"[:200])
                 return did[1] if did else self.go(f, args, kw)
             finally:
-                if turn: bill += time.time() - began; R["drawn"] = R.get("drawn", 0) + 1; settle()
+                if turn: bill += time.time() - began - (tuned - before); spent += tuned - before; R["drawn"] = R.get("drawn", 0) + 1; settle()
                 else: spent += time.time() - began
 
         def judge(self, f, args, kw, flat, key, more, did=()):
@@ -648,7 +654,7 @@ def install(torch):
                 n = len(args[0]); few = dice.sample(range(n), min(n, 8))
                 some = lambda x: [x[i] for i in few] if isinstance(x, (list, tuple)) and len(x) == n else x
                 args, kw = [some(x) for x in args], {k: some(x) for k, x in kw.items()}
-            memo, take = {}, (lambda x: x) if CHECK else rows(f, named, args[0] if args else None)
+            memo, take = {}, (lambda x: x) if CHECK else rows(f, named, named.get("mat1", named.get("batch1", args[0] if args else None)))
             def once(x):                      # keep "same tensor twice" the same on the CPU
                 if not is_t(x): return cpu(x)
                 return memo.setdefault(id(x), cpu(take(x)))
