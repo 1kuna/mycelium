@@ -86,8 +86,7 @@ func (n *Node) Shipped() Traffic { n.mu.Lock(); defer n.mu.Unlock(); return n.tr
 // has cleared the folder (store.Claim.Plain) and opened and closed the
 // database, so it is whole.
 func Seed(c Config) error {
-	dir := c.Queue.Dir()
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	if err := c.Queue.MakeDir(); err != nil {
 		return err
 	}
 	if c.ID == "" {
@@ -103,7 +102,7 @@ func Seed(c Config) error {
 	if err := errors.Join(logs.SetUint64([]byte("CurrentTerm"), 1), logs.Close()); err != nil {
 		return err
 	}
-	b := baseStore{dir: dir}
+	b := baseStore{dir: c.Queue.Dir()}
 	if err := b.save(raft.SnapshotMeta{Version: raft.SnapshotVersionMax, ID: "1", Index: 1, Term: 1, ConfigurationIndex: 1,
 		Configuration: raft.Configuration{Servers: []raft.Server{{ID: raft.ServerID(c.ID), Address: raft.ServerAddress(c.Listen)}}}}); err != nil {
 		return err
@@ -146,7 +145,7 @@ func Start(c Config) (*Node, error) {
 	}
 	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), file: &pageFile{path: c.Queue.Data()}}
 	n.moved.L = &n.mu
-	base := &baseStore{dir: c.Queue.Dir()}
+	base := &baseStore{dir: c.Queue.Dir(), live: n.file}
 	copies, err := base.List()
 	if err != nil {
 		return nil, err

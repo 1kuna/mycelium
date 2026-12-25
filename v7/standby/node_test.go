@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -181,6 +183,15 @@ func TestTakeover(t *testing.T) {
 	put(t, old.db, "last", "kept")
 	must(t, old.Confirm())
 
+	// Sending the copies closed no descriptor of the database, which would
+	// have let another program that reads it take the WAL away.
+	if python, err := exec.LookPath("python3"); err == nil {
+		out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", old.cfg.Queue.Data()).CombinedOutput()
+		if _, gone := os.Stat(old.cfg.Queue.Data() + "-wal"); err != nil || gone != nil {
+			t.Errorf("another reader: %v %s, the WAL: %v", err, out, gone)
+		}
+	}
+
 	must(t, old.Raft.Shutdown().Error()) // the machine dies: nothing of it is heard again
 	var next *queue
 	for deadline := time.Now().Add(40 * time.Second); next == nil; time.Sleep(10 * time.Millisecond) {
@@ -291,4 +302,32 @@ func TestConfirmCoversWhatAReaderSees(t *testing.T) {
 	must(t, q.Confirm())
 	must(t, q.db.Close())
 	must(t, q.Close())
+}
+
+// A standby can ask for a new starting point while a whole copy arrives. The
+// older point must not replace the copy's: the log no longer reaches back to it.
+func TestAnOlderStartingPointNeverReplacesANewer(t *testing.T) {
+	t.Parallel()
+	b := &baseStore{dir: t.TempDir()}
+	at := func(index uint64) raft.SnapshotSink {
+		s, err := b.Create(raft.SnapshotVersionMax, index, 1, raft.Configuration{}, 1, nil)
+		must(t, err)
+		return s
+	}
+	own, copied := at(10), at(50)
+	_, err := copied.Write([]byte("whole"))
+	must(t, errors.Join(err, copied.Close()))
+	if own.Close() == nil {
+		t.Error("raft would drop the log up to an older point")
+	}
+	late := at(20)
+	if _, err := late.Write([]byte("older")); err != nil || late.Close() == nil {
+		t.Errorf("an older copy was taken: %v", err)
+	}
+	all, err := b.List()
+	must(t, err)
+	if file, err := os.ReadFile(b.file()); all[0].Index != 50 || string(file) != "whole" || err != nil {
+		t.Errorf("a restart begins at %d with %q: %v", all[0].Index, file, err)
+	}
+	must(t, at(60).Close())
 }

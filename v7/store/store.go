@@ -164,6 +164,10 @@ type DB struct {
 	// one of a shipped database stays, so that no unsettled commit gets there
 	// and the tail keeps its file when the writer's connection is renewed.
 	keep *sql.Conn
+	// file syncs a shipped database. It stays open as long as SQLite has the
+	// file: closing any descriptor drops SQLite's locks, and another program
+	// that reads the database would then delete the WAL.
+	file *os.File
 
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
@@ -270,7 +274,10 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	}
 	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
 	if d.shipping = s; s != nil {
-		if d.keep, err = d.r.Conn(ctx); err == nil {
+		if d.file, err = os.OpenFile(path, os.O_RDWR, 0); err == nil {
+			d.keep, err = d.r.Conn(ctx)
+		}
+		if err == nil {
 			var n int // SQLite opens the WAL at the first read
 			err = d.keep.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
 		}
@@ -394,6 +401,9 @@ func (d *DB) Close() error {
 		err = d.keep.Close()
 	}
 	err = errors.Join(err, d.r.Close(), d.w.Close())
+	if d.file != nil {
+		err = errors.Join(err, d.file.Close())
+	}
 	if d.claim != nil {
 		err = errors.Join(err, d.claim.Close())
 	}

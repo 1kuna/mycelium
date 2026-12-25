@@ -71,6 +71,46 @@ func (c *Claim) Close() error { return c.lock.Close() }
 func (c *Claim) Dir() string  { return filepath.Join(filepath.Dir(c.path), StandbyDir) }
 func (c *Claim) Data() string { return filepath.Join(c.Dir(), "queue.db") }
 
+// markName is in every folder of ours, so that nothing is done to another one
+// that has its name.
+const markName = "mycelium-queue"
+
+func (c *Claim) mark() string { return filepath.Join(c.Dir(), markName) }
+
+// MakeDir makes Dir. One that a start left when it was cut short will do.
+func (c *Claim) MakeDir() error {
+	if err := os.MkdirAll(c.Dir(), 0o700); err != nil {
+		return err
+	}
+	if ours, err := exists(c.mark()); err != nil || ours {
+		return err
+	}
+	if there, err := os.ReadDir(c.Dir()); err != nil {
+		return err
+	} else if len(there) != 0 {
+		return fmt.Errorf("store: %s isn't the queue's: move it away, so that the queue can keep its log there", c.Dir())
+	}
+	f, err := os.OpenFile(c.mark(), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close(), localfs.SyncParent(c.mark()), localfs.SyncParent(c.Dir()))
+}
+
+// removeDir takes the mark last.
+func (c *Claim) removeDir() error {
+	all, err := os.ReadDir(c.Dir())
+	for _, e := range all {
+		if e.Name() != markName {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(c.Dir(), e.Name())))
+		}
+	}
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(c.Dir())
+}
+
 // Shipped reports whether the queue's database is Data, and not a plain file.
 func (c *Claim) Shipped() (bool, error) {
 	info, err := os.Lstat(c.path)
@@ -114,7 +154,7 @@ func (c *Claim) Join() error {
 			return fmt.Errorf("store: this machine already holds a queue of its own: %s", path)
 		}
 	}
-	if err := os.MkdirAll(c.Dir(), 0o700); err != nil {
+	if err := c.MakeDir(); err != nil {
 		return err
 	}
 	return c.link()
@@ -149,6 +189,9 @@ func (c *Claim) Plain() error {
 			return err
 		}
 	}
+	if ours, err := exists(c.mark()); err != nil || !ours {
+		return err
+	}
 	if data, err := os.Lstat(c.Data()); err == nil {
 		// Ship makes two names for one file. Two files are two queues.
 		if plain, err := os.Lstat(c.path); err != nil || !os.SameFile(plain, data) {
@@ -159,7 +202,7 @@ func (c *Claim) Plain() error {
 	} else if err := c.moveMarks(c.Data(), c.path); err != nil {
 		return err
 	}
-	return os.RemoveAll(c.Dir())
+	return c.removeDir()
 }
 
 // moveMarks keeps what is known about the database beside it.
