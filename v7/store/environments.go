@@ -18,16 +18,30 @@ import (
 
 const jobEnvironment = "json_extract(data, '$.spec.environment.files')"
 
-// environmentIndex exists once no row holds the files themselves.
+// environmentsMoved is a key in meta, there once no row holds the files itself.
+// Reading every row to index them takes a second or so, so the index comes with
+// the next start instead of a write that the queue waits for. The release
+// before takes both away, because its rows hold the files.
+const environmentsMoved = "INSERT INTO meta VALUES('environments', 1) ON CONFLICT DO NOTHING"
+
 const environmentIndex = `CREATE INDEX IF NOT EXISTS jobs_environment ON jobs(` + jobEnvironment + `) WHERE ` + jobEnvironment + ` IS NOT NULL`
 
-type rowQuerier interface {
-	QueryRow(string, ...any) *sql.Row
-}
-
-func sharesEnvironments(q rowQuerier) (shared bool, err error) {
-	err = q.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='jobs_environment')").Scan(&shared)
-	return shared, err
+func indexEnvironments(tx *sql.Tx) error {
+	var moved bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE key='environments')").Scan(&moved); err != nil {
+		return err
+	}
+	if !moved {
+		var jobs bool
+		if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs)").Scan(&jobs); err != nil || jobs {
+			return err // see ShareEnvironments
+		}
+		if _, err := tx.Exec(environmentsMoved); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(environmentIndex)
+	return err
 }
 
 // NameEnvironment works out EnvironmentID, which takes as long as storing the
@@ -94,8 +108,15 @@ func (t *Tx) environment(id string) (files map[string][]byte, err error) {
 	return files, nil
 }
 
-// moveBatch is how many jobs one write moves: a decision waits for that long.
-const moveBatch = 10
+// A write moves up to moveBatch jobs, or moveBytes of them and the rest of the
+// last one: a decision waits for that long.
+const (
+	moveBatch = 10
+	moveBytes = 2 << 20
+)
+
+// moveRetry is how long a move that failed, on a full disk say, waits.
+var moveRetry = 10 * time.Minute
 
 // ShareEnvironments moves the files that rows from an earlier release hold to
 // rows of their own, beside the queue. New rows already are that way, so a
@@ -104,12 +125,24 @@ const moveBatch = 10
 func (d *DB) ShareEnvironments() {
 	d.background.Go(func() {
 		defer localfs.BackgroundIO()()
-		start := diskClock.Now()
-		moved, err := d.shareEnvironments(d.ctx)
-		if err != nil && d.ctx.Err() == nil {
+		for {
+			start := diskClock.Now()
+			moved, err := d.shareEnvironments(d.ctx)
+			if err == nil && moved > 0 {
+				log.Printf("queue: stored the environment files of %d jobs once each in %s", moved, diskClock.Now().Sub(start).Round(time.Millisecond))
+			}
+			if err == nil || d.ctx.Err() != nil {
+				return
+			}
 			log.Printf("queue: storing each environment's files once: %v", err)
-		} else if err == nil && moved > 0 {
-			log.Printf("queue: stored the environment files of %d jobs once each in %s", moved, diskClock.Now().Sub(start).Round(time.Millisecond))
+			if d.usable() != nil {
+				return
+			}
+			select {
+			case <-d.ctx.Done():
+				return
+			case <-diskClock.After(moveRetry):
+			}
 		}
 	})
 }
@@ -117,11 +150,13 @@ func (d *DB) ShareEnvironments() {
 type oldEnvironment struct {
 	row   int64
 	sum   []byte // of the job's row as read
+	id    string // of files
 	files []byte
 }
 
 func (d *DB) shareEnvironments(ctx context.Context) (moved int64, err error) {
-	if done, err := sharesEnvironments(d.r); err != nil || done {
+	var done bool
+	if err := d.r.QueryRow("SELECT EXISTS(SELECT 1 FROM meta WHERE key='environments')").Scan(&done); err != nil || done {
 		return 0, d.check(err)
 	}
 	for after, more := int64(math.MinInt64), true; more; {
@@ -135,12 +170,11 @@ func (d *DB) shareEnvironments(ctx context.Context) (moved int64, err error) {
 		if len(batch) > 0 {
 			_, err = d.Write(func(t *Tx) error {
 				for _, old := range batch {
-					id := contentID(old.files)
-					if err := t.putContent(id, old.files); err != nil {
+					if err := t.putContent(old.id, old.files); err != nil {
 						return err
 					}
 					// The queue may have stored the job again since, in the new form.
-					n, err := t.affected("UPDATE jobs SET data=CAST(json_set(CAST(data AS TEXT), '$.spec.environment.files', ?) AS BLOB) WHERE rowid=? AND sum=?", id, old.row, old.sum)
+					n, err := t.affected("UPDATE jobs SET data=CAST(json_set(CAST(data AS TEXT), '$.spec.environment.files', ?) AS BLOB) WHERE rowid=? AND sum=?", old.id, old.row, old.sum)
 					if err != nil {
 						return err
 					}
@@ -161,7 +195,7 @@ func (d *DB) shareEnvironments(ctx context.Context) (moved int64, err error) {
 		}
 	}
 	_, err = d.Write(func(t *Tx) error {
-		_, err := t.tx.Exec(environmentIndex)
+		_, err := t.tx.Exec(environmentsMoved)
 		return err
 	})
 	return moved, err
@@ -176,7 +210,7 @@ func (d *DB) oldEnvironments(ctx context.Context, after int64) (batch []oldEnvir
 		return nil, after, 0, err
 	}
 	defer rows.Close()
-	for rows.Next() {
+	for size < moveBytes && rows.Next() {
 		var old oldEnvironment
 		var id string
 		var held int64
@@ -188,41 +222,9 @@ func (d *DB) oldEnvironments(ctx context.Context, after int64) (batch []oldEnvir
 			return nil, after, 0, corruptRow(Jobs, id)
 		}
 		if after, size = old.row, size+held; old.files != nil {
+			old.id = contentID(old.files)
 			batch = append(batch, old)
 		}
 	}
 	return batch, after, size, rows.Err()
-}
-
-// InlineEnvironments undoes ShareEnvironments on a closed queue's database, for
-// the release before it. It is one transaction, which needs room for the files.
-func InlineEnvironments(ctx context.Context, d *DB) (jobs int64, err error) {
-	var need uint64
-	const own = "(SELECT CAST(data AS TEXT) FROM " + manifests + " WHERE id=json_extract(jobs.data, '$.spec.environment.files'))"
-	if err := d.r.QueryRowContext(ctx, "SELECT coalesce(sum(length("+own+")),0) FROM jobs WHERE json_type(data, '$.spec.environment.files')='text'").Scan(&need); err != nil {
-		return 0, d.check(err)
-	}
-	if err := RoomFor(2*need, d.path); err != nil {
-		return 0, err
-	}
-	_, err = d.Write(func(t *Tx) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if _, err := t.tx.Exec("DROP INDEX IF EXISTS jobs_environment"); err != nil {
-			return err
-		}
-		var lost sql.NullString
-		if err := t.tx.QueryRow("SELECT min(id) FROM jobs WHERE json_type(data, '$.spec.environment.files')='text' AND " + own + " IS NULL").Scan(&lost); err != nil {
-			return err
-		} else if lost.Valid {
-			return errors.New("store: job " + lost.String + " names environment files that are not there")
-		}
-		if jobs, err = t.affected("UPDATE jobs SET data=CAST(json_set(CAST(data AS TEXT), '$.spec.environment.files', json(" + own + ")) AS BLOB) WHERE json_type(data, '$.spec.environment.files')='text'"); err != nil {
-			return err
-		}
-		_, err := t.tx.Exec("DELETE FROM " + manifests + " WHERE NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE " + jobInputs + "=manifests.id)")
-		return err
-	})
-	return jobs, err
 }

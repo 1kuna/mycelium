@@ -329,12 +329,7 @@ func createSchema(tx *sql.Tx) error {
 			return err
 		}
 	}
-	var jobs bool
-	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM jobs)").Scan(&jobs); err != nil || jobs {
-		return err // see ShareEnvironments
-	}
-	_, err := tx.Exec(environmentIndex)
-	return err
+	return indexEnvironments(tx)
 }
 
 func sqliteDSN(seal *Seal, path, query string) string {
