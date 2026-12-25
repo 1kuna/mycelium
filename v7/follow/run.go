@@ -57,9 +57,8 @@ type begin struct {
 type order struct {
 	Signal int
 	Freeze bool
-	Copy   bool  // stand still with what you are on the disk
-	Go     bool  // and run on
-	Now    int64 // the time, after a pause
+	Copy   bool // stand still with what you are on the disk
+	Go     bool // and run on
 }
 
 // said is one thing a guest reports.
@@ -103,11 +102,11 @@ func (f *files) Again(p string, l *body.Listing) error {
 	return err
 }
 
-// Listens reports whether a program on the donor listens on a port.
-func (f *files) Listens(port string, there *bool) error {
+// InUse is body.InUse on the donor.
+func (f *files) InUse(what string, there *bool) error {
 	ctx, cancel := context.WithTimeout(f.s.ctx, 5*time.Second)
 	defer cancel()
-	return f.s.d.call(ctx, routeListens, port, there)
+	return f.s.d.call(ctx, routeInUse, what, there)
 }
 
 func (f *files) Place(q [2]string, name *string) (err error) {
@@ -192,7 +191,6 @@ type keeper struct {
 	asked *order // the last stop passed on
 	// leaving is set once it is asked to end or to be put away.
 	leaving bool
-	pause   func(bool) error // holds the job still
 	yield   func(bool) error // lets the owner's programs go first
 	out     outputs
 }
@@ -242,10 +240,10 @@ func Main(args []string) int {
 	k.tell(func(u *use) { u.Moves = k.p.Save != "" })
 	if k.out.sent = k.p.LogAt; k.p.Save != "" {
 		beside := filepath.Dir(k.p.Save)
-		k.out.log, k.out.own = filepath.Join(beside, contract.LogSentFile), filepath.Join(beside, contract.LogApartFile)
+		k.out.log, k.out.own, k.out.tail = filepath.Join(beside, contract.LogSentFile), filepath.Join(beside, contract.LogApartFile), filepath.Join(beside, contract.LogTailFile)
 	}
 	go k.hear(sig)
-	go k.pauses()
+	go k.yields()
 	var thaw []string
 	if k.p.Save != "" {
 		if thaw, _, err = savedProgram(k.p.Save); err != nil {
@@ -322,31 +320,18 @@ type badSave struct{ error }
 
 func (e badSave) Unwrap() error { return e.error }
 
-// pauses holds the guest and lets others go first, while the worker asks
-// for that. Its processors are not this process's, so doing it to this one
-// isn't enough.
-func (k *keeper) pauses() {
-	for on, low := false, false; ; time.Sleep(100 * time.Millisecond) { // a person's machine should feel free at once
-		_, err := os.Stat(k.use + pauseWanted)
+// yields lets others go before the guest, while the worker asks for that. Its
+// processors are not this process's, so doing it to this one isn't enough.
+func (k *keeper) yields() {
+	for low := false; ; time.Sleep(100 * time.Millisecond) { // a person's machine should feel free at once
+		_, err := os.Stat(k.use + yieldWanted)
 		k.mu.Lock()
-		pause, yield := k.pause, k.yield
+		yield := k.yield
 		k.mu.Unlock()
-		if _, err := os.Stat(k.use + yieldWanted); yield != nil && (err == nil) != low {
+		if yield != nil && (err == nil) != low {
 			low = !low
 			if err := yield(low); err != nil {
 				k.note("priority:", err)
-			}
-		}
-		if want := err == nil; pause != nil && want != on {
-			if err := pause(want); err != nil {
-				k.note("pause:", err)
-				continue
-			}
-			if on = want; on {
-				_ = os.WriteFile(k.use+pausedNow, nil, 0o600)
-			} else {
-				k.order(order{Now: time.Now().UnixNano()}) // its clock stood still
-				_ = os.Remove(k.use + pausedNow)
 			}
 		}
 	}
@@ -460,7 +445,13 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		if err := k.out.hold(p.Disk + ".out"); err != nil {
 			return 0, false, err
 		}
-		defer func() { err = errors.Join(err, k.out.all()) }()
+		defer func() {
+			if up {
+				err = errors.Join(err, k.out.over())
+			} else {
+				err = errors.Join(err, k.out.all())
+			}
+		}()
 	}
 	if thaw != nil {
 		if err := k.out.catchUp(p.Save); err != nil {
@@ -477,7 +468,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	defer giveBack(Open(p.Donor), p.Loans)
 	_ = os.Remove(p.Disk) // it is open where it is needed; its room is free again when that ends
 	k.mu.Lock()
-	k.pause, k.yield = g.Pause, g.Yield
+	k.yield = g.Yield
 	k.mu.Unlock()
 	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
@@ -522,7 +513,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	}
 	k.early = nil
 	k.mu.Unlock()
-	defer func() { k.mu.Lock(); k.send, k.pause = nil, nil; k.mu.Unlock() }()
+	defer func() { k.mu.Lock(); k.send = nil; k.mu.Unlock() }()
 	in := gob.NewDecoder(c)
 	for {
 		var m said

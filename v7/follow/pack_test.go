@@ -117,7 +117,7 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 				lost([]byte("###"), 3, "", false)
 			}
 			first := bytes.Repeat([]byte("#"), r.Intn(30)) // what its environment took
-			o, has := &outputs{log: filepath.Join(t.TempDir(), "sent"), own: filepath.Join(t.TempDir(), "apart"), sent: int64(len(first))}, 0
+			o, has := &outputs{log: filepath.Join(t.TempDir(), "sent"), own: filepath.Join(t.TempDir(), "apart"), tail: filepath.Join(t.TempDir(), "tail"), sent: int64(len(first))}, 0
 			if err := o.hold(filepath.Join(t.TempDir(), "held")); err != nil {
 				t.Fatal(err)
 			}
@@ -185,8 +185,17 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 				got = append(got, b...)
 				break
 			}
+			if at == len(want) && r.Intn(2) == 0 { // its machine goes before the result is in
+				if err := o.over(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			b, _ := os.ReadFile(seen.Name())
 			seen.Close()
+			if n, err := os.ReadFile(o.tail); err == nil { // nobody was shown the rest
+				tail, _ := strconv.Atoi(string(n))
+				b = b[:tail-len(first)]
+			}
 			had := has + r.Intn(len(b)-has+1) // the machine is lost with some of it not sent
 			lost(append(first, b[:had]...), len(first), o.own, new != save)
 			save = new

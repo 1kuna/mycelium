@@ -5,7 +5,7 @@
 set -euo pipefail
 usage() {
   echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
-  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-envelope NAME | release-real-mac | release-linux' >&2
+  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-real-mac | release-linux' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -21,7 +21,6 @@ case "$mode" in
     ;;
   full) [[ $# == 1 ]] || usage ;;
   release) shift; [[ $# -gt 0 ]] || usage ;;
-  release-envelope) [[ $# == 2 ]] || usage ;;
   release-real-mac) [[ $# == 1 && $(uname -s) == Darwin ]] || usage ;;
   release-linux) [[ $# == 1 && $(uname -s) == Linux ]] || usage ;;
   *) usage ;;
@@ -91,10 +90,6 @@ if [[ $mode == release-real-mac ]]; then
   release_tests $packages | test_output $packages
   exit 0
 fi
-if [[ $mode == release-envelope ]]; then
-  release_tests -tags=demand_release -run "^Test$2ReleaseEnvelope$" ./v7/core | test_output ./v7/core
-  exit 0
-fi
 if [[ $mode == release-linux ]]; then
   python3 scripts/gate-related.py --linux-only > "$scratch/linux.tsv"
   status=0
@@ -126,28 +121,6 @@ go_deadcode() {
 go_tests() {
   go test -race -count=1 -timeout=1h -p=1 -json ${test_io[@]+"${test_io[@]}"} "$@" | python3 "$repo/scripts/gate-test-output.py"
 }
-core_tests() {
-  # The combined race run can exhaust Go's package timeout on ARM64.
-  # Keep the same per-process deadline and run every test exactly once.
-  step core-commands go_tests -vet=off -run '^TestCommand' ./v7/core
-  local latency='^TestMember(TickControlTurnLatency|DueTimerAfterPlanUsesFinishedIndex)$'
-  step core-latency go_tests -vet=off -run "$latency" ./v7/core
-  step core-members go_tests -vet=off -run '^TestMember' -skip "$latency" ./v7/core
-  # Reading returned-member history alone took 34 minutes under -race.
-  step core-returned go_tests -vet=off -run '^TestReturnedMember' ./v7/core
-  step core-retention go_tests -vet=off -run '^Test(Detached|Retention)' ./v7/core
-  step core-other go_tests -vet=off -skip '^Test(Command|Member|ReturnedMember|Detached|Retention)' ./v7/core
-}
-other_packages() {
-  local packages=() package
-  go list -race ./... > "$scratch/packages" || return
-  while IFS= read -r package; do
-    if [[ $package != mycelium/v7/core ]]; then
-      packages+=("$package")
-    fi
-  done < "$scratch/packages"
-  go_tests -vet=off "${packages[@]}"
-}
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest discover -s clients/python/tests
 }
@@ -165,6 +138,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
+step agent-usage-regressions python3 scripts/test-agent-usage.py
 step selector-regressions python3 scripts/test-gate-related.py
 step deploy-regressions python3 scripts/test-v7-deploy.py
 step profile-regressions python3 scripts/test-go-test-profile.py
@@ -177,8 +151,7 @@ step deadcode go_deadcode
 if [[ $mode == full ]]; then
   step dev-regressions python3 scripts/test-dev.py
   step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
-  core_tests
-  step go-tests other_packages
+  step go-tests go_tests -vet=off ./...
   step python-client python_tests
   step ci-listener-regressions ci_listener_tests
 else
@@ -190,8 +163,6 @@ else
       step dev-regressions python3 scripts/test-dev.py
     elif [[ $package == @go-cache-seed ]]; then
       step go-cache-seed-regressions python3 scripts/test-go-cache-seed.py
-    elif [[ $package == v7/core && $pattern == . ]]; then
-      core_tests
     else
       step "quick $package $pattern" go_tests -vet=off -run "$pattern" "./$package"
     fi

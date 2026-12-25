@@ -8,7 +8,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"slices"
 	"sync"
@@ -16,6 +22,7 @@ import (
 
 	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/runtime"
 )
 
@@ -52,8 +59,9 @@ func (p *local) emit(s contract.HostSignal) {
 }
 
 // CurrentInventory takes one local reading without starting a watcher.
-func CurrentInventory(ctx context.Context) (contract.Inventory, error) {
-	return (&local{}).Inventory(ctx)
+// stateRoot is the installed worker's, whose fingerprint it reports.
+func CurrentInventory(ctx context.Context, stateRoot string) (contract.Inventory, error) {
+	return (&local{cfg: contract.NodeConfig{StateRoot: stateRoot}}).Inventory(ctx)
 }
 
 // Inventory reads the machine's hardware, devices, tools and isolation.
@@ -86,7 +94,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	if len(devices) > 0 {
 		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
 	}
-	inv.Fingerprint = fingerprint(inv, osVersion())
+	inv.Fingerprint = keptFingerprint(p.cfg.StateRoot, inv, osVersion())
 	p.mu.Lock()
 	changed := p.inv != nil && p.inv.Fingerprint != inv.Fingerprint
 	p.inv = &inv
@@ -108,6 +116,45 @@ func kind(devices []contract.Device) contract.MachineKind {
 		}
 	}
 	return k
+}
+
+const fingerprintsFile = "fingerprints.json"
+
+// keptFingerprint is the fingerprint this machine first got with its present
+// processor, cards, drivers and OS release. Linux reports the memory its
+// kernel left over at boot, so a restart alone can change the reading by a
+// few kB. That must not void the machine's extension checks, serving
+// qualifications and setup estimates.
+func keptFingerprint(stateRoot string, inv contract.Inventory, osVer string) string {
+	now := fingerprint(inv, osVer)
+	if stateRoot == "" {
+		return now
+	}
+	inv.RAMBytes, inv.Devices = 0, slices.Clone(inv.Devices)
+	for i := range inv.Devices {
+		inv.Devices[i].MemoryBytes = 0 // unified memory is the same reading
+	}
+	same := fingerprint(inv, osVer)
+	path := filepath.Join(stateRoot, fingerprintsFile)
+	kept := map[string]string{}
+	if b, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(b, &kept)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("probe: read %s: %v", path, err)
+		return now
+	}
+	if first := kept[same]; first != "" {
+		return first
+	}
+	if kept == nil {
+		kept = map[string]string{}
+	}
+	kept[same] = now
+	b, _ := json.Marshal(kept)
+	if err := localfs.WriteDurable(path, b); err != nil {
+		log.Printf("probe: keep this machine's fingerprint: %v", err)
+	}
+	return now
 }
 
 // fingerprint changes with hardware, drivers or the OS release; a change
@@ -147,6 +194,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	p.lastAt = s.At
 	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
+	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
 	state, cache := false, false
@@ -239,6 +287,8 @@ type cpuMeter struct {
 	base cpuTicks  // the reading the next interval is measured from
 	at   time.Time // when base was read
 	last float64   // idle fraction of the last measured interval
+
+	from, to time.Time // that interval
 }
 
 // idle folds in a reading. Until an interval is long enough to measure, the
@@ -250,6 +300,7 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 		m.base, m.at = now, at
 	case now.total > m.base.total && (at.Sub(m.at) >= cpuInterval || at.Before(m.at)):
 		m.last = 1 - float64(now.busy-m.base.busy)/float64(now.total-m.base.total)
+		m.from, m.to = m.at, at
 		m.base, m.at = now, at
 	}
 	return m.last

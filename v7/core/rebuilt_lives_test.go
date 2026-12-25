@@ -17,9 +17,15 @@ import (
 
 const cudaForm = "linux/arm64/cuda/1/gpu-from-xpu"
 
-// A verdict on a form is about one program: "" is the job's own, and what takes
-// its result is another.
-type made struct{ form, version, program string }
+// made is a form as one translation built it.
+type made struct{ form, version string }
+
+// proven is what a verdict is about: one program in one form. It says nothing
+// of another program, which has its own check.
+type proven struct {
+	program contract.WorkKey
+	made
+}
 
 // otherForm is a second GPU the same work is rebuilt for.
 func otherForm() contract.Variant {
@@ -68,7 +74,10 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 	all := []*station{f.home, mac, nv}
 	formOf := map[*station]string{mac: metalForm, nv: cudaForm}
 	version := map[*station]string{mac: "v1", nv: "v1"}
-	refused, known := map[made]bool{}, map[made]bool{}
+	s := spec("python", "a.py", "--seed", "1")
+	s.Outputs = map[string]string{"out.json": "results"}
+	first, last := s.ProgramRecipe(), spec("python", "last.py").ProgramRecipe()
+	refused, known := map[proven]bool{}, map[proven]bool{}
 	var log []string
 	note := func(s string, a ...any) { log = append(log, fmt.Sprintf(s, a...)) }
 	stop := false
@@ -77,7 +86,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 		report(kind, fmt.Sprintf("seed %d: %s\n  %s", seed, fmt.Sprintf(s, a...), strings.Join(log, "\n  ")))
 	}
 	fits := func(st *station) {
-		m := made{form: formOf[st], version: version[st]}
+		m := proven{first, made{formOf[st], version[st]}}
 		if !refused[m] && !known[m] {
 			known[m] = true
 			f.know(t, m.form, contract.FormResult{Shown: true, Version: m.version})
@@ -90,19 +99,17 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 	if r.IntN(2) == 0 {
 		f.occupyHome(t)
 	}
-	s := spec("python", "a.py", "--seed", "1")
-	s.Outputs = map[string]string{"out.json": "results"}
 	s.Resumable, s.Preemptible, s.CheckpointPolicy = true, true, "local_files"
-	id, own := f.queue(t, s).ID, s.ProgramRecipe()
-	owner := map[string]map[made]bool{} // save file -> everything rebuilt behind it
-	runs := map[string]map[made]bool{}  // attempt -> same
-	truth := map[string]map[made]bool{} // finished job -> same
+	id := f.queue(t, s).ID
+	owner := map[string]map[proven]bool{} // save file -> everything rebuilt behind it
+	runs := map[string]map[proven]bool{}  // attempt -> same
+	truth := map[string]map[proven]bool{} // finished job -> same
 	takes := map[string]string{}
 	prods := map[string]bool{}
 	mayDrop := map[string]bool{} // form: something happened that may drop its save
 	had := map[string]int64{}
 	written := int64(0)
-	hit := func(m map[made]bool) bool {
+	hit := func(m map[proven]bool) bool {
 		for k := range m {
 			if refused[k] {
 				return true
@@ -119,14 +126,14 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 		if runs[key] != nil {
 			return
 		}
-		m := made{form: formOf[st], version: version[st]}
+		m := proven{first, made{formOf[st], version[st]}}
 		if d.Ref.Job != id {
-			m.program = "last.py"
+			m.program = last
 		}
 		if st != f.home && d.Ref.Job == id && (refused[m] || !known[m]) {
 			bad("started in a form not shown there", "%v in %v: refused %t, shown %t", d.Ref, m, refused[m], known[m])
 		}
-		mine := map[made]bool{}
+		mine := map[proven]bool{}
 		if d.Launch.Resume != nil {
 			for _, x := range d.Launch.Resume.Files {
 				maps.Copy(mine, owner[x.SHA256])
@@ -266,7 +273,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 			}
 			for m := range tr {
 				if !slices.ContainsFunc(j.RebuiltBy, func(x contract.RebuiltBy) bool {
-					return x.Form == m.form && x.Version == m.version && (x.Program == own) == (m.program == "")
+					return x.Program == m.program && x.Form == m.form && x.Version == m.version
 				}) {
 					bad("a result doesn't name a form behind it", "job %s truly %v, says %+v", j.ID, tr, j.RebuiltBy)
 				}
@@ -347,7 +354,7 @@ func rebuiltLife(t *testing.T, seed int, seen map[string]int, report func(kind, 
 			note("%s lost it", st.Machine)
 			end(st, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "host_lost"}})
 		case op == 7 && r.IntN(2) == 0:
-			m := made{form: formOf[f.macs[r.IntN(2)]], version: "v" + strconv.Itoa(1+r.IntN(4))}
+			m := proven{first, made{formOf[f.macs[r.IntN(2)]], "v" + strconv.Itoa(1+r.IntN(4))}}
 			refused[m] = true
 			mayDrop[m.form] = true
 			note("refused %v", m)

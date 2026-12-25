@@ -46,15 +46,19 @@ func (p *pass) reason(code, machine string, by *time.Time, detail string) contra
 	return r
 }
 
+// nearer says whether a is the better one of two reasons to name. What a
+// machine that answers lacks says more than that another one is silent.
 func nearer(a, b contract.Reason) bool {
 	rank := func(r contract.Reason) (int, time.Time) {
 		switch {
+		case r.Code == contract.ReasonMachineSilent:
+			return 2, time.Time{}
 		case r.By != nil && r.Owner == contract.OwnerMycelium:
 			return 0, *r.By
 		case r.Owner == contract.OwnerMycelium:
 			return 1, time.Time{}
 		}
-		return 2, time.Time{}
+		return 3, time.Time{}
 	}
 	ra, ta := rank(a)
 	rb, tb := rank(b)
@@ -106,6 +110,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case m.free("ram", nil) < min(r.opening, m.empty):
 		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+	case r.launch > 0 && m.launchRoom(r, nil) < min(r.launch, m.empty):
+		return fmt.Sprintf("its launch found too little RAM here, so it waits for %s: there is %s now%s", gib(min(r.launch, m.empty)), gib(max(0, m.launchRoom(r, nil))), m.holders("ram"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return m.disk.waits(r)
 	case m.setups <= 0:
@@ -185,6 +191,7 @@ func (m *machine) holders(pool string) string {
 func (p *pass) startOf(h *hold, why string) contract.Start {
 	r := h.r
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, LetInBy: h.beside, Cores: h.cores,
+		Aside:         r.m.aside(h),
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
 	for _, o := range r.m.holds {
@@ -201,7 +208,7 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 		switch {
 		case name == "ram" || name == r.guest:
 			source = r.est.HostSource
-			if r.guessed {
+			if r.unsized[0] {
 				source = contract.MemoryGuess
 			}
 		case r.whole:
@@ -210,7 +217,7 @@ func (p *pass) startOf(h *hold, why string) contract.Start {
 				s.WholePeaks = map[string]uint64{}
 			}
 			s.WholePeaks[name] = uint64(max(1, r.card))
-		case r.guessed:
+		case r.unsized[1]:
 			source = contract.MemoryGuess
 		}
 		if source != "" {
@@ -228,6 +235,9 @@ func (r *route) why() string {
 	s := fmt.Sprintf("ready in %s, runs %s (%s)", r.ready.Round(time.Second), r.run.Round(time.Second), how)
 	if r.away {
 		s += ", off its pinned machine and deleted after"
+	}
+	if r.short && r.squeezed {
+		s += fmt.Sprintf(", tried by itself in %s of the %s it is thought to need", gib(r.ram), gib(r.stated[0]))
 	}
 	return s
 }

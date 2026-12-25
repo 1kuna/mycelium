@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -336,61 +335,5 @@ func TestQueueHostHolderIsReachedAtTheQueueAddress(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "queue.example:443")
 	if h := requestHost(req); h != "queue.example" {
 		t.Fatalf("forwarded requestHost %q", h)
-	}
-}
-
-func TestQuarantinedFileCanBeRestored(t *testing.T) {
-	for _, method := range []string{"upload", "peer"} {
-		t.Run(method, func(t *testing.T) {
-			data := []byte("surviving copy of quarantined bytes")
-			ref := refOf(data)
-			var pending atomic.Bool
-			pending.Store(true)
-			q := newQueueSide(t, OnStored(func(got contract.FileRef) error {
-				if got == ref {
-					pending.Store(false)
-				}
-				return nil
-			}), OnExpired(func(_ context.Context, sha string) (bool, error) {
-				if sha == ref.SHA256 && pending.Load() {
-					return false, &contract.APIError{Status: 503, Code: contract.CodeFileReconciliationPending}
-				}
-				return false, nil
-			}))
-			if err := q.store.expireLocal(ref); err != nil {
-				t.Fatal(err)
-			}
-			q.store.index.referenced([]contract.FileRef{ref})
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			if method == "upload" {
-				path := filepath.Join(t.TempDir(), "upload")
-				writeFile(t, path, data)
-				if _, err := putPath(ctx, q.t, path); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				peerHolding(t, q, "surviving-peer", data)
-				req, err := http.NewRequestWithContext(ctx, http.MethodGet, q.srv.URL+blobsPath+ref.SHA256, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				req.Header.Set("Authorization", "Bearer secret-token")
-				req.Header.Set("Range", "bytes=2-5")
-				res, err := q.srv.Client().Do(req)
-				if err != nil {
-					t.Fatal(err)
-				}
-				received, err := io.ReadAll(res.Body)
-				res.Body.Close()
-				if err != nil || res.StatusCode != http.StatusPartialContent || !bytes.Equal(received, data[2:6]) {
-					t.Fatalf("queue range read = %d %q, %v", res.StatusCode, received, err)
-				}
-			}
-			if pending.Load() {
-				t.Fatal("verified copy was not published")
-			}
-			readBlob(t, q.store, ref, string(data))
-		})
 	}
 }

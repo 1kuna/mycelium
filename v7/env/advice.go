@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/contract"
 	planner "mycelium/v7/plan"
+	"mycelium/v7/pour"
 )
 
 // The read-only advice behind `myce spec check --resolve` and
@@ -257,11 +258,6 @@ func (report *ResolveReport) placements(s contract.Spec, recipe *contract.Extens
 // No worker runs the pipeline parent. A different worker may be needed for
 // each stage, and one missing stage blocks the whole pipeline.
 func (report *ResolveReport) stages(parent *contract.Spec, view contract.View) {
-	if view.PipelineRestriction != "" {
-		report.Findings = append(report.Findings, ResolveFinding{Field: "pipeline", Side: "queue",
-			Problem: view.PipelineRestriction, Fix: "use a single-writer queue for resident stages or submit ordinary jobs"})
-		return
-	}
 	pipeline, _, err := parent.PreparePipeline()
 	if err != nil {
 		report.Findings = append(report.Findings, finding(err))
@@ -490,7 +486,7 @@ func previewJob(s contract.Spec, x *contract.Extension, view *contract.View) con
 	j.RAMLimit = s.ColdRAMLimit()
 	j.Ephemeral = s.WorkerData == contract.WorkerDataEphemeral
 	j.SetupDisk = &contract.SetupDisk{}
-	j.PrivateDisk = s.StagingDisk(0, nil, nil, j.SetupDisk)
+	j.PrivateDisk = s.StagingDisk(nil, nil, j.SetupDisk)
 	return j
 }
 
@@ -522,7 +518,7 @@ func fits(m contract.MachineView, v contract.Variant, j contract.JobView, p cont
 	if v.Cards > 0 && slices.ContainsFunc(m.Inventory.Devices, unavailable) {
 		m.Inventory.Devices = slices.DeleteFunc(slices.Clone(m.Inventory.Devices), unavailable)
 	}
-	if _, why := planner.StaticFit(&j, &v, &m); why != "" {
+	if _, why := pour.StaticFit(&j, &v, &m); why != "" {
 		return false, why
 	}
 	switch {

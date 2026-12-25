@@ -3,7 +3,6 @@
 import fcntl
 import os
 from pathlib import Path
-import pwd
 import re
 import signal
 import stat
@@ -119,24 +118,12 @@ def run(command, root, lock, cap):
 def main(command):
     if not command:
         raise ValueError("usage: gate-go-cache.py COMMAND [ARGS ...]")
-    if sys.platform == "darwin":
-        # Workers expose the Pixi bin directory without running activation
-        # hooks. Use Apple's shims and the selected developer tools' SDK for
-        # every cgo invocation, including the race detector and its linker.
-        sdk = subprocess.check_output(
-            ["/usr/bin/xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True
-        ).strip()
-        os.environ.update(CC="/usr/bin/clang", CXX="/usr/bin/clang++", SDKROOT=sdk)
     if os.environ.get("MYCE_JOB_ID"):
         scratch = Path(os.environ.get("MYCE_SCRATCH_DIR", ""))
         if not scratch.is_absolute() or not scratch.is_dir():
             raise ValueError("Mycelium gate requires the worker's absolute scratch directory")
         # v7 gives each attempt a private scratch tree, removed on release.
         os.environ.update(GOCACHE=str(scratch / "go-build"), GOTMPDIR=str(scratch))
-        # A dedicated sandbox account has no writable user cache. Keep
-        # nested gate and test processes on the same attempt-owned slots.
-        if sys.platform == "darwin" and pwd.getpwuid(os.getuid()).pw_dir == "/var/empty":
-            os.environ["GATE_DARWIN_SLOT_DIR"] = str(scratch / "test-slots")
         os.execvp(command[0], command)
 
     cap = int(float(os.environ.get("GATE_GOCACHE_CAP_GB", "15")) * (1 << 30))

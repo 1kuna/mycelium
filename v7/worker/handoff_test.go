@@ -464,7 +464,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 	api.drop = 1
 	h.cycle()
 	wantRetry := api.last()
-	if wantRetry.SetupPermits != 4 {
+	if wantRetry.SetupPermits != 8 {
 		t.Fatalf("initial setup window: %d", wantRetry.SetupPermits)
 	}
 	first := api.sent
@@ -475,7 +475,7 @@ func TestReplicatedRoundRetry(t *testing.T) {
 		r.Binding.Replayed = true
 		r.Directives = []contract.Directive{start(ref1)}
 	}
-	h.prober.set(func(s *contract.Sample) { s.FreeCPUs = 1 })
+	h.prober.set(func(s *contract.Sample) { s.Disk[0].RoomBytes = 0 })
 	h.cycle()
 	if packet(t, api.last()) != want {
 		t.Fatal("retry changed the outstanding inventory")
@@ -863,6 +863,11 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			for _, a := range waiting {
 				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
 					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
+				}
+				if tt.name == "would not fit anyway" { // 59 of 72 GiB is cache, 30 of that its own to drop: 43 for 46 and the reserve
+					if r := a.refusedRAM; r == nil || r.Usable != 43*gib || r.Short != 7*gib {
+						t.Errorf("the queue is told %+v", r)
+					}
 				}
 			}
 			if n := prober.drops.Load(); n != tt.drops {

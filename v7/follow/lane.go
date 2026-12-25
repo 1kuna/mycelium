@@ -322,6 +322,18 @@ func (ls Lanes) with(own <-chan contract.HostSignal) chan contract.HostSignal {
 	return out
 }
 
+// Lacks is the prober of a machine whose guests can't do all they should.
+type Lacks struct {
+	contract.Prober
+	Why string
+}
+
+func (p *Lacks) Inventory(ctx context.Context) (contract.Inventory, error) {
+	inv, err := p.Prober.Inventory(ctx)
+	inv.GuestKernel = p.Why
+	return inv, err
+}
+
 // Mover is the prober of a Linux machine whose jobs can move: it offers a guest
 // for them beside what it does itself.
 type Mover struct {
@@ -640,8 +652,17 @@ func translate(job, base map[string]string, d contract.AttemptDirs) map[string]s
 			out[k] = v
 		}
 	}
-	if job["TMPDIR"] != "" {
-		out["TMPDIR"] = job["TMPDIR"]
+	own, _ := os.Stat(d.Tmp)
+	for _, k := range []string{"TMPDIR", "TMP", "TEMP"} {
+		if job[k] == "" {
+			continue
+		}
+		// A Mac's worker gives a short link to it, which only the Mac has.
+		if out[k] = job[k]; own != nil {
+			if at, err := os.Stat(job[k]); err == nil && os.SameFile(at, own) {
+				out[k] = d.Tmp
+			}
+		}
 	}
 	// The attempt's own folder stays outside; the worker looks here too.
 	out[contract.EnvProgressFile] = filepath.Join(d.Tmp, procenv.ProgressName)
@@ -663,13 +684,9 @@ type use struct {
 	Over bool
 }
 
-// Beside the use file: the worker wants the guest to stand still, and it does,
-// or to give way to the owner's programs.
-const (
-	pauseWanted = ".pause"
-	pausedNow   = ".paused"
-	yieldWanted = ".yield"
-)
+// Beside the use file: the worker wants the guest to give way to the owner's
+// programs.
+const yieldWanted = ".yield"
 
 type followed struct {
 	contract.Process
@@ -714,25 +731,6 @@ func (f *followed) Done() <-chan contract.Exit { return f.done }
 // Moves reports whether the job can be put away whole.
 func (f *followed) Moves() bool { return f.read().Moves }
 
-// Freeze holds the guest, whose processors belong to a process of the
-// system's and not to the job's tree.
-func (f *followed) Freeze() error {
-	if err := os.WriteFile(f.file+pauseWanted, nil, 0o600); err != nil {
-		return err
-	}
-	return f.held(true)
-}
-
-func (f *followed) Thaw(background bool) error {
-	err := os.Remove(f.file + pauseWanted)
-	if err == nil {
-		err = f.held(false)
-	} else if errors.Is(err, os.ErrNotExist) {
-		err = nil
-	}
-	return errors.Join(err, f.yield(background), f.Process.Thaw(background))
-}
-
 func (f *followed) Background(on bool, keep float64) error {
 	return errors.Join(f.yield(on), f.Process.Background(on, keep))
 }
@@ -745,16 +743,6 @@ func (f *followed) yield(on bool) error {
 		return err
 	}
 	return nil
-}
-
-func (f *followed) held(want bool) error {
-	for range 100 { // two seconds: the guest looks ten times in one
-		if _, err := os.Stat(f.file + pausedNow); (err == nil) == want {
-			return nil
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	return errors.New("the guest does not answer")
 }
 
 func (f *followed) LiveTree() bool {

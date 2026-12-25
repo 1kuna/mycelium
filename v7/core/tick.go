@@ -15,7 +15,7 @@ import (
 func (q *Queue) Tick(ctx context.Context) error {
 	q.mu.Lock()
 	q.markAway(q.clock.Now())
-	lost, err := q.local().stageTick()
+	lost, err := q.stageTick()
 	if err == nil {
 		q.publishLosses(lost)
 	}
@@ -28,9 +28,9 @@ func (q *Queue) Tick(ctx context.Context) error {
 	return q.planPass()
 }
 
-func (q decision) stageTick() ([]machineLoss, error) {
+func (q *Queue) stageTick() ([]machineLoss, error) {
 	var lost []machineLoss
-	err := q.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		lost = q.tickMachines(w)
 		q.tickPipelineItems(w)
 		return nil
@@ -112,20 +112,14 @@ func (q *Queue) tickMachines(w *txn) []machineLoss {
 			delete(deadlines, id)
 		}
 	}
-	q.tickTimers(w, deadlines)
-	return lost
-}
-
-// A replicated loss is its own fenced command. In that case only the
-// remaining timers run here, with no local transport observations.
-func (q *Queue) tickTimers(w *txn, losses map[string]machineLoss) {
 	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 		a := q.attempts[id]
-		_, silent := losses[a.Machine]
+		_, silent := deadlines[a.Machine]
 		q.tickGrant(w, a, silent || q.goesOnElsewhere(w, a))
 	}
 	q.tickStops(w)
 	q.tickJobs(w)
+	return lost
 }
 
 func (q *Queue) tickGrant(w *txn, a *store.Attempt, silent bool) {
@@ -183,7 +177,7 @@ func (q *Queue) tickJobs(w *txn) {
 			expired.LastHold = q.waitState(j).Hold
 			q.finish(w, expired, contract.StateFailed, "give_up_at_reached", "give-up time reached while still queued")
 		case j.State == contract.StateQueued && j.Checkpoint.Whole() && q.nothingWakes(w, j) != "":
-			q.startOver(w, w.job(id), "myce: it starts over, as no machine here now can go on from its copy: "+q.nothingWakes(w, j))
+			q.startOver(w, w.job(id), "myce: it starts over, as no machine here can go on from its save now: "+q.nothingWakes(w, j))
 		case q.startMissed(w, j):
 			q.finish(w, w.job(id), contract.StateFailed, "start_deadline_exceeded", "production start deadline exceeded")
 		}
@@ -191,18 +185,22 @@ func (q *Queue) tickJobs(w *txn) {
 }
 
 // nothingWakes says why no machine that is here, or off for now, can go on from the whole of j
-// that was saved. It is "" when one can, however busy it is, and when none here
-// takes such jobs at all.
+// that was saved. It is "" when one can, however busy it is, and while one that
+// is set to move jobs isn't ready for them.
 func (q *Queue) nothingWakes(w *txn, j *store.Job) (why string) {
 	if w.now.Sub(q.openedAt) < machineLossGrace { // not all have come back yet
 		return ""
 	}
-	allowed := q.policy.AllowedMachines(j.Spec)
+	allowed, moves := q.policy.AllowedMachines(j.Spec), false
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
 		m := q.machines[id]
-		lane, ok := admissionInventory(&m.rec).Lane(j.Checkpoint.Target)
-		if m.lost || !ok || !slices.Contains(lane.Sandbox, contract.SandboxMoves) || !q.policyAllows(j.Spec, id) ||
-			allowed != nil && !slices.Contains(allowed, id) || slices.Contains(j.Spec.ExcludedMachines, id) {
+		if !q.policyAllows(j.Spec, id) || allowed != nil && !slices.Contains(allowed, id) || slices.Contains(j.Spec.ExcludedMachines, id) {
+			continue
+		}
+		inv := admissionInventory(&m.rec)
+		lane, ok := inv.Lane(j.Checkpoint.Target)
+		ready := ok && slices.Contains(lane.Sandbox, contract.SandboxMoves)
+		if moves = moves || ready || inv.MovesJobs; m.lost || !ready {
 			continue
 		}
 		not := lane.CantWake(j.Checkpoint.Needs)
@@ -212,6 +210,9 @@ func (q *Queue) nothingWakes(w *txn, j *store.Job) (why string) {
 		if m.rec.Off == "" {
 			why = not
 		}
+	}
+	if !moves {
+		return "none it may use is set to move jobs any more"
 	}
 	return why
 }
@@ -230,7 +231,7 @@ func (q *Queue) startOver(w *txn, j *store.Job, why string) {
 		if row == nil {
 			row = &store.LogRow{Job: at.Job, Attempt: at.Attempt}
 		}
-		row.At, row.Text, row.Raw = w.now, why+"\n", nil // End stays: it is not of the attempt's own output
+		row.At, row.Text, row.Raw, row.Tail = w.now, why+"\n", nil, false // End stays: it is not of the attempt's own output
 		_, err = tx.Append(store.Logs, *row, at.Job, w.now.UnixNano())
 		return err
 	})

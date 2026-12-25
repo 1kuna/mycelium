@@ -1,10 +1,13 @@
 package files
 
 import (
+	"maps"
 	"net"
 	"os"
 	"reflect"
 	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -56,8 +59,8 @@ func TestCollectOutputContract(t *testing.T) {
 			}
 			got, err := Collect(dir, l)
 			if c.class != "" {
-				if cause := causeCode(t, err); cause.Class != c.class || cause.Operation != "output_contract" {
-					t.Fatalf("cause %+v, want %s", cause, c.class)
+				if cause := causeCode(t, err); cause.Class != c.class || cause.Operation != "output_contract" || !strings.Contains(cause.Reason, strconv.Quote(slices.Collect(maps.Keys(c.outputs))[0])) {
+					t.Fatalf("cause %+v, want %s naming the output", cause, c.class)
 				}
 				return
 			}

@@ -162,9 +162,8 @@ type worker struct {
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
 	syncFile          func(*os.File) error // custody journals
-	legacyReleases    []contract.LegacyRelease
-	environ           []string // the worker's own environment, read once; jobs get the filtered part
-	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
+	environ           []string             // the worker's own environment, read once; jobs get the filtered part
+	shieldsWheelCache bool                 // this runner protects project wheels from its new attempts
 	wheelViewProbe    func(context.Context, string, func()) error
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
@@ -201,13 +200,15 @@ type worker struct {
 	noRetainedData    bool   // installed role or queue profile from the latest bound reply
 	neededVersion     string // the cache keys the sweeper protects, as the queue named them
 	sentInv           bool
+	setupOffered      int  // the setup limit the last check-in told the queue
 	readInv           bool // inventory refresh requested by the probe
 	wheelViewsProven  bool // the cache and attempt volumes support copy-on-write views
 	isolatesBuilds    bool
 	wheelViewsChecked bool
 	sample            contract.Sample
-	diskAt            time.Time // previous host reading, for the disk rate
-	diskBytes         uint64
+	hostAt            time.Time  // when the last host reading was taken
+	diskBytes         uint64     // moved by then
+	gone              []coreSpan // commands that ended since sample.CPUFrom
 	diskReady         []string
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
@@ -219,6 +220,7 @@ type worker struct {
 	prefetchActive    string // may still be finishing after a hint was withdrawn
 	prefetchStop      context.CancelFunc
 	darwinRepair      contract.DarwinRepair
+	repairFault       string // last account repair result; only the repair loop uses it
 	repairAccounts    []contract.AttemptRef
 	// memoryRead is held from a memory reading to its application. Reading
 	// consumes the pressure event, so readings apply once and in order.
@@ -227,6 +229,7 @@ type worker struct {
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
 	ramAt             time.Time
+	ramFalls          float64       // bytes of it lost per second, 0 while it isn't falling
 	memoryWait        time.Duration // how long the next reading can wait
 	memoryFailed      bool          // the last read did not produce paired evidence
 	memoryGeneration  uint64        // custody paired with the published memory sample
@@ -263,6 +266,7 @@ type worker struct {
 	buildCleanup []preparationCleanup
 	prepLogs     []contract.PreparationLog // build failures until a successful check-in
 	prepReports  map[string]contract.EnvironmentPreparation
+	buildLeft    *preparation // the last build to run short of RAM, until a reading shows what it left
 }
 
 func newWorker(cfg Config) (*worker, error) {
@@ -421,8 +425,16 @@ func (w *worker) repairDarwinAccounts() time.Duration {
 		return 0
 	}
 	var operation string
-	if err := accounts.RepairDarwinJobSlots(); err != nil {
-		log.Printf("worker: repair plain macOS job accounts: %v", err)
+	err := accounts.RepairDarwinJobSlots()
+	// The queue's health report shows a fault that lasts. Retries are often a
+	// second apart, so the log names each fault once.
+	if fault := fmt.Sprint(err); fault != w.repairFault {
+		w.repairFault = fault
+		if err != nil {
+			log.Printf("worker: repair plain macOS job accounts: %v", err)
+		}
+	}
+	if err != nil {
 		operation = "repair"
 		if strings.Contains(err.Error(), "retire macOS job account:") {
 			operation = "delete"
@@ -648,10 +660,13 @@ func (w *worker) sampleHost(ctx context.Context) {
 }
 
 // nextMemory is how long the next memory reading can wait, and whether one is
-// due at all, which is while any attempt still has a live tree.
+// due at all, which is while any attempt still has a live tree or a build runs.
 func (w *worker) nextMemory() (time.Duration, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(w.preparations) > 0 {
+		return w.memoryWait, true
+	}
 	for _, a := range w.attempts {
 		if a.live() {
 			return w.memoryWait, true
@@ -670,7 +685,9 @@ func (w *worker) watchFreeRAM(s contract.Sample) {
 		return
 	}
 	free, took := s.Pools[i].FreeBytes, s.At.Sub(w.ramAt)
+	w.ramFalls = 0
 	if free < w.ramFree && took > 0 {
+		w.ramFalls = float64(w.ramFree-free) / took.Seconds()
 		w.memoryWait = min(contract.MemoryPeriod, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
 	}
 	w.ramFree, w.ramAt = free, s.At
@@ -724,9 +741,6 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
-		log.Printf("worker: legacy custody: %v", err)
-	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
 		inv, err = w.cfg.Prober.Inventory(ctx)
@@ -734,7 +748,7 @@ func (w *worker) start(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	inv.BinarySHA256, inv.WorkerService = w.cfg.BinarySHA256, w.cfg.WorkerService
+	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
 	inv.WheelImages = false
 	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
@@ -1089,9 +1103,6 @@ func (w *worker) cycle(ctx context.Context) {
 		w.answered.Store(w.lastCheckin.UnixNano())
 	}
 	w.blockedSaid = false
-	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
-		return slices.Contains(reply.ReleaseAcks, r.Ref)
-	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	if sent := c.PreparationLog; sent != nil {
@@ -1537,8 +1548,8 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample the owner freeze and thaw (MY-65,
-// MY-72) once the slower host readings finish.
+// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
 		w.checkRecoveredExits()
@@ -1607,6 +1618,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		}
 		w.applyLocked(s)
 	}
+	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
 	var err error
 	if full {
@@ -1631,7 +1643,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 	if !full {
 		return
 	}
-	s.BuildCPUs = min(w.buildCPUs(s.At), max(0, float64(inv.LogicalCPUs)-s.FreeCPUs))
+	s.BuildCPUs = min(buildCPUs, max(0, float64(inv.LogicalCPUs)-s.FreeCPUs))
 	s.FreeCPUs += s.BuildCPUs
 	var ready, cached []string
 	var builds map[string]contract.EnvironmentPreparation
@@ -1780,10 +1792,11 @@ func (w *worker) applyHostLocked(s contract.Sample, publish bool) {
 			a.beside.observe(s, r, w.inventory.LogicalCPUs)
 		}
 	}
-	if dt := s.At.Sub(w.diskAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.diskAt.IsZero() {
+	if dt := s.At.Sub(w.hostAt).Seconds(); dt > 0 && s.DiskBytes >= w.diskBytes && !w.hostAt.IsZero() {
 		s.DiskRate = float64(s.DiskBytes-w.diskBytes) / dt
 	}
-	w.diskAt, w.diskBytes = s.At, s.DiskBytes
+	w.freeGoneLocked(&s)
+	w.hostAt, w.diskBytes = s.At, s.DiskBytes
 	if p := w.firstToYield(func(p *preparation) bool { return !p.boundedDisk }); p != nil && slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool {
 		return v.CacheRoot && !v.WritesUnpaired && v.TotalBytes > 0 && v.FreeBytes < files.Floor(v.TotalBytes)
 	}) {
@@ -1968,6 +1981,7 @@ func (w *worker) checkin() contract.Checkin {
 			w.inventory.IsolatedEnvironmentBuilds, w.sentInv = state, false
 		}
 	}
+	w.setupOffered = w.setupLimitLocked()
 	c := contract.Checkin{
 		Machine:            w.cfg.Node.Host,
 		Session:            w.session,
@@ -1976,7 +1990,7 @@ func (w *worker) checkin() contract.Checkin {
 		Version:            w.cfg.Version,
 		Sample:             w.sample,
 		Ready:              ready,
-		SetupPermits:       w.setupLimitLocked(),
+		SetupPermits:       w.setupOffered,
 		Prewarm:            retain,
 		ParallelBuilds:     true,
 		PrewarmReceipts:    true,
@@ -2030,7 +2044,7 @@ func (w *worker) checkin() contract.Checkin {
 		if c.Environments == nil {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
-		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id}
+		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"
@@ -2294,7 +2308,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	w.mu.Lock()
 	// PATH checks refresh independently of hardware.
 	inv.ToolVersions = w.inventory.ToolVersions
-	inv.BinarySHA256, inv.WorkerService = w.inventory.BinarySHA256, w.inventory.WorkerService
+	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.inventory.BinarySHA256, w.inventory.WorkerService, w.inventory.MovesJobs
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement

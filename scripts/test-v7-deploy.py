@@ -61,7 +61,6 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(deploy.deploy(cfg, 1), 0)
                 self.assertEqual(len(set(versions)), 1)
                 self.assertTrue(json.loads(receipt.read_text())["all_converged"])
-                self.assertTrue(all("--standalone-only" in call.args for call in approve.call_args_list))
 
 
     def test_online_approval_without_expiry_index(self):
@@ -78,7 +77,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertEqual(deploy.deploy(cfg, 1), 0)
                 self.assertEqual(calls['run'].call_count, 2)
                 self.assertIn('--verify-only', calls['run'].call_args_list[0].args)
-                self.assertIn('--standalone-only', calls['run'].call_args_list[1].args)
+                self.assertNotIn('--verify-only', calls['run'].call_args_list[1].args)
 
     def test_publisher_reuses_original_bytes_after_lost_reply(self):
         with tempfile.TemporaryDirectory() as tmp:

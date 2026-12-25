@@ -618,6 +618,7 @@ func TestEveryJobFieldSatisfiesJobReplySchema(t *testing.T) {
 		WorkerSetup:     &contract.WorkerSetup{StagingSeconds: 0.25, PreparationSeconds: 1.25, StagedBytes: 4096},
 		Disk:            &contract.DiskUse{ReadBytes: 1, WriteBytes: 2, Reads: 3, Writes: 4, StallSeconds: 0.5},
 		Beside:          &contract.Load{Cores: 1.5, DiskBytesPerSecond: 2.5},
+		CPU:             &contract.CPUUse{Seconds: 1.5, WaitedSeconds: 0.5},
 		EnvironmentView: &contract.EnvironmentView{Method: "apfs_clonefile", Duration: time.Second},
 		OutputRefs:      contract.FileManifest{"out": ref}, FilesExpired: true,
 		RebuiltBy:   []contract.RebuiltBy{{Form: "darwin/arm64/metal/1/gpu-from-cuda", Program: "p", Version: "v", Pieces: []string{"a"}, Refused: "different"}},

@@ -204,10 +204,10 @@ jobs:
   # ships, so nothing is tested again on the signing Mac or through the queue.
   release:
     if: github.event_name == 'push'
-    needs: [darwin, release-envelope, linux-release]
+    needs: [darwin, linux-release]
     runs-on: ubuntu-24.04
     steps:
-      - run: echo "Every macOS, Linux and envelope check passed for $GITHUB_SHA"
+      - run: echo "Every macOS and Linux check passed for $GITHUB_SHA"
 
   darwin:
     name: darwin-${{ matrix.name }}
@@ -247,27 +247,6 @@ jobs:
               jq -r ".darwin - .real_mac - [\"./v7/core\"] - $slow | .[]") ;;
           esac
           bash scripts/gate-checks.sh release $packages
-
-  # The largest supported jobs. Their limits are the same on every platform.
-  # Main runs them before every deploy, so pull requests don't.
-  release-envelope:
-    name: release-envelope-${{ matrix.name }}
-    if: github.repository == '1kuna/mycelium' && github.event_name != 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        name: [Demand, DemandSeed, Fanout, Remaining]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
-        with:
-          go-version-file: go.mod
-      - run: *memory-disk
-      - run: bash scripts/gate-checks.sh release-envelope ${{ matrix.name }}
 
   linux-release:
     needs: affected

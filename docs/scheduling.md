@@ -31,13 +31,10 @@ that the check would open stands idle, `myce status JOB_ID` prints this command.
 1. The check is an ordinary low-priority job that may be stopped and started
    again, charged to the project like any other. Its pieces run the job's
    program as written, rebuilt, and rebuilt with noise five times.
-2. In the rebuilt pieces the first run of each GPU operation is also redone on
-   the CPU and compared with the exact (64-bit) answer. It may be off by three
-   times what right rounding does there: what the CPU loses in the same number
-   format, what one rounding step in the inputs does, or what the GPU loses on
-   ordinary operations, whichever is most. The GPU measures that last one itself
-   at the start, separately for 32-bit, float16 and bfloat16, so a new kind of GPU
-   needs no setup. A wrong operation can't widen its own allowance or the noise.
+2. In the rebuilt pieces each kind of GPU operation is also redone on the CPU the
+   first time it runs, and compared with the exact (64-bit) answer. [What that
+   finds and what it can't](#what-the-check-of-each-gpu-operation-promises) is
+   below.
 3. When all pieces have ended, the queue compares the output files. Text and
    whole numbers must be equal. Other numbers that differ must stay within
    three times the movement that rounding-sized noise causes, judged from at
@@ -88,6 +85,48 @@ When a form is refused after jobs have finished in it, those results are marked.
 say how to run the job again as written. Jobs that took such a result are listed too.
 Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
 expire, and the marks go with them.
+
+#### What the check of each GPU operation promises
+
+Every number of an answer is judged by itself. It may be off by three times what
+right rounding does to that number: rounding the number itself, rounding what it
+was made from, or what the CPU loses on it in the same number format. How much
+its own inputs matter is measured by moving them a tiny bit, so a huge number
+beside it, or an operation that jumps to the next whole number, gives it no
+extra room. Infinity, minus infinity and NaN are three different answers.
+Positions, as from `argmax` or `sort`, are judged by the values found there. The
+GPU measures its own rounding at the start of the run, for each number format,
+so a new kind of GPU needs no setup.
+
+The smallest error it always caught, measured on NVIDIA's and Apple's GPUs with
+lists of 1,000 to 200,000 numbers:
+
+| Operation | Where | 32-bit | float16 | bfloat16 |
+|---|---|---|---|---|
+| Average, matrix product, multiplication, SiLU | every number off | 0.0003% | 0.17% | 1.7% |
+| | only the largest off | 0.005% | 0.3% | 3% |
+| Softmax | every number off | 0.0005% (1,000 numbers), 0.02% (200,000) | 0.17% | 1% |
+| | only the largest off | 0.03% | 3% | 30% |
+| Log-softmax | every number off | 0.001% | 0.1% | 1% |
+| | only the largest off | 0.003% | 0.3% | 3% |
+
+A smaller error passes the check of the operation. It then has to pass the
+comparison of the whole program's answer.
+
+What it doesn't promise:
+
+- **Small differences can grow in long training.** A check's length counts for
+  the program it ran, and plain numbers such as a step count don't make a new
+  kind of work. A short check therefore also lets a much longer run through.
+- **A GPU's own random numbers aren't tested.** During a check they are drawn on
+  the CPU.
+- **Only the first call of each kind is checked:** the same operation, formats,
+  number of dimensions, rough sizes and options such as `dim`. If its answer is
+  all one value, such as zeros, up to eight more are checked.
+- **Some operations have no answer to compare with:** decompositions with
+  several right answers, such as SVD, sparse tables, and what the CPU doesn't have. The run's
+  report lists them as skipped, and as `blank` those that only ever gave one value.
+  Inputs and outputs over 1 GB are skipped too.
 
 Production never gets a result that was made in a rebuilt form, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
@@ -147,6 +186,14 @@ Within each band `myce run --priority urgent|normal|low` applies across all
 projects. Existing and unmarked work is normal. Low work must be resumable
 or explicitly permit restarting from scratch with `--preemptible`.
 
+Three names look alike:
+
+| Where | Name | Values | Means |
+|---|---|---|---|
+| Job file, project entry, submitted spec | `class` | `production`, `interactive`, `deadline`, `experiment` and [others](jobs.md) | What kind of work it is, which sets the band |
+| Job file, project entry, submitted spec | `job_priority` | `urgent`, `normal`, `low` | The order inside the band. `--priority`, `myce priority` and the priority endpoint below set this one |
+| Job file, submitted spec | `priority` | `production`, `deadline`, `experiment` | The old name for `class`. It never sets urgency. Write `class` instead |
+
 Change a live job and its pieces with
 `myce priority JOB_ID --project PROJECT --priority urgent`. A running one gets
 its new share of the processors at its worker's next check-in.
@@ -177,6 +224,22 @@ An eligible worker must pass the class list, any nonempty project-wide
 `allowed_machines` list, and the job's authored constraints.
 If these restrictions leave no common host, placement is refused.
 
+To say which job classes a machine takes, for every project, including one no
+policy names, add a `machines` rule:
+
+```yaml
+machines:
+  MACHINE:
+    classes: [production]
+```
+
+The machine starts no job of another class, and prepares no environment or
+files for one. The rule adds to the project rules and never loosens them. A
+job pinned to that machine is refused when it is submitted. One already queued
+waits, and `myce status` and `myce spec check --resolve` name the rule. A
+machine without a rule takes every class its projects allow. Extension checks
+follow the rule too, by the class they run as.
+
 Export policy with `myce policy get --yaml` and apply edits with
 `myce policy set POLICY.yaml --if-revision N`.
 The queue applies the current policy to queued jobs, fan-out pieces, retries,
@@ -193,13 +256,13 @@ exact release. Other work keeps using the rest of the host.
 
 A project approves, per work identity, the kinds of machine whose outputs
 matched its reference (MY-19, MY-51). Keep production targets explicit and
-limited to approved kinds. On the standalone and returned queues, production
+limited to approved kinds. Production
 jobs using a registered extension with several variants require an approval
 for the actual execution kind. A missing approval can leave the job queued
 with `parity_required`. Check the project, extension and kind, then record
 the comparison and repeat `myce wait` with the same IDs. Removing approval
 protects future starts while running attempts finish. Single-variant
-extensions, plain commands and legacy replicated placement still rely on
+extensions and plain commands still rely on
 authored target restrictions (#3123).
 
 In v8, `myce spec check --resolve` checks this approval before offering a

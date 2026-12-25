@@ -46,7 +46,7 @@ func (d *delivery) Check(st contract.Start) (lacks string, disk bool) {
 		return r.never, false
 	}
 	pin := j.v.PinDevice
-	if leavesPin(r.v) {
+	if r.v.LeavesPin() {
 		pin = ""
 	}
 	r.ram, r.cores, r.width, r.whole = clamp(st.Expected["ram"]), st.Cores, len(st.Devices), st.Whole
@@ -134,7 +134,7 @@ func (d *delivery) CanStage(v contract.JobView, recipe string) bool {
 }
 
 // AdmitPreparation charges a build of recipe if there is room for it now. One
-// that replaces another takes over its permit and core.
+// that replaces another takes over its permit.
 func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, replaces string) bool {
 	m := d.m
 	need := writes{shared: map[string]uint64{"env/" + recipe: bytes}}
@@ -147,8 +147,6 @@ func (d *delivery) AdmitPreparation(_ []string, recipe string, bytes uint64, rep
 	case building || replaces != "":
 	case m.v.BuildRAM > 0 || m.tight || room <= 0 || m.v.Environments[recipe].WaitingForBuildRAM(m.v.Sample, uint64(room)):
 		return false
-	default:
-		m.idle--
 	}
 	if replaces == "" && !slices.Contains(m.build.active, recipe) {
 		m.build.active = append(m.build.active, recipe)

@@ -735,6 +735,9 @@ else:
             with patch.dict(os.environ, {"HOME": directory, "XDG_CACHE_HOME": str(home / ".cache"),
                                          "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": self.client.token}):
                 subprocess.run(["git", "init", "-q"], cwd=project, check=True)
+                # Work from a temporary folder goes by its remote, not its folder's name.
+                subprocess.run(["git", "remote", "add", "origin", f"https://example.invalid/{project.name}.git"],
+                               cwd=project, check=True)
                 subprocess.run(["git", "add", "measure.sh"], cwd=project, check=True)
                 subprocess.run(["git", "-c", "user.name=fixture", "-c", "user.email=test@example.invalid",
                                 "commit", "-qm", "measure"], cwd=project, check=True)
@@ -1003,7 +1006,8 @@ entries:
             self.client.submit_yaml("- not-a-job")
 
     def test_00_resumable_command_preempted_and_reloaded(self):
-        # This job occupies the only fake accelerator.
+        # This job occupies the only fake accelerator: it states its card memory
+        # and its RAM, so the planner has nothing left to guess.
         # Real runner, cooperative SIGTERM, attempt-specific checkpoint copy.
         script = self.root / "resumable.py"
         script.write_text('''import time, os
@@ -1029,7 +1033,7 @@ with StopSignal() as stop:
 print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=True)
 ''')
         spec = self.spec([sys.executable, str(script)], advanced={"resumable": True, "checkpoint": "local_files"})
-        spec["needs"]["memory_gb"] = 8
+        spec["needs"].update(memory_gb=8, host_memory_gb=1)
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
         job = self.client.submit(spec)
         production = None

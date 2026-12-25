@@ -368,20 +368,10 @@ func (s *State) Fold(obs []contract.Observation, live func(job string) bool) {
 // Observations dated after now are not facts yet and are left out. prior
 // is never modified.
 func Build(prior *State, obs []contract.Observation, now time.Time) contract.Estimator {
-	return build(prior, obs, func(o *contract.Observation) bool { return !o.At.After(now) })
-}
-
-// BuildCommitted learns from the observations visible at a committed root.
-// Their timestamps order samples within that root.
-func BuildCommitted(prior *State, obs []contract.Observation) contract.Estimator {
-	return build(prior, obs, nil)
-}
-
-func build(prior *State, obs []contract.Observation, include func(*contract.Observation) bool) contract.Estimator {
 	e := &estimator{State: prior.Clone()}
 	sorted := make([]*contract.Observation, 0, len(obs))
 	for i := range obs {
-		if include == nil || include(&obs[i]) {
+		if !obs[i].At.After(now) {
 			sorted = append(sorted, &obs[i])
 		}
 	}
@@ -869,7 +859,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	}
 	// A prewarm can serve many commands. Price each missing recipe once
 	// on this worker, then price the launch as it will be after publication.
-	if !input.LegacyPlan && v.HasEnvironment() {
+	if v.HasEnvironment() {
 		m.Ready = slices.Clip(m.Ready)
 		for {
 			r := v.MissingBeforeGrant(input.Ephemeral, &m, m.Ready)
@@ -891,7 +881,7 @@ func (e *estimator) setup(input contract.EstimateInput, v contract.Variant, m co
 	prepared := v.Prepared(input.Ephemeral, &m)
 	// Old prepared observations can include attempt-private builds when a
 	// different job had this lock cached. Their run times remain usable.
-	retained := prepared && !input.LegacyPlan && v.HasEnvironment()
+	retained := prepared && v.HasEnvironment()
 	addLaunch := func(seconds float64) time.Duration {
 		d := secs(seconds)
 		if d < 0 || d >= contract.Unknown-staging {

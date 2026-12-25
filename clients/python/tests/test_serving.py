@@ -1495,7 +1495,7 @@ class QualificationTests(unittest.TestCase):
         self.store._save(index)
         reopened = self.reopen()
         self.assertEqual(reopened.read(old), record)
-        self.assertEqual(reopened.serving_models("scope"), {})
+        self.assertEqual(reopened.serving_catalog("scope"), {})
         self.assertEqual(reopened.active("scope", "Chat")[1], {})
         with self.assertRaisesRegex(ValueError, "passing recipe"):
             reopened.approve("scope", old, reopened.generation)
@@ -1627,23 +1627,6 @@ class QualificationTests(unittest.TestCase):
         del flags["kv-unified"]
         with self.assertRaisesRegex(ValueError, "slot"):
             sidecar_command(self.manifest, self.candidate)
-
-    def test_saved_tuning_sweep(self):
-        from mycelium.performance import screen
-
-        def trial(depth, kv, batch, decode, prefill):
-            rows = [dict(case="short", prompt_tokens=64, correct=True, context_ok=True,
-                         answer="ok", expected="ok", timings=dict(predicted_n=100, predicted_ms=decode)),
-                    dict(case="prefill", prompt_tokens=8248, correct=True, context_ok=True,
-                         answer="ok", expected="ok", timings=dict(prompt_n=8248, prompt_ms=prefill))]
-            return dict(settings=[depth, kv, batch, batch//2], rows=rows)
-
-        trials = [trial(3, "f16", 128, 32, 23), trial(2, "f16", 128, 39, 23),
-                  trial(4, "f16", 128, 27, 23), trial(4, "q8_0", 128, 28, 22),
-                  trial(4, "f16", 512, 30, 13)]
-        self.assertEqual(screen(trials), [4, "f16", 512, 256])
-        trials[-1]["rows"][-1]["answer"] = "wrong"
-        self.assertEqual(screen(trials), [4, "f16", 128, 64])
 
     def test_held_out_forecasts(self):
         from mycelium.performance import replay

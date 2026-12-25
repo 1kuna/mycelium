@@ -27,7 +27,6 @@ type guest interface {
 	dial(port uint32) (*os.File, error)
 	wait()
 	close()
-	pause(on bool) error
 	yield(on bool) error
 	memory() uint64
 }
@@ -150,9 +149,6 @@ func (o *Own) Dial() (io.ReadWriteCloser, error) { return o.g.dial(port) }
 func (o *Own) Wait()  { o.g.wait() }
 func (o *Own) Close() { o.g.close() }
 
-// Pause stops or restarts the guest's processors.
-func (o *Own) Pause(on bool) error { return o.g.pause(on) }
-
 // Yield makes the guest's processors give way to all else here, or not.
 func (o *Own) Yield(on bool) error { return o.g.yield(on) }
 
@@ -187,6 +183,19 @@ func cpio(name string, data []byte) []byte {
 	entry(name, 0o100755, data)
 	entry("TRAILER!!!", 0, nil)
 	return out.Bytes()
+}
+
+// LockNames says why a job that locks a file can't run in this machine's guests,
+// or "". It takes deploy/guest-kernel.patch, which leaves this mark.
+func LockNames(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, Kernel))
+	if err != nil {
+		return "no guest can start, as " + Kernel + " is missing"
+	}
+	if !bytes.Contains(b, []byte("mycelium: a lock names its file")) {
+		return "jobs that lock files start over on a real machine, as " + Kernel + " was built without Mycelium's patch"
+	}
+	return ""
 }
 
 // CanGuest says why no guest can start on this Linux machine from what is in

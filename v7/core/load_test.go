@@ -6,17 +6,13 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"database/sql/driver"
 	"errors"
 	"fmt"
-	"io"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -25,8 +21,6 @@ import (
 	"modernc.org/sqlite"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/command"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/store"
 )
 
@@ -55,116 +49,6 @@ func seed(t *testing.T, path string, finished, live int) {
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestLoadMemberReads(t *testing.T) {
-	t.Parallel()
-	env := newEnv(t)
-	// An unscoped scan still visits more jobs than any read budget below.
-	const jobsPerState = 128
-	const liveID = "work000001"
-	pendingID := fmt.Sprintf("work%06d", jobsPerState)
-	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for i := range 2 * jobsPerState {
-			j := &store.Job{ID: fmt.Sprintf("work%06d", i), Spec: spec("work"), State: contract.StateQueued, Queued: t0, WaitingSince: t0, Revision: 1}
-			if i >= jobsPerState {
-				j.Notify = "finished"
-				j.State = contract.StateSucceeded
-				j.FinishedAt = tptr(t0)
-			}
-			if err := tx.PutJob(j); err != nil {
-				return err
-			}
-			if i > jobsPerState {
-				if err := tx.RecordCompletion(j.ID, contract.WebhookOutcome{Delivered: true}); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	must(t, err)
-	e, _, _ := migrateCommands(t, env)
-	must(t, e.prime(t.Context(), env.clock))
-	applyEvent(t, e, command.Event{Op: command.Plan}, workerChoices(e, 2))
-	m := readMember(t, env, e)
-	var full paged.ReadMeter
-	must(t, e.data.Read(full.Context(t.Context()), func(v *paged.View) error {
-		r := contract.WaitRequest{IDs: []string{liveID, pendingID, liveID}}
-		q, _, err := m.projection(v, false)
-		if err != nil {
-			return err
-		}
-		want, moved, err := q.waitStates(r.IDs, r.After)
-		if err != nil {
-			return err
-		}
-		got, changed, err := m.waitAt(v, r)
-		if err != nil {
-			return err
-		}
-		if !reflect.DeepEqual(got, want.WaitReply) || moved != changed {
-			t.Fatalf("scoped wait %+v, full view %+v", got, want)
-		}
-		return nil
-	}))
-	if pages := full.Pages.Load(); pages <= 64 {
-		t.Fatalf("full projection reads only %d pages, fixture cannot detect an unscoped read", pages)
-	}
-	e.waitPlan = waitPlanCache{}
-	for round := range 3 {
-		var wait, delivery paged.ReadMeter
-		start := time.Now()
-		reply, err := m.Wait(wait.Context(t.Context()), contract.WaitRequest{IDs: []string{liveID}})
-		must(t, err)
-		elapsed := time.Since(start)
-		if len(reply.Jobs) != 1 || reply.Jobs[0].ID != liveID {
-			t.Fatalf("reply: %+v", reply)
-		}
-		start = time.Now()
-		heads, _, err := m.CompletionHeads(delivery.Context(t.Context()), t0)
-		must(t, err)
-		if len(heads) != 1 || heads[0].Payload.JobID != pendingID {
-			t.Fatalf("heads: %+v", heads)
-		}
-		t.Logf("round %d wait %d pages %d bytes %v delivery %d pages %d bytes %v", round, wait.Pages.Load(), wait.Bytes.Load(), elapsed, delivery.Pages.Load(), delivery.Bytes.Load(), time.Since(start))
-		if round > 0 && (wait.Pages.Load() > 20 || delivery.Pages.Load() > 30) {
-			t.Fatal("unrelated rows read on a warm pass")
-		}
-		checkinCommand(t, e, workerRound(uint64(round+1)), 2)
-		if round == 2 {
-			outcome := heads[0].Outcome
-			outcome.Delivered = true
-			must(t, m.RecordCompletionDelivery(t.Context(), heads[0].Payload.JobID, outcome))
-			var ack paged.ReadMeter
-			remaining, _, err := m.CompletionHeads(ack.Context(t.Context()), t0)
-			must(t, err)
-			if len(remaining) != 0 || ack.Pages.Load() > 64 {
-				t.Fatalf("ack returned %d heads after %d pages", len(remaining), ack.Pages.Load())
-			}
-		}
-	}
-}
-
-// Check-in updates the control image before retention enters the writer.
-func TestLoadExpiryTurn(t *testing.T) {
-	t.Parallel()
-	e, event := checkDetachedSharedInput(t, false)
-	must(t, e.primePlanner(t.Context(), 2))
-	must(t, e.ensureRetention(t.Context()))
-	in, err := event.Input()
-	must(t, err)
-	checkinCommand(t, e, workerRound(1), 2)
-	f := workerChoices(e, 2)
-	ctx := t.Context()
-	var meter paged.ReadMeter
-	owner := terminalOwner{clock: contract.SystemClock{}, ctx: ctx, term: 2, exec: e}
-	candidate, _, err := owner.Decide(meter.Context(ctx), 2, in, io.NewSectionReader(bytes.NewReader(nil), 0, 0), f, true, nil)
-	must(t, err)
-	t.Logf("expiry writer prepare %v, publish %v, read %d bytes", candidate.Timing.Prepare, candidate.Timing.Apply, meter.Bytes.Load())
-	if meter.Bytes.Load() >= 1<<20 {
-		t.Fatal("expiry read the unrelated live family's payload")
 	}
 }
 
@@ -241,6 +125,8 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 		return nil
 	})
 	must(t, errors.Join(err, db.Close()))
+	path, err = filepath.EvalSymlinks(path) // the store opens the real file
+	must(t, err)
 	var row atomic.Pointer[func(deleted bool)] // called at each row retention reads or deletes
 	var finished chan struct{}
 	var checkpoint atomic.Bool
@@ -519,76 +405,5 @@ func TestLoadPartlyFinishedFanOutsLeaveCheckinsFree(t *testing.T) {
 	j, err := q.Job(e.ctx, "fan000")
 	if err != nil || j.State != contract.StateFailed || !strings.HasPrefix(j.Reason, wantFailure) {
 		t.Fatalf("settled fan-out %+v: %v", j, err)
-	}
-}
-
-// An unrelated status request used to reconstruct every observation's
-// memory recipe, walking each historical file list on the writer connection.
-func TestLoadConcurrentStatus(t *testing.T) {
-	env := newEnv(t)
-	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for i := range 9 {
-			id := fmt.Sprintf("history%d", i)
-			s := spec("work")
-			s.ExcludedMachines = []string{"worker"}
-			if i > 0 {
-				s.Files = contract.FileManifest{}
-				for k := range 128 {
-					s.Files[fmt.Sprint(k)] = ref(k + 1)
-				}
-			}
-			j := &store.Job{ID: id, Spec: s, State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Revision: 1}
-			if err := tx.PutJob(j); err != nil {
-				return err
-			}
-			if i > 0 {
-				o := contract.Observation{Job: id, At: t0, Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1234, Clean: i == 1}}}
-				if _, err := tx.Append(store.Observations, o, t0.UnixNano()); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	})
-	must(t, err)
-	e, _, _ := migrateCommands(t, env)
-	checkinCommand(t, e, workerRound(1), 2)
-	m := readMember(t, env, e)
-	m.cluster = "test"
-	var reads, beats []time.Duration
-	var meter paged.ReadMeter
-	const concurrency = 20
-	for pass := range 2 {
-		start := make(chan struct{})
-		var group sync.WaitGroup
-		timings := make([]time.Duration, concurrency)
-		for i := range concurrency {
-			group.Go(func() {
-				<-start
-				begin := time.Now()
-				job, err := m.Job(meter.Context(t.Context()), "history0")
-				timings[i] = time.Since(begin)
-				if err != nil || job.ID != "history0" || job.Portability == nil || job.Portability.HostPeak < 1234 {
-					t.Errorf("job=%s portability=%+v err=%v", job.ID, job.Portability, err)
-				}
-			})
-		}
-		close(start)
-		for i := range 10 {
-			begin := time.Now()
-			_, err := m.Checkin(t.Context(), workerRound(uint64(2+pass*10+i)))
-			beats = append(beats, time.Since(begin))
-			if err != nil {
-				t.Error(err)
-			}
-		}
-		group.Wait()
-		reads = append(reads, timings...)
-	}
-	slices.Sort(reads)
-	slices.Sort(beats)
-	t.Logf("status p50=%s p99=%s checkin p50=%s p99=%s total status pages=%d", reads[len(reads)/2], reads[len(reads)-1], beats[len(beats)/2], beats[len(beats)-1], meter.Pages.Load())
-	if meter.Pages.Load() > int64(40*len(reads)) {
-		t.Fatal("status reconstructed unrelated observations")
 	}
 }

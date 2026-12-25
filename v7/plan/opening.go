@@ -28,7 +28,7 @@ func (p *pass) oneShot(j *job, a *contract.RunningAttempt) bool {
 		h := m.live[a.Ref]
 		if h == nil {
 			// The tree exited. Its result still holds the logical slot.
-			return a.Exited && !a.HoldExitedCompute
+			return a.Exited
 		}
 		return !h.stopOverdue && !h.a.UnconfirmedCustody && !h.a.Inactive &&
 			(!h.a.Stopping || !h.releaseBy.IsZero() && p.now.Before(h.releaseBy))

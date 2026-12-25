@@ -51,6 +51,13 @@ func (s JobState) Terminal() bool {
 	return s == StateSucceeded || s == StateFailed || s == StateCancelled
 }
 
+// CPUUse is the processor time a command received, and how much of its run it
+// stood ready to go on while other work had the processors.
+type CPUUse struct {
+	Seconds       float64 `json:"seconds"`
+	WaitedSeconds float64 `json:"waited_seconds,omitempty"`
+}
+
 // WorkerSetup splits the worker's local interval from grant receipt to
 // recording process custody. It excludes queue delivery and sidecar readiness.
 type WorkerSetup struct {
@@ -115,6 +122,7 @@ type Job struct {
 	ExitCode        *int             `json:"exit_code,omitempty"`
 	ExecutionCause  *Cause           `json:"execution_cause,omitempty"`
 	WorkerSetup     *WorkerSetup     `json:"worker_setup,omitempty"`
+	CPU             *CPUUse          `json:"cpu,omitempty"` // the latest attempt's, once its command has ended
 	Disk            *DiskUse         `json:"disk,omitempty"`
 	Beside          *Load            `json:"beside,omitempty"`
 	EnvironmentView *EnvironmentView `json:"environment_view,omitempty"`
@@ -786,6 +794,3 @@ const CodeCompletionTargetUnregistered = "completion_target_unregistered"
 // CodeFileStoreUnavailable is a retryable HTTP 503 while the backing volume is unavailable.
 const CodeFileStoreUnavailable = "file_store_unavailable"
 const CodeCheckpointIntegrityFailed = "checkpoint_integrity_failed"
-
-// CodeFileReconciliationPending means a verified upload can restore a quarantined digest.
-const CodeFileReconciliationPending = "file_reconciliation_pending"

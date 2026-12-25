@@ -177,18 +177,18 @@ func TestPrewarmCostAfterEviction(t *testing.T) {
 	prior.Fold([]contract.Observation{build}, nil)
 	other := build
 	other.BuildRecipe, other.Setup = "other", 7*time.Second
-	est := BuildCommitted(prior, []contract.Observation{other})
+	est := buildAll(prior, []contract.Observation{other})
 	cold := est.Estimate(in, v, m)
 	if cold.Setup != 27*time.Second || cold.Duration != contract.Unknown || cold.Samples != 0 || len(cold.Comparisons) != 0 {
 		t.Fatalf("build must price each absent image once without inventing execution: %+v", cold)
 	}
-	if got := BuildCommitted(prior, nil).Estimate(in, v, m).Setup; got != contract.Unknown {
+	if got := buildAll(prior, nil).Estimate(in, v, m).Setup; got != contract.Unknown {
 		t.Fatalf("missing price, or mutated folded history: %s", got)
 	}
 	warm := obs(1, "a", contract.OutcomeAccepted, time.Minute)
 	warm.Variant = contract.VariantKey(v)
 	warm.ReadyEnvironment, warm.Prepared, warm.Setup = true, true, 4*time.Second
-	est = BuildCommitted(prior, []contract.Observation{other, warm})
+	est = buildAll(prior, []contract.Observation{other, warm})
 	m.Ready = []string{"other"}
 	if got := est.Estimate(in, v, m).Setup; got != 24*time.Second {
 		t.Fatalf("one missing image plus warm launch: %s", got)
@@ -254,11 +254,6 @@ func TestSetupAndFingerprintReset(t *testing.T) {
 		t.Errorf("public environment inherited an ambiguous install: %v", got)
 	}
 	in.Ephemeral = false
-	in.LegacyPlan = true
-	if got := old.Estimate(in, v, m).Setup; got != 820*time.Second {
-		t.Errorf("changed an old plan on replay: %v", got)
-	}
-	in.LegacyPlan = false
 	warm.ReadyEnvironment = true
 	est = Build(prior, []contract.Observation{built, warm}, t0.Add(time.Hour))
 	in.Ephemeral = true
@@ -557,7 +552,7 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 		return o
 	}
 	price := func(extra ...contract.Observation) contract.Estimate {
-		return BuildCommitted(&state, extra).Estimate(workInput(""), v, m).OnDevices(ids)
+		return buildAll(&state, extra).Estimate(workInput(""), v, m).OnDevices(ids)
 	}
 	for k := range 12 {
 		o := record(k, 10*time.Second)
@@ -617,7 +612,7 @@ func TestComparisonTimingUsesOnlyCurrentImplementation(t *testing.T) {
 	invalid := record(13, time.Minute)
 	invalid.Comparison.Invalidated = true
 	invalid.Job = "overlap"
-	repriced := BuildCommitted(&state, []contract.Observation{invalid, record(14, 2*time.Second)})
+	repriced := buildAll(&state, []contract.Observation{invalid, record(14, 2*time.Second)})
 	if got := repriced.Estimate(workInput("overlap"), v, m).OnDevices(ids); got.Duration != 2*time.Second {
 		t.Fatalf("job estimate reused invalidated evidence: %+v", got)
 	}
@@ -645,7 +640,7 @@ func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
 	measure := func(est contract.Estimator) contract.DeviceTiming {
 		return est.Estimate(workInput(""), v, m).DeviceTiming
 	}
-	if d := measure(BuildCommitted(nil, series[:2])); d.Shared != 0 {
+	if d := measure(buildAll(nil, series[:2])); d.Shared != 0 {
 		t.Fatalf("one noisy pair established a penalty: %+v", d)
 	}
 	var state State
@@ -658,15 +653,15 @@ func TestDeviceOverlapRequiresMatchedEvidence(t *testing.T) {
 	if err := json.Unmarshal(raw, &restored); err != nil {
 		t.Fatal(err)
 	}
-	est := BuildCommitted(&restored, nil)
-	if d := measure(est); d.Solo.Round(time.Millisecond) != 8*time.Second || d.Shared.Round(time.Millisecond) != 32*time.Second || d != measure(BuildCommitted(nil, series)) {
+	est := buildAll(&restored, nil)
+	if d := measure(est); d.Solo.Round(time.Millisecond) != 8*time.Second || d.Shared.Round(time.Millisecond) != 32*time.Second || d != measure(buildAll(nil, series)) {
 		t.Fatalf("lost paired measurements across retention: %+v", d)
 	}
 	for i := 1; i < len(series); i += 2 {
 		tiny := time.Millisecond
 		series[i].DeviceOverlap = &tiny
 	}
-	if d := measure(BuildCommitted(nil, series)); d.Shared != 0 {
+	if d := measure(buildAll(nil, series)); d.Shared != 0 {
 		t.Fatalf("incidental overlap established a penalty: %+v", d)
 	}
 	m.Inventory.Devices = []contract.Device{
@@ -716,4 +711,9 @@ func TestAVerdictIsNoInterruption(t *testing.T) {
 	if s.Interruptions["m"] != 1 {
 		t.Fatalf("interruptions %v", s.Interruptions)
 	}
+}
+
+// buildAll learns from every observation, whatever its date.
+func buildAll(prior *State, obs []contract.Observation) contract.Estimator {
+	return Build(prior, obs, time.Unix(1<<40, 0))
 }

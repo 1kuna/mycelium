@@ -35,11 +35,11 @@ func (q *Queue) Check(ctx context.Context, id string, r contract.CheckRequest) (
 		return contract.Job{}, err
 	}
 	if r.Withdraw {
-		return q.local().readJob(src, nil)
+		return q.readJob(src, nil)
 	}
 	for _, j := range q.jobs {
 		if c := j.Spec.Check; c != nil && len(j.Children) > 0 && c.Program == spec.Check.Program && slices.EqualFunc(j.Spec.FanOut.Pieces, spec.FanOut.Pieces, func(a, b contract.FanOutPiece) bool { return a.Key == b.Key }) {
-			return q.local().readJob(j, nil) // one is under way
+			return q.readJob(j, nil) // one is under way
 		}
 	}
 	q.mu.Unlock()
@@ -316,7 +316,7 @@ func (q *Queue) rebuildFor() []string {
 
 // rebuilds reports whether a project's jobs may run in rebuilt forms at all.
 func (q *Queue) rebuilds(project string) bool {
-	return len(q.cfg.RebuildOnly) == 0 || slices.Contains(q.cfg.RebuildOnly, project)
+	return q.cfg.RebuildOnly == nil || slices.Contains(q.cfg.RebuildOnly, project)
 }
 
 // runsRebuilt reports a job started in a rebuilt form before they were turned

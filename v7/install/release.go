@@ -30,7 +30,6 @@ import (
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
-	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
 
@@ -139,11 +138,10 @@ type Approval struct {
 // restart, and a publisher the queue can't fetch from refuses the approval
 // before anything is stored.
 type Self struct {
-	mu        sync.Mutex
-	Followers func(context.Context, string) error
-	Running   string // this binary's release
-	Exe       string // its installed path, replaced in place
-	Restart   func() // the approved binary is at Exe: restart into it
+	mu      sync.Mutex
+	Running string // this binary's release
+	Exe     string // its installed path, replaced in place
+	Restart func() // the approved binary is at Exe: restart into it
 }
 
 func fleetHandler(q contract.Queue, self *Self) http.Handler {
@@ -212,12 +210,6 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 				value, _ := json.Marshal(r)
 				if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
 					status, code, reason = 500, "request_failed", "release not stored: "
-					return err
-				}
-			}
-			if self != nil && !restarting && len(r.Targets) == 0 && self.Followers != nil {
-				if err := self.Followers(req.Context(), r.Manifest.Version); err != nil {
-					status, code, reason = 503, "release_pending", "approved; queue voters pending: "
 					return err
 				}
 			}
@@ -405,11 +397,6 @@ func (s *Self) Converge(ctx context.Context, q contract.Queue) (restart bool, er
 	if semver.Compare(r.Manifest.Version, s.Running) < 0 {
 		return false, nil
 	}
-	if s.Followers != nil && len(r.Targets) == 0 {
-		if err := s.Followers(ctx, r.Manifest.Version); err != nil {
-			return false, err
-		}
-	}
 	if r.Manifest.Version != s.Running {
 		err := s.install(ctx, r, nil)
 		return err == nil, err
@@ -428,29 +415,6 @@ func enableWorkers(ctx context.Context, q contract.Queue, r Release) error {
 func storeRelease(ctx context.Context, q contract.Queue, r Release) error {
 	value, _ := json.Marshal(r)
 	return q.SetSetting(ctx, contract.SettingRelease, value)
-}
-
-// InstallFollower only consumes the voter's locally committed approval.
-// Recheck leadership after the download before replacing its executable.
-func (s *Self) InstallFollower(ctx context.Context, raw []byte, version string, current func() bool) error {
-	var r Release
-	if err := json.Unmarshal(raw, &r); err != nil {
-		return err
-	}
-	manifest, err := Verify(r.Signed, r.Key)
-	if err != nil {
-		return err
-	}
-	if manifest.Version != version || len(r.Targets) != 0 {
-		return errors.New("approval changed")
-	}
-	r.Manifest = manifest
-	return s.install(ctx, r, func() error {
-		if !current() {
-			return errors.New("queue leader changed")
-		}
-		return nil
-	})
 }
 
 // install puts this machine's artifact of r, fetched from the publisher, at Exe.
@@ -504,8 +468,8 @@ func publisher(ca string) *http.Client {
 	return &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-const releaseUsage = `usage: myce release approve VERSION [--verify-only] [--standalone-only]
-       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--release-ca PEM] [--verify-only] [--standalone-only]
+const releaseUsage = `usage: myce release approve VERSION [--verify-only]
+       myce release approve --release-manifest FILE --release-key PUBLIC_PEM --release-url HTTPS_DIRECTORY [--release-ca PEM] [--verify-only]
        myce release manifest --dir DIR --version VERSION --signing-key PRIVATE_PEM [--commit COMMIT] [--assembly-receipt FILE --assembly-sha256 SHA256]
        myce release build-targets`
 
@@ -532,7 +496,6 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	origin := f.String("release-url", "", "publisher HTTPS directory, for provisioning or rotation")
 	caFile := f.String("release-ca", "", "publisher CA PEM (default ordinary HTTPS trust)")
 	verifyOnly := f.Bool("verify-only", false, "verify the signed release without approving it")
-	standaloneOnly := f.Bool("standalone-only", false, "require a single queue writer before approval")
 	a := authorityFlags(f)
 	if err := parseMixed(f, args); err != nil {
 		return err
@@ -596,47 +559,12 @@ func approveCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 			return err
 		}
 	}
-	if *standaloneOnly {
-		if err := requireSingleQueueWriter(ctx, c); err != nil {
-			return err
-		}
-	}
 	var raw []byte
 	if err := c.Call(ctx, http.MethodPost, "/api/fleet/release", ap, &raw); err != nil {
 		return err
 	}
 	_, err = stdout.Write(raw)
 	return err
-}
-
-func requireSingleQueueWriter(ctx context.Context, c *client.Client) error {
-	cluster, err := c.QueueCluster(ctx)
-	if err != nil {
-		return fmt.Errorf("cannot confirm standalone queue before approval: %w", err)
-	}
-	if cluster.Cluster == "" && len(cluster.SealKey) == 0 {
-		return nil // The original standalone authority has no cluster profile.
-	}
-	if !cluster.Valid() {
-		return errors.New("cannot confirm standalone queue before approval: invalid cluster profile")
-	}
-
-	// A returned writer serves its signed terminal generation before processing
-	// a worker report. A Raft member rejects a nonempty generation at the
-	// same point. Use an impossible generation and no worker identity so this
-	// probe cannot enter reconciliation, even against a standalone queue.
-	proof, err := c.Checkin(ctx, contract.Checkin{
-		Round:              1,
-		TerminalGeneration: strings.Repeat("0", store.MaxIdentityBytes+1),
-	})
-	const blocked = "replicated queue approval stopped: the first rollout requires a mixed-version voter upgrade path"
-	if err != nil {
-		return fmt.Errorf("%s: cannot confirm signed retirement: %w", blocked, err)
-	}
-	if proof.Seal == nil || !proof.Seal.Valid(cluster.SealKey, cluster.Cluster, 1) {
-		return errors.New(blocked + ": no valid signed retirement")
-	}
-	return nil
 }
 
 func fetch(ctx context.Context, hc *http.Client, u string) ([]byte, error) {

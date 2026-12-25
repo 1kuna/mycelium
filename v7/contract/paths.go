@@ -166,9 +166,21 @@ const LogSentFile = "log.sent"
 // LogSpan.Apart: where it begins and its length, -1 for all that follows.
 const LogApartFile = "log.apart"
 
+// LogTailFile, beside it, is there once a job that is copied has ended. It says
+// where the output begins that no copy holds: LogSpan.Tail.
+const LogTailFile = "log.tail"
+
 // SourceBundle is the Spec.Files name of a frozen source bundle
 // (prepare_source): the worker unpacks it into the work folder.
 const SourceBundle = ".myce-source.tar"
+
+// SourcePart reports whether name is the frozen source or one part of it. A
+// large source travels as several tars, so a change resends and stores only
+// the parts it touches. SourceBundle then only records a digest of the parts,
+// so its own digest stands for the whole source.
+func SourcePart(name string) bool {
+	return name == SourceBundle || strings.HasPrefix(name, SourceBundle+".")
+}
 
 // JobBaseEnv is the allow-list of the worker's own environment a job keeps
 // (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").

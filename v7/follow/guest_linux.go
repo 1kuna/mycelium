@@ -167,9 +167,7 @@ func (k *kernel) follow(over chan struct{}) {
 	}
 }
 
-// diskTrouble is what the kernel has said of a disk that failed.
-func diskTrouble(device string) (string, error) { return (&kernel{device: device}).trouble() }
-
+// trouble is what the kernel has said of a disk that failed.
 func (k *kernel) trouble() (string, error) {
 	unix.Sync()
 	return k.read()
@@ -302,10 +300,6 @@ func (r room) within(v *body.View, dir string, home *donorFiles, q begin, in *go
 				var o order
 				if in.Decode(&o) != nil {
 					return
-				}
-				if o.Now != 0 {
-					ts := unix.NsecToTimeval(o.Now)
-					_ = unix.Settimeofday(&ts)
 				}
 				if o.Freeze {
 					send(body.Freeze)
@@ -673,8 +667,8 @@ func (d *donorFiles) Again(p string) (*body.Listing, error) {
 	return l, d.c.Call("Files.Again", p, l)
 }
 
-func (d *donorFiles) Listens(port string) (there bool, err error) {
-	return there, d.c.Call("Files.Listens", port, &there)
+func (d *donorFiles) InUse(what string) (there bool, err error) {
+	return there, d.c.Call("Files.InUse", what, &there)
 }
 
 func (d *donorFiles) Place(p, sig string) (string, error) {

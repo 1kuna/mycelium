@@ -210,7 +210,7 @@ func TestWebhookSelectionSeeksAcrossBacklog(t *testing.T) {
 	check(10000)
 }
 
-func TestCompletionMigrationKeepsReceiptsAndRetryDeadline(t *testing.T) {
+func TestCompletionsKeepReceiptsAndRetryDeadline(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	finished, future := now.Add(-time.Hour), now.Add(time.Minute)
 	clock := contract.NewFakeClock(now)
@@ -221,27 +221,23 @@ func TestCompletionMigrationKeepsReceiptsAndRetryDeadline(t *testing.T) {
 	}
 	recv := contract.Receiver{URL: "https://example.test"}
 	_, err = db.Write(func(tx *Tx) error {
-		if _, err := tx.tx.Exec("DELETE FROM meta WHERE key = 'completion_deliveries'"); err != nil {
-			return err
-		}
 		for _, id := range []string{"acknowledged", "backoff", "owed"} {
-			j := Job{ID: id, State: contract.StateSucceeded, Notify: "watch",
-				Spec: contract.Spec{Project: "p"}, FinishedAt: &finished}
-			if err := tx.Put(Jobs, id, j, "p", 0, finished.UnixNano()); err != nil {
+			if err := tx.PutJob(&Job{ID: id, State: contract.StateSucceeded, Notify: "watch",
+				Spec: contract.Spec{Project: "p"}, FinishedAt: &finished}); err != nil {
 				return err
 			}
 		}
 		if err := tx.Put(Receivers, "p/watch", recv); err != nil {
 			return err
 		}
-		return tx.Put(Settings, contract.SettingNotifyDeliveries, map[string]contract.WebhookOutcome{
-			"acknowledged": {Delivered: true},
-			"backoff":      {Failures: 3, Receiver: recv.Digest(), RetryAt: &future},
-		})
+		if err := tx.RecordCompletion("acknowledged", contract.WebhookOutcome{Delivered: true}); err != nil {
+			return err
+		}
+		return tx.RecordCompletion("backoff", contract.WebhookOutcome{Failures: 3, Receiver: recv.Digest(), RetryAt: &future})
 	})
 	closeErr := db.Close()
 	if err != nil || closeErr != nil {
-		t.Fatalf("build legacy database: write=%v close=%v", err, closeErr)
+		t.Fatalf("build database: write=%v close=%v", err, closeErr)
 	}
 	db, err = Open(path, clock)
 	if err != nil {
@@ -249,11 +245,6 @@ func TestCompletionMigrationKeepsReceiptsAndRetryDeadline(t *testing.T) {
 	}
 	defer db.Close()
 	if err := db.Read(func(tx *Tx) error {
-		var legacy map[string]contract.WebhookOutcome
-		found, err := tx.Get(Settings, contract.SettingNotifyDeliveries, &legacy)
-		if err != nil || found {
-			t.Fatalf("legacy outcomes still present: found=%v err=%v", found, err)
-		}
 		heads, _, err := tx.CompletionHeads(now, contract.WebhookRetention)
 		if err != nil || len(heads) != 1 || heads[0].Job.ID != "owed" {
 			t.Fatalf("expected only the unattempted delivery: heads=%v err=%v", heads, err)
@@ -270,7 +261,7 @@ func TestCompletionMigrationKeepsReceiptsAndRetryDeadline(t *testing.T) {
 	if err := db.Read(func(tx *Tx) error {
 		heads, retry, err := tx.CompletionHeads(now, contract.WebhookRetention)
 		if err != nil || len(heads) != 0 || !retry.Equal(future) {
-			t.Fatalf("expected no delivery before migrated retry deadline: heads=%v retry=%v err=%v", heads, retry, err)
+			t.Fatalf("expected no delivery before the retry deadline: heads=%v retry=%v err=%v", heads, retry, err)
 		}
 		heads, _, err = tx.CompletionHeads(future, contract.WebhookRetention)
 		if err != nil || len(heads) != 1 || heads[0].Job.ID != "backoff" || heads[0].Outcome.Failures != 3 {

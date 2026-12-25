@@ -120,11 +120,11 @@ func TestCLIGolden(t *testing.T) {
 			f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "j1", State: contract.StateQueued, Reason: "needs a lock", Next: "fix uv.lock"}}}
 		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\n"},
 		{name: "status json adds local", args: []string{"status", "--json"}, stdout: `~"local":{"queue":"http://`},
-		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. running now\n"},
+		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. the worker has not reported the command's start yet\n"},
 		{name: "status job quiet", args: []string{"status", "job2"}, setup: func(f *fakeAPI) {
 			started := time.Now().Add(-time.Hour)
 			f.jobs["job2aaaa"].StartedAt, f.jobs["job2aaaa"].QuietSeconds = &started, 2460
-		}, stdout: "job2aaaa running · attempt 2 on m1. running now. No CPU, disk, GPU or output for 41m0s, which earlier runs do not show to be a stall\n"},
+		}, stdout: "job2aaaa running for 1h0m · attempt 2 on m1. No CPU, disk, GPU or output for 41m0s, which earlier runs do not show to be a stall\n"},
 		{name: "wait summary deduplicates successes and reports failures", args: []string{"wait", "job4", done.ID, failed.ID, "--summary"},
 			stdout: "1 succeeded, 1 failed or cancelled\n", stderr: failed.ID + " failed; next: check myce status " + failed.ID + "\n", code: 1},
 		{name: "status job held", args: []string{"status", "job3"}, stdout: "job3bbbb queued. waiting for 24 GB on a card\n"},
@@ -133,7 +133,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health", args: []string{"health"}, setup: capacityFixture, stdout: "~Add and test a variant targeting xpu. Could admit 2 waiting jobs."},
 		{name: "health refusals", args: []string{"health"}, setup: capacityFixture, stdout: "~Could have cleared the disk check for 1 refused request."},
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
-		{name: "status usage", args: []string{"status", "a", "b"}, stderr: "usage: myce status", code: 1},
+		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "1 succeeded, 1 failed or cancelled\njob5dddd failed; next: check myce status job5dddd", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
@@ -615,6 +615,10 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 func TestWaitPrefix(t *testing.T) {
 	var calls atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/wait" {
+			refuse(w, http.StatusNotFound, contract.CodeJobUnknown)
+			return
+		}
 		var req contract.WaitRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			t.Error(err)
@@ -646,6 +650,10 @@ func TestWaitStallIsNotAJobFailure(t *testing.T) {
 			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: "demo", Revision: 1, State: contract.StateSucceeded}}})
 			return
 		}
+		if r.URL.Path != "/api/wait" { // reading the output back is a courtesy
+			refuse(w, http.StatusNotFound, contract.CodeJobUnknown)
+			return
+		}
 		refuse(w, http.StatusInternalServerError, contract.CodeQueueStalled)
 	}))
 	defer srv.Close()
@@ -672,7 +680,7 @@ func TestAgentWaitDownloadsFanOutAfterReconnectAndPeerFailures(t *testing.T) {
 	var disconnected atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/wait" {
-			if !strings.HasPrefix(r.URL.Path, "/api/files/blobs/") && r.URL.Path != "/api/jobs/"+parent {
+			if !strings.HasPrefix(r.URL.Path, "/api/files/blobs/") && r.URL.Path != "/api/jobs/"+parent && r.URL.Path != "/api/jobs/"+downstream && r.URL.Path != "/api/jobs/"+cancelled {
 				t.Errorf("unexpected result lookup %s", r.URL.Path)
 			}
 			f.ServeHTTP(w, r)
@@ -811,10 +819,10 @@ bad1 bad2 failed. exit status 2; next: read myce logs JOB_ID
 	out, diagnostic, code = runCLI(t, url, "", "status", "--project", "p", "--since", "24h")
 	want = `p: 4 succeeded, 3 failed, 1 stalled, 1 cancelled
 bad1 bad2 gate failed. exit status 2; next: read myce logs JOB_ID
-hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
+wrong fit must not be used: its result was found wrong; next: run it again
 used sweep must not be used: its result was found wrong; next: run it again
 whole sweep failed. b failed. Also, the result of a was found wrong; next: check myce status whole
-wrong fit must not be used: its result was found wrong; next: run it again
+hung gate stalled: no CPU, disk, GPU or output for 9m37s on m1; 3 finished runs took at most 1m27s; next: read myce logs hung, then myce cancel hung and resubmit, or myce wait --verbose hung to keep waiting
 `
 	if code != 0 || diagnostic != "" || out != want {
 		t.Fatalf("exit %d: %q\n%s", code, diagnostic, out)
@@ -1906,7 +1914,7 @@ await import('https://example.org/private')`,
 		return *r.Spec
 	}
 	for _, args := range [][]string{{"npm", "test"}, {"./report"}} {
-		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files) != 2 || !slices.Equal(program(&spec), args) {
+		if spec := resolve(args...); spec.Environment.Backend != "npm" || len(spec.Environment.Files["package-lock.json"])*len(spec.Environment.Files["package.json"]) == 0 || !slices.Equal(program(&spec), args) {
 			t.Fatalf("missing npm recipe for %v: %v", args, spec.Environment)
 		}
 		if args[0] == "./report" && !slices.Equal(discovery.Inferred.Imports, []string{"node:fs"}) {

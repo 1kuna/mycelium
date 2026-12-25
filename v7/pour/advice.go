@@ -197,7 +197,7 @@ func (p *pass) obstacle(s *slot, j *job, r *route) (kind, code, detail, why stri
 		return contract.DeviceDependency, contract.ReasonUpstream, waits.Detail, "", false
 	case r == nil:
 		return contract.DeviceBackend, contract.CapacityVariant, "no variant for " + s.platform(), contract.IdleOtherGPU, false
-	case j.v.PinnedOff(s.m.v.ID, s.fit.Slot) && !leavesPin(r.v):
+	case j.v.PinnedOff(s.m.v.ID, s.fit.Slot) && !r.v.LeavesPin():
 		return contract.DeviceConstraint, "", cmp.Or(r.never, "pinned to "+j.v.PinDevice), contract.CapacityPin, false
 	case r.never != "":
 		if _, runs := s.m.v.Inventory.Lane(r.v.Target); !runs {

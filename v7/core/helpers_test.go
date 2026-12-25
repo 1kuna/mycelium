@@ -29,13 +29,14 @@ type fakePlanner struct {
 	mu    sync.Mutex
 	stops []contract.Stop
 	idle  bool // starts nothing
+	aside int64
 }
 
 func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 	p.mu.Lock()
 	stops := p.stops
 	p.stops = nil
-	idle := p.idle
+	idle, aside := p.idle, p.aside
 	p.mu.Unlock()
 	out := contract.Plan{At: s.Now, Reasons: map[string]contract.Reason{}, Stops: stops}
 	busy := map[string]bool{}
@@ -71,7 +72,7 @@ func (p *fakePlanner) Plan(s contract.Snapshot) contract.Plan {
 				continue
 			}
 			busy[m.ID], placed = true, true
-			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryDeclared}, Cores: 1, Why: "first fit"})
+			out.Starts = append(out.Starts, contract.Start{Job: j.ID, Machine: m.ID, Expected: map[string]uint64{"ram": 1 << 30}, MemorySources: map[string]contract.MemorySource{"ram": contract.MemoryDeclared}, Cores: 1, Aside: aside, Why: "first fit"})
 			break
 		}
 		if !placed && releasing {
@@ -97,6 +98,14 @@ func (p *fakePlanner) stop(s contract.Stop) {
 
 func cpuVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
 	return []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1, Tools: s.Needs.Tools}}, nil
+}
+
+// sizedVariants says what each command takes, for tests that start several at
+// once: work of unknown size starts a little at a time.
+func sizedVariants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error) {
+	vs, err := cpuVariants(s, e)
+	vs[0].FirstRunHost = 1 << 30
+	return vs, err
 }
 
 // fakeBlobs knows a set of digests and the ones retention removed; Stat
@@ -179,7 +188,7 @@ func envFromDB(t *testing.T, path string) *env {
 	t.Helper()
 	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}, gone: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
 	e.cfg = Config{DB: path, Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
-		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention}
+		Variants: cpuVariants, Register: register, FileRetention: DefaultFileRetention}
 	e.open()
 	return e
 }
@@ -308,15 +317,6 @@ func (e *env) stored(id string) store.Job {
 	return *e.q.lookup(id)
 }
 
-// legacy stands in for author.LegacyFingerprint: a digest of the spec as
-// submitted, under another name than v7's own.
-func legacy(s contract.Spec) string {
-	s.SubmissionKey, s.AuthoringOrigin = "", ""
-	data, _ := json.Marshal(s)
-	sum := sha256.Sum256(append([]byte("r6.77"), data...))
-	return hex.EncodeToString(sum[:])
-}
-
 // register stands in for env.Register: a digest over the extension.
 func register(e contract.Extension) (contract.Extension, error) {
 	e.Digest = ""
@@ -339,4 +339,11 @@ func buildOn(p contract.Plan, machine string) *contract.EnvironmentRecipe {
 		return builds[0].Recipe
 	}
 	return nil
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
 }

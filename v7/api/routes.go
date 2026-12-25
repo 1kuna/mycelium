@@ -55,13 +55,6 @@ func (s *server) routes() {
 	// input claims and checkpoint resume reads.
 	m.Handle(filesPrefix, s.blobs)
 
-	if s.o.WorkerTransfer != nil {
-		m.HandleFunc(contract.RouteEvidence, s.evidence)
-		m.HandleFunc(contract.RouteLaunch, s.launch)
-		m.HandleFunc(contract.RouteDetails, s.details)
-		m.HandleFunc(contract.RouteDemand, s.demand)
-		m.HandleFunc(contract.RouteConfirmDemand, s.confirmDemand)
-	}
 	m.HandleFunc(contract.RoutePrefetch, s.prefetch)
 	m.HandleFunc(contract.RouteCheckin, s.checkin)
 	m.HandleFunc(contract.RouteCheckinHint, s.checkinHint)
@@ -104,11 +97,7 @@ func (s *server) routes() {
 }
 
 func (s *server) ping(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{"version": 1, "fingerprint": s.o.Fingerprint, "queue_progress": s.prog.read()}
-	if s.o.Cluster != nil {
-		out["cluster"] = s.o.Cluster
-	}
-	reply(w, out)
+	reply(w, map[string]any{"version": 1, "fingerprint": s.o.Fingerprint, "queue_progress": s.prog.read()})
 }
 
 // ---- jobs ---------------------------------------------------------------
@@ -520,13 +509,22 @@ func (s *server) checkinHint(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *server) prefetch(w http.ResponseWriter, r *http.Request) {
+	var req contract.PrefetchRequest
+	if !decodeWorker(w, r, &req) {
+		return
+	}
+	inputs, err := s.q.FetchPrefetch(r.Context(), req)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	reply(w, inputs)
+}
+
 func (s *server) checkin(w http.ResponseWriter, r *http.Request) {
 	var c contract.Checkin
 	if !decodeWorker(w, r, &c) {
-		return
-	}
-	if s.o.Cluster != nil && c.Round == 0 {
-		fail(w, refusal(http.StatusConflict, contract.CodeClusterRequired))
 		return
 	}
 	c.TerminalGeneration = r.Header.Get(contract.TerminalGenerationHeader)

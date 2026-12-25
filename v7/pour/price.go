@@ -21,16 +21,20 @@ type route struct {
 	never   string                      // why it can never run here
 	block   *contract.Reason            // why it cannot start now, other than room
 	missing *contract.EnvironmentRecipe // has to be built before a start
+	build   bool                        // only the RAM to build missing
 
 	ram       int64
 	opening   int64    // more than it had here when memory ran out; zero if it never did
+	launch    int64    // more than it had here when its worker refused to launch it; zero if it never did
 	guest     string   // RAM pool of the guest it runs in
 	card      int64    // on each card
 	rest      bool     // nothing says how much of a card it needs
 	guessed   bool     // its size is a try, not evidence
+	unsized   [2]bool  // nobody has said or measured how much RAM it needs, and how much of a card
 	blind     bool     // and no other job says how large they get
 	squeezed  bool     // it gets less than its stated size
 	holds     bool     // the machine could hold the stated size, if not now
+	short     bool     // programs there that aren't ours have part of that room now
 	stated    [2]int64 // that size: RAM, and memory on each card
 	leastCard int64    // it cannot work with less on each card
 	width     int
@@ -53,10 +57,8 @@ type route struct {
 
 // isPrivate says whether everything the attempt touches is deleted after it.
 func isPrivate(j *contract.JobView, v *contract.Variant) bool {
-	return j.Ephemeral || leavesPin(v)
+	return j.Ephemeral || v.LeavesPin()
 }
-
-func leavesPin(v *contract.Variant) bool { return v.Form != nil && v.Form.Private }
 
 func (r *route) open() bool { return r.never == "" && r.block == nil && r.missing == nil }
 
@@ -86,11 +88,11 @@ func (p *pass) unproven(j *job, vi int, m *machine) *route {
 	e, ok := j.v.Estimates[contract.RouteKey{Variant: vi, Machine: m.v.ID}]
 	switch r := (&route{j: j, m: m, vi: vi, v: v, est: e}); {
 	case !ok:
-		r.never, _ = p.never(r)
+		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
 		r.never = cmp.Or(r.never, "nothing is rebuilt for it here")
 		return r
 	case e.Refused == "" && !e.Shown:
-		r.never, _ = p.never(r)
+		r.never, _ = r.j.v.Never(r.v, r.m.v, false)
 		r.never = cmp.Or(r.never, "it has not been checked on this maker's GPU: "+check(r))
 		return r
 	}
@@ -172,6 +174,8 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 			x := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, broke)
 			x.Clears, x.Next = "the worker restarts or reports the environment ready", "inspect the environment build log and restart the worker after repair"
 			r.block = &x
+		} else if r.block == nil {
+			r.block = p.givenUp(r)
 		}
 	}
 	return r
@@ -182,11 +186,11 @@ func (p *pass) price(j *job, vi int, m *machine) *route {
 func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.ExecutionLane, pending string) {
 	v := &j.v.Variants[vi]
 	if v.HasEnvironment() {
-		on := j.v.VariantForInventory(*v, m.v.Inventory)
+		on := v.ForInventory(m.v.Inventory)
 		v = &on
 	}
 	r = &route{j: j, m: m, vi: vi, v: v}
-	if r.never, pending = p.never(r); r.never != "" {
+	if r.never, pending = r.j.v.Never(r.v, r.m.v, false); r.never != "" {
 		return r, lane, ""
 	}
 	lane, _ = m.v.Inventory.Lane(v.Target)
@@ -194,7 +198,7 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
 	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Missing(m.v))
-	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
+	r.opening, r.launch = clamp(j.v.RAMRetries[m.v.ID].Needs), clamp(j.v.RAMRetries[m.v.ID].Launch)
 	return r, lane, pending
 }
 
@@ -277,6 +281,10 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if g := m.pools[r.guest]; r.guest != "" && g != nil {
 		most = min(most, g.cap)
 	}
+	size := most // that a guess goes by
+	if m.used() {
+		size = could // someone's programs come and go, and say nothing about it
+	}
 	// What others of its kind needed in this very form: a job new to it learns
 	// from them, however much less it uses as written.
 	var kindHost, kindCard int64
@@ -294,7 +302,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	} else if unknown {
 		// Nobody knows: it gets the memory that comes with the cores it uses.
 		t := p.typical.ram
-		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(most)*min(1, r.cores/max(1, m.cores)))
+		r.guessed, r.blind, r.ram = true, t == 0, int64(float64(size)*min(1, r.cores/max(1, m.cores)))
 		if !r.blind {
 			r.ram = min(r.ram, t)
 		}
@@ -304,7 +312,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	}
 	if r.guessed || r.est.HostSource == contract.MemoryMedian {
 		r.guessed = true
-		r.ram = max(r.ram, min(most, m.like(r.j).usual)) // or what those like it there are on their way to
+		r.ram = max(r.ram, min(size, m.like(r.j).usual)) // or what those like it there are on their way to
 	}
 	least, leastCard := leastMemory(v, lane.Kind.MemoryLayout == "unified")
 	least += clamp(lane.GuestRAM)
@@ -312,9 +320,14 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		return fmt.Sprintf("it needs at least %s of memory and this machine lends %s", gib(least), gib(could))
 	}
 	most, r.ram = max(most, least), max(r.ram, least) // under that it cannot work, so it waits for it
-	r.holds, r.stated[0] = r.ram <= could, r.ram
+	r.holds, r.short, r.stated[0] = r.ram <= could, r.ram > most, r.ram
+	// Too little room says nothing about what the job needs. Where someone
+	// works, it waits for all of it. Any other machine it may try by itself.
 	switch {
 	case r.ram <= most:
+	case m.used() && r.ram <= could:
+	case m.used():
+		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
 	case rebuilt(v) && most > clamp(r.est.KindPast) && (r.ram <= clamp(contract.AddBytes(r.est.KindPast, r.est.KindPast)) || written > 0 && written <= most && kindHost == r.ram):
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
 	case rebuilt(v):
@@ -324,12 +337,13 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case r.ram > could:
 		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
 	}
+	r.unsized[0] = r.guessed
 	if v.Cards == 0 {
 		return ""
 	}
 	r.whole = v.Exclusive || lane.ExclusiveGPU
 	pin := r.j.v.PinDevice
-	if leavesPin(v) {
+	if v.LeavesPin() {
 		pin = ""
 	}
 	var caps []uint64
@@ -357,13 +371,13 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	case unified:
 		total = 0 // it is part of RAM
 	case r.est.CardSource == contract.MemoryCapacity || total == 0:
-		r.guessed = true
+		r.guessed, r.unsized[1] = true, true
 		if total = cmp.Or(r.est.KindCard, uint64(p.typical.card[v.Target.Platform])); total == 0 || r.whole {
 			r.rest, total = true, 0
 		}
 	}
 	if !unified && kindCard > clamp(total) {
-		r.guessed, total = true, max(total, min(uint64(kindCard), slices.Max(caps)))
+		r.guessed, r.unsized[1], total = true, true, max(total, min(uint64(kindCard), slices.Max(caps)))
 	}
 	total = max(total, uint64(leastCard))
 	width, share := contract.DeviceWidth(caps, total, v.Shardable && !unified)
@@ -407,7 +421,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	if why := r.est.Comparisons.For([]string{r.cards[0].d.ID}).Blocker(r.j.v.VerifiedOnly); why != "" && r.width == 1 {
 		return why
 	}
-	return failedCheck(r.j.v, v)
+	return r.j.v.FailedCheck(v)
 }
 
 // leastMemory is what the job's author says it cannot work below: RAM, and
@@ -491,90 +505,6 @@ func (r *route) allows(ids []string) bool {
 	on := *r.v
 	on.Cards = len(ids)
 	return !slices.Contains(r.m.v.Ready, contract.FailedKey(on)+"/"+contract.CheckDeviceSet(ids))
-}
-
-// never is the short list of things no amount of waiting or work changes.
-// pending names a tool its worker has not looked for yet.
-func (p *pass) never(r *route) (why, pending string) {
-	j, v, m := r.j.v, r.v, r.m.v
-	inv := &m.Inventory
-	lane, ok := inv.Lane(v.Target)
-	switch {
-	case !inv.CanRunForm(*v):
-		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
-	case !ok:
-		return "no form for " + inv.Kind.OS + "/" + inv.Kind.Arch, ""
-	case v.PlatformConflict:
-		return "it asks for a platform this form does not use", ""
-	case lane.From != "" && j.Class == "production":
-		return "production needs its tools on the machine itself", ""
-	case lane.From != "" && j.NoGuest != "":
-		return "a guest can't run it: " + j.NoGuest, ""
-	case j.Frozen && v.Form != nil:
-		return "it was put away while it ran as written", ""
-	case j.Frozen && lane.CantWake(j.Needs) != "":
-		return lane.CantWake(j.Needs), ""
-	case v.Form != nil && v.Form.Check && j.Class == "production":
-		return "production runs only the program its author wrote", ""
-	case j.ResidentStage && (!inv.ResidentStages || lane.Kind.OS == "windows"):
-		return "its worker does not support resident stages", ""
-	case !v.AllowsNodeTarget(v.Target.On(lane.Kind)):
-		return "its locked packages do not cover this system", ""
-	case v.UsesWheelImages() && !inv.WheelImages && !inv.WheelImageProbePending:
-		return "its worker has no verified wheel images", ""
-	case v.ProjectNPM() && !lane.SupportsReadOnlyCache():
-		return "it cannot protect a read-only npm cache", ""
-	case !lane.Allows(*v):
-		return "this guest runs plain commands only", ""
-	case (v.Isolation == "sandboxed" || v.Isolation == "ci") && len(lane.Sandbox) == 0:
-		return "no sandbox", ""
-	case slices.Contains(j.Excluded, m.ID):
-		return "its author excluded it", ""
-	case v.MinCPUCores > inv.LogicalCPUs:
-		return fmt.Sprintf("it needs at least %d cores", v.MinCPUCores), ""
-	}
-	// A pin or an allow-list holds, also for work that is deleted after it
-	// ran. Only a form made to leave its pin may, and no queue makes one yet.
-	if !leavesPin(v) {
-		if j.PinHost != "" && j.PinHost != m.ID {
-			return "its author pinned it to " + j.PinHost, ""
-		}
-		if j.Allowed != nil && !slices.Contains(j.Allowed, m.ID) {
-			return "it is not allowed on this machine", ""
-		}
-	}
-	if j.PlacementCost.HostLimit() > 0 {
-		row := j.PlacementCost.Rows[0]
-		if len(j.Variants) != 1 || !v.Exclusive || v.Cards != 1 || j.PinDevice != row.Device || m.ID != row.Machine || inv.Fingerprint != row.Inventory ||
-			!slices.ContainsFunc(inv.Devices, func(d contract.Device) bool { return d.ID == row.Device && d.Fingerprint == row.Fingerprint }) {
-			return "its measured machine or GPU changed", ""
-		}
-	}
-	if !j.Resumes(v, lane.Kind) {
-		return "its checkpoint cannot resume on this system", ""
-	}
-	for _, t := range v.Tools {
-		if slices.Contains(lane.Tools, t) {
-			continue
-		}
-		if slices.Contains(lane.ToolsAsked, t) {
-			return "missing tool " + t, ""
-		}
-		pending = cmp.Or(pending, t)
-	}
-	if pending == "" {
-		if why := inv.ToolBlocker(*v); why != "" {
-			return why, ""
-		}
-	}
-	if !j.Recheck && v.Extension != "" && slices.Contains(m.Ready, contract.FailedKey(*v)) {
-		return failedCheck(j, v), ""
-	}
-	return "", pending
-}
-
-func failedCheck(j *contract.JobView, v *contract.Variant) string {
-	return "the qualification check of extension " + cmp.Or(j.Extension, v.Extension) + " failed on " + contract.VariantKey(*v)
 }
 
 // blocked is what keeps a route from starting now although it could later.

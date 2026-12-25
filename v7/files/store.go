@@ -42,7 +42,6 @@ type Store struct {
 	stored     func(contract.FileRef) error
 	refused    func(stage, remedy string, bytes uint64)
 	reused     func(context.Context, contract.FileRef) (bool, error)
-	expired    func(context.Context, string) (bool, error)
 	disk       func(string) (free, total uint64, err error)
 	need       atomic.Uint64 // most recent attainable admission demand
 	pressure   chan struct{}
@@ -79,11 +78,6 @@ func OnCapacityRefused(fn func(stage, remedy string, bytes uint64)) StoreOption 
 // stored, and refuses as retryable bytes retention is removing.
 func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOption {
 	return func(st *Store) { st.reused = fn }
-}
-
-// OnExpired consults the ordered retention tombstone before serving bytes.
-func OnExpired(fn func(context.Context, string) (bool, error)) StoreOption {
-	return func(st *Store) { st.expired = fn }
 }
 
 // OpenStore opens (creating) the store at root. floor is the free space the
@@ -204,11 +198,6 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !validRef(ref) {
 		return false, ErrIntegrity
 	}
-	if s.expired != nil {
-		if gone, err := s.expired(ctx, ref.SHA256); gone || err != nil {
-			return false, err
-		}
-	}
 	f, _, gone, err := s.find(ref.SHA256, ref.SizeBytes)
 	if f != nil {
 		return true, f.Close()
@@ -323,11 +312,6 @@ func (s *Store) Expired(ctx context.Context, ref contract.FileRef) (bool, error)
 	if !validSHA(ref.SHA256) {
 		return false, ErrIntegrity
 	}
-	if s.expired != nil {
-		if gone, err := s.expired(ctx, ref.SHA256); err != nil || gone {
-			return gone, err
-		}
-	}
 	f, _, gone, err := s.find(ref.SHA256, -1)
 	if f != nil {
 		f.Close()
@@ -347,15 +331,6 @@ func (s *Store) present(sha string, size int64) (bool, error) {
 func (s *Store) Open(ctx context.Context, ref contract.FileRef) (io.ReadCloser, error) {
 	if !validRef(ref) {
 		return nil, ErrIntegrity
-	}
-	if s.expired != nil {
-		gone, err := s.expired(ctx, ref.SHA256)
-		if err != nil {
-			return nil, err
-		}
-		if gone {
-			return nil, os.ErrNotExist
-		}
 	}
 	f, _, _, err := s.find(ref.SHA256, ref.SizeBytes)
 	if f == nil && err == nil {
@@ -404,10 +379,10 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	if err != nil || ok {
 		return err
 	}
-	return s.putVerified(ctx, r, ref, false)
+	return s.putVerified(ctx, r, ref)
 }
 
-func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, reconcile bool) error {
+func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef) error {
 	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
 	if err != nil {
 		return err
@@ -418,7 +393,7 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 	if err := copyVerifiedFile(r, tmp, ref); err != nil {
 		return err
 	}
-	return s.place(ctx, ref, tmp, reconcile)
+	return s.place(ctx, ref, tmp)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
@@ -432,32 +407,6 @@ func (s *Store) Remove(ctx context.Context, ref contract.FileRef) error {
 		return s.cold.expire(ctx, ref)
 	}
 	return s.expireLocal(ref)
-}
-
-// RemoveGuarded rechecks an ordered cleanup obligation against publication
-// of the same digest. Only local mutation holds the publication lock.
-func (s *Store) RemoveGuarded(ctx context.Context, ref contract.FileRef, current func() (bool, error)) error {
-	if !validSHA(ref.SHA256) {
-		return ErrIntegrity
-	}
-	if s.cold != nil {
-		return s.cold.remove(ctx, ref, current)
-	}
-	_, err := s.expireGuarded(ctx, ref, current)
-	return err
-}
-
-func (s *Store) expireGuarded(ctx context.Context, ref contract.FileRef, current func() (bool, error)) (bool, error) {
-	release, err := s.lockPublication(ctx, ref.SHA256)
-	if err != nil {
-		return false, err
-	}
-	defer release()
-	ok, err := current()
-	if err != nil || !ok {
-		return false, err
-	}
-	return true, s.expireLocal(ref)
 }
 
 func (s *Store) lockPublication(ctx context.Context, sha string) (func(), error) {
@@ -489,6 +438,11 @@ func (s *Store) expireLocal(ref contract.FileRef) error {
 		return err
 	}
 	s.index.removed(ref.SHA256, true)
+	// What came of it so far goes too, unless it is being sent right now.
+	if _, release, busy := s.tryWriter(context.Background(), ref.SHA256, false); busy == nil {
+		s.clearUpload(ref.SHA256)
+		release()
+	}
 	return s.removeStored(ref.SHA256)
 }
 
@@ -514,22 +468,13 @@ func (s *Store) presentLocal(sha string, size int64) (bool, error) {
 
 // place publishes verified local bytes, then commits their index entry
 // before acknowledgement.
-func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, reconcile bool) error {
+func (s *Store) place(ctx context.Context, ref contract.FileRef, path string) error {
 	release, err := s.lockPublication(ctx, ref.SHA256)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if reconcile {
-		// The fetch was authorized by quarantine. A concurrent upload
-		// or expiry may have settled that state before the bytes arrived.
-		_, err := s.expired(ctx, ref.SHA256)
-		var status *contract.APIError
-		if !errors.As(err, &status) || status.Code != contract.CodeFileReconciliationPending {
-			return unavailable()
-		}
-	}
-	if err := s.placeLocked(ref, path, reconcile); err != nil {
+	if err := s.placeLocked(ref, path, false); err != nil {
 		return err
 	}
 	if s.stored != nil {
@@ -917,7 +862,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
+	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256)); err != nil {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))

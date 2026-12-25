@@ -64,6 +64,7 @@ type fakeAPI struct {
 	// its previous session. Reports under any other session are stale.
 	session           string
 	logsApart         int64         // LogSpan.Apart of the newest span
+	logsTail          string        // what came as LogSpan.Tail
 	logGate           chan struct{} // when set, AppendLogs waits on it: a slow link
 	logEntered        chan struct{}
 	logsOffline       bool // only log uploads fail; check-ins keep working
@@ -200,6 +201,9 @@ func (f *fakeAPI) AppendLogs(ctx context.Context, b contract.LogBatch) error {
 			}
 			f.logs, f.logsApart = append(f.logs, string(span.Data)), span.Apart
 			f.logBytes[c.Ref] += span.Count
+			if span.Tail {
+				f.logsTail += string(span.Data)
+			}
 			if f.loseLogReply {
 				f.loseLogReply = false
 				return errOffline
@@ -272,11 +276,10 @@ type fakeProc struct {
 	mu             sync.Mutex
 	terminated     int
 	killed         int
-	frozen         bool
 	background     bool
 	keep           float64
-	thaws          int
 	failBackground int // changes of priority that fail first
+	changes        int // and those that worked
 	treeExit       time.Time
 	started        time.Time
 	killHold       <-chan struct{} // test can withhold exact exit after a kill
@@ -323,19 +326,6 @@ func (p *fakeProc) Kill() error {
 	p.exit(contract.Exit{Code: -1, Signaled: true})
 	return nil
 }
-func (p *fakeProc) Freeze() error {
-	p.mu.Lock()
-	p.frozen = true
-	p.mu.Unlock()
-	return nil
-}
-func (p *fakeProc) Thaw(background bool) error {
-	p.mu.Lock()
-	p.frozen, p.background = false, background
-	p.thaws++
-	p.mu.Unlock()
-	return nil
-}
 func (p *fakeProc) Background(on bool, keep float64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -344,6 +334,7 @@ func (p *fakeProc) Background(on bool, keep float64) error {
 		return errors.New("process table busy")
 	}
 	p.background, p.keep = on, keep
+	p.changes++
 	return nil
 }
 func (p *fakeProc) Reading() (contract.AttemptReading, error) { return contract.AttemptReading{}, nil }
@@ -361,10 +352,10 @@ func (p *fakeProc) Started() (time.Time, bool) {
 	return p.started, !p.started.IsZero()
 }
 
-func (p *fakeProc) state() (terminated, killed int, frozen, background bool) {
+func (p *fakeProc) state() (terminated, killed int, background bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.terminated, p.killed, p.frozen, p.background
+	return p.terminated, p.killed, p.background
 }
 
 type fakeRunner struct {

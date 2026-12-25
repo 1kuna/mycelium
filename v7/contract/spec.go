@@ -108,7 +108,7 @@ type Spec struct {
 	// Client-set.
 	AuthoringOrigin     string         `json:"authoring_origin,omitempty" yaml:"-"`
 	ReplicaDrainSeconds int            `json:"replica_drain_seconds,omitempty" yaml:"-"`
-	ReplicaSpare        bool           `json:"replica_spare,omitempty" yaml:"-"` // take only room that waiting jobs leave
+	ReplicaSpare        bool           `json:"replica_spare,omitempty" yaml:"-"` // take only room that waiting jobs leave; a low job then also gives it back as soon as more urgent work wants it
 	PlacementCost       *PlacementCost `json:"placement_cost,omitempty" yaml:"-"`
 	PrepareSource       bool           `json:"prepare_source,omitempty" yaml:"-"`
 	ProfileMemory       string         `json:"profile_memory,omitempty" yaml:"-"`

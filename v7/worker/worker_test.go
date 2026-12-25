@@ -1,12 +1,14 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
 	"math"
 	"math/rand/v2"
@@ -33,7 +35,6 @@ import (
 	"mycelium/v7/env"
 	"mycelium/v7/files"
 	"mycelium/v7/localfs"
-	"mycelium/v7/plan"
 	"mycelium/v7/pour"
 	"mycelium/v7/probe"
 )
@@ -303,8 +304,8 @@ func TestRefusedBuildKeepsInstallerTailInJobLogs(t *testing.T) {
 func TestPrivateBuildWithdrawsBrokenIsolation(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
-		Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
+		Register: env.Register,
 		Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 			return []contract.Variant{{
 				Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, CPUCores: 1,
@@ -445,37 +446,28 @@ func (r *processCapacityRunner) Start(ctx context.Context, spec contract.Process
 	return r.fakeRunner.Start(ctx, spec)
 }
 
-func TestLaunchWaitsForProcessCapacity(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseProcessCapacity)
-}
-
-func TestLaunchWaitsForDescriptorCapacity(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseDescriptorCapacity)
-}
-
-func TestLaunchWaitsForSupervisorExecutable(t *testing.T) {
-	testLaunchWaitsForSupervisor(t, contract.CauseSupervisorExecutableBusy)
-}
-
-func testLaunchWaitsForSupervisor(t *testing.T, cause string) {
-	t.Helper()
-	h := newHarness(t)
-	runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
-	h.w.cfg.Runner = runner
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(func() bool { return runner.calls.Load() >= 2 }, true)
-	h.clock.Advance(time.Hour)
-	h.until(func() bool { return runner.calls.Load() >= 3 }, true)
-	h.cycle()
-	report, ok := h.report(ref1)
-	if !ok || report.Phase != contract.PhaseStaging || report.Cause != nil {
-		t.Fatalf("capacity wait settled the old grant: %+v", report)
-	}
-	runner.available.Store(true)
-	h.until(h.phase(ref1, contract.PhaseRunning), true)
-	if runner.count() != 1 || runner.proc(0).Custody().Ref != ref1 {
-		t.Fatal("capacity recovery did not run exactly once on the original grant")
+func TestLaunchWaitsForSupervisor(t *testing.T) {
+	for _, cause := range []string{contract.CauseProcessCapacity, contract.CauseDescriptorCapacity, contract.CauseSupervisorExecutableBusy} {
+		t.Run(cause, func(t *testing.T) {
+			h := newHarness(t)
+			runner := &processCapacityRunner{fakeRunner: h.runner, cause: cause}
+			h.w.cfg.Runner = runner
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(func() bool { return runner.calls.Load() >= 2 }, true)
+			h.clock.Advance(time.Hour)
+			h.until(func() bool { return runner.calls.Load() >= 3 }, true)
+			h.cycle()
+			report, ok := h.report(ref1)
+			if !ok || report.Phase != contract.PhaseStaging || report.Cause != nil {
+				t.Fatalf("capacity wait settled the old grant: %+v", report)
+			}
+			runner.available.Store(true)
+			h.until(h.phase(ref1, contract.PhaseRunning), true)
+			if runner.count() != 1 || runner.proc(0).Custody().Ref != ref1 {
+				t.Fatal("capacity recovery did not run exactly once on the original grant")
+			}
+		})
 	}
 }
 
@@ -771,14 +763,14 @@ func TestPlannerSharedGrantLaunches(t *testing.T) {
 	held := contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "m", Devices: []string{"fake:0"}, Cores: 2,
 		Expected: map[string]uint64{"ram": 4 * gib, "fake:0": 8 * gib}, StartedAt: now.Add(-10 * time.Minute), Class: "experiment"}
 	low.State, low.Running = contract.StateRunning, &held
-	m := contract.MachineView{ID: "m", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
+	m := contract.MachineView{ID: "m", Session: "s", Role: "node", Fresh: true, Lending: true, Running: []contract.RunningAttempt{held},
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu", "fake"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 64 * gib, Chassis: "server", Devices: []contract.Device{{ID: "fake:0", Platform: "fake", MemoryBytes: 24 * gib}}},
 		Sample: contract.Sample{At: now, FreeCPUs: 6,
 			Pools:    []contract.Pool{{Name: "ram", CapacityBytes: 64 * gib, FreeBytes: 60 * gib}, {Name: "fake:0", CapacityBytes: 24 * gib, FreeBytes: 16 * gib}},
 			Disk:     []contract.DiskVolume{{ID: "root", TotalBytes: 1000 * gib, FreeBytes: 500 * gib, RoomBytes: 460 * gib, LentBytes: 960 * gib}},
 			Attempts: []contract.AttemptReading{{Ref: held.Ref, Footprint: held.Expected, HighWater: held.Expected, Clean: true}}}}
-	p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
+	p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{low, prod}})
 	if len(p.Starts) != 1 || p.Starts[0].Job != "prod" || len(p.Stops) != 0 {
 		t.Fatalf("starts %+v, stops %+v, reasons %+v", p.Starts, p.Stops, p.Reasons)
 	}
@@ -813,7 +805,7 @@ func TestStopWithSavePublishesFinalAfterExit(t *testing.T) {
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Grace: time.Minute, Cause: contract.StopPreempt}}})
 	h.cycle()
 	p := h.runner.proc(0)
-	if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
+	if term, killed, _ := p.state(); term != 1 || killed != 0 {
 		t.Fatalf("terminate %d kill %d", term, killed)
 	}
 	h.cycle()
@@ -902,7 +894,7 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 						if report, _ := h.report(ref1); report.Phase != contract.PhaseSaving {
 							t.Fatalf("custody lost before save finished: %s", report.Phase)
 						}
-						if _, killed, _, _ := p.state(); killed != 0 {
+						if _, killed, _ := p.state(); killed != 0 {
 							t.Fatal("save killed without a checkpoint file update")
 						}
 					}
@@ -940,7 +932,7 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 						}
 						h.clock.Advance(period)
 						synctest.Wait()
-						if _, killed, _, _ := p.state(); killed != 0 && i < steps {
+						if _, killed, _ := p.state(); killed != 0 && i < steps {
 							t.Fatalf("killed with advancing bytes at step %d", i)
 						}
 					}
@@ -958,7 +950,7 @@ func TestFirstCheckpointStopKeepsProgressAndWaitsForExit(t *testing.T) {
 					h.cycle()
 					synctest.Wait()
 				}
-				term, killed, _, _ := p.state()
+				term, killed, _ := p.state()
 				if test.xpu || test.cap == 0 {
 					if term != 1 || killed != 0 {
 						t.Fatalf("cooperative save: TERM=%d KILL=%d", term, killed)
@@ -1063,12 +1055,12 @@ func TestCheckpointStopReclaimsInactiveSave(t *testing.T) {
 				}
 				h.clock.Advance(beforeDeadline)
 				synctest.Wait()
-				if term, killed, _, _ := p.state(); term != 1 || killed != 0 {
+				if term, killed, _ := p.state(); term != 1 || killed != 0 {
 					t.Fatalf("save killed before its allowance expired: TERM=%d KILL=%d", term, killed)
 				}
 				h.clock.Advance(time.Nanosecond)
 				synctest.Wait()
-				if _, killed, _, _ := p.state(); killed != 1 {
+				if _, killed, _ := p.state(); killed != 1 {
 					t.Fatalf("inactive save kept capacity after its allowance: KILL=%d", killed)
 				}
 				h.cycle()
@@ -1100,8 +1092,8 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
 			q, err := core.Open(core.Config{
-				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
-				Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" },
+				DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
+				Variants: env.Variants, Register: env.Register,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -1195,12 +1187,12 @@ func TestQueueSaveStopsOutliveReleaseForecast(t *testing.T) {
 			if tc.cap != "" {
 				h.clock.Advance(graceStarted.Add(20*time.Minute - time.Nanosecond).Sub(h.clock.Now()))
 				synctest.Wait()
-				if _, killed, _, _ := p.state(); killed != 0 {
+				if _, killed, _ := p.state(); killed != 0 {
 					t.Fatalf("worker killed the save before the owner cap: KILL=%d", killed)
 				}
 				h.clock.Advance(time.Nanosecond)
 				synctest.Wait()
-				if _, killed, _, _ := p.state(); killed != 1 {
+				if _, killed, _ := p.state(); killed != 1 {
 					t.Fatalf("worker did not enforce the owner cap: KILL=%d", killed)
 				}
 			}
@@ -1237,13 +1229,13 @@ func TestDisposableShutdownDuringStart(t *testing.T) {
 
 		p := h.runner.proc(0)
 		defer p.exit(contract.Exit{})
-		if term, kill, _, _ := p.state(); term != 1 || kill != 0 {
+		if term, kill, _ := p.state(); term != 1 || kill != 0 {
 			t.Fatalf("start raced shutdown: terminate=%d kill=%d", term, kill)
 		}
 		// The fake ignores TERM. Worker cancellation must leave the grace timer armed.
 		h.clock.Advance(10 * time.Second)
 		synctest.Wait()
-		if _, kill, _, _ := p.state(); kill != 1 {
+		if _, kill, _ := p.state(); kill != 1 {
 			t.Fatalf("after grace: kill=%d", kill)
 		}
 		h.w.wg.Wait()
@@ -1263,15 +1255,15 @@ func TestNonSavingPreemptionHonorsGrace(t *testing.T) {
 	}}})
 	h.cycle()
 	p := h.runner.proc(0)
-	if term, kill, _, _ := p.state(); term != 1 || kill != 0 {
+	if term, kill, _ := p.state(); term != 1 || kill != 0 {
 		t.Fatalf("after the stop directive: terminate=%d kill=%d", term, kill)
 	}
 	h.clock.Advance(grace - time.Nanosecond)
-	if _, kill, _, _ := p.state(); kill != 0 {
+	if _, kill, _ := p.state(); kill != 0 {
 		t.Fatal("killed before grace elapsed")
 	}
 	h.clock.Advance(time.Nanosecond)
-	h.until(func() bool { _, kill, _, _ := p.state(); return kill == 1 }, false)
+	h.until(func() bool { _, kill, _ := p.state(); return kill == 1 }, false)
 }
 
 func TestUnknownDirectiveAction(t *testing.T) {
@@ -1287,7 +1279,7 @@ func TestUnknownDirectiveAction(t *testing.T) {
 	d := contract.Directive{Ref: ref1, Action: "future_action", Save: true, Cause: contract.StopPreempt}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{d}})
 	h.cycle()
-	if term, kill, _, _ := p.state(); term != 0 || kill != 0 {
+	if term, kill, _ := p.state(); term != 0 || kill != 0 {
 		t.Fatalf("an unsupported action stopped the attempt: terminate=%d kill=%d", term, kill)
 	}
 }
@@ -1324,11 +1316,18 @@ func TestOwnerAtTheMachineGoesFirst(t *testing.T) {
 		p.mu.Unlock()
 		h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = here })
 		h.cycle()
-		h.until(func() bool { _, _, _, background := p.state(); return background == here }, false)
-		if stopped, _, _, _ := p.state(); stopped != 0 {
+		h.until(func() bool { _, _, background := p.state(); return background == here }, false)
+		if stopped, _, _ := p.state(); stopped != 0 {
 			t.Fatalf("owner here %v: stopped %d", here, stopped)
 		}
 	}
+	looks := func() int { p.mu.Lock(); defer p.mu.Unlock(); return p.changes }
+	h.prober.set(func(s *contract.Sample) { s.Owner.OwnerHere = true })
+	before := looks()
+	h.cycle()
+	h.until(func() bool { _, _, background := p.state(); return background }, false)
+	h.cycle() // a process that was just starting may have been missed
+	h.until(func() bool { return looks() >= before+2 }, false)
 }
 
 // A production render beside ten busy jobs took twice as long as alone. On a
@@ -1366,7 +1365,7 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 		}
 		h.until(func() bool {
 			for id, p := range procs {
-				if _, _, _, is := p.state(); is != slices.Contains(want, id) {
+				if _, _, is := p.state(); is != slices.Contains(want, id) {
 					return false
 				}
 			}
@@ -1418,7 +1417,7 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 	h.w.mu.Lock()
 	h.w.haltLocked(h.w.attempts[contract.AttemptRef{Job: "d", Attempt: 1}], stopReq{cause: contract.StopYield, save: true})
 	h.w.mu.Unlock()
-	h.until(func() bool { _, _, _, is := procs["d"].state(); return !is }, false) // it has to save
+	h.until(func() bool { _, _, is := procs["d"].state(); return !is }, false) // it has to save
 
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: refs[2], Action: contract.ActRank, Priority: "urgent"}}})
 	h.cycle()
@@ -1426,7 +1425,7 @@ func TestOutrankedJobsLeaveTheFastCores(t *testing.T) {
 
 	procs["render"].exit(contract.Exit{})
 	h.until(func() bool {
-		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, _, is := procs[id].state(); return is })
+		return !slices.ContainsFunc([]string{"b", "c", "d"}, func(id string) bool { _, _, is := procs[id].state(); return is })
 	}, false)
 }
 
@@ -1627,7 +1626,7 @@ func (w wideWorld) run(class string, n, cores int, planned func(at time.Duration
 					asked += wants[i]
 				}
 			}
-			share := min(1, left/max(1e-9, asked))
+			share := max(0.01, min(1, left/max(1e-9, asked))) // the kernel lets nothing starve altogether
 			for i := range used {
 				if tiers[i] == tier && wants[i] > 0 {
 					used[i].CPUSeconds += wants[i] * share
@@ -1717,6 +1716,75 @@ func TestCoresNow(t *testing.T) {
 	}
 }
 
+// Idle cores are an average over the last stretch that was measured. A job that
+// has just ended must not count there, or the one waiting for its room seems not
+// to fit, other work gets in, and that is stopped a moment later. Nor does it
+// free more than it had, though it went quiet before it ended.
+func TestEndedJobLeavesItsCoresAtOnce(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		cores float64         // of 8, used by the job
+		rest  float64         // used by everything else
+		quiet time.Duration   // before it ends
+		reads []time.Duration // when the readings after its end are taken, since the last one before it
+	}{
+		{name: "a second into a reading", cores: 6, rest: 1, reads: []time.Duration{5 * time.Second, 9 * time.Second}},
+		{name: "quiet first", cores: 4, rest: 4, quiet: 900 * time.Millisecond, reads: []time.Duration{1100 * time.Millisecond, 2 * time.Second}},
+		{name: "readings too soon to measure", cores: 6, rest: 1, reads: []time.Duration{1100 * time.Millisecond, 1300 * time.Millisecond, 2300 * time.Millisecond, 3300 * time.Millisecond}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t)
+			h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+			h.cycle()
+			h.until(h.phase(ref1, contract.PhaseRunning), false)
+			begun := h.clock.Now()
+			ended := begun.Add(time.Hour)
+			used := func(at time.Time) float64 { // CPU seconds by then
+				if last := ended.Add(-c.quiet); at.After(last) {
+					at = last
+				}
+				return c.cores * at.Sub(begun).Seconds()
+			}
+			var from, to time.Time
+			raw := 0.0
+			read := func(at time.Time) {
+				h.clock.Advance(at.Sub(h.clock.Now()))
+				if to.IsZero() || at.Sub(to) >= 500*time.Millisecond { // as the meter does
+					if from, to = to, at; !from.IsZero() {
+						raw = 8 - c.rest - (used(to)-used(from))/to.Sub(from).Seconds()
+					}
+				}
+				h.prober.set(func(s *contract.Sample) {
+					s.FreeCPUs, s.CPUFrom, s.CPUTo, s.Attempts = raw, from, to, nil
+					if at.Before(ended) {
+						s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: used(at), Clean: true}}
+					}
+				})
+				h.w.observe(h.ctx, true)
+			}
+			free := func(when string, want float64) {
+				t.Helper()
+				if s := h.w.checkin().Sample; math.Abs(s.FreeCPUs-want) > 1e-9 {
+					t.Errorf("%s: %.2f cores are free, want %.2f", when, s.FreeCPUs, want)
+				}
+			}
+			read(begun.Add(4 * time.Second))
+			last := begun.Add(8 * time.Second)
+			read(last)
+			free("while it runs", 8-c.rest-c.cores)
+			ended = last.Add(max(c.quiet, time.Second))
+			h.clock.Advance(ended.Sub(last))
+			h.runner.proc(0).exit(contract.Exit{At: ended})
+			h.wait(h.phase(ref1, contract.PhaseExited), false, func() {})
+			free("at its end", 8-c.rest)
+			for _, at := range c.reads {
+				read(last.Add(at))
+				free(fmt.Sprintf("%v later", at), 8-c.rest)
+			}
+		})
+	}
+}
+
 // The time a job waits for a processor is not its own, also across a restart:
 // the next worker has a limit to set before it has a reading, and a Mac's
 // counts start again. Nor does it know what priority the last one left.
@@ -1732,7 +1800,7 @@ func TestRestartKeepsWaitingOutOfTheTimeLimit(t *testing.T) {
 		h.cycle()
 	}
 	live := h.runner.proc(0)
-	ended := func() bool { term, killed, _, _ := live.state(); return term+killed > 0 }
+	ended := func() bool { term, killed, _ := live.state(); return term+killed > 0 }
 	waited(50 * time.Minute)
 	h.clock.Advance(70 * time.Minute) // 20 of them its own
 	waited(50 * time.Minute)
@@ -1745,7 +1813,7 @@ func TestRestartKeepsWaitingOutOfTheTimeLimit(t *testing.T) {
 	h.runner.adopt[ref1] = live
 	h.restart()
 	h.cycle()
-	h.until(func() bool { _, _, _, background := live.state(); return !background }, false)
+	h.until(func() bool { _, _, background := live.state(); return !background }, false)
 	for range 3 {
 		waited(0)
 	}
@@ -1792,7 +1860,7 @@ func TestOffWithoutTheQueue(t *testing.T) {
 			h.api.mu.Unlock()
 			off <- os.Interrupt
 			stopped := func(p *fakeProc) func() bool {
-				return func() bool { term, killed, _, _ := p.state(); return term+killed > 0 }
+				return func() bool { term, killed, _ := p.state(); return term+killed > 0 }
 			}
 			h.wait(func() bool { return stopped(saving)() && stopped(plain)() }, false, func() {})
 			plain.exit(contract.Exit{Code: 143})
@@ -1803,7 +1871,7 @@ func TestOffWithoutTheQueue(t *testing.T) {
 			}
 			if c.now {
 				off <- os.Interrupt
-				h.wait(func() bool { _, killed, _, _ := saving.state(); return killed == 1 }, false, func() {})
+				h.wait(func() bool { _, killed, _ := saving.state(); return killed == 1 }, false, func() {})
 			} else {
 				saving.exit(c.exit)
 			}
@@ -1870,7 +1938,7 @@ func TestOffSettlesWhileTheQueueAnswers(t *testing.T) {
 	h.wait(func() bool { return h.runner.count() == 1 }, false, func() {})
 	off <- os.Interrupt
 	proc := h.runner.proc(0)
-	h.wait(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false, func() {})
+	h.wait(func() bool { term, _, _ := proc.state(); return term > 0 }, false, func() {})
 	proc.exit(contract.Exit{Code: 143})
 	exited := func() int {
 		h.api.mu.Lock()
@@ -2021,7 +2089,7 @@ func TestRestartAdoptsLiveAttempt(t *testing.T) {
 	live.mu.Lock()
 	live.verified = true
 	live.mu.Unlock()
-	if term, killed, _, _ := live.state(); term != 0 || killed != 0 {
+	if term, killed, _ := live.state(); term != 0 || killed != 0 {
 		t.Fatal("shutdown touched a running tree")
 	}
 	// Custody can't be rewritten at first: the queue's rebind lands, the
@@ -2716,9 +2784,8 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 		}
 	}
 	h.prober.set(func(s *contract.Sample) {
-		s.FreeCPUs = 1
 		s.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30, FreeBytes: 8 << 30}}
-		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true, RoomBytes: 8 << 30}}
+		s.Disk = []contract.DiskVolume{{StateRoot: true, CacheRoot: true}} // no room
 	})
 	h.restart()
 	marker := filepath.Join(custodyDir(h.root), ledgerName)
@@ -2742,25 +2809,6 @@ func TestRecoveredLaunchWaitsForCompleteLedger(t *testing.T) {
 	}
 	if h.runner.count() != 2 {
 		t.Fatal("recovery did not start each attempt exactly once")
-	}
-}
-
-func TestLegacyQualificationIgnoresCleanedWork(t *testing.T) {
-	h := newHarness(t)
-	h.w.cfg.Node.CacheRoot = t.TempDir()
-	root := filepath.Join(h.w.cfg.Node.CacheRoot, "environments", ".check-interrupted")
-	if err := os.MkdirAll(root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	a := h.w.newAttempt(contract.Launch{Ref: ref1}, record{Dirs: attemptDirs(h.root, "job-1-1")})
-	if err := h.w.checkLegacyQualification(a); err != nil {
-		t.Fatalf("an empty legacy work directory blocked recovery: %v", err)
-	}
-	if err := os.Mkdir(filepath.Join(root, ".tmp"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.w.checkLegacyQualification(a); err == nil {
-		t.Fatal("a possibly live legacy qualification was treated as cleaned")
 	}
 }
 
@@ -2950,7 +2998,7 @@ func restartPrivateInstall(t *testing.T, stage string) {
 	if err := os.WriteFile(logPath, []byte(private), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true, JournalsQualification: true}
+	rec := record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateData: true}
 	if err := writeRecord(h.root, rec); err != nil {
 		t.Fatal(err)
 	}
@@ -3021,27 +3069,6 @@ func TestReleaseConfirmsResultAfterLostCompleteReply(t *testing.T) {
 	defer h.api.mu.Unlock()
 	if len(h.api.results) != 1 {
 		t.Fatalf("sent the accepted result %d times", len(h.api.results))
-	}
-}
-
-// A result settled before a restart is delivered by the next worker.
-func TestRestartDeliversSettledResult(t *testing.T) {
-	h := newHarness(t)
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	h.api.setOffline(true)
-	h.runner.proc(0).exit(contract.Exit{Code: 0})
-	h.until(func() bool {
-		h.w.mu.Lock()
-		defer h.w.mu.Unlock()
-		return h.w.attempts[ref1].rec.Result != nil
-	}, false)
-	h.restart()
-	h.api.setOffline(false)
-	h.until(func() bool { _, ok := h.api.result(); return ok }, true)
-	if res, _ := h.api.result(); !res.Success || res.Session != h.w.session {
-		t.Fatalf("result: %+v", res)
 	}
 }
 
@@ -3242,7 +3269,8 @@ func TestOutputFaultsNameWhoseFault(t *testing.T) {
 			h.runner.proc(0).exit(contract.Exit{Code: 0})
 			h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 			res, _ := h.api.result()
-			if res.Success || res.Outcome != c.outcome || res.Cause == nil || res.Cause.Class != c.class || res.Cause.Code != c.code {
+			if res.Success || res.Outcome != c.outcome || res.Cause == nil || res.Cause.Class != c.class || res.Cause.Code != c.code ||
+				c.class == "job" && !strings.Contains(res.Cause.Reason, `"r.txt"`) {
 				t.Fatalf("result %+v cause %+v, want %s (%s %s)", res, res.Cause, c.outcome, c.class, c.code)
 			}
 		})
@@ -3274,9 +3302,9 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 			h.cycle()
 			p := h.runner.proc(0)
 			if !xpu {
-				h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
+				h.until(func() bool { _, killed, _ := p.state(); return killed == 1 }, false)
 			}
-			term, killed, _, _ := p.state()
+			term, killed, _ := p.state()
 			if !xpu && killed != 1 {
 				t.Fatal("stale tree not killed")
 			}
@@ -3294,7 +3322,7 @@ func TestStaleStopsAndPreserves(t *testing.T) {
 				}
 				h.clock.Advance(time.Hour) // no grace ends a cooperative stop
 				time.Sleep(20 * time.Millisecond)
-				if _, killed, _, _ := p.state(); killed != 0 {
+				if _, killed, _ := p.state(); killed != 0 {
 					t.Fatal("stale XPU tree killed")
 				}
 				if _, err := os.Stat(root); err != nil {
@@ -3353,7 +3381,7 @@ func TestOfflineBuffersLogsInOrder(t *testing.T) {
 	if h.runner.count() != 1 {
 		t.Fatal("started work while offline")
 	}
-	if _, killed, _, _ := h.runner.proc(0).state(); killed != 0 {
+	if _, killed, _ := h.runner.proc(0).state(); killed != 0 {
 		t.Fatal("offline killed a running job")
 	}
 	h.api.setOffline(false)
@@ -3502,6 +3530,21 @@ func TestLogCursorFailureKeepsTheResult(t *testing.T) {
 		}
 		if strings.Join(logs.logs, "") != first+more || a.spool.sent != a.spool.length() {
 			t.Fatal("private prefix, missing bytes or duplicate log after rebind")
+		}
+		// A copied job ended: what no copy holds goes apart from what one does.
+		a.launch.SavesWhole = true
+		tail := fmt.Sprint(a.spool.length() - a.spool.base + 6)
+		if err := os.WriteFile(filepath.Join(root, contract.LogTailFile), []byte(tail), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.spool.Write([]byte("copiednot copied")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.flushAttempt(t.Context(), a, true); err != nil {
+			t.Fatal(err)
+		}
+		if logs.logsTail != "not copied" || !strings.HasSuffix(strings.Join(logs.logs, "|"), "|copied|not copied") {
+			t.Fatalf("its tail came as %q", logs.logsTail)
 		}
 	})
 	h := newHarness(t)
@@ -3820,7 +3863,7 @@ func TestWallTime(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.clock.Advance(time.Hour)
 	h.until(func() bool { _, ok := h.api.result(); return ok }, false)
-	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" {
+	if res, _ := h.api.result(); res.Outcome != contract.OutcomeJobFault || res.Cause.Code != "wall_time_exceeded" || !strings.Contains(res.Cause.Reason, "1h0m0s") {
 		t.Fatalf("result: %+v", res)
 	}
 }
@@ -3884,7 +3927,7 @@ func TestSleepNoticeLetsAttemptsGo(t *testing.T) {
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
 	h.w.signal(h.ctx, contract.SignalSleepSoon)
 	p := h.runner.proc(0)
-	h.until(func() bool { _, killed, _, _ := p.state(); return killed == 1 }, false)
+	h.until(func() bool { _, killed, _ := p.state(); return killed == 1 }, false)
 	h.until(h.gone(ref1), false)
 	if _, ok := h.api.result(); ok {
 		t.Fatal("a slept attempt sent a result")
@@ -3925,7 +3968,7 @@ func TestStoppingWorkerSaysGoodbye(t *testing.T) {
 				t.Fatalf("%d notices, want %d", slept, c.notices)
 			}
 			if c.running {
-				if _, killed, _, _ := h.runner.proc(0).state(); killed+c.survives != 1 {
+				if _, killed, _ := h.runner.proc(0).state(); killed+c.survives != 1 {
 					t.Fatalf("killed %d times", killed)
 				}
 			}
@@ -4052,9 +4095,8 @@ func TestDownloadOutageKeepsTheWorkerWorking(t *testing.T) {
 func TestRestartAfterLostRegistrationReply(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
-		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -4510,12 +4552,19 @@ func TestDarwinRepairRestartRequiresFreshEvidence(t *testing.T) {
 	h.w.repairDarwinAccounts()
 	h.restart()
 	h.w.cfg.Runner = runner
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	defer log.SetOutput(os.Stderr)
 	if got := h.w.checkin().Sample.DarwinRepair; got.Repeated {
 		t.Fatal("reported stale evidence before startup repair")
 	}
 	h.w.repairDarwinAccounts()
 	if got := h.w.checkin().Sample.DarwinRepair; !got.Repeated || got.Operation != "delete" {
 		t.Fatalf("lost repeated deletion evidence: %+v", got)
+	}
+	h.w.repairDarwinAccounts()
+	if n := strings.Count(logged.String(), "private helper output"); n != 1 {
+		t.Fatalf("logged one lasting fault %d times", n)
 	}
 	runner.err = nil
 	h.w.repairDarwinAccounts()
@@ -4996,14 +5045,21 @@ func TestNoRetainedDataUnadoptedExit(t *testing.T) {
 	}
 }
 
-func TestNoRetainedDataQueueAbandonsGrant(t *testing.T) {
-	for _, refused := range []bool{false, true} {
-		t.Run(fmt.Sprintf("refused=%t", refused), func(t *testing.T) {
+// A grant the queue abandoned (lost contact, moved) leaves nothing on a machine
+// that may not keep its files, whether the queue's rule or the job's says so,
+// and a verified receipt proves it.
+func TestAbandonedGrantSendsDeletionReceipt(t *testing.T) {
+	for _, name := range []string{"queue keeps no data", "refused", "ephemeral job"} {
+		t.Run(name, func(t *testing.T) {
+			refused, ephemeral := name == "refused", name == "ephemeral job"
 			h := newHarness(t)
 			h.api.custodyProofs = true
-			h.api.push(contract.CheckinReply{NoRetainedData: true, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+			h.api.push(contract.CheckinReply{NoRetainedData: !ephemeral, Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 				if refused {
 					l.Workdir = "../invalid"
+				}
+				if ephemeral {
+					l.WorkerData = contract.WorkerDataEphemeral
 				}
 			})}})
 			h.cycle()
@@ -5044,30 +5100,6 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	h.restart()
 	if b, err := os.ReadFile(output); err != nil || string(b) != "local result" {
 		t.Fatalf("preserved result after stale settlement and restart: %q, %v", b, err)
-	}
-}
-
-// A data-retaining host deletes an ephemeral attempt the queue abandoned
-// (lost contact, moved) and reports a verified receipt, as it does after an
-// accepted result: no ephemeral attempt ends without proof.
-func TestAbandonedEphemeralAttemptSendsReceipt(t *testing.T) {
-	h := newHarness(t)
-	h.api.custodyProofs = true
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
-		l.WorkerData = contract.WorkerDataEphemeral
-	})}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseRunning), false)
-	root := h.runner.spec(0).Dirs.Root
-	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
-	h.cycle()
-	h.until(h.phase(ref1, contract.PhaseReleased), false)
-	h.cycle()
-	if r, ok := h.report(ref1); !ok || r.Deletion == nil || !r.Deletion.Verified {
-		t.Fatalf("abandoned ephemeral attempt sent no deletion receipt: %+v", r)
-	}
-	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Fatalf("abandoned ephemeral tree remains: %v", err)
 	}
 }
 
@@ -5183,40 +5215,20 @@ func TestRetainedEnvironmentInterpreterGrants(t *testing.T) {
 }
 
 func TestLaunchViewFailureWithdrawsCapability(t *testing.T) {
-	h := newHarness(t)
-	w := h.w
-	w.isolatesBuilds = true
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages || inv.IsolatedEnvironmentBuilds != "ready" {
-		t.Fatalf("initial inventory = %+v", inv)
-	}
-	reason := "the worker could not create a copy-on-write environment view"
-	w.withdrawWheelViews(t.Context(), reason)
-	// An already-started inventory probe can finish after the failure.
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != reason {
-		t.Fatalf("inventory after launch failure = %+v", inv)
-	}
-}
-
-func TestLaunchViewFailureReportsReasonWithoutIsolatedBuilds(t *testing.T) {
-	h := newHarness(t)
-	w := h.w
-	const stagingReason = "bounded staging requires fuse2fs on PATH"
-	const launchReason = "the worker could not create a copy-on-write environment view"
-	w.inventory.IsolatedEnvironmentBuilds = stagingReason
-	w.setWheelViewsProven(true)
-	if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages {
-		t.Fatalf("initial inventory = %+v", inv)
-	}
-	w.withdrawWheelViews(t.Context(), launchReason)
-	w.setWheelViewsProven(true)
-	inv := w.checkin().Inventory
-	if inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != stagingReason {
-		t.Fatalf("inventory after launch failure = %+v", inv)
-	}
-	if inv.WheelImageViewFailure != launchReason {
-		t.Fatalf("worker omitted the launch failure from inventory: %+v", inv)
+	const reason = "the worker could not create a copy-on-write environment view"
+	for builds, after := range map[string]string{"ready": reason, "bounded staging requires fuse2fs on PATH": "bounded staging requires fuse2fs on PATH"} {
+		w := newHarness(t).w
+		w.isolatesBuilds, w.inventory.IsolatedEnvironmentBuilds = builds == "ready", builds
+		w.setWheelViewsProven(true)
+		if inv := w.checkin().Inventory; inv == nil || !inv.WheelImages || inv.IsolatedEnvironmentBuilds != builds {
+			t.Fatalf("initial inventory = %+v", inv)
+		}
+		w.withdrawWheelViews(t.Context(), reason)
+		// An already-started inventory probe can finish after the failure.
+		w.setWheelViewsProven(true)
+		if inv := w.checkin().Inventory; inv == nil || inv.WheelImages || inv.IsolatedEnvironmentBuilds != after || inv.WheelImageViewFailure != reason {
+			t.Fatalf("inventory after launch failure = %+v", inv)
+		}
 	}
 }
 
@@ -5449,7 +5461,7 @@ func TestExplicitExtensionCheckRetriesLateViewFailure(t *testing.T) {
 			}
 			got, delivered := h.api.result()
 			if errors.Is(tc.err, env.ErrQualification) {
-				if !delivered || got.Outcome != contract.OutcomeJobFault || got.Cause == nil || got.Cause.Code != "qualification_failed" {
+				if !delivered || got.Outcome != contract.OutcomeJobFault || got.Cause == nil || got.Cause.Code != "qualification_failed" || got.Cause.Reason != tc.err.Error() {
 					t.Fatalf("genuine check failure lost its verdict: %+v", got)
 				}
 				return
@@ -5687,9 +5699,8 @@ func TestWheelImageInventoryNeedsProvenView(t *testing.T) {
 func TestWheelImageInventoryRecoversAfterReadOnlyStartup(t *testing.T) {
 	h := newHarness(t)
 	q, err := core.Open(core.Config{
-		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(),
+		DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(),
 		Variants: env.Variants, Register: env.Register,
-		LegacyFingerprint: func(contract.Spec) string { return "" },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -5785,7 +5796,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 	const gb = 1 << 30
 	now := w.clock.Now()
 	m := contract.MachineView{
-		ID: "a", Role: "node", Fresh: true, Lending: true, Prewarm: true,
+		ID: "a", Session: "s", Role: "node", Fresh: true, Lending: true, Prewarm: true,
 		Inventory: contract.Inventory{
 			Kind:        contract.MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: 8, RAMBytes: 32 * gb, Chassis: "server", IsolatedEnvironmentBuilds: "ready",
@@ -5811,7 +5822,7 @@ func TestStagingInventoryBeforeDemand(t *testing.T) {
 				host.Inventory.StorageRole = contract.NoRetainedData
 			}
 			host.BuildStaging = w.checkin().BuildStaging
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
+			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{host}, Jobs: []contract.JobView{j}})
 			if len(p.Starts) != 0 || len(p.Builds[m.ID]) != 0 || p.DiskNeed[m.ID] != 8*gb {
 				t.Errorf("cluster=%q private=%t staging=%v prewarm=%v starts=%v disk=%v", cluster, private, host.BuildStaging, p.Builds, len(p.Starts), p.DiskNeed)
 			}
@@ -5824,7 +5835,7 @@ func TestRegisteredBuilderYieldsWithoutLiveDemand(t *testing.T) {
 		t.Run(state, func(t *testing.T) {
 			h := newHarness(t)
 			w := h.w
-			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: plan.New(), Variants: env.Variants, Register: env.Register, LegacyFingerprint: func(contract.Spec) string { return "" }})
+			q, err := core.Open(core.Config{DB: filepath.Join(t.TempDir(), "queue.db"), Clock: h.clock, Planner: pour.New(), Variants: env.Variants, Register: env.Register})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -5906,7 +5917,7 @@ variants:
 				Variants: []contract.Variant{{Target: contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cuda"}, Cards: 1, FirstRunDevice: gb, CPUCores: 1, FirstRunHost: gb, Environment: &contract.EnvironmentRecipe{Key: "new-build"}}}}
 
 			m.Environments = w.checkin().Environments
-			p := plan.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
+			p := pour.New().Plan(contract.Snapshot{Now: now, Machines: []contract.MachineView{m}, Jobs: []contract.JobView{j}})
 			if prep.ctx.Err() == nil || len(p.Builds[m.ID]) != 1 || len(p.Builds[m.ID][0].Jobs) != 1 {
 				t.Fatalf("unexpected outcome %+v", p)
 			}
@@ -6338,7 +6349,7 @@ func TestASaveWorthLessThanSendingItIsDropped(t *testing.T) {
 	proc := h.runner.proc(0)
 	h.clock.Advance(time.Minute)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
-	h.until(func() bool { term, _, _, _ := proc.state(); return term > 0 }, false)
+	h.until(func() bool { term, _, _ := proc.state(); return term > 0 }, false)
 	proc.exit(contract.Exit{})
 	h.until(func() bool { return slices.Contains(h.ev.all(), "sending") }, false)
 	results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
@@ -6380,7 +6391,7 @@ func TestAJobPutAwayWhileItsWorkerRestartsIsNoFailure(t *testing.T) {
 		proc := h.runner.proc(0)
 		h.clock.Advance(time.Minute)
 		h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
-		h.until(func() bool { n, _, _, _ := proc.state(); return n > 0 }, false)
+		h.until(func() bool { n, _, _ := proc.state(); return n > 0 }, false)
 		results := func() int { h.api.mu.Lock(); defer h.api.mu.Unlock(); return len(h.api.results) }
 		if restart {
 			h.runner.mu.Lock()
@@ -6412,12 +6423,12 @@ func TestAFreezeAfterARefusalIsNoFailure(t *testing.T) {
 	proc := h.runner.proc(0)
 	h.clock.Advance(time.Minute)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
-	h.until(func() bool { n, _, _, _ := proc.state(); return n == 1 }, false)
+	h.until(func() bool { n, _, _ := proc.state(); return n == 1 }, false)
 	h.runner.mu.Lock()
 	h.runner.adopt[ref1] = proc
 	h.runner.mu.Unlock()
 	h.restart()
-	h.until(func() bool { n, _, _, _ := proc.state(); return n == 2 }, false)
+	h.until(func() bool { n, _, _ := proc.state(); return n == 2 }, false)
 	if err := os.WriteFile(filepath.Join(proc.dirs.Checkpoint, contract.CheckpointRefused), []byte("it left a background process running (x)"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -6442,7 +6453,7 @@ func TestAJobsOwnFileIsNoRefusal(t *testing.T) {
 	h.until(func() bool { return h.runner.count() == 1 }, false)
 	proc := h.runner.proc(0)
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActStop, Save: true, Cause: contract.StopLeave}}})
-	h.until(func() bool { n, _, _, _ := proc.state(); return n == 1 }, false)
+	h.until(func() bool { n, _, _ := proc.state(); return n == 1 }, false)
 	if err := os.WriteFile(filepath.Join(proc.dirs.Checkpoint, contract.CheckpointRefused), []byte("mine"), 0o600); err != nil {
 		t.Fatal(err)
 	}

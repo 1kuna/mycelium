@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/internal/paged"
 )
 
 func TestReliabilitySeparatesFaultsFromPolicyStops(t *testing.T) {
@@ -71,11 +70,5 @@ func TestReliabilitySeparatesFaultsFromPolicyStops(t *testing.T) {
 	if later, err := e.q.Reliability(through.Add(time.Second), through.Add(time.Hour)); err != nil || later.Ran != 0 {
 		t.Errorf("a later period counted %+v, %v", later, err)
 	}
-	replica, _, _ := migrateCommands(t, e)
-	must(t, replica.data.Read(t.Context(), func(v *paged.View) error {
-		if member, err := (queueView{pin: v}).reliability(from, through); err != nil || !reflect.DeepEqual(member, want) {
-			t.Errorf("the paged read %+v, %v", member, err)
-		}
-		return nil
-	}))
+
 }

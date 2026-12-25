@@ -75,16 +75,27 @@ func init() {
 }
 
 // summed lists the tables whose rows carry a checksum.
-var summed = slices.DeleteFunc(append(slices.Clone(sourceTables), manifests), func(table string) bool {
-	return columns(table, false) == nil
-})
+var summed = append(rowTables(), "changes", "meta", manifests)
+
+// rowTables lists the tables of records, in name order.
+func rowTables() []string {
+	return slices.Sorted(func(yield func(string) bool) {
+		for _, tables := range []map[string][]string{keyed, appended} {
+			for table := range tables {
+				if !yield(table) {
+					return
+				}
+			}
+		}
+	})
+}
 
 // keyColumn names a row in an error message.
 func keyColumn(table string) string {
 	if _, ok := appended[table]; ok {
 		return "n"
 	}
-	if names := columns(table, false); names != nil {
+	if names := columns(table); names != nil {
 		return names[0]
 	}
 	return "id"
@@ -92,7 +103,7 @@ func keyColumn(table string) string {
 
 // rowSum is the checksum of the row that alias names in a statement.
 func rowSum(table, alias string) string {
-	names := columns(table, false)
+	names := columns(table)
 	if _, ok := appended[table]; ok {
 		names = append([]string{"n"}, names...)
 	}
@@ -103,10 +114,9 @@ func sumColumn(table string) string {
 	return ", sum BLOB GENERATED ALWAYS AS (" + rowSum(table, "") + ") STORED"
 }
 
-// intact is a SQL condition: the row is exactly what was written. Seeds
-// have their own digest and may predate row checksums.
+// intact is a SQL condition: the row is exactly what was written.
 func (t *Tx) intact(table, alias string) string {
-	if t.db == nil || t.db.role != standalone || !slices.Contains(summed, table) {
+	if !slices.Contains(summed, table) {
 		return "1"
 	}
 	return alias + "sum IS " + rowSum(table, alias)
@@ -457,7 +467,7 @@ func addChecksums(tx *sql.Tx) error {
 		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return err
 		}
-		names := prefixed(columns(table, false))
+		names := prefixed(columns(table))
 		steps := []string{
 			strings.Replace(tableSchema(table), " "+table+"(", " "+table+"_sums(", 1),
 			"INSERT INTO " + table + "_sums(rowid" + names + ") SELECT rowid" + names + " FROM " + table + " ORDER BY rowid",

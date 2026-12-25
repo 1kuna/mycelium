@@ -38,13 +38,13 @@ func objectID(volume [16]byte, parent, file *syscall.Stat_t, sec, nsec int64) (s
 	// Device numbers only establish that the live object is on the
 	// volume queried through the directory. They can change at remount.
 	if parent.Dev != file.Dev {
-		return "", ErrMemberCopy
+		return "", ErrCopy
 	}
 	if volume == ([16]byte{}) {
 		return "", ErrVolumeID
 	}
 	if file.Ino == 0 {
-		return "", ErrUnstableIdentity
+		return "", ErrInode
 	}
 	if sec == 0 {
 		return "", ErrBirthTime

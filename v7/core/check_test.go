@@ -31,13 +31,17 @@ type contentBlobs struct {
 }
 
 func (b contentBlobs) Open(_ context.Context, r contract.FileRef) (io.ReadCloser, error) {
+	b.mu.Lock() // the queue compares in the background
+	defer b.mu.Unlock()
 	return io.NopCloser(bytes.NewReader(b.data[r.SHA256])), nil
 }
 
 func (b contentBlobs) keep(s string) contract.FileManifest {
 	sum := sha256.Sum256([]byte(s))
 	r := contract.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(s))}
+	b.mu.Lock()
 	b.data[r.SHA256] = []byte(s)
+	b.mu.Unlock()
 	b.add(r)
 	return contract.FileManifest{"out.json": r}
 }
@@ -148,8 +152,7 @@ func newFormRig(t *testing.T, macs int, others ...contract.Variant) *formRig {
 		return environment.Checked(s, append(append(out, contract.Variant{Target: contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}, Cards: 1, CPUCores: 1, Exclusive: true,
 			Form: &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}}), others...))
 	}
-	must(t, e.q.Close())
-	f.open(t)
+	f.restart(t)
 	f.home = gpuStation(f.rig, "home", "linux", "amd64", "xpu")
 	f.home.report(t)
 	for i := range macs {
@@ -339,13 +342,11 @@ func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 // neither run rebuilt nor checked.
 func TestRebuiltFormsForSomeProjects(t *testing.T) {
 	t.Parallel()
-	for _, listed := range []bool{true, false} {
+	for _, only := range [][]string{{}, {"someone-else"}, {"someone-else", spec("python", "a.py").Project}} { // [] is no project at all
+		listed := len(only) == 2
 		f := newFormRig(t, 1)
 		f.know(t, metalForm, contract.FormResult{Shown: true})
-		f.q.cfg.RebuildOnly = []string{"someone-else"}
-		if listed {
-			f.q.cfg.RebuildOnly = append(f.q.cfg.RebuildOnly, spec("python", "a.py").Project)
-		}
+		f.q.cfg.RebuildOnly = only
 		started := false
 		for range 6 {
 			f.job(t)
@@ -457,7 +458,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 				t.Fatalf("asked for again at once: %+v, %+v, plan %+v", r.Recipe, f.q.obs, f.q.plan.Builds["mac0"])
 			}
 			vs, _ := f.cfg.Variants(spec("python", "a.py"), nil)
-			est := learn.BuildCommitted(f.q.learned, f.q.obs).Estimate(contract.EstimateInput{Program: f.q.program(f.q.jobs[second])}, vs[1],
+			est := learn.Build(f.q.learned, f.q.obs, time.Now().AddDate(100, 0, 0)).Estimate(contract.EstimateInput{Program: f.q.program(f.q.jobs[second])}, vs[1],
 				contract.MachineView{ID: "mac0", Inventory: f.q.machines["mac0"].rec.Inventory})
 			if (est.Refused != "") != tc.refused {
 				t.Fatalf("refused %q", est.Refused)
@@ -497,9 +498,8 @@ func TestAFormIsNoReasonToWait(t *testing.T) {
 	t.Parallel()
 	for _, planner := range []contract.Planner{plan.New(), pour.New()} {
 		f := newFormRig(t, 1)
-		must(t, f.q.Close())
 		f.cfg.Planner = planner
-		f.open(t)
+		f.restart(t)
 		f.home, f.macs[0] = gpuStation(f.rig, "home", "linux", "amd64", "xpu"), gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
 		mac := f.macs[0]
 		mac.Inventory.RAMBytes *= 4

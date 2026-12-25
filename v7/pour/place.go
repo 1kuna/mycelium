@@ -26,6 +26,7 @@ type claim struct {
 	at   time.Time // when the room is expected now
 	due  time.Time // when it was first expected
 	soon bool      // it is being cleared now, and may be free any moment
+	here bool      // a build's RAM, all of it free already: nothing has to go first
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -84,6 +85,11 @@ func (p *pass) place(j *job) {
 		}
 		at := later(c.at, p.soon(c.r.m))
 		p.out.Reasons[v.ID], j.aim = p.reason(contract.ReasonFasterElsewhere, c.r.m.v.ID, &at, c.r.why()), aim{c.r, c.devs, c.at}
+		if best.r.m.used() && !c.r.m.used() {
+			x := p.waitsForRoom(c.r, &at)
+			x.Detail += "; someone works on " + best.r.m.v.ID + ", so it is the last choice"
+			p.out.Reasons[v.ID] = x
+		}
 		c.r.queue()
 		if len(c.r.m.claims) == 0 {
 			c.due = c.at
@@ -112,7 +118,7 @@ func (p *pass) place(j *job) {
 func (p *pass) roomy(j *job) []*route {
 	routes := p.routes(j)
 	hold := func(now bool) bool {
-		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && r.holds && !(now && r.squeezed) })
+		return slices.ContainsFunc(routes, func(r *route) bool { return r.never == "" && r.holds && !(now && (r.squeezed || r.short)) })
 	}
 	// Where only an owner's own programs stand in the way, nobody can say when
 	// they leave. The job waits for that as long as it would run, and no more;
@@ -178,15 +184,25 @@ type stuck struct {
 
 // sooner is the machine j does better to wait for than to start now: it
 // would finish there clearly sooner, even behind the work already waiting.
-// Work that can carry on elsewhere starts now and moves later.
+// Work that can carry on elsewhere starts now and moves later. A machine that
+// someone works on is the last choice: j leaves it alone if another starts it
+// about as soon, counted from when it queued, so that it waits only once.
 func (p *pass) sooner(j *job, routes []*route, now choice) *claim {
-	if urgent(j) || j.v.Resumable {
+	if urgent(j) {
+		return nil
+	}
+	if now.r.m.used() {
+		if c := p.instead(j, routes, now.r.ready+p.bearable(now.r)-p.now.Sub(j.v.Queued)); c != nil {
+			return c
+		}
+	}
+	if j.v.Resumable {
 		return nil
 	}
 	var best *claim
 	soonest := now.finish - min(now.r.spread, now.finish/2)
 	for _, r := range routes {
-		if !r.open() || !r.known {
+		if !r.open() || !r.known || r.m.used() && !now.r.m.used() {
 			continue
 		}
 		at, devs, ok := p.opening(r, true)
@@ -237,11 +253,12 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice, v.Allowed, v.Excluded,
+	fmt.Fprintf(&b, "%d|%s|%s|%s|%s|%s|%s|%t|%v|%v|%v|%t|%t|%v|%v", j.tier, v.Project, v.Group, v.Work, v.MemoryWork, v.PinHost, v.PinDevice,
+		v.Allowed == nil, v.Allowed, v.Excluded, v.Closed, // nil allows any machine, and empty none
 		v.Ephemeral, v.Resumable || v.Preemptible, v.WallTime, v.PrivateDisk)
 	for i := range v.Variants {
 		x := &v.Variants[i]
@@ -271,9 +288,10 @@ func (h *hold) owes(j *job) bool {
 }
 
 // atOnce says whether h's work gives way to j whatever it loses. Urgent work
-// starts as soon as it can, and low work only borrows what nothing else
-// wants. But low work that starts over does so once: if every arrival could
-// send it back again it would never finish, and all of its time is lost.
+// starts as soon as it can, and low work whose progress can be kept makes way
+// for anything, as does low work submitted for idle time only. Other low work
+// that would start over is weighed like any other: near its end, waiting for
+// it costs less than doing it again.
 func (p *pass) atOnce(j *job, h *hold) bool {
 	switch {
 	case urgent(j) || j.lent(h):
@@ -281,7 +299,7 @@ func (p *pass) atOnce(j *job, h *hold) bool {
 	case h.a == nil || h.j == nil || j.tier >= h.tier || j.v.Spare:
 		return false
 	}
-	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.a.Ref.Attempt <= 1 || h.a.Resumable && !h.a.LastSave.IsZero() || h.a.CanMove != "")
+	return j.v.Priority == "urgent" || h.j.v.Priority == "low" && (h.j.v.Spare || p.keeps(h))
 }
 
 func (p *pass) limit(v *contract.JobView) string {
@@ -341,7 +359,40 @@ func (p *pass) best(routes []*route, skip *machine) choice {
 			now = append(now, c)
 		}
 	}
-	return pick(now)
+	return pick(p.lastly(now))
+}
+
+// lastly leaves out the machines that someone works on while another could
+// start the job about as soon. Urgent work goes where it is done first.
+func (p *pass) lastly(now []choice) []choice {
+	soonest := contract.Unknown
+	for _, c := range now {
+		if !c.r.m.used() && !c.back && !c.r.squeezed && !urgent(c.r.j) {
+			soonest = min(soonest, c.r.ready)
+		}
+	}
+	return slices.DeleteFunc(now, func(c choice) bool { return c.r.m.used() && soonest <= c.r.ready+p.bearable(c.r) })
+}
+
+// instead is the machine j does better to wait for than one that someone
+// works on, which could start it after so long: it starts j soonest of the
+// others, and by the limit.
+func (p *pass) instead(j *job, routes []*route, limit time.Duration) *claim {
+	var best *claim
+	for _, r := range routes {
+		if r.m.used() || !r.open() {
+			continue
+		}
+		at, devs, ok := p.opening(r, true)
+		if !ok {
+			continue
+		}
+		at = at.Add(r.m.queued[r.width > 0])
+		if starts := at.Sub(p.now) + r.ready; starts <= limit {
+			limit, best = starts, &claim{j: j, r: r, devs: devs, at: at}
+		}
+	}
+	return best
 }
 
 func pick(now []choice) choice {
@@ -423,7 +474,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	}
 	grown := *r
 	if r.guessed { // it may turn out large, and use all of a card
-		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.width > 0
+		grown.ram, grown.rest = max(r.ram, m.reach(r.j, m.lends(g))), r.unsized[1]
 	}
 	h := m.add(&grown, devs, p.now.Add(r.ready))
 	defer m.drop(h)
@@ -460,7 +511,7 @@ func (p *pass) hardEnd(h *hold) time.Time {
 // higher, bears less.
 func (p *pass) brief(r *route, finish time.Duration) bool {
 	return r.known && !slices.ContainsFunc(r.m.claims, func(c *claim) bool {
-		if (urgent(c.j) || c.j.tier < r.j.tier) && finish+r.spread > p.bearable(c) {
+		if (urgent(c.j) || c.j.tier < r.j.tier) && finish+r.spread > p.bearable(c.r) {
 			return true
 		}
 		since := p.out.Openings[c.j.v.ID].Since
@@ -480,7 +531,7 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 	}
 	leaves := p.grace(&contract.RunningAttempt{Machine: r.m.v.ID, Resumable: v.Resumable}, r.j)
 	for _, c := range r.m.claims {
-		if c.soon || leaves > p.bearable(c) {
+		if c.soon || leaves > p.bearable(c.r) || c.r.build { // a build can't call it back
 			return false
 		}
 		if c.at.After(p.now) || !r.m.noServer(c.r) {
@@ -490,14 +541,14 @@ func (p *pass) worthBack(r *route, finish time.Duration) bool {
 	return v.Resumable && left > r.ready+2*p.typical.beat || r.known && finish+r.spread <= left || v.Preemptible && finish <= left
 }
 
-// bearable is how much later c's job may start because its room was lent
-// out: what a plan and its delivery take anyway, or a tenth of the job's own
-// run, which is less than two runs of one job usually differ by.
-func (p *pass) bearable(c *claim) time.Duration {
-	if urgent(c.j) {
+// bearable is how much later r's job may start so that others are better off:
+// what a plan and its delivery take anyway, or a tenth of the job's own run,
+// which is less than two runs of one job usually differ by.
+func (p *pass) bearable(r *route) time.Duration {
+	if urgent(r.j) {
 		return 2 * p.typical.beat
 	}
-	return max(2*p.typical.beat, c.r.run/10)
+	return max(2*p.typical.beat, r.run/10)
 }
 
 // honors checks that every claim still fits beside n when its time comes, in
@@ -538,6 +589,9 @@ func (m *machine) honors(n *hold, g gone) bool {
 
 // out says whether h will have left when c needs its room.
 func (c *claim) out(h *hold) bool {
+	if c.here {
+		return false
+	}
 	if c.soon {
 		return h.leaves
 	}
@@ -686,7 +740,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			o.cost += l.cost
 			o.tier = min(o.tier, l.h.tier)
 			if l.h.a != nil {
-				hold = max(hold, p.grace(l.h.a, l.h.j)+r.m.v.Allowance)
+				hold = max(hold, p.leaves(l.h)+r.m.v.Allowance)
 			}
 		}
 		o.finish = hold + r.finish(nil, removed)
@@ -798,6 +852,11 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 		}
 	}
 	l.cost = p.loss(h)
+	if !urgent(j) && !p.keeps(h) {
+		// What it lost before counts too. Each stop may be worth it by itself,
+		// but work that comes again and again would keep it from ever finishing.
+		l.cost += h.j.v.Thrown
+	}
 	if l.to.r != nil {
 		l.cost = max(l.cost, p.there(h, l.to)-h.end.Sub(p.now))
 	} else if h.r != nil {
@@ -806,50 +865,73 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	return l, true
 }
 
-// loss is the work a stop throws away, or the time saving it takes.
+// loss is the work a stop throws away, or the time keeping it takes.
 func (p *pass) loss(h *hold) time.Duration {
 	ran := max(0, p.now.Sub(h.start))
-	if h.a.Launching || h.j != nil && h.j.v.Replica { // an engine has no progress to lose, only its load
+	switch {
+	case h.a.Launching || h.j != nil && h.j.v.Replica: // an engine has no progress to lose, only its load
 		return p.typical.beat
+	case h.a.CanMove == contract.MoveProgram:
+		return min(ran, freezing(h))
+	case !p.keeps(h):
+		return ran
 	}
-	if h.a.CanMove != "" || h.a.Resumable {
-		if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {
-			return min(ran, save)
-		}
-		if h.a.CanMove == "" && h.a.LastSave.IsZero() {
-			return ran // it has never shown that it can save
-		}
-		return min(ran, p.typical.beat)
+	if save := p.saving(h.j, h.a.Machine); save != contract.Unknown {
+		return min(ran, save)
 	}
-	return ran
+	return min(ran, p.typical.beat)
+}
+
+// keeps says whether h carries on after a stop where it was. A program that
+// can be frozen does from its first moment. One that saves by itself has to
+// have shown it: it has saved before, or a job like it has and it has not yet
+// been stopped in vain itself.
+func (p *pass) keeps(h *hold) bool {
+	switch {
+	case h.a.CanMove == contract.MoveProgram:
+		return true
+	case !h.a.Resumable:
+		return false
+	}
+	return !h.a.LastSave.IsZero() || h.j != nil && h.j.v.Thrown == 0 && p.saving(h.j, h.a.Machine) != contract.Unknown
 }
 
 // there is how long h would still take if it moved: stopping, getting ready
 // again, and the part of the work it does not take along. Work that has
 // outlasted its history here would outlast it there too.
 func (p *pass) there(h *hold, to choice) time.Duration {
-	kept, whole := max(0, p.now.Sub(h.start))-p.loss(h), max(1, h.end.Sub(h.start))
+	lost, leave := p.loss(h), p.grace(h.a, h.j)
+	if h.a.CanMove == contract.MoveProgram {
+		lost, leave = 0, carrying(h, to)
+	}
+	kept, whole := max(0, p.now.Sub(h.start))-lost, max(1, h.end.Sub(h.start))
 	left := 1 - min(1, float64(kept)/float64(whole))
 	longer := max(1, float64(whole)/float64(max(1, h.r.run)))
-	leave := p.grace(h.a, h.j)
-	if h.a.CanMove == contract.MoveProgram {
-		leave = carrying(h, to)
-	}
 	return leave + to.r.ready + time.Duration(min(left*longer*float64(to.finish-to.r.ready), float64(contract.Unknown)/4))
 }
 
-// carrying is how long a frozen program is on its way: freezing and thawing
-// it, packing its memory, and sending that to the file store and on. The
-// first two were measured between a Mac and a Linux machine and hardly
-// depend on either; the links are measured per machine. A link nothing has
-// crossed yet has no price, so nothing is sent over it.
+func freezing(h *hold) time.Duration { return contract.FreezeTime(uint64(max(0, h.need["ram"]))) }
+
+// leaves is how soon h should be gone once it is told to stop. A program that
+// is frozen has far longer than that before it is ended.
+func (p *pass) leaves(h *hold) time.Duration {
+	if h.a.CanMove == contract.MoveProgram {
+		return freezing(h)
+	}
+	return p.grace(h.a, h.j)
+}
+
+// carrying is how long a frozen program is on its way: freezing it, and
+// sending its memory to the file store and on. The links are measured per
+// machine. A link nothing has crossed yet has no price, so nothing is sent
+// over it.
 func carrying(h *hold, to choice) time.Duration {
 	size := float64(max(0, h.need["ram"]))
 	from, there := h.r.est.FetchRate, to.r.est.FetchRate
 	if from <= 0 || there <= 0 {
 		return contract.Unknown / 4
 	}
-	return 4*time.Second + time.Duration((size/(1<<30)*3+size/from+size/there)*float64(time.Second))
+	return freezing(h) + time.Duration((size/from+size/there)*float64(time.Second))
 }
 
 // elsewhere is the best place other than its own cards for h to run now.
@@ -927,7 +1009,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 	if !ok {
 		return false
 	}
-	// Grace is the most a stop may take. It can be over any moment.
+	// That is the most the stop should take. It can be over any moment.
 	p.claim(&claim{j: j, r: r, devs: devs, at: at, due: p.now, soon: true})
 	j.aim = aim{r, devs, at}
 	p.out.Reasons[j.v.ID] = p.reason(contract.ReasonReleasing, r.m.v.ID, &at, "")
@@ -946,9 +1028,9 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	}
 	if to.r != nil {
 		s.To = to.r.m.v.ID
-		to.r.m.add(to.r, to.devs, p.now.Add(grace)) // nobody else takes its place there
+		to.r.m.add(to.r, to.devs, p.now.Add(p.leaves(h))) // nobody else takes its place there
 	}
-	h.leaves, h.end = true, p.now.Add(grace+p.byID[h.a.Machine].v.Allowance)
+	h.leaves, h.end = true, p.now.Add(p.leaves(h)+p.byID[h.a.Machine].v.Allowance)
 	p.out.Stops = append(p.out.Stops, s)
 }
 
@@ -1013,12 +1095,20 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			}
 		}
 	}
+	if best != nil && best.r.m.used() && !urgent(j) {
+		if c := p.instead(j, routes, best.at.Sub(p.now)+best.r.m.queued[best.r.width > 0]+best.r.ready+p.bearable(best.r)); c != nil {
+			best = c
+		}
+	}
 	var near *contract.Reason
 	var there *route
-	var never []string
+	var never, short []string
 	for _, r := range routes {
+		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
+			short = append(short, r.block.Detail)
+		}
 		if best != nil {
-			break
+			continue
 		}
 		if r.never != "" {
 			if !slices.Contains(never, r.never) {
@@ -1035,6 +1125,11 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	if best == nil {
 		if near != nil {
 			there.m.wanted[there.width > 0], j.aim = true, aim{r: there}
+			if len(short) > 0 && near.Code == contract.ReasonMemoryHeadroom {
+				near.Detail = "no machine can start it now: " + strings.Join(short, "; ")
+			} else if len(short) > 0 {
+				near.Detail += "; " + strings.Join(short, "; ")
+			}
 			return *near, nil
 		}
 		slices.Sort(never)
@@ -1044,7 +1139,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	j.aim = aim{best.r, best.devs, best.at.Add(m.queued[best.r.width > 0])}
 	if best.r.missing != nil {
 		at := later(best.at, p.soon(m).Add(best.r.ready))
-		return p.reason(contract.ReasonPreparing, m.v.ID, &at, "its environment is being built"), best
+		return p.reason(contract.ReasonPreparing, m.v.ID, &at, strings.Join(append([]string{p.preparing(j, best.r)}, short...), "; ")), best
 	}
 	at := later(best.at, p.soon(m))
 	if len(m.claims) > 0 {
@@ -1110,7 +1205,7 @@ func (p *pass) move() {
 				continue
 			}
 			c := p.elsewhere(h)
-			if c.r == nil || !frozen && !c.r.known {
+			if c.r == nil || !frozen && (!c.r.known || c.r.m.used() && !m.used()) {
 				continue
 			}
 			if frozen || h.end.Sub(p.now)-p.there(h, c) > h.r.spread+c.r.spread {
@@ -1127,6 +1222,13 @@ func (p *pass) relieve() {
 		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
 			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
 			continue
+		}
+		building := false
+		for _, e := range m.v.Environments {
+			building = building || e.HeldRAM > 0
+		}
+		if building {
+			continue // its worker has the builds give theirs back first
 		}
 		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
 		causes := func(h *hold) bool { return short || h.over > 0 }

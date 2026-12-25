@@ -77,8 +77,6 @@ func (p *execProcess) Custody() contract.Custody      { return contract.Custody{
 func (p *execProcess) Done() <-chan contract.Exit     { return p.done }
 func (p *execProcess) Terminate() error               { return p.cmd.Process.Signal(os.Interrupt) }
 func (p *execProcess) Kill() error                    { return p.cmd.Process.Kill() }
-func (p *execProcess) Freeze() error                  { return nil }
-func (p *execProcess) Thaw(bool) error                { return nil }
 func (p *execProcess) Background(bool, float64) error { return nil }
 func (p *execProcess) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
@@ -181,6 +179,7 @@ func TestStaleEnvironmentWaitsForRecoveredUsers(t *testing.T) {
 func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	need(t, "uv")
 	need(t, "python3")
+	t.Setenv("LD_LIBRARY_PATH", "/worker/gpu/lib")
 	src := t.TempDir()
 	version := run(t, src, "python3", "-c", "import sys; print(f'{sys.version_info[0]}.{sys.version_info[1]}')")
 	os.WriteFile(filepath.Join(src, "pyproject.toml"), []byte("[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">="+version+"\"\ndependencies = []\n"), 0644)
@@ -259,6 +258,11 @@ func TestUVBuildCachesAndRebuildsAfterEviction(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(act.Dir, "venv", "bin", "python")); err != nil || !strings.HasPrefix(act.Env["PATH"], filepath.Join(act.Dir, "venv", "bin")) {
 		t.Fatalf("activation %+v: %v", act, err)
+	}
+	// A GPU toolkit on the worker must not replace a library the lock pinned.
+	if libs := act.Env["LD_LIBRARY_PATH"]; runtime.GOOS == "linux" &&
+		(!strings.HasPrefix(libs, filepath.Join(act.Dir, "venv", "lib")+":") || !strings.HasSuffix(libs, ":/worker/gpu/lib")) {
+		t.Fatalf("library folders %q: want the environment's before the worker's", libs)
 	}
 	if got := run(t, src, filepath.Join(act.Dir, "venv", "bin", "fixture")); got != "42" {
 		t.Fatalf("wrapper output %q, want 42", got)
@@ -462,6 +466,7 @@ esac
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("LD_LIBRARY_PATH", "")
 	c, runner, _ := newCache(t)
 	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json",
 		Files: map[string][]byte{
@@ -482,6 +487,9 @@ esac
 		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
 		act.Env["CONDA_PREFIX"] != prefix {
 		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
+	}
+	if libs := act.Env["LD_LIBRARY_PATH"]; libs != "" {
+		t.Fatalf("a worker without library folders gave the job %q", libs)
 	}
 }
 
@@ -940,6 +948,58 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 }
 
+// An extension check runs under its own project, so its pass was kept with an
+// image the live project never uses, and the first live job checked again.
+func TestPassCountsForEveryProjectsImage(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	c.project = newCacheAt(ProjectWheelCache(c.root), nil, c.run, c.clock)
+	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
+	qualify := func(project string, change func(*contract.EnvRequest)) (string, int) {
+		t.Helper()
+		recipe := contract.EnvironmentRecipe{Platform: "fake", LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{
+			"requirements.txt": []byte("docopt @ git+https://github.com/docopt/docopt@" + strings.Repeat("a", 40) + "\n")}}
+		selectIsolatedRecipe(&recipe, project)
+		recipe = recipe.SelectImage()
+		if !recipe.IsolatedImage() {
+			t.Fatal("the recipe has no image")
+		}
+		req := contract.EnvRequest{Recipe: recipe, Target: x.Variants[0].Target, Extension: x, Devices: []contract.Device{card},
+			JobEnv: attemptEnv(t, x), ExtensionCache: t.TempDir()}
+		if change != nil {
+			change(&req)
+		}
+		before := len(runner.started())
+		act := contract.Activation{Key: recipe.ImageKey, Dir: t.TempDir(), Env: map[string]string{}}
+		if err := c.qualify(t.Context(), c, req, act, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(c.project.root, imageChecksDir, recipe.ImageKey), len(runner.started()) - before
+	}
+	checked, runs := qualify(contract.ExtensionCheckProject, nil)
+	if runs != 1 {
+		t.Fatalf("first check ran %d times", runs)
+	}
+	live, runs := qualify("live", nil)
+	if live == checked || runs != 0 {
+		t.Fatalf("the live project checked %d times after a pass", runs)
+	}
+	if err := os.RemoveAll(checked); err != nil { // evicted with its image
+		t.Fatal(err)
+	}
+	if _, runs = qualify("live", nil); runs != 0 {
+		t.Fatal("the pass went with the other project's image")
+	}
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Recheck = true }); runs != 1 {
+		t.Fatal("an explicit check reused a pass")
+	}
+	other := card
+	other.Identity = "right"
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Devices = []contract.Device{other} }); runs != 1 {
+		t.Fatal("another card inherited the pass")
+	}
+}
+
 // A second activation can fail the automatic check while the explicit
 // check's original environment still has its own pass.
 func TestQualificationAcrossActivations(t *testing.T) {
@@ -1102,65 +1162,42 @@ func (r refusedCheck) Start(ctx context.Context, spec contract.ProcessSpec) (con
 	return r.Runner.Start(ctx, spec)
 }
 
-func TestQualificationRecoversAfterHostRefusal(t *testing.T) {
-	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+// A check the machine refused or ended says nothing about the extension there.
+func TestQualificationRecoversAfterHostFailure(t *testing.T) {
+	cause := func(code string) contract.Cause { return contract.Cause{Class: "host", Code: code} }
+	refused := func(code string) refusedCheck { return refusedCheck{err: &contract.CauseError{Cause: cause(code)}} }
+	ended := func(code string) refusedCheck {
+		c := cause(code)
+		return refusedCheck{exit: &contract.Exit{Code: -1, Signaled: true, Cause: &c}}
+	}
+	for code, fail := range map[string]refusedCheck{
+		contract.CauseDiskHeadroom:   refused(contract.CauseDiskHeadroom),
+		contract.CauseMemoryHeadroom: refused(contract.CauseMemoryHeadroom),
+		contract.CauseGPUServerLost:  ended(contract.CauseGPUServerLost),
+		contract.CauseExitUnknown:    ended(contract.CauseExitUnknown),
+		"":                           {err: contract.ErrPublicViewUnavailable},
+	} {
 		t.Run(code, func(t *testing.T) {
 			x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 			v := x.Variants[0]
 			c, runner, _ := newCache(t)
 			req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-			refusal := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: code}}
-			c.run = refusedCheck{Runner: runner, err: refusal}
-			if _, err := c.Prepare(t.Context(), req); !errors.Is(err, refusal) || errors.Is(err, ErrQualification) {
-				t.Errorf("check-only job would receive a verdict for a host refusal: %v", err)
+			fail.Runner = runner
+			c.run = fail
+			_, err := c.Prepare(t.Context(), req)
+			var host *contract.CauseError
+			if known := errors.As(err, &host) && host.Cause.Class == "host" && host.Cause.Code == code; errors.Is(err, ErrQualification) ||
+				!known && (code != "" || !errors.Is(err, fail.err)) {
+				t.Errorf("the check's failure became a verdict or lost its cause: %v", err)
 			}
 			c.run = runner
 			act, err := c.Prepare(t.Context(), req)
 			if err != nil {
-				t.Fatalf("host refusal prevented recovery: %v", err)
+				t.Fatalf("the failure kept the extension off this machine: %v", err)
 			}
 			c.Release(append(act.SidecarKeys, act.Key)...)
 		})
 	}
-}
-
-// A check that the machine ended says nothing about the extension there.
-func TestLostCheckIsNoVerdict(t *testing.T) {
-	for _, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown} {
-		x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
-		v := x.Variants[0]
-		c, runner, _ := newCache(t)
-		req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-		c.run = refusedCheck{Runner: runner, exit: &contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}}
-		_, err := c.Prepare(t.Context(), req)
-		var lost *contract.CauseError
-		if !errors.As(err, &lost) || lost.Cause.Code != code || lost.Cause.Class != "host" || errors.Is(err, ErrQualification) {
-			t.Errorf("%s: %v", code, err)
-		}
-		c.run = runner
-		act, err := c.Prepare(t.Context(), req)
-		if err != nil {
-			t.Fatalf("%s kept the extension off this machine: %v", code, err)
-		}
-		c.Release(append(act.SidecarKeys, act.Key)...)
-	}
-}
-
-func TestQualificationCanRetryAfterViewAttachmentFailure(t *testing.T) {
-	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
-	v := x.Variants[0]
-	c, runner, _ := newCache(t)
-	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-	c.run = refusedCheck{Runner: runner, err: contract.ErrPublicViewUnavailable}
-	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
-		t.Fatalf("lost typed view failure: %v", err)
-	}
-	c.run = runner
-	act, err := c.Prepare(t.Context(), req)
-	if err != nil {
-		t.Fatalf("host view failure prevented the next check: %v", err)
-	}
-	c.Release(append(act.SidecarKeys, act.Key)...)
 }
 
 // r6.77 extension digests are the SHA-256 of the files' JSON: an extension

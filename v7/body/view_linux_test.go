@@ -3,15 +3,19 @@ package body
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
@@ -41,7 +45,7 @@ func (here) List(d string) (*Listing, error) {
 
 func (here) Place(p, _ string) (string, error)  { return p, nil }
 func (h here) Again(d string) (*Listing, error) { return h.List(d) }
-func (here) Listens(port string) (bool, error)  { return Listens(port) }
+func (here) InUse(what string) (bool, error)    { return InUse(what) }
 
 // asRoot says whether this test is root. Where it may become root it runs the
 // test again that way, and passes or fails with it.
@@ -52,7 +56,25 @@ func asRoot(t *testing.T) bool {
 	if os.Getenv("CI") != "true" {
 		t.Skip("mounting takes root")
 	}
-	out, err := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.run=^"+t.Name()+"$").CombinedOutput()
+	f, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c := exec.Command("sudo", "-n", os.Args[0], "-test.v", "-test.timeout=30s", "-test.run=^"+t.Name()+"$")
+	c.Stdout, c.Stderr = f, f
+	if err := c.Start(); err != nil {
+		t.Fatal("as root: ", err)
+	}
+	// A process stuck in the kernel can't be killed, so this doesn't wait for that.
+	ended := make(chan error, 1)
+	go func() { ended <- c.Wait() }()
+	select {
+	case err = <-ended:
+	case <-time.After(40 * time.Second):
+		err = errors.New("it doesn't end")
+	}
+	out, _ := os.ReadFile(f.Name())
 	if t.Logf("%s", out); err != nil || !strings.Contains(string(out), "--- PASS: "+t.Name()) {
 		t.Fatal("as root: ", err)
 	}
@@ -145,6 +167,9 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 	defer uc.Close()
 	_, udp, _ := net.SplitHostPort(uc.LocalAddr().String())
 	for script, reaches := range map[string]string{
+		"cat /proc/net/tcp >l; sleep 1":                                          "/net/tcp",
+		"cat /proc/locks >l":                                                     "/proc/locks",
+		"cat /proc/self/mountinfo /proc/net/dev /proc/cpuinfo >l":                "",
 		"cat " + home + "/there; echo x >f; mkdir d; mv f d; rm -r d":            "",
 		"echo x >/tmp/mine; mkdir /tmp/d; rm -r /tmp/mine /tmp/d":                "",
 		"[ -e " + home + "/none ] || [ -e /dev/none ] || exit 0":                 "",
@@ -165,7 +190,9 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		"(echo >/dev/tcp/127.0.0.1/1) 2>/dev/null; exit 0":            "", // nobody listens at home either
 		"while [ ! -e " + home + "/later ]; do sleep .1; done":        home + "/later",
 	} {
-		time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		if reaches == home+"/later" { // only here: it must not be there before this one looks
+			time.AfterFunc(time.Second, func() { _ = os.WriteFile(home+"/later", nil, 0o644) })
+		}
 		room := t.TempDir()
 		if err := syscall.Mount("t", room, "tmpfs", 0, ""); err != nil {
 			t.Skip(err)
@@ -186,7 +213,100 @@ func TestAJobThatReachesFurtherIsNoticed(t *testing.T) {
 		}
 		_ = v.Close(room)
 		_ = syscall.Unmount(room, syscall.MNT_DETACH)
-		_ = os.Remove(home + "/later")
+	}
+}
+
+// By the time a lock is heard of, its file's number may be another file's.
+func TestALockCountsWhenItsFileIsNotNamed(t *testing.T) {
+	own := t.TempDir()
+	f, err := os.Create(own + "/new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c := &calls{own: []string{own}}
+	for _, call := range []int{unix.SYS_FLOCK, unix.SYS_FCNTL} {
+		e := &event{call: call, pid: os.Getpid(), args: [4]uint64{uint64(f.Fd())}}
+		if why, _ := c.reach(e); why == "" {
+			t.Errorf("call %d on a file the kernel didn't name was taken for %s", call, f.Name())
+		}
+		e.paths = []string{f.Name()}
+		if why, _ := c.reach(e); why != "" {
+			t.Errorf("call %d on its own file: %s", call, why)
+		}
+	}
+}
+
+func TestOneFileThatCannotBeShownHidesNoOther(t *testing.T) {
+	udp := func(at int) (int, *unix.SockaddrInet4) {
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = unix.Close(fd) })
+		if err := unix.Bind(fd, &unix.SockaddrInet4{Port: at, Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+			t.Fatal(err)
+		}
+		to, _ := unix.Getsockname(fd)
+		return fd, to.(*unix.SockaddrInet4)
+	}
+	looks, here := udp(0)
+	w := &wire{looks: looks}
+	gone, there := udp(0)
+	_ = unix.Close(gone)
+	if err := errors.Join(unix.Connect(w.looks, there), unix.Send(w.looks, []byte("x"), 0)); err != nil { // so its next read fails
+		t.Fatal(err)
+	}
+	locks, err := unix.Open("/proc/locks", unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := unix.FanotifyEventMetadata{Event_len: unix.FAN_EVENT_METADATA_LEN, Fd: int32(locks), Pid: 1}
+	from, _ := udp(there.Port)
+	if err := unix.Sendto(from, unsafe.Slice((*byte)(unsafe.Pointer(&e)), unsafe.Sizeof(e)), 0, here); err != nil {
+		t.Fatal(err)
+	}
+	if p := w.looked(); p != "/proc/locks" {
+		t.Fatalf("saw %q", p)
+	}
+}
+
+func TestACopyIsRefusedWhenItsProgramsCannotBeListed(t *testing.T) {
+	if ps, err := processes(); err == nil {
+		t.Fatalf("there is no job here, but %d programs", len(ps))
+	}
+}
+
+// What a file takes on its disk and its extended attributes are home's too.
+func TestAFileLooksAsAtHome(t *testing.T) {
+	if !asRoot(t) {
+		return
+	}
+	home, room := t.TempDir(), t.TempDir()
+	at := home + "/sparse"
+	if err := errors.Join(os.WriteFile(at, []byte("x"), 0o644), os.Truncate(at, 100<<20), os.WriteFile(home+"/plain", nil, 0o644)); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(unix.Setxattr(at, "user.a", []byte("b"), 0), syscall.Mount("t", room, "tmpfs", 0, "")); err != nil {
+		t.Skip(err)
+	}
+	defer syscall.Unmount(room, syscall.MNT_DETACH)
+	v, err := Mount(room, here{}, nil)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer v.Close(room)
+	var is, was syscall.Stat_t
+	if err := errors.Join(syscall.Lstat(at, &was), syscall.Lstat(room+"/m"+at, &is)); err != nil || is.Blocks != was.Blocks {
+		t.Errorf("it takes %d blocks, at home %d, %v", is.Blocks, was.Blocks, err)
+	}
+	for _, p := range []string{at, home + "/plain", home} {
+		if got, want := attrs(room+"/m"+p), attrs(p); !maps.Equal(got, want) {
+			t.Errorf("%s has %q, at home %q", p, got, want)
+		}
+	}
+	if !maps.Equal(attrs(at), map[string]string{"user.a": "b"}) {
+		t.Errorf("%q", attrs(at))
 	}
 }
 
@@ -348,7 +468,14 @@ func (b *bad) Getattr(_ context.Context, _ fs.FileHandle, o *fuse.AttrOut) sysca
 	o.Mode, o.Size = 0o444, 2<<20
 	return 0
 }
-func (b *bad) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) { return nil, 0, 0 }
+
+// Open spares this file the question that closing it asks. The view can leave
+// it open, and whatever this process starts next closes its copy. It would wait
+// for an answer from here, while this process may be waiting for it to start.
+func (b *bad) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	return nil, fuse.FOPEN_NOFLUSH, 0
+}
+
 func (b *bad) Read(_ context.Context, _ fs.FileHandle, d []byte, off int64) (fuse.ReadResult, syscall.Errno) {
 	if off+int64(len(d)) > 1<<20 {
 		return nil, syscall.EIO
@@ -375,11 +502,14 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 	}
 	_ = os.WriteFile(work+"/whole", []byte("whole\n"), 0o644)
 	_ = os.WriteFile(work+"/part", []byte("wh"), 0o644)
-	srv, err := fs.Mount(back, &badRoot{}, &fs.Options{MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true}})
+	_, err := fs.Mount(back, &badRoot{}, &fs.Options{MountOptions: fuse.MountOptions{AllowOther: true, DirectMountStrict: true}})
 	if err != nil {
 		t.Skip(err)
 	}
-	defer srv.Unmount()
+	// A view that closes while the job still reads can leave a file here open.
+	// This process would then wait for itself when it exits, for good, unless
+	// nothing asks this filesystem any more.
+	defer syscall.Unmount(back, syscall.MNT_FORCE|syscall.MNT_DETACH)
 	for name, c := range map[string]struct {
 		home   faulty
 		script string
@@ -396,9 +526,10 @@ func TestFaultsUnderTheViewEndTheJob(t *testing.T) {
 		if err != nil {
 			t.Skip(err)
 		}
+		var mu sync.Mutex // its output and its errors come side by side
 		var out string
 		e := v.Run(room, Child{Path: "sh", Argv: []string{"sh", "-c", c.script}, Env: []string{"PATH=/usr/bin:/bin"}, Cwd: "/", Umask: 0o022, Host: "h",
-			Emit: func(o Out) { out += string(o.Data) }, Started: func(func(syscall.Signal)) {}})
+			Emit: func(o Out) { mu.Lock(); defer mu.Unlock(); out += string(o.Data) }, Started: func(func(syscall.Signal)) {}})
 		if e.Why == "" && e.Code == 0 {
 			t.Errorf("%s: accepted, having printed %q", name, out)
 		} else {

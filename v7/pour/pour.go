@@ -119,7 +119,7 @@ func newPass(s *contract.Snapshot) *pass {
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		j := &job{v: v, tier: contract.BuildTier(v.Spare, v.Class, v.Priority), usage: s.Usage[v.Project],
-			owed: v.Opening != nil && !v.Opening.By.After(s.Now)}
+			owed: v.CutOff || v.Opening != nil && !v.Opening.By.After(s.Now)}
 		p.jobs[v.ID] = j
 		switch {
 		case v.State.Terminal():
@@ -179,7 +179,8 @@ func (p *pass) finishBegun() {
 }
 
 // compareRank is the order work gets room in. Class and priority come first,
-// then a job whose room is due, or what others gave up for it goes to waste,
+// then a job whose room is due, or what others gave up for it goes to waste, and
+// one that lost its machine had its turn already,
 // then the project that has had the least, then the order inside a project.
 func compareRank(a, b *job) int {
 	return cmp.Or(cmp.Compare(a.tier, b.tier), falseFirst(!a.owed, !b.owed), cmp.Compare(a.usage, b.usage), strings.Compare(a.v.Project, b.v.Project),
@@ -333,6 +334,8 @@ func (p *pass) grace(a *contract.RunningAttempt, j *job) time.Duration {
 	switch {
 	case j != nil && j.v.ReplicaDrain > 0:
 		return j.v.ReplicaDrain + allowance
+	case a.CanMove == contract.MoveProgram:
+		return contract.FirstSaveGrace // it saves its memory now, whatever an earlier save took
 	case !a.Resumable:
 		return allowance
 	}

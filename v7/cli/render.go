@@ -19,7 +19,7 @@ func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
 
 var idleWords = map[contract.JobState]string{
 	contract.StateQueued:   "waiting for a hypha to take this job",
-	contract.StateRunning:  "running now",
+	contract.StateRunning:  "the worker has not reported the command's start yet",
 	contract.StateStopping: "waiting for this attempt to stop",
 }
 
@@ -62,7 +62,10 @@ func statusLine(j contract.Job) string {
 	if j.Attempt > 0 {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
 	}
-	head := clauses(" on ", clauses(" · ", displayState(j.State), attempt), j.Machine)
+	head := clauses(" on ", clauses(" · ", clauses(" ", displayState(j.State), elapsed(j)), attempt), j.Machine)
+	if j.State == contract.StateRunning && j.StartedAt != nil && reason == idleWords[j.State] {
+		reason = ""
+	}
 	environment := ""
 	if p := j.EnvironmentPreparation; p != nil {
 		environment = fmt.Sprintf("Environment %s on %s", p.State, p.Machine)
@@ -81,15 +84,25 @@ func statusLine(j contract.Job) string {
 			environment = clauses(". ", environment, fmt.Sprintf("Environment failure%s (%s): %s", c.BuildTiming(), c.DetailCode, oneLine(c.Reason)))
 		}
 	}
-	if j.Spec.JobPriority != "" {
+	if j.Spec.JobPriority != "" && j.Spec.JobPriority != "normal" {
 		head = clauses(" · ", head, "priority "+j.Spec.JobPriority)
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
-	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
+	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
+		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
+	}
+	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds >= 60 && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
 	}
 	if j.Stall == nil && j.StartedAt != nil && j.WaitedSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("Other work had the processors for %s of its run", time.Duration(j.WaitedSeconds)*time.Second))
+	}
+	if j.State == contract.StateFailed && j.CPU != nil {
+		got := "It got " + span(seconds(j.CPU.Seconds)) + " of processor time"
+		if j.CPU.WaitedSeconds >= 1 {
+			got += " and stood ready for " + span(seconds(j.CPU.WaitedSeconds)) + " while other work had the processors"
+		}
+		parts = append(parts, got)
 	}
 	for _, group := range j.PieceHolds {
 		detail := oneLine(group.Hold.Summary())
@@ -108,20 +121,117 @@ func waitLine(s contract.WaitState) string {
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 
-// Delay reports need the time of this read and the number of actual starts.
-// An attempt can be granted and refused before the command starts.
-func jobGuidance(j contract.Job, observed time.Time) string {
-	switch j.State {
-	case contract.StateFailed:
-		return "next: " + j.FailureAction()
-	case contract.StatePaused, contract.StateQueued:
-		line := fmt.Sprintf("client time %s · starts %d", observed.Format(time.RFC3339), j.Starts)
-		if h := j.Hold; h != nil && h.Owner != "" {
-			line += " · owner " + string(h.Owner)
+func seconds(s float64) time.Duration { return time.Duration(s * float64(time.Second)) }
+
+// span is a duration to the precision a reader uses.
+func span(d time.Duration) string {
+	if d < 10*time.Minute {
+		return d.Round(time.Second).String()
+	}
+	return strings.TrimSuffix(d.Round(time.Minute).String(), "0s")
+}
+
+// elapsed is how long the job has been in this state, or how it ended. An
+// attempt can be granted and refused before the command starts, so a job
+// that waits also says how often its command really started.
+func elapsed(j contract.Job) string {
+	switch {
+	case j.State == contract.StateQueued || j.State == contract.StatePaused:
+		since := j.WaitingSince
+		if since.IsZero() {
+			since = j.Queued
 		}
-		return line
+		if since.IsZero() {
+			return "" // a wait reply carries neither times nor starts
+		}
+		starts := "never started"
+		if j.Starts > 0 {
+			starts = fmt.Sprintf("started %d %s", j.Starts, plural(j.Starts, "time"))
+		}
+		return "for " + span(time.Since(since)) + ", " + starts
+	case j.State == contract.StateRunning && j.StartedAt != nil:
+		return "for " + span(time.Since(*j.StartedAt))
+	case j.State == contract.StateRunning && j.AssignedAt != nil:
+		return "(taken " + span(time.Since(*j.AssignedAt)) + " ago)"
+	case j.State.Terminal() && j.FinishedAt != nil:
+		took, code := "", ""
+		if j.StartedAt != nil {
+			took = "after " + span(j.FinishedAt.Sub(*j.StartedAt))
+		}
+		if j.ExitCode != nil && *j.ExitCode != 0 {
+			code = fmt.Sprintf("with exit code %d", *j.ExitCode)
+		}
+		return clauses(", ", clauses(" ", code, took), span(time.Since(*j.FinishedAt))+" ago")
 	}
 	return ""
+}
+
+func jobGuidance(j contract.Job) string {
+	if j.State == contract.StateFailed {
+		return "next: " + j.FailureAction()
+	}
+	return ""
+}
+
+// projectLines counts the caller's jobs, names the ones that run, and counts
+// everyone else's.
+func projectLines(project string, jobs []contract.CompactJob) string {
+	const named = 8
+	counts, others := map[contract.JobState]int{}, 0
+	var running []string
+	for _, j := range jobs {
+		if j.Project != project {
+			others++
+			continue
+		}
+		if j.Parent != "" {
+			continue // its fan-out stands for it
+		}
+		counts[j.State]++
+		if j.State == contract.StateRunning {
+			line := clauses(" ", j.ID, j.Name) + clauses(" on ", " running", j.Machine)
+			if j.Stall != nil {
+				line = clauses(" ", j.ID, j.Name) + " " + j.Stall.String() + "; next: " + j.Stall.Action(j.ID)
+			}
+			running = append(running, line)
+		}
+	}
+	var parts []string
+	for _, state := range []contract.JobState{contract.StateRunning, contract.StateStopping, contract.StateQueued, contract.StatePaused} {
+		if counts[state] > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", counts[state], state))
+		}
+	}
+	if len(running) > named {
+		running = append(running[:named], fmt.Sprintf("%d more running", len(running)-named))
+	}
+	head := project + ": " + strings.Join(parts, ", ")
+	if others > 0 {
+		head += fmt.Sprintf(". Other projects have %d jobs here (all of them: myce status --sections jobs)", others)
+	}
+	return clauses("\n", head, strings.Join(running, "\n"))
+}
+
+// machineLines names the workers' release once when they all agree.
+func machineLines(machines []contract.CompactMachine) string {
+	var out strings.Builder
+	groups, order := map[string][]string{}, []string{}
+	for _, m := range machines {
+		if m.Version != "" || m.WorkerService != "" {
+			text := fmt.Sprintf("reported binary %s · worker service %s", cmpOr(oneLine(m.Version), "unknown"), cmpOr(oneLine(m.WorkerService), "unknown"))
+			if groups[text] == nil {
+				order = append(order, text)
+			}
+			groups[text] = append(groups[text], m.ID)
+		}
+		if reason := oneLine(m.WheelImageViewFailure); reason != "" {
+			fmt.Fprintf(&out, "%s wheel images unavailable: %s\n", m.ID, reason)
+		}
+	}
+	for _, text := range order {
+		fmt.Fprintf(&out, "%s %s\n", strings.Join(groups[text], ", "), text)
+	}
+	return out.String()
 }
 
 func printPortability(out io.Writer, p *contract.JobPortability) error {

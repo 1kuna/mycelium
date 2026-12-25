@@ -365,7 +365,7 @@ def trial_job(job, row, change):
     for name in ("allowed_machines", "excluded_machines"):
         advanced.pop(name, None)
     reason = "architecture: measure this exact machine and device"
-    spec.update({"name": "tune-" + job["name"], "class": "experiment", "job_priority": "low", "preemptible": True,
+    spec.update({"name": "tune-" + job["name"], "class": "experiment", "job_priority": "low", "preemptible": True, "replica_spare": True,
                  "allowed_machines": [row["machine"]], "requirement_reasons": {**reasons, "host": reason},
                  "files": {name: ref for name, ref in job["files"].items() if not name.startswith("relay.")},
                  "outputs": {"report.json": "results"},

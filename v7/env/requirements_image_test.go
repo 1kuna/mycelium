@@ -17,8 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 type protectedRunner struct{ execRunner }

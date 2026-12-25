@@ -5,21 +5,28 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"mycelium/v7/body"
 	"mycelium/v7/contract"
 )
 
 func at(d time.Duration) *time.Time { t := t0.Add(d); return &t }
 
-func TestStatusNamesMissingStagingDependency(t *testing.T) {
+func TestStatusNamesAGuestKernelWithoutThePatch(t *testing.T) {
 	v := statusFixture()
-	v.Machines[0].Inventory.IsolatedEnvironmentBuilds = "bounded staging requires fuse2fs on PATH"
-	if detail := Status(v, nil).Machines[0].Detail; !strings.Contains(detail, "isolated builds: bounded staging requires fuse2fs on PATH") {
-		t.Fatalf("missing worker dependency in status: %q", detail)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, body.Kernel), []byte("Linux version 6"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v.Machines[0].Inventory.GuestKernel = body.LockNames(dir)
+	if detail := Status(v, nil).Machines[0].Detail; !strings.Contains(detail, "guests: jobs that lock files start over") {
+		t.Fatalf("status: %q", detail)
 	}
 }
 

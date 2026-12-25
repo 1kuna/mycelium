@@ -2,7 +2,7 @@
 // package store: facts live in SQLite and in memory, everything else (job
 // replies, reasons, status, estimates) is computed when asked.
 //
-// Locking: q.mu guards memory and orders standalone decisions. SQLite writes
+// Locking: q.mu guards memory and orders decisions. SQLite writes
 // release the memory lock. Methods that verify bytes take a snapshot under
 // the lock, call Blobs.Stat outside it, and recheck their fence inside it.
 package core
@@ -26,8 +26,8 @@ import (
 
 	"mycelium/v7/contract"
 	environment "mycelium/v7/env"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/learn"
+	"mycelium/v7/localfs"
 	"mycelium/v7/plan"
 	"mycelium/v7/store"
 )
@@ -35,27 +35,23 @@ import (
 // Config wires the queue. Blobs, Planner, Learn and Variants are other
 // pieces' code, injected by package cmd.
 type Config struct {
-	DB          string // SQLite path
-	Clock       contract.Clock
-	Blobs       contract.Blobs                               // Stat outside the lock only
-	CheckInputs func(context.Context, contract.Spec) []error // outside the lock only
-	Planner     contract.Planner
-	Watch       func(contract.Snapshot, contract.Plan)                         // sees each committed plan, under the lock; optional
-	Show        func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
-	Learn       func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
-	Variants    contract.VariantCompiler
-	RebuildFor  []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
-	RebuildOnly []string // the only projects whose jobs may be rebuilt; empty for all
-	Portability contract.JobPortabilityFunc
-	Register    func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
-	// LegacyFingerprint is r6.77's fingerprint of a folded spec as
-	// submitted; keyed bindings imported from r6.77 are matched by it.
-	LegacyFingerprint func(contract.Spec) string
-	FileRetention     time.Duration // default 72h; 0 keeps everything
-	StoreHost         string        // worker colocated with the queue file store
-	StoreVolume       func() string // cached filesystem identity; no I/O under q.mu
-	StoreDemand       func() uint64 // atomic read of upload admission demand
-
+	DB            string // SQLite path
+	Clock         contract.Clock
+	Blobs         contract.Blobs                               // Stat outside the lock only
+	CheckInputs   func(context.Context, contract.Spec) []error // outside the lock only
+	Planner       contract.Planner
+	Watch         func(contract.Snapshot, contract.Plan)                         // sees each committed plan, under the lock; optional
+	Show          func(contract.Snapshot, contract.Plan, []contract.Observation) // sees the queue and its finished runs at least each tick; it must only take a note; optional
+	Learn         func(prior *learn.State, obs []contract.Observation, now time.Time) contract.Estimator
+	Variants      contract.VariantCompiler
+	RebuildFor    []string // GPU platforms jobs may be rebuilt for; nil for the default, empty for none
+	RebuildOnly   []string // the only projects whose jobs may be rebuilt; nil for all, empty for none
+	Portability   contract.JobPortabilityFunc
+	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	FileRetention time.Duration                                        // default 72h; 0 keeps everything
+	StoreHost     string                                               // worker colocated with the queue file store
+	StoreVolume   func() string                                        // cached filesystem identity; no I/O under q.mu
+	StoreDemand   func() uint64                                        // atomic read of upload admission demand
 }
 
 // DefaultFileRetention is MY-47's 72 hours.
@@ -65,18 +61,14 @@ const DefaultFileRetention = 72 * time.Hour
 type Queue struct {
 	checkinHints
 	retentionHealth
-	legacyPlacement bool           // legacy replicated decisions must reproduce the committed roots
-	legacyResume    bool           // only unversioned replicated grants and delivery
-	buildTiers      map[string]int // current competing recipes on a private check-in image
-	cfg             Config
-	db              *store.DB
-	clock           contract.Clock
+	cfg   Config
+	db    *store.DB
+	clock contract.Clock
 
 	mu           queueLock
-	pending      *txn                  // reserved standalone write; only its machine fences are read during I/O
+	pending      *txn                  // reserved write; only its machine fences are read during I/O
 	jobs         map[string]*store.Job // non-terminal jobs
 	variants     map[string][]contract.Variant
-	planInputs   map[string]*liveJob
 	pieces       map[string]accepted           // live fan-out parent -> its succeeded pieces
 	specRefusals map[string]*contract.APIError // job -> why the variant compiler refuses its spec
 	attempts     map[string]*store.Attempt     // attempts not yet proven released
@@ -107,6 +99,7 @@ type Queue struct {
 	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
 	sweep                      sync.Mutex        // serializes changes to the active file sweep
 	sweepBefore                time.Time         // index cutoff of the active sweep
+	dropped                    chan struct{}     // FilesDropped
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -130,7 +123,7 @@ type Queue struct {
 	retained retainedJobs
 }
 
-// A standalone decision owns the writer from staging through publication.
+// A decision owns the writer from staging through publication.
 // During I/O, only check-ins may inspect the still-committed state. Hand
 // off directly to the oldest waiter in each class, alternating when both
 // have work. Arrivals cannot take a turn already promised to a waiter.
@@ -184,6 +177,13 @@ func (m *queueLock) Unlock() {
 	m.state.Unlock()
 }
 
+// RLock reads committed memory, even while a decision is on its way to disk.
+// A read that waited its turn in line would cost everyone behind it a
+// check-in's commit. The holder writes nothing, and takes no sequence number:
+// a commit can be durable before memory shows it.
+func (m *queueLock) RLock()   { m.state.Lock() }
+func (m *queueLock) RUnlock() { m.state.Unlock() }
+
 // Keep the decision reserved even if the store rolls back. The caller
 // regains exclusive access before handling either result.
 func (m *queueLock) outside(fn func()) {
@@ -202,7 +202,6 @@ type machine struct {
 	gaps     []time.Duration
 	ready    []string
 	cached   []string
-	round    uint64 // committed worker receipt
 	sender   string // the worker process whose check-in was applied last
 	delivery uint64 // its number, on the plain queue
 	reported int    // attempts listed by the last check-in
@@ -213,7 +212,6 @@ type machine struct {
 	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
 
-	replanRAM         bool // a replicated reservation was refused pending a fresh reading
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 	inFlight          bool // the last round planned from carried evidence while its own was in flight
 
@@ -226,12 +224,11 @@ type machine struct {
 	publicEnvironments bool
 	environments       map[string]contract.EnvironmentPreparation
 	buildStaging       map[string]uint64
-	stagingRoot        *contract.WorkerVersion
 }
 
 func newQueue(cfg Config) (*Queue, error) {
-	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil || cfg.LegacyFingerprint == nil {
-		return nil, errors.New("core: Clock, Planner, Variants, Register and LegacyFingerprint are required")
+	if cfg.Clock == nil || cfg.Planner == nil || cfg.Variants == nil || cfg.Register == nil {
+		return nil, errors.New("core: Clock, Planner, Variants and Register are required")
 	}
 	if cfg.FileRetention < 0 {
 		cfg.FileRetention = DefaultFileRetention
@@ -250,7 +247,7 @@ func queueImage(cfg Config) *Queue {
 		jobs: map[string]*store.Job{}, variants: map[string][]contract.Variant{}, pieces: map[string]accepted{}, specRefusals: map[string]*contract.APIError{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*machine{},
 		exts: map[string]contract.Extension{}, latestExt: map[string]string{}, usage: map[string]store.Use{},
-		condemned: map[string]bool{}, fence: map[string]uint64{},
+		condemned: map[string]bool{}, fence: map[string]uint64{}, dropped: make(chan struct{}, 1),
 		subs: map[*subscriber]bool{}, contacts: map[string]machineContact{},
 	}
 }
@@ -269,10 +266,6 @@ func Open(cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	q.db = db
-	if err := q.migrateCustody(); err != nil {
-		db.Close()
-		return nil, err
-	}
 	if err := db.Read(q.load); err != nil {
 		db.Close()
 		return nil, err
@@ -282,7 +275,7 @@ func Open(cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	q.lastSeq = db.Seq()
-	db.SubscribeStream(q.publish)
+	db.Subscribe(q.publish)
 	if err := q.resolveOpened(); err != nil {
 		q.Close()
 		return nil, err
@@ -352,7 +345,8 @@ func (q *Queue) resolveOpened() error {
 }
 
 // claimStateRoot writes the .myce-format marker into a new state root and
-// refuses a non-empty root without it (MY-03).
+// refuses a non-empty root without it (MY-03). The marker is synced before it
+// gets its name: a power cut that left it empty would keep the queue closed.
 func claimStateRoot(dir, dbName string) error {
 	marker := filepath.Join(dir, ".myce-format")
 	if data, err := os.ReadFile(marker); err == nil {
@@ -367,6 +361,9 @@ func claimStateRoot(dir, dbName string) error {
 	}
 	for _, e := range entries {
 		name := e.Name()
+		if strings.HasPrefix(name, ".myce-format.tmp-") {
+			continue // a power cut came before the marker was in place
+		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
 		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != contract.FileStoreConfigName {
@@ -377,7 +374,7 @@ func claimStateRoot(dir, dbName string) error {
 			return &contract.APIError{Status: 500, Code: "legacy_state_present", Message: message}
 		}
 	}
-	return os.WriteFile(marker, []byte(contract.StateFormat), 0o644)
+	return localfs.WriteDurable(marker, []byte(contract.StateFormat))
 }
 
 func (q *Queue) load(tx *store.Tx) error {
@@ -531,7 +528,7 @@ func (q *Queue) load(tx *store.Tx) error {
 // submission (an extension since removed, an imported job missing what v7
 // needs) has no variants. The next tick settles the queued job as failed.
 func (q *Queue) compile(id string, s contract.Spec) {
-	v, err := q.compileVariants(s, q.extensionFor(s))
+	v, err := q.cfg.Variants(s, q.extensionFor(s))
 	if s.AuthoringOrigin == "pipeline_replica" {
 		v = contract.ResidentVariants(v)
 	}
@@ -550,16 +547,6 @@ func (q *Queue) compile(id string, s contract.Spec) {
 	}
 }
 
-// Committed quorum decisions used only the extension's own minimums.
-// Current placement also enforces the minimums on the submitted job.
-func (q *Queue) compileVariants(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
-	if q.legacyPlacement && x != nil {
-		s.Needs.MinCPUCores, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB = 0, 0, 0
-		s.Disk = nil
-	}
-	return q.cfg.Variants(s, x)
-}
-
 func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
 	if s.ExtensionDigest != "" {
 		if e, ok := q.exts[s.ExtensionDigest]; ok {
@@ -567,12 +554,6 @@ func (q *Queue) extensionFor(s contract.Spec) *contract.Extension {
 		}
 	}
 	return nil
-}
-
-// StartMigration uses the same publication cursor as standalone writes.
-// The caller must stop following and close the journal before Queue.Close.
-func (q *Queue) StartMigration() (*store.Journal, error) {
-	return q.db.StartJournalWithLimit(1 << 30)
 }
 
 // Close stops background plan passes and closes the database.
@@ -613,11 +594,10 @@ func tptr(t time.Time) *time.Time { return &t }
 // the commit, so a failed write leaves memory as it was.
 type txn struct {
 	frontier        *[]jobTask
-	family          *familyFold
 	q               *Queue
 	now             time.Time
 	jobs            map[string]*store.Job
-	before          map[string]jobVersion
+	before          map[string]contract.JobState
 	attempts        map[string]*store.Attempt
 	machines        map[string]*store.Machine
 	order           []string // job IDs in first-touch order
@@ -630,39 +610,16 @@ type txn struct {
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
 	notes           map[string]string     // job -> ledger reason for this write
 	rows            map[string]*store.Job // finished rows read for this write before q.mu (read-only)
-	custody         *custodyEffects       // detached, paged transaction
-	preparing       *store.Tx             // leader's rollback-only transaction
 	lookupErr       error
 	checkinEvidence contract.Sample // incoming sample, still unpublished during reconciliation
 	reportFence     string          // a check-in, sleep or removal also changes volatile state for this machine
-	replanRAM       string          // machine that retired a superseded grant in this transaction
 	kick            bool
 	fleet           *contract.FleetRelease
 }
 
-// queueView binds lookups to the same snapshot as a decision or reply.
-// Standalone callers open ordinary reads. The leader supplies the owner's
-// preparation transaction or a version-checked read snapshot.
-type queueView struct {
-	pin *paged.View
-	*Queue
-	read        func(func(*store.Tx) error) error
-	finished    *finishedJobs // terminal job index of a pinned member view
-	statusPeaks *statusPeakIndex
-}
+func (q *Queue) read(fn func(*store.Tx) error) error { return q.db.Read(fn) }
 
-// decision uses the same policy with immediate standalone commits or
-// private staging for a single replicated proposal.
-type decision struct {
-	queueView
-	change func(func(*txn) error) error
-}
-
-func (q *Queue) local() decision {
-	return decision{queueView{Queue: q, read: q.db.Read}, q.tx}
-}
-
-// Seq shares the SQLite writer with journal and maintenance commits.
+// writerSeq shares the SQLite writer with maintenance commits.
 func (q *Queue) writerSeq() (seq uint64) {
 	q.mu.outside(func() { seq = q.db.Seq() })
 	return seq
@@ -684,10 +641,6 @@ func (q *Queue) tx(fn func(w *txn) error) error {
 	return nil
 }
 
-func (w *txn) replicated() bool {
-	return w.preparing != nil || w.custody != nil
-}
-
 // job returns the writable copy of a job, loading a terminal one from the
 // database; nil when unknown.
 func (w *txn) job(id string) *store.Job {
@@ -696,18 +649,7 @@ func (w *txn) job(id string) *store.Job {
 	}
 	// A failed job can still own a stopping attempt. Its final release
 	// settles usage against the retained row in this decision's snapshot.
-	var j *store.Job
-	if w.custody != nil {
-		j = w.view(id)
-	} else if w.preparing == nil {
-		j = w.q.lookup(id)
-	} else if j = w.q.jobs[id]; j == nil {
-		var err error
-		j, err = w.preparing.Job(id)
-		if err != nil {
-			w.lookupErr = err
-		}
-	}
+	j := w.q.lookup(id)
 	if j == nil {
 		return nil
 	}
@@ -717,7 +659,7 @@ func (w *txn) job(id string) *store.Job {
 // edit takes the first writable copy of an already resolved job.
 func (w *txn) edit(j *store.Job) *store.Job {
 	c := *j
-	w.jobs[j.ID], w.before[j.ID] = &c, versionOf(j)
+	w.jobs[j.ID], w.before[j.ID] = &c, j.State
 	w.order = append(w.order, j.ID)
 	return &c
 }
@@ -736,7 +678,7 @@ func (w *txn) view(id string) *store.Job {
 }
 
 func (w *txn) create(j *store.Job) {
-	w.jobs[j.ID], w.before[j.ID] = j, jobVersion{}
+	w.jobs[j.ID], w.before[j.ID] = j, ""
 	w.order = append(w.order, j.ID)
 }
 
@@ -771,10 +713,6 @@ func (w *txn) note(job, reason string) { w.notes[job] = reason }
 // log commits a log row with the rest of the write, so a replay cannot
 // duplicate it.
 func (w *txn) log(row store.LogRow) {
-	if w.custody != nil {
-		w.custody.Logs = append(w.custody.Logs, row)
-		return
-	}
 	w.extra = append(w.extra, func(tx *store.Tx) error {
 		_, err := tx.Append(store.Logs, row, row.Job, row.At.UnixNano())
 		return err
@@ -784,7 +722,7 @@ func (w *txn) log(row store.LogRow) {
 // stage computes the private copies for one decision. The caller holds
 // q.mu and discards the whole transaction on any preparation failure.
 func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
-	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]jobVersion{},
+	w := &txn{q: q, now: q.clock.Now(), jobs: map[string]*store.Job{}, before: map[string]contract.JobState{},
 		attempts: map[string]*store.Attempt{}, machines: map[string]*store.Machine{}, notes: map[string]string{}, pieces: map[string]accepted{}, usage: map[string]store.Use{}}
 	if err := fn(w); err != nil {
 		return nil, err
@@ -792,7 +730,7 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 	if w.lookupErr != nil {
 		return nil, w.lookupErr
 	}
-	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 && (w.custody == nil || len(w.custody.Misses) == 0 && w.custody.forget == "") {
+	if len(w.jobs)+len(w.attempts)+len(w.machines)+len(w.extra)+len(w.obs)+len(w.see)+len(w.drop)+len(w.usage) == 0 {
 		return nil, nil
 	}
 	for _, id := range slices.Sorted(maps.Keys(w.attempts)) {
@@ -802,64 +740,6 @@ func (q *Queue) stage(fn func(*txn) error) (*txn, error) {
 		}
 	}
 	return w, nil
-}
-
-// Version and stored fields belong to the logical write, independent of
-// how many times the traversal edits the same job. A reference belongs
-// to one version of its field, never to a particular API operation.
-type jobVersion struct {
-	State         contract.JobState
-	PauseRevision uint64
-}
-
-func versionOf(j *store.Job) jobVersion {
-	return jobVersion{State: j.State, PauseRevision: j.PauseRevision}
-}
-
-type jobProjection struct {
-	row     store.PagedJob
-	entry   contract.LedgerEntry
-	changed bool
-}
-
-func projectJob(now time.Time, row store.PagedJob, before jobVersion, note string, attempt *store.Attempt, pauseRef uint64) jobProjection {
-	row.Revision++
-	finished := !before.State.Terminal() && row.State.Terminal()
-	reopened := before.State.Terminal() && !row.State.Terminal()
-	resumed := before.State == contract.StatePaused && row.Pause == nil
-	if finished || row.State == contract.StatePaused && before.PauseRevision != row.PauseRevision {
-		row.OriginalOpening = false
-	}
-	if row.Reason != "" || finished || reopened || resumed {
-		row.OriginalReason, row.Yielded = false, false
-	}
-	if row.Diagnostic != "" || finished || reopened {
-		row.OriginalDiagnostic = false
-	}
-	if resumed || row.NeedsYou != "" {
-		row.OriginalNeeds = false
-	}
-	if row.StartBuildWait == nil {
-		row.BuildUntil = nil
-	}
-	if row.Pause == nil {
-		row.PauseRef, row.Yielded = 0, false
-	} else if before.PauseRevision != row.PauseRevision {
-		row.PauseRef, row.Yielded = pauseRef, false
-	}
-	if row.PauseRef != 0 && row.Pause != nil {
-		if row.State == contract.StatePaused && (before.State == contract.StateRunning || before.State == contract.StateStopping) {
-			row.Reason, row.Yielded, row.OriginalReason = "", true, false
-		}
-		p := *row.Pause
-		p.Reason = ""
-		row.Pause = &p
-	}
-	if row.SpecRef != 0 {
-		row.Spec = store.ControlSpec(row.Spec)
-	}
-	e, changed := stateEntry(now, &row.Job, before.State, note, attempt)
-	return jobProjection{row: row, entry: e, changed: changed}
 }
 
 func stateEntry(now time.Time, j *store.Job, before contract.JobState, note string, attempt *store.Attempt) (contract.LedgerEntry, bool) {
@@ -873,19 +753,19 @@ func stateEntry(now time.Time, j *store.Job, before contract.JobState, note stri
 	return e, true
 }
 
-// persist writes the same row effects in an ordinary store write or a
-// rollback-only preparation. The decision owns the attempt ledger until install.
+// persist writes the staged rows. The decision owns the attempt ledger until
+// install.
 func (w *txn) persist(tx *store.Tx) error {
 	for _, id := range w.order {
 		j := w.jobs[id]
 		a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: id, Attempt: j.Attempt}))
-		write := projectJob(w.now, store.PagedJob{Job: *j}, w.before[id], w.notes[id], a, 0)
-		*j = write.row.Job
+		j.Revision++
+		entry, changed := stateEntry(w.now, j, w.before[id], w.notes[id], a)
 		if err := tx.PutJob(j); err != nil {
 			return err
 		}
-		if write.changed {
-			if err := tx.Ledger(id, write.entry); err != nil {
+		if changed {
+			if err := tx.Ledger(id, entry); err != nil {
 				return err
 			}
 		}
@@ -927,6 +807,12 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	if len(w.drop) > 0 {
+		select {
+		case q.dropped <- struct{}{}:
+		default:
+		}
+	}
 	if w.fleet != nil {
 		q.fleet = *w.fleet
 	}
@@ -946,7 +832,7 @@ func (w *txn) install() {
 			delete(q.pieces, id)
 			delete(q.specRefusals, id)
 		} else {
-			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id].State == "") {
+			if _, ok := q.variants[id]; !pipelineTask(j) && (!ok || w.before[id] == "") {
 				q.compile(id, j.Spec)
 			}
 			q.jobs[id] = j
@@ -984,9 +870,6 @@ func (w *txn) install() {
 		if q.db != nil {
 			q.bindContact(m)
 		}
-	}
-	if w.replanRAM != "" {
-		q.machines[w.replanRAM].replanRAM = true
 	}
 	for project, usage := range w.usage {
 		q.usage[project] = usage

@@ -1,0 +1,249 @@
+# The queue survives its own machine
+
+Design for [#1176](https://github.com/1kuna/mycelium/issues/1176) and
+[MY-40](DECISIONS.md#my-40), 2026-12-24. It replaces the replicated queue
+removed that day. [Build steps](#build-steps) says what is built. Everything
+stays off until it's configured.
+
+## Decision
+
+Keep today's queue: one plain SQLite database with one writer. After each
+commit, send the database pages it changed to two other machines through a
+Raft log. Send no reply until two of the three machines have the commit on
+disk. When the queue's machine dies, the other two elect a new one, which
+already has the whole database and opens it.
+
+In the prototype, with a 1.27 GB database, another machine took over 3.5 to
+6.6 seconds after a kill, and a planned move paused the queue for about a
+quarter of a second. A submission took 3 to 11 ms longer than today.
+
+## What it gives
+
+| Question | Answer |
+| --- | --- |
+| Who takes over, and when | The other members notice 2 s of silence, then vote. The member with the newest log wins. Nobody has to act. |
+| Can two queues decide | No. A decision counts only once a majority holds it, and two majorities always share a machine. Before any reply, including a read, the queue confirms that it still leads. An old queue that comes back can't get that, says nothing, and rejoins as a standby. |
+| What can be lost | Nothing that was confirmed, as long as a majority of members keep their disks. Work that was never confirmed may vanish, and its sender resends it. |
+| Everyone loses power at once | Every confirmed decision was synced on a majority, so the queue resumes when two of three are back. |
+| Workers during a takeover | They keep running and retry. A queue that has just opened already gives every machine a fresh contact window, so nobody is declared lost. |
+| Planned restart or update | The queue finishes what it has sent, hands over to a member that's up to date, then restarts. |
+| Setup | None. The queue picks its members (below). |
+
+### How many machines
+
+| Machines | What happens |
+| --- | --- |
+| 1 | Works alone, as today. |
+| 2 | The second holds a full copy but has no vote. **No automatic takeover**: neither machine can tell a dead partner from a cut cable, so automatic takeover could make two queues. A person who knows the first machine is off starts the second with one command. If the copy's machine dies instead, the queue carries on alone, and what it confirms meanwhile is on one disk only. |
+| 3 or more | Three voters, five in a large fleet. One can die (two of five) and the queue carries on by itself. |
+
+A third small machine that's always on gives a two-computer fleet automatic
+takeover. A file on a NAS isn't a safe replacement for that vote.
+
+The queue picks its members from machines that are always awake and have disk
+room. It avoids machines someone works on. An owner can rule a machine out, and
+then it's never a member. When a member leaves for good, another gets a copy
+first and then the vote.
+
+## How it works
+
+1. A decision commits to SQLite on the leader. The changed pages are read back
+   from SQLite's own write-ahead log and appended to the Raft log. The writer
+   doesn't wait for the network, so the next decision can start.
+2. The reply waits at one door in front of the HTTP handler until a majority
+   has synced everything decided so far. Commits that arrive together share a
+   sync.
+3. Standbys write the pages into their copy in log order. Writing a page twice
+   does no harm, so after a power cut a member replays from its last synced
+   point.
+4. The leader's database file receives a page only after a majority has it. A
+   leader that loses its place exits, drops what was never confirmed, and
+   comes back as a standby.
+5. A new member, or one away too long, gets a copy of the live file and then
+   the log from there.
+6. A large commit goes through the log in 4 MB pieces. A standby writes none of
+   it before it has the last one. If the leader dies halfway, the next leader's
+   first entry makes everyone drop the pieces.
+7. Once a second, the leader creates, syncs and removes a small file. If the
+   disk refuses it, or takes over 5 s, the queue ends there and another machine
+   takes over. Without this, a leader with a stuck disk would still be heard,
+   and nobody would replace it.
+
+Two things that leave the queue without passing the HTTP door must wait for the
+majority too. Build step 4 covers them:
+
+- **Notices and deletions.** Completion hooks, health hooks and file deletion.
+- **Files.** The log holds the queue's database, not job outputs. A result,
+  save or submission should be confirmed once its files are on two machines.
+  The worker that made them usually counts as one, and the existing
+  second-copy code does the rest. Confirming at once would leave a window as
+  long as that copy takes, in which one dead disk loses a confirmed file.
+  Closing it costs one copy's time, only for files that no other machine has.
+
+This follows MY-40: the state lives on several fleet machines and no two can
+start the same attempt. It differs in one way: members hold the whole
+database, about 1.3 GB, instead of a share of it.
+
+## Approaches compared
+
+| Approach | Loses a confirmed decision | Two queues possible | Takes over by itself | Normal cost | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| **SQLite pages through Raft** | No | No | Yes, 3.5–6.6 s | One sync on a second machine | Recommended |
+| SQLite log to a warm standby, with a lease | Up to the shipping delay, unless replies wait for the standby | Yes, if clocks drift or a machine freezes past its lease, unless a third party votes | Only with a third party | Same once replies wait | Making it safe rebuilds Raft by hand |
+| Repair the earlier replicated queue | No | No | Yes | Every lookup walks hashed pages | Its storage was the slow part. Without that, it becomes the first row |
+| [Litestream](https://litestream.io/tips/) (Apache-2.0) | About 1 s by default | It doesn't decide who leads | No | None | Good backup, not takeover |
+| [LiteFS](https://fly.io/docs/litefs/how-it-works/) (Apache-2.0) | Yes, it copies asynchronously | Lease through a Consul server | Yes, about 10 s | FUSE, Linux only | Repository archived |
+| [rqlite](https://rqlite.io/docs/guides/performance/) (MIT) | No | No | Yes | A separate database server | Takes SQL statements. The queue's transactions read, decide in Go, then write |
+| [dqlite](https://github.com/canonical/dqlite) (LGPL-3.0 with an exception) | No | No | Yes | C library, Linux only | Macs can't be members |
+
+The voting comes from [hashicorp/raft](https://github.com/hashicorp/raft) 1.8.0
+(MPL-2.0). Its log is a SQLite file of its own, so the queue needs no second
+storage engine.
+
+### Where the log is kept
+
+Three stores took the same test: 60 power cuts under constant writes, with torn
+blocks, 15 of them after the disk had filled up. After each cut, everything
+confirmed had to be there and nothing trimmed could come back.
+
+| Store | Cuts, bad | Median / 99th percentile write, two runs | Notes |
+| --- | --- | --- | --- |
+| **SQLite** | 330, 0 | 4.1 / 8.2 and 4.2 / 8.0 ms | Chosen. Already shipped, and syncs through to the disk on macOS |
+| [raft-wal](https://github.com/hashicorp/raft-wal) 0.5.0 | 60, 0 | 3.9 / 7.5 and 4.0 / 5.8 ms | Still returns trimmed entries until it is reopened |
+| [raft-boltdb](https://github.com/hashicorp/raft-boltdb) 2.4.2 | 60, 0 | 4.0 / 10 and 4.0 / 28 ms | A second storage engine, with slower outliers |
+
+The raft-wal flaw was
+[reported upstream](https://github.com/hashicorp/raft-wal/pull/71) with a fix
+that wasn't merged. According to that report, it can keep a returning machine
+from ever catching up. We reproduced the trimmed entries, not the stuck machine.
+
+## Why the earlier version was slow
+
+The storage format was the main cause, not the voting. The earlier version kept
+state in hashed pages inside SQLite.
+
+- A live CPU profile put 51% of the queue's CPU in reading, hashing and
+  decoding those pages for each lookup.
+- It stayed slow after the split was switched off and one writer remained.
+- A rehearsal on a full-size copy, with one writer before and after, moved from
+  that format to plain SQLite. Check-ins went from 1,186 to 2 ms, submissions
+  from 2,657 to 8 ms, and status from 960 to 41 ms.
+
+How much the voting itself cost that day is unknown. It ran split for about
+three minutes and nobody measured it.
+
+## Measured
+
+### Normal speed
+
+Generated 1.27 GB database, 5,600 jobs, 20 workers checking in every second,
+five submissions a second, the real queue, planner and API. Runs alternated on
+one machine:
+
+| Median / 99th percentile, ms | Today, run 1 | With standbys, run 1 | Today, run 2 | With standbys, run 2 |
+| --- | --- | --- | --- | --- |
+| Check-in | 0.6 / 19 | 1.0 / 34 | 0.6 / 18 | 0.9 / 18 |
+| Submit | 10 / 29 | 21 / 36 | 9 / 22 | 13 / 20 |
+| Result | 11 / 33 | 21 / 38 | 10 / 23 | 12 / 21 |
+| Status | 20 / 26 | 21 / 46 | 19 / 21 | 20 / 29 |
+
+With 5 ms added in each direction, as on poor Wi-Fi, medians were 16 ms for a
+check-in, 28 ms to submit, 30 ms for a result and 69 ms for status. The queue
+sent about 18 entries a second, 66 KB each and 26 KB compressed, or roughly
+0.5 MB a second to each standby.
+
+All three members ran on one computer and shared its disk. That makes the disk
+part worse than real and the network part better.
+
+### Takeover
+
+| At 1.27 GB | Longest time without a confirmed submission |
+| --- | --- |
+| Leader killed, 12 times | 3.5–6.6 s |
+| Planned move, 12 times | 0.24–0.30 s |
+| Copying the database to a new member | 0.7–2.3 s on one computer |
+
+Two seconds of that is waiting to be sure. A shorter silence would take over
+sooner, but a busy machine could then lose its place for no reason.
+
+### Power cuts and splits
+
+Each member had its own network and a disk that, on a power cut, throws away a
+random part of whatever wasn't synced. Twelve kinds of fault: cuts of the
+leader, a standby, two members or all three; one-way and full splits; an
+unplugged, frozen or returning leader; planned moves, and cuts during them.
+After each fault, every confirmed job and result was checked against the queue.
+At the end the standbys' files had to match byte for byte and pass a full
+database check.
+
+| Batch | Faults | Lost, doubled or contradicted | Longest pause |
+| --- | --- | --- | --- |
+| All twelve kinds, 0.2 ms between members | 48 | 0 | 6.7 s |
+| All twelve kinds, 25 ms between members | 72 | 0 | 9.8 s |
+| A machine away long enough to need a new copy, and leader cuts | 3 | 0 | 5.3 s |
+
+Those 123 faults ran on the final version. Every standby file matched.
+Earlier runs, before the marker fix below, also lost nothing, but their pauses
+were longer.
+
+These figures and the ones above come from the prototype. The product's code
+went through the same faults again before it was merged.
+
+Three deliberately broken versions show that the test can see these failures.
+Replying before the majority had the decision lost confirmed jobs. Skipping the
+lead check let a thawed old leader answer. A disk that lied about syncing
+corrupted the log. At first the test missed two of them, so it now adds 25 ms
+between members to make cuts land on unfinished decisions.
+
+The cuts also found a flaw in the queue as it was. It wrote its `.myce-format`
+marker without syncing it. A power cut soon after could leave the marker empty,
+and the queue then refused to start. Each new leader hit this in turn, and the
+group kept electing for over a minute. #4057 fixed it.
+
+## Not proven
+
+- Real machines, real power cuts, a Mac as a member, or real Wi-Fi. Members ran
+  on one Linux computer.
+- Hooks, deletions and files waiting for the majority.
+- Encrypted member traffic, automatic member choice, and clients finding the
+  new queue by themselves. The prototype's load driver knew all three addresses.
+- Days of running, and upgrades between versions.
+
+## Build steps
+
+| Step | State | What it proves |
+| --- | --- | --- |
+| 1. Sync the folder marker | Merged (#4057) | A power cut can't keep the queue from starting |
+| 2. Remove the old replicated queue and its storage format | This change | Existing behaviour holds without it |
+| 3. Ship pages through the log, with no other members | In review (#4058), `"standbys": true` in the queue's `config.json` | Same answers as before, and a clean restart after a cut. Removing the line folds the log back into a plain database |
+| 4. Make hooks, deletions and file confirmation wait for the majority | Next | Nothing leaves the queue that a takeover could undo |
+| 5. Add encrypted member traffic, member choice and client addressing | | Machines agree with no setup |
+| 6. Run the fault test on three real machines, a Mac among them, with a generated database | | Takeover and speed on real disks and networks |
+| 7. Copy the live queue to two standbys that can't take over yet, and watch the delay | | Normal speed in real use |
+| 8. Turn on takeover, make a planned move, then pull the plug | | The goal |
+
+## Code removed
+
+The earlier replicated queue and its storage format went first, about 43,000
+lines of `v7` without tests. The live queue had already moved to a plain
+database, so nothing ran it. The last release before the removal has the tag
+`replicated-queue-last`. It can still
+[read and move an old database](operations.md#open-a-queue-from-before-the-plain-database).
+
+The new code reuses none of it.
+
+## The fault test
+
+This comes with step 3. `v7/standby/lab` generates the database, runs the load and injects the faults.
+On Linux with user namespaces and FUSE:
+
+```sh
+go build -o /tmp/lab ./v7/standby/lab
+/tmp/lab gen -dir /tmp/lab-db -files 3450
+/tmp/lab bench -root /tmp/lab-run -db /tmp/lab-db/queue/queue.db
+/tmp/lab cuts -root /tmp/lab-run -db /tmp/lab-db/queue/queue.db -n 12
+```
+
+`LAB_BREAK=door` sends replies without waiting, and `LAB_BREAK=disk` uses a disk
+that lies about syncing. Both must fail. `LAB_DELAY=25ms` and `LAB_PROBERS=6`
+give the harsher settings.

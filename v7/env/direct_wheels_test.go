@@ -14,9 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pelletier/go-toml/v2"
 	"mycelium/v7/contract"
 	"mycelium/v7/files"
+
+	"github.com/pelletier/go-toml/v2"
 )
 
 type wheelTransport func(*http.Request) (*http.Response, error)
@@ -280,7 +281,7 @@ created-by = "uv"
 name = "fixture"
 version = "1.0"
 archive = {url = %q, hashes = {sha256 = %q}}
-`, source, strings.Repeat("a", 64)), false)
+`, source, strings.Repeat("a", 64)), false, false)
 	if err != nil {
 		t.Fatal(err)
 	}

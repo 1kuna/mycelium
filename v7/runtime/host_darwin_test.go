@@ -88,32 +88,6 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 	}
 }
 
-func TestLegacyQualificationSupervisorDirectory(t *testing.T) {
-	root, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(t.Context(), "/bin/cat")
-	cmd.Dir = root
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	pid := cmd.Process.Pid
-	marker := func(int) (bool, bool) { return false, true }
-	pending := checkLegacyProcess(pid, root, marker)
-	stdin.Close()
-	if err := cmd.Wait(); err != nil {
-		t.Fatal(err)
-	}
-	if pending == nil || checkLegacyProcess(pid, root, marker) != nil {
-		t.Fatal("the old supervisor's working directory did not retain custody until exit")
-	}
-}
-
 func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	state := t.TempDir()
 	t.Chdir(state) // restore the working directory after the helper's fchdir
@@ -865,15 +839,13 @@ done
 	if reading, err := proc.Reading(); err != nil || reading.Footprint["ram"] == 0 {
 		t.Fatalf("plain job memory reading %+v: %v", reading, err)
 	}
-	if err := proc.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "detached child stopped", func() bool {
-		info, err := shortInfo(pid)
-		return err == nil && info.Status == 4
-	})
-	if err := proc.Thaw(false); err != nil {
-		t.Fatal(err)
+	for _, background := range []bool{true, false} {
+		if err := proc.Background(background, 0); err != nil {
+			t.Fatal(err)
+		}
+		if is, err := inBackground(pid); err != nil || is != background {
+			t.Fatalf("detached child in the background: %t, want %t: %v", is, background, err)
+		}
 	}
 	for _, marker := range []string{contract.CheckpointSending, contract.CheckpointAccepted} {
 		path := filepath.Join(s.Dirs.Checkpoint, marker)
@@ -969,8 +941,7 @@ func TestDarwinJobGrantsRejectProtectedPaths(t *testing.T) {
 			Variants: func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
 				return []contract.Variant{{Target: target, CPUCores: 1}}, nil
 			},
-			Register:          func(e contract.Extension) (contract.Extension, error) { return e, nil },
-			LegacyFingerprint: func(contract.Spec) string { return "" },
+			Register: func(e contract.Extension) (contract.Extension, error) { return e, nil },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -1283,6 +1254,32 @@ func TestDarwinPoolTellsWhatIsLeased(t *testing.T) {
 	}
 }
 
+// Some programs drop the access entry that lets the worker into their files.
+func TestDarwinPoolTakesBackAccountWhoseTempItCannotDelete(t *testing.T) {
+	const uid = 1<<31 - 2 // nobody's
+	root := t.TempDir()
+	private := filepath.Join(root, "tmp", "private")
+	if err := os.MkdirAll(filepath.Join(private, "file"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(private, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(private, 0700)
+	pool := &darwinJobPool{dir: t.TempDir(), uids: []uint32{uid}}
+	lease := darwinJobLease{Key: "k", Root: root, Temp: "tmp", Worker: 1, WorkerBorn: "gone", Leader: 1, LeaderBorn: "gone"}
+	if err := writeDarwinJobLease(pool.leasePath(uid), lease); err != nil {
+		t.Fatal(err)
+	}
+	reset := 0
+	if err := pool.repair(func(uint32) error { reset++; return nil }); err != nil || reset != 1 {
+		t.Fatalf("repaired with %d resets: %v", reset, err)
+	}
+	if left := append(pool.unavailable(), pool.leased()...); len(left) != 0 {
+		t.Fatalf("still withheld: %v", left)
+	}
+}
+
 func TestDarwinPoolReplacesAccountAndFencesOldCustody(t *testing.T) {
 	pool := requireDisposableDarwinPool(t)
 	runner := New(Config{Installed: true})
@@ -1411,69 +1408,33 @@ func FixtureRunner(t *testing.T) contract.Runner {
 	return struct{ contract.Runner }{r}
 }
 
-func TestSharedHostThaw(t *testing.T) {
-	// Darwin's get_background_proc reads the calling task's policy.
-	// Only the member itself can report its internal background flag.
-	if os.Getenv("MYCE_TEST_THAW") == "1" {
-		for _, phase := range []string{"before", "after"} {
-			if phase == "after" {
-				waitFor(t, "resume", func() bool { _, err := os.Stat("resume"); return err == nil })
-			}
-			if bg, err := unix.Getpriority(prioDarwinProcess, 0); err != nil || bg != 1 {
-				t.Fatalf("%s thaw: priority %d: %v", phase, bg, err)
-			}
-			if err := os.WriteFile(phase, []byte("background"), 0600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := spec(t, "")
-	s.Command = []string{self, "-test.run=^TestSharedHostThaw$"}
-	s.Background = true
-	s.Env["MYCE_TEST_THAW"] = "1"
-	var logs logBuf
-	s.Logs = &logs
-	proc := start(t, FixtureRunner(t), s)
-	file := func(name string) string { return filepath.Join(s.Dirs.Work, name) }
-	waitFor(t, "background member", func() bool { _, err := os.Stat(file("before")); return err == nil })
-	if err := proc.Freeze(); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(file("resume"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := proc.Thaw(false); err != nil {
-		t.Fatal(err)
-	}
-	exit := waitExitOf(t, proc)
-	if _, err := os.Stat(file("after")); err != nil || exit.Code != 0 {
-		t.Fatalf("thaw: %+v, %v, %s", exit, err, logs.String())
-	}
-}
-
 // A process forked while its job was in the background keeps that for good if
-// the change back misses it. This job forks all the time.
+// the change back misses it. This job forks all the time. A change can miss one
+// that is just starting, which on a busy Mac takes a while, so the worker looks
+// again at a later reading, and that has to put it right.
 func TestNoProcessStaysInTheBackground(t *testing.T) {
 	s := spec(t, `while :; do for i in 1 2 3 4; do (sleep 0.02; sleep 0.02) & done; wait; done`)
 	p := start(t, New(Config{}), s).(*process)
 	for i := range 20 {
 		background := i%2 == 0
-		if err := p.Thaw(background); err != nil {
-			t.Fatal(err)
-		}
-		time.Sleep(10 * time.Millisecond)
-		pids, err := p.g.members()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, pid := range pids {
-			if is, err := inBackground(pid); err == nil && is != background {
-				t.Fatalf("change %d: process %d in the background: %t, want %t", i, pid, is, background)
+		for looks := 1; ; looks++ {
+			if err := p.Background(background, 0); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			pids, err := p.g.members()
+			if err != nil {
+				t.Fatal(err)
+			}
+			wrong := slices.DeleteFunc(pids, func(pid int) bool {
+				is, err := inBackground(pid)
+				return err != nil || is == background
+			})
+			if len(wrong) == 0 {
+				break
+			}
+			if looks == 10 {
+				t.Fatalf("change %d: after %d looks these are not in the background as wanted (%t): %v", i, looks, background, wrong)
 			}
 		}
 	}
@@ -1547,23 +1508,25 @@ func TestAProcessThatStaysMayStartOthers(t *testing.T) {
 
 // A job may put a process in the background itself (taskpolicy -b), and nobody
 // else can take that back: the worker once tried for ever, holding the lock
-// that stopping the job needs. A process the job has paused stays paused.
+// that stopping the job needs. A process the job has paused stays paused. That
+// one pauses itself: macOS drops a stop sent to a process that is just becoming
+// another program, as a child the shell has only now started is.
 func TestPriorityChangeLeavesTheJobsOwnChoices(t *testing.T) {
-	s := spec(t, `taskpolicy -b sleep 33.71 & sleep 33.72 & kill -STOP $!; wait`)
+	s := spec(t, `taskpolicy -b sleep 33.71 & sh -c 'kill -STOP $$' & wait`)
 	p := start(t, New(Config{}), s).(*process)
-	stopped := func() (n int) {
+	count := func(is func(bsdShortInfo) bool) (n int) {
 		pids, _ := p.g.members()
 		for _, pid := range pids {
-			if info, err := shortInfo(pid); err == nil && info.Status == 4 { // SSTOP
+			if info, err := shortInfo(pid); err == nil && is(info) {
 				n++
 			}
 		}
 		return n
 	}
-	for end := time.Now().Add(10 * time.Second); stopped() == 0 && time.Now().Before(end); {
-		time.Sleep(20 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond) // taskpolicy has to become the sleep
+	stopped := func() int { return count(func(i bsdShortInfo) bool { return i.Status == 4 }) } // SSTOP
+	waitFor(t, "a paused process and one in the background by its own choice", func() bool {
+		return stopped() == 1 && count(func(i bsdShortInfo) bool { return unix.ByteSliceToString(i.Comm[:]) == "sleep" }) == 1
+	})
 	for _, background := range []bool{true, false} {
 		done := make(chan error, 1)
 		go func() { done <- p.Background(background, 0) }()

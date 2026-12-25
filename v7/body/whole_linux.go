@@ -28,7 +28,7 @@ import (
 
 const (
 	kitDir   = "/dev/.myce" // the guest's own files, as the job's world sees them
-	firstPID = 20000        // the job's process numbers start here, clear of the guest's own
+	firstPID = 20000        // the job's process numbers start here, clear of those the freezer needs to wake it
 	// Freeze is the signal that asks a whole job's world to put it away.
 	Freeze = syscall.SIGPWR
 	// Copy asks for a copy of it, which leaves it held still, and Go lets it go on.
@@ -216,7 +216,8 @@ func (w *world) criu(action string, n int, files []*os.File, more ...string) str
 	c := kitDir + "/criu/"
 	// Only its fullest log (-v4) names the signal that kept it from a freeze.
 	argv := append([]string{c + "ld-linux-aarch64.so.1", "--library-path", c, c + "criu", action, "-D", image(n), "-o", action + ".log", "-v4",
-		"--shell-job", "--tcp-established", "--file-locks", "--link-remap", "--ghost-limit", "1G", "--manage-cgroups=ignore"}, more...)
+		"--shell-job", "--tcp-established", "--network-lock", "skip", // both ends of what it has open are in here, and stand still
+		"--file-locks", "--link-remap", "--ghost-limit", "1G", "--manage-cgroups=ignore"}, more...)
 	attr := &os.ProcAttr{Dir: "/", Files: append([]*os.File{nil, nil, nil}, files...)}
 	if w.group != nil && action == "restore" { // what it wakes stays where it is itself
 		attr.Sys = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: int(w.group.Fd())}
@@ -224,7 +225,12 @@ func (w *world) criu(action string, n int, files []*os.File, more ...string) str
 	attr.Files[1], attr.Files[2] = pw, pw
 	attr.Env = append(os.Environ(), "CRIU_TRACK_FD=3") // what a dump finds there
 	w.mu.Lock()
+	w.net.mu.Lock()
 	p, err := os.StartProcess(argv[0], argv, attr)
+	if err == nil {
+		w.net.freezers[p.Pid] = true
+	}
+	w.net.mu.Unlock()
 	pw.Close()
 	if err != nil {
 		w.mu.Unlock()
@@ -262,7 +268,11 @@ func (w *world) wake() error {
 	}
 	clear(kitDir + "/img")
 	top := w.root
-	for _, p := range processes() {
+	ps, err := processes()
+	if err != nil {
+		return err
+	}
+	for _, p := range ps {
 		top = max(top, p)
 	}
 	return lastPID(top)
@@ -275,14 +285,16 @@ func clear(dir string) {
 	}
 }
 
-func processes() (ps []int) {
-	es, _ := os.ReadDir("/proc")
-	for _, e := range es {
-		if n, err := strconv.Atoi(e.Name()); err == nil && n >= firstPID {
+// processes are all of the job's. The kernel keeps them in its group whatever
+// their numbers are, which start again near 300 when they run out.
+func processes() (ps []int, err error) {
+	b, err := os.ReadFile(kitDir + "/group/cgroup.procs")
+	for f := range strings.FieldsSeq(string(b)) {
+		if n, err := strconv.Atoi(f); err == nil {
 			ps = append(ps, n)
 		}
 	}
-	return ps
+	return ps, err
 }
 
 // freeze writes the job's memory to the images folder and ends it, or with
@@ -347,7 +359,11 @@ func (w *world) dump(more []string) string {
 	// From here until release it is the freezer that calls the kernel from
 	// inside the job's processes.
 	_, _ = w.busy.WriteAt(binary.NativeEndian.AppendUint64(binary.NativeEndian.AppendUint64(nil, uint64(tick())), math.MaxInt64), 0)
-	for _, p := range processes() {
+	ps, err := processes()
+	if err != nil {
+		return "what it runs can't be told: " + err.Error()
+	}
+	for _, p := range ps {
 		b, _ := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p))
 		s := strings.Fields(string(b[strings.LastIndex(string(b), ")")+1:]))
 		if p != w.root && len(s) > 1 && s[0] != "Z" && s[1] == "1" {

@@ -18,13 +18,11 @@ import (
 	"time"
 
 	"mycelium/v7/api"
-	"mycelium/v7/author"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
 	"mycelium/v7/env"
 	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
-	"mycelium/v7/internal/paged"
 	"mycelium/v7/internal/startup"
 	"mycelium/v7/learn"
 	"mycelium/v7/plan"
@@ -39,7 +37,7 @@ import (
 // runs, with its own clock, inventory, listener and shutdown policy.
 
 // planners are the ways a queue can decide what runs where.
-var planners = map[string]func() contract.Planner{"": plan.New, "pour": pour.New}
+var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New, "plan": plan.New}
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
@@ -49,32 +47,17 @@ type QueueConfig struct {
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
 	NASRoot     string        // shared inputs, when set
 	Hook        string        // health hook executable
-	Planner     string        // "pour" for the new planner
+	Planner     string        // "plan" for the old planner
 	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
-	RebuildOnly []string      // the only projects whose jobs may be rebuilt; empty for all
+	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
 }
 
-type Authority interface {
-	contract.Queue
-	files.ColdIndex
-	FileReused(context.Context, contract.FileRef) (bool, error)
-	RecordStoreRefusal(string, string, string, uint64) error
-	PruneRecords(context.Context) error
-	Close() error
-}
-
 // QueueNode is a running queue authority and its HTTP surface.
 type QueueNode struct {
-	// Converge runs once a new leader has a quorum for release reads.
-	Converge     func(context.Context)
-	routes       *memberRoutes
-	inputs       func(context.Context, contract.Spec) []error
-	cluster      *contract.QueueCluster
-	Queue        Authority
-	data         *paged.Store
+	Queue        *core.Queue
 	Blobs        contract.Blobs
 	Handler      http.Handler
 	cfg          QueueConfig
@@ -91,14 +74,14 @@ type QueueNode struct {
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	newPlanner := planners[cfg.Planner]
 	if newPlanner == nil {
-		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or leave it out", cfg.Planner)
+		return nil, fmt.Errorf("unknown planner %q: use \"pour\" or \"plan\"", cfg.Planner)
 	}
 	local := filepath.Dir(cfg.DB)
 	var watch func(contract.Snapshot, contract.Plan)
 	if cfg.Shadow != "" {
 		beside := planners[cfg.Shadow]
 		if beside == nil {
-			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or leave it out", cfg.Shadow)
+			return nil, fmt.Errorf("unknown shadow planner %q: use \"pour\" or \"plan\"", cfg.Shadow)
 		}
 		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
 	}
@@ -124,19 +107,13 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 	// Placed bytes are indexed so an upload no job names is condemned too.
 	// Reused bytes are named again, so retention keeps them for their sender.
 	blobs, err := files.OpenStore(root, floor, files.WithPeerToken(cfg.API.Token), files.OnCapacityRefused(func(stage, remedy string, bytes uint64) {
-		if _, err := n.publishFile(ctx, fileCall{Method: "refusal", Machine: host, Stage: stage, Remedy: remedy, Bytes: bytes}); err != nil {
+		if err := n.Queue.RecordStoreRefusal(host, stage, remedy, bytes); err != nil {
 			log.Printf("queue: could not record storage refusal: %v", err)
 		}
 	}), files.OnStored(func(ref contract.FileRef) error {
-		_, err := n.publishFile(ctx, fileCall{Method: "stored", Ref: ref})
-		return err
+		return n.Queue.FileStored(ctx, ref)
 	}), files.OnReused(func(ctx context.Context, ref contract.FileRef) (bool, error) {
-		return n.publishFile(ctx, fileCall{Method: "reused", Ref: ref})
-	}), files.OnExpired(func(ctx context.Context, sha string) (bool, error) {
-		if _, ok := n.Queue.(*core.Member); !ok {
-			return false, nil
-		}
-		return n.publishFile(ctx, fileCall{Method: "expired", Ref: contract.FileRef{SHA256: sha}})
+		return n.Queue.FileReused(ctx, ref)
 	}))
 	if err != nil {
 		return nil, err
@@ -178,23 +155,19 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			return findings
 		},
 		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, RebuildOnly: cfg.RebuildOnly, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
-		LegacyFingerprint: author.LegacyFingerprint,
-		FileRetention:     cfg.Retention,
-		StoreHost:         storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
+		FileRetention: cfg.Retention,
+		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
-	n.inputs = config.CheckInputs
-	q, err := n.openAuthority(ctx, config)
+	if err := noMember(local); err != nil {
+		return nil, err
+	}
+	q, err := core.Open(config)
 	if err != nil {
 		return nil, err
 	}
 	n.Queue, n.Blobs, n.store, n.host = q, blobs, blobs, host
-	if n.routes != nil && n.routes.remoteStore() {
-		n.Blobs = remoteBlobs{Blobs: blobs, routes: n.routes}
-	}
 	budget := files.NewNASCopyBudget(cfg.FileStore.NASCopyBytesPerSecond, cfg.Clock)
-	if n.backup != nil {
-		n.backup.budget = budget
-	}
+	n.backup = &queueBackup{queue: q, stage: filepath.Join(local, "queue-backup.staging"), clock: cfg.Clock, budget: budget, dir: local}
 	if cfg.FileStore.Mount != "" {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 		if cfg.FileStore.Migrate {
@@ -213,13 +186,20 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 			})
 		}
 	}
-	if member, ok := q.(*core.Member); ok {
-		if err := member.UpgradeLegacyFileSweep(ctx); err != nil {
-			return nil, errors.Join(err, n.Close())
-		}
-	}
 	n.Handler = n.HandlerWith(cfg.API)
 	return n, nil
+}
+
+// noMember refuses to start beside a queue of the replicated kind that never
+// moved to a plain database: a start would begin an empty queue instead.
+func noMember(dir string) error {
+	member := filepath.Join(dir, "member")
+	if _, err := os.Lstat(member); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return fmt.Errorf("%s holds a replicated queue, which this release cannot open: move it to a plain database with the release that wrote it", member)
 }
 
 // HandlerWith is the queue's HTTP surface with o's options, the advice
@@ -228,34 +208,15 @@ func NewQueue(cfg QueueConfig) (*QueueNode, error) {
 func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.Resolve, o.Portability, o.NotifyAllow = env.Resolve, env.Portability, n.cfg.NotifyAllow
 	o.Watch = n.pictures
-	if n.backup != nil {
-		o.QueueBackup = n.backup.health
-	}
+	o.QueueBackup = n.backup.health
 	if n.cold != nil {
 		o.FileCopies = n.cold.Health
 	}
-	if member, ok := n.Queue.(*core.Member); ok {
-		o.WorkerTransfer = member
-		o.Cluster = n.cluster
-	}
-	if q, ok := n.Queue.(*core.Queue); ok {
-		o.Queue = contract.QueueID(q.ID())
-	}
-	if n.routes == nil || !n.routes.remoteStore() {
-		o.FeedbackDir = state.InboxDir(n.cfg.DB)
-	}
-	if q, ok := n.Queue.(interface {
-		RecordRetentionHealth() contract.RecordRetentionHealth
-	}); ok {
-		o.RecordRetention = q.RecordRetentionHealth
-	}
-	o.Pipeline, _ = n.Queue.(contract.PipelineControl)
-	o.CheckinHints, _ = n.Queue.(contract.CheckinHints)
-	h := api.Handler(n.Queue, n.Blobs, o)
-	if n.routes != nil {
-		return n.routes.handler(n, h)
-	}
-	return h
+	o.Queue = contract.QueueID(n.Queue.ID())
+	o.FeedbackDir = state.InboxDir(n.cfg.DB)
+	o.RecordRetention = n.Queue.RecordRetentionHealth
+	o.Pipeline, o.CheckinHints = n.Queue, n.Queue
+	return api.Handler(n.Queue, n.Blobs, o)
 }
 
 // tickEvery is the driver's period for clocked decisions (loss after a
@@ -267,58 +228,13 @@ const tickEvery = time.Second
 // their bytes up to an hour late costs nothing.
 const sweepEvery = time.Hour
 
+// droppedEvery is how soon files go that nobody will want again. Those of a
+// copied job hold its memory, and new ones come all the time.
+const droppedEvery = time.Minute
+
 // Run drives the queue until ctx ends: the tick loop, the retention sweep
 // and the second copies beside it, and completion and health delivery.
 func (n *QueueNode) Run(ctx context.Context) error {
-	m, ok := n.Queue.(*core.Member)
-	if !ok {
-		ctx, cancel := context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if err := n.followQueue(ctx, nil); err != nil && !errors.Is(err, context.Canceled) {
-				log.Printf("queue: online enrollment stopped: %v", err)
-			}
-		}()
-		err := n.run(ctx, n.Queue)
-		cancel()
-		<-done
-		return err
-	}
-	m.StartServing()
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	failed := make(chan error, 1)
-	if n.routes == nil {
-		return n.run(ctx, m)
-	}
-	go func() { failed <- n.routes.serve(ctx); cancel() }()
-	for {
-		term, err := m.Leadership(m.LeaderTerm())
-		if err == nil {
-			scope, cancel := context.WithCancel(ctx)
-			stop := context.AfterFunc(term, cancel)
-			if n.Converge != nil {
-				n.Converge(scope)
-			}
-			err = n.run(scope, m)
-			stop()
-			cancel()
-			if err != nil && term.Err() == nil && ctx.Err() == nil {
-				return err
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return <-failed
-		case <-m.Done():
-			return m.Close()
-		case <-m.LeadershipChanged():
-		}
-	}
-}
-
-func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Shutdown joins delivery and logical retention. Physical cleanup,
@@ -337,46 +253,27 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 		}()
 	}
 	loop(&deliverErr, func() error {
-		return wrapLoop("delivery", api.Deliver(ctx, delivery, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
+		return wrapLoop("delivery", api.Deliver(ctx, n.Queue, n.cfg.Hook, n.cfg.NotifyAllow, n.cfg.Clock))
 	})
 	loop(&sweepErr, func() error { return wrapLoop("retention sweep", n.sweep(ctx)) })
-	if member, ok := delivery.(*core.Member); ok {
-		go n.reclaimFiles(ctx, member)
-		if n.routes == nil {
-			go n.reconcileLegacyReplacements(ctx, member)
-		}
-		joined.Add(1)
-		go func() {
-			defer joined.Done()
-			member.RunFileRetention(ctx)
-		}()
-	}
 	joined.Add(1)
 	go func() {
 		defer joined.Done()
 		n.pruneRecords(ctx)
 	}()
-	if n.routes == nil || !n.routes.remoteStore() {
-		n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
-	}
+	n.store.KeepCopies(ctx, n.host, n.Queue.OldestFiles)
 	if n.secondCopies != nil {
 		go n.secondCopies(ctx)
 	}
-	if n.backup != nil {
-		go n.backup.run(ctx)
-	}
+	go n.backup.run(ctx)
 	// Stop on a corrupt database. The restart checks it all again, and
 	// refuses to open until it is restored.
-	var damaged <-chan struct{}
-	queue, plain := n.Queue.(*core.Queue)
-	if plain {
-		damaged = queue.Damaged()
-	}
+	damaged := n.Queue.Damaged()
 	clock := n.cfg.Clock
 	for {
 		select {
 		case <-damaged:
-			return queue.DamageErr()
+			return n.Queue.DamageErr()
 		case <-ctx.Done():
 			joined.Wait()
 			return errors.Join(deliverErr, sweepErr)
@@ -396,53 +293,28 @@ func (n *QueueNode) run(ctx context.Context, delivery contract.Queue) error {
 
 // sweep runs the retention sweep outside the queue lock.
 func (n *QueueNode) sweep(ctx context.Context) error {
-	// A member scans the file inventory in an ordered decision. Give
-	// returning workers the first round before regular retention starts.
-	first := time.Duration(0)
-	if _, member := n.Queue.(*core.Member); member {
-		first = sweepEvery
-	}
-	for next := n.cfg.Clock.After(first); ; {
+	dropped := n.Queue.FilesDropped()
+	var soon <-chan time.Time
+	for next := n.cfg.Clock.After(0); ; {
+		retention := n.cfg.Retention
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-next:
 			next = n.cfg.Clock.After(sweepEvery)
 		case <-n.pressure:
+		case <-dropped:
+			if soon == nil { // more will follow while a copied job runs
+				soon = n.cfg.Clock.After(droppedEvery)
+			}
+			continue
+		case <-soon:
+			soon, retention = nil, 0
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, n.cfg.Retention, n.cfg.Clock); err != nil {
+		if err := files.Sweep(ctx, n.Queue, n.Blobs, retention, n.cfg.Clock); err != nil {
 			if ctx.Err() == nil {
 				log.Printf("queue: file retention: %v", err)
 			}
-		}
-	}
-}
-
-// Physical cleanup is independent of logical expiry and the leader's
-// writer. The next pass retries durable obligations left by failed unlinks.
-func (n *QueueNode) reclaimFiles(ctx context.Context, member *core.Member) {
-	for ctx.Err() == nil {
-		if err := member.ReclaimFiles(ctx, n.removeFenced); err != nil && ctx.Err() == nil {
-			log.Printf("queue: file reclaim: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-member.FileReclaimWake():
-		case <-n.cfg.Clock.After(sweepEvery):
-		}
-	}
-}
-
-func (n *QueueNode) reconcileLegacyReplacements(ctx context.Context, member *core.Member) {
-	for ctx.Err() == nil {
-		if err := member.ReconcileLegacyReplacements(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("queue: legacy file reconciliation deferred: %v", err)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-n.cfg.Clock.After(sweepEvery):
 		}
 	}
 }
@@ -491,19 +363,9 @@ func hiddenPaths(home string, n contract.NodeConfig) (roots, credentials []strin
 }
 
 // Close closes the queue database.
-func (n *QueueNode) Close() error {
-	err := n.Queue.Close()
-	if n.data != nil {
-		err = errors.Join(err, n.data.Close())
-	}
-	return err
-}
+func (n *QueueNode) Close() error { return n.Queue.Close() }
 
-func (n *QueueNode) StartServing() {
-	if q, ok := n.Queue.(interface{ StartServing() }); ok {
-		q.StartServing()
-	}
-}
+func (n *QueueNode) StartServing() { n.Queue.StartServing() }
 
 // Leaving hears that machine is about to leave the fleet (files.Store.Leaving).
 func (n *QueueNode) Leaving(machine string) contract.LeavingReply { return n.store.Leaving(machine) }

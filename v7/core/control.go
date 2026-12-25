@@ -44,8 +44,7 @@ func supersededCompletion() error {
 func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNotifyRequest) (string, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	local := q.local()
-	j, err := local.find(id)
+	j, err := q.find(id)
 	if err != nil {
 		return "", err
 	}
@@ -54,7 +53,7 @@ func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNo
 	}
 	if j.Notify == "" {
 		cutoff := q.clock.Now().Add(-max(q.resultRetention(), contract.WebhookRetention))
-		if err := local.read(func(tx *store.Tx) error {
+		if err := q.read(func(tx *store.Tx) error {
 			replaced, err := tx.CompletionSuperseded(j.ID, cutoff)
 			if err != nil {
 				return err
@@ -66,10 +65,10 @@ func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNo
 		}); err != nil {
 			return "", err
 		}
-		if err := local.checkCompletionTarget(j.Spec.Project, r.Target); err != nil {
+		if err := q.checkCompletionTarget(j.Spec.Project, r.Target); err != nil {
 			return "", err
 		}
-		if err := local.change(func(w *txn) error {
+		if err := q.tx(func(w *txn) error {
 			w.edit(j).Notify = r.Target
 			return nil
 		}); err != nil {
@@ -83,10 +82,10 @@ func (q *Queue) AttachNotify(ctx context.Context, id string, r contract.AttachNo
 func (q *Queue) Cancel(ctx context.Context, id string) (contract.Cancellation, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().cancelID(id)
+	return q.cancelID(id)
 }
 
-func (q decision) cancelID(id string) (contract.Cancellation, error) {
+func (q *Queue) cancelID(id string) (contract.Cancellation, error) {
 	j, err := q.find(id)
 	if err != nil {
 		return contract.Cancellation{}, err
@@ -99,10 +98,10 @@ func (q decision) cancelID(id string) (contract.Cancellation, error) {
 func (q *Queue) CancelKey(ctx context.Context, project, key string) (contract.Cancellation, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().cancelKey(project, key)
+	return q.cancelKey(project, key)
 }
 
-func (q decision) cancelKey(project, key string) (contract.Cancellation, error) {
+func (q *Queue) cancelKey(project, key string) (contract.Cancellation, error) {
 	if !contract.ValidSubmissionKey(key) {
 		return contract.Cancellation{}, &contract.APIError{Status: 400, Code: contract.CodeSubmissionInvalid, Message: "submission key must be 1-128 characters from A-Z, a-z, 0-9, dot, underscore, colon or hyphen"}
 	}
@@ -119,7 +118,7 @@ func (q decision) cancelKey(project, key string) (contract.Cancellation, error) 
 	if sub == nil {
 		at := q.clock.Now().UTC()
 		sub = &store.Submission{Project: project, Key: key, CancelledAt: &at}
-		err := q.change(func(w *txn) error {
+		err := q.tx(func(w *txn) error {
 			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.PutSubmission(sub) })
 			return nil
 		})
@@ -138,9 +137,9 @@ func absentCancellation(sub store.Submission) contract.Cancellation {
 
 // cancelJob records only the first request. A repeat still reports current
 // release evidence, even if a worker returned since the last acknowledgement.
-func (q decision) cancelJob(j *store.Job) (contract.Cancellation, error) {
+func (q *Queue) cancelJob(j *store.Job) (contract.Cancellation, error) {
 	if firstCancellation(j) {
-		err := q.change(func(w *txn) error {
+		err := q.tx(func(w *txn) error {
 			j = w.edit(j)
 			q.cancel(w, j, cancelRequested)
 			return nil
@@ -230,10 +229,10 @@ func (q *Queue) ran(j *store.Job) bool {
 
 func (q *Queue) Reprioritize(ctx context.Context, id string, r contract.PriorityRequest) (contract.Job, error) {
 	q.mu.Lock()
-	return q.local().readJob(q.local().reprioritize(id, r))
+	return q.readJob(q.reprioritize(id, r))
 }
 
-func (q decision) reprioritize(id string, r contract.PriorityRequest) (*store.Job, error) {
+func (q *Queue) reprioritize(id string, r contract.PriorityRequest) (*store.Job, error) {
 	j, err := q.find(id)
 	if err != nil {
 		return nil, err
@@ -250,7 +249,7 @@ func (q decision) reprioritize(id string, r contract.PriorityRequest) (*store.Jo
 	if j.Priority == r.Priority {
 		return j, nil
 	}
-	err = q.change(func(w *txn) error {
+	err = q.tx(func(w *txn) error {
 		j = w.edit(j)
 		w.setPriority(j, r.Priority)
 		w.walkPieces(j, priorityChild)
@@ -269,10 +268,10 @@ func (w *txn) setPriority(j *store.Job, level string) {
 // save path and pauses it once its attempt ends.
 func (q *Queue) Pause(ctx context.Context, id string, r contract.PauseJobRequest) (contract.Job, error) {
 	q.mu.Lock()
-	return q.local().readJob(q.local().pauseJob(id, r))
+	return q.readJob(q.pauseJob(id, r))
 }
 
-func (q decision) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, error) {
+func (q *Queue) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, error) {
 	if strings.TrimSpace(r.Reason) == "" {
 		return nil, fieldErr("job_pause_invalid", "reason", "pause requires a reason")
 	}
@@ -298,7 +297,7 @@ func (q decision) pauseJob(id string, r contract.PauseJobRequest) (*store.Job, e
 		return nil, apiErr(409, "job_yield_confirmation_required", "non-resumable work loses progress; confirm_restart is required")
 	}
 	pause := contract.JobPause{Reason: r.Reason, Until: r.Until}
-	err = q.change(func(w *txn) error {
+	err = q.tx(func(w *txn) error {
 		j = w.edit(j)
 		if j.State == contract.StateQueued {
 			q.pause(w, j, pause)
@@ -338,14 +337,14 @@ func (q *Queue) pausePiece(w *txn, j *store.Job, id string) {
 // reopens a job that failed on infrastructure with a retained checkpoint.
 func (q *Queue) Resume(ctx context.Context, id string, r contract.ResumeJobRequest) (contract.Job, error) {
 	q.lockForPlan() // it needs every verdict there is
-	return q.local().readJob(q.local().resumeJob(id, r))
+	return q.readJob(q.resumeJob(id, r))
 }
 
 func recoverableCheckpoint(j *store.Job) bool {
 	return j.State == contract.StateFailed && j.Diagnostic == "infrastructure_retries_exhausted" && j.NewestSave() != nil && !j.NewestSave().Whole() && j.CancelledAt == nil
 }
 
-func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
+func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, error) {
 	j, err := q.find(id)
 	if err != nil {
 		return nil, err
@@ -359,7 +358,7 @@ func (q decision) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job,
 	case !reopen && (j.State != contract.StatePaused || j.Pause == nil || j.Pause.Parent != ""):
 		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires a direct pause or a recoverable failed checkpoint; pieces resume with their parent")
 	}
-	err = q.change(func(w *txn) error {
+	err = q.tx(func(w *txn) error {
 		j = w.edit(j)
 		if reopen {
 			if out := q.pieces[j.Parent]; out.done[j.ID] {
@@ -428,23 +427,19 @@ func saves(j *store.Job, a *store.Attempt) bool {
 func (q *Queue) Leave(ctx context.Context, machine string, now bool) (bool, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().leave(machine, now)
+	return q.leave(machine, now)
 }
 
-func (q decision) leave(machine string, now bool) (bool, error) {
+func (q *Queue) leave(machine string, now bool) (bool, error) {
 	if q.machines[machine] == nil {
 		return false, apiErr(404, contract.CodeMachineUnknown, "machine is unknown")
 	}
 	if q.departed(machine) {
 		// Forget the inventory only. Any surviving reservation still
 		// belongs to this ID and needs exact release if it ever returns.
-		err := q.change(func(w *txn) error {
+		err := q.tx(func(w *txn) error {
 			w.reportFence = machine
-			if w.custody == nil {
-				w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
-			} else {
-				w.custody.forget = machine
-			}
+			w.extra = append(w.extra, func(tx *store.Tx) error { return tx.Delete(store.Machines, machine) })
 			w.kick = true
 			return nil
 		})
@@ -457,7 +452,7 @@ func (q decision) leave(machine string, now bool) (bool, error) {
 		return false, err
 	}
 	var waiting bool
-	err := q.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		w.machine(machine).Leaving = true
 		waiting = q.stopMachine(w, machine, "", contract.StopLeave, now)
 		return nil
@@ -528,10 +523,10 @@ func (q *Queue) stop(w *txn, a *store.Attempt, cause contract.StopCause) {
 func (q *Queue) SetHostOff(ctx context.Context, r contract.HostOff) (contract.HostState, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.local().setHostOff(r)
+	return q.setHostOff(r)
 }
 
-func (q decision) setHostOff(r contract.HostOff) (contract.HostState, error) {
+func (q *Queue) setHostOff(r contract.HostOff) (contract.HostState, error) {
 	if q.machines[r.Machine] == nil {
 		return contract.HostState{}, apiErr(404, "machine_unknown", "machine is unknown")
 	}
@@ -542,7 +537,7 @@ func (q decision) setHostOff(r contract.HostOff) (contract.HostState, error) {
 	if r.Off && reason == "" {
 		reason = "maintenance"
 	}
-	err := q.change(func(w *txn) error {
+	err := q.tx(func(w *txn) error {
 		m := w.machine(r.Machine)
 		if r.Device == "" {
 			m.Off, m.ExpectedReturn = "", nil
@@ -573,7 +568,7 @@ func (q decision) setHostOff(r contract.HostOff) (contract.HostState, error) {
 }
 
 // A drained host has no launch or build outstanding under the old profile.
-func (q decision) setHostProfile(r contract.HostOff) (contract.HostState, error) {
+func (q *Queue) setHostProfile(r contract.HostOff) (contract.HostState, error) {
 	if r.Device != "" || r.Off || r.Stop || r.ExpectedReturn != nil || r.Reason != "" {
 		return contract.HostState{}, apiErr(400, "host_control_invalid", "a profile cannot change maintenance")
 	}
@@ -605,7 +600,7 @@ func (q decision) setHostProfile(r contract.HostOff) (contract.HostState, error)
 			return contract.HostState{}, apiErr(400, "host_control_invalid", "need a current RAM reading with capacity above the reserves")
 		}
 	}
-	if err := q.change(func(w *txn) error {
+	if err := q.tx(func(w *txn) error {
 		w.machine(r.Machine).InteractiveReserveGB = r.InteractiveReserveGB
 		w.kick = true
 		return nil
