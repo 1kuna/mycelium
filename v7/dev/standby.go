@@ -3,7 +3,6 @@ package dev
 import (
 	"bytes"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -85,132 +84,246 @@ func StandBy(ctx context.Context, cfg QueueConfig) (*Standing, error) {
 	return s, nil
 }
 
-// standsAlone folds an earlier log back into the database.
+// standsAlone makes the queue a plain file with nothing sealed in it, whatever
+// it was before.
 func standsAlone(ctx context.Context, cfg QueueConfig, claim *store.Claim) error {
-	if shipped, err := claim.Shipped(); err != nil {
-		return err
-	} else if !shipped {
-		return claim.Plain("")
-	}
-	c := standby.Config{Queue: claim}
-	if cfg.Leaves != nil {
-		c = cfg.Leaves.Config
-		c.Queue = claim
-	}
-	if err := standby.End(ctx, c); err != nil {
-		return err
-	}
-	seal, err := findKey(cfg)
-	if err != nil || seal == nil {
-		return err
-	}
-	return sealAll(ctx, cfg, claim, seal, true)
-}
-
-// sealAll opens the plain database and rewrites private work in it.
-func sealAll(ctx context.Context, cfg QueueConfig, claim *store.Claim, seal *store.Seal, open bool) error {
-	db, err := claim.Open(cfg.Clock, nil) // creates or checks it, and folds in its WAL
+	shipped, err := claim.Shipped()
 	if err != nil {
 		return err
 	}
-	db.SealWith(seal)
-	return errors.Join(core.SealAll(ctx, db, open), db.Close())
+	if !shipped {
+		if err := claim.Plain(""); err != nil {
+			return err
+		}
+		id, err := store.KeyID(claim.File()) // of a backup made with the log on
+		if err != nil || id == "" {
+			return err
+		}
+		seal, err := (&keys{cfg: cfg, home: true}).find(id)
+		if err != nil {
+			return err
+		}
+		return open(ctx, cfg, claim, claim.File(), seal)
+	}
+	c := standby.Config{Queue: claim}
+	alone, err := standby.Alone(c)
+	if err != nil {
+		return err
+	}
+	if !alone && (cfg.Leaves == nil || cfg.Leaves.Listen == "") {
+		return errors.New("queue: other machines hold this queue too. Let them reach it at its joining address to end that")
+	}
+	k := &keys{cfg: cfg, home: true}
+	if alone {
+		file, err := standby.End(ctx, c)
+		if err != nil {
+			return err
+		}
+		return unseal(ctx, cfg, claim, file, k)
+	}
+	// Another one may run the queue by now. This one hands on what is asked here
+	// until it has the queue back.
+	m := &member{cfg: cfg, c: *cfg.Leaves, home: true, keys: k, ends: true}
+	m.c.Queue = claim
+	n, _, err := m.run(ctx, pinOf(m.c))
+	if err != nil {
+		if n != nil {
+			err = errors.Join(err, n.Leave())
+		}
+		return err
+	}
+	file, err := n.End()
+	if err != nil {
+		return err
+	}
+	return unseal(ctx, cfg, claim, file, k)
 }
 
-func keyPlaces(cfg QueueConfig) (home, nas string) {
-	home = filepath.Join(filepath.Dir(cfg.DB), contract.PrivateWorkKey)
-	if cfg.FileStore.Mount != "" {
-		nas = filepath.Join(cfg.FileStore.Root, contract.PrivateWorkKey)
+func unseal(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, k *keys) error {
+	id, err := store.KeyID(file)
+	if err != nil {
+		return err
 	}
-	return home, nas
+	seal, err := k.find(id)
+	if err != nil {
+		return err
+	}
+	return open(ctx, cfg, claim, file, seal)
 }
 
-// findKey reads the key where it is kept. It returns nil if it is nowhere.
-func findKey(cfg QueueConfig) (*store.Seal, error) {
-	home, nas := keyPlaces(cfg)
-	var errs []error
-	for _, path := range []string{home, nas} {
-		if path == "" {
-			continue
+// open makes the queue in file plain and readable.
+func open(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, seal *store.Seal) error {
+	next, err := rewrite(ctx, cfg, claim, file, seal, true)
+	if err != nil {
+		return err
+	}
+	return claim.Plain(next)
+}
+
+func rewrite(ctx context.Context, cfg QueueConfig, claim *store.Claim, file string, seal *store.Seal, open bool) (string, error) {
+	return claim.Rewrite(file, cfg.Clock, func(db *store.DB) error {
+		db.SealWith(seal)
+		return core.SealAll(ctx, db, open)
+	})
+}
+
+// keys finds the key to private work. It is kept beside the database at the
+// queue's home and on the NAS, there under its ID. A member has it in memory
+// only. The database says which key it needs, so a wrong or damaged one is never
+// used, nor kept over the right one.
+type keys struct {
+	cfg  QueueConfig
+	home bool
+
+	mu   sync.Mutex
+	here *store.Seal
+}
+
+func (k *keys) set(s *store.Seal) { k.mu.Lock(); k.here = s; k.mu.Unlock() }
+
+func (k *keys) atHome() string { return filepath.Join(filepath.Dir(k.cfg.DB), contract.PrivateWorkKey) }
+
+func nasKey(id string) string { return contract.PrivateWorkKey + "." + id }
+
+// find returns the key with this ID, and puts it back at home if it isn't there.
+func (k *keys) find(id string) (*store.Seal, error) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	seal, missing := readKey(k.atHome(), id)
+	if missing == nil {
+		return seal, nil
+	}
+	if seal = k.here; seal == nil || seal.ID() != id {
+		err := missing
+		if k.cfg.FileStore.Mount != "" {
+			var away error
+			seal, away = nasSeal(k.cfg.FileStore.Root, id)
+			err = errors.Join(missing, away)
+			if away == nil {
+				err = nil
+			}
 		}
-		text, err := os.ReadFile(path)
-		if err == nil {
-			return store.NewSeal(string(text))
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			errs = append(errs, err)
+		if err != nil {
+			return nil, fmt.Errorf("queue: the key to its private work is missing: %w", err)
 		}
 	}
-	return nil, errors.Join(errs...)
+	if k.home {
+		log.Printf("queue: this computer has the key to private work again (%v)", missing)
+		if err := localfs.WriteDurable(k.atHome(), []byte(seal.Key())); err != nil {
+			return nil, err
+		}
+	}
+	return seal, nil
+}
+
+// nasSeal reads the key on the NAS, whose mount can hang.
+func nasSeal(root, id string) (*store.Seal, error) {
+	return answers(func() (*store.Seal, error) { return readKey(filepath.Join(root, nasKey(id)), id) })
+}
+
+func answers[T any](do func() (T, error)) (T, error) {
+	type reply struct {
+		v   T
+		err error
+	}
+	done := make(chan reply, 1)
+	go func() { v, err := do(); done <- reply{v, err} }()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-time.After(5 * time.Second):
+		var none T
+		return none, errors.New("the NAS doesn't answer")
+	}
+}
+
+// readKey wants the key with this ID, or any if it is empty.
+func readKey(path, id string) (*store.Seal, error) {
+	text, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	seal, err := store.NewSeal(string(text))
+	if err != nil {
+		err = fmt.Errorf("%s: %w", path, err)
+	} else if id != "" && seal.ID() != id {
+		err = fmt.Errorf("%s has another key", path)
+	}
+	return seal, err
+}
+
+// toSeal is the key for a plain queue, a new one if there is none yet.
+func (k *keys) toSeal() (*store.Seal, error) {
+	seal, err := readKey(k.atHome(), "")
+	if err == nil {
+		return seal, nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("queue: private work gets a new key: %v", err)
+	}
+	if seal, err = store.NewSeal(store.NewSealKey()); err != nil {
+		return nil, err
+	}
+	return seal, localfs.WriteDurable(k.atHome(), []byte(seal.Key()))
+}
+
+func pinOf(c StandbyConfig) string {
+	if c.Identity == nil {
+		return ""
+	}
+	return contract.Fingerprint(c.Identity.Certificate[0])
 }
 
 func (s *Standing) standBy(ctx context.Context, cfg QueueConfig) error {
 	c := *cfg.Standby
-	c.Queue = s.claim
-	home, _ := keyPlaces(cfg)
-	pin := ""
-	if c.Identity != nil {
-		pin = contract.Fingerprint(c.Identity.Certificate[0])
-	}
+	c.Queue, s.home = s.claim, !c.Joins
 	shipped, err := s.claim.Shipped()
 	if err != nil {
 		return err
 	}
+	k := &keys{cfg: cfg, home: s.home}
 	if !c.Joins && !shipped {
-		if err := s.claim.Plain(""); err != nil { // before an empty queue is made
+		if err := standsAlone(ctx, cfg, s.claim); err != nil {
 			return err
 		}
-		seal, err := findKey(cfg)
+		db, err := s.claim.Open(cfg.Clock, nil) // creates or checks it, and folds in its WAL
 		if err != nil {
 			return err
 		}
-		if seal == nil {
-			if seal, err = store.NewSeal(store.NewSealKey()); err != nil {
-				return err
-			}
-			if err := localfs.WriteDurable(home, []byte(seal.Key())); err != nil {
-				return err
-			}
-		}
-		if err := sealAll(ctx, cfg, s.claim, seal, false); err != nil {
+		if err := db.Close(); err != nil {
 			return err
 		}
-		if err := standby.Seed(c.Config); err != nil {
+		seal, err := k.toSeal()
+		if err != nil {
+			return err
+		}
+		file, err := rewrite(ctx, cfg, s.claim, s.claim.File(), seal, false)
+		if err != nil {
+			return err
+		}
+		if err := standby.Seed(c.Config, file); err != nil {
 			return err
 		}
 	}
-	_, err = os.Stat(home)
-	s.home = err == nil
-	m := &member{cfg: cfg, c: c, home: s.home, asked: make(chan order)}
-	if m.key, err = findKey(cfg); err != nil {
-		log.Printf("queue: the key to private work: %v", err)
-	}
-	s.node, s.shipping, err = m.run(ctx, pin)
+	m := &member{cfg: cfg, c: c, home: s.home, keys: k}
+	s.node, s.shipping, err = m.run(ctx, pinOf(c))
 	return err
 }
 
 // member is this machine while another one runs the queue.
 type member struct {
-	cfg   QueueConfig
-	c     StandbyConfig
-	home  bool
-	asked chan order
+	cfg  QueueConfig
+	c    StandbyConfig
+	home bool
+	keys *keys
+	ends bool // it only wants the queue back, to end the copies
 
 	mu    sync.Mutex
-	key   *store.Seal
 	known []raft.Server // while no node runs
 	node  *standby.Node
 	last  atomic.Pointer[string] // where the queue answered last
+	stray chan struct{}          // the queue that runs isn't the one this copy is of
 }
-
-type order struct {
-	rejoin bool
-	over   bool // no owner's: the copy here isn't of the queue that runs now
-	lost   bool // the machines that don't answer are gone for good
-	done   chan error
-}
-
-func (m *member) seal() *store.Seal { m.mu.Lock(); defer m.mu.Unlock(); return m.key }
 
 // seats lists where the queue may be running, without this machine.
 func (m *member) seats() (out []string) {
@@ -244,18 +357,11 @@ func (m *member) seats() (out []string) {
 func (m *member) reach(pin string) *http.Transport {
 	t := contract.PinnedTransport(pin)
 	t.Proxy = nil
-	dial := t.DialContext
-	t.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		seats := m.seats()
-		if len(seats) == 0 {
-			return nil, errors.New("no machine that runs the queue is known yet")
-		}
-		c, at, err := client.DialSeats(ctx, dial, network, seats)
+	client.ToSeats(t, func(string) []string { return m.seats() }, func(at string, err error) {
 		if err == nil {
 			m.last.Store(&at)
 		}
-		return c, err
-	}
+	})
 	return t
 }
 
@@ -265,11 +371,17 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	}
 	reach := m.reach(pin)
 	defer reach.CloseIdleConnections()
-	over, err := m.supersededBy(ctx, reach)
-	if err != nil && !errors.Is(err, store.ErrCorrupt) {
+	known, self, err := standby.Known(m.c.Config)
+	broken := err
+	switch {
+	case errors.Is(err, store.ErrCorrupt):
+	case errors.Is(err, os.ErrNotExist):
+		m.c.Joins, broken = true, nil // it has no copy yet
+	case err != nil:
 		return nil, nil, err
 	}
-	broken := err
+	m.known = slices.DeleteFunc(slices.Clone(known), func(s raft.Server) bool { return s.ID == self })
+	m.stray = make(chan struct{})
 	aside, cancel := context.WithCancel(ctx)
 	var joined sync.WaitGroup
 	defer joined.Wait() // its address here is free again for the queue
@@ -281,38 +393,10 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	}
 	for {
 		if broken != nil {
-			if over, err = m.mend(ctx, reach, broken); err != nil {
+			if err := m.mend(ctx, reach, broken); err != nil {
 				return nil, nil, err
 			}
-			broken = nil
-		}
-		if over && !m.home { // only the home's copy is worth asking about
-			if err := standby.Forget(m.c.Queue); err != nil {
-				return nil, nil, err
-			}
-			over, m.c.Joins = false, true
-		}
-		if over {
-			log.Printf("queue: another computer took the queue over while this one was off, so this one's copy is out of date. " +
-				"To discard it and hold a new copy, run here: myce queue rejoin")
-			select {
-			case <-ctx.Done():
-				return nil, nil, ctx.Err()
-			case o := <-m.asked:
-				if o.over {
-					o.done <- nil
-					continue
-				}
-				if !o.rejoin {
-					o.done <- errors.New("the queue already runs on another computer. To hold a copy here again: myce queue rejoin")
-					continue
-				}
-				err := standby.Forget(m.c.Queue)
-				if o.done <- err; err != nil {
-					return nil, nil, err
-				}
-				over, m.c.Joins = false, true
-			}
+			m.c.Joins = true
 		}
 		leading, stop := context.WithCancel(ctx)
 		done := make(chan led, 1)
@@ -320,82 +404,62 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 			n, s, err := m.lead(leading, m.c.Config)
 			done <- led{n, s, err}
 		}()
-	waiting:
-		for {
-			select {
-			case l := <-done:
-				stop()
-				if !errors.Is(l.err, store.ErrCorrupt) {
-					return l.node, l.shipping, l.err
-				}
-				if broken = l.err; l.node != nil {
-					m.setNode(nil, l.node.Servers())
-					if err := l.node.Leave(); err != nil {
-						return nil, nil, errors.Join(broken, err)
-					}
-				}
-				break waiting
-			case o := <-m.asked:
-				if o.rejoin {
-					o.done <- errors.New("this computer's copy isn't out of date")
-					continue
-				}
-				if !o.over {
-					if err := m.mayTakeOver(reach, o.lost); err != nil {
-						o.done <- err
-						continue
-					}
-				}
-				stop()
-				l := <-done
-				if l.err == nil {
-					o.done <- nil // it could by itself
-					return l.node, l.shipping, nil
-				}
-				var err error
-				if l.node != nil {
-					m.setNode(nil, l.node.Servers())
-					err = l.node.Leave()
-				}
-				if err == nil && !o.over {
-					err = standby.TakeOver(m.c.Config)
-				}
-				if o.done <- err; err != nil {
-					return nil, nil, err
-				}
-				if over = o.over; !over {
-					m.c.Joins = false
-				}
-				break waiting
+		var l led
+		again := false
+		select {
+		case l = <-done:
+		case <-m.stray:
+			stop()
+			l, again = <-done, true
+		}
+		stop()
+		if broken = l.err; !again && !errors.Is(l.err, store.ErrCorrupt) {
+			return l.node, l.shipping, l.err
+		}
+		if l.node != nil {
+			m.setNode(nil, l.node.Servers())
+			if err := l.node.Leave(); err != nil {
+				return nil, nil, errors.Join(broken, err)
 			}
+		}
+		if again {
+			if broken = nil; ctx.Err() != nil {
+				return nil, nil, ctx.Err()
+			}
+			log.Printf("queue: this computer's copy is of a queue that no longer runs, so it gets a new one")
+			if err := standby.Forget(m.c.Queue); err != nil {
+				return nil, nil, err
+			}
+			m.c.Joins = true
 		}
 	}
 }
 
 // mend discards this machine's damaged copy if the queue runs elsewhere: what
-// this one ever helped to confirm is there. A queue that an owner started
-// without this machine may lack some of it, and mend reports that instead.
-func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error) (over bool, err error) {
+// this one ever helped to confirm is there.
+func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error) error {
 	line, err := standby.Lineage(m.c.Queue)
 	if err != nil || line == "" {
-		return false, errors.Join(damage, err)
+		return errors.Join(damage, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // the others may be picking a leader
 	defer cancel()
 	for {
 		var told contract.SeatReply
 		err := m.call(ctx, reach, contract.RouteSeatReport, standby.Report{}, &told)
-		if err == nil && told.Lineage != "" {
-			if told.Lineage != line {
-				return true, nil
+		if err == nil && told.Lineage != line {
+			err = errors.New("the queue that runs elsewhere isn't the one this copy is of")
+			if !m.home {
+				return standby.Forget(m.c.Queue)
 			}
+		}
+		if err == nil {
 			log.Printf("queue: this computer's copy is damaged, so it gets a new one from the computer that runs the queue. Look for a failing disk here. %v", damage)
-			m.c.Joins = true
-			return false, standby.Forget(m.c.Queue)
+			return standby.Forget(m.c.Queue)
 		}
 		select {
 		case <-ctx.Done():
-			return false, fmt.Errorf("%w (no other computer runs the queue now: %v)", damage, err)
+			return fmt.Errorf("%w (no other computer can replace it now: %v)", damage, err)
 		case <-time.After(standby.ReportEvery):
 		}
 	}
@@ -415,20 +479,35 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 		return nil, nil, err
 	}
 	m.setNode(n, nil)
-	shipping, err := n.Lead(ctx)
+	var shipping *store.Shipping
+	if m.ends {
+		err = n.Leads(ctx)
+	} else {
+		shipping, err = n.Lead(ctx)
+	}
 	if err != nil {
 		return n, nil, err
 	}
-	for said := false; m.seal() == nil; said = true {
+	file := n.File()
+	if shipping != nil {
+		file = shipping.File
+	}
+	id, err := store.KeyID(file)
+	if err != nil {
+		return n, nil, err
+	}
+	for said := false; ; said = true {
 		// Without the key it could read only part of its records. It can have
 		// missed it if every machine started anew at once.
-		seal, err := findKey(m.cfg)
-		if err == nil && seal != nil {
-			m.setKey(seal)
-			break
+		seal, err := m.keys.find(id)
+		if err == nil {
+			if shipping != nil {
+				shipping.Seal = seal
+			}
+			return n, shipping, nil
 		}
 		if !said {
-			log.Printf("queue: this computer leads but has no key to private work (%v). Another one takes the queue, or it waits for the NAS or the queue's first computer", err)
+			log.Printf("queue: this computer leads. Another one takes the queue, or it waits for the NAS or the queue's first computer: %v", err)
 		}
 		if n.Move("") == nil {
 			return n, nil, errors.New("another machine runs the queue, which has the key to private work")
@@ -441,11 +520,9 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 		case <-time.After(standby.ReportEvery):
 		}
 	}
-	shipping.Seal = m.seal()
-	return n, shipping, nil
 }
 
-func (m *member) setKey(k *store.Seal) { m.mu.Lock(); m.key = k; m.mu.Unlock() }
+func (m *member) at() *standby.Node { m.mu.Lock(); defer m.mu.Unlock(); return m.node }
 
 // setNode keeps the members that were known when no node runs.
 func (m *member) setNode(n *standby.Node, known []raft.Server) {
@@ -456,69 +533,6 @@ func (m *member) setNode(n *standby.Node, known []raft.Server) {
 		known = slices.DeleteFunc(slices.Clone(known), func(s raft.Server) bool { return s.ID == self })
 	}
 	m.node, m.known = n, known
-}
-
-// supersededBy reports whether another machine runs the queue that this one
-// would run without asking anyone. An owner made it take over while this one
-// was off.
-func (m *member) supersededBy(ctx context.Context, reach *http.Transport) (bool, error) {
-	known, self, err := standby.Known(m.c.Config)
-	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, store.ErrCorrupt) {
-		m.c.Joins = true // it has no copy yet, or discarded it
-		return false, nil
-	}
-	m.mu.Lock()
-	m.known = slices.DeleteFunc(slices.Clone(known), func(s raft.Server) bool { return s.ID == self })
-	m.mu.Unlock()
-	if err != nil {
-		return false, err
-	}
-	votes := 0
-	alone := false
-	for _, s := range known {
-		if s.Suffrage == raft.Voter {
-			votes++
-			alone = alone || s.ID == self
-		}
-	}
-	if votes != 1 || !alone || len(known) == 1 {
-		return false, nil
-	}
-	return m.runsElsewhere(ctx, reach), nil
-}
-
-// runsElsewhere asks the other machines. One that only holds a copy doesn't
-// listen where the queue would.
-func (m *member) runsElsewhere(ctx context.Context, reach *http.Transport) bool {
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	defer cancel()
-	return m.call(ctx, reach, contract.RoutePing, nil, nil) == nil
-}
-
-// mayTakeOver refuses what would make two queues. Only the owner knows that
-// machines nobody hears are off for good, and says so with lost.
-func (m *member) mayTakeOver(reach *http.Transport, lost bool) error {
-	m.mu.Lock()
-	node := m.node
-	m.mu.Unlock()
-	if node == nil {
-		return errors.New("this computer's copy isn't open yet. Try again in a moment")
-	}
-	servers, votes := node.Servers(), 0
-	for _, s := range servers {
-		if s.Suffrage == raft.Voter {
-			votes++
-		}
-	}
-	switch {
-	case len(servers) == 0:
-		return errors.New("this computer has no copy of the queue yet")
-	case m.runsElsewhere(context.Background(), reach):
-		return errors.New("the queue still runs on another computer")
-	case votes > 2 && !lost:
-		return errors.New("the queue goes on by itself once two of its three computers are on. If the two others are gone for good, run: myce queue takeover --others-are-lost")
-	}
-	return nil
 }
 
 // call sends one request to the machine that runs the queue.
@@ -558,11 +572,9 @@ const queueSeat = "queue" // stands for whichever machine runs it
 func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 	_, at, _ := net.SplitHostPort(m.c.Listen)
 	port, _ := strconv.Atoi(at)
-	settings := m.c.Package.Settings
+	settings, said := m.c.Package.Settings, false
 	for {
-		m.mu.Lock()
-		node := m.node
-		m.mu.Unlock()
+		node := m.at()
 		next := standby.ReportEvery
 		if node == nil {
 			next = 100 * time.Millisecond // it learns the key as soon as it starts
@@ -571,26 +583,39 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 			var told contract.SeatReply
 			line, err := standby.Lineage(m.c.Queue)
 			if err == nil {
-				err = m.call(tell, reach, contract.RouteSeatReport, standby.Report{ID: string(node.ID()), Port: port, Applied: node.Raft.AppliedIndex(), Lineage: line, Home: m.home}, &told)
+				err = m.call(tell, reach, contract.RouteSeatReport, standby.Report{ID: string(node.ID()), Port: port, Applied: node.Raft.AppliedIndex(),
+					Lineage: line, Home: m.home, Ready: node.Ready()}, &told)
 			}
 			cancel()
-			if err == nil && told.Lineage != "" && line != told.Lineage {
-				if line == "" {
-					err = standby.SetLineage(m.c.Queue, told.Lineage)
-				} else {
-					o := order{over: true, done: make(chan error, 1)}
-					select {
-					case m.asked <- o:
-						<-o.done
-					case <-ctx.Done():
-						return
-					}
+			switch {
+			case err != nil || told.Lineage == line:
+			case line == "": // from now on the others can reach it
+				if err = standby.SetLineage(m.c.Queue, told.Lineage); err == nil {
 					continue
 				}
+			case m.home:
+				if !said {
+					log.Printf("queue: another queue with this one's identity runs elsewhere. If its owner started that one from a copy or a backup, remove the queue here: myce uninstall --role queue")
+				}
+				said = true
+			default:
+				select {
+				case m.stray <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
+				for m.at() == node { // until it has begun again
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+				continue
 			}
 			if err == nil && told.Key != "" {
 				if seal, err := store.NewSeal(told.Key); err == nil {
-					m.setKey(seal)
+					m.keys.set(seal)
 				}
 			}
 			if err == nil && told.Settings != nil && !reflect.DeepEqual(*told.Settings, settings) && m.c.Changed != nil {
@@ -648,7 +673,7 @@ func (m *member) handBackReports(ctx context.Context, reach http.RoundTripper, i
 }
 
 // handOn answers at this machine's plain address by asking the machine that
-// runs the queue. Two commands of the owner are for this machine itself.
+// runs the queue.
 func (m *member) handOn(ctx context.Context, reach http.RoundTripper) {
 	if m.c.Package.Listen == "" {
 		return
@@ -660,36 +685,7 @@ func (m *member) handOn(ctx context.Context, reach http.RoundTripper) {
 	}) != nil {
 		return
 	}
-	mux := http.NewServeMux()
-	order := func(rejoin bool) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+m.c.Package.Token)) != 1 {
-				http.Error(w, `{"code":"auth_required"}`, http.StatusUnauthorized)
-				return
-			}
-			var in contract.TakeOver
-			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&in); err != nil && err != io.EOF {
-				http.Error(w, `{"code":"request_invalid"}`, http.StatusBadRequest)
-				return
-			}
-			o := orderHere(rejoin, in.OthersLost)
-			select {
-			case m.asked <- o:
-			case <-r.Context().Done():
-				return
-			}
-			err := <-o.done // it is being carried out
-			if err != nil {
-				w.WriteHeader(http.StatusConflict)
-				json.NewEncoder(w).Encode(contract.APIError{Code: "queue_standby", Message: err.Error()})
-				return
-			}
-			io.WriteString(w, "{}")
-		}
-	}
-	mux.HandleFunc(contract.RouteTakeOver, order(false))
-	mux.HandleFunc(contract.RouteRejoin, order(true))
-	mux.Handle("/", &httputil.ReverseProxy{
+	h := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(&url.URL{Scheme: "https", Host: queueSeat})
 		},
@@ -699,17 +695,13 @@ func (m *member) handOn(ctx context.Context, reach http.RoundTripper) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			json.NewEncoder(w).Encode(contract.APIError{Code: contract.CodeQueueStandsBy, Message: "no computer runs the queue right now, or this one can't reach it"})
 		},
-	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second}
 	stop := context.AfterFunc(ctx, func() { srv.Close() })
 	defer stop()
 	if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 		log.Printf("queue: this computer no longer hands requests on: %v", err)
 	}
-}
-
-func orderHere(rejoin, lost bool) order {
-	return order{rejoin: rejoin, lost: lost, done: make(chan error, 1)}
 }
 
 // SharedStore finds the queue's files on this machine's own mount of the same
@@ -718,21 +710,29 @@ func (s *Standing) SharedStore(nas string, at *contract.SeatStore) (c FileStoreC
 	if nas == "" || at == nil || s.shipping == nil || s.shipping.Seal == nil {
 		return c
 	}
-	mount := filepath.Clean(nas)
-	here, err := localfs.Device(mount)
-	for err == nil && mount != filepath.Dir(mount) {
-		if up, err := localfs.Device(filepath.Dir(mount)); err != nil || up != here {
-			break
+	key := s.shipping.Seal.ID()
+	mount, err := answers(func() (string, error) {
+		mount := filepath.Clean(nas)
+		here, err := localfs.Device(mount)
+		for err == nil && mount != filepath.Dir(mount) {
+			if up, err := localfs.Device(filepath.Dir(mount)); err != nil || up != here {
+				break
+			}
+			mount = filepath.Dir(mount)
 		}
-		mount = filepath.Dir(mount)
-	}
-	root := filepath.Join(mount, at.Path)
-	key, err := os.ReadFile(filepath.Join(root, contract.PrivateWorkKey))
-	if err != nil || string(key) != s.shipping.Seal.Key() || mount == filepath.Dir(mount) {
+		if err == nil && mount == filepath.Dir(mount) {
+			err = errors.New("nothing is mounted at " + nas)
+		}
+		if err == nil {
+			_, err = readKey(filepath.Join(mount, at.Path, nasKey(key)), key)
+		}
+		return mount, err
+	})
+	if err != nil {
 		log.Printf("queue: its files on the NAS can't be reached from here, so those kept nowhere else are missing until its home is back (%v)", err)
 		return c
 	}
-	return FileStoreConfig{Root: root, Mount: mount, MinFreeBytes: at.MinFreeBytes, NASCopyBytesPerSecond: at.NASCopyBytesPerSecond}
+	return FileStoreConfig{Root: filepath.Join(mount, at.Path), Mount: mount, MinFreeBytes: at.MinFreeBytes, NASCopyBytesPerSecond: at.NASCopyBytesPerSecond}
 }
 
 // SeatStore says where the store is, for the other members.

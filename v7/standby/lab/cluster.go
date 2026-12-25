@@ -5,7 +5,6 @@ package main
 import (
 	"cmp"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -28,9 +27,9 @@ import (
 // cluster is a few machines on one Linux computer: each has its own network
 // address, its own disk and one node process that restarts when it exits.
 type cluster struct {
-	root, silence, trailing, key string
-	lossy, plain                 bool
-	m                            []*machine
+	root, silence, trailing string
+	lossy, plain            bool
+	m                       []*machine
 }
 
 type machine struct {
@@ -69,7 +68,7 @@ func isolate() {
 }
 
 func newCluster(root string, n int, delay string) *cluster {
-	c := &cluster{root: root, silence: "2s", trailing: "2048", key: store.NewSealKey()}
+	c := &cluster{root: root, silence: "2s", trailing: "2048"}
 	must(sh("mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ip link set lo up && ip link add br0 type bridge && ip addr add 10.9.0.254/24 dev br0 && ip link set br0 up"))
 	for i := range n {
 		must(sh("ip netns add n%[1]d && ip link add v%[1]d type veth peer name e0 netns n%[1]d && ip link set v%[1]d master br0 up && nsenter --net=/run/netns/n%[1]d sh -c 'ip addr add 10.9.0.%[2]d/24 dev e0 && ip link set e0 up && ip link set lo up' && tc qdisc add dev v%[1]d clsact", i, i+1))
@@ -78,6 +77,7 @@ func newCluster(root string, n int, delay string) *cluster {
 		}
 		c.m = append(c.m, &machine{c: c, i: i})
 	}
+	must(self(filepath.Join(root, "log"), "identity", "-out", filepath.Join(root, "identity")).Run())
 	return c
 }
 
@@ -95,10 +95,6 @@ func (m *machine) log() string    { return filepath.Join(m.c.root, fmt.Sprintf("
 func (m *machine) power() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.c.plain { // members here talk without a certificate, so none gets the key from another
-		key := filepath.Join(m.behind(), "queue", contract.PrivateWorkKey)
-		must(errors.Join(os.MkdirAll(filepath.Dir(key), 0o700), os.WriteFile(key, []byte(m.c.key), 0o600)))
-	}
 	if m.c.lossy {
 		sh("umount -l %s", m.dir())
 		m.disk = self(m.log(), "fuse", "-behind", m.behind(), "-mount", m.dir())
@@ -112,7 +108,8 @@ func (m *machine) power() {
 }
 
 func (m *machine) boot() {
-	args := []string{"node", "-dir", m.dir(), "-http", m.http(), "-raft", m.ip() + ":7400", "-id", fmt.Sprintf("n%d", m.i), "-silence", m.c.silence, "-trailing", m.c.trailing}
+	args := []string{"node", "-dir", m.dir(), "-http", m.http(), "-raft", m.ip() + ":7400", "-id", fmt.Sprintf("n%d", m.i), "-silence", m.c.silence, "-trailing", m.c.trailing,
+		"-joining", m.ip() + ":7332", "-seats", strings.ReplaceAll(strings.Join(m.c.addresses(), ","), ":7331", ":7332"), "-identity", filepath.Join(m.c.root, "identity")}
 	if m.i == 0 {
 		args = append(args, "-seed")
 	}
@@ -156,6 +153,7 @@ func (m *machine) cut() {
 
 type nodeState struct {
 	ID, State string
+	Votes     []string
 	Applied   uint64
 	Last      uint64
 	Term      uint64
@@ -215,8 +213,39 @@ func (c *cluster) start() {
 	c.serving()
 	for _, m := range c.m[1:] {
 		m.power()
-		time.Sleep(300 * time.Millisecond)
-		log.Printf("n%d joins: %s", m.i, strings.TrimSpace(get(fmt.Sprintf("http://%s/lab/add?id=n%d&addr=%s:7400&http=%s", c.m[0].http(), m.i, m.ip(), m.http()))))
+	}
+	c.whole()
+}
+
+// whole waits until every member could take over.
+func (c *cluster) whole() bool {
+	for start := time.Now(); time.Since(start) < 5*time.Minute; time.Sleep(200 * time.Millisecond) {
+		if len(c.leader().state().Votes) == len(c.m) {
+			log.Printf("every member votes after %s", time.Since(start).Round(time.Millisecond))
+			return true
+		}
+	}
+	return false
+}
+
+// name is what the queue calls it.
+func (m *machine) name() string { return fmt.Sprintf("n%d", m.i) }
+
+// never rules machines out as members.
+func (l *load) never(names ...string) {
+	yaml := "version: 1\nqueue:\n  never: [" + strings.Join(names, ", ") + "]\n"
+	for { // again if the reply to an update that went through was lost
+		var p contract.PolicyDocument
+		err := l.call("policy", contract.RoutePolicyGet, nil, &p)
+		if err == nil && p.YAML != yaml {
+			err = l.call("policy", contract.RoutePolicySet, contract.PolicyUpdate{ExpectedRevision: &p.Revision, YAML: yaml}, nil)
+		} else if err == nil {
+			return
+		}
+		if err != nil {
+			log.Printf("policy: %v", err)
+			time.Sleep(200 * time.Millisecond)
+		}
 	}
 }
 
@@ -393,6 +422,55 @@ func cuts(fs *flag.FlagSet, args []string) error {
 			lead.cut()
 			pause(500, 3000)
 			lead.power()
+		}},
+		{"hang-while-copying", func(lead, _, _ *machine) { // the next leader's disk
+			lead.mu.Lock()
+			lead.node.Process.Kill()
+			lead.mu.Unlock()
+			for start := time.Now(); time.Since(start) < 10*time.Second; time.Sleep(2 * time.Millisecond) {
+				for _, m := range c.m {
+					if m.state().State != "Leader" {
+						continue
+					}
+					made, _ := filepath.Glob(filepath.Join(m.behind(), "queue", store.StandbyDir, "run-*", "queue.db"))
+					opened, _ := filepath.Glob(filepath.Join(m.behind(), "queue", store.StandbyDir, "run-*", "queue.db-wal"))
+					if len(made) == 1 && len(opened) == 0 {
+						log.Printf("n%d leads, and its disk hangs while it copies", m.i)
+						m.disk.Process.Signal(syscall.SIGSTOP)
+						time.Sleep(50 * time.Second)
+						m.disk.Process.Signal(syscall.SIGCONT)
+						return
+					}
+				}
+			}
+		}},
+		{"boot-before-network", func(lead, _, _ *machine) {
+			lead.cut()
+			must(sh("ip link set v%d down", lead.i))
+			pause(4000, 6000)
+			lead.power()
+			pause(8000, 15000)
+			c.heal()
+		}},
+		{"rule-out-while-one-is-down", func(lead, a, b *machine) {
+			b.cut()
+			pause(9000, 12000) // its reports are missed
+			l.never(a.name())
+			pause(5000, 9000)
+			b.power()
+			pause(5000, 30000)
+			l.never()
+			if !c.whole() {
+				l.say("%s never holds a copy again", a.name())
+			}
+		}},
+		{"one-way-pairs", func(lead, a, b *machine) {
+			for _, p := range [][2]*machine{{lead, a}, {a, lead}, {a, b}, {b, a}} {
+				c.block(p[0], p[1])
+				pause(4000, 6000)
+				c.heal()
+				pause(1000, 2000)
+			}
 		}},
 		{"move", func(lead, _, _ *machine) { get("http://" + lead.http() + "/lab/move") }},
 		{"cut-while-moving", func(lead, _, _ *machine) {

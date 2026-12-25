@@ -33,7 +33,8 @@ type Report struct {
 	Port    int    `json:"port"` // where it hears the others
 	Applied uint64 `json:"applied"`
 	Lineage string `json:"lineage,omitempty"`
-	Home    bool   `json:"home,omitempty"` // it keeps the key to private work, so the queue belongs there
+	Home    bool   `json:"home,omitempty"`  // the queue belongs there
+	Ready   bool   `json:"ready,omitempty"` // it could run the queue now
 }
 
 // ReportEvery is how often. A member unheard for silentFor isn't up to date,
@@ -45,6 +46,7 @@ const (
 	homeAfter   = time.Minute      // after which a home that is back runs the queue again
 	AskEvery    = 10 * time.Second // how often every machine asks whether it should hold a copy
 	behind      = 256              // log entries a member may lack and still get a vote
+	clockOff    = 2 * time.Minute
 )
 
 // Group picks the members and gives them their vote. The leader runs it. What
@@ -52,19 +54,24 @@ const (
 // from there.
 type Group struct {
 	Node *Node
-	Home bool // this machine keeps the key
+	Home bool // this machine is the queue's home
 	// Machines lists the fleet.
 	Machines func() []Machine
-	// Votes says whether copies may take over by themselves. Nil is yes.
-	Votes func() bool
-	Now   func() time.Time
+	Now      func() time.Time
 
 	mu      sync.Mutex
 	began   time.Time
 	heard   map[raft.ServerID]heard
 	asked   map[string]time.Time // machines that could: when each last asked
-	ordered map[string]time.Time // machines asked to hold a copy, not yet in the group
+	ordered map[string]order     // machines asked to hold a copy, not yet in the group
 	ready   time.Time            // since when the home could lead again
+	stayed  int                  // moves home that failed
+	clocks  map[string]time.Duration
+}
+
+type order struct {
+	at    time.Time
+	times int
 }
 
 type heard struct {
@@ -81,7 +88,8 @@ func MachineOf(id raft.ServerID) string {
 
 func (g *Group) begin() {
 	if g.heard == nil {
-		g.began, g.heard, g.asked, g.ordered = g.Now(), map[raft.ServerID]heard{}, map[string]time.Time{}, map[string]time.Time{}
+		g.began, g.heard, g.asked, g.ordered = g.Now(), map[raft.ServerID]heard{}, map[string]time.Time{}, map[string]order{}
+		g.clocks = map[string]time.Duration{}
 	}
 }
 
@@ -97,13 +105,40 @@ func (g *Group) gone(id raft.ServerID) bool { return g.Now().Sub(g.lastSeen(id))
 
 func (g *Group) self() raft.ServerID { return raft.ServerID(g.Node.cfg.ID) }
 
-// Ask answers a machine that reports whether it holds a copy: it should begin
-// one, remove it, or go on as it is.
-func (g *Group) Ask(machine string, holds bool) (begin, end bool) {
+// wrongClock reports whether most other machines' clocks disagree with this
+// one's. Deadlines would pass at once if the queue ran there.
+func (g *Group) wrongClock(machine string) bool {
+	at, known := g.clocks[machine]
+	if !known {
+		return false
+	}
+	others, disagree := 1, 0
+	if at.Abs() > clockOff {
+		disagree++
+	}
+	for m, d := range g.clocks {
+		if m == machine || g.Now().Sub(g.asked[m]) > 6*AskEvery {
+			continue
+		}
+		if others++; (at - d).Abs() > clockOff {
+			disagree++
+		}
+	}
+	return 2*disagree > others
+}
+
+// Ask answers a machine that reports whether it holds a copy, and its clock: it
+// should begin one, remove it, or go on as it is.
+func (g *Group) Ask(machine string, holds bool, clock time.Time) (begin, end bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.begin()
 	g.asked[machine] = g.Now()
+	if off := clock.Sub(g.Now()); !clock.IsZero() && machine != MachineOf(g.self()) {
+		if g.clocks[machine] = off; off.Abs() > clockOff && g.wrongClock(machine) {
+			log.Printf("queue: the clock of %s is off by %s, so it holds no copy", machine, off.Round(time.Second))
+		}
+	}
 	servers := g.Node.Servers()
 	in := slices.ContainsFunc(servers, func(s raft.Server) bool { return MachineOf(s.ID) == machine })
 	picked := slices.Contains(g.pick(servers), machine)
@@ -111,8 +146,8 @@ func (g *Group) Ask(machine string, holds bool) (begin, end bool) {
 	case holds:
 		return false, !in && !picked && g.Now().Sub(g.began) >= 2*AskEvery
 	case picked:
-		if _, ok := g.ordered[machine]; !ok {
-			g.ordered[machine] = g.Now()
+		if o := g.ordered[machine]; o.times == 0 || g.Now().Sub(o.at) > goneFor {
+			g.ordered[machine] = order{g.Now(), o.times + 1}
 			log.Printf("queue: %s gets a copy of the queue", machine)
 		}
 		return true, false
@@ -121,8 +156,8 @@ func (g *Group) Ask(machine string, holds bool) (begin, end bool) {
 }
 
 // pick names the machines that should join: as many as are missing. One asked
-// before stays, unless it hasn't come for goneFor. All get the time to ask
-// first, so that the best is picked.
+// before has goneFor to come, and then waits behind the others. All get the
+// time to ask first, so that the best is picked.
 func (g *Group) pick(servers []raft.Server) (out []string) {
 	if g.Now().Sub(g.began) < 2*AskEvery {
 		return nil
@@ -135,18 +170,20 @@ func (g *Group) pick(servers []raft.Server) (out []string) {
 		}
 	}
 	candidates := slices.DeleteFunc(slices.Clone(fleet), func(m Machine) bool {
-		at, asked := g.ordered[m.ID]
-		return !m.Fit || !m.Now && !asked || g.Now().Sub(g.asked[m.ID]) > 6*AskEvery || asked && g.Now().Sub(at) > goneFor && g.Now().Sub(at) < 6*goneFor ||
+		o := g.ordered[m.ID]
+		age := g.Now().Sub(o.at)
+		return !m.Fit || g.wrongClock(m.ID) || !m.Now && o.times == 0 || g.Now().Sub(g.asked[m.ID]) > 6*AskEvery || o.times > 0 && age > goneFor && age < 6*goneFor ||
 			slices.ContainsFunc(servers, func(s raft.Server) bool { return MachineOf(s.ID) == m.ID })
 	})
 	slices.SortStableFunc(candidates, func(a, b Machine) int {
-		asked := func(m Machine) int {
-			if at, ok := g.ordered[m.ID]; ok && g.Now().Sub(at) <= goneFor {
-				return 0
+		tried := func(m Machine) int {
+			o := g.ordered[m.ID]
+			if o.times > 0 && g.Now().Sub(o.at) <= goneFor {
+				return -1
 			}
-			return 1
+			return o.times
 		}
-		return cmp.Compare(asked(a), asked(b))
+		return cmp.Compare(tried(a), tried(b))
 	})
 	for _, m := range candidates[:max(0, min(missing, len(candidates)))] {
 		out = append(out, m.ID)
@@ -157,6 +194,9 @@ func (g *Group) pick(servers []raft.Server) (out []string) {
 // fit reports whether a member's machine may go on holding a copy. The queue's
 // home always may, and one not heard yet could be the home.
 func (g *Group) fit(fleet []Machine, id raft.ServerID) bool {
+	if id != g.self() && g.wrongClock(MachineOf(id)) {
+		return false
+	}
 	was, heard := g.heard[id]
 	i := slices.IndexFunc(fleet, func(m Machine) bool { return m.ID == MachineOf(id) })
 	return was.Home || id == g.self() || i < 0 && !heard || i >= 0 && fleet[i].Fit
@@ -180,7 +220,7 @@ func (g *Group) Hear(r Report, from, here net.IP) {
 	}
 	for _, s := range servers {
 		if s.ID != g.self() && MachineOf(s.ID) == MachineOf(id) { // it lost its copy and begins another
-			if !g.did("begins again among", s.ID, g.Node.Raft.RemoveServer(s.ID, 0, changeWait)) {
+			if !g.leaves("begins again among", s.ID) {
 				return
 			}
 			servers = g.Node.Servers()
@@ -195,6 +235,50 @@ func (g *Group) Hear(r Report, from, here net.IP) {
 }
 
 const changeWait = 10 * time.Second
+
+func (g *Group) heardLately(id raft.ServerID) bool {
+	h, ok := g.heard[id]
+	return id == g.self() || ok && g.Now().Sub(h.at) <= silentFor
+}
+
+// safe reports whether the queue goes on with these voters: most of them were
+// heard lately. Every change of the voters asks it first.
+func (g *Group) safe(vote []raft.ServerID) bool {
+	n := 0
+	for _, id := range vote {
+		if g.heardLately(id) {
+			n++
+		}
+	}
+	return 2*n > len(vote)
+}
+
+func (g *Group) voters() (vote []raft.ServerID) {
+	for _, s := range g.Node.Servers() {
+		if s.Suffrage == raft.Voter {
+			vote = append(vote, s.ID)
+		}
+	}
+	return vote
+}
+
+// without reports whether the queue goes on once id has no vote.
+func (g *Group) without(id raft.ServerID) bool {
+	vote := g.voters()
+	return !slices.Contains(vote, id) || g.safe(slices.DeleteFunc(vote, func(v raft.ServerID) bool { return v == id }))
+}
+
+func (g *Group) leaves(what string, id raft.ServerID) bool {
+	return g.without(id) && g.did(what, id, g.Node.Raft.RemoveServer(id, 0, changeWait))
+}
+
+func (g *Group) onlyCopies(id raft.ServerID) bool {
+	return g.without(id) && g.did("holds only a copy among", id, g.Node.Raft.DemoteVoter(id, 0, changeWait))
+}
+
+func (g *Group) votes(id raft.ServerID) bool {
+	return g.safe(append(g.voters(), id)) && g.did("votes among", id, g.Node.Raft.AddVoter(id, g.Node.addressOf(id), 0, changeWait))
+}
 
 func (g *Group) did(what string, id raft.ServerID, f raft.IndexFuture) bool {
 	err := f.Error()
@@ -230,43 +314,31 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.begin()
-	servers, fleet, r := g.Node.Servers(), g.Machines(), g.Node.Raft
+	servers, fleet := g.Node.Servers(), g.Machines()
 	var vote, wait []raft.ServerID // voters, and members that could be one now
-	var out raft.ServerID          // the voter to replace first
+	var out []raft.ServerID        // voters to replace
 	for _, s := range servers {
 		switch {
 		case s.Suffrage == raft.Voter:
 			vote = append(vote, s.ID)
 			if s.ID != g.self() && (g.gone(s.ID) || !g.fit(fleet, s.ID)) {
-				out = s.ID
+				out = append(out, s.ID)
 			}
 		case g.gone(s.ID) || !g.fit(fleet, s.ID):
-			g.did("leaves", s.ID, r.RemoveServer(s.ID, 0, changeWait))
+			g.leaves("leaves", s.ID)
 			return ""
 		case g.upToDate(s.ID):
 			wait = append(wait, s.ID)
 		}
 	}
-	add := func(id raft.ServerID) bool {
-		return g.did("votes among", id, r.AddVoter(id, g.Node.addressOf(id), 0, changeWait))
-	}
 	switch {
-	case g.Votes != nil && !g.Votes():
-		if len(vote) > 1 {
-			other := vote[0]
-			if other == g.self() {
-				other = vote[1]
-			}
-			g.did("holds only a copy among", other, r.DemoteVoter(other, 0, changeWait))
-		}
-		return ""
 	case len(vote) == 1 && len(wait) >= Members-1:
 		// Both at once: with two votes, either death would stop the queue.
-		if add(wait[0]) {
-			add(wait[1])
+		if g.votes(wait[0]) {
+			g.votes(wait[1])
 		}
 	case len(vote) == 2 && len(wait) > 0:
-		add(wait[0])
+		g.votes(wait[0])
 	case len(vote) == 2 && len(servers) == 2:
 		// Nobody is left to be the third. One that decides alone is safer than
 		// two that both must live.
@@ -275,24 +347,28 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 			other = vote[1]
 		}
 		if !g.anyoneElse(fleet, servers) && !g.gone(other) {
-			g.did("holds only a copy among", other, r.DemoteVoter(other, 0, changeWait))
-		}
-	case len(vote) >= Members && len(wait) == 0:
-		if out != "" && !g.gone(out) && !g.anyoneElse(fleet, servers) { // its owner wants none there
-			g.did("leaves", out, r.RemoveServer(out, 0, changeWait))
+			g.onlyCopies(other)
 		}
 	case len(vote) >= Members:
 		home := slices.IndexFunc(wait, func(id raft.ServerID) bool { return g.heard[id].Home })
-		if out == "" && home >= 0 { // the queue's home is back, and one of the others was only for it
-			for _, id := range vote {
-				if id != g.self() && !g.heard[id].Home {
-					out = id
-				}
-			}
+		if home >= 0 { // the queue's home is back
 			wait[0] = wait[home]
+			if len(out) == 0 { // and one of the others was only for it
+				out = slices.DeleteFunc(slices.Clone(vote), func(id raft.ServerID) bool { return id == g.self() || g.heard[id].Home })
+			}
 		}
-		if out != "" && g.did("leaves", out, r.RemoveServer(out, 0, changeWait)) {
-			add(wait[0])
+		if len(out) == 0 {
+			break
+		}
+		if i := slices.IndexFunc(out, func(id raft.ServerID) bool { return !g.heardLately(id) }); i >= 0 { // one that died first
+			out[0] = out[i]
+		}
+		if len(wait) > 0 {
+			if g.leaves("leaves", out[0]) {
+				g.votes(wait[0])
+			}
+		} else if !g.gone(out[0]) && !g.anyoneElse(fleet, servers) { // its owner wants none there
+			g.leaves("leaves", out[0])
 		}
 	}
 	return g.homeward(vote)
@@ -320,19 +396,24 @@ func (g *Group) Holders() (out []contract.QueueHolder) {
 
 func (g *Group) anyoneElse(fleet []Machine, servers []raft.Server) bool {
 	return slices.ContainsFunc(fleet, func(m Machine) bool {
-		return m.Fit && g.Now().Sub(g.asked[m.ID]) <= 6*AskEvery && !slices.ContainsFunc(servers, func(s raft.Server) bool { return MachineOf(s.ID) == m.ID })
+		return m.Fit && !g.wrongClock(m.ID) && g.Now().Sub(g.asked[m.ID]) <= 6*AskEvery && !slices.ContainsFunc(servers, func(s raft.Server) bool { return MachineOf(s.ID) == m.ID })
 	})
 }
 
 func (g *Group) upToDate(id raft.ServerID) bool {
 	h, ok := g.heard[id]
-	return ok && g.Now().Sub(h.at) <= silentFor && h.Applied+behind >= g.Node.Raft.CommitIndex()
+	return ok && g.heardLately(id) && h.Applied+behind >= g.Node.Raft.CommitIndex()
 }
 
-// homeward is the home once it has been up to date for a while: private work's
-// files may stay only there.
+// Stayed says that the move Step asked for failed. The next one waits longer.
+func (g *Group) Stayed() { g.mu.Lock(); g.stayed++; g.mu.Unlock() }
+
+// homeward is the home once it could have run the queue for a while: private
+// work's files may stay only there.
 func (g *Group) homeward(vote []raft.ServerID) raft.ServerID {
-	i := slices.IndexFunc(vote, func(id raft.ServerID) bool { return id != g.self() && g.heard[id].Home && g.upToDate(id) })
+	i := slices.IndexFunc(vote, func(id raft.ServerID) bool {
+		return id != g.self() && g.heard[id].Home && g.heard[id].Ready && g.upToDate(id)
+	})
 	if g.Home || i < 0 {
 		g.ready = time.Time{}
 		return ""
@@ -340,7 +421,7 @@ func (g *Group) homeward(vote []raft.ServerID) raft.ServerID {
 	if g.ready.IsZero() {
 		g.ready = g.Now()
 	}
-	if g.Now().Sub(g.ready) < homeAfter {
+	if g.Now().Sub(g.ready) < homeAfter<<min(g.stayed, 6) {
 		return ""
 	}
 	g.ready = time.Time{}

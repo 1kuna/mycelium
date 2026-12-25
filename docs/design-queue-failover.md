@@ -40,7 +40,7 @@ can keep the working database ready.
 | Machines | What happens |
 | --- | --- |
 | 1 | Works alone, as today. |
-| 2 | The second holds a full copy but has no vote. **No automatic takeover**: neither machine can tell a dead partner from a cut cable, so automatic takeover could make two queues. A person who knows the first machine is off starts the second with one command. If the copy's machine dies instead, the queue carries on alone, and what it confirms meanwhile is on one disk only. |
+| 2 | The second holds a full copy but has no vote, so **the queue stops when its home does** and carries on when it's back. Neither machine can tell a dead partner from a cut cable, and guessing could make two queues. If the home's disk is lost, its owner [starts a new queue from the copy](operations.md#run-the-queue-on-more-than-one-machine). If the copy's machine dies instead, the queue carries on alone. |
 | 3 or more | Three voters. One can die and the queue carries on by itself. |
 
 A third small machine that's always on gives a two-computer fleet automatic
@@ -54,7 +54,13 @@ the vote.
 
 The machine where the queue began is its home. When it's back and has been up
 to date for a minute, the queue moves back there, because the file store is
-there.
+there. It has to have room for the queue first. After a move that failed, the
+next one waits twice as long.
+
+Every change of the voters asks first whether most of those who stay were heard
+in the last few seconds. So no change stops a queue that a majority could keep
+running. A machine whose clock most others disagree with is never a member,
+since deadlines would pass at once if the queue ran there.
 
 ## How it works
 
@@ -91,7 +97,10 @@ there.
 8. Once a second, the leader creates, syncs and removes a small file. If the
    disk refuses it, or takes over 5 s, the queue ends there and another machine
    takes over. Without this, a leader with a stuck disk would still be heard,
-   and nobody would replace it.
+   and nobody would replace it. The rule for the time before that is the same:
+   whoever leads has to get on, and answer as the queue, within 30 seconds of its
+   last progress, or it ends. Each time that happens it gets twice as long the
+   next time, and for a while lets others go first.
 9. A process claims the queue's folder before it changes any file there, so a
    second one started by mistake is refused and does no harm.
 10. The queue lives in `standby/` beside its log, and `queue.db` is a link
@@ -155,12 +164,16 @@ goes ahead with only the queue's copy, that copy is read, unless the decision's
 files are over 1 GiB together and no machine failed to fetch it.
 
 **Between machines.** Members talk over TLS with the queue's own certificate,
-which each of them holds and checks. A machine becomes a member through its
+which each of them holds and checks. The connection also names the group they
+belong to, which is made up at random when the setting is turned on. So a machine
+that still has a queue from before, or from another copy, can't connect. A machine becomes a member through its
 worker: it asks the queue every ten seconds, and the answer carries what it
 needs. Nobody sets anything up there.
 
 **Finding the queue.** Each reply lists the addresses of all members. Workers
-and commands remember them and try them all when one doesn't answer. Local
+and commands remember them and try them all when one doesn't answer. Only a
+finished TLS handshake counts as an answer, because the system takes connections
+for a process that hangs. Local
 programs on a member reach the queue at the same local address as before.
 
 **What a member takes in.** While the queue runs away from home, new files and
@@ -181,7 +194,8 @@ and receiver URLs. That covers production jobs, projects with a `stored_on` rule
 and jobs with `worker_data: ephemeral`. Receiver URLs are encrypted for every job.
 
 The key is stored in two places only: beside the database at the queue's home,
-and in the NAS folder of its files. The other members get it from the queue
+and in the NAS folder of its files. The database names the key it needs, so a
+wrong one is never used and never replaces the right one. The other members get it from the queue
 over TLS and keep it in memory, so after a takeover private jobs carry on as
 usual. If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
@@ -372,8 +386,8 @@ group kept electing for over a minute. #4057 fixed it.
 | 4. Make hooks, deletions, backups and file confirmation wait | Part of the same setting | Nothing leaves the queue that a takeover could undo |
 | 5. Add encrypted member traffic and private fields, member choice and client addressing | Part of the same setting | Machines agree with no setup |
 | 6. Run the fault test on three real machines, a Mac among them, with a generated database | | Takeover and speed on real disks and networks |
-| 7. Copy the live queue to two standbys that can't take over yet, and watch the delay | `queue.takeover: manual` in the policy | Normal speed in real use |
-| 8. Turn on takeover, make a planned move, then pull the plug | | The goal |
+| 7. Copy the live queue to one standby, which can't take over, and watch the delay | `queue.never` in the policy, for all others | Normal speed in real use |
+| 8. Allow a third machine, make a planned move, then pull the plug | | The goal |
 
 ## Code removed
 

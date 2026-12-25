@@ -3,7 +3,6 @@ package core
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"maps"
 	"slices"
 	"time"
@@ -17,13 +16,6 @@ type HolderMachine struct {
 	ID   string
 	Fit  bool // its kind and its owner allow it
 	Here bool // it is up, with room bytes free
-}
-
-// QueueTakesOver reports whether the owner lets a copy take over by itself.
-func (q *Queue) QueueTakesOver() bool {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return !q.policy.QueueManual
 }
 
 // QueueHolders lists the fleet with the best machine for a copy first. One that
@@ -92,22 +84,12 @@ func sealRule(p contract.Policy) (names []string, private func(string) bool) {
 	return slices.Sorted(maps.Keys(on)), func(project string) bool { _, ruled := on[project]; return ruled }
 }
 
-// SealAll rewrites a database nobody else has open: private work sealed before
-// its first copy, or, with open set, readable again after the last.
+// SealAll rewrites a database that is on its way (store.Claim.Rewrite): private
+// work sealed before its first copy, or, with open set, readable again after the last.
 func SealAll(ctx context.Context, db *store.DB, open bool) error {
 	var doc store.PolicyDoc
-	var was json.RawMessage
-	if err := db.Read(func(tx *store.Tx) error {
-		if _, err := tx.Get(store.Settings, sealedSetting, &was); err != nil {
-			return err
-		}
-		_, err := tx.Get(store.Policies, "policy", &doc)
+	if err := db.Read(func(tx *store.Tx) error { _, err := tx.Get(store.Policies, "policy", &doc); return err }); err != nil {
 		return err
-	}); err != nil {
-		return err
-	}
-	if open && was == nil {
-		return nil
 	}
 	p, err := parsePolicy([]byte(doc.Text()))
 	if err != nil {
@@ -118,15 +100,13 @@ func SealAll(ctx context.Context, db *store.DB, open bool) error {
 	if err := db.Reseal(ctx, open); err != nil {
 		return err
 	}
-	if _, err := db.Write(func(tx *store.Tx) error {
+	_, err = db.Write(func(tx *store.Tx) error {
 		if open {
 			return tx.Delete(store.Settings, sealedSetting)
 		}
 		return tx.Put(store.Settings, sealedSetting, names)
-	}); err != nil || open {
-		return err
-	}
-	return db.Compact()
+	})
+	return err
 }
 
 // KeepSealed seals what a new rule covers, beside the queue's work. Copies made

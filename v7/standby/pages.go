@@ -203,30 +203,34 @@ func (p *pageFile) write(s store.Pages) error {
 	return err
 }
 
-// read fills buf with the pages from first on, counted from 0, and returns
+// read fills buf with the pages of f, or of the copy itself without one, from
+// first on, counted from 0, and returns
 // their bytes. None are left at io.EOF. It refuses a page that the log didn't
 // leave there.
-func (p *pageFile) read(first int, buf []byte) ([]byte, error) {
+func (p *pageFile) read(f *os.File, first int, buf []byte) ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	info, err := p.f.Stat()
+	if f == nil {
+		f = p.f
+	}
+	info, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if want := int64(len(p.sums)) * int64(p.pageSize); info.Size() != want {
-		return nil, fmt.Errorf("%w: %s has %d bytes, and the queue left %d", store.ErrCorrupt, p.f.Name(), info.Size(), want)
+		return nil, fmt.Errorf("%w: %s has %d bytes, and the queue left %d", store.ErrCorrupt, f.Name(), info.Size(), want)
 	}
 	n := min(len(buf)/p.pageSize, len(p.sums)-first)
 	if n <= 0 {
 		return nil, io.EOF
 	}
 	buf = buf[:n*p.pageSize]
-	if _, err := p.f.ReadAt(buf, int64(first)*int64(p.pageSize)); err != nil {
-		return nil, fmt.Errorf("read %s: %v", p.f.Name(), err) // no io.EOF: that would mean the end
+	if _, err := f.ReadAt(buf, int64(first)*int64(p.pageSize)); err != nil {
+		return nil, fmt.Errorf("read %s: %v", f.Name(), err) // no io.EOF: that would mean the end
 	}
 	for i := range n {
 		if pageSum(buf[i*p.pageSize:(i+1)*p.pageSize]) != p.sums[first+i] {
-			return nil, fmt.Errorf("%w: page %d of %s is not what the queue wrote there", store.ErrCorrupt, first+i+1, p.f.Name())
+			return nil, fmt.Errorf("%w: page %d of %s is not what the queue wrote there", store.ErrCorrupt, first+i+1, f.Name())
 		}
 	}
 	return buf, nil
@@ -234,10 +238,15 @@ func (p *pageFile) read(first int, buf []byte) ([]byte, error) {
 
 // copyTo reads and proves the whole file. After each piece it calls rest.
 func (p *pageFile) copyTo(w io.Writer, rest func(time.Time, int) error) error {
+	return p.proveTo(nil, w, rest)
+}
+
+// proveTo does so with f, which should hold the same as the copy.
+func (p *pageFile) proveTo(f *os.File, w io.Writer, rest func(time.Time, int) error) error {
 	buf := make([]byte, chunk)
 	for first := 0; ; {
 		start := time.Now()
-		pages, err := p.read(first, buf)
+		pages, err := p.read(f, first, buf)
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -254,18 +263,40 @@ func (p *pageFile) copyTo(w io.Writer, rest func(time.Time, int) error) error {
 	}
 }
 
+// syncEvery bounds what waits for the disk at once. More would hold up every
+// other sync there, the log's and watchDisk's too.
+const syncEvery = 32 << 20
+
 // run makes the database that SQLite works on while this machine leads.
 // Until it is whole and has the time that store.Shipping asks for, its mode
-// keeps other programs out.
-func (p *pageFile) run() (file string, made time.Time, err error) {
+// keeps other programs out. It calls gotOn as it goes.
+func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
 	if file, err = p.queue.NewRun(); err != nil {
 		return "", made, err
 	}
-	f, err := os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0)
-	if err != nil {
-		return "", made, err
+	p.mu.Lock()
+	from, size := p.f.Name(), uint64(len(p.sums))*uint64(p.pageSize)
+	p.mu.Unlock()
+	rest := func(time.Time, int) error { gotOn(); return nil }
+	var f *os.File
+	if localfs.Clone(from, file) == nil {
+		if f, err = os.Open(file); err == nil {
+			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest), f.Close())
+		}
+	} else if err = store.RoomFor(size+spareRoom, file); err == nil {
+		if f, err = os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0); err == nil {
+			waits := 0
+			err = errors.Join(p.copyTo(f, func(_ time.Time, n int) error {
+				gotOn()
+				if waits += n; waits < syncEvery {
+					return nil
+				}
+				waits = 0
+				return f.Sync()
+			}), f.Close())
+		}
 	}
-	if err = errors.Join(p.copyTo(f, nil), f.Close()); err == nil {
+	if err == nil {
 		err = os.Chtimes(file, time.Time{}, time.Unix(1e9, 0))
 	}
 	if err != nil {

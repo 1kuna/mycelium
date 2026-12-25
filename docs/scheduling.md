@@ -212,14 +212,10 @@ machines hold full copies of it. A `queue` rule limits that:
 ```yaml
 queue:
   never: [MACHINE]
-  takeover: manual
 ```
 
 A machine under `never` holds no copy, and gives up one it has. The queue's
-home always keeps its own. With `takeover: manual`, the copies stay current but
-the queue moves only on
-[your command](operations.md#run-the-queue-on-more-than-one-machine). Leave it
-out to have the copies take over by themselves.
+home always keeps its own.
 
 A release from before `stored_on`, `machines` or `queue` opens the queue
 without them: it starts jobs and keeps files as it did before, and setting a policy there

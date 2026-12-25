@@ -73,12 +73,6 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, errors.New("usage: myce queue claim [QUEUE_DB]"))
 			}
 			return roleExit(stderr, install.Claim(append(args, "")[2], stdout))
-		case len(args) > 1 && args[0] == "queue" && (args[1] == "takeover" || args[1] == "rejoin"):
-			lost := len(args) == 3 && args[1] == "takeover" && args[2] == "--others-are-lost"
-			if len(args) != 2 && !lost {
-				return roleExit(stderr, errors.New("usage: myce queue takeover [--others-are-lost], or myce queue rejoin"))
-			}
-			return roleExit(stderr, install.OrderQueue(context.Background(), args[1] == "rejoin", lost, stdout))
 		case len(args) > 1 && args[0] == "queue" && (args[1] == "read" || args[1] == "copy"):
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
@@ -338,6 +332,9 @@ func queueRole(args []string) error {
 	go serve(plain)
 	if joining != nil {
 		go serve(tls.NewListener(joining, joiningTLS))
+	}
+	q.Serving()
+	if joining != nil {
 		identity := install.IdentityPath(root)
 		if notice := install.HomeNotice(identity); notice != "" {
 			fmt.Fprintln(os.Stderr, "myce queue:", notice)

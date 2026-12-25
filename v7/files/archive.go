@@ -173,7 +173,7 @@ func placeCopy(src, dst string, mode os.FileMode) error {
 	if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if cloneFile(src, dst) == nil {
+	if localfs.Clone(src, dst) == nil {
 		return os.Chmod(dst, mode)
 	}
 	in, err := os.Open(src)

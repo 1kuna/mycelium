@@ -38,8 +38,7 @@ type policyDoc struct {
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
 	Queue struct {
-		Never    []string `yaml:"never,omitempty"`    // machines that hold no copy of the queue
-		TakeOver string   `yaml:"takeover,omitempty"` // manual: the copies wait for the owner's command
+		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
 	} `yaml:"queue,omitempty"`
 	Machines map[string]struct {
 		Classes []string `yaml:"classes"`
@@ -77,10 +76,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
 		}
 	}
-	if d.Queue.TakeOver != "" && d.Queue.TakeOver != "manual" {
-		return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "queue.takeover is manual, or left out")
-	}
-	p.ExtensionDeviceHolds, p.QueueNever, p.QueueManual = d.ExtensionDeviceHolds, d.Queue.Never, d.Queue.TakeOver != ""
+	p.ExtensionDeviceHolds, p.QueueNever = d.ExtensionDeviceHolds, d.Queue.Never
 	for _, name := range slices.Sorted(maps.Keys(d.Projects)) {
 		pp := d.Projects[name]
 		if len(pp.AllowedMachines) > 0 {
@@ -148,8 +144,8 @@ func withoutNewerRules(doc []byte) (string, error) {
 	if err := yaml.Unmarshal(doc, &d); err != nil {
 		return "", err
 	}
-	newer := d.Machines != nil || len(d.Queue.Never) != 0 || d.Queue.TakeOver != ""
-	d.Machines, d.Queue.Never, d.Queue.TakeOver = nil, nil, ""
+	newer := d.Machines != nil || len(d.Queue.Never) != 0
+	d.Machines, d.Queue.Never = nil, nil
 	d.Tiers, d.Models, d.Hosts = yaml.Node{}, yaml.Node{}, yaml.Node{} // nothing reads them, and one can refer to what goes
 	for name, p := range d.Projects {
 		newer = newer || p.StoredOn != nil

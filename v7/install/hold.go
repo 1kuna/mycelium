@@ -4,8 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -54,7 +52,7 @@ func (l Layout) holdQueue(ctx context.Context, n contract.NodeConfig, c *client.
 	ask, cancel := context.WithTimeout(ctx, standby.AskEvery)
 	defer cancel()
 	var answer contract.SeatAnswer
-	if err := c.Call(ask, http.MethodPost, strings.TrimPrefix(contract.RouteSeatAsk, "POST "), contract.SeatAsk{Machine: n.Host, Holds: own.Member}, &answer); err != nil {
+	if err := c.Call(ask, http.MethodPost, strings.TrimPrefix(contract.RouteSeatAsk, "POST "), contract.SeatAsk{Machine: n.Host, Holds: own.Member, Now: time.Now()}, &answer); err != nil {
 		var api *contract.APIError
 		if own.Member && errors.As(err, &api) && api.Code == contract.CodeMachineRemoved { // its owner took this computer out
 			return l.dropQueue(ctx, own.NodeConfig)
@@ -105,42 +103,4 @@ func (l Layout) dropQueue(ctx context.Context, n contract.NodeConfig) error {
 		return err
 	}
 	return l.remove(n, true)
-}
-
-// OrderQueue has this machine's copy take the queue over, or begin anew.
-func OrderQueue(ctx context.Context, rejoin, othersLost bool, stdout io.Writer) error {
-	l, err := localLayout("", "queue")
-	if err != nil {
-		return err
-	}
-	n, err := client.ReadInstalled(l.Config())
-	if errors.Is(err, os.ErrNotExist) {
-		return errors.New("this computer holds no copy of the queue")
-	}
-	if err != nil {
-		return err
-	}
-	token, _, err := client.Authority(n)
-	if err != nil {
-		return err
-	}
-	c, err := client.New(client.Config{Queue: "http://" + n.Listen, Token: token, HTTP: &http.Client{Transport: &http.Transport{}}})
-	if err != nil {
-		return err
-	}
-	route, done := contract.RouteTakeOver, "This computer runs the queue now. Keep the old one off until you see it here again."
-	if rejoin {
-		route, done = contract.RouteRejoin, "This computer gets a new copy of the queue."
-	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	err = c.Call(ctx, http.MethodPost, strings.TrimPrefix(route, "POST "), contract.TakeOver{OthersLost: othersLost}, nil)
-	var api *contract.APIError
-	if errors.As(err, &api) && api.Status == http.StatusNotFound {
-		return errors.New("the queue already runs on this computer")
-	}
-	if err == nil {
-		_, err = fmt.Fprintln(stdout, done)
-	}
-	return err
 }

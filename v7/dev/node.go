@@ -433,6 +433,13 @@ func enclosingJob(hidden []string) string {
 }
 
 // Close closes the queue database.
+// Serving says that the queue answers at its addresses now.
+func (n *QueueNode) Serving() {
+	if n.standby != nil {
+		n.standby.Serving()
+	}
+}
+
 func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.standing.Release()) }
 
 // HandOver lets another machine run the queue at once, where one can, instead

@@ -77,16 +77,12 @@ func New(c Config) (*Client, error) {
 // and a command already waiting goes on.
 func savedAddress(queue, file, pin string) http.RoundTripper {
 	t := contract.PinnedTransport(pin)
-	dial := t.DialContext
-	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+	ToSeats(t, func(addr string) []string {
 		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue {
-			if seats := j.Seats(); len(seats) > 0 {
-				c, _, err := DialSeats(ctx, dial, network, seats)
-				return c, err
-			}
+			return j.Seats()
 		}
-		return dial(ctx, network, addr)
-	}
+		return nil
+	}, nil)
 	return NoteSeats(file, t)
 }
 

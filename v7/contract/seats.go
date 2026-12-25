@@ -6,9 +6,6 @@ import "time"
 const (
 	RouteSeatAsk    = "POST /api/standbys/ask"    // a worker: should this machine hold a copy?
 	RouteSeatReport = "POST /api/standbys/report" // a member: how far its copy is
-	// These two act on the machine they are sent to, by its owner.
-	RouteTakeOver = "POST /api/standbys/takeover"
-	RouteRejoin   = "POST /api/standbys/rejoin"
 )
 
 // QueueSettings are how the queue's home was set up. A machine that takes over
@@ -43,8 +40,9 @@ type QueueHolder struct {
 // SeatAsk is a machine's worker asking whether it should hold a copy of the
 // queue.
 type SeatAsk struct {
-	Machine string `json:"machine"`
-	Holds   bool   `json:"holds,omitempty"`
+	Machine string    `json:"machine"`
+	Holds   bool      `json:"holds,omitempty"`
+	Now     time.Time `json:"now,omitzero"` // by its clock
 }
 
 // SeatAnswer has what a machine needs to begin a copy, or says to end the one
@@ -68,11 +66,6 @@ type SeatReply struct {
 	Key      string         `json:"key,omitempty"` // to private work, which the member keeps in memory only
 	Settings *QueueSettings `json:"settings,omitempty"`
 	Lineage  string         `json:"lineage,omitempty"`
-}
-
-// TakeOver is an owner's order to a machine that holds a copy.
-type TakeOver struct {
-	OthersLost bool `json:"others_lost,omitempty"`
 }
 
 // SeatStore is where on the NAS the queue keeps its files, seen from the

@@ -242,7 +242,9 @@ class ClientTests(unittest.TestCase):
         context.load_cert_chain(cert, fixtures / "transfer-key.pem")
         queue.socket = context.wrap_socket(queue.socket, server_side=True)
         threading.Thread(target=queue.serve_forever, daemon=True).start()
-        with socket.socket() as off, tempfile.TemporaryDirectory() as directory:
+        # One machine is off, and the process on another hangs: the system still
+        # takes connections for it.
+        with socket.socket() as off, socket.create_server(("127.0.0.1", 0)) as hangs, tempfile.TemporaryDirectory() as directory:
             off.bind(("127.0.0.1", 0))  # bound but not listening, so it refuses
             joining, config = Path(directory, "joining.json"), Path(directory, "config.json")
             saved = {"version": 1, "token": "fixture", "address": f"https://127.0.0.1:{off.getsockname()[1]}",
@@ -256,7 +258,8 @@ class ClientTests(unittest.TestCase):
             config.write_text(json.dumps({"joining_file": str(joining)}))
             try:
                 client = Client.from_installed(config)
-                save(others=[f"https://127.0.0.1:{queue.server_port}"])  # the worker heard of it since
+                # The worker heard of them since.
+                save(others=[f"https://127.0.0.1:{port}" for port in (hangs.getsockname()[1], queue.server_port)])
                 self.assertEqual(client.get("job")["state"], "queued")
             finally:
                 queue.shutdown()

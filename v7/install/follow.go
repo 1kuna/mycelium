@@ -3,7 +3,6 @@ package install
 import (
 	"context"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -32,7 +31,7 @@ func FollowQueue(config, queue, pin string) http.RoundTripper {
 	f := &follower{home: u.Host, at: u.Host, others: func() []string {
 		j, _ := client.ReadJoining(file)
 		return j.Seats()
-	}, dial: t.DialContext, probe: func(ctx context.Context, origin string) bool {
+	}, probe: func(ctx context.Context, origin string) bool {
 		return isQueueAt(ctx, origin, pin)
 	}, original: func(ctx context.Context, origin string) bool {
 		return isOriginalAt(ctx, origin, pin)
@@ -42,7 +41,7 @@ func FollowQueue(config, queue, pin string) http.RoundTripper {
 			log.Printf("its new address isn't saved: %v", err)
 		}
 	}}
-	t.DialContext = f.DialContext
+	client.ToSeats(t, f.seats, f.reached)
 	if file == "" {
 		return t
 	}
@@ -51,7 +50,6 @@ func FollowQueue(config, queue, pin string) http.RoundTripper {
 
 type follower struct {
 	home  string // the address requests name
-	dial  func(context.Context, string, string) (net.Conn, error)
 	moved func(origin string)
 	probe func(ctx context.Context, origin string) bool // the queue answers there
 
@@ -63,29 +61,34 @@ type follower struct {
 	looking bool
 }
 
-func (f *follower) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+// seats lists where the queue may be when a request names its address.
+func (f *follower) seats(addr string) []string {
 	if addr != f.home {
-		return f.dial(ctx, network, addr)
+		return nil
 	}
 	f.mu.Lock()
-	at := f.at
-	f.mu.Unlock()
-	seats := []string{at}
+	defer f.mu.Unlock()
+	seats := []string{f.at}
 	for _, seat := range f.others() {
-		if seat != at {
+		if seat != f.at {
 			seats = append(seats, seat)
 		}
 	}
-	c, seat, err := client.DialSeats(ctx, f.dial, network, seats)
+	return seats
+}
+
+func (f *follower) reached(seat string, err error) {
+	f.mu.Lock()
+	at := f.at
+	if err == nil {
+		f.at = seat
+	}
+	f.mu.Unlock()
 	if err != nil {
 		f.look(at)
 	} else if seat != at { // another machine runs it now
-		f.mu.Lock()
-		f.at = seat
-		f.mu.Unlock()
 		f.moved("https://" + seat)
 	}
-	return c, err
 }
 
 // look searches beside the request, which may be about to give up.

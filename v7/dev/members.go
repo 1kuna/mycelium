@@ -2,7 +2,6 @@ package dev
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"io"
 	"log"
@@ -34,7 +33,7 @@ type members struct {
 
 func newMembers(n *QueueNode) (*members, error) {
 	m := &members{c: *n.cfg.Standby, seal: n.standing.shipping.Seal, cold: n.cold}
-	m.group = &standby.Group{Node: n.standby, Home: n.standing.home, Now: time.Now, Votes: n.Queue.QueueTakesOver, Machines: func() []standby.Machine {
+	m.group = &standby.Group{Node: n.standby, Home: n.standing.home, Now: time.Now, Machines: func() []standby.Machine {
 		room := uint64(2 << 30) // for the log and a while of growth, beside the copy, its replacement and the database it would work on
 		if info, err := os.Stat(n.standing.shipping.File); err == nil {
 			room += 3 * uint64(info.Size())
@@ -47,10 +46,7 @@ func newMembers(n *QueueNode) (*members, error) {
 	}}
 	m.list()
 	var err error
-	if m.line, err = standby.Lineage(n.standing.claim); err == nil && m.line == "" {
-		m.line = rand.Text()
-		err = standby.SetLineage(n.standing.claim, m.line)
-	}
+	m.line, err = standby.Lineage(n.standing.claim)
 	return m, err
 }
 
@@ -76,7 +72,7 @@ func (m *members) run(ctx context.Context) {
 	for done := false; ; {
 		if m.cold != nil && !done && time.Since(kept) > time.Minute {
 			kept = time.Now()
-			err := m.cold.Keep(contract.PrivateWorkKey, []byte(m.seal.Key()))
+			err := m.cold.Keep(nasKey(m.seal.ID()), []byte(m.seal.Key()))
 			if done = err == nil; !done {
 				log.Printf("queue: the NAS doesn't have the key to private work yet: %v", err)
 			}
@@ -85,6 +81,7 @@ func (m *members) run(ctx context.Context) {
 			log.Printf("queue: %s runs the queue from now on", standby.MachineOf(to))
 			if err := m.group.Node.Move(to); err != nil {
 				log.Printf("queue: it stays here: %v", err)
+				m.group.Stayed()
 			}
 		}
 		m.list()
@@ -120,7 +117,7 @@ func seatRoutes(m *members) http.Handler {
 		}
 		if m != nil {
 			var begin bool
-			begin, out.End = m.group.Ask(in.Machine, in.Holds)
+			begin, out.End = m.group.Ask(in.Machine, in.Holds, in.Now)
 			if begin && r.TLS != nil {
 				out.Begin = &m.c.Package
 			}
@@ -136,7 +133,7 @@ func seatRoutes(m *members) http.Handler {
 		if m != nil {
 			from, _ := net.ResolveTCPAddr("tcp", r.RemoteAddr)
 			here, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
-			if from != nil && here != nil && in.ID != "" && (in.Lineage == "" || in.Lineage == m.line) && raft.ServerID(in.ID) != m.group.Node.ID() {
+			if from != nil && here != nil && in.ID != "" && in.Lineage == m.line && raft.ServerID(in.ID) != m.group.Node.ID() {
 				m.group.Hear(in, from.IP, here.IP)
 			}
 			out.Settings, out.Lineage = &m.c.Package.Settings, m.line

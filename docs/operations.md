@@ -1591,29 +1591,45 @@ default. Use it on generated data until the remaining build steps are done.
 
 After a restart, the queue picks up to two other machines and gives each a full
 copy. Their workers set that up. Members reach each other on the port above the
-one other machines join at, so open both in a firewall. `queue_holders` in
-`myce health --json` lists the members, which of them vote, and how far behind
-each one is. To keep a machine out, or to have copies that don't take over, set
-a [`queue` rule](scheduling.md).
+one other machines join at. Open both in each member's firewall, which usually
+takes an administrator. `queue_holders` in `myce health --json` lists the
+members, which of them vote, and how far behind each one is. To keep a machine
+out, set a [`queue` rule](scheduling.md). A machine whose clock is more than two
+minutes off most others holds no copy.
 
-With three members the queue moves by itself. You act in these cases:
+With three members, any one can die and the queue goes on by itself. With two,
+the second machine only holds a copy: the queue stops when its home does, and
+carries on when the home is back. The copy then serves if the home's disk is
+lost.
 
-- **Two machines, or `takeover: manual`, and the queue's machine is off.** Make
-  sure it stays off, then run `myce queue takeover` on the machine with the
-  copy. It refuses while it can still reach the queue. It can't tell a machine
-  that is off from a cut cable, and two running queues would each confirm work
-  the other doesn't have.
-- **Two of three are gone for good.** Run
-  `myce queue takeover --others-are-lost` on the third. The two must stay off.
-- **A machine comes back after you ran `takeover` elsewhere.** The queue's home
-  waits, because its copy may hold decisions the new queue lacks. Run
-  `myce queue rejoin` there to discard that copy and get a new one. Other
-  machines do this by themselves.
+**If the home is lost with two machines, or two of three members are lost for
+good,** start a new queue from a copy that's left:
+
+1. Make sure that the lost machines stay off. Their queue would go on beside the
+   new one.
+2. On the machine that's left, stop its queue service and run
+   `myce queue copy /ABSOLUTE/PATH/new.db`. It says if the last decision may be
+   one that was never confirmed.
+3. On the machine that will run the queue, put that file into an empty queue
+   folder as `queue.db`, with the key to private work, below, as
+   `private-work.key`. Workers follow it if it also has the old joining identity,
+   which every member keeps in `joining/identity.json`.
+   [A consistent restore](#consistent-copy-and-restore) lists
+   the rest.
+4. If a lost machine comes back, run `myce uninstall --role queue` on it. It
+   won't join the new queue, and members of the old one can't connect to it.
 
 The key to private work is `private-work.key` beside the database at the
-queue's home, and in the NAS folder of its files. Without a NAS, keep a copy of
-that file somewhere safe: if the home's disk is lost, only the running members
-have it, in memory.
+queue's home, and `private-work.key.ID` in the NAS folder of its files. The
+database knows the ID of the key it needs, so a damaged or wrong file at home is
+replaced from the NAS, and the one there is never overwritten by another.
+Without a NAS, keep a copy of that file somewhere safe: if the home's disk is
+lost, only the running members have it, in memory.
+
+A machine that leads has to answer as the queue within 30 seconds of its last
+progress. If its disk hangs, its port is taken or something else holds it up, it
+gives the lead up. It then lets others go first for a while, and the queue
+doesn't move home while the home has no room for it.
 
 Results, saves, submissions and extension registrations then also wait until
 their files are on the NAS or kept by another machine. Only the NAS keeps a
@@ -1625,11 +1641,14 @@ The queue then moves into `standby/`, beside where it was. Each commit is synced
 to a log there before any reply leaves. The log writes a copy of the queue,
 `copy-*.db`, with a checksum for every page. At each start the queue proves every
 page of that copy and makes its working database from it, so the folder needs
-room for the database twice, plus the log. Never delete or edit anything there.
+room for the database twice, plus the log. Turning the setting on or off makes a
+changed copy first and swaps it in whole, which needs room for three. If it's
+interrupted, the next start goes on from the one that was whole. Never delete or edit anything there.
 
 To turn it off, remove the setting at the queue's home and restart the queue.
 The other machines give up their copies, and the queue goes back to its plain
-file. Do that before you go back to a version from before this feature's file
+file with nothing encrypted in it. If another machine runs the queue, the home
+first gets it back. Do that before you go back to a version from before this feature's file
 format, which has `queue.db` in `standby/`: that version stops with a panic on
 the new files, and this one refuses its files. Neither harms them.
 
@@ -1667,7 +1686,7 @@ of date:
 - **Another machine does.** Don't restore a backup: it's older than what they
   confirmed. The queue runs there. Once this machine reaches it, it discards the
   damaged copy and gets a new one by itself. If it keeps saying that its copy is
-  damaged, check that it can reach the queue, then run `myce queue rejoin` on it.
+  damaged, check that it can reach the queue.
 - **Nobody does, for certain.** Keep the folder, and
   [restore a backup](#schedule-queue-backups) into an empty directory.
 

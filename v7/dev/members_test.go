@@ -51,13 +51,14 @@ type seat struct {
 	*seats
 	is    seatConfig
 	stop  func(os.Signal)
+	pid   atomic.Int64
 	alive atomic.Bool
 }
 
 // seatConfig is what a seat's process reads from its environment.
 type seatConfig struct {
 	Name, IP, DB, Ahead string // Ahead is the file with the group's clock
-	Joins               bool
+	Joins, Off          bool   // Off: its owner turned the copies off
 	Names, At           []string
 	Cert, Key           []byte
 }
@@ -106,11 +107,7 @@ func newSeats(t *testing.T, names ...string) *seats {
 		s.is.At = at
 	}
 	tr := contract.PinnedTransport(contract.Fingerprint(der))
-	dial := tr.DialContext
-	tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		c, _, err := client.DialSeats(ctx, dial, network, at)
-		return c, err
-	}
+	client.ToSeats(tr, func(string) []string { return at }, nil)
 	f.hc = &http.Client{Transport: tr}
 	return f
 }
@@ -167,6 +164,7 @@ func (s *seat) start() {
 			}
 			s.alive.Store(true)
 			now.Store(cmd.Process)
+			s.pid.Store(int64(cmd.Process.Pid))
 			cmd.Wait()
 			s.alive.Store(false)
 		}
@@ -197,6 +195,9 @@ func (c seatConfig) run() error {
 	cfg := QueueConfig{DB: c.DB, Clock: contract.SystemClock{}, API: api.Options{Token: "t"},
 		Standby: &StandbyConfig{Config: standby.Config{Machine: c.Name, Listen: net.JoinHostPort(c.IP, hearPort), Joins: c.Joins, Silence: 500 * time.Millisecond, Identity: &cert},
 			Package: contract.SeatPackage{Token: "t", Listen: net.JoinHostPort(c.IP, hereAt), Joining: ":" + joinPort}, Seats: c.At}}
+	if c.Off {
+		cfg.Standby, cfg.Leaves = nil, cfg.Standby
+	}
 	at, err := StandBy(ctx, cfg)
 	if err != nil {
 		return err
@@ -205,12 +206,14 @@ func (c seatConfig) run() error {
 	if err != nil {
 		return err
 	}
-	n.members.group.Now = func() time.Time { return time.Now().Add(c.ahead()) }
-	n.members.group.Machines = func() (out []standby.Machine) {
-		for _, name := range c.Names {
-			out = append(out, standby.Machine{ID: name, Fit: true, Now: true})
+	if n.members != nil {
+		n.members.group.Now = func() time.Time { return time.Now().Add(c.ahead()) }
+		n.members.group.Machines = func() (out []standby.Machine) {
+			for _, name := range c.Names {
+				out = append(out, standby.Machine{ID: name, Fit: true, Now: true})
+			}
+			return out
 		}
-		return out
 	}
 	l, err := net.Listen("tcp", net.JoinHostPort(c.IP, joinPort))
 	if err != nil {
@@ -231,6 +234,7 @@ func (c seatConfig) run() error {
 		h.ServeHTTP(w, r)
 	})}
 	go srv.Serve(tls.NewListener(l, &tls.Config{Certificates: []tls.Certificate{cert}}))
+	n.Serving()
 	if err := os.WriteFile(c.running(), nil, 0o600); err != nil {
 		return err
 	}
@@ -411,40 +415,51 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 		return err == nil && len(groups) == 1
 	})
 
-	// Two of three are lost. The third waits for its owner's word.
-	// Until then it has the key to private work only in memory.
+	// Its process hangs. The system still takes connections for it, and one
+	// that was open stays open.
 	f.holds("home", "b", "c")
-	c.stop(syscall.SIGKILL)
-	home.stop(syscall.SIGKILL)
-	here := "http://" + net.JoinHostPort(b.is.IP, hereAt)
-	f.until("b refuses to go on alone", func() bool {
-		err := f.call(here, contract.RouteTakeOver, contract.TakeOver{}, nil)
-		return err != nil && strings.Contains(err.Error(), "--others-are-lost")
-	})
-	if b.runs() {
-		t.Fatal("one of three runs the queue alone")
-	}
-	if err := f.call(here, contract.RouteTakeOver, contract.TakeOver{OthersLost: true}, nil); err != nil {
+	if err := syscall.Kill(int(home.pid.Load()), syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
-	f.until("b leads", func() bool { return b.runs() })
+	f.until("another leads", func() bool { return b.runs() || c.runs() })
+	c1, err := client.New(client.Config{Queue: "https://queue", Token: "t", HTTP: f.hc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := c1.Status(t.Context(), ""); err != nil {
+		t.Error(err)
+	}
 	there()
+	if took := time.Since(start); took > 10*time.Second {
+		t.Errorf("the queue was found after %s", took)
+	}
+	if err := syscall.Kill(int(home.pid.Load()), syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	f.until("home stands by again", func() bool { return !home.runs() })
+	f.holds("home", "b", "c")
 
-	// Home's copy no longer fits, so it waits for the owner too.
+	// Its owner turns the copies off while another machine runs the queue and
+	// the third is down.
+	other := c
+	if c.runs() {
+		other = b
+	}
+	other.stop(syscall.SIGKILL)
+	home.stop(syscall.SIGTERM)
+	home.is.Off = true
 	home.start()
-	f.until("home begins again", func() bool {
-		return f.call("http://"+net.JoinHostPort(home.is.IP, hereAt), contract.RouteRejoin, nil, nil) == nil
-	})
-	f.until("home holds a copy", func() bool {
-		var out contract.HealthReport
-		return f.call("https://queue", contract.RouteHealth, nil, &out) == nil && len(out.Holders) == 2 && !out.Holders[1].Silent
+	f.until("home runs alone", func() bool {
+		f.skip(100 * time.Millisecond)
+		return home.runs()
 	})
 	there()
-
-	// So does c's, and nobody needs its.
-	was = name(c)
-	c.start()
-	f.until("c begins again", func() bool { return name(c) != was })
-	f.holds("b", "c", "home")
-	there()
+	if _, err := os.Lstat(filepath.Join(filepath.Dir(home.is.DB), "standby")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the log is still there: %v", err)
+	}
+	var out contract.SeatAnswer
+	if err := f.call("https://queue", contract.RouteSeatAsk, contract.SeatAsk{Machine: "b", Holds: true}, &out); err != nil || !out.End {
+		t.Errorf("the other machines keep their copies: %v", err)
+	}
 }

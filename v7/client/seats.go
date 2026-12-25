@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"net"
@@ -19,11 +20,103 @@ import (
 // (contract.SeatsHeader), and this machine keeps the list in its joining file.
 // Only the machine that runs the queue now takes connections there.
 
-// DialSeats connects to the first of the addresses that answers. It asks the
-// others only when the first one refuses or is slow.
-func DialSeats(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network string, seats []string) (net.Conn, string, error) {
+// ToSeats has t reach the queue at the first of its seats that answers. t's
+// own dialer is used for each. An address with no seats is dialed as it is.
+// done hears which seat it was, or why there was none. The queue runs in one
+// place: once it's found on another machine, what still waits for the last one
+// ends, and can be asked again.
+func ToSeats(t *http.Transport, seats func(addr string) []string, done func(seat string, err error)) {
+	dial := t.DialContext
+	var open openTo
+	t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		all := seats(addr)
+		known := len(all) > 0
+		if !known {
+			all = []string{addr}
+		}
+		c, seat, err := dialSeats(ctx, func(ctx context.Context, seat string) (net.Conn, error) {
+			return handshake(ctx, t, func(ctx context.Context, network, seat string) (net.Conn, error) {
+				c, err := dial(ctx, network, seat)
+				if err != nil || len(all) == 1 {
+					return c, err
+				}
+				loseSoon(c)
+				return &seatConn{c, &open}, nil
+			}, network, seat)
+		}, all)
+		if known && done != nil {
+			done(seat, err)
+		}
+		if err == nil && len(all) > 1 {
+			open.only(c.(*tls.Conn).NetConn().(*seatConn))
+		}
+		return c, err
+	}
+}
+
+// openTo has the open connections to the machine that ran the queue last.
+type openTo struct {
+	mu    sync.Mutex
+	conns map[*seatConn]bool
+}
+
+type seatConn struct {
+	net.Conn
+	open *openTo
+}
+
+func (c *seatConn) Close() error {
+	c.open.mu.Lock()
+	delete(c.open.conns, c)
+	c.open.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (o *openTo) only(c *seatConn) {
+	var gone []*seatConn
+	o.mu.Lock()
+	for was := range o.conns {
+		if was.RemoteAddr().String() != c.RemoteAddr().String() {
+			gone = append(gone, was)
+		}
+	}
+	if o.conns == nil {
+		o.conns = map[*seatConn]bool{}
+	}
+	o.conns[c] = true
+	o.mu.Unlock()
+	for _, was := range gone {
+		was.Close()
+	}
+}
+
+// handshake counts as the answer. The system takes connections for a process
+// that hangs, or for a machine about to end.
+func handshake(ctx context.Context, t *http.Transport, dial func(context.Context, string, string) (net.Conn, error), network, seat string) (net.Conn, error) {
+	c, err := dial(ctx, network, seat)
+	if err != nil {
+		return nil, err
+	}
+	if t.TLSHandshakeTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.TLSHandshakeTimeout)
+		defer cancel()
+	}
+	s := tls.Client(c, t.TLSClientConfig)
+	if err := s.HandshakeContext(ctx); err != nil {
+		c.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// dialSeats asks the other seats only when the first one refuses or is slow.
+func dialSeats(ctx context.Context, dial func(ctx context.Context, seat string) (net.Conn, error), seats []string) (net.Conn, string, error) {
+	if len(seats) == 0 {
+		return nil, "", errors.New("no machine that runs the queue is known yet")
+	}
 	if len(seats) == 1 {
-		c, err := dial(ctx, network, seats[0])
+		c, err := dial(ctx, seats[0])
 		return c, seats[0], err
 	}
 	type answer struct {
@@ -37,7 +130,7 @@ func DialSeats(ctx context.Context, dial func(context.Context, string, string) (
 	ask := func(seats []string) {
 		for _, seat := range seats {
 			go func() {
-				c, err := dial(ctx, network, seat)
+				c, err := dial(ctx, seat)
 				select {
 				case answers <- answer{c, seat, err}:
 				case <-ctx.Done():
@@ -55,7 +148,6 @@ func DialSeats(ctx context.Context, dial func(context.Context, string, string) (
 		select {
 		case a := <-answers:
 			if left--; a.err == nil {
-				loseSoon(a.c)
 				return a.c, a.seat, nil
 			}
 			errs = append(errs, a.err)
@@ -67,6 +159,10 @@ func DialSeats(ctx context.Context, dial func(context.Context, string, string) (
 		case <-ctx.Done():
 			return nil, "", errors.Join(append(errs, ctx.Err())...)
 		}
+	}
+	// Another program at an old address says nothing about the queue.
+	if real := slices.DeleteFunc(slices.Clone(errs), func(err error) bool { return errors.Is(err, contract.ErrIdentity) }); len(real) > 0 {
+		errs = real
 	}
 	return nil, "", errors.Join(errs...)
 }

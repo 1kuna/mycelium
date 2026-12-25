@@ -132,11 +132,25 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 		t.Fatal("the test looks for the wrong text")
 	}
 	d.SealWith(key)
-	if err := errors.Join(d.Reseal(ctx, false), d.Compact()); err != nil {
+	if err := d.Reseal(ctx, false); err != nil {
 		t.Fatal(err)
 	}
 	reads(d)
 	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if id, err := KeyID(path); id != key.ID() || err != nil {
+		t.Fatalf("the database asks for the key %q, want %q: %v", id, key.ID(), err)
+	}
+	c, err := Take(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, err := c.Rewrite(path, contract.SystemClock{}, func(*DB) error { return nil })
+	if err == nil {
+		err = c.Plain(compact)
+	}
+	if err := errors.Join(err, c.Close()); err != nil {
 		t.Fatal(err)
 	}
 	if n, clear := secrets("private")+secrets("sold"), secrets("public"); n != 0 || clear == 0 {

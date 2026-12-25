@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +79,41 @@ func (s *Seal) derive(salt []byte) (cipher.AEAD, error) {
 
 // Key is the key's text.
 func (s *Seal) Key() string { return s.key }
+
+// ID tells keys apart and gives nothing of the key away.
+func (s *Seal) ID() string {
+	sum := sha256.Sum256([]byte("mycelium private work " + s.key))
+	return hex.EncodeToString(sum[:16])
+}
+
+// keySetting holds the ID of the key that a database's private work has.
+const keySetting = "store.key"
+
+// KeyID says which key the database in file needs, or "" for none. Nothing may
+// write to it meanwhile, and nothing of it changes.
+func KeyID(file string) (id string, err error) {
+	if info, err := os.Stat(file); errors.Is(err, os.ErrNotExist) || err == nil && info.Size() == 0 {
+		return "", nil // it is yet to be made
+	}
+	name, err := sqlitePath(file)
+	if err != nil {
+		return "", err
+	}
+	d, err := sql.Open("sqlite", sqliteDSN(name, "mode=ro&immutable=1"))
+	if err != nil {
+		return "", err
+	}
+	defer d.Close()
+	var data []byte
+	err = d.QueryRow("SELECT data FROM settings WHERE id=?", keySetting).Scan(&data)
+	if errors.Is(err, sql.ErrNoRows) || err != nil && strings.Contains(err.Error(), "no such table") {
+		return "", nil
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &id)
+	}
+	return id, Corrupt(err)
+}
 
 // Rule says whose projects are private. Production jobs always are, and jobs
 // whose data must not outlive them on a machine.
@@ -444,7 +480,13 @@ func (d *DB) Reseal(ctx context.Context, open bool) error {
 			}
 		}
 	}
-	return nil
+	_, err := d.Write(func(t *Tx) error {
+		if open {
+			return t.Delete(Settings, keySetting)
+		}
+		return t.Put(Settings, keySetting, d.seal.ID())
+	})
+	return err
 }
 
 func (t *Tx) reseal(table, key string, after any, open bool) (last any, size int64, more bool, err error) {
@@ -522,10 +564,3 @@ func (d *DB) SealWith(s *Seal) { d.seal = s }
 
 // Seal is what private work is sealed with, nil when nothing is.
 func (d *DB) Seal() *Seal { return d.seal }
-
-// Compact rewrites the closed-to-others database file without the room that
-// replaced rows left, so nothing of them stays in it.
-func (d *DB) Compact() error {
-	_, err := d.w.Exec("VACUUM")
-	return d.check(err)
-}

@@ -34,8 +34,19 @@ type fleet struct {
 	machines []Machine
 	members  map[string]*queue
 	leader   string
+	line     string
 	group    *Group
 	starts   int
+	full     bool                     // no machine has room to run the queue
+	off      map[string]time.Duration // how far a machine's clock is off
+}
+
+func newFleet(t *testing.T, machines ...string) *fleet {
+	f := &fleet{t: t, id: identity(t), now: time.Unix(1_800_000_000, 0), members: map[string]*queue{}, off: map[string]time.Duration{}}
+	for _, m := range machines {
+		f.machines = append(f.machines, Machine{m, true, true})
+	}
+	return f
 }
 
 func (f *fleet) start(machine string, seeds bool) {
@@ -50,6 +61,10 @@ func (f *fleet) start(machine string, seeds bool) {
 	f.members[machine] = &queue{Node: n}
 	if seeds {
 		f.lead(machine)
+		f.line, err = Lineage(c.Queue)
+		must(f.t, err)
+	} else {
+		must(f.t, SetLineage(c.Queue, f.line)) // which the leader's replies tell it
 	}
 }
 
@@ -57,7 +72,7 @@ func (f *fleet) start(machine string, seeds bool) {
 func (f *fleet) later() {
 	f.now = f.now.Add(goneFor)
 	for name, q := range f.members {
-		f.group.heard[raft.ServerID(q.cfg.ID)] = heard{Report{Applied: q.Raft.AppliedIndex(), Home: name == "home"}, f.now}
+		f.group.heard[raft.ServerID(q.cfg.ID)] = heard{Report{Applied: q.Raft.AppliedIndex(), Home: name == "home", Ready: true}, f.now}
 	}
 	for _, m := range f.machines {
 		f.group.asked[m.ID] = f.now
@@ -77,21 +92,14 @@ func (f *fleet) run() (moveTo raft.ServerID) {
 	for range 20 {
 		for _, m := range f.machines {
 			q := f.members[m.ID]
-			if begin, end := f.group.Ask(m.ID, q != nil); begin {
+			if begin, end := f.group.Ask(m.ID, q != nil, f.now.Add(f.off[m.ID])); begin {
 				f.start(m.ID, false)
 			} else if end {
 				must(f.t, q.Close())
 				delete(f.members, m.ID)
 			}
 		}
-		for name, q := range f.members {
-			if name == f.leader {
-				continue
-			}
-			_, port, _ := net.SplitHostPort(q.cfg.Listen)
-			p, _ := net.LookupPort("tcp", port)
-			f.group.Hear(Report{ID: q.cfg.ID, Port: p, Applied: q.Raft.AppliedIndex(), Home: name == "home"}, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
-		}
+		f.report()
 		if to := f.group.Step(); to != "" {
 			moveTo = to
 		}
@@ -121,34 +129,33 @@ func (f *fleet) want(votes, copies string) {
 // The group finds its members, replaces one that dies, and goes home.
 func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	t.Parallel()
-	f := &fleet{t: t, id: identity(t), now: time.Unix(1_800_000_000, 0), members: map[string]*queue{},
-		machines: []Machine{{"home", true, true}, {"b", true, true}, {"laptop", false, true}}}
+	f := newFleet(t, "home", "b")
+	f.machines = append(f.machines, Machine{"laptop", false, true})
 	f.start("home", true)
 	f.run()
 	f.want("home", "b") // two machines: one decides, the other has a copy
 
-	f.machines = append(f.machines, Machine{"c", true, true}, Machine{"d", true, true})
+	f.machines = append(f.machines, Machine{"future", true, true}, Machine{"c", true, true}, Machine{"d", true, true})
+	f.off["future"] = 96 * time.Hour
 	put(t, f.members["home"].db, "a", "kept")
 	f.run()
 	f.want("home b c", "")
 
-	// Its owner wants to say when another takes over, and then not any more.
-	f.group.Votes = func() bool { return false }
-	f.run()
-	f.want("home", "b c")
-	f.group.Votes = nil
-	f.run()
-	f.want("home b c", "")
-
 	// A program without the queue's identity gets nowhere.
-	l, err := newLink("127.0.0.1:0", *identity(t))
-	must(t, err)
-	defer l.Close()
-	if c, err := l.Dial(raft.ServerAddress(f.members["b"].cfg.Listen), time.Second); err == nil {
-		if _, err = c.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
-			t.Error("a stranger was let in")
+	// Nor does a member of another queue that has it.
+	for _, stranger := range []struct {
+		id   *tls.Certificate
+		line string
+	}{{identity(t), f.line}, {f.id, "another"}, {f.id, ""}} {
+		l, err := newLink("127.0.0.1:0", *stranger.id, func() (string, error) { return stranger.line, nil })
+		must(t, err)
+		defer l.Close()
+		if c, err := l.Dial(raft.ServerAddress(f.members["b"].cfg.Listen), time.Second); err == nil {
+			if _, err = c.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
+				t.Error("a stranger was let in")
+			}
+			c.Close()
 		}
-		c.Close()
 	}
 
 	must(t, f.members["b"].Raft.Shutdown().Error()) // it dies
@@ -184,6 +191,13 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	if to := f.run(); to != "" {
 		t.Fatalf("it moves to %s at once", to)
 	}
+	f.full = true
+	f.later()
+	if to := f.run(); MachineOf(to) == "home" {
+		t.Fatal("it moves to a home without room for it")
+	}
+	f.full = false
+	f.run()
 	f.later()
 	if to := f.run(); MachineOf(to) != "home" {
 		t.Fatalf("it moves to %q, not home", to)
@@ -199,4 +213,115 @@ func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	for _, q := range f.members {
 		must(t, q.Close())
 	}
+}
+
+func (f *fleet) kill(machine string) {
+	f.t.Helper()
+	must(f.t, f.members[machine].Raft.Shutdown().Error())
+	delete(f.members, machine)
+	f.now = f.now.Add(2 * silentFor) // but it isn't gone
+	f.report()
+}
+
+// report has every member that runs tell the leader how far it is.
+func (f *fleet) report() {
+	for name, q := range f.members {
+		if name == f.leader {
+			continue
+		}
+		_, port, _ := net.SplitHostPort(q.cfg.Listen)
+		p, _ := net.LookupPort("tcp", port)
+		f.group.Hear(Report{ID: q.cfg.ID, Port: p, Applied: q.Raft.AppliedIndex(), Home: name == "home", Ready: !f.full}, net.IPv4(127, 0, 0, 1), net.IPv4(127, 0, 0, 1))
+	}
+}
+
+// goesOn reports that a majority still follows the leader.
+func (f *fleet) goesOn() {
+	f.t.Helper()
+	for range 30 {
+		if f.members[f.leader].Raft.VerifyLeader().Error() != nil {
+			f.t.Fatalf("nobody leads, with %v", f.group.Node.Servers())
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// No change of the members stops the queue while one of three is down.
+func TestAChangeWaitsForTheMembersThatStay(t *testing.T) {
+	t.Parallel()
+	t.Run("one is ruled out", func(t *testing.T) {
+		t.Parallel()
+		f := newFleet(t, "home", "b", "c")
+		f.start("home", true)
+		f.run()
+		f.want("home b c", "")
+		f.kill("c")
+		f.machines[1].Fit = false
+		f.group.Step()
+		f.goesOn()
+	})
+	for _, dead := range []string{"b", "c"} {
+		t.Run("home returns without "+dead, func(t *testing.T) {
+			t.Parallel()
+			f := newFleet(t, "x", "b", "c")
+			f.start("x", true)
+			f.run()
+			f.want("x b c", "")
+			f.machines = append(f.machines, Machine{"home", true, true})
+			f.start("home", false)
+			f.report()
+			f.kill(dead)
+			for f.members["home"].Raft.AppliedIndex() == 0 {
+				time.Sleep(20 * time.Millisecond)
+				must(t, t.Context().Err())
+			}
+			f.report()
+			f.group.Step()
+			f.goesOn()
+		})
+		t.Run("the copies end without "+dead, func(t *testing.T) {
+			t.Parallel()
+			f := newFleet(t, "home", "b", "c")
+			f.start("home", true)
+			f.run()
+			f.want("home b c", "")
+			f.kill(dead)
+			home := f.members["home"]
+			must(t, home.db.Close())
+			_, err := home.End()
+			must(t, err)
+			if alone, err := Alone(home.cfg); !alone || err != nil {
+				t.Errorf("home can't go on alone: %v", err)
+			}
+		})
+	}
+}
+
+// A machine that never manages to hold a copy makes way for others.
+func TestABrokenMachineMakesWay(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "broken", "b")
+	f.start("home", true)
+	step := func() (began string) {
+		for _, m := range f.machines {
+			if begin, _ := f.group.Ask(m.ID, f.members[m.ID] != nil, f.now); begin && m.ID != "broken" && f.members[m.ID] == nil {
+				f.start(m.ID, false)
+				began = m.ID
+			}
+		}
+		f.report()
+		f.group.Step()
+		f.now = f.now.Add(AskEvery)
+		return began
+	}
+	for range 400 { // over an hour
+		step()
+	}
+	f.machines = append(f.machines, Machine{"new", true, true})
+	for range 200 {
+		if step() == "new" {
+			return
+		}
+	}
+	t.Error("a sound machine never gets a copy")
 }

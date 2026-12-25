@@ -234,26 +234,35 @@ class _HTTPSConnection(_HTTPConnection, http.client.HTTPSConnection):
         self._others = others
         self._last = last  # where the queue answered last, shared by its connections
         super().__init__(*args, **kwargs)
-        if others is not None:
-            self._dial_one, self._create_connection = self._create_connection, self._dial_queue
-
-    def _dial_queue(self, address, timeout, source=None):
-        # The queue can move to another machine. Only the one that runs it
-        # takes connections, and the pin is checked wherever this ends.
-        seats = list(dict.fromkeys([*self._last, address, *self._others()]))
-        for seat in seats:
-            final = seat == seats[-1]
-            try:
-                sock = self._dial_one(seat, timeout if final else 3 if timeout is None else min(3, timeout), source)
-            except OSError:
-                if final:
-                    raise
-                continue
-            sock.settimeout(self._header_budget(timeout))
-            self._last[:] = [seat]
-            return sock
+        self._dial_one = self._create_connection
 
     def _connect(self):
+        # The queue can move to another machine, and a process that hangs still
+        # takes connections. The one that shakes hands is the queue.
+        if self._others is None:
+            return self._connect_seat()
+        seats = list(dict.fromkeys([*self._last, (self.host, self.port), *self._others()]))
+        first = None
+        for seat in seats:
+            wait = None if seat == seats[-1] else 3 if self.timeout is None else min(3, self.timeout)
+
+            def dial(_, timeout, source=None):
+                return self._dial_one(seat, timeout if wait is None else wait, source)
+            self._create_connection = dial
+            try:
+                self._connect_seat()
+            except OSError as error:
+                if self.sock is not None:
+                    self.sock.close()
+                    self.sock = None  # Keep HTTPConnection's in-flight request state.
+                first = first or error
+                continue
+            self.sock.settimeout(self._header_budget(self.timeout))
+            self._last[:] = [seat]
+            return
+        raise first
+
+    def _connect_seat(self):
         if self._pin is not None:
             # Learn the leaf without sending HTTP, then recheck the pin on
             # a second handshake that verifies certificate validity.

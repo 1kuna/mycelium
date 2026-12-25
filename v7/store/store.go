@@ -160,6 +160,7 @@ type DB struct {
 	path     string
 	marks    string    // beside this path are the notes on what checks found
 	shipping *Shipping // nil unless other machines stand by
+	scratch  bool      // it is only on its way to another file
 	seal     *Seal
 	tail     walTail
 	held     *sql.Tx // see hold
@@ -216,7 +217,7 @@ func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
 	if err := refuseAgain(c.path); err != nil {
 		return nil, fmt.Errorf(next, err)
 	}
-	d, err := openLocked(c.path, c.path, clock, nil)
+	d, err := openLocked(c.path, c.path, clock, nil, false)
 	if err = Corrupt(err); err != nil {
 		if errors.Is(err, ErrCorrupt) {
 			err = fmt.Errorf(next, errors.Join(err, recordRefusal(c.path, err)))
@@ -227,7 +228,7 @@ func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
 }
 
 func (c *Claim) openShipped(clock contract.Clock, s *Shipping) (*DB, error) {
-	d, err := openLocked(s.File, c.notes(), clock, s)
+	d, err := openLocked(s.File, c.notes(), clock, s, false)
 	if err = Corrupt(err); errors.Is(err, ErrCorrupt) {
 		err = errors.Join(err, recordDamage(c.notes(), err))
 	}
@@ -235,8 +236,8 @@ func (c *Claim) openShipped(clock contract.Clock, s *Shipping) (*DB, error) {
 }
 
 // openLocked opens the database file at path. What is known about it is beside
-// marks.
-func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, error) {
+// marks. A crash may cost a scratch one.
+func openLocked(path, marks string, clock contract.Clock, s *Shipping, scratch bool) (*DB, error) {
 	name, err := sqlitePath(path)
 	if err != nil {
 		return nil, err
@@ -257,7 +258,7 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 		return nil, err
 	}
 	var unproven error
-	if s == nil {
+	if s == nil && !scratch {
 		_, unproven = shrink(ctx, path)
 	}
 	if err := unproven; err != nil {
@@ -269,7 +270,7 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 			}
 		}
 	}
-	d := &DB{clock: clock, path: path, marks: marks, shipping: s,
+	d := &DB{clock: clock, path: path, marks: marks, shipping: s, scratch: scratch,
 		ctx: ctx, stop: stop, committed: make(chan struct{}, 1), damaged: make(chan struct{})}
 	if s != nil {
 		d.seal = s.Seal
@@ -292,7 +293,7 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	}
 	if checked {
 		d.markChecked()
-	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
+	} else if !scratch && (suspect || replaced || unproven != nil || !d.checkedLately()) {
 		d.background.Add(1)
 		go d.verify(ctx)
 	}
@@ -338,7 +339,7 @@ func sqliteDSN(path, query string) string {
 
 // syncs is SQLite's setting. A shipped database is made anew at each start.
 func (d *DB) syncs() string {
-	if d.shipping != nil {
+	if d.shipping != nil || d.scratch {
 		return "OFF"
 	}
 	return "FULL"

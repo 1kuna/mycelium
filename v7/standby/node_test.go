@@ -50,7 +50,17 @@ func seed(t *testing.T, c Config) {
 	db, err := c.Queue.Open(contract.SystemClock{}, nil)
 	must(t, err)
 	must(t, db.Close())
-	must(t, Seed(c))
+	file, err := c.Queue.Rewrite(c.Queue.File(), contract.SystemClock{}, func(*store.DB) error { return nil })
+	must(t, err)
+	must(t, Seed(c, file))
+}
+
+// end makes the queue a plain one again.
+func end(t *testing.T, q *store.Claim) {
+	t.Helper()
+	file, err := End(t.Context(), Config{Queue: q})
+	must(t, err)
+	must(t, q.Plain(file))
 }
 
 func (q *queue) lead(t *testing.T) {
@@ -61,6 +71,7 @@ func (q *queue) lead(t *testing.T) {
 	must(t, err)
 	q.db, err = q.cfg.Queue.Open(contract.SystemClock{}, s)
 	must(t, err)
+	q.Serving()
 }
 
 func put(t *testing.T, db *store.DB, key string, v any) {
@@ -149,7 +160,7 @@ func TestAloneAndBack(t *testing.T) {
 		t.Fatal("opened a copied queue as a plain one")
 	}
 	c.Queue = take(t, dir)
-	must(t, End(t.Context(), Config{Queue: c.Queue}))
+	end(t, c.Queue)
 	must(t, c.Queue.Close())
 	db, err = store.Open(filepath.Join(dir, "queue.db"), contract.SystemClock{})
 	must(t, err)
@@ -560,7 +571,7 @@ func TestReadersChangeNothing(t *testing.T) {
 			must(t, q.db.Close())
 			must(t, q.Close())
 			c.Queue = take(t, filepath.Dir(c.Queue.File()))
-			must(t, End(t.Context(), Config{Queue: c.Queue}))
+			end(t, c.Queue)
 			db, err := c.Queue.Open(contract.SystemClock{}, nil)
 			must(t, err)
 			if got := get(t, db, "last"); got != "end" {
