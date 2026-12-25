@@ -1586,17 +1586,36 @@ exposing the queue to workers.
 default and doesn't add a second machine yet, so it protects nothing by itself.
 Use it on generated data until the other build steps are in.
 
-The database then moves into `standby/`, beside where it was. Each commit is
-synced to a log there before any reply leaves, so `standby/queue.db` alone may
-miss recent decisions. Never delete or edit anything in that folder.
+The queue then moves into `standby/`, beside where it was. Each commit is synced
+to a log there before any reply leaves. The log writes a copy of the queue,
+`copy-*.db`, with a checksum for every page. At each start the queue proves every
+page of that copy and makes its working database from it, so the folder needs
+room for the database twice, plus the log. Never delete or edit anything there.
+
+To look into the queue's data, open `standby/queue.db` read-only with any SQLite
+program, while the queue runs or while it's down:
+
+```sh
+sqlite3 'file:/PATH/TO/standby/queue.db?mode=ro' 'SELECT count(*) FROM jobs'
+```
+
+That link leads to the database of the current run, or of the last one. The next
+start replaces it, so nothing a program does there can reach the queue's own
+copy. After a crash it may show decisions that were never confirmed. Open it
+again after a restart. Never open `copy-*.db` or `log.db` with another program.
+
+If a start says that the queue database is corrupt and names a page, the starting
+point or the log, a file in `standby/` isn't what the queue left. It won't run on
+that. Keep the folder as it is, look for a failing disk, and
+[restore a backup](#schedule-queue-backups) into an empty directory.
 
 `queue.db` becomes a link that leads nowhere. Offline commands and releases that
 don't know the log refuse to open it, because a decision written without the log
 would be lost. To go back to such a release, first remove the setting and
-restart the queue. That copies the log into the database, puts it back as
+restart the queue. That brings the copy up to date, proves it, puts it back as
 `queue.db` and removes the folder. Then install the older release.
 
-If the queue refuses to start because `standby/queue.db` holds a queue and
+If the queue refuses to start because `standby/` holds a queue and
 `queue.db` doesn't lead there, someone put another file in its place or removed
 the link. Move away the one that isn't yours. To put the link back, run
 `ln -s standby/needs-a-newer-myce/queue.db queue.db` in the queue's folder.

@@ -5,11 +5,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"net/url"
 
 	"github.com/hashicorp/raft"
 
 	"mycelium/v7/internal/quietsql"
+	"mycelium/v7/store"
 )
 
 // raftLog keeps the replicated log and this member's vote in a SQLite file of
@@ -22,7 +24,7 @@ func openLog(path string) (*raftLog, error) {
 		"&_pragma=fullfsync(ON)&_pragma=checkpoint_fullfsync(ON)&_pragma=busy_timeout(10000)&_txlock=immediate"}
 	db := quietsql.Open(u.String())
 	l := &raftLog{db}
-	_, err := db.Exec("CREATE TABLE IF NOT EXISTS log(i INTEGER PRIMARY KEY, term INTEGER NOT NULL, kind INTEGER NOT NULL, data BLOB NOT NULL) STRICT;" +
+	_, err := db.Exec("CREATE TABLE IF NOT EXISTS log(i INTEGER PRIMARY KEY, term INTEGER NOT NULL, kind INTEGER NOT NULL, data BLOB NOT NULL, sum INTEGER NOT NULL) STRICT;" +
 		"CREATE TABLE IF NOT EXISTS stable(k BLOB PRIMARY KEY, v BLOB NOT NULL) STRICT, WITHOUT ROWID")
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("standby: open the log: %w", err), db.Close())
@@ -40,11 +42,47 @@ func (l *raftLog) end(which string) (i uint64, err error) {
 func (l *raftLog) FirstIndex() (uint64, error) { return l.end("min") }
 func (l *raftLog) LastIndex() (uint64, error)  { return l.end("max") }
 
+// prove reads the whole log, which must go on from the starting point without
+// a gap. It returns the last entry that has pages for the file, or 0.
+func (l *raftLog) prove(start uint64) (pages uint64, err error) {
+	first, err := l.FirstIndex()
+	if err != nil {
+		return 0, err
+	}
+	last, err := l.LastIndex()
+	if err != nil || last == 0 {
+		return 0, err
+	}
+	for i := min(first, start+1); i <= last; i++ {
+		var e raft.Log
+		if err := l.GetLog(i, &e); errors.Is(err, raft.ErrLogNotFound) {
+			return 0, fmt.Errorf("%w: entry %d of the log is missing", store.ErrCorrupt, i)
+		} else if err != nil {
+			return 0, err
+		}
+		if e.Type == raft.LogCommand {
+			pages = i
+		}
+	}
+	return pages, nil
+}
+
+// entrySum is kept with each entry, which SQLite itself wouldn't check.
+func entrySum(e *raft.Log) uint32 {
+	head := binary.LittleEndian.AppendUint64(nil, e.Index)
+	head = append(binary.LittleEndian.AppendUint64(head, e.Term), byte(e.Type))
+	return crc32.Update(crc32.Checksum(head, castagnoli), castagnoli, e.Data)
+}
+
 func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 	*out = raft.Log{Index: i}
-	err := l.db.QueryRow("SELECT term, kind, data FROM log WHERE i=?", i).Scan(&out.Term, &out.Type, &out.Data)
+	var sum uint32
+	err := l.db.QueryRow("SELECT term, kind, data, sum FROM log WHERE i=?", i).Scan(&out.Term, &out.Type, &out.Data, &sum)
 	if errors.Is(err, sql.ErrNoRows) {
 		return raft.ErrLogNotFound
+	}
+	if err == nil && sum != entrySum(out) {
+		err = fmt.Errorf("%w: entry %d of the log is not what the queue wrote there", store.ErrCorrupt, i)
 	}
 	return err
 }
@@ -57,7 +95,7 @@ func (l *raftLog) StoreLogs(logs []*raft.Log) error {
 		return err
 	}
 	defer tx.Rollback()
-	put, err := tx.Prepare("INSERT OR REPLACE INTO log VALUES(?,?,?,?)")
+	put, err := tx.Prepare("INSERT OR REPLACE INTO log VALUES(?,?,?,?,?)")
 	if err != nil {
 		return err
 	}
@@ -67,7 +105,7 @@ func (l *raftLog) StoreLogs(logs []*raft.Log) error {
 		if data == nil {
 			data = []byte{}
 		}
-		if _, err := put.Exec(e.Index, e.Term, e.Type, data); err != nil {
+		if _, err := put.Exec(e.Index, e.Term, e.Type, data, entrySum(e)); err != nil {
 			return err
 		}
 	}

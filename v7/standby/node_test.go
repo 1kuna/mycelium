@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -77,7 +78,24 @@ func get(t *testing.T, db *store.DB, key string) (v string) {
 func freeze(t *testing.T, q *store.Claim) string {
 	t.Helper()
 	to := t.TempDir()
-	must(t, os.CopyFS(filepath.Join(to, store.StandbyDir), os.DirFS(q.Dir())))
+	from := q.Dir()
+	must(t, filepath.WalkDir(from, func(path string, e fs.DirEntry, err error) error {
+		name, _ := filepath.Rel(from, path)
+		at := filepath.Join(to, store.StandbyDir, name)
+		switch {
+		case name == "probe": // comes and goes
+			return nil
+		case err != nil:
+			return err
+		case e.IsDir():
+			return os.Mkdir(at, 0o700)
+		case e.Type()&fs.ModeSymlink != 0:
+			link, err := os.Readlink(path)
+			return errors.Join(err, os.Symlink(link, at))
+		}
+		raw, err := os.ReadFile(path)
+		return errors.Join(err, os.WriteFile(at, raw, 0o600))
+	}))
 	link, err := os.Readlink(filepath.Join(filepath.Dir(q.Dir()), "queue.db"))
 	must(t, err)
 	must(t, os.Symlink(link, filepath.Join(to, "queue.db")))
@@ -183,15 +201,6 @@ func TestTakeover(t *testing.T) {
 	put(t, old.db, "last", "kept")
 	must(t, old.Confirm())
 
-	// Sending the copies closed no descriptor of the database, which would
-	// have let another program that reads it take the WAL away.
-	if python, err := exec.LookPath("python3"); err == nil {
-		out, err := exec.Command(python, "-c", "import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); c.execute('SELECT count(*) FROM meta').fetchall(); c.close()", old.cfg.Queue.Data()).CombinedOutput()
-		if _, gone := os.Stat(old.cfg.Queue.Data() + "-wal"); err != nil || gone != nil {
-			t.Errorf("another reader: %v %s, the WAL: %v", err, out, gone)
-		}
-	}
-
 	must(t, old.Raft.Shutdown().Error()) // the machine dies: nothing of it is heard again
 	var next *queue
 	for deadline := time.Now().Add(40 * time.Second); next == nil; time.Sleep(10 * time.Millisecond) {
@@ -229,9 +238,13 @@ func TestTakeover(t *testing.T) {
 // A leader that dies halfway through a large commit leaves nothing of it.
 func TestHalfCommit(t *testing.T) {
 	t.Parallel()
-	path := filepath.Join(t.TempDir(), "queue.db")
-	f := &pageFile{path: path}
-	must(t, f.open(true))
+	q := take(t, t.TempDir())
+	defer q.Close()
+	must(t, q.MakeDir())
+	path := q.Copy("1")
+	must(t, os.WriteFile(path, nil, 0o600))
+	f := &pageFile{queue: q}
+	must(t, f.open(base{copyState: copyState{Copy: "1", PageSize: 4096}}))
 	defer f.close()
 	p := store.Pages{Size: 3000, PageSize: 4096}
 	for i := range 3000 {
@@ -308,26 +321,195 @@ func TestConfirmCoversWhatAReaderSees(t *testing.T) {
 // older point must not replace the copy's: the log no longer reaches back to it.
 func TestAnOlderStartingPointNeverReplacesANewer(t *testing.T) {
 	t.Parallel()
-	b := &baseStore{dir: t.TempDir()}
+	q := take(t, t.TempDir())
+	defer q.Close()
+	must(t, q.MakeDir())
+	b := &baseStore{queue: q}
+	whole, late := make([]byte, 1024), make([]byte, 512) // of 512 bytes a page
+	whole[16], late[16] = 2, 2
 	at := func(index uint64) raft.SnapshotSink {
 		s, err := b.Create(raft.SnapshotVersionMax, index, 1, raft.Configuration{}, 1, nil)
 		must(t, err)
 		return s
 	}
 	own, copied := at(10), at(50)
-	_, err := copied.Write([]byte("whole"))
+	_, err := copied.Write(whole)
 	must(t, errors.Join(err, copied.Close()))
 	if own.Close() == nil {
 		t.Error("raft would drop the log up to an older point")
 	}
-	late := at(20)
-	if _, err := late.Write([]byte("older")); err != nil || late.Close() == nil {
+	older := at(20)
+	if _, err := older.Write(late); err != nil || older.Close() == nil {
 		t.Errorf("an older copy was taken: %v", err)
 	}
-	all, err := b.List()
+	start, err := b.load()
 	must(t, err)
-	if file, err := os.ReadFile(b.file()); all[0].Index != 50 || string(file) != "whole" || err != nil {
-		t.Errorf("a restart begins at %d with %q: %v", all[0].Index, file, err)
+	copies, err := q.Copies()
+	must(t, err)
+	if start.Index != 50 || len(start.sums) != 2 || len(copies) != 1 || copies[0] != q.Copy(start.Copy) {
+		t.Errorf("a restart begins at %d with %d pages of %s, and here are %v", start.Index, len(start.sums), start.Copy, copies)
 	}
 	must(t, at(60).Close())
+}
+
+// look starts another program that reads the database. It returns once that has
+// it open, and the program stays until leave is called.
+func look(t *testing.T, path, mode string) (leave func()) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip(err)
+	}
+	cmd := exec.Command(python, "-c", `import sqlite3,sys
+c=sqlite3.connect("file:"+sys.argv[1]+"?mode="+sys.argv[2],uri=True)
+print(c.execute("SELECT count(*) FROM meta").fetchone()[0],flush=True)
+sys.stdin.read()
+c.close()`, path, mode)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	must(t, err)
+	out, err := cmd.StdoutPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	t.Cleanup(func() { cmd.Process.Kill() })
+	if _, err := out.Read(make([]byte, 1)); err != nil {
+		t.Fatalf("the reader opened nothing: %v", err)
+	}
+	return func() { t.Helper(); must(t, errors.Join(in.Close(), cmd.Wait())) }
+}
+
+// Whoever is last to close a SQLite database moves its WAL into the file. A
+// program that reads the queue's while the queue is down does that too, with
+// decisions the log may lack, and may still have it open at the next start.
+func TestReadersChangeNothing(t *testing.T) {
+	for _, mode := range []string{"rw", "ro"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
+			seed(t, c)
+			n, err := Start(c)
+			must(t, err)
+			q := &queue{Node: n}
+			q.lead(t)
+			var leave []func()
+			for run := range 4 {
+				key := fmt.Sprint(run)
+				put(t, q.db, key, bytes.Repeat([]byte{byte(run)}, 100_000))
+				put(t, q.db, "last", key)
+				must(t, q.Confirm())
+				leave = append(leave, look(t, c.Queue.Reading(), mode)) // stays over the next two stops
+				if len(leave) > 2 {
+					leave[0]()
+					leave = leave[1:]
+				}
+				old, dir := q, ""
+				if run%2 == 0 { // the power goes
+					dir = freeze(t, c.Queue)
+				}
+				must(t, old.db.Close())
+				must(t, old.Close())
+				if dir == "" {
+					dir = filepath.Dir(c.Queue.File())
+				}
+				look(t, filepath.Join(dir, store.StandbyDir, "queue.db"), mode)() // comes and goes while the queue is down
+				leave = append(leave, look(t, filepath.Join(dir, store.StandbyDir, "queue.db"), mode))
+				c.Queue = take(t, dir)
+				n, err = Start(c)
+				must(t, err)
+				q = &queue{Node: n}
+				q.lead(t)
+				if got := get(t, q.db, "last"); got != key {
+					t.Fatalf("holds %q, want %q", got, key)
+				}
+				must(t, q.db.Verify(t.Context()))
+			}
+			for _, leave := range leave {
+				leave()
+			}
+			put(t, q.db, "last", "end")
+			must(t, q.db.Close())
+			must(t, q.Close())
+			c.Queue = take(t, filepath.Dir(c.Queue.File()))
+			must(t, End(t.Context(), c.Queue))
+			db, err := c.Queue.Open(contract.SystemClock{}, nil)
+			must(t, err)
+			if got := get(t, db, "last"); got != "end" {
+				t.Errorf("the plain queue holds %q", got)
+			}
+			must(t, db.Verify(t.Context()))
+			must(t, db.Close())
+			must(t, c.Queue.Close())
+		})
+	}
+}
+
+// A start refuses files that are not what the queue left, and says so.
+func TestDamagedFilesStopTheStart(t *testing.T) {
+	t.Parallel()
+	c := Config{Queue: take(t, t.TempDir()), Silence: 200 * time.Millisecond}
+	seed(t, c)
+	n, err := Start(c)
+	must(t, err)
+	q := &queue{Node: n}
+	q.lead(t)
+	put(t, q.db, "old", bytes.Repeat([]byte("x"), 100_000))
+	must(t, q.Confirm())
+	must(t, n.Raft.Snapshot().Error())
+	put(t, q.db, "last", "kept")
+	must(t, q.db.Close())
+	must(t, q.Close())
+
+	start := func(q *store.Claim) error {
+		c := c
+		c.Queue = q
+		n, err := Start(c)
+		if err != nil {
+			return errors.Join(err, q.Close())
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err = n.Lead(ctx)
+		return errors.Join(err, n.Close())
+	}
+	flip := func(path string, at int64) error {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			raw[(at+int64(len(raw)))%int64(len(raw))] ^= 1
+			err = os.WriteFile(path, raw, 0o600)
+		}
+		return err
+	}
+	for what, harm := range map[string]func(*store.Claim) error{
+		"":                      func(*store.Claim) error { return nil },
+		"a page nobody rewrote": func(q *store.Claim) error { return flip(q.Copy("1"), 3*4096) },
+		"no copy":               func(q *store.Claim) error { return os.Remove(q.Copy("1")) },
+		"the starting point":    func(q *store.Claim) error { return flip(filepath.Join(q.Dir(), baseName), -20) },
+		"no log": func(q *store.Claim) error {
+			all, err := filepath.Glob(logPath(q) + "*")
+			for _, path := range all {
+				err = errors.Join(err, os.Remove(path))
+			}
+			return err
+		},
+		"an entry of the log": func(q *store.Claim) error {
+			l, err := openLog(logPath(q))
+			must(t, err)
+			_, err = l.db.Exec("UPDATE log SET data=zeroblob(length(data)) WHERE i=(SELECT max(i) FROM log)-1")
+			return errors.Join(err, l.Close())
+		},
+		"an entry gone": func(q *store.Claim) error {
+			l, err := openLog(logPath(q))
+			must(t, err)
+			_, err = l.db.Exec("DELETE FROM log WHERE i=(SELECT max(i) FROM log)-1")
+			return errors.Join(err, l.Close())
+		},
+	} {
+		q := take(t, freeze(t, c.Queue))
+		must(t, harm(q))
+		if err := start(q); what == "" && err != nil || what != "" && !errors.Is(err, store.ErrCorrupt) {
+			t.Errorf("damage %q: %v", what, err)
+		} else {
+			t.Logf("%q: %v", what, err)
+		}
+	}
 }

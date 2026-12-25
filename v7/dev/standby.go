@@ -22,7 +22,7 @@ func (n *QueueNode) openStandby(ctx context.Context, config *core.Config) error 
 		return err
 	}
 	if !c.Joins && !shipped {
-		if err := n.claim.Plain(); err != nil { // before an empty queue is made
+		if err := n.claim.Plain(""); err != nil { // before an empty queue is made
 			return err
 		}
 		db, err := n.claim.Open(config.Clock, nil) // creates or checks it, and folds in its WAL

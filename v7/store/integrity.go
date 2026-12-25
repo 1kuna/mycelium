@@ -133,9 +133,9 @@ func (d *DB) check(err error) error {
 	}
 	err = corrupt(err)
 	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
-		if d.path != "" && errors.Is(err, ErrCorrupt) {
+		if d.marks != "" && errors.Is(err, ErrCorrupt) {
 			// A restart must not serve again until it finds the same damage.
-			if err := recordDamage(d.path, err); err != nil {
+			if err := recordDamage(d.marks, err); err != nil {
 				log.Printf("queue: cannot record the damage: %v", err)
 			}
 		}
@@ -301,17 +301,17 @@ const checkedSuffix = ".checked"
 const checkEvery = 24 * time.Hour
 
 func (d *DB) checkedLately() bool {
-	info, err := os.Stat(d.path + checkedSuffix)
+	info, err := os.Stat(d.marks + checkedSuffix)
 	return err == nil && diskClock.Now().Sub(info.ModTime()) < checkEvery
 }
 
 // markChecked records that every page and row passed a check. That is what the
 // file from before a rebuild was kept for.
 func (d *DB) markChecked() {
-	if err := os.WriteFile(d.path+checkedSuffix, []byte{'\n'}, 0o600); err != nil {
+	if err := os.WriteFile(d.marks+checkedSuffix, []byte{'\n'}, 0o600); err != nil {
 		log.Printf("queue: cannot record the check: %v", err)
 	}
-	if err := os.Remove(d.path + keptSuffix); err == nil {
+	if err := os.Remove(d.marks + keptSuffix); err == nil {
 		log.Printf("queue: the rebuilt database passed its full check; removed the old one")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Printf("queue: cannot remove the database from before the rebuild: %v", err)
@@ -331,12 +331,12 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 		if err := d.check(unreadable(structure(ctx, d.r, "quick_check(1)"))); err != nil {
 			return false, err
 		}
-		if err := os.Remove(d.path + uncleanSuffix); err != nil {
+		if err := os.Remove(d.marks + uncleanSuffix); err != nil {
 			return false, err
 		}
 		log.Printf("queue: the database passed the check in %s", diskClock.Now().Sub(start).Round(time.Millisecond))
 	}
-	before, err := os.ReadFile(d.path + damagedSuffix)
+	before, err := os.ReadFile(d.marks + damagedSuffix)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -347,7 +347,7 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 	if err := d.Verify(ctx); err != nil {
 		return true, err
 	}
-	return true, os.Remove(d.path + damagedSuffix)
+	return true, os.Remove(d.marks + damagedSuffix)
 }
 
 // verify is the full check while the queue runs, at low disk priority.

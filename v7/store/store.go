@@ -158,16 +158,14 @@ type DB struct {
 	claim *Claim // released by Close, unless the caller holds it
 
 	path     string
+	marks    string    // beside this path are the notes on what checks found
+	sync     string    // SQLite's setting: a shipped database needs none
 	shipping *Shipping // nil unless other machines stand by
 	tail     walTail
-	// SQLite folds the WAL into the file when the last connection closes. This
-	// one of a shipped database stays, so that no unsettled commit gets there
-	// and the tail keeps its file when the writer's connection is renewed.
+	// SQLite removes the WAL when the last connection closes. This one of a
+	// shipped database stays, so that the tail keeps its file when the writer's
+	// connection is renewed.
 	keep *sql.Conn
-	// file syncs a shipped database. It stays open as long as SQLite has the
-	// file: closing any descriptor drops SQLite's locks, and another program
-	// that reads the database would then delete the WAL.
-	file *os.File
 
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
@@ -208,29 +206,47 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 // Open is the function Open under a claim the caller keeps until the database
 // is closed. A shipped queue needs s, and a plain one takes none.
 func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
-	path := c.path
 	if s != nil {
-		path = c.Data()
-	} else if shipped, err := c.Shipped(); err != nil {
+		return c.openShipped(clock, s)
+	}
+	if shipped, err := c.Shipped(); err != nil {
 		return nil, err
 	} else if shipped {
 		return nil, errShipped
 	}
-	if err := refuseAgain(path); err != nil {
+	if err := refuseAgain(c.path); err != nil {
 		return nil, err
 	}
-	d, err := openLocked(path, clock, s)
+	d, err := openLocked(c.path, c.path, clock, nil)
 	if err = corrupt(err); err != nil {
 		if errors.Is(err, ErrCorrupt) {
-			err = errors.Join(err, recordRefusal(path, err))
+			err = errors.Join(err, recordRefusal(c.path, err))
 		}
 		return nil, err
 	}
 	return d, nil
 }
 
-// openLocked opens the database file at path.
-func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
+func (c *Claim) openShipped(clock contract.Clock, s *Shipping) (*DB, error) {
+	d, err := openLocked(s.File, c.Reading(), clock, s)
+	if err = corrupt(err); err != nil {
+		if errors.Is(err, ErrCorrupt) {
+			err = errors.Join(err, recordDamage(c.Reading(), err))
+		}
+		return nil, err
+	}
+	// Only now: a reader that came first would be the last to leave, and take
+	// the WAL with it.
+	if err := c.showReaders(s.File); err != nil {
+		d.Close()
+		return nil, err
+	}
+	return d, nil
+}
+
+// openLocked opens the database file at path. What is known about it is beside
+// marks.
+func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, error) {
 	name, err := sqlitePath(path)
 	if err != nil {
 		return nil, err
@@ -242,9 +258,9 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	ctx, stop := context.WithCancel(context.Background())
 	suspect, err := pendingWAL(path)
 	if err == nil && suspect {
-		err = recordCrash(path)
+		err = recordCrash(marks)
 	} else if err == nil {
-		suspect, err = exists(path + uncleanSuffix) // no check has passed since
+		suspect, err = exists(marks + uncleanSuffix) // no check has passed since
 	}
 	if err != nil {
 		stop()
@@ -257,7 +273,7 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	if err := unproven; err != nil {
 		log.Printf("queue: the database keeps its size: %v", err)
 		if errors.Is(err, ErrCorrupt) {
-			if failed := recordDamage(path, err); failed != nil {
+			if failed := recordDamage(marks, err); failed != nil {
 				stop()
 				return nil, errors.Join(err, failed)
 			}
@@ -272,12 +288,10 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 		stop()
 		return nil, err
 	}
-	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
+	d.path, d.marks, d.sync = path, marks, sync
+	d.ctx, d.stop, d.committed = ctx, stop, make(chan struct{}, 1)
 	if d.shipping = s; s != nil {
-		if d.file, err = os.OpenFile(path, os.O_RDWR, 0); err == nil {
-			d.keep, err = d.r.Conn(ctx)
-		}
-		if err == nil {
+		if d.keep, err = d.r.Conn(ctx); err == nil {
 			var n int // SQLite opens the WAL at the first read
 			err = d.keep.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
 		}
@@ -293,7 +307,7 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 		d.Close()
 		return nil, err
 	}
-	replaced, err := exists(path + keptSuffix)
+	replaced, err := exists(marks + keptSuffix)
 	if err != nil {
 		d.Close()
 		return nil, err
@@ -387,23 +401,16 @@ func (d *DB) Close() error {
 	d.copying.Lock()
 	defer d.copying.Unlock()
 	d.background.Wait()
-	if d.shipping != nil {
-		// Closing copies the WAL into the file, which may only hold what a
-		// majority has. The next start brings the rest from the log.
+	var err error
+	if d.shipping != nil { // the next start has only what the log has
 		d.wmu.Lock()
 		defer d.wmu.Unlock()
-		if err := d.shipping.Settle()(); err != nil {
-			return err
-		}
+		err = d.shipping.Settle()()
 	}
-	var err error
 	if d.keep != nil {
-		err = d.keep.Close()
+		err = errors.Join(err, d.keep.Close())
 	}
 	err = errors.Join(err, d.r.Close(), d.w.Close())
-	if d.file != nil {
-		err = errors.Join(err, d.file.Close())
-	}
 	if d.tail.f != nil {
 		err = errors.Join(err, d.tail.f.Close())
 	}
