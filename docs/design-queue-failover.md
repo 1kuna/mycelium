@@ -299,8 +299,18 @@ one busy computer and its one disk:
 | Planned move, 6 times | 7.0–11.1 s |
 | Turning the log on, which also encrypts private work | 108 s, once |
 
+On a fast disk, or a file system that can clone a file, it's a few seconds. All
+three members again ran on one computer:
+
+| At 1.27 GB | Linux, fast disk without cloning | Small Mac, which clones |
+| --- | --- | --- |
+| Leader killed | 5.0–5.8 s, 3 times | 2.9–5.5 s, 6 times |
+| Planned move | 1.3–1.9 s, 3 times | 0.5–0.6 s, 3 times |
+| Turning the log on | 36 s | |
+
 On three machines each has a disk of its own, so this has to be measured there. If
-it's still too slow, a standby can keep that database ready ahead of time.
+a slow disk still makes it too long, a standby can keep that database ready ahead
+of time.
 
 ### Power cuts and splits
 
@@ -368,13 +378,21 @@ marker without syncing it. A power cut soon after could leave the marker empty,
 and the queue then refused to start. Each new leader hit this in turn, and the
 group kept electing for over a minute. #4057 fixed it.
 
+The members of the lab first skipped the product's own joining and reports, and
+two reviews then found faults there that the lab had missed. Now they join,
+report and leave as real ones do. It also hangs a disk during the copy, starts the
+home before its network, rules a member out while another is down, and cuts each
+link one way.
+
 ## Not proven
 
 - Real machines, real power cuts, a Mac as a member, or real Wi-Fi. Members ran
   on one Linux computer.
+- Clocks that are wrong by the same amount on most machines: they outvote the
+  right one.
 - Files waiting for a real NAS under real load. The tests use local folders.
-- Member choice, moving and finding the queue on real networks. The test runs
-  three members on one computer, each with its own loopback address.
+- Installing a member beside a live queue on real machines. The tests run three
+  members on one computer.
 - Days of running, and upgrades between versions.
 
 ## Build steps
