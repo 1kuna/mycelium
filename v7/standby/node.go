@@ -542,7 +542,7 @@ func (n *Node) tried(t tries) {
 // lead waits until this machine leads, its copy holds everything the majority
 // kept, and it lacks nothing. When it loses the lead or hands it on before
 // that, it stands by again. The process goes on, since the next leader needs
-// its vote, and it may be the only one that still has the key to private work.
+// its vote, and it may be the only one that still has the key to the copies.
 func (n *Node) lead(ctx context.Context, serves bool) error {
 	for {
 		select {
