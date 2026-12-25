@@ -30,6 +30,15 @@ footprint leaves the full commitment held. Available slack is
 `min(free − R − Σh, capacity − R − Σc)`. `R` is the RAM reserve. Memory other
 programs use counts while they use it, through `free`. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
+
+A job of unknown size is given a guess, and once it runs it counts for less than
+that: what it uses plus the growth its rate predicts, or the size that finished
+work like it had. That lets more work start. Beside production, every job counts
+for its whole commitment, production included, so no guess can cost production
+its memory. The same goes on a worker that can't
+[make room by itself](#who-makes-room). Every check-in tells the worker what its
+jobs count for, so its launch check and builds use the same sums.
+
 For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
 estimate against measured slack. Driver overhead stays outside that slack.
@@ -86,12 +95,33 @@ assigned cards. Individual card readings remain available in attempt history.
 
 New work starts when its expected peak fits the room defined above. The
 planner, the worker's launch check and background builds use the same sum.
-A stale memory sample or RAM at the reserve holds new starts. The worker can stop an attempt that grows beyond its RAM peak at
-the reserve. The queue can order a memory stop when RAM cannot cover its
-commitments. A verified overshoot can raise the reservation for the next
-attempt. A peak beyond every compatible machine's RAM capacity ends the
+A stale memory sample or RAM at the reserve holds new starts. A verified
+overshoot can raise the reservation for the next attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts.
+
+### Who makes room
+
+The worker does, on its own reading and without asking the queue. It acts once
+RAM is at the reserve and one of these is true: a job uses more than it counts
+for, the OS reports trouble, or what is left would be gone before a stop could
+help. Then, in this order:
+
+1. Environment builds give back what they hold.
+2. The least important jobs go, only as many as make up for the shortage. Among
+   equals, those furthest past what they count for go first, then those that can
+   resume, then the youngest.
+3. Production and interactive jobs go only when nothing else is left, and only
+   if they use more than they were granted. Inside its grant, neither is ever
+   stopped for memory.
+
+A job past its grant learns from the stop: its next reservation is larger. One
+stopped inside its grant did nothing wrong. It spends no retry and starts again
+where there is room for all of it.
+
+The planner steps in earlier for one case only. When jobs of unknown size are
+together on their way to more RAM than there is, it puts back the ones that have
+run least. It never does that to production or interactive work.
 
 An OS memory warning can also mean no room for new starts. The probe decides
 that once, when it reads the pool:

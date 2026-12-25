@@ -260,6 +260,15 @@ the [older scheduling model](scheduling-model.md).
     everything that can start.
 13. **Unproven forms are tried on what is left**, on machines no waiting job can
     use as it is ([GPU forms](../scheduling.md#gpu-forms)).
+14. **One answer to "is there room?"** Package `room` counts it, for the planner,
+    the check that delivers a grant, the worker's check before a launch and its
+    builds. Production counts for all it was granted, and so does everything on
+    its machine, so nothing there can grow into its room. Elsewhere, a job whose
+    size was a guess counts for what it uses plus the growth its rate predicts.
+    Every launch on its way is charged. A guess that proves too small is the
+    worker's to put right, at once and without the queue
+    ([who makes room](memory-model.md#who-makes-room)). Where a worker can't do
+    that, everything counts in full.
 
 At delivery the queue checks only what may have changed since the plan: memory,
 disk, slots, exclusive use and limits. Busier processors never withdraw a start.
