@@ -713,10 +713,10 @@ func visit(t *testing.T, path, key string) (leave func()) {
 	return func() { t.Helper(); must(t, errors.Join(in.Close(), cmd.Wait())) }
 }
 
-// TestReader is visit's process.
+// TestReader is visit's process, and no test by itself.
 func TestReader(t *testing.T) {
 	if os.Getenv("READER_FILE") == "" {
-		t.Skip("only for visit")
+		return
 	}
 	_, err := store.NewSeal(os.Getenv("READER_KEY"))
 	must(t, err)
