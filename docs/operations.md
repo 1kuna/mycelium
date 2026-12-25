@@ -150,8 +150,9 @@ It prints one line. Paste that into a terminal on the new Mac or Linux machine.
 The line downloads `myce` from the hub over a connection that accepts only the
 hub's key, and checks its SHA-256. The first terminal then shows which computer is
 asking; answer yes. The approval is the trust decision: an attached machine is a
-full member with its own credential, and the fleet token never leaves the hub.
-Someone else who gets the line can only ask.
+full member with its own credential. The fleet token stays on the hub, unless
+[other machines may run the queue](#run-the-queue-on-more-than-one-machine): each
+of those has it too. Someone else who gets the line can only ask.
 
 The hub hands out its own program, and every kind in the approved signed release if
 it has one. For a kind it doesn't have, the line prints how to build `myce` there.
@@ -1621,23 +1622,47 @@ good,** start a new queue from a copy that's left:
 1. Make sure that the lost machines stay off. Their queue would go on beside the
    new one.
 2. On the machine that's left, stop its queue service and run
-   `myce queue copy /ABSOLUTE/PATH/new.db`. It says if the last decision may be
-   one that was never confirmed.
+   `myce queue copy --key KEY_FILE /ABSOLUTE/PATH/new.db`, with the key described
+   below. It says if the last decision may be one that was never confirmed.
 3. On the machine that will run the queue, put that file into an empty queue
-   folder as `queue.db`, with the key to private work, below, as
-   `queue.key`. Workers follow it if it also has the old joining identity,
-   which every member keeps in `joining/identity.json`.
+   folder as `queue.db`. It isn't encrypted. Workers follow it if it also has the
+   old joining identity, which every member keeps in `joining/identity.json`.
    [A consistent restore](#consistent-copy-and-restore) lists
    the rest.
 4. If a lost machine comes back, run `myce uninstall --role queue` on it. It
    won't join the new queue, and members of the old one can't connect to it.
 
-The key to private work is `queue.key` beside the database at the
-queue's home, and `queue.key.ID` in the NAS folder of its files. The
-database knows the ID of the key it needs, so a damaged or wrong file at home is
-replaced from the NAS, and the one there is never overwritten by another.
-Without a NAS, keep a copy of that file somewhere safe: if the home's disk is
-lost, only the running members have it, in memory.
+**The copies are encrypted**, each page of them, wherever they are on a member's
+disk and on their way to it. That covers names, paths, commands and output, and
+what was deleted. The home's own files in `standby/` are the same. Its key is
+`queue.key` beside the database at the queue's home, and `queue.key.ID` in the
+NAS folder of the queue's files. The database names the ID of the key it needs,
+so a damaged or wrong file at home is replaced from the NAS, and the one there is
+never overwritten by another. The other members get it from the queue while they
+belong to it, and have it in memory only. Without a NAS, keep a copy of that file
+somewhere safe: if the home's disk is lost, only the running members have it.
+
+With the setting off, the queue's database is a plain file. Its backup always
+is: restoring one needs no key.
+
+**When a machine that held a copy is lost or sold,** the files on its disk can't
+be read without that key. It does keep the fleet token and the queue's joining
+identity, which it needed to become the queue. To make those useless:
+
+1. Set a [`queue` rule](scheduling.md) that leaves the machine out, and run
+   `myce detach NAME`.
+2. Replace the fleet token: run `myce install queue` at the queue's home with
+   `MYCE_TOKEN` set to a new one, and give that to every client that used the old one.
+3. If someone else may have the machine, replace the joining identity too: stop
+   the queue, delete `joining/identity.json` at its home, install the queue again and
+   attach every machine again. Until then, someone with the old one who can also
+   redirect your network's traffic can pose as the queue.
+4. If the machine may have been taken over while it ran, replace the key: turn
+   `standbys` off, delete `queue.key` at the home, and turn it on again.
+
+A machine that leaves gets nothing new. It deletes its copy when the queue tells
+it to. One that's cut off keeps the copy as it was then, and while its process
+still runs, the key to that copy.
 
 A machine that leads has to answer as the queue within 30 seconds of its last
 progress. If its disk hangs, its port is taken or something else holds it up, it
@@ -1660,7 +1685,7 @@ interrupted, the next start goes on from the one that was whole. Never delete or
 
 To turn it off, remove the setting at the queue's home and restart the queue.
 The other machines give up their copies, and the queue goes back to its plain
-file with nothing encrypted in it. If another machine runs the queue, the home
+file, not encrypted. If another machine runs the queue, the home
 first gets it back. Do that before you go back to a version from before this feature's file
 format, which has `queue.db` in `standby/`: that version stops with a panic on
 the new files, and this one refuses its files. Neither harms them.
