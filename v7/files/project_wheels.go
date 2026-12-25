@@ -3,7 +3,6 @@ package files
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -107,11 +106,8 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 	switch {
 	case err == nil && info.Mode().IsRegular():
 		if info.Size() == ref.SizeBytes {
-			switch err := verifyPart(path, ref); {
-			case err == nil:
+			if verifyPart(path, ref) == nil {
 				return localfs.SyncParent(path)
-			case !errors.Is(err, ErrIntegrity):
-				return err
 			}
 		}
 	case err == nil:
@@ -151,6 +147,7 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 		if err != nil {
 			return err
 		}
+		s.damaged.Delete(rel)
 		s.cold.copies.landed(wheelFile(rel, ref.SizeBytes))
 	}
 	return nil

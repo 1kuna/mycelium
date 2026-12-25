@@ -55,8 +55,8 @@ type ColdTier struct {
 type coldCopy struct {
 	info    fs.FileInfo
 	ready   time.Time
-	checked bool // its bytes had the right SHA-256
-	read    bool // and that was seen by reading it back, since the queue started
+	checked bool      // its bytes had the right SHA-256
+	read    time.Time // when it was last seen by reading it back, since the queue started
 }
 
 // WithColdTier attaches the configured secondary volume before serving.
@@ -76,7 +76,14 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	s.cold = c
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
-	s.index.onShare = c.copies.readBack
+	s.index.now = clock.Now
+	s.index.onShare = func(sha string, only bool) (good, there bool) {
+		var since time.Time
+		if now := clock.Now(); only {
+			since = later(now.Add(-readAgain), s.errands.failedAt(now))
+		}
+		return c.copies.readBack(sha, since)
+	}
 	return c
 }
 
@@ -196,8 +203,8 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 		} else {
 			var err error
 			again, err = c.pass(ctx, paused)
-			c.hot.errands.heard(err == nil, c.clock.Now())
 			if err != nil && ctx.Err() == nil {
+				c.heard(storedFile{}, true, err)
 				c.copies.report("waiting", err)
 				log.Printf("queue: cold tier deferred: %v", err)
 				again = false
@@ -273,7 +280,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if ctx.Err() != nil || paused() {
 			break
 		}
-		if f := c.copies.get(ref.SHA256); f.bad || f.tries > 0 && (f.cold == nil || f.cold.checked) {
+		if f := c.copies.get(ref.SHA256); c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
 			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
 		previous, _ := c.copies.cold(ref.SHA256)
@@ -285,7 +292,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
-			c.copies.refuse(blobFile(ref), err)
+			c.refuse(blobFile(ref), err)
 			continue // the rest can still make room
 		}
 		if removed {

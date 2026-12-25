@@ -107,16 +107,47 @@ majority themselves:
   files go to the NAS at full speed, ahead of the ordinary copying. After 20 s
   the caller is told to ask again, and it does so by itself.
 
-If no second place can take a file, the queue answers as it does today, and
-`myce health` counts the files with one copy. Each file has its own limits, so
-one that hangs doesn't change the wait for another. A decision goes ahead
-without a file's copy when:
+A decision goes ahead with one copy of a file once no second place can take it
+now. For the NAS and for each machine that may keep the file, one of these has
+to hold:
 
-- the file moved no byte to or from the NAS for 30 s
-- its copy on the NAS failed four times, or the NAS has no room for it
-- the NAS refused every file, or hung on four at once, for 30 s
-- it waited 15 minutes, plus a second for each 10 MiB
-- there is no NAS, and no machine that may keep the file has room
+- there is no such place, or it has no room for the file
+- it failed at the file again and again for 30 s
+- it failed at more than one file for 30 s and got none done, or four copies hang
+  on the NAS
+- the file's own copy moved no byte to or from the NAS for 30 s
+
+Each decision also has its own time limit: 15 minutes, plus a second for each
+10 MiB of its files. Nothing restarts it. When it's up, the decision goes ahead
+with the copies there are. So a NAS or machine that works but can't keep up
+delays a result by that long and no longer.
+
+Either way the second copy is still made, and `myce health` counts the
+decisions that went ahead with one copy, also while the NAS is away.
+
+The queue keeps one record for the NAS and one for each machine. Every failure
+there adds to it, and only a finished copy clears it. While such a place holds
+no decision up, it's still tried.
+
+One failure, a place in line, or a machine the queue hasn't heard from since it
+started show nothing, so the decision waits. In line, the decision with the least
+to copy goes first, and every fourth turn goes to the file that waited longest.
+Files over 1 GiB use at most two of the NAS's four copies at once, and one of a
+machine's two. So a small result doesn't wait behind a huge submission.
+
+If only one other machine has the file, the queue fetches it back before it goes
+ahead. These fetches keep the same order, and at most two of four are over 1 GiB.
+
+The queue's own copy can be the bad one. The queue decides that by reading it:
+wrong bytes count at once, and a read error after 30 s. If no good copy is left,
+the decision is refused with `file_store_busy`, and the sender uploads the file
+again, which replaces the damaged bytes. If the sender is a pipeline stage, which
+has deleted its files by then, the item runs again.
+
+A download of wrong bytes with no other copy fails at once with `file_damaged`.
+After a read error it's tried again, because a disk may recover. Before a decision goes ahead with only the queue's copy, that
+copy is read, unless the decision's files are over 1 GiB together and no machine
+failed to fetch it.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only

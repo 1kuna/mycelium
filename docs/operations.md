@@ -1119,9 +1119,15 @@ over.
 - `worker_only` counts files kept only by one worker.
 - `no_copy` counts files the index names that have no good copy anywhere.
 - `unreadable` counts files the queue's disk couldn't read back. They are
-  skipped, logged and tried again every hour.
+  skipped, logged and tried again every minute, except those with wrong bytes.
+  An upload replaces those.
 - `unindexed` counts files on the share that the index doesn't name yet. A
   file whose row the queue refused is tried again every minute.
+
+Beside those, `one_copy_decisions` counts the submissions and results that went
+ahead with one copy of a file since the queue started, and
+`last_one_copy_decision` says when the last one did. Only a queue with
+`"standbys": true` waits for second copies, so only that one counts them.
 
 Copying runs at idle I/O priority on Linux and rests after each MiB for as
 long as that MiB took to reach the share's storage, so it slows down when the
@@ -1586,8 +1592,9 @@ Use it on generated data until the other build steps are in.
 
 Results, saves, submissions and extension registrations then also wait until
 their files are on the NAS or kept by another machine. Only the NAS keeps a
-second copy of project wheels. If nothing can take a file, nothing waits, and
-`myce health` counts the files with one copy.
+second copy of project wheels. A decision goes ahead with one copy of a file if
+[no other place can take it or its time is up](design-queue-failover.md#how-it-works),
+and `myce health` counts those decisions.
 
 The queue then moves into `standby/`, beside where it was. Each commit is synced
 to a log there before any reply leaves. The log writes a copy of the queue,

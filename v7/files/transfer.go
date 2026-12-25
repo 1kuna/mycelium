@@ -287,6 +287,9 @@ func apiError(res *http.Response) error {
 	if s, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && s > 0 {
 		e.RetryAfter = time.Duration(s) * time.Second
 	}
+	if e.Code == contract.CodeFileDamaged {
+		return errors.Join(ErrIntegrity, e)
+	}
 	return e
 }
 

@@ -284,6 +284,10 @@ type FileCopiesHealth struct {
 	Reason     string          `json:"reason,omitempty"`
 	LastCopied time.Time       `json:"last_copied,omitzero"`
 	Counts     *FileCopyCounts `json:"counts,omitempty"`
+	// Submissions and results that went ahead with one copy of a file since
+	// the queue started, because no other place took it in time.
+	OneCopyDecisions    int       `json:"one_copy_decisions,omitempty"`
+	LastOneCopyDecision time.Time `json:"last_one_copy_decision,omitzero"`
 }
 
 type FileCopyCounts struct {
