@@ -283,7 +283,7 @@ func TestCommandAgeAtFirstReport(t *testing.T) {
 			if elapsed == 4*time.Second {
 				want = elapsed
 			}
-			active := e.q.snapshot().Machines[0].Running[0]
+			active := e.snapshot().Machines[0].Running[0]
 			if !active.StartedAt.Equal(receipt) || active.RunBeforeReport != want {
 				t.Fatalf("active start %s age %s, want %s age %s", active.StartedAt, active.RunBeforeReport, receipt, want)
 			}
@@ -349,7 +349,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	ready()
 	e.tick()
 	e.reopen()
-	s := e.q.snapshot()
+	s := e.snapshot()
 	if len(s.Machines) != 1 || len(s.Machines[0].Running) != 1 {
 		t.Fatalf("missing launch after restart: %+v", s.Machines)
 	}

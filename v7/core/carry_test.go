@@ -11,9 +11,7 @@ import (
 
 func (e *env) viewOf(id string) contract.JobView {
 	e.t.Helper()
-	e.q.mu.Lock()
-	defer e.q.mu.Unlock()
-	for _, j := range e.q.snapshot().Jobs {
+	for _, j := range e.snapshot().Jobs {
 		if j.ID == id {
 			return j
 		}
@@ -87,7 +85,7 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	r := running(ref)
 	r.CanMove = contract.MoveProgram
 	e.checkin("a", "s1", r)
-	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, To: "b"}}
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, To: "b"})
 	e.tick()
 	if d := find(e.checkin("a", "s1", r), contract.ActStop); d == nil || !d.Save {
 		t.Fatalf("stop %+v", d)
@@ -120,7 +118,7 @@ func TestAFrozenProgramIsExpectedSoon(t *testing.T) {
 	r := running(ref)
 	r.CanMove = contract.MoveProgram
 	e.checkin("a", "s1", r)
-	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"}}
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"})
 	e.tick()
 	d := find(e.checkin("a", "s1", r), contract.ActStop)
 	if d == nil || d.Grace != contract.FirstSaveGrace {

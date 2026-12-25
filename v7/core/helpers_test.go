@@ -233,6 +233,13 @@ func (e *env) job(id string) contract.Job {
 	return j
 }
 
+// snapshot is what the planner is shown, read beside the background pass.
+func (e *env) snapshot() contract.Snapshot {
+	e.q.mu.Lock()
+	defer e.q.mu.Unlock()
+	return e.q.snapshot()
+}
+
 func (e *env) tick() {
 	e.t.Helper()
 	if err := e.q.Tick(e.ctx); err != nil {
