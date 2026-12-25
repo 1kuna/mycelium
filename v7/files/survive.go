@@ -549,6 +549,10 @@ func (r *errands) look(files []storedFile, kept []standing, shared []fileCopies,
 			}
 			continue
 		}
+		if e == nil { // another decision just saw it done
+			out[i] = comes
+			continue
+		}
 		most := takesFor(file.SizeBytes, takesAtLeast)
 		if kept[i] == coming && now.Sub(later(e.since, moved)) < most {
 			out[i] = comes

@@ -990,6 +990,11 @@ func TestOneFilesFailuresDoNotCondemnTheShare(t *testing.T) {
 	if len(n.decide([]storedFile{fileNo(1, 1000)})) != 1 {
 		t.Fatal("went ahead with one copy while the share is fine")
 	}
+	// Another decision may be done with a file this one still thinks it needs.
+	done := []storedFile{fileNo(2, 1000)}
+	if v := n.r.look(done, make([]standing, 1), []fileCopies{{file: done[0], hot: true}}, time.Time{}, n.now); v[0] != comes {
+		t.Fatal("didn't look again")
+	}
 }
 
 // 400 GiB on its way at 100 MiB/s holds up nobody's small result, and still all
