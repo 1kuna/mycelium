@@ -25,6 +25,7 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/testhost"
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 )
@@ -44,7 +45,7 @@ func (p *pipelineTransfer) Get(ctx context.Context, ref contract.FileRef, dest s
 }
 
 func TestNativeResidentPipeline(t *testing.T) {
-	ctx, stop := context.WithTimeout(t.Context(), 45*time.Second)
+	ctx, stop := testhost.Context(t)
 	defer stop()
 	root := t.TempDir()
 	token := "synthetic-pipeline"

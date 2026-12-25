@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -516,11 +517,7 @@ func TestAFileWithNoGoodCopyIsAskedForAgain(t *testing.T) {
 				if waits(s, ref) != 1 {
 					t.Fatal("did not wait")
 				}
-				waitFor(t, func() bool {
-					s.errands.mu.Lock()
-					defer s.errands.mu.Unlock()
-					return !s.errands.files[ref.SHA256].here.last.IsZero()
-				})
+				waitFor(t, func() bool { _, seen := s.damaged.Load(ref.SHA256); return seen })
 				os.Chmod(at, 0o600)
 				c.clock.(*contract.FakeClock).Advance(time.Second)
 				if err := s.Protect(t.Context(), owned("open", ref)); err != nil || !c.copies.get(ref.SHA256).coldGood() {
@@ -603,69 +600,6 @@ func TestARestartWaitsToHearFromItsMachines(t *testing.T) {
 	s.index.listing = nil
 	if waits(s, ref) != 0 {
 		t.Error("waits although no machine is there")
-	}
-}
-
-// One failed fetch, or one that never ends, is what it takes a machine to be
-// asked again or given up on.
-func TestOnlyAMachineThatKeepsFailingIsGivenUpOn(t *testing.T) {
-	f := newFleet(t)
-	f.join("other", lent, false)
-	f.settle(nil)
-	s, x := f.q.store, f.q.store.index
-	ask := func(ref contract.FileRef) *holding {
-		x.settle()
-		x.mu.Lock()
-		defer x.mu.Unlock()
-		h := x.machines["other"]
-		if _, asked := h.keeping[ref.SHA256]; !asked {
-			t.Fatal("not asked")
-		}
-		return h
-	}
-	later := func(after time.Duration) {
-		f.now = f.now.Add(after)
-		x.mu.Lock()
-		x.machines["other"].reported = f.now
-		x.mu.Unlock()
-	}
-	s.stored = nil
-	named := func(data []byte) contract.FileRef {
-		ref := store(t, s, string(data))
-		s.Named(owned("open", ref))
-		x.mu.Lock()
-		clear(x.fresh)
-		x.touch(ref.SHA256)
-		x.mu.Unlock()
-		return ref
-	}
-	ref := named(pattern(100))
-	for tries, start := 0, f.now; ; tries++ {
-		h := ask(ref)
-		x.mu.Lock()
-		x.refused(h, ref.SHA256, time.Time{})
-		wait := h.failed[ref.SHA256].retry.Sub(f.now)
-		x.mu.Unlock()
-		if waits(s, ref) == 0 {
-			if f.now.Sub(start) < refusesFor || tries < 2 {
-				t.Fatalf("given up on after %d tries in %s", tries+1, f.now.Sub(start))
-			}
-			break
-		}
-		if tries > 10 {
-			t.Fatal("a machine that keeps failing holds the decision up for good")
-		}
-		later(wait)
-	}
-	slow := named(pattern(200))
-	ask(slow)
-	later(takesAtLeast - time.Second)
-	if waits(s, slow) != 1 {
-		t.Fatal("gave up on a copy under way")
-	}
-	later(2 * time.Second)
-	if waits(s, slow) != 0 {
-		t.Fatal("a copy that never ends holds the decision up for good")
 	}
 }
 
@@ -770,6 +704,10 @@ func TestABarredCopyStaysUntilTheSharesIsReadBack(t *testing.T) {
 	if !onShare(true) || reads != 3 {
 		t.Fatalf("not looked at again: %d reads", reads)
 	}
+	c.heard(storedFile{}, true, errShareGone)
+	if onShare(true) {
+		t.Fatal("a share known to be gone stands in for the only other copy")
+	}
 }
 
 // A file handed to machines that may no longer keep it comes back first.
@@ -824,5 +762,431 @@ func TestADecisionFindsAFileTheScanHasNotReached(t *testing.T) {
 	}
 	if got := c.copies.get(ref.SHA256); got.hot || !got.coldGood() {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// share is a NAS in simulated time: how long each copy takes there, and what
+// comes of it.
+type share struct {
+	c    *ColdTier
+	r    *errands
+	now  time.Time
+	copy func(e *errand) (time.Duration, error)
+	busy []flight
+	good map[string]bool
+}
+
+type flight struct {
+	e    *errand
+	ends time.Time
+	err  error
+}
+
+// decide has each decision look once and returns the files it still waits for.
+func (n *share) decide(files []storedFile) (waits []storedFile) {
+	var all int64
+	for _, f := range files {
+		all += f.SizeBytes
+	}
+	shared := make([]fileCopies, len(files))
+	for i, f := range files {
+		if shared[i] = (fileCopies{file: f, hot: true}); n.good[f.key()] {
+			shared[i].cold = &coldCopy{checked: true}
+		}
+	}
+	n.r.ask(files, all, n.now)
+	for i, v := range n.r.look(files, make([]standing, len(files)), shared, time.Time{}, n.now) {
+		if v == comes {
+			waits = append(waits, files[i])
+		}
+	}
+	return waits
+}
+
+func (n *share) step(by time.Duration) {
+	n.now = n.now.Add(by)
+	n.c.clock.(*contract.FakeClock).Advance(by)
+	n.busy = slices.DeleteFunc(n.busy, func(f flight) bool {
+		if n.now.Before(f.ends) {
+			return false
+		}
+		n.good[f.e.file.key()] = f.err == nil
+		n.c.copies.files[f.e.file.key()] = &fileCopies{file: f.e.file, hot: true, cold: &coldCopy{checked: f.err == nil}}
+		n.c.heard(f.e.file, errors.Is(f.err, errShareGone), f.err)
+		n.r.end(f.e, f.err, true, n.now)
+		return true
+	})
+	for len(n.busy) < errandRunners {
+		e := n.r.begin(n.now)
+		if e == nil {
+			return
+		}
+		took, err := n.copy(e)
+		n.busy = append(n.busy, flight{e, n.now.Add(took), err})
+	}
+}
+
+func newShare(copy func(*errand) (time.Duration, error)) *share {
+	now, x := time.Now(), newIndex()
+	c := &ColdTier{hot: &Store{index: x, errands: x.asks}, clock: contract.NewFakeClock(now)}
+	c.copies.files = map[string]*fileCopies{}
+	return &share{c: c, r: x.asks, now: now, copy: copy, good: map[string]bool{}}
+}
+
+func fileNo(i int, size int64) storedFile {
+	return blobFile(contract.FileRef{SHA256: refOf(fmt.Append(nil, i)).SHA256, SizeBytes: size})
+}
+
+// Hours of a new file each second, against a NAS in every kind of trouble. No
+// decision waits for good, and they don't pile up.
+func TestNoWaitLastsForGood(t *testing.T) {
+	broken := errors.New("input/output error")
+	const never = 1000 * time.Hour
+	fails := func(after time.Duration) func(*errand) (time.Duration, error) {
+		return func(*errand) (time.Duration, error) { return after, broken }
+	}
+	for name, c := range map[string]struct {
+		copy    func(*errand) (time.Duration, error)
+		most    time.Duration // that any decision may wait
+		oneCopy bool
+	}{
+		"fine":          {func(*errand) (time.Duration, error) { return 2 * time.Second, nil }, 10 * time.Second, false},
+		"fails in 1 s":  {fails(time.Second), time.Minute, true},
+		"fails in 10 s": {fails(10 * time.Second), time.Minute, true},
+		"fails in 25 s": {fails(25 * time.Second), 2 * time.Minute, true},
+		"fails in 45 s": {fails(45 * time.Second), 2 * time.Minute, true},
+		"hangs":         {fails(never), time.Minute, true},
+		"has no room":   {func(*errand) (time.Duration, error) { return 200 * time.Millisecond, &nasFloorError{} }, 5 * time.Second, true},
+		"fails each file once": {func(e *errand) (time.Duration, error) {
+			if e.there.since.IsZero() {
+				return time.Second, broken
+			}
+			return time.Second, nil
+		}, time.Minute, false},
+		"moves a byte now and then": {func(e *errand) (time.Duration, error) {
+			e.moved.Store(1 << 62)
+			return never, nil
+		}, takesAtLeast + time.Minute, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := newShare(c.copy)
+			began, let := map[string]time.Time{}, 0
+			var open []storedFile
+			for i := range 2 * 3600 {
+				file := fileNo(i, 1000)
+				began[file.key()], open = n.now, append(open, file)
+				var still []storedFile
+				for _, f := range open { // each is a decision of its own
+					if len(n.decide([]storedFile{f})) == 1 {
+						still = append(still, f)
+					} else if !n.good[f.key()] {
+						let++
+					}
+					if waited := n.now.Sub(began[f.key()]); waited > c.most {
+						t.Fatalf("a decision has waited %s after %d s", waited, i)
+					}
+				}
+				open = still
+				for range 5 {
+					n.step(200 * time.Millisecond)
+				}
+			}
+			if (let > 0) != c.oneCopy || (n.r.passing(n.now) != "") != c.oneCopy {
+				t.Errorf("%d went ahead with one copy, and health says %q", let, n.r.passing(n.now))
+			}
+		})
+	}
+}
+
+// A large file the NAS drops out on each time doesn't wait for good, though small
+// ones get through, and a full NAS answers thousands of files at once.
+func TestOneFileCannotHoldADecisionForGood(t *testing.T) {
+	n := newShare(func(e *errand) (time.Duration, error) {
+		if e.file.SizeBytes > 1000 {
+			return 20 * time.Second, errShareGone
+		}
+		return time.Second, nil
+	})
+	large, start := fileNo(0, 1<<20), n.now
+	for i := 1; len(n.decide([]storedFile{large})) == 1; i++ {
+		n.decide([]storedFile{fileNo(i, 1000)})
+		if n.step(time.Second); n.now.Sub(start) > 5*time.Minute {
+			t.Fatal("still waits for a file the share never takes")
+		}
+	}
+	if n.now.Sub(start) < refusesFor {
+		t.Fatal("gave up after one failure")
+	}
+
+	n = newShare(func(*errand) (time.Duration, error) { return 200 * time.Millisecond, &nasFloorError{} })
+	var many []storedFile
+	for i := range 3000 {
+		many = append(many, fileNo(i, 1000))
+	}
+	for start = n.now; len(n.decide(many)) != 0; n.step(200 * time.Millisecond) {
+		if n.now.Sub(start) > 5*time.Second {
+			t.Fatal("asks a full share about each file")
+		}
+	}
+}
+
+// Four copies crawl on: two large ones that may take hours, and two others.
+func TestAPlaceThatGetsNothingDoneHasALimit(t *testing.T) {
+	n := newShare(func(e *errand) (time.Duration, error) {
+		e.moved.Store(1 << 62)
+		return 1000 * time.Hour, nil
+	})
+	for i, size := range []int64{300 << 30, 300 << 30, 1 << 30, 1 << 30} {
+		n.decide([]storedFile{fileNo(i, size)})
+		n.step(0)
+	}
+	small, start := fileNo(9, 1000), n.now
+	for len(n.decide([]storedFile{small})) == 1 {
+		if n.step(10 * time.Second); n.now.Sub(start) > takesAtLeast+time.Minute {
+			t.Fatal("waits for as long as the large files may take")
+		}
+	}
+	if n.now.Sub(start) < takesAtLeast || n.r.passing(n.now) == "" {
+		t.Fatalf("went ahead after %s, health says %q", n.now.Sub(start), n.r.passing(n.now))
+	}
+}
+
+// More small files than the share can take leave a larger one its turn.
+func TestALargerFileGetsItsTurn(t *testing.T) {
+	n := newShare(func(e *errand) (time.Duration, error) { return 5 * time.Second, nil })
+	larger, start := fileNo(-1, 1<<20), n.now
+	var small []storedFile
+	for i := range 100 {
+		small = append(small, fileNo(i, 1000))
+	}
+	n.decide(small[:4]) // which keep the share busy when the larger one comes
+	n.step(0)
+	for i := 100; len(n.decide([]storedFile{larger})) == 1; i++ {
+		small = append(small, fileNo(i, 1000))
+		for _, f := range small {
+			n.decide([]storedFile{f})
+		}
+		if n.step(time.Second); n.now.Sub(start) > 5*time.Minute {
+			t.Fatal("small files keep it out for good")
+		}
+	}
+	if !n.good[larger.key()] {
+		t.Fatal("went ahead without its copy")
+	}
+}
+
+// One file's failures say nothing about another.
+func TestOneFilesFailuresDoNotCondemnTheShare(t *testing.T) {
+	bad := fileNo(0, 1000)
+	n := newShare(func(e *errand) (time.Duration, error) {
+		if e.file == bad {
+			return time.Second, errors.New("input/output error")
+		}
+		return time.Second, nil
+	})
+	for len(n.decide([]storedFile{bad})) == 1 {
+		n.step(time.Second)
+	}
+	if len(n.decide([]storedFile{fileNo(1, 1000)})) != 1 {
+		t.Fatal("went ahead with one copy while the share is fine")
+	}
+	// Another decision may be done with a file this one still thinks it needs.
+	done := []storedFile{fileNo(2, 1000)}
+	if v := n.r.look(done, make([]standing, 1), []fileCopies{{file: done[0], hot: true}}, time.Time{}, n.now); v[0] != comes {
+		t.Fatal("didn't look again")
+	}
+}
+
+// 400 GiB on its way at 100 MiB/s holds up nobody's small result, and still all
+// arrives while small ones keep coming.
+func TestSmallFilesDoNotWaitBehindAHugeSubmission(t *testing.T) {
+	for _, size := range []int64{100 << 20, 50 << 30} {
+		n := newShare(func(e *errand) (time.Duration, error) {
+			e.moved.Store(1 << 62)
+			return time.Duration(e.file.SizeBytes/(25<<20)+1) * time.Second, nil
+		})
+		var huge []storedFile
+		for i := range int(400 << 30 / size) {
+			huge = append(huge, fileNo(-i-1, size))
+		}
+		start := n.now
+		var small storedFile
+		var asked time.Time
+		for i := 0; len(huge) > 0; i++ {
+			if i%60 == 0 {
+				small, asked = fileNo(i, 1000), n.now
+			}
+			if len(n.decide([]storedFile{small})) == 1 && n.now.Sub(asked) > 20*time.Second {
+				t.Fatalf("a small result has waited %s behind files of %d MiB", n.now.Sub(asked), size>>20)
+			}
+			if i%10 == 0 {
+				huge = n.decide(huge)
+			}
+			if n.step(time.Second); n.now.Sub(start) > 5*time.Hour {
+				t.Fatalf("%d files of the submission still wait", len(huge))
+			}
+		}
+		if len(n.good) < int(400<<30/size) {
+			t.Fatal("went ahead without its copies")
+		}
+	}
+}
+
+// A machine that fails, or keeps going away, while its room and the other
+// machines change holds up nothing for good.
+func TestAFailingMachineIsGivenUpOn(t *testing.T) {
+	for _, how := range []string{"fails", "goes away", "hangs"} {
+		t.Run(how, func(t *testing.T) {
+			f := newFleet(t)
+			s, x := f.q.store, f.q.store.index
+			f.join("bad", lent, false)
+			f.join("flaky", 0, false)
+			f.settle(nil)
+			s.stored = nil
+			began, most := map[contract.FileRef]time.Time{}, time.Duration(0)
+			var open []contract.FileRef
+			for i := range 3 * 720 { // three hours, 5 s at a time
+				f.now = f.now.Add(contract.IdlePeriod)
+				if i%12 == 0 {
+					ref := store(t, s, fmt.Sprint("file ", i))
+					s.Named(owned("open", ref))
+					began[ref], open = f.now, append(open, ref)
+				}
+				x.mu.Lock()
+				clear(x.fresh)
+				for _, ref := range open {
+					x.touch(ref.SHA256)
+				}
+				bad, flaky := x.machines["bad"], x.machines["flaky"]
+				if i%8 < 4 {
+					flaky.reported = f.now
+				}
+				if how != "goes away" || i%8 < 4 {
+					bad.reported = f.now
+				}
+				says := contract.Holdings{Room: lent + int64(i/4)}
+				if how == "fails" {
+					says.Failed = slices.Collect(maps.Keys(bad.keeping))
+				}
+				if bad.reported == f.now {
+					x.instruct("bad", bad, says)
+				}
+				x.mu.Unlock()
+				x.settle()
+				open = slices.DeleteFunc(open, func(ref contract.FileRef) bool { return waits(s, ref) == 0 })
+				for _, ref := range open {
+					most = max(most, f.now.Sub(began[ref]))
+				}
+			}
+			limit := 3 * time.Minute
+			if how == "hangs" {
+				limit = takesAtLeast + 2*time.Minute // the first time, nobody can tell it from a slow one
+			}
+			if most > limit || how != "goes away" && most < refusesFor || len(open) > 3 || s.CopiesHealth().Reason == "" {
+				t.Errorf("waited up to %s, %d still wait, health says %q", most, len(open), s.CopiesHealth().Reason)
+			}
+		})
+	}
+}
+
+// Only one machine has the file. The queue takes a copy before it goes ahead.
+func TestTheQueueTakesACopyBackBeforeItDecides(t *testing.T) {
+	f := newFleet(t)
+	s := f.q.store
+	s.RequireSecondCopies()
+	f.join("a", lent, false)
+	f.join("b", lent, false)
+	f.settle(nil)
+	data := pattern(100)
+	ref := f.publish("a", data)
+	f.settle(nil)
+	f.handOff()
+	f.handOff()
+	f.want(ref.SHA256, "a", "b")
+	f.kill("b")
+	if waits(s, ref) != 1 {
+		t.Fatal("went ahead with one copy")
+	}
+	if !s.bringBack(t.Context()) || waits(s, ref) != 0 {
+		t.Fatal("the queue didn't take it")
+	}
+	f.want(ref.SHA256, "a", "queue-host")
+
+	// Retention may remove it on the way.
+	if err := s.Remove(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.putVerified(t.Context(), strings.NewReader(string(data)), ref, true); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := exists(s.blobPath(ref.SHA256)); ok {
+		t.Fatal("brought back what retention removed")
+	}
+}
+
+// Damage ends in a clear answer: a download fails at once, a decision asks for
+// the file again, and an upload replaces it.
+func TestADamagedOnlyCopyEndsInAClearAnswer(t *testing.T) {
+	for _, how := range []string{"wrong bytes", "unreadable"} {
+		t.Run(how, func(t *testing.T) {
+			if how == "unreadable" && os.Getuid() == 0 {
+				t.Skip("root reads everything")
+			}
+			s, c, _, clock := secondCopies(t)
+			s.RequireSecondCopies()
+			copyAll(t, c)
+			ref := store(t, s, "the right bytes")
+			at := s.blobPath(ref.SHA256)
+			s.damaged.Store(ref.SHA256, damage{of: blobFile(ref)})
+			if ok, _ := s.presentLocal(ref.SHA256, ref.SizeBytes); ok {
+				t.Error("an upload doesn't replace a file in doubt")
+			}
+			s.damaged.Delete(ref.SHA256)
+			if err := os.Chmod(at, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if how == "unreadable" {
+				os.Chmod(at, 0)
+			} else {
+				writeFile(t, at, []byte("the wrong bytes"))
+			}
+			away := c.open // the share takes nothing, so nobody has read the file yet
+			c.open = func() (*os.Root, error) { return nil, unavailable() }
+			for start := clock.Now(); ; clock.Advance(5 * time.Second) {
+				c.heard(storedFile{}, true, errShareGone)
+				some, lost := s.awaited([]storedFile{blobFile(ref)})
+				if len(lost) == 1 {
+					break
+				}
+				if len(some) == 0 || clock.Now().Sub(start) > 2*time.Minute {
+					t.Fatal("didn't ask for the file again")
+				}
+			}
+			web := httptest.NewServer(s.Handler())
+			defer web.Close()
+			client := NewTransfer(web.URL, "", web.Client())
+			ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+			defer stop()
+			if err := client.Get(ctx, ref, filepath.Join(t.TempDir(), "got")); !errors.Is(err, ErrIntegrity) {
+				t.Fatalf("the download ended with %v", err)
+			}
+			from := filepath.Join(t.TempDir(), "again")
+			writeFile(t, from, []byte("the right bytes"))
+			if _, err := putPath(ctx, client, from); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(at); err != nil || string(got) != "the right bytes" || s.bad(ref.SHA256) {
+				t.Fatalf("not replaced: %q, %v", got, err)
+			}
+			if c.heard(blobFile(ref), false, sourceError{ErrIntegrity}); s.bad(ref.SHA256) {
+				t.Fatal("a late report hides the good copy")
+			}
+			c.open = away
+			s.errands.nas.well(clock.Now())
+			go c.runErrands(t.Context(), noPause)
+			if err := s.Protect(t.Context(), owned("open", ref)); err != nil || !c.copies.get(ref.SHA256).coldGood() {
+				t.Fatalf("no second copy: %v", err)
+			}
+		})
 	}
 }

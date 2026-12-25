@@ -116,17 +116,33 @@ of these has to hold:
 
 - there is no such place, or it has no room for the file
 - it failed at the file again and again for 30 s
-- the NAS refused every file for 30 s, or four copies hang there
+- it failed at more than one file for 30 s and got none done, or four copies hang
+  on the NAS
 - the file's own copy moved no byte to or from the NAS for 30 s
-- the file's own copy took over 15 minutes, plus a second for each 10 MiB
+- the place got no file done for 15 minutes, plus a second for each 10 MiB of
+  this file, or the file's own copy took that long
+
+The queue keeps one record for the NAS and one for each machine. Every failure
+there adds to it, and only a finished copy clears it. While such a place holds
+no decision up, it's still tried, and `myce health` says that decisions went
+ahead with one copy.
 
 One failure, a place in line, or a machine the queue hasn't heard from since it
-started show nothing, so the decision waits. Files don't use up each other's
-time.
+started show nothing, so the decision waits. In line, the decision with the least
+to copy goes first, and every fourth turn goes to the file that waited longest.
+Files over 1 GiB use at most two of the NAS's four copies at once, and one of a
+machine's two. So a small result doesn't wait behind a huge submission.
 
-The queue's own copy can be the bad one. If no good copy is left, the decision
-is refused with `file_store_busy`, and the sender uploads the file again, which
-replaces the damaged bytes.
+If only one other machine has the file, the queue fetches it back before it goes
+ahead.
+
+The queue's own copy can be the bad one. The queue decides that by reading it:
+wrong bytes count at once, and a read error after 30 s. If no good copy is left,
+the decision is refused with `file_store_busy`, and the sender uploads the file
+again, which replaces the damaged bytes. A download then fails at once with
+`file_damaged`. Before a decision goes ahead with only the queue's copy, that
+copy is read, unless the decision's files are over 1 GiB together and no machine
+failed to fetch it.
 
 **Between machines.** Members talk over TLS with the queue's own certificate,
 which each of them holds and checks. A machine becomes a member through its
