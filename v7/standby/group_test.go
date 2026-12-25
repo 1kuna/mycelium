@@ -1,6 +1,7 @@
 package standby
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
@@ -575,6 +576,28 @@ func TestAMemberWithoutTheKeySaysSo(t *testing.T) {
 			t.Fatalf("it says %q, %v", said, err)
 		}
 	}
+	// Home can't prove its log, so it takes no part, and the others wait for the key.
+	must(t, errors.Join(home.db.Close(), home.Close(), os.Remove(home.cfg.Queue.Proof())))
+	delete(f.members, "home")
+	known, _, err := Known(home.cfg)
+	if !errors.Is(err, store.ErrCorrupt) || len(known) != 3 {
+		t.Fatalf("home knows %v, %v", known, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	c := home.cfg
+	c.Key = func() string { return "the key" }
+	done := make(chan struct{})
+	go func() { GiveKey(ctx, c, known); close(done) }()
+	for start := time.Now(); b.AskKey() != "the key"; time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("home gives no key")
+		}
+	}
+	cancel()
+	<-done
+	l, err := net.Listen("tcp", c.Listen)
+	must(t, err)
+	must(t, l.Close())
 }
 
 func TestCopiesAreCompared(t *testing.T) {

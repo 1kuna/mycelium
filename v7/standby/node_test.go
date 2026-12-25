@@ -99,7 +99,21 @@ func get(t *testing.T, db *store.DB, key string) (v string) {
 // write had landed.
 func freeze(t *testing.T, q *store.Claim) string {
 	t.Helper()
+	for {
+		start, _ := os.ReadFile(filepath.Join(q.Dir(), baseName))
+		to := freezeOnce(t, q)
+		if now, _ := os.ReadFile(filepath.Join(q.Dir(), baseName)); bytes.Equal(start, now) {
+			return to // or files of before and after a new starting point are mixed
+		}
+	}
+}
+
+func freezeOnce(t *testing.T, q *store.Claim) string {
+	t.Helper()
 	to := t.TempDir()
+	if raw, err := os.ReadFile(q.Proof()); err == nil { // first, since the log is never behind it
+		must(t, os.WriteFile(filepath.Join(to, store.ProofFile), raw, 0o600))
+	}
 	from := q.Dir()
 	must(t, filepath.WalkDir(from, func(path string, e fs.DirEntry, err error) error {
 		name, _ := filepath.Rel(from, path)
@@ -552,7 +566,7 @@ func starts(t *testing.T) (*baseStore, *raftLog) {
 	q := take(t, t.TempDir())
 	must(t, q.MakeDir())
 	b := &baseStore{queue: q, live: &pageFile{queue: q}, fail: func(error) {}}
-	l, err := openLog(logPath(q))
+	l, err := newLog(q)
 	must(t, err)
 	t.Cleanup(func() { l.Close(); q.Close() })
 	l.base, b.log = b, l
@@ -857,13 +871,13 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 			return err
 		},
 		"an entry of the log": func(q *store.Claim) error {
-			l, err := openLog(logPath(q))
+			l, err := openLog(q)
 			must(t, err)
 			_, err = l.db.Exec("UPDATE log SET data=zeroblob(length(data)) WHERE i=?", needed(q))
 			return errors.Join(err, l.Close())
 		},
 		"an entry gone": func(q *store.Claim) error {
-			l, err := openLog(logPath(q))
+			l, err := openLog(q)
 			must(t, err)
 			_, err = l.db.Exec("DELETE FROM log WHERE i=?", needed(q))
 			return errors.Join(err, l.Close())
@@ -871,7 +885,7 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 		// What a crash can leave is no damage. A standby that received a copy
 		// died before its old log was cleared, and took entries again since.
 		"fine: a gap before the starting point": func(q *store.Claim) error {
-			l, err := openLog(logPath(q))
+			l, err := openLog(q)
 			must(t, err)
 			_, err = l.db.Exec("DELETE FROM log WHERE i BETWEEN 3 AND ?", needed(q)-1)
 			return errors.Join(err, l.Close())
@@ -1012,7 +1026,8 @@ func TestLookingIntoTheQueue(t *testing.T) {
 	dir := freeze(t, c.Queue)
 	must(t, os.RemoveAll(filepath.Dir(lastRun(t, dir)))) // no copy of the log needs it
 	see(filepath.Join(dir, "queue.db"), "two", false)
-	see(filepath.Join(dir, "queue.db"), "two", false)
+	must(t, os.Remove(filepath.Join(dir, store.ProofFile)))
+	see(filepath.Join(dir, "queue.db"), "two", false) // it may be all that is left
 	held := take(t, dir)
 	if err := Look(t.Context(), filepath.Join(dir, "queue.db"), nil); err == nil || !strings.Contains(err.Error(), "only holds a copy") {
 		t.Errorf("a copy whose queue runs elsewhere: %v", err)

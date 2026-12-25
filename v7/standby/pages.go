@@ -576,9 +576,6 @@ func (b *baseStore) take(received base) error {
 		return errHere
 	}
 	// After a crash in between, raftLog.follow does the last step.
-	if err := b.log.Set(takingKey, place(&received.SnapshotMeta)); err != nil {
-		return err
-	}
 	if err := b.save(received); err != nil {
 		return err
 	}
@@ -606,8 +603,7 @@ func (b *baseStore) save(at base) error {
 	return localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
 }
 
-// load returns nil before there is a starting point. With the error about a
-// damaged one comes what can still be read of its first line.
+// load returns nil before there is a starting point.
 func (b *baseStore) load() (*base, error) {
 	path := filepath.Join(b.queue.Dir(), baseName)
 	raw, err := os.ReadFile(path)
@@ -619,12 +615,12 @@ func (b *baseStore) load() (*base, error) {
 	}
 	end := len(raw) - 4
 	line := bytes.IndexByte(raw, '\n') + 1
+	if end < line || line == 0 || (end-line)%4 != 0 || pageSum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
+		return nil, fmt.Errorf("%w: %s is not what the queue wrote there", store.ErrCorrupt, path)
+	}
 	at := &base{}
 	if err := json.Unmarshal(raw[:line], at); err != nil {
-		at = nil
-	}
-	if at == nil || end < line || (end-line)%4 != 0 || pageSum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
-		return at, fmt.Errorf("%w: %s is not what the queue wrote there", store.ErrCorrupt, path)
+		return nil, err
 	}
 	for raw = raw[line:end]; len(raw) != 0; raw = raw[4:] {
 		at.sums = append(at.sums, binary.LittleEndian.Uint32(raw))

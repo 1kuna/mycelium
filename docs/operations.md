@@ -1604,12 +1604,11 @@ for its age by that clock until the queue's home, or most of the computers that
 report, show the same time. Until then only the time that passes counts, so
 clean-up goes on by itself, later.
 
-**Never put a member's disk back to an earlier image and let it rejoin.** Such a
-copy passes its own check, but the machine has forgotten decisions it helped to
-confirm. Usually that does no harm: a member whose copy nobody has compared since
-it started hands the queue on, and the one that runs it replaces a copy that
-differs. But if a machine that lacks the last decisions is all this one finds, the
-two can run the queue without them.
+**Never put a member's whole disk back to an earlier image and let it rejoin.** The
+machine has then forgotten decisions it helped to confirm and votes it gave, and
+nothing on it shows that. If a machine that lacks the last decisions is all this one
+finds, the two can run the queue without them. If a disk was put back,
+[do this first](#send-the-queues-commits-through-a-log).
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
@@ -1716,34 +1715,29 @@ decision. The next start is without the change, and works on a new database in
 another folder, which that program doesn't have open.
 
 If a start says that this machine's copy of the queue is damaged, a file in
-`standby/` isn't what the queue left. It won't run on that, and leaves the folder
-as it is. Look for a failing disk. What to do next depends on who else holds the
-queue. Find out on the other machines, because this one's list of them can be out
-of date:
+`standby/` isn't what the queue left, or `standby.proof` beside it doesn't show that
+the log there is whole. A damaged, missing or older file is found, so there is
+nothing to delete by hand. The queue won't run on that, and leaves the folder as it
+is. Look for a failing disk. What to do next depends on who else holds the queue.
+Find out on the other machines, because this one's list of them can be out of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
-  confirmed. The queue runs there, or as soon as this machine votes, which it
-  still does unless `log.db` is damaged too or older than the other files here.
-  Once this machine reaches it, it
-  discards the damaged copy and gets a new one by itself. If only one other
-  machine is left and this one can't vote,
+  confirmed. Once this machine reaches the queue that runs there, it discards its
+  copy and gets a new one by itself, under a new name. If only one other machine is
+  left and it waits for this one's vote,
   [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine).
-  If it keeps saying that its copy is damaged, check that it can reach the queue.
-- **Nobody does, for certain.** Keep the folder, and
+  If this one keeps saying that its copy is damaged, check that it can reach the
+  queue.
+- **Nobody does, for certain.** Keep the folder. `myce queue copy` may still get the
+  queue out of it, and says if the last decisions could be missing. Otherwise
   [restore a backup](#schedule-queue-backups) into an empty directory.
 
-**Never put `standby/` or a file in it back from an image, a snapshot or a
-backup**, on any machine of the queue. `log.db` holds what this machine promised the
-others. An older one that sits beside newer files is refused, but if everything
-there is equally old, or the newer files are missing, nothing shows it. This
-machine then votes without what it promised, and confirmed work can be lost. If a
-disk was put back:
+**If the whole disk of a machine was put back** from an image or a snapshot, or the
+queue's whole folder was, `standby.proof` is as old as the log and shows nothing:
 
 1. Keep the queue on this machine off. If it already started, stop it.
-2. If another machine holds the queue, delete `log.db`, `log.db-wal` and `log.db-shm` in
-   `standby/` here, and start it. It then refuses to vote, and gets a new copy as
-   above. If the only other one waits for this vote,
-   [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine).
+2. If another machine holds the queue, delete `standby.proof` here, and start it. It
+   can't prove its log then, and gets a new copy as above.
 3. If nobody does, what was put back is a backup like any other. What was confirmed
    after it is gone.
 

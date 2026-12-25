@@ -144,10 +144,11 @@ func (d *DB) check(err error) error {
 	return err
 }
 
-// Corrupt marks damage that SQLite itself reports.
+// Corrupt marks damage that SQLite itself reports. A file that ends inside a
+// page is damage too, although SQLite calls that a failed read.
 func Corrupt(err error) error {
 	var native *sqlite.Error
-	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
+	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB || native.Code() == sqlite3.SQLITE_IOERR_SHORT_READ) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
 	return err

@@ -26,7 +26,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -135,7 +134,7 @@ func Seed(c Config, file string) error {
 	if err := errors.Join(localfs.WriteDurable(idPath(c.Queue), []byte(c.ID)), SetLineage(c.Queue, rand.Text())); err != nil {
 		return err
 	}
-	logs, err := openLog(logPath(c.Queue))
+	logs, err := newLog(c.Queue)
 	if err != nil {
 		return err
 	}
@@ -178,6 +177,13 @@ func Start(c Config) (*Node, error) {
 		// A new member names itself once, and keeps the name with its copy.
 		if _, err := os.Stat(idPath(c.Queue)); errors.Is(err, os.ErrNotExist) {
 			if err := Forget(c.Queue); err != nil { // it may have been cut short
+				return nil, err
+			}
+			logs, err := newLog(c.Queue)
+			if err != nil {
+				return nil, err
+			}
+			if err := logs.Close(); err != nil {
 				return nil, err
 			}
 			if err := localfs.WriteDurable(idPath(c.Queue), []byte(c.newID())); err != nil {
@@ -228,7 +234,7 @@ func Start(c Config) (*Node, error) {
 	go n.follow(ctx)
 	go n.prove(ctx)
 	if n.link != nil {
-		go n.giveKey()
+		go n.link.giveKey(n.Servers, c.Key)
 	}
 	if c.Started != nil {
 		c.Started(n)
@@ -250,36 +256,57 @@ func (c Config) raft() *raft.Config {
 	return rc
 }
 
+// newLog puts an empty log and its proof in place of any that is here. Until this
+// machine has a name, neither counts.
+func newLog(q *store.Claim) (*raftLog, error) {
+	for _, path := range []string{logPath(q), logPath(q) + "-wal", logPath(q) + "-shm", q.Proof()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	logs, err := openLog(q)
+	if err != nil {
+		return nil, err
+	}
+	if err := errors.Join(logs.begin(q.Proof()), localfs.SyncParent(logPath(q))); err != nil {
+		return nil, errors.Join(err, logs.Close())
+	}
+	return logs, nil
+}
+
 // files opens what a member keeps, without taking part.
 func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err error) {
 	f = &pageFile{queue: c.Queue}
 	starts = &baseStore{queue: c.Queue, live: f}
-	if logs, err = openLog(logPath(c.Queue)); err != nil {
+	if logs, err = openLog(c.Queue); err != nil {
 		return nil, nil, nil, damaged(err)
 	}
 	logs.base, starts.log = starts, logs
-	noted, err := logs.noted()
+	first, err := logs.proven(c.Queue.Proof())
+	if first {
+		err = logs.begin(c.Queue.Proof())
+	}
+	var noted *raft.SnapshotMeta
 	if err == nil {
-		err = c.led(logs)
+		noted, err = logs.noted()
 	}
 	if err != nil {
 		return nil, nil, nil, errors.Join(damaged(err), logs.Close())
 	}
 	at, err := starts.load()
-	if err == nil && at != nil {
-		err = c.resume(f, logs, *at)
-	} else if err == nil && noted != nil {
+	switch {
+	case err != nil:
+	case at == nil && noted != nil:
 		err = fmt.Errorf("%w: %s is missing", store.ErrCorrupt, baseName)
+	case at != nil && noted != nil && at.Index < noted.Index: // it is written first
+		err = fmt.Errorf("%w: %s is an old one", store.ErrCorrupt, baseName)
+	case at != nil:
+		err = c.resume(f, logs, *at)
 	}
-	if err = store.Corrupt(err); errors.Is(err, store.ErrCorrupt) && noted != nil {
-		// The log is what this machine promised the others. If nothing here shows
-		// that some of it is gone, it still votes, hands the lead on, and gets a new
-		// copy as for any bad one.
-		_, _, bad := logs.prove(base{SnapshotMeta: *noted})
-		if bad == nil && at != nil {
-			_, _, bad = logs.prove(*at)
-		}
-		if bad == nil && f.f == nil {
+	if err = store.Corrupt(err); errors.Is(err, store.ErrCorrupt) && noted != nil && f.f == nil {
+		// What this machine promised is in the log, not in the copy. So it still
+		// votes, hands the lead on, and gets a new copy as for any bad one.
+		if _, _, bad := logs.prove(base{SnapshotMeta: *noted}); bad == nil {
 			starts.noted.Store(noted)
 			f.lost, err = err, nil
 		}
@@ -288,23 +315,6 @@ func (c Config) files() (f *pageFile, logs *raftLog, starts *baseStore, err erro
 		return nil, nil, nil, errors.Join(damaged(err), logs.Close(), f.close())
 	}
 	return f, logs, starts, nil
-}
-
-// led refuses a log from before this machine last ran the queue.
-func (c Config) led(logs *raftLog) error {
-	raw, err := os.ReadFile(servedPath(c.Queue))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	var served, term uint64
-	if err == nil {
-		term, err = logs.GetUint64([]byte("CurrentTerm"))
-		served, _ = strconv.ParseUint(string(raw), 10, 64)
-	}
-	if err == nil && term < served {
-		err = fmt.Errorf("%w: the log ends in term %d, and this machine ran the queue in term %d", store.ErrCorrupt, term, served)
-	}
-	return err
 }
 
 // damaged says what to do. Only a person can know that no other machine holds
@@ -371,15 +381,32 @@ func Known(c Config) (servers []raft.Server, self raft.ServerID, err error) {
 	}
 	f, logs, base, err := c.files()
 	if err != nil {
-		if at, _ := (&baseStore{queue: c.Queue}).load(); at != nil {
-			servers = at.Configuration.Servers
-		}
-		return servers, raft.ServerID(c.ID), err
+		return c.heard(), raft.ServerID(c.ID), err
 	}
 	defer func() { err = errors.Join(err, logs.Close(), f.close()) }()
 	_, trans := raft.NewInmemTransport("")
 	got, err := raft.GetConfiguration(c.raft(), f, logs, logs, base, trans)
 	return got.Servers, raft.ServerID(c.ID), err
+}
+
+// heard reads the members from what is left of the files here.
+func (c Config) heard() (servers []raft.Server) {
+	at, _ := (&baseStore{queue: c.Queue}).load()
+	if at != nil {
+		servers = at.Configuration.Servers
+	}
+	logs, err := openLog(c.Queue)
+	if err != nil {
+		return servers
+	}
+	defer logs.Close()
+	var i uint64
+	var e raft.Log
+	err = logs.db.QueryRow("SELECT i FROM log WHERE kind=? ORDER BY i DESC LIMIT 1", raft.LogConfiguration).Scan(&i)
+	if err == nil && (at == nil || i > at.ConfigurationIndex) && logs.GetLog(i, &e) == nil {
+		servers = raft.DecodeConfiguration(e.Data).Servers
+	}
+	return servers
 }
 
 // lineage names the group that this machine's copy belongs to. A queue that its
@@ -488,8 +515,11 @@ func (n *Node) Compared(copy string) {
 	}
 }
 
-func badPath(q *store.Claim) string    { return filepath.Join(q.Dir(), "bad") }
-func servedPath(q *store.Claim) string { return filepath.Join(q.Dir(), "served") }
+func badPath(q *store.Claim) string { return filepath.Join(q.Dir(), "bad") }
+
+// servedKey is where the log keeps the term in which this machine last ran the
+// queue.
+var servedKey = []byte("Served")
 
 // spoil notes that this copy isn't the queue's. The member goes on: it may have
 // one of two votes, and a leader that lost it couldn't send a new copy. It tells
@@ -514,11 +544,10 @@ func (n *Node) vouched() bool {
 	} else if n.bad.Load() {
 		return false
 	}
-	raw, err := os.ReadFile(servedPath(n.cfg.Queue))
-	term, bad := strconv.ParseUint(string(raw), 10, 64)
+	term, err := n.logs.GetUint64(servedKey)
 	n.file.mu.Lock()
 	defer n.file.mu.Unlock()
-	return err == nil && bad == nil && n.file.last <= term
+	return err == nil && term != 0 && n.file.last <= term
 }
 
 const spareRoom = 256 << 20 // for the first of the running queue's WAL
@@ -670,7 +699,7 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 		}
 	}
 	if serves {
-		if err := localfs.WriteDurable(servedPath(n.cfg.Queue), strconv.AppendUint(nil, term, 10)); err != nil {
+		if err := n.logs.SetUint64(servedKey, term); err != nil {
 			return false, err
 		}
 	}

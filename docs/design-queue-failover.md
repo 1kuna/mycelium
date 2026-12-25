@@ -73,22 +73,31 @@ right. It hands the lead on once, unless it ran the queue last. So a machine
 whose disk was put back to an older state doesn't win over the one that has
 everything.
 
-The same goes for a member whose copy is gone, or whose `base` file, which says
-where that copy begins, is damaged. What it promised the others is in its log and
-not in the copy, and the log also notes where the copy begins and who the members
-were. So it still votes, unless something here shows that the log lost a part of
-that: a `base` it can read that is ahead of the log, a log that ends before the
-place it notes, or a later term in the file that says when this machine last ran
-the queue. With two voters left the other one gets the queue, and sends it a new
-copy. A member with a damaged or old log can't take part, and of two voters
-[the other one waits for the owner](operations.md#run-the-queue-on-more-than-one-machine).
+**A machine may use its name, and vote, only if it can prove that its log holds all
+it ever confirmed and every vote it gave.** If it can't, a member takes a new name
+and a new copy from the machine that runs the queue. If no other machine runs it, or
+at a home that nobody replaced, it stops and
+[says what to do](operations.md#send-the-queues-commits-through-a-log).
 
-A log that is old as a whole looks like a good one if nothing newer is left beside
-it: when all of `standby/` was put back, or the log was and the newer files are
-gone. Then this machine has forgotten votes and entries that it promised. Its
-vote can make a queue that lacks confirmed work, or give one term two leaders.
-No check here finds that, and Raft allows for no such disk. So
-[nobody may put that folder back](operations.md#send-the-queues-commits-through-a-log).
+The proof is `standby.proof`, one small file beside the `standby/` folder. Every
+change of the log, a vote as much as an entry, counts one up. It writes the count,
+the last entry and a checksum of the votes into the log, then syncs the same record
+to that file, and only then does the change count as made. Raft answers another
+machine after that, so nothing anyone heard of is missing from the proof. An
+ordinary crash can only leave the file one change behind the log, which is fine. A
+write cut short harms one of the file's two slots, and the other is whole. A log
+that is behind the file, or isn't what its own record says, has lost something. A
+missing file proves nothing. A log from a version without the file gets one at the
+first start.
+
+So a member whose copy is gone or damaged still votes if its log is proven. The log
+also notes where the copy begins and who the members were. With two voters left the
+other one gets the queue, and sends it a new copy. If that member can't prove its
+log, the other one
+[waits for the owner](operations.md#run-the-queue-on-more-than-one-machine).
+
+Only one thing goes unseen: the proof put back to an earlier state together with the
+log, as when the whole disk is put back.
 
 A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
@@ -226,8 +235,8 @@ As soon as another machine runs the queue, the member sends it what it took in a
 deletes that, with damaged files and uploads that never ended. The queue's home
 takes everything. If yet another member runs the queue, it takes the files and
 wheels that their owners let it keep. The others stay where they are until home is
-back or the NAS has them. A file that no job has named yet stays too, because
-nobody knows whose it is. The member asks every minute.
+back, or the NAS has a copy that was read back and is still that file. A file that
+no job has named yet stays too, because nobody knows whose it is. The member asks every minute.
 
 **Data that may not be stored elsewhere.** An owner can say
 [where a project's files are kept](scheduling.md). Second copies then go only
@@ -254,7 +263,7 @@ not what they say. These stay readable:
 | The key's ID and the page size, in the file's first 32 bytes | To find the key, and to refuse a wrong one before anything is written |
 | The number of pages and of changes, there too | SQLite reads them there before it has a page |
 | Which page numbers a commit changed, how many, and their checksums | The members apply and check pages without the key |
-| Terms, positions, times and the members' names and addresses, in `log.db` and `base` | The members agree by these |
+| Terms, positions, times and the members' names and addresses, in `log.db`, `base` and `standby.proof` | The members agree by these |
 | `settings.json`: planner and retention settings, the allowed receiver addresses and the NAS folder | A member needs them to start as the queue, before it reaches the queue |
 | Checksums of each page before encryption, in SQLite's write-ahead log on a machine that runs the queue or did last | SQLite computes them. They're no key to unknown text, but can confirm a guess of a whole page. They aren't sent to other members |
 | Uploads, wheels and feedback taken in while a member runs the queue | They're plain files, as at home, until home, the NAS or a member that may keep them has them |
@@ -273,9 +282,10 @@ it from the queue over TLS while they belong to the group, and keep it in memory
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
 from the NAS or the home is back. A home that is up but can't run the queue still
-gives the key to the members, over the link that only they can open. Without a
-NAS, lose the home and restart both others, and the key is gone unless the owner
-kept a copy.
+gives the key to the members, over the link that only they can open. That needs
+its list of them, from its log or `base`. Without a NAS, lose the home, or both of
+those files there, and restart both others, and they wait for the owner, who has
+the key at home or kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
@@ -463,6 +473,11 @@ Speed on one computer, medians of two runs each:
 | Submit | 7.5 | 13.4 | 22.5 |
 | Result | 7.0 | 7.5 | 16.3 |
 | Status | 57 | 54 | 53 |
+
+The [proof of the log](#how-many-machines) came after these figures and adds one more sync to
+each change. With three members on one computer, a submission took about 10 to 30 ms
+longer, with the disk of a busy Linux machine and on a small Mac. Takeovers took as
+long as before.
 
 Three deliberately broken versions show that the test can see these failures.
 Replying before the majority had the decision lost confirmed jobs. Skipping the

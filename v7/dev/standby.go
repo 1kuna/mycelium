@@ -424,15 +424,23 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	}
 }
 
-// mend discards this machine's damaged copy if the queue runs elsewhere: what
-// this one ever helped to confirm is there.
+// mend has this machine begin anew, under a new name, if the queue runs
+// elsewhere: what it ever helped to confirm is there. Without that it stops,
+// since its files may be all that is left.
 func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error) error {
 	line, err := standby.Lineage(m.c.Queue)
-	if err != nil || line == "" {
+	if err != nil || line == "" && m.home {
 		return errors.Join(damage, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // the others may be picking a leader
+	var gives sync.WaitGroup
+	defer gives.Wait() // its address is free again
 	defer cancel()
+	if m.home && m.c.Identity != nil {
+		c := m.c.Config
+		c.Key = m.key
+		gives.Go(func() { standby.GiveKey(ctx, c, m.known) })
+	}
 	for {
 		var told contract.SeatReply
 		err := m.call(ctx, reach, contract.RouteSeatReport, standby.Report{}, &told)
@@ -477,13 +485,7 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 		return err
 	}
 	if m.home {
-		c.Key = func() string {
-			seal, err := readKey(m.keys.atHome(), "")
-			if err != nil {
-				return ""
-			}
-			return seal.Key()
-		}
+		c.Key = m.key
 	}
 	n, err := standby.Start(c)
 	if err != nil {
@@ -495,6 +497,15 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 	}
 	shipping, err := n.Lead(ctx)
 	return n, shipping, err
+}
+
+// key is the one that home keeps, or "".
+func (m *member) key() string {
+	seal, err := readKey(m.keys.atHome(), "")
+	if err != nil {
+		return ""
+	}
+	return seal.Key()
 }
 
 func (m *member) at() *standby.Node { m.mu.Lock(); defer m.mu.Unlock(); return m.node }

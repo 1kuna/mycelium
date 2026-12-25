@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,11 +70,17 @@ func replay(ctx context.Context, q *store.Claim, to string) error {
 	if at == nil {
 		return errors.New("this computer has no copy of the queue yet")
 	}
-	logs, err := openLog(logPath(q))
+	logs, err := openLog(q)
 	if err != nil {
 		return err
 	}
 	defer logs.Close()
+	if _, err := logs.proven(q.Proof()); errors.Is(err, store.ErrCorrupt) {
+		// It can't take part with that, but it may be all that is left.
+		log.Printf("queue: this computer can't prove that it has the last decisions, so some may be missing: %v", err)
+	} else if err != nil {
+		return err
+	}
 	last, _, err := logs.prove(*at)
 	if err != nil {
 		return err

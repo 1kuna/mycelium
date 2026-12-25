@@ -153,9 +153,13 @@ func node(fs *flag.FlagSet, args []string) error {
 				start := time.Now()
 				var to raft.ServerID
 				for _, s := range n.Servers() {
-					if standby.MachineOf(s.ID) == r.URL.Query().Get("to") {
+					if standby.MachineOf(s.ID) == r.URL.Query().Get("to") && s.Suffrage == raft.Voter {
 						to = s.ID
 					}
+				}
+				if to == "" { // Move would pick another one
+					fmt.Fprintln(w, "it has no vote yet")
+					return
 				}
 				err := n.Move(to)
 				log.Printf("MOVED in %s: %v", time.Since(start), err)
@@ -171,7 +175,7 @@ func node(fs *flag.FlagSet, args []string) error {
 						votes = append(votes, standby.MachineOf(s.ID))
 					}
 				}
-				json.NewEncoder(w).Encode(map[string]any{"id": *id, "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
+				json.NewEncoder(w).Encode(map[string]any{"id": *id, "self": n.ID(), "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
 					"term": n.Raft.CurrentTerm(), "entries": n.Shipped().Commits, "bytes": n.Shipped().Bytes, "stats": n.Raft.Stats()})
 			})
 		}

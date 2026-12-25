@@ -129,22 +129,34 @@ func (l *link) dial(protocol string, to raft.ServerAddress, timeout time.Duratio
 
 // giveKey hands the key to the members that ask. Without it on this machine they
 // hear so at once.
-func (n *Node) giveKey() {
+func (l *link) giveKey(members func() []raft.Server, key func() string) {
 	for {
-		c, err := n.link.accept(keyProtocol)
+		c, err := l.accept(keyProtocol)
 		if err != nil {
 			return
 		}
 		c.SetDeadline(time.Now().Add(2 * time.Second))
 		from, _, _ := net.SplitHostPort(c.RemoteAddr().String())
-		if n.cfg.Key != nil && slices.ContainsFunc(n.Servers(), func(s raft.Server) bool {
+		if key != nil && slices.ContainsFunc(members(), func(s raft.Server) bool {
 			at, _, _ := net.SplitHostPort(string(s.Address))
 			return at == from
 		}) {
-			io.WriteString(c, n.cfg.Key())
+			io.WriteString(c, key())
 		}
 		c.Close()
 	}
+}
+
+// GiveKey does only that until ctx ends, for a home that can't take part. The
+// others may all have started anew, and wait for the key, as it does for them.
+func GiveKey(ctx context.Context, c Config, members []raft.Server) {
+	l, err := newLink(c.Listen, *c.Identity, func() (string, error) { return Lineage(c.Queue) })
+	if err != nil {
+		log.Printf("standby: %v", err)
+		return
+	}
+	defer context.AfterFunc(ctx, func() { l.Close() })()
+	l.giveKey(func() []raft.Server { return members }, c.Key)
 }
 
 // AskKey asks the other members for the key to the queue's copies. The queue's

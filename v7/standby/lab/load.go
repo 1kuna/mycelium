@@ -5,6 +5,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,6 +44,7 @@ type load struct {
 	mu       sync.Mutex
 	leader   string
 	topTerm  uint64
+	leads    map[uint64]string // which member answered in each term
 	took     map[string][]time.Duration
 	jobs     map[string]string // submission key to confirmed job ID
 	starts   map[string][]string
@@ -60,7 +62,7 @@ type load struct {
 
 func newLoad(nodes []string) *load {
 	return &load{nodes: nodes, machines: "w", key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
-		accepted: map[string]int{}, stop: make(chan struct{}), lastGood: time.Now(), timeout: 2 * time.Second, runs: 3,
+		accepted: map[string]int{}, leads: map[uint64]string{}, stop: make(chan struct{}), lastGood: time.Now(), timeout: 2 * time.Second, runs: 3,
 		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, ResponseHeaderTimeout: 30 * time.Second}}}
 }
 
@@ -79,6 +81,24 @@ func (l *load) tell(id string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	log.Printf("JOB %s seen starts %v accepted %d\n  %.700s\n  ledger %.1500s", id, l.starts[id], l.accepted[id], j, ledger)
+}
+
+// answered notes who ran the queue in a term, when known was the newest one that
+// had answered before the question. A plain queue has none.
+func (l *load) answered(kind, at string, term, known uint64) {
+	l.mu.Lock()
+	l.topTerm = max(l.topTerm, term)
+	first := cmp.Or(l.leads[term], at)
+	if term != 0 {
+		l.leads[term] = first
+	}
+	l.mu.Unlock()
+	if term < known {
+		l.say("%s: %s answered in term %d after term %d had answered", kind, at, term, known)
+	}
+	if term != 0 && first != at {
+		l.say("%s: %s and %s both answered in term %d", kind, first, at, term)
+	}
 }
 
 type refused struct {
@@ -107,11 +127,8 @@ func (l *load) call(kind, route string, in, out any) error {
 		if err == nil || errors.As(err, &no) && no.status != http.StatusMisdirectedRequest && no.status < 500 {
 			l.mu.Lock()
 			l.took[kind] = append(l.took[kind], time.Since(start))
-			l.topTerm = max(l.topTerm, term)
 			l.mu.Unlock()
-			if term < known {
-				l.say("%s: %s answered in term %d after term %d had answered", kind, at, term, known)
-			}
+			l.answered(kind, at, term, known)
 			return err
 		}
 		l.mu.Lock()
@@ -188,11 +205,8 @@ func (l *load) probe(at string) {
 		if resp.StatusCode != 200 || term == 0 {
 			continue
 		}
-		if term < known {
-			l.say("probe: %s answered in term %d after term %d had answered", at, term, known)
-		}
+		l.answered("probe", at, term, known)
 		l.mu.Lock()
-		l.topTerm = max(l.topTerm, term)
 		l.probes++
 		l.mu.Unlock()
 	}
