@@ -84,7 +84,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	stalled := outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopSetup && a.StartedAt == nil
 	if stalled {
 		cause = &contract.Cause{Operation: "setup", Class: "host", Code: contract.CauseSetupStalled,
-			Reason: q.setupOf(a) + " showed no CPU, disk, GPU or output for " + a.Stop.Quiet.Round(time.Second).String()}
+			Reason: "its check of " + q.setupOf(a) + " hung, silent for " + a.Stop.Quiet.Round(time.Second).String() + " while other work needed the room"}
 	}
 	formFault, asReported := q.formFault(a, outcome, cause), outcome
 	if formFault != "" {
@@ -189,9 +189,6 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	} else if a.StartedAt != nil {
 		o.Run = ended.Sub(*a.StartedAt)
 	}
-	if stalled {
-		o.Quiet = a.Stop.Quiet // its next try gets longer
-	}
 	if unsuited {
 		o.Program, o.NoGuest, o.Guest = q.program(j), cmp.Or(cause.Reason, causeText(cause)), contract.GuestVersion
 	}
@@ -282,7 +279,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	case stalled:
 		j.Cause = cause
 		recordRefusal(j, a.Machine)
-		q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false, a.Devices...)
+		q.retryHung(w, j, a, cause.Reason)
 		q.requeue(w, j, cause.Reason)
 	case unsuited:
 		j.Cause, j.NoGuest = cause, cmp.Or(cause.Reason, causeText(cause))
@@ -434,8 +431,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 
 // retryRoute keeps a job off a machine it could not start on, longer each
 // time in a row. Nothing the worker reports shows whether the fault cleared.
-// With cards it keeps off only those, and any it already avoids there.
-func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string, setup bool, cards ...string) {
+func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string, setup bool) {
 	m := w.machine(machine)
 	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Setup: setup,
 		Cache: j.Cause != nil && j.Cause.DetailCode == contract.DetailCacheNotFreed}
@@ -443,12 +439,32 @@ func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, deta
 	if replicaEngine(j) {
 		last = m.LoadFailures[q.work(j)][variant]
 	}
-	if last.Holds(hold.Session, hold.Version, hold.Fingerprint, w.now) && len(cards) > 0 {
-		cards = slices.Compact(slices.Sorted(slices.Values(slices.Concat(cards, last.Devices))))
-	}
-	hold.Devices = cards
 	hold.RetryAfter(last, w.now)
 	q.holdRoute(w, j, machine, variant, hold)
+}
+
+// maxHungChecks is how often in a row a job's check may hang on a machine
+// before its cards there wait for an operator.
+const maxHungChecks = 3
+
+// retryHung keeps a job off the cards its check hung on, and sends it to others
+// at once if there are any. A hang can come hours after the last, once other
+// work has used the card, so only a launch or a new worker ends the row.
+func (q *Queue) retryHung(w *txn, j *store.Job, a *store.Attempt, detail string) {
+	m := w.machine(a.Machine)
+	hold := contract.LaunchFailure{Session: a.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Hung: true, Devices: slices.Clone(a.Devices)}
+	last := j.LaunchFailures[a.Machine][a.VariantKey]
+	if last.Hung && last.Session == hold.Session && last.Version == hold.Version && last.Fingerprint == hold.Fingerprint {
+		hold.Devices = slices.Compact(slices.Sorted(slices.Values(slices.Concat(hold.Devices, last.Devices))))
+		last.Until = &w.now
+	} else {
+		last = contract.LaunchFailure{}
+	}
+	if hold.RetryAfter(last, w.now); hold.Failures >= maxHungChecks {
+		hold.Until = nil
+		hold.Detail = fmt.Sprintf("%d checks in a row hung here. The last: %s", hold.Failures, detail)
+	}
+	q.holdRoute(w, j, a.Machine, a.VariantKey, hold)
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {

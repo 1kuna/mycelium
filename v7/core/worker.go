@@ -466,9 +466,9 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 			if _, ok := reported[id]; !ok || a == nil || a.Machine != c.Machine || a.Session != c.Session || !a.Executable() {
 				continue
 			}
-			if a.Stop != nil && a.Stop.Cause == contract.StopSetup && r.Quiet == 0 && !reported[id].Stopping {
+			if a.Stop != nil && a.Stop.Cause == contract.StopSetup && r.Quiet < a.Stop.Quiet && !reported[id].Stopping {
 				a = w.attempt(id)
-				w.withdrawStop(a, "its setup went on")
+				w.withdrawStop(a, "its check went on")
 			}
 			if peaks := mergePeakSamples(a.PeakSamples, r.HighWater, a.Expected); !maps.Equal(peaks, a.PeakSamples) {
 				w.attempt(id).PeakSamples = peaks
@@ -948,7 +948,7 @@ func stopDirective(a *store.Attempt) *contract.Directive {
 		if s.Kill && !s.Save {
 			return &contract.Directive{Ref: a.Ref, Action: contract.ActKill, Cause: s.Cause}
 		}
-		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause}
+		return &contract.Directive{Ref: a.Ref, Action: contract.ActStop, Save: s.Save, Grace: s.Grace, Cause: s.Cause, Quiet: s.Quiet}
 	}
 	return nil
 }

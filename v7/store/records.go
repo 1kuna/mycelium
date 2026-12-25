@@ -339,7 +339,7 @@ type StopOrder struct {
 	Grace        time.Duration      `json:"grace,omitempty"`
 	At           time.Time          `json:"at"`
 	For          string             `json:"for,omitempty"`
-	Quiet        time.Duration      `json:"quiet,omitempty"` // how long the setup it ends had been silent
+	Quiet        time.Duration      `json:"quiet,omitempty"` // how long the check it ends had been silent
 	Kill         bool               `json:"kill,omitempty"`
 	To           string             `json:"to,omitempty"`             // the machine it is meant to carry on at
 	RAMAtReserve bool               `json:"ram_at_reserve,omitempty"` // a planner memory move used a measured RAM shortage

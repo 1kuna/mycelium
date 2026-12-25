@@ -92,8 +92,8 @@ type attempt struct {
 	saveProgress    contract.SaveProgress
 	saveAdvancedAt  time.Time
 	quiet           quiet
-	setup           quiet // of the environment step that runs now
-	settingUp       bool  // an environment step runs: an installer or an extension's check
+	check           quiet // of the extension's check that runs now
+	checking        bool
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
@@ -510,11 +510,11 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 		}
 		done := w.trackSupervisor(a, spec)
 		w.mu.Lock()
-		a.setup, a.settingUp = quiet{}, true
+		a.check, a.checking, a.reading.Quiet = quiet{}, spec.Check, 0
 		w.mu.Unlock()
 		return func() {
 			w.mu.Lock()
-			a.settingUp = false
+			a.checking = false
 			w.mu.Unlock()
 			done()
 		}

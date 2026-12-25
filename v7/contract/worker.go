@@ -242,8 +242,8 @@ func SetupLimit(configured int) int {
 
 const CauseSetupBusy = "setup_busy"
 
-// CauseSetupStalled ends an attempt whose environment or card check showed no
-// more sign of work. It says nothing about the job or its environment.
+// CauseSetupStalled ends an attempt whose extension check showed no more sign
+// of work while others needed its room. It is no verdict on the extension.
 const CauseSetupStalled = "setup_stalled"
 
 // CauseGuestUnsuited says that a job needs what only a real machine of its kind
@@ -848,6 +848,7 @@ type Directive struct {
 	Save            bool            `json:"save,omitempty"`
 	Grace           time.Duration   `json:"grace,omitempty"`
 	Cause           StopCause       `json:"cause,omitempty"`
+	Quiet           time.Duration   `json:"quiet,omitempty"`    // StopSetup ends only a check that has been silent this long
 	Priority        string          `json:"priority,omitempty"` // what to rank it by
 }
 

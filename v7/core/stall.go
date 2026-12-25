@@ -41,7 +41,7 @@ func (q *Queue) stall(j *store.Job) *contract.Stall {
 		return s
 	}
 	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
-	if a == nil || j.State != contract.StateRunning || !a.Executable() || a.Stop != nil ||
+	if a == nil || j.State != contract.StateRunning || a.StartedAt == nil || !a.Executable() || a.Stop != nil ||
 		j.Pipeline != nil || j.Spec.EffectiveClass() == "interactive" {
 		return nil
 	}
@@ -110,68 +110,53 @@ func (q *Queue) reading(a *store.Attempt) contract.AttemptReading {
 
 func workName(j *store.Job) string { return j.Spec.Project + "/" + j.Spec.Name }
 
-// endStalledSetups ends an attempt whose installer or card check shows no more
-// sign of work, so the job can try again and others get its card and memory.
-// Nothing is lost: its command has not begun. The silence must exceed what
-// stall allows a command, measured against setups of the same work, else any,
-// and against the time this one worked or a check-in takes. What the job's last tries sat silent
-// counts as well, so a setup that is only slow gets longer each time.
-func (q *Queue) endStalledSetups(w *txn) {
-	for id := range q.attempts {
-		a := w.attemptOr(id)
-		if a == nil {
-			continue
-		}
-		j := w.view(a.Ref.Job)
-		if j == nil || a.EndedAt != nil || a.StartedAt != nil || j.State.Terminal() || j.Attempt != a.Ref.Attempt {
-			continue
-		}
-		if a.Stop != nil {
-			// A check stuck in its driver may never leave. It keeps its room, but
-			// the job need not wait for it.
-			if a.Stop.Cause == contract.StopSetup && a.WorkerStop == contract.StopSetup && w.now.After(a.ReleaseBy) {
-				q.endAttempt(w, w.attempt(id), contract.OutcomePlanned, nil, nil, nil)
-			}
-			continue
-		}
-		silent := q.reading(a).Quiet
-		if silent > 0 && q.settingUp(w, j) && silent > q.setupPatience(w, j, max(q.window(a.Machine), w.now.Sub(a.GrantedAt)-silent)) {
-			q.applyStop(w, contract.Stop{Ref: a.Ref, Cause: contract.StopSetup})
-			w.attempt(id).Stop.Quiet = silent
-		}
+// hung says whether a's extension check has stopped working. Then nothing is
+// lost by ending it, and the planner gives its room to work of its rank or
+// higher that waits for it. The silence must exceed what stall allows a
+// command, measured against setups of the same work, else any, and against the
+// time this one worked or a check-in takes.
+func (q *Queue) hung(j *store.Job, a *store.Attempt, now time.Time) bool {
+	silent := q.reading(a).Quiet
+	if silent == 0 || a.Stop != nil || a.EndedAt != nil || !q.settingUp(j, a, now) {
+		return false
 	}
-}
-
-func (q *Queue) setupPatience(w *txn, j *store.Job, worked time.Duration) time.Duration {
+	longest := max(q.window(a.Machine), now.Sub(a.GrantedAt)-silent)
 	work := q.work(j)
-	var same, any []time.Duration
+	var same, other time.Duration
+	runs, others := 1, 1 // with this one
 	for _, o := range q.obs {
-		switch took := o.Setup - o.Staging; {
-		case o.Job == j.ID && o.Run == 0 && o.Quiet > 0:
-			worked = max(worked, o.Quiet)
+		took := o.Setup - o.Staging
+		switch {
 		case o.Outcome != contract.OutcomeAccepted || o.Prepared || took <= 0:
 		case o.Work == work:
-			same = append(same, took)
+			same, runs = max(same, took), runs+1
 		default:
-			any = append(any, took)
+			other, others = max(other, took), others+1
 		}
 	}
-	if len(same) == 0 {
-		same = any
+	if runs == 1 {
+		same, runs = other, others
 	}
-	longest := worked
-	for _, took := range same {
-		longest = max(longest, took)
-	}
-	return time.Duration(float64(longest) * max(2, 20/float64(len(same)+1)))
+	return silent.Seconds() > max(longest, same).Seconds()*max(2, 20/float64(runs))
 }
 
-// setupOf names what an attempt sets up before its command.
+// leaveStuckChecks lets a job go on elsewhere when its hung check doesn't end.
+// A check stuck in its driver keeps its card and memory until it is gone.
+func (q *Queue) leaveStuckChecks(w *txn) {
+	for id := range q.attempts {
+		if a := w.attemptOr(id); a != nil && a.EndedAt == nil && a.Stop != nil && a.Stop.Cause == contract.StopSetup &&
+			a.WorkerStop == contract.StopSetup && w.now.After(a.ReleaseBy) {
+			q.endAttempt(w, w.attempt(id), contract.OutcomePlanned, nil, nil, nil)
+		}
+	}
+}
+
+// setupOf names what an attempt sets up before its command, and where.
 func (q *Queue) setupOf(a *store.Attempt) string {
-	what := "the environment"
+	what := "its environment"
 	if j := q.jobs[a.Ref.Job]; j != nil {
 		if e := q.extensionFor(j.Spec); e != nil {
-			what = "extension " + e.Name + "'s environment and check"
+			what = e.Name
 		}
 	}
 	if len(a.Devices) > 0 {
@@ -182,17 +167,13 @@ func (q *Queue) setupOf(a *store.Attempt) string {
 
 // setupStatus says what a job that holds its place is still setting up.
 func (q *Queue) setupStatus(j *store.Job, a *store.Attempt) string {
-	if j.State != contract.StateRunning || !a.Prepare || a.StartedAt != nil || a.EndedAt != nil {
+	now := q.clock.Now()
+	if j.State != contract.StateRunning || !q.settingUp(j, a, now) {
 		return ""
 	}
-	now := q.clock.Now()
-	doing := "setting up "
-	if a.Phase == "" || a.Phase == contract.PhaseStaging {
-		doing = "copying its files, then setting up "
-	}
-	s := doing + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
+	s := "setting up " + q.setupOf(a) + " for " + now.Sub(a.GrantedAt).Round(time.Second).String()
 	if silent := q.reading(a).Quiet; silent >= time.Minute {
-		s += ", with no CPU, disk, GPU or output for " + silent.Round(time.Second).String()
+		s += ", silent for " + silent.Round(time.Second).String()
 	}
 	return s
 }
