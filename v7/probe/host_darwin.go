@@ -6,6 +6,7 @@ package probe
 #include <notify.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/sysctl.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -16,17 +17,14 @@ package probe
 // Memory no program holds: free pages plus the file cache. The inactive list
 // mixes idle application pages with file cache, and more cache sits on the
 // active list, so free plus inactive can be gigabytes off in either
-// direction. free_count and external_page_count both include speculative pages.
+// direction. host_statistics64 has the same numbers, but to programs that ask
+// often it repeats an old answer, for more than half a second at a time.
 static int myce_memory(unsigned long long *avail) {
-	mach_port_t host = mach_host_self();
-	vm_size_t page = 0;
-	vm_statistics64_data_t vm;
-	mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
-	kern_return_t r = host_page_size(host, &page);
-	if (r == KERN_SUCCESS) r = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
-	mach_port_deallocate(mach_task_self(), host);
-	if (r != KERN_SUCCESS) return -1;
-	*avail = ((unsigned long long)vm.free_count - vm.speculative_count + vm.external_page_count) * page;
+	unsigned int free = 0, cache = 0;
+	size_t n = sizeof free, m = sizeof cache;
+	if (sysctlbyname("vm.page_free_count", &free, &n, NULL, 0) != 0) return -1;
+	if (sysctlbyname("vm.page_pageable_external_count", &cache, &m, NULL, 0) != 0) return -1;
+	*avail = ((unsigned long long)free + cache) * vm_kernel_page_size;
 	return 0;
 }
 
@@ -184,7 +182,7 @@ func hostMemory() (contract.Pool, error) {
 	}
 	var avail C.ulonglong
 	if C.myce_memory(&avail) != 0 {
-		return contract.Pool{}, errors.New("probe: host_statistics64 failed")
+		return contract.Pool{}, errors.New("probe: free memory unavailable")
 	}
 	return contract.Pool{CapacityBytes: total, FreeBytes: uint64(avail)}, nil
 }

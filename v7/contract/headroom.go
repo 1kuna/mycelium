@@ -297,13 +297,6 @@ type RAMRetry struct {
 	// be larger by what the machine keeps free.
 	Needs uint64 `json:"needs,omitempty"`
 
-	// Short is what a launch the worker refused lacked of the Usable RAM there,
-	// after all the cache it could still drop. Launch is the room the planner
-	// has to count for the next one: that much more than it would have counted
-	// in the worker's reading.
-	Short  uint64 `json:"short,omitempty"`
-	Launch uint64 `json:"launch,omitempty"`
-
 	// Held is what the job itself held, if it ran before it failed for memory.
 	Held uint64 `json:"held,omitempty"`
 }
@@ -351,7 +344,7 @@ func (s Sample) RAMRetry(reason string) RAMRetry {
 }
 
 func (r RAMRetry) Waiting(sample Sample) bool {
-	if r.Needs > 0 || r.Launch > 0 { // it waits for a larger opening, not a later reading
+	if r.Needs > 0 { // it waits for a larger opening, not a later reading
 		return r.Held > 0 && sample.At.Before(r.At.Add(ownRAMRetry))
 	}
 	if sample.MemoryStale || !sample.At.After(r.At) {

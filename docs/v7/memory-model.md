@@ -30,6 +30,15 @@ footprint leaves the full commitment held. Available slack is
 `min(free − R − Σh, capacity − R − Σc)`. `R` is the RAM reserve. Memory other
 programs use counts while they use it, through `free`. A pool admits an attempt
 when its expected peak fits that slack, subject to device exclusivity.
+
+A job of unknown size is given a guess, and once it runs it counts for less than
+that: what it uses plus the growth its rate predicts, or the size that finished
+work like it had. That lets more work start. Beside production, every job counts
+for its whole commitment, production included, so no guess can cost production
+its memory. The same goes on a worker that can't
+[make room by itself](#who-makes-room). Every check-in tells the worker what its
+jobs count for, so its launch check and builds use the same sums.
+
 For an exclusive card, the grant reserves every byte of its nominal
 capacity to represent sole use. The planner still checks the job's memory
 estimate against measured slack. Driver overhead stays outside that slack.
@@ -94,14 +103,49 @@ assigned cards. Individual card readings remain available in attempt history.
 
 New work starts when its expected peak fits the room defined above. The
 planner, the worker's launch check and background builds use the same sum.
-A stale memory sample or RAM at the reserve holds new starts. The worker can stop an attempt that grows beyond its RAM peak at
-the reserve. The queue can order a memory stop when RAM cannot cover its
-commitments. A verified overshoot can raise the reservation for the next
-attempt. A peak beyond every compatible machine's RAM capacity ends the
+A stale memory sample or RAM at the reserve holds new starts. A verified
+overshoot can raise the reservation for the next attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
 reading taken after release before more work starts. After a kernel kill the
 job waits on that machine for more room than it had, or for all the machine
 has with no other Mycelium work there.
+
+### Who makes room
+
+The worker does, on its own reading and without asking the queue. It acts once
+RAM is at the reserve and one of these is true: a job uses more than it counts
+for, the OS reports trouble, or what is left would be gone before a stop could
+help. Then, in this order:
+
+1. Environment builds give back what they hold.
+2. The least important jobs go, only as many as make up for the shortage. Among
+   equals, those furthest past what they count for go first, then those that can
+   resume, then the youngest.
+3. Production and interactive jobs go only when nothing else is left, not even
+   a killed job that has yet to end, and only if they use more than they were
+   granted. They don't wait for that job once RAM is about to run out. Inside its grant, neither is ever
+   stopped for memory.
+
+What was stopped counts as room on its way back, so nobody else goes for the
+same shortage. That holds while the job is really leaving: for one second after
+it was asked, and for as long as it keeps getting smaller. One that stays, such
+as an Intel job that ignores its stop, holds up nothing, and others go in its
+place. A job that was saving when RAM ran out gets that second too, then it is
+ended. It loses what it did since its last save, and any other job would lose
+its whole run.
+
+A reading taken before a job ended doesn't show what that job gave back, so it
+is counted as back. Where the jobs that may go hold less than half of what is
+missing, other programs took the room. Stopping them wouldn't bring it back, so
+they stay until RAM is about to run out.
+
+A job past its grant learns from the stop: its next reservation is larger. One
+stopped inside its grant did nothing wrong. It spends no retry and starts again
+where there is room for all of it.
+
+The planner steps in earlier for one case only. When jobs of unknown size are
+together on their way to more RAM than there is, it puts back the ones that have
+run least. It never does that to production or interactive work.
 
 An OS memory warning can also mean no room for new starts. The probe decides
 that once, when it reads the pool:
