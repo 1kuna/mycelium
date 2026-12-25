@@ -684,7 +684,7 @@ func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause,
 // fenceMemoryStop requires RAM observed after the stopped tree exited.
 // A check-in can report release beside a sample from before that release.
 func (q *Queue) fenceMemoryStop(w *txn, a *store.Attempt, stoppedAt time.Time) {
-	if stoppedAt.IsZero() && (a.Stop == nil || a.Stop.Cause != contract.StopMemory) &&
+	if stoppedAt.IsZero() && a.WorkerStop != contract.StopMemory && (a.Stop == nil || a.Stop.Cause != contract.StopMemory) &&
 		(a.Cause == nil || a.Cause.Code != contract.CauseMemoryOverExpected) {
 		return
 	}

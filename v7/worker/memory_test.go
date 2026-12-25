@@ -279,7 +279,7 @@ func TestTheWorkerMakesRoomByItself(t *testing.T) {
 					s.Pools, s.Attempts = []contract.Pool{ram(c.free, c.warning)}, left
 				})
 				h.clock.Advance(time.Minute) // it went slowly
-				for range 3 { // it asks for no more while what it stopped is on its way out
+				for range 3 {                // it asks for no more while what it stopped is on its way out
 					h.clock.Advance(contract.MemoryPeriod)
 					h.w.observe(h.ctx, false)
 				}

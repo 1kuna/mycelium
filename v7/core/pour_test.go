@@ -217,7 +217,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	r := pourRig(t)
 	w := r.station("worker")
 	w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
-	w.Sample.Pools[0].CapacityBytes = 24 << 30
+	w.Sample.Pools[0].CapacityBytes, w.Sample.Relieves = 24<<30, true
 	w.report(t)
 	exit := 0
 	r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
