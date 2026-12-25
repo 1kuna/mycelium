@@ -289,9 +289,7 @@ func bench(fs *flag.FlagSet, args []string) error {
 					get("http://" + old.http() + "/lab/move")
 				}
 				time.Sleep(6 * time.Second)
-				l.mu.Lock()
-				gap := l.gap.Round(time.Millisecond)
-				l.mu.Unlock()
+				gap := l.pause().Round(time.Millisecond)
 				if i%2 == 0 {
 					took = append(took, gap)
 				} else {

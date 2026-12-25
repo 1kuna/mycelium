@@ -404,6 +404,22 @@ func (l *load) reset() {
 	l.mu.Unlock()
 }
 
+// pause is the longest time without a confirmed submission since reset. It
+// waits for the next one, since a longer pause may not be over.
+func (l *load) pause() time.Duration {
+	for asked := time.Now(); ; time.Sleep(20 * time.Millisecond) {
+		l.mu.Lock()
+		gap, last := max(l.gap, time.Since(l.lastGood)), l.lastGood
+		if last.After(asked) {
+			gap = l.gap
+		}
+		l.mu.Unlock()
+		if last.After(asked) || time.Since(asked) > 5*time.Minute {
+			return gap
+		}
+	}
+}
+
 func loadMain(fs *flag.FlagSet, args []string) error {
 	nodes, workers := fs.String("nodes", "", ""), fs.Int("workers", 20, "")
 	d, warm := fs.Duration("for", time.Minute, ""), fs.Duration("warm", 10*time.Second, "")
