@@ -399,6 +399,23 @@ func hiddenPaths(home string, n contract.NodeConfig) (roots, credentials []strin
 	return roots, slices.Compact(slices.Sorted(slices.Values(slices.DeleteFunc(credentials, func(p string) bool { return p == "" }))))
 }
 
+// enclosingJob is the folder of the Mycelium job this process runs in, when a
+// hidden root holds it: myce dev in a job, whose project and temporary files
+// its own jobs use.
+func enclosingJob(hidden []string) string {
+	scratch := os.Getenv(contract.EnvScratch)
+	if scratch == "" {
+		return ""
+	}
+	job := filepath.Dir(scratch)
+	for _, root := range hidden {
+		if rel, err := filepath.Rel(root, job); err == nil && rel != "." && filepath.IsLocal(rel) {
+			return job
+		}
+	}
+	return ""
+}
+
 // Close closes the queue database.
 func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.release()) }
 
@@ -452,7 +469,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	var native runtime.Config
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
-		native = runtime.Config{StateRoot: n.StateRoot, Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
+		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
 			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,
 			EnvironmentEntryParents: env.EnvironmentEntryParents(environments)}

@@ -4,13 +4,13 @@ package dev
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
+
+	"mycelium/v7/internal/testhost"
 )
 
 // A new variant entry must be checkable before its first submission. Advice
@@ -84,7 +84,7 @@ if reserved; then exit 1; fi`
 	var out, errOut bytes.Buffer
 	// Before #2909 the first job's check refused to start and the job never
 	// ended: bound the session so that is a failure, not a hang.
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := testhost.Context(t)
 	defer cancel()
 	code := Session(ctx, []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut)
 	for _, want := range []string{"PASS static fixture@1", "fixture@1 fake extension:fixture: qualified \ncheck ID ", "PASS check fixture@1\n", "submitted-by-digest-ok\n"} {
@@ -125,7 +125,7 @@ myce extension check --gpu fake --device 0 --host fake-1 --digest "$d" fixture@1
 	var out, errOut bytes.Buffer
 	// Let the session deadline bound the wait across both workers and the
 	// explicit recheck. Each worker must report its check through the queue.
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	ctx, cancel := testhost.Context(t)
 	defer cancel()
 	code := Session(ctx, []string{"--", "sh", "-c", script}, strings.NewReader(""), &out, &errOut)
 	want := "the qualification check of extension fixture@1 failed on " + runtime.GOOS + "/" + runtime.GOARCH + "/fake/1"

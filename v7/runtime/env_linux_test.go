@@ -85,7 +85,8 @@ func TestSandboxedEnvironmentPython(t *testing.T) {
 		t.Fatal(err)
 	}
 	pixiEntry, pixi := os.Getenv(contract.EnvEnvironmentDir), os.Getenv("CONDA_PREFIX")
-	if pixiEntry != "" && pixi == filepath.Join(pixiEntry, ".pixi", "envs", "default") {
+	// A job given only Go has a Pixi environment without Python.
+	if _, err := os.Stat(filepath.Join(pixi, "bin", "python")); err == nil && pixiEntry != "" && pixi == filepath.Join(pixiEntry, ".pixi", "envs", "default") {
 		t.Log("using the active Pixi environment")
 	} else {
 		pixiEntry = filepath.Join(parents[0], "pixi")
