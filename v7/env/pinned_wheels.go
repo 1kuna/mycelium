@@ -68,8 +68,12 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	}
 	planFile := filepath.Join(in.dir, wheelPlanFile)
 	defer os.Remove(planFile)
+	links, rest, toPlan, err := planLinks(in.dir, raw)
+	if err != nil {
+		return false, err
+	}
 	compile := []string{"pip", "compile", "--no-build", "--no-deps", "--python", in.python,
-		"--format", wheelPlanFile, "-o", wheelPlanFile, "requirements.txt"}
+		"--format", wheelPlanFile, "-o", wheelPlanFile, toPlan}
 	if locked {
 		compile = []string{"export", "--offline", "--frozen", "--no-dev", "--no-emit-project", "--format", wheelPlanFile, "-o", wheelPlanFile}
 	} else if r.PublicPackages {
@@ -88,10 +92,11 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if in.budget != nil {
 		in.budget.planned()
 	}
-	plan, err := readPinnedPlan(in.dir, raw, in.partial || in.built != nil)
+	plan, err := readPinnedPlan(in.dir, rest, in.partial || in.built != nil)
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
 	}
+	plan.add(links)
 	if in.built != nil {
 		plan.add(in.built.wheels)
 	}
@@ -162,13 +167,39 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 // built into wheels, and uv's plan for the file.
 type sourceWheels struct {
 	plan     []byte
-	wheels   []builtWheel
+	wheels   []namedWheel
 	compiled bool // one holds native code
 }
 
-type builtWheel struct {
+type namedWheel struct {
 	name, version string
 	wheel         directWheel
+}
+
+// planLinks takes the wheels out of requirements that need no plan: a link with
+// its author's hash says everything the plan would. uv would download each of
+// them, often most of the environment, only to plan it. The other lines are in
+// toPlan, a file in dir.
+func planLinks(dir, requirements string) (links []namedWheel, rest, toPlan string, err error) {
+	var lines []string
+	for line := range requirementLines(requirements) {
+		source, digests, linked := linkedWheel(line)
+		if linked && len(digests) == 1 && !strings.Contains(line, ";") {
+			name, _, _ := strings.Cut(line, "@")
+			name, _, _ = strings.Cut(strings.TrimSpace(name), "[")
+			wheel, err := publicWheel(source, digests[0])
+			if parts := strings.Split(wheel.filename, "-"); err == nil && len(parts) >= 5 && normalizedPackage(parts[0]) == normalizedPackage(name) {
+				links = append(links, namedWheel{normalizedPackage(name), parts[1], wheel})
+				continue
+			}
+		}
+		lines = append(lines, line)
+	}
+	if len(links) == 0 {
+		return nil, requirements, "requirements.txt", nil
+	}
+	rest, toPlan = strings.Join(lines, "\n")+"\n", "to-plan.txt"
+	return links, rest, toPlan, os.WriteFile(filepath.Join(dir, toPlan), []byte(rest), 0600)
 }
 
 // buildSourceWheels runs the build code of those packages alone, inside the
@@ -178,15 +209,18 @@ func buildSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, er
 	if err := in.run(in.env, "venv", "--no-project", "--python", in.recipe.Python, in.env["UV_PROJECT_ENVIRONMENT"]); err != nil {
 		return nil, err
 	}
+	_, _, toPlan, err := planLinks(in.dir, string(in.recipe.Files["requirements.txt"]))
+	if err != nil {
+		return nil, err
+	}
 	if err := in.run(in.env, "pip", "compile", "--no-deps", "--python", in.python,
-		"--format", wheelPlanFile, "-o", wheelPlanFile, "requirements.txt"); err != nil {
+		"--format", wheelPlanFile, "-o", wheelPlanFile, toPlan); err != nil {
 		if ctx.Err() != nil || !IsInstallerExit(err) {
 			return nil, err
 		}
 		return nil, nil
 	}
 	out := &sourceWheels{}
-	var err error
 	if out.plan, err = confine.ReadFile(in.dir, wheelPlanFile, contract.RequestBodyLimit); err != nil {
 		return nil, nil
 	}
@@ -246,7 +280,7 @@ func buildSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, er
 			return nil, err
 		}
 		delete(versions, name)
-		out.wheels = append(out.wheels, builtWheel{name, version, directWheel{filename: filepath.Base(rel), digest: digest,
+		out.wheels = append(out.wheels, namedWheel{name, version, directWheel{filename: filepath.Base(rel), digest: digest,
 			local: filepath.Join(dir, filepath.Base(rel))}})
 	}
 	if len(versions) != 0 {

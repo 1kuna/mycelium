@@ -146,9 +146,9 @@ func hasWheel(pkg map[string]any) bool {
 	return len(wheelCandidates(pkg)) != 0
 }
 
-// add includes wheels built on this machine.
-func (p *wheelPlan) add(built []builtWheel) {
-	for _, b := range built {
+// add includes wheels that uv did not plan.
+func (p *wheelPlan) add(wheels []namedWheel) {
+	for _, b := range wheels {
 		artifact := map[string]any{"hashes": map[string]any{"sha256": b.wheel.digest}}
 		p.packages = append(p.packages, map[string]any{"name": b.name, "version": b.version, "wheels": []any{artifact}})
 		p.wheels = append(p.wheels, plannedWheel{artifact, b.wheel})

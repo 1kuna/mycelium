@@ -841,6 +841,20 @@ func TestIsolatedInstallReservesBeforeUnpacking(t *testing.T) {
 	}
 }
 
+// uv downloads each link it has to plan.
+func TestLinksWithAHashAreNotPlannedByTheInstaller(t *testing.T) {
+	const at = "https://download.pytorch.org/whl/cpu/"
+	digest := strings.Repeat("a", 64)
+	rest := "small==1.0\n" +
+		"unhashed @ " + at + "unhashed-1.0-py3-none-any.whl\n" +
+		"marked @ " + at + "marked-1.0-py3-none-any.whl#sha256=" + digest + " ; python_version > '3'\n" +
+		"other @ " + at + "named-1.0-py3-none-any.whl#sha256=" + digest + "\n"
+	links, left, _, err := planLinks(t.TempDir(), "Torch_Audio @ "+at+"torch_audio-2.1.0%2Bcpu-cp312-cp312-linux_x86_64.whl#sha256="+digest+"\n"+rest)
+	if err != nil || left != rest || len(links) != 1 || links[0].name != "torch-audio" || links[0].version != "2.1.0+cpu" || links[0].wheel.digest != digest {
+		t.Fatalf("links = %+v, left to plan:\n%s%v", links, left, err)
+	}
+}
+
 // uv downloads a direct link to plan the install. Those bytes used to take the
 // room of the archives, so the next small wheel was refused and the whole
 // install moved to a build volume, many times slower.
