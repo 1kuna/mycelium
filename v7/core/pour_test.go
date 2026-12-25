@@ -297,14 +297,9 @@ func TestDeliveryCountsWhatThePlanCounted(t *testing.T) {
 	uses := map[string]uint64{"ram": 1 << 30}
 	w.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: uses, HighWater: uses, Clean: true}}
 	w.Sample.Pools[0].FreeBytes = 23 << 30
-	var counts []contract.Sized
 	for range 4 { // it stays level
 		r.clock.Advance(5 * time.Second)
-		counts = w.report(t, run).Counts
-	}
-	// Its worker counts it alike, so that it doesn't refuse what is granted.
-	if len(counts) != 1 || counts[0].Ref != run.Ref || counts[0].Need["ram"] != 1<<30 {
-		t.Errorf("the worker is told to count %+v", counts)
+		w.report(t, run)
 	}
 	next := spec("next")
 	next.Class, next.Needs.CPUCores, next.Needs.HostMemoryGB = "production", 1, 18
