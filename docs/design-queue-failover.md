@@ -232,8 +232,19 @@ not what they say. These stay readable:
 | The service's own log: IDs of jobs, machine names, hashes of files, sizes | To find out what went wrong |
 | The fleet token and the joining identity | Without them it can't become the queue. The runbook says [when to replace them](operations.md#run-the-queue-on-more-than-one-machine) |
 
-Encrypted pages don't compress, so what is sent is larger than before: 66 KB for
-each entry instead of 26 KB. It costs nothing in the database's size.
+Encrypted pages don't compress, so what is sent is larger: 59 KB for each entry
+instead of 23 KB. The database keeps its size. The largest cost is at a takeover: a
+start reads every job's record, and decrypts it at a few hundred MB a second. On one
+busy computer with all three members and 19,370 jobs:
+
+| Longest time without a confirmed submission | Leader killed | Planned move |
+| --- | --- | --- |
+| 4.1 GB, not encrypted | 6.6–9.0 s | 2.7–3.1 s |
+| 4.1 GB, of which 2.4 GB are lock files repeated in each job | 13–25 s | 9–32 s |
+| 1.5 GB, the same jobs without them | 4.8–8.7 s | 2.2–3.1 s |
+
+So before another machine may take over, a queue like the second should keep each lock
+once. Turning the setting on took 33–40 s, 10 s without the locks, and off 21 s.
 
 The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The database names the key it needs, so a
@@ -242,12 +253,13 @@ it from the queue over TLS while they belong to the group, and keep it in memory
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
 from the NAS or the home is back. A home that is up but can't run the queue still
-gives the key to the members, over the link that only they can open. Without a NAS, lose the home and restart both
-others, and the key is gone unless the owner kept a copy.
+gives the key to the members, over the link that only they can open. Without a
+NAS, lose the home and restart both others, and the key is gone unless the owner
+kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can
 start the same attempt. It differs in one way: members hold the whole
-database, about 1.3 GB, instead of a share of it.
+database instead of a share of it.
 
 ## Approaches compared
 
@@ -315,7 +327,8 @@ one machine:
 With 5 ms added in each direction, as on poor Wi-Fi, medians were 16 ms for a
 check-in, 28 ms to submit, 30 ms for a result and 69 ms for status. The queue
 sent about 18 entries a second, 66 KB each and 26 KB compressed. That was before
-the pages were encrypted; now it is roughly 1.2 MB a second to each standby.
+the pages were encrypted. Now about 20 entries of 59 KB go to each standby every
+second, 1.2 MB.
 
 All three members ran on one computer and shared its disk. That makes the disk
 part worse than real and the network part better.
