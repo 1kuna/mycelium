@@ -1054,11 +1054,23 @@ func (q *Queue) takesForm(j *store.Job, st contract.Start, left map[formUse]int)
 	return left[use] >= 0
 }
 
+// settingUp says whether a machine that keeps reporting is still preparing j's
+// attempt: it installs an environment or repeats an extension's check first.
+func (q *Queue) settingUp(w *txn, j *store.Job) bool {
+	a := w.attemptOr(store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}))
+	if j.State != contract.StateRunning || a == nil || !a.Prepare || a.StartedAt != nil || !a.Live() {
+		return false
+	}
+	m := q.machines[a.Machine]
+	return m != nil && w.now.Sub(m.lastSeen) <= m.allowance() &&
+		(a.Phase == "" || a.Phase == contract.PhaseStaging || a.Phase == contract.PhasePreparing)
+}
+
 func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
 	}
-	wait := j.State == contract.StateQueued && j.CancelledAt == nil && pausesWindow(p.Reasons[j.ID].Code)
+	wait := j.CancelledAt == nil && (j.State == contract.StateQueued && pausesWindow(p.Reasons[j.ID].Code) || q.settingUp(w, j))
 	switch {
 	case !wait && j.StartWait != nil:
 		q.endStartWait(w.job(j.ID), w.now)

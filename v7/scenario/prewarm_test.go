@@ -175,6 +175,88 @@ func TestPendingPreparationPausesProductionWindow(t *testing.T) {
 	}
 }
 
+// After its images were evicted, production repeated each extension's check on
+// the card before its command, inside a start window that had 66 seconds left.
+func TestCheckBeforeStartPausesProductionWindow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		absolute, silent bool
+		want             contract.JobState
+	}{
+		{name: "relative window", want: contract.StateRunning},
+		{name: "silent machine", silent: true, want: contract.StateFailed},
+		{name: "absolute cutoff", absolute: true, want: contract.StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := cpuBox
+			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+			f := newFleet(t, host)
+			f.planner = "pour"
+			f.restart()
+			m := f.machine("cpu-a")
+			m.checks = true
+			ext := contract.Extension{Files: map[string][]byte{
+				"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: repeat a check before production starts
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+				"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+			}}
+			if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+				t.Fatal(err)
+			}
+			s := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", WorkerData: contract.WorkerDataEphemeral}
+			if tc.absolute {
+				cutoff := f.clock.Now().Add(20 * time.Second)
+				s.StartBy = &cutoff
+			} else {
+				s.StartWindow = "20s"
+			}
+			j := f.submit(s)
+			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+			m.ready = []string{m.reply.Recipe.Key}
+			m.checkin()
+			f.until("grant the job", func() bool { return m.attempt(j.ID) != nil })
+			a := m.attempt(j.ID)
+			if a.phase != contract.PhasePreparing || (a.launch.StartBy != nil) != tc.absolute {
+				t.Fatalf("launch in phase %s with start_by %v", a.phase, a.launch.StartBy)
+			}
+			for range 180 {
+				if tc.silent {
+					f.clock.Advance(time.Second)
+					f.tick()
+				} else {
+					f.step()
+				}
+			}
+			got := f.job(j.ID)
+			if got.State != tc.want || got.State == contract.StateFailed && got.DiagnosticCode != "start_deadline_exceeded" {
+				t.Fatalf("after three minutes of its check: %s %s, want %s", got.State, got.DiagnosticCode, tc.want)
+			}
+			if tc.want != contract.StateRunning {
+				return
+			}
+			now := f.clock.Now()
+			a.phase, a.began = contract.PhaseRunning, &now
+			m.checkin()
+			if err := m.exit(j.ID, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.job(j.ID); got.State != contract.StateSucceeded {
+				t.Fatalf("after its check: %s %s", got.State, got.DiagnosticCode)
+			}
+		})
+	}
+}
+
 // A GPU job once waited 50 minutes on a machine other jobs kept busy (#4037).
 // Its build began only in the moments a whole core was idle, then stopped for
 // another build that couldn't begin either, while its status said "being built".

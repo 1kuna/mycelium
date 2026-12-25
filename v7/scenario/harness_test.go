@@ -325,6 +325,7 @@ type machine struct {
 	ready       []string
 	cached      []string
 	refuse      *contract.Cause // set: refuse every new start with this cause
+	checks      bool            // set: a new start repeats its extension's check first
 	reply       contract.CheckinReply
 	mu          sync.Mutex
 	attempts    map[contract.AttemptRef]*held
@@ -464,6 +465,8 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 				a = &held{ref: d.Ref, launch: *d.Launch, phase: contract.PhaseRunning, foot: min(d.Launch.Expected["ram"], ram-gib)}
 				if m.refuse != nil {
 					a.phase, a.cause = contract.PhaseRefused, m.refuse
+				} else if m.checks && d.Launch.Check {
+					a.phase = contract.PhasePreparing
 				} else {
 					now := m.f.clock.Now()
 					a.began = &now
