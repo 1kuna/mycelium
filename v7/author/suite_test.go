@@ -219,7 +219,7 @@ func TestSuiteTools(t *testing.T) {
 	// Workers have no launchers, so --lock none and a saved entry get one too.
 	// Any other tool stays the worker's own.
 	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
-	tree, _, err := worktree(ctx, bare, source{}, false)
+	tree, _, err = worktree(ctx, bare, source{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
