@@ -755,7 +755,7 @@ func qualificationStart() contract.Directive {
 }
 
 func TestUnifiedCUDARechecksLaunch(t *testing.T) {
-	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
+	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
 	w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
 	w.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 59 << 30, ReclaimableBytes: 54 << 30, ReserveBytes: 4 << 30}}
 	add := func(ref contract.AttemptRef, gb uint64) *attempt {
@@ -774,17 +774,6 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	w.sample.Pools[0].ReclaimableBytes = 3 << 30
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("exact fit including both unobserved commitments: %v", err)
-	}
-	// The queue counts a running guess for less than its grant once it is
-	// measured. What it has used since counts if that is more.
-	w.counts = map[contract.AttemptRef]map[string]uint64{peer.ref: {"ram": 2 << 30}}
-	w.sample.Pools[0].ReclaimableBytes = 9 << 30
-	if err := w.admitStart(a); err != nil {
-		t.Fatalf("beside a guess that uses little: %v", err)
-	}
-	peer.reading.HighWater = map[string]uint64{"ram": 3 << 30}
-	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
-		t.Fatalf("beside a guess that has grown since: %v", err)
 	}
 	peer.phase = contract.PhaseExited
 	w.sample.Pools[0].ReclaimableBytes = 54 << 30
@@ -874,6 +863,11 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			for _, a := range waiting {
 				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
 					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
+				}
+				if tt.name == "would not fit anyway" { // 59 of 72 GiB is cache, 30 of that its own to drop: 43 for 46 and the reserve
+					if r := a.refusedRAM; r == nil || r.Usable != 43*gib || r.Short != 7*gib {
+						t.Errorf("the queue is told %+v", r)
+					}
 				}
 			}
 			if n := prober.drops.Load(); n != tt.drops {
@@ -973,22 +967,18 @@ func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
-	builder.Launch.Expected["ram"] = 5 << 30
+	builder.Launch.Expected["ram"] = 2 << 30
 	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
 	d := start(ref1)
 	d.Launch.InteractiveReserveGB = 12
 	d.Launch.Expected["ram"] = 4 << 30
 	a := &attempt{ref: ref1, launch: *d.Launch, launchCtx: t.Context()}
 	w.attempts[ref1] = a
-	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 21 << 30}}}
+	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 18 << 30}}}
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("exact fit: %v", err)
 	}
 	w.sample.Pools[0].FreeBytes -= 1 << 30
-	if err := w.admitStart(a); err != nil {
-		t.Fatalf("a wobble of the free memory cost a grant: %v", err)
-	}
-	w.sample.Pools[0].FreeBytes -= 4 << 30
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job after owner burst: %v", err)
 	}
@@ -1001,15 +991,15 @@ func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	// A canceled background install has no attempt to charge. It keeps
 	// its own reservation until both stop and exit have been confirmed.
 	killed, exited := make(chan struct{}), make(chan contract.Exit, 1)
-	w.buildCleanup = []preparationCleanup{{ram: 5 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
+	w.buildCleanup = []preparationCleanup{{ram: 2 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
 		t.Fatalf("ignored background installer cleanup: %v", err)
 	}
-	w.sample.Pools[0].FreeBytes += 5 << 30
+	w.sample.Pools[0].FreeBytes += 1 << 30
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("charged background cleanup twice: %v", err)
 	}
-	w.sample.Pools[0].FreeBytes -= 5 << 30
+	w.sample.Pools[0].FreeBytes -= 1 << 30
 	exited <- contract.Exit{Signaled: true}
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released cleanup RAM before stop returned: %v", err)
@@ -1326,13 +1316,13 @@ func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
 
 func TestConcurrentReservations(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
-		// The first tree holds two GiB even without a measured footprint.
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Expected["ram"] = 2 << 30 })}})
+		// The first tree holds a GiB even without a measured footprint.
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		synctest.Wait()
 		second := contract.AttemptRef{Job: "other", Attempt: 1}
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3 << 30 })
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3<<30 - 1 })
 			h.w.observe(h.ctx, false)
 			r.Directives = []contract.Directive{start(second)}
 		}

@@ -42,9 +42,8 @@ RAM, so unlike a Linux stall event it does describe a shortage.
 Before sending a start, the queue rechecks the pools named in the grant
 against the worker's current sample and the commitments ahead of it.
 When the reading is stale, the queue waits for a fresh sample before
-deciding. If the other commitments alone no longer fit, or the RAM the job needs
-isn't free, the queue withdraws the grant and requeues the job without spending a
-retry. Less room than when it was planned is no reason: free memory wobbles. An offered attempt keeps its charge until exact
+deciding. If the grant no longer fits, the queue withdraws it and requeues the job
+without spending a retry. An offered attempt keeps its charge until exact
 release and a fresh reading establish the available room. While the result
 is pending, the bound worker can report that the process tree has exited.
 A current sample without that attempt's footprint makes its compute room
@@ -107,8 +106,7 @@ that once, when it reads the pool:
   when [#3812](https://github.com/1kuna/mycelium/issues/3812) explains why.
 
 The warning applies only to new starts. A grant the worker already holds
-launches if the other reservations still fit above the reserve and what it needs
-is free there, and a running build
+launches if its reservation still fits above the reserve, and a running build
 stops only when the room it was admitted with is gone. While a launch is in
 progress, only the physical reserve can show that.
 
