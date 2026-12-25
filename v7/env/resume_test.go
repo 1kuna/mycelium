@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/files"
 	"mycelium/v7/localfs"
 )
 
@@ -493,3 +494,67 @@ func TestSweepReclaimsInactiveUVDownloads(t *testing.T) {
 		t.Fatalf("empty download cache still offered to sweep: %v", entries)
 	}
 }
+
+// On a small disk, gigabytes of package downloads that nothing counted pushed
+// out a model that several jobs an hour still read.
+func TestPackageDownloadsGoBeforeWhatJobsRead(t *testing.T) {
+	root, gb := t.TempDir(), uint64(1<<30)
+	sweep := files.NewSweeper(0)
+	c := New(root, sweep, &execRunner{}).(*Cache)
+	model := &shelf{entry: contract.CacheEntry{Key: "model", Volume: root, Bytes: 1 << 20}}
+	sweep.Register(model)
+	files.Ran(sweep)
+	files.Read(sweep, "model", time.Minute, 1<<20)
+	downloads := []string{filepath.Join(c.root, "downloads/pixi/pkgs/rust/lib"), filepath.Join(c.root, "downloads/npm/_cacache/content-v2/x")}
+	for _, path := range downloads {
+		mustWrite(t, path, make([]byte, 1<<20), 0600)
+	}
+	files.SetDisk(sweep, func(string) (uint64, uint64, error) {
+		free := 40 * gb
+		for _, path := range downloads {
+			if !exists(path) {
+				free += 1 << 20
+			}
+		}
+		if model.gone {
+			free += 1 << 20
+		}
+		return free, 1000 * gb, nil
+	})
+
+	c.packages.RLock() // an install reads the downloads
+	if err := files.CheckHeadroom(t.Context(), sweep, root, 2<<20); err == nil || !exists(downloads[0]) || model.gone {
+		t.Fatalf("a write took downloads from under an installer, or gained nothing: %v, model gone %v", err, model.gone)
+	}
+	c.packages.RUnlock()
+
+	step := filepath.Join(c.envDir("old"), stepFile)
+	mustWrite(t, step, []byte("{}"), 0600) // nobody can say whether this installer ended
+	if err := c.Remove(t.Context(), "downloads/pixi"); err == nil {
+		t.Fatal("removed downloads an earlier worker's installer may read")
+	}
+	if err := os.RemoveAll(c.envDir("old")); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := files.CheckHeadroom(t.Context(), sweep, root, 2<<20); err != nil || model.gone {
+		t.Fatalf("the downloads had room for this write: %v, model gone %v", err, model.gone)
+	}
+	if exists(downloads[0]) || exists(downloads[1]) {
+		t.Fatal("the downloads are still there")
+	}
+}
+
+type shelf struct {
+	entry contract.CacheEntry
+	gone  bool
+}
+
+func (s *shelf) Entries() []contract.CacheEntry {
+	if s.gone {
+		return nil
+	}
+	return []contract.CacheEntry{s.entry}
+}
+
+func (s *shelf) Remove(context.Context, string) error { s.gone = true; return nil }
