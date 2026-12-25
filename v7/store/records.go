@@ -63,6 +63,7 @@ type Job struct {
 	// GPUServerLosses counts attempts that lost their GPU server.
 	GPUServerLosses int `json:"gpu_server_losses,omitempty"`
 	OutputLosses    int `json:"output_losses,omitempty"` // attempts whose outputs could not be read
+	MemoryKills     int `json:"memory_kills,omitempty"`  // runs in a row that the kernel killed for memory
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`

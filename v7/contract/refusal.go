@@ -230,12 +230,25 @@ const (
 // misses 15 s.
 const ownRAMDelay = 15 * time.Second
 
-// Freed adds what the refused try itself held, which is free again.
+// Freed adds what the refused try itself held, which is free again. A kernel
+// kill can take other jobs with it, and the next try needs the machine emptied,
+// so each kill in a row doubles the delay: a job that no machine can hold soon
+// leaves them alone, and one that can run waits about as long as it has already
+// been failing.
 func (r Refusal) Freed(ram uint64) Refusal {
 	if ram > 0 {
-		r.Tried, r.After = map[string]uint64{"ram": AddBytes(r.Tried["ram"], ram)}, ownRAMDelay
+		r.Tried, r.After = map[string]uint64{"ram": AddBytes(r.Tried["ram"], ram)}, ownRAMDelay<<min(max(0, r.Times-1), 24) // more would overflow
 	}
 	return r
+}
+
+// Next is what the owner of a job that the kernel keeps killing for memory can
+// do. One kill asks nothing of them.
+func (r Refusal) Next() string {
+	if r.Kind != RefusedRAM || r.Times < 2 {
+		return ""
+	}
+	return "it probably uses more memory than it was given: cancel it, then lower its memory use or batch size, or state a larger memory_gb if a machine has more. If other programs filled the machine, wait"
 }
 
 // Following spaces out r, the disk refusal of a launch granted at granted on

@@ -1535,6 +1535,76 @@ func TestAKilledJobRunsAgainOrEnds(t *testing.T) {
 	}
 }
 
+// A job that fills its machine between two readings needs it emptied for each
+// try. It once started 263 times in three hours, and let 3 of 140 small jobs
+// finish.
+func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
+	const gib = uint64(1) << 30
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
+	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		v, err := cpuVariants(s, x)
+		v[0].MinHostBytes = 20 * gib
+		return v, err
+	}
+	e.reopen()
+	s := spec("x")
+	s.Class = "production"
+	id := e.submit(s).ID
+	say := func(reports ...contract.AttemptReport) contract.CheckinReply {
+		inv := inventory
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 28 * gib, ReserveBytes: 4 * gib}}}})
+		must(t, err)
+		return r
+	}
+	started := func() (contract.AttemptRef, time.Duration) {
+		t.Helper()
+		for from := e.clock.Now(); e.clock.Now().Sub(from) < 2*time.Hour; e.clock.Advance(time.Second) {
+			say()
+			e.tick()
+			if d := find(say(), contract.ActStart); d != nil {
+				say(running(d.Ref))
+				return d.Ref, e.clock.Now().Sub(from)
+			}
+		}
+		t.Fatalf("it never started again: %s", e.job(id).Reason)
+		return contract.AttemptRef{}, 0
+	}
+	ends := func(ref contract.AttemptRef, how contract.AttemptResult) {
+		t.Helper()
+		how.Ref, how.Machine, how.Session, how.Released, how.Run = ref, "m1", "s1", true, 5*time.Second
+		must(t, e.q.Complete(e.ctx, how))
+	}
+	ref, _ := started()
+	kill := func(want time.Duration) {
+		t.Helper()
+		ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault,
+			Cause:       &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
+			Peaks:       map[string]contract.PoolPeak{"ram": {Bytes: 31 * gib, Expected: 20 * gib, Killed: true, OverE: true}},
+			PeakSamples: map[string]uint64{"ram": gib / 10}})
+		e.clock.Advance(time.Second)
+		say()
+		e.tick()
+		hold := e.job(id).Hold
+		if told := hold != nil && hold.By != nil && strings.Contains(hold.Detail, "times in a row") && strings.Contains(hold.Next, "memory_gb"); told != (want > 15*time.Second) {
+			t.Fatalf("waiting %s, its owner reads %+v", want, hold)
+		}
+		var took time.Duration
+		if ref, took = started(); took < want-2*time.Second || took > want+5*time.Second {
+			t.Fatalf("it waited %s, want %s", took, want)
+		}
+	}
+	for want := 15 * time.Second; want < 2*time.Hour; want *= 2 {
+		kill(want)
+	}
+	// It ran, and was lost for another reason.
+	ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}})
+	ref, _ = started()
+	kill(15 * time.Second)
+}
+
 // A job that starts, then fails for memory without being killed for it, has
 // nothing to learn a size from. It must not start again every second, nor wait
 // long once the machine has room.

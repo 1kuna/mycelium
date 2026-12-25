@@ -226,6 +226,13 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	if j.Attempt != a.Ref.Attempt || j.State.Terminal() {
 		return
 	}
+	switch {
+	case a.StartedAt == nil:
+	case o.Peaks["ram"].Killed:
+		j.MemoryKills++
+	case !ranShort(a):
+		j.MemoryKills = 0
+	}
 	buildRefusal := a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentBuildFailed
 	environmentWait := outcome == contract.OutcomePlanned && a.Phase == contract.PhaseRefused && cause != nil && cause.Code == contract.CauseEnvironmentNotReady
 	lastLaunchStep := launchFailureStep(cause)
@@ -395,7 +402,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			}
 			j.YieldTo = yieldedTo(a)
 		}
-		if a.StartedAt != nil && (a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory) {
+		if a.StartedAt != nil && ranShort(a) {
 			if short, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
 				short.Machine = a.Machine
 				j.Refusals = j.Refusals.With(short)
@@ -614,6 +621,11 @@ func (w *txn) refusalSample(machine string) contract.Sample {
 	return contract.Sample{}
 }
 
+// ranShort says whether a was stopped as its machine ran out of memory.
+func ranShort(a *store.Attempt) bool {
+	return a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory
+}
+
 // waitForRoom keeps j off a's machine until it has the disk or RAM the attempt
 // ran short of. read is the worker's own reading then, if it sent one, and peak
 // the RAM the attempt used, and gave back.
@@ -635,6 +647,10 @@ func (w *txn) waitForRoom(j *store.Job, a *store.Attempt, cause *contract.Cause,
 	if kind == contract.RefusedRAM {
 		if peak.Killed { // the opening it had was too small
 			r.Need = map[string]uint64{"ram": contract.AddBytes(max(peak.Seen, peak.Expected), sample.RAMReserve())}
+			if r.Times = j.MemoryKills; r.Times > 1 {
+				r.Reason = fmt.Sprintf("the kernel killed it for lack of memory %d times in a row, the last time with %s of RAM given to it", r.Times, gibBytes(a.Expected["ram"]))
+				cause.Reason = r.Reason
+			}
 		}
 		j.Refusals = j.Refusals.With(r.Freed(peak.Bytes))
 		return

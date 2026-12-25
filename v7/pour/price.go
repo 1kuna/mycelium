@@ -516,6 +516,11 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 		case contract.RefusedDisk:
 			return say(contract.ReasonDiskHeadroom, nil, f.Reason)
 		case contract.RefusedRAM:
+			if next := f.Next(); next != "" && f.After > 0 {
+				x := say(contract.ReasonRetrying, f.Until(), f.Reason)
+				x.Next = next
+				return x
+			}
 			return say(contract.ReasonMemoryHeadroom, nil, f.Reason)
 		case contract.RefusedPlatform:
 			x := say(contract.ReasonLaunchFailure, nil, f.Reason)

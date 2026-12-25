@@ -94,11 +94,18 @@ func (m *machine) shortAtOnce(r *route) bool {
 // file cache its worker can't free is all that is in the way.
 func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
+	if r.sameOpening() {
+		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
+	}
 	if ram := r.m.pools["ram"]; ram != nil && ram.Advice != "" && r.m.freeFor(r, "ram", nil) >= r.ram && r.m.shortAtOnce(r) {
 		x.Next = ram.Advice
 	}
 	return x
 }
+
+// sameOpening says whether the opening on r's machine is still no larger than the
+// one its job ran out of memory in.
+func (r *route) sameOpening() bool { return r.m.freeFor(r, "ram", nil) < min(r.opening, r.m.empty) }
 
 // lacks names what r is short of now.
 func (p *pass) lacks(r *route) string {
@@ -110,8 +117,12 @@ func (p *pass) lacks(r *route) string {
 		return contract.NoGPUServerDetail
 	case m.freeFor(r, "ram", nil) < r.ram:
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
-	case m.freeFor(r, "ram", nil) < min(r.opening, m.empty):
-		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+	case r.sameOpening():
+		why := "it ran out of memory here before"
+		if t := r.j.v.Refusals.RAM(m.v.ID); t.Next() != "" {
+			why = t.Reason
+		}
+		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return m.disk.waits(r)
 	case m.setups <= 0:
