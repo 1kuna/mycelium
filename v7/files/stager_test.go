@@ -315,6 +315,68 @@ func TestStageSourceInParts(t *testing.T) {
 	}
 }
 
+// A launch is refused on Owes before anything is evicted, so it may never ask
+// for more than staging then gets by with.
+func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
+	q, nas := newQueueSide(t), t.TempDir()
+	launch := q.uploadedLaunch(t, bytes.Repeat([]byte("a"), 300<<10))
+	launch.Inputs["more/twice.bin"] = launch.Inputs["data/in.csv"]
+	tree := bytes.Repeat([]byte("b"), 200<<10)
+	writeFile(t, nas+"/tree/one.bin", tree)
+	launch.SharedInputs = map[string]contract.SharedInput{"tree": {NAS: "tree", Manifest: contract.FileManifest{"one.bin": refOf(tree)}}}
+	const total = 1000 * gib
+	for _, warm := range []bool{false, true} {
+		stage := func(lent, room uint64) (written, held uint64, err error) {
+			root, work := t.TempDir(), t.TempDir()
+			if warm {
+				if _, err := NewStager(root, nas, q.t, nil).Stage(t.Context(), launch, t.TempDir()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sweep := NewSweeper(lent).(*sweeper)
+			s := NewStager(root, nas, q.t, sweep)
+			clones := s.clones(work)
+			used := func() uint64 {
+				n := treeBytes(root)
+				if !clones {
+					n += treeBytes(work)
+				}
+				return n
+			}
+			before := used()
+			sweep.disk = func(string) (uint64, uint64, error) {
+				return Floor(total) + room - min(room, used()-min(used(), before)), total, nil
+			}
+			written, held, err = s.Owes(t.Context(), launch, work)
+			if err != nil || written == 0 || held == 0 {
+				t.Fatalf("owes %d and %d: %v", written, held, err)
+			}
+			_, err = s.Stage(t.Context(), launch, work)
+			return written, held, err
+		}
+		for room := uint64(64 << 10); ; room += 64 << 10 {
+			if written, _, err := stage(0, room); err == nil {
+				if written > room {
+					t.Errorf("warm %t: staged in %d bytes of disk, but owed %d", warm, room, written)
+				}
+				break
+			} else if !errors.Is(err, ErrNoRoom) || room > 8*mib {
+				t.Fatal(err)
+			}
+		}
+		for lent := uint64(64 << 10); ; lent += 64 << 10 {
+			if _, held, err := stage(lent, gib); err == nil {
+				if held > lent {
+					t.Errorf("warm %t: staged in a reservation of %d, but owed %d", warm, lent, held)
+				}
+				break
+			} else if !errors.Is(err, ErrNoRoom) || lent > 8*mib {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)

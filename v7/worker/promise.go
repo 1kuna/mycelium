@@ -1,13 +1,16 @@
 package worker
 
 import (
+	"context"
 	"io/fs"
 	"log"
 	"path/filepath"
 	"time"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/env"
 	"mycelium/v7/files"
+	"mycelium/v7/internal/launch"
 	"mycelium/v7/localfs"
 )
 
@@ -21,18 +24,54 @@ type diskPromise struct {
 
 const promiseCheck = 10 * time.Second
 
-// promiseDisk holds what the launch declared, and checks for what setup needs
-// on top of that.
+// promiseDisk holds what the launch declared, once there is room for that, for
+// what staging still writes beside it and for what setup needs.
 func (w *worker) promiseDisk(a *attempt) error {
 	l := &a.launch
-	if l.DiskBytes > 0 {
-		hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.DiskBytes)
+	need := l.DiskBytes
+	if s, ok := w.cfg.Stager.(interface {
+		Owes(context.Context, contract.Launch, string) (written, held uint64, err error)
+	}); ok {
+		written, held, err := s.Owes(a.launchCtx, *l, a.dirs.Work)
 		if err != nil {
+			log.Printf("worker: %v: what staging has to write: %v", a.ref, err)
+		}
+		if err := files.CheckReach(w.cfg.Sweeper, a.dirs.Root, contract.AddBytes(need, written)); err != nil {
 			return err
 		}
-		a.promise = &diskPromise{hold: hold, done: make(chan struct{})}
+		need = contract.AddBytes(need, held)
 	}
-	return files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, l.Variant.MinScratch-min(l.Variant.MinScratch, l.DiskBytes))
+	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, max(need, l.Variant.MinScratch)); err != nil || l.DiskBytes == 0 {
+		return err
+	}
+	hold, err := w.cfg.Sweeper.Need(a.launchCtx, a.dirs.Root, l.DiskBytes)
+	if err != nil {
+		return err
+	}
+	a.promise = &diskPromise{hold: hold, done: make(chan struct{})}
+	return nil
+}
+
+// claim keeps the disk's sweep off what a launch will use, from when it is
+// accepted. Its stores hold what it reads once the launch is over.
+func (w *worker) claim(l *contract.Launch) (release func()) {
+	keys := contract.InputKeys(nil, l.SharedInputs, l.Models)
+	if l.Source != nil {
+		keys = append(keys, contract.FileKey(*l.Source))
+	}
+	if err := launch.Inputs(*l, func(_ string, ref contract.FileRef) error {
+		keys = append(keys, contract.FileKey(ref))
+		return nil
+	}); err != nil {
+		log.Printf("worker: %v: its list of inputs: %v", l.Ref, err)
+	}
+	if r := l.Variant.Environment; r != nil {
+		keys = append(keys, env.Keys(*r)...)
+	}
+	for _, r := range l.Variant.SidecarEnvironments {
+		keys = append(keys, env.Keys(r)...)
+	}
+	return files.Claim(w.cfg.Sweeper, keys)
 }
 
 // resumePromise takes the hold again for a command that outlived its worker, or
