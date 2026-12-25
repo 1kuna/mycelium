@@ -1272,9 +1272,9 @@ type RunningAttempt struct {
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
-	Resumable          bool
-	Backfill           bool   // started as movable backfill behind a higher-ranked fence
-	LetInBy            string `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
+	Resumable          bool      // stopping it keeps what it has done, by its own saves or as CanMove says
+	Backfill           bool      // started as movable backfill behind a higher-ranked fence
+	LetInBy            string    `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
 	LastSave           time.Time
 	Class              string
 

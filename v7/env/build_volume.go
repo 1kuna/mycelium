@@ -282,7 +282,8 @@ func detachBuildVolume(ctx context.Context, stage string, detach func(context.Co
 	// state. Cancellation may still stop publication after this returns.
 	ctx = context.WithoutCancel(ctx)
 	err = detach(ctx, work)
-	// macOS can briefly report a busy volume after the installer exits.
+	// A volume can be busy for a moment after the installer exits. On Linux a
+	// child of this process holds its open files until it runs its program.
 	// Retry only a normal detach and leave the stage intact on failure.
 	for range 4 {
 		if !errors.Is(err, syscall.EBUSY) {
