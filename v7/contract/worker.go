@@ -536,6 +536,7 @@ type CheckinReply struct {
 	CustodyProofs  bool              `json:"custody_proofs,omitempty"` // supports LiveTree and release receipts
 	DeletionAcks   []AttemptRef      `json:"deletion_acks,omitempty"`
 	Directives     []Directive       `json:"directives"`
+	Counts         []Sized           `json:"counts,omitempty"`  // running attempts that count for less than their grant, so that its worker counts them alike
 	Period         time.Duration     `json:"period"`            // next check-in, measured from queue load
 	Off            string            `json:"off,omitempty"`     // host maintenance reason
 	Leaving        bool              `json:"leaving,omitempty"` // myce leave: the worker exits once it holds nothing

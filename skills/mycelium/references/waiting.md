@@ -153,6 +153,9 @@ what happened in words.
   When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
   working set. Card memory never triggers a stop; an allocation past a card
   fails inside your program.
+- **Room for more important work:** On a machine that ran out of RAM, the
+  worker stops the least important job, even one inside its reservation. It
+  spends no retry and starts again where all of it fits.
 - **Refused launch:** With logging enabled, `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no

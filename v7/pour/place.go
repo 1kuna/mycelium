@@ -235,8 +235,8 @@ func (r *route) queue() {
 	default:
 		share = r.cores / max(1, m.cores)
 	}
-	if ram := m.pools["ram"]; ram != nil && ram.cap > 0 {
-		share = max(share, float64(r.ram)/float64(ram.cap))
+	if ram := m.pools["ram"]; ram != nil && ram.Cap > 0 {
+		share = max(share, float64(r.ram)/float64(ram.Cap))
 	}
 	m.queued[r.width > 0] += time.Duration(min(1, share) * float64(min(r.ready+r.run, contract.Unknown/1e6)))
 }
@@ -1223,51 +1223,6 @@ func (p *pass) move() {
 			}
 			if frozen || h.end.Sub(p.now)-p.there(h, c) > h.r.spread+c.r.spread {
 				p.stop(h, contract.StopMove, nil, c)
-			}
-		}
-	}
-}
-
-// relieve takes one attempt off a machine whose memory is at the reserve,
-// if its own work is why: the machine and whatever else runs on it come first.
-func (p *pass) relieve() {
-	for _, m := range p.machines {
-		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
-			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
-			continue
-		}
-		building := false
-		for _, e := range m.v.Environments {
-			building = building || e.HeldRAM > 0
-		}
-		if building {
-			continue // its worker has the builds give theirs back first
-		}
-		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
-		causes := func(h *hold) bool { return short || h.over > 0 }
-		if !slices.ContainsFunc(m.holds, causes) {
-			continue
-		}
-		able := func(h *hold) bool { return !h.a.Launching && !h.a.Exited }
-		other := func(h *hold) bool { return h.a.Class != "production" }
-		others := slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a.Exited || able(h) && other(h) })
-		// Production only when nothing else there can give memory back, and
-		// only past what it was granted: a guess of its growth is no reason.
-		for _, may := range []func(*hold) bool{
-			func(h *hold) bool { return other(h) && causes(h) },
-			func(h *hold) bool { return other(h) && (m.under || short) },
-			func(h *hold) bool { return !others && (h.over > 0 || m.overdrawn()) },
-		} {
-			var worst *hold
-			for _, h := range m.holds {
-				if able(h) && may(h) && (worst == nil || cmp.Or(cmp.Compare(worst.tier, h.tier), cmp.Compare(worst.over, h.over), falseFirst(!h.a.Resumable, !worst.a.Resumable),
-					cmp.Compare(p.now.Sub(h.start), p.now.Sub(worst.start)), strings.Compare(h.id(), worst.id())) < 0) {
-					worst = h
-				}
-			}
-			if worst != nil { // it queues again: nothing that outranks it has its place yet
-				p.stop(worst, contract.StopMemory, nil, choice{})
-				break
 			}
 		}
 	}

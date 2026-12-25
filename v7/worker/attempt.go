@@ -24,8 +24,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/plan"
 	"mycelium/v7/procenv"
+	"mycelium/v7/room"
 )
 
 // attempt is one exact attempt this worker holds. Its goroutine (life) owns
@@ -1366,18 +1366,8 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
-		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], ramEvidence(&mv))
-		// What dropping cache still gives is no lack: the next launch has it dropped.
-		short, atOnce := plan.Shortfall(&mv, a.launch.Devices)
-		for _, pl := range w.sample.Pools {
-			if pl.Name == "ram" {
-				if atOnce {
-					short -= min(short, pl.ReleasableBytes)
-				}
-				a.refusedRAM = &contract.RAMRetry{At: w.sample.At, Usable: pl.Launches(atOnce), Short: short}
-			}
-		}
+	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
+		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
@@ -1440,7 +1430,7 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 			}
 		}
 		mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-		return plan.LaunchShortfall(&mv, a.launch.Devices), cache, free
+		return room.Short(&mv, a.launch.Devices, w.clock.Now()), cache, free
 	}
 	helps := func() bool { short, cache, _ := need(); return short > 0 && short <= cache }
 	if !helps() {
@@ -1493,36 +1483,42 @@ func (w *worker) readMemory(ctx context.Context) {
 	}
 }
 
-// memoryViewLocked charges a reading with every grant this worker holds, for
-// the planner's accounting. Cache the worker could still drop counts as in
-// use: a launch needs what is free now. The caller holds w.mu.
+// memoryViewLocked charges a reading with every attempt this worker holds, each
+// at what it counts for. Cache the worker could still drop counts as in use: a
+// launch needs what is free now. The caller holds w.mu.
 func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 	s.Pools = slices.Clone(s.Pools)
 	for i := range s.Pools {
 		s.Pools[i].ReleasableBytes = 0
 	}
+	s.Relieves = true
 	mv := contract.MachineView{Sample: s, Inventory: w.inventory, BuildRAM: w.cleanupRAMLocked()}
+	atLeast := func(peak uint64, need map[string]uint64) map[string]uint64 {
+		if peak > need["ram"] {
+			if need = maps.Clone(need); need == nil {
+				need = map[string]uint64{}
+			}
+			need["ram"] = peak
+		}
+		return need
+	}
 	for ref, held := range w.attempts {
 		if !held.holdsResources() {
 			continue
 		}
-		expected := held.launch.Expected
-		if peak := held.reading.HighWater["ram"]; peak > expected["ram"] {
-			expected = maps.Clone(expected)
-			if expected == nil {
-				expected = map[string]uint64{}
-			}
-			expected["ram"] = peak
+		a, peak := contract.RunningAttempt{Ref: ref, Class: held.launch.Class, Devices: held.launch.Devices}, held.reading.HighWater["ram"]
+		if a.Expected = atLeast(peak, held.launch.Expected); w.counts[ref] != nil {
+			a.Known = atLeast(peak, w.counts[ref])
 		}
-		mv.Running = append(mv.Running, contract.RunningAttempt{Ref: ref, Expected: expected, Devices: held.launch.Devices})
+		mv.Running = append(mv.Running, a)
 	}
 	return mv
 }
 
 // ramEvidence records the reading behind a memory decision and the room it
 // left, so a later review doesn't have to infer either.
-func ramEvidence(mv *contract.MachineView) string {
-	return mv.Sample.RAMEvidence(plan.Room(mv), len(mv.Running))
+func (w *worker) ramEvidence(mv *contract.MachineView) string {
+	return mv.Sample.RAMEvidence(room.RAM(mv, w.clock.Now()), len(mv.Running))
 }
 
 // devicesFor resolves the launch's devices against this machine's inventory

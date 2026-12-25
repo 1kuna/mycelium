@@ -343,15 +343,6 @@ func (p Pool) OthersCache() uint64 {
 	return cache - min(cache, p.ReleasableBytes)
 }
 
-// Launches is the RAM that is there for a launch. Beside others on a unified
-// CUDA device it has to be free at once.
-func (p Pool) Launches(atOnce bool) uint64 {
-	if atOnce {
-		return p.FreeBytes - p.OthersCache()
-	}
-	return p.FreeBytes
-}
-
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
 	return p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
@@ -425,6 +416,7 @@ type Sample struct {
 	At             time.Time       `json:"at"`
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
+	Relieves       bool            `json:"relieves,omitempty"`              // the worker makes room by itself once memory runs short, so work there may count for less than its grant
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
@@ -2004,8 +1996,7 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
-// Sized is what a running attempt that began as a guess was counted at when
-// a start beside it was decided.
+// Sized is what a running attempt that began as a guess counts for.
 type Sized struct {
 	Ref  AttemptRef        `json:"ref"`
 	Need map[string]uint64 `json:"need"`
@@ -2024,7 +2015,6 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
-	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now
