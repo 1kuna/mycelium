@@ -468,13 +468,8 @@ func CheckoutProject(ctx context.Context) string {
 		return ""
 	}
 	root := strings.TrimRight(string(top), "\r\n")
-	return projectName(root)
-}
-
-// projectName is the name root's adapter declares, else its folder's in
-// lowercase, as projects declare theirs.
-func projectName(root string) string {
-	return cmp.Or(adapterProject(root), strings.ToLower(inferredProject(root)))
+	name, _ := projectName(root)
+	return name
 }
 
 // adapterProject keeps a plain command under the name the project's saved
@@ -492,21 +487,6 @@ func adapterProject(root string) string {
 		return ""
 	}
 	return a.Project
-}
-
-// mainCheckout is the folder a linked worktree belongs to, or dir itself. A
-// worktree's own folder is named for one task, and the project's share and
-// policy go by the project's name.
-func mainCheckout(dir string) string {
-	out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").Output()
-	own, common, two := strings.Cut(strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n"), "\n")
-	if err != nil || !two || own == common {
-		return dir
-	}
-	if filepath.Base(common) == ".git" {
-		return filepath.Dir(common)
-	}
-	return strings.TrimSuffix(common, ".git") // a bare repository
 }
 
 // launched are tools that fetch a project's own packages. Workers don't carry

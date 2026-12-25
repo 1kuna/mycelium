@@ -141,8 +141,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	if up := strings.TrimRight(string(top), "\r\n"); err != nil || up != "" {
 		return contract.Submission{}, nil, refusal(64, "run a project command from the root of its Git checkout"+map[bool]string{true: ": cd " + up}[up != ""])
 	}
+	filed := ""
 	if cmd.Project == "" {
-		cmd.Project = projectName(root)
+		cmd.Project, filed = projectName(root)
 	}
 	o.Inputs = maps.Clone(o.Inputs)
 	if err := checkCredentialArgs(slices.Concat(command, cmd.Trials)); err != nil {
@@ -231,6 +232,9 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
 	cmd.Discovery.Inferred.Supplied = suite.supplied
+	if filed != "" {
+		cmd.Discovery.Notes = append(cmd.Discovery.Notes, filed)
+	}
 	if suite.note != "" {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, suite.note)
 	}
