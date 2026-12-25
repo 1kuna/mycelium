@@ -837,8 +837,9 @@ func (n *share) decideIn(files []storedFile, most time.Duration) (waits []stored
 			shared[i].cold = &coldCopy{checked: true}
 		}
 	}
+	began := n.r.began(files, n.now)
 	n.r.ask(files, sizeOf(files), n.now)
-	for i, v := range n.r.look(files, make([]standing, len(files)), shared, most, n.now) {
+	for i, v := range n.r.look(files, make([]standing, len(files)), shared, most, began, n.now) {
 		switch v {
 		case comes:
 			waits = append(waits, files[i])
@@ -979,6 +980,39 @@ func TestOneFileCannotHoldADecisionForGood(t *testing.T) {
 	}
 }
 
+// A copy that is lost while its decision waits for another file doesn't start
+// the limit again. For the next decision it does, though others used the file
+// all the time.
+func TestALostCopyKeepsTheDecisionsLimit(t *testing.T) {
+	n := newShare(func(e *errand) (time.Duration, error) {
+		e.moved.Store(1 << 62)
+		return 1000 * time.Hour, nil
+	})
+	common, start := fileNo(0, 1000), n.now
+	n.good[common.key()] = true
+	waits := func(files ...storedFile) bool {
+		n.step(10 * time.Second)
+		return len(n.decide(files)) != 0
+	}
+	for waits(common, fileNo(1, 1000)) {
+		n.good[common.key()] = n.now.Sub(start) < takesAtLeast-time.Minute
+	}
+	if took := n.now.Sub(start); took < takesAtLeast || took > takesAtLeast+time.Minute {
+		t.Errorf("went ahead after %s", took)
+	}
+
+	n.good[common.key()] = true
+	for i := range 3 * 360 {
+		waits(common, fileNo(2+i/60, 1000))
+	}
+	n.good[common.key()] = false
+	for start = n.now; waits(common); {
+	}
+	if took := n.now.Sub(start); took < takesAtLeast || took > takesAtLeast+time.Minute {
+		t.Errorf("the next decision went ahead after %s", took)
+	}
+}
+
 // Four copies crawl on: two large ones that may take hours, and two others.
 func TestAPlaceThatGetsNothingDoneHasALimit(t *testing.T) {
 	n := newShare(func(e *errand) (time.Duration, error) {
@@ -1041,7 +1075,7 @@ func TestOneFilesFailuresDoNotCondemnTheShare(t *testing.T) {
 	}
 	// Another decision may be done with a file this one still thinks it needs.
 	done := []storedFile{fileNo(2, 1000)}
-	if v := n.r.look(done, make([]standing, 1), []fileCopies{{file: done[0], hot: true}}, takesAtLeast, n.now); v[0] != comes {
+	if v := n.r.look(done, make([]standing, 1), []fileCopies{{file: done[0], hot: true}}, takesAtLeast, n.now, n.now); v[0] != comes {
 		t.Fatal("didn't look again")
 	}
 }
@@ -1172,8 +1206,9 @@ func TestAFileTooSlowForEveryMachineHasALimit(t *testing.T) {
 	}
 	decide := func(file storedFile, most time.Duration) verdict {
 		files := []storedFile{file}
+		began := x.asks.began(files, f.now)
 		x.asks.ask(files, file.SizeBytes, f.now)
-		return x.asks.look(files, x.standings(files), nil, most, f.now)[0]
+		return x.asks.look(files, x.standings(files), nil, most, began, f.now)[0]
 	}
 	upload := func(file storedFile) {
 		x.landed(file.FileRef)

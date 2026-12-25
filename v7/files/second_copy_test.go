@@ -150,9 +150,13 @@ func TestUnreadableLocalFileDoesNotStopTheRest(t *testing.T) {
 				var tries int
 				disk := c.disk
 				c.disk = func(root *os.Root) (uint64, uint64, error) { tries++; return disk(root) }
-				for range 10 {
+				once := 0 // the queue has read its own copy, so nobody copies it again
+				for i := range 10 {
 					clock.Advance(time.Minute)
 					copyAll(t, c)
+					if i == 0 {
+						once = tries
+					}
 				}
 				if n := counts(t, c); n.Unreadable != 1 || n.NoCopy != 1 || n.OneCopy != 0 {
 					t.Fatalf("health hid the damaged file: %+v", n)
@@ -163,8 +167,8 @@ func TestUnreadableLocalFileDoesNotStopTheRest(t *testing.T) {
 				if _, err := os.Stat(blobPath(c.path, bad.SHA256)); !missing(err) {
 					t.Fatalf("damaged bytes reached the share: %v", err)
 				}
-				if tries > 2 {
-					t.Fatalf("started %d copies of two files in ten minutes", tries)
+				if tries != once {
+					t.Fatalf("started %d copies after the damage was known", tries-once)
 				}
 			})
 		}

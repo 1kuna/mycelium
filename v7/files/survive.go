@@ -253,6 +253,7 @@ func damagedFile() error {
 // those with no good copy left. one reports that others have only one.
 func (s *Store) awaited(files []storedFile, most time.Duration) (waits, lost []storedFile, one bool) {
 	now, r, all := s.index.now(), s.errands, sizeOf(files)
+	began := r.began(files, now)
 	for part := range slices.Chunk(files, 256) {
 		r.ask(part, all, now)
 		kept := s.index.standings(part)
@@ -260,7 +261,7 @@ func (s *Store) awaited(files []storedFile, most time.Duration) (waits, lost []s
 		if s.cold != nil {
 			shared = s.cold.copies.look(part)
 		}
-		for i, v := range r.look(part, kept, shared, most, now) {
+		for i, v := range r.look(part, kept, shared, most, began, now) {
 			if v == single && kept[i] == alone {
 				v = s.only(part[i], all <= largeFile, most, now)
 			}
@@ -557,6 +558,7 @@ type errand struct {
 	inLine
 	last  time.Time // when a decision last asked
 	sound bool      // the queue's own copy was read right since
+	safe  bool      // it had its copies when a decision last looked
 
 	// On the share: one step copies the file or reads its copy back.
 	step  step
@@ -615,23 +617,39 @@ func (r *errands) ask(files []storedFile, all int64, now time.Time) {
 	}
 }
 
+// began is since when a decision has waited for any of its files.
+func (r *errands) began(files []storedFile, now time.Time) time.Time {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, file := range files {
+		if e := r.files[file.key()]; e != nil && !e.safe && now.Sub(e.last) <= forgets && e.since.Before(now) {
+			now = e.since
+		}
+	}
+	return now
+}
+
 // look says what a decision that may take most does about each file, and lines
-// up those the share needs. shared is empty without a share.
-func (r *errands) look(files []storedFile, kept []standing, shared []fileCopies, most time.Duration, now time.Time) []verdict {
+// up those the share needs. shared is empty without a share. A file that lost a
+// copy has waited since the decision began, however long others have used it.
+func (r *errands) look(files []storedFile, kept []standing, shared []fileCopies, most time.Duration, began, now time.Time) []verdict {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	out := make([]verdict, len(files))
 	for i, file := range files {
 		e := r.files[file.key()]
 		if kept[i] == safely || shared != nil && shared[i].coldGood() {
-			if e != nil && e.step == idle {
-				delete(r.files, file.key())
+			if e != nil {
+				e.safe = true
 			}
 			continue
 		}
 		if e == nil { // another decision just saw it done
 			out[i] = comes
 			continue
+		}
+		if e.safe {
+			e.safe, e.sound, e.since = false, false, began
 		}
 		may := kept[i] == coming
 		if shared != nil && (shared[i].hot || shared[i].cold != nil) {
@@ -739,7 +757,7 @@ func (r *errands) wanted(sha string, now time.Time) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	e := r.files[sha]
-	return e != nil && now.Sub(e.last) <= forgets
+	return e != nil && !e.safe && now.Sub(e.last) <= forgets
 }
 
 // signal wakes a runner if there is work. The caller holds r.mu.
