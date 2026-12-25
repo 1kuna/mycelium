@@ -160,10 +160,13 @@ type box struct {
 	stop  func()
 }
 
-func newBox(t *testing.T, p *boxProber) *box {
+func boxOnly(t *testing.T) {
 	if os.Getenv("MYCE_TEST_MEMORY_BOX") != "1" {
 		t.Skip("set MYCE_TEST_MEMORY_BOX=1 in a container with 3.5 GiB")
 	}
+}
+
+func newBox(t *testing.T, p *boxProber) *box {
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -221,7 +224,7 @@ func (b *box) lost(most time.Duration) map[string]string {
 		done = len(b.api.results)
 		for _, r := range b.api.results {
 			if r.Outcome != contract.OutcomeAccepted {
-				lost[r.Ref.Job] = fmt.Sprintf("%s at %d MiB", r.Outcome, r.Peaks["ram"].Bytes>>20)
+				lost[r.Ref.Job] = fmt.Sprintf("%s at %d MiB, last read at %d", r.Outcome, r.Peaks["ram"].Bytes>>20, r.PeakSamples["ram"]>>20)
 			}
 		}
 		b.api.mu.Unlock()
@@ -242,6 +245,7 @@ func (b *box) lost(most time.Duration) map[string]string {
 //	    echo "+cpu +memory +io +pids" > cgroup.subtree_control && echo $$ > worker/cgroup.procs
 //	    cd /tmp && exec /box/worker.test -test.run "^TestMemoryBox" -test.v'
 func TestMemoryBox(t *testing.T) {
+	boxOnly(t)
 	type grower struct {
 		n    int
 		size uint64 // MiB
@@ -301,32 +305,53 @@ func TestMemoryBox(t *testing.T) {
 	}
 }
 
-// Another program takes a little more than is left. One of six equal jobs makes
-// up for it, so one goes, however often the worker looks while it does.
-func TestMemoryBoxOneIsEnough(t *testing.T) {
-	p := &boxProber{warns: true}
-	b := newBox(t, p)
-	b.add("production", "production", 900, "hold", 800, 0, 0)
-	for i := range 6 {
-		b.add(fmt.Sprint("job", i+1), "experiment", 330, "hold", 300, 0, 0)
-	}
-	time.Sleep(time.Second)
-	s, _ := p.Memory(t.Context(), nil)
-	other := exec.Command(b.exe, "memory-box-job", "hold", fmt.Sprint((s.Pools[0].FreeBytes-s.Pools[0].ReserveBytes)>>20+60), "0", "0")
-	if err := other.Start(); err != nil {
-		t.Fatal(err)
-	}
-	lost := b.lost(boxTime + 5*time.Second)
-	other.Wait()
-	b.stop()
-	if kills := boxRead("memory.events", "oom_kill") - b.kills; len(lost) != 1 || lost["production"] != "" || kills > 0 {
-		t.Errorf("lost %v, the kernel killed %d; want one job", lost, kills)
+// Another program takes more than is left, and every job is inside its grant.
+// Of six equal jobs only as many go as make up for it, however often the worker
+// looks while they do. Nothing but the fall itself tells of a fast one: the OS
+// reports trouble once all tasks stall, and by then the kernel has chosen.
+func TestMemoryBoxAnotherProgram(t *testing.T) {
+	boxOnly(t)
+	for _, c := range []struct {
+		name  string
+		warns bool
+		more  int // MiB past what is free above the reserve
+		takes func(mib int) []any
+		lost  int
+	}{
+		{"a little at once", true, 60, func(mib int) []any { return []any{"hold", mib, 0, 0} }, 1},
+		{"all there is in seconds", false, 500, func(mib int) []any { return []any{"grow", 400, 1, 1, mib} }, 2},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p := &boxProber{warns: c.warns}
+			b := newBox(t, p)
+			b.add("production", "production", 900, "hold", 800, 0, 0)
+			for i := range 6 {
+				b.add(fmt.Sprint("job", i+1), "experiment", 330, "hold", 300, 0, 0)
+			}
+			time.Sleep(time.Second)
+			s, _ := p.Memory(t.Context(), nil)
+			args := []string{"memory-box-job"}
+			for _, a := range c.takes(int((s.Pools[0].FreeBytes-s.Pools[0].ReserveBytes)>>20) + c.more) {
+				args = append(args, fmt.Sprint(a))
+			}
+			other := exec.Command(b.exe, args...)
+			if err := other.Start(); err != nil {
+				t.Fatal(err)
+			}
+			lost := b.lost(boxTime + 5*time.Second)
+			other.Wait()
+			b.stop()
+			if kills := boxRead("memory.events", "oom_kill") - b.kills; len(lost) != c.lost || lost["production"] != "" || kills > 0 {
+				t.Errorf("lost %v, the kernel killed %d; want %d jobs gone by the worker's stop", lost, kills, c.lost)
+			}
+		})
 	}
 }
 
 // An Intel job is asked to leave, never killed, and this one stays. The worker
 // still has to stop the one that grows before the kernel picks for itself.
 func TestMemoryBoxOneWontLeave(t *testing.T) {
+	boxOnly(t)
 	b := newBox(t, &boxProber{warns: true})
 	b.add("production", "production", 900, "hold", 800, 0, 0)
 	stays := b.add("stays", "experiment", 400, "deaf", 900)
