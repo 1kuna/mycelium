@@ -527,11 +527,13 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 	f.want("home b c", "")
 	n := f.members["home"]
 	for range 30 {
-		over := make(chan struct{})
+		last, over := make(chan struct{}), make(chan struct{})
+		go n.watchDisk(last)
+		time.Sleep(200 * time.Microsecond)
+		close(last)
 		go n.watchDisk(over)
-		time.Sleep(time.Millisecond)
+		time.Sleep(50 * time.Millisecond) // it hears of its own try
 		close(over)
 	}
-	time.Sleep(200 * time.Millisecond)
 	must(t, n.Err())
 }
