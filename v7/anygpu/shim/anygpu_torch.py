@@ -324,6 +324,22 @@ def install(torch):
                 k = (off / fair[1]).argmax()
                 return f"output {i}: off by {had[0]:.2g} times right rounding here, {had[1]:.2g} at worst ({a[k].item():.6g} for {r[k].item():.6g}); {MARGIN} is allowed", room
         return "", room
+    def close(got, ref):
+        """whether every number is as near as rounding it alone allows, as most right answers are, and if not, which numbers of each large
+        output to look at closer: the thousand worst and some at random"""
+        fine, closer = True, []
+        for a, r in zip(got, ref):
+            closer.append(None)
+            if a.shape != r.shape or a.is_complex(): fine = False; continue
+            if a.dtype not in EPS: fine = fine and torch.equal(a.cpu(), r.to(a.dtype)); continue
+            typical, worst = steps(a.dtype); eps, a, r = EPS[a.dtype], flat64(a).flatten(), flat64(r).flatten()
+            if not a.numel(): continue
+            off = (a - r).abs_().div_(r.abs().add_(2 * torch.finfo(torch.float32).tiny).mul_(eps))
+            if off.max() <= MARGIN * worst and rms(off) <= MARGIN * typical: continue      # never so with a NaN
+            fine = False
+            if a.numel() > 2**17: closer[-1] = torch.cat([off.nan_to_num_(math.inf).topk(1000).indices, torch.randint(a.numel(), (2**16,), generator=pick_gen)])
+        return fine, closer if all(a.dtype in EPS for a in got) else [None] * len(got)
+    pick_gen = torch.Generator()
     def sensitivity(run, args, kw, ref, tries):
         """how much each exact output moves with its own inputs, squared: for a relative change of 1, from one far too small to
         matter. Where it jumps instead, as when rounding to whole numbers, rounding explains nothing, so that counts as zero."""
@@ -388,6 +404,11 @@ def install(torch):
     def linear_backward(x, grad, weight, mask):                     # only Apple's GPU has it as one operation
         flat = lambda t: t.reshape(-1, t.shape[-1])
         return [g() if y else None for g, y in zip((lambda: grad @ weight, lambda: flat(grad).T @ flat(x), lambda: flat(grad).sum(0)), (mask[0], mask[1] or mask[2], mask[2]))]
+    def batch_norm(x, weight, bias, mean, var, training, momentum, eps):                     # NVIDIA's own; the rest of its results is working room
+        return A.native_batch_norm(x, weight, bias, mean, var, training, momentum, eps)[0]
+    def batch_norm_backward(x, grad, weight, mean, var, save_mean, save_var, eps, room):     # only training uses it
+        d = [0, *range(2, x.dim())]; m, v = x.mean(d), x.var(d, correction=0)
+        return A.native_batch_norm_backward(grad, x, weight, mean, var, m, (v + eps).rsqrt(), True, eps, [True] * 3)
     def plain(schema, args, kw, before=False):                      # each GPU has its own fused attention; the CPU's plain one is the reference
         """before: how large a gradient's terms are before they cancel, which they do where the attention is almost certain"""
         n = dict(zip([a.name for a in schema.arguments], args)) | kw
@@ -412,17 +433,49 @@ def install(torch):
     def sparse(xs): return any(is_t(x) and x.layout is not torch.strided for x in xs)       # tables that list only what isn't zero
     def skipped(name): R["check_skipped"][name] = R["check_skipped"].get(name, 0) + 1
 
-    # A run looks at its first operations only. Every one it looks at costs the program some microseconds, for good.
-    QUIET, PATIENCE = 2000, 60                                     # operations without a new kind; seconds of checking in one run
-    calls, mine, calm, spent = set(), threading.local(), 0, 0.0
+    # A run looks at the first call of each kind, and for the rest of its life at one drawn operation now and then, so that all of
+    # that takes SHARE of its time. The draw goes through the operations in a random order, each once before any comes again: one
+    # that runs once in a step is looked at as often as one that runs a hundred times. Between looks the watch is off, because
+    # it costs every operation some microseconds.
+    QUIET, PATIENCE = 2000, 60                                     # operations without a new kind; seconds of checking first calls in one run
+    SHARE, WATCHED = .01, 15e-6                                    # of the run's time; what watching one operation costs, in seconds
+    calls, mine, calm, spent, dice = set(), threading.local(), 0, 0.0, __import__("random").Random()     # its own dice: the program's give the same numbers with it
+    often, last, deck, drawn, due, glance, bill = collections.Counter(), {}, [], None, None, 0, 0.0
     def look(f):
-        nonlocal calm
+        nonlocal calm, drawn, due, glance, bill
         new, w = f not in calls, getattr(mine, "watch", None)
         if new: calls.add(f); calm = 0
-        if new and not w and spent < PATIENCE and not _len_torch_dispatch_stack():     # never between the program's own modes
+        if w:
+            if drawn is None and (calm > QUIET or spent > PATIENCE) and _get_current_dispatch_mode() is w:
+                mine.watch = None; w.__exit__(None, None, None)
+                if due is None: due = T0 + spent / max(R["checked"], 1) / SHARE * dice.uniform(.5, 1.5)
+            return
+        glance -= 1
+        if glance <= 0 and due is not None:
+            glance = dice.randrange(1, 200)
+            if drawn is None and time.time() >= due and not _len_torch_dispatch_stack():
+                if not deck:                                        # last those not used lately, such as to set up
+                    deck.extend(often); dice.shuffle(deck); deck.sort(key=lambda k: last[k] > often.total() - QUIET)
+                one = deck.pop()                                    # and which of its calls among the next thousand operations
+                drawn, bill = [one, dice.randrange(max(1, round(1000 * often[one] / often.total()))), 5000], 0.0
+                calm = QUIET + 1; mine.watch = Watch(); mine.watch.__enter__(); return
+        if new and spent < PATIENCE and not _len_torch_dispatch_stack():     # never between the program's own modes
             mine.watch = Watch(); mine.watch.__enter__()
-        elif w and (calm > QUIET or spent > PATIENCE) and _get_current_dispatch_mode() is w:
-            mine.watch = None; w.__exit__(None, None, None)
+    def draw(f, flat):
+        """is this call the drawn one?"""
+        nonlocal drawn, bill
+        one = f, next((x.dtype for x in flat if is_t(x)), None)
+        often[one] += 1; last[one] = often.total()
+        if drawn is None: return False
+        bill += WATCHED; drawn[2] -= 1
+        if one == drawn[0]:
+            drawn[1] -= 1
+            if drawn[1] < 0: return True
+        if drawn[2] < 0: del often[drawn[0]]; settle()              # the program only used it earlier, such as to set up
+        return False
+    def settle():
+        nonlocal drawn, due
+        drawn, due = None, time.time() + bill / SHARE * dice.uniform(.5, 1.5)
 
     class Watch(TorchDispatchMode):
         def __torch_dispatch__(self, f, types_, args=(), kw=None):
@@ -430,7 +483,7 @@ def install(torch):
                 return self.each(f, args, kw or {})
 
         def each(self, f, args, kw):
-            nonlocal calm, spent
+            nonlocal calm, spent, bill
             flat = tree_flatten((args, kw))[0]
             gpu = any(on_gpu(x) for x in flat) or any(type(x) is Device and x.type == real for x in flat)
             if not gpu: return f(*args, **kw)
@@ -441,7 +494,7 @@ def install(torch):
                 return self.random(f, args, kw)
             s = f._schema
             view = any(a.alias_info is not None and not a.alias_info.is_write for a in s.arguments)
-            key = None
+            key, turn = None, False
             if not view and name.split("::")[1] not in NO_VALUE:
                 (key, more), planted = sig(f, flat), WRONG
                 key = key, planted
@@ -449,32 +502,60 @@ def install(torch):
                     known = seen.setdefault(key, set())
                     if more in known or len(known) >= SAMPLES: key = None
                     else: known.add(more)
+                    turn = not CHECK and draw(f, flat)
+                    if not CHECK and spent > PATIENCE: key = None
             calm = calm + 1 if key is None else 0
-            if key is None or not CHECK and spent > PATIENCE: return self.jit(name, self.go(f, args, kw), s)
+            if CHECK and key is not None: return self.judge(f, args, kw, flat, key, more)
+            if key is None and not turn: return self.jit(name, self.go(f, args, kw), s)
+            getattr(torch, real).synchronize()                     # waiting for work the program had to do anyway is no cost of this
             began = time.time()
+            if turn: key, more = "drawn", None; seen[key] = set()
+            try: return self.judge(f, args, kw, flat, key, more)
+            finally:
+                if turn: bill += time.time() - began; R["drawn"] = R.get("drawn", 0) + 1; settle()
+                else: spent += time.time() - began
+
+        def judge(self, f, args, kw, flat, key, more):
+            """run the operation, and see whether its answer is right"""
+            s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
             named = dict(zip([a.name for a in s.arguments], args)) | kw
             if (sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and name not in SPECTRUM
                     or name == "aten::_unique2" and not named.get("sorted", True) or sparse(flat)):
                 skipped(name)
                 return self.go(f, args, kw)
+            whole = args, kw
+            if not CHECK and "_foreach_" in name:                  # of a long list, some at random
+                n = len(args[0]); few = dice.sample(range(n), min(n, 8))
+                some = lambda x: [x[i] for i in few] if isinstance(x, (list, tuple)) and len(x) == n else x
+                args, kw = [some(x) for x in args], {k: some(x) for k, x in kw.items()}
             memo = {}
             def once(x):                      # keep "same tensor twice" the same on the CPU
                 if not is_t(x): return cpu(x)
                 return memo.setdefault(id(x), cpu(x))
             cargs, ckw = tree_map(once, args), tree_map(once, kw)
-            out = self.go(f, args, kw)
+            out = self.go(f, *whole)
             if "copy" in name and named.get("non_blocking"): getattr(torch, real).synchronize()
-            fit = (lambda *a, **k: plain(s, a, k)) if att else linear_backward if name == "aten::linear_backward" else f
+            fit = (lambda *a, **k: plain(s, a, k)) if att else {"aten::linear_backward": linear_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward}.get(name, f)
             wrote = [i for i, a in enumerate(s.arguments) if a.alias_info is not None and a.alias_info.is_write
                      or a.name in ("running_mean", "running_var") and "backward" not in name]     # PyTorch doesn't say that these are written
-            got = outputs(out, args, kw, wrote, s)
+            got = outputs(some(out) if whole[0] is not args else out, args, kw, wrote, s)
             if sparse(got): skipped(name); return self.jit(name, out, s)
             part = slice(SPECTRUM[name], SPECTRUM[name] + 1) if name in SPECTRUM else slice(None)
             got = got[part]
+            if name == "aten::cudnn_batch_norm": got = got[:1] + got[4:]
             run = lambda *a, **k: outputs(fit(*a, **k), a, k, wrote, s)[part]
-            ref, want = exact(run, cargs, ckw), exact(run, cargs, ckw, to=None)
+            ref = exact(run, cargs, ckw)
             if ref is None:
                 skipped(name); return self.jit(name, out, s)
+            same = lambda r: r.numel() == 0 or bool((r == r.flatten()[0]).all()) and (r.numel() > 1 or not r.any()) or r.is_floating_point() and not r.isfinite().any()
+            cut = lambda xs: xs
+            if not CHECK and len(got) == len(ref):
+                fine, closer = close(got, ref)
+                if fine and not all(same(r) for r in ref): R["checked"] += 1; return out
+                cut, everything = (lambda xs: [x if i is None or x is None else x.flatten()[i.to(x.device)] for x, i in zip(xs, closer)]), run
+                run = lambda *a, **k: cut(everything(*a, **k))
+            full, got, ref = ref, cut(got), cut(ref)
+            want = exact(run, cargs, ckw, to=None)
             if want is None: want = [r.to(g.dtype) for g, r in zip(got, ref)]           # only in a longer format, as for layer norm's 16-bit gradient
             if att or name == "aten::_linalg_solve_ex": got = got[:len(ref) if att else 1]     # the rest is working room, or how it got there
             got, want, ref = list(got), list(want), list(ref)
@@ -496,19 +577,19 @@ def install(torch):
                     reach, loss = sensitivity(run, cargs, ckw, ref, 8), own_loss(run, cargs, ckw, loss)
                     many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
                     single = torch.Tag.pointwise in f.tags and "backward" not in name
-                    size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]
+                    size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(full)]
+                    size = cut(size)
                     if any(x is not None for x in size): hidden = size
                     if single and short and re.search("addc|lerp|gelu", name):      # these round what they add up to that format first, which shows where the sum nearly cancels
                         inner, hidden = (own.to_real(), SUMS), [x.sqrt() + (0 if h is None else h) for x, h in zip(reach, size)]
                         reach = [torch.where(x.sqrt() > 2.1 * flat64(r).abs(), x, 0) for x, r in zip(reach, ref)]
                         if "lerp" in name: reach = [x.square() for x in size]      # Apple works this out in the program's own format
-                    if att and "backward" in name: hidden = [flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)]
+                    if att and "backward" in name: hidden = cut([flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)])
                     bad, room = compare(name, got, want, ref, reach, loss, inner, hidden, single=single)
                     if bad and "conv" in name and inner[1] is SUMS: bad, room = compare(name, got, want, ref, reach, loss, (torch.float32, CONVS), hidden)
                     if bad and short and not single:     # some GPUs also add up in the program's own format
                         if hidden: reach = [x if h is None else torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
                         bad, room = compare(name, got, want, ref, reach, loss, (own.to_real(), COARSE), coarse=True)
-            same = lambda r: r.numel() == 0 or bool((r == r.flatten()[0]).all()) and (r.numel() > 1 or not r.any()) or r.is_floating_point() and not r.isfinite().any()
             blank = not bad and all(same(r) for r in ref)
             if blank:                         # all one value, such as zeros or NaN: a wrong operation could give that too, so look at the next one as well
                 R["blank"][name] = R["blank"].get(name, 0) + 1
@@ -516,7 +597,6 @@ def install(torch):
                     blanks[key] = blanks.get(key, 0) + 1
                     if blanks[key] < SAMPLES: seen[key].discard(more)
             else: R["checked"] += 1
-            spent += time.time() - began
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
                 room = [(max(least, min(rel, plain_level(x.dtype))), rel, size) for (rel, size), x in zip(room, got)]
@@ -524,8 +604,8 @@ def install(torch):
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
-                report(torch, real)                               # whatever becomes of this process
-                if not CHECK: refuse(f"{f} gives a wrong answer here: {bad}")
+                try: CHECK or refuse(f"{f} gives a wrong answer here: {bad}")
+                finally: report(torch, real)                      # whatever becomes of this process
             return self.jit(name, out, s)
 
         def go(self, f, args, kw):

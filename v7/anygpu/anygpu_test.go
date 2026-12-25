@@ -345,6 +345,35 @@ x.abs().sqrt().sum().item()`)
 	}
 }
 
+// A run goes on looking at drawn operations, so an error that only later data
+// brings out stops it too.
+func TestRunNoticesALaterError(t *testing.T) {
+	python := os.Getenv("ANYGPU_PYTHON")
+	if python == "" {
+		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
+	}
+	for how, wrong := range map[string]bool{"right": false, "wrong": true} {
+		t.Run(how, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			env, err := Install(dir, "cuda", Run, "one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := exec.Command(python, "testdata/later.py", how)
+			c.Env = os.Environ()
+			for k, v := range env {
+				c.Env = append(c.Env, k+"="+v)
+			}
+			out, err := c.CombinedOutput()
+			r, readErr := ReadReport(dir)
+			if readErr != nil || (err != nil) != wrong || strings.Contains(strings.Join(r.Refused, ""), "tanh") != wrong {
+				t.Errorf("%v, %+v, %v: %s", err, r, readErr, out)
+			}
+		})
+	}
+}
+
 // A program may set its own PYTHONPATH or start children with a fresh
 // environment. The layer must still load in them, or they would not see the
 // GPU the program was written for.

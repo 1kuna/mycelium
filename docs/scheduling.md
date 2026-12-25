@@ -60,10 +60,13 @@ the version of the translation it was placed for; if its worker is updated
 before it starts, it is placed again.
 
 Every job that runs rebuilt also checks each kind of GPU operation the first
-time it uses it, for at most a minute, and stops at a wrong one. It looks no more
-once 2,000 operations have brought nothing new, until the program calls something
-it had not called before. So a fault that shows only later, or only at sizes the
-program had not reached yet, is missed.
+time it uses it, for at most a minute. After that it checks one drawn operation
+now and then, with the data of that moment, in about 1% of its time. Every
+operation the program uses gets its turn, in random order, before any comes again,
+so one that runs once in a step is checked as often as one that runs a hundred
+times. At a wrong one the job stops, the form is refused, and the job runs again as
+written. [How long that takes to find an error](#checks-in-every-rebuilt-job) depends
+on the program.
 
 A job that fails in a rebuilt form for any reason runs again as written, never in
 another form, and the form is refused if that succeeds. Running out of time or
@@ -127,15 +130,16 @@ What it doesn't promise:
   number of dimensions, rough sizes and options such as `dim`. Up to eight more
   are checked if the answer is all one value, such as zeros, or if a decimal
   option, the order of the numbers in memory or the start of a slice differs.
-- **Later jobs aren't checked.** An error that only other inputs trigger, such as
-  larger numbers than the checked job had, reaches the results of later jobs of
-  the same kind.
+- **Later jobs are only sampled.** An error that only other inputs trigger, such as
+  larger numbers than the checked job had, can reach the results of later jobs of
+  the same kind before a drawn check meets it. They are marked once it does.
 - **A few functions lose very small answers on any GPU:** `expm1`, `erfc`,
   softplus, log-sigmoid, ELU, mish and the far tail of GELU add or subtract 1 on the
   way. Below about 0.000001 their answers aren't judged in 32-bit.
 - **Some operations have no answer to compare with:** decompositions with
   several right answers (of SVD and `eigh` the singular values and eigenvalues
-  are compared), sparse tables, and what the CPU doesn't have. Inputs and outputs
+  are compared), sparse tables, and what the CPU doesn't have, such as the
+  backward step of max pooling on Apple. Inputs and outputs
   over 1 GB are skipped too. If a form is refused or unproven, the reason names what
   could not be judged, also operations that only ever gave one value.
 
