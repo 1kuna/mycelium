@@ -288,6 +288,7 @@ type AttemptReport struct {
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
 	FilesStay       bool               `json:"files_stay,omitempty"` // its files can't be deleted, though the worker keeps trying
+	Held            string             `json:"held,omitempty"`       // the error that keeps an attempt whose processes are gone from finishing here
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`

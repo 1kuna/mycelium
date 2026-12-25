@@ -577,8 +577,11 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
-	if j.State == contract.StateRunning {
-		return nil
+	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+	if j.State == contract.StateRunning || j.State == contract.StateStopping {
+		if r := q.late(a); r != nil || j.State == contract.StateRunning {
+			return r
+		}
 	}
 	if r := coreReason(j); r != nil {
 		return r
@@ -592,6 +595,33 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	}
 	if q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
+	}
+	return r
+}
+
+// late says what holds up an attempt that ended, or was told to, and should
+// have given its room back by now.
+func (q *Queue) late(a *store.Attempt) *contract.Reason {
+	if a == nil || !a.Live() {
+		return nil
+	}
+	var held string
+	if m := q.machines[a.Machine]; m != nil {
+		held = m.held[a.Ref]
+	}
+	now, due := q.clock.Now(), a.ReleaseBy
+	if due.IsZero() && held != "" && !a.ExitedAt.IsZero() { // without an error it may be sending large outputs
+		due = a.ExitedAt.Add(q.window(a.Machine))
+	}
+	if due.IsZero() || !now.After(due) {
+		return nil
+	}
+	by := now.Add(q.window(a.Machine))
+	r := &contract.Reason{Code: contract.ReasonReleasing, Owner: contract.OwnerMycelium, Machine: a.Machine, By: &by,
+		Clears: "the worker hands in its result", Detail: "it should have left by " + due.Format(time.RFC3339),
+		Next: "Mycelium keeps trying; if this stays, check the worker log on " + a.Machine}
+	if held != "" {
+		r.Detail += ", but the worker can't finish it: " + held
 	}
 	return r
 }

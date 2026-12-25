@@ -215,6 +215,7 @@ type machine struct {
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
+	held    map[contract.AttemptRef]string // see contract.AttemptReport
 
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 	inFlight          bool // the last round planned from carried evidence while its own was in flight

@@ -2986,6 +2986,88 @@ func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 	}
 }
 
+// A job that was still being prepared when its worker restarted starts over in
+// an empty folder, but the queue keeps the output it already has. Its later
+// output follows that, so its result still arrives and its room comes free.
+func TestRestartBeforeStartKeepsTheLogInStep(t *testing.T) {
+	const sent = "environment ready\n"
+	begin := func(t *testing.T) *harness {
+		h := newHarness(t)
+		h.cycle()
+		l := *start(ref1).Launch
+		dirs := attemptDirs(h.root, "job-1-1")
+		leftover := filepath.Join(dirs.Work, "half staged")
+		if err := errors.Join(makeDirs(dirs), os.WriteFile(leftover, nil, 0o600),
+			os.WriteFile(filepath.Join(dirs.Root, "log"), []byte(sent), 0o600),
+			os.WriteFile(filepath.Join(dirs.Root, contract.LogSentFile), fmt.Append(nil, len(sent)), 0o600),
+			writeRecord(h.root, record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateInstallerLogs: true})); err != nil {
+			t.Fatal(err)
+		}
+		h.api.mu.Lock()
+		h.api.logs, h.api.logBytes = []string{sent}, map[contract.AttemptRef]int64{ref1: int64(len(sent))}
+		h.api.mu.Unlock()
+		h.restart()
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+			t.Fatalf("the folder of the earlier try was not emptied: %v", err)
+		}
+		return h
+	}
+	finish := func(t *testing.T, h *harness, want string) {
+		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
+		h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		if got := strings.Join(h.api.logs, ""); got != want {
+			t.Fatalf("logs %q, want %q", got, want)
+		}
+	}
+	t.Run("less than was sent", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
+		finish(t, h, sent+"Terminated\n")
+	})
+	t.Run("more than was sent", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("a first line longer than that\n"))
+		finish(t, h, sent+"a first line longer than that\n")
+	})
+	t.Run("the queue takes no log", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
+		fail := func(v bool) { h.api.mu.Lock(); h.api.logsOffline = v; h.api.mu.Unlock() }
+		fail(true)
+		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
+		h.until(func() bool { r, _ := h.report(ref1); return r.Phase == contract.PhaseExited && r.Held != "" }, false)
+		fail(false)
+		h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	})
+	// What an older worker left, and what losing power can leave.
+	t.Run("its log is gone", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
+		h.api.setOffline(true)
+		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
+		h.until(h.phase(ref1, contract.PhaseExited), false)
+		h.stop()
+		h.w.wg.Wait()
+		root := attemptDirs(h.root, "job-1-1").Root
+		if err := errors.Join(os.WriteFile(filepath.Join(root, "log"), []byte("Terminated\n"), 0o600),
+			os.RemoveAll(filepath.Join(root, contract.LogSentFile))); err != nil {
+			t.Fatal(err)
+		}
+		h.api.setOffline(false)
+		h.boot()
+		h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		if got := strings.Join(h.api.logs, ""); got != sent+"Terminated\n" {
+			t.Fatalf("logs %q", got)
+		}
+	})
+}
+
 type installerRecoveryRunner struct {
 	*fakeRunner
 	step    string
