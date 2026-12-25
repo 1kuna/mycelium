@@ -73,9 +73,8 @@ type Job struct {
 	StartBy       *time.Time         `json:"start_by,omitempty"`  // production start deadline, set when the job becomes ready
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
-	// StartWait pauses the relative production window for capacity or a build.
-	StartWait      *time.Time `json:"start_wait,omitempty"`
-	StartBuildWait *BuildWait `json:"start_build_wait,omitempty"`
+	// StartWait is when the plan's current wait paused the relative production window.
+	StartWait *time.Time `json:"start_wait,omitempty"`
 
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
@@ -392,26 +391,20 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt of one build on a worker. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	Fingerprint   string              `json:"fingerprint,omitempty"`
-	BuildElapsed  time.Duration       `json:"build_elapsed,omitempty"`
-	DiskBytes     uint64              `json:"disk_bytes,omitempty"`
-	ID            string              `json:"id"`
-	Key           string              `json:"key"`
-	Form          *contract.FormBuild `json:"form,omitempty"`          // it is rebuilt for another GPU
-	ProgressUntil time.Time           `json:"progress_until,omitzero"` // end of the latest installer progress
-	Recovering    bool                `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
-	Fault         *BuildFault         `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool                `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint  string              `json:"fingerprint,omitempty"`
+	BuildElapsed time.Duration       `json:"build_elapsed,omitempty"`
+	DiskBytes    uint64              `json:"disk_bytes,omitempty"`
+	ID           string              `json:"id"`
+	Key          string              `json:"key"`
+	Form         *contract.FormBuild `json:"form,omitempty"`       // it is rebuilt for another GPU
+	Recovering   bool                `json:"recovering,omitempty"` // waiting for the successor's first complete cache inventory
+	Fault        *BuildFault         `json:"fault,omitempty"`      // the worker's failure report, until the next plan settles it
+	Ended        bool                `json:"ended,omitempty"`      // the build is over; the next plan clears it
 }
 
-// End stops the build's progress now. The receipt stays until the next plan
-// pass, which ends the start windows paused on it with credit up to here.
-func (p Preparation) End(now time.Time) *Preparation {
-	if now.Before(p.ProgressUntil) {
-		p.ProgressUntil = now
-	}
-	p.Ended = true
-	p.Recovering = false
+// End marks the build over. The receipt stays until the next plan pass.
+func (p Preparation) End() *Preparation {
+	p.Ended, p.Recovering = true, false
 	return &p
 }
 
@@ -420,23 +413,6 @@ func (p Preparation) End(now time.Time) *Preparation {
 type BuildFault struct {
 	Cause *contract.Cause `json:"cause"`
 	Log   string          `json:"log,omitempty"`
-}
-
-// BuildWait links a paused start window to shared preparation progress.
-type BuildWait struct {
-	Machine string `json:"machine"`
-	Receipt string `json:"receipt"`
-}
-
-// BuildProgress is the last instant covered by this exact preparation
-// receipt. Expiry of progress evidence ends the wait.
-func (j *Job) BuildProgress(receipts []*Preparation) *time.Time {
-	for _, p := range receipts {
-		if j.StartBuildWait != nil && p.ID == j.StartBuildWait.Receipt {
-			return &p.ProgressUntil
-		}
-	}
-	return nil
 }
 
 // RegisteredExtension persists registration order independently of the

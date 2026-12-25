@@ -140,7 +140,9 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 	}
 }
 
-func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
+// A production job failed at its ten-minute start window with zero starts: its
+// environment had waited all that time to be built, and its retry met the same.
+func TestPendingPreparationPausesProductionWindow(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -161,9 +163,13 @@ func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
 	f.clock.Advance(10 * time.Second)
 	m.checkin()
 	f.tick()
-	if got := f.job(a.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("pending build paused the production window: %s %s", got.State, got.DiagnosticCode)
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentPending)
+	// Tool setup, unpacking and publishing report no installer progress.
+	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID}}
+	for range 10 {
+		f.step()
 	}
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentBuilding)
 	if got := f.job(b.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("absolute start_by did not expire: %s %s", got.State, got.DiagnosticCode)
 	}
@@ -452,7 +458,7 @@ func TestSlowPreparationRetainsProductionWindowAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
+func TestSilentMachineSpendsStartWindowDuringBuild(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -472,10 +478,12 @@ func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
 		f.step()
 	}
 	assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
-	f.clock.Advance(4 * time.Hour)
-	f.tick()
+	for range 10 {
+		f.clock.Advance(time.Minute)
+		f.tick()
+	}
 	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("stale build evidence paused the window: %s %s", got.State, got.DiagnosticCode)
+		t.Fatalf("a build on a silent machine paused the window: %s %s", got.State, got.DiagnosticCode)
 	}
 }
 

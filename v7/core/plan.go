@@ -1058,24 +1058,12 @@ func (q *Queue) updateStartWait(w *txn, j *store.Job, p contract.Plan) {
 	if j == nil {
 		return
 	}
-	state := p.Environments[j.ID].State
-	var build *store.BuildWait
-	if j.State == contract.StateQueued && j.CancelledAt == nil {
-		build = q.activeBuildWait(w, p, j)
-	}
-	wait := j.State == contract.StateQueued && j.CancelledAt == nil &&
-		(build != nil || (state == "" || state == contract.EnvironmentReady) && capacityWait(p.Reasons[j.ID].Code))
-	sameBuild := build == nil && j.StartBuildWait == nil || build != nil && j.StartBuildWait != nil && *build == *j.StartBuildWait
-	// The release before this one can't read a build's receipt, so going back to
-	// it would lose the pause. Move the saved deadline on before much is at stake.
-	save := j.StartWait != nil && build != nil && w.now.Sub(*j.StartWait) >= min(time.Minute, j.StartBy.Sub(*j.StartWait)/2)
-	if j.StartWait != nil && (!wait || !sameBuild || save) {
-		j = w.job(j.ID)
-		q.endStartWait(j, w.now)
-	}
-	if wait && j.StartWait == nil && !w.now.After(*j.StartBy) {
-		j = w.job(j.ID)
-		j.StartWait, j.StartBuildWait = tptr(w.now), build
+	wait := j.State == contract.StateQueued && j.CancelledAt == nil && pausesWindow(p.Reasons[j.ID].Code)
+	switch {
+	case !wait && j.StartWait != nil:
+		q.endStartWait(w.job(j.ID), w.now)
+	case wait && j.StartWait == nil && !w.now.After(*j.StartBy):
+		w.job(j.ID).StartWait = tptr(w.now)
 	}
 }
 
