@@ -5,6 +5,10 @@ import (
 	"testing"
 
 	"mycelium/v7/internal/testhost"
+	"mycelium/v7/store"
 )
 
-func TestMain(m *testing.M) { os.Exit(testhost.Main(m)) }
+func TestMain(m *testing.M) {
+	store.NoPowerCuts()
+	os.Exit(testhost.Main(m))
+}

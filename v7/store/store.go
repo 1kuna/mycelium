@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net/url"
@@ -229,6 +230,18 @@ func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
 	return d, nil
 }
 
+var noPowerCuts bool
+
+// NoPowerCuts has every database this test program opens leave its commits to
+// the system, which keeps them if the program dies but not if the power goes.
+// Waiting for the disk took most of a queue test's time.
+func NoPowerCuts() {
+	if flag.Lookup("test.run") == nil {
+		panic("store: NoPowerCuts outside a test")
+	}
+	noPowerCuts = true
+}
+
 // openLocked opens the database file at path.
 func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	name, err := sqlitePath(path)
@@ -264,7 +277,7 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 		}
 	}
 	sync := "FULL"
-	if s != nil {
+	if s != nil || noPowerCuts {
 		sync = "OFF"
 	}
 	d, err := openDatabase(name, clock, sync)
