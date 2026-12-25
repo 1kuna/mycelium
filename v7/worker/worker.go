@@ -1268,12 +1268,14 @@ func (w *worker) cycle(ctx context.Context) {
 func (w *worker) prefetch(ctx context.Context, job string) {
 	stager, ok := w.cfg.Stager.(interface {
 		Prefetch(ctx, next context.Context, l contract.Launch) error
+		Idle(context.Context)
 		Evictions() uint64
 	})
 	jobs, known := w.cfg.API.(contract.PrefetchSource)
 	if !ok || !known {
 		return
 	}
+	w.wg.Go(func() { stager.Idle(ctx) })
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if job == "" {

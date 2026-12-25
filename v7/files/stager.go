@@ -632,9 +632,9 @@ func (s *Stager) keyLock(key string) *entry {
 // enter takes key's lock to stage it for a job, or ahead of one.
 func (s *Stager) enter(ctx context.Context, key string) (func(), error) {
 	e := s.keyLock(key)
-	started := s.giveWay.starts(ctx, e)
+	done := s.giveWay.needs(ctx, e)
 	if err := e.Acquire(ctx, 1); err != nil {
-		started()
+		done()
 		return nil, err
 	}
 	if a, _ := ctx.Value(aheadKey{}).(*ahead); a != nil {
@@ -642,7 +642,7 @@ func (s *Stager) enter(ctx context.Context, key string) (func(), error) {
 	}
 	return func() {
 		e.Release(1)
-		started()
+		done()
 	}, nil
 }
 

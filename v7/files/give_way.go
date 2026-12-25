@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/bits"
 	"net/http"
 	"os"
 	"sync"
@@ -15,12 +16,7 @@ import (
 	"mycelium/v7/contract"
 )
 
-const (
-	// fullLink is how late a reply shows a full link: the delay a background
-	// transfer may add at most (RFC 6817).
-	fullLink = 100 * time.Millisecond
-	askEvery = 8 * mib // with spare network
-)
+const askEvery = 8 * mib // with spare network
 
 type startingKey struct{}
 type aheadKey struct{}
@@ -41,53 +37,104 @@ type entry struct {
 // can't wait. They stand aside while a job starting here copies its inputs,
 // except for the one it needs, which goes on at full speed. Otherwise they take
 // turns, and keep asking the queue for a small reply. Once one is late the link
-// is full, and they wait for a reply after each MiB until one is in time.
+// is full, and they wait for a reply after each MiB until one is in time. Late
+// is against what this machine's replies usually take while it copies nothing.
 type giveWay struct {
-	ask  func(context.Context) (late bool) // nil without a queue
+	ask  func(context.Context) time.Duration // how long a reply took; nil without a queue
 	turn chan struct{}
 
 	mu       sync.Mutex
 	starting int
-	changed  chan struct{} // closed when starting or an entry's wanted changes
+	ahead    int
+	changed  chan struct{} // closed when starting, ahead or an entry's wanted changes
+	timing   bool          // a reply while nothing is copied
+	idle     [65]int       // such replies by bits.Len64 of the time they took
 
 	// Of whoever has the turn.
 	full  bool
 	read  int // since asking
 	asked time.Time
-	reply chan bool // nil once it came
+	reply chan time.Duration // nil once it came
 }
 
 func newGiveWay(t contract.Transfer) *giveWay {
 	g := &giveWay{turn: make(chan struct{}, 1), changed: make(chan struct{}), full: true}
 	if queue, ok := t.(*transfer); ok {
-		g.ask = queue.late
+		g.ask = queue.ping
 	}
 	return g
 }
 
-// late asks for a small reply. A queue that refuses to answer has nothing to
-// make way for.
-func (t *transfer) late(ctx context.Context) bool {
+// ping times a small reply. A queue that refuses to answer has nothing to make
+// way for: 0.
+func (t *transfer) ping(ctx context.Context) time.Duration {
 	start := time.Now()
 	res, done, err := t.do(ctx, &pace{}, http.MethodGet, "/api/ping", nil, 0, nil)
-	if err != nil {
-		return errors.Is(err, errStalled)
+	if err == nil {
+		defer done()
+		io.Copy(io.Discard, res.Body)
+	} else if !errors.Is(err, errStalled) {
+		return 0
 	}
-	defer done()
-	io.Copy(io.Discard, res.Body)
-	return time.Since(start) > fullLink
+	return time.Since(start)
 }
 
-// starts notes that a job starting here needs e, until the returned func.
-func (g *giveWay) starts(ctx context.Context, e *entry) func() {
-	if ctx.Value(startingKey{}) == nil {
-		return func() {}
+// Idle times one of the queue's replies if nothing is being copied here, to
+// learn what is usual for this machine.
+func (s *Stager) Idle(ctx context.Context) {
+	g := s.giveWay
+	g.mu.Lock()
+	changed := g.changed
+	skip := s.nas == "" || g.ask == nil || g.timing || g.starting+g.ahead > 0
+	g.timing = g.timing || !skip
+	g.mu.Unlock()
+	if skip {
+		return
 	}
+	took := g.ask(ctx)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.timing = false
+	if took > 0 && changed == g.changed {
+		g.idle[bits.Len64(uint64(took))]++
+	}
+}
+
+// late reports a reply that takes well over the median one while nothing is
+// copied: never under twice as long, always from four times. The median holds
+// through spells of other machines' traffic. Without one yet this is it: a copy's first
+// question waits until nothing is under way.
+func (g *giveWay) late(took time.Duration) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	total, below := 0, 0
+	for _, n := range g.idle {
+		total += n
+	}
+	for size, n := range g.idle {
+		if below += n; 2*below > total {
+			return bits.Len64(uint64(took)) > size+1
+		}
+	}
+	if took > 0 {
+		g.idle[bits.Len64(uint64(took))]++
+	}
+	return false
+}
+
+// needs notes that a job starting here, or a copy ahead of one, needs e, until
+// the returned func.
+func (g *giveWay) needs(ctx context.Context, e *entry) func() {
+	starting := ctx.Value(startingKey{}) != nil
 	add := func(n int) {
 		g.mu.Lock()
 		defer g.mu.Unlock()
-		g.starting += n
-		e.wanted += n
+		if starting {
+			g.starting += n
+			e.wanted += n
+		} else {
+			g.ahead += n
+		}
 		close(g.changed)
 		g.changed = make(chan struct{})
 	}
@@ -175,17 +222,17 @@ func (g *giveWay) took(ctx context.Context, e *entry, n int) {
 	}
 	g.read += n
 	if g.reply == nil && (g.full || g.read >= askEvery) {
-		reply := make(chan bool, 1)
+		reply := make(chan time.Duration, 1)
 		g.reply, g.asked, g.read = reply, time.Now(), n
 		go func() { reply <- g.ask(context.WithoutCancel(ctx)) }()
 	}
 	if g.reply == nil || g.full && g.read < mib {
 		return
 	}
-	if !g.full && time.Since(g.asked) <= fullLink {
+	if !g.full && !g.late(time.Since(g.asked)) {
 		select {
-		case g.full = <-g.reply:
-			g.reply = nil
+		case took := <-g.reply:
+			g.full, g.reply = g.late(took), nil
 		default:
 		}
 		return
@@ -197,8 +244,8 @@ func (g *giveWay) took(ctx context.Context, e *entry, n int) {
 			return
 		}
 		select {
-		case g.full = <-g.reply:
-			g.reply = nil
+		case took := <-g.reply:
+			g.full, g.reply = g.late(took), nil
 			return
 		case <-changed:
 		case <-ctx.Done():

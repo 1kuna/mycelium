@@ -936,17 +936,23 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 	}
 	// start copies ahead of need until the queue is asked a second time, and
 	// leaves that question open until reply is closed.
+	const usual = 5 * time.Millisecond
 	start := func(t *testing.T, reply chan struct{}, late func(n int) bool) *rig {
 		r := &rig{Stager: NewStager(t.TempDir(), nas, nil, NewSweeper(0)), done: make(chan error, 1)}
 		r.ctx, r.stop = context.WithCancel(t.Context())
 		r.next, r.end = context.WithCancel(r.ctx)
-		r.giveWay.ask = func(context.Context) bool {
+		r.giveWay.ask = func(context.Context) time.Duration { return usual }
+		r.Idle(t.Context())
+		r.giveWay.ask = func(context.Context) time.Duration {
 			r.asked++
 			n := r.asked
 			if n > 1 {
 				<-reply
 			}
-			return late(n)
+			if late(n) {
+				return 4 * usual
+			}
+			return usual
 		}
 		go func() { r.done <- r.Prefetch(r.ctx, r.next, ahead) }()
 		synctest.Wait()
@@ -984,7 +990,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 		"stands aside while a job starts": func(t *testing.T) {
 			reply := make(chan struct{})
 			r := start(t, reply, quick)
-			started := r.giveWay.starts(context.WithValue(t.Context(), startingKey{}, true), r.keyLock("another"))
+			started := r.giveWay.needs(context.WithValue(t.Context(), startingKey{}, true), r.keyLock("another"))
 			close(reply)
 			synctest.Wait()
 			if r.asked > 2 || len(r.done) != 0 {
@@ -1007,26 +1013,51 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 				t.Fatalf("full: %v, asked %d times for %d MiB", err, r.asked, size/mib)
 			}
 		},
-		"waits for a reply only once it is late": func(t *testing.T) {
-			reply := make(chan bool)
-			g := &giveWay{changed: make(chan struct{}), ask: func(context.Context) bool { return <-reply }}
-			took := func() chan bool {
-				done := make(chan bool, 1)
-				go func() { g.took(t.Context(), &entry{}, askEvery); done <- g.full }()
-				synctest.Wait()
-				return done
-			}
-			if done := took(); len(done) != 1 || <-done {
-				t.Fatal("waited for a reply that wasn't late")
-			}
-			time.Sleep(fullLink + 1)
-			done := took()
-			if len(done) != 0 {
-				t.Fatal("went on although the reply was late")
-			}
-			reply <- true
-			if !<-done {
-				t.Fatal("a late reply left the link counted as spare")
+		"late is against the machine's usual reply": func(t *testing.T) {
+			for _, usual := range []time.Duration{5 * time.Millisecond, 400 * time.Millisecond} {
+				s := NewStager(t.TempDir(), nas, nil, NewSweeper(0))
+				g := s.giveWay
+				idle := func(took time.Duration) {
+					g.ask = func(context.Context) time.Duration { return took }
+					s.Idle(t.Context())
+				}
+				for range 3 {
+					idle(usual)
+				}
+				idle(100 * usual) // another machine's traffic
+				idle(100 * usual)
+				copying := g.needs(t.Context(), s.keyLock("ahead"))
+				for range 9 {
+					idle(100 * usual) // this machine's own
+				}
+				copying()
+				reply := make(chan time.Duration)
+				g.ask, g.full = func(context.Context) time.Duration { return <-reply }, false
+				took := func() chan bool {
+					done := make(chan bool, 1)
+					go func() { g.took(t.Context(), &entry{}, askEvery); done <- g.full }()
+					synctest.Wait()
+					return done
+				}
+				took()
+				time.Sleep(usual)
+				if done := took(); len(done) != 1 || <-done {
+					t.Fatalf("usually %v: waited for a reply that wasn't late", usual)
+				}
+				time.Sleep(3 * usual)
+				done := took()
+				if len(done) != 0 {
+					t.Fatalf("usually %v: went on although the reply was late", usual)
+				}
+				reply <- 4 * usual
+				if !<-done {
+					t.Fatalf("usually %v: a late reply left the link counted as spare", usual)
+				}
+				done = took()
+				reply <- usual
+				if <-done {
+					t.Fatalf("usually %v: a usual reply left the link counted as full", usual)
+				}
 			}
 		},
 		"a replaced copy arrives and a stopped one ends": func(t *testing.T) {

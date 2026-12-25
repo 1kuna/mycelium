@@ -6079,7 +6079,8 @@ type prefetchStager struct {
 	fetch func(ctx, next context.Context, l contract.Launch) error
 }
 
-func (prefetchStager) Evictions() uint64 { return 0 }
+func (prefetchStager) Idle(context.Context) {}
+func (prefetchStager) Evictions() uint64    { return 0 }
 
 func (s prefetchStager) Prefetch(ctx, next context.Context, l contract.Launch) error {
 	return s.fetch(ctx, next, l)
