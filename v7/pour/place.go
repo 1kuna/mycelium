@@ -251,7 +251,7 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -678,7 +678,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
-		presses := j.v.DiskRetries[r.m.v.ID].Presses(p.now)
+		presses := j.v.Refusals.Disk(r.m.v.ID).Presses(p.now)
 		if !presses {
 			outs = nil
 		}

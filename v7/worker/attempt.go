@@ -69,8 +69,7 @@ type attempt struct {
 	proc            contract.Process
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
-	refusedDisk     *contract.DiskRetry
-	refusedRAM      *contract.RAMRetry
+	refused         *contract.Refusal
 	dropped         string // how dropping file cache for this launch went; "" didn't try
 	stop            *stopReq
 	mayMove         bool          // NodeConfig.MovesJobs
@@ -131,7 +130,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
-		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	r.CanMove, r.StaysWhy = a.leaving()
 	if a.live() && a.stop == nil {
 		r.Priority = cmp.Or(a.priority, "normal")
@@ -368,7 +367,7 @@ func (w *worker) startLocked(l contract.Launch) {
 		return
 	}
 	if a.cause.Code == contract.CauseDiskHeadroom {
-		a.refusedDisk = diskRefusal(w.sample, nil)
+		a.refused = diskRefusal(w.sample, nil)
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
@@ -1206,8 +1205,8 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	w.requestSample()
 }
 
-func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
-	reading := sample.DiskRetry("")
+func diskRefusal(sample contract.Sample, err error) *contract.Refusal {
+	reading := sample.OutOfDisk("")
 	reading.Need = files.RefusedNeed(err)
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	if !files.KeptRoom(err) { // the sample may be from before others wrote
@@ -1230,19 +1229,18 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
-	var refusedDisk *contract.DiskRetry
-	var refusedRAM *contract.RAMRetry
+	var refused *contract.Refusal
 	if cause.Code == contract.CauseDiskHeadroom {
 		w.mu.Lock()
-		refusedDisk = diskRefusal(w.sample, err)
+		refused = diskRefusal(w.sample, err)
 		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {
 		if cause.Code == contract.CauseMemoryHeadroom {
 			w.mu.Lock()
-			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
 			w.mu.Unlock()
-			refusedRAM = &reading
+			refused = &reading
 		}
 		w.refreshAfterLaunchFault(cause)
 	}
@@ -1281,10 +1279,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		}
 	}
 	w.mu.Lock()
-	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
-	if refusedRAM != nil {
-		a.refusedRAM = refusedRAM
-	}
+	a.phase, a.cause, a.refusalLog, a.refused = contract.PhaseRefused, cause, refusalLog, refused
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its
@@ -1659,14 +1654,14 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.requestSample()
 	stop := a.rec.Stopped
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
-	var ramAtExit *contract.RAMRetry
+	var ramAtExit *contract.Refusal
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
 		pipelineFault != nil && pipelineFault.Code == contract.CauseMemoryHeadroom {
-		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
 		ramAtExit = &snapshot
 	}
 	res := w.baseResult(a)
-	res.RefusedDisk = a.refusedDisk
+	res.Refused = a.refused
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
 		res.Run = end.Sub(a.rec.StartedAt)
@@ -1766,7 +1761,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	}
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
-		res.RefusedRAM = ramAtExit
+		res.Refused = ramAtExit
 	}
 	if stop == nil {
 		w.formResult(a, &res)

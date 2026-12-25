@@ -63,19 +63,19 @@ func (p *pass) place(j *job) {
 		leastWarm, leastCold := math.MaxInt, math.MaxInt
 		for _, r := range open {
 			if r.startable() {
-				leastWarm = min(leastWarm, j.v.Refused[r.m.v.ID])
+				leastWarm = min(leastWarm, j.v.Refusals.Times(r.m.v.ID))
 			}
 		}
 		for _, r := range cold {
 			if p.canPrepare(r) {
-				leastCold = min(leastCold, j.v.Refused[r.m.v.ID])
+				leastCold = min(leastCold, j.v.Refusals.Times(r.m.v.ID))
 			}
 		}
 		if leastWarm < math.MaxInt && leastCold < leastWarm {
 			cold = slices.DeleteFunc(cold, func(r *route) bool {
-				return !p.canPrepare(r) || j.v.Refused[r.m.v.ID] != leastCold
+				return !p.canPrepare(r) || j.v.Refusals.Times(r.m.v.ID) != leastCold
 			})
-			open = slices.DeleteFunc(open, func(r *route) bool { return j.v.Refused[r.m.v.ID] > leastCold })
+			open = slices.DeleteFunc(open, func(r *route) bool { return j.v.Refusals.Times(r.m.v.ID) > leastCold })
 		}
 	}
 	var preparing *route
@@ -723,7 +723,7 @@ func permitsRestart(waiter, batch *contract.JobView) bool {
 // A strict tier advantage reclaims room immediately from non-production
 // attempts. Equal-tier jobs can only swap routes for a scarce machine.
 func (p *pass) cause(j *job, h *holder, onlyOne bool) (contract.StopCause, bool) {
-	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil || !j.v.DiskRetries[h.a.Machine].Presses(p.now) ||
+	if h.stopping || h.a == nil || h.a.Class == "production" || h.job == nil || !j.v.Refusals.Disk(h.a.Machine).Presses(p.now) ||
 		p.now.Before(j.v.ReplacementUntil) || j.rank.tier > h.tier {
 		return "", false
 	}

@@ -181,7 +181,7 @@ func (p *pass) replay(j *job, pl contract.Plan, starts map[string]contract.Start
 		}
 		for _, r := range open {
 			if r.startable() && !slices.ContainsFunc(preparing, func(candidate *route) bool {
-				return j.v.Refused[r.m.v.ID] > j.v.Refused[prep.Machine] || p.fasterPreparation(candidate, r)
+				return j.v.Refusals.Times(r.m.v.ID) > j.v.Refusals.Times(prep.Machine) || p.fasterPreparation(candidate, r)
 			}) {
 				fail("job %s waits as %s though it could start on %s", id, rsn.Code, r.m.v.ID)
 				break
@@ -225,7 +225,7 @@ func (p *pass) refence(j *job, open []*route, rsn contract.Reason, want []contra
 
 func noHistory(rs []*route) bool {
 	for _, r := range rs {
-		if r.j.v.Refused[r.m.v.ID] != 0 || r.est.Duration != contract.Unknown || r.est.Success != 1 || r.est.Setup != 0 && r.est.Setup != contract.Unknown {
+		if r.j.v.Refusals.Times(r.m.v.ID) != 0 || r.est.Duration != contract.Unknown || r.est.Success != 1 || r.est.Setup != 0 && r.est.Setup != contract.Unknown {
 			return false
 		}
 	}

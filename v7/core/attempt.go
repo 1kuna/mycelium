@@ -332,7 +332,7 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.finish(w, j, contract.StateFailed, cause.Code, fmt.Sprintf("its outputs could not be read after any of %d runs: %s", j.OutputLosses, cmp.Or(cause.Reason, causeText(cause))))
 	case a.StartedAt == nil && launchWait:
 		j.Cause = cause
-		recordRefusal(j, a.Machine)
+		j.Refusals = j.Refusals.Once(a.Machine, w.now)
 		detail := cmp.Or(cause.Reason, causeText(cause))
 		w.recordCapacity(contract.CapacityMiss{At: w.now, Machine: a.Machine, Job: j.ID, Cause: contract.CauseLaunchBusy, Refusal: detail})
 		q.requeue(w, j, detail)
@@ -341,9 +341,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		j.Cause = cause
 		if cause.Code == "launcher_failed" || cause.Code == "supervisor_failed" || cause.Code == "sidecar_failed" {
 			recordLoss(j)
-			recordRefusal(j, a.Machine)
 		}
-		q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, detail, false)
+		q.retryLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedLaunch, Reason: detail, Worker: w.workerOf(a)})
 		q.requeue(w, j, detail)
 	case outcome == contract.OutcomeHostFault && buildRefusal && cause.DetailCode == contract.BuildDiagnosticPlatform:
 		q.refuseEnvironment(w, j, a.Machine, []string{a.VariantKey}, cause)
@@ -351,47 +350,30 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		q.retryEnvironmentBuild(w, j, a.Machine, []string{a.VariantKey}, cause)
 	case qualificationRefusal:
 		j.Cause = cause
-		recordRefusal(j, a.Machine)
+		j.Refusals = j.Refusals.Once(a.Machine, w.now)
 		q.requeue(w, j, cause.Reason)
 	case headroom || launchWait || environmentWait:
 		j.Cause = cause
 		if a.Phase == contract.PhaseRefused && cause.DetailCode == contract.DetailCacheNotFreed {
-			q.retryRoute(w, j, a.Machine, a.VariantKey, a.Session, cause.Reason, false)
+			q.retryLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedCache, Reason: cause.Reason, Worker: w.workerOf(a)})
 		} else if a.Phase == contract.PhaseRefused && cause.ReservationSuperseded() {
 			// Nothing to wait for but the next reading: see RAMFloor.
-		} else if headroom && cause.Code == contract.CauseDiskHeadroom {
-			var refusedDisk *contract.DiskRetry
+		} else if headroom {
+			var read *contract.Refusal
 			if refusal != nil {
-				refusedDisk = refusal.RefusedDisk
+				read = refusal.Refused
 			} else if res != nil {
-				refusedDisk = res.RefusedDisk
+				read = res.Refused
 			}
-			w.waitForDisk(j, a, cause, refusedDisk)
-		} else if headroom && cause.Code == contract.CauseMemoryHeadroom {
-			var refusedRAM *contract.RAMRetry
-			if refusal != nil {
-				refusedRAM = refusal.RefusedRAM
-			} else if res != nil {
-				refusedRAM = res.RefusedRAM
+			var peak contract.PoolPeak
+			if a.StartedAt != nil {
+				peak = o.Peaks["ram"]
 			}
-			w.waitForRAM(j, a.Machine, cause, refusedRAM)
-			if peak := o.Peaks["ram"]; a.StartedAt != nil {
-				retry := j.RAMRetries[a.Machine]
-				retry.Held = peak.Bytes
-				if peak.Killed {
-					retry.Held = max(peak.Bytes, peak.Expected) // it may have died before it was read
-					if msg := q.memoryExceedsFleet(j, a); msg != "" {
-						q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
-						return
-					}
-					retry.Needs = contract.AddBytes(max(peak.Seen, peak.Expected), w.refusalSample(a.Machine).RAMReserve())
-					if retry.Kills = j.MemoryKills; retry.Kills > 1 {
-						retry.Reason = fmt.Sprintf("the kernel killed it for lack of memory %d times in a row, the last time with %s of RAM given to it", retry.Kills, gibBytes(a.Expected["ram"]))
-						cause.Reason = retry.Reason
-					}
-				}
-				j.RAMRetries[a.Machine] = retry
+			if msg := q.memoryExceedsFleet(j, a); peak.Killed && msg != "" {
+				q.finish(w, j, contract.StateFailed, "memory_exceeds_fleet", msg)
+				return
 			}
+			w.waitForRoom(j, a, cause, read, peak)
 		}
 		q.requeue(w, j, cmp.Or(cause.Reason, causeText(cause)))
 	case outcome == contract.OutcomeHostFault && a.StartedAt != nil:
@@ -400,8 +382,8 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 		if cause != nil && cause.Operation == "follow" {
 			// Its guest failed, not the machine. Nothing reports that mended,
 			// so without a pause the only route would fail again every second.
-			q.holdRoute(w, j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: w.machine(a.Machine).Version,
-				Fingerprint: w.machine(a.Machine).Inventory.Fingerprint, Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
+			q.refuseLaunch(w, j, contract.Refusal{Machine: a.Machine, Variant: a.VariantKey, Kind: contract.RefusedLaunch, Reason: cmp.Or(cause.Reason, causeText(cause)),
+				At: w.now, After: contract.EnvironmentRetryDelay, Worker: w.workerOf(a)})
 		}
 		q.requeue(w, j, "lost: "+causeText(cause))
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
@@ -421,12 +403,9 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			j.YieldTo = yieldedTo(a)
 		}
 		if a.StartedAt != nil && ranShort(a) {
-			if retry, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
-				j.RAMRetries = maps.Clone(j.RAMRetries)
-				if j.RAMRetries == nil {
-					j.RAMRetries = map[string]contract.RAMRetry{}
-				}
-				j.RAMRetries[a.Machine] = retry
+			if short, ok := a.MemoryAtStop.RanOut("it ran out of memory there"); ok {
+				short.Machine = a.Machine
+				j.Refusals = j.Refusals.With(short)
 			}
 		}
 		j.CarryTo = carriesTo(a)
@@ -441,30 +420,33 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 	}
 }
 
-// retryRoute keeps a job off a machine it could not start on, longer each
+// retryLaunch keeps a job off a machine it could not start on, longer each
 // time in a row. Nothing the worker reports shows whether the fault cleared.
-func (q *Queue) retryRoute(w *txn, j *store.Job, machine, variant, session, detail string, setup bool) {
-	m := w.machine(machine)
-	hold := contract.LaunchFailure{Session: session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint, Detail: detail, Setup: setup,
-		Cache: j.Cause != nil && j.Cause.DetailCode == contract.DetailCacheNotFreed}
-	last := j.LaunchFailures[machine][variant]
+func (q *Queue) retryLaunch(w *txn, j *store.Job, r contract.Refusal) {
+	last := j.Refusals.Launch(r.Machine, r.Variant)
 	if replicaEngine(j) {
-		last = m.LoadFailures[q.work(j)][variant]
+		last = w.machine(r.Machine).Refusals[q.work(j)].Launch("", r.Variant)
 	}
-	hold.RetryAfter(last, w.now)
-	q.holdRoute(w, j, machine, variant, hold)
+	r.At = w.now
+	q.refuseLaunch(w, j, r.Again(last))
+}
+
+// workerOf is the worker a's launch met.
+func (w *txn) workerOf(a *store.Attempt) contract.WorkerID {
+	on := w.machine(a.Machine).Worker()
+	on.Session = a.Session
+	return on
 }
 
 func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
 	j.Cause = cause
-	recordRefusal(j, machine)
 	finding := cmp.Or(cause.Reason, causeText(cause))
 	if cause.DetailCode != "" {
 		finding = cause.DetailCode + ": " + finding
 	}
 	recordLoss(j)
 	for _, key := range variants {
-		q.retryRoute(w, j, machine, key, w.machine(machine).Session, "environment build failed: "+finding, true)
+		q.retryLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Kind: contract.RefusedSetup, Reason: "environment build failed: " + finding, Worker: w.machine(machine).Worker()})
 	}
 	q.requeue(w, j, "environment build failed on "+machine+cause.BuildTiming()+": "+finding)
 }
@@ -473,11 +455,9 @@ func (q *Queue) retryEnvironmentBuild(w *txn, j *store.Job, machine string, vari
 // don't support. Repeating the install there can't help, so the job waits for
 // a machine that hasn't refused it, and fails once every machine has (MY-75).
 func (q *Queue) refuseEnvironment(w *txn, j *store.Job, machine string, variants []string, cause *contract.Cause) {
-	m := w.machine(machine)
 	finding := cmp.Or(cause.Reason, contract.BuildDiagnosticReason(cause.DetailCode))
 	for _, key := range variants {
-		q.holdRoute(w, j, machine, key, contract.LaunchFailure{Session: m.Session, Version: m.Version,
-			Fingerprint: m.Inventory.Fingerprint, Detail: finding, Unsupported: true})
+		q.refuseLaunch(w, j, contract.Refusal{Machine: machine, Variant: key, Kind: contract.RefusedPlatform, Reason: finding, At: w.now, Worker: w.machine(machine).Worker()})
 	}
 	j.Cause = cause
 	if q.unsupportedEverywhere(w, j) {
@@ -502,8 +482,8 @@ func (q *Queue) unsupportedEverywhere(w *txn, j *store.Job) bool {
 			if _, why := pour.StaticFit(&jv, &v, &mv); why != "" {
 				continue
 			}
-			f := j.LaunchFailures[id][contract.VariantKeyOn(v, rec.Inventory.KindFor(v.Target))]
-			if !f.Unsupported || !f.Holds(rec.Session, rec.Version, rec.Inventory.Fingerprint, w.now) {
+			r := j.Refusals.Launch(id, contract.VariantKeyOn(v, rec.Inventory.KindFor(v.Target)))
+			if r.Kind != contract.RefusedPlatform || !r.Holds(rec.Worker(), w.now) {
 				return false
 			}
 		}
@@ -517,61 +497,48 @@ func replicaEngine(j *store.Job) bool {
 	return j.Parent != "" && j.Spec.Class == "interactive" && j.Spec.Preemptible
 }
 
-func (q *Queue) holdRoute(w *txn, j *store.Job, machine, variant string, hold contract.LaunchFailure) {
-	j.LaunchFailures = withFailure(j.LaunchFailures, machine, variant, &hold)
+func (q *Queue) refuseLaunch(w *txn, j *store.Job, r contract.Refusal) {
+	j.Refusals = j.Refusals.With(r)
 	if !replicaEngine(j) {
 		return
 	}
-	m := w.machine(machine)
-	m.LoadFailures = withFailure(m.LoadFailures, q.work(j), variant, &hold)
-	maps.DeleteFunc(m.LoadFailures, func(_ contract.WorkKey, routes map[string]contract.LaunchFailure) bool {
-		for _, f := range routes {
-			if f.Recent(m.Session, m.Version, m.Inventory.Fingerprint, w.now) {
-				return false
-			}
-		}
-		return true
+	m := w.machine(r.Machine)
+	r.Machine = ""
+	m.Refusals = maps.Clone(m.Refusals)
+	if m.Refusals == nil {
+		m.Refusals = map[contract.WorkKey]contract.Refusals{}
+	}
+	m.Refusals[q.work(j)] = m.Refusals[q.work(j)].With(r)
+	maps.DeleteFunc(m.Refusals, func(_ contract.WorkKey, all contract.Refusals) bool {
+		return !slices.ContainsFunc(all, func(r contract.Refusal) bool { return r.Recent(m.Worker(), w.now) })
 	})
 }
 
-// launched forgets the failures before a launch that worked.
+// launched forgets why a's machine refused j before a launch that worked.
+// Another variant may still fail there.
 func (q *Queue) launched(w *txn, j *store.Job, a *store.Attempt) {
 	j.SidecarFailures = 0
-	if _, failed := j.LaunchFailures[a.Machine][a.VariantKey]; failed {
-		j.LaunchFailures = withFailure(j.LaunchFailures, a.Machine, a.VariantKey, nil)
+	of := func(machine string) func(contract.Refusal) bool {
+		return func(r contract.Refusal) bool {
+			return r.Machine == machine && (r.Variant == "" || r.Variant == a.VariantKey)
+		}
 	}
+	j.Refusals = j.Refusals.Without(of(a.Machine))
 	m := q.machines[a.Machine]
 	if vs := q.variants[j.ID]; m != nil && a.Prepare && a.Variant >= 0 && a.Variant < len(vs) {
 		m.noteSetUp(&vs[a.Variant], w.now.Add(-a.RunBeforeReport))
 	}
-	if m != nil && replicaEngine(j) {
-		work := q.work(j)
-		if _, failed := m.rec.LoadFailures[work][a.VariantKey]; failed {
-			rec := w.machine(a.Machine)
-			rec.LoadFailures = withFailure(rec.LoadFailures, work, a.VariantKey, nil)
+	if m == nil || !replicaEngine(j) {
+		return
+	}
+	work := q.work(j)
+	if left := m.rec.Refusals[work].Without(of("")); len(left) < len(m.rec.Refusals[work]) {
+		rec := w.machine(a.Machine)
+		rec.Refusals = maps.Clone(rec.Refusals)
+		if rec.Refusals[work] = left; len(left) == 0 {
+			delete(rec.Refusals, work)
 		}
 	}
-}
-
-// withFailure returns a copy with one route's failure replaced, or removed for nil.
-func withFailure[K comparable](all map[K]map[string]contract.LaunchFailure, key K, variant string, hold *contract.LaunchFailure) map[K]map[string]contract.LaunchFailure {
-	all = maps.Clone(all)
-	if all == nil {
-		all = map[K]map[string]contract.LaunchFailure{}
-	}
-	routes := maps.Clone(all[key])
-	if routes == nil {
-		routes = map[string]contract.LaunchFailure{}
-	}
-	delete(routes, variant)
-	if hold != nil {
-		routes[variant] = *hold
-	}
-	all[key] = routes
-	if len(routes) == 0 {
-		delete(all, key)
-	}
-	return all
 }
 
 // maxSidecarTries ends a job whose sidecar can never get ready. Nothing tells
@@ -634,15 +601,6 @@ func launchFailureStep(cause *contract.Cause) string {
 	}
 }
 
-func recordRefusal(j *store.Job, machine string) {
-	refused := maps.Clone(j.Refused)
-	if refused == nil {
-		refused = map[string]int{}
-	}
-	refused[machine]++
-	j.Refused = refused
-}
-
 // The planner's capability rule already excludes protected image grants
 // when the refusal arrives with the worker's withdrawn capability.
 func (w *txn) viewWithdrawn(machine string, cause *contract.Cause) bool {
@@ -668,31 +626,35 @@ func ranShort(a *store.Attempt) bool {
 	return a.WorkerStop == contract.StopMemory || a.Stop != nil && a.Stop.Cause == contract.StopMemory
 }
 
-func (w *txn) waitForRAM(j *store.Job, machine string, cause *contract.Cause, refused *contract.RAMRetry) {
-	j.RAMRetries = maps.Clone(j.RAMRetries)
-	if j.RAMRetries == nil {
-		j.RAMRetries = make(map[string]contract.RAMRetry)
+// waitForRoom keeps j off a's machine until it has the disk or RAM the attempt
+// ran short of. read is the worker's own reading then, if it sent one, and peak
+// the RAM the attempt used, and gave back.
+func (w *txn) waitForRoom(j *store.Job, a *store.Attempt, cause *contract.Cause, read *contract.Refusal, peak contract.PoolPeak) {
+	kind, sample := contract.RefusedRAM, w.refusalSample(a.Machine)
+	if cause.Code == contract.CauseDiskHeadroom {
+		kind = contract.RefusedDisk
 	}
-	reason := cmp.Or(cause.Reason, causeText(cause))
-	if refused == nil || refused.At.IsZero() {
-		j.RAMRetries[machine] = w.refusalSample(machine).RAMRetry(reason)
+	var r contract.Refusal
+	switch {
+	case read != nil && read.Kind == kind && !read.At.IsZero():
+		r = *read
+	case kind == contract.RefusedDisk:
+		r = sample.OutOfDisk("")
+	default:
+		r = sample.OutOfRAM("")
+	}
+	r.Machine, r.Reason = a.Machine, cmp.Or(cause.Reason, causeText(cause))
+	if kind == contract.RefusedRAM {
+		if peak.Killed { // the opening it had was too small
+			peak.Bytes = max(peak.Bytes, peak.Expected) // it may have died before it was read
+			r.Need = map[string]uint64{"ram": contract.AddBytes(max(peak.Seen, peak.Expected), sample.RAMReserve())}
+			if r.Times = j.MemoryKills; r.Times > 1 {
+				r.Reason = fmt.Sprintf("the kernel killed it for lack of memory %d times in a row, the last time with %s of RAM given to it", r.Times, gibBytes(a.Expected["ram"]))
+				cause.Reason = r.Reason
+			}
+		}
+		j.Refusals = j.Refusals.With(r.Freed(peak.Bytes))
 		return
-	}
-	retry := *refused
-	retry.Reason = reason
-	j.RAMRetries[machine] = retry
-}
-
-func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause, refused *contract.DiskRetry) {
-	j.DiskRetries = maps.Clone(j.DiskRetries)
-	if j.DiskRetries == nil {
-		j.DiskRetries = make(map[string]contract.DiskRetry)
-	}
-	machine, reason := a.Machine, cmp.Or(cause.Reason, causeText(cause))
-	retry := w.refusalSample(machine).DiskRetry(reason)
-	if refused != nil && !refused.At.IsZero() {
-		retry = *refused
-		retry.Reason = reason
 	}
 	// What the launch itself took comes back, and is no more room than it had.
 	var variant contract.Variant
@@ -701,14 +663,11 @@ func (w *txn) waitForDisk(j *store.Job, a *store.Attempt, cause *contract.Cause,
 	}
 	disk := attemptDisk(j)
 	own := contract.AddBytes(disk.InputBytes, disk.Writes(variant))
-	retry.Tried = maps.Clone(retry.Tried)
-	for id, room := range retry.Tried {
-		retry.Tried[id] = room + min(a.DiskRoom[id]-min(a.DiskRoom[id], room), max(own, retry.Need[id]))
+	r.Tried = maps.Clone(r.Tried)
+	for id, room := range r.Tried {
+		r.Tried[id] = room + min(a.DiskRoom[id]-min(a.DiskRoom[id], room), max(own, r.Need[id]))
 	}
-	if last, again := j.DiskRetries[machine]; again {
-		retry = retry.Following(last, a.GrantedAt, j.Spec.Class == "production")
-	}
-	j.DiskRetries[machine] = retry
+	j.Refusals = j.Refusals.With(r.Following(j.Refusals.Disk(a.Machine), a.GrantedAt, j.Spec.Class == "production"))
 }
 
 // fenceMemoryStop requires RAM observed after the stopped tree exited.

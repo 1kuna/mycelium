@@ -269,6 +269,12 @@ the [older scheduling model](scheduling-model.md).
     worker's to put right, at once and without the queue
     ([who makes room](memory-model.md#who-makes-room)). Where a worker can't do
     that, everything counts in full.
+15. **One record of a refusal.** When a machine can't take a job, or runs out of
+    room under it, the queue keeps why and what the machine showed then
+    (`contract.Refusal`). The job stays away until the machine shows something
+    else, such as more room or another worker, or until its wait is over, which
+    grows each time in a row. The planner, the check at delivery and builds read
+    that one record, and it goes once the job starts there.
 
 At delivery the queue checks only what may have changed since the plan: memory,
 disk, slots, exclusive use and limits. Busier processors never withdraw a start.

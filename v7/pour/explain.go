@@ -95,7 +95,7 @@ func (m *machine) shortAtOnce(r *route) bool {
 func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
 	if r.sameOpening() {
-		x.Next = cmp.Or(r.j.v.RAMRetries[r.m.v.ID].Next(), x.Next)
+		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
 	}
 	if ram := r.m.pools["ram"]; ram != nil && ram.Advice != "" && r.m.freeFor(r, "ram", nil) >= r.ram && r.m.shortAtOnce(r) {
 		x.Next = ram.Advice
@@ -119,7 +119,7 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case r.sameOpening():
 		why := "it ran out of memory here before"
-		if t := r.j.v.RAMRetries[m.v.ID]; t.Next() != "" {
+		if t := r.j.v.Refusals.RAM(m.v.ID); t.Next() != "" {
 			why = t.Reason
 		}
 		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
@@ -144,6 +144,8 @@ func (p *pass) lacks(r *route) string {
 		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
 	case r.width > 0 && r.cards[0].pool == nil:
 		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
+	case r.width > 0 && !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):
+		return fmt.Sprintf("a %s card has the memory it needs, but the work there now may not have this beside it", r.v.Target.Platform)
 	case r.width > 0 && !r.rest:
 		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
 	case r.width > 0:

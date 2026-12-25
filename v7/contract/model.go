@@ -1218,9 +1218,9 @@ type Snapshot struct {
 type MachineView struct {
 	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
 	ID           string
-	Session      string                               `json:"-"`
-	Version      string                               // the release the machine's worker last checked in with
-	LoadFailures map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
+	Session      string               `json:"-"`
+	Version      string               // the release the machine's worker last checked in with
+	Refusals     map[WorkKey]Refusals `json:"-"` // engine recipe -> why an earlier engine of it couldn't launch here
 	Inventory    Inventory
 	Sample       Sample
 	Role         string            // node | services | interactive (MY-45, MY-62)
@@ -1308,62 +1308,6 @@ const (
 )
 
 // JobView is one schedulable job as the planner sees it.
-// LaunchFailure ties a failed launch to the worker evidence it ran against.
-type LaunchFailure struct {
-	Session     string `json:"session"`
-	Version     string `json:"version,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Detail      string `json:"detail"`
-	// Until is when to try again. Failures counts the launches refused in a row.
-	Until    *time.Time `json:"until,omitempty"`
-	Failures int        `json:"failures,omitempty"`
-	// Unsupported marks an environment that can't be installed on this platform.
-	Unsupported bool `json:"unsupported,omitempty"`
-	// Cache marks a launch that lacked RAM only because file cache held it.
-	Cache bool `json:"cache,omitempty"`
-	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
-	Setup bool `json:"setup,omitempty"`
-}
-
-// Holds reports whether a machine still shows the evidence the launch failed against.
-func (f LaunchFailure) Holds(session, version, fingerprint string, now time.Time) bool {
-	return f.Session == session && f.Version == version && f.Fingerprint == fingerprint &&
-		(f.Until == nil || now.Before(*f.Until))
-}
-
-const maxLaunchRetryDelay = 32 * EnvironmentRetryDelay
-
-// RetryAfter schedules the next try, later each time in a row it fails.
-func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
-	if !last.Recent(f.Session, f.Version, f.Fingerprint, now) {
-		last.Failures = 0
-	}
-	f.Failures = last.Failures + 1
-	until := now.Add(f.pause())
-	f.Until = &until
-}
-
-func (f LaunchFailure) pause() time.Duration {
-	return min(EnvironmentRetryDelay<<min(max(f.Failures-1, 0), 10), maxLaunchRetryDelay)
-}
-
-// FailedAt is when the launch failed.
-func (f LaunchFailure) FailedAt() time.Time {
-	if f.Until == nil {
-		return time.Time{}
-	}
-	return f.Until.Add(-f.pause())
-}
-
-// SetupDisproves is how long a command that began can still speak against an
-// earlier failure: none before it is Recent after that.
-const SetupDisproves = 2 * maxLaunchRetryDelay
-
-// Recent reports whether another failure would follow this one in a row.
-func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {
-	return f.Holds(session, version, fingerprint, now.Add(-maxLaunchRetryDelay))
-}
-
 type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
@@ -1372,8 +1316,7 @@ type JobView struct {
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 
-	Opening       *Opening       `json:",omitempty"`
-	Refused       map[string]int // recent launch refusals by machine for this job
+	Opening       *Opening `json:",omitempty"`
 	ID            string
 	Project       string
 	Class         string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
@@ -1426,12 +1369,9 @@ type JobView struct {
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
 	Ephemeral   bool       // job-owned data must stay under its attempt's private root
 
-	DiskRetries map[string]DiskRetry `json:"-"`
-	RAMRetries  map[string]RAMRetry  `json:"-"`
+	Refusals Refusals `json:"-"` // why machines could not take it, until it starts there
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
-
-	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 
 	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 

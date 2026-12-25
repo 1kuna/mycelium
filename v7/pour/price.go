@@ -171,8 +171,8 @@ func (p *pass) facts(j *job, vi int, m *machine) (r *route, lane contract.Execut
 	r.slot = m.v.Inventory.DarwinJobSlots > 0 && lane.From == "" && j.v.Extension == "" && (v.Isolation == "" || v.Isolation == "unsandboxed")
 	r.host = v.Exclusive && v.Cards == 0
 	r.guest = lane.RAMPool
-	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.DiskRetries[m.v.ID].Missing(m.v))
-	r.opening = clamp(j.v.RAMRetries[m.v.ID].Needs)
+	r.writes = m.disk.atLeast(writesOf(j.v, v, m.v, nil, 0), j.v.Refusals.Disk(m.v.ID).Missing(m.v))
+	r.opening = clamp(j.v.Refusals.RAM(m.v.ID).Need["ram"])
 	return r, lane, pending
 }
 
@@ -225,7 +225,7 @@ func (p *pass) takes(r *route) {
 		}
 	}
 	// Each refusal here since its last success is one more failed try.
-	r.works = max(e.Success, 0.001) / float64(1+r.j.v.Refused[r.m.v.ID])
+	r.works = max(e.Success, 0.001) / float64(1+r.j.v.Refusals.Times(r.m.v.ID))
 }
 
 // size turns what is known about memory into what to set aside. Evidence is
@@ -508,39 +508,29 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			return say(contract.ReasonRetrying, &until, fmt.Sprintf("%d jobs in a row could not be set up here, so one is tried at a time. %s", b.jobs, b.detail))
 		}
 	}
-	key := contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))
-	failures := []contract.LaunchFailure{j.LaunchFailures[m.v.ID][key]}
-	if j.Replica { // an earlier load of the same recipe may have failed here
-		failures = append(failures, m.v.LoadFailures[j.Work][key])
-	}
-	for _, f := range failures {
-		switch {
-		case !f.Holds(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now):
-		case f.Unsupported:
-			x := say(contract.ReasonLaunchFailure, nil, f.Detail)
+	for _, f := range j.RefusedBy(m.v, contract.VariantKeyOn(*v, m.v.Inventory.KindFor(v.Target))) {
+		if !f.Stands(m.v, p.now) || f.Kind == contract.RefusedCache && m.uncached(r) { // it needs no cache freed now
+			continue
+		}
+		switch f.Kind {
+		case contract.RefusedDisk:
+			return say(contract.ReasonDiskHeadroom, nil, f.Reason)
+		case contract.RefusedRAM:
+			if next := f.Next(); next != "" && f.After > 0 {
+				x := say(contract.ReasonRetrying, f.Until(), f.Reason)
+				x.Next = next
+				return x
+			}
+			return say(contract.ReasonMemoryHeadroom, nil, f.Reason)
+		case contract.RefusedPlatform:
+			x := say(contract.ReasonLaunchFailure, nil, f.Reason)
 			x.Clears, x.Next = "another machine that can install the packages has room", "wait for that machine, or resubmit with packages that support this platform"
 			return x
-		case f.Cache && m.uncached(r): // it needs no cache freed now
-		case f.Until != nil:
-			if f.Failures > 1 {
-				f.Detail = fmt.Sprintf("failed %d times in a row. %s", f.Failures, f.Detail)
-			}
-			return say(contract.ReasonRetrying, f.Until, f.Detail)
-		default:
-			return say(contract.ReasonLaunchFailure, nil, f.Detail)
 		}
-	}
-	if t, ok := j.DiskRetries[m.v.ID]; ok && (t.Early(m.v) || len(t.Need) == 0 && t.Waiting(m.v)) {
-		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
-	}
-	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
-		if next := t.Next(); next != "" {
-			until := t.Until()
-			x := say(contract.ReasonRetrying, &until, t.Reason)
-			x.Next = next
-			return x
+		if f.Times > 1 {
+			f.Reason = fmt.Sprintf("failed %d times in a row. %s", f.Times, f.Reason)
 		}
-		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)
+		return say(contract.ReasonRetrying, f.Until(), f.Reason)
 	}
 	if pending != "" {
 		if lane.ToolProbeFailed {

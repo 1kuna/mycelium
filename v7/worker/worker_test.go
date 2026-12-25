@@ -519,7 +519,7 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.cycle()
 				report, _ := h.report(ref1)
 				cause = report.Cause
-				if tc.want == contract.CauseMemoryHeadroom && (report.RefusedRAM == nil || report.RefusedRAM.At.IsZero()) {
+				if tc.want == contract.CauseMemoryHeadroom && (report.Refused == nil || report.Refused.At.IsZero()) {
 					t.Fatalf("worker omitted the allocation-time RAM reading: %+v", report)
 				}
 				h.api.mu.Lock()
@@ -541,7 +541,7 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.runner.proc(0).exit(tc.exit)
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				result, _ := h.api.result()
-				if tc.want == contract.CauseMemoryHeadroom && (result.RefusedRAM == nil || result.RefusedRAM.At.IsZero()) {
+				if tc.want == contract.CauseMemoryHeadroom && (result.Refused == nil || result.Refused.At.IsZero()) {
 					t.Fatalf("worker omitted the exit-time RAM reading: %+v", result)
 				}
 				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
@@ -587,7 +587,7 @@ func TestDiskRefusalKeepsReadingAcrossRecovery(t *testing.T) {
 	})
 	h.cycle()
 	report, _ := h.report(ref1)
-	if disk := report.RefusedDisk; disk == nil || !disk.At.Equal(refusedAt) || len(disk.Room) != 1 || disk.Room["worker"] != 0 {
+	if disk := report.Refused; disk == nil || !disk.At.Equal(refusedAt) || len(disk.Room) != 1 || disk.Room["worker"] != 0 {
 		t.Fatalf("disk refusal used the recovered reading: %+v", disk)
 	}
 }
