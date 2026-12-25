@@ -283,7 +283,13 @@ func (c *Config) fill() error {
 
 // Known are the members this machine last heard of, read before it takes part.
 // If its copy is damaged, they come with the error as far as they can be read.
+// The error is os.ErrNotExist on a machine that never had one.
 func Known(c Config) (servers []raft.Server, self raft.ServerID, err error) {
+	if shipped, err := c.Queue.Shipped(); err != nil {
+		return nil, "", err
+	} else if !shipped {
+		return nil, "", os.ErrNotExist
+	}
 	if err := c.fill(); err != nil {
 		return nil, "", err
 	}

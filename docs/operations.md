@@ -1627,6 +1627,12 @@ to a log there before any reply leaves. The log writes a copy of the queue,
 page of that copy and makes its working database from it, so the folder needs
 room for the database twice, plus the log. Never delete or edit anything there.
 
+To turn it off, remove the setting at the queue's home and restart the queue.
+The other machines give up their copies, and the queue goes back to its plain
+file. Do that before you go back to a version from before this feature's file
+format, which has `queue.db` in `standby/`: that version stops with a panic on
+the new files, and this one refuses its files. Neither harms them.
+
 To look into the queue's data, whether or not this setting is on, use:
 
 ```sh

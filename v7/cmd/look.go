@@ -68,8 +68,11 @@ func copyQueue(ctx context.Context, d *sql.DB, to string) error {
 	return err
 }
 
+const maxLook = 64 << 20
+
 // printRows prints only once it has let go of the database: the running queue
 // can't reuse its write-ahead log while a slow reader of the output holds it.
+// Till then the rows are in memory, which that queue needs too.
 func printRows(ctx context.Context, d *sql.DB, query string, stdout io.Writer) error {
 	c, err := d.Conn(ctx)
 	if err != nil {
@@ -106,6 +109,9 @@ func printRows(ctx context.Context, d *sql.DB, query string, stdout io.Writer) e
 			out.Write(v)
 		}
 		out.WriteByte('\n')
+		if out.Len() > maxLook {
+			return fmt.Errorf("the answer is over %d MiB. Make a copy with myce queue copy, and query that with any SQLite program", maxLook>>20)
+		}
 	}
 	if err := errors.Join(rows.Err(), rows.Close(), c.Close()); err != nil {
 		return err

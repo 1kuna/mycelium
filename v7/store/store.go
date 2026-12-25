@@ -159,7 +159,6 @@ type DB struct {
 
 	path     string
 	marks    string    // beside this path are the notes on what checks found
-	sync     string    // SQLite's setting: a shipped database needs none
 	shipping *Shipping // nil unless other machines stand by
 	seal     *Seal
 	tail     walTail
@@ -270,11 +269,7 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 			}
 		}
 	}
-	sync := "FULL"
-	if s != nil {
-		sync = "OFF"
-	}
-	d := &DB{clock: clock, path: path, marks: marks, sync: sync, shipping: s,
+	d := &DB{clock: clock, path: path, marks: marks, shipping: s,
 		ctx: ctx, stop: stop, committed: make(chan struct{}, 1), damaged: make(chan struct{})}
 	if s != nil {
 		d.seal = s.Seal
@@ -341,6 +336,14 @@ func sqliteDSN(path, query string) string {
 	return u.String()
 }
 
+// syncs is SQLite's setting. A shipped database is made anew at each start.
+func (d *DB) syncs() string {
+	if d.shipping != nil {
+		return "OFF"
+	}
+	return "FULL"
+}
+
 // connect opens the database, and brings its tables up to date as the first
 // change of the run.
 func (d *DB) connect(name string) error {
@@ -350,7 +353,7 @@ func (d *DB) connect(name string) error {
 	// writer lock for a moment, to read the WAL's index again. SQLite
 	// waits for it only at the start of a transaction: one that has read
 	// before its first write fails at once. Hence immediate.
-	d.w = quietsql.Open(sqliteDSN(name, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous("+d.sync+")&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
+	d.w = quietsql.Open(sqliteDSN(name, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous("+d.syncs()+")&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
 	d.w.SetMaxOpenConns(1)
 	d.r = quietsql.Open(sqliteDSN(name, "mode=ro&_pragma=query_only(1)"))
 	if err := d.hold(); err != nil {
