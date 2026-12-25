@@ -431,7 +431,14 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 		}
 		return s, nil
 	}
-	if s.lock == "" && chosen != "none" {
+	if s.lock == "" && chosen == "none" {
+		// That leaves the project's locks out. Launchers aren't on the workers.
+		if err := s.generate(ctx, root, onlyLaunched(tools), dirs); err != nil {
+			s.note = "The job uses the worker's own tools. " + err.Error()
+		}
+		return s, nil
+	}
+	if s.lock == "" {
 		if s.lock = toolLock(files, command); s.lock == "" {
 			// The worker may have the tools, or the command may do without.
 			if err := s.generate(ctx, root, tools, dirs); err != nil {
@@ -476,11 +483,76 @@ func adapterProject(root string) string {
 	var a struct {
 		Project string `yaml:"project"`
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".mycelium", "adapter.yaml"))
+	name := filepath.Join(".mycelium", "adapter.yaml")
+	data, err := os.ReadFile(filepath.Join(root, name))
+	if errors.Is(err, os.ErrNotExist) { // Git may ignore it, so a worktree has none
+		data, err = os.ReadFile(filepath.Join(mainCheckout(root), name))
+	}
 	if err != nil || yaml.Unmarshal(data, &a) != nil {
 		return ""
 	}
 	return a.Project
+}
+
+// mainCheckout is the folder a linked worktree belongs to, or dir itself. A
+// worktree's own folder is named for one task, and the project's share and
+// policy go by the project's name.
+func mainCheckout(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir").Output()
+	own, common, two := strings.Cut(strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n"), "\n")
+	if err != nil || !two || own == common {
+		return dir
+	}
+	if filepath.Base(common) == ".git" {
+		return filepath.Dir(common)
+	}
+	return strings.TrimSuffix(common, ".git") // a bare repository
+}
+
+// launched are tools that fetch a project's own packages. Workers don't carry
+// them, so a command that names one gets it even without a lock.
+var launched = []string{"uv", "uvx", "node", "npm", "npx"}
+
+// onlyLaunched keeps those of tools, and the Python they were asked for.
+func onlyLaunched(tools map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for _, tool := range launched {
+		if tools[tool] {
+			out[tool] = true
+		}
+	}
+	if len(out) > 0 {
+		for tool := range tools {
+			if python3Minor.MatchString(tool) || strings.HasPrefix(tool, "python3.") {
+				out[tool] = true
+			}
+		}
+	}
+	return out
+}
+
+// supplyTools gives a saved entry without an environment the launchers it
+// names. Placement would otherwise look for a worker that happens to have one.
+func (s *spec) supplyTools(ctx context.Context, root string) error {
+	if s.Environment.LockFile != "" || s.Environment.Name != "" || s.Extension != "" || len(s.Run.Command) == 0 {
+		return nil
+	}
+	tools, said, err := namedTools(root, s.Run.Command, s.Run.Command, nil)
+	if err != nil {
+		return err
+	}
+	for _, tool := range s.Needs.Tools {
+		tools[tool] = true
+	}
+	var made suite
+	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs(nil, strings.Join(s.Run.Command, " "), said)); err != nil || made.targets != nil {
+		return nil // the worker may still have it
+	}
+	if made.environment.LockFile != "" {
+		s.Environment = made.environment
+		s.Needs.Tools = slices.DeleteFunc(slices.Clone(s.Needs.Tools), func(tool string) bool { return slices.Contains(launched, tool) })
+	}
+	return nil
 }
 
 // uvOwns reports that uv must build the environment inside the job, because

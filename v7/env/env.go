@@ -1652,21 +1652,23 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 	}
 	defer unlock()
 	recorded := filepath.Join(act.Dir, ".myce-checks", id+".json")
+	var images *Cache
 	if r.ExtensionCache != "" {
 		switch {
 		case r.Recipe.IsolatedImage():
-			cache, err := c.isolatedImageCache(r.Recipe)
-			if err != nil {
+			if images, err = c.isolatedImageCache(r.Recipe); err != nil {
 				return err
 			}
-			recorded = filepath.Join(cache.root, imageChecksDir, act.Key, id+".json")
 		case r.Recipe.WheelProject != "":
-			recorded = filepath.Join(c.project.root, imageChecksDir, act.Key, id+".json")
+			images = c.project
 		case r.Recipe.LockedWheels():
-			recorded = filepath.Join(c.public.root, imageChecksDir, act.Key, id+".json")
+			images = c.public
 		default:
 			recorded = filepath.Join(r.ExtensionCache, ".myce-checks", id+".json")
 		}
+	}
+	if images != nil {
+		recorded = filepath.Join(images.root, imageChecksDir, act.Key, id+".json")
 	}
 	failed := filepath.Join(routes.root, failedDir, id+".json")
 	if r.Recheck {
@@ -1689,6 +1691,21 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 		return err
 	} else if _, ok := readPass(recorded); ok {
 		return nil
+	} else if images != nil {
+		// Each project has its own image of a recipe, and myce extension
+		// check runs under a project of its own. The id covers the
+		// extension's locks, this machine and the cards, so a pass on any of
+		// those images is this one's too. Keep it when the other is evicted.
+		others, _ := filepath.Glob(filepath.Join(images.root, imageChecksDir, "*", id+".json"))
+		for _, other := range others {
+			if ch, ok := readPass(other); ok {
+				rec, _ := json.Marshal(ch)
+				if err := os.MkdirAll(filepath.Dir(recorded), 0700); err != nil {
+					return err
+				}
+				return writeFile(recorded, rec)
+			}
+		}
 	}
 	fail := func(err error) error {
 		if ctx.Err() == nil && qualificationFailure(err) {
