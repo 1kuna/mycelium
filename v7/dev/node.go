@@ -203,6 +203,9 @@ func (n *QueueNode) open() error {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 	}
 	if n.cold != nil {
+		if n.standby != nil && !n.standing.home {
+			n.cold.Visited(func() (map[string]bool, error) { return q.FilesBarredFrom(cfg.Standby.Machine) })
+		}
 		pause := filepath.Join(local, "file-store.pause")
 		n.secondCopies = func(ctx context.Context) {
 			n.cold.Run(ctx, func() bool {

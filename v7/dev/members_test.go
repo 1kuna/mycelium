@@ -331,6 +331,29 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 		}
 	}
 
+	// A copy that went bad is replaced from the machine that runs the queue.
+	b.stop(syscall.SIGTERM)
+	copies, _ := filepath.Glob(filepath.Join(filepath.Dir(b.is.DB), "standby", "copy-*.db"))
+	if len(copies) != 1 {
+		t.Fatalf("b holds %v", copies)
+	}
+	disk, err := os.OpenFile(copies[0], os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := disk.WriteAt([]byte("not what the queue wrote"), 2*4096+100); err != nil {
+		t.Fatal(err)
+	}
+	disk.Close()
+	name := func(s *seat) string {
+		id, _ := os.ReadFile(filepath.Join(filepath.Dir(s.is.DB), "standby", "id"))
+		return string(id)
+	}
+	was := name(b)
+	b.start()
+	f.until("b begins again", func() bool { return name(b) != was })
+	f.holds("home", "b", "c")
+
 	// Home loses power. Another takes over, with the key it holds only in memory.
 	home.stop(syscall.SIGKILL)
 	var next *seat
@@ -389,12 +412,10 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	})
 
 	// Two of three are lost. The third waits for its owner's word.
-	home.stop(syscall.SIGTERM)
-	c.stop(syscall.SIGTERM)
-	if b.runs() {
-		b.stop(syscall.SIGTERM)
-		b.start()
-	}
+	// Until then it has the key to private work only in memory.
+	f.holds("home", "b", "c")
+	c.stop(syscall.SIGKILL)
+	home.stop(syscall.SIGKILL)
 	here := "http://" + net.JoinHostPort(b.is.IP, hereAt)
 	f.until("b refuses to go on alone", func() bool {
 		err := f.call(here, contract.RouteTakeOver, contract.TakeOver{}, nil)
@@ -418,5 +439,12 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 		var out contract.HealthReport
 		return f.call("https://queue", contract.RouteHealth, nil, &out) == nil && len(out.Holders) == 2 && !out.Holders[1].Silent
 	})
+	there()
+
+	// So does c's, and nobody needs its.
+	was = name(c)
+	c.start()
+	f.until("c begins again", func() bool { return name(c) != was })
+	f.holds("b", "c", "home")
 	there()
 }

@@ -266,9 +266,10 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	reach := m.reach(pin)
 	defer reach.CloseIdleConnections()
 	over, err := m.supersededBy(ctx, reach)
-	if err != nil {
+	if err != nil && !errors.Is(err, store.ErrCorrupt) {
 		return nil, nil, err
 	}
+	broken := err
 	aside, cancel := context.WithCancel(ctx)
 	var joined sync.WaitGroup
 	defer joined.Wait() // its address here is free again for the queue
@@ -279,6 +280,18 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 		joined.Go(func() { m.handBack(aside, reach) })
 	}
 	for {
+		if broken != nil {
+			if over, err = m.mend(ctx, reach, broken); err != nil {
+				return nil, nil, err
+			}
+			broken = nil
+		}
+		if over && !m.home { // only the home's copy is worth asking about
+			if err := standby.Forget(m.c.Queue); err != nil {
+				return nil, nil, err
+			}
+			over, m.c.Joins = false, true
+		}
 		if over {
 			log.Printf("queue: another computer took the queue over while this one was off, so this one's copy is out of date. " +
 				"To discard it and hold a new copy, run here: myce queue rejoin")
@@ -312,7 +325,16 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 			select {
 			case l := <-done:
 				stop()
-				return l.node, l.shipping, l.err
+				if !errors.Is(l.err, store.ErrCorrupt) {
+					return l.node, l.shipping, l.err
+				}
+				if broken = l.err; l.node != nil {
+					m.setNode(nil, l.node.Servers())
+					if err := l.node.Leave(); err != nil {
+						return nil, nil, errors.Join(broken, err)
+					}
+				}
+				break waiting
 			case o := <-m.asked:
 				if o.rejoin {
 					o.done <- errors.New("this computer's copy isn't out of date")
@@ -346,6 +368,35 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 				}
 				break waiting
 			}
+		}
+	}
+}
+
+// mend discards this machine's damaged copy if the queue runs elsewhere: what
+// this one ever helped to confirm is there. A queue that an owner started
+// without this machine may lack some of it, and mend reports that instead.
+func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error) (over bool, err error) {
+	line, err := standby.Lineage(m.c.Queue)
+	if err != nil || line == "" {
+		return false, errors.Join(damage, err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // the others may be picking a leader
+	defer cancel()
+	for {
+		var told contract.SeatReply
+		err := m.call(ctx, reach, contract.RouteSeatReport, standby.Report{}, &told)
+		if err == nil && told.Lineage != "" {
+			if told.Lineage != line {
+				return true, nil
+			}
+			log.Printf("queue: this computer's copy is damaged, so it gets a new one from the computer that runs the queue. Look for a failing disk here. %v", damage)
+			m.c.Joins = true
+			return false, standby.Forget(m.c.Queue)
+		}
+		select {
+		case <-ctx.Done():
+			return false, fmt.Errorf("%w (no other computer runs the queue now: %v)", damage, err)
+		case <-time.After(standby.ReportEvery):
 		}
 	}
 }
@@ -412,15 +463,16 @@ func (m *member) setNode(n *standby.Node, known []raft.Server) {
 // was off.
 func (m *member) supersededBy(ctx context.Context, reach *http.Transport) (bool, error) {
 	known, self, err := standby.Known(m.c.Config)
-	if m.c.Joins && errors.Is(err, os.ErrNotExist) {
-		return false, nil // it has no copy yet
-	}
-	if err != nil {
-		return false, err
+	if errors.Is(err, os.ErrNotExist) && !errors.Is(err, store.ErrCorrupt) {
+		m.c.Joins = true // it has no copy yet, or discarded it
+		return false, nil
 	}
 	m.mu.Lock()
 	m.known = slices.DeleteFunc(slices.Clone(known), func(s raft.Server) bool { return s.ID == self })
 	m.mu.Unlock()
+	if err != nil {
+		return false, err
+	}
 	votes := 0
 	alone := false
 	for _, s := range known {
@@ -511,7 +563,10 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 		m.mu.Lock()
 		node := m.node
 		m.mu.Unlock()
-		if node != nil {
+		next := standby.ReportEvery
+		if node == nil {
+			next = 100 * time.Millisecond // it learns the key as soon as it starts
+		} else {
 			tell, cancel := context.WithTimeout(ctx, 15*time.Second)
 			var told contract.SeatReply
 			line, err := standby.Lineage(m.c.Queue)
@@ -546,7 +601,7 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(standby.ReportEvery):
+		case <-time.After(next):
 		}
 	}
 }

@@ -67,6 +67,21 @@ func (q *Queue) QueueHolders(room uint64) []HolderMachine {
 	return out
 }
 
+// FilesBarredFrom lists the files whose owners don't let machine store them.
+func (q *Queue) FilesBarredFrom(machine string) (map[string]bool, error) {
+	all, err := q.OwnedFiles()
+	q.mu.Lock()
+	p := q.policy
+	q.mu.Unlock()
+	out := map[string]bool{}
+	for _, f := range all {
+		if !p.Stores(f.For, machine) {
+			out[f.SHA256] = true
+		}
+	}
+	return out, err
+}
+
 // sealedSetting is the rule the stored rows were last sealed by.
 const sealedSetting = "core.sealed"
 

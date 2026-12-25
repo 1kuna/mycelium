@@ -149,6 +149,9 @@ func Start(c Config) (*Node, error) {
 	if c.Joins {
 		// A new member names itself once, and keeps the name with its copy.
 		if _, err := os.Stat(idPath(c.Queue)); errors.Is(err, os.ErrNotExist) {
+			if err := Forget(c.Queue); err != nil { // it may have been cut short
+				return nil, err
+			}
 			if err := localfs.WriteDurable(idPath(c.Queue), []byte(c.newID())); err != nil {
 				return nil, err
 			}
@@ -285,13 +288,17 @@ func (c *Config) fill() error {
 }
 
 // Known are the members this machine last heard of, read before it takes part.
+// If its copy is damaged, they come with the error as far as they can be read.
 func Known(c Config) (servers []raft.Server, self raft.ServerID, err error) {
 	if err := c.fill(); err != nil {
 		return nil, "", err
 	}
 	f, logs, base, err := c.files()
 	if err != nil {
-		return nil, "", err
+		if at, _ := (&baseStore{queue: c.Queue}).load(); at != nil {
+			servers = at.Configuration.Servers
+		}
+		return servers, raft.ServerID(c.ID), err
 	}
 	defer func() { err = errors.Join(err, logs.Close(), f.close()) }()
 	_, trans := raft.NewInmemTransport("")
@@ -342,8 +349,17 @@ func SetLineage(q *store.Claim, name string) error {
 	return localfs.WriteDurable(lineagePath(q), []byte(name))
 }
 
-// Forget removes this machine's copy, so that it can begin another.
+// Forget removes this machine's copy, so that it can begin another. Its name
+// goes first: a member that forgot its votes must not vote under it again.
 func Forget(q *store.Claim) error {
+	if err := os.Remove(idPath(q)); err == nil {
+		err = localfs.SyncParent(idPath(q))
+		if err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	all, err := os.ReadDir(q.Dir())
 	if err != nil {
 		return err

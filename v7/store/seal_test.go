@@ -35,7 +35,7 @@ func TestPrivateWorkIsSealedInTheFile(t *testing.T) {
 		return &Job{
 			ID: "job-" + project, State: contract.StateQueued,
 			Spec: contract.Spec{
-				Class: class,
+				Class:   class,
 				Project: project, Name: "kept", Args: []string{say("args")}, Reason: say("reason"),
 				Run:            contract.RunSpec{Command: []string{say("command")}, Env: map[string]string{"A": say("env")}, Sidecars: []contract.Sidecar{{Name: say("sidecar")}}, MemoryGB: 2},
 				ExtensionCheck: json.RawMessage(`{"a":"` + say("check") + `"}`),
