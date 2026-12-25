@@ -910,9 +910,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	}
 	// A draining resident can be replaced before Complete arrives. Fence
 	// that placement after started clears the previous attempt's holds.
-	if r.Stopping && r.RefusedDisk != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
-		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.DiskRetries[a.Machine].At.Before(r.RefusedDisk.At) {
-			w.waitForDisk(w.job(j.ID), a, r.Cause, r.RefusedDisk)
+	if r.Stopping && r.Refused != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
+		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.Refusals.Disk(a.Machine).At.Before(r.Refused.At) {
+			w.waitForRoom(w.job(j.ID), a, r.Cause, r.Refused, contract.PoolPeak{})
 		}
 	}
 	switch r.Phase {
@@ -1809,16 +1809,6 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		j.Opening = nil
 	}
 	j.Starts++
-	j.Refused = maps.Clone(j.Refused)
-	delete(j.Refused, a.Machine)
-	if _, held := j.DiskRetries[a.Machine]; held {
-		j.DiskRetries = maps.Clone(j.DiskRetries)
-		delete(j.DiskRetries, a.Machine)
-	}
-	if _, held := j.RAMRetries[a.Machine]; held {
-		j.RAMRetries = maps.Clone(j.RAMRetries)
-		delete(j.RAMRetries, a.Machine)
-	}
 	q.launched(w, j, a)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {

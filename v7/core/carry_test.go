@@ -255,14 +255,8 @@ func TestAFailedGuestRestsItsRoute(t *testing.T) {
 	if err := e.q.Complete(e.ctx, exit); err != nil {
 		t.Fatal(err)
 	}
-	holds := e.viewOf(id).LaunchFailures["a"]
-	if len(holds) != 1 {
-		t.Fatalf("holds %+v", holds)
-	}
-	for _, h := range holds {
-		if h.Until == nil || h.Until.Sub(e.clock.Now()) != contract.EnvironmentRetryDelay {
-			t.Fatalf("held until %v", h.Until)
-		}
+	if got := e.viewOf(id).Refusals; len(got) != 1 || got[0].Machine != "a" || !got[0].Until().Equal(e.clock.Now().Add(contract.EnvironmentRetryDelay)) {
+		t.Fatalf("refusals %+v", got)
 	}
 }
 

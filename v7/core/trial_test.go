@@ -1065,7 +1065,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			mac.report(t)
 			f.plan(t)
 			for _, id := range []string{first, second} {
-				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.LaunchFailures) != 0 || j.Refused["mac0"] != 0 {
+				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.Refusals) != 0 {
 					t.Fatalf("a rebuild's failure was charged to a job: %+v", j)
 				}
 			}
