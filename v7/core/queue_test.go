@@ -5287,6 +5287,21 @@ func TestClaimStateRootAfterPowerCut(t *testing.T) {
 	}
 }
 
+// A machine that only held a copy has no marker when it first runs the queue. A
+// later release may have left its proof there.
+func TestClaimStateRootOfAStandby(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, store.StandbyDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, store.ProofFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := claimStateRoot(dir, "queue.db"); err != nil {
+		t.Error(err)
+	}
+}
+
 // An older registration holds its files once, beside its environments.
 func TestOpenRestoresExtensionFiles(t *testing.T) {
 	t.Parallel()

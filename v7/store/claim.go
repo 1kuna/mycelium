@@ -19,6 +19,9 @@ import (
 // log, the copy the log writes, and the database of the current run.
 const StandbyDir = "standby"
 
+// ProofFile lies beside StandbyDir, and shows whether the log in there is whole.
+const ProofFile = "standby.proof"
+
 // shippedLink then stands where the database was. It leads nowhere, so a
 // release that doesn't know the log refuses to start. One that opened the
 // database would decide things the log never heard of, and the log would
