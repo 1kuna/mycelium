@@ -76,6 +76,7 @@ type attempt struct {
 	stays           string        // why its last save failed for good: it can't leave this machine
 	killing         bool          // a stop has an outstanding drain
 	filesStay       bool          // see contract.AttemptReport
+	held            string        // the same
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
 	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
@@ -148,6 +149,9 @@ func (a *attempt) report() contract.AttemptReport {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData, r.FilesStay = a.rec.PrivateData, a.filesStay
+	if a.phase == contract.PhaseExited {
+		r.Held = a.held[:min(len(a.held), 300)]
+	}
 	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
@@ -2091,7 +2095,13 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 func (w *worker) retry(a *attempt, op func() error) error {
 	for {
 		err := op()
-		if err == nil || !retryable(err) || a.ctx.Err() != nil {
+		again := err != nil && retryable(err) && a.ctx.Err() == nil
+		w.mu.Lock()
+		if a.held = ""; again {
+			a.held = err.Error()
+		}
+		w.mu.Unlock()
+		if !again {
 			return err
 		}
 		select {
@@ -2123,7 +2133,7 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) || errors.Is(err, errSpool) {
 		return false
 	}
 	var api *contract.APIError

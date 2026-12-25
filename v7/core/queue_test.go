@@ -4144,6 +4144,37 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 	return out
 }
 
+// A job that ended keeps its room until its worker hands in the result. Status
+// says what stops that instead of telling its owner to wait.
+func TestStatusSaysWhatHoldsUpAnEndedJob(t *testing.T) {
+	t.Parallel()
+	for _, cancelled := range []bool{true, false} {
+		e := newEnv(t)
+		j := e.submit(spec("x"))
+		r := e.start("m1", "s1")
+		if cancelled {
+			if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exited := contract.AttemptReport{Ref: r, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
+		e.checkin("m1", "s1", exited)
+		if h := e.job(j.ID).Hold; h != nil && strings.Contains(h.Detail, "should have left") {
+			t.Fatalf("called late at once: %+v", h)
+		}
+		exited.Held = "log spool: no space"
+		for range 40 {
+			e.clock.Advance(2 * time.Second)
+			e.checkin("m1", "s1", exited)
+		}
+		e.tick()
+		h := e.job(j.ID).Hold
+		if h == nil || !strings.Contains(h.Detail, "should have left") || !strings.Contains(h.Detail, "log spool: no space") || !strings.Contains(h.Next, "m1") {
+			t.Fatalf("cancelled %v: %+v", cancelled, h)
+		}
+	}
+}
+
 // B4: a restarted worker's rebind committed, and it died before custody
 // named its session. Its successors name a session the queue replaced; the
 // queue still hands them the attempt and accepts its held result.
