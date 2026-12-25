@@ -182,6 +182,8 @@ a new rule forbids is dropped once an allowed one exists. Files of jobs with
 `worker_data: ephemeral` are never kept on other machines. The rule doesn't
 change where jobs run: use `allowed_machines` for that. A machine that ran a
 job can still have its files in its cache until the cache needs the room.
+A file recorded before the queue noted whose files are whose could be any
+project's, so it goes only to machines that every `stored_on` list allows.
 
 To say which job classes a machine takes, for every project, including one no
 policy names, add a `machines` rule:

@@ -1578,8 +1578,9 @@ exposing the queue to workers.
 default and doesn't add a second machine yet, so it protects nothing by itself.
 Use it on generated data until the other build steps are in.
 
-Results, saves and submissions then also wait until their files are on the NAS
-or kept by another machine. If neither can take a file, nothing waits, and
+Results, saves, submissions and extension registrations then also wait until
+their files are on the NAS or kept by another machine. Only the NAS keeps a
+second copy of project wheels. If nothing can take a file, nothing waits, and
 `myce health` counts the files with one copy.
 
 The database then moves into `standby/`, beside where it was. Each commit is
