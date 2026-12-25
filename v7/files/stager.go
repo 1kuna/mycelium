@@ -200,19 +200,23 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 }
 
 // Owes is what Stage will at least write for l on dir's volume, so that nothing
-// is evicted for a launch it would then refuse. It leaves out what only a
-// download tells, and what another launch is fetching.
-func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (uint64, error) {
-	private := l.WorkerData == contract.WorkerDataEphemeral
-	here, err := device(existing(dir))
+// is evicted for a launch it would then refuse: written on the disk in all, and
+// held of the storage reservation at once, which work folders don't count
+// against. It leaves out what only a download tells, and what another launch is
+// fetching.
+func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (written, held uint64, err error) {
+	dir = existing(dir)
+	here, err := device(dir)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	cache, err := device(s.root)
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
-	var fetched, copied, largest uint64
+	private := l.WorkerData == contract.WorkerDataEphemeral
+	clones := s.clones(dir)
+	var fetched, largest uint64
 	seen := map[string]bool{}
 	// fetch counts an entry that is not cached, and reports one that is.
 	fetch := func(key string, bytes uint64) bool {
@@ -231,32 +235,39 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (uint6
 					return true
 				}
 			}
+			if cache == here {
+				fetched = contract.AddBytes(fetched, bytes)
+			}
+		} else {
+			largest = max(largest, bytes)
 		}
 		if private || cache == here {
-			fetched = contract.AddBytes(fetched, bytes)
+			written = contract.AddBytes(written, bytes)
 		}
 		return false
 	}
 	file := func(dest string, ref contract.FileRef) error {
 		size := uint64(max(ref.SizeBytes, 0))
 		cached := fetch(contract.FileKey(ref), size)
-		if dest != "" && !contract.SourcePart(dest) {
-			bytes, err := fileDiskBytes(existing(dir), dest, size)
-			copied, largest = contract.AddBytes(copied, bytes), max(largest, bytes)
+		if !contract.SourcePart(dest) {
+			bytes, err := fileDiskBytes(dir, dest, size)
+			if largest = max(largest, bytes); !clones {
+				written = contract.AddBytes(written, bytes)
+			}
 			return err
 		}
 		if !cached {
 			return nil
 		}
-		bytes, err := archiveDiskBytes(ctx, filepath.Join(s.root, contract.FileKey(ref)), existing(dir), false, ref.SizeBytes)
+		bytes, err := archiveDiskBytes(ctx, filepath.Join(s.root, contract.FileKey(ref)), dir, false, ref.SizeBytes)
 		if err != nil {
 			return ctx.Err() // staging says what is wrong with it
 		}
-		fetched = contract.AddBytes(fetched, bytes)
+		written, largest = contract.AddBytes(written, bytes), max(largest, bytes)
 		return nil
 	}
 	if l.Source != nil {
-		err = file("", *l.Source)
+		err = file(contract.SourceBundle, *l.Source)
 	}
 	err = errors.Join(err, launch.Inputs(l, file))
 	for _, in := range l.SharedInputs {
@@ -266,13 +277,10 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (uint6
 		}
 		fetch(contract.SharedInputKey(in), bytes)
 	}
-	if s.clones(dir) {
-		return max(fetched, largest), err // each copy needs its room only until it is made
-	}
-	return contract.AddBytes(fetched, copied), err
+	return max(written, largest), max(fetched, largest), err
 }
 
-// clones reports whether copies of cached files on dir's volume take no room.
+// clones reports whether copies of cached files take no room in dir.
 func (s *Stager) clones(dir string) bool {
 	from, err := os.CreateTemp(filepath.Join(s.root, "tmp"), "clone-")
 	if err != nil {
@@ -280,7 +288,7 @@ func (s *Stager) clones(dir string) bool {
 	}
 	defer os.Remove(from.Name())
 	from.Close()
-	to := filepath.Join(existing(dir), filepath.Base(from.Name()))
+	to := filepath.Join(dir, "."+filepath.Base(from.Name()))
 	defer os.Remove(to)
 	return cloneFile(from.Name(), to) == nil
 }

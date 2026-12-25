@@ -290,6 +290,42 @@ func CheckHeadroom(ctx context.Context, s contract.Sweeper, volume string, bytes
 	return err
 }
 
+// CheckReach refuses bytes that volume could not take even with every idle entry
+// gone. It evicts nothing, and leaves the storage reservation out.
+func CheckReach(sweep contract.Sweeper, volume string, bytes uint64) error {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return nil
+	}
+	path := existing(volume)
+	dev, err := device(path)
+	if err != nil {
+		return err
+	}
+	room := func(idle uint64) (uint64, error) {
+		s.spaceMu.Lock()
+		defer s.spaceMu.Unlock()
+		free, total, err := s.disk(path)
+		here, _ := s.countingLocked(dev)
+		taken := contract.AddBytes(Floor(total), s.pendingLocked(dev)-here)
+		free = contract.AddBytes(free, idle)
+		return free - min(free, taken), err
+	}
+	left, err := room(0)
+	if err != nil || bytes <= left {
+		return err
+	}
+	s.mu.RLock()
+	owners := s.owners
+	s.mu.RUnlock()
+	idle := idleBytes(s.count(owners), func(contract.CacheEntry) bool { return true })
+	reach, err := room(idle.on[dev])
+	if err != nil || bytes <= reach {
+		return err
+	}
+	return fail("disk", "storage_full", "", &noWriteRoom{path: path, need: bytes, room: left})
+}
+
 // RestoreFloor frees what the volume lacks of its floor. That is for no write of
 // production's, which asks for its own room, so it keeps what production reads.
 func RestoreFloor(ctx context.Context, s contract.Sweeper, volume string) error {

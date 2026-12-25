@@ -30,13 +30,16 @@ func (w *worker) promiseDisk(a *attempt) error {
 	l := &a.launch
 	need := l.DiskBytes
 	if s, ok := w.cfg.Stager.(interface {
-		Owes(context.Context, contract.Launch, string) (uint64, error)
+		Owes(context.Context, contract.Launch, string) (written, held uint64, err error)
 	}); ok {
-		owed, err := s.Owes(a.launchCtx, *l, a.dirs.Work)
+		written, held, err := s.Owes(a.launchCtx, *l, a.dirs.Work)
 		if err != nil {
 			log.Printf("worker: %v: what staging has to write: %v", a.ref, err)
 		}
-		need = contract.AddBytes(need, owed)
+		if err := files.CheckReach(w.cfg.Sweeper, a.dirs.Root, contract.AddBytes(need, written)); err != nil {
+			return err
+		}
+		need = contract.AddBytes(need, held)
 	}
 	if err := files.CheckHeadroom(a.launchCtx, w.cfg.Sweeper, a.dirs.Root, max(need, l.Variant.MinScratch)); err != nil || l.DiskBytes == 0 {
 		return err
