@@ -331,7 +331,7 @@ func TestMemoryBoxOneWontLeave(t *testing.T) {
 	b.add("production", "production", 900, "hold", 800, 0, 0)
 	stays := b.add("stays", "experiment", 400, "deaf", 900)
 	b.w.mu.Lock()
-	stays.xpu = true
+	stays.xpu, stays.priority = true, "low" // so it is asked first
 	b.w.mu.Unlock()
 	b.add("grows", "experiment", 300, "grow", 200, 1, 1, 4096)
 	lost := b.lost(boxTime + 5*time.Second)
