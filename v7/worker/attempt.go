@@ -337,6 +337,12 @@ func privateLaunch(l *contract.Launch) {
 	l.RetainEnvironment, l.CacheOnly = false, false
 }
 
+// keepsEnvironment reports that l's environment goes to this machine's cache
+// although the rest of its files are deleted with it.
+func (w *worker) keepsEnvironment(l *contract.Launch) bool {
+	return l.KeepEnvironment && w.cfg.Node.StorageRole != contract.NoRetainedData
+}
+
 // startLocked takes a start directive. The custody record is written before
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
@@ -524,6 +530,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			w.mu.Unlock()
 			done()
 		}
+	}
+	if w.keepsEnvironment(&a.launch) {
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
 	if a.launch.NoRetainedData {
 		req.AttemptOnly = true
@@ -812,7 +821,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			Lent:           inGuest(l, devices), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
-		if a.rec.PrivateData && !l.RetainEnvironment {
+		if a.rec.PrivateData && !l.RetainEnvironment && !w.keepsEnvironment(l) {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
 				req.PrivateRoot = privateNPMRoot(a.dirs)
@@ -828,7 +837,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if !l.NoRetainedData && (act.ViewStartFailed || err == nil && shared) {
+		if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
 			a.envKeys = append(a.envKeys, act.Key)
 		}

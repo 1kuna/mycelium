@@ -727,8 +727,8 @@ install -m 755 firecracker STATE_ROOT/follow/firecracker
 - A save holds the program's memory, its environment variables and the files it
   opened. Production jobs and jobs with `advanced: {worker_data: ephemeral}` are
   never saved this way. Mark private work with one of those.
-- A machine with an owner's memory reserve (`myce host profile`) keeps nothing
-  of its jobs, so they stay there.
+- A machine with an owner's memory reserve (`myce host profile`) keeps no
+  files of its jobs, so they stay there.
 - A save that takes more than half as long to send as the job ran there is
   dropped, since starting from the save before is quicker. So a job of a few
   seconds starts over rather than moves.
@@ -1957,8 +1957,9 @@ job commitments, and caps lending at any installed slice. For example, a
 4 GiB slice can still lend 4 GiB with a 12 GiB reserve when physical room
 permits. A profile that leaves zero capacity
 is refused. An owner burst can delay a start.
-Shared hosts build environments inside each grant and follow the
-[no-retained-data policy](files.md#ephemeral-worker-data).
+Shared hosts delete each job's files with it, and keep only
+[environments, within a share of the free disk](files.md#environments-on-shared-machines).
+To keep none, install the worker with `--storage-role no-retained-data`.
 The installed reserve continues to govern memory stops for running attempts.
 
 An isolated installer that takes over two seconds to stop leaves a cleanup

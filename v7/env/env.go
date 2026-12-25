@@ -2110,6 +2110,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 				continue
 			}
 			entry.Bytes, entry.LastUsed, entry.Recreate = m.Bytes, info.ModTime(), m.Build
+			entry.Environment = c.public != nil && m.currentBuild() && !m.needsWheelCheck() // not an image cache
 			if m.IsolatedBuild && m.RecipeKey != "" {
 				entry.ProtectionKey = contract.RegisteredImageProtection(m.RecipeKey)
 			}

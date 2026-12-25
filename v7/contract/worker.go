@@ -937,6 +937,7 @@ type Launch struct {
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
 	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
+	KeepEnvironment   bool `json:"keep_environment,omitempty"`   // the machine keeps only its environment, for later jobs
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only

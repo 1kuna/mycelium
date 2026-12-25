@@ -165,6 +165,18 @@ func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
 	return inv.StorageRole != NoRetainedData && inv.Role != "interactive" && interactiveReserveGB == 0
 }
 
+// KeepsEnvironments reports that the machine may reuse what it built from a
+// project's lock. A shared one may, though it keeps no job's files: only an
+// operator's no-retained-data means nothing at all.
+func (inv Inventory) KeepsEnvironments() bool { return inv.StorageRole != NoRetainedData }
+
+// KeepsEnvironment reports that a machine that keeps no job's files still
+// keeps the environments v runs in. A job whose data must go never leaves one.
+func (v Variant) KeepsEnvironment(ephemeral bool, inv Inventory) bool {
+	return !inv.RetainsData(0) && inv.KeepsEnvironments() && !ephemeral && !v.LeavesPin() && v.HasEnvironment() && v.Extension == "" &&
+		!v.UsesIsolatedImages() && !v.UsesWheelImages() && !inv.lent(v)
+}
+
 // DarwinRepair is the result of local repair for the currently withheld
 // accounts. Only operation codes leave the worker.
 type DarwinRepair struct {
@@ -831,7 +843,7 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 // ReusesRecipe is the boundary between an attempt-owned install and a
 // retained recipe. Only the latter can use a Ready key or share build space.
 func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
-	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
+	return v.KeepsEnvironment(ephemeral, m.Inventory) || m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
 func (v Variant) HasEnvironment() bool {

@@ -649,10 +649,11 @@ func (h *heldDiskReservation) Release() {
 type sweepMode int
 
 const (
-	sweepWrite sweepMode = iota // a write that needs room now: may take what waiting work reads
-	sweepAhead                  // a write ahead of need: takes only entries nobody reads
-	sweepTrim                   // bring the store back inside the reservation, or MY-58's headroom without one
-	sweepAll                    // the operator's request: every entry nobody is using
+	sweepWrite  sweepMode = iota // a write that needs room now: may take what waiting work reads
+	sweepAhead                   // a write ahead of need: takes only entries nobody reads
+	sweepTrim                    // bring the store back inside the reservation, or MY-58's headroom without one
+	sweepAll                     // the operator's request: every entry nobody is using
+	sweepShared                  // a shared machine: all but the environments that fit its share of the free space
 )
 
 // Trim is best effort. Only foreground writes are refused for lack of room.
@@ -663,6 +664,74 @@ func (s *sweeper) Trim(ctx context.Context, volume string, all bool) error {
 	}
 	_, err := s.sweep(ctx, volume, mode, nil)
 	return err
+}
+
+// TrimShared clears a machine that keeps no job's files. What stays is the
+// environments worth most, within sharedRoom.
+func TrimShared(ctx context.Context, sweep contract.Sweeper, volume string) error {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return sweep.Trim(ctx, volume, true)
+	}
+	_, err := s.sweep(ctx, volume, sweepShared, nil)
+	return err
+}
+
+// SharedOver reports that the free space has fallen so far that a shared
+// machine keeps more than TrimShared would leave.
+func SharedOver(sweep contract.Sweeper, volume string) bool {
+	s, ok := sweep.(*sweeper)
+	if !ok {
+		return false
+	}
+	path := existing(volume)
+	dev, err := device(path)
+	if err != nil {
+		return false
+	}
+	free, total, err := s.disk(path)
+	if err != nil {
+		return false
+	}
+	s.spaceMu.Lock()
+	defer s.spaceMu.Unlock()
+	idle := s.idle.on[dev]
+	return idle > sharedRoom(free, total, idle)
+}
+
+// sharedRoom is what a shared machine's kept environments may take: a fifth of
+// what would be free above the floor without them. So they shrink as its
+// owner's files grow, and are gone before the floor is reached.
+func sharedRoom(free, total, kept uint64) uint64 {
+	free = contract.AddBytes(free, kept)
+	return (free - min(free, Floor(total))) / 5
+}
+
+// dropShared leaves in all, which is in eviction order, only what a shared
+// machine gives up. What a job is using counts first.
+func (s *sweeper) dropShared(path string, all []candidate, used uint64) ([]candidate, error) {
+	free, total, err := s.disk(path)
+	if err != nil {
+		return nil, err
+	}
+	kept := used
+	for _, c := range all {
+		if c.entry.Environment {
+			kept = contract.AddBytes(kept, c.entry.Bytes)
+		}
+	}
+	room := sharedRoom(free, total, kept)
+	room -= min(room, used)
+	var drop []candidate
+	for _, c := range slices.Backward(all) {
+		if c.entry.Environment && c.entry.Bytes <= room {
+			room -= c.entry.Bytes
+			continue
+		}
+		drop = append(drop, c)
+	}
+	slices.Reverse(drop)
+	return drop, nil
 }
 
 // roomLocked is what may still be written on dev before the pending writes
@@ -844,7 +913,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			refusal.room -= keep
 			refusal.kept = true
 		}
-		if mode == sweepAll || over > 0 || pending > room || bytes > refusal.room ||
+		if mode == sweepAll || mode == sweepShared || over > 0 || pending > room || bytes > refusal.room ||
 			mode == sweepTrim && s.lent == 0 && free < headroom(total) {
 			return false, s.shortOfBudgetLocked(dev, bytes), nil
 		}
@@ -932,8 +1001,19 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			return dev, fail("disk", "storage_full", "", &refusal)
 		}
 	}
-	all = slices.DeleteFunc(all, func(c candidate) bool { return c.entry.InUse })
+	var used uint64 // by environments that jobs are running in
+	all = slices.DeleteFunc(all, func(c candidate) bool {
+		if c.entry.InUse && c.entry.Environment {
+			used = contract.AddBytes(used, c.entry.Bytes)
+		}
+		return c.entry.InUse
+	})
 	s.evictionOrder(all)
+	if mode == sweepShared {
+		if all, err = s.dropShared(path, all, used); err != nil {
+			return dev, err
+		}
+	}
 	var failed []error
 	// held collects what waiting work reads. It goes only for a write
 	// that needs the room, after everything else, and what production

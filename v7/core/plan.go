@@ -477,7 +477,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		v.Ready, v.Cached = nil, nil
 		// Negative check evidence excludes a route and grants no cache credit.
 		for _, key := range m.ready {
-			if strings.HasPrefix(key, "check_failed:") {
+			if strings.HasPrefix(key, "check_failed:") || inv.KeepsEnvironments() && !strings.HasPrefix(key, "qualified:") {
 				v.Ready = append(v.Ready, key)
 			}
 		}

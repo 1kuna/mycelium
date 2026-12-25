@@ -938,6 +938,43 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 			}
 		}
 	}
+	// An ordinary job's environment is all a shared host keeps, for the next
+	// one, also through a restart of its worker.
+	s.WorkerData = ""
+	s.Run.Command = []string{"sh", "-ec", `cat "$MYCE_ENVIRONMENT_DIR/installed-package" > result.txt`, l.marker}
+	var kept os.FileInfo
+	for _, name := range []string{"kept-first", "kept-repeat", "kept-restarted"} {
+		if name == "kept-restarted" {
+			l.stopWorker("fake-2")
+			l.startWorker("fake-2")
+		}
+		s.Name = name
+		j := l.submit(s)
+		l.eventually("files deleted", func() bool { return l.job(j.ID).WorkerDataDeletions[1].Verified })
+		j = l.job(j.ID)
+		if retained := j.WorkerDataDeletions[1].Retained; j.State != contract.StateSucceeded || l.result(j) != "locked package\n" ||
+			!slices.Equal(retained, []string{contract.RetainedProjectEnvironment}) {
+			t.Fatalf("%s: %s, retained %v", name, j.State, retained)
+		}
+		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
+			t.Fatalf("%s: its files remain: %v", name, err)
+		}
+		dirs, _ := filepath.Glob(filepath.Join(m.node.CacheRoot, "environments", "envs-v2", "*"))
+		if len(dirs) != 1 {
+			t.Fatalf("%s: environments kept: %v", name, dirs)
+		}
+		now, err := os.Stat(filepath.Join(dirs[0], "installed-package"))
+		if err != nil || kept != nil && !os.SameFile(kept, now) {
+			t.Fatalf("%s: built again: %v", name, err)
+		}
+		kept = now
+		l.eventually("queue knows the environment is there", func() bool {
+			v, err := l.node.Queue.View(l.ctx)
+			return err == nil && slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool {
+				return m.ID == "fake-2" && slices.Contains(m.Ready, filepath.Base(dirs[0]))
+			})
+		})
+	}
 }
 
 func TestScenarioBrokenUVLockFailsOnce(t *testing.T) {

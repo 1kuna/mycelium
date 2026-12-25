@@ -1870,6 +1870,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if !mv.Inventory.RetainsData(0) {
 		l.NoRetainedData = true
+		l.KeepEnvironment = v.KeepsEnvironment(s.WorkerData == contract.WorkerDataEphemeral, mv.Inventory)
 		l.Variant.MinScratch = attemptDisk(j).DiskDemand(v, mv, true)
 		l.WorkerData = contract.WorkerDataEphemeral
 	}

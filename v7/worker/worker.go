@@ -486,7 +486,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 	next := w.clock.After(0)
 	var repair <-chan time.Time
 	for ctx.Err() == nil {
-		var trim, all bool
+		var trim, all, asked bool
 		select {
 		case <-ctx.Done():
 			return
@@ -525,7 +525,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim = true
 		case <-w.cfg.DiskTrim:
 			w.reclaimPreserved(ctx)
-			trim, all = true, true
+			trim, all, asked = true, true, true
 		case <-w.diskWake:
 			trim = true
 		}
@@ -538,6 +538,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		if w.noRetainedData {
 			trim, all = true, true
 		}
+		shared := w.noRetainedData && w.inventory.KeepsEnvironments() && !asked
 		w.mu.Unlock()
 		sweep := func(ctx context.Context, path string, bytes uint64) {
 			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
@@ -566,7 +567,12 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			}
 		}
 		if trim {
-			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
+			var err error
+			if shared {
+				err = files.TrimShared(ctx, w.cfg.Sweeper, w.cfg.Node.CacheRoot)
+			} else {
+				err = w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
+			}
 			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
@@ -1663,10 +1669,18 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if retain {
 			ready, builds = w.readyInventory(inv, recoverBuilds)
 			cached = w.cfg.Stager.Cached()
+		} else if inv.KeepsEnvironments() {
+			ready = w.keptEnvironments(inv)
 		}
 		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 		s.DiskAt = w.clock.Now()
 		s.DiskStale = s.DiskStale || slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool { return v.WritesUnpaired })
+	}
+	if !retain && files.SharedOver(w.cfg.Sweeper, w.cfg.Node.CacheRoot) {
+		select {
+		case w.diskWake <- struct{}{}:
+		default:
+		}
 	}
 	if s.Owner.Personal {
 		path := filepath.Join(w.cfg.Node.StateRoot, contract.LocalProcessSampleFile)
@@ -1938,6 +1952,8 @@ func (w *worker) checkin() contract.Checkin {
 	if retain && !pairedDisk {
 		ready, builds = w.readyInventory(inv, recoverBuilds)
 		cached = w.cfg.Stager.Cached()
+	} else if !pairedDisk && inv.KeepsEnvironments() {
+		ready = w.keptEnvironments(inv)
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
@@ -1967,7 +1983,10 @@ func (w *worker) checkin() contract.Checkin {
 		w.inventory.MachineCare, w.sentInv = care, false
 	}
 	if !retain {
-		ready = w.cfg.Envs.AttemptFailures(w.inventory)
+		if w.sample.HasVolumeLedger() && inv.KeepsEnvironments() {
+			ready = w.diskReady
+		}
+		ready = append(w.cfg.Envs.AttemptFailures(w.inventory), ready...)
 	} else if w.sample.HasVolumeLedger() {
 		ready, cached, builds = w.diskReady, w.diskCached, w.diskBuilds
 	}
