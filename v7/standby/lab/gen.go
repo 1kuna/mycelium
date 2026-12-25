@@ -13,6 +13,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"mycelium/v7/contract"
@@ -39,6 +40,8 @@ func files(r *rand.Rand, n int) contract.FileManifest {
 // lists, attempts, ledger and logs.
 func gen(fs *flag.FlagSet, args []string) error {
 	dir, jobs, avg := fs.String("dir", "", ""), fs.Int("jobs", 5600, ""), fs.Int("files", 1500, "largest input list")
+	lock := fs.Int("lock", 0, "KB of lock files that every job repeats, base64 included")
+	logs := fs.Int("logs", 0, "KB of output per job, beside a few lines")
 	fs.Parse(args)
 	must(os.MkdirAll(filepath.Dir(database(*dir)), 0o700))
 	db, err := store.Open(database(*dir), contract.SystemClock{})
@@ -46,6 +49,16 @@ func gen(fs *flag.FlagSet, args []string) error {
 		return err
 	}
 	r, now := rand.New(rand.NewPCG(1, 2)), time.Now().UTC()
+	locks := make([]contract.Environment, 40) // as many projects and versions
+	for i := range locks {
+		if *lock > 0 {
+			var text strings.Builder
+			for text.Len() < *lock*768 {
+				fmt.Fprintf(&text, "- conda: https://packages.example/linux-64/package-%s.conda\n  sha256: %s\n", hash(r)[:12], hash(r))
+			}
+			locks[i] = contract.Environment{Backend: "pixi", Files: map[string][]byte{"pixi.lock": []byte(text.String()[:*lock*768])}}
+		}
+	}
 	for i := 0; i < *jobs; {
 		if _, err := db.Write(func(tx *store.Tx) error {
 			for range 50 {
@@ -53,7 +66,7 @@ func gen(fs *flag.FlagSet, args []string) error {
 				sum := sha256.Sum256([]byte(fmt.Sprint(i)))
 				id := hex.EncodeToString(sum[:8])
 				j := &store.Job{ID: id, Spec: contract.Spec{Name: "job", Project: fmt.Sprintf("p%d", i%9), Class: "experiment", Priority: "experiment",
-					Run: contract.RunSpec{Command: []string{"python", "train.py", fmt.Sprint(i)}}, Files: files(r, r.IntN(*avg))},
+					Run: contract.RunSpec{Command: []string{"python", "train.py", fmt.Sprint(i)}}, Files: files(r, r.IntN(*avg)), Environment: locks[r.IntN(len(locks))]},
 					State: contract.StateSucceeded, Queued: at.Add(-time.Hour), WaitingSince: at.Add(-time.Hour), Revision: 3, Attempt: 1, Starts: 1, FinishedAt: &at,
 					Outputs: files(r, r.IntN(8))}
 				if err := tx.PutJob(j); err != nil {
@@ -61,6 +74,11 @@ func gen(fs *flag.FlagSet, args []string) error {
 				}
 				for range 7 {
 					if _, err := tx.Append(store.Logs, store.LogRow{Job: id, Attempt: 1, At: at, Text: hash(r) + hash(r) + hash(r) + "\n"}, id, at.UnixNano()); err != nil {
+						return err
+					}
+				}
+				for range *logs / 2 {
+					if _, err := tx.Append(store.Logs, store.LogRow{Job: id, Attempt: 1, At: at, Text: strings.Repeat(hash(r)+"\n", 31)}, id, at.UnixNano()); err != nil {
 						return err
 					}
 				}

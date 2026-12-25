@@ -39,6 +39,7 @@ type Report struct {
 	// At is the last entry in its copy, and Digest what the copy then holds.
 	At     uint64 `json:"at"`
 	Digest uint64 `json:"digest"`
+	Bad    bool   `json:"bad,omitempty"` // it knows that its copy is not the queue's
 }
 
 // ReportEvery is how often. A member unheard for silentFor isn't up to date,
@@ -243,10 +244,11 @@ func (g *Group) fit(fleet []Machine, id raft.ServerID) bool {
 }
 
 // Hear takes a member's report from the address it came from, sent to the
-// address here. One that belongs to the group and isn't in it yet joins. One
-// whose copy differs from this machine's should get another, unless the queue
-// can't go on without it meanwhile.
-func (g *Group) Hear(r Report, from, here net.IP) (another bool) {
+// address here. One that belongs to the group and isn't in it yet joins. It
+// returns what is known of the member's copy. A bad one is replaced, but the vote
+// goes first: a leader that waits for a voter without a copy has no majority, and
+// so can't give it one.
+func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.begin()
@@ -262,32 +264,40 @@ func (g *Group) Hear(r Report, from, here net.IP) (another bool) {
 		}
 		now.same, now.differs = same, !same
 	}
+	if r.Bad {
+		now.same, now.differs = false, true
+	}
 	g.heard[id] = now
-	if now.differs && g.without(id) {
-		return true
+	switch {
+	case now.differs && (!slices.Contains(g.voters(), id) || g.onlyCopies(id)):
+		return contract.CopyReplace
+	case now.differs:
+		copy = contract.CopyDiffers
+	case now.same:
+		copy = contract.CopySame
 	}
 	if _, port, err := net.SplitHostPort(g.Node.cfg.Listen); err == nil && here != nil {
 		g.place(servers, g.self(), net.JoinHostPort(here.String(), port))
 	}
 	at := net.JoinHostPort(from.String(), strconv.Itoa(r.Port))
 	if g.place(servers, id, at) {
-		return false
+		return copy
 	}
 	for _, s := range servers {
 		if s.ID != g.self() && MachineOf(s.ID) == MachineOf(id) { // it lost its copy and begins another
 			if !g.leaves("begins again among", s.ID) {
-				return false
+				return copy
 			}
 			servers = g.Node.Servers()
 		}
 	}
 	if !r.Home && !slices.Contains(g.pick(servers), MachineOf(id)) {
-		return false
+		return copy
 	}
 	if g.did("joins", id, g.Node.Raft.AddNonvoter(id, raft.ServerAddress(at), 0, changeWait)) {
 		delete(g.ordered, MachineOf(id))
 	}
-	return false
+	return copy
 }
 
 const changeWait = 10 * time.Second
@@ -373,10 +383,12 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 	servers, fleet := g.Node.Servers(), g.Machines()
 	var vote, wait []raft.ServerID // voters, and members that could be one now
 	var out []raft.ServerID        // voters to replace
+	bad := false                   // a voter needs a new copy
 	for _, s := range servers {
 		switch {
 		case s.Suffrage == raft.Voter:
 			vote = append(vote, s.ID)
+			bad = bad || g.heard[s.ID].differs
 			if s.ID != g.self() && (g.gone(s.ID) || !g.fit(fleet, s.ID)) {
 				out = append(out, s.ID)
 			}
@@ -427,8 +439,8 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 			if g.leaves("leaves", out[0]) {
 				g.votes(wait[0])
 			}
-		} else if !g.gone(out[0]) && !g.anyoneElse(fleet, servers) { // its owner wants none there
-			g.leaves("leaves", out[0])
+		} else if (!g.gone(out[0]) || bad) && !g.anyoneElse(fleet, servers) {
+			g.leaves("leaves", out[0]) // its owner wants none there, or it holds up another's new copy
 		}
 	}
 	return g.homeward(vote)

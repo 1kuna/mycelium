@@ -52,28 +52,37 @@ func (l *raftLog) FirstIndex() (uint64, error) { return l.end("min") }
 func (l *raftLog) LastIndex() (uint64, error)  { return l.end("max") }
 
 // prove reads the whole log, which must go on from the starting point without
-// a gap. It returns the last entry that has pages for the file, or 0.
-func (l *raftLog) prove(start base) (pages uint64, err error) {
+// a gap. It returns the last entry that has pages for the file, or 0, and all
+// the pages that these entries bring.
+func (l *raftLog) prove(start base) (pages uint64, newer map[uint32]bool, err error) {
 	term, err := l.GetUint64([]byte("CurrentTerm"))
 	if err == nil && term < start.Term {
 		err = fmt.Errorf("%w: this is not the log that belongs to this copy", store.ErrCorrupt)
 	}
 	last, old, failed := l.old(&start.SnapshotMeta)
 	if err = errors.Join(err, failed); err != nil || old {
-		return 0, err
+		return 0, nil, err
 	}
+	newer = map[uint32]bool{}
 	for i := start.Index + 1; i <= last; i++ {
 		var e raft.Log
 		if err := l.GetLog(i, &e); errors.Is(err, raft.ErrLogNotFound) {
-			return 0, fmt.Errorf("%w: entry %d of the log is missing", store.ErrCorrupt, i)
+			return 0, nil, fmt.Errorf("%w: entry %d of the log is missing", store.ErrCorrupt, i)
 		} else if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if e.Type == raft.LogCommand {
 			pages = i
+			p, _, err := decode(e.Data)
+			if err != nil {
+				return 0, nil, err
+			}
+			for _, no := range p.No {
+				newer[no] = true
+			}
 		}
 	}
-	return pages, nil
+	return pages, newer, nil
 }
 
 // entrySum is kept with each entry, which SQLite itself wouldn't check.

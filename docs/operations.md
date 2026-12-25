@@ -1605,9 +1605,10 @@ clean-up goes on by itself, later.
 
 **Never put a member's disk back to an earlier image and let it rejoin.** Such a
 copy passes its own check, but the machine has forgotten decisions it helped to
-confirm. If the queue already runs on another member, that one notices that the
-copies differ and has this one replaced. If this one gets to run the queue first,
-what it forgot can be lost.
+confirm. Usually that does no harm: a member whose copy nobody has compared since
+it started hands the queue on, and the one that runs it replaces a copy that
+differs. But if a machine that lacks the last decisions is all this one finds, the
+two can run the queue without them.
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and

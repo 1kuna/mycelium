@@ -134,7 +134,7 @@ func seatRoutes(m *members) http.Handler {
 			from, _ := net.ResolveTCPAddr("tcp", r.RemoteAddr)
 			here, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
 			if from != nil && here != nil && in.ID != "" && in.Lineage == m.line && raft.ServerID(in.ID) != m.group.Node.ID() {
-				out.Differs = m.group.Hear(in, from.IP, here.IP)
+				out.Copy = m.group.Hear(in, from.IP, here.IP)
 			}
 			out.Settings, out.Lineage = &m.c.Package.Settings, m.line
 			if r.TLS != nil {

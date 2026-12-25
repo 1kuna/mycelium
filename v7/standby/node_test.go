@@ -194,6 +194,7 @@ func TestTakeover(t *testing.T) {
 	old.lead(t)
 	for _, m := range members[1:] {
 		must(t, old.Raft.AddVoter(raft.ServerID(m.cfg.ID), raft.ServerAddress(m.cfg.Listen), 0, 0).Error())
+		m.Compared(contract.CopySame) // as the leader's Group tells it
 	}
 	door := httptest.NewServer(old.Door(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -254,6 +255,60 @@ func TestTakeover(t *testing.T) {
 }
 
 // A leader that dies halfway through a large commit leaves nothing of it.
+// Of three machines one was away for long, another dies, and the queue's restarts
+// before it can tell that all it had written is confirmed.
+func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
+	t.Parallel()
+	var members []*queue
+	start := func(c Config) *queue {
+		n, err := Start(c)
+		must(t, err)
+		return &queue{Node: n}
+	}
+	for i := range 3 {
+		c := Config{ID: fmt.Sprint(i), Listen: address(t), Queue: take(t, t.TempDir()), Joins: i != 0, Trailing: 1}
+		if i == 0 {
+			seed(t, c)
+		}
+		members = append(members, start(c))
+	}
+	ahead, away := members[0], members[1]
+	ahead.lead(t)
+	for _, m := range members[1:] {
+		must(t, ahead.Raft.AddVoter(raft.ServerID(m.cfg.ID), raft.ServerAddress(m.cfg.Listen), 0, 0).Error())
+	}
+	write := func(from, to int) {
+		for i := from; i < to; i++ {
+			put(t, ahead.db, fmt.Sprint(i%30), bytes.Repeat([]byte{byte('a' + i%26)}, 9000))
+		}
+		must(t, ahead.Confirm())
+	}
+	write(0, 10)
+	must(t, away.Close())
+	write(10, 20)
+	must(t, ahead.Raft.Snapshot().Error()) // the log no longer reaches back to the one away
+	write(20, 50)
+	must(t, members[2].Close())
+	must(t, errors.Join(ahead.db.Close(), ahead.Close()))
+
+	for _, q := range members[:2] {
+		c := q.cfg
+		c.Queue, c.Joins = take(t, filepath.Dir(c.Queue.File())), true
+		q.Node = start(c).Node
+	}
+	ahead.lead(t)
+	write(50, 51)
+	must(t, ahead.db.Verify(t.Context()))
+	for start := time.Now(); away.file.at() != ahead.file.at(); time.Sleep(10 * time.Millisecond) {
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("the copy that was sent isn't the queue's")
+		}
+	}
+	must(t, away.file.copyTo(io.Discard, nil))
+	must(t, ahead.db.Close())
+	must(t, errors.Join(ahead.Close(), away.Close()))
+}
+
 func TestHalfCommit(t *testing.T) {
 	t.Parallel()
 	q := take(t, t.TempDir())
@@ -731,14 +786,12 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 	must(t, lead.Close()) // or it could send a new copy first
 	n, err = Start(c)
 	must(t, err)
-	select {
-	case <-n.Failed():
-	case <-time.After(30 * time.Second):
-		t.Fatal("a damaged standby goes on")
+	for deadline := time.Now().Add(30 * time.Second); !n.Report().Bad; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a damaged standby says nothing")
+		}
 	}
-	if err := n.Err(); !errors.Is(err, store.ErrCorrupt) {
-		t.Error(err)
-	}
+	must(t, n.Err()) // it stays, as the leader may need its vote
 	must(t, n.Close())
 }
 
