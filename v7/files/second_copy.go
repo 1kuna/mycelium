@@ -177,6 +177,9 @@ func (l *copyList) coldGone(key string) { l.change(key, func(f *fileCopies) { f.
 // been stored again meanwhile, and those need a copy of their own.
 func (l *copyList) expired(sha string) {
 	l.mu.Lock()
+	if l.touched != nil {
+		l.touched[sha] = true // even if unknown by now: a scan may have listed it
+	}
 	f := l.files[sha]
 	again := f != nil && f.hot
 	if f != nil {
@@ -742,6 +745,13 @@ func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) 
 		f := &fileCopies{file: file}
 		here, there := hot.files[key], cold.files[key]
 		delete(cold.files, key)
+		if here == nil && file.wheel == "" {
+			if gone, _ := exists(c.hot.gonePath(file.SHA256)); gone {
+				// Retention removed it. Its row goes when the sweep ends, and
+				// the share may still list it for some seconds.
+				continue
+			}
+		}
 		f.hot = here != nil && here.Size() == file.SizeBytes
 		if here == nil && (local == nil || hot.partial) {
 			src, _, err := file.open(c.hot.root)

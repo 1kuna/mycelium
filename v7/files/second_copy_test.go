@@ -892,3 +892,54 @@ func TestCheckingACopyLeavesRecordsAlreadyReadAlone(t *testing.T) {
 		t.Fatal("the check changed a record read before it")
 	}
 }
+
+// sweepIndex runs a retention sweep's removals just after a scan read the
+// rows, which stay until the sweep ends.
+type sweepIndex struct {
+	*copyIndex
+	sweep func()
+}
+
+func (i sweepIndex) OldestFiles() ([]contract.FileRef, error) {
+	refs, err := i.copyIndex.OldestFiles()
+	i.sweep()
+	return refs, err
+}
+
+func TestScanDuringASweepForgetsWhatTheSweepRemoves(t *testing.T) {
+	s, c, index, _ := secondCopies(t)
+	listedBytes := []byte("listed")
+	listed := store(t, s, string(listedBytes))
+	before, across, during, after := store(t, s, "before"), store(t, s, "across"), store(t, s, "during"), store(t, s, "after")
+	store(t, s, "kept")
+	lost := store(t, s, "lost")
+	copyAll(t, c)
+	remove := func(ref contract.FileRef) {
+		if err := s.Remove(t.Context(), ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A file that goes missing by itself must still count as lost.
+	if err := errors.Join(s.removeStored(lost.SHA256), os.Remove(blobPath(c.path, lost.SHA256))); err != nil {
+		t.Fatal(err)
+	}
+	remove(before)
+	remove(listed)
+	// The share still lists this one, whose removal is done.
+	if err := os.WriteFile(blobPath(c.path, listed.SHA256), listedBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The scan starts between the removals of this one's two copies.
+	if err := s.expireLocal(across); err != nil {
+		t.Fatal(err)
+	}
+	c.copies.expired(across.SHA256)
+	c.index = sweepIndex{index, func() { remove(across); remove(during) }}
+	if err := scanNow(t, c); err != nil {
+		t.Fatal(err)
+	}
+	remove(after)
+	if n := counts(t, c); n.Files != 2 || n.NoCopy != 1 || n.OneCopy != 0 {
+		t.Fatalf("want one kept file and one lost: %+v", n)
+	}
+}
