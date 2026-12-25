@@ -426,7 +426,7 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		return e.Cache.Prepare(ctx, r)
 	}
 	if r.Extension != nil || len(r.SidecarRecipes) != 0 {
-		return contract.Activation{}, cause(contract.CauseGuestUnsuited, "it has an extension or a sidecar")
+		return contract.Activation{}, unsuited("it has an extension or a sidecar")
 	}
 	d, _ := l.now()
 	if d == nil {
@@ -502,7 +502,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		return r.Runner.Start(ctx, s)
 	}
 	if len(s.Sidecars) != 0 || len(s.Devices) != 0 {
-		return nil, cause(contract.CauseGuestUnsuited, "it has a GPU or a sidecar")
+		return nil, unsuited("it has a GPU or a sidecar")
 	}
 	d, a := l.now()
 	if d == nil {

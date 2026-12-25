@@ -1141,6 +1141,44 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 			}
 			close(reply)
 		},
+		"a replaced copy ends when a job lacks the room it holds": func(t *testing.T) {
+			for name, ask := range map[string]func(*rig) error{
+				"write":  func(r *rig) error { return CheckHeadroom(t.Context(), r.sweep, r.root, size) },
+				"launch": func(r *rig) error { return CheckReach(t.Context(), r.sweep, r.root, size) },
+			} {
+				reply := make(chan struct{})
+				r := start(t, reply, quick)
+				r.sweep.(*sweeper).disk = func(path string) (uint64, uint64, error) {
+					var written uint64
+					filepath.WalkDir(r.root, func(_ string, d fs.DirEntry, err error) error {
+						if err == nil && d.Type().IsRegular() {
+							if info, err := d.Info(); err == nil {
+								written += uint64(info.Size())
+							}
+						}
+						return nil
+					})
+					return Floor(1<<40) + size + size/2 - written, 1 << 40, nil
+				}
+				if err := ask(r); !errors.Is(err, ErrNoRoom) {
+					t.Fatalf("%s: took the room of the copy for the next job: %v", name, err)
+				}
+				r.end()
+				key := contract.SharedInputKey(ahead.SharedInputs["video"])
+				release := Claim(r.sweep, []string{key})
+				if err := ask(r); !errors.Is(err, ErrNoRoom) || len(r.done) != 0 {
+					t.Fatalf("%s: ended a copy that a launch will read: %v", name, err)
+				}
+				release()
+				if err := ask(r); err != nil {
+					t.Fatalf("%s: a replaced copy kept its room: %v", name, err)
+				}
+				if err := <-r.done; !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+				close(reply)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) { synctest.Test(t, run) })
 	}
