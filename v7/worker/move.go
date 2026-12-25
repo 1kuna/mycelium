@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/room"
 )
 
 // The one move path (spec §2.5): the owner's Off, sleep, leave, preemption,
@@ -324,16 +322,9 @@ func (w *worker) killTreeLocked(a *attempt) {
 
 // backgroundRule keeps work out of the way of who comes first: the owner of a
 // personal machine while they use it (MY-72), and on a Mac the jobs that
-// outrank it. Each goes back to normal once they are done. On Linux each job
-// gets its share here. Caller holds w.mu.
+// outrank it. Each goes back to normal once they are done. Caller holds w.mu.
 func (w *worker) backgroundRule() {
-	own := w.ownCoresLocked()
-	for a, n := range own {
-		if a.stop == nil { // one asked to leave already comes first
-			a.shareLocked(a.priority, n)
-		}
-	}
-	outranked := w.outrankedLocked(own)
+	outranked := w.outrankedLocked()
 	for _, a := range w.attempts {
 		keep, want := outranked[a]
 		if w.ownerHere {
@@ -398,54 +389,13 @@ func (a *attempt) observeCores(at time.Time, cpu float64) {
 // rankLocked has a's tree served by priority from now on: on Linux by its
 // share, on a Mac by the next look at who outranks whom.
 func (a *attempt) rankLocked(priority string) {
-	if a.shareLocked(priority, a.claim().Cores) {
-		a.priority = priority
-	} // else the queue sees the old one in the next report
-}
-
-// share is what a job's tree has of the processors: by its rank, for the cores
-// that are its own.
-type share struct {
-	rank int
-	own  float64
-}
-
-func (a *attempt) shareLocked(priority string, own float64) bool {
-	want := share{contract.Share(a.launch.Class, priority), own}
-	p, ok := a.proc.(interface{ SetShare(int, float64) error })
-	if !ok || a.share == want {
-		return true
-	}
-	if err := p.SetShare(want.rank, want.own); err != nil {
-		if a.live() && !a.shareFailed {
+	if p, ok := a.proc.(interface{ SetShare(int) error }); ok {
+		if err := p.SetShare(contract.Share(a.launch.Class, priority)); err != nil {
 			log.Printf("worker: %v: share: %v", a.ref, err)
-		}
-		a.shareFailed = true
-		return false
-	}
-	a.share, a.shareFailed = want, false
-	return true
-}
-
-func (a *attempt) claim() room.Claim {
-	return room.ClaimOf(&a.launch.Variant, a.launch.Cores, contract.JobTier(a.launch.Class, a.priority), len(a.launch.Devices) > 0, a.rec.StartedAt, a.ref.Job)
-}
-
-// ownCoresLocked is how many cores each job here gets whenever it wants them.
-func (w *worker) ownCoresLocked() map[*attempt]float64 {
-	var line []*attempt
-	var claims []room.Claim
-	for _, a := range w.attempts {
-		if a.live() && a.phase == contract.PhaseRunning {
-			line, claims = append(line, a), append(claims, a.claim())
+			return // the queue sees the old one in the next report
 		}
 	}
-	_, cores := room.Cores(&w.inventory, w.sample.OutsideCPUs)
-	own := map[*attempt]float64{}
-	for i, a := range line {
-		own[a] = room.Own(cores, claims[i], claims)
-	}
-	return own
+	a.priority = priority
 }
 
 // outrankedLocked lists the attempts that have to leave the fast cores to
@@ -459,21 +409,19 @@ func (w *worker) ownCoresLocked() map[*attempt]float64 {
 // Four processes in the background get less done than one outside it. So each
 // job comes with the cores that the work ahead of it leaves, and processes that
 // fit those stay. One process can only move as a whole.
-//
-// Work that has no cores of its own here ranks behind the work of its rank
-// that does.
-func (w *worker) outrankedLocked(own map[*attempt]float64) map[*attempt]float64 {
+func (w *worker) outrankedLocked() map[*attempt]float64 {
 	fast := w.cfg.FastCores
 	if fast == 0 {
 		return nil
 	}
-	line := slices.Collect(maps.Keys(own))
-	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
-		n := 2 * max(contract.JobTier(a.launch.Class, a.priority), contract.JobTier("interactive", "low"))
-		if own[a] == 0 {
-			n++
+	var line []*attempt
+	for _, a := range w.attempts {
+		if a.live() && a.phase == contract.PhaseRunning {
+			line = append(line, a)
 		}
-		return n
+	}
+	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
+		return max(contract.JobTier(a.launch.Class, a.priority), contract.JobTier("interactive", "low"))
 	}
 	slices.SortFunc(line, func(a, b *attempt) int {
 		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))
