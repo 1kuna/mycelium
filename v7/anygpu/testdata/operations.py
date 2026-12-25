@@ -31,4 +31,12 @@ torch.tensor([1.5, float("-inf"), 3e30] * 9).cuda().long()                 # T5 
 if hasattr(torch.cuda.get_device_properties(0), "major"): torch.cuda.get_device_properties(0).memory_clock_rate       # transformers reads it to run a mixture of experts
 torch.manual_seed(4)                                               # a large layer whose first inputs are far larger than the many others
 wide = torch.nn.Linear(12544, 512); wide.cuda()(torch.cat([5 * torch.rand(300, 98), .01 * torch.rand(300, 12446)], 1).cuda())
+if hasattr(torch, "_grouped_mm"):                                  # a mixture of experts; not on every GPU, and some want 16 bits
+    try: torch.randint(0, 5, (99,)).cuda().histc(5, 0, 4)
+    except NotImplementedError: pass
+    for x, y in ((r(12, 16), r(3, 16, 32)), (r(16, 12).T.contiguous().T, r(12, 16))):
+        for form in (torch.float32, torch.bfloat16):
+            a, b = (v.to(form).cuda().requires_grad_() for v in (x, y))
+            try: torch._grouped_mm(a, b, offs=torch.tensor([3, 5, 12], dtype=torch.int32).cuda()).float().square().sum().backward()
+            except (RuntimeError, ValueError): pass
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program
