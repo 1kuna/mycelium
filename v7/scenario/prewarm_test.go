@@ -140,7 +140,9 @@ func assertPreparation(t *testing.T, j contract.Job, state string) {
 	}
 }
 
-func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
+// A production job failed at its ten-minute start window with zero starts: its
+// environment had waited all that time to be built, and its retry met the same.
+func TestPendingPreparationPausesProductionWindow(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -161,11 +163,97 @@ func TestPendingPreparationDoesNotPauseProductionWindow(t *testing.T) {
 	f.clock.Advance(10 * time.Second)
 	m.checkin()
 	f.tick()
-	if got := f.job(a.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("pending build paused the production window: %s %s", got.State, got.DiagnosticCode)
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentPending)
+	// Tool setup, unpacking and publishing report no installer progress.
+	m.environments = map[string]contract.EnvironmentPreparation{key: {State: contract.EnvironmentBuilding, PrepareID: m.reply.PrepareID}}
+	for range 10 {
+		f.step()
 	}
+	assertPreparation(t, f.job(a.ID), contract.EnvironmentBuilding)
 	if got := f.job(b.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("absolute start_by did not expire: %s %s", got.State, got.DiagnosticCode)
+	}
+}
+
+// After its images were evicted, production repeated each extension's check on
+// the card before its command, inside a start window that had 66 seconds left.
+func TestCheckBeforeStartPausesProductionWindow(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name             string
+		absolute, silent bool
+		want             contract.JobState
+	}{
+		{name: "relative window", want: contract.StateRunning},
+		{name: "silent machine", silent: true, want: contract.StateFailed},
+		{name: "absolute cutoff", absolute: true, want: contract.StateFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			host := cpuBox
+			host.isolatedBuilds, host.sandbox = true, []string{"bwrap"}
+			f := newFleet(t, host)
+			f.planner = "pour"
+			f.restart()
+			m := f.machine("cpu-a")
+			m.checks = true
+			ext := contract.Extension{Files: map[string][]byte{
+				"extension.yaml": []byte(`
+name: checked
+version: "1"
+purpose: repeat a check before production starts
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    environments:
+      main: {lock_file: requirements.txt, python: "3.12"}
+    execution:
+      main: {command: [true-command], environment: main}
+`),
+				"requirements.txt": []byte("example @ git+https://example.invalid/repository@0123456789abcdef0123456789abcdef01234567\n"),
+			}}
+			if err := f.c.Call(f.ctx, http.MethodPost, "/api/extensions", ext, nil); err != nil {
+				t.Fatal(err)
+			}
+			s := contract.Spec{Name: "checked", Project: "fixture", Class: "production", Extension: "checked@1", WorkerData: contract.WorkerDataEphemeral}
+			if tc.absolute {
+				cutoff := f.clock.Now().Add(20 * time.Second)
+				s.StartBy = &cutoff
+			} else {
+				s.StartWindow = "20s"
+			}
+			j := f.submit(s)
+			f.until("offer the image", func() bool { return m.reply.Recipe != nil })
+			m.ready = []string{m.reply.Recipe.Key}
+			m.checkin()
+			f.until("grant the job", func() bool { return m.attempt(j.ID) != nil })
+			a := m.attempt(j.ID)
+			if a.phase != contract.PhasePreparing || (a.launch.StartBy != nil) != tc.absolute {
+				t.Fatalf("launch in phase %s with start_by %v", a.phase, a.launch.StartBy)
+			}
+			for range 180 {
+				if tc.silent {
+					f.clock.Advance(time.Second)
+					f.tick()
+				} else {
+					f.step()
+				}
+			}
+			got := f.job(j.ID)
+			if got.State != tc.want || got.State == contract.StateFailed && got.DiagnosticCode != "start_deadline_exceeded" {
+				t.Fatalf("after three minutes of its check: %s %s, want %s", got.State, got.DiagnosticCode, tc.want)
+			}
+			if tc.want != contract.StateRunning {
+				return
+			}
+			now := f.clock.Now()
+			a.phase, a.began = contract.PhaseRunning, &now
+			m.checkin()
+			if err := m.exit(j.ID, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.job(j.ID); got.State != contract.StateSucceeded {
+				t.Fatalf("after its check: %s %s", got.State, got.DiagnosticCode)
+			}
+		})
 	}
 }
 
@@ -452,7 +540,7 @@ func TestSlowPreparationRetainsProductionWindowAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
+func TestSilentMachineSpendsStartWindowDuringBuild(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, smallGPU)
 	m := f.machine("small-gpu-a")
@@ -472,10 +560,12 @@ func TestProductionWindowPausesForFreshBuildOnly(t *testing.T) {
 		f.step()
 	}
 	assertPreparation(t, f.job(j.ID), contract.EnvironmentBuilding)
-	f.clock.Advance(4 * time.Hour)
-	f.tick()
+	for range 10 {
+		f.clock.Advance(time.Minute)
+		f.tick()
+	}
 	if got := f.job(j.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
-		t.Fatalf("stale build evidence paused the window: %s %s", got.State, got.DiagnosticCode)
+		t.Fatalf("a build on a silent machine paused the window: %s %s", got.State, got.DiagnosticCode)
 	}
 }
 
