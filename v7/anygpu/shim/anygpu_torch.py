@@ -165,8 +165,9 @@ def install(torch):
     NOISY = ("mm", "conv", "attention", "matmul", "linear", "softmax", "layer_norm", "batch_norm", "lstm", "gru")
     EPS = {torch.float32: 2**-24, torch.float16: 2**-11, torch.bfloat16: 2**-8,
            torch.complex64: 2**-24, torch.complex32: 2**-11}                              # one rounding step, relative
-    amp = R.setdefault("noise", {})                                                       # operation and number format: the rounding each output of a right one has here, relative
+    amp = R.setdefault("noise", {})                                                       # operation and number format: the rounding each output of a right one has here (see jit)
     def kind(name, out): return " ".join([name, *(str(x.dtype)[6:] for x in tree_flatten(out)[0] if is_t(x))][:2])
+    def plain_level(t): return steps(t)[0] * EPS[t] * (1 if t is torch.float32 else 3**-.5) if t in EPS else 0      # rounding one number: in 16 bits it is spread evenly within a step
     def rms(x): return x.square().mean().sqrt().item() if x.numel() else 0.0
     def outputs(out, args, kw, wrote, schema):                      # what an operation gave: its results, and what it wrote in place
         put = [args[i] if i < len(args) else kw.get(schema.arguments[i].name) for i in wrote]
@@ -272,11 +273,11 @@ def install(torch):
             if x is not None: a = torch.maximum(a, (1, tail)[which] * steps(dtype, known)[which] * EPS[dtype] * x)
         return torch.maximum(a, loss)
     def compare(name, got, want, ref, reach, loss, inner, hidden=None, coarse=False, single=False):
-        """(what differs or '', the relative rounding of each right output). got is this GPU's answer, want the CPU's in the same
+        """(what differs or '', the rounding of each right output: relative, and as it is). got is this GPU's answer, want the CPU's in the same
         number format and ref the exact one. coarse: every step on the way may have been rounded to the program's own
         format, which leaves much room. But then the difference must look like rounding: it doesn't lean with the answer, and no
         number stands out."""
-        room = [0.0] * len(got)
+        room = [(0.0, 0.0)] * len(got)
         for i, (a, w, r) in enumerate(zip(got, want, ref)):
             if i and not (a.numel() and w.numel()): continue        # room to work in, which only one of them needs
             if a.shape != w.shape: return f"output {i} shape {tuple(a.shape)} vs {tuple(w.shape)}", room
@@ -299,7 +300,8 @@ def install(torch):
             fair = [allowance(most, (reach and pick(reach[i]), near), pick(loss[i]), kind, inner, k, 1 if single else TAIL) for k in (0, 1)]
             # What right rounding typically does to these numbers, for the noise runs: nothing to a copy, and in 16 bits less than the most it can.
             lost = min(rms((w[fin] - r).nan_to_num(0, 0, 0)) / size, 3**-.5 * EPS[kind]) if size else 0
-            if lost: room[i] = rms(fair[0]) / size if kind is torch.float32 else max(lost, rms(allowance(0 * most, (reach and pick(reach[i]), near), 0 * most, kind, inner, 0, 1)) / size)
+            if lost: lost = rms(fair[0]) / size if kind is torch.float32 else max(lost, rms(allowance(0 * most, (reach and pick(reach[i]), near), 0 * most, kind, inner, 0, 1)) / size)
+            room[i] = lost, lost * size
             had = rms(off / fair[0]), (off / fair[1]).max().item()
             if coarse:
                 z, n = off / fair[0], r / fair[0]; leans = (((a - r) / fair[0]) * n).sum().item() / max(n.square().sum().item(), 1e-300)
@@ -487,7 +489,8 @@ def install(torch):
             else: R["checked"] += 1
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
-                amp[kind(name, out)] = [max(x, y, least) for x, y in itertools.zip_longest(amp.get(kind(name, out), []), room, fillvalue=0)]
+                room = [(max(least, min(rel, plain_level(x.dtype))), rel, size) for (rel, size), x in zip(room, got)]
+                amp[kind(name, out)] = [tuple(map(max, x, y)) for x, y in itertools.zip_longest(amp.get(kind(name, out), []), room, fillvalue=(0, 0, 0))]
             if bad:
                 R["mismatch"].append({"op": str(f), "what": bad, "inputs": [str((tuple(x.shape), str(x.dtype), x.is_contiguous())) for x in flat if is_t(x)][:4]})
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
@@ -518,12 +521,14 @@ def install(torch):
             """Noise the size of right rounding for this operation here. What this GPU gave for it plays no part: a wrong operation
             must not widen its own margin."""
             if not JITTER: return out
-            seen_here = amp.get(kind(name, out))
-            if seen_here is None and not any(n in name for n in NOISY): return out
-            for x, known in itertools.zip_longest([x for x in tree_flatten(out)[0] if is_t(x)], seen_here or [], fillvalue=0):
-                if is_t(x) and x.is_floating_point() and x.dtype in EPS and on_gpu(x):
-                    a = JITTER * (known if seen_here is not None else steps(x.dtype)[0] * EPS[x.dtype] * (1 if x.dtype is torch.float32 else 3**-.5))      # spread evenly within one step
-                    x.detach().copy_(x.detach().float() * (1 + a * own_noise(x, torch.randn).clamp_(-3, 3)))
+            known = amp.get(kind(name, out))
+            if known is None and not any(n in name for n in NOISY): return out
+            for i, x in enumerate(x for x in tree_flatten(out)[0] if is_t(x)):
+                if x.is_floating_point() and x.dtype in EPS and on_gpu(x):
+                    # An answer that nearly cancelled lost much of itself. A larger one doesn't lose that share, only that amount.
+                    least, share, size = (known[i] if i < len(known) else (0, 0, 0)) if known is not None else (plain_level(x.dtype), 0, 0)
+                    y = x.detach().float(); a = torch.maximum(least * y.abs(), (share * y.abs()).clamp(max=size))
+                    x.detach().copy_(y + JITTER * a * own_noise(x, torch.randn).clamp_(-3, 3))
             return out
 
         def random(self, f, args, kw):
