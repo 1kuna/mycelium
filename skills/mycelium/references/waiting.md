@@ -51,6 +51,14 @@ kept a job from a processor isn't silence and doesn't count toward its
 bound as silence does, the job is reported like a stalled one, but there is
 nothing wrong with it: it goes on as the others finish.
 
+A setup is different: nothing is lost by ending it. While a granted job still
+installs its environment or repeats its extension's check, `reason` says what
+it sets up, for how long and any silence. An installer or check that shows no
+sign of work for far longer than the same work's setups took is ended
+(`setup_stalled`), and the job tries again by itself, on another card or
+machine if one fits. One that still works is never cut off for being slow.
+Each further try may stay silent longer.
+
 ### Find the outcome later
 
 `myce status --project PROJECT [--since DURATION]` prints one line of counts
