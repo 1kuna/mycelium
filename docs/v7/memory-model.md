@@ -85,8 +85,16 @@ can raise the next charge, never lower it. A model engine is no exception: one
 released before it did much work peaks below what the next one will need.
 
 Clean acceptance clears an exact-recipe raise for that pool. A kernel
-OOM kill, a verified RAM shortage stop over the grant, or a failed card
-attempt measured over its reservation can raise the next estimate.
+OOM kill or a verified RAM shortage stop over the grant, or a failed card
+attempt measured over its reservation, can raise the next estimate. The raise
+is twice what the attempt ran out at, which is only a guess: a machine that
+has less, but more than that, may still try. A kernel kill inside the grant
+says the machine ran out, not that the job needs more, so its size stays.
+At a kernel kill the peak is the kernel's count, with file cache in it. Only a
+reading of the job's own memory shows what it needs. One read past its grant
+needs more than that reading. Otherwise other programs may have filled the
+machine, so the job may run again with the same grant and isn't ended for its
+size.
 Ordinary command exits leave RAM learning alone. The device estimator uses
 the maximum measured assigned-card peak multiplied by the number of
 assigned cards. Individual card readings remain available in attempt history.
@@ -98,7 +106,15 @@ planner, the worker's launch check and background builds use the same sum.
 A stale memory sample or RAM at the reserve holds new starts. A verified
 overshoot can raise the reservation for the next attempt. A peak beyond every compatible machine's RAM capacity ends the
 job with an actionable diagnostic. A memory shortage stop waits for a
-reading taken after release before more work starts.
+reading taken after release before more work starts. After a kernel kill the
+job waits on that machine for more room than it had, or for all the machine
+has with no other Mycelium work there. Each kill in a row doubles the shortest
+wait, from 15 seconds to 64 minutes at most: every try takes the machine from
+other work, and a job that fills it between two readings would do that for
+good. A run that ends in any way but for memory, or to make way for more
+important work, starts the count again. From the second kill on, the job
+says how often it was killed, with how much memory, when it tries again, and
+what to change.
 
 ### Who makes room
 

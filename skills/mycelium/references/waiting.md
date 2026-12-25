@@ -150,9 +150,15 @@ what happened in words.
 - **Memory stop** (`memory_over_expected`): the attempt went over its
   reservation while the machine's RAM was at its reserve. The job moves with
   the same ID, spends no retry and requeues with double the reservation.
-  When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
-  working set. Card memory never triggers a stop; an allocation past a card
-  fails inside your program.
+  When no machine has that much, it gets the most one has, if that is more
+  than it ran out at. A job that ran out with all the largest machine can give
+  fails with `memory_exceeds_fleet`; shrink the working set. A job the kernel
+  killed inside its reservation keeps its size and runs again. Each kill in a
+  row doubles the wait before the next try, up to 64 minutes. If the hold says the kernel killed
+  it several times in a row, it probably needs more than it was given: cancel
+  it, then lower its memory use or batch size, or state a larger `memory_gb`.
+  Card memory never triggers a stop; an allocation past a card fails inside
+  your program.
 - **Room for more important work:** On a machine that ran out of RAM, the
   worker stops the least important job, even one inside its reservation. It
   spends no retry and starts again where all of it fits.

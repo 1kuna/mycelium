@@ -1458,6 +1458,176 @@ func TestOutputsThatStayUnreadableEndTheJob(t *testing.T) {
 	t.Errorf("run 10 times, and queued again: %d losses", e.stored(id).Losses)
 }
 
+// After a kernel kill a job runs again, on a machine somebody works on too, or
+// ends saying why. It used to wait for good for twice what it had been given.
+func TestAKilledJobRunsAgainOrEnds(t *testing.T) {
+	const gib = uint64(1) << 30
+	for _, tc := range []struct {
+		name              string
+		asks              uint64
+		free, count, seen uint64 // what the machine has, and the job when it was killed
+		again             uint64 // what it gets next, or 0 when it ends
+	}{
+		{"inside its grant", 20, 24, 18, 18, 20},
+		{"past its grant", 20, 24, 21, 20, 24},
+		{"past its grant, by the count with file cache in it", 20, 24, 31, 20, 24},
+		{"past all the largest machine has", 28, 28, 29, 28, 0},
+		{"given all of it, using little, with big files read", 28, 28, 31, 5, 28},
+		{"the same with no size stated", 0, 28, 31, 5, 28},
+		{"no size stated, using little", 0, 28, 6, 5, 28},
+		{"no size stated, past all there is", 0, 28, 31, 29, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
+			e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+				v, err := cpuVariants(s, x)
+				v[0].MinHostBytes = tc.asks * gib
+				if tc.asks == 0 {
+					v[0].CPUCores = 8 // all of it, so it may have all the memory too
+				}
+				return v, err
+			}
+			e.reopen()
+			id := e.submit(spec("x")).ID
+			say := func(reports ...contract.AttemptReport) contract.CheckinReply {
+				inv := inventory
+				inv.Role = "interactive"
+				r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+						Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: (tc.free + 4) * gib, ReserveBytes: 4 * gib}}}})
+				must(t, err)
+				return r
+			}
+			next := func(within time.Duration) *contract.Directive {
+				for end := e.clock.Now().Add(within); e.clock.Now().Before(end); e.clock.Advance(time.Second) {
+					say()
+					e.tick()
+					if d := find(say(), contract.ActStart); d != nil {
+						return d
+					}
+				}
+				return nil
+			}
+			d := next(time.Minute)
+			if d == nil || tc.asks > 0 && d.Launch.Expected["ram"] != tc.asks*gib {
+				t.Fatalf("first start: %+v", d)
+			}
+			say(running(d.Ref))
+			grant := d.Launch.Expected["ram"]
+			must(t, e.q.Complete(e.ctx, contract.AttemptResult{Ref: d.Ref, Machine: "m1", Session: "s1", Released: true, Run: time.Minute,
+				Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
+				Peaks:       map[string]contract.PoolPeak{"ram": {Bytes: tc.count * gib, Expected: grant, Killed: true, OverE: tc.count*gib > grant}},
+				PeakSamples: map[string]uint64{"ram": tc.seen * gib}}))
+			d = next(time.Hour)
+			j := e.job(id)
+			switch {
+			case tc.again == 0:
+				if j.State != contract.StateFailed || j.DiagnosticCode != "memory_exceeds_fleet" {
+					t.Fatalf("it is %s (%s), want it ended with the reason", j.State, j.Reason)
+				}
+			case d == nil:
+				t.Fatalf("an hour later it still waits: %s", j.Reason)
+			case d.Launch.Expected["ram"] != tc.again*gib:
+				t.Fatalf("next it gets %.1f GiB, want %d", float64(d.Launch.Expected["ram"])/float64(gib), tc.again)
+			}
+		})
+	}
+}
+
+// A job that fills its machine between two readings needs it emptied for each
+// try. It once started 263 times in three hours, and let 3 of 140 small jobs
+// finish.
+func TestAJobTheKernelKeepsKillingWaitsLongerEachTime(t *testing.T) {
+	const gib = uint64(1) << 30
+	e := newEnv(t)
+	e.cfg.Planner, e.cfg.Learn = pour.New(), learn.Build
+	e.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		v, err := cpuVariants(s, x)
+		v[0].MinHostBytes = 20 * gib
+		return v, err
+	}
+	e.reopen()
+	id := e.submit(spec("x")).ID
+	free := 28 * gib
+	say := func(reports ...contract.AttemptReport) contract.CheckinReply {
+		inv := inventory
+		r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Attempts: reports, SupportsSharedHost: true,
+			Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: free, ReserveBytes: 4 * gib}}}})
+		must(t, err)
+		return r
+	}
+	started := func() (contract.AttemptRef, time.Duration) {
+		t.Helper()
+		for from := e.clock.Now(); e.clock.Now().Sub(from) < 2*time.Hour; e.clock.Advance(time.Second) {
+			say()
+			e.tick()
+			if d := find(say(), contract.ActStart); d != nil {
+				say(running(d.Ref))
+				return d.Ref, e.clock.Now().Sub(from)
+			}
+		}
+		t.Fatalf("it never started again: %s", e.job(id).Reason)
+		return contract.AttemptRef{}, 0
+	}
+	ends := func(ref contract.AttemptRef, how contract.AttemptResult) {
+		t.Helper()
+		how.Ref, how.Machine, how.Session, how.Released, how.Run = ref, "m1", "s1", true, 5*time.Second
+		must(t, e.q.Complete(e.ctx, how))
+	}
+	ref, _ := started()
+	kill := func(want time.Duration, count uint64) {
+		t.Helper()
+		free = 0 // something else fills the machine with it, and lets go too
+		say(running(ref))
+		ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault,
+			Cause: &contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseMemoryHeadroom, Reason: "the machine ran out of memory"},
+			Peaks: map[string]contract.PoolPeak{"ram": {Bytes: count * gib, Expected: 20 * gib, Killed: true, OverE: count > 20}}})
+		free = 28 * gib
+		e.clock.Advance(time.Second)
+		say()
+		e.tick()
+		hold := e.job(id).Hold
+		if told := hold != nil && hold.By != nil && strings.Contains(hold.Detail, "times in a row") && strings.Contains(hold.Next, "memory_gb"); told != (want > 15*time.Second) {
+			t.Fatalf("waiting %s, its owner reads %+v", want, hold)
+		}
+		var took time.Duration
+		if ref, took = started(); took < want-2*time.Second || took > want+5*time.Second {
+			t.Fatalf("it waited %s, want %s", took, want)
+		}
+	}
+	for want := 15 * time.Second; want < time.Hour; want *= 2 {
+		kill(want, 18)
+	}
+	kill(64*time.Minute, 18)
+	kill(64*time.Minute, 18) // as long as it gets
+
+	// Stopped for more important work, it hasn't shown that it can run.
+	s := spec("y")
+	s.Class = "production"
+	e.submit(s)
+	for n := 0; find(say(running(ref)), contract.ActStop) == nil; n++ {
+		if n > 60 {
+			t.Fatal("it wasn't stopped for production")
+		}
+		e.clock.Advance(time.Second)
+		e.tick()
+	}
+	ends(ref, contract.AttemptResult{Outcome: contract.OutcomePlanned, Cause: &contract.Cause{Operation: "stop", Class: "planned", Code: string(contract.StopPreempt)}})
+	y, _ := started()
+	ends(y, contract.AttemptResult{Outcome: contract.OutcomeAccepted, Success: true, ExitCode: new(int)})
+	if ref, _ = started(); ref.Job != id {
+		t.Fatal("it didn't start again")
+	}
+	kill(64*time.Minute, 18)
+
+	// It ran, and was lost for another reason.
+	ends(ref, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Cause: &contract.Cause{Operation: "run", Class: "host", Code: "worker_lost"}})
+	ref, _ = started()
+	kill(15*time.Second, 0) // it died before its memory was read
+}
+
 // A job that starts, then fails for memory without being killed for it, has
 // nothing to learn a size from. It must not start again every second, nor wait
 // long once the machine has room.

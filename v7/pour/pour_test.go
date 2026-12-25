@@ -4159,12 +4159,39 @@ func TestArrivalsKeepNobodyOut(t *testing.T) {
 	}
 }
 
+// Twice what a job ran out at is a guess. Where someone's programs never leave
+// that much, it waits for it as long as it would run, and then tries all there
+// is, if that is more than it had.
+func TestADoubledSizeIsNotWaitedForForEver(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		free, past uint64
+		waited     time.Duration
+		starts     bool
+	}{{26, 24, 0, false}, {26, 24, 100 * time.Hour, true}, {24, 24, 100 * time.Hour, false}, {30, 24, 0, true}} {
+		theirs := box("theirs", 8, 32, "linux")
+		theirs.Role, theirs.Sample.Pools[0].FreeBytes = "interactive", c.free*gb
+		w := newWorld(theirs)
+		w.submit(work("again", time.Minute, 1, 22, "linux"))
+		s := w.snapshot()
+		s.Jobs[0].Queued = t0.Add(-c.waited)
+		for k, e := range s.Jobs[0].Estimates {
+			e.PeakHost, e.HostPast, e.HostSource = 30*gb, c.past*gb, contract.MemoryDoubled
+			s.Jobs[0].Estimates[k] = e
+		}
+		pl := New().Plan(s)
+		if got := len(pl.Starts) == 1 && pl.Starts[0].Expected["ram"] == c.free*gb; got != c.starts {
+			t.Errorf("%d GiB free after it ran out at %d, %v on: starts %+v, %+v", c.free, c.past, c.waited, pl.Starts, pl.Reasons["again"])
+		}
+	}
+}
+
 // Too little room says nothing about what a job needs, so its count stays
 // while other programs take the machine's memory. A job said to need 8.5 GiB
 // was granted 6.9 and then 1.4 on a machine someone works on, and used 9.3.
 func TestTooLittleRoomDoesNotLowerTheCount(t *testing.T) {
 	t.Parallel()
-	for _, source := range []contract.MemorySource{contract.MemoryDeclared, contract.MemoryDoubled, contract.MemoryCapacity, contract.MemoryMedian, "like others there"} {
+	for _, source := range []contract.MemorySource{contract.MemoryDeclared, contract.MemoryCapacity, contract.MemoryMedian, "like others there"} {
 		mac := box("mac", 12, 64, "darwin", gpu("metal:0", "metal", 64))
 		mac.Role, mac.Inventory.Kind.MemoryLayout = "interactive", "unified"
 		mac.Inventory.Devices[0].Unified, mac.Sample.Pools = true, mac.Sample.Pools[:1]
@@ -4182,7 +4209,7 @@ func TestTooLittleRoomDoesNotLowerTheCount(t *testing.T) {
 			s := w.snapshot()
 			for k, e := range s.Jobs[0].Estimates {
 				if e.HostSource = source; source != contract.MemoryCapacity {
-					e.PeakHost, e.HostPast = 85*gb/10, gb
+					e.PeakHost = 85 * gb / 10
 				}
 				s.Jobs[0].Estimates[k] = e
 			}

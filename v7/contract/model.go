@@ -783,6 +783,20 @@ type PoolPeak struct {
 	Clean    bool   `json:"clean"`
 	OverE    bool   `json:"over_e,omitempty"` // high-water exceeded the grant (R5)
 	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+	Seen     uint64 `json:"seen,omitempty"`   // with Killed, the most a reading showed: Bytes is the kernel's count, with file cache in it
+}
+
+// Outgrew is what the run is known to need more than. The kernel's count at a
+// kill holds file cache too. Unless a reading of the job's own memory reached
+// its grant, others may have filled the machine, and the same grant can do.
+func (p PoolPeak) Outgrew() uint64 {
+	switch {
+	case !p.Killed || p.Expected == 0: // an old record has no grant
+		return max(p.Bytes, p.Expected)
+	case p.Seen >= p.Expected:
+		return p.Seen
+	}
+	return p.Expected - 1
 }
 
 // ReadyKey is the Ready entry a machine reports once an extension variant

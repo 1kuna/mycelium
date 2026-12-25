@@ -297,8 +297,11 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 	r.holds, r.short, r.stated[0] = r.ram <= could, r.ram > most, r.ram
 	// Too little room says nothing about what the job needs. Where someone
 	// works, it waits for all of it. Any other machine it may try by itself.
+	// Twice what it ran out at is only a guess, so anything past that will do.
 	switch {
 	case r.ram <= most:
+	case r.est.HostSource == contract.MemoryDoubled && !rebuilt(v) && most > clamp(r.est.HostPast):
+		r.ram, r.guessed, r.squeezed = most, true, true
 	case m.used() && r.ram <= could:
 	case m.used():
 		return fmt.Sprintf("it needs about %s and this machine lends %s", gib(r.ram), gib(could))
@@ -306,7 +309,7 @@ func (p *pass) size(r *route, lane contract.ExecutionLane) string {
 		r.ram, r.guessed = most, true // it ran out with less, and twice that is only a guess, as is what a larger one used
 	case rebuilt(v):
 		return fmt.Sprintf("rebuilt it needs about %s and this machine lends %s", gib(r.ram), gib(most))
-	case r.est.HostSource == contract.MemoryDoubled && most > clamp(r.est.HostPast), tried(r.est.HostSource):
+	case tried(r.est.HostSource):
 		r.ram, r.guessed, r.squeezed = most, true, true // the best this machine has may be enough
 	case r.ram > could:
 		return fmt.Sprintf("it has used %s and this machine lends %s", gib(r.ram), gib(could))
@@ -531,6 +534,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 		return say(contract.ReasonDiskHeadroom, nil, t.Reason)
 	}
 	if t, ok := j.RAMRetries[m.v.ID]; ok && t.Waiting(m.v.Sample) {
+		if next := t.Next(); next != "" {
+			until := t.Until()
+			x := say(contract.ReasonRetrying, &until, t.Reason)
+			x.Next = next
+			return x
+		}
 		return say(contract.ReasonMemoryHeadroom, nil, t.Reason)
 	}
 	if pending != "" {
