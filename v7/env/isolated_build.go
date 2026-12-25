@@ -1199,8 +1199,9 @@ with ProcessPoolExecutor(min(8, os.cpu_count() or 1), mp_context=multiprocessing
 
 // The first job waits for the compile. Each start saves about two seconds of
 // processor time, and half of all environments start 14 times within a day, so
-// more than this would not pay off. An idle machine needs 2 to 12 seconds. The
-// standard library, which every start imports, comes first.
+// starting more files after this would not pay off. Those under way still
+// finish. An idle machine needs 2 to 12 seconds. The standard library, which
+// every start imports, comes first.
 const compileSeconds = "30"
 
 // withBytecode adds the room that the image's compiled files can take.

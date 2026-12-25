@@ -109,7 +109,8 @@ volume of their own.
 The build then compiles the image's Python files, so jobs don't compile their
 imports at every start. The installed image is checked first, so running out of
 disk or memory while compiling only leaves files without bytecode. So does a
-busy machine: compiling stops after 30 seconds, because a job is waiting.
+busy machine: because a job is waiting, no more files are started after 30
+seconds, and only those already being compiled are finished.
 Images built before this change keep working as they are.
 
 Any other build can run package code, so it gets a private writable volume
