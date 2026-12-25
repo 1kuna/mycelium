@@ -236,6 +236,7 @@ tiers: [*class]
 `
 	p, err := e.q.SetPolicy(e.ctx, []byte(doc), 0)
 	must(t, err)
+	p.Warning = "" // about setting it, not part of it
 	e.reopen()
 	after, text, err := e.q.Policy(e.ctx)
 	must(t, err)
