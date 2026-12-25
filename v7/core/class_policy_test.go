@@ -152,7 +152,9 @@ func TestMachineClasses(t *testing.T) {
 	s.Needs.CPUCores, s.Needs.MemoryGB = 1, 1
 	pinned := s
 	pinned.AllowedMachines = []string{"worker"}
-	waiting := []string{r.queue(t, s).ID, r.queue(t, pinned).ID}
+	stuck := r.queue(t, pinned).ID // first, so that the other may not share its answer
+	r.clock.Advance(time.Second)
+	open := r.queue(t, s).ID
 	_, err := r.SetPolicy(ctx, []byte("version: 1\nmachines: {worker: {classes: [production]}}"), 0)
 	must(t, err)
 	const why = "the policy lets worker take only production jobs, and this one is test"
@@ -162,7 +164,7 @@ func TestMachineClasses(t *testing.T) {
 		w.idle(t)
 		view, err := r.View(ctx)
 		must(t, err)
-		for _, id := range waiting {
+		for _, id := range []string{stuck, open} {
 			if got := view.Plan.Reasons[id]; got.Code != contract.ReasonCantRunAnywhere || !strings.Contains(got.Detail, why) {
 				t.Errorf("the reason does not name the rule: %+v", got)
 			}
@@ -180,7 +182,7 @@ func TestMachineClasses(t *testing.T) {
 	peer := r.station("peer")
 	peer.report(t)
 	r.plan(t)
-	if got := peer.start(t); got.Job != waiting[0] {
+	if got := peer.start(t); got.Job != open {
 		t.Errorf("the open machine started %v", got)
 	}
 	s.Class = "production"
