@@ -381,7 +381,11 @@ func (q *Queue) endAttempt(w *txn, a *store.Attempt, outcome contract.Outcome, c
 			q.holdRoute(w, j, a.Machine, a.VariantKey, contract.LaunchFailure{Session: a.Session, Version: w.machine(a.Machine).Version,
 				Fingerprint: w.machine(a.Machine).Inventory.Fingerprint, Detail: cmp.Or(cause.Reason, causeText(cause)), Until: tptr(w.now.Add(contract.EnvironmentRetryDelay))})
 		}
-		q.requeue(w, j, "lost: "+causeText(cause))
+		why := "lost: " + causeText(cause)
+		if cause != nil {
+			why = strings.Join(slices.DeleteFunc([]string{why, cause.DetailCode, cause.Reason}, func(s string) bool { return s == "" }), ": ")
+		}
+		q.requeue(w, j, why)
 	case outcome == contract.OutcomePlanned && a.Stop != nil && a.Stop.Cause == contract.StopPause && j.Pause != nil:
 		j.State, j.Reason = contract.StatePaused, j.Pause.Reason
 		j.PausedAt = tptr(w.now)

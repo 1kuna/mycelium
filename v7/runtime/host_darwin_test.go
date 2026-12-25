@@ -51,13 +51,13 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 	}
 	leader, exitLeader := startCat(0)
 	pgid := leader.cmd.Process.Pid
-	if exitingLeader(pgid) {
+	if launchGroupExiting(pgid) {
 		t.Fatal("signal denial on a live leader must fail immediately")
 	}
 	peer, exitPeer := startCat(pgid)
 	exitLeader()
 	<-leader.done
-	if exitingLeader(pgid) || launchGroupGone(pgid, syscall.EPERM) {
+	if launchGroupExiting(pgid) || launchGroupGone(pgid, syscall.EPERM) {
 		t.Fatal("ignored a permission failure with a live group member")
 	}
 	leader.checkExit = true
@@ -85,6 +85,23 @@ func TestDarwinLaunchGroupPermissionError(t *testing.T) {
 	case <-last.done:
 	default:
 		t.Fatal("confirmation returned before the exit observer")
+	}
+}
+
+// A renderer that fails leaves its browser behind for a moment. The kernel
+// refuses to signal a group whose every member is already exiting, and that
+// must not hide how the command ended.
+func TestDarwinCommandExitWithDyingHelper(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 10 { // the helper's exit has to be caught under way
+		s := spec(t, `RUNTIME_TEST_ROLE=heavy "$HEAVY" >ready & while [ ! -s ready ]; do sleep 0.01; done; kill -9 $!; exit 7`)
+		s.Env["HEAVY"] = self
+		if e := waitExitOf(t, start(t, New(Config{}), s)); e.Code != 7 || e.Cause != nil {
+			t.Fatalf("a failed command was reported as %+v, cause %+v", e, e.Cause)
+		}
 	}
 }
 

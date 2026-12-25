@@ -67,6 +67,13 @@ func TestMain(m *testing.M) {
 			os.Exit(3)
 		}
 		http.Serve(l, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, "ok") }))
+	case "heavy": // takes the kernel a while to tear down
+		b := make([]byte, 1<<30)
+		for i := 0; i < len(b); i += 4096 {
+			b[i] = 1
+		}
+		fmt.Println("ready")
+		select {}
 	case "service":
 		serviceRole()
 	case "worker":
@@ -770,6 +777,7 @@ func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
 	}{
 		{`{"fault":"supervisor_failed","disk_full":true}`, "host", contract.CauseDiskHeadroom},
 		{`{"fault":"launcher_failed","cause":"no space left on device"}`, "host", faultLauncher},
+		{`{"fault":"launcher_failed","detail":"signal_refused","errno":1,"cause":"kill /private/path"}`, "host", faultLauncher},
 		{`{"fault":"command_not_started","cause":"text file busy"}`, "job", faultCommand},
 		{`{"fault":"sidecar_failed","cause":"cannot allocate memory"}`, "job", faultSidecar},
 	} {
@@ -779,6 +787,8 @@ func TestLaunchCauseFromPreviousSupervisor(t *testing.T) {
 		}
 		if c := record.cause(); c == nil || c.Class != tc.class || c.Code != tc.code || c.Class == "job" && c.Reason != record.Cause {
 			t.Errorf("record %s gave %+v", tc.record, c)
+		} else if c.Class == "host" && (c.DetailCode != record.Detail || record.Errno != 0 && c.Reason != record.Errno.Error()) {
+			t.Errorf("record %s lost why the launch failed: %+v", tc.record, c)
 		}
 	}
 }
