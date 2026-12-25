@@ -834,6 +834,9 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 			return l, false
 		}
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
+		if j.tier > h.tier && (l.cost > p.bearable(h.r) || c.r.m.used() && !h.r.m.used()) {
+			return l, false // what ranks higher is not put off for it
+		}
 		return l, true
 	}
 	switch {
