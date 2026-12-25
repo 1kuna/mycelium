@@ -165,7 +165,7 @@ func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, p
 	if ref.SizeBytes == 0 {
 		return ref, ErrIntegrity
 	}
-	t := &transfer{base: base, token: token, hc: hc, slowed: slowed}
+	t := &transfer{base: base, token: token, hc: hc, gentle: true, slowed: slowed}
 	path := projectWheelURL(project, ref.SHA256)
 	header := map[string]string{"Content-Type": "application/octet-stream"}
 	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path, io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)

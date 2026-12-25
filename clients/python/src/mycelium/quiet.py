@@ -81,5 +81,5 @@ def say(found: tuple[int, int]) -> None:
     if _said != found:
         _said = found
         until = time.strftime("%I:%M:%S %p", time.localtime(found[0])).lstrip("0")
-        print(f"myce: sending slowly because something here needs a quiet network: until {until}, all uploads "
+        print(f"myce: sending slowly because something here needs a quiet network: until {until}, submissions "
               f"from this computer share {found[1] / 1e6:g} MB/s. myce quiet off ends it", file=sys.stderr)

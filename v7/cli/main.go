@@ -41,7 +41,7 @@ const usage = `Usage: myce COMMAND [options]
   wait     Wait for one or more jobs and fetch outputs with --out
   result   Get job outputs
   cancel   Cancel a job
-  quiet    Slow this computer’s uploads for a while
+  quiet    Slow submissions from here for a while
   feedback Report private workflow feedback
 
 To add a computer, run myce attach and paste its line there.

@@ -10,15 +10,15 @@ import (
 	"mycelium/v7/files"
 )
 
-const quietUsage = `usage: myce quiet 20m [--rate MB_PER_SECOND]   Slow this computer's uploads for a set time, at most 1h
+const quietUsage = `usage: myce quiet 20m [--rate MB_PER_SECOND]   Slow submissions from this computer for a set time, at most 1h
        myce quiet off                          End it now
        myce quiet                              Show it`
 
-// quiet slows what this computer sends, for work that needs its network.
+// quiet slows what is submitted from this computer, for work that needs its network.
 func quiet(_ context.Context, s stdio, args []string) error {
 	f := flag.NewFlagSet("quiet", flag.ContinueOnError)
 	f.SetOutput(s.err)
-	rate := f.Float64("rate", 5, "megabytes a second, shared by all uploads from this computer")
+	rate := f.Float64("rate", 5, "megabytes a second, shared by all submissions from this computer")
 	f.Usage = func() {
 		fmt.Fprintln(s.err, quietUsage)
 		f.PrintDefaults()

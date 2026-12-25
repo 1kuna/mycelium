@@ -15,8 +15,10 @@ import (
 	"mycelium/v7/localfs"
 )
 
-// Quiet limits what every myce process of this account sends from this
-// computer, taken together, until a set time. It is a plain file, so uploads
+// Quiet limits what people and programs of this account submit from this
+// computer, taken together, until a set time. A worker's results and saves
+// are never slowed: a finished job would hold its room meanwhile, and a save
+// can be dropped for taking too long. It is a plain file, so uploads
 // already running follow it, and it ends by itself whatever became of the
 // program that asked for it. The Python client's quiet.py keeps to the same
 // two files.
@@ -24,6 +26,9 @@ type Quiet struct {
 	Until          int64 `json:"until"` // Unix seconds
 	BytesPerSecond int64 `json:"bytes_per_second"`
 }
+
+// quietHeader marks a file's holder whose network is to stay quiet.
+const quietHeader = "X-Myce-Quiet"
 
 // MaxQuiet bounds how long a forgotten request can slow anyone.
 const MaxQuiet = time.Hour
@@ -48,7 +53,7 @@ func (q Quiet) Active() bool {
 }
 
 func (q Quiet) String() string {
-	return fmt.Sprintf("until %s, all uploads from this computer share %g MB/s",
+	return fmt.Sprintf("until %s, submissions from this computer share %g MB/s",
 		time.Unix(q.Until, 0).Format("3:04:05 PM"), float64(q.BytesPerSecond)/1e6)
 }
 
@@ -117,24 +122,6 @@ func sayQuiet(say func(string), q Quiet) {
 	}
 }
 
-// quietly waits for this sender's turn and returns how much of size it may
-// send then: about a hundredth of a second's worth, so that senders take
-// turns well within any stall window and none of them sends a burst.
-func quietly(ctx context.Context, size int) (int, time.Duration, Quiet, error) {
-	q := currentQuiet()
-	if q == (Quiet{}) || size == 0 {
-		return size, 0, Quiet{}, nil
-	}
-	size = int(max(1, min(int64(size), 64<<10, q.BytesPerSecond/100)))
-	wait := takeTurn(time.Duration(int64(size) * int64(time.Second) / q.BytesPerSecond))
-	select {
-	case <-time.After(wait):
-		return size, wait, q, nil
-	case <-ctx.Done():
-		return 0, wait, q, ctx.Err()
-	}
-}
-
 // takeTurn books the next free stretch of the network, of length cost, for
 // this process and returns how long until it starts. The file holds the time
 // the last booking ends. The lock is held only to book, so a process that
@@ -179,13 +166,23 @@ type quietReader struct {
 	waited time.Duration
 }
 
+// Read waits for this sender's turn and sends about a hundredth of a second's
+// worth, so that senders take turns well within any stall window and none of
+// them sends a burst.
 func (r *quietReader) Read(p []byte) (int, error) {
-	n, waited, q, err := quietly(r.ctx, len(p))
-	if err != nil {
-		return 0, err
+	q := currentQuiet()
+	if q == (Quiet{}) || len(p) == 0 {
+		return r.r.Read(p)
 	}
-	if r.waited += waited; r.waited >= quietNotice && q != (Quiet{}) && r.say != nil {
+	p = p[:max(1, min(int64(len(p)), 64<<10, q.BytesPerSecond/100))]
+	wait := takeTurn(time.Duration(int64(len(p)) * int64(time.Second) / q.BytesPerSecond))
+	select {
+	case <-time.After(wait):
+	case <-r.ctx.Done():
+		return 0, r.ctx.Err()
+	}
+	if r.waited += wait; r.waited >= quietNotice && r.say != nil {
 		sayQuiet(r.say, q)
 	}
-	return r.r.Read(p[:n])
+	return r.r.Read(p)
 }
