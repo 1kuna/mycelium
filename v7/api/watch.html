@@ -203,11 +203,11 @@ async function askAlerts(){
     const status=await r.json();
     if(request!==alertRequest)return;
     if(!status||typeof status!=='object'||Array.isArray(status)||
-      (status.alerts!=null&&(!Array.isArray(status.alerts)||status.alerts.some(a=>typeof a?.text!=='string')))){
+      (status.alert_groups!=null&&(!Array.isArray(status.alert_groups)||status.alert_groups.some(a=>typeof a?.text!=='string')))){
       throw new Error('Invalid alerts reply.');
     }
     alertsUnavailable=false;
-    wrong=status.alerts||[];alerts();
+    wrong=status.alert_groups||[];alerts();
   }catch{
     if(request!==alertRequest)return;
     alertsUnavailable=true;

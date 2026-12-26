@@ -23,7 +23,7 @@ test('Watch marks unavailable alerts and clears the warning after recovery', asy
   assert.equal(box.hidden, false);
   assert.deepEqual(list.rows, ['Alerts could not be read.']);
 
-  response = {ok: true, json: async () => ({alerts: [{text: 'A worker is silent'}]})};
+  response = {ok: true, json: async () => ({alert_groups: [{text: 'A worker is silent'}]})};
   await refresh();
   assert.deepEqual(list.rows, ['1 alert. Show names to read it.']);
 
@@ -31,7 +31,7 @@ test('Watch marks unavailable alerts and clears the warning after recovery', asy
   await refresh();
   assert.deepEqual(list.rows, ['Alerts could not be read. Showing the last alerts.', '1 alert. Show names to read it.']);
 
-  response = {ok: true, json: async () => ({alerts: [null]})};
+  response = {ok: true, json: async () => ({alert_groups: [null]})};
   await refresh();
   assert.deepEqual(list.rows, ['Alerts could not be read. Showing the last alerts.', '1 alert. Show names to read it.']);
 
