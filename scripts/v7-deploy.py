@@ -290,11 +290,14 @@ def convergence(cli, auth, version, expected, start, deadline, *, roster, artifa
 
 def save(path, value):
     tmp = path.with_suffix('.tmp')
-    with tmp.open('w') as out:
-        out.write(json.dumps(value, indent=2) + '\n')
-        out.flush()
-        os.fsync(out.fileno())
-    tmp.replace(path)
+    try:
+        with tmp.open('w') as out:
+            out.write(json.dumps(value, indent=2) + '\n')
+            out.flush()
+            os.fsync(out.fileno())
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(directory)

@@ -355,6 +355,16 @@ esac
                     self.assertEqual(calls["check_ci"].call_args.args[3], main)
                     self.assertEqual(approved, [] if error else ["approved"])
 
+    def test_failed_ledger_sync_removes_temporary_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "receipt.json"
+            deploy.save(path, {"version": "previous"})
+            with patch.object(deploy.os, "fsync", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    deploy.save(path, {"version": "next"})
+            self.assertEqual(json.loads(path.read_text()), {"version": "previous"})
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):
             return {"queue_release": "new",
