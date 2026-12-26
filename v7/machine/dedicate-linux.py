@@ -55,8 +55,8 @@ import apt_pkg
 vendor = Path("/etc/dgx-release").exists() or Path("/etc/dgx").exists()
 patterns = (
     "^linux-(?!.*-(?:cloud-tools|tools|lib-rust|source)-)(image|signed|unsigned|modules|objects|signatures|headers|generic|virtual|lowlatency|oem|nvidia|firmware|aws|azure|gcp|kvm|raspi|ibm|oracle|gke)(-|$)",
-    "^(nvidia|libnvidia|xserver-xorg-video-nvidia|cuda|libcuda|libcublas|libcufft|libcurand|libcusolver|libcusparse|libnvrtc|libnvjitlink|libcudnn|libcufile|libcupti|libnvjpeg|libnpp|libnccl|nsight-)",
-    "^intel-(gpu-runtime|opencl|level-zero|media|igc|compute|ocloc|oneapi)|^level-zero|^lib(ze[0-9-]|igc[0-9-]|igdfcl|igdgmm|mfx|vpl|intel-)",
+    "^(nvidia|libnvidia|xserver-xorg-video-nvidia|cuda|libcuda|libcublas|libcufft|libcurand|libcusolver|libcusparse|libnvrtc|libnvvm|libnvblas|libnvtoolsext|libaccinj64|libcuinj64|libnvjitlink|libcudnn|libcufile|libcupti|libnvjpeg|libnpp|libnccl|nsight-|gds-tools$|libcg(gl)?$|nouveau-firmware$)",
+    "^i965-va-driver-shaders$|^intel-(gpu-runtime|opencl|level-zero|media|igc|compute|ocloc|oneapi)|^level-zero|^lib(ze[0-9-]|igc[0-9-]|igdfcl|igdgmm|mfx|vpl|intel-)",
     "^(amdgpu|amd-opencl|amdhip|rocm|hip|hipcc|hsa-rocr|hsakmt|libamdhip64|libhsa-runtime64|libhsa-runtime|rocminfo|rocblas|rocfft|rocsolver|rocsparse|rocrand|rccl|miopen-hip|amd-smi-lib|xserver-xorg-video-amdgpu)(-|$)",
     "^lib(hsakmt|hip(blas|cub|fft|rand|rtc|solver|sparse)|roc(alution|blas|fft|rand|solver|sparse|prim|thrust|m-smi))([0-9-]|$)",
 )
@@ -99,12 +99,15 @@ if action == "install":
     sys.exit()
 
 
-def held_security(packages, match, compare):
+def held_security(packages, blacklist, match, compare):
+    active = set(patterns).intersection(blacklist)
+    if not active:
+        return []
     # A newer non-security candidate can hide an intermediate security fix.
     held = []
     for pkg in packages:
         current = pkg.current_ver
-        if not current or not match(pkg.name, patterns):
+        if not current or not match(pkg.name, active):
             continue
         if any(compare(v.ver_str, current.ver_str) > 0 and
                any((f.archive or "").endswith("-security") for f, _ in v.file_list)
@@ -119,8 +122,8 @@ if apt.is_symlink() or not apt.is_file() or apt.read_text() != policy:
     print("update policy missing or changed")
 apt_pkg.init_config()
 config = apt_pkg.config
-if config.find_b("Unattended-Upgrade::Automatic-Reboot", True) or not set(patterns).issubset(
-        config.value_list("Unattended-Upgrade::Package-Blacklist")):
+blacklist = config.value_list("Unattended-Upgrade::Package-Blacklist")
+if config.find_b("Unattended-Upgrade::Automatic-Reboot", True) or not set(patterns).issubset(blacklist):
     print("check automatic reboot and package exclusions")
 print("interval=" + config.find("APT::Periodic::Unattended-Upgrade", "0"))
 if not Path("/usr/bin/unattended-upgrade").exists() or any(
@@ -138,7 +141,7 @@ if Path("/usr/bin/unattended-upgrade").exists():
         print("held security updates unknown (no local security index)")
     else:
         print("refresh=" + config.find("APT::Periodic::Update-Package-Lists", "0"))
-        held = held_security(cache.packages, uu["is_pkgname_in_blacklist"], apt_pkg.version_compare)
+        held = held_security(cache.packages, blacklist, uu["is_pkgname_in_blacklist"], apt_pkg.version_compare)
         if held:
             print(f"{len(held)} security updates held for maintenance: " + ", ".join(held))
 else:

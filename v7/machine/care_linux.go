@@ -38,7 +38,17 @@ var linuxStatus struct {
 
 // Only the single background care probe uses this cache. Status always
 // reads APT afresh. Refresh and upgrade stamps are checked every time.
-var aptCare struct{ signature, value string }
+var aptCare aptReport
+
+type aptReport struct {
+	signature, value string
+	at               time.Time
+}
+
+// Bound reuse to APT's daily cadence even if an input is missing from the signature.
+func (r aptReport) reusable(sig string, now time.Time) bool {
+	return sig != "" && sig == r.signature && now.Sub(r.at) < 24*time.Hour
+}
 
 func aptSignature(paths ...string) string {
 	var b strings.Builder
@@ -55,9 +65,7 @@ func aptSignature(paths ...string) string {
 			if err != nil {
 				return ""
 			}
-			if st.Mode().IsRegular() {
-				fmt.Fprintf(&b, "%s:%v;", path, st.Sys().(*syscall.Stat_t).Ctim)
-			}
+			fmt.Fprintf(&b, "%s:%v;", path, st.Sys().(*syscall.Stat_t).Ctim)
 		}
 	}
 	return b.String()
@@ -66,8 +74,8 @@ func aptSignature(paths ...string) string {
 func aptStatus(ctx context.Context, fresh bool) string {
 	sig := ""
 	if !fresh {
-		sig = aptSignature("/var/lib/dpkg/status", "/var/lib/apt/lists/*", "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/*", "/etc/apt/sources.list", "/etc/apt/sources.list.d/*", "/usr/bin/unattended-upgrade", "/etc/dgx-release")
-		if sig != "" && sig == aptCare.signature {
+		sig = aptSignature("/var/lib/dpkg/status", "/var/lib/apt/lists/*", "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/*", "/etc/apt/sources.list", "/etc/apt/sources.list.d/*", "/usr/bin/unattended-upgrade", "/etc/os-release", "/etc/dgx", "/etc/dgx-release")
+		if aptCare.reusable(sig, time.Now()) {
 			return aptCare.value
 		}
 	}
@@ -77,7 +85,7 @@ func aptStatus(ctx context.Context, fresh bool) string {
 	}
 	value := strings.TrimSpace(string(out))
 	if !fresh && value != "" {
-		aptCare.signature, aptCare.value = sig, value
+		aptCare.signature, aptCare.value, aptCare.at = sig, value, time.Now()
 	}
 	return value
 }
@@ -184,6 +192,7 @@ func linuxProbe(ctx context.Context, details bool) string {
 	policy := make(chan string, 1)
 	go func() { policy <- aptStatus(ctx, details) }()
 	daily := show("apt-daily.timer", "ActiveState")
+	refreshService := show("apt-daily.service", "ActiveState")
 	upgrade := show("apt-daily-upgrade.timer", "ActiveState")
 	service := show("apt-daily-upgrade.service", "ActiveState")
 	switch <-desktop {
@@ -234,7 +243,8 @@ func linuxProbe(ctx context.Context, details bool) string {
 		if st, err := os.Stat("/var/lib/systemd/timers/stamp-apt-daily.timer"); err == nil {
 			attempted = st.ModTime()
 		}
-		add(listFreshness(refresh, updated, attempted, time.Now()))
+		state := <-refreshService
+		add(listFreshness(refresh, updated, attempted, time.Now(), state))
 	}
 	for i, timer := range []string{"apt-daily.timer", "apt-daily-upgrade.timer"} {
 		state := <-[]<-chan string{daily, upgrade}[i]
@@ -286,14 +296,18 @@ func restartOverdue(pending, trigger, success time.Time) bool {
 	return trigger.After(pending) && !success.Before(trigger)
 }
 
-// Use the configured refresh period even if the timer itself stopped.
-func listFreshness(period string, updated, attempted, now time.Time) string {
+// APT randomizes daily starts. Allow two periods between successes unless
+// the timer already attempted a due refresh.
+func listFreshness(period string, updated, attempted, now time.Time, state string) string {
 	d := aptPeriod(period)
 	if updated.IsZero() || (period != "always" && d <= 0) || (period == "always" && attempted.IsZero()) {
 		return "package list freshness unknown"
 	}
-	if due(period, updated, attempted) || (d > 0 && now.Sub(updated) > d) {
+	if (d > 0 && now.Sub(updated) > 2*d) || (due(period, updated, attempted) && (state == "inactive" || state == "failed")) {
 		return "package lists stale; held security updates may be missing"
+	}
+	if state == "" && due(period, updated, attempted) {
+		return "package list freshness unknown"
 	}
 	return ""
 }

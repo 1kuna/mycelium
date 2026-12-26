@@ -45,9 +45,9 @@ func TestLinuxPolicy(t *testing.T) {
 import ast,re,sys
 tree=ast.parse(sys.stdin.read())
 patterns=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and n.targets[0].id=="patterns")
-for pkg in "librocblas0 libhipblas0 libhsa-runtime64-1 linux-firmware linux-generic-hwe-24.04 linux-image-unsigned-7 linux-headers-generic linux-modules-extra-7 nvidia-driver-580 libnvidia-compute-580 cuda-toolkit intel-opencl-icd intel-media-va-driver libze1 libze-intel-gpu1 libigc1 rocm-core amdgpu-dkms amd-opencl-icd hip-runtime-amd".split():
+for pkg in "libnvvm4 libcg libcggl nouveau-firmware libnvblas12 libnvtoolsext1 libaccinj64-12.0 libcuinj64-12.0 i965-va-driver-shaders librocblas0 libhipblas0 libhsa-runtime64-1 linux-firmware linux-generic-hwe-24.04 linux-image-unsigned-7 linux-headers-generic linux-modules-extra-7 nvidia-driver-580 libnvidia-compute-580 cuda-toolkit intel-opencl-icd intel-media-va-driver libze1 libze-intel-gpu1 libigc1 rocm-core amdgpu-dkms amd-opencl-icd hip-runtime-amd".split():
     assert any(re.match(p,pkg) for p in patterns),pkg
-for pkg in "linux-libc-dev libzephyr libzeitgeist libigraph libgl1-mesa-dri libdrm-amdgpu1 libvulkan1 libglvnd0 librocksdb8.9 librocket-dev libhipercontracer1 libhipi-perl libroc0.3 linux-aws-tools-6.8.0-1008 linux-ibm-source-6.8.0 intel-gpu-tools".split():
+for pkg in "linux-libc-dev libzephyr libzeitgeist libigraph libgl1-mesa-dri libdrm-amdgpu1 libvulkan1 libglvnd0 librocksdb8.9 librocket-dev libcgroup3 libhipercontracer1 libhipi-perl libroc0.3 linux-aws-tools-6.8.0-1008 linux-ibm-source-6.8.0 intel-gpu-tools".split():
     assert not any(re.match(p,pkg) for p in patterns),pkg
 `)
 	cmd.Stdin = strings.NewReader(linuxCare)
@@ -96,16 +96,24 @@ def package(name,installed,fix):
 packages=[package("linux-generic",1,2),package("libhipblas0",2,3),package("librocksdb8.9",1,2),
           package("linux-headers-generic",None,2),package("linux-firmware",3,2),package("libze1",2,2)]
 match=lambda name,patterns:any(re.match(p,name) for p in patterns)
-assert held_security(packages,match,lambda a,b:a-b)==["libhipblas0","linux-generic"]
+def held(policy):
+    return held_security(packages,policy,match,lambda a,b:a-b)
+assert held(patterns)==["libhipblas0","linux-generic"]
+assert held([])==[]
+assert held(["^librocksdb"])==[]
+assert held([p for p in patterns if match("linux-generic",[p])])==["linux-generic"]
 `)
 	cmd.Stdin = strings.NewReader(linuxCare)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
 	now := time.Now()
-	old := now.Add(-48 * time.Hour)
-	if listFreshness("1d", now, old, now) != "" || listFreshness("1d", old, old, now) == "" || listFreshness("always", old, now, now) == "" || listFreshness("1d", time.Time{}, old, now) == "" {
-		t.Fatal("wrong package list freshness")
+	last := now.Add(-25 * time.Hour)
+	if listFreshness("1d", last, last, now, "inactive") != "" || listFreshness("1d", last, now, now, "activating") != "" || listFreshness("1d", last, now, now, "failed") == "" {
+		t.Fatal("distinguish randomized start from a missed due refresh")
+	}
+	if listFreshness("1d", now.Add(-49*time.Hour), last.Add(-48*time.Hour), now, "inactive") == "" || listFreshness("always", last, now, now, "inactive") == "" || listFreshness("1d", time.Time{}, last, now, "inactive") == "" {
+		t.Fatal("missing or stale package lists")
 	}
 }
 
@@ -117,6 +125,21 @@ func TestAPTSignature(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := signature()
+	now := time.Now()
+	cached := aptReport{signature: before, at: now}
+	if !cached.reusable(before, now.Add(23*time.Hour)) || cached.reusable(before, now.Add(24*time.Hour)) {
+		t.Fatal("expected daily refresh")
+	}
+	vendor := filepath.Join(dir, "dgx")
+	if err := os.Mkdir(vendor, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if cached.reusable(signature(), now) {
+		t.Fatal("missed vendor directory")
+	}
+	if err := os.Remove(vendor); err != nil {
+		t.Fatal(err)
+	}
 	if before == "" || signature() != before {
 		t.Fatal("unstable snapshot")
 	}
