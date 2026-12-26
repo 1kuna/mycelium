@@ -5,6 +5,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
@@ -32,16 +33,15 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	deadline := time.NewTimer(time.Duration(req.Seconds) * time.Second)
 	defer deadline.Stop()
+	var listener *waitListener
 	if req.Seconds > 0 {
-		leave := s.hub.join()
-		defer leave()
+		listener = s.hub.join()
+		defer s.hub.leave(listener)
 	}
 	read := contract.WaitRequest{IDs: req.IDs, After: req.After}
 	for last, resolved := req.Seconds == 0, false; ; {
-		var changed <-chan struct{}
 		if !last {
-			var err error
-			if changed, err = s.hub.next(); err != nil {
+			if err := s.hub.start(); err != nil {
 				fail(w, err)
 				return
 			}
@@ -65,9 +65,10 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 			for i, job := range out.Jobs {
 				read.IDs[i] = job.ID
 			}
+			s.hub.bind(listener, read.IDs)
 		}
 		select {
-		case <-changed:
+		case <-listener.changed:
 		case <-deadline.C:
 			last = true
 		case <-ctx.Done():
@@ -94,53 +95,80 @@ func passed(req contract.WaitRequest, out contract.WaitReply) bool {
 	return false
 }
 
-// hub turns Queue.Events into a broadcast: next returns a channel closed by
-// the first job change committed after the call. One subscription serves
-// every waiter and runs only while someone waits.
+// hub runs one queue subscription while anyone waits. Only listeners
+// interested in a changed job need to read the queue again.
 type hub struct {
-	q       contract.Queue
-	mu      sync.Mutex
-	waiters int
-	ch      chan struct{}
-	running bool
-	gen     int // the current subscription; a stale relay touches nothing
-	stop    context.CancelFunc
+	q         contract.Queue
+	mu        sync.Mutex
+	listeners map[*waitListener]struct{}
+	running   bool
+	gen       int // the current subscription; a stale relay touches nothing
+	stop      context.CancelFunc
 }
 
-func (h *hub) join() (leave func()) {
+type waitListener struct {
+	changed chan struct{}
+	jobs    []string // nil until the request's prefixes have been resolved
+}
+
+func (l *waitListener) wake() {
+	select {
+	case l.changed <- struct{}{}:
+	default: // one wake is enough to reread all of this listener's jobs
+	}
+}
+
+func (h *hub) join() *waitListener {
 	h.mu.Lock()
-	h.waiters++
-	h.mu.Unlock()
-	return func() {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		if h.waiters--; h.waiters == 0 && h.running {
+	defer h.mu.Unlock()
+	if h.listeners == nil {
+		h.listeners = make(map[*waitListener]struct{})
+	}
+	l := &waitListener{changed: make(chan struct{}, 1)}
+	h.listeners[l] = struct{}{}
+	return l
+}
+
+func (h *hub) leave(l *waitListener) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.listeners, l)
+	if len(h.listeners) == 0 {
+		h.listeners = nil
+		if h.running {
 			h.stop()
 			h.running = false
 		}
 	}
 }
 
-// next subscribes when no subscription runs, from the last commit, so
-// any change committed after a later read still wakes the waiter.
-func (h *hub) next() (<-chan struct{}, error) {
+func (h *hub) bind(l *waitListener, jobs []string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.running {
-		if h.stop != nil {
-			h.stop()
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		events, err := h.q.Events(ctx, h.q.EventSequence())
-		if err != nil {
-			cancel()
-			return nil, err
-		}
-		h.gen++
-		h.ch, h.stop, h.running = make(chan struct{}), cancel, true
-		go h.relay(ctx, events, h.gen)
+	l.jobs = jobs
+}
+
+// start subscribes from the last commit before the caller reads, so a
+// change between the initial read and binding still wakes the listener.
+func (h *hub) start() error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.running {
+		return nil
 	}
-	return h.ch, nil
+	if h.stop != nil {
+		h.stop()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	events, err := h.q.Events(ctx, h.q.EventSequence())
+	if err != nil {
+		cancel()
+		return err
+	}
+	h.gen++
+	h.stop, h.running = cancel, true
+	go h.relay(ctx, events, h.gen)
+	return nil
 }
 
 func (h *hub) relay(ctx context.Context, events contract.EventStream, gen int) {
@@ -157,7 +185,9 @@ func (h *hub) relay(ctx context.Context, events contract.EventStream, gen int) {
 			if !ok {
 				// The stream ended: wake everyone so they read again, and let
 				// the next waiter subscribe afresh.
-				close(h.ch)
+				for l := range h.listeners {
+					l.wake()
+				}
 				h.running = false
 				h.mu.Unlock()
 				if err := events.Err(); err != nil && ctx.Err() == nil {
@@ -166,8 +196,11 @@ func (h *hub) relay(ctx context.Context, events contract.EventStream, gen int) {
 				return
 			}
 			if e.Kind == "job" {
-				close(h.ch)
-				h.ch = make(chan struct{})
+				for l := range h.listeners {
+					if l.jobs == nil || slices.Contains(l.jobs, e.Job) {
+						l.wake()
+					}
+				}
 			}
 			h.mu.Unlock()
 		}
