@@ -28,6 +28,7 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 
 - **Ask once.** `myce wait` gives the result, so skip `status` and `logs`. Run it in the background without `--timeout`, however long the queue, and carry on or end your turn: its exit wakes you, early if a job needs you. In T3, `t3_background_wait` keeps your thread working. Or use [wakes](t3-binding.md).
 - **Files.** Edits and new files go along. A file Git ignores goes only if the command names it or you add `--input PATH`. Write settings first: `myce run -- PYTHONPATH=src pytest`.
+- **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
 - **Again.** Repeating a command with the same files returns the saved result, or rejoins the job if it is still running. Add `--key NAME` to really run it again.
 - **Results** stay for 72 hours: `myce result ID --out DIR`.
 

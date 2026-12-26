@@ -378,6 +378,18 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 	if err != nil {
 		return contract.Submission{}, nil, err
 	}
+	if r.reusedStage {
+		source := manifest{}
+		for name, ref := range r.Spec.Files {
+			if contract.SourcePart(name) {
+				source[name] = fileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+			}
+		}
+		if err := pl.checkSource(dir, source); err != nil {
+			release()
+			return contract.Submission{}, nil, refusal(64, err.Error()+" Use a new --key after fixing the source to avoid reusing the saved archive.")
+		}
+	}
 	sub, err := stagedSubmission(dir, r)
 	if err != nil {
 		release()
@@ -407,6 +419,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		}
 		return receipt{}, false, refusal(65, msg+"; use a new --key to create another job")
 	}
+	r.reusedStage = true
 	return r, r.JobID == "" || uploading(dir), nil
 }
 
