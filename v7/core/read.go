@@ -186,7 +186,7 @@ func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, 
 	if err != nil {
 		return contract.Job{}, err
 	}
-	return q.results(out, fam), nil
+	return q.results(out, fam)
 }
 
 // pieceFact is what a fan-out parent's reply reads from one piece or one
@@ -265,19 +265,32 @@ func (f family) release(p pieceFact) string {
 // job at submit, so each is materialized, its job the wave) with its
 // registered dependents, and every piece and dependent job as a member with
 // its release. It reads finished pieces' rows outside q.mu.
-func (q *Queue) results(out contract.Job, f family) contract.Job {
+func (q *Queue) results(out contract.Job, f family) (contract.Job, error) {
 	if out.FanOut == nil {
-		return out
+		return out, nil
 	}
 	if len(f.stored) > 0 {
-		q.read(func(tx *store.Tx) error {
+		err := q.read(func(tx *store.Tx) error {
 			for _, cid := range f.stored {
-				if c, err := tx.Job(cid); err == nil && c != nil {
-					f.pieces = append(f.pieces, factOf(c, c.Piece))
+				c, err := tx.Job(cid)
+				if err != nil {
+					return err
 				}
+				if c == nil {
+					// A finished cancellation records release on the parent.
+					// Keep that reply available after its piece rows are gone.
+					if out.State == contract.StateCancelled {
+						continue
+					}
+					return fmt.Errorf("fan-out child %q is missing", cid)
+				}
+				f.pieces = append(f.pieces, factOf(c, c.Piece))
 			}
 			return nil
 		})
+		if err != nil {
+			return contract.Job{}, fmt.Errorf("read fan-out results: %w", err)
+		}
 	}
 	scope := contract.CancellationScope{Pieces: []contract.CancellationPiece{}, Members: []contract.CancellationMember{}}
 	for _, p := range f.pieces {
@@ -316,7 +329,7 @@ func (q *Queue) results(out contract.Job, f family) contract.Job {
 	}
 	slices.SortFunc(scope.Members, func(a, b contract.CancellationMember) int { return strings.Compare(a.JobID, b.JobID) })
 	out.CancellationScope = &scope
-	return out
+	return out, nil
 }
 
 // project computes the job reply from stored facts, live attempts and the
