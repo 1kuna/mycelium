@@ -271,6 +271,22 @@ func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
 	if err != nil || replayed.ID != first.ID || posts.Load() != 2 {
 		t.Fatalf("replayed %q, want %q after two posts, got %d: %v", replayed.ID, first.ID, posts.Load(), err)
 	}
+	seq := e.q.db.Seq()
+	if got, err := c.SubmissionJob(t.Context(), s); err != nil || got.ID != first.ID {
+		t.Fatalf("lost reply lookup: %q, %v", got.ID, err)
+	}
+	changed := s
+	changed.Name += "-other"
+	if _, err := c.SubmissionJob(t.Context(), changed); code(err) != contract.CodeSubmissionConflict {
+		t.Fatalf("different spec under same key: %v", err)
+	}
+	changed.SubmissionKey = "missing"
+	if _, err := c.SubmissionJob(t.Context(), changed); code(err) != contract.CodeJobUnknown {
+		t.Fatalf("absent submission: %v", err)
+	}
+	if e.q.db.Seq() != seq {
+		t.Fatal("lookup changed durable state")
+	}
 	e.reopen()
 	if err := e.q.db.Read(func(tx *store.Tx) error {
 		n, err := tx.Count(store.Jobs, "")
@@ -309,7 +325,7 @@ func checkInvalidSubmission(t *testing.T, path string, body func(contract.Spec) 
 	}
 	original := e.submit(s)
 	other := e.submit(spec("sleep", "100"))
-	binding := store.Submission{Project: s.Project, Key: s.SubmissionKey, Fingerprint: store.Fingerprint(s)}
+	binding := store.Submission{Project: s.Project, Key: s.SubmissionKey, Fingerprint: contract.SubmissionFingerprint(s)}
 	missing, wrong := binding, binding
 	missing.Job = original.ID[:6] // a prefix is never a binding
 	wrong.Job = other.ID

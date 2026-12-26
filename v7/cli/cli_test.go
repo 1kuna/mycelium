@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -2595,6 +2596,73 @@ func TestEntryRunInterruptedUploadRetainsSource(t *testing.T) {
 	}
 	if _, err := os.Stat(source); !os.IsNotExist(err) {
 		t.Fatalf("staged source after acknowledgement: %v", err)
+	}
+}
+
+func TestLostEntryReplyWithBlockedSource(t *testing.T) {
+	t.Chdir(project(t))
+	o := contract.Overrides{Key: "lost"}
+	sub, release, err := author.LockEntry(t.Context(), "", "report", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	// Simulate an older client that staged a credential before the check.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "id_rsa", Mode: 0600, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sub.Source, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sub.Spec.Files[SourceBundle] = contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(buf.Bytes())), SizeBytes: int64(buf.Len())}
+	var saved map[string]json.RawMessage
+	data, err := os.ReadFile(sub.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	saved["spec"], _ = json.Marshal(sub.Spec)
+	if err := writeJSON(sub.Receipt, saved); err != nil {
+		t.Fatal(err)
+	}
+	// Accept the submission, discarding the reply before it reaches the receipt.
+	f, _ := newFake(t)
+	req := httptest.NewRequest("POST", "/api/jobs", bytes.NewReader(saved["spec"]))
+	req.Header.Set("Authorization", "Bearer "+token)
+	f.ServeHTTP(httptest.NewRecorder(), req)
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/submissions" {
+			t.Errorf("unexpected retry request %s", r.URL.Path)
+			w.WriteHeader(400)
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			refuse(w, 403, "unavailable")
+		case 1:
+			refuse(w, 404, contract.CodeJobUnknown)
+		default:
+			send(w, f.jobs[jobID])
+		}
+	}))
+	defer srv.Close()
+	for i, want := range []string{"same key", "id_rsa", jobID} {
+		mode.Store(int32(i))
+		out, diag, code := runCLI(t, srv.URL, "", "run", "--entry", "report", "--id-only", "--key", "lost")
+		if (code == 0) != (i == 2) || !strings.Contains(out+diag, want) || strings.Contains(diag, "new --key") {
+			t.Errorf("phase %d exit %d: %s %s", i, code, out, diag)
+		}
+	}
+	if _, err := os.Stat(sub.Source); !os.IsNotExist(err) {
+		t.Errorf("accepted source not released: %v", err)
 	}
 }
 

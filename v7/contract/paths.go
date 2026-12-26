@@ -22,6 +22,7 @@ const (
 	RouteSubmit       = "POST /api/jobs"            // Spec + submission_key -> Job
 	RouteSubmitNotify = "POST /api/jobs/notify"     // same, with X-Myce-Completion-Target
 	RouteReplicas     = "POST /api/jobs/replicas"   // all initial interactive grants or 409
+	RouteSubmission   = "POST /api/submissions"     // lookup only, never creates a job
 	RouteJob          = "GET /api/jobs/{id}"        // ?view=wait|status -> Job (spec.run emptied)
 	RouteJobLedger    = "GET /api/jobs/{id}/ledger" // ?after=&high_water=&limit=
 	RouteJobLogs      = "GET /api/jobs/{id}/logs"   // ?after=SEQ -> []Log

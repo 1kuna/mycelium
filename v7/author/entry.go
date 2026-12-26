@@ -68,6 +68,16 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	return p, root, nil
 }
 
+// BlockedRetry carries the identity of a pending submission but no paths
+// to upload. Its original reply may have been lost.
+type BlockedRetry struct {
+	error
+	Spec    contract.Spec
+	Receipt string
+}
+
+func (e *BlockedRetry) Unwrap() error { return e.error }
+
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
 // until the caller finishes, independently of later submissions.
@@ -387,7 +397,7 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 		}
 		if err := pl.checkSource(dir, source); err != nil {
 			release()
-			return contract.Submission{}, nil, refusal(64, err.Error()+" Use a new --key after fixing the source to avoid reusing the saved archive.")
+			return contract.Submission{}, nil, &BlockedRetry{err, r.Spec, filepath.Join(dir, "receipt.json")}
 		}
 	}
 	sub, err := stagedSubmission(dir, r)

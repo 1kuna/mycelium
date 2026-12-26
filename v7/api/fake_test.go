@@ -107,6 +107,20 @@ func (f *fakeQueue) Submit(ctx context.Context, r contract.SubmitRequest) (contr
 	return contract.Job{ID: "job-1", State: contract.StateQueued, Spec: r.Spec, Revision: 1}, nil
 }
 
+func (f *fakeQueue) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	if err := f.enter("SubmissionJob"); err != nil {
+		return contract.Job{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, j := range f.jobs {
+		if j.Spec.Project == lookup.Project && j.Spec.SubmissionKey == lookup.Key && contract.SubmissionFingerprint(j.Spec) == lookup.Fingerprint {
+			return j, nil
+		}
+	}
+	return contract.Job{}, &contract.APIError{Status: 404, Code: contract.CodeJobUnknown, Message: "unknown"}
+}
+
 func (f *fakeQueue) Job(ctx context.Context, id string) (contract.Job, error) {
 	if err := f.enter("Job"); err != nil {
 		return contract.Job{}, err

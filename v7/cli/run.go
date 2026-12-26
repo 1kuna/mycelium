@@ -280,7 +280,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		sub, unlock, err := author.Portable(ctx, cmd, o)
 		if err != nil {
-			return err
+			return recoverEntry(ctx, s, a, o, opts, err)
 		}
 		if note := unusedLocks(cmd.Discovery); note != "" && !*resolve {
 			fmt.Fprintln(a.err, "note: "+note)
@@ -383,7 +383,7 @@ type entryOptions struct {
 func runEntry(ctx context.Context, s stdio, a *authority, adapter, entry string, o contract.Overrides, opts entryOptions) error {
 	sub, unlock, err := author.LockEntry(ctx, adapter, entry, o)
 	if err != nil {
-		return err
+		return recoverEntry(ctx, s, a, o, opts, err)
 	}
 	return submitEntry(ctx, s, a.client, sub, unlock, o, opts)
 }
@@ -420,8 +420,35 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
+	return finishEntry(ctx, s, c, sub, unlock, opts, uploads, job)
+}
+
+func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrides, opts entryOptions, cause error) error {
+	var blocked *author.BlockedRetry
+	if !errors.As(cause, &blocked) {
+		return cause
+	}
+	applyPriority(&blocked.Spec, o)
+	c, err := a.client()
+	var job contract.Job
+	if err == nil {
+		job, err = c.SubmissionJob(ctx, blocked.Spec)
+	}
+	if err != nil {
+		var api *contract.APIError
+		if errors.As(err, &api) && api.Code == contract.CodeJobUnknown {
+			return cause
+		}
+		return fail(exitUsage, "cannot verify the saved submission with the queue. Retry with the same key: %v", err)
+	}
+	sub := contract.Submission{Spec: blocked.Spec, Receipt: blocked.Receipt}
+	return finishEntry(ctx, s, c, sub, func() {}, opts, nil, job)
+}
+
+func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
+	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	if job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
+	if sub.Source != "" && job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
 		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its saved result. To run it again, for example to time it, add --key NAME")
 	}
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
