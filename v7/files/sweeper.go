@@ -950,6 +950,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	owners, guard := s.owners, s.guard
 	s.mu.RUnlock()
 	all := s.count(owners)
+	s.pruneStuck(all)
 	ok, budget, err := fits()
 	if err != nil || ok {
 		return dev, err
@@ -1182,6 +1183,28 @@ func (s *sweeper) forget(e contract.CacheEntry) {
 // markStuck stops counting an entry that could not be removed as room to come.
 func (s *sweeper) markStuck(e contract.CacheEntry) {
 	s.dropIdle(e, func() { s.setStuck(e, true) })
+}
+
+// The eviction pass also forgets failures for entries their owners removed.
+// The caller holds pass, so no other pass can record an eviction failure.
+func (s *sweeper) pruneStuck(all []candidate) {
+	s.spaceMu.Lock()
+	stuck := s.stuck
+	s.spaceMu.Unlock()
+	if len(stuck) == 0 {
+		return
+	}
+	stillPresent := make(map[string]bool)
+	for _, c := range all {
+		if key := stuckKey(c.entry); stuck[key] {
+			stillPresent[key] = true
+		}
+	}
+	if len(stillPresent) != len(stuck) {
+		s.spaceMu.Lock()
+		s.stuck = stillPresent
+		s.spaceMu.Unlock()
+	}
 }
 
 // Caller holds spaceMu.
