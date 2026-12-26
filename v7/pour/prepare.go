@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -19,7 +20,7 @@ type build struct {
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
-	var waits *claim // where no machine can build it now, the one it gathers on or else the first that can try it again
+	var waits *claim // where no machine can build it now, the one it does best to wait for
 	only := j.v.Replica && c != nil && c.r.missing != nil && c.r.m.v.Prewarm && c.r.m.v.Environments[c.r.missing.Key].Cause == nil
 	var short []*route
 	var held *route    // has the disk, but can't build now
@@ -69,14 +70,14 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 				tight = append(tight, r)
 			}
 			if state := r.m.v.Environments[r.missing.Key]; state.ShortRAM > 0 && state.RetryRAM != nil {
-				if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || cmp.Or(falseFirst(!j.gathers(r), !j.gathers(waits.r)), again.at.Compare(waits.at)) < 0) {
-					waits = again // where room was cleared for it, or the same work would start there again
+				if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || p.rather(again, waits)) {
+					waits = again
 				}
 			}
 		}
 	}
 	started := c != nil && c.r.missing == nil // it will be where that is ready
-	if best == nil && !building && !started {
+	if best == nil && !building && !started && (waits == nil || !waits.dips) {
 		if r := p.clearToBuild(j, tight); r != nil {
 			held, waits = nil, nil
 			if r.m.v.Environments[r.missing.Key].RetryRAM != nil { // it has that room next, and no other kept
@@ -132,6 +133,18 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	p.holdDisk(j, best)
 }
 
+// rather says whether a build does better to wait for c than for o: for the
+// sooner. It stays where it gathers room, unless moving halves the wait.
+func (p *pass) rather(c, o *claim) bool {
+	wait := func(c *claim) time.Duration {
+		if c.j.gathers(c.r) {
+			return c.at.Sub(p.now) / 2
+		}
+		return c.at.Sub(p.now)
+	}
+	return cmp.Or(cmp.Compare(wait(c), wait(o)), falseFirst(!c.j.gathers(c.r), !o.j.gathers(o.r))) < 0
+}
+
 // holdDisk keeps the disk of a production job from what this pass places after
 // it, from the wait for its environment on. The job claims no room before that
 // is there, and work started meanwhile would take the disk it was about to use.
@@ -162,6 +175,8 @@ func (p *pass) clearToBuild(j *job, routes []*route) *route {
 	if j.v.Class != "production" {
 		return nil
 	}
+	routes = slices.Clone(routes)
+	slices.SortStableFunc(routes, func(a, b *route) int { return falseFirst(!j.gathers(a), !j.gathers(b)) }) // room may be on its way there
 	for _, r := range routes {
 		m := r.m
 		full := len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false)
@@ -348,6 +363,10 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	}
 	b := &route{j: j, m: m, vi: r.vi, v: r.v, missing: r.missing, build: true, ram: max(1, known(state)+1-held)}
 	at, _, ok := p.opening(b, false)
+	if room := m.free("ram", leaving); (!ok || at.After(p.now)) && room > 0 && p.dips(b, room) {
+		b.ram = room
+		return &claim{j: j, r: b, at: p.now, due: p.now, dips: true, most: 2*had - clamp(state.HeldRAM)}, false
+	}
 	if !ok {
 		return nil, false
 	}
@@ -358,6 +377,16 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	need := min(2*had, room+held) - clamp(state.HeldRAM)
 	b.ram = min(need, room)
 	return &claim{j: j, r: b, at: at, due: at, here: here, most: 2*had - clamp(state.HeldRAM)}, need <= free
+}
+
+// dips says whether the RAM b's build gathered may be back any moment, where
+// room of it is there. Readings wander, and each time it gave the room up for
+// that, what it had stopped would start again only to be stopped once more.
+// They are up to a tenth out, so it gives up once it lacks more than that, or
+// has lacked it for longer than it had it.
+func (p *pass) dips(b *route, room int64) bool {
+	o := b.j.v.Opening
+	return b.j.gathers(b) && b.ram-room <= b.ram/10 && (o.Short.IsZero() || p.now.Sub(o.Short) <= o.Short.Sub(o.Since))
 }
 
 // givenUp blocks r where the build of its environment ran short of RAM and m

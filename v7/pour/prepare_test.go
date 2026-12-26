@@ -241,47 +241,154 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 	}
 }
 
+// ranShort is a machine with a GPU where the build of env ran short with n GiB.
+func ranShort(id string, n uint64) contract.MachineView {
+	m := box(id, 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: n * gb, RetryRAM: &contract.BuildRAMWait{Room: n * gb}}}
+	return m
+}
+
+// needsEnv is production that needs env.
+func needsEnv(o *contract.Opening) *truth {
+	j := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+	j.v.Class, j.v.Opening, j.v.Variants[0].Environment = "production", o, &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+	return j
+}
+
+// runs submits a job that has run on m for ago and is known to take est.
+func (w *world) runs(j *truth, m string, ago, est time.Duration) {
+	j.n, j.done = 1, ago.Seconds()/j.run[0].Seconds()
+	j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: m, Class: j.v.Class, Cores: 1, Threads: 1, Expected: map[string]uint64{"ram": j.ram}, StartedAt: w.now.Add(-ago)}
+	for _, m := range w.machines {
+		w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: est, Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
+	}
+	w.submit(j)
+}
+
 // Room was cleared on one machine and kept on another, where the build could be
 // tried sooner. So the same jobs started there again, and were stopped again.
+// The build stays where it gathers room, also when a little of that is gone for
+// a moment, but not once moving halves the wait.
 func TestRoomClearedForABuildIsKeptForIt(t *testing.T) {
-	for _, cleared := range []bool{false, true} { // and then a little of it was gone again
-		a, b := box("a", 16, 64, "linux", gpu("cuda:0", "cuda", 24)), box("b", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
-		for _, m := range []*contract.MachineView{&a, &b} {
-			short := uint64(20 * gb)
-			if cleared {
-				short = 32 * gb
-			}
-			m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: short, RetryRAM: &contract.BuildRAMWait{Room: short}}}
+	for name, c := range map[string]struct {
+		opening *contract.Opening
+		stops   int
+		keeps   string
+	}{
+		"it clears b":                         {stops: 2, keeps: "b"},
+		"b has just lost a little":            {opening: &contract.Opening{Since: t0.Add(-time.Minute), Machine: "b"}, keeps: "b"},
+		"b lost it for longer than it had it": {opening: &contract.Opening{Since: t0.Add(-3 * time.Minute), Short: t0.Add(-2 * time.Minute), Machine: "b"}, keeps: "a"},
+	} {
+		short := uint64(20)
+		if c.opening != nil {
+			short = 32
 		}
-		w := newWorld(a, b)
-		for i := range 8 {
-			if cleared && (i == 4 || i == 5) {
+		w := newWorld(ranShort("a", short), ranShort("b", short))
+		for i := range 8 { // those on a end in ten minutes, those on b in eight hours
+			if c.opening != nil && (i == 4 || i == 5) {
 				continue
 			}
-			j := work(fmt.Sprint("job-", i), time.Hour, 1, 16, "linux")
-			j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Cores: 1, Threads: 1, Expected: map[string]uint64{"ram": 16 * gb}, StartedAt: t0.Add(-50 * time.Minute)}
-			if i >= 4 {
-				j.run[0], j.on.Machine = 9*time.Hour, "b"
+			j, on := work(fmt.Sprint("job-", i), time.Hour, 1, 16, "linux"), "a"
+			if j.v.Class = "production"; i >= 4 {
+				j.run[0], on = 9*time.Hour, "b"
+				if c.opening == nil {
+					j.v.Class, j.v.Priority, j.v.Preemptible = "experiment", "low", true
+				}
 			}
-			if j.v.Class = "production"; i >= 4 && !cleared {
-				j.v.Class, j.v.Priority, j.v.Preemptible = "experiment", "low", true
-			}
-			j.on.Class = j.v.Class
-			for _, m := range w.machines {
-				w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: j.run[0], Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
-			}
+			w.runs(j, on, 50*time.Minute, j.run[0])
+		}
+		w.submit(needsEnv(c.opening))
+		pl := New().Plan(w.snapshot())
+		if o := pl.Openings["next"]; len(pl.Stops) != c.stops || o == nil || o.Machine != c.keeps {
+			t.Errorf("%s: it stops %+v, and keeps room by %+v", name, pl.Stops, o)
+		}
+	}
+}
+
+// Jobs overran where a build gathered room, while elsewhere one ended every
+// quarter of an hour. The build waited where it was for ten hours.
+func TestABuildLeavesWhereItsRoomNeverComes(t *testing.T) {
+	w := newWorld(ranShort("a", 20), ranShort("b", 20))
+	for i := range 2 {
+		w.runs(work(fmt.Sprint("over-", i), 11*time.Hour, 1, 32, "linux"), "a", 55*time.Minute, time.Hour)
+	}
+	for i := range 4 {
+		w.runs(work(fmt.Sprint("ends-", i), time.Hour, 1, 16, "linux"), "b", time.Duration(50-15*i)*time.Minute, time.Hour)
+	}
+	w.submit(needsEnv(nil))
+	for i := 0; ; i++ {
+		if i%30 == 0 { // there is always another to take its place
+			j := work(fmt.Sprint("small-", i), time.Hour, 1, 16, "linux")
+			w.seen[w.key(j, 0, "b")] = contract.Estimate{Duration: time.Hour, Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
 			w.submit(j)
 		}
-		next, stops := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1), 2
-		next.v.Class, next.v.Variants[0].Environment = "production", &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
-		if cleared {
-			next.v.Opening, stops = &contract.Opening{Since: t0.Add(-time.Minute), Machine: "b"}, 0
+		if pl := w.step(t, 10*time.Second); pl.Build("b", "env") != nil {
+			return
 		}
-		w.submit(next)
-		pl := New().Plan(w.snapshot())
-		if o := pl.Openings["next"]; len(pl.Stops) != stops || o == nil || o.Machine != "b" {
-			t.Errorf("cleared before %t: it stops %+v, and keeps room by %+v", cleared, pl.Stops, o)
+		if w.now.Sub(t0) > time.Hour {
+			t.Fatalf("its build has not begun after an hour: %+v", w.jobs["next"].v.Opening)
 		}
+	}
+}
+
+// The RAM free on a machine wandered by 16 MiB around what a build needs, and
+// each time the low job there started again, only to be stopped (#4037).
+func TestAReadingThatWandersStopsWorkOnce(t *testing.T) {
+	w := newWorld(ranShort("a", 40))
+	service := work("service", 9*time.Hour, 1, 23, "linux")
+	service.v.Class, service.v.Replica = "production", true
+	w.runs(service, "a", 10*time.Minute, 9*time.Hour)
+	low := work("low", 5*time.Hour, 1, 8, "linux")
+	low.v.Priority, low.v.Preemptible = "low", true
+	w.runs(low, "a", 30*time.Minute, 5*time.Hour)
+	w.submit(needsEnv(nil))
+	free := w.machines[0].Sample.Pools[0].FreeBytes - gb + 8<<20
+	run := func(from, to int, lacks func(int) uint64) (stops int) {
+		for i := from; i < to; i++ { // two seconds apart; the build can't begin meanwhile
+			w.machines[0].Sample.Pools[0].FreeBytes = free - lacks(i)
+			pl := New().Plan(w.snapshot())
+			stops += len(pl.Stops)
+			w.obey(pl)
+			for id, j := range w.jobs {
+				if j.v.Opening = pl.Openings[id]; j.on != nil && j.on.Stopping {
+					j.on, j.done = nil, 0
+				}
+			}
+			w.now = w.now.Add(2 * time.Second)
+		}
+		return stops
+	}
+	if stops := run(0, 100, func(i int) uint64 { return uint64(i%4/2) * 16 << 20 }); stops != 1 || low.on != nil {
+		t.Errorf("the reading wanders: %d stops, and the low job runs %t", stops, low.on != nil)
+	}
+	if run(100, 350, func(int) uint64 { return 16 << 20 }); low.on == nil {
+		t.Error("the room is gone for good, and the low job still waits for it")
+	}
+	if low.on = nil; run(350, 351, func(int) uint64 { return 0 }) != 0 {
+		t.Error("a job that doesn't run was stopped")
+	}
+	if run(351, 352, func(int) uint64 { return 6 * gb }); low.on == nil {
+		t.Error("the service took 6 GiB more, and the low job still waits for that room")
+	}
+}
+
+// A build's room was on its way on one machine, and work was stopped on another
+// that came first in the list.
+func TestABuildClearsOneMachine(t *testing.T) {
+	w := newWorld(ranShort("a", 20), ranShort("b", 20))
+	for _, m := range []string{"a", "b"} {
+		for i := range 4 {
+			j := work(fmt.Sprint(m, "-", i), time.Hour, 1, 16, "linux")
+			j.v.Priority, j.v.Preemptible = "low", true
+			w.runs(j, m, 30*time.Minute, time.Hour)
+			if m == "b" && i < 2 {
+				j.on.Stopping, j.on.StopFor, j.on.ReleaseBy, j.leaves = true, "next", t0.Add(time.Minute), t0.Add(10*time.Second)
+			}
+		}
+	}
+	w.submit(needsEnv(&contract.Opening{Since: t0.Add(-2 * time.Second), By: t0, Machine: "b"}))
+	if pl := New().Plan(w.snapshot()); len(pl.Stops) > 0 || pl.Openings["next"] == nil || pl.Openings["next"].Machine != "b" {
+		t.Errorf("it stops %+v, and keeps room by %+v", pl.Stops, pl.Openings["next"])
 	}
 }
 

@@ -29,6 +29,7 @@ type claim struct {
 	soon bool      // it is being cleared now, and may be free any moment
 	here bool      // a build's RAM, all of it free already: nothing has to go first
 	most int64     // of RAM, that a build may take once there is more
+	dips bool      // a build lacks a little of the RAM it gathered, for now
 }
 
 // place finds room for one job: on the best machine that has some, else by
@@ -1202,6 +1203,11 @@ func (p *pass) claim(c *claim) {
 		}
 		if !o.By.IsZero() && o.By.Before(open.By) {
 			open.By = o.By
+		}
+	}
+	if o := c.j.v.Opening; c.dips {
+		if open.Short = p.now; !o.Short.IsZero() {
+			open.Short = o.Short
 		}
 	}
 	c.due = open.By

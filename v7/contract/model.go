@@ -1242,6 +1242,7 @@ type Opening struct {
 	CardSource MemorySource
 	Since      time.Time // when it began on this machine
 	By         time.Time `json:",omitzero"` // the room was first due then: later work must be out by it
+	Short      time.Time `json:",omitzero"` // since when it has lacked a little of the room it had, for a build
 	Generation uint64
 	Machine    string
 	Variant    int
