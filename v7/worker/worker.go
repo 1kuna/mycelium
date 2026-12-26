@@ -2381,6 +2381,9 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)
+		w.mu.Lock()
+		w.readInv = true
+		w.mu.Unlock()
 		return
 	}
 	w.mu.Lock()
