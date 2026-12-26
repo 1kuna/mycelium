@@ -109,10 +109,16 @@ func printRetryCauses(out io.Writer, event string, causes contract.WebhookRetrie
 
 func printHealth(out io.Writer, report contract.HealthReport, summary bool) error {
 	var text strings.Builder
-	window := report.Through.Sub(report.From).Hours()
-	period := fmt.Sprintf("the last %.0f h", window)
+	window := report.Through.Sub(report.From)
+	length := window.String()
+	if window%time.Hour == 0 {
+		length = fmt.Sprintf("%d h", window/time.Hour)
+	} else if window%time.Minute == 0 {
+		length = strings.TrimSuffix(length, "0s")
+	}
+	period := "the last " + length
 	if report.Through.Before(report.Now) {
-		period = fmt.Sprintf("the %.0f h to %s", window, report.Through.Format(time.RFC3339))
+		period = "the " + length + " to " + report.Through.Format(time.RFC3339)
 	}
 	if report.Project != "" {
 		fmt.Fprintf(&text, "Jobs in project %s that machines could not take in %s, by missing variant or restrictive placement. Fix the job; Mycelium places it.\n",
