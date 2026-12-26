@@ -123,6 +123,8 @@ class Model:
             if match:
                 groups.setdefault(match["base"], []).append((match, item))
         quants = sorted({parts[0][0]["quant"].upper() for parts in groups.values()})
+        if not groups:
+            raise Refusal(422, "unsupported_model", "no supported top-level GGUF weights")
         selected = [parts for parts in groups.values()
                     if self.quantization is None or parts[0][0]["quant"].upper() == self.quantization]
         if len(selected) != 1:
