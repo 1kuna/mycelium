@@ -195,7 +195,7 @@ function tell(p){
   $('power').replaceChildren();
   if(n){$('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',gb(mem)+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ',make('b','',share(cores?used/cores:0)),' of the processors busy now.')}
   else $('power').append(lost?'Its work waits for it to come back, or for another. Attach one with ':'Attach one with ',make('b','','myce attach'),' and it appears here.');
-  $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' finished in the last day.']:['.']));
+  $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' succeeded in the last day.']:['.']));
   $('c').setAttribute('aria-label',$('say').textContent+' '+$('power').textContent+' '+$('flow').textContent);
   $('pcbox').hidden=!p.machines.length;pcs(p,at);side(p,at);hour(p);
   put($('fresh'),'As the queue saw it at '+new Date(at).toLocaleTimeString()+'. This page only looks; it can’t change anything. For one job, use myce status.');
@@ -245,7 +245,7 @@ function side(p,at){
   $('news').replaceChildren(...(news.length?news.map(n=>{const li=make('li','',n.text);li.prepend(make('span','when',clock(n.at)));return li}):[make('li','muted','No computer has joined or left since the queue started.')]));
   const d=p.done;$('didbox').hidden=!d||!d.today;
   if(d&&d.today){
-    put($('did'),plural(d.today,'job')+' finished in the last day: '+span(d.seconds)+' of running time.');
+    put($('did'),plural(d.today,'successful run')+' in the last day: '+span(d.seconds)+' of running time.');
     const b=d.batch;$('batch').hidden=!b;
     if(b)put($('batch'),num(b.jobs)+' runs of '+(hide?'one job':b.name)+' took '+span(b.took)+' on '+b.computers+' computers. The quickest of them alone, at the speed it showed here, would have needed at least '+span(b.alone)+'.');
   }
