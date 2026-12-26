@@ -579,10 +579,15 @@ func (p *process) recordedExit(liveRecord []byte) contract.Exit {
 		sources = append(sources, data)
 	}
 	for _, data := range sources {
-		var rec exitRecord
-		if json.Unmarshal(data, &rec) != nil || rec.Pending {
+		var record struct {
+			exitRecord
+			Code *int `json:"code"`
+		}
+		if json.Unmarshal(data, &record) != nil || record.Pending || record.Code == nil || record.At.IsZero() {
 			continue
 		}
+		rec := record.exitRecord
+		rec.Code = *record.Code
 		// Keep the diagnostic on the worker. Passing the worker's stderr
 		// to a long-lived supervisor could hold its pipe across a restart.
 		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {

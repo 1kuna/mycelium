@@ -935,6 +935,28 @@ func lostExit(e contract.Exit) bool {
 	return e.Cause != nil && e.Cause.Class == "host" && e.Cause.Code == contract.CauseExitUnknown
 }
 
+func TestIncompleteExitReceiptDoesNotProveSuccess(t *testing.T) {
+	root := t.TempDir()
+	p := &process{plan: &plan{Dirs: contract.AttemptDirs{Root: root}}}
+	for _, receipt := range []string{`null`, `{}`, `{"at":"2026-12-01T12:00:00Z"}`, `{"code":0}`} {
+		if err := os.WriteFile(exitPath(root), []byte(receipt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := p.recordedExit(nil); !lostExit(got) {
+			t.Errorf("receipt file %s gave exit %+v, want unknown host exit", receipt, got)
+		}
+		if got := p.recordedExit([]byte(receipt)); !lostExit(got) {
+			t.Errorf("live receipt %s gave exit %+v, want unknown host exit", receipt, got)
+		}
+	}
+	if err := os.WriteFile(exitPath(root), []byte(`{"code":0,"at":"2026-12-01T12:00:00Z"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := p.recordedExit(nil); got.Code != 0 || got.Cause != nil || got.At.IsZero() {
+		t.Fatalf("successful receipt gave exit %+v", got)
+	}
+}
+
 // A command that succeeds after its disk filled still reports success to
 // the worker that started it: the supervisor sends the exit on its own
 // pipe, so a record file it can't write never becomes a guessed failure.
