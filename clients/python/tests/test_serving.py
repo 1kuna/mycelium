@@ -2863,6 +2863,29 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(group.report()["unoffered_machines"], [])
                     self.assertNotIn("unoffered_machines_stale", group.report())
 
+    def test_reports_failed_serving_history_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, _ = self.busy_group(tmp, {"only": 40})
+            pool, = group.pools
+            pool.state.path = Path(tmp)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                group.record_served(pool, "worker")
+            self.assertEqual(pool.state.served, {})
+            self.assertIn("could not save serving history", errors.getvalue())
+            self.assertNotIn(tmp, errors.getvalue())
+
+    def test_serving_keeps_engine_when_history_and_stderr_are_unwritable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, _ = self.busy_group(tmp, {"only": 40})
+            pool, = group.pools
+            pool.state.path = Path(tmp)
+            errors = io.StringIO()
+            errors.close()
+            with contextlib.redirect_stderr(errors):
+                group.record_served(pool, "worker")
+            self.assertEqual(pool.state.served, {})
+
     async def test_reports_a_machine_that_lost_its_recipe(self):
         from mycelium.serving import Capacity, Gateway, PoolState
 

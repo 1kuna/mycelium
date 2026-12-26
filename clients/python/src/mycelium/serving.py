@@ -1333,9 +1333,13 @@ class Capacity:
         entry = dict(recipe=pool.job.get("name"), weights=weights(pool.job), at=int(pool.clock()))
         previous = state.served.get(machine, {})
         if machine and (previous.get("weights") != entry["weights"] or entry["at"] - previous["at"] >= OFFER_SECONDS):
-            # Losing this record must not cost the engine its connection.
-            with contextlib.suppress(OSError):
+            # Keep the engine connected and tell the operator its history
+            # could not be saved.
+            try:
                 state.save(served={**state.served, machine: entry})
+            except OSError:
+                with contextlib.suppress(OSError, ValueError):  # stderr is advisory
+                    print("serving: could not save serving history", file=sys.stderr)
 
     async def check_offers(self):
         """Find lent machines that served these weights but fit no recipe now."""
