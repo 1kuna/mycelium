@@ -38,6 +38,7 @@ type preparation struct {
 	treeShare    int                   // the share that step was started with, or last given
 	sharing      sync.Mutex            // held while it is given another
 	usedRAM      uint64                // the most its steps were seen to hold
+	holdsRAM     uint64                // what its last reading showed
 	shortRAM     uint64                // the ShortRAM its last try ended with
 	lastShort    contract.BuildRAMWait // of its last try
 	stoppedAt    uint64                // the probeGeneration when it was stopped
@@ -528,11 +529,16 @@ func (w *worker) readBuilds(now time.Time) (cores float64) {
 	w.mu.Unlock()
 	for p, tree := range trees {
 		r, err := tree.Reading()
+		w.mu.Lock()
 		if err != nil {
+			if p.ctx.Err() != nil {
+				p.holdsRAM = 0 // its processes have ended
+			}
+			w.mu.Unlock()
 			continue
 		}
-		w.mu.Lock()
-		p.usedRAM = max(p.usedRAM, r.Footprint["ram"])
+		p.holdsRAM = r.Footprint["ram"]
+		p.usedRAM = max(p.usedRAM, p.holdsRAM)
 		if dt := now.Sub(p.cpuAt).Seconds(); p.cpuTree != tree {
 			p.cpuTree, p.cpuAt, p.cpuSeconds, p.cores = tree, now, r.CPUSeconds, 0
 		} else if dt >= 0.5 { // too short a time measures noise

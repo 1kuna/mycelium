@@ -28,10 +28,11 @@ type ramSim struct {
 type simMachine struct {
 	fakeEnvs
 	id           string
-	ram, reserve uint64   // MiB: for work, and kept back
-	reads        float64  // how much of a build's RAM its reading shows
-	others       []simUse // RAM that other programs take
-	away         []simUse // when it can't be reached
+	ram, reserve uint64        // MiB: for work, and kept back
+	reads        float64       // how much of a build's RAM its reading shows
+	clears       time.Duration // how long the folder of a stopped build takes
+	others       []simUse      // RAM that other programs take
+	away         []simUse      // when it can't be reached
 
 	sim   *ramSim
 	h     *harness
@@ -199,8 +200,12 @@ func (m *simMachine) step(t *testing.T, tick int) uint64 {
 				it.ended, over = s.now, tr.done
 			case cut && tr.cut.IsZero():
 				tr.cut, it.stops, s.stops = s.now, it.stops+1, s.stops+1
-			case cut && s.now.Sub(tr.cut) >= 600*time.Millisecond:
+			case cut && s.now.Sub(tr.cut) >= 600*time.Millisecond+m.clears:
 				over = tr.gone
+			case cut && s.now.Sub(tr.cut) >= 600*time.Millisecond: // its processes have ended
+				m.mu.Lock()
+				tr.held = 0
+				m.mu.Unlock()
 			}
 			if over != nil {
 				delete(m.trees, it.id)
@@ -283,7 +288,7 @@ func (s *ramSim) snapshot() contract.Snapshot {
 			continue
 		}
 		j := contract.JobView{ID: it.id, Project: "p", Class: it.class, Priority: it.priority, State: contract.StateQueued, Ready: true, Queued: s.open.Add(it.at),
-			Work: contract.WorkKey(it.id), MemoryWork: contract.WorkKey(it.id), Opening: s.plan.Openings[it.id], Replica: it.service}
+			Work: contract.WorkKey(it.id), MemoryWork: contract.WorkKey(it.id), Opening: s.plan.Openings[it.id], Replica: it.service, Preemptible: !it.build && !it.service && it.priority == "low"}
 		x := contract.Variant{Target: contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}, CPUCores: 1, FirstRunHost: it.ram << 20}
 		run := cmp.Or(it.takes, 1000*time.Hour)
 		if it.build { // for a GPU job, which has it built before a start
@@ -299,7 +304,7 @@ func (s *ramSim) snapshot() contract.Snapshot {
 		}
 		j.Variants, j.Estimates = []contract.Variant{x}, map[contract.RouteKey]contract.Estimate{}
 		for _, m := range s.machines {
-			e := contract.Estimate{SaveTime: contract.Unknown, Success: 1, Cores: 1, PeakHost: x.FirstRunHost, PeakCard: x.FirstRunDevice, HostSource: contract.MemoryDeclared, CardSource: contract.MemoryDeclared}
+			e := contract.Estimate{Duration: contract.Unknown, Spread: contract.Unknown, SaveTime: contract.Unknown, Success: 1, Cores: 1, PeakHost: x.FirstRunHost, PeakCard: x.FirstRunDevice, HostSource: contract.MemoryDeclared, CardSource: contract.MemoryDeclared}
 			if !it.unknown {
 				e.Duration, e.Spread, e.Samples = run, run/20, 20
 			}
@@ -356,23 +361,25 @@ func TestBuildsShortOfRAMGetDone(t *testing.T) {
 		stops  int           // at most
 		within time.Duration // it takes no longer
 		second []simUse      // RAM taken of another machine, if there is one
+		clears time.Duration
 	}{
-		{"eight of 1 GiB", same(8), 8, none, 1, 20, 10 * time.Minute, nil},
-		{"two large, small ones keep coming", append(large(2), small(40, 1024, 35*s)...), 2, none, 1, 10, 10 * time.Minute, nil},
-		{"others took the RAM, small ones keep coming", append(large(1), small(40, 1024, 0)...), 1, taken, 1, 10, 10 * time.Minute, nil},
-		{"others took the RAM, tiny ones keep coming", append(large(1), small(40, 300, 0)...), 1, taken, 1, 10, 10 * time.Minute, nil},
-		{"others took the RAM between two check-ins, beside a job of hours", append(one(2600), long(1024)), 1, []simUse{{38*s + 3*s/10, 39 * s, 1 << 20}}, 1, 10, 10 * time.Minute, nil},
-		{"beside a job of hours, another machine is full at first", append(one(3584), long(1024)), 1, none, 1, 10, 10 * time.Minute, []simUse{{0, 5 * time.Minute, 1 << 20}}},
-		{"beside one too large", tooLarge(same(6)), 6, none, 1, 30, 10 * time.Minute, nil},
-		{"beside one too large that reads 99%", tooLarge(same(6)), 6, none, 0.99, 30, 10 * time.Minute, nil},
-		{"beside one too large that reads 97%", tooLarge(same(6)), 6, none, 0.97, 30, 10 * time.Minute, nil},
-		{"beside one too large that reads 90%", tooLarge(same(6)), 6, none, 0.9, 30, 10 * time.Minute, nil},
-		{"behind one too large", tooLarge(small(20, 1024, 0)), 20, none, 1, 10, 25 * time.Minute, nil},
-		{"beside a service, jobs keep coming", served, 1, none, 1, 10, 25 * time.Minute, nil},
+		{"eight of 1 GiB", same(8), 8, none, 1, 20, 10 * time.Minute, nil, 0},
+		{"two large, small ones keep coming", append(large(2), small(40, 1024, 35*s)...), 2, none, 1, 10, 10 * time.Minute, nil, 0},
+		{"others took the RAM, small ones keep coming", append(large(1), small(40, 1024, 0)...), 1, taken, 1, 10, 10 * time.Minute, nil, 0},
+		{"others took the RAM, tiny ones keep coming", append(large(1), small(40, 300, 0)...), 1, taken, 1, 10, 10 * time.Minute, nil, 0},
+		{"others took the RAM between two check-ins, beside a job of hours", append(one(2600), long(1024)), 1, []simUse{{38*s + 3*s/10, 39 * s, 1 << 20}}, 1, 10, 10 * time.Minute, nil, 0},
+		{"beside a job of hours, another machine is full at first", append(one(3584), long(1024)), 1, none, 1, 10, 10 * time.Minute, []simUse{{0, 5 * time.Minute, 1 << 20}}, 0},
+		{"beside one too large", tooLarge(same(6)), 6, none, 1, 30, 10 * time.Minute, nil, 0},
+		{"beside one too large that reads 99%", tooLarge(same(6)), 6, none, 0.99, 30, 10 * time.Minute, nil, 0},
+		{"beside one too large that reads 97%", tooLarge(same(6)), 6, none, 0.97, 30, 10 * time.Minute, nil, 0},
+		{"beside one too large that reads 90%", tooLarge(same(6)), 6, none, 0.9, 30, 10 * time.Minute, nil, 0},
+		{"behind one too large", tooLarge(small(20, 1024, 0)), 20, none, 1, 10, 25 * time.Minute, nil, 0},
+		{"beside a service, jobs keep coming", served, 1, none, 1, 10, 25 * time.Minute, nil, 0},
+		{"others took the RAM, a job of hours comes while its folder is cleared", append(one(2600), &simItem{id: "long", class: "production", priority: "low", at: 40 * s, takes: 3 * time.Hour, ram: 2048}), 1, taken, 1, 10, 10 * time.Minute, nil, 15 * s},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			m := &ramSim{items: tc.items, machines: []*simMachine{{id: "a", ram: 4096, reserve: 512, reads: tc.reads, others: tc.taken}}}
+			m := &ramSim{items: tc.items, machines: []*simMachine{{id: "a", ram: 4096, reserve: 512, reads: tc.reads, others: tc.taken, clears: tc.clears}}}
 			if tc.second != nil {
 				m.machines = append(m.machines, &simMachine{id: "b", ram: 4096, reserve: 512, reads: tc.reads, others: tc.second})
 			}

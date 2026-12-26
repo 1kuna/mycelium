@@ -355,7 +355,7 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	}
 	need := min(2*had, room+held) - clamp(state.HeldRAM)
 	b.ram = min(need, room)
-	return &claim{j: j, r: b, at: at, due: at, here: here}, need <= free
+	return &claim{j: j, r: b, at: at, due: at, here: here, most: 2*had - clamp(state.HeldRAM)}, need <= free
 }
 
 // givenUp blocks r where the build of its environment ran short of RAM and m

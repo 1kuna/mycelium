@@ -2123,6 +2123,11 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
+		if errors.Is(context.Cause(prep.ctx), errBuildRAM) {
+			// Clearing its folder takes a while. What it needs is kept for it meanwhile,
+			// besides what its processes have yet to give back.
+			report.ShortRAM, report.HeldRAM = max(report.ShortRAM, prep.usedRAM, 1), prep.holdsRAM
+		}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"
