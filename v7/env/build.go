@@ -204,7 +204,9 @@ func (c *Cache) pixiActivation(ctx context.Context, pixi, name, dir string, envi
 	}
 	lines := strings.Split(string(output.tail), "\n")
 	for i := len(lines) - 1; i >= 0 && hook.Variables == nil; i-- {
-		_ = json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hook)
+		if err := json.Unmarshal([]byte(lines[i]), &hook); err != nil {
+			hook.Variables = nil
+		}
 	}
 	if hook.Variables == nil {
 		return nil, nil, fmt.Errorf("pixi shell-hook printed no activation: %.1024s", output.tail)
