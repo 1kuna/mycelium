@@ -632,3 +632,42 @@ func TestProjectWheelReuploadRepairsSameSizeCorruption(t *testing.T) {
 	}
 	upload()
 }
+
+// Retention owns publication while a checkpoint repair finishes reading
+// the share. The verified temporary file must not replace the tombstone.
+func TestCheckpointRepairLosesToExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, c, _, _ := secondCopies(t)
+		ref := store(t, s, "saved")
+		copyAll(t, c)
+		path := s.blobPath(ref.SHA256)
+		writeFile(t, path, []byte("wrong"))
+		release, err := s.lockPublication(t.Context(), ref.SHA256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if ok, err := s.VerifyCheckpoint(t.Context(), ref); ok || err != nil {
+				t.Errorf("expired checkpoint returned %v, %v", ok, err)
+			}
+		}()
+		synctest.Wait() // repair is waiting to publish
+		if files, err := os.ReadDir(filepath.Join(s.root, "tmp")); err != nil || len(files) != 1 {
+			t.Errorf("expected one staged repair, got %v, %v", files, err)
+		}
+		err = s.expireLocal(ref)
+		release()
+		<-done
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !missing(err) {
+			t.Fatalf("repair restored expired bytes: %v", err)
+		}
+		if _, err := os.Stat(s.gonePath(ref.SHA256)); err != nil {
+			t.Fatal(err)
+		}
+	})
+}

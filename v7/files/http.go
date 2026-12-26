@@ -174,13 +174,21 @@ func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
 	}
 }
 
-// askHolder asks a machine for a file it holds.
-func (s *Store) askHolder(ctx context.Context, h contract.FileHolder, method, sha string, from http.Header) (*http.Response, error) {
+func (s *Store) holderRequest(ctx context.Context, h contract.FileHolder, method, sha string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, h.URL+blobsPath+sha, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
+	return req, nil
+}
+
+// askHolder asks a machine for a file it holds.
+func (s *Store) askHolder(ctx context.Context, h contract.FileHolder, method, sha string, from http.Header) (*http.Response, error) {
+	req, err := s.holderRequest(ctx, h, method, sha)
+	if err != nil {
+		return nil, err
+	}
 	for _, name := range []string{"Range", "If-Range", acceptHeader} {
 		if v := from.Get(name); v != "" {
 			req.Header.Set(name, v)

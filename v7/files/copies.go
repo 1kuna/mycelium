@@ -1349,7 +1349,7 @@ func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
 		watched, tick, stop := watchProgress(ctx, refusesFor)
 		var res *http.Response
 		if res, err = s.askHolder(watched, h, http.MethodGet, ref.SHA256, nil); err == nil {
-			err = s.putVerified(watched, &ticker{r: res.Body, tick: tick}, ref, true)
+			err = s.putVerified(watched, &ticker{r: res.Body, tick: tick}, ref, returnBlob)
 			res.Body.Close()
 		}
 		if stop(); err == nil {
