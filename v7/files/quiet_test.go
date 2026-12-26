@@ -139,36 +139,38 @@ func TestQuietPeerServesLast(t *testing.T) {
 }
 
 func TestQuietNeverOutlivesItsTimeOrBlocks(t *testing.T) {
-	quietHome(t)
-	for name, until := range map[string]time.Duration{"expired": -time.Second, "another clock": MaxQuiet + time.Minute} {
-		if err := SetQuiet(Quiet{Until: time.Now().Add(until).Unix(), BytesPerSecond: 1}); err != nil {
+	synctest.Test(t, func(t *testing.T) {
+		quietHome(t)
+		for name, until := range map[string]time.Duration{"expired": -time.Second, "another clock": MaxQuiet + time.Minute} {
+			if err := SetQuiet(Quiet{Until: time.Now().Add(until).Unix(), BytesPerSecond: 1}); err != nil {
+				t.Fatal(err)
+			}
+			if q := ReadQuiet(); q != (Quiet{}) {
+				t.Errorf("%s: still on: %+v", name, q)
+			}
+		}
+		path, _ := quietPath("quiet.next")
+		f, err := os.Create(path)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if q := ReadQuiet(); q != (Quiet{}) {
-			t.Errorf("%s: still on: %+v", name, q)
+		f.WriteString("9999999999999999999") // booked by a clock far ahead
+		if wait := takeTurn(time.Millisecond); wait != 0 {
+			t.Errorf("waits %v for a booking from another clock", wait)
 		}
-	}
-	path, _ := quietPath("quiet.next")
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.WriteString("9999999999999999999") // booked by a clock far ahead
-	if wait := takeTurn(time.Millisecond); wait != 0 {
-		t.Errorf("waits %v for a booking from another clock", wait)
-	}
-	held := &localfs.HeldLock{File: f}
-	defer held.Close()
-	if err := localfs.TryLock(f); err != nil {
-		t.Fatal(err)
-	}
-	if err := SetQuiet(Quiet{Until: time.Now().Add(time.Minute).Unix(), BytesPerSecond: 1e6}); err != nil {
-		t.Fatal(err)
-	}
-	quietNow.checked = time.Time{}
-	started := time.Now()
-	r := &quietReader{ctx: t.Context(), r: bytes.NewReader(make([]byte, 100))}
-	if _, err := io.ReadFull(r, make([]byte, 100)); err != nil || time.Since(started) > recoveryPeriod {
-		t.Errorf("a process frozen with the lock held a read for %v: %v", time.Since(started), err)
-	}
+		held := &localfs.HeldLock{File: f}
+		defer held.Close()
+		if err := localfs.TryLock(f); err != nil {
+			t.Fatal(err)
+		}
+		if err := SetQuiet(Quiet{Until: time.Now().Add(time.Minute).Unix(), BytesPerSecond: 1e6}); err != nil {
+			t.Fatal(err)
+		}
+		quietNow.checked = time.Time{}
+		started := time.Now()
+		r := &quietReader{ctx: t.Context(), r: bytes.NewReader(make([]byte, 100))}
+		if _, err := io.ReadFull(r, make([]byte, 100)); err != nil || time.Since(started) > recoveryPeriod {
+			t.Errorf("a process frozen with the lock held a read for %v: %v", time.Since(started), err)
+		}
+	})
 }
