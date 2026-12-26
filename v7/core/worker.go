@@ -379,6 +379,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 	err := change(func(w *txn) error {
 		w.reportFence = c.Machine
 		rec := q.checkinMachine(w, m, c)
+		w.noteRAMReading(rec, c)
 		if len(rec.CachedResults) > 0 {
 			rec = w.machine(c.Machine)
 			rec.CachedResults = nil
@@ -818,6 +819,26 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		}
 	}
 	return rec
+}
+
+func (w *txn) noteRAMReading(m *store.Machine, c contract.Checkin) {
+	s := c.Sample
+	if m.Inventory.Kind.OS != "linux" || c.Retry || s.MemoryStale || s.At.IsZero() {
+		return
+	}
+	since := m.MemoryUnreadableSince
+	hasRAM := slices.ContainsFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
+	// Confirm that a new sample still lacks RAM after the same grace the
+	// queue gives a silent machine.
+	switch {
+	case hasRAM && !since.IsZero():
+		m = w.machine(m.ID)
+		m.MemoryUnreadableSince, m.MemoryUnreadable = time.Time{}, false
+	case !hasRAM && since.IsZero():
+		w.machine(m.ID).MemoryUnreadableSince = s.At
+	case !hasRAM && !m.MemoryUnreadable && s.At.Sub(since) >= machineLossGrace:
+		w.machine(m.ID).MemoryUnreadable = true
+	}
 }
 
 // reconcile applies one reported attempt that this session holds. It

@@ -313,6 +313,8 @@ func alertNext(a contract.Alert) string {
 		return "install the queue's release on " + a.Machine
 	case contract.AlertPlannerFailed:
 		return "read the crash in the queue's log; the queue plans again on its own once the cause is gone"
+	case contract.AlertMemoryUnreadable:
+		return "check that the worker on " + a.Machine + " can read the RAM counters in /proc/meminfo"
 	case "storage_unavailable":
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":

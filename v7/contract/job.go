@@ -676,6 +676,7 @@ type CompactLocal struct {
 const (
 	AlertQueueMovePending = "queue_move_pending"
 	AlertPlannerFailed    = "planner_failed"
+	AlertMemoryUnreadable = "memory_unreadable"
 )
 
 type Alert struct {

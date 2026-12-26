@@ -451,6 +451,10 @@ type Machine struct {
 	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
+
+	MemoryUnreadableSince time.Time `json:"memory_unreadable_since,omitzero"` // first completed sample without host RAM
+	MemoryUnreadable      bool      `json:"memory_unreadable,omitempty"`      // confirmed beyond the machine loss grace
+
 	// Refusals outlive each engine that failed to load, so its recipe isn't tried here again.
 	Refusals map[contract.WorkKey]contract.Refusals `json:"refusals,omitempty"`
 }
