@@ -93,7 +93,8 @@ type Queue struct {
 	estimator                  contract.Estimator
 	estAt                      int // len(obs) the estimator was built from
 	plan                       contract.Plan
-	standbySaves               map[string]*store.Checkpoint // copies that selected the current standby destinations
+	buildStops                 map[contract.AttemptRef]contract.Stop // contingent on a builder still being lost
+	standbySaves               map[string]*store.Checkpoint          // copies that selected the current standby destinations
 	portAdvice                 plan.PortAdvice
 	fleet                      contract.FleetRelease
 	moved                      *contract.QueueMove // the replicated queue this one continues; set only while opening

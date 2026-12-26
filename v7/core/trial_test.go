@@ -1035,6 +1035,57 @@ func TestJudgeCreditsWhatRan(t *testing.T) {
 	}
 }
 
+func rebuildRig(t *testing.T) (*formRig, *station) {
+	t.Helper()
+	f := newFormRig(t, 0)
+	written := f.cfg.Variants
+	f.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
+		vs, err := written(s, x)
+		for i := range vs {
+			vs[i].Environment = &contract.EnvironmentRecipe{Key: "env" + strconv.Itoa(i), Retarget: vs[i].Form != nil}
+		}
+		return vs, err
+	}
+	f.restart(t)
+	f.home = gpuStation(f.rig, "home", "linux", "amd64", "xpu")
+	f.home.Ready = []string{"env0"}
+	mac := gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
+	for _, s := range []*station{f.home, mac} {
+		s.Prewarm, s.PrewarmReceipts, s.SetupPermits = true, true, 4
+		// Real workers report their disks, and the queue checks a build against them.
+		s.Sample.Disk = []contract.DiskVolume{{ID: "data", StateRoot: true, CacheRoot: true, TotalBytes: 1 << 40, FreeBytes: 1 << 39, RoomBytes: 1 << 39, LentBytes: 1 << 39}}
+		s.report(t)
+	}
+	return f, mac
+}
+
+func TestTrialBuilderReturnsBeforeDelivery(t *testing.T) {
+	f, mac := rebuildRig(t)
+	f.job(t)
+	f.job(t)
+	f.plan(t)
+	reply := mac.report(t)
+	if reply.PrepareKey != "env1" {
+		t.Fatalf("no trial build: %+v", reply)
+	}
+	mac.Environments = map[string]contract.EnvironmentPreparation{"env1": {State: contract.EnvironmentBuilding, PrepareID: reply.PrepareID}}
+	mac.report(t)
+	f.clock.Advance(machineLossGrace)
+	spare := gpuStation(f.rig, "mac1", "darwin", "arm64", "metal")
+	spare.Prewarm, spare.PrewarmReceipts, spare.SetupPermits = true, true, 4
+	spare.Sample.Disk = mac.Sample.Disk
+	spare.report(t)
+	f.home.report(t)
+	f.plan(t)
+	if b := f.q.plan.Build("mac1", "env1"); b == nil || b.Form == nil || len(b.Jobs) != 0 {
+		t.Fatalf("no trial fallback: %+v", f.q.plan.Builds)
+	}
+	mac.report(t)
+	if r := spare.report(t); r.Recipe != nil {
+		t.Fatal("spare was given the returning machine's rebuild")
+	}
+}
+
 // The environment a trial needs is rebuilt in idle time. A failure there
 // costs the job nothing: it says the form can't be, or waits to be tried again.
 func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
@@ -1050,25 +1101,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 		"an odd lock":             {contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid", Reason: "bad lock"}, false, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newFormRig(t, 0)
-			written := f.cfg.Variants
-			f.cfg.Variants = func(s contract.Spec, x *contract.Extension) ([]contract.Variant, error) {
-				vs, err := written(s, x)
-				for i := range vs {
-					vs[i].Environment = &contract.EnvironmentRecipe{Key: "env" + strconv.Itoa(i), Retarget: vs[i].Form != nil}
-				}
-				return vs, err
-			}
-			f.restart(t)
-			f.home = gpuStation(f.rig, "home", "linux", "amd64", "xpu")
-			f.home.Ready = []string{"env0"}
-			mac := gpuStation(f.rig, "mac0", "darwin", "arm64", "metal")
-			for _, s := range []*station{f.home, mac} {
-				s.Prewarm, s.PrewarmReceipts, s.SetupPermits = true, true, 4
-				// Real workers report their disks, and the queue checks a build against them.
-				s.Sample.Disk = []contract.DiskVolume{{ID: "data", StateRoot: true, CacheRoot: true, TotalBytes: 1 << 40, FreeBytes: 1 << 39, RoomBytes: 1 << 39, LentBytes: 1 << 39}}
-				s.report(t)
-			}
+			f, mac := rebuildRig(t)
 			first := f.job(t)
 			second := f.job(t)
 			f.plan(t)

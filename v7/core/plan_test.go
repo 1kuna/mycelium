@@ -1099,10 +1099,18 @@ func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
 
 func TestLostEnvironmentBuilder(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		clear, returns bool
+		name    string
+		clear   bool
+		returns string
 	}{
-		{"retry", false, false}, {"clear room", true, false}, {"returns building", false, true},
+		{"retry", false, ""},
+		{"clear room", true, ""},
+		{"returns building", false, contract.EnvironmentBuilding},
+		{"returns ready", false, contract.EnvironmentReady},
+		{"returns empty", false, "empty"},
+		{"returns before stop", true, contract.EnvironmentBuilding},
+		{"ready before stop", true, contract.EnvironmentReady},
+		{"empty before stop", true, "empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -1160,27 +1168,51 @@ func TestLostEnvironmentBuilder(t *testing.T) {
 			}
 			r.clock.Advance(machineLossGrace)
 			spare.report(t, attempts...)
+			hinted := watchHints(t, r.q, spare.Checkin)
 			r.plan(t)
+			hinted(1)
 			if !r.q.machines["builder"].lost {
 				t.Fatal("builder not lost")
 			}
 			if tc.clear {
-				if d := find(spare.report(t, attempts...), contract.ActStop); d == nil || d.Ref != attempts[0].Ref {
-					t.Fatalf("no stop for build: %+v, reasons %+v", r.q.plan.Stops, r.q.plan.Reasons)
+				if len(r.q.plan.Stops) != 1 || r.q.plan.Stops[0].Ref != attempts[0].Ref {
+					t.Fatalf("no stop planned for build: %+v", r.q.plan.Stops)
 				}
-				return
-			}
-			if r.q.plan.Build("spare", "env") == nil {
+			} else if r.q.plan.Build("spare", "env") == nil {
 				t.Fatalf("no retry after loss: %+v", r.q.plan.Reasons[job.ID])
 			}
-			if tc.returns {
-				builder.report(t)
-				r.plan(t)
-				if r.q.plan.Build("spare", "env") != nil {
-					t.Fatal("duplicate after builder returned")
+			if tc.returns != "" {
+				switch tc.returns {
+				case contract.EnvironmentReady:
+					builder.Ready = []string{"env"}
+					builder.Environments = nil
+				case "empty":
+					builder.Environments = nil
 				}
-			} else if spare.report(t).PrepareKey != "env" {
-				t.Fatal("retry not delivered")
+				builder.report(t)
+			}
+			// The spare can check in before the planner sees the builder's return.
+			got := spare.report(t, attempts...)
+			want := tc.returns == "" || tc.returns == "empty"
+			if tc.clear {
+				if stop := find(got, contract.ActStop); (stop != nil) != want || stop != nil && stop.Ref != attempts[0].Ref {
+					t.Fatalf("stop %+v, want stop %v", stop, want)
+				}
+			} else if (got.PrepareKey == "env") != want {
+				t.Fatalf("offered %q, want retry %v", got.PrepareKey, want)
+			}
+			if tc.clear && tc.returns == "" {
+				// Once sent, the stop must still be repeated if its reply was lost.
+				builder.report(t)
+				if find(spare.report(t, attempts...), contract.ActStop) == nil {
+					t.Fatal("withdrew a delivered stop")
+				}
+			}
+			if tc.returns == contract.EnvironmentBuilding {
+				r.plan(t)
+				if r.q.plan.Build("spare", "env") != nil || find(spare.report(t, attempts...), contract.ActStop) != nil {
+					t.Fatal("duplicate work after replanning")
+				}
 			}
 		})
 	}

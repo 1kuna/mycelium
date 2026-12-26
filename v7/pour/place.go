@@ -1048,7 +1048,7 @@ func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	return true
 }
 
-func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
+func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) *contract.Stop {
 	grace := p.grace(h.a, h.j)
 	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
@@ -1067,6 +1067,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	h.leaves, h.end = true, p.now.Add(p.leaves(h)+m.v.Allowance)
 	m.dropCopies()
 	p.out.Stops = append(p.out.Stops, s)
+	return &p.out.Stops[len(p.out.Stops)-1]
 }
 
 // overdue says whether a stop that would have made room for j is late. The
@@ -1400,7 +1401,7 @@ func (p *pass) try() {
 		}
 		var now []choice
 		builds := map[string]*route{}
-		building := map[string]bool{}
+		building := map[string]builders{}
 		for _, r := range p.routes(j) {
 			if r.never != "" || !r.trial || r.est.Checking || len(trying) > 0 && trying[key(j, r.v, r.m)] {
 				continue
@@ -1412,7 +1413,8 @@ func (p *pass) try() {
 				continue
 			}
 			if r.building() {
-				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
+				k := key(j, r.v, r.m)
+				building[k] = building[k].with(r)
 			}
 			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {
 				continue
@@ -1443,13 +1445,13 @@ func (p *pass) try() {
 		for _, k := range slices.Sorted(maps.Keys(builds)) {
 			r := builds[k]
 			state := r.m.v.Environments[r.missing.Key]
-			if trying[k] || building[k] && state.State != contract.EnvironmentBuilding {
+			if trying[k] || building[k].active && state.State != contract.EnvironmentBuilding {
 				continue
 			}
 			trying[k] = true
 			lowest := *j
 			lowest.tier, lowest.look = contract.TrialTier, ""
-			p.build(&lowest, r, state)
+			p.build(&lowest, r, state, building[k].lost)
 		}
 	}
 }
