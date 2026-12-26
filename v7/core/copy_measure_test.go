@@ -2,11 +2,12 @@ package core
 
 import (
 	"fmt"
+	"testing"
+	"time"
+
 	"mycelium/v7/contract"
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
-	"testing"
-	"time"
 )
 
 func copyFleet(n, active, waiting int, copies bool) *Queue {
@@ -17,7 +18,11 @@ func copyFleet(n, active, waiting int, copies bool) *Queue {
 	inv.Sandbox = []string{contract.SandboxMoves}
 	for i := range n {
 		id := fmt.Sprint("m", i)
-		q.machines[id] = &machine{rec: store.Machine{ID: id, Session: "s", Inventory: inv, Role: "node"}, lastSeen: t0, setupPermits: 16, sample: contract.Sample{At: t0, FreeCPUs: 14, Pools: []contract.Pool{{Name: "ram", CapacityBytes: 128 << 30, FreeBytes: 108 << 30}}, Disk: []contract.DiskVolume{{ID: "d", StateRoot: true, CacheRoot: true, RoomBytes: 500 << 30, LentBytes: 600 << 30}}}}
+		q.machines[id] = &machine{rec: store.Machine{ID: id, Session: "s", Inventory: inv, Role: "node"},
+			lastSeen: t0, setupPermits: 16,
+			sample: contract.Sample{At: t0, FreeCPUs: 14,
+				Pools: []contract.Pool{{Name: "ram", CapacityBytes: 128 << 30, FreeBytes: 108 << 30}},
+				Disk:  []contract.DiskVolume{{ID: "d", StateRoot: true, CacheRoot: true, RoomBytes: 500 << 30, LentBytes: 600 << 30}}}}
 	}
 	for i := range active + waiting {
 		id := fmt.Sprintf("j%03d", i)
@@ -35,16 +40,21 @@ func copyFleet(n, active, waiting int, copies bool) *Queue {
 		j.State = contract.StateRunning
 		j.Attempt = 1
 		began := t0.Add(-time.Minute)
-		a := &store.Attempt{Ref: contract.AttemptRef{Job: id, Attempt: 1}, Machine: m, Session: "s", Target: vs[0].Target, Class: s.Class, StartedAt: &began, GrantedAt: began, Cores: 1, Expected: map[string]uint64{"ram": 2 << 30}, CanMove: contract.MoveProgram}
+		a := &store.Attempt{Ref: contract.AttemptRef{Job: id, Attempt: 1}, Machine: m, Session: "s", Target: vs[0].Target,
+			Class: s.Class, StartedAt: &began, GrantedAt: began, Cores: 1, Expected: map[string]uint64{"ram": 2 << 30}, CanMove: contract.MoveProgram}
 		q.attempts[store.AttemptID(a.Ref)] = a
 		if copies {
 			f := ref(i + 1)
 			f.SizeBytes = 1 << 30
-			j.Checkpoint = &store.Checkpoint{Attempt: 1, Machine: m, Target: a.Target, Program: true, Generation: 1, Files: contract.FileManifest{contract.ProgramPart(1, 0): f}}
+			j.Checkpoint = &store.Checkpoint{Attempt: 1, Machine: m, Target: a.Target, Program: true, Generation: 1,
+				Files: contract.FileManifest{contract.ProgramPart(1, 0): f}}
 		}
 	}
 	return q
 }
+
+// Measure snapshot construction, placement and copy hints together. No database
+// writes or estimator training are needed to plan the same fleet again.
 func copyPass(q *Queue) map[string]string {
 	s := q.snapshot()
 	p := q.decide(s)
@@ -55,6 +65,7 @@ func copyPass(q *Queue) map[string]string {
 	}
 	return at
 }
+
 func BenchmarkCopyPass(b *testing.B) {
 	for _, copies := range []bool{false, true} {
 		b.Run(fmt.Sprintf("copies=%t", copies), func(b *testing.B) {
@@ -70,6 +81,11 @@ func BenchmarkCopyPass(b *testing.B) {
 		})
 	}
 }
+
+// One spare core changes hands every 30 seconds for an hour. Both machines
+// can always take over. Model worker.prefetch at 8 MiB/s per destination:
+// losing the hint leaves the fetch running, and only complete files are
+// reported in Cached. Repeated hints on the same machine share that fetch.
 func TestChangingCopyFleet(t *testing.T) {
 	q := copyFleet(3, 1, 0, true)
 	j := q.jobs["j000"]
@@ -115,7 +131,7 @@ func TestChangingCopyFleet(t *testing.T) {
 		q.clock.(*contract.FakeClock).Advance(5 * time.Second)
 	}
 	t.Logf("changes=%d transfers=%d bytes=%d", changes, len(started), bytes)
-	if changes != 0 || bytes != f.SizeBytes {
+	if changes != 0 || len(started) != 1 || bytes != f.SizeBytes {
 		t.Fail()
 	}
 }
