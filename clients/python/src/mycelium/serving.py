@@ -1273,6 +1273,7 @@ class Capacity:
         self.full_until = -math.inf
         self.waited = 0
         self.unoffered = []
+        self.unoffered_stale = False
         self.blocked = None  # why the queue last found no room, while chat waits
         for pool in pools:
             pool.capacity = self
@@ -1369,6 +1370,8 @@ class Capacity:
     def report(self):
         """What an operator needs when requests wait beside a free machine."""
         row = dict(unoffered_machines=self.unoffered)
+        if self.unoffered_stale:
+            row["unoffered_machines_stale"] = True
         waiting = self.full_since is not None or not targets(self.pools) and self.loading()
         if waiting and self.blocked:
             row["blocked"] = self.blocked
@@ -1433,10 +1436,12 @@ async def checking_offers(groups):
             for group in groups():
                 try:
                     await group.check_offers()
-                except (OSError, RuntimeError):
-                    pass
-                except Exception:
-                    traceback.print_exc()
+                except Exception as exc:
+                    group.unoffered_stale = True
+                    if not isinstance(exc, (OSError, RuntimeError)):
+                        traceback.print_exc()
+                else:
+                    group.unoffered_stale = False
             await asyncio.sleep(OFFER_SECONDS)
 
     async with background(run()):

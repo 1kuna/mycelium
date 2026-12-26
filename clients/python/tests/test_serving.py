@@ -2831,6 +2831,38 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             calmed.grow.assert_not_called()
             self.assertIn("TypeError: fault", errors.getvalue())
 
+    async def test_failed_offer_refresh_marks_the_last_report_stale(self):
+        from mycelium import serving
+
+        refreshed = asyncio.Event()
+        attempts = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, _ = self.busy_group(tmp, {"only": 40})
+            group.unoffered = [{"machine": "worker"}]
+
+            async def check():
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("queue unreachable")
+                group.unoffered = []
+
+            async def wait(_):
+                refreshed.set()
+                await asyncio.Future()
+
+            group.check_offers = check
+            with patch.object(serving.asyncio, "sleep", wait):
+                async with serving.checking_offers(lambda: [group]):
+                    await asyncio.wait_for(refreshed.wait(), 5)
+                    self.assertEqual(group.report()["unoffered_machines"], [{"machine": "worker"}])
+                    self.assertTrue(group.report()["unoffered_machines_stale"])
+                refreshed.clear()
+                async with serving.checking_offers(lambda: [group]):
+                    await asyncio.wait_for(refreshed.wait(), 5)
+                    self.assertEqual(group.report()["unoffered_machines"], [])
+                    self.assertNotIn("unoffered_machines_stale", group.report())
+
     async def test_reports_a_machine_that_lost_its_recipe(self):
         from mycelium.serving import Capacity, Gateway, PoolState
 
