@@ -1762,7 +1762,7 @@ class Client:
             for chunk in chunks:
                 after = chunk["seq"]
                 yield chunk
-            if len(chunks) == 256:
+            if len(chunks) >= 256:
                 continue
             if not follow:
                 return

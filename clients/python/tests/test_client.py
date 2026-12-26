@@ -360,6 +360,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(chunks[-1]["text"], "final")
         self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=256")
 
+    def test_logs_drains_large_queue_pages_without_follow(self):
+        client = Client(token="test-only")
+        page = [{"seq": n, "attempt": 1, "text": str(n)} for n in range(1, 1001)]
+        final = {"seq": 1001, "attempt": 1, "text": "final"}
+        with patch.object(client, "_call", side_effect=[page, [final]]) as call:
+            chunks = list(client.logs("test"))
+        self.assertEqual(len(chunks), 1001)
+        self.assertEqual(chunks[-1], final)
+        self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=1000")
+
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")
         with patch.dict(sys.modules, {"yaml": None}):
