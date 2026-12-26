@@ -287,10 +287,10 @@ public partial class WorkerWindow : Window
     {
         busy = true;
         checksDue = false;
-        Qualification.Text = "Testing the GPU and drive. This takes up to two minutes.";
+        Qualification.Text = "Testing the GPU and drive. Keep Mycelium open while the checks finish.";
         SetState("Off", "");
         var checks = Steps.IsVisible ? steps.FirstOrDefault(s => s.Id == "checks") : null;
-        checks?.Apply(new StepEvent("checks", "running", "Up to two minutes", 0, 0));
+        checks?.Apply(new StepEvent("checks", "running", null, 0, 0));
         clock.Start();
         try
         {
