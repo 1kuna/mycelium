@@ -5,10 +5,9 @@ import os
 from pathlib import Path
 import tempfile
 import threading
-import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import URLError
 from mycelium import APIError, Client, TransferStalledError, quiet
 from mycelium.client import _UploadBody
@@ -52,29 +51,40 @@ class ExtensionClientTests(unittest.TestCase):
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
         self.assertEqual(calls, ["HEAD", "POST", "PATCH"])
 
+    @unittest.skipUnless(os.name == "posix", "requires the shared file-lock rate limiter")
     def test_upload_bodies_share_the_quiet_rate(self):
-        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
-            state = Path(home, ".local/share/mycelium")
-            state.mkdir(parents=True)
-            switch = state / "quiet.json"
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(quiet, "_path", side_effect=Path(folder).joinpath), \
+             patch.object(quiet, "_seen", (float("-inf"), None)), \
+             patch.object(quiet, "time") as clock:
+            year_end = 1798761599  # 2026-12-31 23:59:59 UTC
+            clock.time.return_value = year_end
+            clock.time_ns.return_value = year_end * 1_000_000_000
+            clock.monotonic.return_value = 0
+            Path(folder, "quiet.json").write_text(json.dumps({
+                "until": year_end + 1, "bytes_per_second": 1_000_000,
+            }))
 
-            def send(_):
-                body = _UploadBody(lambda n: b"x" * n, 150_000, lambda: None)
-                while body.read(16384):
-                    pass
+            first = _UploadBody(lambda n: b"x" * n, 20_000, lambda: None)
+            second = _UploadBody(lambda n: b"y" * n, 20_000, lambda: None)
 
-            def timed():
-                quiet._seen = float("-inf"), None
-                started = time.monotonic()
-                with ThreadPoolExecutor(2) as threads:
-                    list(threads.map(send, range(2)))
-                return time.monotonic() - started
+            def read_body(body):
+                return [body.read(20_000) for _ in range(3)]
 
-            switch.write_text(json.dumps({"until": int(time.time()) + 60, "bytes_per_second": 1_000_000}))
-            self.assertGreater(timed(), 0.27)
-            switch.write_text(json.dumps({"until": int(time.time()) - 1, "bytes_per_second": 1}))
-            self.assertLess(timed(), 5)
-        quiet._seen = float("-inf"), None
+            with ThreadPoolExecutor(2) as threads:
+                self.assertEqual(list(threads.map(read_body, (first, second))), [
+                    [b"x" * 10_000, b"x" * 10_000, b""],
+                    [b"y" * 10_000, b"y" * 10_000, b""],
+                ])
+            clock.sleep.assert_has_calls([call(0), call(.01), call(.02), call(.03)], any_order=True)
+
+            clock.time.return_value = year_end + 1
+            clock.time_ns.return_value += 1_000_000_000
+            clock.monotonic.return_value = 1
+            clock.sleep.reset_mock()
+            body = _UploadBody(lambda n: b"x" * n, 20_000, lambda: None)
+            self.assertEqual(body.read(20_000), b"x" * 20_000)
+            clock.sleep.assert_not_called()
 
     def test_concurrent_pinned_uploads_claim_separately_and_send_once(self):
         client = Client(token="fixture", transfer_timeout=10)
