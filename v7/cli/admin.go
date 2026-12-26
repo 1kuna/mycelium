@@ -108,7 +108,7 @@ func host(ctx context.Context, s stdio, args []string) error {
 			err = c.Call(ctx, http.MethodGet, read, nil, &raw)
 		}
 		if err == nil && waitFlag {
-			raw, err = waitQuiescent(ctx, c, read, raw, r.Off)
+			raw, err = waitQuiescent(ctx, c, read, raw, r)
 		}
 		if context.Cause(ctx) == errHostWaitTimeout {
 			err = errHostWaitTimeout
@@ -124,15 +124,18 @@ var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody un
 
 // waitQuiescent re-reads the host until fresh reports show no known work or
 // cleanup. Waiting only observes: a timeout releases nothing.
-func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte, requireOff bool) ([]byte, error) {
+func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte, request contract.HostOff) ([]byte, error) {
+	observedOff := false
 	for {
 		var st contract.HostState
 		if err := json.Unmarshal(raw, &st); err != nil {
 			return raw, err
 		}
-		if requireOff && st.Off == "" {
-			return raw, fmt.Errorf("host %s was turned back on while waiting for maintenance; run myce host off %s --wait again to drain it", st.Machine, st.Machine)
+		if request.Off && observedOff && st.Off == "" {
+			return raw, fmt.Errorf("host %s was turned back on while waiting for maintenance; run myce host off %s --wait again to drain it", request.Machine, request.Machine)
 		}
+		// Older replies may omit the off reason even after a successful drain.
+		observedOff = st.Off != ""
 		if st.Quiescent {
 			return raw, nil
 		}
