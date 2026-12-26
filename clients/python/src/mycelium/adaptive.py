@@ -1,4 +1,5 @@
 """Observation pacing and transfer evidence, independent of wall-clock budgets."""
+import datetime
 import email.utils
 import random
 import sys
@@ -15,7 +16,10 @@ def retry_after(value, now):
     try:
         if value.isdigit():
             return max(0, int(value))
-        return max(0, email.utils.parsedate_to_datetime(value).timestamp() - now)
+        parsed = email.utils.parsedate_to_datetime(value)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        return max(0, parsed.timestamp() - now)
     except (AttributeError, ValueError, TypeError, OverflowError):
         return 0
 
