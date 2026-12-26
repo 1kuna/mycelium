@@ -4670,6 +4670,38 @@ func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
 	}
 }
 
+type interruptedInventoryProbe struct {
+	contract.Prober
+	calls int
+}
+
+func (p *interruptedInventoryProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
+	p.calls++
+	if p.calls == 1 {
+		return contract.Inventory{}, errors.New("temporary inventory read failure")
+	}
+	inv, err := p.Prober.Inventory(ctx)
+	inv.Devices = nil
+	return inv, err
+}
+
+func TestInventoryRefreshRetriesAfterTransientFailure(t *testing.T) {
+	h := newHarness(t)
+	h.cycle() // Publish the original inventory with its device.
+	h.w.cfg.Prober = &interruptedInventoryProbe{Prober: h.prober}
+	h.w.signal(h.ctx, contract.SignalInventory)
+	h.w.sampleHost(h.ctx)
+	h.w.cycle(h.ctx)
+	if inv := h.api.last().Inventory; inv != nil {
+		t.Fatalf("failed probe replaced the last good inventory: %+v", inv)
+	}
+	h.w.sampleHost(h.ctx)
+	h.w.cycle(h.ctx)
+	if inv := h.api.last().Inventory; inv == nil || len(inv.Devices) != 0 {
+		t.Fatalf("next full sample did not report the removed device: %+v", inv)
+	}
+}
+
 type recordingDiskSweep struct {
 	fakeSweeper
 	needed chan uint64
