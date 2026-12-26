@@ -63,6 +63,10 @@ type Running struct {
 // start builds the queue, API and workers from the shared assemblies
 // (NewQueue, RunWorker) with fake inventory and the dev clock.
 func start(o Options) (Running, error) {
+	return startWithWorker(o, RunWorker)
+}
+
+func startWithWorker(o Options, runWorker func(context.Context, WorkerConfig) error) (Running, error) {
 	// A test can lose a machine: its worker and commands end unreported.
 	lose := make([]context.CancelFunc, o.Workers)
 	dev := http.NewServeMux()
@@ -99,6 +103,7 @@ func start(o Options) (Running, error) {
 		contexts[i], lose[i] = context.WithCancel(workCtx)
 	}
 	workers := func(ctx context.Context, queue string) error {
+		defer stopWorkers()
 		defer context.AfterFunc(ctx, stopWorkers)()
 		c, err := client.New(client.Config{Queue: queue, Token: o.Token})
 		if err != nil {
@@ -115,8 +120,18 @@ func start(o Options) (Running, error) {
 			prober := probe.Fake(goruntime.NumCPU(), o.MemoryGB, devices)
 			go func() {
 				// Each worker has its own transfer, as each machine's process does.
-				errs <- RunWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(queue, o.Token, nil), Prober: prober,
+				err := runWorker(ctx, WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(queue, o.Token, nil), Prober: prober,
 					Clock: o.Clock, Version: Version, disposable: true})
+				if err != nil {
+					if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+						// Explicitly losing one fake machine must leave its siblings running.
+						err = nil
+					} else {
+						err = fmt.Errorf("%s: %w", name, err)
+						stopWorkers()
+					}
+				}
+				errs <- err
 			}()
 		}
 		var all []error
@@ -211,10 +226,16 @@ func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdou
 		go server.Serve(tls.NewListener(tlsLn, &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
 	}
 	workCtx, stopWork := context.WithCancel(context.Background())
+	commandCtx, stopCommand := context.WithCancelCause(ctx)
+	defer stopCommand(nil)
 	workDone := make(chan error, 1)
 	go func() {
 		defer close(workDone)
-		workDone <- running.Workers(workCtx, queue)
+		err := running.Workers(workCtx, queue)
+		if err != nil {
+			stopCommand(fmt.Errorf("dev workers stopped: %w", err))
+		}
+		workDone <- err
 	}()
 	defer func() {
 		stopWork()
@@ -229,7 +250,11 @@ func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdou
 		return 1, fmt.Errorf("dev workers did not become ready: %w", err)
 	}
 	fmt.Fprintf(stdout, "Mycelium dev: temporary local queue · %d fake workers · stops when the command exits\n", o.Workers)
-	return runChild(ctx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
+	code, err := runChild(commandCtx, cmdArgs, queue, joining, o, stdin, stdout, stderr)
+	if cause := context.Cause(commandCtx); cause != nil && ctx.Err() == nil {
+		return 1, cause
+	}
+	return code, err
 }
 
 // ready waits until every fake worker has checked in.
