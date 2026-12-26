@@ -636,7 +636,8 @@ func (h *hold) guesses() bool {
 // cores sit unused more work raises the machine's output, up to the point
 // where it would take more from the work already there than it adds. Work it
 // outranks shares its cores with it, which only slows that work. It may never
-// slow work that outranks it. A GPU job is worth its cores: its GPU would
+// slow work that outranks it, so beside that all it wants has to be unused, or
+// used by work it outranks. A GPU job is worth its cores: its GPU would
 // otherwise sit still. A job that lost its machine doesn't wait for a core: it
 // shares those that work of its own rank or lower uses, but not with others
 // that came this way, or one machine could get all that another had.
@@ -661,13 +662,10 @@ func (m *machine) gains(r *route, g gone) bool {
 	if want <= idle+1e-9 {
 		return r.width > 0 || !sated
 	}
-	if outranked {
-		return false
-	}
 	below := m.below(r.j.tier, g)
 	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
-	if r.width > 0 || want <= room+1e-9 {
-		return true
+	if outranked || r.width > 0 || want <= room+1e-9 {
+		return !outranked || want <= room+1e-9
 	}
 	busy := m.cores - room
 	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)

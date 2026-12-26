@@ -3224,14 +3224,12 @@ func TestOverlappingProductionStopsNothing(t *testing.T) {
 }
 
 // The cores of low work are lent to new work once. As many normal jobs start
-// beside it as if it weren't there, however crowded it is, and whatever the
-// work there used before. Beside production, where they need cores of their
-// own, low work stops only for one that then gets them, not where the normal
-// work there would take them first.
+// beside it as if it weren't there, however crowded it is, whatever the work
+// there used before, and beside production too. None of it stops for that: it
+// would find the cores unused and start again a moment later (#4037).
 func TestLowWorkLendsItsCoresOnce(t *testing.T) {
 	t.Parallel()
 	const cores = 20
-	stops := 0
 	check := func(wants, production, lows, normals int, age time.Duration, before float64) {
 		w := newWorld(box("a", cores, 200, "linux"))
 		share := min(1, float64(cores-production)/float64(max(1, lows+normals)))
@@ -3268,7 +3266,7 @@ func TestLowWorkLendsItsCoresOnce(t *testing.T) {
 		pl := New().Plan(s)
 		room := max(0, cores-production-normals)
 		n := len(pl.Starts) * wants
-		if stops += len(pl.Stops); n > room+wants-1 || n < room-wants+1 && production == 0 || room < wants && len(pl.Stops) > 0 {
+		if n > room+wants-1 || n < room-wants+1 || len(pl.Stops) > 0 {
 			t.Errorf("%d jobs of %d cores started and %d low ones stopped beside %d in production, %d normal and %d low, %v old, %v times as wide before",
 				len(pl.Starts), wants, len(pl.Stops), production, normals, lows, age, before)
 		}
@@ -3284,9 +3282,6 @@ func TestLowWorkLendsItsCoresOnce(t *testing.T) {
 				}
 			}
 		}
-	}
-	if stops == 0 {
-		t.Error("no low work stopped at all")
 	}
 }
 
