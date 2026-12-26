@@ -241,3 +241,25 @@ func BenchmarkWatch5000(b *testing.B) {
 		b.ReportMetric(float64(len(zipped)), "zipped-bytes")
 	})
 }
+
+func TestWatchFollowsAcceptedWorkAcrossObservationRetention(t *testing.T) {
+	w := &Watch{}
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{
+		watchedMachineView("one", 8, 7, attempt("moving")),
+	}}
+	p := contract.Plan{}
+	expired := contract.Observation{Job: "expired", At: t0.Add(-48 * time.Hour)}
+	retained := contract.Observation{Job: "retained", At: t0.Add(-time.Minute)}
+	seePicture(t, w, s, p, []contract.Observation{expired, retained})
+
+	s.Now = t0.Add(5 * time.Second)
+	s.Machines = nil
+	seePicture(t, w, s, p, []contract.Observation{expired, retained})
+
+	s.Now = t0.Add(10 * time.Second)
+	done := contract.Observation{Job: "moving", Outcome: contract.OutcomeAccepted, At: s.Now}
+	picture := seePicture(t, w, s, p, []contract.Observation{retained, done})
+	if note := picture.Notes[0]; note.Moved != 1 || note.Jobs != 1 {
+		t.Fatalf("handoff count = %d of %d, want 1 of 1", note.Moved, note.Jobs)
+	}
+}

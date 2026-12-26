@@ -30,7 +30,7 @@ type Watch struct {
 	history  []moment
 	notes    []*note
 	machines map[string]*glimpse
-	followed int // finished runs the notes have been told of
+	followed []contract.Observation // last snapshot the notes have been told of
 	batchLen int
 	batch    *batch
 	built    *seen
@@ -44,7 +44,7 @@ type Watch struct {
 type seen struct {
 	snap contract.Snapshot
 	plan contract.Plan
-	runs []contract.Observation // finished attempts, oldest first; only ever appended to
+	runs []contract.Observation // finished attempts in row order, with old rows removed by retention
 }
 
 const (
@@ -192,10 +192,10 @@ func (w *Watch) note() {
 }
 
 // follow counts the jobs of a computer that went which have since run on
-// another one, or finished. It reads each finished run once.
+// another one, or finished. It only counts runs added since the previous look.
 func (w *Watch) follow(s *seen, here map[string]string, now time.Time) {
-	fresh := s.runs[min(w.followed, len(s.runs)):] // retention may have shortened them
-	w.followed = len(s.runs)
+	fresh := newWatchRuns(w.followed, s.runs)
+	w.followed = s.runs
 	for _, n := range w.notes {
 		if n.Moved == n.Jobs || now.Sub(n.At) > watchHistory {
 			continue
@@ -215,6 +215,36 @@ func (w *Watch) follow(s *seen, here map[string]string, now time.Time) {
 			}
 		}
 	}
+}
+
+// Observation retention can remove rows from anywhere in the previous
+// snapshot, but new rows are always appended after the ones retained.
+func newWatchRuns(previous, current []contract.Observation) []contract.Observation {
+	if len(previous) == 0 {
+		return current
+	}
+	type runKey struct {
+		job, machine string
+		at           time.Time
+		outcome      contract.Outcome
+	}
+	key := func(o *contract.Observation) runKey {
+		return runKey{o.Job, o.Machine, o.At, o.Outcome}
+	}
+	last := len(previous) - 1
+	if last < len(current) && key(&previous[last]) == key(&current[last]) {
+		return current[last+1:]
+	}
+	known := make(map[runKey]bool, len(previous))
+	for i := range previous {
+		known[key(&previous[i])] = true
+	}
+	for i := len(current) - 1; i >= 0; i-- {
+		if known[key(&current[i])] {
+			return current[i+1:]
+		}
+	}
+	return current
 }
 
 // ---- the picture --------------------------------------------------------------
