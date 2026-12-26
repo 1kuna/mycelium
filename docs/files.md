@@ -234,9 +234,12 @@ Finished jobs' files are kept for 72 hours, then return `result_expired`. An upl
 such as an input whose submission never happened, goes once the same window
 has passed since it was uploaded. A live job keeps its inputs however long it
 waits. The queue store has no size of its own; it refuses a new upload with HTTP 507
-`file_store_capacity` only when it would leave the queue's disk below its
-floor (about 40 GiB free). A worker on the same volume then frees that room
-for every class of work alike, and the writer's retry fits.
+`file_store_capacity` when the write and existing reservations cannot fit
+above the disk floor. The floor depends on the size and operating system of
+the queue's disk. The queue can ask its worker on that volume to reclaim
+space. Try again once enough space is available. If active uploads have
+reserved the space, wait for them to finish. If the file cannot fit above
+the floor even on an empty volume, reduce its size.
 
 Each machine runs one disk sweep. It collects worker scratch for a released,
 superseded or succeeded attempt promptly once it has no local custody or
