@@ -92,10 +92,11 @@ func (c *Cache) downloadBytes(dir string, busy bool) uint64 {
 		return size.bytes
 	}
 	var changed time.Time
-	for _, pattern := range []string{"", "*", "*/*"} {
-		dirs, _ := filepath.Glob(filepath.Join(dir, pattern))
+	root := os.DirFS(dir)
+	for _, pattern := range []string{".", "*", "*/*"} {
+		dirs, _ := fs.Glob(root, pattern)
 		for _, d := range dirs {
-			if info, err := os.Lstat(d); err == nil && info.IsDir() && info.ModTime().After(changed) {
+			if info, err := os.Lstat(filepath.Join(dir, filepath.FromSlash(d))); err == nil && info.IsDir() && info.ModTime().After(changed) {
 				changed = info.ModTime()
 			}
 		}

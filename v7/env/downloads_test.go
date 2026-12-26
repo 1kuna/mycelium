@@ -18,6 +18,16 @@ import (
 	"mycelium/v7/localfs"
 )
 
+func TestUVDownloadSizeWithBracketsInCachePath(t *testing.T) {
+	c := &Cache{root: filepath.Join(t.TempDir(), "cache[local]")}
+	path := filepath.Join(c.root, uvDownloadsKey, "archive-v0", "wheel", "data")
+	mustWrite(t, path, []byte("wheel"), 0600)
+	entry, ok := c.uvDownloads(uvDownloadsKey)
+	if !ok || entry.Bytes != 5 {
+		t.Fatalf("download cache present = %t, bytes = %d, want 5 bytes", ok, entry.Bytes)
+	}
+}
+
 func partialDownloads(t *testing.T, cache string) []string {
 	t.Helper()
 	dirs, err := filepath.Glob(filepath.Join(cache, ".tmp??????"))
