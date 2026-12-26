@@ -58,6 +58,9 @@ func TestRouteTable(t *testing.T) {
 	}{
 		{call: call{method: "GET", path: "/api/ping"}, status: 200},
 		{call: call{method: "POST", path: "/api/jobs", body: spec}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":"cpu"}}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":["fake","cpu"]}}`}, status: 200},
+		{call: call{method: "POST", path: "/api/jobs", body: `{"project":"p","run":{"command":["true"]},"needs":{"platform":{"unknown":true}}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","bogus":1}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: `{"name":"n","run":{"command":["true"],"bogus":1}}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "POST", path: "/api/jobs", body: strings.TrimSuffix(spec, "}") + `,"diagnostics":{"reports":[{"path":"junit.xml","format":"pytest-junit"}]}}`}, status: 200}, // r6.77's field

@@ -31,6 +31,118 @@ type attachQueue struct {
 	left     []string // machines told to leave, then slept
 }
 
+type interruptedAdmissionQueue struct {
+	*attachQueue
+	err               error
+	commitBeforeError bool
+}
+
+func (q *interruptedAdmissionQueue) SetSetting(ctx context.Context, key string, value []byte) error {
+	if q.err != nil && strings.HasPrefix(key, "machine-credential/") {
+		if q.commitBeforeError {
+			if err := q.attachQueue.SetSetting(ctx, key, value); err != nil {
+				return err
+			}
+		}
+		return q.err
+	}
+	return q.attachQueue.SetSetting(ctx, key, value)
+}
+
+func TestInterruptedAttachAdmissionCanBeRetried(t *testing.T) {
+	blocked := errors.New("generated settings publication failure")
+	queue := &interruptedAdmissionQueue{attachQueue: &attachQueue{kv: map[string][]byte{}}, err: blocked}
+	desk := attachDesk{q: queue}
+	k := Knock{Machine: "generated-machine", Credential: strings.Repeat("0", 64)}
+	if err := desk.admit(t.Context(), k); !errors.Is(err, blocked) || queue.stored() != 0 {
+		t.Fatal("expected the credential write to fail after the index write")
+	}
+	queue.err = nil
+	queue.machines = []contract.MachineView{{ID: k.Machine}}
+	if err := desk.admit(t.Context(), k); !errors.Is(err, errNameTaken) {
+		t.Fatalf("listed ID in queue view: %v", err)
+	}
+	queue.machines = nil
+	if err := desk.admit(t.Context(), k); err != nil {
+		t.Fatalf("the same machine could not finish enrolling after the write failed: %v", err)
+	}
+}
+
+func TestAttachRetryAfterStoredWriteError(t *testing.T) {
+	ctx := t.Context()
+	blocked := errors.New("write acknowledgement lost")
+	q := &interruptedAdmissionQueue{attachQueue: &attachQueue{kv: map[string][]byte{}}, err: blocked, commitBeforeError: true}
+	d := attachDesk{q: q}
+	k := testKnock
+	sum := sha256.Sum256([]byte("original"))
+	k.Credential = hex.EncodeToString(sum[:])
+	if err := d.admit(ctx, k); !errors.Is(err, blocked) {
+		t.Fatal(err)
+	}
+	q.err = nil
+	checkTaken := func(revoked bool) {
+		t.Helper()
+		for _, retry := range []Knock{k, testKnock} {
+			if err := d.admit(ctx, retry); !errors.Is(err, errNameTaken) {
+				t.Fatalf("retry with revoked=%v: %v", revoked, err)
+			}
+		}
+		if id, removed := Attached(q)(ctx, "original"); id != k.Machine || removed != revoked || q.stored() != 1 {
+			t.Fatalf("after retries: id=%q removed=%v records=%d", id, removed, q.stored())
+		}
+	}
+	checkTaken(false)
+	// Revocation persists but reports failure, leaving the name listed.
+	q.err = blocked
+	remove := func() int {
+		w := httptest.NewRecorder()
+		d.take(w, httptest.NewRequest(http.MethodPost, routeAttachRemove, nil), k.Machine, true)
+		return w.Code
+	}
+	if status := remove(); status != 500 {
+		t.Fatalf("interrupted removal: %d", status)
+	}
+	q.err = nil
+	checkTaken(true)
+	if status := remove(); status != 200 {
+		t.Fatalf("finishing removal: %d", status)
+	}
+}
+
+func TestAttachRetryWithFreshCredential(t *testing.T) {
+	q := &interruptedAdmissionQueue{attachQueue: &attachQueue{kv: map[string][]byte{}}, err: errors.New("write failed")}
+	for _, bearer := range []string{"first", "retry"} {
+		// A fresh handler must recover from the queue settings alone.
+		srv, pin := attachServerFor(t, q)
+		k := testKnock
+		sum := sha256.Sum256([]byte(bearer))
+		k.Credential = hex.EncodeToString(sum[:])
+		var shown screen
+		got := make(chan error, 1)
+		go func() { got <- pairAt(t.Context(), srv.URL, pin, "", k, &shown, newGuesses(nil)) }()
+		status, body := typeCode(t, srv, shown.code(t))
+		err := <-got
+		srv.Close()
+		if bearer == "first" {
+			if status != 409 || err == nil || q.stored() != 0 {
+				t.Fatalf("interrupted attach: %d %s, client %v", status, body, err)
+			}
+			q.err = nil
+			continue
+		}
+		if status != 200 || err != nil || q.stored() != 1 {
+			t.Fatalf("retry: %d %s, client %v", status, body, err)
+		}
+		all, err := readAttached(t.Context(), q)
+		if err != nil || all[k.Machine] != k.Credential {
+			t.Fatalf("retry indexed incorrectly: %v %v", all, err)
+		}
+		if id, removed := Attached(q)(t.Context(), bearer); id != k.Machine || removed {
+			t.Fatalf("retry credential: id=%q removed=%v", id, removed)
+		}
+	}
+}
+
 func (q *attachQueue) View(context.Context) (contract.View, error) {
 	return contract.View{Machines: q.machines}, nil
 }
@@ -115,12 +227,17 @@ func (s *screen) code(t *testing.T) string {
 
 func attachServer(t *testing.T) (*attachQueue, *httptest.Server, string) {
 	q := &attachQueue{kv: map[string][]byte{}}
+	srv, pin := attachServerFor(t, q)
+	return q, srv, pin
+}
+
+func attachServerFor(t *testing.T, q contract.Queue) (*httptest.Server, string) {
 	srv := httptest.NewUnstartedServer(nil)
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	pin := contract.Fingerprint(srv.Certificate().Raw)
 	srv.Config.Handler = AttachHandler(q, pin, nil, nil)
-	return q, srv, pin
+	return srv, pin
 }
 
 func typeCode(t *testing.T, srv *httptest.Server, code string) (int, string) {

@@ -196,8 +196,20 @@ func (d *attachDesk) admit(ctx context.Context, k Knock) error {
 	if err != nil {
 		return err
 	}
-	if _, taken := all[k.Machine]; taken || slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool { return m.ID == k.Machine }) {
+	if slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool { return m.ID == k.Machine }) {
 		return errNameTaken
+	}
+	if digest, listed := all[k.Machine]; listed {
+		// A crash between the two writes leaves just the name. A fresh
+		// approval may replace it only if the listed credential is absent.
+		// Even a revoked record reserves the name until removal finishes.
+		raw, err := d.q.Setting(ctx, credentialKey(digest))
+		if err != nil {
+			return err
+		}
+		if len(raw) != 0 {
+			return errNameTaken
+		}
 	}
 	all[k.Machine] = k.Credential
 	if err := writeAttached(ctx, d.q, all); err != nil {
