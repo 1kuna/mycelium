@@ -1547,6 +1547,7 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
         loop = asyncio.get_running_loop()
         period = min(30, pools()[0].idle) if interval is None else interval
         next_check = next_idle = loop.time() + period
+        reported_failure = False
         while True:
             with contextlib.suppress(asyncio.TimeoutError):
                 # On Python 3.10/3.11 wait_for can swallow shutdown when the
@@ -1562,6 +1563,7 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
                 # Already due but busy engines must not spin the event loop.
                 delays = (delay for delay in idle_delays(current) if delay > 0)
                 next_idle = loop.time() + min(delays, default=period)
+                failed = False
                 for pool in current:
                     try:
                         if periodic:
@@ -1570,13 +1572,21 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
                             await pool.expire_idle()
                     except (OSError, RuntimeError, web.HTTPServiceUnavailable):
                         # Retiring children stay fenced until the next pass.
-                        continue
+                        failed = True
                 if periodic:
-                    with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
+                    try:
                         await handoff(pools())
+                    except (OSError, RuntimeError, web.HTTPServiceUnavailable):
+                        failed = True
                     if refresh:
                         refresh()
                     next_check = loop.time() + period
+                if failed and not reported_failure:
+                    with contextlib.suppress(OSError, ValueError):  # stderr is advisory
+                        print("serving: engine maintenance failed, retrying", file=sys.stderr)
+                    reported_failure = True
+                elif periodic and not failed:
+                    reported_failure = False
 
     task = asyncio.create_task(run())
     wake.set()  # Recover orphaned workflow-only children immediately.

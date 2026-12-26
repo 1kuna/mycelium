@@ -1963,6 +1963,54 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             client.get.assert_not_called()
             client.status.assert_not_called()
 
+    async def test_engine_maintenance_reports_retrying_after_a_failure(self):
+        from mycelium.serving import maintain
+
+        ran = asyncio.Event()
+        wake = asyncio.Event()
+        errors = io.StringIO()
+
+        async def fail():
+            ran.set()
+            raise OSError("private storage path")
+
+        pool = SimpleNamespace(expire_idle=fail)
+        with patch("mycelium.serving.idle_delays", return_value=()), contextlib.redirect_stderr(errors):
+            async with maintain(asyncio.Lock(), lambda: [pool], wake, interval=30):
+                await asyncio.wait_for(ran.wait(), 2)
+                ran.clear()
+                wake.set()
+                await asyncio.wait_for(ran.wait(), 2)
+        output = errors.getvalue()
+        self.assertEqual(output.splitlines().count("serving: engine maintenance failed, retrying"), 1)
+        self.assertNotIn("private storage path", output)
+
+    async def test_engine_maintenance_retries_with_unwritable_stderr(self):
+        from mycelium.serving import maintain
+
+        for failure in (OSError("closed descriptor"), ValueError("closed stream")):
+            with self.subTest(failure=type(failure).__name__):
+                wake = asyncio.Event()
+                settled = asyncio.Event()
+                expire_idle = AsyncMock(side_effect=[OSError("queue unavailable"), None])
+
+                async def attempt():
+                    try:
+                        await expire_idle()
+                    finally:
+                        if expire_idle.await_count == 1:
+                            wake.set()
+                        else:
+                            settled.set()
+
+                pool = SimpleNamespace(expire_idle=attempt)
+                stderr = Mock()
+                stderr.write.side_effect = failure
+                with patch("mycelium.serving.idle_delays", return_value=()), contextlib.redirect_stderr(stderr):
+                    async with maintain(asyncio.Lock(), lambda: [pool], wake, interval=30):
+                        await asyncio.wait_for(settled.wait(), 0.5)
+                self.assertEqual(expire_idle.await_count, 2)
+
     async def test_shutdown_during_initial_maintenance_wake(self):
         from mycelium.serving import maintain
 
