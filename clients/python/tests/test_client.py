@@ -182,6 +182,26 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_download_results_reads_pieces_from_legacy_fan_out(self):
+        payload = b"accepted output"
+        ref = {"sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload)}
+        jobs = {
+            "parent": {"id": "parent", "state": "succeeded", "fan_out": {"children": ["child"]}},
+            "child": {"id": "child", "state": "succeeded", "output_refs": {"out.txt": ref},
+                      "batch": {"parent": "parent", "pieces": [{"key": "part"}]}},
+        }
+        client = Client(url="http://127.0.0.1:1", token="test-only")
+
+        def response(request, **_):
+            body = json.dumps(jobs[request.full_url.rsplit("/", 1)[1]]).encode()
+            return Reply(body, len(body))
+
+        with tempfile.TemporaryDirectory() as root, patch.object(client, "_urlopen", side_effect=response), patch.object(
+                client, "_file_request", side_effect=lambda *_, **__: Reply(payload, len(payload))):
+            downloaded = client.download_results("parent", root)
+            self.assertEqual(list(downloaded), ["part/out.txt"])
+            self.assertEqual(downloaded["part/out.txt"].read_bytes(), payload)
+
     def test_job_reply_invalid(self):
         client = Client(token="test-only")
         for body in (b'{"jobs":[{"id":"fixture","state":"succeeded"}]}',

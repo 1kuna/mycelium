@@ -1380,7 +1380,28 @@ class Client:
         if job["state"] != "succeeded":
             raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
         refs = dict(job.get("output_refs") or {})
-        for key, piece in ((job.get("fan_out") or {}).get("results") or {}).items():
+        fan_out = job.get("fan_out") or {}
+        pieces = fan_out.get("results") or {}
+        if not refs and not pieces:
+            # Older queues listed the child IDs without projecting their results.
+            for child_id in fan_out.get("children") or ():
+                child = self.get(child_id)
+                batch = child.get("batch") or {}
+                names = batch.get("pieces") or []
+                key = names[0].get("key") if len(names) == 1 else None
+                if (child["id"] != child_id or batch.get("parent") != job["id"]
+                        or not isinstance(key, str) or not _local_name(key)
+                        or child["state"] not in TERMINAL or key in pieces):
+                    raise APIError(502, json.dumps({
+                        "code": "job_reply_invalid", "error": "queue returned an invalid fan-out piece",
+                    }))
+                if child["state"] == "succeeded":
+                    if child.get("files_expired"):
+                        raise APIError(410, json.dumps({
+                            "code": "result_expired", "error": "stored job files expired after the retention window",
+                        }))
+                    pieces[key] = child
+        for key, piece in pieces.items():
             for name, ref in (piece.get("output_refs") or {}).items():
                 if not _local_name(key) or not _local_name(name):
                     raise ValueError("result names must be clean relative paths")
