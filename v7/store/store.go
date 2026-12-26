@@ -95,9 +95,6 @@ func schema() []string {
 		out = append(out, fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s_%s ON %s(%s)`, table, cols[0], table, cols[0]))
 	}
 	out = append(out, `CREATE INDEX IF NOT EXISTS jobs_inputs ON jobs(`+jobInputs+`) WHERE `+jobInputs+` IS NOT NULL`)
-	// The next release sets these once no job holds its environment's files
-	// itself (#4164). This one's jobs do, so it must look at them all again.
-	out = append(out, `DROP INDEX IF EXISTS jobs_environment`, `DELETE FROM meta WHERE key='environments'`)
 	out = append(out, submissionDeliveryIndexes()...)
 	return append(out, completionDeliveryIndexes()...)
 }
@@ -333,7 +330,7 @@ func createSchema(tx *sql.Tx) error {
 			return err
 		}
 	}
-	return nil
+	return indexEnvironments(tx)
 }
 
 func sqliteDSN(seal *Seal, path, query string) string {
@@ -686,6 +683,8 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 func changeData(v any) json.RawMessage {
 	var said any
 	switch v := v.(type) {
+	case storedJob:
+		return changeData(&v.Job)
 	case Job:
 		return changeData(&v)
 	case *Job:

@@ -565,6 +565,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
+	j.NameEnvironment()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
 	common := store.SharedInputs{Files: &contract.SharedFiles{Files: files}}
@@ -572,6 +573,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
 		child.TakeInputs(common, own[child.Piece])
 		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
+		child.EnvironmentID = j.EnvironmentID
 		child.Program = child.Spec.PieceProgram(program, pieceArgs(child.Spec, spec), child.OwnInputs)
 		jobs = append(jobs, child)
 	}

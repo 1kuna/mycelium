@@ -33,7 +33,7 @@ func TestASealedQueueSaysNothing(t *testing.T) {
 		t.Helper()
 		secret := func(what string) string { return fmt.Sprintf("secret-%s-%d-", what, n) + strings.Repeat("x", 3000) }
 		if _, err := d.Write(func(tx *Tx) error {
-			job := &Job{ID: fmt.Sprint("secret-id-", n), State: contract.StateQueued, Spec: contract.Spec{Project: "secret-project", Name: secret("name"), SubmissionKey: secret("key"),
+			job := &Job{ID: fmt.Sprint("secret-id-", n), State: contract.StateQueued, Spec: contract.Spec{Project: "secret-project", Name: secret("name"), SubmissionKey: secret("key"), Environment: contract.Environment{Files: map[string][]byte{secret("lock"): nil}},
 				Run: contract.RunSpec{Command: []string{secret("command")}, Env: map[string]string{"sealed": secret("env")}}}}
 			_, err := tx.Append(Logs, LogRow{Job: job.ID, Attempt: 1, Text: secret("log")}, job.ID, int64(n))
 			return errors.Join(err, tx.PutJob(job), tx.Put(Receivers, secret("receiver"), contract.Receiver{URL: secret("url")}))

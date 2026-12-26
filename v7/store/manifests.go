@@ -21,22 +21,28 @@ type SharedInputs struct {
 
 func ShareInputs(files contract.FileManifest) (SharedInputs, error) {
 	data, err := json.Marshal(files)
-	if err != nil {
-		return SharedInputs{}, err
-	}
-	sum := sha256.Sum256(data)
-	return SharedInputs{ID: hex.EncodeToString(sum[:]), Files: &contract.SharedFiles{Files: files}, data: data}, nil
+	return SharedInputs{ID: contentID(data), Files: &contract.SharedFiles{Files: files}, data: data}, err
 }
 
-// manifests is not one of the keyed tables: its ID is the digest of its data.
-// Its rows carry the same checksum.
+func contentID(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// manifests holds what several jobs have in common once: input manifests and
+// the files of environments. It is not one of the keyed tables: its ID is the
+// digest of its data. Its rows carry the same checksum.
 const manifests = "manifests"
 
 func (t *Tx) PutInputs(s SharedInputs) error {
 	if !t.write {
 		return errReadOnly
 	}
-	_, err := t.tx.Exec(`INSERT INTO `+manifests+`(id, data) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, s.ID, s.data)
+	return t.putContent(s.ID, s.data)
+}
+
+func (t *Tx) putContent(id string, data []byte) error {
+	_, err := t.tx.Exec(`INSERT INTO `+manifests+`(id, data) VALUES(?,?) ON CONFLICT(id) DO NOTHING`, id, data)
 	return err
 }
 
@@ -61,30 +67,56 @@ func (t *Tx) inputs(id string) (*contract.SharedFiles, error) {
 	return m, nil
 }
 
-// ExpireInputs removes a manifest once no job row names it.
-func (t *Tx) ExpireInputs(id string) error {
+// UnnamedContent gives what no job row names any more, in parts for one write each.
+func (t *Tx) UnnamedContent(rows int) (parts [][]string, err error) {
+	var indexed bool
+	if err := t.tx.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name='jobs_environment')").Scan(&indexed); err != nil || !indexed {
+		return nil, err // only a read of every row could tell
+	}
+	found, err := t.tx.Query("SELECT id, octet_length(data) FROM " + manifests + " WHERE " + unnamed)
+	if err != nil {
+		return nil, err
+	}
+	defer found.Close()
+	var part int64
+	for found.Next() {
+		var id string
+		var size int64
+		if err := found.Scan(&id, &size); err != nil {
+			return nil, err
+		}
+		if n := len(parts); n == 0 || len(parts[n-1]) == rows || part+size > contentBytes {
+			parts, part = append(parts, nil), 0
+		}
+		parts[len(parts)-1] = append(parts[len(parts)-1], id)
+		part += size
+	}
+	return parts, found.Err()
+}
+
+// ExpireContent removes one part of UnnamedContent, except what a job has named
+// since. A job names it from the transaction that stores it, so none can be on
+// its way.
+func (t *Tx) ExpireContent(ids []string) error {
 	if !t.write {
 		return errReadOnly
 	}
-	_, err := t.tx.Exec(`DELETE FROM `+manifests+` WHERE id=? AND NOT EXISTS (SELECT 1 FROM jobs WHERE `+jobInputs+`=?)`, id, id)
+	list, _ := json.Marshal(ids)
+	_, err := t.tx.Exec("DELETE FROM "+manifests+" WHERE id IN (SELECT value FROM json_each(?)) AND "+unnamed, string(list))
 	return err
 }
 
+// The plus signs take the column's type off, or SQLite can't look its value up
+// in either index and reads the whole index for every row.
+const unnamed = `NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_inputs WHERE ` + jobInputs + `=+manifests.id)
+	AND NOT EXISTS (SELECT 1 FROM jobs INDEXED BY jobs_environment WHERE ` + jobEnvironment + `=+manifests.id)`
+
 const jobInputs = "json_extract(data, '$.inputs')"
 
-// storedRow is a job as stored, with only the inputs it does not share.
-func storedRow(j *Job) *Job {
-	if j.Inputs == "" {
-		return j
-	}
-	row := *j
-	row.Spec.Files = j.OwnInputs
-	return &row
-}
-
-// storedJob is a job as stored. Its environment's files are there, or the ID of
-// their row in manifests: the next release stores each set once (#4164), and
-// this one reads that so a queue can come back from it.
+// storedJob is a job as stored, with only the inputs it does not share. The
+// environment's files are the ID of their row in manifests, or the files
+// themselves in a row from an earlier release. A release that knows only the
+// latter can't read the former, and must not: it would run the job without them.
 type storedJob struct {
 	Job
 	Spec storedSpec `json:"spec"`
@@ -98,6 +130,18 @@ type storedSpec struct {
 type storedEnvironment struct {
 	contract.Environment
 	Files json.RawMessage `json:"files,omitempty"`
+}
+
+func storedRow(j *Job) storedJob {
+	row := storedJob{Job: *j, Spec: storedSpec{Spec: j.Spec}}
+	if j.Inputs != "" {
+		row.Spec.Files = j.OwnInputs
+	}
+	row.Spec.Environment.Environment = j.Spec.Environment
+	if j.EnvironmentID != "" {
+		row.Spec.Environment.Files = json.RawMessage(`"` + j.EnvironmentID + `"`)
+	}
+	return row
 }
 
 // decodeRow reads a stored job without what it shares.
@@ -118,26 +162,6 @@ func DecodeSummary(data []byte) (*Job, error) {
 	return j, err
 }
 
-// environment reads a set of files once per transaction, so jobs loaded
-// together share it in memory too. Nobody may change it.
-func (t *Tx) environment(id string) (files map[string][]byte, err error) {
-	if files, ok := t.environments[id]; ok {
-		return files, nil
-	}
-	data, err := t.row(manifests, "id=?", id)
-	if err == nil {
-		err = json.Unmarshal(data, &files)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("store: environment files %s: %w", id, err)
-	}
-	if t.environments == nil {
-		t.environments = map[string]map[string][]byte{}
-	}
-	t.environments[id] = files
-	return files, nil
-}
-
 // DecodeJob reads a stored job, with the inputs and environment files it shares.
 func (t *Tx) DecodeJob(data []byte) (*Job, error) {
 	j, files, err := decodeRow(data)
@@ -147,9 +171,8 @@ func (t *Tx) DecodeJob(data []byte) (*Job, error) {
 	if len(files) > 0 && files[0] != '"' {
 		err = json.Unmarshal(files, &j.Spec.Environment.Files)
 	} else if len(files) > 0 {
-		var id string
-		if err = json.Unmarshal(files, &id); err == nil {
-			j.Spec.Environment.Files, err = t.environment(id)
+		if err = json.Unmarshal(files, &j.EnvironmentID); err == nil {
+			j.Spec.Environment.Files, err = t.environment(j.EnvironmentID)
 		}
 	}
 	if err != nil {
