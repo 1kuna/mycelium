@@ -62,7 +62,7 @@ const (
 func (w *Watch) See(snap contract.Snapshot, plan contract.Plan, runs []contract.Observation) {
 	w.last.Store(&seen{snap, plan, slices.Clip(runs)})
 	now, before := snap.Now.UnixNano(), w.noted.Load()
-	if now-before >= int64(time.Second) && w.noted.CompareAndSwap(before, now) {
+	if (now < before || now-before >= int64(time.Second)) && w.noted.CompareAndSwap(before, now) {
 		go w.note()
 	}
 }
@@ -102,9 +102,9 @@ type glimpse struct {
 }
 
 func (w *Watch) note() {
-	s := w.last.Load()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	s := w.last.Load()
 	now := s.snap.Now
 	names := watchNames(s.snap.Machines)
 	first := w.machines == nil
@@ -184,6 +184,9 @@ func (w *Watch) note() {
 		}
 	}
 	w.follow(s, here, now)
+	if n := len(w.history); n > 0 && m.At < w.history[n-1].At {
+		w.history = nil
+	}
 	if n := len(w.history); n == 0 || m.At-w.history[n-1].At >= int64(watchMoment/time.Second) {
 		w.history = append(w.history, m)
 	}

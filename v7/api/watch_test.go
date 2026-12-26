@@ -132,6 +132,27 @@ func TestWatchHistoryCountsOnlyJobsStillWaiting(t *testing.T) {
 	}
 }
 
+func TestWatchHistoryContinuesAfterClockMovesBack(t *testing.T) {
+	w := &Watch{}
+	snap := contract.Snapshot{Now: t0}
+	seePicture(t, w, snap, contract.Plan{}, nil)
+	snap.Now = t0.Add(-time.Hour)
+	w.noted.Store(t0.UnixNano())
+	w.See(snap, contract.Plan{}, nil)
+	if got := w.noted.Load(); got != snap.Now.UnixNano() {
+		t.Fatalf("notebook was not scheduled at corrected time: %d", got)
+	}
+	p := seePicture(t, w, snap, contract.Plan{}, nil)
+	if len(p.History) != 1 || p.History[0].At != snap.Now.Unix() {
+		t.Fatalf("history after clock went back an hour: %+v", p.History)
+	}
+	snap.Now = snap.Now.Add(5 * time.Second)
+	p = seePicture(t, w, snap, contract.Plan{}, nil)
+	if len(p.History) != 2 || p.History[1].At != snap.Now.Unix() {
+		t.Fatalf("history did not resume at the next sampling interval: %+v", p.History)
+	}
+}
+
 // The saving compares measured runs, and one computer is credited with the
 // most jobs it ever ran at once.
 func TestWatchComparesWithTheQuickestComputerAlone(t *testing.T) {
