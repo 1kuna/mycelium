@@ -365,7 +365,7 @@ public partial class WorkerWindow : Window
         stoppingNow = stopping;
         stopping = true;
         SetState(stoppingNow ? "Stopping" : "Switching off",
-            stoppingNow ? "Jobs restart elsewhere from their last save."
+            stoppingNow ? "Stopping jobs on this PC."
                 : "Saving this PC's jobs so other machines can carry on.");
         worker.StandardInput.WriteLine("off");
         worker.StandardInput.Flush();
