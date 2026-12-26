@@ -653,6 +653,21 @@ type leave struct {
 	free bool   // trials and starts of this pass lose nothing
 }
 
+// afterDepartures checks a start for which room is being made. It must
+// be able to launch and keep the room, even beside outstanding claims.
+func (p *pass) afterDepartures(r *route, removed gone) (choice, bool) {
+	m := r.m
+	if m.launches(removed) <= 0 {
+		return choice{}, false
+	}
+	// Where the files of two jobs stay for good, the next one's would too.
+	if len(m.disk.vols) > 0 && !m.disk.later(r, true) && (m.v.FilesStay > 1 || !m.diskAfter(removed).later(r, true)) {
+		return choice{}, false
+	}
+	c, ok := p.fits(r, removed)
+	return c, ok && !c.back
+}
+
 // clear makes room for j by moving, or putting back, the work that costs
 // least. It only does so when j gains more than that work loses, so every
 // stop pays for itself and none can go back and forth.
@@ -702,24 +717,16 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
 		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
-		// Where the files of two jobs stay for good, the next one's would too.
-		stay := r.m.v.FilesStay > 1
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
 			return pending(h) || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
 		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
-			if r.m.launches(removed) <= 0 {
-				return false
-			}
-			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && (stay || !r.m.diskAfter(removed).later(r, true)) {
-				return false
-			}
 			if now.r != nil && r.width == 0 && r.m.gets(j, r.m.spare(removed), removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
-			c, ok := p.fits(r, removed)
-			return ok && !c.back
+			_, ok := p.afterDepartures(r, removed)
+			return ok
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
@@ -827,7 +834,7 @@ func (p *pass) leavers(j *job, r *route) []leave {
 
 func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	l := leave{h: h}
-	if h.leaves || h.stuck {
+	if h.leaves || h.stuck || j.v.CutOff && j.v.Frozen && h.tier <= j.tier {
 		return l, false
 	}
 	if h.a != nil && h.a.Trial { // even of a job that has since finished

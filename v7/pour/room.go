@@ -59,7 +59,7 @@ type hold struct {
 	a      *contract.RunningAttempt // nil for this pass's starts
 	r      *route                   // nil when its variant is unknown
 	need   map[string]int64         // what it is expected to take
-	full   map[string]int64         // what it was granted; nil for this pass's starts
+	full   map[string]int64         // full charges, nil when identical to need
 	cores  float64
 	devs   []string
 	whole  bool // its cards
@@ -212,7 +212,12 @@ func (p *pass) account(m *machine) {
 		counted := *a
 		counted.Known = h.known
 		counts[i] = room.Of(&counted, rd, p.now)
-		h.need, h.full = counts[i].Need, counts[i].Full
+		h.need = counts[i].Need
+		// Only a difference changes freeFor. Check once per attempt instead
+		// of looking up both charges on every candidate placement.
+		if !maps.Equal(h.need, counts[i].Full) {
+			h.full = counts[i].Full
+		}
 		h.read, h.rate, h.grows, h.over = counts[i].Read, counts[i].Rate, counts[i].Grows, counts[i].Over
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance

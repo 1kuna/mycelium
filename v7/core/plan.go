@@ -389,6 +389,7 @@ func (q *Queue) snapshot() contract.Snapshot {
 		s.Jobs = append(s.Jobs, v)
 	}
 	slices.SortFunc(s.Jobs, func(a, b contract.JobView) int { return compare(a.ID, b.ID) })
+	q.viewCopies(&s)
 	return s
 }
 
