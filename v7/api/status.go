@@ -213,10 +213,13 @@ func compactMachine(v contract.View, m contract.MachineView) contract.CompactMac
 		detail = append(detail, "off: "+m.Off)
 	case m.Silent:
 		c.State = "silent"
-		if m.LastSeen.IsZero() {
-			detail = append(detail, "never checked in")
-		} else {
+		switch {
+		case !m.LastSeen.IsZero():
 			detail = append(detail, "missed check-ins since "+m.LastSeen.UTC().Format(time.RFC3339))
+		case !v.OpenedAt.IsZero():
+			detail = append(detail, "has not checked in since this queue opened")
+		default:
+			detail = append(detail, "never checked in")
 		}
 	case !m.Fresh:
 		c.State = "unknown"
@@ -492,12 +495,13 @@ func alerts(v contract.View, spells []spell) []contract.Alert {
 	for _, m := range v.Machines {
 		machines[m.ID] = m
 		if m.Silent && m.Off == "" {
-			since, detail := m.LastSeen, " missed its check-ins since "
+			since := m.LastSeen
+			text := m.ID + " missed its check-ins since " + since.UTC().Format(time.RFC3339)
 			if since.IsZero() {
-				since, detail = v.At, " has not checked in as of "
+				since = v.OpenedAt
+				text = m.ID + " has not checked in since this queue opened"
 			}
-			add(contract.Alert{Code: "machine_silent", Owner: contract.OwnerOperator, Machine: m.ID, Since: since,
-				Text: m.ID + detail + since.UTC().Format(time.RFC3339)})
+			add(contract.Alert{Code: "machine_silent", Owner: contract.OwnerOperator, Machine: m.ID, Since: since, Text: text})
 		}
 		for _, d := range m.Inventory.Devices {
 			if d.Fault != "" {
