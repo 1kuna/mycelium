@@ -68,7 +68,7 @@ func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T)
 	pl := plan{root: dir, selected: selected{Source: source{Git: strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))}}}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, _, err := pl.freezeSource(ctx, filepath.Join(t.TempDir(), "source.tar"))
+	_, _, err := pl.freezeSource(ctx, t.TempDir())
 	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "clean relative file names") {
 		t.Fatalf("rejected archive: %v (context: %v)", err, ctx.Err())
 	}
