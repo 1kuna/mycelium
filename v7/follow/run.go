@@ -302,13 +302,19 @@ func Main(args []string) int {
 }
 
 func (k *keeper) fail(err error) int {
-	c := &contract.Cause{Operation: "follow", Class: "host", Code: "guest_failed", Reason: err.Error()}
 	var known *contract.CauseError
-	if errors.As(err, &known) {
+	var pathErr *os.PathError
+	c := &contract.Cause{Operation: "follow", Class: "host", Code: "guest_failed"}
+	switch {
+	case errors.As(err, &known):
 		c = &known.Cause
+	case errors.As(err, &pathErr):
+		c.Reason = fmt.Sprintf("%s: %v", pathErr.Op, pathErr.Err)
+	default:
+		c.Reason = err.Error()
 	}
 	k.tell(func(u *use) { u.Cause = c })
-	k.note(err)
+	k.note(c.Reason)
 	return 125
 }
 
