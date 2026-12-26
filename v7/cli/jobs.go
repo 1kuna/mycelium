@@ -467,14 +467,15 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
-	for _, line := range sourceLines(f.Args()) {
+	sources := author.JobSources(f.Args())
+	for _, line := range sourceLines(f.Args(), sources) {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
 		if ctx.Err() != nil {
 			break
 		}
-		if *outDir != "" || !author.JobReturns(id) {
+		if *outDir != "" || !sources[id].Returns {
 			continue
 		}
 		var note string
@@ -518,10 +519,10 @@ func wait(ctx context.Context, s stdio, args []string) error {
 }
 
 // sourceLines says which edits the jobs ran with, once for jobs sent together.
-func sourceLines(ids []string) []string {
+func sourceLines(ids []string, sources map[string]author.JobSourceInfo) []string {
 	var rows []outcome
 	for _, id := range ids {
-		if note := sourceNote(author.JobSource(id)); note != "" {
+		if note := sourceNote(sources[id].Source); note != "" {
 			rows = append(rows, outcome{id, "ran " + note})
 		}
 	}
