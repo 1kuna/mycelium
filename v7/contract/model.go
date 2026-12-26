@@ -1432,6 +1432,14 @@ type JobView struct {
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 	CutOff  bool   `json:",omitempty"` // it ran until its machine went silent: its room elsewhere is due now
+
+	Copy *JobCopy `json:",omitempty"` // while it runs: what it goes on from if its machine is lost
+}
+
+// JobCopy is a recent copy of a whole running job, safe outside its machine.
+type JobCopy struct {
+	Missing  map[string]int64 // bytes yet to fetch, by destination
+	Takeover time.Duration    // time to notice the loss
 }
 
 // Resumes reports whether v could go on from its save on machines of kind k.
@@ -1890,6 +1898,10 @@ type Plan struct {
 	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
 	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+
+	// Standby is where each running job with a copy would go on if its
+	// machine were lost: job -> machine. Nothing is kept free for it.
+	Standby map[string]string `json:",omitempty"`
 
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
