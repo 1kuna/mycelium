@@ -98,10 +98,27 @@ dropped, so a full disk never costs both. Only what nothing relies on may fail a
 go on. A new starting point is one, since the log then keeps what it would have
 dropped.
 
-A machine that begins anew has the address of the member it was, and the others may
-still ask there for that member's vote. It gives none until the log it received
-names it as a member. Before that it could elect a machine that lacks what it had
-helped to confirm.
+A machine that begins anew has the address of the member it was. The others still ask
+there and take its answers for that member's. Two rules make that safe:
+
+- It gives no vote until the log it received names it as a member. Before that it
+  could elect a machine that lacks what it had helped to confirm.
+- It follows no leader until the queue has told it a term that a majority confirmed
+  without it, and then none from an earlier term. A leader that was frozen could
+  otherwise take its answers for a majority, after another one had won with the old
+  member's vote.
+
+So a member that lost its log counts as off until the others have answered it. If
+one of them is off as well, the queue stops at once, and goes on by itself when that
+one is back. It has to: the member could have helped that one to lead, and no longer
+knows.
+
+A queue confirms that it leads by asking the other voters after each request came
+in. Raft has a call for that, which isn't used: it also counts members without a
+vote, and a late answer to an earlier question.
+
+Each change of the members is also written to the file `members`. A home that loses
+its log finds the others with it, even if its copy is from before they joined.
 
 Raft tells the candidates of a term apart by the address that each gives for itself,
 not by its ID, and gives a second vote to one that it takes for the first. An

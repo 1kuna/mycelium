@@ -76,7 +76,8 @@ func (f *fleet) start(machine string, seeds bool) {
 		f.line, err = Lineage(c.Queue)
 		must(f.t, err)
 	} else {
-		must(f.t, SetLineage(c.Queue, f.line)) // which the leader's replies tell it
+		n.Admit(f.group.Node.Raft.CurrentTerm()) // which the leader's replies tell it, and
+		must(f.t, SetLineage(c.Queue, f.line))
 	}
 }
 
@@ -153,6 +154,44 @@ func (f *fleet) has() (votes, copies string) {
 		}
 	}
 	return strings.Join(v, " "), strings.Join(c, " ")
+}
+
+// A member that only holds a copy can't confirm who leads: it had no say in that.
+func TestOnlyVotersConfirm(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b", "c", "d")
+	f.start("home", true)
+	f.becomes("home b c", "")
+	home := f.members["home"]
+	f.start("d", false)
+	d := f.members["d"]
+	must(t, home.Raft.AddNonvoter(d.ID(), raft.ServerAddress(d.cfg.Listen), 0, 0).Error())
+	must(t, home.Confirm())
+	for _, m := range []string{"b", "c"} {
+		must(t, f.members[m].Close())
+	}
+	if err := home.Confirm(); err == nil {
+		t.Error("the queue goes on, although no other voter answers")
+	}
+}
+
+func TestTheHomeKeepsAnAddressItHas(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b")
+	f.start("home", true)
+	f.start("b", false)
+	home, r := f.members["home"], f.members["b"].Report()
+	_, port, _ := net.SplitHostPort(home.cfg.Listen)
+	from := net.IPv4(127, 0, 0, 1)
+	for _, c := range []struct{ was, here, now string }{
+		{"", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "192.0.2.1", "127.0.0.1"}, {"192.0.2.2", "127.0.0.1", "127.0.0.1"},
+	} {
+		must(t, home.Raft.AddVoter(home.ID(), raft.ServerAddress(net.JoinHostPort(c.was, port)), 0, 0).Error())
+		f.group.Hear(r, from, net.ParseIP(c.here))
+		if at := home.addressOf(home.ID()); at != raft.ServerAddress(net.JoinHostPort(c.now, port)) {
+			t.Errorf("at %q, and reached at %s, it is noted at %s", c.was, c.here, at)
+		}
+	}
 }
 
 // The group finds its members, replaces one that dies, and goes home.
