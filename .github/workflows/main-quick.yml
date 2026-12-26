@@ -313,6 +313,7 @@ jobs:
         shell: pwsh
         run: |
           go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'
