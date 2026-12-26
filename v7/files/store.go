@@ -297,13 +297,26 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	if err != nil || ok {
 		return err
 	}
-	return s.putVerified(ctx, r, ref, false)
+	return s.putVerified(ctx, r, ref, uploadBlob)
 }
 
-// putVerified stores r. back says that the queue has it from a machine that kept
-// it, so it stays removed if retention removed it meanwhile.
-func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, back bool) error {
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+// A new upload registers the file, a return from a keeper respects any
+// intervening expiry, and a checkpoint repair replaces a corrupt local copy.
+type publication int
+
+const (
+	uploadBlob publication = iota
+	returnBlob
+	repairBlob
+)
+
+func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, mode publication) error {
+	stage := "upload"
+	if mode == repairBlob {
+		stage = "checkpoint repair"
+		r = contextReader{ctx, r}
+	}
+	release, err := s.reserve(uint64(ref.SizeBytes), stage)
 	if err != nil {
 		return err
 	}
@@ -313,7 +326,7 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 	if err := copyVerifiedFile(r, tmp, ref); err != nil {
 		return err
 	}
-	return s.place(ctx, ref, tmp, back)
+	return s.place(ctx, ref, tmp, mode)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
@@ -393,32 +406,32 @@ func (s *Store) presentLocal(sha string, size int64) (bool, error) {
 
 // place publishes verified local bytes, then commits their index entry
 // before acknowledgement.
-func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, back bool) error {
+func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, mode publication) error {
 	release, err := s.lockPublication(ctx, ref.SHA256)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err := s.placeLocked(ref, path, false, back); err != nil {
+	if err := s.placeLocked(ref, path, mode); err != nil {
 		return err
 	}
-	if s.stored != nil && !back {
+	if s.stored != nil && mode == uploadBlob {
 		return s.stored(ref)
 	}
 	return nil
 }
 
-func (s *Store) placeLocked(ref contract.FileRef, path string, replace, back bool) error {
+func (s *Store) placeLocked(ref contract.FileRef, path string, mode publication) error {
 	sha := ref.SHA256
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if back {
+	if mode == returnBlob {
 		if gone, err := exists(s.gonePath(sha)); gone || err != nil {
 			return err
 		}
 	}
-	if err := s.install(ref, path, replace); err != nil {
+	if err := s.install(ref, path, mode == repairBlob); err != nil {
 		return err
 	}
 	s.damaged.Delete(sha)
@@ -769,7 +782,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
+	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), uploadBlob); err != nil {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))

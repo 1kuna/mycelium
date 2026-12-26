@@ -1,15 +1,10 @@
 package files
 
 import (
-	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 
 	"mycelium/v7/contract"
 )
@@ -41,7 +36,7 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 			defer cold.Close()
 			source := &failingReader{Reader: cold}
 			if corrupt {
-				coldErr = s.repairCheckpoint(ctx, ref, source)
+				coldErr = s.putVerified(ctx, source, ref, repairBlob)
 			} else {
 				_, coldErr = verifyBlobFile(ctx, cold, ref, nil, nil, nil)
 				source.err = coldErr
@@ -93,11 +88,10 @@ func (r *failingReader) Read(p []byte) (int, error) {
 func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, holder contract.FileHolder, repair bool) error {
 	transport := contract.PinnedTransport(holder.Pin)
 	defer transport.CloseIdleConnections()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, holder.URL+blobsPath+ref.SHA256, nil)
+	req, err := s.holderRequest(ctx, holder, http.MethodGet, ref.SHA256)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+cmp.Or(holder.Key, s.peerToken))
 	res, err := transport.RoundTrip(req)
 	if err != nil {
 		return err
@@ -107,40 +101,7 @@ func (s *Store) verifyPeerCheckpoint(ctx context.Context, ref contract.FileRef, 
 		return unavailable()
 	}
 	if repair {
-		return s.repairCheckpoint(ctx, ref, res.Body)
+		return s.putVerified(ctx, res.Body, ref, repairBlob)
 	}
-	h := sha256.New()
-	limit := &io.LimitedReader{R: res.Body, N: ref.SizeBytes}
-	n, err := io.Copy(h, limit)
-	if err != nil {
-		return err
-	}
-	var extra [1]byte
-	_, err = io.ReadFull(res.Body, extra[:])
-	if n != ref.SizeBytes || err == nil || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
-		return ErrIntegrity
-	}
-	if err != io.EOF {
-		return err
-	}
-	return nil
-}
-
-func (s *Store) repairCheckpoint(ctx context.Context, ref contract.FileRef, source io.Reader) error {
-	release, err := s.reserve(uint64(ref.SizeBytes), "checkpoint repair")
-	if err != nil {
-		return err
-	}
-	defer release()
-	tmp := filepath.Join(s.root, "tmp", randomName())
-	defer os.Remove(tmp)
-	if err := copyVerifiedFile(contextReader{ctx, source}, tmp, ref); err != nil {
-		return err
-	}
-	unlock, err := s.lockPublication(ctx, ref.SHA256)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return s.placeLocked(ref, tmp, true, false)
+	return writeVerified(res.Body, nil, ref)
 }
