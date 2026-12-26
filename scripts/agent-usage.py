@@ -229,11 +229,11 @@ def summary(rows):
         asked.update((path, j) for j in named)
         jobs |= seen
     carried = [r[5] for r in calls if r[5]]
-    n = max(len(jobs), 1)
+    n = len(jobs)
     return {
-        "sessions": len({r[1] for r in calls}), "calls": len(calls), "jobs_seen": len(jobs),
-        "calls_per_job": round(len(calls) / n, 2), "output_tokens": sum(output.values()),
-        "output_tokens_per_job": round(sum(output.values()) / n), "input_tokens": sum(r[3] for r in calls) // 4,
+        "sessions": len({r[1] for r in calls}), "calls": len(calls), "jobs_seen": n,
+        "calls_per_job": round(len(calls) / n, 2) if n else None, "output_tokens": sum(output.values()),
+        "output_tokens_per_job": round(sum(output.values()) / n) if n else None, "input_tokens": sum(r[3] for r in calls) // 4,
         "context_carried_median": round(statistics.median(carried)) if carried else 0,
         "status_calls": by["status"],
         "jobs_asked_5_times_or_more": sum(c >= 5 for c in asked.values()),
@@ -249,9 +249,9 @@ def following(rows):
         for j in named:
             jobs[path, j] += bool(knew)
     sleeps = [r for r in rows if r[5] == "sleep" or r[7] >= 5]
-    n = max(len(jobs), 1)
+    n = len(jobs)
     return {
-        "jobs_followed": len(jobs), "repeated_checks": len(repeats), "repeated_checks_per_job": round(len(repeats) / n, 2),
+        "jobs_followed": n, "repeated_checks": len(repeats), "repeated_checks_per_job": round(len(repeats) / n, 2) if n else None,
         "jobs_never_asked_again": sum(c == 0 for c in jobs.values()), "jobs_asked_again_5_times_or_more": sum(c >= 5 for c in jobs.values()),
         "repeats_by_what_was_known": dict(collections.Counter(r[6] for r in repeats).most_common()),
         "repeats_by_question": dict(collections.Counter(r[5] for r in repeats).most_common()),

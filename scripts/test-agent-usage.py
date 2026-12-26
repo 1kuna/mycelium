@@ -47,6 +47,14 @@ class AgentUsageTest(unittest.TestCase):
         self.assertEqual([(r[3], r[4], r[5]) for r in session.rows], [
             ("run", "", 0), ("wait", "", 0), ("wait", "cut", 0), ("look", "watched", 0), ("status", "watched", 60), ("logs", "ended", 0)])
 
+    def test_per_job_rates_are_unknown_until_a_job_is_seen(self):
+        calls = [("call", "session", ["status"], 12, 80, 0, False, False, set(), set())]
+        counts = usage.summary(calls)
+        self.assertEqual((counts["calls"], counts["jobs_seen"], counts["output_tokens"]), (1, 0, 20))
+        self.assertIsNone(counts["calls_per_job"])
+        self.assertIsNone(counts["output_tokens_per_job"])
+        self.assertIsNone(usage.following([])["repeated_checks_per_job"])
+
     def test_report_holds_counts_only(self):
         job, now = "0123456789abcdef", datetime.datetime.now(datetime.timezone.utc)
 
@@ -69,6 +77,7 @@ class AgentUsageTest(unittest.TestCase):
             ).stdout
         counts = json.loads(out)["other_projects"]
         self.assertEqual((counts["calls"], counts["jobs_seen"], counts["context_carried_median"]), (2, 1, 1000))
+        self.assertEqual(counts["calls_per_job"], 2)
         for private in (job, "private", "someproject"):
             self.assertNotIn(private, out)
 
