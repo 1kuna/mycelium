@@ -13,7 +13,6 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -43,7 +42,7 @@ type releaseWorkers struct {
 	root      string
 	old, next string
 	queue     string // its URL
-	address   string // where installQueue makes it listen
+	proxy     atomic.Pointer[httputil.ReverseProxy]
 	approval  install.Approval
 	job       contract.Job // as last read before its command began
 	busy      *exec.Cmd
@@ -94,16 +93,40 @@ func (f *releaseWorkers) build(file, source, version string) {
 func (f *releaseWorkers) installQueue(ctx context.Context, bin string) {
 	f.t.Helper()
 	home := filepath.Join(f.root, "busy")
-	if f.address == "" {
-		port, err := net.Listen("tcp", "127.0.0.1:0")
-		f.check(err)
-		f.address = port.Addr().String()
-		f.check(port.Close())
+	if f.queue == "" {
+		// Workers keep this address across queue restarts. Each queue
+		// process binds its own ephemeral port.
+		front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			proxy := f.proxy.Load()
+			if proxy == nil {
+				http.Error(w, "fixture queue is starting", http.StatusServiceUnavailable)
+				return
+			}
+			// The disposable job needs one idle core even on a busy test host.
+			if r.Method+" "+r.URL.Path == contract.RouteCheckin {
+				var report contract.Checkin
+				if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				report.Sample.FreeCPUs = 1
+				body, err := report.CheckinWire()
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				r.Body = io.NopCloser(bytes.NewReader(body))
+				r.ContentLength = int64(len(body))
+			}
+			proxy.ServeHTTP(w, r)
+		}))
+		f.t.Cleanup(front.Close)
+		f.queue = front.URL
 		f.check(os.MkdirAll(home, 0700))
 	}
 	// A root override, even of /, writes the files and leaves the service manager alone.
 	f.command(ctx, append(os.Environ(), "HOME="+home, "MYCE_TOKEN=test", "MYCE_QUEUE="), bin,
-		"install", "queue", "--root", "/", "--listen", f.address, "--joining-listen", "")
+		"install", "queue", "--root", "/", "--listen", "127.0.0.1:0", "--joining-listen", "")
 }
 
 func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {
@@ -113,13 +136,29 @@ func (f *releaseWorkers) queueCmd(ctx context.Context) *exec.Cmd {
 
 func (f *releaseWorkers) startQueue(ctx context.Context) *exec.Cmd {
 	f.t.Helper()
-	cmd := f.role(f.queueCmd(f.t.Context()), filepath.Join(f.root, "busy"), "queue.log")
+	home := filepath.Join(f.root, "busy")
+	log, err := os.ReadFile(filepath.Join(home, "queue.log"))
+	if !os.IsNotExist(err) {
+		f.check(err)
+	}
+	offset := len(log)
+	f.proxy.Store(nil)
+	cmd := f.role(f.queueCmd(f.t.Context()), home, "queue.log")
 	f.eventually(ctx, "queue serves", func() bool {
-		c, err := net.Dial("tcp", f.address)
-		if err == nil {
-			c.Close()
+		raw, err := os.ReadFile(filepath.Join(home, "queue.log"))
+		f.check(err)
+		// Only use a complete address announced by this invocation.
+		added := string(raw[offset:])
+		lines := added[:strings.LastIndexByte(added, '\n')+1]
+		for line := range strings.SplitSeq(lines, "\n") {
+			addr, ok := strings.CutPrefix(line, "myce queue: listening on ")
+			if !ok {
+				continue
+			}
+			f.proxy.Store(httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "http", Host: addr}))
+			return true
 		}
-		return err == nil
+		return false
 	})
 	return cmd
 }
@@ -290,33 +329,8 @@ func (f *releaseWorkers) workDir() string {
 	return filepath.Join(l.State(), "attempts", fmt.Sprintf("%s-%d", f.job.ID, f.job.Attempt), "work")
 }
 
-func (f *releaseWorkers) start(ctx context.Context, queue string) {
+func (f *releaseWorkers) start(ctx context.Context) {
 	f.t.Helper()
-	// The payload sleeps until released. Give it one idle core in the
-	// disposable queue even when other work saturates the test host.
-	u, err := url.Parse(queue)
-	f.check(err)
-	proxy := httputil.NewSingleHostReverseProxy(u)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method+" "+r.URL.Path == contract.RouteCheckin {
-			var report contract.Checkin
-			if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			report.Sample.FreeCPUs = 1
-			body, err := report.CheckinWire()
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			r.Body = io.NopCloser(bytes.NewReader(body))
-			r.ContentLength = int64(len(body))
-		}
-		proxy.ServeHTTP(w, r)
-	}))
-	f.t.Cleanup(server.Close)
-	f.queue = server.URL
 	away := f.worker("away", true)
 	f.eventually(ctx, "away worker reports its unit", func() bool {
 		m := f.machine(ctx, "away")
@@ -329,7 +343,7 @@ func (f *releaseWorkers) start(ctx context.Context, queue string) {
 		m := f.machine(ctx, "busy")
 		return m.Fresh && m.Inventory.Kind.OS == runtime.GOOS
 	})
-	c, err := client.New(client.Config{Queue: queue, Token: "test"})
+	c, err := client.New(client.Config{Queue: f.queue, Token: "test"})
 	f.check(err)
 	f.job, err = c.Submit(ctx, contract.Spec{Name: "release handoff", Project: "fixture",
 		AllowedMachines: []string{"busy"}, Isolation: "sandboxed",
@@ -468,7 +482,7 @@ func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
 	f.installQueue(ctx, f.old)
 	running := f.startQueue(ctx)
-	f.start(ctx, "http://"+f.address)
+	f.start(ctx)
 	f.serveRelease(f.next, release)
 	f.rejectBadSignature(ctx)
 
@@ -553,7 +567,7 @@ func main() {
 
 	f.installQueue(ctx, f.old)
 	running := f.startQueue(ctx)
-	f.start(ctx, "http://"+f.address)
+	f.start(ctx)
 	f.serveRelease(bad, broken)
 	f.rejectBadSignature(ctx) // also writes the files approval reads
 	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err != nil {
@@ -602,7 +616,7 @@ func TestNewerInstallThanItsQueue(t *testing.T) {
 	defer cancel()
 	f.installQueue(ctx, f.old)
 	running := f.startQueue(ctx)
-	f.start(ctx, "http://"+f.address)
+	f.start(ctx)
 	started := time.Now()
 	away := f.worker("away", false)
 	f.eventually(ctx, "away worker is back", func() bool { return f.machine(ctx, "away").Sample.At.After(started) })

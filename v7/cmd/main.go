@@ -337,6 +337,9 @@ func queueRole(args []string) error {
 		go serve(tls.NewListener(joining, joiningTLS))
 	}
 	q.Serving()
+	if _, port, _ := net.SplitHostPort(n.Listen); port == "0" {
+		fmt.Fprintln(os.Stderr, "myce queue: listening on", plain.Addr())
+	}
 	if joining != nil {
 		identity := install.IdentityPath(root)
 		if notice := install.HomeNotice(identity); notice != "" {
