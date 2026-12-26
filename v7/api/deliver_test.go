@@ -125,6 +125,22 @@ func TestWebhookWaitsForPiecesAndRetries(t *testing.T) {
 	}
 }
 
+type observeRecordFailure struct {
+	*fakeQueue
+	failed chan<- error
+}
+
+func (q observeRecordFailure) RecordCompletionDelivery(ctx context.Context, id string, outcome contract.WebhookOutcome) error {
+	err := q.fakeQueue.RecordCompletionDelivery(ctx, id, outcome)
+	if err != nil {
+		select {
+		case q.failed <- err:
+		default:
+		}
+	}
+	return err
+}
+
 // Delivery never stops the queue: an ended event stream resumes from the
 // last sequence delivered, and a pass whose record can't be saved is logged
 // and run again until the record is saved.
@@ -137,15 +153,17 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Deliver(ctx, f, "", []string{"127.0.0.0/8", "::1"}, clock) }()
+	failed := make(chan error, 1)
+	observed := observeRecordFailure{f, failed}
+	go func() { done <- Deliver(ctx, observed, "", []string{"127.0.0.0/8", "::1"}, clock) }()
 	eventually(t, "Deliver to subscribe", func() bool { return f.subscribers() == 1 })
 	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateRunning})
-	time.Sleep(20 * time.Millisecond)
 
+	writeErr := errors.New("database is locked")
 	f.mu.Lock()
 	close(f.subs[0]) // the stream ends without ctx ending
 	f.subs = nil
-	f.errs["RecordCompletionDelivery"] = errors.New("database is locked")
+	f.errs["RecordCompletionDelivery"] = writeErr
 	f.mu.Unlock()
 	eventually(t, "Deliver to resubscribe", func() bool { return f.subscribers() == 1 })
 	f.mu.Lock()
@@ -159,7 +177,16 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	f.setView(j)
 	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateSucceeded})
 	eventually(t, "the completion", func() bool { return len(rcv.events()) == 1 })
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case err := <-failed:
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("saving the completion: %v", err)
+		}
+	case err := <-done:
+		t.Fatalf("Deliver returned before saving the completion: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery never attempted to save the completion")
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("Deliver returned: %v", err)
