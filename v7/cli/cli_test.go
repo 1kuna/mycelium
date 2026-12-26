@@ -289,7 +289,7 @@ func TestHostWaitTimeout(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					writes.Add(1)
-					send(w, contract.HostState{Machine: "fixture"})
+					send(w, contract.HostState{Machine: "fixture", Off: "maintenance"})
 					return
 				}
 				reads.Add(1)
