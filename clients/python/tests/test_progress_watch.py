@@ -1,4 +1,6 @@
 """#1016: calls wait while the queue progresses and fail when it stalls."""
+import io
+import json
 import threading
 import unittest
 from urllib.error import URLError
@@ -8,7 +10,7 @@ from test_adaptive import Clock, Reply
 
 
 class ProgressWatchTests(unittest.TestCase):
-    def run_call(self, ping, finish_after=None, path="/api/status"):
+    def run_call(self, ping, finish_after=None, path="/api/status", retry=True):
         clock = Clock()
         client = Client(token="fixture")
         client._clock = clock
@@ -28,13 +30,17 @@ class ProgressWatchTests(unittest.TestCase):
                 reply = ping(len(pings), clock.now)
                 if isinstance(reply, Exception):
                     raise reply
+                if isinstance(reply, bytes):
+                    response = io.BytesIO(reply)
+                    response.headers = {}
+                    return response
                 return Reply(reply)
             if not finished.wait(5):
                 raise AssertionError("call was never released")
             return Reply({"ok": True})
         client._urlopen = respond
         try:
-            return client._call("GET", path), clock.now, pings
+            return client._call("GET", path, retry=retry), clock.now, pings
         finally:
             finished.set()
 
@@ -71,6 +77,19 @@ class ProgressWatchTests(unittest.TestCase):
         self.assertIn("for 4.000s", str(raised.exception))
         self.assertNotIn("measured request periods", str(raised.exception))
 
+    def test_garbage_probes_leave_the_stall_watch_running(self):
+        replies = (b"<html>proxy restart</html>", b"null", self.progress(7, 2, float("inf")),
+                   {"queue_progress": {"p99_ms": "unknown", "waiting": 2, "releases": 7}})
+        for reply in replies:
+            with self.subTest(reply=reply):
+                with self.assertRaises(QueueStalledError) as raised:
+                    self.run_call(lambda n, now: reply if n == 1 else self.progress(7, 2, 0))
+                self.assertLess(raised.exception.waited, 10)
+
+    def test_missing_progress_counters_do_not_reset_the_window(self):
+        with self.assertRaises(QueueStalledError):
+            self.run_call(lambda n, now: {"queue_progress": {}}, finish_after=10, retry=False)
+
     def test_intermittent_progress_resets_the_window(self):
         reply, waited, _ = self.run_call(lambda n, now: self.progress(int(now // 10), 1, 3), finish_after=90)
         self.assertEqual(reply, {"ok": True})
@@ -79,7 +98,7 @@ class ProgressWatchTests(unittest.TestCase):
     def test_queue_without_progress_evidence_leaves_the_caller_deadline(self):
         from urllib.error import HTTPError
         import io
-        for reply in ({"version": 1}, [{"seq": 1}],
+        for reply in ({"version": 1},
                       HTTPError("http://fixture/api/ping", 404, "missing", {}, io.BytesIO(b""))):
             with self.subTest(reply=reply):
                 clock = Clock()

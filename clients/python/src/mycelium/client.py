@@ -817,22 +817,32 @@ class Client:
             probe_started = self._clock.monotonic()
             try:
                 with self._open_request(request, timeout=window) as response:
-                    progress = json.load(response).get("queue_progress")
+                    reply = json.loads(_read_reply(response))
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid ping reply")
+                if "queue_progress" not in reply:
+                    return True  # Legacy queue with no progress evidence.
+                progress = reply["queue_progress"]
+                if not isinstance(progress, dict):
+                    raise ValueError("invalid queue progress")
+                for field in ("releases", "waiting"):
+                    value = progress.get(field)
+                    if type(value) is not int or value < 0:
+                        raise ValueError("invalid queue progress counter")
+                p99 = float(progress.get("p99_ms", 0)) / 1000
+                if not math.isfinite(p99) or p99 < 0:
+                    raise ValueError("invalid queue latency")
             except APIError as error:
                 if error.status == 404:
                     return True  # No evidence from this queue: the caller's timeout applies.
                 progress, cause = None, error
-            except (ValueError, AttributeError):
-                return True
+            except (ValueError, TypeError, OverflowError):
+                progress, cause = None, ConnectionError("queue returned invalid progress evidence")
             except REQUEST_ERRORS as error:
                 progress, cause = None, error
-            else:
-                if not isinstance(progress, dict):
-                    return True
             now = self._clock.monotonic()
             if progress is not None:
                 cause = None
-                p99 = float(progress.get("p99_ms") or 0) / 1000
                 window = max(4 * RECOVERY_PERIOD, 4 * (p99 + now - probe_started))
                 if not seen or progress.get("releases") != releases or not progress.get("waiting"):
                     progress_at = now
