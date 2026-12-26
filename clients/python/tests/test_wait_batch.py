@@ -31,6 +31,14 @@ class BatchWaitTests(unittest.TestCase):
         self.assertEqual(requests, ["/api/wait", "/api/jobs/expected-job?view=wait"])
 
 
+    def test_wait_many_rejects_scalar_job_ids_before_request(self):
+        client = Client("http://example.invalid", "fixture")
+        with patch.object(client, "_urlopen", return_value=Reply({"jobs": []})) as open_url:
+            for ids in ("example-job", b"example-job"):
+                with self.subTest(ids=ids), self.assertRaisesRegex(ValueError, "pass an iterable of job IDs"):
+                    client.wait_many(ids)
+            self.assertEqual(open_url.call_count, 0)
+
     def test_wait_http_failures(self):
         for status in (401, 404, 408, 429, 500, 501, 502, 503, 504):
             with self.subTest(status=status):

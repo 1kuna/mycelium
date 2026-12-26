@@ -1682,6 +1682,8 @@ class Client:
         the holds instead raise WaitIntervention with the affected Jobs and original
         IDs to wait on after repair. A timeout or interrupted wait leaves jobs alive.
         """
+        if isinstance(job_ids, (str, bytes)):
+            raise ValueError("pass an iterable of job IDs, such as [job_id], or call wait(job_id)")
         ids = list(job_ids)
         original_ids = ids
         if any(not isinstance(job_id, str) or not job_id for job_id in ids):
