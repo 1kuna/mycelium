@@ -5247,6 +5247,9 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if !h.runner.spec(0).PrivateData {
+		t.Fatal("runner was not told the command is private")
+	}
 	output := filepath.Join(h.runner.spec(0).Dirs.Work, "result")
 	if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
 		t.Fatal(err)

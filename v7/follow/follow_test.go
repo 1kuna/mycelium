@@ -9,6 +9,8 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,6 +64,24 @@ func serveFor(ctx context.Context, l Lend, loanDuration time.Duration) *Donor {
 	b := <-told
 	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
 	return Open(b)
+}
+
+func TestPrivateGuestSkipsPredictionAndLearning(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("private guest contacted lender at %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	d := &Donor{Body: contract.Body{URL: strings.TrimPrefix(server.URL, "https://")}, http: server.Client()}
+	p := Plan{Dir: t.TempDir(), Cache: t.TempDir()}
+	emptyDisk(t, p.Dir)
+	p.prediction(contract.ProcessSpec{PrivateData: true, Command: []string{"sh", "-c", "echo secret"},
+		Dirs: contract.AttemptDirs{Root: t.TempDir()}}, false)
+	if err := fetch(t.Context(), d, p); err != nil {
+		t.Error(err)
+	}
+	k := keeper{p: p, use: filepath.Join(p.Dir, "use")}
+	k.ended(newShelf(t.Context(), d, p), d, said{End: &body.Ending{}, Opened: []string{"/usr/bin/sh"}})
 }
 
 // Before a job starts, all of its environment is here and so is what its kind
