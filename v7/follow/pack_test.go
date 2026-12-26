@@ -12,11 +12,64 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"testing"
+	"testing/synctest"
 
 	"mycelium/v7/contract"
 )
+
+type checkpointWriterFunc func([]byte) (int, error)
+
+func (write checkpointWriterFunc) Write(data []byte) (int, error) { return write(data) }
+
+func TestPackJoinsCompressedWritesOnDiskReadFailure(t *testing.T) {
+	procs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(procs)
+	f, err := os.Create(filepath.Join(t.TempDir(), "disk"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if err := f.Truncate(4 * piece); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		writing, release := make(chan struct{}), make(chan struct{})
+		done := make(chan error, 1)
+		header := true
+		output := checkpointWriterFunc(func(data []byte) (int, error) {
+			if header {
+				header = false
+				// The frame header is synchronous. The extent's next disk
+				// read fails while the first compressed block is in flight.
+				return len(data), f.Close()
+			}
+			close(writing)
+			<-release
+			return len(data), nil
+		})
+		go func() { done <- pack(f, saved{}, nil, []span{{0, 4 * piece}}, output) }()
+		synctest.Wait()
+		select {
+		case <-writing:
+		default:
+			close(release)
+			t.Fatal("fixture never reached the compressed block write")
+		}
+		select {
+		case err := <-done:
+			close(release)
+			t.Fatalf("pack returned %v while its writer was still blocked", err)
+		default:
+		}
+		close(release)
+		if err := <-done; !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("pack error = %v, want closed disk", err)
+		}
+	})
+}
 
 // A save makes the same disk again, but for what its file system didn't use,
 // and one that was cut short is never taken for whole.

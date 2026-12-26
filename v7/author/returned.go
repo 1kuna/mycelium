@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -120,33 +121,44 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 			}
 			continue
 		}
-		var data io.Reader = tr
-		if h.Typeflag == tar.TypeLink { // a second name for a file above
-			first, err := root.Open(path.Clean(h.Linkname))
-			if err != nil {
-				return names, left, err
-			}
-			defer first.Close()
-			data = first
-		} else if h.Typeflag != tar.TypeReg {
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeLink {
 			continue
 		}
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-			return names, left, err
-		}
-		out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(h.Mode)&0777|0400)
-		if err != nil {
-			return names, left, err
-		}
-		_, err = io.Copy(out, data)
-		if err = errors.Join(err, out.Close()); err != nil {
+		if err := unpackFile(root, name, h, tr); err != nil {
 			return names, left, err
 		}
 		names = append(names, name)
 	}
+}
+
+func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err error) {
+	if h.Typeflag == tar.TypeLink { // a second name for a file above
+		first, openErr := root.Open(path.Clean(h.Linkname))
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, first.Close()) }()
+		data = first
+	}
+	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
+		return err
+	}
+	// A valid archive digest does not prove that the tar member is complete.
+	// Publish only after copying it, preserving an earlier result on error.
+	tmp := path.Join(path.Dir(name), ".myce-unpack-"+rand.Text())
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode)&0777|0400)
+	if err != nil {
+		return err
+	}
+	defer root.Remove(tmp)
+	_, err = io.Copy(out, data)
+	if err := errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	return root.Rename(tmp, name)
 }
 
 // Landed says where a job's files went.
@@ -252,8 +264,9 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		}
 		aside := &l.Aside
 		same := false
+		last := landed[home]
 		if agree {
-			agree, same, err = r.replaces(ctx, name, home, target, ref, landed[home])
+			agree, same, err = r.replaces(ctx, name, home, target, ref, last)
 			if errors.Is(err, fs.ErrPermission) {
 				agree, aside = false, &l.Locked
 			} else if err != nil {
@@ -277,7 +290,12 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			}
 			continue
 		}
-		landed[home], done[name] = landing{ref.SHA256, r.asked}, ref.SHA256
+		// An older run with identical output must not lower the timestamp
+		// that protects those bytes from other late results.
+		if !same || last.SHA256 != ref.SHA256 || !r.asked.Before(last.Asked) {
+			landed[home] = landing{ref.SHA256, r.asked}
+		}
+		done[name] = ref.SHA256
 		if !same {
 			keys = keys[1:]
 		}

@@ -14,6 +14,23 @@ from test_adaptive import Clock, Reply
 
 
 class BatchWaitTests(unittest.TestCase):
+    def test_terminal_wait_rejects_payload_for_a_different_job(self):
+        client = Client(token="fixture")
+        requests = []
+
+        def respond(request, **kwargs):
+            requests.append(request.selector)
+            if request.selector == "/api/wait":
+                return Reply({"jobs": [{"id": "expected-job", "state": "succeeded", "revision": 2}]})
+            return Reply({"id": "another-job", "state": "succeeded", "output_refs": {"other.txt": {}}})
+
+        client._urlopen = respond
+        with self.assertRaises(APIError) as caught:
+            client.wait("expected-job")
+        self.assertEqual(caught.exception.code, "job_reply_invalid")
+        self.assertEqual(requests, ["/api/wait", "/api/jobs/expected-job?view=wait"])
+
+
     def test_wait_http_failures(self):
         for status in (401, 404, 408, 429, 500, 501, 502, 503, 504):
             with self.subTest(status=status):

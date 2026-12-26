@@ -711,3 +711,43 @@ func TestLandAgain(t *testing.T) {
 		t.Fatalf("second wait: %q %+v", read(), l)
 	}
 }
+
+func TestLandSameBytesKeepsNewerReceipt(t *testing.T) {
+	t.Chdir(t.TempDir())
+	work := t.TempDir()
+	archive := filepath.Join(work, "result.tar")
+	first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"early", "middle", "late"} {
+		name := filepath.Join(".mycelium", "receipts", id, "receipt.json")
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(name, receipt{JobID: id, Source: &Sent{}}); err != nil {
+			t.Fatal(err)
+		}
+		when := first.Add(time.Duration(i) * time.Hour)
+		if err := os.Chtimes(name, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	land := func(id, content string) Landed {
+		t.Helper()
+		writeFiles(t, work, map[string]string{"answer": content})
+		if out, err := exec.Command("tar", "-C", work, "-cf", archive, "answer").CombinedOutput(); err != nil {
+			t.Fatalf("tar: %s: %v", out, err)
+		}
+		got, err := Land(t.Context(), id, map[string]string{"": archive}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	land("late", "newest")
+	land("early", "newest")
+	got := land("middle", "older")
+	if data, err := os.ReadFile("answer"); err != nil || string(data) != "newest" || !slices.Equal(got.Aside, []string{"answer"}) {
+		t.Fatalf("the middle job displaced the newest result: answer=%q, aside=%v, error=%v", data, got.Aside, err)
+	}
+}

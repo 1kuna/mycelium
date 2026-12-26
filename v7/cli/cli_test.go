@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,6 +31,38 @@ import (
 )
 
 const jobID = "new00000000000000000000000000001" // the fake's first submitted job
+
+func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
+	var data bytes.Buffer
+	archive := tar.NewWriter(&data)
+	name, value := author.WrittenFiles+".part", "command output"
+	if err := archive.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(value))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(archive, value); err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, url := newFake(t)
+	j := contract.Job{ID: jobID}
+	succeed(f, map[string]string{author.WrittenFiles: data.String()})(&j)
+	f.add(j)
+	dir := filepath.Join(t.TempDir(), "results")
+	t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+	_, diagnostic, code := runCLI(t, url, "", "result", j.ID, "--out", dir)
+	if code != 0 {
+		t.Fatalf("result exited %d: %s", code, diagnostic)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil || string(got) != value {
+		t.Fatalf("returned file: %q (%v)", got, err)
+	}
+	if info, err := os.Stat(dir); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
+		t.Fatalf("result directory is not private: %v (%v)", info, err)
+	}
+}
 
 func succeed(f *fakeAPI, out map[string]string) func(*contract.Job) {
 	return func(j *contract.Job) {

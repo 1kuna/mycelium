@@ -101,6 +101,34 @@ class FileTransferTimeoutTests(unittest.TestCase):
             self.assertIn("result_download_failed", str(caught.exception))
             self.assertEqual(os.listdir(directory), [])
 
+    def test_download_verifies_all_bytes_when_response_ends_early(self):
+        requests = []
+        ref = {"sha256": hashlib.sha256(b"result").hexdigest(), "size_bytes": 6}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                requests.append(self.headers.get("Range"))
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"6\r\nresult\r\n")
+                self.close_connection = True
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = Client(f"http://127.0.0.1:{server.server_address[1]}", "fixture", transfer_timeout=5)
+        with tempfile.TemporaryDirectory() as directory:
+            job = {"state": "succeeded", "output_refs": {"result": ref}}
+            self.assertEqual(client.download_results(job, directory)["result"].read_bytes(), b"result")
+        self.assertEqual(requests, [None])
+
     def test_progressing_chunked_upload_succeeds(self):
         import hashlib
         import socket
@@ -154,6 +182,26 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_download_results_reads_pieces_from_legacy_fan_out(self):
+        payload = b"accepted output"
+        ref = {"sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload)}
+        jobs = {
+            "parent": {"id": "parent", "state": "succeeded", "fan_out": {"children": ["child"]}},
+            "child": {"id": "child", "state": "succeeded", "output_refs": {"out.txt": ref},
+                      "batch": {"parent": "parent", "pieces": [{"key": "part"}]}},
+        }
+        client = Client(url="http://127.0.0.1:1", token="test-only")
+
+        def response(request, **_):
+            body = json.dumps(jobs[request.full_url.rsplit("/", 1)[1]]).encode()
+            return Reply(body, len(body))
+
+        with tempfile.TemporaryDirectory() as root, patch.object(client, "_urlopen", side_effect=response), patch.object(
+                client, "_file_request", side_effect=lambda *_, **__: Reply(payload, len(payload))):
+            downloaded = client.download_results("parent", root)
+            self.assertEqual(list(downloaded), ["part/out.txt"])
+            self.assertEqual(downloaded["part/out.txt"].read_bytes(), payload)
+
     def test_job_reply_invalid(self):
         client = Client(token="test-only")
         for body in (b'{"jobs":[{"id":"fixture","state":"succeeded"}]}',
@@ -170,6 +218,15 @@ class ClientTests(unittest.TestCase):
                         with self.assertRaises(APIError) as caught:
                             read("fixture")
                         self.assertEqual(caught.exception.code, "job_reply_invalid")
+
+    def test_submit_requires_job_id(self):
+        client = Client("https://queue.invalid", "test-only")
+        for body in (b"{}", b"null", b'{"id":""}', b'{"id":1}'):
+            with self.subTest(body=body), patch.object(client, "_urlopen", return_value=Reply(body)) as request:
+                with self.assertRaisesRegex(APIError, "missing a job ID") as caught:
+                    client.submit({"project": "sample", "submission_key": "same-intent"})
+                self.assertEqual(caught.exception.code, "job_reply_invalid")
+                request.assert_called_once()
 
     def test_job_reply_truncated(self):
         class Dropped(Reply):

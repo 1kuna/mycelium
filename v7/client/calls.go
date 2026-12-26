@@ -34,7 +34,13 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 	if notify != "" {
 		r.path, r.header = "/api/jobs/notify", http.Header{contract.HeaderCompletionTarget: {notify}}
 	}
-	return job, c.do(ctx, r, &job)
+	if err := c.do(ctx, r, &job); err != nil {
+		return job, err
+	}
+	if job.ID == "" {
+		return job, errors.New("submission acknowledgement is missing a job ID")
+	}
+	return job, nil
 }
 
 // Job reads a job by ID or unique prefix; view is "", "status" or "wait".

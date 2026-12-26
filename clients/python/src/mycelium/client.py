@@ -887,8 +887,11 @@ class Client:
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
                 return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
-        return self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
-                             expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        reply = self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
+                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
+            raise APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+        return reply
 
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
                     notify: str | None = None, replicas: int | None = None,
@@ -1380,7 +1383,28 @@ class Client:
         if job["state"] != "succeeded":
             raise APIError(409, json.dumps({"code": "request_stale", "error": "job has no accepted result"}))
         refs = dict(job.get("output_refs") or {})
-        for key, piece in ((job.get("fan_out") or {}).get("results") or {}).items():
+        fan_out = job.get("fan_out") or {}
+        pieces = fan_out.get("results") or {}
+        if not refs and not pieces:
+            # Older queues listed the child IDs without projecting their results.
+            for child_id in fan_out.get("children") or ():
+                child = self.get(child_id)
+                batch = child.get("batch") or {}
+                names = batch.get("pieces") or []
+                key = names[0].get("key") if len(names) == 1 else None
+                if (child["id"] != child_id or batch.get("parent") != job["id"]
+                        or not isinstance(key, str) or not _local_name(key)
+                        or child["state"] not in TERMINAL or key in pieces):
+                    raise APIError(502, json.dumps({
+                        "code": "job_reply_invalid", "error": "queue returned an invalid fan-out piece",
+                    }))
+                if child["state"] == "succeeded":
+                    if child.get("files_expired"):
+                        raise APIError(410, json.dumps({
+                            "code": "result_expired", "error": "stored job files expired after the retention window",
+                        }))
+                    pieces[key] = child
+        for key, piece in pieces.items():
             for name, ref in (piece.get("output_refs") or {}).items():
                 if not _local_name(key) or not _local_name(name):
                     raise ValueError("result names must be clean relative paths")
@@ -1434,7 +1458,11 @@ class Client:
                                 stream.write(chunk)
                                 digest.update(chunk)
                         except http.client.IncompleteRead:
-                            raise IncompleteReplyError("download ended early") from None
+                            if received != size:
+                                raise IncompleteReplyError("download ended early") from None
+                            # A peer can close immediately after the final
+                            # bytes and before its HTTP framing terminator.
+                            # The declared size and digest still verify them.
                         except TimeoutError:
                             raise TransferStalledError("file transfer stalled during download") from None
                         if received < size:
@@ -1718,6 +1746,8 @@ class Client:
                                 budget = min(self.timeout or math.inf, remaining_budget())
                                 observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
                                                           wait=True, deadline=end)
+                                if observed["id"] != row["id"]:
+                                    raise APIError(502, '{"code":"job_reply_invalid","error":"wait fetched a different job"}')
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise

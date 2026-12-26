@@ -519,6 +519,24 @@ func TestKeyedSubmitReplayedAfterDroppedReply(t *testing.T) {
 	}
 }
 
+func TestSubmitRequiresJobID(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"id":""}`} {
+		t.Run(body, func(t *testing.T) {
+			var calls atomic.Int64
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/jobs" {
+					calls.Add(1)
+				}
+				fmt.Fprint(w, body)
+			}))
+			_, err := c.Submit(t.Context(), contract.Spec{Project: "sample", SubmissionKey: "same-intent"}, "")
+			if err == nil || !strings.Contains(err.Error(), "missing a job ID") || calls.Load() != 1 {
+				t.Fatalf("submission error = %v after %d requests", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestErrorEnvelopeAndRetryAfter(t *testing.T) {
 	var calls atomic.Int64
 	mux := http.NewServeMux()
@@ -610,6 +628,36 @@ func TestPutThenGetResumesAndVerifies(t *testing.T) {
 	for _, status := range []int{http.StatusNotFound, http.StatusGone} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			testPutThenGet(t, status)
+		})
+	}
+}
+
+func TestDownloadVerifiesAllBytesWhenResponseEndsEarly(t *testing.T) {
+	for _, body := range []string{"result", "spoilt"} {
+		t.Run(body, func(t *testing.T) {
+			var requests atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/files/blobs/{sha}", func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Write([]byte(body))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler) // all bytes arrived, the final HTTP chunk did not
+			})
+			sha := sha256.Sum256([]byte("result"))
+			ref := contract.FileRef{SHA256: hex.EncodeToString(sha[:]), SizeBytes: 6}
+			dest := filepath.Join(t.TempDir(), "result")
+			err := testClient(t, mux).Get(t.Context(), ref, dest)
+			if body == "result" {
+				got, readErr := os.ReadFile(dest)
+				if err != nil || readErr != nil || string(got) != body {
+					t.Fatalf("download: %v, saved bytes: %q (%v)", err, got, readErr)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "download verification failed") {
+				t.Fatalf("expected digest refusal, got %v", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("download made %d requests", got)
+			}
 		})
 	}
 }
