@@ -1445,15 +1445,12 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 	if !helps() {
 		return
 	}
-	// One drop serves every launch of the plans made before it.
+	// Launches that wait together share one drop: the new reading shows its
+	// room. Cache can fill that again while a launch still stages its files.
 	w.dropping.Lock()
 	defer w.dropping.Unlock()
 	w.readMemory(ctx)
-	planned := a.launch.PlannedOn
-	w.mu.Lock()
-	served := w.droppedAt > 0 && (planned.Session != w.session || planned.Sequence < w.droppedAt)
-	w.mu.Unlock()
-	if served || !helps() || ctx.Err() != nil {
+	if !helps() || ctx.Err() != nil {
 		return
 	}
 	_, promised, before := need()
@@ -1462,7 +1459,6 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 	w.readMemory(ctx)
 	short, _, after := need()
 	w.mu.Lock()
-	w.droppedAt = w.sample.Sequence
 	a.dropped = " after the worker dropped file cache"
 	if err != nil {
 		a.dropped = " and the worker could not drop file cache"

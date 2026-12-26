@@ -146,7 +146,6 @@ func Run(ctx context.Context, cfg Config) error {
 type worker struct {
 	stopLogs          context.CancelFunc // ends sendLogs
 	dropping          sync.Mutex         // held while file cache is dropped for a launch
-	droppedAt         uint64             // the reading after the last drop: only a later plan may cause another
 	noDropsUntil      time.Time          // set when a drop didn't let its launch start
 	stopProbes        func()             // cancels and joins the storage probes
 	cfg               Config
