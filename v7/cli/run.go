@@ -592,7 +592,12 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		})
 	})
 	if ctx.Err() != nil {
-		return detached(id, project, key)
+		if !last.State.Terminal() {
+			return detached(id, project, key)
+		}
+		if err != nil {
+			return interruptedResult(last, out, "log retrieval")
+		}
 	}
 	if err != nil {
 		var action *waitIntervention
@@ -650,8 +655,8 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return err
 	}
 	n, err := fetchResult(ctx, c, id, out, 0, true)
-	if ctx.Err() != nil {
-		return detached(id, project, key)
+	if err != nil && ctx.Err() != nil {
+		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
@@ -685,8 +690,8 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	}
 	if out != "" && last.State == contract.StateSucceeded {
 		n, err := fetchResult(ctx, c, id, out, 0, true)
-		if ctx.Err() != nil {
-			return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+		if err != nil && ctx.Err() != nil {
+			return interruptedResult(last, out, "output retrieval")
 		}
 		if err != nil {
 			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
@@ -695,8 +700,8 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
-	if ctx.Err() != nil {
-		return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+	if err != nil && ctx.Err() != nil {
+		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
 		return fail(exitInfra, "%s %s, but its files are not here: %s\nTry again with myce wait %s", id, displayState(j.State), err, id)
@@ -761,6 +766,17 @@ func commandExit(j contract.Job) int {
 		return *cause.ExitCode
 	}
 	return 1
+}
+
+func interruptedResult(last contract.WaitState, out, phase string) error {
+	wait := "myce wait " + last.ID
+	if out != "" && last.State == contract.StateSucceeded {
+		wait += " --out DIR"
+	}
+	if phase == "log retrieval" {
+		wait = "myce logs " + last.ID + " for logs or " + wait
+	}
+	return fail(exitDetached, "%s %s. %s interrupted. Run %s.", last.ID, displayState(last.State), phase, wait)
 }
 
 // detached changes nothing in the queue, even after an uncertain submit.
