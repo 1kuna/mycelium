@@ -160,12 +160,10 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		}
 		return part
 	})
-	for _, ref := range source {
-		n, err := s.stageSource(ctx, ref, dir, names)
-		out.Bytes += n
-		if err != nil {
-			findings = append(findings, nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err))
-		}
+	n, err := s.stageSource(ctx, source, dir, names)
+	out.Bytes += n
+	if err != nil {
+		findings = append(findings, err)
 	}
 	for _, dest := range inputs {
 		ref := l.Inputs[dest]
@@ -331,13 +329,9 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 	if err != nil {
 		return 0, err
 	}
-	var total uint64
-	for _, ref := range parts {
-		n, err := s.stageSource(ctx, ref, dir, names)
-		total += n
-		if err != nil {
-			return total, nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err)
-		}
+	total, err := s.stageSource(ctx, parts, dir, names)
+	if err != nil {
+		return total, err
 	}
 	if source != nil && len(inputs) != 0 {
 		out.Eval = &contract.EvalInputs{LaunchSHA256: l.Pin.Digest, Source: *source, Files: inputs}
@@ -356,31 +350,56 @@ func (s *Stager) stagePin(ctx context.Context, dir string, l contract.Launch, na
 	return total, err
 }
 
-func (s *Stager) stageSource(ctx context.Context, ref contract.FileRef, dir string, names *apart) (uint64, error) {
-	path, n, err := s.file(ctx, ref, dir, s.fromQueue(ref))
-	if err != nil {
-		return n, err
+// stageSource unpacks one source, sent as one or more archives. It fetches them
+// all before choosing the time their files share: another job's build output,
+// written meanwhile, must still count as older.
+func (s *Stager) stageSource(ctx context.Context, parts []contract.FileRef, dir string, names *apart) (total uint64, err error) {
+	var ref contract.FileRef
+	defer func() {
+		if err != nil {
+			err = nameInput(fmt.Sprintf("source bundle %s", ref.SHA256), err)
+		}
+	}()
+	paths := make([]string, len(parts))
+	for i := range parts {
+		var n uint64
+		ref = parts[i]
+		paths[i], n, err = s.file(ctx, ref, dir, s.fromQueue(ref))
+		if total += n; err != nil {
+			return total, err
+		}
 	}
+	unpacked := unpackTime()
+	for i := range parts {
+		ref = parts[i]
+		if err := s.unpackSource(ctx, paths[i], ref, dir, names, unpacked); err != nil {
+			return total, err
+		}
+	}
+	return total, nil
+}
+
+func (s *Stager) unpackSource(ctx context.Context, path string, ref contract.FileRef, dir string, names *apart, unpacked time.Time) error {
 	bytes, _, err := archiveDiskBytes(ctx, path, dir, false, ref.SizeBytes)
 	if err != nil {
-		return n, fail("input_staging", "invalid", "", err)
+		return fail("input_staging", "invalid", "", err)
 	}
 	if err := names.archive(ctx, path, false); err != nil {
-		return n, err
+		return err
 	}
 	release, err := s.reserve(ctx, dir, bytes)
 	if err != nil {
-		return n, err
+		return err
 	}
 	defer release()
-	if err := UntarFile(ctx, path, dir, false, ref.SizeBytes); err != nil {
+	if err := untarFile(ctx, path, dir, false, ref.SizeBytes, unpacked); err != nil {
 		var disk *os.PathError
 		if errors.As(err, &disk) {
-			return n, err
+			return err
 		}
-		return n, fail("input_staging", "invalid", "", err)
+		return fail("input_staging", "invalid", "", err)
 	}
-	return n, nil
+	return nil
 }
 
 func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest string, names *apart) (uint64, error) {

@@ -21,6 +21,16 @@ import (
 // symlinks must point inside the tree, and only folders, regular files and
 // such symlinks are accepted.
 func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) error {
+	return untarFile(ctx, archive, dest, gz, limit, unpackTime())
+}
+
+// unpackTime is the time for files packed without one, just before now. A
+// command then never sees a file as newer than itself, or one source file as
+// newer than another, and earlier build output still counts as older. All
+// archives of one tree share it.
+func unpackTime() time.Time { return time.Now().Add(-2 * time.Second).Truncate(time.Second) }
+
+func untarFile(ctx context.Context, archive, dest string, gz bool, limit int64, unpacked time.Time) error {
 	tr, closeArchive, err := openArchive(archive, gz)
 	if err != nil {
 		return err
@@ -32,10 +42,6 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 	}
 	defer root.Close()
 	var written int64
-	// Files packed without a time share one, just before now. A command then
-	// never sees a file as newer than itself, or one source file as newer
-	// than another, and earlier build output still counts as older.
-	unpacked := time.Now().Add(-2 * time.Second).Truncate(time.Second)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
