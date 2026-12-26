@@ -19,6 +19,9 @@ import (
 // log, the copy the log writes, and the database of the current run.
 const StandbyDir = "standby"
 
+// ProofFile lies beside StandbyDir, and shows whether the log in there is whole.
+const ProofFile = "standby.proof"
+
 // shippedLink then stands where the database was. It leads nowhere, so a
 // release that doesn't know the log refuses to start. One that opened the
 // database would decide things the log never heard of, and the log would
@@ -89,6 +92,10 @@ func (c *Claim) File() string { return c.path }
 
 // Dir is the folder of a shipped queue.
 func (c *Claim) Dir() string { return filepath.Join(filepath.Dir(c.path), StandbyDir) }
+
+// Proof is the file that shows whether the log in Dir is whole. It lies outside,
+// so that a Dir which was put back to an earlier state doesn't bring its own.
+func (c *Claim) Proof() string { return filepath.Join(filepath.Dir(c.path), ProofFile) }
 
 // Copy names a copy of the queue there that only the log writes. SQLite never
 // opens it. A copy from another machine arrives under another id.
@@ -162,7 +169,9 @@ func (c *Claim) MakeDir() error {
 	}
 	if there, err := os.ReadDir(c.Dir()); err != nil {
 		return err
-	} else if len(there) != 0 {
+	} else if shipped, err := c.Shipped(); err != nil {
+		return err
+	} else if len(there) != 0 && !shipped {
 		return fmt.Errorf("store: %s isn't the queue's: move it away, so that the queue can keep its log there", c.Dir())
 	}
 	f, err := os.OpenFile(c.mark(), os.O_CREATE|os.O_RDWR, 0o600)
@@ -183,8 +192,10 @@ func (c *Claim) removeDir() error {
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(c.changing()); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+	for _, path := range []string{c.Proof(), c.changing()} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
 	}
 	return os.RemoveAll(c.Dir())
 }
@@ -288,8 +299,10 @@ func (c *Claim) Ship(file, id string) error {
 
 // Join prepares Dir for a copy from another machine.
 func (c *Claim) Join() error {
-	if shipped, err := c.Shipped(); err != nil || shipped {
+	if shipped, err := c.Shipped(); err != nil {
 		return err
+	} else if shipped {
+		return c.MakeDir()
 	}
 	copies, err := c.Copies()
 	if err != nil {

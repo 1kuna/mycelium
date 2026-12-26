@@ -294,8 +294,12 @@ func openLocked(path, marks string, clock contract.Clock, s *Shipping) (*DB, err
 	if checked {
 		d.markChecked()
 	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
+		var after time.Duration
+		if s != nil && !suspect && !replaced {
+			after = provenFor
+		}
 		d.background.Add(1)
-		go d.verify(ctx)
+		go d.verify(ctx, after)
 	}
 	if err := d.identify(); err != nil {
 		d.Close()

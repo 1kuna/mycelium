@@ -1590,6 +1590,11 @@ exposing the queue to workers.
 [a queue that survives its own machine](design-queue-failover.md). It's off by
 default. Use it on generated data until the remaining build steps are done.
 
+**Turn it on only when every machine that could hold a copy runs a release that
+has #4178, and turn it off before you install an earlier one.**
+In earlier releases two members can win the same vote, and both then confirm work
+that the other never sees. One such member in a group does no harm. Two do.
+
 After a restart, the queue picks up to two other machines and gives each a full
 copy. Their workers set that up. Members reach each other on the port above the
 one other machines join at. Open both in each member's firewall, which usually
@@ -1604,12 +1609,11 @@ for its age by that clock until the queue's home, or most of the computers that
 report, show the same time. Until then only the time that passes counts, so
 clean-up goes on by itself, later.
 
-**Never put a member's disk back to an earlier image and let it rejoin.** Such a
-copy passes its own check, but the machine has forgotten decisions it helped to
-confirm. Usually that does no harm: a member whose copy nobody has compared since
-it started hands the queue on, and the one that runs it replaces a copy that
-differs. But if a machine that lacks the last decisions is all this one finds, the
-two can run the queue without them.
+**Never put a member's whole disk back to an earlier image and let it rejoin.** The
+machine has then forgotten decisions it helped to confirm and votes it gave, and
+nothing on it shows that. If a machine that lacks the last decisions is all this one
+finds, the two can run the queue without them. If a disk was put back,
+[do this first](#send-the-queues-commits-through-a-log).
 
 With three members, any one can die and the queue goes on by itself. With two,
 the second machine only holds a copy: the queue stops when its home does, and
@@ -1716,17 +1720,31 @@ decision. The next start is without the change, and works on a new database in
 another folder, which that program doesn't have open.
 
 If a start says that this machine's copy of the queue is damaged, a file in
-`standby/` isn't what the queue left. It won't run on that, and leaves the folder
-as it is. Look for a failing disk. What to do next depends on who else holds the
-queue. Find out on the other machines, because this one's list of them can be out
-of date:
+`standby/` isn't what the queue left, or `standby.proof` beside it doesn't show that
+the log there is whole. A damaged, missing or older file is found, and so is a
+missing folder. So there is nothing to delete by hand. The queue won't run on that, and leaves the folder as it
+is. Look for a failing disk. What to do next depends on who else holds the queue.
+Find out on the other machines, because this one's list of them can be out of date:
 
 - **Another machine does.** Don't restore a backup: it's older than what they
-  confirmed. The queue runs there. Once this machine reaches it, it discards the
-  damaged copy and gets a new one by itself. If it keeps saying that its copy is
-  damaged, check that it can reach the queue.
-- **Nobody does, for certain.** Keep the folder, and
+  confirmed. Once this machine reaches the queue that runs there, it discards its
+  copy and gets a new one by itself, under a new name. If only one other machine is
+  left and it waits for this one's vote,
+  [start a new queue from the copy there](#run-the-queue-on-more-than-one-machine).
+  If this one keeps saying that its copy is damaged, check that it can reach the
+  queue.
+- **Nobody does, for certain.** Keep the folder. `myce queue copy` may still get the
+  queue out of it, and says if the last decisions could be missing. Otherwise
   [restore a backup](#schedule-queue-backups) into an empty directory.
+
+**If the whole disk of a machine was put back** from an image or a snapshot, or the
+queue's whole folder was, `standby.proof` is as old as the log and shows nothing:
+
+1. Keep the queue on this machine off. If it already started, stop it.
+2. If another machine holds the queue, delete `standby.proof` here, and start it. It
+   can't prove its log then, and gets a new copy as above.
+3. If nobody does, what was put back is a backup like any other. What was confirmed
+   after it is gone.
 
 An error about a missing permission, a full disk or a file that is in use isn't
 about damage. Fix what it names and start the queue again.

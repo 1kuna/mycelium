@@ -39,6 +39,7 @@ import (
 	"mycelium/v7/feedback/state"
 	"mycelium/v7/files"
 	"mycelium/v7/standby"
+	"mycelium/v7/store"
 )
 
 // seats are machines that hold one queue. Each is a process, as SQLite's
@@ -196,7 +197,10 @@ func (c seatConfig) run() error {
 	cert := tls.Certificate{Certificate: [][]byte{c.Cert}, PrivateKey: ed25519.PrivateKey(c.Key)}
 	cfg := QueueConfig{DB: c.DB, Clock: contract.SystemClock{}, API: api.Options{Token: "t"},
 		Standby: &StandbyConfig{Config: standby.Config{Machine: c.Name, Listen: net.JoinHostPort(c.IP, hearPort), Joins: c.Joins, Silence: 500 * time.Millisecond, Identity: &cert},
-			Package: contract.SeatPackage{Token: "t", Listen: net.JoinHostPort(c.IP, hereAt), Joining: ":" + joinPort}, Seats: c.At}}
+			Package: contract.SeatPackage{Token: "t", Listen: net.JoinHostPort(c.IP, hereAt), Joining: ":" + joinPort}}}
+	if c.Joins { // home has no list
+		cfg.Standby.Seats = c.At
+	}
 	if c.Off {
 		cfg.Standby, cfg.Leaves = nil, cfg.Standby
 	}
@@ -305,6 +309,49 @@ func (f *seats) holds(names ...string) {
 		}
 		return true
 	})
+}
+
+// What a crash or a person can leave of a member's files never keeps it from
+// getting them again, without a hint of where the others are.
+func TestAMemberWithoutItsFilesFindsTheQueue(t *testing.T) {
+	f := newSeats(t, "home", "b", "c")
+	home, b, c := f.all["home"], f.all["b"], f.all["c"]
+	home.start()
+	f.until("home leads", func() bool { return home.runs() })
+	b.start()
+	c.start()
+	for _, lost := range []struct {
+		what  string
+		of    *seat
+		loses func(*store.Claim) error
+	}{
+		{"home has dropped its copy", home, standby.Forget},
+		{"home has begun anew", home, func(q *store.Claim) error {
+			if err := standby.Forget(q); err != nil {
+				return err
+			}
+			n, err := standby.Start(standby.Config{Machine: "home", Queue: q, Joins: true})
+			if err != nil {
+				return err
+			}
+			return n.Close()
+		}},
+		{"b's folder is gone", b, func(q *store.Claim) error { return os.RemoveAll(q.Dir()) }},
+	} {
+		f.holds("home", "b", "c")
+		lost.of.stop(syscall.SIGKILL)
+		q, err := store.Take(lost.of.is.DB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lost.loses(q); err != nil {
+			t.Fatal(err)
+		}
+		q.Close() // which a node does
+		t.Log(lost.what)
+		lost.of.start()
+	}
+	f.holds("home", "b", "c")
 }
 
 func TestTheQueueMovesBetweenMachines(t *testing.T) {
@@ -441,6 +488,16 @@ func TestTheQueueMovesBetweenMachines(t *testing.T) {
 	ref, err := files.NewTransfer("https://queue", "t", f.hc).Put(t.Context(), file)
 	if err != nil {
 		t.Fatal(err)
+	}
+	take := func(project string, ref contract.FileRef) error {
+		return f.call("https://queue", contract.RouteSubmit, contract.Spec{Name: "with a file", Project: project, SubmissionKey: "file",
+			Run: contract.RunSpec{Command: []string{"true"}}, Files: contract.FileManifest{"in": ref}}, nil)
+	}
+	if err := take("open", ref); err != nil {
+		t.Errorf("other work doesn't go on: %v", err)
+	}
+	if err := take("private", ref); err == nil || !strings.Contains(err.Error(), contract.CodeFileStaysHome) {
+		t.Errorf("a private file is kept on a member: %v", err)
 	}
 	note := feedback.Report{Observation: feedback.Observation{Outcome: "Upload a file", Observed: "It worked while the queue was away from home", Impact: "None"}, Version: "test", Submission: "one"}
 	if err := f.call("https://queue", "POST "+feedback.Path, note, nil); err != nil {

@@ -20,10 +20,11 @@ const (
 	wheelsFolder      = "project-wheels"
 )
 
-func wheelScope(project string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(project))) }
+// WheelScope is the folder of a project's wheels.
+func WheelScope(project string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(project))) }
 
 func projectWheelURL(project, digest string) string {
-	return projectWheelsPath + wheelScope(project) + "/" + digest
+	return projectWheelsPath + WheelScope(project) + "/" + digest
 }
 
 func (s *Store) projectWheelPath(scope, digest string) string {
@@ -53,7 +54,7 @@ func (s *Store) ProjectWheelPresent(project string, ref contract.FileRef) (bool,
 	if !validRef(ref) || ref.SizeBytes == 0 {
 		return false, ErrIntegrity
 	}
-	f, err := s.openProjectWheel(wheelScope(project), ref.SHA256)
+	f, err := s.openProjectWheel(WheelScope(project), ref.SHA256)
 	if missing(err) {
 		return false, nil
 	}
@@ -155,6 +156,11 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 
 // PutProjectWheel uploads a package independently of any job or input files.
 func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, project string, f *os.File) (contract.FileRef, error) {
+	t := &transfer{base: base, token: token, hc: hc}
+	return t.putWheel(ctx, func(sha string) string { return projectWheelURL(project, sha) }, f)
+}
+
+func (t *transfer) putWheel(ctx context.Context, path func(sha string) string, f *os.File) (contract.FileRef, error) {
 	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
@@ -162,10 +168,11 @@ func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, p
 	if ref.SizeBytes == 0 {
 		return ref, ErrIntegrity
 	}
-	t := &transfer{base: base, token: token, hc: hc}
-	path := projectWheelURL(project, ref.SHA256)
 	header := map[string]string{"Content-Type": "application/octet-stream"}
-	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path, io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)
+	if t.handsBack { // the answer can come without a look at the bytes
+		header["Expect"] = "100-continue"
+	}
+	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path(ref.SHA256), io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)
 	if err != nil {
 		return ref, err
 	}

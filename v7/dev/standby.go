@@ -48,6 +48,22 @@ type StandbyConfig struct {
 	Changed func(contract.QueueSettings)
 }
 
+// Joined has other machines join at the port of joining, as an installed queue
+// does. The members hear each other one port above, both at every address of the
+// machine: none knows its own from the start, and a router can change it.
+func (c *StandbyConfig) Joined(joining string) error {
+	_, name, err := net.SplitHostPort(joining)
+	if err != nil {
+		return err
+	}
+	port, err := net.LookupPort("tcp", name)
+	if err != nil {
+		return err
+	}
+	c.Package.Joining, c.Listen = ":"+strconv.Itoa(port), ":"+strconv.Itoa(port+1)
+	return nil
+}
+
 // Standing is a machine's part in the queue: from StandBy on, it runs it.
 type Standing struct {
 	claim    *store.Claim
@@ -321,7 +337,9 @@ func (m *member) seats() (out []string) {
 	m.mu.Unlock()
 	_, port, _ := net.SplitHostPort(m.c.Package.Joining)
 	if node != nil {
-		servers = node.Servers()
+		if now := node.Servers(); len(now) != 0 { // or it has yet to hear from them
+			servers = now
+		}
 	}
 	if at := m.last.Load(); at != nil {
 		out = append(out, *at)
@@ -364,7 +382,7 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	broken := err
 	switch {
 	case errors.Is(err, store.ErrCorrupt):
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist) && !m.home:
 		m.c.Joins, broken = true, nil // it has no copy yet
 	case err != nil:
 		return nil, nil, err
@@ -416,7 +434,7 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 				return nil, nil, ctx.Err()
 			}
 			log.Printf("queue: this computer's copy is of a queue that no longer runs, so it gets a new one")
-			if err := standby.Forget(m.c.Queue); err != nil {
+			if err := standby.ForgetGroup(m.c.Queue); err != nil {
 				return nil, nil, err
 			}
 			m.c.Joins = true
@@ -424,22 +442,30 @@ func (m *member) run(ctx context.Context, pin string) (*standby.Node, *store.Shi
 	}
 }
 
-// mend discards this machine's damaged copy if the queue runs elsewhere: what
-// this one ever helped to confirm is there.
+// mend has this machine begin anew, under a new name, if the queue runs
+// elsewhere: what it ever helped to confirm is there. Without that it stops,
+// since its files may be all that is left.
 func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error) error {
 	line, err := standby.Lineage(m.c.Queue)
-	if err != nil || line == "" {
+	if err != nil || line == "" && m.home {
 		return errors.Join(damage, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second) // the others may be picking a leader
+	var gives sync.WaitGroup
+	defer gives.Wait() // its address is free again
 	defer cancel()
+	if m.home && m.c.Identity != nil {
+		c := m.c.Config
+		c.Key = m.key
+		gives.Go(func() { standby.GiveKey(ctx, c, m.known) })
+	}
 	for {
 		var told contract.SeatReply
 		err := m.call(ctx, reach, contract.RouteSeatReport, standby.Report{}, &told)
 		if err == nil && told.Lineage != line {
 			err = errors.New("the queue that runs elsewhere isn't the one this copy is of")
 			if !m.home {
-				return standby.Forget(m.c.Queue)
+				return standby.ForgetGroup(m.c.Queue)
 			}
 		}
 		if err == nil {
@@ -477,13 +503,7 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 		return err
 	}
 	if m.home {
-		c.Key = func() string {
-			seal, err := readKey(m.keys.atHome(), "")
-			if err != nil {
-				return ""
-			}
-			return seal.Key()
-		}
+		c.Key = m.key
 	}
 	n, err := standby.Start(c)
 	if err != nil {
@@ -497,6 +517,15 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 	return n, shipping, err
 }
 
+// key is the one that home keeps, or "".
+func (m *member) key() string {
+	seal, err := readKey(m.keys.atHome(), "")
+	if err != nil {
+		return ""
+	}
+	return seal.Key()
+}
+
 func (m *member) at() *standby.Node { m.mu.Lock(); defer m.mu.Unlock(); return m.node }
 
 // setNode keeps the members that were known when no node runs.
@@ -507,7 +536,9 @@ func (m *member) setNode(n *standby.Node, known []raft.Server) {
 		self := m.node.ID()
 		known = slices.DeleteFunc(slices.Clone(known), func(s raft.Server) bool { return s.ID == self })
 	}
-	m.node, m.known = n, known
+	if m.node = n; len(known) != 0 {
+		m.known = known
+	}
 }
 
 // call sends one request to the machine that runs the queue.
@@ -616,11 +647,9 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 func (m *member) handBack(ctx context.Context, reach http.RoundTripper) {
 	dir := filepath.Dir(m.cfg.DB)
 	to := files.NewTransfer("https://"+queueSeat, m.c.Package.Token, &http.Client{Transport: reach})
+	last := ""
 	for {
-		err := files.HandBack(ctx, dir, to)
-		if err == nil {
-			err = m.handBackReports(ctx, reach, state.InboxDir(m.cfg.DB))
-		}
+		err := errors.Join(files.HandBack(ctx, dir, to), m.handBackReports(ctx, reach, state.InboxDir(m.cfg.DB)))
 		if err == nil {
 			return
 		}
@@ -628,7 +657,10 @@ func (m *member) handBack(ctx context.Context, reach http.RoundTripper) {
 		case <-ctx.Done():
 			return
 		case <-time.After(time.Minute):
-			log.Printf("queue: what this computer took in while it ran the queue is still here: %v", err)
+			if now := err.Error(); now != last {
+				log.Printf("queue: some of what this computer took in while it ran the queue is still here: %v", err)
+				last = now
+			}
 		}
 	}
 }

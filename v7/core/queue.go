@@ -378,7 +378,7 @@ func claimStateRoot(dir, dbName string) error {
 		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != store.StandbyDir && name != contract.FileStoreConfigName && name != contract.QueueKey {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != store.StandbyDir && name != store.ProofFile && name != contract.FileStoreConfigName && name != contract.QueueKey {
 			message := "state root has no .myce-format marker, and it already holds " + name
 			if name == "queue-backup.json" {
 				message += "; move that file out, start the queue once, then put it back"

@@ -1,6 +1,7 @@
 package files
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -649,14 +650,14 @@ func TestAWheelWaitsForItsCopyOnTheShare(t *testing.T) {
 	s.RequireSecondCopies()
 	data := "a wheel"
 	ref := refOf([]byte(data))
-	if err := s.putProjectWheel(t.Context(), strings.NewReader(data), s.projectWheelPath(wheelScope("p"), ref.SHA256), ref); err != nil {
+	if err := s.putProjectWheel(t.Context(), strings.NewReader(data), s.projectWheelPath(WheelScope("p"), ref.SHA256), ref); err != nil {
 		t.Fatal(err)
 	}
 	go c.runErrands(t.Context(), noPause)
-	if err := s.ProtectProjectWheels(t.Context(), "p", []contract.FileRef{ref}); err != nil {
+	if err := s.ProtectProjectWheels(t.Context(), "p", nil, []contract.FileRef{ref}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(filepath.Join(c.path, wheelsFolder, wheelScope("p"), ref.SHA256)); err != nil || string(got) != data {
+	if got, err := os.ReadFile(filepath.Join(c.path, wheelsFolder, WheelScope("p"), ref.SHA256)); err != nil || string(got) != data {
 		t.Fatalf("the share has %q, %v", got, err)
 	}
 }
@@ -1409,5 +1410,208 @@ func TestADamagedOnlyCopyEndsInAClearAnswer(t *testing.T) {
 				t.Fatalf("no second copy: %v", err)
 			}
 		})
+	}
+}
+
+// On a machine that only helps the queue out, a private file waits for the NAS,
+// and is refused while that takes none. Another file goes ahead.
+func TestAVisitorKeepsNoPrivateFile(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.RequireSecondCopies()
+	open := contract.Spec{Project: "open"}.FileOwners()
+	s.Visits(func(owners map[string]int) bool { return maps.Equal(owners, open) }, nil)
+	go c.Run(t.Context(), noPause)
+	private := owned("private", store(t, s, "private"))
+	if err := errors.Join(s.Takes(private[0].For), s.Protect(t.Context(), private)); err != nil {
+		t.Fatalf("the share takes it: %v", err)
+	}
+	c.flush = func(*os.Root, string) error { return errors.New("no share") }
+	stays := func(err error) bool {
+		var api *contract.APIError
+		return errors.As(err, &api) && api.Code == contract.CodeFileStaysHome
+	}
+	protect := func(files []contract.OwnedFile) error {
+		done := make(chan error, 1)
+		go func() { done <- s.Protect(t.Context(), files) }()
+		for {
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(protectPoll):
+				clock.Advance(refusesFor / 10)
+			}
+		}
+	}
+	if err := protect(owned("private", store(t, s, "another"))); !stays(err) {
+		t.Errorf("kept without the share: %v", err)
+	}
+	if err := protect(owned("open", store(t, s, "anyone's"))); err != nil {
+		t.Error(err)
+	}
+	s.cold = nil
+	if err := s.Takes(private[0].For); !stays(err) {
+		t.Errorf("taken without a share: %v", err)
+	}
+	if err := s.Takes(open); err != nil {
+		t.Error(err)
+	}
+}
+
+// The same goes for a private job's wheels, which only the NAS gets a second
+// copy of.
+func TestAVisitorKeepsNoPrivateWheel(t *testing.T) {
+	s, c, _, clock := secondCopies(t)
+	s.RequireSecondCopies()
+	open := contract.Spec{Project: "open"}.FileOwners()
+	s.Visits(func(owners map[string]int) bool { return maps.Equal(owners, open) }, nil)
+	wheels := func(project string, n int) (refs []contract.FileRef) {
+		for i := range n {
+			data := fmt.Sprint(project, i)
+			w := refOf([]byte(data))
+			if err := s.putProjectWheel(t.Context(), strings.NewReader(data), s.projectWheelPath(WheelScope(project), w.SHA256), w); err != nil {
+				t.Fatal(err)
+			}
+			refs = append(refs, w)
+		}
+		return refs
+	}
+	protect := func(project string, refs []contract.FileRef) error {
+		done := make(chan error, 1)
+		go func() {
+			done <- s.ProtectProjectWheels(t.Context(), project, contract.Spec{Project: project}.FileOwners(), refs)
+		}()
+		for {
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(protectPoll):
+				clock.Advance(refusesFor / 10)
+			}
+		}
+	}
+	stays := func(err error) bool {
+		var api *contract.APIError
+		return errors.As(err, &api) && api.Code == contract.CodeFileStaysHome
+	}
+	c.flush = func(*os.Root, string) error { return errors.New("no share") }
+	go c.Run(t.Context(), noPause)
+	if err := protect("private", wheels("private", 2)); !stays(err) {
+		t.Errorf("kept while the share takes none: %v", err)
+	}
+	if err := protect("open", wheels("open", 2)); err != nil {
+		t.Error(err)
+	}
+	s.cold = nil
+	if err := protect("private", wheels("private", 1)); !stays(err) {
+		t.Errorf("kept without a share: %v", err)
+	}
+	if err := errors.Join(protect("private", nil), protect("open", wheels("open", 1))); err != nil {
+		t.Error(err)
+	}
+}
+
+// A helper hands back everything it took in, and what is of no use to anyone
+// holds nothing up. A queue that runs on yet another machine gets only what may
+// be there, and the rest waits for the NAS or for home.
+func TestEverythingIsHandedBack(t *testing.T) {
+	root := t.TempDir()
+	helper, err := OpenStore(root, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wheel := func(project, data string) contract.FileRef {
+		w := refOf([]byte(data))
+		if err := helper.putProjectWheel(t.Context(), strings.NewReader(data), helper.projectWheelPath(WheelScope(project), w.SHA256), w); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	const open, private, both, rotten = "open", "private", "private, and on the NAS", "private, and no longer good on the NAS"
+	projects := []string{open, private, both, rotten}
+	file, wheels := map[string]contract.FileRef{}, map[string]contract.FileRef{}
+	for _, project := range projects {
+		file[project], wheels[project] = store(t, helper, "a file: "+project), wheel(project, "a wheel: "+project)
+	}
+	unnamed, bad := store(t, helper, "nobody named it"), store(t, helper, "a damaged one")
+	short, other := wheel(open, "cut short"), wheel(open, "a damaged wheel")
+	if err := errors.Join(
+		os.WriteFile(helper.blobPath(bad.SHA256), []byte("other bytes"), 0o600),
+		os.WriteFile(helper.uploadPath(bad.SHA256), []byte("half"), 0o600),
+		os.Truncate(helper.projectWheelPath(WheelScope(open), short.SHA256), 0),
+		os.WriteFile(helper.projectWheelPath(WheelScope(open), other.SHA256), []byte("other bytes"), 0o600),
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	next, c, _, _ := secondCopies(t)
+	next.Visits(func(owners map[string]int) bool { return owners[open] != 0 }, func(sha, scope string) (map[string]int, error) {
+		for _, project := range projects {
+			if sha == file[project].SHA256 && scope == "" || scope == WheelScope(project) {
+				return map[string]int{project: 1}, nil
+			}
+		}
+		return nil, nil
+	})
+	for _, project := range []string{both, rotten} {
+		store(t, next, "a file: "+project)
+		if err := next.putProjectWheel(t.Context(), strings.NewReader("a wheel: "+project), next.projectWheelPath(WheelScope(project), wheels[project].SHA256), wheels[project]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyAll(t, c)
+	copyAll(t, c)
+	for _, project := range []string{both, rotten} {
+		if err := errors.Join(os.Remove(next.blobPath(file[project].SHA256)), os.Remove(next.projectWheelPath(WheelScope(project), wheels[project].SHA256))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	share, err := c.open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer share.Close()
+	if err := errors.Join(
+		share.WriteFile(blobPath("", file[rotten].SHA256), bytes.Repeat([]byte("x"), int(file[rotten].SizeBytes)), 0o600),
+		share.WriteFile(filepath.Join(wheelsFolder, WheelScope(rotten), wheels[rotten].SHA256), nil, 0o600),
+	); err != nil {
+		t.Fatal(err)
+	}
+	there := func(s *Store, project string) (n int) {
+		for _, path := range []string{s.blobPath(file[project].SHA256), s.projectWheelPath(WheelScope(project), wheels[project].SHA256)} {
+			if _, err := os.Stat(path); err == nil {
+				n++
+			}
+		}
+		return n
+	}
+	srv := httptest.NewServer(next.Handler())
+	defer srv.Close()
+	err = HandBack(t.Context(), root, NewTransfer(srv.URL, "", srv.Client()))
+	if err == nil || !strings.HasPrefix(err.Error(), "5 files wait") {
+		t.Errorf("four private files and an unnamed one should wait: %v", err)
+	}
+	for project, want := range map[string][2]int{open: {0, 2}, private: {2, 0}, both: {0, 0}, rotten: {2, 0}} {
+		if got := [2]int{there(helper, project), there(next, project)}; got != want {
+			t.Errorf("%s: %d of 2 here and %d there, want %v", project, got[0], got[1], want)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(root, "*", "*", "*")); len(left) != 5 {
+		t.Errorf("left: %v", left)
+	}
+
+	home, err := OpenStore(t.TempDir(), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2 := httptest.NewServer(home.Handler())
+	defer srv2.Close()
+	if err := HandBack(t.Context(), root, NewTransfer(srv2.URL, "", srv2.Client())); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := home.Stat(t.Context(), unnamed); !ok || err != nil || there(home, private) != 2 {
+		t.Errorf("home lacks files: %v", err)
+	}
+	if left, err := os.ReadDir(root); len(left) != 0 || err != nil {
+		t.Errorf("still there: %v %v", left, err)
 	}
 }

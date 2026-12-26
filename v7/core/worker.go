@@ -1397,10 +1397,7 @@ func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 		return err
 	}
 	files := resultFiles(r)
-	statErr := q.statAll(ctx, "outputs", true, files)
-	if statErr == nil {
-		statErr = q.protect(ctx, spec, files)
-	}
+	statErr := q.checkHeld(ctx, "outputs", spec, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
@@ -1553,10 +1550,7 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 		return ack, err
 	}
 	files := checkpointFiles(p)
-	statErr := q.statAll(ctx, "checkpoint", true, files)
-	if statErr == nil {
-		statErr = q.protect(ctx, spec, files)
-	}
+	statErr := q.checkHeld(ctx, "checkpoint", spec, files)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {

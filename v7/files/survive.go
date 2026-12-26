@@ -103,6 +103,28 @@ func (x *index) addOwners(sha string, owners map[string]int) {
 // machine, so the files they name should too.
 func (s *Store) RequireSecondCopies() { s.surviving.Store(true) }
 
+// Visits says that the queue only runs on this machine while its home can't.
+// mayStay is whether a file's owners let this machine keep it. The others need
+// the NAS. whose names the owners of a file or, with a WheelScope, of that
+// project's wheels, as far as the queue knows any. Call it before any request.
+func (s *Store) Visits(mayStay func(owners map[string]int) bool, whose func(sha, scope string) (map[string]int, error)) {
+	s.mayStay, s.whose = mayStay, whose
+}
+
+// Takes reports whether a file of these owners can be kept now. It needs no
+// bytes, so whoever has to wait doesn't send them again and again.
+func (s *Store) Takes(owners map[string]int) error {
+	if s.mayStay == nil || s.mayStay(owners) || s.cold != nil && !s.errands.nasFails(s.index.now()) {
+		return nil
+	}
+	return staysHome()
+}
+
+func staysHome() error {
+	return &contract.APIError{Status: http.StatusInsufficientStorage, Code: contract.CodeFileStaysHome,
+		Message: "this work's files may only be kept at the queue's home and on its network storage, and neither can be reached now. Try again when one of them is back"}
+}
+
 const (
 	protectWait  = 20 * time.Second // then the caller sends its request again
 	protectPoll  = 50 * time.Millisecond
@@ -189,27 +211,36 @@ func (s *Store) Protect(ctx context.Context, files []contract.OwnedFile) error {
 		return nil
 	}
 	s.Named(files)
-	stored := make([]storedFile, len(files))
+	stored, mayStay := make([]storedFile, len(files)), true
 	for i, f := range files {
 		stored[i] = blobFile(f.FileRef)
+		mayStay = mayStay && (s.mayStay == nil || s.mayStay(f.For))
 	}
-	return s.awaitCopies(ctx, stored)
+	return s.awaitCopies(ctx, stored, mayStay)
 }
 
-// ProtectProjectWheels is Protect for a project's wheels, which only the NAS
+// ProtectProjectWheels is Protect for a job's project wheels, which only the NAS
 // keeps a second copy of.
-func (s *Store) ProtectProjectWheels(ctx context.Context, project string, wheels []contract.FileRef) error {
-	if !s.surviving.Load() || s.cold == nil {
+func (s *Store) ProtectProjectWheels(ctx context.Context, project string, owners map[string]int, wheels []contract.FileRef) error {
+	if !s.surviving.Load() || len(wheels) == 0 {
+		return nil
+	}
+	mayStay := s.mayStay == nil || s.mayStay(owners)
+	if s.cold == nil {
+		if !mayStay {
+			return staysHome()
+		}
 		return nil
 	}
 	stored := make([]storedFile, len(wheels))
 	for i, w := range wheels {
-		stored[i] = wheelFile(filepath.Join(wheelsFolder, wheelScope(project), w.SHA256), w.SizeBytes)
+		stored[i] = wheelFile(filepath.Join(wheelsFolder, WheelScope(project), w.SHA256), w.SizeBytes)
 	}
-	return s.awaitCopies(ctx, stored)
+	return s.awaitCopies(ctx, stored, mayStay)
 }
 
-func (s *Store) awaitCopies(ctx context.Context, files []storedFile) error {
+// awaitCopies fails if a file that mayn't stay here has no other place.
+func (s *Store) awaitCopies(ctx context.Context, files []storedFile, mayStay bool) error {
 	over := time.NewTimer(protectWait)
 	defer over.Stop()
 	most, oneCopy := takesFor(sizeOf(files), takesAtLeast), false
@@ -218,6 +249,8 @@ func (s *Store) awaitCopies(ctx context.Context, files []storedFile) error {
 		waits, lost, one := s.awaited(files, most)
 		if len(lost) != 0 {
 			return damagedFile()
+		} else if one && !mayStay {
+			return staysHome()
 		}
 		oneCopy = oneCopy || one
 		if files = waits; len(files) == 0 {
@@ -674,6 +707,13 @@ func (r *errands) takes(e *errand, needsRoom bool, now time.Time) answer {
 		return no
 	}
 	return answers(&r.nas, &e.there, now)
+}
+
+// nasFails reports whether the NAS can't take any file now.
+func (r *errands) nasFails(now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.hangs(now) || answers(&r.nas, &trouble{}, now) == no
 }
 
 func (r *errands) hangs(now time.Time) bool {

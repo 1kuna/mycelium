@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -17,11 +18,18 @@ type survivingBlobs struct {
 	*fakeBlobs
 	pending bool
 	damaged bool
+	away    bool // private files can't be kept
 	policy  contract.Policy
 	asked   []contract.OwnedFile
 }
 
-func (b *survivingBlobs) Named([]contract.OwnedFile)  {}
+func (b *survivingBlobs) Named([]contract.OwnedFile) {}
+func (b *survivingBlobs) Takes(owners map[string]int) error {
+	if b.away && owners["private"] != 0 {
+		return apiErr(507, contract.CodeFileStaysHome, "not here")
+	}
+	return nil
+}
 func (b *survivingBlobs) UsePolicy(p contract.Policy) { b.policy = p }
 func (b *survivingBlobs) Protect(_ context.Context, files []contract.OwnedFile) error {
 	b.asked = files
@@ -78,6 +86,87 @@ func TestNothingIsDecidedBeforeItsFilesWouldSurvive(t *testing.T) {
 	}
 	if got := e.job(j.ID); got.State != contract.StateSucceeded {
 		t.Fatalf("state %s", got.State)
+	}
+}
+
+// Away from home and without the NAS, the queue takes no private file. One that
+// was sent goes, unless other work named it. Other jobs go on, and a private
+// result waits with its worker.
+func TestPrivateFilesWaitForTheirPlace(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	b := &survivingBlobs{fakeBlobs: e.blobs}
+	e.cfg.Blobs = b
+	e.reopen()
+	private := spec("true")
+	private.WorkerData, private.Files, private.Outputs = contract.WorkerDataEphemeral, contract.FileManifest{"in": ref(1)}, map[string]string{"out": "out"}
+	e.blobs.add(ref(1), ref(2), ref(3), ref(4))
+	j := e.submit(private)
+	r := e.start("m", "s")
+
+	b.away = true
+	for _, f := range []contract.FileRef{ref(2), ref(3), ref(4)} {
+		must(t, e.q.FileStored(e.ctx, f))
+	}
+	open := spec("true")
+	open.Files = contract.FileManifest{"in": ref(3)}
+	e.submit(open)
+	private.Name, private.Files = "late", contract.FileManifest{"in": ref(2), "shared": ref(3)}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: private}); code(err) != contract.CodeFileStaysHome {
+		t.Fatalf("a private file is kept away from home: %v", err)
+	}
+	outputs := contract.FileManifest{"out": ref(4)}
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileStaysHome {
+		t.Fatalf("a private result is kept away from home: %v", err)
+	}
+	select {
+	case <-e.q.FilesDropped():
+	default:
+		t.Error("no sweep comes")
+	}
+	gone, err := e.q.CondemnFiles(e.ctx, time.Time{})
+	must(t, err)
+	if len(gone) != 2 || slices.Contains(gone, ref(1)) || slices.Contains(gone, ref(3)) {
+		t.Errorf("removed: %v", gone)
+	}
+	e.blobs.expire(gone...)
+	must(t, e.q.FinishFileSweep(e.ctx, gone))
+
+	// Its worker learns that without sending the file again, and does so once.
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileStaysHome {
+		t.Fatal(err)
+	}
+	b.away = false
+	if err := e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs); code(err) != contract.CodeFileStoreBusy {
+		t.Fatal(err)
+	}
+	e.blobs.add(ref(4))
+	must(t, e.complete("m", "s", r, true, contract.OutcomeAccepted, outputs))
+	if got := e.job(j.ID); got.State != contract.StateSucceeded {
+		t.Errorf("state %s", got.State)
+	}
+}
+
+// What another machine hands back is judged by whose it is.
+func TestOwnersOfWhatIsHandedBack(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.blobs.add(ref(1), ref(2))
+	must(t, e.q.FileStored(e.ctx, ref(2)))
+	open, private := spec("true"), spec("true")
+	open.Files = contract.FileManifest{"in": ref(1)}
+	private.Name, private.Project, private.WorkerData = "private", "elsewhere", contract.WorkerDataEphemeral
+	e.submit(open)
+	e.submit(private)
+	for sha, want := range map[string]map[string]int{ref(1).SHA256: open.FileOwners(), ref(2).SHA256: nil, ref(3).SHA256: nil} {
+		if got, err := e.q.FileOwners(sha); err != nil || !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v: %v", sha[:4], got, want, err)
+		}
+	}
+	for project, want := range map[string]map[string]int{open.Project: open.FileOwners(), "elsewhere": private.FileOwners(), "unknown": nil} {
+		if got := e.q.ProjectOwners(func(p string) bool { return p == project }); !maps.Equal(got, want) {
+			t.Errorf("%s: %v, want %v", project, got, want)
+		}
 	}
 }
 

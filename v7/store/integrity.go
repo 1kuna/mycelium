@@ -144,10 +144,11 @@ func (d *DB) check(err error) error {
 	return err
 }
 
-// Corrupt marks damage that SQLite itself reports.
+// Corrupt marks damage that SQLite itself reports. A file that ends inside a
+// page is damage too, although SQLite calls that a failed read.
 func Corrupt(err error) error {
 	var native *sqlite.Error
-	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
+	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB || native.Code() == sqlite3.SQLITE_IOERR_SHORT_READ) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
 	}
 	return err
@@ -350,9 +351,21 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 	return true, os.Remove(d.marks + damagedSuffix)
 }
 
+// provenFor is how long the full check waits if every page was just found to be
+// what the queue last wrote. The machine that takes over then has more urgent
+// work, and the check reads and decrypts several times the size of the file.
+const provenFor = 10 * time.Minute
+
 // verify is the full check while the queue runs, at low disk priority.
-func (d *DB) verify(ctx context.Context) {
+func (d *DB) verify(ctx context.Context, after time.Duration) {
 	defer d.background.Done()
+	if after > 0 {
+		select {
+		case <-ctx.Done():
+			return
+		case <-diskClock.After(after):
+		}
+	}
 	defer localfs.BackgroundIO()()
 	start := d.clock.Now()
 	if err := d.Verify(ctx); err == nil {

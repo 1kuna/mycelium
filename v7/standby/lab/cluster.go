@@ -111,8 +111,8 @@ func (m *machine) power() {
 }
 
 func (m *machine) boot() {
-	args := []string{"node", "-dir", m.dir(), "-http", m.http(), "-raft", m.ip() + ":7400", "-id", fmt.Sprintf("n%d", m.i), "-silence", m.c.silence, "-trailing", m.c.trailing,
-		"-joining", m.ip() + ":7332", "-seats", strings.ReplaceAll(strings.Join(m.c.addresses(), ","), ":7331", ":7332"), "-identity", filepath.Join(m.c.root, "identity")}
+	args := []string{"node", "-dir", m.dir(), "-http", m.http(), "-id", fmt.Sprintf("n%d", m.i), "-silence", m.c.silence, "-trailing", m.c.trailing,
+		"-joining", ":7332", "-seats", strings.ReplaceAll(strings.Join(m.c.addresses(), ","), ":7331", ":7332"), "-identity", filepath.Join(m.c.root, "identity")}
 	if m.i == 0 {
 		args = append(args, "-seed")
 	}
@@ -207,6 +207,13 @@ func (c *cluster) addresses() (out []string) {
 	return out
 }
 
+func (c *cluster) logs() (out []string) {
+	for _, m := range c.m {
+		out = append(out, m.log())
+	}
+	return out
+}
+
 func (c *cluster) serving() {
 	for start := time.Now(); ; {
 		if time.Since(start) > 3*time.Minute {
@@ -270,7 +277,11 @@ func (l *load) never(names ...string) {
 // wants the home to have its vote after do.
 func (c *cluster) twoLeft(l *load, lead, a, b *machine, do func(away, home *machine)) {
 	home, away := c.m[0], lead
-	for ; away == home; away = c.leader() {
+	for start := time.Now(); away == home; away = c.leader() {
+		if time.Since(start) > 3*time.Minute {
+			c.tell()
+			log.Fatal("WRONG the queue can't be moved")
+		}
 		get("http://" + home.http() + "/lab/move")
 		time.Sleep(3 * time.Second)
 		c.serving()
@@ -398,7 +409,7 @@ func bench(fs *flag.FlagSet, args []string) error {
 	delay, d := fs.String("delay", "", "one way, such as 0.2ms"), fs.Duration("for", time.Minute, "")
 	modes, workers := fs.String("modes", "plain,standby", ""), fs.Int("workers", 20, "")
 	fails := fs.Int("fails", 5, "takeovers to time")
-	silence := fs.String("silence", "2s", "")
+	silence, profile := fs.String("silence", "2s", ""), fs.Duration("profile", 0, "how much of the first takeover to profile, on both that are left")
 	fs.Parse(args)
 	isolate()
 	c := newCluster(*root, 3, *delay)
@@ -433,6 +444,13 @@ func bench(fs *flag.FlagSet, args []string) error {
 				l.reset()
 				if i%2 == 0 {
 					old.cut()
+					for _, m := range c.m {
+						if i == 0 && *profile > 0 && m != old {
+							go func() {
+								must(os.WriteFile(m.log()+".cpu", []byte(get(fmt.Sprintf("http://%s/debug/pprof/profile?seconds=%.0f", m.http(), profile.Seconds()))), 0o600))
+							}()
+						}
+					}
 					time.Sleep(25 * time.Second)
 					old.power()
 				} else {
@@ -507,6 +525,16 @@ func cuts(fs *flag.FlagSet, args []string) error {
 			a.power()
 			b.power()
 			lead.power()
+		}},
+		{"restart-all", func(lead, a, b *machine) { // so that several want the lead at once
+			for range 10 {
+				for _, m := range []*machine{lead, a, b} {
+					m.mu.Lock()
+					m.node.Process.Kill()
+					m.mu.Unlock()
+				}
+				pause(3000, 6000)
+			}
 		}},
 		{"split-leader-still-seen", func(lead, a, b *machine) {
 			for _, o := range []*machine{a, b} {
@@ -699,6 +727,11 @@ func cuts(fs *flag.FlagSet, args []string) error {
 		}
 		pause(300, 3000)
 		jobs, results := l.check()
+		if won, err := led(c.logs()); err != nil {
+			l.say("%v", err)
+		} else {
+			log.Printf("%d terms were won, each by one member", won)
+		}
 		l.mu.Lock()
 		gap, wrong, term := l.gap, len(l.wrong), l.topTerm
 		l.mu.Unlock()
@@ -711,6 +744,7 @@ func cuts(fs *flag.FlagSet, args []string) error {
 	l.mu.Unlock()
 	time.Sleep(8 * time.Second)
 	jobs, results := l.check()
+	l.repeat()
 	close(l.stop)
 	l.wg.Wait()
 	l.stop = make(chan struct{})

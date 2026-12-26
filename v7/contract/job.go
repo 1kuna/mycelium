@@ -783,6 +783,7 @@ const (
 	CodeQueueStandsBy      = "queue_stands_by"     // HTTP 503: asked at a computer that holds a copy of the queue while none runs it
 	CodeFileCopyPending    = "file_copy_pending"   // HTTP 503: named files are still being copied to a second machine; nothing was decided, send it again
 	CodeFileStoreBusy      = "file_store_busy"     // HTTP 503: a named file was removed, is being removed or is damaged; upload it again
+	CodeFileStaysHome      = "file_stays_home"     // HTTP 507: the file's owner lets only the queue's home and its NAS keep it, and neither can be reached
 	CodeFileDamaged        = "file_damaged"        // HTTP 422: the only copy of a file is damaged; asking again doesn't help
 	CodeAuthRequired       = "authentication_required"
 	CodeQueueStalled       = "queue_stalled" // client-side: /api/ping progress stopped

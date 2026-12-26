@@ -99,7 +99,21 @@ func get(t *testing.T, db *store.DB, key string) (v string) {
 // write had landed.
 func freeze(t *testing.T, q *store.Claim) string {
 	t.Helper()
+	for {
+		start, _ := os.ReadFile(filepath.Join(q.Dir(), baseName))
+		to := freezeOnce(t, q)
+		if now, _ := os.ReadFile(filepath.Join(q.Dir(), baseName)); bytes.Equal(start, now) {
+			return to // or files of before and after a new starting point are mixed
+		}
+	}
+}
+
+func freezeOnce(t *testing.T, q *store.Claim) string {
+	t.Helper()
 	to := t.TempDir()
+	if raw, err := os.ReadFile(q.Proof()); err == nil { // first, since the log is never behind it
+		must(t, os.WriteFile(filepath.Join(to, store.ProofFile), raw, 0o600))
+	}
 	from := q.Dir()
 	must(t, filepath.WalkDir(from, func(path string, e fs.DirEntry, err error) error {
 		name, _ := filepath.Rel(from, path)
@@ -410,7 +424,6 @@ func TestTakeover(t *testing.T) {
 	old.db.Close()
 }
 
-// A leader that dies halfway through a large commit leaves nothing of it.
 // Of three machines one was away for long, another dies, and the queue's restarts
 // before it can tell that all it had written is confirmed.
 func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
@@ -465,6 +478,7 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 	must(t, errors.Join(ahead.Close(), away.Close()))
 }
 
+// A leader that dies halfway through a large commit leaves nothing of it.
 func TestHalfCommit(t *testing.T) {
 	t.Parallel()
 	q := take(t, t.TempDir())
@@ -552,7 +566,7 @@ func starts(t *testing.T) (*baseStore, *raftLog) {
 	q := take(t, t.TempDir())
 	must(t, q.MakeDir())
 	b := &baseStore{queue: q, live: &pageFile{queue: q}, fail: func(error) {}}
-	l, err := openLog(logPath(q))
+	l, err := newLog(q, "home")
 	must(t, err)
 	t.Cleanup(func() { l.Close(); q.Close() })
 	l.base, b.log = b, l
@@ -755,6 +769,7 @@ func TestReadersChangeNothing(t *testing.T) {
 	for run := range 4 {
 		name := fmt.Sprint(run)
 		put(t, q.db, name, bytes.Repeat([]byte{byte(run)}, 100_000))
+		visit(t, lastRun(t, filepath.Dir(c.Queue.File())), key)() // comes and goes while the queue runs
 		put(t, q.db, "last", name)
 		must(t, q.Confirm())
 		leave = append(leave, visit(t, lastRun(t, filepath.Dir(c.Queue.File())), key)) // stays over the next two stops
@@ -856,13 +871,13 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 			return err
 		},
 		"an entry of the log": func(q *store.Claim) error {
-			l, err := openLog(logPath(q))
+			l, err := openLog(q)
 			must(t, err)
 			_, err = l.db.Exec("UPDATE log SET data=zeroblob(length(data)) WHERE i=?", needed(q))
 			return errors.Join(err, l.Close())
 		},
 		"an entry gone": func(q *store.Claim) error {
-			l, err := openLog(logPath(q))
+			l, err := openLog(q)
 			must(t, err)
 			_, err = l.db.Exec("DELETE FROM log WHERE i=?", needed(q))
 			return errors.Join(err, l.Close())
@@ -870,7 +885,7 @@ func TestDamagedFilesStopTheStart(t *testing.T) {
 		// What a crash can leave is no damage. A standby that received a copy
 		// died before its old log was cleared, and took entries again since.
 		"fine: a gap before the starting point": func(q *store.Claim) error {
-			l, err := openLog(logPath(q))
+			l, err := openLog(q)
 			must(t, err)
 			_, err = l.db.Exec("DELETE FROM log WHERE i BETWEEN 3 AND ?", needed(q)-1)
 			return errors.Join(err, l.Close())
@@ -1011,7 +1026,8 @@ func TestLookingIntoTheQueue(t *testing.T) {
 	dir := freeze(t, c.Queue)
 	must(t, os.RemoveAll(filepath.Dir(lastRun(t, dir)))) // no copy of the log needs it
 	see(filepath.Join(dir, "queue.db"), "two", false)
-	see(filepath.Join(dir, "queue.db"), "two", false)
+	must(t, os.Remove(filepath.Join(dir, store.ProofFile)))
+	see(filepath.Join(dir, "queue.db"), "two", false) // it may be all that is left
 	held := take(t, dir)
 	if err := Look(t.Context(), filepath.Join(dir, "queue.db"), nil); err == nil || !strings.Contains(err.Error(), "only holds a copy") {
 		t.Errorf("a copy whose queue runs elsewhere: %v", err)
@@ -1021,5 +1037,112 @@ func TestLookingIntoTheQueue(t *testing.T) {
 	must(t, q.Close())
 	if err := Look(t.Context(), filepath.Join(t.TempDir(), "queue.db"), nil); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("no queue: %v", err)
+	}
+}
+
+// An installed member listens at every address of its machine, so all of them say
+// the same of where they are. Raft tells the candidates of a term apart by that.
+func TestAMemberVotesForOnlyOne(t *testing.T) {
+	t.Parallel()
+	id := identity(t)
+	_, port, err := net.SplitHostPort(address(t))
+	must(t, err)
+	l, err := newLink("127.0.0.1:0", *id, "", func() (string, error) { return "one", nil })
+	must(t, err)
+	leader := raft.NewNetworkTransport(l, 1, 5*time.Second, io.Discard)
+	defer leader.Close()
+	here := raft.ServerAddress(l.Addr().String())
+	head := raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte("old"), Addr: []byte("old")}
+	begin := func(name, listen, at string, last uint64) *Node {
+		c := Config{ID: name, Listen: listen, Identity: id, Queue: take(t, t.TempDir()), Joins: true, Silence: 500 * time.Millisecond}
+		n, err := Start(c)
+		must(t, err)
+		must(t, SetLineage(c.Queue, "one"))
+		group := raft.Configuration{Servers: []raft.Server{{ID: "a", Address: here}, {ID: "b", Address: here}, {ID: "voter", Address: here}}}
+		has := []*raft.Log{{Index: 1, Term: 1, Type: raft.LogConfiguration, Data: raft.EncodeConfiguration(group)}}
+		for i := uint64(2); i <= last; i++ {
+			has = append(has, &raft.Log{Index: i, Term: 1, Type: raft.LogNoop})
+		}
+		leader.CloseStreams() // to the one that had this address before
+		var said raft.AppendEntriesResponse
+		must(t, leader.AppendEntries("", raft.ServerAddress(at), &raft.AppendEntriesRequest{RPCHeader: head, Term: 1, Entries: has}, &said))
+		if !said.Success {
+			t.Fatalf("%s doesn't follow: %+v", name, said)
+		}
+		return n
+	}
+	asked := make(chan *raft.RequestVoteRequest, 100)
+	over := make(chan struct{})
+	defer close(over)
+	go func() {
+		for {
+			select {
+			case <-over:
+				return
+			case ask := <-leader.Consumer():
+				if vote, ok := ask.Command.(*raft.RequestVoteRequest); ok {
+					asked <- vote
+					ask.Respond(&raft.RequestVoteResponse{}, nil)
+				} else {
+					ask.Respond(&raft.RequestPreVoteResponse{Granted: true}, nil)
+				}
+			}
+		}
+	}()
+	asks := func(name string, last uint64) *raft.RequestVoteRequest {
+		defer begin(name, ":"+port, net.JoinHostPort("127.0.0.1", port), last).Close()
+		for ask := range asked {
+			if string(ask.ID) == name {
+				ask.Term = 1000 // both in one
+				return ask
+			}
+		}
+		return nil
+	}
+	a, b := asks("a", 3), asks("b", 2)
+	at := address(t)
+	voter := begin("voter", at, at, 3)
+	defer func() { voter.Close() }()
+	votes := func(ask *raft.RequestVoteRequest) bool {
+		var said raft.RequestVoteResponse
+		must(t, leader.RequestVote("", raft.ServerAddress(at), ask, &said))
+		return said.Granted
+	}
+	for start := time.Now(); !votes(a); time.Sleep(50 * time.Millisecond) { // not while it hears the old leader
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("no vote for a")
+		}
+	}
+	if votes(b) {
+		t.Error("it votes for b too, in the same term, although b lacks an entry")
+	}
+
+	// It gets an entry that a lacks, and ends while it writes a vote for another. It
+	// must not take that for one for a, as its last vote was, and skip a's log.
+	var said raft.AppendEntriesResponse
+	must(t, leader.AppendEntries("", raft.ServerAddress(at), &raft.AppendEntriesRequest{RPCHeader: head, Term: 1001,
+		PrevLogEntry: 3, PrevLogTerm: 1, Entries: []*raft.Log{{Index: 4, Term: 1001, Type: raft.LogNoop}}}, &said))
+	if !said.Success {
+		t.Fatalf("no new entry: %+v", said)
+	}
+	c := voter.cfg
+	dir := filepath.Dir(c.Queue.Dir())
+	must(t, voter.Close())
+	c.Queue = take(t, dir)
+	_, logs, _, err := c.files()
+	must(t, err)
+	must(t, logs.SetUint64([]byte("CurrentTerm"), 1002))
+	must(t, logs.SetUint64([]byte("LastVoteTerm"), 1002)) // and here raft writes for whom
+	must(t, errors.Join(logs.Close(), c.Queue.Close()))
+	c.Queue = take(t, dir)
+	voter, err = Start(c)
+	must(t, err)
+	leader.CloseStreams()
+	a.Term = 1002
+	if votes(a) {
+		t.Error("it votes for a, which lacks an entry, after a crash in another vote")
+	}
+	if b.Term, b.LastLogIndex, b.LastLogTerm = 1002, 4, 1001; !votes(b) {
+		t.Error("it doesn't vote for b, which has everything")
 	}
 }

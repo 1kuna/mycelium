@@ -141,6 +141,9 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 		q.mu.RUnlock()
 	}
 	files := stored(spec)
+	if err := q.mayKeep(spec, files); err != nil {
+		return err
+	}
 	filesErr := q.statAll(ctx, "files", false, files)
 	if fileStoreUnavailable(filesErr) {
 		return filesErr
@@ -425,6 +428,59 @@ type copyKeeper interface {
 	Named([]contract.OwnedFile)
 	UsePolicy(contract.Policy)
 	Protect(context.Context, []contract.OwnedFile) error
+	Takes(owners map[string]int) error
+}
+
+// mayKeep refuses files that s is about to hold if nothing in reach may keep
+// them, and lets go of those that were already sent. Call without q.mu.
+func (q *Queue) mayKeep(s contract.Spec, files contract.FileManifest) error {
+	b, ok := q.cfg.Blobs.(copyKeeper)
+	if !ok || len(files) == 0 {
+		return nil
+	}
+	err := b.Takes(s.FileOwners())
+	if err != nil {
+		err = errors.Join(err, q.letGo(files))
+	}
+	return err
+}
+
+// letGo has the next sweep remove uploads that nothing else named.
+func (q *Queue) letGo(files contract.FileManifest) error {
+	sent := refs(files)
+	var drop []contract.FileRef
+	err := q.read(func(tx *store.Tx) error {
+		for _, f := range sent {
+			var row store.File
+			ok, err := tx.Get(store.Files, f.SHA256, &row)
+			if err != nil {
+				return err
+			}
+			if ok && len(row.For) == 0 && row.For != nil && !row.Seen.Equal(store.Dropped) {
+				drop = append(drop, f)
+			}
+		}
+		return nil
+	})
+	if err != nil || len(drop) == 0 {
+		return err
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tx(func(w *txn) error { w.drop = append(w.drop, drop...); return nil })
+}
+
+// checkHeld checks the files a worker reports for s, and waits until they would
+// survive the queue's machine. Call without q.mu.
+func (q *Queue) checkHeld(ctx context.Context, field string, s contract.Spec, files contract.FileManifest) error {
+	err := q.mayKeep(s, files)
+	if err == nil {
+		err = q.statAll(ctx, field, true, files)
+	}
+	if err == nil {
+		err = q.protect(ctx, s, files)
+	}
+	return err
 }
 
 // specOf is a live job's spec. Caller holds q.mu.
@@ -438,7 +494,12 @@ func (q *Queue) specOf(id string) contract.Spec {
 // protect returns once files, which s is about to hold, would survive the
 // queue's machine. Call without q.mu, before the decision that names them.
 func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
-	return q.protectFor(ctx, s.FileOwners(), refs(files))
+	err := q.protectFor(ctx, s.FileOwners(), refs(files))
+	var api *contract.APIError
+	if errors.As(err, &api) && api.Code == contract.CodeFileStaysHome {
+		err = errors.Join(err, q.letGo(files))
+	}
+	return err
 }
 
 // checkFiles waits for second copies of owner's files while it checks what the

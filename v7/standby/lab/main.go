@@ -20,10 +20,13 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -45,11 +48,11 @@ const token = "lab-token-lab-token-lab-token-lab"
 func main() {
 	log.SetFlags(log.Lmicroseconds)
 	if len(os.Args) < 2 {
-		log.Fatal("lab gen|node|load|watch|bench|cuts|restarts|fuse")
+		log.Fatal("lab gen|node|load|watch|terms|once|bench|cuts|restarts|fuse")
 	}
 	fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	must(map[string]func(*flag.FlagSet, []string) error{
-		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
+		"gen": gen, "identity": identity, "node": node, "load": loadMain, "watch": watch, "terms": terms, "once": onceMain, "bench": bench, "cuts": cuts, "restarts": restarts, "fuse": fuseMain, "sh": script,
 	}[os.Args[1]](fs, os.Args[2:]))
 }
 
@@ -87,11 +90,11 @@ func openQueue(dir string, member, leaves *dev.StandbyConfig) (*dev.QueueNode, h
 // node is one member, or with -plain today's queue.
 func node(fs *flag.FlagSet, args []string) error {
 	dir, id := fs.String("dir", "", ""), fs.String("id", "n1", "")
-	raftAddr, httpAddr := fs.String("raft", "", ""), fs.String("http", "", "")
+	httpAddr := fs.String("http", "", "")
 	seed, plain := fs.Bool("seed", false, "first member"), fs.Bool("plain", false, "")
 	silence, trailing := fs.Duration("silence", 2*time.Second, ""), fs.Uint64("trailing", 2048, "")
 	leave := fs.Bool("leave", false, "with -plain: end the copies of the other members first")
-	joining, seats := fs.String("joining", "", "where the members' queue answers with its identity"), fs.String("seats", "", "those addresses of all members")
+	joining, seats := fs.String("joining", "", "where this queue answers with its identity, such as :7332"), fs.String("seats", "", "those addresses of all members")
 	identity := fs.String("identity", "", "that identity, which every member has")
 	until := fs.String("until", "", "file with the Unix time at which this node ends for good, with status 0")
 	fs.Parse(args)
@@ -120,6 +123,7 @@ func node(fs *flag.FlagSet, args []string) error {
 		}
 		w.WriteHeader(http.StatusMisdirectedRequest)
 	})
+	mux.Handle("/debug/pprof/", http.DefaultServeMux)
 	mux.HandleFunc("/lab/here", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "lab") })
 	var part *dev.StandbyConfig
 	if !*plain || *leave {
@@ -128,12 +132,14 @@ func node(fs *flag.FlagSet, args []string) error {
 			return err
 		}
 		all := strings.Split(*seats, ",")
-		_, port, err := net.SplitHostPort(*joining)
-		if err != nil {
+		part = &dev.StandbyConfig{Config: standby.Config{Machine: *id, Joins: !*seed, Silence: *silence, Trailing: *trailing, Identity: &cert},
+			Package: contract.SeatPackage{Token: token}, Seats: all}
+		if err := part.Joined(*joining); err != nil {
 			return err
 		}
-		part = &dev.StandbyConfig{Config: standby.Config{Machine: *id, Listen: *raftAddr, Joins: !*seed, Silence: *silence, Trailing: *trailing, Identity: &cert},
-			Package: contract.SeatPackage{Token: token, Joining: ":" + port}, Seats: all}
+		if *seed { // a real home has no such list. On one computer it can't do without: the ports differ
+			part.Seats = slices.DeleteFunc(slices.Clone(all), func(at string) bool { return strings.HasSuffix(at, part.Package.Joining) })
+		}
 		if !*leave {
 			go works(*dir, *id, contract.Fingerprint(cert.Certificate[0]), all)
 		}
@@ -146,13 +152,27 @@ func node(fs *flag.FlagSet, args []string) error {
 	}
 	if part != nil {
 		part.Started = func(n *standby.Node) {
+			// Raft calls the filter as soon as this member wins, before the next term can begin.
+			n.Raft.RegisterObserver(raft.NewObserver(nil, false, func(o *raft.Observation) bool {
+				if o.Data == raft.Leader {
+					line, _ := os.ReadFile(filepath.Join(*dir, "queue", store.StandbyDir, "lineage"))
+					log.Printf("LEADS term %d of %s as %s", n.Raft.CurrentTerm(), line, n.ID())
+					go os.Stderr.Sync()
+				}
+				return false
+			}))
 			mux.HandleFunc("/lab/move", func(w http.ResponseWriter, r *http.Request) {
 				start := time.Now()
 				var to raft.ServerID
+				name := r.URL.Query().Get("to") // any member if it's empty
 				for _, s := range n.Servers() {
-					if standby.MachineOf(s.ID) == r.URL.Query().Get("to") {
+					if standby.MachineOf(s.ID) == name && s.Suffrage == raft.Voter {
 						to = s.ID
 					}
+				}
+				if to == "" && name != "" { // Move would pick another one
+					fmt.Fprintln(w, "it has no vote yet")
+					return
 				}
 				err := n.Move(to)
 				log.Printf("MOVED in %s: %v", time.Since(start), err)
@@ -168,7 +188,7 @@ func node(fs *flag.FlagSet, args []string) error {
 						votes = append(votes, standby.MachineOf(s.ID))
 					}
 				}
-				json.NewEncoder(w).Encode(map[string]any{"id": *id, "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
+				json.NewEncoder(w).Encode(map[string]any{"id": *id, "self": n.ID(), "servers": n.Servers(), "votes": votes, "state": n.Raft.State().String(), "applied": n.Raft.AppliedIndex(), "last": n.Raft.LastIndex(),
 					"term": n.Raft.CurrentTerm(), "entries": n.Shipped().Commits, "bytes": n.Shipped().Bytes, "stats": n.Raft.Stats()})
 			})
 		}
@@ -189,7 +209,9 @@ func node(fs *flag.FlagSet, args []string) error {
 		}()
 	}
 	q.Serving()
-	err = q.Run(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	err = q.Run(ctx)
 	log.Printf("ENDS %v", err)
 	time.AfterFunc(3*time.Second, func() {
 		buf := make([]byte, 1<<20)

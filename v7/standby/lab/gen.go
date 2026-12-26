@@ -41,6 +41,7 @@ func files(r *rand.Rand, n int) contract.FileManifest {
 func gen(fs *flag.FlagSet, args []string) error {
 	dir, jobs, avg := fs.String("dir", "", ""), fs.Int("jobs", 5600, ""), fs.Int("files", 1500, "largest input list")
 	lock := fs.Int("lock", 0, "KB of lock files that every job repeats, base64 included")
+	sets := fs.Int("locks", 40, "how many different sets of lock files there are")
 	logs := fs.Int("logs", 0, "KB of output per job, beside a few lines")
 	fs.Parse(args)
 	must(os.MkdirAll(filepath.Dir(database(*dir)), 0o700))
@@ -49,7 +50,7 @@ func gen(fs *flag.FlagSet, args []string) error {
 		return err
 	}
 	r, now := rand.New(rand.NewPCG(1, 2)), time.Now().UTC()
-	locks := make([]contract.Environment, 40) // as many projects and versions
+	locks := make([]contract.Environment, *sets)
 	for i := range locks {
 		if *lock > 0 {
 			var text strings.Builder
@@ -66,7 +67,7 @@ func gen(fs *flag.FlagSet, args []string) error {
 				sum := sha256.Sum256([]byte(fmt.Sprint(i)))
 				id := hex.EncodeToString(sum[:8])
 				j := &store.Job{ID: id, Spec: contract.Spec{Name: "job", Project: fmt.Sprintf("p%d", i%9), Class: "experiment", Priority: "experiment",
-					Run: contract.RunSpec{Command: []string{"python", "train.py", fmt.Sprint(i)}}, Files: files(r, r.IntN(*avg)), Environment: locks[r.IntN(len(locks))]},
+					Run: contract.RunSpec{Command: []string{"python", "train.py", fmt.Sprint(i)}}, Files: files(r, r.IntN(*avg)), Environment: locks[i%len(locks)]},
 					State: contract.StateSucceeded, Queued: at.Add(-time.Hour), WaitingSince: at.Add(-time.Hour), Revision: 3, Attempt: 1, Starts: 1, FinishedAt: &at,
 					Outputs: files(r, r.IntN(8))}
 				if err := tx.PutJob(j); err != nil {
