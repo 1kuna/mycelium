@@ -17,6 +17,7 @@ test('watch presents the single-computer comparison as an estimate', () => {
     make() {},
     put: (element, text) => { element.textContent = text; },
     hide: false,
+    newsSignature: undefined,
     num: String,
     plural: (n, label) => n + ' ' + label + 's',
     span: n => n + ' seconds',

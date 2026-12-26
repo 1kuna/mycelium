@@ -19,6 +19,7 @@ test('watch labels the counts from accepted runs as successful', () => {
       if (!elements.has(id)) {
         elements.set(id, {
           children: [],
+          contains() { return false; },
           replaceChildren(...children) { this.children = children; },
           append(...children) { this.children.push(...children); },
           setAttribute() {},
@@ -29,6 +30,8 @@ test('watch labels the counts from accepted runs as successful', () => {
     make: (_tag, _class, text) => text,
     put: (element, text) => { element.textContent = text; },
     hour() {},
+    document: {activeElement: null},
+    newsSignature: undefined,
     hide: true,
     num: String,
     plural: (n, label) => n + ' ' + label + (n === 1 ? '' : 's'),

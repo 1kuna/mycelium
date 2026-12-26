@@ -242,13 +242,18 @@ function listJobs(r){
   const m=r.last;
   r.jobs.replaceChildren(...(m.jobs.length?m.jobs.map(j=>{const li=make('li');li.append(make('b','',work(j.name)),' '+(phases[j.phase]||'for '+span(Math.max(0,(r.at-Date.parse(j.since))/1000))));return li}):[make('li','','No jobs on it.')]),...(m.running>m.jobs.length?[make('li','','and '+num(m.running-m.jobs.length)+' more')]:[]));
 }
+let newsSignature;
 function side(p,at){
   const w=p.waiting;
   $('why').replaceChildren(...(w.total?w.why.map(r=>{const li=make('li');li.append(make('b','',num(r.count)),make('span','',reason(r.text)));return li}):[make('li','muted','Nothing. Everything sent has a place.')]),...(w.paused?[make('li','muted',num(w.paused)+(w.paused===1?' more is':' more are')+' paused until someone resumes '+(w.paused===1?'it.':'them.'))]:[]));
   const next=[];for(const j of w.next)if(!next.includes(work(j.name)))next.push(work(j.name));
   const more=next.length>4;put($('next'),w.total&&!hide?'Next up: '+next.slice(0,4).join(', ')+(more?' and others':'')+'.':'');
   const news=p.notes.map(n=>({at:Date.parse(n.at),text:story(n)})).reverse().slice(0,8);
-  $('news').replaceChildren(...(news.length?news.map(n=>{const li=make('li','',n.text);li.prepend(make('span','when',clock(n.at)));return li}):[make('li','muted','No computer has joined or left since the queue started.')]));
+  const signature=JSON.stringify(news);
+  if(signature!==newsSignature){
+    newsSignature=signature;
+    $('news').replaceChildren(...(news.length?news.map(n=>{const li=make('li','',n.text);li.prepend(make('span','when',clock(n.at)));return li}):[make('li','muted','No computer has joined or left since the queue started.')]));
+  }
   const d=p.done;$('didbox').hidden=!d||!d.today;
   if(d&&d.today){
     put($('did'),plural(d.today,'successful run')+' in the last day: '+span(d.seconds)+' of running time.');
