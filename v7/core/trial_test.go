@@ -1375,10 +1375,11 @@ func TestProductionRefusesRebuiltResults(t *testing.T) {
 	})
 }
 
-// A trial that fills its machine's disk or memory waits before it tries again.
+// A trial that fills its machine's disk or memory, or whose program could not
+// write down what it saw, waits before it tries again and settles nothing.
 func TestATrialShortOfRoomWaits(t *testing.T) {
 	t.Parallel()
-	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom, contract.CauseFormReportCut} {
 		f := newFormRig(t, 1)
 		f.job(t)
 		f.job(t)
@@ -1392,6 +1393,9 @@ func TestATrialShortOfRoomWaits(t *testing.T) {
 		}
 		if tries != 1 {
 			t.Errorf("%s: %d tries in %d seconds", code, tries, 12)
+		}
+		if slices.ContainsFunc(f.q.obs, func(o contract.Observation) bool { return o.Form != nil && (o.Form.Refused != "" || o.Form.Shown) }) {
+			t.Errorf("%s: settled the form", code)
 		}
 	}
 }
