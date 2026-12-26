@@ -126,7 +126,7 @@ button:active{transform:scale(.97)}
 const $=id=>document.getElementById(id), still=matchMedia('(prefers-reduced-motion:reduce)'), dark=matchMedia('(prefers-color-scheme:dark)');
 const num=n=>Math.round(n).toLocaleString(), plural=(n,w)=>num(n)+' '+w+(Math.round(n)===1?'':'s');
 const words=['No','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten','Eleven','Twelve'];
-const count=n=>words[n]||num(n), gb=b=>{const g=b/2**30;return g<10?Math.round(g*10)/10:Math.round(g)};
+const count=n=>words[n]||num(n), gb=b=>{const g=b/2**30;return (g<10?Math.round(g*10)/10:Math.round(g)).toLocaleString()};
 const span=s=>s<1?'under a second':s<90?plural(s,'second'):s<5400?plural(s/60,'minute'):s<172800?(Math.round(s/360)/10).toLocaleString()+' hours':plural(s/86400,'day');
 const clock=t=>new Date(t).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
 const share=v=>v>0&&v<.01?'<1%':Math.round(v*100)+'%';
@@ -193,7 +193,7 @@ function tell(p){
   const lost=!n&&p.machines.some(m=>m.state==='quiet');
   put($('say'),n===0?(lost?'No computer is answering.':'No computers here yet.'):count(n)+(n===1?' computer, ':' computers, ')+(running?(n===1?'hard at work.':'working as one.'):cores&&used/cores>.15?'busy with other work.':n===1?'resting.':'resting as one.'));
   $('power').replaceChildren();
-  if(n){$('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',num(gb(mem))+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ',make('b','',share(cores?used/cores:0)),' of the processors busy now.')}
+  if(n){$('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',gb(mem)+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ',make('b','',share(cores?used/cores:0)),' of the processors busy now.')}
   else $('power').append(lost?'Its work waits for it to come back, or for another. Attach one with ':'Attach one with ',make('b','','myce attach'),' and it appears here.');
   $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' finished in the last day.']:['.']));
   $('c').setAttribute('aria-label',$('say').textContent+' '+$('power').textContent+' '+$('flow').textContent);
@@ -219,11 +219,11 @@ function pcs(p,at){
     put(r.k,m.state==='here'?(m.running?plural(m.running,'job'):idle(m)):m.state==='leaving'?'leaving, handing over '+plural(m.running,'job'):m.state==='quiet'?'not answering, '+gone:m.state==='resting'?'its owner is using it':'switched off for work');
     const on=m.state!=='quiet';
     if(m.used!=null&&on)fill(r.c,share(m.cores?m.used/m.cores:0)+' busy',m.cores?m.used/m.cores:0,plural(m.cores,'core'));else fill(r.c,plural(m.cores,'core'),null,'');
-    if(m.memory_used!=null&&on)fill(r.m,num(gb(m.memory_used))+' of '+num(gb(m.memory))+' GB',m.memory_used/m.memory,'memory');else fill(r.m,num(gb(m.memory))+' GB',null,'memory');
+    if(m.memory_used!=null&&on)fill(r.m,gb(m.memory_used)+' of '+gb(m.memory)+' GB',m.memory_used/m.memory,'memory');else fill(r.m,gb(m.memory)+' GB',null,'memory');
     const gs=m.graphics||[],busy=gs.filter(g=>g.busy!=null),card=gs.filter(g=>g.memory_used!=null);
     if(!gs.length)fill(r.g,'',null,'');
     else if(busy.length&&on){const b=busy.reduce((s,g)=>s+g.busy,0)/busy.length;fill(r.g,share(b)+' busy',b,gs.length>1?gs.length+' graphics':'graphics')}
-    else if(card.length&&on){const u=card.reduce((s,g)=>s+g.memory_used,0),t=card.reduce((s,g)=>s+g.memory,0);fill(r.g,num(gb(u))+' of '+num(gb(t))+' GB',u/t,'graphics memory')}
+    else if(card.length&&on){const u=card.reduce((s,g)=>s+g.memory_used,0),t=card.reduce((s,g)=>s+g.memory,0);fill(r.g,gb(u)+' of '+gb(t)+' GB',u/t,'graphics memory')}
     else fill(r.g,gs.length>1?gs.length+' graphics':'Graphics',null,on?'use not measured':'');
     if(r.el.open)listJobs(r);
     if($('pcs').children[i]!==r.el)$('pcs').insertBefore(r.el,$('pcs').children[i]||null);
@@ -525,7 +525,7 @@ const tip=$('tip');
 function under(e){const r=cv.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;for(const c of cells.values())if(Math.hypot(c.x-x,c.y-y)<c.r)return c}
 cv.onpointermove=e=>{
   const c=under(e);cv.style.cursor=c?'pointer':'';if(!c){tip.className='';return}
-  const m=c.m,bits=[m.used!=null?m.used.toFixed(1)+' of '+plural(m.cores,'core')+' busy':plural(m.cores,'core'),m.memory_used!=null?num(gb(m.memory_used))+' of '+num(gb(m.memory))+' GB of memory in use':'',m.running?plural(m.running,'job')+(hide?'':': '+[...new Set(m.jobs.map(j=>j.name))].slice(0,4).join(', ')):'no jobs'];
+  const m=c.m,bits=[m.used!=null?m.used.toFixed(1)+' of '+plural(m.cores,'core')+' busy':plural(m.cores,'core'),m.memory_used!=null?gb(m.memory_used)+' of '+gb(m.memory)+' GB of memory in use':'',m.running?plural(m.running,'job')+(hide?'':': '+[...new Set(m.jobs.map(j=>j.name))].slice(0,4).join(', ')):'no jobs'];
   tip.replaceChildren(make('b','',pc(m.id,m.name,m.os)),...bits.filter(Boolean).map(b=>make('div','',b)));
   const w=tip.offsetWidth,h=tip.offsetHeight;tip.style.transform='translate('+Math.max(8,Math.min(W-w-8,c.x-w/2))+'px,'+(c.y-c.r-h-6>0?c.y-c.r-h-6:Math.min(H-h-6,c.y+c.r+8))+'px)';tip.className='on';
 };
