@@ -141,7 +141,12 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 	for batch := range slices.Chunk(ids, 12) {
 		replies := jobStatusReplies(ctx, c, batch)
 		for i, id := range batch {
-			if err := replies[i].err; err != nil {
+			var j contract.Job
+			err := replies[i].err
+			if err == nil && !asJSON {
+				err = json.Unmarshal(replies[i].raw, &j)
+			}
+			if err != nil {
 				if len(ids) == 1 || ctx.Err() != nil {
 					return err
 				}
@@ -153,10 +158,6 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 					return err
 				}
 				continue
-			}
-			var j contract.Job
-			if err := json.Unmarshal(replies[i].raw, &j); err != nil {
-				return err
 			}
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
@@ -190,14 +191,18 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 }
 
 type jobStatusReply struct {
-	raw []byte
+	raw json.RawMessage
 	err error
 }
 
 func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []jobStatusReply {
 	replies := make([]jobStatusReply, len(ids))
 	get := func(i int, id string) {
-		replies[i].err = c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw)
+		if err := c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw); err != nil {
+			replies[i].err = err
+		} else if len(replies[i].raw) == 0 || replies[i].raw[0] != '{' {
+			replies[i].err = errors.New("job status reply is not a JSON object")
+		}
 	}
 	if len(ids) == 1 {
 		get(0, ids[0])

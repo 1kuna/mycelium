@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -112,6 +114,34 @@ func TestStatusSaysASharedHoldOnce(t *testing.T) {
 	lines := groupLines(rows, 12, 5, "elsewhere")
 	if len(lines) != 13 || lines[0] != "j0 j1 j2 j3 j4 and 35 more queued. same reason" || lines[12] != "9 more: elsewhere" {
 		t.Fatalf("%q", lines)
+	}
+}
+
+func TestStatusReportsOtherJobsAfterMalformedReply(t *testing.T) {
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/jobs/broken":
+			fmt.Fprint(w, `{"id":`)
+		case "/api/jobs/nonobject":
+			fmt.Fprint(w, `null`)
+		case "/api/jobs/done":
+			fmt.Fprint(w, `{"id":"done","state":"succeeded"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer queue.Close()
+	for _, jsonOutput := range []bool{false, true} {
+		args := []string{"status", "broken", "nonobject", "done"}
+		want := "done succeeded\n"
+		if jsonOutput {
+			args = append(args, "--json")
+			want = `{"id":"done","state":"succeeded"}` + "\n"
+		}
+		out, diagnostic, code := runCLI(t, queue.URL, "", args...)
+		if code != 1 || out != want || !strings.Contains(diagnostic, "broken: ") || !strings.Contains(diagnostic, "nonobject: ") {
+			t.Errorf("json=%v: exit %d, output %q, diagnostic %q", jsonOutput, code, out, diagnostic)
+		}
 	}
 }
 
