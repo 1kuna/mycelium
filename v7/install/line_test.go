@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -24,6 +25,32 @@ import (
 )
 
 var printedLine = regexp.MustCompile(`curl .* \| sh -s ([0-9]{8})`)
+
+type unreadableRelease struct{ contract.Queue }
+
+func (unreadableRelease) Setting(context.Context, string) ([]byte, error) {
+	return nil, errors.New("generated settings read error")
+}
+
+func TestAttachLineReportsUnreadableRelease(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "myce")
+	if err := os.WriteFile(exe, []byte("generated program"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	h := LineHandler(unreadableRelease{}, Door{}, exe, "")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://queue.example"+RouteLine, nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "could not read its release") ||
+		strings.Contains(w.Body.String(), "generated settings read error") {
+		t.Fatalf("attach script returned %d: %s", w.Code, w.Body.String())
+	}
+
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://queue.example"+RouteProgram+"?os=example&arch=example", nil))
+	if w.Code != http.StatusInternalServerError || strings.Contains(w.Body.String(), "generated settings read error") {
+		t.Fatalf("foreign program returned %d: %s", w.Code, w.Body.String())
+	}
+}
 
 // lineServer is a queue whose program is a script that says how it was run.
 func lineServer(t *testing.T) (*attachQueue, *httptest.Server, *client.Client, string) {
@@ -173,7 +200,7 @@ func TestLineForAnotherKindOfComputer(t *testing.T) {
 		"Darwin x86_64": "Intel Macs can't attach", "FreeBSD amd64": "needs Linux or a Mac",
 	} {
 		system, machine, _ := strings.Cut(kind, " ")
-		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil)
+		script := "uname() { case $1 in -s) echo " + system + " ;; *) echo " + machine + " ;; esac; }\n" + attachScript("https://192.0.2.1:7332", nil, false)
 		cmd := exec.Command("sh", "-s", "12345678")
 		cmd.Stdin = strings.NewReader(script)
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), want) {
@@ -242,5 +269,19 @@ func TestLineNamesAnAddressThatWorks(t *testing.T) {
 	}
 	if got, err := hubAddress("http://127.0.0.1:7331", 7332); err == nil && (!strings.HasSuffix(got, ":7332") || strings.HasPrefix(got, "127.")) {
 		t.Errorf("on the hub: %q", got)
+	}
+}
+
+func TestSameKindAttachSurvivesUnreadableRelease(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "myce")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\n[ \"$1\" = version ] && exit 0\necho attached\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewTLSServer(LineHandler(unreadableRelease{}, Door{}, exe, ""))
+	defer srv.Close()
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", `curl -fsSk "$1" | sh -s 12345678`, "attach", srv.URL+RouteLine)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "attached") {
+		t.Fatalf("same-kind attach: %v\n%s", err, out)
 	}
 }
