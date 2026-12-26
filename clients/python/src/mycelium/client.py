@@ -1563,13 +1563,20 @@ class Client:
         """Return all jobs, including terminal history, using bounded pages."""
         result = []
         before = None
+        seen_cursors = set()
         while True:
             snapshot = self.status(jobs="all", project=project, before=before)
             result.extend(snapshot.get("jobs") or [])
             result.extend(snapshot.get("paused") or [])
             before = (snapshot.get("jobs_page") or {}).get("next_before")
-            if not before:
+            if before is None or before == "":
                 return result
+            if not isinstance(before, str) or before in seen_cursors:
+                raise APIError(502, json.dumps({
+                    "code": "status_reply_invalid",
+                    "error": "queue returned an invalid or repeated status page cursor",
+                }))
+            seen_cursors.add(before)
 
     def _read_job(self, job_id: str, *, timeout: float | None = None, wait: bool = False,
                   retry: bool = True, deadline: float | None = None) -> dict[str, Any]:

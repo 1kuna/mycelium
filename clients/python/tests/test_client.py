@@ -1216,6 +1216,16 @@ class StatusPagingTests(unittest.TestCase):
             self.assertEqual(client.list(project="example"), [paused, old])
             call.assert_called_with("GET", "/api/status?jobs=all&project=example&before=held")
 
+    def test_list_rejects_a_repeated_status_cursor(self):
+        client = Client("http://queue.example", "fixture")
+        pages = [{"jobs": [{"id": cursor}], "jobs_page": {"next_before": cursor}}
+                 for cursor in ("first", "second", "first")]
+        with patch.object(client, "_call", side_effect=pages) as call:
+            with self.assertRaises(APIError) as refused:
+                client.list(project="example")
+        self.assertEqual(refused.exception.code, "status_reply_invalid")
+        self.assertEqual(call.call_count, 3)
+
     def test_status_default_full_and_paged_list(self):
         client = Client("http://queue.example", "fixture")
         with patch.object(client, "_call", return_value={}) as call:
