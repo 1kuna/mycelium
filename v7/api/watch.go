@@ -37,6 +37,8 @@ type Watch struct {
 	tag      string
 	plain    []byte
 	zipped   []byte
+
+	batchLast *contract.Observation
 }
 
 type seen struct {
@@ -697,8 +699,14 @@ func (w *Watch) picture() (tag string, plain, zipped []byte, err error) {
 	}
 	p := draw(s)
 	if s.runs != nil {
-		if len(s.runs) != w.batchLen {
-			w.batchLen, w.batch = len(s.runs), largestBatch(s.runs)
+		// Observations are immutable. Retention can replace their backing
+		// slice while a new completion leaves its length unchanged.
+		var last *contract.Observation
+		if len(s.runs) > 0 {
+			last = &s.runs[len(s.runs)-1]
+		}
+		if len(s.runs) != w.batchLen || last != w.batchLast {
+			w.batchLen, w.batchLast, w.batch = len(s.runs), last, largestBatch(s.runs)
 		}
 		p.Done = drawDone(s, w.batch)
 	}
