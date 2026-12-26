@@ -47,9 +47,13 @@ func procTable() ([]procInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	return scanDarwinProcesses(pids, shortInfo, uniqueIDs, unix.Getsid), nil
+}
+
+func scanDarwinProcesses(pids []int, info func(int) (bsdShortInfo, error), identity func(int) (uniqueInfo, error), session func(int) (int, error)) []procInfo {
 	out := make([]procInfo, 0, len(pids))
 	for _, pid := range pids {
-		b, err := shortInfo(pid)
+		b, err := info(pid)
 		if err != nil {
 			if _, err := unix.SysctlKinfoProc("kern.proc.pid", pid); err != nil {
 				out = append(out, procInfo{pid: pid, unready: true}) // or reaped since the list was read: the next list drops it
@@ -58,17 +62,18 @@ func procTable() ([]procInfo, error) {
 		}
 		// Capture identity before membership. A PID reused after this
 		// lookup will fail the birth check at signal time.
-		u, err := uniqueIDs(pid)
-		if err != nil {
-			continue
+		u, birthErr := identity(pid)
+		sid, sessionErr := session(pid)
+		if sessionErr != nil {
+			sid = 0
 		}
-		sid, err := unix.Getsid(pid)
-		if err != nil {
+		if birthErr != nil || sessionErr != nil {
+			out = append(out, procInfo{pid: pid, ppid: int(b.PPID), sid: sid, unready: true})
 			continue
 		}
 		out = append(out, procInfo{pid: pid, ppid: int(b.PPID), sid: sid, birth: u.birth(), zombie: b.Status == 5})
 	}
-	return out, nil
+	return out
 }
 
 // listPids is proc_listpids(kind, arg).

@@ -136,7 +136,7 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 	for _, p := range table {
 		switch {
 		case p.unready:
-			g.unsure++
+			continue
 		case p.zombie:
 			if p.ppid == g.sid {
 				g.reaper.zombies++
@@ -166,7 +166,7 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 	for grew := true; grew; {
 		grew = false
 		for _, p := range table {
-			if !p.zombie && !in[p.pid] && in[p.ppid] {
+			if !p.zombie && !p.unready && !in[p.pid] && in[p.ppid] {
 				in[p.pid], grew = true, true
 			}
 		}
@@ -174,6 +174,21 @@ func (g *sessionGroup) liveMembers(table []procInfo) ([]int, error) {
 	known := map[int]string{}
 	var out []int
 	for _, p := range table {
+		if p.unready {
+			// A different session and a definite absence of this attempt's
+			// mark can place a process even without its birth identity.
+			outside := p.sid > 0 && p.sid != g.sid && p.pid != g.sid && p.ppid != g.sid && !in[p.ppid]
+			if outside && g.known[p.pid] == "" && g.marked != nil {
+				if member, sure := g.marked(p.pid); sure && !member {
+					continue
+				}
+			}
+			g.unsure++
+			if birth := g.known[p.pid]; birth != "" {
+				known[p.pid] = birth
+			}
+			continue
+		}
 		if in[p.pid] {
 			known[p.pid] = p.birth
 			out = append(out, p.pid)
