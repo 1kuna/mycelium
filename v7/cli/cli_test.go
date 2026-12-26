@@ -708,6 +708,16 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
 		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
+	t.Run("documented batch limit", func(t *testing.T) {
+		guide, err := os.ReadFile("../../docs/jobs.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("queue requests of up to %d IDs each", contract.WaitBatchSize)
+		if !strings.Contains(strings.Join(strings.Fields(string(guide)), " "), want) {
+			t.Errorf("the guide should describe the per-request limit as %q", want)
+		}
+	})
 	for _, first := range []int{1, 2} {
 		t.Run(fmt.Sprintf("hold-in-batch-%d", first), func(t *testing.T) {
 			var calls atomic.Int64
