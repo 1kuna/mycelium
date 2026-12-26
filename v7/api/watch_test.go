@@ -254,6 +254,29 @@ func bigQueue(jobs int) (contract.Snapshot, contract.Plan, []contract.Observatio
 	return s, p, runs
 }
 
+func TestWatchHistoryDoesNotCountUnmeasuredCoresAsBusy(t *testing.T) {
+	w := &Watch{}
+	m := watchedMachineView("sample", 8, 0)
+	m.Sample = contract.Sample{}
+	seePicture(t, w, contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}}, contract.Plan{}, nil)
+	_, body, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		History []struct {
+			Cores int      `json:"cores"`
+			Used  *float64 `json:"used"`
+		} `json:"history"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.History) != 1 || wire.History[0].Cores != 8 || wire.History[0].Used != nil {
+		t.Fatalf("wanted eight cores with no busy reading: %s", body)
+	}
+}
+
 // What the queue pays inside its lock, and what one picture costs outside it.
 func BenchmarkWatch5000(b *testing.B) {
 	s, p, runs := bigQueue(5000)

@@ -306,7 +306,7 @@ function nearestMoment(at){
   return hist.reduce((p,q)=>Math.abs(q.t-at)<Math.abs(p.t-at)?q:p);
 }
 function momentText(h){
-  return clock(h.t*1000)+': '+num(h.used)+' of '+plural(h.cores,'core')+' busy, '+plural(h.n,'computer')+', '+num(h.waiting)+' waiting';
+  return clock(h.t*1000)+': '+(h.used==null?'processor use not measured, ':num(h.used)+' of '+plural(h.cores,'core')+' busy, ')+plural(h.n,'computer')+', '+num(h.waiting)+' waiting';
 }
 function showMoment(){
   const h=pointerAt==null?(sampleAt==null?null:nearestMoment(sampleAt)):nearestMoment(pointerAt);
@@ -332,9 +332,18 @@ historySample.onfocus=historySample.oninput=selectMoment;
 function hour(p){
   hist=p.history||[];$('hour').hidden=hist.length<4;if(hist.length<4)return;
   const a=hist[0].t,b=hist[hist.length-1].t,top=Math.max(1,...hist.map(h=>h.cores)),x=t=>(t-a)/(b-a)*1000,y=v=>100-v/top*94;
-  let edge='',used='';
-  hist.forEach((h,i)=>{edge+=(i?'H'+x(h.t).toFixed(1)+'V':'M0 ')+y(h.cores).toFixed(1);used+=(i?'H'+x(h.t).toFixed(1)+'V':'M0 ')+y(h.used).toFixed(1)});
-  const s=$('plot').firstChild;s.children[0].setAttribute('d',edge+'V100H0Z');s.children[1].setAttribute('d',used+'V100H0Z');s.children[2].setAttribute('d',edge);
+  let edge='',used='',start=null;
+  hist.forEach((h,i)=>{
+    const point=x(h.t).toFixed(1);
+    edge+=(i?'H'+point+'V':'M0 ')+y(h.cores).toFixed(1);
+    if(h.used==null){
+      if(start!=null){used+='H'+point+'V100H'+start+'Z';start=null}
+    }else if(start==null){
+      start=point;used+='M'+point+' 100V'+y(h.used).toFixed(1);
+    }else used+='H'+point+'V'+y(h.used).toFixed(1);
+  });
+  if(start!=null)used+='V100H'+start+'Z';
+  const s=$('plot').firstChild;s.children[0].setAttribute('d',edge+'V100H0Z');s.children[1].setAttribute('d',used);s.children[2].setAttribute('d',edge);
   put($('hourtitle'),b-a>3300?'The last hour':'The last '+span(b-a));put($('from'),clock(a*1000));
   const selected=sampleAt==null?hist[hist.length-1]:nearestMoment(sampleAt);
   historySample.max=hist.length-1;

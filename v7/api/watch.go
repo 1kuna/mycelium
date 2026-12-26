@@ -71,12 +71,12 @@ func (w *Watch) See(snap contract.Snapshot, plan contract.Plan, runs []contract.
 
 // moment is the whole at one time. The page draws the last hour from these.
 type moment struct {
-	At        int64   `json:"t"` // Unix seconds
-	Computers int     `json:"n"`
-	Cores     float64 `json:"cores"`
-	Used      float64 `json:"used"`
-	Running   int     `json:"running"`
-	Waiting   int     `json:"waiting"`
+	At        int64    `json:"t"` // Unix seconds
+	Computers int      `json:"n"`
+	Cores     float64  `json:"cores"`
+	Used      *float64 `json:"used"`
+	Running   int      `json:"running"`
+	Waiting   int      `json:"waiting"`
 }
 
 // note is one computer coming or going, and what became of its work.
@@ -128,6 +128,8 @@ func (w *Watch) note() {
 	starting := watchStarting(s.plan)
 	present := map[string]bool{}
 	m := moment{At: now.Unix()}
+	var used float64
+	measured := true
 	for i := range s.snap.Machines {
 		mv := &s.snap.Machines[i]
 		state := watchState(mv)
@@ -166,7 +168,11 @@ func (w *Watch) note() {
 		if state == "here" {
 			m.Computers++
 			m.Cores += float64(g.cores)
-			m.Used += coresUsed(mv)
+			if mv.Sample.At.IsZero() {
+				measured = false
+			} else {
+				used += coresUsed(mv)
+			}
 		}
 		m.Running += len(g.jobs)
 	}
@@ -182,6 +188,9 @@ func (w *Watch) note() {
 		if watchWaits(&s.snap.Jobs[i], starting) {
 			m.Waiting++
 		}
+	}
+	if measured {
+		m.Used = &used
 	}
 	w.follow(s, here, now)
 	if n := len(w.history); n > 0 && m.At < w.history[n-1].At {
