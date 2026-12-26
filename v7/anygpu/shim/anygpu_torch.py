@@ -230,7 +230,7 @@ def install(torch):
             y = x.to(longer.get(x.dtype, x.dtype), copy=True)
             return y.mul_(signs(y, gen).mul_(step).add_(1)) if step and x.dtype in longer else y
         def once(x):
-            if is_t(x): return memo.setdefault(id(x), one(x)) if id(x) not in memo else memo[id(x)]
+            if is_t(x): return memo.setdefault(id(x), once_each(x, one)) if id(x) not in memo else memo[id(x)]
             return longer.get(x, x) if isinstance(x, torch.dtype) else x
         a, k = tree_map(once, args), tree_map(once, kw)
         try: return run(*a, **k)
@@ -307,7 +307,9 @@ def install(torch):
         torch.zeros((), device=REAL).cpu() if real == "mps" else getattr(torch, real).synchronize()
     def is_t(x): return isinstance(x, Tensor)
     def on_gpu(x): return is_t(x) and T_DEVICE(x).type == real
-    def cpu(x): return x.detach().cpu().clone() if is_t(x) else (Device("cpu") if type(x) is Device else x)
+    def held(x): return tuple(slice(0, 1) if step == 0 else slice(None) for step in x.stride())      # a table spread over the others holds one row
+    def once_each(x, do): return do(x[held(x)]).expand(x.shape) if x.layout is torch.strided and not x.is_nested and 0 in x.stride() and x.numel() else do(x)
+    def cpu(x): return once_each(x.detach(), lambda x: x.cpu().clone()) if is_t(x) else (Device("cpu") if type(x) is Device else x)
 
     def sig(f, flat):
         """(the kind of call: its operation, formats and rough sizes; what else differs between calls of a kind). A learning rate
@@ -444,6 +446,11 @@ def install(torch):
         if op == "lerp": return flat64(x).abs() + flat64(named.get("end", named.get("tensors1"))).abs()             # some go from the end back to the start
         if op == "_log_softmax_backward_data": return flat64(grad).abs() + (flat64(grad) - r).abs()          # less e^x times a sum, and that is all of it where e^x is almost 1
         if "sumexp" in op: return 1 + r.abs()                                            # rounding a sum moves its logarithm by as much
+        if m := re.fullmatch(r"_?upsample_(?:linear|bilinear|bicubic|trilinear)(\d)d(?:_aa)?(_backward)?", op):      # how much each neighbour counts follows from its position, which is rounded
+            y, n, to = (grad if m[2] else x).abs().double(), int(m[1]), ref.shape[-int(m[1]):]
+            near = lambda y: getattr(torch.nn.functional, f"max_pool{n}d")(y, 5, 1, 2)
+            size = near(getattr(torch.nn.functional, f"adaptive_max_pool{n}d")(near(y), to)) * max(ref.shape[-n:] if m[2] else y.shape[-n:])
+            return flat64(size) * math.prod(max(1, a / b) for a, b in zip(y.shape[-n:], to)) if m[2] else flat64(size)
         m = re.fullmatch(r"(?:special_)?(expm1|erfc|softplus|log_sigmoid|elu|celu|mish|gelu)(?:_forward)?(?:_backward)?_?", op)
         if not m or grad is None and "backward" in op: return None
         size = (grad is not None) + flat64(x).abs() if m[1] in ("mish", "gelu") else 1     # x times a number made with 1
@@ -790,7 +797,7 @@ def install(torch):
             nonlocal slow, chance
             s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
             named = dict(zip([a.name for a in s.arguments], args)) | kw
-            if (sparse(flat) or CHECK and sum(x.numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
+            if (sparse(flat) or CHECK and sum(x[held(x)].numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
                     or name == "aten::_unique2" and not named.get("sorted", True)):
                 skipped(name)
                 return self.go(f, args, kw)
@@ -894,11 +901,12 @@ def install(torch):
                         if "lerp" in name: reach = [x.square() for x in size]      # Apple works this out in the program's own format
                     if att and "backward" in name: hidden = cut([flat64(x) for x in outputs(plain(s, *exact(lambda *a, **k: (a, k), cargs, ckw), before=True), (), {}, [], s)])
                     bad, room, slack = weigh(reach, loss, inner, hidden, single=single, gone=gone)
-                    if bad and "conv" in name and inner[1] is SUMS: bad, room, slack = weigh(reach, loss, (torch.float32, CONVS), hidden, gone=gone)
+                    long_sum = [torch.maximum(x, flat64(r).square()) for x, r in zip(reach, ref)]       # their rounding is measured against the sum too
+                    if bad and "conv" in name and inner[1] is SUMS: bad, room, slack = weigh(long_sum, loss, (torch.float32, CONVS), hidden, gone=gone)
                     far = max((n for x in flat if is_t(x) for n in x.shape[-2:]), default=0) if re.search("mm|linear|attention", name) else 0
-                    if bad and far > 1024: bad, room, slack = weigh(reach, loss, (torch.float32, long(far)), hidden, gone=gone)
+                    if bad and far > 1024: bad, room, slack = weigh(long_sum, loss, (torch.float32, long(far)), hidden, gone=gone)
                     if bad and name == "aten::cumsum" and not short and got[0].dim() and (n := (x := cargs[0]).shape[(d := all_named["dim"])]) > 1024:
-                        bad, room, slack = weigh([torch.maximum(y, flat64(r).square()) for y, r in zip(reach, ref)], loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
+                        bad, room, slack = weigh(long_sum, loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
                         # Numbers much alike drift further, always to one side. Adding them up one by one explains that much, so nobody can tell.
                         if bad and bool(((flat64(got[0]) - ref[0]).abs() <= n * 2**-24 * cut([flat64(x).abs().cumsum(d)])[0]).all()): bad, slack = "", [math.inf]
                     if bad and short and not single and all(x.dtype not in EPS or EPS[x.dtype] == EPS[own] for x in got):     # some GPUs also add up in the program's own format

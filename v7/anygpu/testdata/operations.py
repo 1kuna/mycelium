@@ -54,4 +54,13 @@ for n in (10, 100, 300):
     a = r(n, n).cuda(); torch.linalg.inv(a); torch.linalg.solve(a, r(n).cuda()); torch.linalg.solve(a, r(2, n).cuda(), left=False); torch.linalg.solve(a.expand(3, n, n), r(3, n, 2).cuda())
 torch.rand(10**7).cuda().cumsum(0); torch.rand(2 * 10**5, 4).cuda().cumsum(0)      # long running sums: NVIDIA adds the second up one by one
 x = torch.ones(20, 4000) * .58; x[0] -= .0005; x[12] += .0004; x.cuda().std(0)        # only two of these numbers matter, which a few tries can miss
+x = r(3, 4, 5, 64); F.scaled_dot_product_attention(x.cuda(), r(3, 4, 4096, 64, k=.05).cuda(), r(3, 4, 4096, 64, k=1e-4, o=.005).cuda())      # averages of thousands of like numbers
+for size in (16, 56):                                              # how much each neighbour counts is rounded too
+    x = r(4, 3, size, size).cumsum(-1).cumsum(-2).cuda().requires_grad_()
+    for to in (7, 40, 133, 600):
+        for mode, soft in (("bicubic", False), ("bicubic", True), ("bilinear", False), ("bilinear", True)):
+            try: (F.interpolate(x, size=(to, to + 5), mode=mode, antialias=soft) * torch.rand(to + 5).cuda()).sum().backward()
+            except NotImplementedError: pass
+F.interpolate(x[0].detach(), size=333, mode="linear"); F.interpolate(x[None].detach(), size=(5, 90, 90), mode="trilinear")
+with torch.inference_mode(): x = r(2, 197, 768).cuda(); torch.nn.MultiheadAttention(768, 12, batch_first=True).cuda().eval()(x, x, x, need_weights=False)      # its weights are spread over the 197, which copied would be 1.3 GB
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program

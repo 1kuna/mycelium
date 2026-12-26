@@ -164,6 +164,9 @@ What it doesn't promise:
   after the other, so rounding adds up too: by up to 0.05% over a million numbers in 32-bit. The check measures that for the call's own
   length and layout, and leaves unjudged what only such adding explains. In 16 bits NVIDIA's
   long running sums are off by 0.1% to 100% where Apple's are right, so a form that uses them is refused.
+- **NVIDIA gets some convolutions wrong.** Its library works out some 5 × 5 convolutions of
+  small images, as in AlexNet, in a faster way that is typically 0.1% off, and up to 4.5% in single numbers. The
+  same card is right without that library. Such a form is refused.
 - **Matrices taken apart have several right answers.** SVD, `eigh`, QR and LU are
   judged by whether their pieces make the matrix again, have right angles, and
   give the right singular values or eigenvalues. That finds errors above about
