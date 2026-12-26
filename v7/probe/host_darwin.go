@@ -300,22 +300,40 @@ var sleepCh = make(chan struct{}, 1)
 // sleepNotices delivers macOS's announcement that the system will sleep.
 func sleepNotices() <-chan struct{} {
 	sleepOnce.Do(func() {
-		r, w, err := os.Pipe()
-		if err != nil || C.myce_sleep_notices(C.int(w.Fd())) != 0 {
-			return
-		}
-		go func() {
-			buf := make([]byte, 1)
-			for {
-				if _, err := r.Read(buf); err != nil {
-					return
-				}
-				select {
-				case sleepCh <- struct{}{}:
-				default:
-				}
-			}
-		}()
+		listenForSleep(sleepCh, func(fd uintptr) bool {
+			return C.myce_sleep_notices(C.int(fd)) == 0
+		})
 	})
 	return sleepCh
+}
+
+// listenForSleep starts reading notifications after the platform registers
+// the write descriptor. It returns the read end for callers that can stop.
+func listenForSleep(notices chan<- struct{}, register func(uintptr) bool) *os.File {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return nil
+	}
+	if !register(w.Fd()) {
+		r.Close()
+		w.Close()
+		return nil
+	}
+	go func() {
+		defer r.Close()
+		// The platform owns only the integer descriptor. Keep the Go file
+		// alive for as long as the watcher is reading from the pipe.
+		defer w.Close()
+		buf := make([]byte, 1)
+		for {
+			if _, err := r.Read(buf); err != nil {
+				return
+			}
+			select {
+			case notices <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	return r
 }
