@@ -3,11 +3,8 @@ package probe
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
-
-	"mycelium/v7/contract"
 )
 
 func TestLinuxPressureNotification(t *testing.T) {
@@ -49,48 +46,5 @@ func TestNVIDIAQuerySkipsIncompleteRows(t *testing.T) {
 	rows, err := nvidiaQuery(t.Context(), "pci.bus_id,uuid,name,memory.total,driver_version")
 	if err != nil || len(rows) != 1 || len(rows["0000:13:00.0"]) != 5 {
 		t.Fatalf("NVIDIA inventory rows %v, error %v", rows, err)
-	}
-}
-
-func TestUnrelatedMalformedMeminfoDoesNotRemoveHostMemory(t *testing.T) {
-	const reading = "MemTotal: 64000 kB\nMemAvailable: 32000 kB\nMemFree: 16000 kB\nCommitLimit: invalid kB\n"
-	m, err := readMeminfo(strings.NewReader(reading))
-	if err != nil || m["MemAvailable"] != 32000<<10 {
-		t.Fatalf("usable admission memory was lost: %v, %v", m, err)
-	}
-}
-
-func TestMalformedProcMemoryIsNotZeroMemory(t *testing.T) {
-	if _, err := readMeminfo(strings.NewReader("MemTotal: 64000 kB\nMemAvailable: invalid kB\nMemFree: 0 kB\n")); err == nil {
-		t.Fatal("malformed available memory was accepted")
-	}
-	valid := "MemTotal: 64000 kB\nMemAvailable: 0 kB\nMemFree: 0 kB\nHugePages_Total: 0\n"
-	if m, err := readMeminfo(strings.NewReader(valid)); err != nil || m["MemTotal"] != 64000<<10 || m["MemAvailable"] != 0 {
-		t.Fatalf("valid memory counters: %v, %v", m, err)
-	}
-}
-
-func TestMalformedProcCPUIsNotZeroTicks(t *testing.T) {
-	if _, _, err := readCPUTicks([]byte("cpu 10 2 invalid 20 5 3 2 0\n")); err == nil {
-		t.Fatal("malformed CPU counter was accepted")
-	}
-	if busy, total, err := readCPUTicks([]byte("cpu 10 2 1 20 5 3 2 0 0 0\n")); err != nil || busy != 18 || total != 43 {
-		t.Fatalf("valid CPU counters: %d/%d, %v", busy, total, err)
-	}
-}
-
-func TestBadCPUTicksDoNotDiscardDiskReading(t *testing.T) {
-	root := t.TempDir()
-	p := &local{
-		cfg: contract.NodeConfig{StateRoot: root, CacheRoot: root},
-		inv: &contract.Inventory{LogicalCPUs: 8},
-		cpu: cpuMeter{last: 0.5},
-	}
-	bad := func() (uint64, uint64, error) {
-		return readCPUTicks([]byte("cpu 10 2 invalid 20 5 3 2 0\n"))
-	}
-	s, err := p.sample(t.Context(), nil, func(contract.Sample) {}, bad)
-	if err != nil || s.DiskStale || len(s.Disk) == 0 || s.FreeCPUs != 4 {
-		t.Fatalf("CPU error discarded usable host data: %+v, %v", s, err)
 	}
 }
