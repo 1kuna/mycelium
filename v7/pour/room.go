@@ -83,6 +83,8 @@ type hold struct {
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
 	disk   uint64            // what it gives back there once it has gone
+
+	forAdmission bool // stopped by this proposed replica set
 }
 
 func (h *hold) id() string {
