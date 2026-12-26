@@ -1060,29 +1060,33 @@ func rebuildRig(t *testing.T) (*formRig, *station) {
 }
 
 func TestTrialBuilderReturnsBeforeDelivery(t *testing.T) {
-	f, mac := rebuildRig(t)
-	f.job(t)
-	f.job(t)
-	f.plan(t)
-	reply := mac.report(t)
-	if reply.PrepareKey != "env1" {
-		t.Fatalf("no trial build: %+v", reply)
-	}
-	mac.Environments = map[string]contract.EnvironmentPreparation{"env1": {State: contract.EnvironmentBuilding, PrepareID: reply.PrepareID}}
-	mac.report(t)
-	f.clock.Advance(machineLossGrace)
-	spare := gpuStation(f.rig, "mac1", "darwin", "arm64", "metal")
-	spare.Prewarm, spare.PrewarmReceipts, spare.SetupPermits = true, true, 4
-	spare.Sample.Disk = mac.Sample.Disk
-	spare.report(t)
-	f.home.report(t)
-	f.plan(t)
-	if b := f.q.plan.Build("mac1", "env1"); b == nil || b.Form == nil || len(b.Jobs) != 0 {
-		t.Fatalf("no trial fallback: %+v", f.q.plan.Builds)
-	}
-	mac.report(t)
-	if r := spare.report(t); r.Recipe != nil {
-		t.Fatal("spare was given the returning machine's rebuild")
+	for _, state := range []string{contract.EnvironmentBuilding, contract.EnvironmentReady, "empty"} {
+		t.Run(state, func(t *testing.T) {
+			f, mac := rebuildRig(t)
+			f.job(t)
+			f.job(t)
+			f.plan(t)
+			reply := mac.report(t)
+			if reply.PrepareKey != "env1" {
+				t.Fatalf("no trial build: %+v", reply)
+			}
+			mac.Environments = map[string]contract.EnvironmentPreparation{"env1": {State: contract.EnvironmentBuilding, PrepareID: reply.PrepareID}}
+			mac.report(t)
+			f.clock.Advance(machineLossGrace)
+			spare := gpuStation(f.rig, "mac1", "darwin", "arm64", "metal")
+			spare.Prewarm, spare.PrewarmReceipts, spare.SetupPermits = true, true, 4
+			spare.Sample.Disk = mac.Sample.Disk
+			spare.report(t)
+			f.home.report(t)
+			f.plan(t)
+			if b := f.q.plan.Build("mac1", "env1"); b == nil || b.Form == nil || len(b.Jobs) != 0 {
+				t.Fatalf("no trial fallback: %+v", f.q.plan.Builds)
+			}
+			returnBuilder(t, mac, "env1", state)
+			if got := spare.report(t).PrepareKey; (got == "env1") != (state == "empty") {
+				t.Fatalf("offered %q after builder returned %s", got, state)
+			}
+		})
 	}
 }
 

@@ -1108,9 +1108,6 @@ func TestLostEnvironmentBuilder(t *testing.T) {
 		{"returns building", false, contract.EnvironmentBuilding},
 		{"returns ready", false, contract.EnvironmentReady},
 		{"returns empty", false, "empty"},
-		{"returns before stop", true, contract.EnvironmentBuilding},
-		{"ready before stop", true, contract.EnvironmentReady},
-		{"empty before stop", true, "empty"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t)
@@ -1175,45 +1172,39 @@ func TestLostEnvironmentBuilder(t *testing.T) {
 				t.Fatal("builder not lost")
 			}
 			if tc.clear {
-				if len(r.q.plan.Stops) != 1 || r.q.plan.Stops[0].Ref != attempts[0].Ref {
-					t.Fatalf("no stop planned for build: %+v", r.q.plan.Stops)
+				if d := find(spare.report(t, attempts...), contract.ActStop); d == nil || d.Ref != attempts[0].Ref {
+					t.Fatalf("no stop for build: %+v", r.q.plan.Stops)
 				}
-			} else if r.q.plan.Build("spare", "env") == nil {
+				return
+			}
+			if r.q.plan.Build("spare", "env") == nil {
 				t.Fatalf("no retry after loss: %+v", r.q.plan.Reasons[job.ID])
 			}
 			if tc.returns != "" {
-				switch tc.returns {
-				case contract.EnvironmentReady:
-					builder.Ready = []string{"env"}
-					builder.Environments = nil
-				case "empty":
-					builder.Environments = nil
-				}
-				builder.report(t)
+				returnBuilder(t, builder, "env", tc.returns)
 			}
 			// The spare can check in before the planner sees the builder's return.
-			got := spare.report(t, attempts...)
 			want := tc.returns == "" || tc.returns == "empty"
-			if tc.clear {
-				if stop := find(got, contract.ActStop); (stop != nil) != want || stop != nil && stop.Ref != attempts[0].Ref {
-					t.Fatalf("stop %+v, want stop %v", stop, want)
-				}
-			} else if (got.PrepareKey == "env") != want {
-				t.Fatalf("offered %q, want retry %v", got.PrepareKey, want)
-			}
-			if tc.clear && tc.returns == "" {
-				// Once sent, the stop must still be repeated if its reply was lost.
-				builder.report(t)
-				if find(spare.report(t, attempts...), contract.ActStop) == nil {
-					t.Fatal("withdrew a delivered stop")
-				}
+			if got := spare.report(t).PrepareKey; (got == "env") != want {
+				t.Fatalf("offered %q, want retry %v", got, want)
 			}
 			if tc.returns == contract.EnvironmentBuilding {
 				r.plan(t)
-				if r.q.plan.Build("spare", "env") != nil || find(spare.report(t, attempts...), contract.ActStop) != nil {
+				if r.q.plan.Build("spare", "env") != nil {
 					t.Fatal("duplicate work after replanning")
 				}
 			}
 		})
 	}
+}
+
+func returnBuilder(t *testing.T, builder *station, key, state string) {
+	t.Helper()
+	if state != contract.EnvironmentBuilding {
+		builder.Environments = nil
+	}
+	if state == contract.EnvironmentReady {
+		builder.Ready = []string{key}
+	}
+	builder.report(t)
 }

@@ -1048,7 +1048,7 @@ func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	return true
 }
 
-func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) *contract.Stop {
+func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	grace := p.grace(h.a, h.j)
 	if cause == contract.StopMemory && !h.a.Resumable {
 		grace = 0
@@ -1067,7 +1067,6 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) *contr
 	h.leaves, h.end = true, p.now.Add(p.leaves(h)+m.v.Allowance)
 	m.dropCopies()
 	p.out.Stops = append(p.out.Stops, s)
-	return &p.out.Stops[len(p.out.Stops)-1]
 }
 
 // overdue says whether a stop that would have made room for j is late. The

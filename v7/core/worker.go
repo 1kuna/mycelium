@@ -503,11 +503,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 // publishCheckin installs volatile placement inputs after the custody write.
 func (q *Queue) publishCheckin(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	delete(q.following, c.Machine)
-	for _, d := range reply.Directives {
-		if d.Action == contract.ActStop {
-			delete(q.buildStops, d.Ref)
-		}
-	}
 	q.publishContact(c, now, changed, reply)
 	if m := q.machines[c.Machine]; m != nil && c.DeliveryNumber != 0 {
 		m.sender, m.delivery = c.DeliverySession, c.DeliveryNumber
@@ -614,6 +609,8 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	}
 	building := len(contract.ActiveBuilds(c.Environments)) > 0
 	preparing := offered != "" || c.BuildCleanup || c.BuildRAM > 0 || building
+	// A lost builder can return with exactly its previous report. Its
+	// availability changed even when the environment and sample did not.
 	if changed || m.lost || m.setupPermits != c.SetupPermits || m.preparing != preparing || m.offered != offered || m.buildRAM != c.BuildRAM || m.rec.InteractiveReserveGB > 0 && m.supportsSharedHost != c.SupportsSharedHost ||
 		roomChanged(m.sample, c.Sample, q.plan.DiskNeed[c.Machine]) || awaitingRAM(&m.rec, m.sample) != awaitingRAM(&m.rec, c.Sample) ||
 		!slices.Equal(m.ready, c.Ready) || c.Sample.HasVolumeLedger() && !slices.Equal(m.cached, c.Cached) ||
@@ -983,13 +980,6 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		q.releaseAttempt(w, wa, nil)
 		d := releaseDirective(wa)
 		return &d, false
-	}
-	if sp, ok := q.buildStops[a.Ref]; ok && a.Stop == nil && !r.Stopping && a.WorkerStopAt.IsZero() &&
-		q.currentTransferPlan() && !q.builderReturned(sp.LostBuilders) {
-		if head := w.jobOr(sp.For); head != nil && head.State == contract.StateQueued {
-			q.applyStop(w, sp)
-			a = w.attemptOr(id)
-		}
 	}
 	if j := w.jobOr(a.Ref.Job); a.Stop == nil && r.Priority != "" && j != nil && contract.JobTier(a.Class, r.Priority) != contract.JobTier(a.Class, j.Priority) {
 		return &contract.Directive{Ref: a.Ref, Action: contract.ActRank, Priority: cmp.Or(j.Priority, "normal")}, false

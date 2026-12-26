@@ -1014,7 +1014,6 @@ func (q *Queue) wantedOutputs() map[outputSource]bool {
 // resumes each production start window by what the job now waits on. The
 // caller holds q.mu.
 func (q *Queue) apply(p contract.Plan) (func(), error) {
-	var buildStops map[contract.AttemptRef]contract.Stop
 	spells := projectIdleSlots(p, q.capacitySpells)
 	err := q.tx(func(w *txn) error {
 		recordCapacityChanges(w, q.plan, p)
@@ -1040,17 +1039,6 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 			q.startTrial(w, st, len(p.Starts)+i)
 		}
 		for _, sp := range p.Stops {
-			// A builder can return before the worker hears this plan. Commit
-			// a fallback stop only when sending it. Unsent grants need no signal.
-			if len(sp.LostBuilders) > 0 {
-				if a := w.attemptOr(store.AttemptID(sp.Ref)); a != nil && !a.Unsent {
-					if buildStops == nil {
-						buildStops = make(map[contract.AttemptRef]contract.Stop)
-					}
-					buildStops[sp.Ref] = sp
-					continue
-				}
-			}
 			q.applyStop(w, sp)
 		}
 		q.stopForProduction(w)
@@ -1075,14 +1063,6 @@ func (q *Queue) apply(p contract.Plan) (func(), error) {
 	return func() {
 		p.Tools = q.liveTools()
 		q.plan, q.planPolicyRevision = p, q.policy.Revision
-		for ref := range buildStops {
-			if _, waiting := q.buildStops[ref]; !waiting {
-				if a := q.attempts[store.AttemptID(ref)]; a != nil {
-					q.WakeCheckin(contract.WorkerSession{Machine: a.Machine, Session: a.Session})
-				}
-			}
-		}
-		q.buildStops = buildStops
 		q.capacitySpells = spells
 	}, err
 }

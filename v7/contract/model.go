@@ -2096,8 +2096,6 @@ const (
 )
 
 type Stop struct {
-	LostBuilders []LostBuilder `json:"-"` // recheck before clearing room for a fallback
-
 	Ref   AttemptRef
 	Cause StopCause
 	Save  bool          // ask a saving job to save and exit
