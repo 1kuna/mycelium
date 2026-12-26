@@ -252,7 +252,7 @@ function side(p,at){
 }
 function story(n){
   const m=now.machines.find(x=>x.id===n.machine),name=pc(n.machine,n.name,m&&m.os);
-  const work=!n.jobs?'':n.moved===0?(n.jobs===1?' The others will pick up its job.':' The others will pick up its '+num(n.jobs)+' jobs.'):n.moved>=n.jobs?(n.jobs===1?' Its job was finished or picked up by the others.':' All '+num(n.jobs)+' of its jobs were finished or picked up by the others.'):' '+num(n.moved)+' of its '+num(n.jobs)+' jobs finished or picked up by the others so far.';
+  const work=!n.jobs?'':!(n.moved>0)?' The queue last saw '+plural(n.jobs,'job')+' on it.':n.moved>=n.jobs?(n.jobs===1?' Its job was finished or picked up by the others.':' All '+num(n.jobs)+' of its jobs were finished or picked up by the others.'):' '+num(n.moved)+' of its '+num(n.jobs)+' jobs finished or picked up by the others so far.';
   return n.kind==='joined'?name+' joined, bringing '+plural(n.cores,'core')+'.':n.kind==='back'?name+' is back.':n.kind==='left'?name+' left.'+work:name+' stopped answering.'+work;
 }
 let hist=[],reading=false;
