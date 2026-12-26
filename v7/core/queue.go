@@ -418,6 +418,9 @@ func (q *Queue) load(tx *store.Tx) error {
 				return err
 			}
 			j.YieldTo, j.CarryTo = yieldedTo(&a), carriesTo(&a)
+			if a.ExpiredAt != nil && a.Stop == nil {
+				j.CarryTo = q.standbyForCheckpoint(j, &a)
+			}
 		}
 		var parent *store.Job
 		if j.Parent != "" {

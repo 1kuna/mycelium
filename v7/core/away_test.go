@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -113,14 +114,26 @@ func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {
 // Each copy of a running job is fetched ahead by one machine it could go on at,
 // and that is where it goes on.
 func TestOneMachineStandsByWithTheCopy(t *testing.T) {
-	standbyWithCopy(t, false)
+	standbyWithCopy(t, false, "")
 }
 
 func TestExitedAttemptStandbyDoesNotCarryAcrossCheckpoints(t *testing.T) {
-	standbyWithCopy(t, true)
+	standbyWithCopy(t, true, "")
 }
 
-func standbyWithCopy(t *testing.T, newGeneration bool) {
+func TestStandbyCheckpointAcrossQueueRestart(t *testing.T) {
+	for _, restart := range []string{"before-exit", "after-exit", "after-newer-checkpoint", "after-expiry"} {
+		t.Run(restart, func(t *testing.T) {
+			for _, newer := range []bool{false, true} {
+				t.Run(fmt.Sprintf("newer=%t", newer), func(t *testing.T) {
+					standbyWithCopy(t, newer, restart)
+				})
+			}
+		})
+	}
+}
+
+func standbyWithCopy(t *testing.T, newGeneration bool, restart string) {
 	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
@@ -209,10 +222,31 @@ func standbyWithCopy(t *testing.T, newGeneration bool) {
 			t.Fatalf("its log is %q, %v, want %q", got, err, want)
 		}
 	}
-	shows("some")                                 // it ended after its last copy, and its result isn't in
+	shows("some") // it ended after its last copy, and its result isn't in
+	restartQueue := func() {
+		e.reopen()
+		e.q.checkinHints.now = e.clock.Now
+	}
+	if restart == "before-exit" {
+		restartQueue()
+		in("a", nil, r)
+		in("b", nil)
+		in("c", have)
+		e.tick()
+	}
 	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
 	in("a", nil, r)
 	e.tick() // Let the queue plan after exit, while the result is still unaccepted.
+	if restart == "after-exit" {
+		restartQueue()
+		in("a", nil, r)
+		in("b", nil)
+		in("c", nil) // The copy inventory has not caught up.
+		e.tick()
+		if got := e.q.plan.Standby[id]; got != "c" {
+			t.Fatalf("restart forgot the destination for the current checkpoint: %q", got)
+		}
+	}
 	var newer []string
 	if newGeneration {
 		save(2)
@@ -220,9 +254,48 @@ func standbyWithCopy(t *testing.T, newGeneration bool) {
 		in("b", newer)
 		e.tick()
 	}
+	if restart == "after-newer-checkpoint" {
+		restartQueue()
+		in("a", nil, r)
+		in("b", newer)
+		in("c", nil)
+		e.tick()
+		want := "c"
+		if newGeneration {
+			want = ""
+		}
+		if got := e.q.plan.Standby[id]; got != want {
+			t.Fatalf("restart destination %q, want %q", got, want)
+		}
+	}
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
 	gone()
 	e.clock.Advance(awayAfter + time.Second)
+	if restart == "after-expiry" {
+		// Record the expiry before a planner can consume the carry preference.
+		e.q.mu.Lock()
+		err := e.q.tx(func(w *txn) error {
+			e.q.expireGrant(w, w.attempt(store.AttemptID(at)))
+			return nil
+		})
+		got := e.q.jobs[id].CarryTo
+		// Keep the preference unconsumed while closing this queue. The
+		// reopened queue uses the normal planner again.
+		e.q.cfg.Planner = &fakePlanner{idle: true}
+		e.q.mu.Unlock()
+		must(t, err)
+		want := "c"
+		if newGeneration {
+			want = ""
+		}
+		if got != want {
+			t.Fatalf("expiry destination %q, want %q", got, want)
+		}
+		restartQueue()
+		if got := e.q.jobs[id].CarryTo; got != want {
+			t.Fatalf("restart after expiry destination %q, want %q", got, want)
+		}
+	}
 	for range 2 {
 		if d := find(in("b", newer), contract.ActStart); d != nil {
 			if !newGeneration || d.Launch.Resume == nil || d.Launch.Resume.Generation != 2 {

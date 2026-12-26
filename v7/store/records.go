@@ -232,9 +232,18 @@ type AppProgress struct {
 	Cadence    float64 // seconds; 0 until a second update
 }
 
+// StandbyCheckpoint identifies the copy a machine was fetching at exit.
+type StandbyCheckpoint struct {
+	Machine    string           `json:"machine"`
+	Generation int64            `json:"generation"`
+	Marker     contract.FileRef `json:"marker"`
+}
+
 // Attempt is one grant of a job to a machine session. It stays live until
 // the worker proves exact release.
 type Attempt struct {
+	ExitStandby *StandbyCheckpoint `json:"exit_standby,omitempty"`
+
 	ReadyEnvironment      bool              `json:"ready_environment,omitempty"`
 	LaunchProofSHA256     string            `json:"launch_proof_sha256,omitempty"`
 	ComparisonFingerprint string            `json:"comparison_fingerprint,omitempty"`

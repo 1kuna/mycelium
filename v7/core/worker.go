@@ -916,6 +916,12 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 		wa := w.attempt(id)
 		if r.Phase == contract.PhaseExited && wa.Phase != r.Phase {
 			wa.ExitedAt = w.now
+			if j := w.jobOr(wa.Ref.Job); j != nil {
+				save := j.Checkpoint
+				if machine := q.plan.Standby[j.ID]; machine != "" && save == q.standbySaves[j.ID] && save.Whole() && save.Attempt == wa.Ref.Attempt {
+					wa.ExitStandby = &store.StandbyCheckpoint{Machine: machine, Generation: save.Generation, Marker: save.Marker}
+				}
+			}
 		}
 		wa.Reported, wa.Phase = true, r.Phase
 		if r.StartedAt != nil {

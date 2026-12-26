@@ -52,18 +52,14 @@ func (q *Queue) viewCopies(s *contract.Snapshot) {
 // as they are made, so that little is left to fetch when it has to. A waiting
 // job's inputs go first. It returns that machine for each file.
 func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]string) {
-	if len(p.Standby) == 0 && len(q.plan.Standby) == 0 {
-		return nil
-	}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		best := p.Standby[v.ID]
 		// The result can still be lost after the guest exits. Remember
 		// where its current copy was headed without asking for a fetch.
 		if best == "" && v.Running != nil && v.Running.Exited {
-			previous := q.plan.Standby[v.ID]
-			save := q.jobs[v.ID].Checkpoint
-			if previous != "" && save == q.standbySaves[v.ID] && save.Whole() && save.Attempt == v.Running.Ref.Attempt {
+			a := q.attempts[store.AttemptID(v.Running.Ref)]
+			if previous := q.standbyForCheckpoint(q.jobs[v.ID], a); previous != "" {
 				if p.Standby == nil {
 					p.Standby = map[string]string{}
 				}
@@ -88,6 +84,22 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 		}
 	}
 	return at
+}
+
+// standbyForCheckpoint returns only the destination chosen for the current
+// copy. An exit record can restore the preference after the queue restarts.
+func (q *Queue) standbyForCheckpoint(j *store.Job, a *store.Attempt) string {
+	save := j.Checkpoint
+	if a == nil || !save.Whole() || save.Attempt != a.Ref.Attempt {
+		return ""
+	}
+	if save == q.standbySaves[j.ID] && q.plan.Standby[j.ID] != "" {
+		return q.plan.Standby[j.ID]
+	}
+	if hint := a.ExitStandby; hint != nil && hint.Generation == save.Generation && hint.Marker == save.Marker {
+		return hint.Machine
+	}
+	return ""
 }
 
 // standbyMark sets a copied job's ID apart from the number of its copy.
