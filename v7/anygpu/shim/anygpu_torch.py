@@ -294,8 +294,8 @@ def install(torch):
 
     def is_t(x): return isinstance(x, Tensor)
     def on_gpu(x): return is_t(x) and T_DEVICE(x).type == real
-    def held(x): return tuple(slice(0, 1) if step == 0 else slice(None) for step in x.stride())      # a table spread over the others holds one row
-    def once_each(x, do): return do(x[held(x)]).expand(x.shape) if x.layout is torch.strided and not x.is_nested and 0 in x.stride() and x.numel() else do(x)
+    def kept(x): return tuple(slice(0, 1) if step == 0 else slice(None) for step in x.stride())      # a table spread over the others holds one row
+    def once_each(x, do): return do(x[kept(x)]).expand(x.shape) if x.layout is torch.strided and not x.is_nested and 0 in x.stride() and x.numel() else do(x)
     def cpu(x): return once_each(x.detach(), lambda x: x.cpu().clone()) if is_t(x) else (Device("cpu") if type(x) is Device else x)
 
     def sig(f, flat):
@@ -366,9 +366,10 @@ def install(torch):
             if lost: lost = rms(fair[0]) / size if kind is torch.float32 else max(lost, rms(allowance(0 * most, (reach and pick(reach[i]), near), 0 * most, kind, inner, 0, 1)) / size)
             room[i] = lost, lost * size
             plainly, fair = fair, [x + under for x in fair]
-            had = rms(off / fair[0]), (off / fair[1]).max().item()
+            few = lambda x, y: rms(x / y[0]) / math.sqrt(1 + (y[1] / y[0]).nan_to_num(0, 0, 0).max().item() ** 2 / x.numel())      # one number of a few may come out as the worst of many does
+            had = few(off, fair), (off / fair[1]).max().item()
             whole = r.abs() if felt is None else torch.maximum(r.abs(), pick(felt[i]))
-            if r.any() and not torch.equal(a, w[fin]): slack[i] = sum(MARGIN / max(rms(x / y[0]), (x / y[1]).max().item(), 1e-300) for x, y in ((whole, plainly), (r.abs(), [under + 1e-300] * 2)))
+            if r.any() and not torch.equal(a, w[fin]): slack[i] = sum(MARGIN / max(few(x, y), (x / y[1]).max().item(), 1e-300) for x, y in ((whole, plainly), (r.abs(), [under + 1e-300] * 2)))
             if coarse or near is not None:      # more room than the answer's own size gives: then it must look like rounding
                 # A number that can be lost altogether says nothing about that.
                 sure = (r.abs() > 0) if coarse else (r.abs() > 10 * fair[0]); z, n = (off / fair[0])[sure], (r / fair[0])[sure]
@@ -609,7 +610,7 @@ def install(torch):
                     else: known.add(more)
             if key is None: return self.jit(name, self.go(f, args, kw), s)
             named = dict(zip([a.name for a in s.arguments], args)) | kw
-            if (sparse(flat) or sum(x[held(x)].numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
+            if (sparse(flat) or sum(x[kept(x)].numel() * max(x.element_size(), 4) for x in flat if is_t(x)) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
                     or name == "aten::_unique2" and not named.get("sorted", True)):
                 skipped(name)
                 return self.go(f, args, kw)
