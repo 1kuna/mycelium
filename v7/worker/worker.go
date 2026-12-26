@@ -229,6 +229,7 @@ type worker struct {
 	// consumes the pressure event, so readings apply once and in order.
 	memoryRead        sync.Mutex
 	memoryProbes      int           // a read in progress can supersede the last sample
+	retryMemory       chan struct{} // missing RAM at check-in, no probe in progress
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
 	ramAt             time.Time
@@ -298,6 +299,7 @@ func newWorker(cfg Config) (*worker, error) {
 		tools:       env.NativeToolProbe(),
 		wake:        make(chan struct{}, 1),
 		sampleWake:  make(chan struct{}, 1),
+		retryMemory: make(chan struct{}, 1),
 		ramFalling:  make(chan struct{}, 1),
 		memoryWait:  contract.MemoryPeriod,
 		diskWake:    make(chan struct{}, 1),
@@ -644,6 +646,8 @@ func (w *worker) sampleLoop(ctx context.Context) {
 			return
 		case <-w.sampleWake:
 			full = true
+		case <-w.retryMemory:
+			tick = true
 		case <-w.ramFalling: // seen by a full sample while the loop waited
 		case <-running:
 			running, sampled = nil, w.clock.Now()
@@ -1847,7 +1851,7 @@ func (w *worker) applyLocked(s contract.Sample, back uint64) {
 		w.sample.Sequence++
 		w.sample.At, w.sample.Pools, w.sample.Attempts = s.At, s.Pools, s.Attempts
 		w.sample.MemoryStale = s.MemoryStale
-		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost {
+		if w.refreshRAM || w.reportFreshMemory && !w.awaitingHost && hasRAM(s) {
 			// A heartbeat can miss each fresh sample when the two loops
 			// run at the same cadence. Send the paired reading promptly.
 			w.refreshRAM, w.reportFreshMemory = false, false
@@ -2154,7 +2158,16 @@ func (w *worker) checkin() contract.Checkin {
 	// room before staging or reserving bytes for a build.
 	c.Sample.DiskStale = c.Sample.DiskStale || w.diskFailed
 	c.Sample.MemoryStale = w.memoryStaleLocked()
-	w.reportFreshMemory = c.Sample.MemoryStale
+	w.reportFreshMemory = c.Sample.MemoryStale || !hasRAM(c.Sample)
+	// An idle worker has no memory ticks. Repair a failed or absent
+	// reading alongside this check-in. A launch and a probe in progress
+	// already arrange their own replacement. Only recovery wakes a report.
+	if w.reportFreshMemory && !w.awaitingHost && w.unpaired == 0 && w.memoryProbes == 0 {
+		select {
+		case w.retryMemory <- struct{}{}:
+		default:
+		}
+	}
 	w.reportFreshHost = w.hostProbes != 0
 	if !w.sentInv {
 		inv := w.inventory
@@ -2190,6 +2203,10 @@ func (w *worker) checkin() contract.Checkin {
 	}
 	slices.SortFunc(c.Attempts, func(x, y contract.AttemptReport) int { return compareRef(x.Ref, y.Ref) })
 	return c
+}
+
+func hasRAM(s contract.Sample) bool {
+	return slices.ContainsFunc(s.Pools, func(p contract.Pool) bool { return p.Name == "ram" })
 }
 
 func (w *worker) memoryStaleLocked() bool {
