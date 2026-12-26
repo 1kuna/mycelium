@@ -441,7 +441,7 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(pipeline, dict):
         if result.get("inputs"):
             raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
-        for stage in pipeline.get("stages", []):
+        for stage in _pipeline_stages(pipeline):
             if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
                 if job.get("inputs"):
                     raise ValueError("stage inputs need uploaded file references on tasks or stage files")
@@ -451,6 +451,15 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
                     raise ValueError("set job_priority on the pipeline")
                 stage["job"] = _normalize(job)
     return result
+
+
+def _pipeline_stages(pipeline):
+    stages = pipeline.get("stages")
+    if stages is None:
+        return ()
+    if not isinstance(stages, (list, tuple)):
+        raise ValueError("pipeline.stages must be a list")
+    return stages
 
 
 _PIN_LEGACY = {"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
@@ -915,7 +924,7 @@ class Client:
             raise ValueError("job YAML must contain one mapping")
         if isinstance(source, Path):
             if isinstance(pipeline := job.get("pipeline"), dict):
-                for stage in pipeline.get("stages", []):
+                for stage in _pipeline_stages(pipeline):
                     if isinstance(stage, dict) and isinstance(stage.get("job"), dict):
                         environment_files(stage["job"].get("environment"), source.parent)
             else:

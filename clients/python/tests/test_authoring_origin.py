@@ -151,6 +151,26 @@ class AuthoringOriginTests(unittest.TestCase):
             self.assertNotIn("MYCE_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("installed-secret", command)
 
+    def test_malformed_pipeline_stages_name_the_field(self):
+        client = Client(token="fixture")
+        with patch.object(client, "_call") as call:
+            with self.assertRaisesRegex(ValueError, r"pipeline\.stages must be a list"):
+                client.submit({"pipeline": {"stages": 2}})
+            call.assert_not_called()
+
+    def test_yaml_path_checks_stage_shape_before_freezing_locks(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("install yaml extra")
+        client = Client(token="fixture")
+        with tempfile.TemporaryDirectory() as folder, patch.object(client, "_call") as call:
+            path = Path(folder, "job.yaml")
+            path.write_text("pipeline:\n  stages: 2\n")
+            with self.assertRaisesRegex(ValueError, r"pipeline\.stages must be a list"):
+                client.submit(path)
+            call.assert_not_called()
+
     def test_pipeline_inputs_are_file_references(self):
         client = Client(token="fixture")
         with patch.object(client, "_call", return_value={"id": "job"}) as call:
