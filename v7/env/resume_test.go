@@ -617,3 +617,21 @@ func TestQualificationReportsFailureReceiptWrite(t *testing.T) {
 		t.Fatal("qualification should report the receipt failure without publishing its path")
 	}
 }
+
+func TestNonDirectorySymlinkDoesNotHoldInstallerCustody(t *testing.T) {
+	c, _, _ := newCache(t)
+	target := filepath.Join(c.root, "regular-file")
+	mustWrite(t, target, []byte("no installer"), 0600)
+	link := c.envDir("old")
+	if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("cannot create test symlink: %v", err)
+	}
+	idle, busy := c.installing()
+	if busy {
+		t.Fatal("a symlink to a regular file held installer custody")
+	}
+	idle()
+}
