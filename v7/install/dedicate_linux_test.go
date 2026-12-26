@@ -32,25 +32,16 @@ func TestLinuxDedication(t *testing.T) {
 			}
 		})
 	}
-	cmd := exec.Command("/bin/bash", "-n")
-	cmd.Stdin = strings.NewReader(linuxCare)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("embedded helper: %s: %v", out, err)
+	node.Role, st.Role = "services", "services"
+	if err := linuxEligible(node, st, false); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestKernelTrialRequiresFreshDrain(t *testing.T) {
-	good := contract.HostState{Off: "kernel trial", Quiescent: true}
-	if err := trialReady(good); err != nil {
-		t.Fatal(err)
-	}
-	for _, s := range []contract.HostState{
-		{Quiescent: true}, {Off: "other hold", Quiescent: true}, {Off: "kernel trial"},
-		{Off: "kernel trial", Quiescent: true, Running: []contract.AttemptRef{{Job: "still-running"}}},
-		{Off: "kernel trial", Quiescent: true, BuildCleanup: &contract.BuildCleanupHold{}},
-	} {
-		if trialReady(s) == nil {
-			t.Fatalf("accepted %+v", s)
-		}
+func TestLinuxHelperParses(t *testing.T) {
+	cmd := exec.Command("python3", "-I", "-c", "import ast,sys; ast.parse(sys.stdin.read())")
+	cmd.Stdin = strings.NewReader(linuxCare)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("check embedded helper: %v: %s", err, out)
 	}
 }

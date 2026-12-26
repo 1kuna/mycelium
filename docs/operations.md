@@ -475,89 +475,40 @@ On a Mac the new build must then carry the published signing identifier.
 
 ### Dedicate a Linux GPU worker
 
-On a joined Ubuntu worker with systemd and APT, sign in over SSH as the
-worker account. Check that nobody uses its screen and it can boot without
-input. Verify power restoration in firmware. Have an administrator responsible
-for security updates before switching off unattended APT installation.
+On a joined Ubuntu worker run `myce dedicate` over SSH from its worker
+account. Check the services listed before typing its name. Other services
+can stay. A configured desktop login, local session, encrypted disk or
+interactive profile blocks setup.
 
-Run `myce dedicate`, type the computer name, then authenticate to sudo if
-asked. The command checks the local and queue roles, sessions, display
-manager, disk encryption, SSH, lingering and the worker. It refuses a shared
-profile or laptop. A separate queue service may coexist with these settings,
-but blocks kernel trials. Review `myce dedicate --status` or `myce health`.
+Setup adds sleep masks and a persistent `kernel.panic=10` (the ten-second
+delay tested in a VM). A kernel panic always restarts the machine. The
+helper reports consecutive boots without a shutdown in the login history.
+It does not change watchdogs or crash dumps.
 
-- At boot and every five minutes the root service checks sleep masks, the
-  APT override, SSH, lingering, worker and watchdog state, pending restarts
-  and the panic setting. It repairs masks, APT and panic drift. A missing
-  report after four check intervals gets flagged, as on a Mac.
-- The helper records the boot ID durably before setting runtime
-  `kernel.panic=10`. Ten seconds is the console capture delay tested in an
-  Ubuntu VM. It only runs after a panic. Slow jobs and blocked disks
-  never trigger a restart. A clean shutdown clears the marker. After an
-  unexpected boot, inspect `journalctl -k -b -1`, pstore if available,
-  and the previous service journal before rerunning setup to arm again.
-  Existing crash dump, firmware and watchdog policies are independent.
-  Confirm those policies cannot cause repeated resets. A journal can lose
-  the last messages. Do not enable memory dumps without a privacy review.
-- A hardware watchdog needs separate qualification. Check the device
-  identity, actual timeout and systemd's RuntimeWatchdogUSec. A software
-  watchdog cannot recover a frozen kernel. Measure the worst PID 1
-  heartbeat delay during representative heavy I/O and compute, including
-  storage recovery. systemd pings at least every half timeout. Require the
-  effective half timeout to exceed the worst delay with measured headroom,
-  and prove expiry and recovery on a spare system. With no evidence, leave
-  the watchdog alone. See [systemd-system.conf](https://manpages.ubuntu.com/manpages/noble/en/man5/systemd-system.conf.5.html).
-- Rerun setup after upgrading the helper. To undo, first cancel any pending
-  maintenance, then run `myce dedicate --undo`. It removes its units and
-  override, unmasks only targets it originally found static, and restores
-  the original live panic value on an armed boot. It leaves SSH, login,
-  user services and existing APT configuration intact.
+Ubuntu's unattended upgrades keep their configured origins and cadence.
+Setup enables disabled daily checks on standard Ubuntu, excludes kernel
+and GPU packages and forbids automatic update restarts. On a vendor-managed
+image it preserves the existing schedule. Use the
+vendor update procedure
+when automatic updates are unavailable.
 
-#### Drained maintenance
+`myce health` and `myce dedicate --status` show the last successful
+unattended run, pending restart and hardware watchdog state. The five-minute
+check uses the system's APT upgrade timer. A missed scheduled pass makes
+updates overdue. A pending restart becomes overdue when it survives another
+pass. Check the previous journal after an unexpected restart.
 
-An agent runs maintenance explicitly. The timer never installs packages,
-reboots for updates, takes a hold or releases one. Check `myce host status HOST`
-first. Leave someone else's hold alone. Move any queue or other production
-service safely elsewhere and check external work independently. Run
-`myce host off HOST --wait --reason 'kernel trial'` before a kernel trial.
-For other updates use a reason describing that maintenance. Never add
-`--stop`. If waiting returns early, keep the hold and wait for
-`myce host status HOST --wait`. Require a fresh empty report and recheck
-the exact hold and external work before each install or restart.
+For maintenance, leave existing holds alone. Run
+`myce host off HOST --wait --reason "system maintenance"` without `--stop`.
+If the wait ends early, keep waiting with `myce host status HOST --wait`.
+Require a fresh empty report, including production and Intel GPU work.
+Move the queue and drain external services separately. Recheck the hold
+and work before restarting. Verify SSH, devices and worker check-in before
+releasing your own unchanged hold with `myce host on HOST`.
 
-1. Verify a restorable system image, independent console, stable power, a
-   working previous boot and enough disk space. Keep the known-good kernel,
-   initrd and modules installed. With Ubuntu GRUB, verify writable grubenv
-   on plain ext4, `GRUB_DEFAULT=saved`, a finite recordfail timeout and a
-   saved submenu and entry ID for the running kernel. Prove that selection
-   with a drained reboot first. Record any prior defaults for restoration.
-2. Refresh metadata with `sudo apt-get update` and review
-   `apt-get -s dist-upgrade`. Follow the vendor's supported package set.
-   Stage a parallel kernel with matching modules without replacing drivers
-   in the running system. Use `myce dedicate --trial KERNEL` with the exact
-   release string. It requires the named empty hold and an unused GRUB
-   custom menu. It sets only the next boot. To cancel before restarting,
-   run `sudo grub-editenv - unset next_entry` only if it is still
-   `myce-trial`, then start `myce-care.service` to clean up.
-3. Recheck custody and restart. The candidate boots a probe instead of
-   normal services with user managers masked. GRUB must consume its entry.
-   The probe checks a default IPv4 route, PCI display driver bindings and
-   NVIDIA inventory when available. Pass or fail, the next boot returns
-   to the saved kernel. A panic uses the kernel delay. A hang before
-   systemd starts needs an independent watchdog or remote reset. Inspect
-   `journalctl -b -1 -u myce-trial` and the recorded result. Only promote
-   a passing kernel after independent network and GPU validation. Keep
-   recovery access through a normal boot of the promoted kernel.
-4. System and driver packages change the same root across kernels. Use a
-   tested alternate root or independent restore path before applying them.
-   Review removals and service restarts, use vendor tooling and
-   `needrestart -r l` where installed. Review `fwupdmgr get-updates` and
-   update a supported device separately under stable power with a verified
-   vendor recovery procedure. GRUB cannot undo firmware. Defer any change
-   with no safe way back.
-5. Confirm SSH, accelerator compute, storage, queue connectivity, worker
-   check-in and health. Only release your own unchanged hold with
-   `myce host on HOST`. Leave a failed machine drained with evidence.
+Rerun an interrupted command. `myce dedicate --undo` restores the previous
+live panic value and removes only matching settings it added. Check the
+restored update policy, especially if updates were previously disabled.
 
 ### Dedicate a Mac
 

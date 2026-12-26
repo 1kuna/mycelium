@@ -74,10 +74,7 @@ If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](referenc
 
 ## Dedicated Linux workers
 
-Only on a joined headless Ubuntu node, run `myce dedicate` over SSH after
-arranging agent-managed updates. It disables unattended APT installation.
-Use `myce dedicate --status` and `myce health` for drift, and
-`myce dedicate --undo` to restore prior settings. Before any maintenance
-follow [the Linux runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#dedicate-a-linux-gpu-worker).
-Never force work off. A staged `myce dedicate --trial KERNEL` requires a
-fresh empty hold with reason `kernel trial` and a tested saved GRUB entry.
+Run `myce dedicate` over SSH on a joined headless Ubuntu worker. Review
+`myce health` for security updates, pending restarts and watchdog state.
+Follow the [maintenance drain](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#dedicate-a-linux-gpu-worker)
+before a restart. Use `myce dedicate --undo` to restore settings.

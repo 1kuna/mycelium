@@ -12,6 +12,9 @@ const linuxState = "/var/lib/myce-dedicate"
 
 // Care runs on the worker heartbeat. Only the root timer runs system probes.
 func Care() string {
+	if msg, err := os.ReadFile(linuxState + "/undoing"); err == nil {
+		return string(msg)
+	}
 	if _, err := os.Stat(linuxState + "/original"); errors.Is(err, os.ErrNotExist) {
 		return ""
 	}

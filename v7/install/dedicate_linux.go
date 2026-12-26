@@ -19,30 +19,20 @@ import (
 	"mycelium/v7/machine"
 )
 
-//go:embed dedicate-linux.sh
+//go:embed dedicate-linux.py
 var linuxCare string
 
 func linuxEligible(n contract.NodeConfig, st contract.HostState, portable bool) error {
-	if portable || n.Personal || n.PersonalApp || n.Here || n.WSLDistro != "" || (n.Role != "" && n.Role != "node") || st.Role != "node" || st.InteractiveReserveGB != 0 || st.Machine != n.Host || n.Host == "" {
-		return errors.New("dedication requires a joined, non-personal Linux node with no shared profile")
-	}
-	return nil
-}
-
-func trialReady(st contract.HostState) error {
-	if st.Off != "kernel trial" || !st.Quiescent || len(st.Running) != 0 || st.BuildCleanup != nil {
-		return errors.New("need a fresh empty worker under the kernel trial hold: myce host off HOST --wait --reason 'kernel trial'")
+	if portable || n.Personal || n.PersonalApp || n.Here || n.WSLDistro != "" || (n.Role != "" && n.Role != "node" && n.Role != "services") || (st.Role != "node" && st.Role != "services") || st.InteractiveReserveGB != 0 || st.Machine != n.Host || n.Host == "" {
+		return errors.New("dedication requires a joined, non-personal Linux worker with no interactive profile")
 	}
 	return nil
 }
 
 func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) error {
-	const usage = "usage: myce dedicate [--status | --undo | --trial KERNEL]"
+	const usage = "usage: myce dedicate [--status | --undo]"
 	action := "install"
-	var kernel string
-	if len(args) == 2 && args[0] == "--trial" {
-		action, kernel = "stage", args[1]
-	} else if len(args) > 1 {
+	if len(args) > 1 {
 		return errors.New(usage)
 	}
 	if len(args) == 1 {
@@ -89,18 +79,7 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			if err := c.Call(ctx, http.MethodGet, "/api/hosts/"+url.PathEscape(n.Host)+"/maintenance", nil, &st); err != nil {
 				return err
 			}
-			if err := linuxEligible(n, st, laptop()); err != nil {
-				return err
-			}
-			if action == "stage" {
-				q := l
-				q.Role = "queue"
-				if _, err := os.Stat(q.Config()); !errors.Is(err, os.ErrNotExist) {
-					return errors.New("move the queue off this machine before a trial")
-				}
-				return trialReady(st)
-			}
-			return nil
+			return linuxEligible(n, st, laptop())
 		}
 		if err := check(); err != nil {
 			return err
@@ -109,17 +88,16 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		if err != nil || name == "" {
 			return errors.New("cannot identify this computer")
 		}
-		if action == "stage" {
-			fmt.Fprintf(tty, "Stage a one-time boot of %q on %q. Verify the saved kernel, recovery access and all non-fleet work first. This does not reboot. Type the computer name to continue: ", kernel, name)
-		} else {
-			fmt.Fprintf(tty, `Dedicate %q only if nobody uses its screen and it boots without a password.
-This prevents sleep, enables one reboot after a panic, and hands unattended
-APT installs to the administrator. Schedule drained maintenance for updates.
-Check firmware power restore and hardware watchdog coverage separately.
-Undo with myce dedicate --undo. After an unclean boot inspect the previous
-journal before continuing. This re-arms panic recovery.
-Type the computer name to continue: `, name)
+		services, err := exec.CommandContext(ctx, "/usr/bin/systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain", "--no-pager").Output()
+		if err != nil {
+			return fmt.Errorf("list running services: %w", err)
 		}
+		fmt.Fprintf(tty, "Running services on this Linux machine:\n%s\n", services)
+		fmt.Fprintf(tty, `Dedicate %q only if nobody uses its screen and it boots without a password.
+It respects vendor update policy, prevents automatic update restarts, holds kernel
+and GPU packages out of unattended updates, and sets kernel panic recovery.
+It does not enable a freeze watchdog. Undo with myce dedicate --undo.
+Type the computer name to continue: `, name)
 		if line, err := bufio.NewReader(tty).ReadString('\n'); err != nil || strings.TrimSpace(line) != name {
 			return errors.New("name did not match; nothing changed")
 		}
@@ -127,7 +105,7 @@ Type the computer name to continue: `, name)
 			return err
 		}
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "/bin/bash", "-c", linuxCare, "myce-care", action, kernel)
+	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "/usr/bin/python3", "-I", "-c", "import sys; exec(sys.argv[2])", action, linuxCare)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, stdout, stderr
 	return cmd.Run()
 }
