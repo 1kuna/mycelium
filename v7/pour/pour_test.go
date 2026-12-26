@@ -43,10 +43,10 @@ type world struct {
 	bare     bool   // workers do not measure how fast work grows
 	median   uint64 // what a job nobody has sized usually takes, once some have finished
 
-	every                time.Duration // between readings
-	steps, stops, trials int
-	thrown               time.Duration // work lost to stops
-	waited               map[string]time.Duration
+	every        time.Duration // between readings
+	steps, stops int
+	thrown       time.Duration // work lost to stops
+	waited       map[string]time.Duration
 }
 
 type truth struct {
@@ -3099,7 +3099,7 @@ func TestNoRoomIsHeldForWorkWithoutAGPUServer(t *testing.T) {
 			if big.v.Priority = "normal"; tc.class == "production" {
 				big.v.Priority = "urgent"
 			}
-			low.v.Priority, low.v.Preemptible, low.v.Queued = "low", tc.restarts, t0.Add(time.Second)
+			low.v.Priority, low.v.Preemptible = "low", tc.restarts
 			if tc.runs {
 				low.n = 1
 				low.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1, Threads: 1,

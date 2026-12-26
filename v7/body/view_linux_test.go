@@ -573,7 +573,6 @@ func TestAGuestsFolderGoesWithIt(t *testing.T) {
 			t.Fatalf("%v: %s", err, out)
 		}
 	}
-	time.Sleep(200 * time.Millisecond)
 	left, _ := filepath.Glob(kit + "/look*")
 	if len(left) != 0 {
 		t.Errorf("%d of %d guests left their folder behind", len(left), n)
