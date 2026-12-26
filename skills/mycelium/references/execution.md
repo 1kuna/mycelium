@@ -61,6 +61,12 @@ resumable work. Each attempt stages its inputs and builds its environments
 locally. A worker holds the tree through exit and queue settlement, then
 removes it. The reuse rules below apply to workers that retain data.
 
+Shared machines (interactive, or with a shared profile) delete a job's files
+too, but keep the environment they built from its `npm`, `pixi` or Python lock
+for the next job. That includes environments of private projects and with private
+packages. For customer work, or any job whose packages must not stay, set
+`advanced: {worker_data: ephemeral}`: then nothing of it is kept there.
+
 `advanced: {worker_data: ephemeral}` keeps a non-resumable job's staged
 source, inputs, models, outputs, scratch and logs in a private attempt folder
 that the worker deletes after the queue accepts the result. Workers with
@@ -77,9 +83,10 @@ views until a fresh probe succeeds after restart.
 If the protected copy cannot be attached, `environment_not_ready` leaves the
 job waiting on that worker without spending a retry or recording a failed check.
 
-Only a lock the worker can verify becomes a reusable image. That means exact
+Only a lock that fixes what it installs becomes a reusable image. That means exact
 pins with SHA-256 hashes (`uv pip compile --generate-hashes`), a `uv.lock`,
-full Git commits or hashed archives. With any other lock, each attempt
+full Git commits over HTTPS or hashed archives. Exact pins and wheel links from PyPI or
+PyTorch need no hash. With any other lock, each attempt
 installs the whole environment into its own folder after the grant. That
 pauses a relative start window. While it runs,
 `environment_view.reason` starts with

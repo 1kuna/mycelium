@@ -44,7 +44,7 @@ func (w *worker) supervisePipeline(a *attempt) (contract.Exit, bool) {
 				a.pipelineFault = pipelineFailure(err)
 				if a.pipelineFault.Code == contract.CauseDiskHeadroom {
 					a.cause = a.pipelineFault
-					a.refusedDisk = diskRefusal(w.sample, err)
+					a.refused = diskRefusal(w.sample, err)
 					w.requestSample()
 				}
 			}

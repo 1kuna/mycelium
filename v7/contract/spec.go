@@ -531,6 +531,7 @@ type ExtensionVariant struct {
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
 	ImageKey         string            `json:"image_key,omitempty" yaml:"-"`        // identity of the isolated image
+	UnhashedImage    bool              `json:"unhashed_image,omitempty" yaml:"-"`   // its lock has pins without hashes: only a worker with UnhashedImages builds that image
 	StagingEstimate  uint64            `json:"staging_estimate,omitempty" yaml:"-"` // estimated isolated build volume bytes from the lock
 	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
 	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches

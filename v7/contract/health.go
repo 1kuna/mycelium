@@ -262,7 +262,8 @@ type HealthReport struct {
 	RecordRetention *RecordRetentionHealth `json:"record_retention,omitempty"`
 	QueueBackup     *QueueBackupHealth     `json:"queue_backup,omitempty"`
 	FileCopies      *FileCopiesHealth      `json:"file_copies,omitempty"`
-	Reliability     *Reliability           `json:"reliability,omitempty"` // absent from project health
+	Holders         []QueueHolder          `json:"queue_holders,omitempty"` // the machines that hold the queue
+	Reliability     *Reliability           `json:"reliability,omitempty"`   // absent from project health
 }
 
 // RecordRetentionHealth describes the current or most recent retention pass.
@@ -284,6 +285,10 @@ type FileCopiesHealth struct {
 	Reason     string          `json:"reason,omitempty"`
 	LastCopied time.Time       `json:"last_copied,omitzero"`
 	Counts     *FileCopyCounts `json:"counts,omitempty"`
+	// Submissions and results that went ahead with one copy of a file since
+	// the queue started, because no other place took it in time.
+	OneCopyDecisions    int       `json:"one_copy_decisions,omitempty"`
+	LastOneCopyDecision time.Time `json:"last_one_copy_decision,omitzero"`
 }
 
 type FileCopyCounts struct {

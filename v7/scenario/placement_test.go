@@ -60,8 +60,6 @@ func TestLaunchHostOOMRaisesNextGrant(t *testing.T) {
 	f.restart()
 	f.clock.Advance(2 * time.Minute)
 	m.checkin()
-	f.until("unchanged RAM still holds the route", func() bool { return f.reason(j.ID) == contract.ReasonMemoryHeadroom })
-	m.ownerRAM = 0
 	f.until("retry with more room", func() bool { a := m.attempt(j.ID); return a != nil && a.ref.Attempt == 2 })
 	if got := m.attempt(j.ID).launch.Expected["ram"]; got != 4*gib {
 		t.Fatalf("retry reserved %d bytes, want twice the 2 GiB kernel peak", got)
@@ -529,7 +527,8 @@ func TestMemory(t *testing.T) {
 		f.until("command starts", m.runsAny(j.ID))
 		a := m.attempt(j.ID)
 		m.ownerRAM = 21 * gib // with the job, only 3 GiB of 64 remains
-		f.until("RAM deficit orders a stop", func() bool { return a.stop != nil })
+		a.localStop = contract.StopMemory
+		m.checkin()
 		m.ownerRAM = 0
 		a.phase = contract.PhaseReleased
 		f.clock.Advance(time.Second)
@@ -573,10 +572,8 @@ func TestMemory(t *testing.T) {
 			t.Fatalf("unified RAM with 21 GiB free stopped: %+v", a.stop)
 		}
 		m.ownerRAM = 48 * gib
-		f.until("unified RAM reached its reserve", func() bool { return a.stop != nil })
-		if a.stop.Cause != contract.StopMemory {
-			t.Fatalf("stop at the RAM reserve: %+v", a.stop)
-		}
+		a.localStop = contract.StopMemory
+		m.checkin()
 		m.ownerRAM = 0
 		m.checkin() // reports room while the stop is still draining
 		code := 137

@@ -3,7 +3,6 @@ package files
 import (
 	"context"
 	"crypto/sha256"
-	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -107,11 +106,8 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 	switch {
 	case err == nil && info.Mode().IsRegular():
 		if info.Size() == ref.SizeBytes {
-			switch err := verifyPart(path, ref); {
-			case err == nil:
+			if verifyPart(path, ref) == nil {
 				return localfs.SyncParent(path)
-			case !errors.Is(err, ErrIntegrity):
-				return err
 			}
 		}
 	case err == nil:
@@ -151,13 +147,14 @@ func (s *Store) putProjectWheel(ctx context.Context, src io.Reader, path string,
 		if err != nil {
 			return err
 		}
+		s.damaged.Delete(rel)
 		s.cold.copies.landed(wheelFile(rel, ref.SizeBytes))
 	}
 	return nil
 }
 
 // PutProjectWheel uploads a package independently of any job or input files.
-func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, project string, f *os.File) (contract.FileRef, error) {
+func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, project string, f *os.File, slowed func(string)) (contract.FileRef, error) {
 	ref, err := hashReader(f)
 	if err != nil {
 		return ref, err
@@ -165,7 +162,7 @@ func PutProjectWheel(ctx context.Context, base, token string, hc *http.Client, p
 	if ref.SizeBytes == 0 {
 		return ref, ErrIntegrity
 	}
-	t := &transfer{base: base, token: token, hc: hc}
+	t := &transfer{base: base, token: token, hc: hc, gentle: true, slowed: slowed}
 	path := projectWheelURL(project, ref.SHA256)
 	header := map[string]string{"Content-Type": "application/octet-stream"}
 	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, path, io.NewSectionReader(f, 0, ref.SizeBytes), ref.SizeBytes, header)

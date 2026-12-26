@@ -36,6 +36,9 @@ import (
 // The test binary is also the runtime's attempt supervisor and launcher.
 func TestMain(m *testing.M) {
 	runtime.RunChild()
+	if len(os.Args) == 3 && os.Args[1] == "worker" {
+		runWorkerProcess(os.Args[2])
+	}
 	os.Exit(runTests(m))
 }
 
@@ -53,7 +56,13 @@ set -eu
 if [ "$1 $2" = "pip compile" ]; then
     exit 1 # no registry to plan from, so the worker installs directly
 elif [ "$1" = pip ]; then
+    gate=$(sed -n 's/^# wait for //p' requirements.txt)
+    if [ -n "$gate" ]; then
+        touch "$gate.started"
+        while [ ! -e "$gate" ]; do sleep 0.05; done
+    fi
     mkdir -p "$UV_CACHE_DIR"
+    touch "$UV_CACHE_DIR/.lock"
     printf 'download\n' >> "$UV_CACHE_DIR/package"
     printf 'locked package\n' > installed-package
 else
@@ -194,6 +203,10 @@ func newLiveWithDevices(t *testing.T, devices []probe.FakeDevice, middleware ...
 	return l
 }
 
+// roomyDisk keeps what these machines may store independent of the disk the
+// tests run on.
+func roomyDisk(string) (free, total uint64, err error) { return 500 << 30, 1000 << 30, nil }
+
 func (l *live) startWorker(name string) {
 	l.t.Helper()
 	w := l.workers[name]
@@ -204,7 +217,7 @@ func (l *live) startWorker(name string) {
 	go func() {
 		w.done <- dev.RunWorker(ctx, dev.WorkerConfig{Node: w.node, API: l.c, Transfer: files.NewTransfer(l.srv.URL, "live-token", nil),
 			Runner: commandRunner{run.(*runtime.Runner)}, Bound: func() { close(w.bound) },
-			Prober: w.prober, Clock: contract.SystemClock{}, Version: "v7-scenario"})
+			Prober: w.prober, Clock: contract.SystemClock{}, Version: "v7-scenario", Disk: roomyDisk})
 	}()
 }
 
@@ -937,6 +950,141 @@ func TestScenarioEphemeralPublicEnvironmentReuse(t *testing.T) {
 				t.Fatalf("%s remains: %v", path, err)
 			}
 		}
+	}
+	// An ordinary job's environment is all a shared host keeps, for the next
+	// one, also through a restart of its worker.
+	s.WorkerData = ""
+	s.Run.Command = []string{"sh", "-ec", `cat "$MYCE_ENVIRONMENT_DIR/installed-package" > result.txt`, l.marker}
+	var kept os.FileInfo
+	for _, name := range []string{"kept-first", "kept-repeat", "kept-restarted"} {
+		if name == "kept-restarted" {
+			l.stopWorker("fake-2")
+			l.startWorker("fake-2")
+		}
+		s.Name = name
+		j := l.submit(s)
+		l.eventually("files deleted", func() bool { return l.job(j.ID).WorkerDataDeletions[1].Verified })
+		j = l.job(j.ID)
+		if retained := j.WorkerDataDeletions[1].Retained; j.State != contract.StateSucceeded || l.result(j) != "locked package\n" ||
+			!slices.Equal(retained, []string{contract.RetainedProjectEnvironment}) {
+			t.Fatalf("%s: %s, retained %v", name, j.State, retained)
+		}
+		if _, err := os.Stat(filepath.Join(m.node.StateRoot, "attempts", j.ID+"-1")); !os.IsNotExist(err) {
+			t.Fatalf("%s: its files remain: %v", name, err)
+		}
+		dirs, _ := filepath.Glob(filepath.Join(m.node.CacheRoot, "environments", "envs-v2", "*"))
+		if len(dirs) != 1 {
+			t.Fatalf("%s: environments kept: %v", name, dirs)
+		}
+		now, err := os.Stat(filepath.Join(dirs[0], "installed-package"))
+		if err != nil || kept != nil && !os.SameFile(kept, now) {
+			t.Fatalf("%s: built again: %v", name, err)
+		}
+		kept = now
+		l.eventually("queue knows the environment is there", func() bool {
+			v, err := l.node.Queue.View(l.ctx)
+			return err == nil && slices.ContainsFunc(v.Machines, func(m contract.MachineView) bool {
+				return m.ID == "fake-2" && slices.Contains(m.Ready, filepath.Base(dirs[0]))
+			})
+		})
+	}
+}
+
+// runWorkerProcess is a worker that a test can kill as a crash would.
+func runWorkerProcess(config string) {
+	var node contract.NodeConfig
+	raw, err := os.ReadFile(config)
+	if err == nil {
+		err = json.Unmarshal(raw, &node)
+	}
+	var c *client.Client
+	if err == nil {
+		c, err = client.New(client.Config{Queue: node.Queue, Token: "live-token"})
+	}
+	if err == nil {
+		run := runtime.New(runtime.Config{StateRoot: node.StateRoot, PublicImages: env.PublicImageRoot(filepath.Join(node.CacheRoot, "environments"))})
+		err = dev.RunWorker(context.Background(), dev.WorkerConfig{Node: node, API: c, Transfer: files.NewTransfer(node.Queue, "live-token", nil),
+			Runner: commandRunner{run.(*runtime.Runner)}, Prober: probe.Fake(4, 8, []probe.FakeDevice{{Platform: "fake", MemoryGB: 8}}),
+			Clock: contract.SystemClock{}, Version: "v7-scenario", Disk: roomyDisk})
+	}
+	panic(err)
+}
+
+// A shared machine's worker is killed while it installs. An ephemeral job
+// leaves nothing there once a worker is back, and another job one whole
+// environment.
+func TestScenarioSharedHostKilledWhileInstalling(t *testing.T) {
+	t.Parallel()
+	for _, policy := range []string{contract.WorkerDataEphemeral, ""} {
+		t.Run("worker_data="+policy, func(t *testing.T) {
+			t.Parallel()
+			l := newLive(t)
+			l.shareWorker("fake-2")
+			l.stopWorker("fake-2")
+			node := l.workers["fake-2"].node
+			raw, err := json.Marshal(node)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(l.root, "worker.json")
+			if err := os.WriteFile(config, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			begin := func() *exec.Cmd {
+				cmd := exec.Command(os.Args[0], "worker", config)
+				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				if err := cmd.Start(); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+				return cmd
+			}
+			worker := begin()
+			gate := filepath.Join(l.root, "gate")
+			j := l.submit(contract.Spec{Name: "killed", Project: "proj", WorkerData: policy, AllowedMachines: []string{"fake-2"},
+				Needs: contract.ResourceNeeds{Platform: contract.Platform{Required: []string{"fake"}}, MemoryGB: 1, HostMemoryGB: 1},
+				Environment: contract.Environment{Backend: "uv", Python: "3.12", LockFile: "requirements.txt",
+					Files: map[string][]byte{"requirements.txt": []byte("# wait for " + gate + "\npackaging==25.0\n")}},
+				Run:     contract.RunSpec{Command: []string{"sh", "-ec", `cat "$MYCE_ENVIRONMENT_DIR/installed-package" > result.txt`, l.marker}},
+				Outputs: map[string]string{"result.txt": "result.txt"}})
+			l.eventually("the installer runs", func() bool { _, err := os.Stat(gate + ".started"); return err == nil })
+			worker.Process.Kill()
+			worker.Wait()
+			if err := os.WriteFile(gate, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			begin()
+			l.eventually("the job ends and its files are deleted", func() bool {
+				now := l.job(j.ID)
+				return now.State.Terminal() && now.WorkerDataDeletions[now.Attempt].Verified
+			})
+			if j = l.job(j.ID); j.State != contract.StateSucceeded || l.result(j) != "locked package\n" {
+				t.Fatalf("%s after the restart: %s", j.State, j.Reason)
+			}
+			if left, _ := os.ReadDir(filepath.Join(node.StateRoot, "attempts")); len(left) != 0 {
+				t.Fatalf("attempt files left: %v", left)
+			}
+			want := 1
+			if policy == contract.WorkerDataEphemeral {
+				want = 0
+			}
+			cache := filepath.Join(node.CacheRoot, "environments")
+			l.eventually("only what may stay is left", func() bool {
+				var installed, other int
+				filepath.WalkDir(cache, func(path string, d os.DirEntry, err error) error {
+					switch {
+					case err != nil || d.IsDir():
+					case d.Name() == "installed-package":
+						installed++
+					case d.Name() == "package" || want == 0 && (d.Name() == "requirements.txt" || d.Name() == "python"):
+						other++
+					}
+					return nil
+				})
+				envs, _ := filepath.Glob(filepath.Join(cache, "envs-v2", "*"))
+				return len(envs) == want && installed == want && other == 0
+			})
+		})
 	}
 }
 

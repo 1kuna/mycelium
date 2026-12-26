@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"strconv"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -33,6 +35,78 @@ const PruneEvery = 10 * time.Minute
 // pruneBatch bounds the rows of one expiry write or lock hold, so a check-in
 // waits behind at most one short write.
 const pruneBatch = 100
+
+// agedClock tells how old things are, for whatever is deleted by its age. A
+// machine whose clock is days ahead would delete everything as it takes over
+// (#1176). So time only goes on from what it was known to be, by what has passed
+// since. It catches up with this machine's clock when the two are close, and
+// after a longer gap once other machines bear the clock out.
+type agedClock struct {
+	mu   sync.Mutex
+	at   time.Time // the time that was known
+	seen time.Time // this machine's clock then
+	said bool
+}
+
+// agedSetting is on disk, since the next leader's clock can be as wrong.
+const agedSetting = "core.time"
+
+const clockDoubt = 24 * time.Hour
+
+func (q *Queue) loadAge() error {
+	if q.cfg.TimeIsRight == nil {
+		return nil
+	}
+	known, at := false, time.Time{}
+	err := q.db.Read(func(tx *store.Tx) (err error) {
+		if known, err = tx.Get(store.Settings, agedSetting, &at); err == nil && !known {
+			at, err = tx.LastAt()
+		}
+		return err
+	})
+	if err == nil && !known {
+		_, err = q.db.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, agedSetting, at) })
+	}
+	q.aged.at, q.aged.seen = at, q.clock.Now()
+	return err
+}
+
+// agedNow is the time to tell an age by.
+func (q *Queue) agedNow() time.Time {
+	now := q.clock.Now()
+	if q.cfg.TimeIsRight == nil {
+		return now
+	}
+	q.aged.mu.Lock()
+	defer q.aged.mu.Unlock()
+	at := q.aged.at.Round(0).Add(now.Sub(q.aged.seen))
+	if now.Round(0).Sub(at) <= clockDoubt {
+		return now
+	}
+	return at
+}
+
+// DeletionTime is agedNow for a pass that deletes. It asks the other machines,
+// and notes the time.
+func (q *Queue) DeletionTime() (time.Time, error) {
+	at := q.agedNow()
+	if q.cfg.TimeIsRight == nil {
+		return at, nil
+	}
+	now := q.clock.Now()
+	doubt := now.Round(0).Sub(at.Round(0)) > clockDoubt
+	if doubt && q.cfg.TimeIsRight() {
+		at, doubt = now, false
+	}
+	q.aged.mu.Lock()
+	if doubt && !q.aged.said {
+		log.Printf("queue: this computer's clock says %s, and the queue last knew the time as %s. Nothing is deleted for its age by that clock until the queue's home or most computers show the same time", now.UTC().Format(time.DateTime), at.UTC().Format(time.DateTime))
+	}
+	q.aged.at, q.aged.seen, q.aged.said = at, now, doubt
+	q.aged.mu.Unlock()
+	_, err := q.db.Write(func(tx *store.Tx) error { return tx.Put(store.Settings, agedSetting, at) })
+	return at, err
+}
 
 func pastJobRetention(j *store.Job, cutoff time.Time) bool {
 	return j.State.Terminal() && j.FinishedAt != nil && j.FinishedAt.Before(cutoff)
@@ -67,7 +141,11 @@ func namedByLive(j *store.Job, named map[string]bool) {
 // downtime the backlog is large, and every check-in's commit waits for the
 // writer.
 func (q *Queue) PruneRecords(context.Context) (err error) {
-	db, now := q.maintenance(), q.clock.Now()
+	now, err := q.DeletionTime()
+	if err != nil {
+		return err
+	}
+	db := q.maintenance()
 	status := contract.RecordRetentionHealth{State: "pruning_history", Cutoff: now.Add(-RecordRetention)}
 	q.publishRetentionStatus(status)
 	defer func() {
@@ -91,7 +169,7 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 			break
 		}
 	}
-	if err := q.pruneCapacity(db); err != nil {
+	if err := q.pruneCapacity(db, now); err != nil {
 		return err
 	}
 	if err := q.foldObservations(db, status.Cutoff); err != nil {
