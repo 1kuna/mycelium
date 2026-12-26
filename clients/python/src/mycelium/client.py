@@ -1743,6 +1743,8 @@ class Client:
                                 budget = min(self.timeout or math.inf, remaining_budget())
                                 observed = self._read_job(row["id"], timeout=budget if math.isfinite(budget) else None,
                                                           wait=True, deadline=end)
+                                if observed["id"] != row["id"]:
+                                    raise APIError(502, '{"code":"job_reply_invalid","error":"wait fetched a different job"}')
                         except REQUEST_ERRORS as error:
                             if not self._retryable(error, "wait"):
                                 raise
