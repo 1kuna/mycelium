@@ -37,6 +37,8 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 
 Leave sizes out unless you measured them. For a GPU that must have a certain amount of memory, use `--needs '{platform: [cuda, xpu], min_device_memory_gb: 16}'`. [GPU recipes, sharding and sizes](references/gpu.md)
 
+On Linux, a CPU job may list Intel `xe` graphics but get permission denied or find no usable GPU. The worker blocks access because force-stopping a process with the card open can reset it. For a discrete Intel GPU, use `myce run --gpu xpu -- COMMAND`. Integrated graphics cannot be requested separately.
+
 ## Handle a wait or failure
 
 - **Exit codes.** `myce run` returns the command's own code, 125 if Mycelium failed, and 126 if it stopped waiting while the job goes on. `myce wait` returns 0 for success, 1 for a failure or cancellation, 3 for its timeout and 5 when a job needs you.

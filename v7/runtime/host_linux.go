@@ -184,8 +184,15 @@ func (h linuxHost) admit(p *plan) error {
 				return containedIn(p.Policy.Hide, path)
 			})
 		}
-	} else if h.enforcer == "bwrap" {
-		p.Policy.Shm = h.ownShm(p)
+	} else {
+		if h.enforcer == "bwrap" {
+			p.Policy.Shm = h.ownShm(p)
+		}
+		// Only work with an XPU gets cooperative cleanup. Sandbox device
+		// grants above already exclude unassigned cards.
+		if !p.hasDevice("xpu") {
+			p.Policy.Hide = append(p.Policy.Hide, xpuNodes()...)
+		}
 	}
 	return nil
 }
