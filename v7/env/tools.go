@@ -124,13 +124,11 @@ func (p *ToolProbe) xcodeLauncher(name, path string) bool {
 // the worker's explicit paths first and other attempts independent.
 func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 	for _, name := range tools {
-		if path, _ := p.lookup(name); p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
+		path, sdk := p.lookup(name)
+		if p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
 			job["DEVELOPER_DIR"] = p.developer()
 		}
-		if _, ok := p.sdks[name]; !ok {
-			continue
-		}
-		if _, sdk := p.lookup(name); sdk.bin != "" {
+		if sdk.bin != "" {
 			job["PATH"] = joinPath(job["PATH"], sdk.bin)
 			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
 		}

@@ -671,7 +671,6 @@ func TestStopDuringRAMProbe(t *testing.T) {
 		}
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
-		api.edit = nil
 		synctest.Wait()
 		if !h.w.mu.TryLock() {
 			t.Fatal("RAM probe held the heartbeat lock")

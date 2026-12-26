@@ -1002,9 +1002,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 	nas := t.TempDir()
 	launch := func(name string) contract.Launch {
 		data := bytes.Repeat([]byte(name[:1]), size)
-		if _, err := os.Stat(nas + "/" + name); err != nil {
-			writeFile(t, nas+"/"+name, data)
-		}
+		writeFile(t, nas+"/"+name, data)
 		ref := refOf(data)
 		return contract.Launch{SharedInputs: map[string]contract.SharedInput{"video": {NAS: name, SHA256: ref.SHA256, SizeBytes: size}}}
 	}
