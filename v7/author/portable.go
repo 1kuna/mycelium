@@ -877,7 +877,7 @@ func (d *Discovery) lockError(err error) error {
 // Inspect the exact archive. Git export rules can omit a tracked file.
 // Never execute the command, source the environment or contact an external
 // dependency to discover a requirement.
-func (pl *plan) inspect(ctx context.Context, s *spec, stage string, files map[string]bool) error {
+func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manifest, files map[string]bool) error {
 	d := pl.discovery
 	uv, err := pl.prepareUV(s, files)
 	if err != nil {
@@ -931,7 +931,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, files map[st
 		}
 		args[path.Clean(arg)] = true
 	}
-	f, done, err := openSource(stage)
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
 	}

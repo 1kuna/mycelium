@@ -1,12 +1,17 @@
 package author
 
 import (
+	"archive/tar"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math/rand/v2"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -93,5 +98,75 @@ func TestSourceInParts(t *testing.T) {
 		} else {
 			t.Logf("changing %s sent %d of %d bytes", change.name, sent, total)
 		}
+	}
+}
+
+// A submission reads every part of its source, wherever the project is.
+func TestEveryPartIsRead(t *testing.T) {
+	for _, name := range []string{"plain", "proj [v2]", "proj [v2"} {
+		dir := filepath.Join(t.TempDir(), name)
+		writeFiles(t, dir, map[string]string{"id_rsa": "key", "main.py": "import lib\n", "lib.py": "", "z.bin": strings.Repeat("z", 6<<20)})
+		for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-q", "-m", "f"}} {
+			if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+		t.Chdir(dir)
+		freeze := func() error {
+			_, release, err := Portable(t.Context(), PortableOptions{Command: []string{"python3", "main.py"}, Project: "p", Discovery: &Discovery{}}, contract.Overrides{})
+			if err == nil {
+				release()
+			}
+			return err
+		}
+		if err := freeze(); err == nil || !strings.Contains(err.Error(), "id_rsa looks like a credential") {
+			t.Errorf("in %q a committed key was not refused: %v", name, err)
+		}
+		if err := os.Remove("id_rsa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := freeze(); err != nil {
+			t.Errorf("in %q: %v", name, err)
+		}
+	}
+}
+
+// freezeLink writes a large file and then a link, and returns their parts.
+func freezeLink(t *testing.T, stage, target string) manifest {
+	t.Helper()
+	p, err := newParts(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bundle{parts: p, tw: tar.NewWriter(p), names: map[string]bool{}, links: map[string]string{}}
+	err = errors.Join(b.file("large", 0o644, partSize, bytes.NewReader(make([]byte, partSize))), b.link("link", target))
+	ref, ferr := p.finish(b.tw)
+	if err = errors.Join(err, ferr); err != nil {
+		t.Fatal(err)
+	}
+	p.refs[contract.SourceBundle] = ref
+	return p.refs
+}
+
+func TestLinkAfterALargeFile(t *testing.T) {
+	first := contract.FirstSourcePart
+	if a, b := freezeLink(t, t.TempDir(), "one"), freezeLink(t, t.TempDir(), "two"); a[first] != b[first] || len(a) != 3 {
+		t.Fatalf("changing a link changed the large file before it: %v, %v", a, b)
+	}
+}
+
+func TestMissingPart(t *testing.T) {
+	stage := t.TempDir()
+	files := freezeLink(t, stage, "one")
+	_, done, err := openSource(stage, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if err := os.Remove(filepath.Join(stage, stagedSource+".000001")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openSource(stage, files); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("read a source without one of its parts: %v", err)
 	}
 }

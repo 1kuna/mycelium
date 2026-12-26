@@ -87,9 +87,9 @@ func TestIsolatedBuildProbeDoesNotBlockWorkerStartup(t *testing.T) {
 	h.api.mu.Lock()
 	defer h.api.mu.Unlock()
 	if !slices.ContainsFunc(h.api.checkins, func(c contract.Checkin) bool {
-		return c.Session == w.session && c.Inventory != nil && c.Inventory.SupportsTargetedStaging()
+		return c.Session == w.session && c.Inventory != nil && c.Inventory.SupportsTargetedStaging() && c.Inventory.SourceParts
 	}) {
-		t.Fatal("worker never advertised support for target staging after refreshing its ready inventory")
+		t.Fatal("worker never advertised support for target staging and source parts after refreshing its ready inventory")
 	}
 }
 

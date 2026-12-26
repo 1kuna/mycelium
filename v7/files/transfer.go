@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -322,7 +323,7 @@ func (t *transfer) Put(ctx context.Context, f *os.File) (contract.FileRef, error
 }
 
 func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (contract.FileRef, error) {
-	ref, err := hashReader(f)
+	ref, err := hashContent(contextReader{ctx, io.NewSectionReader(f, 0, math.MaxInt64)})
 	if err != nil {
 		return ref, err
 	}

@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"mycelium/v7/contract"
 )
@@ -109,11 +110,14 @@ func (p *parts) finish(tw *tar.Writer) (fileRef, error) {
 	return ref, errors.Join(err, cerr)
 }
 
-// openSource reads the staged parts as the one tar they make up.
-func openSource(stage string) (*io.SectionReader, func(), error) {
-	names, err := filepath.Glob(filepath.Join(stage, stagedSource+".*"))
-	if err != nil {
-		return nil, nil, err
+// openSource reads the staged source as the one tar its parts make up. files
+// names every part, so a missing one is an error and never goes unread.
+func openSource(stage string, files manifest) (*io.SectionReader, func(), error) {
+	var names []string
+	for name := range files {
+		if contract.SourcePart(name) && name != contract.SourceBundle {
+			names = append(names, name)
+		}
 	}
 	slices.Sort(names)
 	var s joined
@@ -123,8 +127,8 @@ func openSource(stage string) (*io.SectionReader, func(), error) {
 			part.f.Close()
 		}
 	}
-	for _, name := range append(names, filepath.Join(stage, stagedSource)) {
-		f, err := os.Open(name)
+	for _, name := range append(names, contract.SourceBundle) {
+		f, err := os.Open(filepath.Join(stage, stagedSource+strings.TrimPrefix(name, contract.SourceBundle)))
 		if err != nil {
 			done()
 			return nil, nil, err
@@ -134,6 +138,10 @@ func openSource(stage string) (*io.SectionReader, func(), error) {
 		if err != nil {
 			done()
 			return nil, nil, err
+		}
+		if info.Size() != files[name].SizeBytes {
+			done()
+			return nil, nil, errors.New("the frozen source changed on disk")
 		}
 		size += info.Size()
 	}

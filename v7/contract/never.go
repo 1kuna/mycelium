@@ -5,14 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-
-	"golang.org/x/mod/semver"
 )
-
-// firstWithParts is dated like a release (v7.0.DATE-gCOMMIT), when workers
-// learned to give all parts of one source the same time. Remove it with
-// JobView.SourceInParts once no older worker can join.
-const firstWithParts = "v7.0.20261226044145"
 
 // Never says why m can never run j as v, whatever else runs there and however
 // long j waits: "" means it can. How much memory, disk or how many cards j
@@ -23,7 +16,7 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
-	case j.SourceInParts && semver.IsValid(m.Version) && semver.Compare(m.Version, firstWithParts) < 0:
+	case j.SourceInParts && !inv.SourceParts:
 		return "its Mycelium is too old to unpack this project; update it there", ""
 	case !inv.CanRunForm(*v):
 		return "its worker cannot run this form (" + v.Form.Kind + ")", ""

@@ -168,7 +168,8 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   touches. A file of 4 MiB or more travels alone, and no other part exceeds
   8 MiB. `.myce-source.tar` then only records a digest of the parts, so its
   digest still changes with any file. The default submission key covers the
-  parts too. A worker from before parts is never given such a job.
+  parts too. A worker that does not report `source_parts` is never given
+  such a job.
   Git sources are frozen from a resolved tree, with no commit ID in the
   archive's file reference. The environment variable is absent when there
   is no source archive. Job and activation environment settings cannot set it.

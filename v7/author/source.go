@@ -244,6 +244,9 @@ func (b *bundle) link(n, target string) error {
 		return errors.New("source symlink target must be relative")
 	}
 	b.links[n] = target
+	if err = b.parts.next(b.tw, n, 0); err != nil {
+		return err
+	}
 	return b.tw.WriteHeader(&tar.Header{Name: n, Mode: 0777, Linkname: target, Typeflag: tar.TypeSymlink})
 }
 

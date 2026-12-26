@@ -8,7 +8,7 @@ import (
 // What the old and the new list of these reasons disagreed on.
 func TestNever(t *testing.T) {
 	linux := ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
-	m := MachineView{ID: "m", Version: "v7.0.20261226021239-g5bd160c8c", Inventory: Inventory{LogicalCPUs: 8, Kind: MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
+	m := MachineView{ID: "m", Inventory: Inventory{LogicalCPUs: 8, Kind: MachineKind{OS: "linux", Arch: "amd64", Platforms: []string{"cpu"}},
 		Tools: []string{"git"}, ToolsAsked: []string{"git", "ffmpeg"}}}
 	failed := Variant{Target: linux, Extension: "x"}
 	m.Ready = []string{FailedKey(failed)}

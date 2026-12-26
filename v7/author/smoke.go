@@ -66,7 +66,7 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 	if err != nil {
 		return err
 	}
-	if err = untar(stage, work); err != nil {
+	if err = untar(stage, f.spec.Files, work); err != nil {
 		return err
 	}
 	env := map[string]string{"PATH": os.Getenv("PATH"), "HOME": scratch, "TMPDIR": filepath.Join(scratch, "tmp"),
@@ -120,8 +120,8 @@ func Smoke(ctx context.Context, adapterPath, entry, packageCache string, cmd []s
 	return runOffline(ctx, run, work, env)
 }
 
-func untar(stage, dest string) error {
-	f, done, err := openSource(stage)
+func untar(stage string, source manifest, dest string) error {
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return err
 	}

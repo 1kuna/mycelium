@@ -379,7 +379,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	}
 	s := p.spec
 	if p.discovery != nil {
-		if err := pl.inspect(ctx, &s, stage, names); err != nil {
+		if err := pl.inspect(ctx, &s, stage, source, names); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
 	}
@@ -413,7 +413,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		s.SharedInputs[name], out.uploads["shared/"+name] = in, file
 	}
 	if p.Native != nil {
-		x, err := freezeExtension(*p.Native, stage)
+		x, err := freezeExtension(*p.Native, stage, source)
 		if err != nil {
 			return frozen{}, refusal(64, "adapter_invalid: "+err.Error())
 		}
@@ -483,8 +483,8 @@ func (pl *plan) copyIn(ctx context.Context, src, dest string, ref fileRef, label
 // immutable extension: the source files (at most 1 MiB) plus extension.yaml,
 // with a version suffix from the recipe and files so an edited entry
 // registers a new version. Its digest is the SHA-256 of the files' JSON.
-func freezeExtension(x extension, stage string) (*contract.Extension, error) {
-	f, done, err := openSource(stage)
+func freezeExtension(x extension, stage string, source manifest) (*contract.Extension, error) {
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return nil, err
 	}
