@@ -302,10 +302,16 @@ type watchedJob struct {
 }
 
 type watchedWaiting struct {
-	Total  int           `json:"total"`
-	Paused int           `json:"paused,omitempty"`
-	Why    []watchedWhy  `json:"why"`
-	Next   []watchedNext `json:"next"` // in the order they will be placed
+	Total   int             `json:"total"`
+	Paused  int             `json:"paused,omitempty"`
+	Why     []watchedWhy    `json:"why"`
+	Next    []watchedNext   `json:"next"` // in the order they will be placed
+	Actions []watchedAction `json:"actions,omitempty"`
+}
+
+type watchedAction struct {
+	Job  string `json:"job"`
+	Next string `json:"next"`
 }
 
 type watchedWhy struct {
@@ -436,6 +442,11 @@ func watchWaits(j *contract.JobView, starting map[string]bool) bool {
 func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string]bool, names map[string]string) watchedWaiting {
 	out := watchedWaiting{Why: []watchedWhy{}, Next: []watchedNext{}}
 	count := map[string]int{}
+	recordAction := func(j *contract.JobView, r contract.Reason) {
+		if len(out.Actions) < watchNext && r.Next != "" && (r.Owner == contract.OwnerYou || r.Owner == contract.OwnerOperator) {
+			out.Actions = append(out.Actions, watchedAction{Job: j.ID, Next: r.Next})
+		}
+	}
 	why := func(j *contract.JobView) string {
 		if len(s.snap.Machines) == 0 {
 			return "no computer has joined yet"
@@ -453,9 +464,17 @@ func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string
 		switch j := &s.snap.Jobs[i]; {
 		case j.State == contract.StatePaused:
 			out.Paused++
+			if j.Reason != nil {
+				recordAction(j, *j.Reason)
+			}
 		case watchWaits(j, starting):
 			out.Total++
 			count[why(j)]++
+			if r, ok := s.plan.Reasons[j.ID]; ok {
+				recordAction(j, r)
+			} else if j.Reason != nil {
+				recordAction(j, *j.Reason)
+			}
 		}
 	}
 	for text, n := range count {

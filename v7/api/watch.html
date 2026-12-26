@@ -281,6 +281,13 @@ let newsSignature;
 function side(p,at){
   const w=p.waiting;
   $('why').replaceChildren(...(w.total?w.why.map(r=>{const li=make('li');li.append(make('b','',num(r.count)),make('span','',reason(r.text)));return li}):[make('li','muted','Nothing. Everything sent has a place.')]),...(w.paused?[make('li','muted',num(w.paused)+(w.paused===1?' more is':' more are')+' paused until someone resumes '+(w.paused===1?'it.':'them.'))]:[]));
+  const actions=w.actions||[];
+  if(actions.length){
+    if(hide)$('why').append(make('li','muted','Show names to see what to do next.'));
+    else for(const a of actions){
+      const li=make('li');li.append(make('b','',a.job),make('span','','Next: '+a.next));$('why').append(li);
+    }
+  }
   const next=[];for(const j of w.next)if(!next.includes(work(j.name)))next.push(work(j.name));
   const more=next.length>4;put($('next'),w.total&&!hide?'Next up: '+next.slice(0,4).join(', ')+(more?' and others':'')+'.':'');
   const news=p.notes.map(n=>({at:Date.parse(n.at),text:story(n)})).reverse().slice(0,8);

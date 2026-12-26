@@ -153,6 +153,40 @@ func TestWatchHistoryContinuesAfterClockMovesBack(t *testing.T) {
 	}
 }
 
+func TestWatchShowsRecoveryForBlockedJobs(t *testing.T) {
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{watchedMachineView("worker", 8, 0)},
+		Jobs: []contract.JobView{
+			{ID: "piece", State: contract.StatePaused, Reason: &contract.Reason{
+				Code: contract.ReasonPaused, Owner: contract.OwnerYou, Next: "myce resume parent"}},
+			{ID: "render", State: contract.StateQueued},
+			{ID: "retrying", State: contract.StateQueued},
+		}}
+	p := contract.Plan{Reasons: map[string]contract.Reason{
+		"piece":    {Code: contract.ReasonPaused, Owner: contract.OwnerYou, Next: "myce resume piece"},
+		"render":   {Code: contract.ReasonParityRequired, Owner: contract.OwnerYou, Next: "record approval with myce parity add"},
+		"retrying": {Code: contract.ReasonRetrying, Owner: contract.OwnerMycelium, Next: "nothing"},
+	}}
+	w := &Watch{}
+	w.last.Store(&seen{snap: s, plan: p})
+	_, plain, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body struct {
+		Waiting struct {
+			Actions []struct{ Job, Next string }
+		}
+	}
+	if err := json.Unmarshal(plain, &body); err != nil {
+		t.Fatal(err)
+	}
+	a := body.Waiting.Actions
+	if len(a) != 2 || a[0].Job != "piece" || a[0].Next != "myce resume parent" ||
+		a[1].Job != "render" || a[1].Next != "record approval with myce parity add" {
+		t.Fatalf("Watch recovery actions = %+v", a)
+	}
+}
+
 // The saving compares measured runs, and one computer is credited with the
 // most jobs it ever ran at once.
 func TestWatchComparesWithTheQuickestComputerAlone(t *testing.T) {
