@@ -13,10 +13,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -52,21 +54,10 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		n.Close()
 		t.Fatal(err)
 	}
-	listen := func(addr string) net.Listener {
-		t.Helper()
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		return l
-	}
-	listener := listen("127.0.0.1:0")
-	addr := listener.Addr().String()
 	const prefix = 8
 	path := "/api/files/blobs/" + ref.SHA256
 	stream := make(chan net.Conn, 1)
-	first := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	first := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/jobs/fixture" {
 			json.NewEncoder(w).Encode(contract.Job{ID: "fixture", State: contract.StateSucceeded,
 				OutputRefs: contract.FileManifest{"result": ref}})
@@ -87,9 +78,14 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 			t.Error(err)
 		}
 		stream <- conn
-	})}
-	go first.Serve(listener)
-	t.Cleanup(func() { first.Close() })
+	})
+	var current atomic.Value
+	current.Store(first)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current.Load().(http.HandlerFunc).ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
 	queueClosed := false
 	t.Cleanup(func() {
 		if !queueClosed {
@@ -105,7 +101,15 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}()
 	select {
 	case conn := <-stream:
-		first.Close()
+		current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Keep ownership of the address, but drop every request while the queue is down.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		}))
 		conn.Close()
 	case <-ctx.Done():
 		t.Fatal("download never started")
@@ -114,7 +118,11 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueClosed = true
-	// Leave the listener down longer than the four-second stall window.
+	if other, err := net.Listen("tcp", addr); err == nil {
+		other.Close()
+		t.Fatal("another listener could claim the queue address during its outage")
+	}
+	// Leave the queue down longer than the four-second stall window.
 	select {
 	case code := <-done:
 		t.Fatalf("download exited %d while the queue was down: %s", code, &notice)
@@ -122,14 +130,12 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}
 	reopened := openQueue()
 	t.Cleanup(func() { reopened.Close() })
-	restarted := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == path && r.Header.Get("Range") != "bytes=8-" {
 			t.Errorf("download did not resume: Range = %q", r.Header.Get("Range"))
 		}
 		reopened.Handler.ServeHTTP(w, r)
-	})}
-	go restarted.Serve(listen(addr))
-	t.Cleanup(func() { restarted.Close() })
+	}))
 	select {
 	case code := <-done:
 		if code != 0 {
