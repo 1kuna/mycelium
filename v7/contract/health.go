@@ -389,6 +389,7 @@ type WebhookFailures struct {
 }
 
 type MachineHealth struct {
+	MachineCare    string              `json:"machine_care,omitempty"`
 	ID             string              `json:"id"`
 	Opportunity    float64             `json:"project_opportunity_hours,omitempty"` // project health only
 	IdleBy         []IdleReason        `json:"idle_hours_by_reason,omitempty"`
