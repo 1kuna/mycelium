@@ -101,6 +101,34 @@ class FileTransferTimeoutTests(unittest.TestCase):
             self.assertIn("result_download_failed", str(caught.exception))
             self.assertEqual(os.listdir(directory), [])
 
+    def test_download_verifies_all_bytes_when_response_ends_early(self):
+        requests = []
+        ref = {"sha256": hashlib.sha256(b"result").hexdigest(), "size_bytes": 6}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                requests.append(self.headers.get("Range"))
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"6\r\nresult\r\n")
+                self.close_connection = True
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = Client(f"http://127.0.0.1:{server.server_address[1]}", "fixture", transfer_timeout=5)
+        with tempfile.TemporaryDirectory() as directory:
+            job = {"state": "succeeded", "output_refs": {"result": ref}}
+            self.assertEqual(client.download_results(job, directory)["result"].read_bytes(), b"result")
+        self.assertEqual(requests, [None])
+
     def test_progressing_chunked_upload_succeeds(self):
         import hashlib
         import socket

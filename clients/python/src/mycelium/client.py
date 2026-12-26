@@ -1434,7 +1434,11 @@ class Client:
                                 stream.write(chunk)
                                 digest.update(chunk)
                         except http.client.IncompleteRead:
-                            raise IncompleteReplyError("download ended early") from None
+                            if received != size:
+                                raise IncompleteReplyError("download ended early") from None
+                            # A peer can close immediately after the final
+                            # bytes and before its HTTP framing terminator.
+                            # The declared size and digest still verify them.
                         except TimeoutError:
                             raise TransferStalledError("file transfer stalled during download") from None
                         if received < size:

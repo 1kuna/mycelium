@@ -614,6 +614,36 @@ func TestPutThenGetResumesAndVerifies(t *testing.T) {
 	}
 }
 
+func TestDownloadVerifiesAllBytesWhenResponseEndsEarly(t *testing.T) {
+	for _, body := range []string{"result", "spoilt"} {
+		t.Run(body, func(t *testing.T) {
+			var requests atomic.Int64
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/files/blobs/{sha}", func(w http.ResponseWriter, r *http.Request) {
+				requests.Add(1)
+				w.Write([]byte(body))
+				w.(http.Flusher).Flush()
+				panic(http.ErrAbortHandler) // all bytes arrived, the final HTTP chunk did not
+			})
+			sha := sha256.Sum256([]byte("result"))
+			ref := contract.FileRef{SHA256: hex.EncodeToString(sha[:]), SizeBytes: 6}
+			dest := filepath.Join(t.TempDir(), "result")
+			err := testClient(t, mux).Get(t.Context(), ref, dest)
+			if body == "result" {
+				got, readErr := os.ReadFile(dest)
+				if err != nil || readErr != nil || string(got) != body {
+					t.Fatalf("download: %v, saved bytes: %q (%v)", err, got, readErr)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "download verification failed") {
+				t.Fatalf("expected digest refusal, got %v", err)
+			}
+			if got := requests.Load(); got != 1 {
+				t.Fatalf("download made %d requests", got)
+			}
+		})
+	}
+}
+
 func testPutThenGet(t *testing.T, missingStatus int) {
 	c, blobs := fakeStore(t, 3, missingStatus)
 	dir := t.TempDir()
