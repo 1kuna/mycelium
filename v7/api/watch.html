@@ -247,7 +247,7 @@ function side(p,at){
   if(d&&d.today){
     put($('did'),plural(d.today,'successful run')+' in the last day: '+span(d.seconds)+' of running time.');
     const b=d.batch;$('batch').hidden=!b;
-    if(b)put($('batch'),num(b.jobs)+' runs of '+(hide?'one job':b.name)+' took '+span(b.took)+' on '+b.computers+' computers. The quickest of them alone, at the speed it showed here, would have needed at least '+span(b.alone)+'.');
+    if(b)put($('batch'),num(b.jobs)+' runs of '+(hide?'one job':b.name)+' took '+span(b.took)+' on '+b.computers+' computers. At the speeds measured here, the quickest computer would have taken about '+span(b.alone)+' on its own.');
   }
 }
 function story(n){
