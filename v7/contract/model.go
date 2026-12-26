@@ -851,6 +851,18 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 	return !j.Recheck && v.Extension != "" && v.Cards == 1 && slices.Contains(ready, FailedKey(v)+"/"+id)
 }
 
+// QualifiedDevices checks the worker's receipts for this exact card set.
+func (j *JobView) QualifiedDevices(v Variant, ready, ids []string) bool {
+	if v.Extension == "" || j.Recheck || len(ids) == 0 {
+		return true
+	}
+	if len(ids) == 1 {
+		return !j.FailedDevice(v, ready, ids[0])
+	}
+	v.Cards = len(ids)
+	return !slices.Contains(ready, FailedKey(v)+"/"+CheckDeviceSet(ids))
+}
+
 // ReusesRecipe is the boundary between an attempt-owned install and a
 // retained recipe. Only the latter can use a Ready key or share build space.
 func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
