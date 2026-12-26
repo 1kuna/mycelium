@@ -450,16 +450,24 @@ func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 		t.Fatalf("reserved manifest needs an actionable name: %v", err)
 	}
 	work := t.TempDir()
+	started := time.Now()
 	if staged, err := s.Stage(ctx, launch, work); err != nil || staged.Eval != nil {
 		t.Fatalf("ordinary stage: eval %v, err %v", staged.Eval, err)
 	}
+	finished := time.Now()
 	if b, _ := os.ReadFile(work + "/data/in.csv"); string(b) != "a,b\n" {
 		t.Fatalf("input %q", b)
 	}
 	if info, err := os.Stat(work + "/train.py"); err != nil || info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("source not unpacked with its mode: %v", err)
-	} else if age := time.Since(info.ModTime()); age < time.Second || age > time.Hour {
-		t.Fatalf("a file packed without a time was dated %s ago, want just before the command", age)
+	} else {
+		// Extraction dates an undated source two seconds before the unpack,
+		// rounded down to the second and shared across the source tree.
+		earliest := started.Add(-2 * time.Second).Truncate(time.Second)
+		latest := finished.Add(-2 * time.Second).Truncate(time.Second)
+		if modified := info.ModTime(); modified.Before(earliest) || modified.After(latest) {
+			t.Fatalf("undated source mtime = %v, want %v through %v", modified, earliest, latest)
+		}
 	}
 	tool := q.storeBytes(t, []byte("#!/bin/sh"))
 	tool.Executable = true
