@@ -53,6 +53,9 @@ func strict(data []byte, v any) error {
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
 	if err := d.Decode(v); err != nil {
+		if err == io.EOF {
+			return errOneDocument
+		}
 		return err
 	}
 	var extra any
