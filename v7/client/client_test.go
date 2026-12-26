@@ -336,41 +336,46 @@ func TestUnreachableQueueHonorsCallerDeadline(t *testing.T) {
 func TestInterruptedDownloadHonorsCallerDeadline(t *testing.T) {
 	for _, status := range []int{502, 503, 504} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			var calls atomic.Int64
-			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/ping" {
-					fmt.Fprint(w, "{}")
-					return
-				}
-				if calls.Add(1) != 1 {
-					http.Error(w, "queue restarting", status)
-					return
-				}
-				w.Header().Set("Content-Length", "6")
-				w.Write([]byte("abc"))
-			}))
-			var notice bytes.Buffer
-			c.retryOutput = &notice
 			dir := t.TempDir()
 			dest := filepath.Join(dir, "result")
 			if err := os.WriteFile(dest, []byte("previous"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-			defer cancel()
-			ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
-			err := c.Get(ctx, ref, dest)
-			if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
-				t.Fatalf("download error = %v after %d calls", err, calls.Load())
-			}
-			got, err := os.ReadFile(dest)
-			entries, dirErr := os.ReadDir(dir)
-			if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
-				t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
-			}
-			if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
-				t.Fatalf("notice = %q", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int64
+				transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/ping" {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					if calls.Add(1) == 1 {
+						body := io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF))
+						return &http.Response{StatusCode: http.StatusOK, ContentLength: 6, Body: io.NopCloser(body)}, nil
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("queue restarting"))}, nil
+				})
+				c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.period = 20 * time.Millisecond
+				var notice bytes.Buffer
+				c.retryOutput = &notice
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+				err = c.Get(ctx, ref, dest)
+				if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
+					t.Fatalf("download error = %v after %d calls", err, calls.Load())
+				}
+				got, err := os.ReadFile(dest)
+				entries, dirErr := os.ReadDir(dir)
+				if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
+					t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
+				}
+				if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
+					t.Fatalf("notice = %q", got)
+				}
+			})
 		})
 	}
 }
