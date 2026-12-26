@@ -94,3 +94,18 @@ func TestBadCPUTicksDoNotDiscardDiskReading(t *testing.T) {
 		t.Fatalf("CPU error discarded usable host data: %+v, %v", s, err)
 	}
 }
+
+func TestMalformedCacheAccountingKeepsAdmissionMemory(t *testing.T) {
+	for _, dirty := range []string{"", "Dirty: invalid kB\n", "Dirty: 123 bytes\n"} {
+		t.Run(dirty, func(t *testing.T) {
+			const reading = "MemTotal: 64000 kB\nMemAvailable: 32000 kB\nMemFree: 16000 kB\nActive(file): 8000 kB\nInactive(file): 8000 kB\nMapped: 0 kB\nWriteback: 0 kB\n"
+			m, err := readMeminfo(strings.NewReader(reading + dirty))
+			if err != nil || m["MemAvailable"] != 32000<<10 {
+				t.Fatalf("usable admission memory was lost: %v, %v", m, err)
+			}
+			if clean, measured := cleanCache(m); measured || clean != 0 {
+				t.Fatalf("claimed %d bytes of clean cache with an unavailable Dirty reading", clean)
+			}
+		})
+	}
+}

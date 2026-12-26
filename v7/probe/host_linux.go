@@ -45,10 +45,10 @@ func readMeminfo(r io.Reader) (map[string]uint64, error) {
 			kb, err := strconv.ParseUint(value, 10, 54)
 			if err != nil {
 				switch k {
-				case "MemTotal", "MemAvailable", "MemFree", "Active(file)", "Inactive(file)", "Mapped", "Dirty", "Writeback":
+				case "MemTotal", "MemAvailable":
 					return nil, fmt.Errorf("probe: malformed /proc/meminfo %s reading", k)
 				}
-				continue // an unused counter cannot invalidate host capacity
+				continue // optional counters are used only when their readings are available
 			}
 			out[k] = kb << 10
 		}
@@ -81,7 +81,9 @@ func hostMemory() (contract.Pool, error) {
 	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
 		ReclaimableBytes: avail - min(avail, m["MemFree"])}
 	if mayDrop() {
-		pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(cleanCache(m), time.Now()))
+		if clean, ok := cleanCache(m); ok {
+			pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(clean, time.Now()))
+		}
 	} else {
 		pool.CacheAdvice = contract.CacheNeedsPermission
 	}
