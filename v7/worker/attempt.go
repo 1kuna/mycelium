@@ -793,6 +793,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
 		w.tools.Activate(job, l.Variant.Tools)
+		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
 		}
