@@ -473,6 +473,47 @@ invited machines get nothing until you deploy the same commit as usual, which
 approves it and brings the workers along. This also replaces a damaged `myce`.
 On a Mac the new build must then carry the published signing identifier.
 
+### Dedicate a Linux GPU worker
+
+On a joined Ubuntu worker run `myce dedicate` over SSH from its worker
+account. Check the services listed before typing its name. Other services
+can stay. A configured desktop login, active local seat, encrypted disk or
+interactive profile blocks setup.
+
+Setup adds sleep masks and a persistent `kernel.panic=10` (the ten-second
+delay tested in a VM). A kernel panic always restarts the machine. The
+worker reports consecutive boots without a shutdown in the login history.
+It does not change watchdogs or crash dumps.
+
+Ubuntu's unattended upgrades keep their configured origins and cadence.
+Setup enables disabled daily checks on standard Ubuntu, excludes kernel,
+firmware and GPU driver packages and forbids automatic update restarts.
+On a vendor-managed image it preserves the existing schedule. Use the
+vendor update procedure when automatic updates are unavailable.
+
+`myce health` and `myce dedicate --status` show the last successful
+unattended run, pending restart and hardware watchdog state. The five-minute
+check uses the system's APT upgrade timer. A missed scheduled pass makes
+updates overdue. A pending restart becomes overdue when it survives another
+successful pass. Check the previous journal after an unexpected restart.
+
+For maintenance, leave existing holds alone. Run
+`myce host off HOST --wait --reason "system maintenance"` without `--stop`.
+If the wait ends early, keep waiting with `myce host status HOST --wait`.
+Require a fresh empty report, including production and Intel GPU work.
+Move the queue and drain external services separately. Recheck the hold
+and work before restarting. Verify SSH, devices and worker check-in before
+releasing your own unchanged hold with `myce host on HOST`.
+
+The worker checks settings without root and never repairs them. Rerun
+setup after changes or an interruption. Setup replaces and undo removes
+`/etc/sysctl.d/99-zz-myce-dedicate.conf` and
+`/etc/apt/apt.conf.d/99zz-myce-dedicate`, even after edits. Keep local
+changes elsewhere. `myce dedicate --undo` removes only its own sleep links,
+leaves existing masks alone and reloads kernel.panic from the remaining
+system configuration (zero if absent). Check whether automatic updates
+are disabled again.
+
 ### Dedicate a Mac
 
 `myce dedicate` gives a Mac to Mycelium: a machine nobody works on, which can

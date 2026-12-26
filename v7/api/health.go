@@ -175,6 +175,7 @@ func healthOf(v contract.View, project string, from, through time.Time) contract
 	if project == "" {
 		for _, m := range v.Machines {
 			row := &machine(m.ID).row
+			row.MachineCare = m.Inventory.MachineCare
 			row.Down, row.LastSeen, row.Leftover, row.OOMD = m.Silent && m.Off == "", m.LastSeen, m.BuildCleanup, m.Inventory.OOMD
 		}
 		for _, d := range v.Plan.DeviceFits {

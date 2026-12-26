@@ -71,3 +71,10 @@ Commands run on any machine that has their tools, so lock dependencies for Linux
 | Running the computers | [operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md) |
 
 If Mycelium was confusing, slow or wrong, say so with [`myce feedback`](references/feedback.md).
+
+## Dedicated Linux workers
+
+Run `myce dedicate` over SSH on a joined headless Ubuntu worker. Review
+`myce health` for security updates, pending restarts and watchdog state.
+Follow the [maintenance drain](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#dedicate-a-linux-gpu-worker)
+before a restart. Use `myce dedicate --undo` to restore settings.
