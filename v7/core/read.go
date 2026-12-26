@@ -31,13 +31,14 @@ func (q *Queue) find(id string) (*store.Job, error) {
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
 	var matched string
+	var row []byte
 	var found *store.Job
 	var ambiguous bool
 	var invalid error // the row was read, and isn't a job
 	err := q.read(func(tx *store.Tx) error {
-		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
+		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
 			if matched == "" {
-				matched = jid
+				matched, row = jid, data
 			} else {
 				ambiguous = matched != id
 			}
@@ -45,7 +46,7 @@ func (q *Queue) find(id string) (*store.Job, error) {
 		}); err != nil || matched == "" || ambiguous {
 			return err
 		}
-		if found, invalid = tx.Job(matched); errors.Is(invalid, store.ErrCorrupt) {
+		if found, invalid = tx.DecodeJob(row); errors.Is(invalid, store.ErrCorrupt) {
 			return invalid
 		}
 		return nil
