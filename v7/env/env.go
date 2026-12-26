@@ -65,6 +65,7 @@ type Cache struct {
 	project         *Cache
 	buildsIsolated  atomic.Bool // the last IsolatedBuildStatus passed
 	sharedWheels    *Cache
+	pixiArchives    *Cache // only for private attempts allowed to retain public downloads
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	images          ImageShare    // publishes and fetches built images; nil keeps them local
 	shareSlot       chan struct{} // one image upload at a time per machine
@@ -341,6 +342,9 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 func (c *Cache) privateCache(root string) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
+	if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && runner.ProtectsPublicImages() && c.sweep != nil {
+		private.pixiArchives = c.public
+	}
 	return private
 }
 
@@ -1154,6 +1158,17 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
+	}
+	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
+		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment)
+		if err != nil {
+			return marker{}, err
+		}
+		if server != nil {
+			defer server.release()
+			r.Files = maps.Clone(r.Files)
+			r.Files["pixi.lock"] = lock
+		}
 	}
 	for name, b := range r.Files {
 		p := filepath.Join(dir, filepath.FromSlash(name))

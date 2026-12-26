@@ -14,6 +14,12 @@ const (
 	publicCacheDir = "public"
 )
 
+// PublicArchiveRoot is worker-only. Installers receive verified bytes over
+// loopback, never write access to shared downloads or partial archives.
+func PublicArchiveRoot(root string) string {
+	return filepath.Join(root, publicCacheDir, publicWheelDir)
+}
+
 // PublicImageRoot is the published tree the process runtime protects from writes.
 func PublicImageRoot(root string) string {
 	return filepath.Join(root, publicCacheDir, envsDir)

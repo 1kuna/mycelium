@@ -42,6 +42,8 @@ func PrivateInstallReason(r *contract.EnvironmentRecipe) string {
 		return ""
 	case r.ImageKey != "":
 		reason = "this worker cannot build environment images"
+	case r.Backend == "pixi":
+		reason = publicWheelFinding(*r)
 	case r.Backend != "" && r.Backend != "uv" || r.LockFile == "":
 		reason = "environment images need a uv lock or requirements.txt"
 	case len(r.Build) != 0 || r.Binary != "" || len(r.Assets) != 0:
