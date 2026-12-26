@@ -1,10 +1,16 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -108,7 +114,7 @@ assets:
 			}
 			present, statErr := blobs.Stat(ctx, ref)
 			must(t, statErr)
-			if code(err) != contract.CodeFileStoreBusy || present {
+			if code(err) != contract.CodeFileStoreBusy || !strings.Contains(err.Error(), `"asset" (`+ref.SHA256) || present {
 				t.Fatalf("registration returned %v, asset present after sweep: %v", err, present)
 			}
 			if _, err := e.q.Extension(ctx, "tool@1"); code(err) != "extension_unknown" {
@@ -126,6 +132,71 @@ assets:
 			if len(refs) != 0 {
 				t.Fatalf("sweep condemned a registered extension's asset: %v", refs)
 			}
+		})
+	}
+}
+
+// The queue's machine lost an asset, and the share lacks it or is down. Another
+// machine's copy is enough to register. Without one, the answer names the asset,
+// and uploading it again is all it takes.
+func TestExtensionRegistrationWithoutTheQueuesOwnCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		down, elsewhere bool
+	}{
+		{"share lacks it, a machine has it", false, true},
+		{"share down, a machine has it", true, true},
+		{"share lacks it, nobody has it", false, false},
+		{"share down, nobody has it", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t)
+			root, share := t.TempDir(), filepath.Join(t.TempDir(), "share")
+			must(t, os.Mkdir(share, 0o700))
+			s, err := files.OpenStore(root, 1)
+			must(t, err)
+			e.cfg.Blobs = s
+			e.reopen()
+			s.WithColdTier(share, "", 1, e.q, e.clock, nil)
+
+			ctx, data := t.Context(), "extension asset"
+			ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(data))), SizeBytes: int64(len(data))}
+			upload := func() {
+				must(t, s.Put(ctx, strings.NewReader(data), ref))
+				must(t, e.q.FileStored(ctx, ref))
+			}
+			upload()
+			must(t, os.Remove(filepath.Join(root, "blobs", ref.SHA256[:2], ref.SHA256)))
+			if tc.down {
+				must(t, os.Remove(share))
+			}
+			if tc.elsewhere {
+				held, kept := []contract.FileRef{ref}, []string{ref.SHA256}
+				body, err := json.Marshal(contract.Holdings{Machine: "m1", Session: "s1", Version: contract.HoldingsVersion(held, kept), Files: held, Kept: kept,
+					Peer: &contract.PeerEndpoint{Port: 1, Pin: ref.SHA256}})
+				must(t, err)
+				reply := httptest.NewRecorder()
+				s.Handler().ServeHTTP(reply, httptest.NewRequest(http.MethodPost, "/api/files/holdings", bytes.NewReader(body)))
+				if reply.Code != http.StatusOK {
+					t.Fatalf("the machine's report: %d %s", reply.Code, reply.Body)
+				}
+			}
+			x := contract.Extension{Name: "x", Version: "1", Digest: strings.Repeat("a", 64), Assets: contract.FileManifest{"weights.bin": ref}}
+			for range 2 { // time alone doesn't bring it back
+				_, err = e.q.AddExtension(ctx, x)
+				if tc.elsewhere {
+					must(t, err)
+					return
+				}
+				if code(err) != contract.CodeFileStoreUnavailable || !strings.Contains(err.Error(), `"weights.bin" (`+ref.SHA256) || !strings.Contains(err.Error(), "myce file put") {
+					t.Fatalf("registration without the asset: %v", err)
+				}
+				e.clock.Advance(24 * time.Hour)
+			}
+			upload()
+			_, err = e.q.AddExtension(ctx, x)
+			must(t, err)
 		})
 	}
 }

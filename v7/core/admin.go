@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -397,12 +398,8 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 		// A sweep that finished before this epoch is only visible in the store.
 		if q.cfg.Blobs != nil {
 			for _, ref := range files {
-				expired, err := q.cfg.Blobs.Expired(ctx, ref)
-				if err != nil {
+				if err := q.checkAsset(ctx, assetName(e, ref), ref); err != nil {
 					return contract.ExtensionRegistration{}, err
-				}
-				if expired {
-					return contract.ExtensionRegistration{}, reupload("extension.files")
 				}
 			}
 		}
@@ -423,7 +420,7 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	for _, ref := range files {
 		if q.fileFenced(ref, epoch) {
-			return contract.ExtensionRegistration{}, reupload("extension.files")
+			return contract.ExtensionRegistration{}, reupload("extension.files", assetName(e, ref), ref)
 		}
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
@@ -439,6 +436,46 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	q.latestExt[e.Name] = e.Digest
 	q.demand.stale = true
 	return contract.ExtensionRegistration{OK: true}, nil
+}
+
+// checkAsset refuses an extension's file that retention removed or that nothing
+// can read now. One that was never stored may still come.
+func (q *Queue) checkAsset(ctx context.Context, name string, ref contract.FileRef) error {
+	ok, err := q.cfg.Blobs.Stat(ctx, ref)
+	var api *contract.APIError
+	if fileStoreUnavailable(err) && errors.As(err, &api) {
+		named := *api
+		named.Field = "extension.files"
+		named.Message = fmt.Sprintf("file %q (%s) can't be read now: %s. If this goes on, upload it with myce file put and register again", name, ref.SHA256, api.Message)
+		return &named
+	}
+	if ok || err != nil {
+		return err
+	}
+	// Stat first: it also asks the machines that keep copies, which Expired doesn't.
+	expired, err := q.cfg.Blobs.Expired(ctx, ref)
+	if expired {
+		return reupload("extension.files", name, ref)
+	}
+	return err
+}
+
+// assetName is what e calls ref.
+func assetName(e contract.Extension, ref contract.FileRef) string {
+	named := []contract.FileManifest{e.Assets}
+	for _, v := range e.Variants {
+		for _, r := range v.Environments {
+			named = append(named, r.Assets)
+		}
+	}
+	for _, assets := range named {
+		for name, asset := range assets {
+			if asset == ref {
+				return name
+			}
+		}
+	}
+	return e.Name // one of its bundles
 }
 
 func extensionFiles(e contract.Extension) []contract.FileRef {

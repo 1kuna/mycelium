@@ -496,7 +496,7 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 				return err
 			}
 			if expired {
-				return reupload(field)
+				return reupload(field, name, ref)
 			}
 			return fieldErr(contract.CodeArtifactUnknown, field, "file "+name+" is not in the store; upload it first")
 		}
@@ -511,9 +511,9 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 // them again and retries. Caller holds q.mu.
 func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifest) error {
 	for _, m := range files {
-		for _, ref := range m {
+		for name, ref := range m {
 			if q.fileFenced(ref, epoch) {
-				return reupload(field)
+				return reupload(field, name, ref)
 			}
 		}
 	}
@@ -527,9 +527,9 @@ func (q *Queue) fileFenced(ref contract.FileRef, epoch uint64) bool {
 
 // reupload is the retryable refusal of named bytes retention removed or is
 // removing: the sender uploads them again and retries.
-func reupload(field string) error {
+func reupload(field, name string, ref contract.FileRef) error {
 	return &contract.APIError{Status: 503, Code: contract.CodeFileStoreBusy, Field: field, RetryAfter: time.Second,
-		Message: "a named file was removed by retention or is being removed; upload it again and retry"}
+		Message: fmt.Sprintf("file %q (%s) was removed by retention or is being removed; upload it again (myce file put) and retry", name, ref.SHA256)}
 }
 
 // prepareJobs freezes each piece's execution identity before taking q.mu.

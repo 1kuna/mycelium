@@ -393,9 +393,6 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
-	if err := registerExtension(ctx, c, sub.Extension); err != nil {
-		return err
-	}
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {
 			fmt.Fprintln(s.err, "Sending "+note)
@@ -410,6 +407,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		if err != nil {
 			return err
 		}
+	}
+	if err := registerExtension(ctx, c, sub.Extension); err != nil {
+		return err
 	}
 	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
@@ -454,10 +454,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
 }
 
-// upload sends local inputs and the source bundle, naming each in
-// spec.Files. A name the spec already holds must keep the same bytes.
 // registerExtension registers a variant entry's frozen extension, so the
-// submit that names its digest finds it. Registering again is harmless.
+// submit that names its digest finds it. Registering again is harmless. Upload
+// first: an input can be one of its assets, which the queue may have removed.
 func registerExtension(ctx context.Context, c *client.Client, x *contract.Extension) error {
 	if x == nil {
 		return nil
@@ -465,6 +464,8 @@ func registerExtension(ctx context.Context, c *client.Client, x *contract.Extens
 	return c.Call(ctx, http.MethodPost, "/api/extensions", x, nil)
 }
 
+// upload sends local inputs and the source bundle, naming each in
+// spec.Files. A name the spec already holds must keep the same bytes.
 func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {
