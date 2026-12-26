@@ -203,11 +203,14 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	shows("some")                                 // it ended after its last copy, and its result isn't in
 	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
 	in("a", nil, r)
+	e.tick() // Let the queue plan after exit, while the result is still unaccepted.
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
 	gone()
 	e.clock.Advance(awayAfter + time.Second)
 	for range 2 {
-		in("b", nil)
+		if d := find(in("b", nil), contract.ActStart); d != nil {
+			t.Fatalf("b is offered the job before c: %v", d.Ref)
+		}
 		in("c", have)
 		e.tick()
 	}
