@@ -66,4 +66,7 @@ with torch.inference_mode(): x = r(2, 197, 768).cuda(); torch.nn.MultiheadAttent
 for _ in range(8): F.layer_norm(r(600, 600).cuda(), (600, 600))      # with one average, which may be a rare one
 flat = r(40 * 300).cuda(); near = [flat[300 * i:300 * i + 300].view(20, 15) for i in range(40)]; far = [r(20, 15).cuda() for _ in near]      # gradients that lie beside each other in one table
 torch._foreach_mul_(near, .5); torch._foreach_add_(near, far, alpha=2); torch._foreach_lerp_(near[::2], far[::2], .1); flat.view(40, 300)[:, 10:20].add_(1); flat[::2].zero_(); flat[300:600].copy_(far[0].flatten())
+twice = torch.nn.Sequential(torch.nn.BatchNorm2d(5), torch.nn.BatchNorm2d(5)).cuda(); y = twice(r(4, 5, 12, 12).cuda()); y.backward(r(4, 5, 12, 12).cuda())      # the first one's bias has a gradient of zero apart from rounding
+for i in range(14):                                                # only zeros at first, and longer than anybody looks
+    x = (r(37, 41) if i == 12 else torch.zeros(37, 41)).cuda(); torch.linalg.vector_norm(x, dim=1); x.mul_(.7)
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program
