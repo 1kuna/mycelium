@@ -256,8 +256,15 @@ func readMetalDevices(out []byte, ram uint64, version string) ([]contract.Device
 		if _, present := d["spdisplays_mtlgpufamilysupport"]; present && !hasFamily {
 			return nil, errors.New("probe: system_profiler output has invalid Metal support data")
 		}
-		if family == "" || d["sppci_bus"] != "spdisplays_builtin" {
+		bus, hasBus := d["sppci_bus"].(string)
+		if family != "" && (!hasBus || bus == "") {
+			return nil, errors.New("probe: system_profiler output has no valid bus for a Metal device")
+		}
+		if bus != "spdisplays_builtin" {
 			continue
+		}
+		if family == "" {
+			return nil, errors.New("probe: system_profiler output has no Metal family for the built-in GPU")
 		}
 		model, _ := d["sppci_model"].(string)
 		cores, _ := d["sppci_cores"].(string)
