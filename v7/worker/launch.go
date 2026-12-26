@@ -176,7 +176,7 @@ func (w *worker) resolveLaunches(c contract.Checkin, reply *contract.CheckinRepl
 	}
 	cache.pins = slices.DeleteFunc(cache.pins, func(pin launchPin) bool {
 		if slices.Contains(used, pin.version) {
-			return true // custody owns the file now
+			return false // apply transfers ownership only if it accepts the start
 		}
 		if c.Retry || c.Sample.MemoryStale || slices.Contains(reply.Offers, pin.version) {
 			return false

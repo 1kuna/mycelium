@@ -2139,3 +2139,46 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 		}
 	})
 }
+
+func TestDeclinedLaunchPinReclaimedWhenOfferWithdrawn(t *testing.T) {
+	h, _ := replicatedWorker(t)
+	w := h.w
+	d := start(ref1)
+	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
+	version, raw, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, ok := pinPath(h.root, version)
+	if !ok {
+		t.Fatal("invalid pin path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0400); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := readPin(path, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.launches.pins = []launchPin{pin}
+	expired := w.clock.Now().Add(-time.Second)
+	d.Permit = &contract.LaunchPermit{Digest: version.Digest, StartBy: &expired}
+	c := contract.Checkin{Staged: w.stagedVersions()}
+	reply := contract.CheckinReply{Offers: c.Staged, Directives: []contract.Directive{d}}
+	w.resolveLaunches(c, &reply)
+	if reply.Directives[0].Launch == nil {
+		t.Fatal("fixture did not resolve the launch pin")
+	}
+	w.apply(reply)
+	if len(w.attempts) != 0 {
+		t.Fatal("the expired launch started")
+	}
+	c.Staged = w.stagedVersions()
+	w.resolveLaunches(c, &contract.CheckinReply{})
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("withdrawn launch pin remains: %v", err)
+	}
+}
