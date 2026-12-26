@@ -3,6 +3,7 @@
 package env
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -64,11 +65,8 @@ packages:
 	}
 }
 
-func TestPrivatePixiDownloads(t *testing.T) {
+func TestPublicPixiArchiveStorage(t *testing.T) {
 	c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache)
-	if c.attemptCache(t.TempDir()).pixiArchives != nil || c.privateCache(t.TempDir(), nil).pixiArchives != c.public {
-		t.Fatal("wrong retention scope")
-	}
 	const body = "verified archive"
 	w := directWheel{source: condaForge + "noarch/fixture-1-0.conda", filename: "noarch/fixture-1-0.conda", digest: fmt.Sprintf("%x", sha256.Sum256([]byte(body))), pixi: true}
 	old := http.DefaultTransport
@@ -130,17 +128,15 @@ func (*fullArchiveStore) Need(context.Context, string, uint64) (contract.DiskRes
 	return nil, &contract.CauseError{Cause: contract.Cause{Code: contract.CauseDiskHeadroom}}
 }
 
-func TestPixiPrivateFallback(t *testing.T) {
+func TestPixiArchiveBrokerFallback(t *testing.T) {
 	const source = condaForge + "noarch/fixture-1-0.conda"
 	const data = "archive"
 	raw := fmt.Sprintf("version: 7\nenvironments:\n  default:\n    packages:\n      linux-64:\n      - conda: %s\npackages:\n- conda: %s\n  sha256: %x\n", source, source, sha256.Sum256([]byte(data)))
 	r := contract.EnvironmentRecipe{Backend: "pixi", LockFile: "pixi.lock", Files: map[string][]byte{"pixi.lock": []byte(raw)}}
 	for _, fault := range []string{"record environment", "record archive", "no room", "unavailable", "cut short", "gone", "wrong digest", "stopped"} {
 		t.Run(fault, func(t *testing.T) {
-			var logs strings.Builder
-			var mu sync.Mutex
-			private := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache).privateCache(t.TempDir(), &logs)
-			c := private.pixiArchives
+			c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache).public
+			var bypassed atomic.Bool
 			if fault == "no room" {
 				c.sweep = &fullArchiveStore{}
 			}
@@ -176,9 +172,9 @@ func TestPixiPrivateFallback(t *testing.T) {
 					return os.ErrPermission
 				}
 				return nil
-			}, func() { mu.Lock(); defer mu.Unlock(); private.pixiFallback() })
+			}, func() { bypassed.Store(true) })
 			if fault == "stopped" {
-				if err != context.Canceled || s != nil || logs.Len() != 0 {
+				if err != context.Canceled || s != nil || bypassed.Load() {
 					t.Fatal("retried after cancellation")
 				}
 				return
@@ -187,7 +183,7 @@ func TestPixiPrivateFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			if s == nil {
-				if fault != "record environment" || lock != nil || logs.Len() == 0 {
+				if fault != "record environment" || lock != nil || !bypassed.Load() {
 					t.Fatal("unexpected bypass")
 				}
 				return
@@ -202,21 +198,19 @@ func TestPixiPrivateFallback(t *testing.T) {
 					t.Fatal(err)
 				}
 				resp.Body.Close()
-				mu.Lock()
 				if fault == "gone" || fault == "wrong digest" {
-					if resp.StatusCode != 422 || calls.Load() != 1 || logs.Len() != 0 {
+					if resp.StatusCode != 422 || calls.Load() != 1 || bypassed.Load() {
 						t.Fatalf("source failure: %s, %d requests", resp.Status, calls.Load())
 					}
-				} else if resp.StatusCode != 307 || resp.Header.Get("Location") != source || calls.Load() > 1 || strings.Count(logs.String(), "downloading privately") != 1 {
-					t.Fatalf("expected private download, got %s, %d requests, %q", resp.Status, calls.Load(), logs.String())
+				} else if resp.StatusCode != 307 || resp.Header.Get("Location") != source || calls.Load() > 1 || !bypassed.Load() {
+					t.Fatalf("expected private download, got %s, %d requests, bypassed=%v", resp.Status, calls.Load(), bypassed.Load())
 				}
-				mu.Unlock()
 			}
 		})
 	}
 }
 
-func TestPixiToolFallback(t *testing.T) {
+func TestPrivatePixiToolChecksDirectDownload(t *testing.T) {
 	release, ok := pinnedTool("pixi", runtime.GOOS, runtime.GOARCH)
 	if !ok {
 		t.Skip("no pinned release")
@@ -226,15 +220,59 @@ func TestPixiToolFallback(t *testing.T) {
 	calls := 0
 	http.DefaultTransport = wheelTransport(func(*http.Request) (*http.Response, error) {
 		calls++
-		if calls == 1 {
-			return nil, io.ErrUnexpectedEOF
-		}
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("wrong release"))}, nil
 	})
-	var logs strings.Builder
-	c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache).privateCache(t.TempDir(), &logs)
+	c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache).privateCache(t.TempDir(), nil)
 	_, err := c.toolBinary(t.Context(), release, false)
-	if calls != 2 || err == nil || !strings.Contains(err.Error(), "checksum differs") || logs.Len() == 0 {
-		t.Fatalf("private checksum check: %d requests, %v, %q", calls, err, logs.String())
+	if calls != 1 || err == nil || !strings.Contains(err.Error(), "checksum differs") {
+		t.Fatalf("private checksum check: %d requests, %v", calls, err)
+	}
+}
+
+func TestPrivatePixiKeepsLockAndPackageSource(t *testing.T) {
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+"/bin")
+	const pixi = `#!/bin/sh
+set -eu
+case "$1" in
+install)
+  meta=.pixi/envs/default/conda-meta
+  /bin/mkdir -p "$meta" .pixi/envs/default/bin
+  source=$(/usr/bin/awk '$2 == "conda:" { print $3; exit }' pixi.lock)
+  printf '{"url":"%s"}\n' "$source" > "$meta/fixture-1-0.json"
+  ;;
+shell-hook) printf '%s\n' '{"environment_variables":{"FIXTURE":"1"}}' ;;
+*) exit 2 ;;
+esac
+`
+	mustWrite(t, filepath.Join(bin, "pixi"), []byte(pixi), 0700)
+	const source = condaForge + "noarch/fixture-1-0.conda"
+	lock := fmt.Appendf(nil, "version: 7\nenvironments:\n  default:\n    packages:\n      linux-64:\n      - conda: %s\npackages:\n- conda: %s\n  sha256: %064x\n", source, source, 1)
+	c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache)
+	var retained bool
+	act, err := c.Prepare(t.Context(), contract.EnvRequest{
+		Recipe: contract.EnvironmentRecipe{
+			Backend: "pixi", LockFile: "pixi.lock",
+			Files: map[string][]byte{"pixi.toml": []byte("[workspace]"), "pixi.lock": lock},
+		},
+		PrivateRoot: t.TempDir(),
+		RecordPublicEnvironment: func(string) error {
+			retained = true
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string][]byte{
+		"pixi.lock": lock,
+		".pixi/envs/default/conda-meta/fixture-1-0.json": fmt.Appendf(nil, "{\"url\":\"%s\"}\n", source),
+	} {
+		if got, err := os.ReadFile(filepath.Join(act.Dir, file)); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: got %q, want %q (%v)", file, got, want, err)
+		}
+	}
+	if retained {
+		t.Error("private Pixi build reported retained public downloads")
 	}
 }
