@@ -12,6 +12,11 @@ def output(*args, env=None):
     return subprocess.check_output(args, text=True, env=env).splitlines()
 
 
+def git_paths(*args):
+    raw = subprocess.check_output(["git", *args])
+    return os.fsdecode(raw).split("\0")[:-1]
+
+
 def affected_packages(paths: set[str], packages: set[str]) -> set[str]:
     changed = set()
     for path in paths:
@@ -206,8 +211,8 @@ def linux_only(covered):
 
 def select(base):
     ancestor, = output("git", "merge-base", "HEAD", base)
-    paths = set(output("git", "diff", "--name-only", "--no-renames", ancestor))
-    paths.update(output("git", "ls-files", "--others", "--exclude-standard"))
+    paths = set(git_paths("diff", "--name-only", "-z", "--no-renames", ancestor))
+    paths.update(git_paths("ls-files", "-z", "--others", "--exclude-standard"))
 
     selection = {
         "skills": ".",
