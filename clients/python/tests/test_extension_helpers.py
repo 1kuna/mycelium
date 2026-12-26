@@ -283,20 +283,20 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_keyed_submit_wait_and_terminal_failure(self):
         client = Client(token="fixture")
+        clock = client._clock = Clock()
         with self.assertRaisesRegex(ValueError, "submission_key"):
             client.submit_and_wait({"project": "demo"})
         spec = {"project": "demo", "submission_key": "stable"}
-        with patch.object(client, "submit", return_value={"id": "original"}) as submit:
-            with patch.object(client, "wait", return_value={"id": "original", "state": "failed"}) as wait:
-                self.assertEqual(client.submit_and_wait(spec, timeout=5)["state"], "failed")
-                self.assertEqual(submit.call_count, 1)
-                self.assertEqual(submit.call_args.args, (spec,))
-                self.assertGreater(submit.call_args.kwargs["timeout"], 0)
-                self.assertLessEqual(submit.call_args.kwargs["timeout"], 5)
-                self.assertEqual(wait.call_count, 1)
-                self.assertEqual(wait.call_args.args, ("original",))
-                self.assertGreater(wait.call_args.kwargs["timeout"], 0)
-                self.assertLessEqual(wait.call_args.kwargs["timeout"], submit.call_args.kwargs["timeout"])
+
+        def accept(*args, **kwargs):
+            clock.now += 2
+            return {"id": "original"}
+
+        with patch.object(client, "submit", side_effect=accept) as submit, \
+             patch.object(client, "wait", return_value={"id": "original", "state": "failed"}) as wait:
+            self.assertEqual(client.submit_and_wait(spec, timeout=5)["state"], "failed")
+        submit.assert_called_once_with(spec, timeout=5, notify=None)
+        wait.assert_called_once_with("original", timeout=3)
 
     def test_lost_response_retries_same_key_but_conflict_does_not(self):
         client = Client(token="fixture")
