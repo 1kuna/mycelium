@@ -693,3 +693,38 @@ func TestLaneRenewsEachLoanWithItsDonor(t *testing.T) {
 		}
 	}
 }
+
+func TestLaneUsesNewAddressForExistingLoan(t *testing.T) {
+	envs := &lent{held: map[string]int{}, released: make(chan string, 1)}
+	current := serve(t, Lend{Machine: "donor", State: t.TempDir(), Envs: envs})
+	old := current.Body
+	old.URL, old.Port = "127.0.0.1:0", 0
+	target := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	l := &Lane{Arch: target.Arch, donor: current, held: map[string]held{
+		"loan": {Donor: old, Loan: Loan{Name: "loan", Key: "env"}},
+	}}
+	// Stop at input staging. An address-only change must get past the loan
+	// check without requiring a guest or kernel for this test.
+	r := Runner{Lanes: Lanes{l}}
+	missing := filepath.Join(t.TempDir(), "missing")
+	_, err := r.Start(t.Context(), contract.ProcessSpec{
+		Target: target, Save: t.TempDir(), EnvironmentLoan: "loan", InputPaths: []string{missing}, Env: map[string]string{},
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("start after the donor moved: %v, want missing input", err)
+	}
+	l.renew(t.Context())
+	if got := envs.uses(); got != 1 {
+		t.Errorf("renewed holds at the current address = %d, want 1", got)
+	}
+	e := Environments{Lanes: Lanes{l}}
+	e.Release("loan")
+	select {
+	case key := <-envs.released:
+		if key != "env" {
+			t.Errorf("released recipe %q, want env", key)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the donor did not receive the release at its current address")
+	}
+}

@@ -68,11 +68,22 @@ func (l *Lane) holds(f func(map[string]held)) {
 	f(l.held)
 }
 
+// loanAddress uses the donor's latest route when it still has the same
+// identity. The caller holds l.mu.
+func (l *Lane) loanAddress(saved contract.Body) contract.Body {
+	if l.donor != nil && l.donor.Body.Pin == saved.Pin {
+		return l.donor.Body
+	}
+	return saved
+}
+
 // renew tells every machine that lent something that it is still in use.
 func (l *Lane) renew(ctx context.Context) {
 	loans := map[contract.Body][]Loan{}
 	l.holds(func(all map[string]held) {
-		for _, h := range all {
+		for name, h := range all {
+			h.Donor = l.loanAddress(h.Donor)
+			all[name] = h
 			loans[h.Donor] = append(loans[h.Donor], h.Loan)
 		}
 	})
@@ -461,6 +472,7 @@ func (e *Environments) Release(keys ...string) {
 			l.holds(func(all map[string]held) {
 				if b, ok := all[k]; ok {
 					from = b
+					from.Donor = l.loanAddress(b.Donor)
 					delete(all, k)
 				}
 			})
@@ -519,7 +531,7 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if s.EnvironmentLoan != "" {
 		var borrowed held
 		l.holds(func(all map[string]held) { borrowed = all[s.EnvironmentLoan] })
-		if borrowed.Loan.Name == "" || borrowed.Donor != d.Body {
+		if borrowed.Loan.Name == "" || borrowed.Donor.Pin != d.Body.Pin {
 			return nil, cause("donor_lost", "the donor changed after preparing this environment")
 		}
 		if borrowed.Dir != "" {
