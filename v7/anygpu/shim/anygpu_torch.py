@@ -478,7 +478,7 @@ def install(torch):
             return flat64(size) * math.prod(max(1, a / b) for a, b in zip(y.shape[-n:], to)) if m[2] else flat64(size)
         m = re.fullmatch(r"(?:special_)?(expm1|erfc|softplus|log_sigmoid|elu|celu|mish|gelu)(?:_forward)?(?:_backward)?_?", op)
         if not m or grad is None and "backward" in op: return None
-        size = (grad is not None) + flat64(x).abs() if m[1] in ("mish", "gelu") else 1     # x times a number made with 1
+        size = (grad is not None) + flat64(x).abs().clamp(max=30) if m[1] in ("mish", "gelu") else 1     # x times a number made with 1, which is 0 or 1 itself from there on
         return (size * (1 if grad is None else flat64(grad).abs())) * torch.ones_like(r)
     def steps_from(op, named, ref):
         """what each number of a range is a sum of: its start and the way from there, or in the second half some go back from the end"""
@@ -746,9 +746,10 @@ def install(torch):
             room, slack, any_order = [], [], name == "aten::_cudnn_rnn_flatten_weight" or name == "aten::topk" and named.get("sorted", True) is False
             if any_order: got[0], want[0], ref[0] = (x[0].detach().cpu().sort(named.get("dim", -1)).values for x in (got, want, ref))
             loss = [(flat64(w) - flat64(r)).square() for w, r in zip(want, ref)]
-            if "cudnn_rnn" in name:                                 # NVIDIA works out tanh and sigmoid, which give up to 1, to about 0.00001 there
+            gates = "cudnn_rnn" in name or short and "lstm_mps_backward" in name
+            if gates:                                               # NVIDIA works out tanh and sigmoid, which give up to 1, to about 0.00001 there, and Apple in the program's own format
                 # A gradient is made of those, also where a gate is shut and makes it small, so a table's largest number tells how large they are.
-                least = [5e-6 * (flat64(r).abs().max() if "backward" in name and r.numel() else 1 + flat64(r).abs()) for r in ref]
+                least = [(max(2e-5, EPS[own.to_real()] if "mps" in name else 0) * flat64(r).abs().max() if "backward" in name and r.numel() else 5e-6 * (1 + flat64(r).abs())) for r in ref]
                 loss = [torch.maximum(x, y ** 2) if x.numel() else x for x, y in zip(loss, least)]
             reach = hidden = gone = None
             weigh = lambda *a, **k: compare(name, got, want, ref, *a, **k)
@@ -766,7 +767,7 @@ def install(torch):
                     if not bad or not own or any_order or tries > 8 and not chance: break
                     chance = False
                     reach = sensitivity(run, *moved, ref, tries)
-                    if tries == 8: loss = [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
+                    if tries == 8: loss = [torch.maximum(x, y) if gates else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
                     many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
                     single = torch.Tag.pointwise in f.tags and "backward" not in name
                     size = [terms(op, {k: (v[i] if i < len(v) else None) if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]

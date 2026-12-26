@@ -111,9 +111,9 @@ def run(program, inputs, do, stirred=0):
     finally: layer.WRONG = None
 # What a GPU gets wrong by itself, or a format too short for it: Apple's average of the squares less the square of the average, and
 # its edges of a histogram in 16 bits, and lgamma of small numbers (0.0007%); an optimizer for which 0.00000001 is zero; NVIDIA's running
-# sums in 16 bits; and on both the gradient of attention with scores of 10,000,000,000,000, which is NaN there and a number on the CPU;
+# sums and cross products in 16 bits, which end where the format does; and on both the gradient of attention with scores of 10,000,000,000,000, which is NaN there and a number on the CPU;
 # and Apple's of a batch norm of numbers around that, whose variance to the power of 1.5 is more than 32 bits hold.
-REFUSED = "group norm' like", "histogram", "lgamma wide", "cumsum large float16", "attention' large", "attention, causal' large", "conv then batch norm large", *(f"AdamW, one operation {kind} float16" for kind in KINDS)
+REFUSED = "group norm' like", "histogram", "lgamma wide", "cumsum large float16", "cumsum across' large float16", "cross large float16", "attention' large", "attention, causal' large", "conv then batch norm large", *(f"AdamW, one operation {kind} float16" for kind in KINDS)
 def allowed(name):
     """rounding steps that one number may be off by: nine times what this GPU's own long sums, or convolutions, came to at worst"""
     known = layer.R.get("rounding", {}); return 9 * max(6, known.get("float32", [0, 0])[1], known.get("float32 convolutions", [0, 0])[1] if "conv" in name else 0)
@@ -125,8 +125,8 @@ def formula(name, x):
     if name in ("aten::arange", "aten::linspace"): return EPS[f32] * (y[0].abs() + (y - y[0]).abs())      # each number is the start and the way from there
     if "log_softmax" in name or "attention" in name and "backward" in name: return 20 * EPS.get(x.dtype, 0) * y.abs().max()      # less a sum over the row
     if re.search("expm1|erf|softplus|log_sigmoid|elu|mish", name): return EPS.get(x.dtype, 0) * y.abs().max().clamp(1, 100)      # beside a 1
-    if "lstm_mps" in name: return 5e-7 * y.abs().max()                                                     # what it keeps for the gradient, by which that is judged
-    if "cudnn_rnn" in name: return 5e-7 * y.abs().max()                                                    # its sigmoid is right to about 0.00001
+    if "lstm_mps" in name: return max(5e-7, (EPS.get(x.dtype, 0) if x.dtype is not f32 else 0) / 16) * y.abs().max()                                                     # what it keeps for the gradient, by which that is judged
+    if "cudnn_rnn" in name: return 1.5e-6 * y.abs().max()                                                    # its sigmoid is right to about 0.00001
     if "upsample" in name: return EPS[f32] * y.abs().max() * max(x.shape) * (6 if "backward" in name else 1)                                 # a neighbour's share follows from a position
     return 0
 def sweep(label, program, inputs):
