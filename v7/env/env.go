@@ -343,14 +343,6 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
-	if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && runner.ProtectsPublicImages() && c.sweep != nil {
-		private.pixiArchives = c.public
-		private.pixiFallback = sync.OnceFunc(func() {
-			if logs != nil {
-				io.WriteString(logs, "mycelium: shared Pixi download unavailable, downloading privately instead\n")
-			}
-		})
-	}
 	return private
 }
 
