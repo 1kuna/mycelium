@@ -33,6 +33,10 @@ class AgentUsageTest(unittest.TestCase):
         ):
             self.assertEqual(usage.commands(text), want, text)
 
+    def test_ssh_option_can_contain_shell_operators(self):
+        text = 'ssh -o "ProxyCommand=nc %h %p || exit 1" host "myce logs abc"'
+        self.assertEqual(usage.commands(text), ["logs"])
+
     def test_says_why_an_agent_asked_again(self):
         job, session = "0123456789abcdef", usage.Follow()
 

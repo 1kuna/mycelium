@@ -25,7 +25,9 @@ COMMANDS = ("attach cancel dev extension feedback file health host init install 
 # Codex writes its commands as strings in a script, so a string can start one.
 START = r"(?:^|[\n;&|({`!]|\$\(|[\[(,:=]\s*[\"'`]|\b(?:do|then|else|if|while|until|time|exec|nohup|command)\s|\btimeout\s+(?:-\S+\s+)*\S+\s)"
 CALL = re.compile(START + r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+(" + "|".join(COMMANDS) + r")\b")
-REMOTE = re.compile(r"\bssh\b[^\n;&|]*?['\"\s/]myce\s+(" + "|".join(COMMANDS) + r")\b")
+# A shell operator ends the SSH command only outside quoted arguments.
+SSH_PREFIX = r"""(?:[^\n;&|'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.)*?"""
+REMOTE = re.compile(r"\bssh\b" + SSH_PREFIX + r"['\"\s/](?:[~$/\w.{}-]*/)?myce\s+(" + "|".join(COMMANDS) + r")\b")
 STAMP = re.compile(r'"timestamp": ?"([^"]+)"')
 HELP = re.compile(r"\bmyce [\w -]*(?:--help|-h)\b[^;&\n]*")  # asks about a command, not a job
 JOB = re.compile(r"\b[0-9a-f]{16}\b")
