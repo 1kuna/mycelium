@@ -25,7 +25,7 @@ func (w *world) placed(j *truth, m string) *truth {
 }
 
 func (w *world) copied(j *truth, missing map[string]int64) *truth {
-	j.on.CanMove = contract.MoveProgram
+	j.on.CanMove, j.on.Resumable = contract.MoveProgram, true
 	j.v.Copy = &contract.JobCopy{Missing: missing, Takeover: 30 * time.Second}
 	return j
 }
@@ -55,7 +55,7 @@ func TestACopiedJobGoesOnWhereItIsSaid(t *testing.T) {
 		}
 		for m, priority := range c.beside {
 			o := w.placed(work("on "+m, 5*time.Hour, 8, max(7, c.ram), "linux"), m)
-			o.v.Priority, o.on.CanMove = priority, contract.MoveProgram
+			o.v.Priority, o.on.CanMove, o.on.Resumable = priority, contract.MoveProgram, true
 		}
 		s := w.snapshot()
 		if got := New().Plan(s).Standby["job"]; got != c.want {
@@ -63,6 +63,18 @@ func TestACopiedJobGoesOnWhereItIsSaid(t *testing.T) {
 			continue
 		}
 		if c.want == "" {
+			// The equal could move to b. Even after losing a, the copy
+			// must wait for c rather than demand that move.
+			if c.beside["c"] == "normal" {
+				j.on, j.v.Copy, j.v.CutOff, j.v.Frozen = nil, nil, true, true
+				j.v.Allowed = []string{"c"}
+				s = w.snapshot()
+				s.Machines = s.Machines[1:]
+				s.Machines[1].Inventory.Sandbox = []string{contract.SandboxMoves}
+				if stops := New().Plan(s).Stops; len(stops) > 0 {
+					t.Errorf("%s: stopped an equal: %v", name, stops)
+				}
+			}
 			continue
 		}
 		j.on, j.v.Copy, j.v.CarryTo, j.v.CutOff = nil, nil, c.want, true
