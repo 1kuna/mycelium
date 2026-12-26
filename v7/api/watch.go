@@ -126,7 +126,7 @@ func (w *Watch) note() {
 	m := moment{At: now.Unix()}
 	for i := range s.snap.Machines {
 		mv := &s.snap.Machines[i]
-		state, _ := watchState(mv, now)
+		state := watchState(mv)
 		g := w.machines[mv.ID]
 		if g == nil {
 			g = &glimpse{}
@@ -230,7 +230,6 @@ type watchedMachine struct {
 	Name     string       `json:"name"`
 	OS       string       `json:"os"`
 	State    string       `json:"state"` // here | leaving | quiet | resting | off
-	Why      string       `json:"why,omitempty"`
 	Seen     *time.Time   `json:"seen,omitempty"`
 	Cores    int          `json:"cores"`
 	Used     *float64     `json:"used,omitempty"` // cores busy, by everything on it
@@ -315,7 +314,7 @@ func draw(s *seen) picture {
 
 func drawMachine(m *contract.MachineView, now time.Time, names map[string]string, jobs map[string]*contract.JobView, placed map[string][]contract.Start) watchedMachine {
 	out := watchedMachine{ID: m.ID, Name: names[m.ID], OS: m.Inventory.Kind.OS, Cores: m.Inventory.LogicalCPUs, Memory: m.Inventory.RAMBytes, Jobs: []watchedJob{}}
-	out.State, out.Why = watchState(m, now)
+	out.State = watchState(m)
 	if at := m.Sample.At; !at.IsZero() {
 		out.Seen = &at
 	}
@@ -534,20 +533,20 @@ func largestBatch(runs []contract.Observation) *batch {
 
 // ---- plain words ----------------------------------------------------------------
 
-func watchState(m *contract.MachineView, now time.Time) (state, why string) {
+func watchState(m *contract.MachineView) string {
 	switch {
 	case m.Off == "leaving":
-		return "leaving", ""
+		return "leaving"
 	case m.Silent:
-		return "quiet", ""
+		return "quiet"
 	case m.Off != "":
-		return "off", m.Off
+		return "off"
 	case !m.Fresh:
-		return "quiet", ""
+		return "quiet"
 	case !m.Lending:
-		return "resting", ""
+		return "resting"
 	}
-	return "here", ""
+	return "here"
 }
 
 func coresUsed(m *contract.MachineView) float64 {

@@ -157,6 +157,26 @@ func TestWatchNeedsTheFleetTokenAndAnswersOncePerPlan(t *testing.T) {
 	}
 }
 
+func TestWatchDoesNotSendMaintenanceNotes(t *testing.T) {
+	w := &Watch{}
+	m := watchedMachineView("example-machine", 8, 0)
+	const privateNote = "repairing a synthetic maintenance note"
+	m.Off = privateNote
+	w.last.Store(&seen{snap: contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}}})
+	h := Handler(&fakeQueue{}, fakeBlobs{}, Options{Token: "fixture-watch-token", Watch: w})
+	r := httptest.NewRequest(http.MethodGet, "/api/watch", nil)
+	r.SetBasicAuth("myce", "fixture-watch-token")
+	response := httptest.NewRecorder()
+	h.ServeHTTP(response, r)
+	body := response.Body.String()
+	if response.Code != http.StatusOK || !strings.Contains(body, `"state":"off"`) {
+		t.Fatalf("watch did not report the machine as off: %d %s", response.Code, body)
+	}
+	if strings.Contains(body, privateNote) {
+		t.Fatal("watch sent the private maintenance note")
+	}
+}
+
 func bigQueue(jobs int) (contract.Snapshot, contract.Plan, []contract.Observation) {
 	s, p := contract.Snapshot{Now: t0}, contract.Plan{Reasons: map[string]contract.Reason{}}
 	for i := range 20 {
