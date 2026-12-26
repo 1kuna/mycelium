@@ -1771,6 +1771,12 @@ func TestPortableUniversalExecutable(t *testing.T) {
 	if err := os.WriteFile("specialized", image[4096:8192], 0755); err != nil {
 		t.Fatal(err)
 	}
+	elf := make([]byte, 64)
+	copy(elf, "\x7fELF\x02\x01\x01")
+	elf[16], elf[18] = 2, 183
+	if err := os.WriteFile("linux-arm", elf, 0755); err != nil {
+		t.Fatal(err)
+	}
 	commitProject(t, dir)
 	arches := []contract.ExecutionTarget{{OS: "darwin", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
 	for name, want := range map[string][]contract.ExecutionTarget{"both": arches, "thin": arches[1:], "hybrid": arches[1:]} {
@@ -1788,6 +1794,24 @@ func TestPortableUniversalExecutable(t *testing.T) {
 			t.Fatalf("accepted invalid universal image %s: %d %s", name, code, diagnostic)
 		}
 	}
+	t.Run("honor declared OS and architecture", func(t *testing.T) {
+		for _, tc := range []struct{ system, file string }{
+			{"linux", "thin"}, {"macos/amd64", "thin"}, {"macos", "linux-arm"}, {"linux/amd64", "linux-arm"},
+		} {
+			if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--os", tc.system, "--", "./"+tc.file); code != 64 ||
+				!strings.Contains(diagnostic, "executable") {
+				t.Errorf("executable %s for %s: %d %s", tc.file, tc.system, code, diagnostic)
+			}
+		}
+		for _, name := range []string{"both", "thin"} {
+			_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--os", "macos/arm64", "--", "./"+name)
+			var request adviceRequest
+			if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &request) != nil ||
+				request.Spec == nil || !slices.Equal(request.Spec.Targets, arches[1:]) {
+				t.Errorf("%s arm64 route: %d %s %+v", name, code, diagnostic, request.Spec)
+			}
+		}
+	})
 }
 
 func TestPortableNativeVariants(t *testing.T) {
@@ -1843,6 +1867,18 @@ func TestPortableNativeVariants(t *testing.T) {
 		return *request.Spec
 	}
 	base := resolve()
+	t.Run("native builds honor the requested system", func(t *testing.T) {
+		spec := resolve("--os", "linux/amd64")
+		variants, err := env.Variants(spec, nil)
+		if err != nil || len(variants) != 4 {
+			t.Fatalf("native routes: %+v, %v", variants, err)
+		}
+		for _, v := range variants {
+			if v.Target.OS != "linux" || v.Target.Arch != "amd64" {
+				t.Errorf("unrestricted build target %+v", v.Target)
+			}
+		}
+	})
 	body, err := json.Marshal(adviceRequest{Spec: &base})
 	if err != nil {
 		t.Fatal(err)

@@ -3,6 +3,7 @@ package author
 import (
 	"archive/tar"
 	"bytes"
+	"cmp"
 	"context"
 	"debug/elf"
 	"debug/macho"
@@ -1001,8 +1002,14 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		}
 		if direct {
 			span := tree.index[name]
-			if err := executableTargets(s, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
+			var detected spec
+			if err := executableTargets(&detected, data, io.NewSectionReader(f, span.offset, span.size)); err != nil {
 				return err
+			}
+			if len(detected.Targets) > 0 {
+				if s.Targets = intersectTargets(s.Targets, detected.Targets); len(s.Targets) == 0 {
+					return errors.New("executable has no build matching the requested OS and architecture")
+				}
 			}
 			if scriptTool(data) != d.tool {
 				return errors.New("interpreter differs from committed source, check Git export rules and retry")
@@ -1148,6 +1155,8 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 	script.WriteString("case \"${MYCE_PLATFORM:-}\" in\n")
 	d.Inferred.Builds = make(map[string][]string, len(units))
 	s.Run.PlatformTools = make(map[string][]string, len(units))
+	declared := s.Targets
+	s.Targets = nil
 	for _, backend := range backends {
 		u := units[backend]
 		fmt.Fprintf(&script, "%s) %s -o \"$1\" \"$1\"%s ;;\n", backend, strings.Join(u.compiler, " "), u.suffix)
@@ -1156,6 +1165,9 @@ func (d *Discovery) build(s *spec, name string, sources []string) error {
 		if backend != "cpu" || !hardGPU {
 			s.Targets = append(s.Targets, target{Platform: backend})
 		}
+	}
+	if s.Targets = intersectTargets(declared, s.Targets); len(s.Targets) == 0 {
+		return errors.New("native builds and requested targets leave no way to run this job")
 	}
 	script.WriteString("*) echo 'no native implementation for the awarded platform' >&2; exit 1 ;;\nesac\nexec \"$@\"")
 	s.Run.Command = append([]string{"sh", "-ec", script.String(), "myce-build", "./" + name}, s.Run.Command[1:]...)
@@ -1260,4 +1272,27 @@ func executableTargets(s *spec, header []byte, file *io.SectionReader) error {
 		return noBuild
 	}
 	return nil
+}
+
+// A discovered build and a declared target both constrain the final route.
+func intersectTargets(declared, discovered []target) []target {
+	if len(declared) == 0 {
+		return discovered
+	}
+	conflicts := func(a, b string) bool { return a != "" && b != "" && a != b }
+	var compatible []target
+	for _, build := range discovered {
+		for _, requested := range declared {
+			if conflicts(requested.OS, build.OS) || conflicts(requested.Arch, build.Arch) ||
+				conflicts(requested.Platform, build.Platform) {
+				continue
+			}
+			t := target{OS: cmp.Or(build.OS, requested.OS), Arch: cmp.Or(build.Arch, requested.Arch),
+				Platform: cmp.Or(build.Platform, requested.Platform)}
+			if !slices.Contains(compatible, t) {
+				compatible = append(compatible, t)
+			}
+		}
+	}
+	return compatible
 }
