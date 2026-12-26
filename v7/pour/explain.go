@@ -24,7 +24,6 @@ var says = map[string][2]string{
 	contract.ReasonCantRunAnywhere:     {"a machine that can run it joins, or the job changes", "attach such a machine or change what the job needs"},
 	contract.ReasonExtensionDeviceHold: {"the operator clears the hold", "requalify the extension and remove its device hold with myce policy set"},
 	contract.ReasonParityRequired:      {"the project approves this kind of machine", "compare outputs against the reference, then record the accepted kind with myce parity add"},
-	contract.ReasonMachineOff:          {"the operator turns the machine or device back on", "myce host on"},
 	contract.ReasonCustodyUnconfirmed:  {"the worker verifies its custody ledger", "restore access to the worker's existing custody ledger"},
 	contract.ReasonDarwinRepair:        {"the worker reports a usable plain macOS job account", "wait for automatic account repair"},
 	contract.ReasonDarwinJobCleanup:    {"the worker reports a usable plain macOS job account", "check the worker log for account repair errors"},

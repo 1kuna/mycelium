@@ -5813,3 +5813,96 @@ func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
 		t.Fatal("same attempt reported both running and ended")
 	}
 }
+
+func TestHealthLastSeenUsesQueueReceiptTime(t *testing.T) {
+	e := newEnv(t)
+	received := e.clock.Now()
+	e.checkinAt(received.Add(time.Hour), "m1", "s1")
+	e.clock.Advance(2 * time.Minute)
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", res.Code, res.Body)
+	}
+	var report contract.HealthReport
+	if err := json.Unmarshal(res.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Machines) != 1 || !report.Machines[0].Down || !report.Machines[0].LastSeen.Equal(received) {
+		t.Fatalf("want machine down and last seen at %s, got %+v", received, report.Machines)
+	}
+}
+
+func TestSilentHealthAlertKeepsItsStartAfterQueueRestart(t *testing.T) {
+	e := newEnv(t)
+	e.checkin("m1", "s1")
+	e.clock.Advance(time.Hour)
+	e.reopen()
+	opened := e.clock.Now()
+	alerts := func() []contract.Alert {
+		t.Helper()
+		view, err := e.q.View(e.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.DeleteFunc(api.Alerts(view), func(a contract.Alert) bool {
+			return a.Code != "machine_silent"
+		})
+	}
+	if got := alerts(); len(got) != 0 {
+		t.Fatalf("health flagged a silent worker before the restart grace period: %+v", got)
+	}
+	e.clock.Advance(machineLossGrace + time.Second)
+	first := alerts()
+	e.clock.Advance(time.Minute)
+	second := alerts()
+	if len(first) != 1 || len(second) != 1 || !first[0].Since.Equal(opened) ||
+		!second[0].Since.Equal(first[0].Since) || second[0].Text != first[0].Text {
+		t.Fatalf("one continuing outage should have a fixed start at %s: %+v, %+v", opened, first, second)
+	}
+	e.checkin("m1", "s1")
+	if got := alerts(); len(got) != 0 {
+		t.Fatalf("worker check-in did not clear the outage: %+v", got)
+	}
+}
+
+func TestLegacyCheckinAndStatusUseQueueReceiptTime(t *testing.T) {
+	e := newEnv(t)
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	req := httptest.NewRequest(http.MethodPost, "/api/workers/checkin", strings.NewReader(
+		`{"machine":"legacy","session":"worker","inventory":{"LogicalCPUs":4},"sample":{"FreeCPUs":4}}`))
+	req.Header.Set("Authorization", "Bearer fixture")
+	req.Header.Set(contract.WorkerProtocolHeader, contract.WorkerProtocol)
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("older worker check-in HTTP %d: %s", res.Code, res.Body)
+	}
+
+	read := func(path string, want time.Time) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer fixture")
+		res := httptest.NewRecorder()
+		h.ServeHTTP(res, req)
+		var doc struct {
+			Machines []struct {
+				ID       string    `json:"id"`
+				LastSeen time.Time `json:"last_seen"`
+			} `json:"machines"`
+		}
+		if err := json.Unmarshal(res.Body.Bytes(), &doc); res.Code != http.StatusOK || err != nil ||
+			len(doc.Machines) != 1 || doc.Machines[0].ID != "legacy" || !doc.Machines[0].LastSeen.Equal(want) {
+			t.Fatalf("%s HTTP %d: want last_seen %s, got %s (%v)", path, res.Code, want, res.Body, err)
+		}
+	}
+	read("/api/status?sections=machines", e.clock.Now())
+	read("/api/health", e.clock.Now())
+	e.reopen()
+	h = api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	read("/api/status?sections=machines", time.Time{})
+	read("/api/health", time.Time{})
+}

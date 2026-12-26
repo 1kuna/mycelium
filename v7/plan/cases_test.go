@@ -1428,6 +1428,12 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 			p.Stops = append(p.Stops, contract.Stop{Ref: contract.AttemptRef{Job: "prodrun", Attempt: 1}, Cause: contract.StopRank, For: "low"})
 		}},
 		{"idle slot dropped", limited, func(p *contract.Plan) { p.Idle = nil }},
+		{"unknown job started", limited, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "unknown", Machine: "a", Expected: map[string]uint64{"ram": gb}, Cores: 1})
+		}},
+		{"running job started", limited, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "exp", Machine: "a", Expected: map[string]uint64{"ram": gb}, Cores: 1})
+		}},
 	} {
 		p := New().Plan(c.s)
 		c.mutate(&p)
@@ -2529,6 +2535,36 @@ func TestProductionParityOnConcreteKind(t *testing.T) {
 	s.Machines[1].Off = ""
 	if st := startOf(planChecked(t, s), j.ID); st == nil || st.Machine != peer.ID {
 		t.Fatalf("expected start on approved peer, got %+v", st)
+	}
+}
+
+func TestCardMaintenanceRecovery(t *testing.T) {
+	m := node("worker", 8, 32, card{"cuda:0", "cuda", 16})
+	j := cardJob("render", "cuda", 1, 1, 1, 4)
+	s := snapshot([]contract.MachineView{m}, j)
+	host := &s.Machines[0]
+	host.DevicesOff = map[string]string{"cuda:0": "maintenance"}
+	r := planChecked(t, s).Reasons[j.ID]
+	if r.Code != contract.ReasonMachineOff || r.Next != "myce host on worker cuda:0" {
+		t.Errorf("card maintenance recovery: %+v", r)
+	}
+	host.Off = "" // What whole-host on clears.
+	if st := startOf(planChecked(t, s), j.ID); st != nil {
+		t.Fatal("whole-host on unexpectedly cleared card maintenance")
+	}
+	delete(host.DevicesOff, "cuda:0") // What device on clears.
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("job did not start after clearing device maintenance")
+	}
+
+	host.Inventory.Devices[0].Fault = "driver_unavailable"
+	r = planChecked(t, s).Reasons[j.ID]
+	if !strings.Contains(r.Next, "repair") || strings.Contains(r.Next, "myce host on") {
+		t.Errorf("worker quarantine recovery: %+v", r)
+	}
+	host.Inventory.Devices[0].Fault = ""
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("job did not start after a healthy inventory report")
 	}
 }
 

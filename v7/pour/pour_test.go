@@ -987,6 +987,27 @@ func TestLowerWorkDoesNotPutOffAStart(t *testing.T) {
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
+func TestMaintenanceRecoveryCommands(t *testing.T) {
+	w := newWorld(box("worker", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	j := onGPU(work("render", time.Hour, 2, 4, "linux"), "cuda", 8)
+	w.submit(j)
+	host := &w.machines[0]
+	host.Off = "maintenance"
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; r.Next != "myce host on worker" {
+		t.Errorf("host maintenance recovery: %+v", r)
+	}
+	host.Off = ""
+	host.DevicesOff = map[string]string{"cuda:0": "maintenance"}
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; r.Next != "myce host on worker cuda:0" {
+		t.Errorf("card maintenance recovery: %+v", r)
+	}
+	host.Inventory.Devices[0].Fault = "driver_unavailable"
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; !strings.Contains(r.Next, "repair") ||
+		!strings.Contains(r.Next, "then run myce host on worker cuda:0") {
+		t.Errorf("worker quarantine with card maintenance recovery: %+v", r)
+	}
+}
+
 func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -2443,6 +2464,34 @@ func TestCutOffJobsDontBuryAMachine(t *testing.T) {
 
 // What a job waits for on a machine that answers is said, not that the one it
 // was on is silent.
+func TestRemappedQualificationNamesRecovery(t *testing.T) {
+	w := newWorld(box("worker", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	w.machines[0].Inventory.Devices[0].Identity = "replacement"
+	j := onGPU(work("check", time.Hour, 2, 4, "linux"), "cuda", 8)
+	j.v.PinDevice, j.v.CheckIdentity, j.v.Recheck = "cuda:0", "original", true
+	j.v.Variants[0].Extension = strings.Repeat("a", 64)
+	j.v.Variants[0].Exclusive = true
+	w.submit(j)
+	p := New().Plan(w.snapshot())
+	r := p.Reasons[j.v.ID]
+	if len(p.Starts) != 0 || r.Code != contract.ReasonExtensionDeviceHold ||
+		!strings.Contains(r.Next, "physical card") || !strings.Contains(r.Next, "new check window") {
+		t.Fatalf("remapped qualification recovery: %+v", r)
+	}
+	w.machines[0].Inventory.Devices[0].Identity = "original"
+	snapshot := w.snapshot()
+	if p := New().Plan(snapshot); len(p.Starts) != 1 {
+		t.Fatalf("original card did not clear the identity hold: %+v", p.Reasons[j.v.ID])
+	}
+	snapshot.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{
+		Machine: "worker", Identity: "original", Digest: j.v.Variants[0].Extension,
+	}}
+	r = New().Plan(snapshot).Reasons[j.v.ID]
+	if r.Code != contract.ReasonExtensionDeviceHold || !strings.Contains(r.Next, "policy set") {
+		t.Fatalf("matching card under a policy hold: %+v", r)
+	}
+}
+
 func TestACutOffJobSaysWhatItWaitsFor(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 8, 64, "linux"), box("b", 8, 64, "linux"))

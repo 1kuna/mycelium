@@ -37,8 +37,18 @@ func (c *Cache) installing() (idle func(), busy bool) {
 	held := c.recovered > 0
 	c.mu.Unlock()
 	// An installer can outlive the worker that started it.
-	steps, _ := filepath.Glob(filepath.Join(c.root, envsDir, "*", stepFile))
-	if held || slices.ContainsFunc(steps, func(step string) bool { return !c.buildInactive(filepath.Dir(step)) }) {
+	root := filepath.Join(c.root, envsDir)
+	builds, err := os.ReadDir(root)
+	if held || err != nil && !errors.Is(err, fs.ErrNotExist) || slices.ContainsFunc(builds, func(entry fs.DirEntry) bool {
+		dir := filepath.Join(root, entry.Name())
+		if entry.Type()&fs.ModeSymlink != 0 {
+			if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+				return false
+			}
+			return !c.buildInactive(dir)
+		}
+		return entry.IsDir() && !c.buildInactive(dir)
+	}) {
 		c.packages.Unlock()
 		return nil, true
 	}

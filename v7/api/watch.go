@@ -365,7 +365,7 @@ func draw(s *seen) picture {
 func drawMachine(m *contract.MachineView, now time.Time, names map[string]string, jobs map[string]*contract.JobView, placed map[string][]contract.Start) watchedMachine {
 	out := watchedMachine{ID: m.ID, Name: names[m.ID], OS: m.Inventory.Kind.OS, Cores: m.Inventory.LogicalCPUs, Memory: m.Inventory.RAMBytes, Jobs: []watchedJob{}}
 	out.State = watchState(m)
-	if at := m.Sample.At; !at.IsZero() {
+	if at := m.LastSeen; !at.IsZero() {
 		out.Seen = &at
 	}
 	live := out.State != "quiet" && !m.Sample.At.IsZero()
