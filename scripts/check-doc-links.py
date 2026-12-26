@@ -36,9 +36,12 @@ def anchors(path):
         heading = re.sub(r"!?\[([^]]+)\]\([^)]*\)", r"\1", heading)
         heading = html.unescape(re.sub(r"<[^>]+>", "", heading)).lower()
         slug = re.sub(r"[^\w\- ]", "", heading).replace(" ", "-")
-        count = seen.get(slug, 0)
-        seen[slug] = count + 1
-        found.add(slug + (f"-{count}" if count else ""))
+        anchor = slug
+        while anchor in seen:
+            seen[slug] += 1
+            anchor = f"{slug}-{seen[slug]}"
+        seen[anchor] = 0
+        found.add(anchor)
     return found
 
 

@@ -16,9 +16,12 @@ class LinkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
             (root / "docs").mkdir()
-            (root / "docs/target.md").write_text("# A `field` (#11)\n\n## Again\n\n## Again\n<a id='old'></a>\n")
+            (root / "docs/target.md").write_text(
+                "# A `field` (#11)\n\n## Again\n\n## Again\n\n## Again-1\n\n## Again\n<a id='old'></a>\n"
+            )
             source = root / "README.md"
             valid = ("[field](docs/target.md#a-field-11)\n[repeat](docs/target.md#again-1)\n"
+                     "[numbered heading](docs/target.md#again-1-1)\n[last repeat](docs/target.md#again-2)\n"
                      "[legacy][old]\n\n[old]: docs/target.md#old\n"
                      "`data[metric][samples]`\n```md\n[example](missing.md)\n```\n")
             original = links.ROOT
