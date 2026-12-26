@@ -155,7 +155,7 @@ function reason(text){
     .map(name=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|');
   return text.replace(new RegExp(pattern,'g'),name=>names.get(name));
 }
-$('names').onclick=()=>{hide=!hide;label();alerts();if(now)tell(now)};
+$('names').onclick=()=>{hide=!hide;label();alerts();if(now){tell(now);wake()}};
 function label(){
   const tip=$('tip');
   tip.className='';
