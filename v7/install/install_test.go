@@ -54,6 +54,29 @@ func (s *settings) SetSetting(_ context.Context, k string, v []byte) error {
 	return nil
 }
 
+func TestWorkerServiceReportsFailedLimitQuery(t *testing.T) {
+	if goruntime.GOOS != "linux" {
+		t.Skip("systemd only")
+	}
+	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	l, err := localLayout("", "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := contract.NodeConfig{}
+	if err := writeFile(l.Unit(), []byte((Setup{Layout: l, Node: n}).UnitText()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := WorkerService(n, l.Config(), l.Binary()); !strings.HasPrefix(got, "unknown:") {
+		t.Fatalf("failed limits query reported %q", got)
+	}
+}
+
 func noService(t *testing.T) {
 	t.Helper()
 	old := Service
