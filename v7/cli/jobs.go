@@ -766,15 +766,11 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			}
 		}
 		if path.Base(name) == author.WrittenFiles {
-			archive := dest + ".part"
-			if err := c.Get(ctx, files[name], archive); err != nil {
+			count, err := unpackResult(ctx, c, files[name], filepath.Dir(dest))
+			if err != nil {
 				return verified, failed("", err)
 			}
-			names, _, err := author.Unpack(archive, filepath.Dir(dest))
-			if err = errors.Join(err, os.Remove(archive)); err != nil {
-				return verified, failed("", err)
-			}
-			verified += len(names)
+			verified += count
 			continue
 		}
 		if err := c.Get(ctx, files[name], dest); err != nil {
@@ -783,6 +779,33 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 		verified++
 	}
 	return verified, nil
+}
+
+func unpackResult(ctx context.Context, c *client.Client, ref contract.FileRef, out string) (int, error) {
+	if err := os.MkdirAll(out, 0o700); err != nil {
+		return 0, err
+	}
+	// Prefer staging on the destination's volume, as for other results.
+	// A sibling keeps the archive out of its own extraction tree.
+	parent := filepath.Dir(filepath.Clean(out))
+	var tmp string
+	var err error
+	if parent != filepath.Clean(out) {
+		tmp, err = os.MkdirTemp(parent, ".myce-result-")
+	}
+	if tmp == "" {
+		tmp, err = os.MkdirTemp("", "myce-result-")
+		if err != nil {
+			return 0, err
+		}
+	}
+	defer os.RemoveAll(tmp)
+	archive := filepath.Join(tmp, author.WrittenFiles)
+	if err := c.Get(ctx, ref, archive); err != nil {
+		return 0, err
+	}
+	names, _, err := author.Unpack(archive, out)
+	return len(names), err
 }
 
 // resultFiles names every file to fetch: the accepted outputs, each piece's
