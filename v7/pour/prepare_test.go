@@ -188,6 +188,7 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 		name  string
 		held  []string // 16 GiB each of 64
 		short uint64   // GiB its last build ran short with
+		other uint64   // GiB still held by another installer
 		stops []string
 	}{
 		{name: "work that has not begun", held: []string{"runs", "begins", "runs", "begins"}, stops: []string{"job-1"}},
@@ -196,6 +197,7 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 		{name: "nor other production", held: []string{"production", "production", "production", "production"}},
 		{name: "one on its way out is enough", held: []string{"stopping", "begins", "begins", "begins"}},
 		{name: "as many as it takes", held: []string{"runs", "begins", "begins", "begins"}, short: 20, stops: []string{"job-1", "job-2"}},
+		{name: "another installer still has the missing RAM", held: []string{"runs", "firm", "firm"}, short: 24, other: 12},
 		{name: "none while there is room", held: []string{"begins", "begins", "begins"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,6 +205,10 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 			m.Prewarm = true
 			if tc.short > 0 {
 				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: tc.short * gb, RetryRAM: &contract.BuildRAMWait{Room: tc.short * gb}}}
+			}
+			if tc.other > 0 {
+				m.Sample.Pools[0].FreeBytes -= tc.other * gb
+				m.Environments["other"] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, HeldRAM: tc.other * gb}
 			}
 			w := newWorld(m)
 			for i, kind := range tc.held {
@@ -226,7 +232,7 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 				stops = append(stops, s.Ref.Job)
 			}
 			slices.Sort(stops)
-			if !slices.Equal(stops, tc.stops) || (pl.Build("a", "env") != nil) != (len(tc.held) == 3) {
+			if !slices.Equal(stops, tc.stops) || (pl.Build("a", "env") != nil) != (len(tc.held) == 3 && tc.other == 0) {
 				t.Errorf("stops %v, want %v; builds %+v; reason %+v", stops, tc.stops, pl.Builds["a"], pl.Reasons["next"])
 			}
 		})
@@ -245,6 +251,7 @@ func TestGivenUpBuildGoesElsewhere(t *testing.T) {
 		says   string
 	}{
 		{16, 0, true, contract.ReasonPreparing, "its environment is next to be built; " + onA},
+		{4, 3, true, contract.ReasonPreparing, "its environment is next to be built; " + onA},
 		{4, 4, false, contract.ReasonMemoryHeadroom, "no machine can start it now: " + onA + "; b can't build its environment: the build ran short with 4.0 GiB of RAM, and there is no more for it"},
 	} {
 		a, b := box("a", 16, 8, "linux", gpu("cuda:0", "cuda", 24)), box("b", 16, tc.b, "linux", gpu("cuda:0", "cuda", 24))
