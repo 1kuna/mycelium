@@ -182,6 +182,17 @@ class RetryPacingTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(client._clock.sleeps, [])
 
+    def test_success_status_without_cancellation_acknowledgement(self):
+        client = Client(token="fixture")
+        for call, args in ((client.cancel, ("job",)),
+                           (client.cancel_submission, ("project", "key"))):
+            for reply in ({}, {"will_not_run": False}, {"will_not_run": "true"}, None):
+                with self.subTest(method=call.__name__, reply=reply):
+                    client._urlopen = lambda *_args, **_kwargs: Reply(reply)
+                    with self.assertRaises(APIError) as caught:
+                        call(*args)
+                    self.assertEqual(caught.exception.code, "cancel_reply_invalid")
+
     def test_idempotent_cancel_is_replayed(self):
         client = Client(token="fixture")
         client._clock, client._jitter = Clock(), lambda: 0

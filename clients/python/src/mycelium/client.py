@@ -355,6 +355,15 @@ def _job_reply(reply: Any) -> dict[str, Any]:
     return reply
 
 
+def _cancellation_reply(reply: Any) -> dict[str, Any]:
+    if not isinstance(reply, dict) or reply.get("will_not_run") is not True:
+        raise APIError(502, json.dumps({
+            "code": "cancel_reply_invalid",
+            "error": "queue did not acknowledge cancellation; retry the same cancellation",
+        }))
+    return reply
+
+
 def _read_reply(response: Any) -> bytes:
     try:
         body = response.read()
@@ -1629,7 +1638,8 @@ class Client:
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         """Acknowledge no future execution with an idempotent cancellation."""
-        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+        return _cancellation_reply(reply)
 
     def withdraw_replica(self, job_id: str) -> dict[str, Any]:
         """Withdraw an exact queued replica only if the queue has never granted it."""
@@ -1637,9 +1647,10 @@ class Client:
 
     def cancel_submission(self, project: str, submission_key: str) -> dict[str, Any]:
         """Cancel a project/key, reserving an unseen key against future execution."""
-        return self._call("POST", "/api/jobs/cancel", {
+        reply = self._call("POST", "/api/jobs/cancel", {
             "project": project, "submission_key": submission_key,
         }, replay_safe=True)
+        return _cancellation_reply(reply)
 
     def _wait_batch(self, job_ids, after, seconds, timeout, *, deadline=None):
         try:
