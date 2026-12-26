@@ -234,7 +234,7 @@ func TestACrashIsNoLoss(t *testing.T) {
 	for i := range uint64(5) { // so that each slot has its turn
 		before, err := os.ReadFile(q.Proof())
 		must(t, err)
-		must(t, l.SetUint64([]byte("LastVoteTerm"), i))
+		must(t, l.SetUint64([]byte("CurrentTerm"), i))
 		after, err := os.ReadFile(q.Proof())
 		must(t, err)
 		slot := l.proof.next ^ 1

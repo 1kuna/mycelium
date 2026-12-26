@@ -1,6 +1,7 @@
 package standby
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
@@ -28,6 +29,7 @@ type raftLog struct {
 
 	mu    sync.Mutex
 	now   record // of the last change
+	voted []byte // the term of a vote that Set is about to write
 	proof *proof // nil if the log is only read
 
 	part atomic.Pointer[raft.Raft] // once this member takes part
@@ -249,8 +251,21 @@ func (l *raftLog) DeleteRange(first, last uint64) error {
 	return nil
 }
 
+// Raft writes a vote's term and then for whom, in two calls. Both go to disk with
+// the second: a crash in between would leave the new term beside the candidate of
+// an earlier vote, whom raft would then elect without a look at their log.
+var (
+	voteTermKey = []byte("LastVoteTerm")
+	voteForKey  = []byte("LastVoteCand")
+)
+
 func (l *raftLog) Set(k, v []byte) error {
 	l.change(func(tx *sql.Tx) error {
+		if bytes.Equal(k, voteForKey) {
+			if _, err := tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", voteTermKey, l.voted); err != nil {
+				return err
+			}
+		}
 		_, err := tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", k, v)
 		return err
 	})
@@ -267,7 +282,14 @@ func (l *raftLog) Get(k []byte) (v []byte, err error) {
 }
 
 func (l *raftLog) SetUint64(k []byte, v uint64) error {
-	return l.Set(k, binary.BigEndian.AppendUint64(nil, v))
+	raw := binary.BigEndian.AppendUint64(nil, v)
+	if bytes.Equal(k, voteTermKey) {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.voted = raw
+		return nil
+	}
+	return l.Set(k, raw)
 }
 
 func (l *raftLog) GetUint64(k []byte) (uint64, error) {
