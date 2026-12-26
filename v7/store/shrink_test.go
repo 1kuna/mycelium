@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -85,11 +87,10 @@ func TestStartShrinksABloatedDatabase(t *testing.T) {
 					for _, row := range rows {
 						row[0], row[4] = nil, nil
 					}
+					slices.SortFunc(rows, func(a, b []any) int {
+						return cmp.Compare(a[2].(string), b[2].(string)) // object names
+					})
 				}
-				if len(got) != len(was[table]) {
-					t.Fatalf("%d tables, indexes and triggers, want %d", len(got), len(was[table]))
-				}
-				continue
 			}
 			if !reflect.DeepEqual(got, was[table]) {
 				t.Fatalf("%s changed\ngot  %v\nwant %v", table, got, was[table])
