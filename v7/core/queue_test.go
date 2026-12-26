@@ -3115,6 +3115,39 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	}
 }
 
+// A worker that replaces another, perhaps with older files, must say itself
+// that it unpacks a source in parts.
+func TestSourcePartsNeedAWorkerThatUnpacksThem(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	e.blobs.add(ref(1))
+	e.blobs.add(ref(2))
+	s := spec("true")
+	s.PrepareSource, s.Files = true, contract.FileManifest{contract.SourceBundle: ref(1), contract.FirstSourcePart: ref(2)}
+	starts := func(session, previous string, inv *contract.Inventory) bool {
+		t.Helper()
+		var started bool
+		for range 2 {
+			r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m", Session: session, PreviousSession: previous, Inventory: inv,
+				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: inventory.RAMBytes}}}})
+			must(t, err)
+			started = started || find(r, contract.ActStart) != nil
+			e.tick()
+		}
+		return started
+	}
+	old, able := inventory, inventory
+	able.SourceParts = true
+	starts("able", "", &able)
+	e.submit(s)
+	if starts("replaced", "able", nil) || starts("replaced", "", &old) {
+		t.Fatal("a worker that can't unpack parts was given some")
+	}
+	if !starts("updated", "replaced", &able) {
+		t.Fatal("a worker that unpacks parts got none")
+	}
+}
+
 func TestIsolatedModelLoadUsesWorkerDiskEvidence(t *testing.T) {
 	t.Parallel()
 	const gib = 1 << 30

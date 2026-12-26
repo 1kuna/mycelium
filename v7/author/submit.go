@@ -54,6 +54,7 @@ type plan struct {
 	commonRefs manifest
 	sharedRefs manifest
 	sourceID   string
+	defaultKey bool // no --key: freeze settles it
 }
 
 func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
@@ -338,6 +339,7 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	if key != "" {
 		return key, nil
 	}
+	pl.defaultKey = true
 	// "profile-" is historical; existing default keys depend on it.
 	key = "profile-" + digest(struct {
 		Intent, Source string
@@ -362,8 +364,7 @@ type frozen struct {
 // freeze writes the verified upload bytes into stage and lowers the wire spec.
 func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	p, root := pl.selected, pl.root
-	tarPath := filepath.Join(stage, "source.tar")
-	ref, names, err := pl.freezeSource(ctx, tarPath)
+	source, names, err := pl.freezeSource(ctx, stage)
 	if errors.Is(err, errMyceConfig) {
 		return frozen{}, refusal(64, "entry_source_invalid: "+err.Error())
 	}
@@ -378,17 +379,20 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	}
 	s := p.spec
 	if p.discovery != nil {
-		if err := pl.inspect(ctx, &s, tarPath, names); err != nil {
+		if err := pl.inspect(ctx, &s, stage, source, names); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
 	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
 	s.RequireTarget = p.Native == nil
-	s.Files = manifest{".myce-source.tar": ref}
-	out := frozen{uploads: map[string]string{"files/.myce-source.tar": "source.tar"}}
+	s.Files = source
+	out := frozen{uploads: map[string]string{}}
+	for name := range source {
+		out.uploads["files/"+name] = stagedSource + strings.TrimPrefix(name, contract.SourceBundle)
+	}
 	for dest, local := range p.Inputs {
-		if !portable(dest) || dest == ".myce-source.tar" {
+		if !portable(dest) || contract.SourcePart(dest) {
 			return frozen{}, refusal(64, "entry_invalid: invalid input name")
 		}
 		name := "input-" + digest(dest)
@@ -409,7 +413,7 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		s.SharedInputs[name], out.uploads["shared/"+name] = in, file
 	}
 	if p.Native != nil {
-		x, err := freezeExtension(*p.Native, tarPath)
+		x, err := freezeExtension(*p.Native, stage, source)
 		if err != nil {
 			return frozen{}, refusal(64, "adapter_invalid: "+err.Error())
 		}
@@ -456,6 +460,12 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	default:
 		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
 	}
+	if _, inParts := source[contract.FirstSourcePart]; pl.defaultKey && inParts {
+		// The spec names the parts, and another version may cut them
+		// differently. The key then differs too, so that repeating a command
+		// after an update runs it instead of conflicting with the earlier job.
+		key = "profile-" + digest([]string{key, source[contract.SourceBundle].SHA256})
+	}
 	s.SubmissionKey = key
 	out.spec = s
 	return out, nil
@@ -473,12 +483,12 @@ func (pl *plan) copyIn(ctx context.Context, src, dest string, ref fileRef, label
 // immutable extension: the source files (at most 1 MiB) plus extension.yaml,
 // with a version suffix from the recipe and files so an edited entry
 // registers a new version. Its digest is the SHA-256 of the files' JSON.
-func freezeExtension(x extension, archive string) (*contract.Extension, error) {
-	f, err := os.Open(archive)
+func freezeExtension(x extension, stage string, source manifest) (*contract.Extension, error) {
+	f, done, err := openSource(stage, source)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer done()
 	files := map[string][]byte{}
 	tr := tar.NewReader(f)
 	total := 0
@@ -490,7 +500,7 @@ func freezeExtension(x extension, archive string) (*contract.Extension, error) {
 		if err != nil {
 			return nil, err
 		}
-		if h.Name == "extension.yaml" || h.Name == ".mycelium/adapter.yaml" {
+		if h.Typeflag == tar.TypeXGlobalHeader || h.Name == "extension.yaml" || h.Name == ".mycelium/adapter.yaml" {
 			continue
 		}
 		if h.Typeflag != tar.TypeReg {
@@ -630,10 +640,10 @@ func removeStagedFiles(dir string, uploads map[string]string) error {
 		}
 	}
 	// Older accepted receipts can omit the upload map.
-	remove("source.tar")
+	remove(stagedSource)
 	remove("extension.json")
 	for _, file := range uploads {
-		if filepath.Base(file) == file && (strings.HasPrefix(file, "input-") || strings.HasPrefix(file, "shared-")) {
+		if filepath.Base(file) == file && (strings.HasPrefix(file, stagedSource+".") || strings.HasPrefix(file, "input-") || strings.HasPrefix(file, "shared-")) {
 			remove(file)
 		}
 	}

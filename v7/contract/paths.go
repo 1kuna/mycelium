@@ -185,6 +185,9 @@ func SourcePart(name string) bool {
 	return name == SourceBundle || strings.HasPrefix(name, SourceBundle+".")
 }
 
+// FirstSourcePart is in Spec.Files only if the source travels in several parts.
+const FirstSourcePart = SourceBundle + ".000000"
+
 // JobBaseEnv is the allow-list of the worker's own environment a job keeps
 // (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").
 var JobBaseEnv = []string{"PATH", "HOME", "USER", "LOGNAME", "LANG", "TZ", "TMPDIR"}

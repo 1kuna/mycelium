@@ -314,7 +314,7 @@ func TestQuietNoticeWithIDOnly(t *testing.T) {
 		t.Fatalf("git init: %v %s", err, out)
 	}
 	_, url := newFake(t)
-	if err := os.WriteFile("in.bin", make([]byte, 150_000), 0o600); err != nil {
+	if err := os.WriteFile("in.bin", make([]byte, 400_000), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if out, stderr, code := runCLI(t, url, "", "quiet", "1m", "--rate", "0.1"); code != 0 || !strings.Contains(out, "0.1 MB/s") {

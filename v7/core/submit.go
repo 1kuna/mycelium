@@ -305,7 +305,9 @@ func (q *Queue) replay(a *admission) (*store.Job, error) {
 		})
 	default:
 		if sub.CancelledAt == nil && sub.Fingerprint != fp {
-			return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+			return nil, apiErr(409, contract.CodeSubmissionConflict, fmt.Sprintf("submission key is already bound to a different job spec, job %s: "+
+				"its command, settings or files differ, or another version of myce packed the same files. "+
+				"Use a new --key to run this one, or myce wait %s for the result of that one", j.ID, j.ID))
 		}
 		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
 			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))

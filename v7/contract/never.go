@@ -16,6 +16,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
+	case j.SourceInParts && !inv.SourceParts:
+		return "its Mycelium is too old to unpack this project; update it there", ""
 	case !inv.CanRunForm(*v):
 		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
 	case !ok:

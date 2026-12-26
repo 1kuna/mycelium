@@ -1,0 +1,172 @@
+package author
+
+import (
+	"archive/tar"
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"mycelium/v7/contract"
+	"mycelium/v7/files"
+)
+
+// A small change to a large project sends only the parts it touches, and the
+// parts unpack to the project as it is on disk.
+func TestSourceInParts(t *testing.T) {
+	t.Chdir(t.TempDir())
+	random := rand.NewChaCha8([32]byte{})
+	write := func(name string, size int64) {
+		t.Helper()
+		data, err := io.ReadAll(io.LimitReader(random, size))
+		if err == nil {
+			err = os.WriteFile(name, data, 0o644)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir("src", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 400 {
+		write(fmt.Sprintf("src/%03d.py", i), 100<<10)
+	}
+	write("src/m.py", 9<<10)
+	write("src/model.bin", 20<<20)
+	if err := os.WriteFile("adapter.yaml", []byte("project: sample\nentries:\n  report:\n    source: {directory: src}\n    run: {command: [echo]}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	held := map[string]bool{}
+	send := func() (total, sent int64) {
+		t.Helper()
+		sub, _ := freezeEntry(t, "adapter.yaml", "report", contract.Overrides{})
+		if sub.Source == "" || len(sub.LocalInputs)+1 != len(sub.Spec.Files) {
+			t.Fatalf("uploads %q and %v don't cover %v", sub.Source, sub.LocalInputs, sub.Spec.Files)
+		}
+		work := t.TempDir()
+		for name, ref := range sub.Spec.Files {
+			at := sub.LocalInputs[name]
+			if name == contract.SourceBundle {
+				at = sub.Source
+			}
+			if got, err := identifyFile(t.Context(), at); err != nil || got != (fileRef{ref.SHA256, ref.SizeBytes}) {
+				t.Fatalf("%s is %v, want %v (%v)", name, got, ref, err)
+			}
+			if err := files.UntarFile(t.Context(), at, work, false, ref.SizeBytes); err != nil {
+				t.Fatal(err)
+			}
+			total += ref.SizeBytes
+			if !held[ref.SHA256] {
+				sent += ref.SizeBytes
+			}
+			held[ref.SHA256] = true
+		}
+		names, err := os.ReadDir("src")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			want, err := os.ReadFile(filepath.Join("src", name.Name()))
+			got, gerr := os.ReadFile(filepath.Join(work, name.Name()))
+			if err != nil || gerr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("%s differs after unpacking (%v, %v)", name.Name(), err, gerr)
+			}
+		}
+		if unpacked, err := os.ReadDir(work); err != nil || len(unpacked) != len(names) {
+			t.Fatalf("unpacked %d files, want %d (%v)", len(unpacked), len(names), err)
+		}
+		return total, sent
+	}
+	if total, sent := send(); sent != total {
+		t.Fatalf("first run sent %d of %d", sent, total)
+	}
+	for _, change := range []struct {
+		name string
+		size int64
+	}{{"src/200.py", 101 << 10}, {"src/200b.py", 5 << 10}, {"src/m.py", 10 << 10}} { // the last comes just before a large file
+		write(change.name, change.size)
+		if total, sent := send(); sent > 2*maxPart {
+			t.Errorf("changing %s sent %d of %d bytes again", change.name, sent, total)
+		} else {
+			t.Logf("changing %s sent %d of %d bytes", change.name, sent, total)
+		}
+	}
+}
+
+// A submission reads every part of its source, wherever the project is.
+func TestEveryPartIsRead(t *testing.T) {
+	for _, name := range []string{"plain", "proj [v2]", "proj [v2"} {
+		dir := filepath.Join(t.TempDir(), name)
+		writeFiles(t, dir, map[string]string{"id_rsa": "key", "main.py": "import lib\n", "lib.py": "", "z.bin": strings.Repeat("z", 6<<20)})
+		for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=f", "-c", "user.email=f@example.invalid", "commit", "-q", "-m", "f"}} {
+			if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+		t.Chdir(dir)
+		freeze := func() error {
+			_, release, err := Portable(t.Context(), PortableOptions{Command: []string{"python3", "main.py"}, Project: "p", Discovery: &Discovery{}}, contract.Overrides{})
+			if err == nil {
+				release()
+			}
+			return err
+		}
+		if err := freeze(); err == nil || !strings.Contains(err.Error(), "id_rsa looks like a credential") {
+			t.Errorf("in %q a committed key was not refused: %v", name, err)
+		}
+		if err := os.Remove("id_rsa"); err != nil {
+			t.Fatal(err)
+		}
+		if err := freeze(); err != nil {
+			t.Errorf("in %q: %v", name, err)
+		}
+	}
+}
+
+// freezeLink writes a large file and then a link, and returns their parts.
+func freezeLink(t *testing.T, stage, target string) manifest {
+	t.Helper()
+	p, err := newParts(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &bundle{parts: p, tw: tar.NewWriter(p), names: map[string]bool{}, links: map[string]string{}}
+	err = errors.Join(b.file("large", 0o644, partSize, bytes.NewReader(make([]byte, partSize))), b.link("link", target))
+	ref, ferr := p.finish(b.tw)
+	if err = errors.Join(err, ferr); err != nil {
+		t.Fatal(err)
+	}
+	p.refs[contract.SourceBundle] = ref
+	return p.refs
+}
+
+func TestLinkAfterALargeFile(t *testing.T) {
+	first := contract.FirstSourcePart
+	if a, b := freezeLink(t, t.TempDir(), "one"), freezeLink(t, t.TempDir(), "two"); a[first] != b[first] || len(a) != 3 {
+		t.Fatalf("changing a link changed the large file before it: %v, %v", a, b)
+	}
+}
+
+func TestMissingPart(t *testing.T) {
+	stage := t.TempDir()
+	files := freezeLink(t, stage, "one")
+	_, done, err := openSource(stage, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done()
+	if err := os.Remove(filepath.Join(stage, stagedSource+".000001")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openSource(stage, files); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("read a source without one of its parts: %v", err)
+	}
+}
