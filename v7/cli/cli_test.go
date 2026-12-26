@@ -1066,7 +1066,7 @@ func TestHealthPrintsReliability(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"Mycelium delayed or broke 3 of 200 jobs that ran (1.5%), 1 of them after the command had started.",
+		"Mycelium delayed or broke 3 of 200 jobs with an attempt that ended (1.5%). For 1 of those jobs, the command had already started.",
 		"contact expired: 1 job, 2 attempts, 1.5 h.",
 		"Policy stops, not faults: 4 jobs gave up a scarce machine in 9 stops, 6.0 h.",
 	} {
