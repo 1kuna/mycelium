@@ -3,12 +3,14 @@ package machine
 import (
 	"context"
 	_ "embed"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -32,6 +34,52 @@ var linuxStatus struct {
 	started, finished time.Time
 	running           bool
 	value             string
+}
+
+// Only the single background care probe uses this cache. Status always
+// reads APT afresh. Refresh and upgrade stamps are checked every time.
+var aptCare struct{ signature, value string }
+
+func aptSignature(paths ...string) string {
+	var b strings.Builder
+	for _, pattern := range paths {
+		names, err := filepath.Glob(pattern)
+		if err != nil {
+			return ""
+		}
+		for _, path := range names {
+			st, err := os.Stat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return ""
+			}
+			if st.Mode().IsRegular() {
+				fmt.Fprintf(&b, "%s:%v;", path, st.Sys().(*syscall.Stat_t).Ctim)
+			}
+		}
+	}
+	return b.String()
+}
+
+func aptStatus(ctx context.Context, fresh bool) string {
+	sig := ""
+	if !fresh {
+		sig = aptSignature("/var/lib/dpkg/status", "/var/lib/apt/lists/*", "/etc/apt/apt.conf", "/etc/apt/apt.conf.d/*", "/etc/apt/sources.list", "/etc/apt/sources.list.d/*", "/usr/bin/unattended-upgrade", "/etc/dgx-release")
+		if sig != "" && sig == aptCare.signature {
+			return aptCare.value
+		}
+	}
+	out, err := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-c", linuxCare, "status").Output()
+	if err != nil {
+		return ""
+	}
+	value := strings.TrimSpace(string(out))
+	if !fresh && value != "" {
+		aptCare.signature, aptCare.value = sig, value
+	}
+	return value
 }
 
 func dedicated() bool {
@@ -133,7 +181,8 @@ func linuxProbe(ctx context.Context, details bool) string {
 		masks[i] = show(name, "LoadState")
 	}
 	boots := probe("last", "-x", "-F", "-n", "2", "reboot", "shutdown")
-	policy := probe("/usr/bin/python3", "-I", "-c", linuxCare, "status")
+	policy := make(chan string, 1)
+	go func() { policy <- aptStatus(ctx, details) }()
 	daily := show("apt-daily.timer", "ActiveState")
 	upgrade := show("apt-daily-upgrade.timer", "ActiveState")
 	service := show("apt-daily-upgrade.service", "ActiveState")

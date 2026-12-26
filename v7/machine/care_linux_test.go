@@ -108,3 +108,28 @@ assert held_security(packages,match,lambda a,b:a-b)==["libhipblas0","linux-gener
 		t.Fatal("wrong package list freshness")
 	}
 }
+
+func TestAPTSignature(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "policy")
+	signature := func() string { return aptSignature(filepath.Join(dir, "*")) }
+	if err := os.WriteFile(file, []byte("old"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	before := signature()
+	if before == "" || signature() != before {
+		t.Fatal("unstable snapshot")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new"), []byte("new"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if signature() == before {
+		t.Fatal("missed added policy")
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if signature() == before {
+		t.Fatal("missed replaced policy")
+	}
+}
