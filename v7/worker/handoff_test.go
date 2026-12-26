@@ -895,12 +895,7 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			prober.keeps, prober.err = 0, nil
 			fill()
-			next := add("next", 46)
-			h.w.freeRoom(h.ctx, next)
-			if n := prober.drops.Load(); n != tt.drops {
-				t.Error("a launch planned before the last drop caused another")
-			}
-			next.launch.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+			next := add("next", 46) // granted before that drop, and slow to stage
 			more := int32(1)
 			if tt.detail != "" { // drops don't help now, and the planner is told
 				more = 0
@@ -910,7 +905,10 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			h.w.freeRoom(h.ctx, next)
 			if n := prober.drops.Load(); n != tt.drops+more {
-				t.Errorf("%d drops once a new plan came, want %d", n, tt.drops+more)
+				t.Errorf("%d drops once the cache filled up again, want %d", n, tt.drops+more)
+			}
+			if err := h.w.admitStart(next); (err == nil) != (more == 1) {
+				t.Errorf("launch after the cache filled up again: %v", err)
 			}
 			if more == 0 {
 				h.w.noDropsUntil = h.w.clock.Now()
