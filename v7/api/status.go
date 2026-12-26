@@ -560,6 +560,7 @@ type statusQuery struct {
 	jobs     string   // active | recent | all
 	project  string
 	since    time.Time
+	sinceAge time.Duration
 	limit    int
 	before   string
 	full     bool
@@ -593,11 +594,13 @@ func parseStatusQuery(q url.Values) (statusQuery, error) {
 		o.limit = n
 	}
 	if s := q.Get("since"); s != "" {
-		t, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			o.since = t
+		} else if age, err := time.ParseDuration(s); err == nil && age > 0 {
+			o.sinceAge = age
+		} else {
 			return o, bad
 		}
-		o.since = t
 	}
 	if s := q.Get("detail"); s != "" {
 		if s != "full" {
@@ -669,6 +672,9 @@ type planDetail struct {
 }
 
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
+	if o.sinceAge > 0 {
+		o.since = v.At.Add(-o.sinceAge)
+	}
 	spells := idleSpells(v)
 	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells)}
 	doc.Release = s.o.Release

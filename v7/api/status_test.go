@@ -462,3 +462,25 @@ func TestStatusAndWatchHonorGzipPreference(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusRelativeWindowUsesQueueClock(t *testing.T) {
+	f := newFake()
+	now := time.Date(2027, time.January, 1, 0, 30, 0, 0, time.UTC)
+	cutoff := now.Add(-time.Hour)
+	project := contract.Spec{Project: "sample"}
+	f.view = contract.View{At: now, Jobs: []contract.Job{
+		{ID: "in", Spec: project, State: contract.StateSucceeded, Queued: cutoff},
+		{ID: "out", Spec: project, State: contract.StateSucceeded, Queued: cutoff.Add(-time.Nanosecond)},
+	}}
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	for _, since := range []string{"1h", cutoff.Format(time.RFC3339Nano)} {
+		r := serve(h, call{method: "GET", path: "/api/status?project=sample&jobs=all&since=" + since})
+		var doc statusDoc
+		if err := json.Unmarshal(r.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if r.Code != 200 || doc.JobsPage == nil || doc.JobsPage.Total != 1 || len(doc.Jobs) != 1 || doc.Jobs[0].ID != "in" {
+			t.Fatalf("since %s: HTTP %d, %s", since, r.Code, r.Body)
+		}
+	}
+}
