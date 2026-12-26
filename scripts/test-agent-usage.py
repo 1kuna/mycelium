@@ -84,6 +84,20 @@ class AgentUsageTest(unittest.TestCase):
         self.assertEqual(report["from"], "2027-11-07T01:30-04:00")
         self.assertEqual(report["to"], "2027-11-07T01:30-05:00")
 
+    def test_report_counts_calls_with_submicrosecond_timestamps(self):
+        timestamp = "2026-12-31T19:00:00.123456789-05:00"
+        entries = [
+            {"type": "function_call", "call_id": "one", "arguments": {"cmd": "myce status"}},
+            {"type": "function_call_output", "call_id": "one", "output": "queued"},
+        ]
+        expected = datetime.datetime(2027, 1, 1, 0, 0, 0, 123456, datetime.timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory, "session.jsonl")
+            path.write_text("\n".join(json.dumps({"timestamp": timestamp, "payload": entry}) for entry in entries))
+            rows, follow = usage.scan((str(path), expected - 1, expected + 1, True))
+        self.assertEqual(usage.summary([row[1:] for row in rows])["calls"], 1)
+        self.assertAlmostEqual(follow[0][3], expected, places=6)
+
     def test_report_holds_counts_only(self):
         job = "0123456789abcdef"
         end = datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc)

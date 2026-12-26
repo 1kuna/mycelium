@@ -74,8 +74,12 @@ def shell_text(value):
 
 
 def when(entry):
+    stamp = str(entry.get("timestamp")).replace("Z", "+00:00")
+    # Apple's Python 3.9 accepts only three or six fractional digits.
+    stamp = re.sub(r"(\d{2}:\d{2}:\d{2})[.,](\d+)",
+                   lambda match: match[1] + "." + match[2][:6].ljust(6, "0"), stamp, count=1)
     try:
-        return datetime.datetime.fromisoformat(str(entry.get("timestamp")).replace("Z", "+00:00")).timestamp()
+        return datetime.datetime.fromisoformat(stamp).timestamp()
     except ValueError:
         return 0
 
