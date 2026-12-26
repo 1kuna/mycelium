@@ -241,6 +241,35 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 	}
 }
 
+// Room was cleared on one machine and kept on another, where the build could be
+// tried sooner. So the same jobs started there again, and were stopped again.
+func TestRoomClearedForABuildIsKeptForIt(t *testing.T) {
+	a, b := box("a", 16, 64, "linux", gpu("cuda:0", "cuda", 24)), box("b", 16, 64, "linux", gpu("cuda:0", "cuda", 24))
+	for _, m := range []*contract.MachineView{&a, &b} {
+		m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: 20 * gb, RetryRAM: &contract.BuildRAMWait{Room: 20 * gb}}}
+	}
+	w := newWorld(a, b)
+	for i := range 8 {
+		j := work(fmt.Sprint("job-", i), time.Hour, 1, 16, "linux")
+		on := &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: "a", Class: "production", Cores: 1, Threads: 1, Expected: map[string]uint64{"ram": 16 * gb}, StartedAt: t0.Add(-50 * time.Minute)}
+		if j.v.Class = "production"; i >= 4 {
+			j.run[0], j.v.Class, j.v.Priority, j.v.Preemptible, on.Machine, on.Class = 9*time.Hour, "experiment", "low", true, "b", "experiment"
+		}
+		for _, m := range w.machines {
+			w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: j.run[0], Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
+		}
+		j.on = on
+		w.submit(j)
+	}
+	next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+	next.v.Class, next.v.Variants[0].Environment = "production", &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+	w.submit(next)
+	pl := New().Plan(w.snapshot())
+	if o := pl.Openings["next"]; len(pl.Stops) != 2 || o == nil || o.Machine != "b" {
+		t.Errorf("it stops %+v on b, and keeps room by %+v", pl.Stops, o)
+	}
+}
+
 // A machine that can't give a build more RAM than it ran short with is out of
 // its job's way, and the status says so.
 func TestGivenUpBuildGoesElsewhere(t *testing.T) {

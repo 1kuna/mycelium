@@ -76,10 +76,12 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 	}
 	started := c != nil && c.r.missing == nil // it will be where that is ready
-	if best == nil && !building && !started && p.clearToBuild(j, tight) {
-		held = nil
-		if waits != nil { // sooner now
-			waits, _ = p.tryAgain(j, waits.r)
+	if best == nil && !building && !started {
+		if r := p.clearToBuild(j, tight); r != nil {
+			held, waits = nil, nil
+			if r.m.v.Environments[r.missing.Key].RetryRAM != nil { // it has that room next, and no other kept
+				waits, _ = p.tryAgain(j, r)
+			}
 		}
 	}
 	if best == nil && held != nil {
@@ -153,12 +155,12 @@ func (p *pass) holdRAM(j *job, r *route) {
 }
 
 // clearToBuild stops less urgent work on one of the machines where production
-// lacks only disk or RAM to have its environment built, and says whether it
+// lacks only disk or RAM to have its environment built, and returns the one that
 // has that room or gets it. Work that has not begun goes first, then what can
 // begin again.
-func (p *pass) clearToBuild(j *job, routes []*route) bool {
+func (p *pass) clearToBuild(j *job, routes []*route) *route {
 	if j.v.Class != "production" {
-		return false
+		return nil
 	}
 	for _, r := range routes {
 		m := r.m
@@ -198,9 +200,9 @@ func (p *pass) clearToBuild(j *job, routes []*route) bool {
 		}
 		p.holdDisk(j, r)
 		p.holdRAM(j, r)
-		return true
+		return r
 	}
-	return false
+	return nil
 }
 
 // leastToBuild is the RAM r's build has to find free: more than it ran short with.
