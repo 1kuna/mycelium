@@ -70,15 +70,15 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 				tight = append(tight, r)
 			}
 			if state := r.m.v.Environments[r.missing.Key]; state.ShortRAM > 0 && state.RetryRAM != nil {
-				if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || p.rather(again, waits)) {
+				if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || again.at.Before(waits.at)) {
 					waits = again
 				}
 			}
 		}
 	}
 	started := c != nil && c.r.missing == nil // it will be where that is ready
-	if best == nil && !building && !started && (waits == nil || !waits.dips) {
-		if r := p.clearToBuild(j, tight); r != nil {
+	if best == nil && !building && !started {
+		if r := p.clearToBuild(j, tight, waits); r != nil {
 			held, waits = nil, nil
 			if r.m.v.Environments[r.missing.Key].RetryRAM != nil { // it has that room next, and no other kept
 				waits, _ = p.tryAgain(j, r)
@@ -106,7 +106,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	}
 	if best == nil {
 		if len(tight) == 0 && !slices.ContainsFunc(short, func(r *route) bool { return p.yieldDisk(j, r) }) && held == nil && !started {
-			p.clearToBuild(j, short)
+			p.clearToBuild(j, short, nil)
 		}
 		if full != nil {
 			state := full.m.v.Environments[full.missing.Key]
@@ -133,18 +133,6 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	p.holdDisk(j, best)
 }
 
-// rather says whether a build does better to wait for c than for o: for the
-// sooner. It stays where it gathers room, unless moving halves the wait.
-func (p *pass) rather(c, o *claim) bool {
-	wait := func(c *claim) time.Duration {
-		if c.j.gathers(c.r) {
-			return c.at.Sub(p.now) / 2
-		}
-		return c.at.Sub(p.now)
-	}
-	return cmp.Or(cmp.Compare(wait(c), wait(o)), falseFirst(!c.j.gathers(c.r), !o.j.gathers(o.r))) < 0
-}
-
 // holdDisk keeps the disk of a production job from what this pass places after
 // it, from the wait for its environment on. The job claims no room before that
 // is there, and work started meanwhile would take the disk it was about to use.
@@ -167,16 +155,17 @@ func (p *pass) holdRAM(j *job, r *route) {
 	}
 }
 
-// clearToBuild stops less urgent work on one of the machines where production
-// lacks only disk or RAM to have its environment built, and returns the one that
-// has that room or gets it. Work that has not begun goes first, then what can
-// begin again.
-func (p *pass) clearToBuild(j *job, routes []*route) *route {
+// clearToBuild stops less urgent work on the machine where production that
+// lacks only disk or RAM to have its environment built gets that soonest, and
+// returns it, or nil if waits has it as soon without. Work that has not begun
+// goes first, then what can begin again.
+func (p *pass) clearToBuild(j *job, routes []*route, waits *claim) *route {
 	if j.v.Class != "production" {
 		return nil
 	}
-	routes = slices.Clone(routes)
-	slices.SortStableFunc(routes, func(a, b *route) int { return falseFirst(!j.gathers(a), !j.gathers(b)) }) // room may be on its way there
+	var best *route
+	var stops []*hold
+	var soonest time.Time
 	for _, r := range routes {
 		m := r.m
 		full := len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false)
@@ -186,7 +175,7 @@ func (p *pass) clearToBuild(j *job, routes []*route) *route {
 		var out []*hold
 		enough := func() bool {
 			g := func(h *hold) bool { return h.leaves || slices.Contains(out, h) }
-			return (!full || m.diskAfter(g).later(r, true)) && p.unclaimed(m)+m.free("ram", g)-m.free("ram", nil) >= m.leastToBuild(r)
+			return (!full || m.diskAfter(g).later(r, true)) && p.unclaimed(m)+m.free("ram", g)-m.free("ram", nil) >= p.leastToBuild(r)
 		}
 		leavers := p.leavers(j, r)
 		slices.SortStableFunc(leavers, func(a, b leave) int { return falseFirst(!a.h.launching(), !b.h.launching()) })
@@ -208,28 +197,44 @@ func (p *pass) clearToBuild(j *job, routes []*route) *route {
 				out = slices.Insert(out, i, h)
 			}
 		}
-		if !p.now.Before(j.v.ReplacementUntil) { // or what it asked for last is still on its way
-			for _, h := range out {
-				p.stop(h, contract.StopPreempt, j, choice{})
+		at := p.now
+		for _, h := range m.holds {
+			if h.leaves && h.end.After(at) {
+				at = h.end
 			}
 		}
-		p.holdDisk(j, r)
-		p.holdRAM(j, r)
-		return r
+		for _, h := range out {
+			if end := p.now.Add(p.leaves(h) + m.v.Allowance); end.After(at) {
+				at = end
+			}
+		}
+		if best == nil || at.Before(soonest) || at.Equal(soonest) && j.gathers(r) {
+			best, stops, soonest = r, out, at
+		}
 	}
-	return nil
+	if best == nil || len(stops) > 0 && waits != nil && !waits.at.After(soonest) {
+		return nil
+	}
+	if !p.now.Before(j.v.ReplacementUntil) { // or what it asked for last is still on its way
+		for _, h := range stops {
+			p.stop(h, contract.StopPreempt, j, choice{})
+		}
+	}
+	p.holdDisk(j, best)
+	p.holdRAM(j, best)
+	return best
 }
 
 // leastToBuild is the RAM r's build has to find free: more than it ran short with.
-func (m *machine) leastToBuild(r *route) int64 {
-	state := m.v.Environments[r.missing.Key]
+func (p *pass) leastToBuild(r *route) int64 {
+	state := r.m.v.Environments[r.missing.Key]
 	switch {
 	case state.RetryRAM == nil:
 		return 1
 	case state.ShortRAM == 0:
 		return clamp(state.RetryRAM.Room) + 1
 	}
-	return max(1, known(state)+1-m.heldByBuilds())
+	return max(1, p.known(r)+1-r.m.heldByBuilds())
 }
 
 func (m *machine) heldByBuilds() (n int64) {
@@ -343,6 +348,19 @@ func known(state contract.EnvironmentPreparation) int64 {
 	return max(clamp(state.ShortRAM), clamp(state.RetryRAM.Most)/5*4)
 }
 
+// known is the same for r, by all machines: what it ran short with on another
+// is too little here as well. Their readings differ, so of that a fifth less
+// counts.
+func (p *pass) known(r *route) int64 {
+	n := known(r.m.v.Environments[r.missing.Key])
+	for _, m := range p.machines {
+		if e := m.v.Environments[r.missing.Key]; m != r.m && e.RetryRAM != nil {
+			n = max(n, max(clamp(e.ShortRAM), clamp(e.RetryRAM.Most))/5*4)
+		}
+	}
+	return n
+}
+
 // tryAgain is the RAM to try the build of r's environment with that ran short of
 // it, from when m can give it more than it is known to need, and whether that is
 // now. It is nil if m never can, so the tries come to an end.
@@ -361,12 +379,8 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	if state.RetryRAM != nil {
 		had = max(had, clamp(state.RetryRAM.Once), clamp(state.RetryRAM.Most))
 	}
-	b := &route{j: j, m: m, vi: r.vi, v: r.v, missing: r.missing, build: true, ram: max(1, known(state)+1-held)}
+	b := &route{j: j, m: m, vi: r.vi, v: r.v, missing: r.missing, build: true, ram: max(1, p.known(r)+1-held)}
 	at, _, ok := p.opening(b, false)
-	if room := m.free("ram", leaving); (!ok || at.After(p.now)) && room > 0 && p.dips(b, room) {
-		b.ram = room
-		return &claim{j: j, r: b, at: p.now, due: p.now, dips: true, most: 2*had - clamp(state.HeldRAM)}, false
-	}
 	if !ok {
 		return nil, false
 	}
@@ -376,17 +390,7 @@ func (p *pass) tryAgain(j *job, r *route) (again *claim, now bool) {
 	}
 	need := min(2*had, room+held) - clamp(state.HeldRAM)
 	b.ram = min(need, room)
-	return &claim{j: j, r: b, at: at, due: at, here: here, most: 2*had - clamp(state.HeldRAM)}, need <= free
-}
-
-// dips says whether the RAM b's build gathered may be back any moment, where
-// room of it is there. Readings wander, and each time it gave the room up for
-// that, what it had stopped would start again only to be stopped once more.
-// They are up to a tenth out, so it gives up once it lacks more than that, or
-// has lacked it for longer than it had it.
-func (p *pass) dips(b *route, room int64) bool {
-	o := b.j.v.Opening
-	return b.j.gathers(b) && b.ram-room <= b.ram/10 && (o.Short.IsZero() || p.now.Sub(o.Short) <= o.Short.Sub(o.Since))
+	return &claim{j: j, r: b, at: at, due: at, here: here}, need <= free
 }
 
 // givenUp blocks r where the build of its environment ran short of RAM and m
