@@ -44,3 +44,32 @@ func TestPruneDrainsExpiredCompletionReceipts(t *testing.T) {
 		t.Errorf("retained %d receipts, want the one still inside its retry window", rows)
 	}
 }
+
+func TestPruneFoldsInterleavedObservationsAcrossBatches(t *testing.T) {
+	env := newEnv(t)
+	cutoff := t0.Add(-RecordRetention)
+	recent := cutoff.Add(time.Second)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		for i := range pruneBatch + 3 {
+			at := cutoff.Add(-time.Second)
+			if i == 0 || i == pruneBatch+2 {
+				at = recent
+			}
+			o := contract.Observation{At: at, Machine: "example", Outcome: contract.OutcomeAccepted}
+			if _, err := tx.Append(store.Observations, o, at.UnixNano()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	must(t, err)
+	env.reopen()
+	must(t, env.q.PruneRecords(t.Context()))
+	env.reopen()
+	if env.q.learned.Folded != pruneBatch+1 {
+		t.Errorf("folded %d observations, want %d", env.q.learned.Folded, pruneBatch+1)
+	}
+	if got := env.q.obs; len(got) != 2 || !got[0].At.Equal(recent) || !got[1].At.Equal(recent) {
+		t.Errorf("retained the wrong observations: %+v", got)
+	}
+}
