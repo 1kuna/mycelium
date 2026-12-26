@@ -1411,7 +1411,7 @@ func (p *pass) try() {
 			if r = p.price(j, r.vi, r.m); r.never != "" {
 				continue
 			}
-			if r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding {
+			if r.building() {
 				building[key(j, r.v, r.m)] = true // one machine rebuilds it, for the first try
 			}
 			if wanted[r.m] || r.m.block != nil || r.block != nil || r.squeezed || p.now.Before(r.est.TryAfter) {

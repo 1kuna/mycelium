@@ -1271,6 +1271,16 @@ func TestATrialsEnvironmentIsRebuilt(t *testing.T) {
 	if pl = New().Plan(s); pl.Build("mac1", "rebuilt") == nil || len(pl.Builds["mac2"]) != 0 || !slices.Contains(pl.Quiet, "mac1") {
 		t.Fatalf("builds %+v, quiet %v", pl.Builds, pl.Quiet)
 	}
+	lost := s
+	lost.Machines = slices.Clone(s.Machines)
+	lost.Machines[1].Fresh, lost.Machines[1].Silent = false, true
+	if pl = New().Plan(lost); pl.Build("mac2", "rebuilt") != nil {
+		t.Fatal("another rebuild while the first machine is briefly silent")
+	}
+	lost.Machines[1].Lost = true
+	if pl = New().Plan(lost); pl.Build("mac2", "rebuilt") == nil {
+		t.Fatal("no rebuild after losing the first machine")
+	}
 	// While its trial runs, it holds the memory it was given.
 	running := w.snapshot()
 	running.Machines[1].Running = []contract.RunningAttempt{{Ref: contract.AttemptRef{Job: "train", Attempt: 1}, Variant: 1, Trial: true, Guessed: true,

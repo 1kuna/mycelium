@@ -16,6 +16,12 @@ type build struct {
 	key    string   // the last recipe this pass chose
 }
 
+// A late check-in still counts. Only a declared loss makes the last
+// build report stop holding up other machines.
+func (r *route) building() bool {
+	return !r.m.v.Lost && r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding
+}
+
 // prepare asks for the environment j needs where it would start soonest, so
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
@@ -25,9 +31,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var short []*route
 	var held *route    // has the disk, but can't build now
 	var tight []*route // those of them that lack only RAM
-	building := slices.ContainsFunc(routes, func(r *route) bool {
-		return r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding
-	})
+	building := slices.ContainsFunc(routes, (*route).building)
 	for _, r := range routes {
 		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
