@@ -87,8 +87,8 @@ type note struct {
 	Machine string    `json:"machine"`
 	Name    string    `json:"name"`
 	Cores   int       `json:"cores,omitempty"`
-	Jobs    int       `json:"jobs,omitempty"`  // running there when it went
-	Moved   int       `json:"moved,omitempty"` // of those, finished since or running on another computer
+	Jobs    int       `json:"jobs,omitempty"` // running there when it went
+	Moved   int       `json:"moved"`          // of those, finished since or running on another computer
 
 	jobs map[string]bool // job -> seen elsewhere since
 }

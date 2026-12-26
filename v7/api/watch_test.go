@@ -78,6 +78,28 @@ func TestWatchFollowsWorkOffAComputerThatGoes(t *testing.T) {
 	}
 }
 
+func TestWatchSerializesZeroHandoffs(t *testing.T) {
+	w := &Watch{}
+	m := watchedMachineView("sample", 8, 2, attempt("work"))
+	seePicture(t, w, contract.Snapshot{Now: t0, Machines: []contract.MachineView{m}}, contract.Plan{}, nil)
+	seePicture(t, w, contract.Snapshot{Now: t0.Add(time.Second)}, contract.Plan{}, nil)
+	_, body, _, err := w.picture()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Notes []struct {
+			Moved *int `json:"moved"`
+		} `json:"notes"`
+	}
+	if err := json.Unmarshal(body, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.Notes) != 1 || wire.Notes[0].Moved == nil || *wire.Notes[0].Moved != 0 {
+		t.Fatalf("expected an explicit zero before observing a handoff: %s", body)
+	}
+}
+
 // Runs count by when they finished, though a computer long out of touch
 // reports old ones late. Paused jobs and jobs held to one full computer say so.
 func TestWatchCountsLateReportsAndExplainsTiedJobs(t *testing.T) {
