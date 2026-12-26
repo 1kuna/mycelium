@@ -752,6 +752,7 @@ func (q *Queue) held() map[string]bool {
 	for _, a := range q.attempts {
 		hold(refs(a.Kept))
 		if a.EndedAt == nil {
+			hold(a.Restoring)
 			hold(a.Sending)
 		}
 	}

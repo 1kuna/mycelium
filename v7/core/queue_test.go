@@ -1128,6 +1128,16 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 	if got := e.job(pj.ID); got.State != contract.StateSucceeded || len(got.OutputRefs) != 2 || got.OutputRefs["a/out.txt"] != ref(7) {
 		t.Fatalf("parent %s outputs %v", got.State, got.OutputRefs)
 	}
+	// After the producer's own retention expires the dependent still needs
+	// the bytes, even if another job has dropped its copy of the file.
+	_, err := e.q.db.Write(func(tx *store.Tx) error { return tx.DropFiles(ref(7)) })
+	must(t, err)
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	gone, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
+	must(t, err)
+	if slices.Contains(gone, ref(7)) {
+		t.Fatal("swept a dependent's input")
+	}
 }
 
 func TestGatherPricesOnlyMappedPiecesOnTheirWorkers(t *testing.T) {
@@ -3613,6 +3623,11 @@ func TestCondemnedFileRefusesRacingResultAndCheckpoint(t *testing.T) {
 	if err := race(true, save); code(err) != contract.CodeFileStoreBusy || e.stored(r.Job).Checkpoint != nil {
 		t.Fatalf("racing checkpoint: %v", err)
 	}
+	_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: r, Machine: "m1", Session: "s1",
+		Checkpoint: contract.FileCheckpoint{Generation: 1}, Sending: []contract.FileRef{ref(8)}})
+	if code(err) != contract.CodeFileStoreBusy {
+		t.Fatalf("upload started during removal: %v", err)
+	}
 	e.q.CondemnFiles(e.ctx, time.Time{}) // bytes removed; the worker uploads them again
 	stored(ref(8), ref(9))
 	if err := race(false, save); err != nil {
@@ -5526,5 +5541,113 @@ func TestStagedCancelPublishesOnlyAfterCommit(t *testing.T) {
 	}))
 	if attempt.Stop == nil || *attempt.Stop != *q.attempts[id].Stop {
 		t.Fatalf("durable stop differs from published attempt: %+v", attempt.Stop)
+	}
+}
+
+func TestReplacedCheckpointRetention(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	s := spec("train")
+	s.Resumable, s.CheckpointPolicy = true, "local_files"
+	e.submit(s)
+	at := e.start("a", "s1")
+	const bytes = 4_600_000_000
+	payload := func(n int) contract.FileRef {
+		r := ref(n)
+		r.SizeBytes = bytes
+		return r
+	}
+	save := func(m string, n int, extra ...contract.FileRef) {
+		t.Helper()
+		p := contract.CheckpointPublication{Ref: at, Machine: m, Session: "s1", Marker: ref(100 + n),
+			Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{}}}
+		for i, r := range append([]contract.FileRef{payload(n), ref(200)}, extra...) {
+			p.Checkpoint.Files[fmt.Sprintf("generation-%d/%d", n, i)] = r
+			e.blobs.add(r)
+			must(t, e.q.FileStored(e.ctx, r))
+		}
+		e.blobs.add(p.Marker)
+		ack, err := e.q.PublishCheckpoint(e.ctx, p)
+		must(t, err)
+		if !ack.Accepted {
+			t.Fatalf("save %d refused: %+v", n, ack)
+		}
+	}
+	sweep := func() {
+		t.Helper()
+		gone, err := e.q.CondemnFiles(e.ctx, time.Time{})
+		must(t, err)
+		e.blobs.expire(gone...)
+		must(t, e.q.FinishFileSweep(e.ctx, gone))
+	}
+	for n := 1; n <= 42; n++ {
+		save("a", n)
+		if n == 21 {
+			e.reopen() // replacement committed, sweep not yet begun
+			e.checkin("a", "s1", running(at))
+		}
+		sweep()
+		files, err := e.q.OldestFiles()
+		must(t, err)
+		if len(files) != 3 || !slices.Contains(files, payload(n)) || !slices.Contains(files, ref(200)) || !slices.Contains(files, ref(100+n)) {
+			t.Fatalf("after generation %d: %v", n, files)
+		}
+	}
+	e.expire(at)
+	e.checkin("b", "s1")
+	e.tick()
+	d := find(e.checkin("b", "s1"), contract.ActStart)
+	if d == nil || resumes(d) != 42 || d.Launch.Resume.Files["generation-42/0"] != payload(42) {
+		t.Fatalf("after losing the worker: %+v", d)
+	}
+	at = d.Ref
+	// Even if publication beats the worker's start report, keep the launch
+	// files for the entire restore, including across a restart.
+	save("b", 43)
+	e.reopen()
+	sweep()
+	if !e.blobs.have[payload(42).SHA256] {
+		t.Fatal("swept the restore in progress")
+	}
+	e.checkin("b", "s1", running(at))
+	sweep()
+	if e.blobs.have[payload(42).SHA256] || !e.blobs.have[payload(43).SHA256] {
+		t.Fatal("the launch did not release just its restore")
+	}
+
+	// The finished job is no longer in memory. Its result has its own
+	// retention even when another save names the same bytes afterwards.
+	e.submit(spec("produce"))
+	producer := e.start("c", "s1")
+	e.blobs.add(ref(300))
+	must(t, e.complete("c", "s1", producer, true, contract.OutcomeAccepted, contract.FileManifest{"before": ref(300), "after": payload(43)}))
+	save("b", 44, ref(300))
+	other := e.submit(s)
+	sender := e.start("c", "s1")
+	if sender.Job != other.ID {
+		t.Fatal("wrong sender")
+	}
+	_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: sender, Machine: "c", Session: "s1", Checkpoint: contract.FileCheckpoint{Generation: 1}, Sending: []contract.FileRef{payload(44)}})
+	must(t, err)
+	save("b", 45)
+	e.reopen()
+	sweep()
+	for _, r := range []contract.FileRef{ref(300), payload(43), payload(44), payload(45)} {
+		if !e.blobs.have[r.SHA256] {
+			t.Fatalf("swept a retained result, upload or save: %v", r)
+		}
+	}
+	// Losing the sender releases its unfinished upload. A live job naming
+	// those bytes as input must still keep them past ordinary retention.
+	input := spec("use")
+	input.Files = contract.FileManifest{"weights": payload(44)}
+	e.submit(input)
+	must(t, e.complete("c", "s1", sender, false, contract.OutcomeHostFault, nil))
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	gone, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
+	must(t, err)
+	if !slices.Contains(gone, ref(300)) || !slices.Contains(gone, payload(43)) ||
+		slices.Contains(gone, payload(44)) || slices.Contains(gone, payload(45)) {
+		t.Fatalf("after result retention: %v", gone)
 	}
 }

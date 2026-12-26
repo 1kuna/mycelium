@@ -1681,6 +1681,16 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
 	s := q.jobs[p.Ref.Job].Spec
 	if p.Sending != nil {
+		// The sweep may already have taken its snapshot of live holders.
+		// An upload can join before condemnation, or retry after removal.
+		for _, r := range p.Sending {
+			if q.condemned[r.SHA256] {
+				return contract.CheckpointAck{}, reupload("checkpoint", "sending", r)
+			}
+			if q.named != nil {
+				q.named[r.SHA256] = true
+			}
+		}
 		return contract.CheckpointAck{}, q.tx(func(w *txn) error {
 			a := w.attempt(store.AttemptID(p.Ref))
 			w.drop = append(w.drop, slices.DeleteFunc(slices.Clone(a.Sending), func(r contract.FileRef) bool { return slices.Contains(p.Sending, r) })...)
@@ -1703,24 +1713,31 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
-		if j.Checkpoint.Whole() {
-			w.dropSave(j.Checkpoint, refs(files)...)
-		}
+		newer := refs(files)
 		if !contract.WrittenKey(a.VariantKey) {
-			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
-			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
+			if old, ok := j.FormSaves[a.VariantKey]; ok {
+				w.dropSave(&old.Checkpoint, newer...)
+			}
+			j.FormSaves = maps.Clone(j.FormSaves)
+			if j.FormSaves == nil {
 				j.FormSaves = map[string]store.FormSave{}
 			}
-			j.FormSaves[a.VariantKey] = s
+			j.FormSaves[a.VariantKey] = store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
 		} else {
+			if j.Checkpoint != nil {
+				w.dropSave(j.Checkpoint, newer...)
+			}
 			j.Checkpoint = &c
+			j.FormSaves = maps.Clone(j.FormSaves)
 			for form, s := range j.FormSaves {
 				if s.Generation <= c.Generation {
-					w.dropFormSave(j, form)
+					w.dropSave(&s.Checkpoint, newer...)
+					delete(j.FormSaves, form)
 				}
 			}
 		}
-		w.name(j.Spec, refs(files)...)
+		w.checkpoint = true
+		w.name(j.Spec, newer...)
 		return nil
 	})
 	if err != nil {
@@ -1837,6 +1854,7 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 	if a.StartedAt != nil {
 		return
 	}
+	a.Restoring = nil
 	a.StartedAt = tptr(w.now)
 	a.WorkerStartedAt = tptr(at)
 	// Compare durations, never absolute times from different machines.

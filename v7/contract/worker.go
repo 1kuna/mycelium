@@ -1011,9 +1011,9 @@ type CheckpointPublication struct {
 	Checkpoint  FileCheckpoint `json:"checkpoint"`
 	SaveSeconds float64        `json:"save_seconds"`
 	Marker      FileRef        `json:"marker"` // the generation.json bytes
-	// Sending names the files of a whole program's save before the first of them
+	// Sending names the files of a save before the first of them
 	// is sent, and nothing else is set but its generation. If it's never accepted,
-	// they go when the attempt ends: they hold the job's memory.
+	// the attempt releases them when it ends.
 	Sending []FileRef `json:"sending,omitempty"`
 }
 

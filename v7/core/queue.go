@@ -627,6 +627,7 @@ type txn struct {
 	usage           map[string]store.Use
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
+	checkpoint      bool // this transaction names a replaceable save
 	see             []contract.OwnedFile
 	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
@@ -833,7 +834,7 @@ func (w *txn) persist(tx *store.Tx) error {
 			return err
 		}
 	}
-	if err := tx.SeeFiles(w.now, w.see...); err != nil {
+	if err := tx.SeeFiles(w.now, w.checkpoint, w.see...); err != nil {
 		return err
 	}
 	if err := tx.DropFiles(w.drop...); err != nil {
