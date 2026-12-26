@@ -242,7 +242,8 @@ function pcs(p,at){
   const listBox=$('pcs'),active=document.activeElement;
   const focused=listBox.contains(active)?active:null;
   const order=[...p.machines].sort((a,b)=>inBody(b)-inBody(a)||(inBody(a)?b.cores-a.cores:Date.parse(b.seen||0)-Date.parse(a.seen||0))||(a.id<b.id?-1:1));
-  const list=order.filter((m,i)=>!longGone(m,at)||i<order.filter(inBody).length+4),seen=new Set();
+  const keep=order.filter(inBody).length+4;
+  const list=order.filter((m,i)=>!longGone(m,at)||i<keep),seen=new Set();
   list.forEach((m,i)=>{
     seen.add(m.id);let r=rows.get(m.id);
     if(!r){
