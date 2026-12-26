@@ -45,7 +45,7 @@ func TestLinuxPolicy(t *testing.T) {
 import ast,re,sys
 tree=ast.parse(sys.stdin.read())
 patterns=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and n.targets[0].id=="patterns")
-for pkg in "libnvvm4 libcg libcggl nouveau-firmware libnvblas12 libnvtoolsext1 libaccinj64-12.0 libcuinj64-12.0 i965-va-driver-shaders librocblas0 libhipblas0 libhsa-runtime64-1 linux-firmware linux-generic-hwe-24.04 linux-image-unsigned-7 linux-headers-generic linux-modules-extra-7 nvidia-driver-580 libnvidia-compute-580 cuda-toolkit intel-opencl-icd intel-media-va-driver libze1 libze-intel-gpu1 libigc1 rocm-core amdgpu-dkms amd-opencl-icd hip-runtime-amd".split():
+for pkg in "libnvvm4 libxnvctrl0 libigfxcmrt7 libamd-comgr2 liboam1 libcg libcggl nouveau-firmware libnvblas12 libnvtoolsext1 libaccinj64-12.0 libcuinj64-12.0 i965-va-driver-shaders librocblas0 libhipblas0 libhsa-runtime64-1 linux-firmware linux-generic-hwe-24.04 linux-image-unsigned-7 linux-headers-generic linux-modules-extra-7 nvidia-driver-580 libnvidia-compute-580 cuda-toolkit intel-opencl-icd intel-media-va-driver libze1 libze-intel-gpu1 libigc1 rocm-core amdgpu-dkms amd-opencl-icd hip-runtime-amd".split():
     assert any(re.match(p,pkg) for p in patterns),pkg
 for pkg in "linux-libc-dev libzephyr libzeitgeist libigraph libgl1-mesa-dri libdrm-amdgpu1 libvulkan1 libglvnd0 librocksdb8.9 librocket-dev libcgroup3 libhipercontracer1 libhipi-perl libroc0.3 linux-aws-tools-6.8.0-1008 linux-ibm-source-6.8.0 intel-gpu-tools".split():
     assert not any(re.match(p,pkg) for p in patterns),pkg

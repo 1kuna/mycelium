@@ -55,10 +55,10 @@ import apt_pkg
 vendor = Path("/etc/dgx-release").exists() or Path("/etc/dgx").exists()
 patterns = (
     "^linux-(?!.*-(?:cloud-tools|tools|lib-rust|source)-)(image|signed|unsigned|modules|objects|signatures|headers|generic|virtual|lowlatency|oem|nvidia|firmware|aws|azure|gcp|kvm|raspi|ibm|oracle|gke)(-|$)",
-    "^(nvidia|libnvidia|xserver-xorg-video-nvidia|cuda|libcuda|libcublas|libcufft|libcurand|libcusolver|libcusparse|libnvrtc|libnvvm|libnvblas|libnvtoolsext|libaccinj64|libcuinj64|libnvjitlink|libcudnn|libcufile|libcupti|libnvjpeg|libnpp|libnccl|nsight-|gds-tools$|libcg(gl)?$|nouveau-firmware$)",
-    "^i965-va-driver-shaders$|^intel-(gpu-runtime|opencl|level-zero|media|igc|compute|ocloc|oneapi)|^level-zero|^lib(ze[0-9-]|igc[0-9-]|igdfcl|igdgmm|mfx|vpl|intel-)",
+    "^(nvidia|libnvidia|xserver-xorg-video-nvidia|cuda|libcuda|libcublas|libcufft|libcurand|libcusolver|libcusparse|libnvrtc|libnvvm|libnvblas|libnvtoolsext|libaccinj64|libcuinj64|libnvjitlink|libcudnn|libcufile|libcupti|libnvjpeg|libnpp|libnccl|nsight-|gds-tools$|libxnvctrl[0-9-]|libcg(gl)?$|nouveau-firmware$)",
+    "^i965-va-driver-shaders$|^intel-(gpu-runtime|opencl|level-zero|media|igc|compute|ocloc|oneapi)|^level-zero|^lib(ze[0-9-]|igc[0-9-]|igfxcmrt[0-9-]|igdfcl|igdgmm|mfx|vpl|intel-)",
     "^(amdgpu|amd-opencl|amdhip|rocm|hip|hipcc|hsa-rocr|hsakmt|libamdhip64|libhsa-runtime64|libhsa-runtime|rocminfo|rocblas|rocfft|rocsolver|rocsparse|rocrand|rccl|miopen-hip|amd-smi-lib|xserver-xorg-video-amdgpu)(-|$)",
-    "^lib(hsakmt|hip(blas|cub|fft|rand|rtc|solver|sparse)|roc(alution|blas|fft|rand|solver|sparse|prim|thrust|m-smi))([0-9-]|$)",
+    "^lib(amd-comgr|oam|hsakmt|hip(blas|cub|fft|rand|rtc|solver|sparse)|roc(alution|blas|fft|rand|solver|sparse|prim|thrust|m-smi))([0-9-]|$)",
 )
 policy = 'Unattended-Upgrade::Automatic-Reboot "false";\n'
 policy += "".join(f'Unattended-Upgrade::Package-Blacklist:: "{p}";\n' for p in patterns)
