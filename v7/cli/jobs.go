@@ -393,14 +393,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var succeeded []string
 	var ended []outcome
 	open := map[string]contract.WaitState{}
-	began, told := time.Now(), *verbose || *summary
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
 		if open[w.ID] = w; w.State.Terminal() {
 			delete(open, w.ID)
-		}
-		if !told && len(open) > 0 && time.Since(began) > quietStart {
-			told = true
-			fmt.Fprintln(s.err, stillWaiting(open)+". "+oneReport)
 		}
 		switch w.State {
 		case contract.StateSucceeded:

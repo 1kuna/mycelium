@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
@@ -86,11 +85,6 @@ func waitAdvice(open []string) string {
 	}
 	return strings.Join(parts, "\n")
 }
-
-// A wait that lasts this long says once what it waits for.
-const quietStart = 10 * time.Second
-
-const oneReport = "The next output is the result, or what needs you"
 
 // stillWaiting counts the jobs a wait has left, and explains a lone one.
 func stillWaiting(open map[string]contract.WaitState) string {

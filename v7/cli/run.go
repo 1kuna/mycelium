@@ -511,13 +511,16 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	var cursor int64
 	var last contract.WaitState
 	began, told := time.Now(), false
+	if summary { // a look at a run in the background finds this, not an empty file
+		fmt.Fprintln(s.err, id+" submitted. This command reports the end, or what needs you")
+	}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if summary {
-			// A command that ends promptly needs no word about the wait.
-			if !told && !w.State.Terminal() && time.Since(began) > quietStart {
+			// A run that starts promptly needs no word about the queue.
+			if !told && w.State == contract.StateQueued && time.Since(began) > 10*time.Second {
 				told = true
-				fmt.Fprintln(s.err, waitLine(w)+". "+oneReport)
+				fmt.Fprintln(s.err, waitLine(w))
 			}
 			return nil
 		}

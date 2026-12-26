@@ -3,6 +3,7 @@ package cli
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/contract"
 )
@@ -33,5 +34,20 @@ func TestStatusKnowsThisSessionIsWaiting(t *testing.T) {
 	release()
 	if got := advice(); !strings.Contains(got, start) {
 		t.Fatalf("the wait is over: %s", got)
+	}
+}
+
+// A wait that a caller cut short said only that time was up. The caller then
+// asked status, or cut the next wait short too.
+func TestCutWaitSaysWhatIsLeftAndHowToWaitOnce(t *testing.T) {
+	f, url := newFake(t)
+	started := time.Now().Add(-3 * time.Minute)
+	f.add(contract.Job{ID: "going", State: contract.StateRunning, StartedAt: &started})
+	f.add(contract.Job{ID: "done", State: contract.StateSucceeded})
+	_, diagnostic, code := runCLI(t, url, "", "wait", "done", "going", "--timeout", "300ms")
+	for _, want := range []string{"wait timed out; jobs continue", "1 succeeded, 0 failed or cancelled so far", "going running", "without --timeout: myce wait going\n"} {
+		if code != 3 || !strings.Contains(diagnostic, want) {
+			t.Fatalf("exit %d, missing %q in %s", code, want, diagnostic)
+		}
 	}
 }
