@@ -1269,6 +1269,37 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 	}
 }
 
+func TestSidecarExitWhileAnotherStartsKeepsMainFromStarting(t *testing.T) {
+	s := spec(t, "exit 0")
+	pidFile := filepath.Join(s.Dirs.Work, "early.pid")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pids := readPids(t, pidFile)
+		if len(pids) != 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if live, err := sameProcess(pids[0], ""); err != nil || live {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	s.Sidecars = []contract.Sidecar{
+		{Name: "early", Command: []string{"/bin/sh", "-c", "echo $$ > early.pid; exit 1"}},
+		{Name: "late", Command: []string{"/bin/sleep", "30"}, Port: &port, Readiness: &contract.Readiness{Path: "/", Timeout: "5s"}},
+	}
+	p := start(t, New(Config{}), s)
+	exit := waitExitOf(t, p)
+	if _, started := p.Started(); started {
+		t.Fatal("main started after the first sidecar exited")
+	}
+	if exit.Code != 125 || exit.Cause == nil || exit.Cause.Code != faultSidecar || !strings.Contains(exit.Cause.Reason, "sidecar early exited") {
+		t.Fatalf("exit %+v, cause %+v", exit, exit.Cause)
+	}
+}
+
 func TestSidecarSlowReadinessResponse(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
