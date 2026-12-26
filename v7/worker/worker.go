@@ -2467,10 +2467,25 @@ func (w *worker) letAllGo() {
 // they keep running for the next worker process (MY-55), and moving them
 // would run them twice.
 func (w *worker) goodbye() {
+	final := w.cfg.Final != nil && w.cfg.Final()
 	if w.lastCheckin.IsZero() {
+		if final {
+			// The recovered attempts still belong to the prior session.
+			// Stop their processes and keep custody until the queue can reconcile them.
+			w.mu.Lock()
+			for _, a := range w.attempts {
+				if proc, ok := a.proc.(treeTiming); ok && !proc.TreeExitAt().IsZero() {
+					continue // the result may still be draining its logs
+				}
+				// A recovered save has already received TERM. Do not leave its
+				// escalation to a timer that ends with this worker.
+				w.haltLocked(a, stopReq{cause: contract.StopLeave, kill: a.stop != nil && !a.xpu})
+			}
+			w.mu.Unlock()
+			w.waitForTrees(true)
+		}
 		return
 	}
-	final := w.cfg.Final != nil && w.cfg.Final()
 	ends := final || w.cfg.Ends != nil && w.cfg.Ends()
 	w.mu.Lock()
 	if w.asleep {
@@ -2497,11 +2512,15 @@ func (w *worker) endTrees(all bool) {
 	if all {
 		w.letAllGo()
 	}
+	w.waitForTrees(false)
+}
+
+func (w *worker) waitForTrees(held bool) {
 	for deadline := time.Now().Add(goodbyeFor); time.Now().Before(deadline); {
 		w.mu.Lock()
 		busy := false
 		for _, a := range w.attempts {
-			busy = busy || a.letGo && a.holdsResources()
+			busy = busy || (held || a.letGo) && a.holdsResources()
 		}
 		w.mu.Unlock()
 		if !busy {
