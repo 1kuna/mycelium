@@ -155,10 +155,20 @@ func (q *Queue) PruneRecords(context.Context) (err error) {
 		}
 		q.publishRetentionStatus(status)
 	}()
-	if _, err := db.Write(func(tx *store.Tx) error {
-		return tx.ExpireCompletions(now.Add(-contract.WebhookRetention), pruneBatch)
-	}); err != nil {
-		return err
+	// Drain the receipt backlog in bounded writes, just like the journal below.
+	completionCutoff := now.Add(-contract.WebhookRetention)
+	for {
+		var removed int
+		if _, err := db.Write(func(tx *store.Tx) error {
+			var err error
+			removed, err = tx.ExpireCompletions(completionCutoff, pruneBatch)
+			return err
+		}); err != nil {
+			return err
+		}
+		if removed < pruneBatch {
+			break
+		}
 	}
 	for {
 		n, err := db.Prune(now.Add(-HistoryRetention), pruneBatch)
