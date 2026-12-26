@@ -263,3 +263,16 @@ func TestWatchFollowsAcceptedWorkAcrossObservationRetention(t *testing.T) {
 		t.Fatalf("handoff count = %d of %d, want 1 of 1", note.Moved, note.Jobs)
 	}
 }
+
+func TestWatchRefreshesWhenPlansShareATimestamp(t *testing.T) {
+	w := &Watch{}
+	h := Handler(&fakeQueue{}, fakeBlobs{}, Options{Token: token, Watch: w})
+	now := time.Date(2027, time.January, 1, 0, 0, 0, 0, time.UTC)
+	w.last.Store(&seen{snap: contract.Snapshot{Now: now}})
+	first := serve(h, call{method: "GET", path: "/api/watch"})
+	w.last.Store(&seen{snap: contract.Snapshot{Now: now, Jobs: []contract.JobView{{ID: "new", State: contract.StateQueued}}}})
+	next := serve(h, call{method: "GET", path: "/api/watch", header: map[string]string{"If-None-Match": first.Header().Get("ETag")}})
+	if next.Code != http.StatusOK || !strings.Contains(next.Body.String(), `"total":1`) {
+		t.Fatalf("after one queued job: HTTP %d, %s", next.Code, next.Body)
+	}
+}

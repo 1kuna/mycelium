@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"compress/gzip"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -748,6 +749,6 @@ func (w *Watch) picture() (tag string, plain, zipped []byte, err error) {
 	gz, _ := gzip.NewWriterLevel(&z, gzip.BestSpeed)
 	_, _ = gz.Write(plain)
 	_ = gz.Close()
-	w.built, w.tag, w.plain, w.zipped = s, fmt.Sprintf(`"%x"`, s.snap.Now.UnixNano()), plain, z.Bytes()
+	w.built, w.tag, w.plain, w.zipped = s, fmt.Sprintf(`W/"%x"`, sha256.Sum256(plain)), plain, z.Bytes()
 	return w.tag, w.plain, w.zipped, nil
 }
