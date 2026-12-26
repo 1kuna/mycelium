@@ -145,27 +145,33 @@ func (f *files) Put(b []byte, ok *bool) error { *ok = true; return f.back.put(b)
 
 // back receives a job's results from a guest that shares no folder.
 type back struct {
+	mu   sync.Mutex
 	p    Plan
 	w    *io.PipeWriter
 	done chan error
 }
 
+func (b *back) serve(srv *rpc.Server, conn io.ReadWriteCloser) {
+	srv.ServeConn(conn)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.done != nil {
+		_ = b.finish(errors.New("guest result connection closed"))
+	}
+}
+
 func (b *back) put(d []byte) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.w != nil && b.done == nil {
+		return io.ErrClosedPipe
+	}
 	if b.w == nil {
 		var r *io.PipeReader
 		r, b.w = io.Pipe()
 		b.done = make(chan error, 1)
 		go func() {
-			at := b.p.Disk + ".back"
-			defer os.RemoveAll(at)
-			err := os.Mkdir(at, 0o700)
-			if err == nil {
-				err = unship(r, at)
-			}
-			if err == nil {
-				_, _ = io.Copy(io.Discard, r)
-				err = bring(at, at, b.p.Folders[0].Path, b.p.Collect, os.Getuid())
-			}
+			err := b.receive(r)
 			r.CloseWithError(err)
 			b.done <- err
 		}()
@@ -174,8 +180,31 @@ func (b *back) put(d []byte) error {
 		_, err := b.w.Write(d)
 		return err
 	}
-	b.w.Close()
-	return <-b.done
+	return b.finish(nil)
+}
+
+func (b *back) finish(err error) error {
+	_ = b.w.CloseWithError(err)
+	result := <-b.done
+	b.done = nil
+	return result
+}
+
+func (b *back) receive(r io.Reader) (err error) {
+	at, err := os.MkdirTemp(filepath.Dir(b.p.Disk), filepath.Base(b.p.Disk)+".back-")
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, os.RemoveAll(at)) }()
+	if err := unship(r, at); err != nil {
+		return err
+	}
+	// The empty RPC piece commits the transfer. A disconnected guest may
+	// have sent the whole tar without sending that final piece.
+	if _, err := io.Copy(io.Discard, r); err != nil {
+		return err
+	}
+	return bring(at, at, b.p.Folders[0].Path, b.p.Collect, os.Getuid())
 }
 
 // Moved is how the process around a guest ends when its job was put away.
@@ -480,6 +509,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	if err != nil {
 		return 0, false, err
 	}
+	defer fc.Close()
 	srv := rpc.NewServer()
 	shelf := newShelf(ctx, d, p)
 	shelf.uses = uses
@@ -494,10 +524,11 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 			return 0, false, cause("donor_lost", "its environment isn't there")
 		}
 	}
-	if err := srv.RegisterName("Files", &files{shelf, &back{p: p}, len(shares) - 1}); err != nil {
+	results := &back{p: p}
+	if err := srv.RegisterName("Files", &files{shelf, results, len(shares) - 1}); err != nil {
 		return 0, false, err
 	}
-	go srv.ServeConn(fc)
+	go results.serve(srv, fc)
 	c, err := dial(g, hello{})
 	if err != nil {
 		return 0, false, err
