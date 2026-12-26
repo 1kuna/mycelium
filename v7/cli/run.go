@@ -746,6 +746,10 @@ func commandExit(j contract.Job) int {
 	if j.ExitCode != nil && *j.ExitCode > 0 && *j.ExitCode <= 255 {
 		return *j.ExitCode
 	}
+	if cause := j.ExecutionCause; cause != nil && cause.Class == "command_exit" &&
+		cause.ExitCode != nil && *cause.ExitCode > 0 && *cause.ExitCode <= 255 {
+		return *cause.ExitCode
+	}
 	return 1
 }
 
