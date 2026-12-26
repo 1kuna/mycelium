@@ -30,7 +30,10 @@ func readEntry(adapterPath, name string, narrow *string) (selected, string, erro
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
-	data, err := os.ReadFile(adapterPath)
+	data, err := readDocument(adapterPath)
+	if errors.Is(err, errDocumentTooLarge) {
+		return selected{}, "", refusal(64, "adapter_invalid: "+err.Error())
+	}
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
@@ -590,7 +593,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 
 // AdapterEntries lists entries in stable order without requiring a default.
 func AdapterEntries(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, err
 	}
@@ -788,7 +791,7 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 // Batch reads a `myce submit` job file: one strict YAML job, advanced
 // folded. Its inputs stay local paths for the caller to upload.
 func Batch(path string) (contract.Submission, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return contract.Submission{}, err
 	}
@@ -865,7 +868,7 @@ func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, c
 // Both static and live checks recognize an adapter by its entries, regardless
 // of filename. Each path still decodes the entire document strictly.
 func readSpec(path, entry string) ([]byte, bool, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, false, err
 	}

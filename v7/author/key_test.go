@@ -195,6 +195,34 @@ func TestBatchMatchesR677(t *testing.T) {
 	}
 }
 
+func TestCheckReportsOversizedSpecBeforeProbing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "-adapter [ready] é")
+	// A large accidental paste may also make the document malformed.
+	data := []byte("# " + strings.Repeat("x", maxDocument) + "\nentries: [\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	readers := map[string]func() error{
+		"check":      func() error { return Check(path, "test") },
+		"batch":      func() error { _, err := Batch(path); return err },
+		"entry list": func() error { _, err := AdapterEntries(path); return err },
+		"entry":      func() error { _, _, err := readEntry(path, "test", nil); return err },
+	}
+	for name, read := range readers {
+		if err := read(); err == nil || !strings.Contains(err.Error(), "document exceeds 1 MiB") {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	spec := "project: fixture\nentries:\n  test:\n    run: {command: [true]}\n# "
+	atLimit := spec + strings.Repeat("x", maxDocument-len(spec))
+	if err := os.WriteFile(path, []byte(atLimit), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Check(path, "test"); err != nil {
+		t.Fatalf("spec at the size limit: %v", err)
+	}
+}
+
 // Every adapter r6.77 refuses is refused, and unknown fields never pass.
 func TestAdapterRefusalsMatchR677(t *testing.T) {
 	golden := readGolden(t)
