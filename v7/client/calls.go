@@ -189,7 +189,7 @@ func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, w
 				return
 			case <-time.After(pause):
 			}
-			if r.queueUnavailable(err) {
+			if r.queueUnavailable(err) || api != nil && api.Status == http.StatusInternalServerError {
 				pause = time.Second
 			} else { // a queue without hints isn't asked every second
 				pause = min(2*pause, 30*time.Second)
