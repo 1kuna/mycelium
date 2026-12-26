@@ -240,6 +240,56 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestHostWaitTimeout(t *testing.T) {
+	for _, action := range []string{"status", "off"} {
+		t.Run(action, func(t *testing.T) {
+			var reads, writes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					writes.Add(1)
+					send(w, contract.HostState{Machine: "fixture"})
+					return
+				}
+				reads.Add(1)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(200 * time.Millisecond):
+					send(w, contract.HostState{Machine: "fixture", Quiescent: true})
+				}
+			}))
+			defer srv.Close()
+			out, diagnostic, code := runCLI(t, srv.URL, "", "host", action, "fixture", "--wait", "--timeout", "50ms")
+			if code != 1 || !strings.Contains(diagnostic, "host maintenance wait timed out") ||
+				strings.Contains(out, `"quiescent":true`) {
+				t.Fatalf("exit %d: %q %q", code, out, diagnostic)
+			}
+			if action == "off" && (writes.Load() != 1 || reads.Load() != 0 || !strings.Contains(out, "fixture")) {
+				t.Fatalf("maintenance acknowledgement or poll: %d writes, %d reads, %q", writes.Load(), reads.Load(), out)
+			}
+		})
+	}
+	t.Run("stalled poll", func(t *testing.T) {
+		var reads atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if reads.Add(1) == 1 {
+				send(w, contract.HostState{Machine: "fixture"})
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+				send(w, contract.HostState{Machine: "fixture", Quiescent: true})
+			}
+		}))
+		defer srv.Close()
+		out, diagnostic, code := runCLI(t, srv.URL, "", "host", "status", "fixture", "--wait", "--timeout", "1750ms")
+		if reads.Load() != 2 || code != 1 || !strings.Contains(diagnostic, "host maintenance wait timed out") ||
+			!strings.Contains(out, "fixture") || strings.Contains(out, `"quiescent":true`) {
+			t.Fatalf("%d reads, exit %d: %q %q", reads.Load(), code, out, diagnostic)
+		}
+	})
+}
+
 // Another sender in the same checkout can finish the digest while a PATCH
 // is stalled. Queue pings keep answering, but the upload must still resume.
 func TestConcurrentReceipts(t *testing.T) {
