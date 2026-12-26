@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -79,5 +81,21 @@ func TestTheLoadSeesADouble(t *testing.T) {
 				t.Errorf("doubled %v, and it says %q", doubles, l.wrong)
 			}
 		})
+	}
+}
+
+func TestTheLoadSeesTwoLeadersOfOneTerm(t *testing.T) {
+	a, b := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+	lines := "12:00:00 LEADS term 7 of one as a/1\n12:00:09 LEADS term 9 of one as a/1\n12:00:10 LEADS te"
+	if err := os.WriteFile(a, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for text, right := range map[string]bool{"12:00:01 LEADS term 8 of one as b/1\n1 LEADS term 9 of another as b/1\n": true, "12:00:09 LEADS term 9 of one as b/1\n": false} {
+		if err := os.WriteFile(b, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if won, err := led([]string{a, b}); (err == nil) != right || right && won != 4 {
+			t.Errorf("%q: %d terms, %v", text, won, err)
+		}
 	}
 }

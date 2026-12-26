@@ -1590,6 +1590,11 @@ exposing the queue to workers.
 [a queue that survives its own machine](design-queue-failover.md). It's off by
 default. Use it on generated data until the remaining build steps are done.
 
+**Turn it on only when every machine that could hold a copy runs a release that
+has #4178, and turn it off before you install an earlier one.**
+In earlier releases two members can win the same vote, and both then confirm work
+that the other never sees. One such member in a group does no harm. Two do.
+
 After a restart, the queue picks up to two other machines and gives each a full
 copy. Their workers set that up. Members reach each other on the port above the
 one other machines join at. Open both in each member's firewall, which usually

@@ -1044,3 +1044,81 @@ func TestLookingIntoTheQueue(t *testing.T) {
 		t.Errorf("no queue: %v", err)
 	}
 }
+
+// An installed member listens at every address of its machine, so all of them say
+// the same of where they are. Raft tells the candidates of a term apart by that.
+func TestAMemberVotesForOnlyOne(t *testing.T) {
+	t.Parallel()
+	id := identity(t)
+	_, port, err := net.SplitHostPort(address(t))
+	must(t, err)
+	l, err := newLink("127.0.0.1:0", *id, "", func() (string, error) { return "one", nil })
+	must(t, err)
+	leader := raft.NewNetworkTransport(l, 1, 5*time.Second, io.Discard)
+	defer leader.Close()
+	here := raft.ServerAddress(l.Addr().String())
+	head := raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte("old"), Addr: []byte("old")}
+	begin := func(name, listen, at string, last uint64) *Node {
+		c := Config{ID: name, Listen: listen, Identity: id, Queue: take(t, t.TempDir()), Joins: true, Silence: 500 * time.Millisecond}
+		n, err := Start(c)
+		must(t, err)
+		must(t, SetLineage(c.Queue, "one"))
+		n.Admit(1)
+		group := raft.Configuration{Servers: []raft.Server{{ID: "a", Address: here}, {ID: "b", Address: here}, {ID: "voter", Address: here}}}
+		has := []*raft.Log{{Index: 1, Term: 1, Type: raft.LogConfiguration, Data: raft.EncodeConfiguration(group)}}
+		for i := uint64(2); i <= last; i++ {
+			has = append(has, &raft.Log{Index: i, Term: 1, Type: raft.LogNoop})
+		}
+		leader.CloseStreams() // to the one that had this address before
+		var said raft.AppendEntriesResponse
+		must(t, leader.AppendEntries("", raft.ServerAddress(at), &raft.AppendEntriesRequest{RPCHeader: head, Term: 1, Entries: has}, &said))
+		if !said.Success {
+			t.Fatalf("%s doesn't follow: %+v", name, said)
+		}
+		return n
+	}
+	asked := make(chan *raft.RequestVoteRequest, 100)
+	over := make(chan struct{})
+	defer close(over)
+	go func() {
+		for {
+			select {
+			case <-over:
+				return
+			case ask := <-leader.Consumer():
+				if vote, ok := ask.Command.(*raft.RequestVoteRequest); ok {
+					asked <- vote
+					ask.Respond(&raft.RequestVoteResponse{}, nil)
+				} else {
+					ask.Respond(&raft.RequestPreVoteResponse{Granted: true}, nil)
+				}
+			}
+		}
+	}()
+	asks := func(name string, last uint64) *raft.RequestVoteRequest {
+		defer begin(name, ":"+port, net.JoinHostPort("127.0.0.1", port), last).Close()
+		for ask := range asked {
+			if string(ask.ID) == name {
+				ask.Term = 1000 // both in one
+				return ask
+			}
+		}
+		return nil
+	}
+	a, b := asks("a", 3), asks("b", 2)
+	at := address(t)
+	defer begin("voter", at, at, 3).Close()
+	votes := func(ask *raft.RequestVoteRequest) bool {
+		var said raft.RequestVoteResponse
+		must(t, leader.RequestVote("", raft.ServerAddress(at), ask, &said))
+		return said.Granted
+	}
+	for start := time.Now(); !votes(a); time.Sleep(50 * time.Millisecond) { // not while it hears the old leader
+		if time.Since(start) > 10*time.Second {
+			t.Fatal("no vote for a")
+		}
+	}
+	if votes(b) {
+		t.Error("it votes for b too, in the same term, although b lacks an entry")
+	}
+}

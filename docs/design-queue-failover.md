@@ -118,6 +118,12 @@ names never vote at once.
 Each change of the members is also written to the file `members`. A home that loses
 its log finds the others with it, even if its copy is from before they joined.
 
+Raft tells the candidates of a term apart by the address that each gives for itself,
+not by its ID, and gives a second vote to one that it takes for the first. An
+installed member listens at every address of its machine, so all of them would give
+the same. Each gives its name instead, which is never used again. Two members that
+still give the address could both win one term.
+
 The machine's name is in the log too, so it's proven with the rest. The file `id`
 only repeats it for an older release, and is written again if it's lost. A home
 never deletes a copy unless the same queue runs elsewhere at that moment.

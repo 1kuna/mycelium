@@ -257,6 +257,12 @@ type transport struct {
 	asked chan raft.RPC
 }
 
+// LocalAddr is this member's name. Raft shows it to the others, who tell apart by
+// it who leads and whom they voted for in a term, not by the ID. It must differ
+// from every other member's, also from the one this machine was before. The address
+// it listens at doesn't: ":7333" on each.
+func (t transport) LocalAddr() raft.ServerAddress { return raft.ServerAddress(t.n.ID()) }
+
 func (t transport) Consumer() <-chan raft.RPC { return t.asked }
 
 func (t transport) SetHeartbeatHandler(do func(raft.RPC)) {

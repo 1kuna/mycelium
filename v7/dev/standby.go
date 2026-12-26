@@ -48,6 +48,22 @@ type StandbyConfig struct {
 	Changed func(contract.QueueSettings)
 }
 
+// Joined has other machines join at the port of joining, as an installed queue
+// does. The members hear each other one port above, both at every address of the
+// machine: none knows its own from the start, and a router can change it.
+func (c *StandbyConfig) Joined(joining string) error {
+	_, name, err := net.SplitHostPort(joining)
+	if err != nil {
+		return err
+	}
+	port, err := net.LookupPort("tcp", name)
+	if err != nil {
+		return err
+	}
+	c.Package.Joining, c.Listen = ":"+strconv.Itoa(port), ":"+strconv.Itoa(port+1)
+	return nil
+}
+
 // Standing is a machine's part in the queue: from StandBy on, it runs it.
 type Standing struct {
 	claim    *store.Claim
