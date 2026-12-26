@@ -4,6 +4,7 @@ import json
 import os
 from contextlib import redirect_stderr
 from pathlib import Path
+import selectors
 import socket
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from mycelium import Client, TransferStalledError
 from mycelium.adaptive import retry_after
-from mycelium.transfer import _ProgressSocket
+from mycelium.transfer import _Poll, _ProgressSocket
 
 
 class Clock:
@@ -204,19 +205,22 @@ class BufferedProgressTests(unittest.TestCase):
                 chunk = b"x" * 8192
                 bursts = iter([chunk] * 6)
 
-                def ready(write, budget):
-                    self.assertFalse(write)
-                    data = next(bursts, b"")
-                    if not data or budget < .05:
-                        clock.now += budget
-                        return False
-                    clock.now += .05
-                    sender.sendall(data)
-                    return True
+                check_events = self.assertEqual
 
-                with receiver, sender:
+                class ScheduledSelector(_Poll):
+                    def select(self, budget):
+                        check_events(self.get_key(receiver).events, selectors.EVENT_READ)
+                        data = next(bursts, b"")
+                        if data and budget >= .05:
+                            clock.now += .05
+                            sender.sendall(data)
+                        else:
+                            clock.now += budget
+                        return super().select(0)
+
+                with receiver, sender, patch("mycelium.transfer._Poll", ScheduledSelector):
                     transfer = _ProgressSocket(receiver, deadline=owner)
-                    with patch.object(transfer, "_ready", side_effect=ready), transfer.makefile("rb") as stream:
+                    with transfer.makefile("rb") as stream:
                         for _ in range(6 * (len(chunk) // 256)):
                             self.assertEqual(stream.read1(256), b"x" * 256)
                         self.assertAlmostEqual(clock.now, .3)
