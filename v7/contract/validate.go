@@ -143,8 +143,8 @@ func (s *Spec) ValidateJob() error {
 			findings = append(findings, foldErr(CodeRequestInvalid, field, field+" must be a positive duration"))
 		}
 	}
-	if s.MemoryLimitGB != nil && *s.MemoryLimitGB <= 0 {
-		findings = append(findings, foldErr(CodeRequestInvalid, "memory_limit_gb", "memory_limit_gb must be positive"))
+	if s.MemoryLimitGB != nil && s.ColdRAMLimit() == 0 {
+		findings = append(findings, foldErr(CodeRequestInvalid, "memory_limit_gb", "memory_limit_gb must represent at least one byte and less than 16 EiB"))
 	}
 	if f := s.FanOut; f != nil {
 		// The persisted demand membership encodes the parent and up to

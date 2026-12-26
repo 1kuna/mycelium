@@ -70,8 +70,9 @@ func (s *shadow) decide(snap contract.Snapshot, live contract.Plan) {
 		return
 	}
 	line := fmt.Appendf(nil, `{"at":%q,"passes":%d,"worst_ms":%.1f,"diff":%s}`+"\n", snap.Now.Format(time.RFC3339), s.passes, float64(s.worst.Microseconds())/1e3, body)
-	s.last, s.passes, s.worst = string(body), 0, 0
-	s.write(line)
+	if s.write(line) {
+		s.last, s.passes, s.worst = string(body), 0, 0
+	}
 }
 
 func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDiff) {
@@ -117,7 +118,7 @@ func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDi
 	return d
 }
 
-func (s *shadow) write(line []byte) {
+func (s *shadow) write(line []byte) bool {
 	// Days of differences fit in this, and it must never fill the queue's disk.
 	if at, err := os.Stat(s.path); err == nil && at.Size() > 64<<20 {
 		_ = os.Rename(s.path, s.path+".1")
@@ -129,5 +130,7 @@ func (s *shadow) write(line []byte) {
 	}
 	if err != nil {
 		log.Printf("queue: shadow planner: %v", err)
+		return false
 	}
+	return true
 }

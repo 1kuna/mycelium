@@ -16,6 +16,8 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	inv := &m.Inventory
 	lane, ok := inv.Lane(v.Target)
 	switch {
+	case j.SourceInParts && !inv.SourceParts:
+		return "its Mycelium is too old to unpack this project; update it there", ""
 	case !inv.CanRunForm(*v):
 		return "its worker cannot run this form (" + v.Form.Kind + ")", ""
 	case !ok:
@@ -26,6 +28,9 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	case lane.From != "" && j.Class == "production":
 		// Approval for this kind of machine was earned on a real one.
 		return "production needs its tools on the machine itself", ""
+	case lane.From != "" && j.Ephemeral && v.HasEnvironment():
+		// Even a read-only loan sends the recipe to the donor's cache.
+		return "a guest cannot borrow a private environment", ""
 	case lane.From != "" && j.NoGuest != "":
 		return "a guest can't run it: " + j.NoGuest, ""
 	case j.Frozen && v.Form != nil:

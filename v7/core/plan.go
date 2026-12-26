@@ -503,9 +503,10 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
+	_, inParts := j.Spec.Files[contract.FirstSourcePart]
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
 		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
-		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses}
+		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses, SourceInParts: inParts}
 	s := j.Spec
 	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
 	v.PinHost, v.PinDevice = pinsOf(s)
@@ -886,7 +887,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	bindResident := pipelineResident(wj)
 	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
 		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
-	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || bindResident) {
+	} else if len(st.Devices) != 0 {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
 		if bindResident {
 			a.PipelineFingerprints = make(map[string]string, len(st.Devices))

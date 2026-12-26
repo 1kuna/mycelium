@@ -172,6 +172,26 @@ func TestInstallIntoRoot(t *testing.T) {
 	}
 }
 
+func TestInstallDryRunLeavesStorageDiskUntouched(t *testing.T) {
+	noService(t)
+	t.Setenv(contract.EnvToken, fleetToken)
+	root, disk := t.TempDir(), t.TempDir()
+	args := []string{"install", "worker", "--root", root, "--queue", "http://queue.example:7331", "--storage-disk", disk, "--storage-disk-gb", "1"}
+	var stderr bytes.Buffer
+	if code := Main(append(slices.Clone(args), "--dry-run"), io.Discard, &stderr); code != 0 {
+		t.Fatalf("dry run exit %d: %s", code, &stderr)
+	}
+	if entries, err := os.ReadDir(disk); err != nil || len(entries) != 0 {
+		t.Fatalf("dry run left %v in the storage disk: %v", entries, err)
+	}
+	if code := Main(args, io.Discard, &stderr); code != 0 {
+		t.Fatalf("install exit %d: %s", code, &stderr)
+	}
+	if marker, err := os.ReadFile(filepath.Join(disk, ".myce-storage")); err != nil || len(bytes.TrimSpace(marker)) == 0 {
+		t.Fatalf("install did not mark the storage disk: %v", err)
+	}
+}
+
 func TestInstallStorageRoleKeepsAppWorkerOff(t *testing.T) {
 	noService(t)
 	t.Setenv(contract.EnvToken, "")

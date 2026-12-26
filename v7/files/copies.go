@@ -3,6 +3,7 @@ package files
 import (
 	"cmp"
 	"context"
+	"iter"
 	"log"
 	"maps"
 	"net/http"
@@ -658,7 +659,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 	h.room = r.Room
 	if r.Short != h.short {
 		h.short = r.Short
-		x.relieve(h)
+		h.leaving = x.relieve(h.leaving, maps.Keys(h.kept), h.files, uint64(h.short))
 	}
 	for _, sha := range r.Failed {
 		if _, asked := h.keeping[sha]; asked {
@@ -701,22 +702,26 @@ func set(m map[string]struct{}, sha string) map[string]struct{} {
 	return m
 }
 
-// relieve picks the kept files that make room for the write a machine
-// refused, in a stable order.
-func (x *index) relieve(h *holding) {
-	for sha := range h.leaving {
+// relieve selects the same stable prefix for a keeper and the queue.
+// Revisit both sets so a shrinking shortage cancels old moves too.
+func (x *index) relieve(old map[string]struct{}, held iter.Seq[string], sizes map[string]int64, short uint64) map[string]struct{} {
+	for sha := range old {
 		x.touch(sha)
 	}
-	h.leaving = nil
-	var freed int64
-	for _, sha := range slices.Sorted(maps.Keys(h.kept)) {
-		if freed >= h.short {
+	if short == 0 {
+		return nil
+	}
+	var leaving map[string]struct{}
+	for _, sha := range slices.Sorted(held) {
+		leaving = set(leaving, sha)
+		x.touch(sha)
+		size := uint64(sizes[sha])
+		if size >= short {
 			break
 		}
-		h.leaving = set(h.leaving, sha)
-		freed += h.files[sha]
-		x.touch(sha)
+		short -= size
 	}
+	return leaving
 }
 
 // file is a digest's size, and whether the two-copy rule covers it: the
@@ -1067,22 +1072,7 @@ func (x *index) settle() {
 func (x *index) relieveOwn(short uint64) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if short == 0 && len(x.ownOut) == 0 {
-		return
-	}
-	for sha := range x.ownOut {
-		x.touch(sha)
-	}
-	x.ownOut = nil
-	var freed uint64
-	for _, sha := range slices.Sorted(maps.Keys(x.own)) {
-		if freed >= short {
-			break
-		}
-		x.ownOut = set(x.ownOut, sha)
-		freed += uint64(x.own[sha])
-		x.touch(sha)
-	}
+	x.ownOut = x.relieve(x.ownOut, maps.Keys(x.own), x.own, short)
 }
 
 // releaseOwn returns the store's files it may unlink now, each marked as
@@ -1294,7 +1284,8 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 				s.lookAgain()
 			case <-s.index.wake:
 			}
-			s.index.relieveOwn(s.short())
+			short, _ := s.shortfall() // no release when the disk cannot be read
+			s.index.relieveOwn(short)
 			s.index.settle()
 			for _, sha := range s.index.releaseOwn() {
 				if err := s.release(sha); err != nil {
@@ -1349,7 +1340,7 @@ func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
 		watched, tick, stop := watchProgress(ctx, refusesFor)
 		var res *http.Response
 		if res, err = s.askHolder(watched, h, http.MethodGet, ref.SHA256, nil); err == nil {
-			err = s.putVerified(watched, &ticker{r: res.Body, tick: tick}, ref, true)
+			err = s.putVerified(watched, &ticker{r: res.Body, tick: tick}, ref, returnBlob)
 			res.Body.Close()
 		}
 		if stop(); err == nil {
@@ -1359,19 +1350,19 @@ func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
 	return err
 }
 
-// short is how far the store's disk is from the room it should have: the
+// shortfall is how far the store's disk is from the room it should have: the
 // headroom worker caches keep, or its floor plus the uploads now refused.
-func (s *Store) short() uint64 {
+func (s *Store) shortfall() (uint64, error) {
 	free, total, err := s.disk(s.root)
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	floor := s.floor
 	if floor == 0 {
 		floor = Floor(total)
 	}
 	target := max(min(total/5, 150*gib), floor+min(s.Demand(), ^uint64(0)-floor))
-	return target - min(target, free)
+	return target - min(target, free), nil
 }
 
 // release unlinks one of the store's own files that two other machines

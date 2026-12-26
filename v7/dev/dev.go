@@ -294,16 +294,14 @@ func runChild(ctx context.Context, args []string, queue, joining string, o Optio
 type Clock struct {
 	mu     sync.Mutex
 	offset time.Duration
-	timers []*timer
+	timers map[*timer]struct{}
 }
 
 type timer struct {
 	at   time.Time
 	ch   chan time.Time
-	once sync.Once
+	real *time.Timer
 }
-
-func (t *timer) fire(now time.Time) { t.once.Do(func() { t.ch <- now }) }
 
 var _ contract.Clock = (*Clock)(nil)
 
@@ -317,31 +315,35 @@ func (c *Clock) Now() time.Time {
 func (c *Clock) After(d time.Duration) <-chan time.Time {
 	t := &timer{ch: make(chan time.Time, 1)}
 	c.mu.Lock()
-	t.at = time.Now().Add(c.offset + d)
-	c.timers = append(c.timers, t)
-	c.mu.Unlock()
-	time.AfterFunc(max(d, 0), func() { t.fire(c.Now()) })
+	defer c.mu.Unlock()
+	t.at = time.Now().Add(c.offset).Add(d)
+	if c.timers == nil {
+		c.timers = make(map[*timer]struct{})
+	}
+	c.timers[t] = struct{}{}
+	t.real = time.AfterFunc(max(d, 0), func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if _, pending := c.timers[t]; pending {
+			delete(c.timers, t)
+			t.ch <- time.Now().Add(c.offset)
+		}
+	})
 	return t.ch
 }
 
 // Advance moves the clock forward and fires every timer it passes.
 func (c *Clock) Advance(d time.Duration) time.Time {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.offset += d
 	now := time.Now().Add(c.offset)
-	kept := c.timers[:0]
-	var due []*timer
-	for _, t := range c.timers {
-		if t.at.After(now) {
-			kept = append(kept, t)
-		} else {
-			due = append(due, t)
+	for t := range c.timers {
+		if !t.at.After(now) {
+			delete(c.timers, t)
+			t.real.Stop()
+			t.ch <- now
 		}
-	}
-	c.timers = kept
-	c.mu.Unlock()
-	for _, t := range due {
-		t.fire(now)
 	}
 	return now
 }

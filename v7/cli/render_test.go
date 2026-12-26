@@ -10,6 +10,32 @@ import (
 	"mycelium/v7/contract"
 )
 
+func TestHealthShowsTheReportedWindow(t *testing.T) {
+	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		window  time.Duration
+		through time.Time
+		want    string
+	}{
+		{"short", 15 * time.Minute, now, "the last 15m"},
+		{"historical", 90 * time.Minute, now.Add(-time.Hour), "the 1h30m to 2026-01-02T11:00:00Z"},
+		{"default", 24 * time.Hour, now, "the last 24 h"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			report := contract.HealthReport{Now: now, Through: tc.through, From: tc.through.Add(-tc.window)}
+			if err := printHealth(&out, report, false); err != nil {
+				t.Fatal(err)
+			}
+			header, _, _ := strings.Cut(out.String(), "\n")
+			if !strings.HasPrefix(header, "Capacity evidence for "+tc.want+".") {
+				t.Fatalf("got %q, want a period of %q", header, tc.want)
+			}
+		})
+	}
+}
+
 func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	f, url := newFake(t)
 	j := contract.Job{

@@ -124,13 +124,11 @@ func (p *ToolProbe) xcodeLauncher(name, path string) bool {
 // the worker's explicit paths first and other attempts independent.
 func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 	for _, name := range tools {
-		if path, _ := p.lookup(name); p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
+		path, sdk := p.lookup(name)
+		if p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
 			job["DEVELOPER_DIR"] = p.developer()
 		}
-		if _, ok := p.sdks[name]; !ok {
-			continue
-		}
-		if _, sdk := p.lookup(name); sdk.bin != "" {
+		if sdk.bin != "" {
 			job["PATH"] = joinPath(job["PATH"], sdk.bin)
 			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
 		}
@@ -526,7 +524,22 @@ func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]
 		}
 		return os.ReadFile(source.path)
 	}
-	body, err := fetchTool(ctx, r.url)
+	var body io.ReadCloser
+	var err error
+	if r.name == "pixi" && c.pixiArchives != nil {
+		cache := c.pixiArchives
+		archive := directWheel{source: r.url, filename: filepath.Base(r.url), digest: r.sha256, pixi: true}
+		key := publicWheelDir + "/" + r.sha256
+		cache.hold(key)
+		defer cache.Release(key)
+		body, err = cache.openDirectWheel(ctx, archive, cache.root, true, cache.wheelRoom(128<<20))
+		if err != nil && pixiBypass(ctx, err) {
+			c.pixiFallback()
+			body, err = fetchTool(ctx, r.url)
+		}
+	} else {
+		body, err = fetchTool(ctx, r.url)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("pinned %s release did not download: %w", r.name, err)
 	}

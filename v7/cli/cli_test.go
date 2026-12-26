@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -240,6 +241,56 @@ func runCLI(t *testing.T, url, stdin string, args ...string) (string, string, in
 	return out.String(), errOut.String(), code
 }
 
+func TestHostWaitTimeout(t *testing.T) {
+	for _, action := range []string{"status", "off"} {
+		t.Run(action, func(t *testing.T) {
+			var reads, writes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					writes.Add(1)
+					send(w, contract.HostState{Machine: "fixture"})
+					return
+				}
+				reads.Add(1)
+				select {
+				case <-r.Context().Done():
+				case <-time.After(200 * time.Millisecond):
+					send(w, contract.HostState{Machine: "fixture", Quiescent: true})
+				}
+			}))
+			defer srv.Close()
+			out, diagnostic, code := runCLI(t, srv.URL, "", "host", action, "fixture", "--wait", "--timeout", "50ms")
+			if code != 1 || !strings.Contains(diagnostic, "host maintenance wait timed out") ||
+				strings.Contains(out, `"quiescent":true`) {
+				t.Fatalf("exit %d: %q %q", code, out, diagnostic)
+			}
+			if action == "off" && (writes.Load() != 1 || reads.Load() != 0 || !strings.Contains(out, "fixture")) {
+				t.Fatalf("maintenance acknowledgement or poll: %d writes, %d reads, %q", writes.Load(), reads.Load(), out)
+			}
+		})
+	}
+	t.Run("stalled poll", func(t *testing.T) {
+		var reads atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if reads.Add(1) == 1 {
+				send(w, contract.HostState{Machine: "fixture"})
+				return
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+				send(w, contract.HostState{Machine: "fixture", Quiescent: true})
+			}
+		}))
+		defer srv.Close()
+		out, diagnostic, code := runCLI(t, srv.URL, "", "host", "status", "fixture", "--wait", "--timeout", "1750ms")
+		if reads.Load() != 2 || code != 1 || !strings.Contains(diagnostic, "host maintenance wait timed out") ||
+			!strings.Contains(out, "fixture") || strings.Contains(out, `"quiescent":true`) {
+			t.Fatalf("%d reads, exit %d: %q %q", reads.Load(), code, out, diagnostic)
+		}
+	})
+}
+
 // Another sender in the same checkout can finish the digest while a PATCH
 // is stalled. Queue pings keep answering, but the upload must still resume.
 func TestConcurrentReceipts(t *testing.T) {
@@ -314,7 +365,7 @@ func TestQuietNoticeWithIDOnly(t *testing.T) {
 		t.Fatalf("git init: %v %s", err, out)
 	}
 	_, url := newFake(t)
-	if err := os.WriteFile("in.bin", make([]byte, 150_000), 0o600); err != nil {
+	if err := os.WriteFile("in.bin", make([]byte, 400_000), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if out, stderr, code := runCLI(t, url, "", "quiet", "1m", "--rate", "0.1"); code != 0 || !strings.Contains(out, "0.1 MB/s") {
@@ -540,6 +591,27 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 		if !strings.Contains(text, h.Summary()) || strings.Contains(text, h.Next) || strings.Count(text, "--supersedes "+j.ID) != 1 {
 			t.Errorf("%v: %s", args, text)
 		}
+	}
+}
+
+func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
+	var readingOutput atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/wait":
+			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: jobID, State: contract.StateSucceeded}}})
+		case "/api/jobs/" + jobID:
+			readingOutput.Store(true)
+			<-r.Context().Done()
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
+	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, "wait timed out") {
+		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
 	}
 }
 
@@ -1699,6 +1771,12 @@ func TestPortableUniversalExecutable(t *testing.T) {
 	if err := os.WriteFile("specialized", image[4096:8192], 0755); err != nil {
 		t.Fatal(err)
 	}
+	elf := make([]byte, 64)
+	copy(elf, "\x7fELF\x02\x01\x01")
+	elf[16], elf[18] = 2, 183
+	if err := os.WriteFile("linux-arm", elf, 0755); err != nil {
+		t.Fatal(err)
+	}
 	commitProject(t, dir)
 	arches := []contract.ExecutionTarget{{OS: "darwin", Arch: "amd64"}, {OS: "darwin", Arch: "arm64"}}
 	for name, want := range map[string][]contract.ExecutionTarget{"both": arches, "thin": arches[1:], "hybrid": arches[1:]} {
@@ -1716,6 +1794,24 @@ func TestPortableUniversalExecutable(t *testing.T) {
 			t.Fatalf("accepted invalid universal image %s: %d %s", name, code, diagnostic)
 		}
 	}
+	t.Run("honor declared OS and architecture", func(t *testing.T) {
+		for _, tc := range []struct{ system, file string }{
+			{"linux", "thin"}, {"macos/amd64", "thin"}, {"macos", "linux-arm"}, {"linux/amd64", "linux-arm"},
+		} {
+			if _, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--os", tc.system, "--", "./"+tc.file); code != 64 ||
+				!strings.Contains(diagnostic, "executable") {
+				t.Errorf("executable %s for %s: %d %s", tc.file, tc.system, code, diagnostic)
+			}
+		}
+		for _, name := range []string{"both", "thin"} {
+			_, diagnostic, code := runCLI(t, url, "", "run", "--resolve", "--os", "macos/arm64", "--", "./"+name)
+			var request adviceRequest
+			if code != 0 || json.Unmarshal([]byte(f.bodies["POST /api/resolve"]), &request) != nil ||
+				request.Spec == nil || !slices.Equal(request.Spec.Targets, arches[1:]) {
+				t.Errorf("%s arm64 route: %d %s %+v", name, code, diagnostic, request.Spec)
+			}
+		}
+	})
 }
 
 func TestPortableNativeVariants(t *testing.T) {
@@ -1771,6 +1867,18 @@ func TestPortableNativeVariants(t *testing.T) {
 		return *request.Spec
 	}
 	base := resolve()
+	t.Run("native builds honor the requested system", func(t *testing.T) {
+		spec := resolve("--os", "linux/amd64")
+		variants, err := env.Variants(spec, nil)
+		if err != nil || len(variants) != 4 {
+			t.Fatalf("native routes: %+v, %v", variants, err)
+		}
+		for _, v := range variants {
+			if v.Target.OS != "linux" || v.Target.Arch != "amd64" {
+				t.Errorf("unrestricted build target %+v", v.Target)
+			}
+		}
+	})
 	body, err := json.Marshal(adviceRequest{Spec: &base})
 	if err != nil {
 		t.Fatal(err)
@@ -2595,6 +2703,100 @@ func TestEntryRunInterruptedUploadRetainsSource(t *testing.T) {
 	}
 	if _, err := os.Stat(source); !os.IsNotExist(err) {
 		t.Fatalf("staged source after acknowledgement: %v", err)
+	}
+}
+
+func TestLostEntryReplyWithBlockedSource(t *testing.T) {
+	t.Chdir(project(t))
+	o := contract.Overrides{Key: "lost", Preemptible: true}
+	sub, release, err := author.LockEntry(t.Context(), "", "report", o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	// Simulate an older client that staged a credential before the check.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	if err := tw.WriteHeader(&tar.Header{Name: "id_rsa", Mode: 0600, Typeflag: tar.TypeReg}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sub.Source, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]json.RawMessage
+	data, err := os.ReadFile(sub.Receipt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	original := sub.Spec
+	original.Preemptible = true
+	if string(saved["fingerprint"]) != fmt.Sprintf("%q", contract.SubmissionFingerprint(original)) {
+		t.Error("missing original fingerprint before upload")
+	}
+	sub.Spec.Files[SourceBundle] = contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(buf.Bytes())), SizeBytes: int64(buf.Len())}
+	sub.Spec.Preemptible = true
+	saved["spec"], _ = json.Marshal(sub.Spec)
+	delete(saved, "fingerprint")
+	if err := writeJSON(sub.Receipt, saved); err != nil {
+		t.Fatal(err)
+	}
+	// Accept the submission, discarding the reply before it reaches the receipt.
+	f, _ := newFake(t)
+	req := httptest.NewRequest("POST", "/api/jobs", bytes.NewReader(saved["spec"]))
+	req.Header.Set("Authorization", "Bearer "+token)
+	f.ServeHTTP(httptest.NewRecorder(), req)
+	var mode atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/submissions" {
+			t.Errorf("unexpected retry request %s", r.URL.Path)
+			w.WriteHeader(400)
+			return
+		}
+		switch mode.Load() {
+		case 0:
+			refuse(w, 403, "unavailable")
+		case 1:
+			refuse(w, 404, contract.CodeJobUnknown)
+		case 2:
+			refuse(w, 404, "route_unknown")
+		case 3:
+			t.Error("sent a lookup for an unknown legacy field")
+			refuse(w, 409, contract.CodeSubmissionConflict)
+		default:
+			var lookup contract.SubmissionLookup
+			if err := json.NewDecoder(r.Body).Decode(&lookup); err != nil || lookup.Fingerprint != contract.SubmissionFingerprint(sub.Spec) {
+				refuse(w, 409, contract.CodeSubmissionConflict)
+				return
+			}
+			send(w, f.jobs[jobID])
+		}
+	}))
+	defer srv.Close()
+	for i, want := range []string{"same key", "id_rsa", "update the queue", "newer myce", jobID} {
+		mode.Store(int32(i))
+		if i >= 3 {
+			// A reader that does not recognize a newer spec field drops it.
+			saved["spec"] = bytes.ReplaceAll(saved["spec"], []byte(`"preemptible"`), []byte(`"future_field"`))
+			if i == 4 {
+				saved["fingerprint"], _ = json.Marshal(contract.SubmissionFingerprint(sub.Spec))
+			}
+			if err := writeJSON(sub.Receipt, saved); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, diag, code := runCLI(t, srv.URL, "", "run", "--entry", "report", "--id-only", "--key", "lost")
+		if (code == 0) != (i == 4) || !strings.Contains(out+diag, want) || i == 2 && !strings.Contains(diag, "same key") || strings.Contains(diag, "new --key") {
+			t.Errorf("phase %d exit %d: %s %s", i, code, out, diag)
+		}
+	}
+	if _, err := os.Stat(sub.Source); !os.IsNotExist(err) {
+		t.Errorf("accepted source not released: %v", err)
 	}
 }
 

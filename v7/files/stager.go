@@ -223,20 +223,20 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 	clones := s.clones(dir)
 	var fetched, largest uint64
 	seen := map[string]bool{}
-	// fetch counts an entry that is not cached, and reports one that is.
-	fetch := func(key string, bytes uint64) bool {
+	// fetch counts an entry that is not cached, and returns the path of one that is.
+	fetch := func(key string, bytes uint64) string {
 		if seen[key] {
-			return false
+			return ""
 		}
 		seen[key] = true
 		lock := s.keyLock(key)
 		if !lock.TryAcquire(1) {
-			return false
+			return ""
 		}
 		defer lock.Release(1)
 		for _, path := range []string{filepath.Join(root, key), keptPath(root, path.Base(key))} {
 			if _, err := os.Stat(path); err == nil {
-				return true
+				return path
 			}
 		}
 		if private {
@@ -247,7 +247,7 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 		if private || cache == here {
 			written = contract.AddBytes(written, bytes)
 		}
-		return false
+		return ""
 	}
 	file := func(dest string, ref contract.FileRef) error {
 		size := uint64(max(ref.SizeBytes, 0))
@@ -259,10 +259,10 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 			}
 			return err
 		}
-		if !cached {
+		if cached == "" {
 			return nil
 		}
-		bytes, content, err := archiveDiskBytes(ctx, filepath.Join(root, contract.FileKey(ref)), dir, false, ref.SizeBytes)
+		bytes, content, err := archiveDiskBytes(ctx, cached, dir, false, ref.SizeBytes)
 		if err != nil {
 			return ctx.Err() // staging says what is wrong with it
 		}
@@ -426,7 +426,7 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if ref.Executable {
 		mode = 0o755
 	}
-	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
+	return n, placeCopy(ctx, path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
 }
 
 // nameInput attaches only submitted identifiers. The underlying error can
@@ -1075,7 +1075,7 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 	if s.use(key, reader) != nil {
 		return false
 	}
-	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(path, dest, 0o600) != nil {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(ctx, path, dest, 0o600) != nil {
 		return false
 	}
 	touch(path)
@@ -1256,46 +1256,47 @@ func (s *Stager) Entries() []contract.CacheEntry {
 
 // Remove evicts one entry nobody is using.
 func (s *Stager) Remove(ctx context.Context, key string) error {
-	return s.removeIdle(ctx, key, nil)
+	_, err := s.removeIdle(ctx, key, nil)
+	return err
 }
 
-func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) error {
+func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) (bool, error) {
 	return s.removeIdle(ctx, entry.Key, &entry)
 }
 
-func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) error {
+func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) (bool, error) {
 	kind, name, _ := strings.Cut(key, "/")
 	if kind != "files" && kind != "trees" || !validSHA(name) {
-		return errors.New("not a cache entry")
+		return false, errors.New("not a cache entry")
 	}
 	lock := s.keyLock(key)
 	if !lock.TryAcquire(1) {
-		return errors.New("cache entry is in use")
+		return false, errors.New("cache entry is in use")
 	}
 	defer lock.Release(1)
 	if s.inUse(key) {
-		return errors.New("cache entry is in use")
+		return false, errors.New("cache entry is in use")
 	}
 	if entry != nil {
 		info, err := os.Stat(filepath.Join(s.root, key))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if entry.Volume != s.root || entry.ProtectionKey != "" || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
-			return nil
+			return false, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
-		return err
+		return false, err
 	}
 	if kind == "files" && !s.private {
 		s.chunks.remove(name)
 	}
 	s.evictions.Add(1)
-	return os.RemoveAll(s.usesDir(key))
+	return true, os.RemoveAll(s.usesDir(key))
 }
 
 // Evictions invalidates completed prefetch hints even if the queue never

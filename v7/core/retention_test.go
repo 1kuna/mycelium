@@ -318,3 +318,41 @@ func TestAQueueThatWasOffCleansUp(t *testing.T) {
 		t.Error("the job is still there")
 	}
 }
+
+func TestResumeRefusesExpiredCheckpoint(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	save := ref(9)
+	e.blobs.add(save)
+	must(t, e.q.FileStored(e.ctx, save))
+	// Older queues saved this terminal state on infrastructure failure.
+	// The retained row remains readable after the file retention window.
+	_, err := e.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "failed-save", Spec: spec("resume"), State: contract.StateFailed,
+			Diagnostic: "infrastructure_retries_exhausted", Queued: t0, FinishedAt: tptr(t0), Revision: 2,
+			Checkpoint: &store.Checkpoint{Generation: 1, Files: contract.FileManifest{"save": save}}})
+	})
+	must(t, err)
+	e.reopen()
+	e.clock.Advance(DefaultFileRetention + time.Second)
+	condemned, err := e.q.CondemnFiles(e.ctx, e.clock.Now().Add(-DefaultFileRetention))
+	must(t, err)
+	if len(condemned) != 1 || condemned[0] != save {
+		t.Fatalf("expected the sweep to condemn the saved file, got %v", condemned)
+	}
+	e.blobs.expire(condemned...)
+	must(t, e.q.FinishFileSweep(e.ctx, condemned))
+	j := e.job("failed-save")
+	if !j.FilesExpired {
+		t.Fatal("fixture should report expired files")
+	}
+	if action := j.FailureAction(); strings.Contains(action, "resume") || !strings.Contains(action, "resubmit") {
+		t.Errorf("failure action still promises a checkpoint: %q", action)
+	}
+	if got, err := e.q.Resume(e.ctx, j.ID, contract.ResumeJobRequest{IfRevision: j.PauseRevision}); code(err) != contract.CodeResultExpired {
+		t.Errorf("resume with expired files: state %q, error %v", got.State, err)
+	}
+	if got := e.job(j.ID); got.State != contract.StateFailed || got.Revision != j.Revision {
+		t.Fatalf("refused resume changed the retained job: state %q, revision %d", got.State, got.Revision)
+	}
+}

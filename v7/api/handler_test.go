@@ -339,7 +339,7 @@ func allRoutes() []string {
 	sha := strings.Repeat("b", 64)
 	out := []string{}
 	for _, r := range []string{
-		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
+		contract.RoutePing, contract.RouteSubmit, contract.RouteSubmission, contract.RouteSubmitNotify, contract.RouteReplicas, contract.RouteJob, contract.RouteJobLedger,
 		contract.RouteJobLogs, contract.RouteAttachNotify, contract.RoutePriority, contract.RoutePause, contract.RouteResume, contract.RouteCancel, contract.RouteWithdrawReplica, contract.RouteCancelKey,
 		contract.RouteWait, contract.RouteStatus, contract.RouteStatusPage, contract.RouteWatch, contract.RouteHealth, contract.RouteIdleRelease, contract.RouteResolve, contract.RoutePortability,
 		contract.RouteExtensionAdd, contract.RouteExtensionGet, contract.RouteReceiver, contract.RouteBlob,
@@ -556,6 +556,9 @@ func TestBodyLimitsAndStrictDecoding(t *testing.T) {
 	}
 	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"} {}`}); w.Code != 400 {
 		t.Errorf("two JSON values accepted: %d", w.Code)
+	}
+	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"}]`}); w.Code != 400 {
+		t.Errorf("trailing delimiter accepted: %d", w.Code)
 	}
 }
 

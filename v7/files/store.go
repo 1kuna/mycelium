@@ -297,13 +297,26 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	if err != nil || ok {
 		return err
 	}
-	return s.putVerified(ctx, r, ref, false)
+	return s.putVerified(ctx, r, ref, uploadBlob)
 }
 
-// putVerified stores r. back says that the queue has it from a machine that kept
-// it, so it stays removed if retention removed it meanwhile.
-func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, back bool) error {
-	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
+// Only a new upload registers the file and may supersede expiry.
+// A checkpoint repair replaces a corrupt local copy.
+type publication int
+
+const (
+	uploadBlob publication = iota
+	returnBlob
+	repairBlob
+)
+
+func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, mode publication) error {
+	stage := "upload"
+	if mode == repairBlob {
+		stage = "checkpoint repair"
+		r = contextReader{ctx, r}
+	}
+	release, err := s.reserve(uint64(ref.SizeBytes), stage)
 	if err != nil {
 		return err
 	}
@@ -313,7 +326,7 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 	if err := copyVerifiedFile(r, tmp, ref); err != nil {
 		return err
 	}
-	return s.place(ctx, ref, tmp, back)
+	return s.place(ctx, ref, tmp, mode)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
@@ -393,32 +406,35 @@ func (s *Store) presentLocal(sha string, size int64) (bool, error) {
 
 // place publishes verified local bytes, then commits their index entry
 // before acknowledgement.
-func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, back bool) error {
+func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, mode publication) error {
 	release, err := s.lockPublication(ctx, ref.SHA256)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err := s.placeLocked(ref, path, false, back); err != nil {
+	if err := s.placeLocked(ref, path, mode); err != nil {
 		return err
 	}
-	if s.stored != nil && !back {
+	if s.stored != nil && mode == uploadBlob {
 		return s.stored(ref)
 	}
 	return nil
 }
 
-func (s *Store) placeLocked(ref contract.FileRef, path string, replace, back bool) error {
+func (s *Store) placeLocked(ref contract.FileRef, path string, mode publication) error {
 	sha := ref.SHA256
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if back {
+	if mode != uploadBlob {
 		if gone, err := exists(s.gonePath(sha)); gone || err != nil {
+			if gone && mode == repairBlob {
+				return errCheckpointExpired
+			}
 			return err
 		}
 	}
-	if err := s.install(ref, path, replace); err != nil {
+	if err := s.install(ref, path, mode == repairBlob); err != nil {
 		return err
 	}
 	s.damaged.Delete(sha)
@@ -442,6 +458,15 @@ func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
 	}
 	s.unsynced.Store(s.blobPath(sha), true)
 	if err := localfs.RenameDurable(path, s.blobPath(sha)); err != nil {
+		// A crash after rename can leave the completed session without its
+		// upload file, while an expiry marker still hides the destination.
+		// Discard unusable progress so the sender can open a fresh session.
+		if missing(err) && path == s.uploadPath(sha) {
+			if present, statErr := exists(path); !present && statErr == nil {
+				s.clearUpload(sha)
+				return errUploadMissing
+			}
+		}
 		return err
 	}
 	if err := os.Remove(s.gonePath(sha)); missing(err) {
@@ -649,33 +674,43 @@ func (s *Store) savePrefix(next uploadState, _ int64, _ hash.Hash) error {
 
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef) error {
+func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
-			return errUploadConflict
+			return uploadState{}, errUploadConflict
 		}
-		return nil
+		if st.Size != 0 {
+			return st, nil
+		}
+		if present, err := exists(s.uploadPath(ref.SHA256)); present || err != nil {
+			return st, err
+		}
+		// POST finishes empty uploads. If the rename already moved the
+		// payload, restart the session while still holding its writer lock.
+		s.clearUpload(ref.SHA256)
 	} else if !missing(err) {
-		return err
+		return uploadState{}, err
 	}
 	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
 	if err != nil {
-		return err
+		return uploadState{}, err
 	}
 	defer release()
 	f, err := os.OpenFile(s.uploadPath(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return uploadState{}, err
 	}
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return err
+		return uploadState{}, err
 	}
-	return s.writeUpload(uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes})
+	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes}
+	return st, s.writeUpload(st)
 }
 
 var (
 	errUploadConflict    = errors.New("upload conflicts with an open session")
 	errUploadInterrupted = errors.New("upload request interrupted")
+	errUploadMissing     = errors.New("upload session not found")
 )
 
 // saveEvery bounds the bytes a cut connection costs: progress is synced and
@@ -769,7 +804,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
+	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), uploadBlob); err != nil {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))

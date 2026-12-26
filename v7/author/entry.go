@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -67,6 +68,17 @@ func decodeEntry(data []byte, adapterPath, name string, narrow *string) (selecte
 	}
 	return p, root, nil
 }
+
+// BlockedRetry carries the identity of a pending submission but no paths
+// to upload. Its original reply may have been lost.
+type BlockedRetry struct {
+	error
+	Spec        contract.Spec
+	Receipt     string
+	Fingerprint string
+}
+
+func (e *BlockedRetry) Unwrap() error { return e.error }
 
 // LockEntry freezes source and inputs privately, then adopts or publishes
 // a receipt under the checkout lock. The upload pin protects those bytes
@@ -374,9 +386,40 @@ func lockSelected(ctx context.Context, root string, p selected, o contract.Overr
 	if err = ownFolder(receipts); err != nil {
 		return contract.Submission{}, nil, err
 	}
+	// Unlike priority, --preemptible participates in the queue fingerprint.
+	pl.Preemptible = pl.Preemptible || o.Preemptible
 	dir, r, release, err := pl.stageEntry(ctx, receipts, key, beforePublish)
 	if err != nil {
 		return contract.Submission{}, nil, err
+	}
+	if r.reusedStage {
+		source := manifest{}
+		for name, ref := range r.Spec.Files {
+			if contract.SourcePart(name) {
+				source[name] = fileRef{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+			}
+		}
+		if err := pl.checkSource(dir, source); err != nil {
+			defer release()
+			path := filepath.Join(dir, "receipt.json")
+			if r.Fingerprint == "" {
+				// An older receipt can only be reconstructed if this client
+				// understands every field that contributed to the fingerprint.
+				f, readErr := os.Open(path)
+				if readErr != nil {
+					return contract.Submission{}, nil, readErr
+				}
+				defer f.Close()
+				decoder := json.NewDecoder(f)
+				decoder.DisallowUnknownFields()
+				if decoder.Decode(&receipt{}) != nil {
+					return contract.Submission{}, nil, refusal(64, "this saved submission needs a newer myce. Retry with the same key after updating")
+				}
+				r.Spec.Preemptible = r.Spec.Preemptible || o.Preemptible
+				r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
+			}
+			return contract.Submission{}, nil, &BlockedRetry{err, r.Spec, path, r.Fingerprint}
+		}
 	}
 	sub, err := stagedSubmission(dir, r)
 	if err != nil {
@@ -407,6 +450,7 @@ func (pl *plan) existingStage(dir, key string) (receipt, bool, error) {
 		}
 		return receipt{}, false, refusal(65, msg+"; use a new --key to create another job")
 	}
+	r.reusedStage = true
 	return r, r.JobID == "" || uploading(dir), nil
 }
 
@@ -478,7 +522,8 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		return "", receipt{}, nil, err
 	}
 	defer unlock()
-	current, ready, err := pl.existingStage(dir, key)
+	dir = dirFor(r.Key)
+	current, ready, err := pl.existingStage(dir, r.Key)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -534,7 +579,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 		return contract.Submission{}, err
 	}
 	for name, file := range r.Uploads {
-		if name == "files/.myce-source.tar" {
+		if name == "files/"+contract.SourceBundle {
 			sub.Source = filepath.Join(dir, file)
 		} else {
 			sub.LocalInputs[strings.TrimPrefix(name, "files/")] = filepath.Join(dir, file)
@@ -569,6 +614,9 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	p, root, err := decodeEntry(data, path, entry, platform)
 	if err != nil {
 		return sub, err
+	}
+	if err := p.supplyTools(ctx, root); err != nil {
+		return sub, refusal(64, err.Error())
 	}
 	return preview(ctx, root, p, contract.Overrides{Platform: platform})
 }
@@ -641,7 +689,8 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r.Fingerprint = contract.SubmissionFingerprint(r.Spec)
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}

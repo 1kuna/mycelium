@@ -47,6 +47,17 @@ func (c *Client) Job(ctx context.Context, id, view string) (contract.Job, error)
 	return job, c.Call(ctx, http.MethodGet, path, nil, &job)
 }
 
+// SubmissionJob checks whether a previous submit succeeded without
+// uploading anything, even if the queue does not support this route.
+func (c *Client) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	var job contract.Job
+	err := c.Call(ctx, http.MethodPost, "/api/submissions", lookup, &job)
+	if err == nil && (job.ID == "" || job.Spec.Project != lookup.Project || job.Spec.SubmissionKey != lookup.Key) {
+		return contract.Job{}, errors.New("queue returned a different submission")
+	}
+	return job, err
+}
+
 // WaitSeconds is how long one POST /api/wait is held by the queue.
 const WaitSeconds = 25
 

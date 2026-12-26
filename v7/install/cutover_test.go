@@ -358,7 +358,6 @@ func TestRedeemRefusesPlaintextFromTheNetwork(t *testing.T) {
 	}{{"192.0.2.7:4000", false, 403}, {"127.0.0.1:4000", false, 403}, {"192.0.2.7:4000", true, 403}} {
 		req := httptest.NewRequest(http.MethodPost, "/api/invites/redeem", strings.NewReader(`{"ticket":"unknown","host":"h"}`))
 		req.RemoteAddr = c.remote
-		req.TLS = nil
 		if c.tls {
 			req.TLS = &tls.ConnectionState{}
 		}

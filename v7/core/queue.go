@@ -294,6 +294,7 @@ func Open(cfg Config) (*Queue, error) {
 		return nil, err
 	}
 	q.openedAt = q.clock.Now()
+	db.ShareEnvironments()
 	return q, nil
 }
 

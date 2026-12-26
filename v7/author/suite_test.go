@@ -60,6 +60,20 @@ func TestWorktreeWithoutCommit(t *testing.T) {
 	}
 }
 
+func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T) {
+	dir, run := checkout(t, map[string]string{
+		".myce-source.tar": "reserved name",
+		"data.txt":         strings.Repeat("data", 512<<10),
+	})
+	pl := plan{root: dir, selected: selected{Source: source{Git: strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, _, err := pl.freezeSource(ctx, t.TempDir())
+	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "clean relative file names") {
+		t.Fatalf("rejected archive: %v (context: %v)", err, ctx.Err())
+	}
+}
+
 // A job gets the files on disk, whatever is staged, and never an ignored
 // file, a credential or a nested repository. The checkout stays as it was.
 func TestSnapshotWorktree(t *testing.T) {
@@ -277,6 +291,22 @@ func TestSuiteTools(t *testing.T) {
 	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
+	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
+		t.Chdir(bare)
+		const adapter = "adapter.yaml"
+		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [uv, run, a.py]}\n    needs: {tools: [uv, ffmpeg]}\n"})
+		resolved, err := Advice(t.Context(), adapter, "check", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, _ := freezeEntry(t, adapter, "check", contract.Overrides{})
+		if resolved.Spec.Environment.LockFile != sub.Spec.Environment.LockFile ||
+			resolved.Spec.SubmissionKey != sub.Spec.SubmissionKey ||
+			!slices.Equal(resolved.Spec.Needs.Tools, sub.Spec.Needs.Tools) {
+			t.Fatalf("resolve: %q %v; submit: %q %v", resolved.Spec.Environment.LockFile,
+				resolved.Spec.Needs.Tools, sub.Spec.Environment.LockFile, sub.Spec.Needs.Tools)
+		}
+	})
 	// A script without an extension names an exact Python.
 	dir, _ = checkout(t, map[string]string{"tools/run": "#!/bin/sh\nexec uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
 	if s = suiteFor(dir, "tools/run", "pytest"); !slices.Equal(s.supplied, []string{"python 3.12.15", "uv 0.9"}) {
@@ -524,6 +554,29 @@ func TestTrials(t *testing.T) {
 	}
 	if _, err := trialPieces([][]string{{"a"}, {"b"}}, []string{"a", "b"}); err == nil {
 		t.Fatal("trials with no shared program")
+	}
+}
+
+func TestReturnFilesFailsWhenItCannotWriteStartMarkers(t *testing.T) {
+	for _, name := range []string{".myce-start", ".myce-tick"} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			if err := os.Mkdir(filepath.Join(work, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil)
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Dir = work
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil || err == nil || !strings.Contains(string(out), name) {
+				t.Fatalf("marker failure: %v (context: %v)", err, ctx.Err())
+			}
+			if _, err := os.Stat(filepath.Join(work, "ran")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command ran without its marker: %v", err)
+			}
+		})
 	}
 }
 

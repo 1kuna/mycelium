@@ -473,15 +473,7 @@ func (r *route) allows(ids []string) bool {
 	if r.est.Comparisons.For(ids).Blocker(j.VerifiedOnly) != "" {
 		return false
 	}
-	if r.v.Extension == "" || j.Recheck || len(ids) == 0 {
-		return true
-	}
-	if len(ids) == 1 {
-		return !j.FailedDevice(*r.v, r.m.v.Ready, ids[0])
-	}
-	on := *r.v
-	on.Cards = len(ids)
-	return !slices.Contains(r.m.v.Ready, contract.FailedKey(on)+"/"+contract.CheckDeviceSet(ids))
+	return j.QualifiedDevices(*r.v, r.m.v.Ready, ids)
 }
 
 // blocked is what keeps a route from starting now although it could later.

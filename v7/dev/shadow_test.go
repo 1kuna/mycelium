@@ -59,3 +59,18 @@ func TestShadowOnlyWatches(t *testing.T) {
 		t.Fatalf("wrote %s", got)
 	}
 }
+
+func TestShadowRetriesAfterWriteFailure(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "logs")
+	s := &shadow{planner: &fixedPlanner{}, path: filepath.Join(dir, "shadow.jsonl")}
+	snap := contract.Snapshot{Now: time.Unix(0, 0).UTC()}
+	s.decide(snap, contract.Plan{}) // The parent directory is temporarily missing.
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s.decide(snap, contract.Plan{})
+	body, err := os.ReadFile(s.path)
+	if err != nil || !strings.Contains(string(body), `"passes":2`) {
+		t.Fatalf("shadow did not record both passes after write recovered: %s (%v)", body, err)
+	}
+}

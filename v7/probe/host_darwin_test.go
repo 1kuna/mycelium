@@ -5,8 +5,10 @@ import (
 	"math"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -75,5 +77,30 @@ func TestAvailableMemoryIsFreePlusFileCache(t *testing.T) {
 	}
 	if best > limit {
 		t.Fatalf("available memory is %.0f bytes from vm_stat's free plus file-backed pages", best)
+	}
+}
+
+// The power callback holds only the descriptor, so a collection between
+// registration and the first notification must leave it usable.
+func TestSleepNoticePipeSurvivesGC(t *testing.T) {
+	notices := make(chan struct{}, 1)
+	var fd int
+	reader := listenForSleep(notices, func(writeFD uintptr) bool {
+		fd = int(writeFD)
+		return true
+	})
+	if reader == nil {
+		t.Fatal("could not open sleep notification pipe")
+	}
+	defer reader.Close()
+	runtime.GC()
+	runtime.GC()
+	if _, err := unix.Write(fd, []byte{'s'}); err != nil {
+		t.Fatalf("power callback cannot write its notification: %v", err)
+	}
+	select {
+	case <-notices:
+	case <-time.After(time.Second):
+		t.Fatal("notification did not reach the watcher")
 	}
 }

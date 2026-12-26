@@ -1020,6 +1020,10 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 	root := t.TempDir()
 	sweep := files.NewSweeper(0)
 	c := newCacheAt(root, sweep, &stepRunner{}, contract.SystemClock{})
+	// The installer writes no packages. Use a small real volume so the
+	// reservation and both competing writes fit above the disk floor.
+	const staging = 256 << 20
+	c.fixedStaging = staging
 	r := sourceLockFixture(t, "registry")
 	selectIsolatedRecipe(&r, "fixture")
 	r = r.SelectImage()
@@ -1037,7 +1041,6 @@ func TestIsolatedBuildHoldsDiskHeadroomDuringInstaller(t *testing.T) {
 			probeErr = err
 			return
 		}
-		staging := r.IsolatedStagingBytes(0)
 		if free <= files.Floor(total)+3*staging {
 			probeErr = fmt.Errorf("fixture lacks headroom after mount: %d bytes free", free)
 			return

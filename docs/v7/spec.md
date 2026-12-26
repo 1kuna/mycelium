@@ -163,6 +163,13 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   it to `spec.files[".myce-source.tar"].sha256` in the receipt printed by
   `myce run --entry NAME`. The archive itself is not copied into the work
   directory. This digest covers the archive bytes before input overlays.
+  A source over 1 MiB can travel in parts of about 4 MiB, named
+  `.myce-source.tar.NNNNNN`, so an edit resends and stores only the parts it
+  touches. A file of 4 MiB or more travels alone, and no other part exceeds
+  8 MiB. `.myce-source.tar` then only records a digest of the parts, so its
+  digest still changes with any file. The default submission key covers the
+  parts too. A worker that does not report `source_parts` is never given
+  such a job.
   Git sources are frozen from a resolved tree, with no commit ID in the
   archive's file reference. The environment variable is absent when there
   is no source archive. Job and activation environment settings cannot set it.
@@ -538,6 +545,12 @@ status codes and error codes. Specifics a writer can miss:
   `X-Myce-Completion-Target`. A new job whose target has no completion
   registration in its project is refused with `completion_target_unregistered`.
   The Python client safely replays keyed submissions after a lost reply.
+- `POST /api/submissions` looks up a pending submission by `project`,
+  `submission_key` and the folded spec's `fingerprint`. It returns the
+  public job, 404 for no bound job or 409 for a different fingerprint.
+  It never creates a job. A client that refuses an older frozen source
+  can recover an accepted job without sending any source or lock files.
+  If lookup is unavailable, retry with the same key.
 - `POST /api/jobs/{id}/notify` takes `{"project":"p","target":"done"}`
   under job control authorization. It binds the parent job to a completion
   receiver in its owning project and returns `{"delivery_id":"job-completion/JOB"}`.

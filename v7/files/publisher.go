@@ -93,7 +93,7 @@ const checkpointStatusMode = 0644
 func parseMarker(data []byte) (marker, error) {
 	var m marker
 	if len(data) > markerLimit || json.Unmarshal(data, &m) != nil || m.Protocol != contract.CheckpointProtocolFiles ||
-		m.Body.Generation <= 0 || len(m.Body.Files) == 0 {
+		m.Body.Generation <= 0 {
 		return m, errInvalidGeneration
 	}
 	prefix := contract.CheckpointGenerationDir + strconv.FormatInt(m.Body.Generation, 10) + "/"
@@ -105,6 +105,9 @@ func parseMarker(data []byte) (marker, error) {
 		if !strings.HasPrefix(name, prefix) || !cleanName(name) || !validRef(ref) {
 			return m, errInvalidGeneration
 		}
+	}
+	if len(m.Body.Files) == 0 {
+		return m, errInvalidGeneration
 	}
 	return m, nil
 }

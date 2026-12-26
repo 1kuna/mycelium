@@ -118,7 +118,7 @@ func (p *pass) place(j *job) {
 		// First respect isolation, interactive reserves and protected starts.
 		// Only then prefer a route that already passed the result check.
 		if slices.ContainsFunc(now, (*route).matched) {
-			now = preferMatched(now)
+			now = slices.DeleteFunc(now, func(r *route) bool { return !r.matched() })
 			wait = slices.DeleteFunc(wait, func(r *route) bool { return !r.matched() })
 			due = slices.DeleteFunc(due, func(r *route) bool { return !r.matched() })
 		}

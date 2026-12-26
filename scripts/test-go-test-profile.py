@@ -177,6 +177,19 @@ esac
             ])
             self.assertFalse((root / 'started').exists())
 
+    def test_release_keeps_restored_cache_without_an_explicit_gocache(self):
+        script = Path(__file__).with_name('gate-test-home.sh')
+        run = subprocess.run(['bash', '-ec', """
+            unset GOCACHE
+            go() { echo "$HOME/$2"; }
+            source "$1"
+            old=$HOME
+            isolate_test_home
+            [[ $HOME != "$old" ]]
+            bash -ec '[[ $GOCACHE == "$1/GOCACHE" && $GOMODCACHE == "$1/GOMODCACHE" ]]' _ "$old"
+        """, '_', script], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_timeout_and_exit(self):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
         with tempfile.TemporaryDirectory() as folder:

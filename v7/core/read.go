@@ -31,13 +31,14 @@ func (q *Queue) find(id string) (*store.Job, error) {
 	// Every committed job has a row. An exact match sorts first and
 	// wins even if the same prefix also names a longer ID.
 	var matched string
+	var row []byte
 	var found *store.Job
 	var ambiguous bool
 	var invalid error // the row was read, and isn't a job
 	err := q.read(func(tx *store.Tx) error {
-		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, _ []byte) error {
+		if err := tx.Scan(store.Jobs, "id >= ? AND id < ? ORDER BY id LIMIT 2", []any{id, id + "\xff"}, func(jid string, data []byte) error {
 			if matched == "" {
-				matched = jid
+				matched, row = jid, data
 			} else {
 				ambiguous = matched != id
 			}
@@ -45,7 +46,7 @@ func (q *Queue) find(id string) (*store.Job, error) {
 		}); err != nil || matched == "" || ambiguous {
 			return err
 		}
-		if found, invalid = tx.Job(matched); errors.Is(invalid, store.ErrCorrupt) {
+		if found, invalid = tx.DecodeJob(row); errors.Is(invalid, store.ErrCorrupt) {
 			return invalid
 		}
 		return nil
@@ -78,6 +79,22 @@ func (q *Queue) lookup(id string) *store.Job {
 		return j
 	}
 	return q.storedJob(id)
+}
+
+// SubmissionJob reads the original binding even after a restart. A miss
+// never submits work or binds a reserved key.
+func (q *Queue) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	q.mu.RLock()
+	sub, j, err := q.submission(lookup.Project, lookup.Key)
+	if err == nil {
+		switch {
+		case j == nil:
+			err = apiErr(404, contract.CodeJobUnknown, "no job for this submission")
+		case sub.Fingerprint != lookup.Fingerprint:
+			err = apiErr(409, contract.CodeSubmissionConflict, "the saved submission differs from the job bound to that key")
+		}
+	}
+	return q.replyJob(j, err, q.mu.RUnlock)
 }
 
 // Job answers GET /api/jobs/{id}.

@@ -117,10 +117,13 @@ func answers(g guest) error {
 	go func() {
 		for time.Now().Before(stop) {
 			c, err := g.dial(port)
-			if err == nil {
+			if err == nil && c != nil {
 				c.Close()
 				up <- true
 				return
+			}
+			if err == nil {
+				err = errors.New("guest: dial returned no connection")
 			}
 			select {
 			case <-last:

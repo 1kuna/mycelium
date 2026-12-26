@@ -782,8 +782,8 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
-			// A replacement worker must advertise what it can build itself.
-			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages = false, false
+			// A replacement worker must advertise what it can build and unpack itself.
+			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages, rec.Inventory.SourceParts = false, false, false
 			rec.Leaving, rec.Previous = false, nil
 			// The installers are gone, but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
@@ -1227,6 +1227,40 @@ func deliveryStart(a *store.Attempt) contract.Start {
 	return contract.Start{AfterOpenings: a.AfterOpenings, Job: a.Ref.Job, Machine: a.Machine, Variant: a.Variant, Devices: a.Devices, Whole: a.Whole, Cores: a.Cores, Expected: a.Expected, WholePeaks: a.WholePeaks}
 }
 
+// First offers and replays need the same permission and physical devices.
+// Only a first offer needs to charge capacity again.
+func (q *Queue) startBlocker(j *store.Job, l *contract.Launch, m *contract.MachineView) string {
+	job := q.jobView(j, nil)
+	v := &l.Variant
+	if why, _ := job.Never(v, m, false); why != "" {
+		return why
+	}
+	if !m.Lending {
+		return contract.ReasonOwnerBusy
+	}
+	if !job.QualifiedDevices(*v, m.Ready, l.Devices) {
+		return contract.CauseQualificationFailed
+	}
+	lane, _ := m.Inventory.Lane(v.Target)
+	for _, id := range l.Devices {
+		i := slices.IndexFunc(m.Inventory.Devices, func(d contract.Device) bool { return d.ID == id })
+		if i < 0 || m.DevicesOff[id] != "" {
+			return "device unavailable"
+		}
+		d := m.Inventory.Devices[i]
+		if d.Fault != "" || !lane.DeviceFor(*v, d, "") {
+			return "device unavailable"
+		}
+		if identity, ok := l.DeviceIdentities[id]; l.DeviceIdentities != nil && (!ok || identity != d.Identity) {
+			return "device identity changed"
+		}
+		if q.policy.DeviceHeld(m.ID, d, &job, v) {
+			return contract.ReasonExtensionDeviceHold
+		}
+	}
+	return ""
+}
+
 // admitStarts checks grants in plan order against the check-in that would
 // deliver them. Reconciliation and first offer share one custody write.
 func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, c contract.Checkin, builds []*contract.Build, reply *contract.CheckinReply) error {
@@ -1316,6 +1350,8 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			withdrawn = "worker cannot enforce the granted RAM limit"
 		case d.Launch.StartBy != nil && w.now.After(*d.Launch.StartBy):
 			withdrawn = "start deadline passed"
+		default:
+			withdrawn = q.startBlocker(w.jobOr(a.Ref.Job), d.Launch, mv)
 		}
 		if withdrawn != "" {
 			q.withdrawGrant(w, a, c, nil, withdrawn)

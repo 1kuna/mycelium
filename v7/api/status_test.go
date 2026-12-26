@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -339,9 +340,9 @@ func TestStatusQueries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	data, _ := io.ReadAll(z)
-	if !json.Valid(data) {
-		t.Errorf("gzip body is not JSON")
+	data, err := io.ReadAll(z)
+	if err != nil || !json.Valid(data) {
+		t.Errorf("invalid gzip JSON response: %v", err)
 	}
 }
 
@@ -441,5 +442,23 @@ func TestIdleSpellsUseLatestFinishOnEachSlot(t *testing.T) {
 	if len(spells) != 3 || spells[0].hours != 3 || !spells[0].defect || !spells[0].opportunity ||
 		spells[1].hours != 2 || spells[2].hours != 0.5 {
 		t.Fatalf("idle spells = %+v", spells)
+	}
+}
+
+func TestStatusAndWatchHonorGzipPreference(t *testing.T) {
+	watch := &Watch{}
+	watch.last.Store(&seen{snap: contract.Snapshot{Now: t0}})
+	h := Handler(newFake(), fakeBlobs{}, Options{Token: token, Watch: watch})
+	for _, path := range []string{"/api/status", "/api/watch"} {
+		for _, tc := range []struct{ header, encoding string }{
+			{"br, GZIP;q=0.8", "gzip"},
+			{"br, gzip;q=0.000, *;q=1", ""},
+			{"x-gzip-example", ""},
+		} {
+			w := serve(h, call{method: "GET", path: path, header: map[string]string{"Accept-Encoding": tc.header}})
+			if got := w.Header().Get("Content-Encoding"); w.Code != http.StatusOK || got != tc.encoding {
+				t.Errorf("%s with %q: status %d, encoding %q, want %q", path, tc.header, w.Code, got, tc.encoding)
+			}
+		}
 	}
 }

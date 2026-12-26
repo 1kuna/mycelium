@@ -771,7 +771,7 @@ func (w *worker) start(ctx context.Context) error {
 		return err
 	}
 	inv.BinarySHA256, inv.WorkerService, inv.MovesJobs = w.cfg.BinarySHA256, w.cfg.WorkerService, w.cfg.Node.MovesJobs
-	inv.WheelImages = false
+	inv.WheelImages, inv.SourceParts = false, true
 	w.cfg.Envs.RecoverBuilds(ctx)
 	inv.IsolatedEnvironmentBuilds = "worker has no isolated build runtime"
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
@@ -1147,11 +1147,11 @@ func (w *worker) cycle(ctx context.Context) {
 		}
 	}
 	w.diskBuilds = nil
-	// A build can withdraw its capability while the old inventory is in flight.
-	if c.Inventory != nil && c.Inventory.IsolatedEnvironmentBuilds == w.inventory.IsolatedEnvironmentBuilds &&
-		c.Inventory.WheelImages == w.inventory.WheelImages && c.Inventory.WheelImageProbePending == w.inventory.WheelImageProbePending &&
-		c.Inventory.WheelImageViewFailure == w.inventory.WheelImageViewFailure && sameTools(*c.Inventory, w.inventory) {
-		w.sentInv = true
+	// Inventory can change while the queue acknowledges an earlier report.
+	if c.Inventory != nil {
+		current := w.inventory
+		_, current.ResidentStages = w.cfg.API.(contract.PipelineControl)
+		w.sentInv = sameInventory(*c.Inventory, current)
 	}
 	if !w.saved {
 		w.saved = writeAtomic(sessionPath(w.cfg.Node.StateRoot), []byte(w.session)) == nil
@@ -2298,10 +2298,12 @@ func recordToolChecks(asked, found *[]string, versions *map[string]string, check
 	return true
 }
 
-func sameTools(sent, current contract.Inventory) bool {
-	return slices.EqualFunc(sent.ExecutionLanes(), current.ExecutionLanes(), func(a, b contract.ExecutionLane) bool {
-		return a.ToolProbeFailed == b.ToolProbeFailed && slices.Equal(a.ToolsAsked, b.ToolsAsked) && maps.Equal(a.ToolVersions, b.ToolVersions)
-	})
+func sameInventory(sent, current contract.Inventory) bool {
+	// A durable check-in can round-trip through JSON, where omitted fields
+	// can make nil and empty slices indistinguishable.
+	a, aErr := json.Marshal(sent)
+	b, bErr := json.Marshal(current)
+	return aErr == nil && bErr == nil && bytes.Equal(a, b)
 }
 
 // apply carries out a reply. Every directive is idempotent by Ref.
@@ -2381,6 +2383,9 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv, err := w.cfg.Prober.Inventory(ctx)
 	if err != nil {
 		log.Printf("worker: inventory: %v", err)
+		w.mu.Lock()
+		w.readInv = true
+		w.mu.Unlock()
 		return
 	}
 	w.mu.Lock()
@@ -2390,7 +2395,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.Tools, inv.ToolsAsked = w.inventory.Tools, w.inventory.ToolsAsked
 	inv.DarwinJobSlots = w.inventory.DarwinJobSlots
 	inv.DarwinJobRetirement = w.inventory.DarwinJobRetirement
-	inv.WheelImages = w.inventory.WheelImages
+	inv.WheelImages, inv.SourceParts = w.inventory.WheelImages, w.inventory.SourceParts
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds

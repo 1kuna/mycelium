@@ -71,6 +71,8 @@ func writeFailure(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 	case errors.Is(err, errUploadConflict):
 		writeError(w, http.StatusConflict, "file_upload_conflict", "upload conflicts with stored state")
+	case errors.Is(err, errUploadMissing):
+		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
 	case errors.Is(err, errUploadInterrupted), errors.Is(err, context.Canceled):
 		writeError(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
 	default:
@@ -174,13 +176,21 @@ func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
 	}
 }
 
-// askHolder asks a machine for a file it holds.
-func (s *Store) askHolder(ctx context.Context, h contract.FileHolder, method, sha string, from http.Header) (*http.Response, error) {
+func (s *Store) holderRequest(ctx context.Context, h contract.FileHolder, method, sha string) (*http.Request, error) {
 	req, err := http.NewRequestWithContext(ctx, method, h.URL+blobsPath+sha, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
+	return req, nil
+}
+
+// askHolder asks a machine for a file it holds.
+func (s *Store) askHolder(ctx context.Context, h contract.FileHolder, method, sha string, from http.Header) (*http.Response, error) {
+	req, err := s.holderRequest(ctx, h, method, sha)
+	if err != nil {
+		return nil, err
+	}
 	for _, name := range []string{"Range", "If-Range", acceptHeader} {
 		if v := from.Get(name); v != "" {
 			req.Header.Set(name, v)
@@ -265,20 +275,28 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &manifest) {
 		return
 	}
-	var need uint64
+	sizes := make(map[string]int64, len(manifest))
 	for _, ref := range manifest {
 		if !validRef(ref) {
 			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file identity")
 			return
 		}
-		ok, err := s.present(ref.SHA256, ref.SizeBytes)
+		if size, seen := sizes[ref.SHA256]; seen && size != ref.SizeBytes {
+			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "one file digest has conflicting sizes")
+			return
+		}
+		sizes[ref.SHA256] = ref.SizeBytes
+	}
+	var need uint64
+	for sha, size := range sizes {
+		ok, err := s.present(sha, size)
 		var api *contract.APIError
 		if err != nil && !(errors.As(err, &api) && api.Code == contract.CodeFileStoreUnavailable) {
 			writeFailure(w, err)
 			return
 		}
 		if !ok {
-			need += min(uint64(ref.SizeBytes), ^uint64(0)-need)
+			need = contract.AddBytes(need, uint64(size))
 		}
 	}
 	if err := s.admitRequest(need, "preflight"); err != nil {
@@ -349,8 +367,7 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
-		w.Header().Set("Upload-Length", strconv.FormatInt(st.Size, 10))
+		setUploadProgress(w, st)
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPatch:
 		s.patch(w, r, sha)
@@ -359,10 +376,14 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func setUploadProgress(w http.ResponseWriter, st uploadState) {
+	w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
+	w.Header().Set("Upload-Length", strconv.FormatInt(st.Size, 10))
+}
+
 func uploadReadFailure(w http.ResponseWriter, err error) {
 	if missing(err) {
-		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
-		return
+		err = errUploadMissing
 	}
 	writeFailure(w, err)
 }
@@ -401,12 +422,12 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	if err := s.createUpload(ref); err != nil {
+	st, err := s.createUpload(ref)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	if ref.SizeBytes == 0 {
-		st, _ := s.readUpload(ref.SHA256)
 		if st, err = s.appendUpload(st, http.NoBody); err == nil {
 			err = s.finishUpload(st)
 		}
@@ -415,6 +436,8 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set(verifiedHead, ref.SHA256)
+	} else {
+		setUploadProgress(w, st)
 	}
 	w.WriteHeader(http.StatusCreated)
 }

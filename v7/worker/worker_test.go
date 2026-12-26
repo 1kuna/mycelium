@@ -234,6 +234,37 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
+type inventoryChangeAPI struct {
+	*fakeAPI
+	change func()
+}
+
+func (f *inventoryChangeAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	if f.change != nil {
+		f.change()
+		f.change = nil
+	}
+	return f.fakeAPI.Checkin(ctx, c)
+}
+
+func TestCheckinResendsInventoryChangedBeforeAcknowledgment(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.API = &inventoryChangeAPI{fakeAPI: h.api, change: func() {
+		h.w.mu.Lock()
+		h.w.inventory.WorkerService, h.w.sentInv = "pending", false
+		h.w.mu.Unlock()
+	}}
+	h.cycle()
+	h.cycle()
+	if got := h.api.last().Inventory; got == nil || got.WorkerService != "pending" {
+		t.Fatalf("check-in omitted the newer worker service inventory: %+v", got)
+	}
+	h.cycle()
+	if h.api.last().Inventory != nil {
+		t.Fatal("resending inventory after the new report was acknowledged")
+	}
+}
+
 type failedInstaller struct {
 	contract.Runner
 	output string
@@ -4639,6 +4670,38 @@ func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
 	}
 }
 
+type interruptedInventoryProbe struct {
+	contract.Prober
+	calls int
+}
+
+func (p *interruptedInventoryProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
+	p.calls++
+	if p.calls == 1 {
+		return contract.Inventory{}, errors.New("temporary inventory read failure")
+	}
+	inv, err := p.Prober.Inventory(ctx)
+	inv.Devices = nil
+	return inv, err
+}
+
+func TestInventoryRefreshRetriesAfterTransientFailure(t *testing.T) {
+	h := newHarness(t)
+	h.cycle() // Publish the original inventory with its device.
+	h.w.cfg.Prober = &interruptedInventoryProbe{Prober: h.prober}
+	h.w.signal(h.ctx, contract.SignalInventory)
+	h.w.sampleHost(h.ctx)
+	h.w.cycle(h.ctx)
+	if inv := h.api.last().Inventory; inv != nil {
+		t.Fatalf("failed probe replaced the last good inventory: %+v", inv)
+	}
+	h.w.sampleHost(h.ctx)
+	h.w.cycle(h.ctx)
+	if inv := h.api.last().Inventory; inv == nil || len(inv.Devices) != 0 {
+		t.Fatalf("next full sample did not report the removed device: %+v", inv)
+	}
+}
+
 type recordingDiskSweep struct {
 	fakeSweeper
 	needed chan uint64
@@ -5247,6 +5310,9 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if !h.runner.spec(0).PrivateData {
+		t.Fatal("runner was not told the command is private")
+	}
 	output := filepath.Join(h.runner.spec(0).Dirs.Work, "result")
 	if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
 		t.Fatal(err)
@@ -6651,5 +6717,39 @@ func TestAJobsOwnFileIsNoRefusal(t *testing.T) {
 	defer h.w.mu.Unlock()
 	if h.w.attempts[ref1].stop == nil {
 		t.Error("the stop was dropped")
+	}
+}
+
+type lentTestEnvs struct {
+	fakeEnvs
+	released chan []string
+}
+
+func (e lentTestEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan"}, nil
+}
+
+func (e lentTestEnvs) Release(keys ...string) { e.released <- keys }
+
+func TestEphemeralAttemptReturnsEnvironmentLoan(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	released := make(chan []string, 1)
+	h.w.cfg.Envs = lentTestEnvs{released: released}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
+	h.cycle()
+	select {
+	case keys := <-released:
+		if !slices.Equal(keys, []string{"loan"}) {
+			t.Fatalf("released environment keys %v, want [loan]", keys)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the ephemeral attempt did not release its environment")
 	}
 }

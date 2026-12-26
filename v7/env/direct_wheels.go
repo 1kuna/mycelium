@@ -88,10 +88,14 @@ func (c *Cache) wheelRoom(unsized uint64) wheelRoom {
 	}
 }
 
+type archivePlan interface {
+	rewrite(func(directWheel) string) ([]byte, error)
+}
+
 // serveWheels starts a broker for plan. A caller whose disk reservation
 // covers the downloads passes no room.
 // The installer gets an archive only once admit accepts it, if there is one.
-func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, room wheelRoom, plan wheelPlan, admit func(*os.File, int64) error) ([]byte, *wheelServer, error) {
+func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, room wheelRoom, plan archivePlan, admit func(*os.File, int64) error) ([]byte, *wheelServer, error) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, nil, err
@@ -140,6 +144,13 @@ func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, r
 			return
 		}
 		if entry.err != nil {
+			// Only the failed archive goes directly to Pixi. Keep the same
+			// installer and redirect to the lock's original public URL.
+			if pixi, ok := plan.(pixiPlan); ok && pixiBypass(ctx, entry.err) {
+				pixi.fallback()
+				http.Redirect(out, req, entry.wheel.source, http.StatusTemporaryRedirect)
+				return
+			}
 			// uv and runInstaller repeat a gateway error.
 			status := http.StatusUnprocessableEntity
 			if transientWheelFailure(entry.err) {
@@ -165,7 +176,7 @@ func (e *servedWheel) retryable() bool {
 	}
 	select {
 	case <-e.done:
-		return transientWheelFailure(e.err)
+		return !e.wheel.pixi && transientWheelFailure(e.err)
 	default:
 		return false
 	}
@@ -298,6 +309,15 @@ func (w *wheelServer) openProjectWheel(ctx context.Context, scratch string, whee
 }
 
 func (c *Cache) openDirectWheel(ctx context.Context, wheel directWheel, scratch string, retain bool, room wheelRoom) (*os.File, error) {
+	if wheel.pixi && retain {
+		// Serialize lookup and transfer. A stopped writer leaves its
+		// partial archive for the next private attempt to resume.
+		unlock, err := c.lockKeyContext(ctx, "pixi-fetch/"+wheel.digest)
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+	}
 	key := publicWheelDir + "/" + wheel.digest
 	cached := filepath.Join(c.root, key)
 	f, err := c.cachedWheel(ctx, key, cached, scratch, wheel)
@@ -391,7 +411,7 @@ func (r contextReader) Read(b []byte) (int, error) {
 }
 
 func (c *Cache) downloadDirectWheel(ctx context.Context, wheel directWheel, cached, scratch string, retain bool, room wheelRoom) (*os.File, error) {
-	if publicArtifactURL(wheel.source, false) == nil {
+	if publicArtifactURL(wheel.source, false) == nil && !wheel.publicPixiArchive() {
 		return nil, contract.ErrPublicEnvironment
 	}
 	f, settle, err := c.wheelSpool(wheel, cached, scratch, retain)

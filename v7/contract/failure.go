@@ -40,7 +40,7 @@ func (j Job) FailureAction() string {
 	case "task_deadline":
 		return "review the task deadline and resubmit with a new key"
 	case "infrastructure_retries_exhausted":
-		if j.ResumeFiles != nil {
+		if j.ResumeFiles != nil && !j.FilesExpired {
 			return "check fleet health and resume from the retained checkpoint once the infrastructure is repaired"
 		}
 		return "check fleet health, then resubmit once the infrastructure is repaired"

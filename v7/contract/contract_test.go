@@ -122,6 +122,14 @@ func TestEstimateT(t *testing.T) {
 	}
 }
 
+func TestStallStringKeepsFractionalSeconds(t *testing.T) {
+	got := (Stall{QuietSeconds: 1.5, LongestRunSeconds: 2.25, Runs: 2, Machine: "m"}).String()
+	want := "stalled: no CPU, disk, GPU or output for 1.5s on m; 2 finished runs took at most 2.25s"
+	if got != want {
+		t.Fatalf("stall text = %q, want %q", got, want)
+	}
+}
+
 // What a Mac builds for its own jobs is no use to one in a Linux guest, whose
 // environment another machine lends.
 func TestAGuestsEnvironmentIsNotBuiltByItsHost(t *testing.T) {

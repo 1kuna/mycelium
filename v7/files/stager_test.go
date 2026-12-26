@@ -69,6 +69,24 @@ func (s observingSweep) Need(ctx context.Context, root string, bytes uint64) (co
 	return hold, err
 }
 
+func TestStageStopsAfterCancellationAtCopyAdmission(t *testing.T) {
+	cache, work := t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sweep := NewSweeper(0).(*sweeper)
+	sweep.disk = roomy
+	stage := NewStager(cache, "", nil, observingSweep{sweep, cancel})
+	data := []byte("cached input")
+	ref := refOf(data)
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+
+	_, err := stage.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input.txt": ref}}, work)
+	_, statErr := os.Stat(filepath.Join(work, "input.txt"))
+	if !errors.Is(err, context.Canceled) || !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled stage returned %v, destination stat %v", err, statErr)
+	}
+}
+
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	cache, nas := t.TempDir(), t.TempDir()
 	payload := make([]byte, 7*mib)
@@ -394,6 +412,31 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 		if _, _, err := stage(held-1, gib); !errors.Is(err, ErrNoRoom) {
 			t.Errorf("%q: owed %d of the reservation, but staged in less: %v", warm, held, err)
 		}
+	}
+}
+
+func TestStagingOwesIncludesUnpackingAKeptSource(t *testing.T) {
+	q := newQueueSide(t)
+	launch := contract.Launch{Source: q.uploadedLaunch(t, nil).Source}
+	s := NewStager(t.TempDir(), "", q.t, NewSweeper(0))
+	keeper := s.Keep(lent)
+	work := t.TempDir()
+	if _, err := s.Stage(t.Context(), launch, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	written, held, err := s.Owes(t.Context(), launch, work)
+	if err != nil || written == 0 || held == 0 {
+		t.Fatalf("cached source owes %d written and %d held: %v", written, held, err)
+	}
+	if err := keeper.fetch(t.Context(), *launch.Source); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(s.root, contract.FileKey(*launch.Source))); err != nil {
+		t.Fatal(err)
+	}
+	gotWritten, gotHeld, err := s.Owes(t.Context(), launch, work)
+	if err != nil || gotWritten != written || gotHeld != held {
+		t.Fatalf("kept source owes %d written and %d held, want %d and %d: %v", gotWritten, gotHeld, written, held, err)
 	}
 }
 
@@ -1002,9 +1045,7 @@ func TestCopiesAheadOfNeedMakeWay(t *testing.T) {
 	nas := t.TempDir()
 	launch := func(name string) contract.Launch {
 		data := bytes.Repeat([]byte(name[:1]), size)
-		if _, err := os.Stat(nas + "/" + name); err != nil {
-			writeFile(t, nas+"/"+name, data)
-		}
+		writeFile(t, nas+"/"+name, data)
 		ref := refOf(data)
 		return contract.Launch{SharedInputs: map[string]contract.SharedInput{"video": {NAS: name, SHA256: ref.SHA256, SizeBytes: size}}}
 	}

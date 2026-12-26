@@ -206,7 +206,7 @@ func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
 				id := fmt.Sprintf("secret-id-%d", i)
 				_, err := tx.Append(store.Logs, store.LogRow{Job: id, Text: strings.Repeat("secret-log ", 500)}, id, int64(i))
 				return errors.Join(err, tx.Delete(store.Jobs, fmt.Sprintf("secret-id-%d", i-5)),
-					tx.PutJob(&store.Job{ID: id, Spec: contract.Spec{Project: "secret-project", Name: "secret-name", SubmissionKey: "secret-key-" + id, Run: contract.RunSpec{Command: []string{"/secret/path"}}}}))
+					tx.PutJob(&store.Job{ID: id, Spec: contract.Spec{Project: "secret-project", Name: "secret-name", SubmissionKey: "secret-key-" + id, Environment: contract.Environment{Files: map[string][]byte{"secret-lock": nil}}, Run: contract.RunSpec{Command: []string{"/secret/path"}}}}))
 			})
 			must(t, err)
 		}

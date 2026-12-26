@@ -35,6 +35,7 @@ type Queue interface {
 	// Consumer.
 	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)
 	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
+	SubmissionJob(ctx context.Context, lookup SubmissionLookup) (Job, error)
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
 	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)
@@ -462,6 +463,7 @@ type ProcessSpec struct {
 	Isolation       string // "" | sandboxed | ci | unsandboxed
 	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots
 	Network         bool
+	EnvironmentLoan string // the donor loan acquired for this launch
 	ReadRoots       []string
 	ExecRoots       []string
 	EnvOverlay      *EnvironmentOverlay
@@ -476,6 +478,7 @@ type ProcessSpec struct {
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
+	PrivateData  bool        // do not share command or access history with a lender
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
@@ -739,12 +742,21 @@ type Activation struct {
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
 	Lent            bool          // Dir is on the machine the lane borrows from
+	Loan            string        // release this hold by name when lent
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string
 	Sidecars    []Sidecar
 	SidecarKeys []string // cache holds acquired for this Prepare
+}
+
+// ReleaseKey is the hold acquired by Prepare.
+func (a Activation) ReleaseKey() string {
+	if a.Loan != "" {
+		return a.Loan
+	}
+	return a.Key
 }
 
 // CloseViews releases unused attachments once launch has taken its own.

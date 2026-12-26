@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"os"
+	"io"
 	"path"
 	"regexp"
 	"strings"
@@ -13,7 +13,7 @@ import (
 // Only the already exported archive is readable here. Explicit inputs can
 // satisfy an entry path but discovery never opens them to infer dependencies.
 type scriptTree struct {
-	archive    *os.File
+	archive    io.ReaderAt
 	index      map[string]scriptRange
 	files      map[string]bool
 	inputs     map[string]string
@@ -25,7 +25,7 @@ type scriptTree struct {
 
 type scriptRange struct{ offset, size int64 }
 
-func (r scriptRange) read(f *os.File, size int64) ([]byte, error) {
+func (r scriptRange) read(f io.ReaderAt, size int64) ([]byte, error) {
 	data := make([]byte, size)
 	_, err := f.ReadAt(data, r.offset)
 	return data, err

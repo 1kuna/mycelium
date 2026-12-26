@@ -3,6 +3,7 @@ package contract
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"maps"
 	"path"
 	"path/filepath"
@@ -12,6 +13,25 @@ import (
 	"strings"
 	"sync"
 )
+
+// SubmissionLookup identifies an exact pending submission without sending
+// the command, environment or any file bytes.
+type SubmissionLookup struct {
+	Project     string `json:"project"`
+	Key         string `json:"submission_key"`
+	Fingerprint string `json:"fingerprint"`
+}
+
+// SubmissionFingerprint identifies a submission's content: the folded, normalized spec
+// without its key and authoring origin. An identical repeat under the same
+// key returns the bound job; a different fingerprint is a conflict.
+func SubmissionFingerprint(s Spec) string {
+	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
+	s.OnlyPlatform = false // its needs already name the platform, and older tools don't send it
+	data, _ := json.Marshal(s)
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
 
 // FoldAdvanced moves the advanced section onto the flat fields (MY-54) and
 // lowers advanced.pin, with r6.77's rules: a field set in both places with

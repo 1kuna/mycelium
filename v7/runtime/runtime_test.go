@@ -954,6 +954,42 @@ func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
 	}
 }
 
+type exitedFixtureGroup struct{ group }
+
+func (exitedFixtureGroup) kill() error             { return nil }
+func (exitedFixtureGroup) oomKilled() (bool, bool) { return false, false }
+func (exitedFixtureGroup) peak() uint64            { return 0 }
+func (exitedFixtureGroup) close()                  {}
+
+func TestSupervisorCanWriteExitBeforeItsWaitReturns(t *testing.T) {
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		p := newProcess(nil, &plan{Dirs: contract.AttemptDirs{Root: root}}, exitedFixtureGroup{}, 0, "")
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		p.exits = exits
+		record := exitRecord{Code: 125, Fault: faultCommand, Cause: strings.Repeat("diagnostic ", 2048), At: time.Now()}
+		ended := make(chan error, 1)
+		go func() {
+			err := json.NewEncoder(supervisor).Encode(record)
+			supervisor.Close()
+			ended <- err
+		}()
+		// The supervisor cannot exit until its final write finishes.
+		go p.watch(func() error { return <-ended })
+		select {
+		case <-p.finished:
+			exit := p.exit
+			if exit.Code != record.Code || exit.Cause == nil || exit.Cause.Code != faultCommand || exit.Cause.Reason != record.Cause {
+				t.Fatal("worker lost the supervisor's exit status")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("worker waited for the supervisor before draining its exit pipe")
+		}
+	})
+}
+
 // A supervisor that can't reserve its exit record runs nothing of the job
 // and reports the host's fault.
 func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
@@ -1139,6 +1175,27 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 	}
 }
 
+func TestEnvironmentAttachmentPreservesEscapedSetupDiagnostic(t *testing.T) {
+	exits, supervisor := net.Pipe()
+	defer exits.Close()
+	defer supervisor.Close()
+	// Setup captures up to 1 KiB of stderr. JSON control-character escapes
+	// can make the resulting status line several times larger.
+	diagnostic := strings.Repeat("\x01", 1024)
+	wrote := make(chan error, 1)
+	go func() {
+		defer supervisor.Close()
+		wrote <- json.NewEncoder(supervisor).Encode(exitRecord{Fault: faultCopy, Cause: diagnostic})
+	}()
+	_, err := waitForEnvironmentAttachment(t.Context(), exits)
+	if !errors.Is(err, contract.ErrImageCopyUnavailable) || !strings.Contains(err.Error(), diagnostic) {
+		t.Fatalf("lost the copy attachment refusal or its diagnostic: %v", err)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
+	}
+}
+
 // A supervisor killed before it recorded the exit leaves it unknown: the
 // host's fault, for the worker that started the tree and for one that
 // adopts it, never a failure of the command.
@@ -1266,6 +1323,37 @@ func TestSidecarReadinessFailureWithoutLogs(t *testing.T) {
 				t.Fatalf("exit %+v cause %+v", e, e.Cause)
 			}
 		})
+	}
+}
+
+func TestSidecarExitWhileAnotherStartsKeepsMainFromStarting(t *testing.T) {
+	s := spec(t, "exit 0")
+	pidFile := filepath.Join(s.Dirs.Work, "early.pid")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		pids := readPids(t, pidFile)
+		if len(pids) != 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if live, err := sameProcess(pids[0], ""); err != nil || live {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(server.Close)
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	s.Sidecars = []contract.Sidecar{
+		{Name: "early", Command: []string{"/bin/sh", "-c", "echo $$ > early.pid; exit 1"}},
+		{Name: "late", Command: []string{"/bin/sleep", "30"}, Port: &port, Readiness: &contract.Readiness{Path: "/", Timeout: "5s"}},
+	}
+	p := start(t, New(Config{}), s)
+	exit := waitExitOf(t, p)
+	if _, started := p.Started(); started {
+		t.Fatal("main started after the first sidecar exited")
+	}
+	if exit.Code != 125 || exit.Cause == nil || exit.Cause.Code != faultSidecar || !strings.Contains(exit.Cause.Reason, "sidecar early exited") {
+		t.Fatalf("exit %+v, cause %+v", exit, exit.Cause)
 	}
 }
 

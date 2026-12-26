@@ -89,7 +89,7 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 			"only replicas and low, preemptible jobs can be limited to spare room"))
 	}
 	keyErr := submitted.ValidateSubmissionKey()
-	fp := submissionFingerprint(r, store.Fingerprint(submitted))
+	fp := submissionFingerprint(r, contract.SubmissionFingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
 }
 
@@ -305,7 +305,9 @@ func (q *Queue) replay(a *admission) (*store.Job, error) {
 		})
 	default:
 		if sub.CancelledAt == nil && sub.Fingerprint != fp {
-			return nil, apiErr(409, contract.CodeSubmissionConflict, "submission key is already bound to a different job spec")
+			return nil, apiErr(409, contract.CodeSubmissionConflict, fmt.Sprintf("submission key is already bound to a different job spec, job %s: "+
+				"its command, settings or files differ, or another version of myce packed the same files. "+
+				"Use a new --key to run this one, or myce wait %s for the result of that one", j.ID, j.ID))
 		}
 		if made := j.MadeRebuilt(); spec.OnlyPlatform && len(made) > 0 {
 			return nil, apiErr(409, contract.CodeSubmissionConflict, rebuiltResult(j.ID, made))
@@ -565,6 +567,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 	sib, program := spec.SiblingRecipe(), spec.ProgramRecipe()
 	j := submissionJob(spec, fp, notify, id)
 	j.WorkRecipe, j.Program, j.MemoryRecipe = sib, program, spec.MemoryRecipe()
+	j.NameEnvironment()
 	jobs := []*store.Job{j}
 	files, own := splitFiles(spec.Files)
 	common := store.SharedInputs{Files: &contract.SharedFiles{Files: files}}
@@ -572,6 +575,7 @@ func prepareJobsWithIDs(spec contract.Spec, fp, notify string, id func(int) stri
 		child := submissionPiece(spec, j.ID, j.Children[i], i)
 		child.TakeInputs(common, own[child.Piece])
 		child.WorkRecipe, child.MemoryRecipe = sib, child.Spec.MemoryRecipe()
+		child.EnvironmentID = j.EnvironmentID
 		child.Program = child.Spec.PieceProgram(program, pieceArgs(child.Spec, spec), child.OwnInputs)
 		jobs = append(jobs, child)
 	}

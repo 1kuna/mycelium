@@ -95,13 +95,24 @@ func host(ctx context.Context, s stdio, args []string) error {
 		read += "?detail=full"
 	}
 	var raw []byte
-	if action == "status" {
-		err = c.Call(ctx, http.MethodGet, read, nil, &raw)
-	} else {
+	if action != "status" {
 		err = c.Call(ctx, http.MethodPost, path, r, &raw)
 	}
-	if err == nil && waitFlag {
-		raw, err = waitQuiescent(ctx, c, read, timeout, raw)
+	if err == nil {
+		if waitFlag {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeoutCause(ctx, timeout, errHostWaitTimeout)
+			defer cancel()
+		}
+		if action == "status" {
+			err = c.Call(ctx, http.MethodGet, read, nil, &raw)
+		}
+		if err == nil && waitFlag {
+			raw, err = waitQuiescent(ctx, c, read, raw)
+		}
+		if context.Cause(ctx) == errHostWaitTimeout {
+			err = errHostWaitTimeout
+		}
 	}
 	if raw != nil {
 		err = errors.Join(printRaw(s.out, raw), err)
@@ -109,17 +120,15 @@ func host(ctx context.Context, s stdio, args []string) error {
 	return err
 }
 
+var errHostWaitTimeout = errors.New("host maintenance wait timed out; custody unchanged")
+
 // waitQuiescent re-reads the host until fresh reports show no known work or
 // cleanup. Waiting only observes: a timeout releases nothing.
-func waitQuiescent(ctx context.Context, c *client.Client, path string, timeout time.Duration, raw []byte) ([]byte, error) {
-	deadline := time.Now().Add(timeout)
+func waitQuiescent(ctx context.Context, c *client.Client, path string, raw []byte) ([]byte, error) {
 	for {
 		var st contract.HostState
 		if err := json.Unmarshal(raw, &st); err != nil || st.Quiescent {
 			return raw, err
-		}
-		if !time.Now().Before(deadline) {
-			return raw, errors.New("host maintenance wait timed out; custody unchanged")
 		}
 		select {
 		case <-ctx.Done():

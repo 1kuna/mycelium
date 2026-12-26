@@ -22,6 +22,7 @@ func TestNever(t *testing.T) {
 		{name: "nothing in the way", v: Variant{Target: linux}},
 		{name: "another system", v: Variant{Target: ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}}, lasts: "linux/amd64 can't run darwin/arm64/cpu"},
 		{name: "a form its worker does not know", v: Variant{Target: linux, Form: &Form{Kind: FormFiles}}, lasts: "cannot run this form (files)"},
+		{name: "a source in parts, which its older worker can't unpack", job: JobView{SourceInParts: true}, v: Variant{Target: linux}, lasts: "its Mycelium is too old"},
 		{name: "a pin", job: JobView{PinHost: "other"}, v: Variant{Target: linux}, lasts: "pinned it to other"},
 		{name: "a form made to leave the pin", job: JobView{PinHost: "other", Allowed: []string{"other"}}, v: Variant{Target: linux, Form: &Form{Kind: FormAway, Private: true}}},
 		{name: "a class the machine is closed to, for a form that may leave a pin", job: JobView{Closed: Policy{MachineClasses: map[string][]string{"m": {"production"}}}.Closed("test")},

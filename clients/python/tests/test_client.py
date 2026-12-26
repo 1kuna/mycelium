@@ -223,8 +223,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((client.url, client.token, client._authority), ("http://127.0.0.1:9", "dev-session-token", "environment"))
 
     def test_installed_finds_the_queue_after_it_moved(self):
-        fixtures = Path(__file__).with_name("fixtures")
-        cert = fixtures / "transfer-cert.pem"
+        from transfer_tls import transfer_tls
+        cert, key = transfer_tls(self)
         job = b'{"id":"job","state":"queued"}'
 
         class Moved(BaseHTTPRequestHandler):
@@ -239,7 +239,7 @@ class ClientTests(unittest.TestCase):
 
         queue = ThreadingHTTPServer(("127.0.0.1", 0), Moved)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, fixtures / "transfer-key.pem")
+        context.load_cert_chain(cert, key)
         queue.socket = context.wrap_socket(queue.socket, server_side=True)
         threading.Thread(target=queue.serve_forever, daemon=True).start()
         # One machine is off, and the process on another hangs: the system still
@@ -359,6 +359,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(chunks), 257)
         self.assertEqual(chunks[-1]["text"], "final")
         self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=256")
+
+    def test_logs_drains_large_queue_pages_without_follow(self):
+        client = Client(token="test-only")
+        page = [{"seq": n, "attempt": 1, "text": str(n)} for n in range(1, 1001)]
+        final = {"seq": 1001, "attempt": 1, "text": "final"}
+        with patch.object(client, "_call", side_effect=[page, [final]]) as call:
+            chunks = list(client.logs("test"))
+        self.assertEqual(len(chunks), 1001)
+        self.assertEqual(chunks[-1], final)
+        self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=1000")
 
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")

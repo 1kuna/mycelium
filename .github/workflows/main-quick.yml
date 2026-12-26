@@ -200,7 +200,7 @@ jobs:
           cd clients/python
           uv sync --locked --all-extras --python 3.11
           MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/src:$PWD/tests" UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
-            .venv/bin/python -m unittest discover -s tests
+            .venv/bin/python ci.py
 
   # Release evidence. v7-deploy reads the `release` job for the commit it
   # ships, so nothing is tested again on the signing Mac or through the queue.
@@ -313,6 +313,7 @@ jobs:
         shell: pwsh
         run: |
           go test -v -count=1 -timeout=3m ./v7/runtime ./v7/confine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go test -v -count=1 -timeout=2m ./v7/install -run '^TestWindowsDiscovery$'
       - name: Exercise commands, Off and cross-volume recovery on an isolated NTFS volume
         if: matrix.check == 'commands' || matrix.check == 'storage'

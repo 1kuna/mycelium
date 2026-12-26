@@ -796,6 +796,19 @@ func TestResolveProductionApprovalByKind(t *testing.T) {
 	check(1)
 }
 
+func TestPortabilityReportsTopLevelRequirementReasons(t *testing.T) {
+	body := []byte(`{"requirement_reasons":{"host":"architecture: special hardware"}}`)
+	out, err := Portability(t.Context(), body, fleet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := out.(PortabilityReport).Requirements
+	want := []PortabilityRequirement{{Constraint: "host", ReasonSource: "spec", Reason: "architecture"}}
+	if !slices.Equal(got, want) {
+		t.Fatalf("requirements %+v, want %+v", got, want)
+	}
+}
+
 func TestPortabilityByMachineKind(t *testing.T) {
 	x := fixtureExtension(t, "true")
 	v := fleet()

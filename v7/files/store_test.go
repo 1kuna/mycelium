@@ -76,7 +76,14 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
 	// The retry may land on an older queue that doesn't advertise joining.
 	cut := &cutTransport{base: q.srv.Client().Transport, after: 3 * mib}
+	var sessionHeads int
 	transport := rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodHead && strings.HasPrefix(req.URL.Path, uploadsPath) {
+			sessionHeads++
+			if !cut.cut {
+				t.Error("extra offset lookup after creation")
+			}
+		}
 		if req.Method == http.MethodPatch {
 			wantJoin := !cut.cut
 			if (req.Header.Get(joinUpload) == "1") != wantJoin || (req.Header.Get("Expect") == "100-continue") != wantJoin {
@@ -86,6 +93,8 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 		res, err := cut.RoundTrip(req)
 		if err == nil && req.Method == http.MethodPost && cut.cut {
 			res.Header.Del(joinUpload)
+			res.Header.Del("Upload-Offset")
+			res.Header.Del("Upload-Length")
 		}
 		return res, err
 	})
@@ -100,6 +109,9 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	}
 	if ref != refOf(data) {
 		t.Fatalf("ref %+v", ref)
+	}
+	if sessionHeads != 1 {
+		t.Fatalf("older queue: got %d session lookups, want 1", sessionHeads)
 	}
 	if len(cut.offsets) != 2 || cut.offsets[0] != 0 || cut.offsets[1] <= 0 || cut.offsets[1] > int64(len(data)/2) {
 		t.Fatalf("PATCH offsets %v: the retry must resume from the server's accepted offset", cut.offsets)
@@ -343,6 +355,27 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	if part.StatusCode != http.StatusPartialContent || !bytes.Equal(got, data[1000:]) {
 		t.Fatalf("Range: %s, %d bytes", part.Status, len(got))
 	}
+	for _, tc := range []struct {
+		etag   string
+		status int
+		want   []byte
+	}{
+		{head.Header.Get("ETag"), http.StatusPartialContent, data[1000:]},
+		{`"stale"`, http.StatusOK, data},
+	} {
+		res := rawRequest(t, q, http.MethodGet, blobsPath+ref.SHA256, nil, map[string]string{
+			"Range": "bytes=1000-", "If-Range": tc.etag, acceptHeader: encodingZstd,
+		})
+		body, closeBody, err := original(res.Body, res.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		closeBody()
+		if err != nil || res.StatusCode != tc.status || !bytes.Equal(got, tc.want) {
+			t.Errorf("If-Range %s: %s, %d bytes, %v", tc.etag, res.Status, len(got), err)
+		}
+	}
 
 	// A download starts over from a crashed process's part, and resumes
 	// its own after a cut.
@@ -539,6 +572,17 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", small, nil); res.StatusCode != 200 {
 		t.Fatalf("preflight within room: %s", res.Status)
 	}
+	shared := refOf(pattern(8))
+	aliases, _ := json.Marshal(contract.FileManifest{"a": shared, "b": shared})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", aliases, nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("preflight counted the same missing blob twice: %s", res.Status)
+	}
+	conflicting := shared
+	conflicting.SizeBytes++
+	invalid, _ := json.Marshal(contract.FileManifest{"a": shared, "b": conflicting})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", invalid, nil); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("preflight accepted conflicting sizes for one digest: %s", res.Status)
+	}
 	big, _ := json.Marshal(contract.FileManifest{"a": refOf(pattern(500))})
 	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", big, nil); res.StatusCode != http.StatusInsufficientStorage {
 		t.Fatalf("preflight over the floor: %s", res.Status)
@@ -580,10 +624,7 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	}
 	const body = "accepted after the index commit"
 	ref := refOf([]byte(body))
-	if err := store.createUpload(ref); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.readUpload(ref.SHA256)
+	st, err := store.createUpload(ref)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -631,4 +672,43 @@ func TestProjectWheelReuploadRepairsSameSizeCorruption(t *testing.T) {
 		t.Fatalf("reuploaded wheel is still corrupt: %v", err)
 	}
 	upload()
+}
+
+// Retention owns publication while a checkpoint repair finishes reading
+// the share. The verified temporary file must not replace the tombstone.
+func TestCheckpointRepairLosesToExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, c, _, _ := secondCopies(t)
+		ref := store(t, s, "saved")
+		copyAll(t, c)
+		path := s.blobPath(ref.SHA256)
+		writeFile(t, path, []byte("wrong"))
+		release, err := s.lockPublication(t.Context(), ref.SHA256)
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if ok, err := s.VerifyCheckpoint(t.Context(), ref); ok || err != nil {
+				t.Errorf("expired checkpoint returned %v, %v", ok, err)
+			}
+		}()
+		synctest.Wait() // repair is waiting to publish
+		if files, err := os.ReadDir(filepath.Join(s.root, "tmp")); err != nil || len(files) != 1 {
+			t.Errorf("expected one staged repair, got %v, %v", files, err)
+		}
+		err = s.expireLocal(ref)
+		release()
+		<-done
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path); !missing(err) {
+			t.Fatalf("repair restored expired bytes: %v", err)
+		}
+		if _, err := os.Stat(s.gonePath(ref.SHA256)); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

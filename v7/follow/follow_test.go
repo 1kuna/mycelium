@@ -9,6 +9,8 @@ import (
 	"io"
 	"maps"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -62,6 +64,24 @@ func serveFor(ctx context.Context, l Lend, loanDuration time.Duration) *Donor {
 	b := <-told
 	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
 	return Open(b)
+}
+
+func TestPrivateGuestSkipsPredictionAndLearning(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("private guest contacted lender at %s", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+	d := &Donor{Body: contract.Body{URL: strings.TrimPrefix(server.URL, "https://")}, http: server.Client()}
+	p := Plan{Dir: t.TempDir(), Cache: t.TempDir()}
+	emptyDisk(t, p.Dir)
+	p.prediction(contract.ProcessSpec{PrivateData: true, Command: []string{"sh", "-c", "echo secret"},
+		Dirs: contract.AttemptDirs{Root: t.TempDir()}}, false)
+	if err := fetch(t.Context(), d, p); err != nil {
+		t.Error(err)
+	}
+	k := keeper{p: p, use: filepath.Join(p.Dir, "use")}
+	k.ended(newShelf(t.Context(), d, p), d, said{End: &body.Ending{}, Opened: []string{"/usr/bin/sh"}})
 }
 
 // Before a job starts, all of its environment is here and so is what its kind
@@ -365,9 +385,10 @@ func TestAJobSeesOnlyItsInputs(t *testing.T) {
 
 type lent struct {
 	contract.Environments
-	mu   sync.Mutex
-	held map[string]int
-	gone bool // cleaned away
+	mu       sync.Mutex
+	held     map[string]int
+	gone     bool // cleaned away
+	released chan string
 }
 
 func (l *lent) uses() int { l.mu.Lock(); defer l.mu.Unlock(); return l.held["env"] }
@@ -393,6 +414,9 @@ func (l *lent) Release(keys ...string) {
 	defer l.mu.Unlock()
 	for _, k := range keys {
 		l.held[k]--
+		if l.released != nil {
+			l.released <- k
+		}
 	}
 }
 
@@ -644,5 +668,83 @@ func TestAGuestJobHasItsTempFolder(t *testing.T) {
 				t.Errorf("%s %s is %s in the guest, not %s", k, tmp, got[k], want)
 			}
 		}
+	}
+}
+
+func TestLaneRenewsEachLoanWithItsDonor(t *testing.T) {
+	first := &lent{held: map[string]int{}, released: make(chan string, 2)}
+	second := &lent{held: map[string]int{}, released: make(chan string, 2)}
+	a := serve(t, Lend{Machine: "first", State: t.TempDir(), Envs: first})
+	b := serve(t, Lend{Machine: "second", State: t.TempDir(), Envs: second})
+	l := &Lane{Arch: "arm64", donor: a}
+	e := Environments{Lanes: Lanes{l}}
+	req := contract.EnvRequest{Lent: true, Target: contract.ExecutionTarget{OS: "linux", Arch: l.Arch, Platform: "cpu"}}
+	old, err := e.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.donor = b
+	next, err := e.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.renew(t.Context())
+	if a, b := first.uses(), second.uses(); a != 1 || b != 1 {
+		t.Fatalf("renewed holds are %d and %d, want one on each donor", a, b)
+	}
+	if old.ReleaseKey() == next.ReleaseKey() {
+		t.Fatal("both prepares returned the same release key")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	// Finish the newer attempt first. Each release still goes to its donor.
+	for _, tc := range []struct {
+		act   contract.Activation
+		donor *lent
+	}{{next, second}, {old, first}} {
+		e.Release(tc.act.ReleaseKey())
+		select {
+		case key := <-tc.donor.released:
+			if key != tc.act.Key {
+				t.Errorf("released recipe %q, want %q", key, tc.act.Key)
+			}
+		case <-ctx.Done():
+			t.Fatal("the preparing donor did not receive the release")
+		}
+	}
+}
+
+func TestLaneUsesNewAddressForExistingLoan(t *testing.T) {
+	envs := &lent{held: map[string]int{}, released: make(chan string, 1)}
+	current := serve(t, Lend{Machine: "donor", State: t.TempDir(), Envs: envs})
+	old := current.Body
+	old.URL, old.Port = "127.0.0.1:0", 0
+	target := contract.ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cpu"}
+	l := &Lane{Arch: target.Arch, donor: current, held: map[string]held{
+		"loan": {Donor: old, Loan: Loan{Name: "loan", Key: "env"}},
+	}}
+	// Stop at input staging. An address-only change must get past the loan
+	// check without requiring a guest or kernel for this test.
+	r := Runner{Lanes: Lanes{l}}
+	missing := filepath.Join(t.TempDir(), "missing")
+	_, err := r.Start(t.Context(), contract.ProcessSpec{
+		Target: target, Save: t.TempDir(), EnvironmentLoan: "loan", InputPaths: []string{missing}, Env: map[string]string{},
+	})
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("start after the donor moved: %v, want missing input", err)
+	}
+	l.renew(t.Context())
+	if got := envs.uses(); got != 1 {
+		t.Errorf("renewed holds at the current address = %d, want 1", got)
+	}
+	e := Environments{Lanes: Lanes{l}}
+	e.Release("loan")
+	select {
+	case key := <-envs.released:
+		if key != "env" {
+			t.Errorf("released recipe %q, want env", key)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the donor did not receive the release at its current address")
 	}
 }

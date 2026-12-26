@@ -259,13 +259,26 @@ PROTOCOL_ERRORS = (aiohttp.ClientError, asyncio.TimeoutError, AttributeError, Ke
                    json.JSONDecodeError)
 
 
+async def _stream_lines(content):
+    # aiohttp's line reader rejects a single SSE line above its buffer limit.
+    # An engine can emit the whole argument of a tool call in one event.
+    pending = bytearray()
+    async for chunk in content.iter_chunked(65536):
+        *lines, tail = chunk.split(b"\n")
+        for line in lines:
+            pending.extend(line)
+            yield bytes(pending)
+            pending.clear()
+        pending.extend(tail)
+
+
 async def stream_response(request, reply, names, model):
     response = Response(names, model)
     output = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
     await output.prepare(request)
     try:
         data = []
-        async for line in reply.content:
+        async for line in _stream_lines(reply.content):
             if line.startswith(b"data:"):
                 data.append(line[5:].strip())
             elif not line.strip() and data:

@@ -3,6 +3,7 @@
 package dev
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -11,6 +12,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -290,7 +292,31 @@ func (f *releaseWorkers) workDir() string {
 
 func (f *releaseWorkers) start(ctx context.Context, queue string) {
 	f.t.Helper()
-	f.queue = queue
+	// The payload sleeps until released. Give it one idle core in the
+	// disposable queue even when other work saturates the test host.
+	u, err := url.Parse(queue)
+	f.check(err)
+	proxy := httputil.NewSingleHostReverseProxy(u)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method+" "+r.URL.Path == contract.RouteCheckin {
+			var report contract.Checkin
+			if err := json.NewDecoder(r.Body).Decode(&report); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			report.Sample.FreeCPUs = 1
+			body, err := report.CheckinWire()
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			r.ContentLength = int64(len(body))
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	f.t.Cleanup(server.Close)
+	f.queue = server.URL
 	away := f.worker("away", true)
 	f.eventually(ctx, "away worker reports its unit", func() bool {
 		m := f.machine(ctx, "away")
@@ -437,7 +463,7 @@ func (f *releaseWorkers) finish(ctx context.Context, version string) {
 func TestSharedBinaryUpgradeSurvivesKill(t *testing.T) {
 	const release = "v7.2.0"
 	f := buildReleaseWorkers(t, release)
-	ctx, cancel := testhost.Context(t) // the job waits until this machine has a free core
+	ctx, cancel := testhost.Context(t)
 	defer cancel()
 	l := install.Layout{Home: filepath.Join(f.root, "busy"), OS: runtime.GOOS, Role: "queue"}
 	f.installQueue(ctx, f.old)

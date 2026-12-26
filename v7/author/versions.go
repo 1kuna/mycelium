@@ -70,6 +70,9 @@ func parseVersion(text string) (v version, parts int) {
 // after is the first version past every one that starts with v's parts.
 func after(v version, parts int) version {
 	v[parts-1]++
+	for i := parts; i < len(v); i++ {
+		v[i] = 0
+	}
 	return v
 }
 
@@ -98,7 +101,13 @@ func parseRange(pkg, text string) []span {
 			case "<=":
 				s = s.and(span{hi: after(v, parts)})
 			case "^":
-				s = s.and(span{v, version{v[0] + 1}})
+				prefix := 1
+				for prefix < parts && v[prefix-1] == 0 {
+					prefix++
+				}
+				upper := after(v, prefix)
+				clear(upper[prefix:])
+				s = s.and(span{v, upper})
 			case "~":
 				s = s.and(span{v, after(v, min(parts, 2))})
 			case "~=":

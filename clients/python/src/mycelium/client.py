@@ -1236,15 +1236,19 @@ class Client:
                     "Upload-Metadata": "sha256 " + base64.b64encode(ref["sha256"].encode()).decode()
                     + ",purpose " + base64.b64encode(b"job-input").decode()}) as response:
                 join = pinned and response.headers.get("X-Myce-Join-Upload") == "1"
-            # A lost final acknowledgement may already have published the blob.
-            try:
-                return verified_blob()
-            except APIError as error:
-                if error.status not in (404, 410):
-                    raise
-            with request("HEAD", endpoint, headers=headers) as response:
-                offset = int(response.headers["Upload-Offset"])
-                length = int(response.headers["Upload-Length"])
+                progress = response.headers
+            if "Upload-Offset" not in progress or "Upload-Length" not in progress:
+                # An older queue or an already published blob. Check for a
+                # lost final acknowledgement before asking for the session.
+                try:
+                    return verified_blob()
+                except APIError as error:
+                    if error.status not in (404, 410):
+                        raise
+                with request("HEAD", endpoint, headers=headers) as response:
+                    progress = response.headers
+            offset = int(progress["Upload-Offset"])
+            length = int(progress["Upload-Length"])
             if length != size or not 0 <= offset <= size:
                 raise ValueError("invalid upload offset/length")
             prefix = offset
@@ -1762,7 +1766,7 @@ class Client:
             for chunk in chunks:
                 after = chunk["seq"]
                 yield chunk
-            if len(chunks) == 256:
+            if len(chunks) >= 256:
                 continue
             if not follow:
                 return

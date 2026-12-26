@@ -682,6 +682,35 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 	}
 }
 
+func TestResolveJoiningFileUsesAlternateQueueAddress(t *testing.T) {
+	active := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "{}")
+	}))
+	defer active.Close()
+	old := httptest.NewTLSServer(http.NotFoundHandler())
+	old.Close()
+	file := filepath.Join(t.TempDir(), "joining.json")
+	data, err := json.Marshal(Joining{
+		Version: 1, Token: "fixture", Fingerprint: contract.Fingerprint(active.Certificate().Raw),
+		Address: old.URL, Others: []string{active.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Resolve("", Config{JoiningFile: file, RetryOutput: io.Discard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	if err := c.Call(ctx, http.MethodGet, "/api/status", nil, nil); err != nil {
+		t.Fatalf("could not reach the alternate queue address from the joining file: %v", err)
+	}
+}
+
 // An empty list means none, also after the file is written again, and a
 // misspelled setting rebuilds nothing rather than everything.
 func TestReadInstalledRebuildSettings(t *testing.T) {

@@ -4,6 +4,7 @@ package follow
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -208,3 +209,47 @@ func TestOutputIsShownOnceAcrossMachines(t *testing.T) {
 }
 
 func save1(files contract.FileManifest) save { return save{Generation: 1, Files: files} }
+
+func TestOutputBufferAfterFailedWake(t *testing.T) {
+	dir := t.TempDir()
+	stream, err := os.Create(filepath.Join(dir, "stdout"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	stdout := os.Stdout
+	os.Stdout = stream
+	defer func() { os.Stdout = stdout }()
+
+	var o outputs
+	at := filepath.Join(dir, "held")
+	if err := o.hold(at); err != nil {
+		t.Fatal(err)
+	}
+	// Catch-up output was already streamed when the guest failed to wake.
+	if err := o.write(1, []byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.show(o.at()); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.all(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The fresh guest uses another buffer in the same attempt.
+	if err := o.hold(at); err != nil {
+		t.Fatal(err)
+	}
+	defer o.all()
+	if err := o.write(1, []byte("fresh")); err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint bytes.Buffer
+	if err := o.upTo(o.at())(&checkpoint); err != nil {
+		t.Fatalf("copying the fresh guest's output: %v", err)
+	}
+	if want := append(binary.LittleEndian.AppendUint64(nil, 1), "fresh"...); !bytes.Equal(checkpoint.Bytes(), want) {
+		t.Fatalf("checkpoint output = %q, want %q", checkpoint.Bytes(), want)
+	}
+}

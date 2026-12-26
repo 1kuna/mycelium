@@ -22,6 +22,7 @@ const (
 	RouteSubmit       = "POST /api/jobs"            // Spec + submission_key -> Job
 	RouteSubmitNotify = "POST /api/jobs/notify"     // same, with X-Myce-Completion-Target
 	RouteReplicas     = "POST /api/jobs/replicas"   // all initial interactive grants or 409
+	RouteSubmission   = "POST /api/submissions"     // lookup only, never creates a job
 	RouteJob          = "GET /api/jobs/{id}"        // ?view=wait|status -> Job (spec.run emptied)
 	RouteJobLedger    = "GET /api/jobs/{id}/ledger" // ?after=&high_water=&limit=
 	RouteJobLogs      = "GET /api/jobs/{id}/logs"   // ?after=SEQ -> []Log
@@ -184,6 +185,9 @@ const SourceBundle = ".myce-source.tar"
 func SourcePart(name string) bool {
 	return name == SourceBundle || strings.HasPrefix(name, SourceBundle+".")
 }
+
+// FirstSourcePart is in Spec.Files only if the source travels in several parts.
+const FirstSourcePart = SourceBundle + ".000000"
 
 // JobBaseEnv is the allow-list of the worker's own environment a job keeps
 // (plus LC_*, GPU runtime variables, and proxy/CA variables without "@").

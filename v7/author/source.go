@@ -20,6 +20,8 @@ import (
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/unicode/norm"
+
+	"mycelium/v7/contract"
 )
 
 // Only explicit source bytes travel with a job: a Git tree (whole, or the
@@ -197,6 +199,7 @@ func gitEntries(ctx context.Context, root string, s source) ([]gitEntry, error) 
 
 // bundle writes canonical tar headers and refuses repeated or unsafe names.
 type bundle struct {
+	parts *parts
 	tw    *tar.Writer
 	names map[string]bool
 	links map[string]string
@@ -222,6 +225,9 @@ func (b *bundle) file(n string, mode, size int64, r io.Reader) error {
 	if err != nil {
 		return err
 	}
+	if err = b.parts.next(b.tw, n, size); err != nil {
+		return err
+	}
 	if err = b.tw.WriteHeader(&tar.Header{Name: n, Mode: mode & 0777, Size: size, Typeflag: tar.TypeReg}); err != nil {
 		return err
 	}
@@ -238,21 +244,77 @@ func (b *bundle) link(n, target string) error {
 		return errors.New("source symlink target must be relative")
 	}
 	b.links[n] = target
+	if err = b.parts.next(b.tw, n, 0); err != nil {
+		return err
+	}
 	return b.tw.WriteHeader(&tar.Header{Name: n, Mode: 0777, Linkname: target, Typeflag: tar.TypeSymlink})
 }
 
-// freezeSource writes the source bundle to dest (a new file) and returns
-// its identity and exported names. identifySource has resolved pl.Source.
-func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[string]bool, error) {
+// nextSourceFile checks exactly what will be uploaded, including settings
+// exported by Git. Only settings files need their contents inspected.
+func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, error) {
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return nil, err
+		}
+		if h.Typeflag == tar.TypeXGlobalHeader {
+			continue // names the parts, not a file
+		}
+		why := "looks like a credential"
+		if !credentialFile(h.Name) {
+			if !settingsFile.MatchString(h.Name) || h.Typeflag != tar.TypeReg {
+				return h, nil
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
+			if err != nil || !secretSetting(data) {
+				return h, err
+			}
+			why = "holds a password or token"
+		}
+		action := "Remove it from the source."
+		if pl.Source.Git != "" && len(pl.Source.Paths) == 0 {
+			action = "Add `/" + h.Name + " export-ignore` to .gitattributes."
+		}
+		if pl.discovery == nil {
+			action += " For a harmless fixture, add it back with --input DEST=PATH."
+		}
+		return nil, fmt.Errorf("nothing was sent: %s %s. %s", h.Name, why, action)
+	}
+}
+
+// Portable commands check files during discovery. Saved entries and
+// pending uploads from older clients need the same check without discovery.
+func (pl *plan) checkSource(stage string, source manifest) error {
+	f, done, err := openSource(stage, source)
+	if err != nil {
+		return err
+	}
+	defer done()
+	tr := tar.NewReader(f)
+	for {
+		_, err := pl.nextSourceFile(tr)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return refusal(64, "entry_source_invalid: "+err.Error())
+		}
+	}
+}
+
+// freezeSource writes the source bundle to stage and returns its parts and
+// exported names. identifySource has resolved pl.Source.
+func (pl *plan) freezeSource(ctx context.Context, stage string) (manifest, map[string]bool, error) {
 	root, s := pl.root, pl.Source
 	if !s.valid() {
-		return fileRef{}, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
+		return nil, nil, errors.New("source requires exactly one of git, directory or snapshot (uncompressed tar)")
 	}
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	out, err := newParts(stage)
 	if err != nil {
-		return fileRef{}, nil, err
+		return nil, nil, err
 	}
-	b := &bundle{tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
+	b := &bundle{parts: out, tw: tar.NewWriter(out), names: map[string]bool{}, links: map[string]string{}}
 	switch {
 	case s.Git != "" && len(s.Paths) > 0:
 		var entries []gitEntry
@@ -273,7 +335,12 @@ func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[str
 		var pipe io.ReadCloser
 		if pipe, err = cmd.StdoutPipe(); err == nil {
 			if err = cmd.Start(); err == nil {
-				err = errors.Join(copyTar(pipe, s, b), cmd.Wait())
+				err = copyTar(pipe, s, b)
+				if err != nil {
+					// Git may still be writing when the tar reader stops.
+					pipe.Close()
+				}
+				err = errors.Join(err, cmd.Wait())
 			}
 		}
 	default:
@@ -290,11 +357,12 @@ func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[str
 		}
 		err = validNames(b.names, b.links, inputs)
 	}
-	if err = errors.Join(err, b.tw.Close(), out.Sync(), out.Close()); err != nil {
-		return fileRef{}, nil, err
+	ref, ferr := out.finish(b.tw)
+	if err = errors.Join(err, ferr); err != nil {
+		return nil, nil, err
 	}
-	ref, err := identifyFile(ctx, dest)
-	return ref, b.names, err
+	out.refs[contract.SourceBundle] = ref
+	return out.refs, b.names, nil
 }
 
 func copyTar(in io.Reader, s source, b *bundle) error {
@@ -394,7 +462,7 @@ func validNames(names map[string]bool, links, inputs map[string]string) error {
 	folded, flinks := map[string]bool{}, map[string]string{}
 	for n := range names {
 		k := key(n)
-		if folded[k] || k == ".myce-source.tar" || k == ".myce-inputs" || strings.HasPrefix(k, ".myce-inputs/") {
+		if folded[k] || contract.SourcePart(k) || k == ".myce-inputs" || strings.HasPrefix(k, ".myce-inputs/") {
 			return errors.New("source contains filesystem aliases or reserved names")
 		}
 		folded[k] = true

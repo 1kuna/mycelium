@@ -21,9 +21,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		Ref:     contract.AttemptRef{Job: "j", Attempt: 2},
 		Env:     map[string]string{"MYCE_TOKEN": "from-run-env", "MYCE_QUEUE": "q", "OMP_NUM_THREADS": "1", "TMPDIR": "/elsewhere"},
 		Variant: contract.Variant{Target: contract.ExecutionTarget{Platform: "cuda"}, Cards: 2},
-		Cores:   2.5, Resumable: true, MemoryLimit: 1 << 30,
-		SharedInputs: map[string]contract.SharedInput{"corpus-v2": {}},
-		Sidecars:     []contract.Sidecar{{Name: "db", Port: ptr(5432)}},
+		Cores:   2.5, MemoryLimit: 1 << 30,
 	}
 	dirs := contract.AttemptDirs{Root: "/state/j-2", Work: "/state/j-2/work", Tmp: "/state/j-2/tmp", Checkpoint: "/state/j-2/checkpoint", Scratch: "/state/j-2/scratch"}
 	act := contract.Activation{Env: map[string]string{"MYCE_JOINING_FILE": "x", "MYCE_DEV_SESSION_ROOT": "outer", "VIRTUAL_ENV": "/env"}, Dir: "/env"}
@@ -50,8 +48,7 @@ func TestJobEnvNeverCarriesFleetSecrets(t *testing.T) {
 		"MYCE_GPU_COUNT": "2", "MYCE_MACHINE": "node-a", "MYCE_CPUS": "3", "MYCE_MEMORY_LIMIT_BYTES": "1073741824",
 		"OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "3", "TMPDIR": dirs.Tmp, "MYCE_SCRATCH_DIR": dirs.Scratch,
 		"MYCE_INPUT_CORPUS-V2": "/cache/trees/x", "TMP": dirs.Tmp, "TEMP": dirs.Tmp, "MYCE_DEVICES": "2,5",
-		"MYCE_PROGRESS_FILE": "/state/j-2/progress.json",
-		// r6.77's extension stage variables (#2909).
+		"MYCE_PROGRESS_FILE":  "/state/j-2/progress.json",
 		"MYCE_EXTENSION_NAME": "stage", "MYCE_EXTENSION_VERSION": "3", "MYCE_WORK": "extension:stage",
 		"MYCE_EXTENSION_CACHE": "/env", "PYTHONDONTWRITEBYTECODE": "1",
 	}
@@ -86,5 +83,3 @@ func TestSourceDigestAbsentWithoutArchive(t *testing.T) {
 		}
 	}
 }
-
-func ptr[T any](v T) *T { return &v }

@@ -1170,9 +1170,12 @@ if the backup names it, health counts it under `no_copy`.
 
 Earlier versions wrote accepted checkpoints a second time into a
 `mycelium-checkpoint-mirror` folder under the worker's `nas_root`. Nothing
-reads or cleans that folder any more. Each file in it is a duplicate of one in
-the store. After the first `myce health` that shows `queue_disk_only` at zero,
-delete the folder by hand. Delete mirrored checkpoints that older versions
+reads or cleans that folder any more. Its files can be the last copies: the
+store drops a finished job's checkpoint when its retention ends, 72 hours by
+default, and `queue_disk_only` counts only files the queue still indexes. Look
+up each SHA-256 from the folder's `checkpoint.json` files in the store on the
+share. Delete by hand what is there. For the rest, ask the job's owner first.
+Delete mirrored checkpoints that older versions
 left directly under the checkpoint root only after checking they aren't a
 project's own data. `nas_root` still serves shared inputs. If
 `tmp/cold-tier.partial` is left in the store's folder on the share, delete it
@@ -1752,6 +1755,29 @@ it confirmed is kept.
 
 The setting needs a disk that can hold links, so it doesn't work on Windows
 without the right to make them.
+
+### Environment files that are stored once
+
+A release that stores each environment's files once
+([#4164](https://github.com/1kuna/mycelium/issues/4164)) moves those in older job
+records as it runs, and logs `stored the environment files of N jobs once each`
+when it's done. The next restart gives the space back to the disk, and from then
+on the hourly clean-up removes sets that no job uses. Do that restart before you
+turn standby computers on, because their copies are as large as the file.
+
+To go back, install the release before it. That one reads such records and
+needs no other step.
+
+**Don't go back further.** An older release may start: it reads only unfinished
+jobs then, and the oldest records move first. It takes new jobs, but can't read
+finished ones, so `myce status` fails. If an unfinished job has moved, it doesn't
+start. Either way it says:
+
+```text
+json: cannot unmarshal string into Go struct field Environment.spec.environment.files of type map[string][]uint8
+```
+
+It changes none of the records it can't read. Install a release that reads them.
 
 ### Open a queue from before the plain database
 
