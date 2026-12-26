@@ -1168,6 +1168,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return marker{}, err
 	}
+	var originalPixiLock []byte
 	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
 		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
 		if err != nil {
@@ -1175,6 +1176,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		}
 		if server != nil {
 			defer server.release()
+			originalPixiLock = r.Files["pixi.lock"]
 			r.Files = maps.Clone(r.Files)
 			r.Files["pixi.lock"] = lock
 		}
@@ -1297,6 +1299,12 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 			m.PixiBuildVersion = pixiBuildVersion
 		}
 		activate(m.Activation, layer)
+	}
+	// The command can read this lock after the archive broker has closed.
+	if originalPixiLock != nil {
+		if err := os.WriteFile(filepath.Join(dir, "pixi.lock"), originalPixiLock, 0700); err != nil {
+			return marker{}, err
+		}
 	}
 	if npm {
 		m.NPMBuildVersion = npmBuildVersion
