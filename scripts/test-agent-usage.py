@@ -29,6 +29,8 @@ class AgentUsageTest(unittest.TestCase):
             ('ssh host "myce logs abc"; ssh host "myce status abc"', ["logs", "status"]),
             ('ssh host "cd x && myce status abc"; myce wait abc', ["status", "wait"]),
             ('myce wait abc; ssh host true; rg "myce status" docs', ["wait"]),
+            ('ssh host echo myce logs abc; myce status abc', ["status"]),
+            ('ssh -p 2222 -oUser=fixture -- host myce status abc', ["status"]),
             ('rg -n "myce status" .', []),
             ("grep 'myce run' docs", []),
         ):
