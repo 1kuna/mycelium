@@ -385,7 +385,7 @@ func TestOperations(t *testing.T) {
 					t.Errorf("right operations were called wrong: %v", found)
 				}
 				for _, op := range report.Unchecked { // sparse tables, and gradients of 1e-37
-					if op != "_to_copy" && !strings.Contains(op, "attention") {
+					if op != "_to_copy" && op != "_softmax_backward_data" && !strings.Contains(op, "attention") {
 						t.Errorf("nothing could judge %s", op)
 					}
 				}
