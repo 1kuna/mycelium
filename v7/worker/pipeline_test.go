@@ -213,3 +213,20 @@ func TestPipelineSettlementPreservesOutputExecutability(t *testing.T) {
 		t.Fatalf("output metadata lost file mode: helper=%+v data=%+v", helper, data)
 	}
 }
+
+func TestPipelineWriteRemovesTempWhenPublishFails(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir("request", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipelineWrite(root, "request", "new request"); err == nil {
+		t.Fatal("published file over a directory")
+	}
+	if _, err := root.Stat("request.tmp"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("staged file after failed publication: %v", err)
+	}
+}
