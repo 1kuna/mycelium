@@ -1071,6 +1071,8 @@ class Client:
         """
         if mode not in ("run", "resolve"):
             raise ValueError("mode must be run or resolve")
+        if isinstance(args, (str, bytes)):
+            raise ValueError("args must be a sequence of arguments, such as ['--count=2']")
         if mode == "run" and wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
         root = Path.cwd() if root is None else Path(root).absolute()

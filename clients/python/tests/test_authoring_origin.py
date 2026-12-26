@@ -85,6 +85,16 @@ class AuthoringOriginTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertEqual(command[command.index("--notify") + 1], "orch")
 
+    def test_run_entry_rejects_string_arguments_before_submission(self):
+        prepared = subprocess.CompletedProcess([], 0, stdout='{"job_id":"job"}', stderr="")
+        with patch.dict(os.environ, {"MYCE_TOKEN": "fixture"}, clear=True), \
+                patch("mycelium.client.subprocess.run", return_value=prepared) as run:
+            client = Client("http://example.invalid")
+            for args in ("--count=2", b"--count=2"):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "args must be a sequence"):
+                    client.run_entry("demo", args=args, wait=False, myce="myce")
+            self.assertEqual(run.call_count, 0)
+
     def test_run_command_uses_argv_and_keeps_resolve_diagnostics(self):
         with patch.dict(os.environ, {"MYCE_TOKEN": "fixture", "MYCE_NOTIFY": "ambient",
                                      "MYCE_DEV_SESSION_ROOT": ""}), patch("mycelium.client.subprocess.run") as run:
