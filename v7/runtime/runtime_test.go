@@ -954,6 +954,42 @@ func TestExitSurvivesAnUnwritableRecord(t *testing.T) {
 	}
 }
 
+type exitedFixtureGroup struct{ group }
+
+func (exitedFixtureGroup) kill() error             { return nil }
+func (exitedFixtureGroup) oomKilled() (bool, bool) { return false, false }
+func (exitedFixtureGroup) peak() uint64            { return 0 }
+func (exitedFixtureGroup) close()                  {}
+
+func TestSupervisorCanWriteExitBeforeItsWaitReturns(t *testing.T) {
+	root := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		p := newProcess(nil, &plan{Dirs: contract.AttemptDirs{Root: root}}, exitedFixtureGroup{}, 0, "")
+		exits, supervisor := net.Pipe()
+		defer exits.Close()
+		defer supervisor.Close()
+		p.exits = exits
+		record := exitRecord{Code: 125, Fault: faultCommand, Cause: strings.Repeat("diagnostic ", 2048), At: time.Now()}
+		ended := make(chan error, 1)
+		go func() {
+			err := json.NewEncoder(supervisor).Encode(record)
+			supervisor.Close()
+			ended <- err
+		}()
+		// The supervisor cannot exit until its final write finishes.
+		go p.watch(func() error { return <-ended })
+		select {
+		case <-p.finished:
+			exit := p.exit
+			if exit.Code != record.Code || exit.Cause == nil || exit.Cause.Code != faultCommand || exit.Cause.Reason != record.Cause {
+				t.Fatal("worker lost the supervisor's exit status")
+			}
+		case <-time.After(time.Second):
+			t.Fatal("worker waited for the supervisor before draining its exit pipe")
+		}
+	})
+}
+
 // A supervisor that can't reserve its exit record runs nothing of the job
 // and reports the host's fault.
 func TestUnreservableRecordIsTheHostsFault(t *testing.T) {
@@ -1136,6 +1172,27 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 				t.Fatalf("lost %v: %v", tc.err, err)
 			}
 		})
+	}
+}
+
+func TestEnvironmentAttachmentPreservesEscapedSetupDiagnostic(t *testing.T) {
+	exits, supervisor := net.Pipe()
+	defer exits.Close()
+	defer supervisor.Close()
+	// Setup captures up to 1 KiB of stderr. JSON control-character escapes
+	// can make the resulting status line several times larger.
+	diagnostic := strings.Repeat("\x01", 1024)
+	wrote := make(chan error, 1)
+	go func() {
+		defer supervisor.Close()
+		wrote <- json.NewEncoder(supervisor).Encode(exitRecord{Fault: faultCopy, Cause: diagnostic})
+	}()
+	_, err := waitForEnvironmentAttachment(t.Context(), exits)
+	if !errors.Is(err, contract.ErrImageCopyUnavailable) || !strings.Contains(err.Error(), diagnostic) {
+		t.Fatalf("lost the copy attachment refusal or its diagnostic: %v", err)
+	}
+	if err := <-wrote; err != nil {
+		t.Fatal(err)
 	}
 }
 

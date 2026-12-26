@@ -449,14 +449,32 @@ func (p *process) watch(wait func() error) {
 	if watched {
 		go p.watchGPUServer(ended)
 	}
+	var records chan []byte
+	if p.exits != nil {
+		// The supervisor writes its exit record before it can exit. A
+		// diagnostic larger than the pipe's buffer needs a concurrent reader.
+		records = make(chan []byte, 1)
+		go func() {
+			data, _ := io.ReadAll(io.LimitReader(p.exits, 1<<20))
+			p.exits.Close()
+			records <- data
+		}()
+	}
 	var exited *exec.ExitError
 	err := wait()
 	close(ended) // before the cleanup below takes the server too
 	if err != nil && !errors.As(err, &exited) {
+		if records != nil {
+			p.exits.Close()
+		}
 		p.retain(err)
 		return
 	}
-	exit := p.recordedExit()
+	var liveRecord []byte
+	if records != nil {
+		liveRecord = <-records
+	}
+	exit := p.recordedExit(liveRecord)
 	p.mu.Lock()
 	lost := p.serverLost
 	p.mu.Unlock()
@@ -555,13 +573,8 @@ func stillMember(g group, pid int) (bool, error) {
 // to the worker that started the tree, or written in its record file for
 // one that adopted it. An exit neither holds was lost by Mycelium, not the
 // command: it is the host's fault, never a guessed failure of the job.
-func (p *process) recordedExit() contract.Exit {
-	var sources [][]byte
-	if p.exits != nil {
-		data, _ := io.ReadAll(io.LimitReader(p.exits, 1<<20))
-		p.exits.Close()
-		sources = append(sources, data)
-	}
+func (p *process) recordedExit(liveRecord []byte) contract.Exit {
+	sources := [][]byte{liveRecord}
 	if data, err := os.ReadFile(exitPath(p.plan.Dirs.Root)); err == nil {
 		sources = append(sources, data)
 	}
