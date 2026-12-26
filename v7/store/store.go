@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net/url"
@@ -343,9 +344,21 @@ func sqliteDSN(seal *Seal, path, query string) string {
 	return u.String()
 }
 
+var noPowerCuts atomic.Bool
+
+// NoPowerCuts has each database this test program opens from now on leave its
+// commits to the system, which keeps them if the program dies but not if the
+// power goes. Waiting for the disk took most of a queue test's time.
+func NoPowerCuts(on bool) {
+	if flag.Lookup("test.run") == nil {
+		panic("store: NoPowerCuts outside a test")
+	}
+	noPowerCuts.Store(on)
+}
+
 // syncs is SQLite's setting. A shipped database is made anew at each start.
 func (d *DB) syncs() string {
-	if d.shipping != nil {
+	if d.shipping != nil || noPowerCuts.Load() {
 		return "OFF"
 	}
 	return "FULL"

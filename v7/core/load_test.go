@@ -71,6 +71,8 @@ func TestLoadOpensRetainedQueueQuickly(t *testing.T) {
 }
 
 func TestLoadCheckinLatency(t *testing.T) {
+	store.NoPowerCuts(false) // a commit more per check-in has to show in its time
+	defer store.NoPowerCuts(true)
 	e := newEnv(t)
 	e.q.Close()
 	seed(t, e.cfg.DB, 0, 500)
