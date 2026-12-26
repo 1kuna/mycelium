@@ -249,7 +249,7 @@ func (p *pass) reclaim(r *route) {
 	retry := r.j.v.Refusals.Disk(id)
 	production := r.j.v.Class == "production" && retry.Presses(p.now)
 	kept := production && retry.OnlyDelayed(m.v)
-	if id == p.s.StoreHost && r.diskBlocked && m.setupFree > 0 && r.missing == nil && retry.Presses(p.now) {
+	if id == p.s.StoreHost && r.diskBlocked && m.setupFree > 0 && retry.Presses(p.now) && p.template(r.j, r.vi, m).missing == nil {
 		roomy := *r
 		roomy.block = nil
 		if p.fitRoute(&roomy).startable() {

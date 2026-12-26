@@ -595,6 +595,17 @@ func TestColdTierOnlyMovesEnoughForReachableWorkerDemand(t *testing.T) {
 	runCold(t, c, 0)
 	assertHot(t, s, a, true)
 	target = 9003
+	// The job can start elsewhere while verification is in flight.
+	verify := c.verify
+	c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+		err := verify(root, path, ref, ctx, turn)
+		target = 0
+		return err
+	}
+	runCold(t, c, 0)
+	assertHot(t, s, a, true)
+	c.verify = verify
+	target = 9003
 	s.disk = func(string) (uint64, uint64, error) {
 		if _, err := os.Stat(s.blobPath(a.SHA256)); os.IsNotExist(err) {
 			return 9003, 10000, nil

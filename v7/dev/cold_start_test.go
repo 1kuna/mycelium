@@ -86,7 +86,14 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 			<-done
 		}
 	}()
-	job, err := c.Submit(ctx, contract.Spec{Name: "scratch", Project: "test", Run: contract.RunSpec{Command: []string{"sh", "-c", "true"}}, Disk: &contract.DiskNeeds{MinScratchBytes: 66 << 20}}, "")
+	// Two 4 MiB staging copies plus scratch require 66 MiB. Ephemeral
+	// staging means the worker must fetch the input after demotion.
+	job, err := c.Submit(ctx, contract.Spec{
+		Name: "scratch", Project: "test", WorkerData: contract.WorkerDataEphemeral,
+		Files: contract.FileManifest{"input": ref},
+		Run:   contract.RunSpec{Command: []string{"sh", "-c", `test "$(wc -c < input)" -eq 4194304`}},
+		Disk:  &contract.DiskNeeds{MinScratchBytes: 58 << 20},
+	}, "")
 	must(err)
 	for n.Queue.ColdTarget() == 0 || n.cold.Health().State != "ready" {
 		select {
@@ -100,6 +107,9 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 			t.Fatalf("ended before demotion: %+v", job)
 		}
 	}
+	if got, want := n.Queue.ColdTarget(), files.Floor(total)+(66<<20); got != want {
+		t.Fatalf("physical target = %d, want %d", got, want)
+	}
 	if job.State != contract.StateQueued {
 		t.Fatalf("expected queued, got %s", job.State)
 	}
@@ -112,7 +122,7 @@ func TestDevWaitingJobMakesRoomOnQueueDisk(t *testing.T) {
 		must(err)
 	}
 	if job.State != contract.StateSucceeded || n.Queue.ColdTarget() != 0 {
-		t.Fatalf("after demotion: %+v", job)
+		t.Fatalf("after demotion: state %s, reason %s, target %d", job.State, job.Reason, n.Queue.ColdTarget())
 	}
 	if _, err := os.Stat(filepath.Join(root, blob)); !os.IsNotExist(err) {
 		t.Fatalf("hot copy: %v", err)

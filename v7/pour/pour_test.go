@@ -4370,6 +4370,9 @@ func TestColdTargetOnlyForAnOtherwiseReadyStart(t *testing.T) {
 		}
 	}
 	check(205 * gb)
+	v.Writes = []contract.PendingWrite{{Remaining: 9 * gb, Peak: 12 * gb}}
+	check(214 * gb)
+	v.Writes = nil
 	s.StoreVolume = "elsewhere"
 	check(0)
 	s.StoreVolume = "disk"
