@@ -647,6 +647,37 @@ func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 	}
 }
 
+func TestDevReportsFailureToRemoveItsTemporaryRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the generated directory permission failure")
+	}
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		dir := filepath.Join(o.Root, "blocked")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return Running{}, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "generated"), nil, 0o600); err != nil {
+			return Running{}, err
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Error(err)
+			}
+			if err := os.RemoveAll(o.Root); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.Chmod(dir, 0o500); err != nil {
+			return Running{}, err
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("temporary-root failure returned code %d and error %v", code, err)
+	}
+}
+
 func TestDevClockAdvancesAndFiresTimers(t *testing.T) {
 	c := &Clock{}
 	before := c.Now()
