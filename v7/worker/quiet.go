@@ -101,8 +101,20 @@ func keepWaited(dirs contract.AttemptDirs, waited time.Duration) {
 	}
 }
 
-func waitedBefore(dirs contract.AttemptDirs) time.Duration {
-	data, _ := os.ReadFile(filepath.Join(dirs.Root, "waited"))
-	d, _ := time.ParseDuration(string(data))
-	return d
+func waitedBefore(dirs contract.AttemptDirs) (time.Duration, error) {
+	data, err := os.ReadFile(filepath.Join(dirs.Root, "waited"))
+	switch {
+	case os.IsNotExist(err):
+		return 0, nil
+	case err != nil:
+		return 0, err
+	}
+	d, err := time.ParseDuration(string(data))
+	if err != nil {
+		return 0, err
+	}
+	if d < 0 {
+		return 0, os.ErrInvalid
+	}
+	return d, nil
 }
