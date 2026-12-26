@@ -379,9 +379,14 @@ func TestWaitLongPoll(t *testing.T) {
 	}
 	reply := make(chan map[string]any, 1)
 	go func() { reply <- post(`{"ids":["example"],"after":{"example":3},"seconds":30}`) }()
-	eventually(t, "the waiter to subscribe", func() bool { return f.subscribers() == 1 })
+
 	select {
 	case <-read:
+		// The fake retains canceled subscriptions. The immediate reply
+		// opened the first one. This poll must subscribe before reading.
+		if got := f.subscribers(); got != 2 {
+			t.Fatalf("got %d subscriptions, want one per poll", got)
+		}
 	case <-t.Context().Done():
 		t.Fatal(t.Context().Err())
 	}
