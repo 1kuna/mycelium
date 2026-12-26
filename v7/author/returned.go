@@ -120,33 +120,37 @@ func Unpack(archive, dir string) (names, left []string, err error) {
 			}
 			continue
 		}
-		var data io.Reader = tr
-		if h.Typeflag == tar.TypeLink { // a second name for a file above
-			first, err := root.Open(path.Clean(h.Linkname))
-			if err != nil {
-				return names, left, err
-			}
-			defer first.Close()
-			data = first
-		} else if h.Typeflag != tar.TypeReg {
+		if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeLink {
 			continue
 		}
 		if !filepath.IsLocal(name) || strings.HasPrefix(name, ".git/") {
 			continue
 		}
-		if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
-			return names, left, err
-		}
-		out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(h.Mode)&0777|0400)
-		if err != nil {
-			return names, left, err
-		}
-		_, err = io.Copy(out, data)
-		if err = errors.Join(err, out.Close()); err != nil {
+		if err := unpackFile(root, name, h, tr); err != nil {
 			return names, left, err
 		}
 		names = append(names, name)
 	}
+}
+
+func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err error) {
+	if h.Typeflag == tar.TypeLink { // a second name for a file above
+		first, openErr := root.Open(path.Clean(h.Linkname))
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { err = errors.Join(err, first.Close()) }()
+		data = first
+	}
+	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
+		return err
+	}
+	out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(h.Mode)&0777|0400)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, data)
+	return errors.Join(err, out.Close())
 }
 
 // Landed says where a job's files went.
