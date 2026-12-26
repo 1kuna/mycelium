@@ -61,8 +61,13 @@ func TestUnrelatedMalformedMeminfoDoesNotRemoveHostMemory(t *testing.T) {
 }
 
 func TestMalformedProcMemoryIsNotZeroMemory(t *testing.T) {
-	if _, err := readMeminfo(strings.NewReader("MemTotal: 64000 kB\nMemAvailable: invalid kB\nMemFree: 0 kB\n")); err == nil {
-		t.Fatal("malformed available memory was accepted")
+	m, err := readMeminfo(strings.NewReader("MemTotal: 64000 kB\nMemAvailable: invalid kB\nMemFree: 0 kB\n"))
+	if _, present := m["MemAvailable"]; err != nil || present || m["MemTotal"] != 64000<<10 {
+		t.Fatalf("invalid availability hid the usable total: %v, %v", m, err)
+	}
+	m, err = readMeminfo(strings.NewReader("MemTotal: invalid kB\nMemAvailable: 16000 kB\nMemFree: 0 kB\n"))
+	if _, present := m["MemTotal"]; err != nil || present || m["MemAvailable"] != 16000<<10 {
+		t.Fatalf("invalid total hid the usable availability: %v, %v", m, err)
 	}
 	valid := "MemTotal: 64000 kB\nMemAvailable: 0 kB\nMemFree: 0 kB\nHugePages_Total: 0\n"
 	if m, err := readMeminfo(strings.NewReader(valid)); err != nil || m["MemTotal"] != 64000<<10 || m["MemAvailable"] != 0 {

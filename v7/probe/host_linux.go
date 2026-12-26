@@ -44,11 +44,7 @@ func readMeminfo(r io.Reader) (map[string]uint64, error) {
 			}
 			kb, err := strconv.ParseUint(value, 10, 54)
 			if err != nil {
-				switch k {
-				case "MemTotal", "MemAvailable":
-					return nil, fmt.Errorf("probe: malformed /proc/meminfo %s reading", k)
-				}
-				continue // optional counters are used only when their readings are available
+				continue // each caller requires only the counters it uses
 			}
 			out[k] = kb << 10
 		}
@@ -56,15 +52,18 @@ func readMeminfo(r io.Reader) (map[string]uint64, error) {
 	if err := sc.Err(); err != nil {
 		return nil, err
 	}
-	if out["MemTotal"] == 0 {
-		return nil, errors.New("probe: /proc/meminfo has no usable MemTotal")
-	}
 	return out, nil
 }
 
 func totalRAM() (uint64, error) {
 	m, err := meminfo()
-	return m["MemTotal"], err
+	if err != nil {
+		return 0, err
+	}
+	if total := m["MemTotal"]; total != 0 {
+		return total, nil
+	}
+	return 0, errors.New("probe: /proc/meminfo has no usable MemTotal")
 }
 
 func hostMemory() (contract.Pool, error) {

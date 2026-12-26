@@ -280,7 +280,14 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		// own limit, so it says nothing about room. A macOS warning is a
 		// sustained level.
 		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
-		s.Pools = append(s.Pools, ram)
+		// A valid reading at the reserve still calls for protection if
+		// the total is unavailable. The reserve already bars new starts.
+		if ram.CapacityBytes == 0 && ram.AtReserve() {
+			ram.CapacityBytes = inv.RAMBytes
+		}
+		if ram.CapacityBytes != 0 {
+			s.Pools = append(s.Pools, ram)
+		}
 	}
 	// A missing reading is different from a measured zero. Omit the pool
 	// until the driver answers or a refreshed inventory marks its fault.
@@ -435,5 +442,8 @@ func (p *pauses) usual() time.Duration {
 // FreeRAM is memory no program holds, and the machine's memory in all.
 func FreeRAM() (free, total uint64, err error) {
 	p, err := hostMemory()
+	if err == nil && p.CapacityBytes == 0 {
+		return 0, 0, errors.New("probe: total RAM unavailable")
+	}
 	return p.FreeBytes, p.CapacityBytes, err
 }
