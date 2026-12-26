@@ -323,7 +323,6 @@ signal.pause()
             env = dict(os.environ, GOCACHE=str(root / 'go-build'), **CACHE_ENV)
             use_selected = r"""
 import os
-import re
 from pathlib import Path
 import subprocess
 import sys

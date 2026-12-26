@@ -171,7 +171,6 @@ func (s *Stager) Stage(ctx context.Context, l contract.Launch, dir string) (cont
 		out.Bytes += n
 		if err != nil {
 			findings = append(findings, nameInput(fmt.Sprintf("input %q (%s)", dest, ref.SHA256), err))
-			continue
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(l.SharedInputs)) {

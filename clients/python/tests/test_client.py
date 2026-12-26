@@ -414,7 +414,6 @@ class LocalFirstCheckpointTests(unittest.TestCase):
                 self.assertEqual(refused.exception.code, "checkpoint_protocol_unsupported")
 
     def test_concurrent_local_writer_refuses(self):
-        import fcntl
         from mycelium import CheckpointError
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-first-v1"}):
             checkpoint = Checkpoint(folder)
