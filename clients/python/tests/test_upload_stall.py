@@ -151,7 +151,6 @@ class UploadStallTests(unittest.TestCase):
         timing.observe(.131)
         self.assertEqual(timing.window(), 1)
         client = Client("http://fixture.invalid", "fixture")
-        import io
         response = io.BytesIO()
         response.headers = {"Retry-After": "13"}
         with patch.object(client, "_urlopen", return_value=response):
