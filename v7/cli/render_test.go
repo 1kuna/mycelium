@@ -308,3 +308,13 @@ func TestStatusRoundsFractionalProgressAge(t *testing.T) {
 		t.Fatalf("status line: %s", line)
 	}
 }
+func TestStatusCountsDistinctAlertKinds(t *testing.T) {
+	_, sentence, _ := fleetSummary(contract.CompactStatus{Alerts: []contract.Alert{
+		{Code: "machine_silent", Machine: "worker-a"},
+		{Code: "machine_silent", Machine: "worker-b"},
+		{Code: "device_fault", Machine: "worker-a"},
+	}})
+	if !strings.Contains(sentence, "alerts active in 2 kinds") {
+		t.Fatalf("status summary: %s", sentence)
+	}
+}

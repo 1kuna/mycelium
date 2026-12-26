@@ -331,7 +331,11 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	if len(s.Alerts) > 0 {
-		attention(fmt.Sprintf("alerts active in %d kinds", len(s.Alerts)), "myce status --sections alerts")
+		kinds := make(map[string]struct{})
+		for _, a := range s.Alerts {
+			kinds[a.Code] = struct{}{}
+		}
+		attention(fmt.Sprintf("alerts active in %d %s", len(kinds), plural(len(kinds), "kind")), "myce status --sections alerts")
 	}
 	return state, sentence, next
 }
