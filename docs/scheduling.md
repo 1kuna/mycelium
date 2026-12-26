@@ -170,7 +170,7 @@ What it doesn't promise:
   length and layout, and leaves unjudged what only such adding explains. In 16 bits NVIDIA's
   long running sums are off by 0.1% to 100% where Apple's are right, so a form that uses them is refused.
 - **Apple gets some operations wrong,** measured on an M4 with PyTorch 2.16: group norm of numbers that are much alike (2.5% off), histograms of
-  16-bit numbers, `lgamma` of small numbers (0.0007%), and fused AdamW in float16. A form that uses them so is refused.
+  16-bit numbers, `lgamma` of small numbers (0.0007%), `digamma` (0.0000016 off, whatever the answer), and fused AdamW in float16. A form that uses them so is refused.
 - **NVIDIA gets some convolutions wrong.** Its library works out some 5 × 5 convolutions of
   small images, as in AlexNet, in a faster way that is typically 0.1% off, and up to 4.5% in single numbers. The
   same card is right without that library. Such a form is refused.
