@@ -222,7 +222,7 @@ func Start(c Config) (*Node, error) {
 			net = raft.NewNetworkTransport(n.link, 3, 5*time.Second, log.Writer())
 		}
 		asked = make(chan raft.RPC)
-		trans = transport{net, asked}
+		trans = transport{net, asked, raft.ServerAddress(c.ID)}
 	}
 	if err != nil {
 		return nil, errors.Join(err, n.logs.Close(), n.file.close())
@@ -254,7 +254,14 @@ func Start(c Config) (*Node, error) {
 type transport struct {
 	*raft.NetworkTransport
 	asked chan raft.RPC
+	name  raft.ServerAddress
 }
+
+// LocalAddr is this member's name. Raft shows it to the others, who tell apart by
+// it who leads and whom they voted for in a term, not by the ID. It must differ
+// from every other member's, also from the one this machine was before. The address
+// it listens at doesn't: ":7333" on each.
+func (t transport) LocalAddr() raft.ServerAddress { return t.name }
 
 func (t transport) Consumer() <-chan raft.RPC { return t.asked }
 
