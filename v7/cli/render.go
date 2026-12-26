@@ -77,7 +77,8 @@ func statusLine(j contract.Job) string {
 		environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
-		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
+		c != nil && c.Operation == "environment" && c.DetailCode != "" &&
+		!strings.Contains(reason, c.DetailCode) && (c.Reason == "" || !strings.Contains(reason, c.Reason)) {
 		if j.State == contract.StateQueued && c.BuildDiskReservationGrew() {
 			environment = clauses(". ", environment, fmt.Sprintf("Build reservation adjusted%s (%s). %s", c.BuildTiming(), c.DetailCode, contract.BuildReservationReason))
 		} else {

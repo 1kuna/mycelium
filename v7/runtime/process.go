@@ -91,7 +91,11 @@ func (r exitRecord) cause() *contract.Cause {
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault, Reason: r.Cause}
 	case faultLauncher, faultSuper:
-		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
+		c := &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault, DetailCode: r.Detail}
+		if r.Errno != 0 {
+			c.Reason = r.Errno.Error()
+		}
+		return c
 	}
 	return nil
 }
@@ -240,29 +244,22 @@ func Readings(ctx context.Context, attempts []contract.Process) []contract.Attem
 			break
 		}
 	}
-	// All at once: free memory is read next, and what a job takes in between
-	// counts twice. One after another, twenty jobs took a tenth of a second,
-	// in which one that loads a file takes half a GiB.
-	readings := make([]contract.AttemptReading, len(attempts))
-	var all sync.WaitGroup
-	for i, attempt := range attempts {
-		all.Go(func() {
-			var r contract.AttemptReading
-			var err error
-			if p, ok := attempt.(*process); ok {
-				r, err = p.reading(cuda)
-			} else {
-				r, err = attempt.Reading()
-			}
-			if r.Ref == (contract.AttemptRef{}) {
-				r.Ref = attempt.Ref()
-			}
-			r.Incomplete = err != nil
-			r.Clean = r.Clean && !r.Incomplete
-			readings[i] = r
-		})
+	var readings []contract.AttemptReading
+	for _, attempt := range attempts {
+		var r contract.AttemptReading
+		var err error
+		if p, ok := attempt.(*process); ok {
+			r, err = p.reading(cuda)
+		} else {
+			r, err = attempt.Reading()
+		}
+		if r.Ref == (contract.AttemptRef{}) {
+			r.Ref = attempt.Ref()
+		}
+		r.Incomplete = err != nil
+		r.Clean = r.Clean && !r.Incomplete
+		readings = append(readings, r)
 	}
-	all.Wait()
 	return readings
 }
 
@@ -576,7 +573,7 @@ func (p *process) recordedExit() contract.Exit {
 		// Keep the diagnostic on the worker. Passing the worker's stderr
 		// to a long-lived supervisor could hold its pipe across a restart.
 		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {
-			fmt.Fprintf(os.Stderr, "mycelium runtime: %.64q: %.1024q\n", rec.Fault, rec.Cause)
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %s/%d: %.64q: %.1024q\n", p.plan.Ref.Job, p.plan.Ref.Attempt, rec.Fault, rec.Cause)
 		}
 		if rec.Started != nil {
 			p.mu.Lock()

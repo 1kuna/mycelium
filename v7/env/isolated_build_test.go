@@ -419,6 +419,49 @@ func TestIsolatedInstallerDiagnosticCodes(t *testing.T) {
 	}
 }
 
+// What the real installers print. Only a verdict on the packages themselves
+// ends their retries. Whatever a registry didn't answer can pass by itself.
+func TestResolverVerdicts(t *testing.T) {
+	const none = "  × No solution found when resolving dependencies:\n"
+	for name, tc := range map[string]struct {
+		code         int
+		output       string
+		detail, want string
+	}{
+		"uv, Python too old": {1, none + "  ╰─▶ Because the current Python version (3.10.19) does not satisfy\n      Python>=3.11 and rapidfuzz==3.14.6 depends on Python>=3.11, we can\n      conclude that rapidfuzz==3.14.6 cannot be used.\n      And because you require rapidfuzz==3.14.6, we can conclude that your\n      requirements are unsatisfiable.\n",
+			contract.BuildDiagnosticUnsolvable, "Python version (3.10.19) does not satisfy Python>=3.11 and rapidfuzz==3.14.6 depends"},
+		"uv, no such version": {1, none + "  ╰─▶ Because there is no version of six==99.0 and you require six==99.0, we\n      can conclude that your requirements are unsatisfiable.\n", contract.BuildDiagnosticUnsolvable, "no version of six==99.0"},
+		"uv, no such package": {1, none + "  ╰─▶ Because no-such-\n      package was not found in the package registry and you require\n      no-such-package==1, we can conclude", contract.BuildDiagnosticUnsolvable, "Because no-such-package was not found"},
+		"uv, two pins":        {1, none + "  ╰─▶ Because you require six==1.16.0 and six==1.15.0, we can conclude that\n      your requirements are unsatisfiable.\n", contract.BuildDiagnosticUnsolvable, "six==1.16.0 and six==1.15.0"},
+		"uv, one platform":    {1, none + "  ╰─▶ Because the current Python version (3.10.19) does not satisfy\n      Python>=3.11 and you require rapidfuzz{platform_machine ==\n      'aarch64'}==3.14.6, we can conclude that your requirements are\n      unsatisfiable.\n", contract.BuildDiagnosticPlatform, "rapidfuzz{platform_machine"},
+		"uv, only sources":    {1, none + "  ╰─▶ Because docopt==0.6.2 has no usable wheels and you require\n      docopt==0.6.2, we can conclude that your requirements are unsatisfiable.\n\n      hint: Wheels are required", contract.BuildDiagnosticPlatform, "no usable wheels"},
+		"uv, project Python":  {2, "Using CPython 3.10.19\nerror: The requested interpreter resolved to Python 3.10.19, which is incompatible with the project's Python requirement: `>=3.12` (from `project.requires-python`)\n", contract.BuildDiagnosticUnsolvable, "requirement: `>=3.12`"},
+		"npm, out of sync":    {1, "npm error code EUSAGE\nnpm error\nnpm error Missing: left-pad@1.3.0 from lock file\nnpm error\n", contract.BuildDiagnosticUnsolvable, "Missing: left-pad@1.3.0"},
+		"npm, no version":     {1, "npm ERR! code ETARGET\nnpm ERR! notarget No matching version found for is-odd@99.0.0.\n", contract.BuildDiagnosticUnsolvable, "is-odd@99.0.0"},
+		"npm, conflict":       {1, "npm error code ERESOLVE\nnpm error Could not resolve dependency:\nnpm error peer react@\"17.0.0\" from react-dom@17.0.0\n", contract.BuildDiagnosticUnsolvable, "from react-dom@17.0.0"},
+		"npm, platform":       {1, "npm error code EBADPLATFORM\nnpm error notsup Unsupported platform for is-odd@3.0.1: wanted {\"os\":\"win32\"}\n", contract.BuildDiagnosticPlatform, "is-odd@3.0.1"},
+		"Pixi, stale lock":    {1, "Error:   × the lock file is not up-to-date with requested environment: 'a'\n", contract.BuildDiagnosticUnsolvable, "environment: 'a'"},
+		"Pixi, platform":      {1, "Error: unsupported-platform\n\n  × Cannot install environment 'default'\n  ╰─▶ The workspace does not support 'linux-aarch64' on this machine.\n", contract.BuildDiagnosticPlatform, "support 'linux-aarch64'"},
+
+		"uv, index refused a login": {1, none + "  ╰─▶ Because six was not found in the package registry and you require\n      six==1.16.0, we can conclude that your requirements are unsatisfiable.\n\n      hint: An index URL (https://example.invalid/simple) could not be\n      queried due to a lack of valid authentication credentials (401\n      Unauthorized).\n", contract.BuildDiagnosticInstaller, ""},
+		"uv, offline":               {1, none + "  ╰─▶ Because six was not found in the cache and you require six==1.16.0, we\n      can conclude that your requirements are unsatisfiable.\n\n      hint: Packages were unavailable because the network was disabled.\n", contract.BuildDiagnosticInstaller, ""},
+		"uv, index answers 503":     {2, "error: Request failed after 3 retries\n  Caused by: Failed to fetch: `https://example.invalid/simple/six/`\n  Caused by: HTTP status server error (503 Service Unavailable)\n", contract.BuildDiagnosticInstaller, ""},
+		"uv, a source's build":      {1, "  × Failed to build `x==1`\n  ├─▶ Failed to resolve requirements from `build-system.requires`\n  ├─▶ No solution found when resolving: `y`\n  ╰─▶ Because y was not found in the package registry\n", contract.BuildDiagnosticBackend, ""},
+		"npm, registry down":        {1, "npm error code E503\nnpm error 503 Service Unavailable - GET https://example.invalid/x.tgz\n", contract.BuildDiagnosticInstaller, ""},
+		"npm, file missing":         {1, "npm error code E404\nnpm error 404 Not Found - GET https://example.invalid/x.tgz\n", contract.BuildDiagnosticInstaller, ""},
+		"Pixi, channel down":        {1, "Error:   × failed to fetch xz-5.2.6-h9cdd2b7_0.tar.bz2\n  ╰─▶ HTTP status server error (503 Service Unavailable) for url\n", contract.BuildDiagnosticInstaller, ""},
+	} {
+		err := installerFailure("fixture", &buildStepExit{exit: contract.Exit{Code: tc.code}}, installerOutput{tail: []byte("Using Python 3.10.19 environment at: venv\n" + tc.output)}, installerLock{}, nil)
+		var cause *contract.CauseError
+		if !errors.As(err, &cause) || cause.Cause.DetailCode != tc.detail || !IsInstallerExit(err) {
+			t.Errorf("%s: %+v, want %s", name, cause, tc.detail)
+		}
+		if why := ResolverReason(err); !strings.Contains(why, tc.want) || (why == "") != (tc.want == "") || strings.Contains(cause.Cause.Reason, "==") {
+			t.Errorf("%s: reason %q, want %q", name, why, tc.want)
+		}
+	}
+}
+
 func TestPublicFrozenRequirementsShareAnImage(t *testing.T) {
 	r := pythonRequirements("example==1 --hash=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n")
 	if a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b"); a == "" || a != b {
@@ -459,10 +502,50 @@ func TestPipCompileRequirements(t *testing.T) {
 }
 
 func TestUnfrozenRequirementsCannotSelectRetainedImage(t *testing.T) {
-	for _, line := range []string{"example>=1", "example==1", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
+	for _, lines := range []string{
+		"--extra-index-url https://download.pytorch.org/whl/xpu\nexample[extra]==1+xpu ; sys_platform == 'linux'",
+		"example==1\nother @ git+https://example.invalid/other@" + strings.Repeat("a", 40),
+		"example @ https://download.pytorch.org/whl/example-1-py3-none-any.whl",
+	} {
+		r := pythonRequirements(lines + "\n")
+		a, b := isolatedImageKey(r, "project-a"), isolatedImageKey(r, "project-b")
+		if a == "" || a == b {
+			t.Errorf("exact pins from a public registry need one image per project: %q, %q", a, b)
+		}
+	}
+	for _, line := range []string{"example>=1", "example==1", "--index-url https://registry.invalid/simple\nexample==1",
+		"example @ https://example.invalid/example-1-py3-none-any.whl", "example @ https://files.pythonhosted.org/example-1.tar.gz", "example @ https://example.invalid/example-1.tar.gz", "example @ git+https://example.invalid/example@main"} {
 		if key := isolatedImageKey(pythonRequirements(line+"\n"), "project-a"); key != "" {
 			t.Errorf("%q selected retained image %s", line, key)
 		}
+	}
+}
+
+// Jobs that keep their worker data already share an ordinary environment for
+// these pins, so an image for them would only be built a second time.
+func TestUnhashedPinsSelectAnImageOnlyForEphemeralJobs(t *testing.T) {
+	for data, image := range map[string]bool{"": false, contract.WorkerDataEphemeral: true} {
+		r := pythonRequirements("example==1\nother @ https://download.pytorch.org/whl/other-1-py3-none-any.whl\n")
+		selectImage(&r, contract.Spec{Project: "fixture", WorkerData: data})
+		if (r.ImageKey != "") != image {
+			t.Errorf("worker data %q selected image %q", data, r.ImageKey)
+		}
+		// A worker from before these images refuses one for good, so it must
+		// not hear of it, whether it runs the job or installs for a guest.
+		old := contract.Inventory{IsolatedEnvironmentBuilds: "ready"}
+		now := old
+		now.UnhashedImages = true
+		v := contract.Variant{Environment: &r}
+		if on := v.ForInventory(old).Environment; on.ImageKey != "" || on.Key != r.Key {
+			t.Errorf("worker data %q named image %q to an older worker", data, on.ImageKey)
+		}
+		if on := v.ForInventory(now); on.UsesIsolatedImages() != image || !now.BuildsImages(on) || old.BuildsImages(on) == image {
+			t.Errorf("worker data %q: images %t on a current worker", data, on.UsesIsolatedImages())
+		}
+	}
+	ssh := pythonRequirements("example==1 --hash=sha256:" + strings.Repeat("a", 64) + "\nown @ git+ssh://git@example.com/own@" + strings.Repeat("b", 40) + "\n")
+	if selectImage(&ssh, contract.Spec{Project: "fixture", WorkerData: contract.WorkerDataEphemeral}); ssh.ImageKey != "" {
+		t.Error("a sandbox without the worker's SSH key got a lock that needs it")
 	}
 }
 

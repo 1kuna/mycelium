@@ -58,6 +58,7 @@ Commands run on any machine that has their tools, so lock dependencies for Linux
 | Urgent or spare-capacity work: `--priority urgent`, or `--priority low --preemptible` | [priority](references/waiting.md#set-priority) |
 | Prompts to a shared local model, from an agent or Python | [models](references/models.md) |
 | Many items through one loaded model | [pipelines](https://github.com/1kuna/mycelium/blob/main/docs/v7/pipelines.md) |
+| Something here needs a quiet network for a few minutes: `myce quiet 20m`, then `myce quiet off` | [quiet network](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#keep-a-computers-network-quiet-for-a-while) |
 | Showing someone the computers at work | `myce watch` |
 | Setting up the command, the skill or a project | [setup](setup-project.md) |
 | Faster Go builds | [Go cache](references/go-cache.md) |

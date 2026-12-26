@@ -158,8 +158,8 @@ func TestHealthAndIdleStatusUsePublishedDeviceFit(t *testing.T) {
 	v := contract.View{Plan: contract.Plan{DeviceFits: []contract.DeviceFit{d}}}
 	health := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
 	if len(health.Machines) != 1 || !reflect.DeepEqual(health.Machines[0].Devices, []contract.DeviceFit{d}) ||
-		!reflect.DeepEqual(idleOf(v).Devices, []contract.DeviceFit{d}) {
-		t.Fatalf("device answer diverged from plan: health %+v, status %+v", health, idleOf(v))
+		!reflect.DeepEqual(idleOf(v, idleSpells(v)).Devices, []contract.DeviceFit{d}) {
+		t.Fatalf("device answer diverged from plan: health %+v, status %+v", health, idleOf(v, idleSpells(v)))
 	}
 	if scoped := healthOf(v, "other", v.At.Add(-contract.HealthWindow), v.At); len(scoped.Machines) != 0 {
 		t.Fatalf("project health exposed fleet device diagnoses: %+v", scoped.Machines)

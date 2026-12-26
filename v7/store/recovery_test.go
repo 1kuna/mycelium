@@ -97,7 +97,7 @@ func TestUncertainCommitIsReadBack(t *testing.T) {
 	defer d.Close()
 	var fault string
 	d.w.Close()
-	d.w = sql.OpenDB(faultyCommits{sqliteDSN(path, "mode=rw&_pragma=synchronous(FULL)"), &fault})
+	d.w = sql.OpenDB(faultyCommits{sqliteDSN(nil, path, "mode=rw&_pragma=synchronous(FULL)"), &fault})
 	d.w.SetMaxOpenConns(1)
 	put := func(v int) (uint64, error) {
 		return d.Write(func(tx *Tx) error { return tx.Put(Settings, "k", v) })
@@ -145,7 +145,7 @@ func TestUncertainCommitIsReadBack(t *testing.T) {
 	d = openTest(t, path)
 	defer d.Close()
 	d.w.Close()
-	d.w = sql.OpenDB(faultyCommits{sqliteDSN(path, "mode=rw&_pragma=synchronous(FULL)"), &fault})
+	d.w = sql.OpenDB(faultyCommits{sqliteDSN(nil, path, "mode=rw&_pragma=synchronous(FULL)"), &fault})
 	d.w.SetMaxOpenConns(1)
 	fault = "sync failed"
 	stops(d)
@@ -157,7 +157,7 @@ func TestWriteWaitsForWriterLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "queue.db")
 	d := openTest(t, path)
 	defer d.Close()
-	other := quietsql.Open(sqliteDSN(path, "mode=rw&_txlock=immediate"))
+	other := quietsql.Open(sqliteDSN(nil, path, "mode=rw&_txlock=immediate"))
 	defer other.Close()
 	held, err := other.Begin()
 	if err != nil {

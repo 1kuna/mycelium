@@ -460,7 +460,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 	silent := m.lost || m.away || elapsed > silentAfter
 	inv := admissionInventory(&m.rec)
 	v := contract.MachineView{
-		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, LoadFailures: m.rec.LoadFailures, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
+		ID: m.rec.ID, Session: m.rec.Session, Version: m.rec.Version, Refusals: m.rec.Refusals, Inventory: inv, Sample: m.sample.WithInteractiveReserve(m.rec.InteractiveReserveGB), Role: inv.Role,
 		Fresh: !silent && !m.lastSeen.IsZero(), Silent: silent, Allowance: allowance,
 		Off: m.rec.Off, DevicesOff: m.rec.DevicesOff, Ready: m.ready, Cached: m.cached, Running: running, AwaitingRAM: awaitingRAM(&m.rec, m.sample),
 		Unsized:           m.unsized,
@@ -478,7 +478,7 @@ func (q *Queue) machineView(m *machine, now time.Time, running []contract.Runnin
 		v.Ready, v.Cached = nil, nil
 		// Negative check evidence excludes a route and grants no cache credit.
 		for _, key := range m.ready {
-			if strings.HasPrefix(key, "check_failed:") {
+			if strings.HasPrefix(key, "check_failed:") || inv.KeepsEnvironments() && !strings.HasPrefix(key, "qualified:") {
 				v.Ready = append(v.Ready, key)
 			}
 		}
@@ -504,7 +504,7 @@ func productionKinds(rows []contract.ParityApproval, project, class string, x *c
 // capacityJob projects only the fields needed to account for an attempt.
 func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	v := contract.JobView{ID: j.ID, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Priority, State: j.State,
-		Extension: j.Spec.Extension, Variants: q.variants[j.ID], LaunchFailures: j.LaunchFailures,
+		Extension: j.Spec.Extension, Variants: q.variants[j.ID], Refusals: j.Refusals,
 		NoGPUServer: j.GPUServerLosses >= maxGPUServerLosses}
 	s := j.Spec
 	v.Allowed, v.Excluded, v.Closed = q.policy.AllowedMachines(s), s.ExcludedMachines, q.policy.Closed(s.EffectiveClass())
@@ -516,8 +516,6 @@ func (q *Queue) capacityJob(j, parent *store.Job) contract.JobView {
 	if !v.Recheck {
 		v.ParityKinds = productionKinds(q.approvals, s.Project, s.EffectiveClass(), q.extensionFor(s))
 	}
-	v.DiskRetries = j.DiskRetries
-	v.RAMRetries = j.RAMRetries
 	v.ResumeTargets = q.resumeTargets(j, j.Checkpoint, v.Variants)
 	for form, s := range j.FormSaves {
 		if v.FormSaves == nil {
@@ -590,7 +588,7 @@ func (q *Queue) jobView(j *store.Job, running *contract.RunningAttempt) contract
 	v.GiveUpAt = s.GiveUpAt
 	v.Work = q.work(j)
 	v.Program = q.program(j)
-	v.Resumable, v.Preemptible, v.Refused = s.Resumable, s.Preemptible, j.Refused
+	v.Resumable, v.Preemptible = s.Resumable, s.Preemptible
 	v.Thrown = j.Thrown
 	v.Logs = s.Logs != "none"
 	v.YieldTo, v.CarryTo, v.CutOff = j.YieldTo, j.CarryTo, j.CutOff
@@ -867,6 +865,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 		Expected: st.Expected, WholePeaks: st.WholePeaks, MemorySources: st.MemorySources, GrantOrder: order,
 		AfterOpenings: st.AfterOpenings, AfterPrewarm: st.AfterPrewarm, Guesses: st.Guesses, Unsent: true, Backfill: st.Backfill, LetInBy: st.LetInBy,
 		UnifiedMemory: kind.MemoryLayout == "unified", Prepare: st.Prepare, Class: wj.Spec.Class, Resumable: wj.Spec.Resumable, Carried: carried, CutOff: wj.CutOff, GrantedAt: w.now,
+		RAMRoom: w.refusalSample(st.Machine).UsableRAM(),
 	}
 	if !contract.WrittenKey(a.VariantKey) {
 		a.RebuiltBy = []contract.RebuiltBy{{Form: a.VariantKey, Program: w.q.program(wj), Version: w.q.machineForms(a.Machine)}}
@@ -874,7 +873,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 			a.RebuiltBy = contract.AddRebuilt(a.RebuiltBy, s.RebuiltBy...)
 		}
 	}
-	if _, refused := wj.DiskRetries[st.Machine]; refused {
+	if wj.Refusals.Disk(st.Machine).Kind != "" {
 		a.DiskRoom = m.sample.FreeRoom()
 	}
 	if len(wj.Spec.Reference) > 0 {

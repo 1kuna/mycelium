@@ -776,7 +776,8 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 		t.Fatalf("exact fit including both unobserved commitments: %v", err)
 	}
 	// The queue counts a running guess for less than its grant once it is
-	// measured. What it has used since counts if that is more.
+	// measured. What it has used since counts if that is more, and beside
+	// production it counts in full.
 	w.counts = map[contract.AttemptRef]map[string]uint64{peer.ref: {"ram": 2 << 30}}
 	w.sample.Pools[0].ReclaimableBytes = 9 << 30
 	if err := w.admitStart(a); err != nil {
@@ -786,6 +787,12 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("beside a guess that has grown since: %v", err)
 	}
+	peer.reading.HighWater = nil
+	a.launch.Class = "production"
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("production beside a guess that may still take its grant: %v", err)
+	}
+	a.launch.Class = "test"
 	peer.phase = contract.PhaseExited
 	w.sample.Pools[0].ReclaimableBytes = 54 << 30
 	if err := w.admitStart(a); err != nil {
@@ -973,22 +980,18 @@ func TestGPULaunchWithoutAServerIsHandedBack(t *testing.T) {
 func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	builder := start(contract.AttemptRef{Job: "builder", Attempt: 1})
-	builder.Launch.Expected["ram"] = 5 << 30
+	builder.Launch.Expected["ram"] = 2 << 30
 	w.attempts[builder.Ref] = &attempt{ref: builder.Ref, launch: *builder.Launch, phase: contract.PhasePreparing}
 	d := start(ref1)
 	d.Launch.InteractiveReserveGB = 12
 	d.Launch.Expected["ram"] = 4 << 30
 	a := &attempt{ref: ref1, launch: *d.Launch, launchCtx: t.Context()}
 	w.attempts[ref1] = a
-	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 21 << 30}}}
+	w.sample = contract.Sample{Pools: []contract.Pool{{Name: "ram", CapacityBytes: 64 << 30, FreeBytes: 18 << 30}}}
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("exact fit: %v", err)
 	}
 	w.sample.Pools[0].FreeBytes -= 1 << 30
-	if err := w.admitStart(a); err != nil {
-		t.Fatalf("a wobble of the free memory cost a grant: %v", err)
-	}
-	w.sample.Pools[0].FreeBytes -= 4 << 30
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released job after owner burst: %v", err)
 	}
@@ -1001,15 +1004,15 @@ func TestSharedLaunchChargesPendingInstaller(t *testing.T) {
 	// A canceled background install has no attempt to charge. It keeps
 	// its own reservation until both stop and exit have been confirmed.
 	killed, exited := make(chan struct{}), make(chan contract.Exit, 1)
-	w.buildCleanup = []preparationCleanup{{ram: 5 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
+	w.buildCleanup = []preparationCleanup{{ram: 2 << 30, pending: &env.BuildCleanupPending{KillReturned: killed, Exited: exited}}}
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) || !strings.Contains(causeOf(err, "").Reason, "reservations") {
 		t.Fatalf("ignored background installer cleanup: %v", err)
 	}
-	w.sample.Pools[0].FreeBytes += 5 << 30
+	w.sample.Pools[0].FreeBytes += 1 << 30
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("charged background cleanup twice: %v", err)
 	}
-	w.sample.Pools[0].FreeBytes -= 5 << 30
+	w.sample.Pools[0].FreeBytes -= 1 << 30
 	exited <- contract.Exit{Signaled: true}
 	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
 		t.Fatalf("released cleanup RAM before stop returned: %v", err)
@@ -1326,13 +1329,13 @@ func TestSleepNoticeBetweenRecordAndRelease(t *testing.T) {
 
 func TestConcurrentReservations(t *testing.T) {
 	onBothPaths(t, func(t *testing.T, h *harness, api *roundAPI) {
-		// The first tree holds two GiB even without a measured footprint.
-		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) { l.Expected["ram"] = 2 << 30 })}})
+		// The first tree holds a GiB even without a measured footprint.
+		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
 		synctest.Wait()
 		second := contract.AttemptRef{Job: "other", Attempt: 1}
 		api.edit = func(r *contract.CheckinReply) {
-			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3 << 30 })
+			h.prober.set(func(s *contract.Sample) { s.Pools[0].FreeBytes = 3<<30 - 1 })
 			h.w.observe(h.ctx, false)
 			r.Directives = []contract.Directive{start(second)}
 		}

@@ -37,6 +37,9 @@ type policyDoc struct {
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
+	Queue struct {
+		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
+	} `yaml:"queue,omitempty"`
 	Machines map[string]struct {
 		Classes []string `yaml:"classes"`
 	} `yaml:"machines,omitempty"`
@@ -73,7 +76,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
 		}
 	}
-	p.ExtensionDeviceHolds = d.ExtensionDeviceHolds
+	p.ExtensionDeviceHolds, p.QueueNever = d.ExtensionDeviceHolds, d.Queue.Never
 	for _, name := range slices.Sorted(maps.Keys(d.Projects)) {
 		pp := d.Projects[name]
 		if len(pp.AllowedMachines) > 0 {
@@ -137,8 +140,8 @@ func withoutNewerRules(doc []byte) (string, error) {
 	if err := yaml.Unmarshal(doc, &d); err != nil {
 		return "", err
 	}
-	newer := d.Machines != nil
-	d.Machines = nil
+	newer := d.Machines != nil || len(d.Queue.Never) != 0
+	d.Machines, d.Queue.Never = nil, nil
 	d.Tiers, d.Models, d.Hosts = yaml.Node{}, yaml.Node{}, yaml.Node{} // nothing reads them, and one can refer to what goes
 	for name, p := range d.Projects {
 		newer = newer || p.StoredOn != nil
@@ -202,7 +205,24 @@ func (q *Queue) SetPolicy(ctx context.Context, doc []byte, ifRevision uint64) (c
 	q.policyDoc = next
 	q.usePolicy(p)
 	q.portAdvice = nil
+	p.Warning = q.strangers(p)
 	return p, nil
+}
+
+// strangers names the machines with a rule in p that never joined this queue:
+// misspelled, or yet to join. Caller holds q.mu.
+func (q *Queue) strangers(p contract.Policy) string {
+	var unknown []string
+	for _, machine := range slices.Sorted(maps.Keys(p.MachineClasses)) {
+		if q.machines[machine] == nil {
+			unknown = append(unknown, machine)
+		}
+	}
+	if unknown == nil {
+		return ""
+	}
+	return "machines: no machine named " + strings.Join(unknown, " or ") + " has joined, so that rule holds for none yet. Joined: " +
+		strings.Join(slices.Sorted(maps.Keys(q.machines)), ", ")
 }
 
 // Parity lists production parity approvals (MY-19, MY-51).
@@ -370,9 +390,22 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
 	q.mu.RLock()
+	epoch := q.epoch
 	_, known := q.exts[e.Digest]
 	q.mu.RUnlock()
 	if !known {
+		// A sweep that finished before this epoch is only visible in the store.
+		if q.cfg.Blobs != nil {
+			for _, ref := range files {
+				expired, err := q.cfg.Blobs.Expired(ctx, ref)
+				if err != nil {
+					return contract.ExtensionRegistration{}, err
+				}
+				if expired {
+					return contract.ExtensionRegistration{}, reupload("extension.files")
+				}
+			}
+		}
 		if err := q.protectFor(ctx, owners, files); err != nil {
 			return contract.ExtensionRegistration{}, err
 		}
@@ -387,6 +420,11 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	if _, ok := q.exts[e.Digest]; ok {
 		return contract.ExtensionRegistration{OK: true}, nil
+	}
+	for _, ref := range files {
+		if q.fileFenced(ref, epoch) {
+			return contract.ExtensionRegistration{}, reupload("extension.files")
+		}
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
@@ -521,7 +559,7 @@ func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
 
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
-// A submit, result or checkpoint that saw a condemned file retries.
+// New references to condemned files are refused as retryable.
 //
 // The index scan runs outside q.mu. Candidates are rechecked under the lock
 // against live holders and files named while the scan ran.
@@ -534,7 +572,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
 		before = time.Time{} // keep everything that wasn't dropped
-	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
+	} else if kept := q.agedNow().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
 	}
 	if dropped := store.Dropped.Add(1); before.Before(dropped) {

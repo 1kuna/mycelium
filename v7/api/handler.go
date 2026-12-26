@@ -54,6 +54,9 @@ type Options struct {
 	RecordRetention func() contract.RecordRetentionHealth
 	QueueBackup     func() contract.QueueBackupHealth
 	FileCopies      func() contract.FileCopiesHealth
+	Standbys        http.Handler                  // /api/standbys/*: machines that hold the queue, and could
+	Seats           func() string                 // contract.SeatsHeader
+	Holders         func() []contract.QueueHolder // who holds the queue; nil for one that keeps to itself
 }
 
 // maxBody bounds one request body the handler decodes whole in memory. It
@@ -119,6 +122,11 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if meant := r.Header.Get(contract.QueueHeader); meant != "" && meant != s.o.Queue {
 			fail(w, &contract.APIError{Status: http.StatusMisdirectedRequest, Code: "queue_mismatch", Message: "this is queue " + s.o.Queue + ", and the request is for queue " + meant})
 			return
+		}
+	}
+	if s.o.Seats != nil {
+		if seats := s.o.Seats(); seats != "" {
+			w.Header().Set(contract.SeatsHeader, seats)
 		}
 	}
 	r.Header.Del(attachedHeader)

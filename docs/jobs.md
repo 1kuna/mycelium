@@ -61,7 +61,7 @@ myce spec check --resolve --entry NAME
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
-| `needs.cpu_cores` | 1 charged | Threads the job is told to run, and the cores it gets whenever it wants them. Others may use what it leaves idle. Omitted, an experiment is told its charge plus a share of the cores its machine has spare. Admission uses measured use when known |
+| `needs.cpu_cores` | 1 charged | Threads the job is told to run. Omitted, an experiment is told its charge plus a share of the cores its machine has spare. Admission uses measured use when known |
 | `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums. A positive `min_device_memory_gb` requires that much total device memory and excludes CPU even on a mixed platform list. |
 | `needs.memory_gb` | Auto | Total first-run device memory for GPU work, or RAM for CPU work |
 | `needs.gpu.shardable` | `false` | The command can partition across the assigned cards when its model outgrows one card |
@@ -311,7 +311,9 @@ and routes receive generic unknown-command or unknown-route errors.
 
 ## Logs, ledger and waiting
 
-`myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
+`myce logs JOB [--follow]` prints what the job printed, unchanged. When the job
+ran more than once, an `[attempt N]` line comes where the next attempt begins.
+`myce wait JOB...` follows up to 256
 jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only

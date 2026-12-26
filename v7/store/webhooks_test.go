@@ -245,12 +245,6 @@ func TestCompletionsKeepReceiptsAndRetryDeadline(t *testing.T) {
 	}
 	defer db.Close()
 	if err := db.Read(func(tx *Tx) error {
-		// The release before this one converts a database without these again.
-		var completions, custody int
-		if err := tx.tx.QueryRow(`SELECT (SELECT count(*) FROM meta WHERE key='completion_deliveries'),
-			(SELECT count(*) FROM settings WHERE id='core.attempt-custody-v1')`).Scan(&completions, &custody); err != nil || completions != 1 || custody != 1 {
-			t.Fatalf("a new database would be converted: completions=%d custody=%d err=%v", completions, custody, err)
-		}
 		heads, _, err := tx.CompletionHeads(now, contract.WebhookRetention)
 		if err != nil || len(heads) != 1 || heads[0].Job.ID != "owed" {
 			t.Fatalf("expected only the unattempted delivery: heads=%v err=%v", heads, err)

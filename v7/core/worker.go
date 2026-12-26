@@ -621,6 +621,12 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	opened := m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := len(c.Attempts) < m.reported
 	m.noteWritten(c)
+	m.held = map[contract.AttemptRef]string{}
+	for _, r := range c.Attempts {
+		if r.Held != "" {
+			m.held[r.Ref] = r.Held
+		}
+	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
@@ -776,8 +782,8 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
-			// A replacement worker must advertise its own staging recovery.
-			rec.Inventory.TargetedIsolatedStaging = false
+			// A replacement worker must advertise what it can build itself.
+			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages = false, false
 			rec.Leaving, rec.Previous = false, nil
 			// The installers are gone, but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
@@ -910,9 +916,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	}
 	// A draining resident can be replaced before Complete arrives. Fence
 	// that placement after started clears the previous attempt's holds.
-	if r.Stopping && r.RefusedDisk != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
-		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.DiskRetries[a.Machine].At.Before(r.RefusedDisk.At) {
-			w.waitForDisk(w.job(j.ID), a, r.Cause, r.RefusedDisk)
+	if r.Stopping && r.Refused != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
+		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.Refusals.Disk(a.Machine).At.Before(r.Refused.At) {
+			w.waitForRoom(w.job(j.ID), a, r.Cause, r.Refused, contract.PoolPeak{})
 		}
 	}
 	switch r.Phase {
@@ -1093,12 +1099,12 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || int(a.OutsideCPUs) != int(b.OutsideCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
 		x, y := a.Pools[i], b.Pools[i]
-		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.AwayBytes>>30 != y.AwayBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.NoGPUServer != y.NoGPUServer || x.AtReserve() != y.AtReserve() {
+		if x.Name != y.Name || x.FreeBytes>>30 != y.FreeBytes>>30 || x.Ceiling() != y.Ceiling() || x.BlocksStart() != y.BlocksStart() || x.NoGPUServer != y.NoGPUServer || x.AtReserve() != y.AtReserve() {
 			return true
 		}
 	}
@@ -1809,16 +1815,6 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		j.Opening = nil
 	}
 	j.Starts++
-	j.Refused = maps.Clone(j.Refused)
-	delete(j.Refused, a.Machine)
-	if _, held := j.DiskRetries[a.Machine]; held {
-		j.DiskRetries = maps.Clone(j.DiskRetries)
-		delete(j.DiskRetries, a.Machine)
-	}
-	if _, held := j.RAMRetries[a.Machine]; held {
-		j.RAMRetries = maps.Clone(j.RAMRetries)
-		delete(j.RAMRetries, a.Machine)
-	}
 	q.launched(w, j, a)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
@@ -1911,6 +1907,7 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	}
 	if !mv.Inventory.RetainsData(0) {
 		l.NoRetainedData = true
+		l.KeepEnvironment = v.KeepsEnvironment(s.WorkerData == contract.WorkerDataEphemeral, mv.Inventory)
 		l.Variant.MinScratch = attemptDisk(j).DiskDemand(v, mv, true)
 		l.WorkerData = contract.WorkerDataEphemeral
 	}

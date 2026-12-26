@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hashicorp/raft"
+
 	"mycelium/v7/api"
 	"mycelium/v7/contract"
 	"mycelium/v7/core"
@@ -31,7 +33,6 @@ import (
 	"mycelium/v7/probe"
 	"mycelium/v7/runtime"
 	"mycelium/v7/standby"
-	"mycelium/v7/store"
 	"mycelium/v7/worker"
 )
 
@@ -44,8 +45,9 @@ var planners = map[string]func() contract.Planner{"": pour.New, "pour": pour.New
 
 // QueueConfig is one queue node.
 type QueueConfig struct {
-	DB          string          // the queue database
-	Standby     *standby.Config // send every commit through a log that other machines can hold; nil keeps the queue to itself
+	DB          string         // the queue database
+	Standby     *StandbyConfig // send every commit through a log that other machines can hold; nil keeps the queue to itself
+	Leaves      *StandbyConfig // how those machines are reached when Standby is turned off
 	FileStore   FileStoreConfig
 	Clock       contract.Clock
 	Retention   time.Duration // file retention, MY-47's 72 h by default; 0 keeps everything
@@ -53,6 +55,7 @@ type QueueConfig struct {
 	Hook        string        // health hook executable
 	Planner     string        // "plan" for the old planner
 	RebuildFor  []string      // platforms jobs may be rebuilt for; nil for the default
+	RebuildOnly []string      // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Shadow      string        // a planner that decides too, and acts on nothing
 	NotifyAllow []string      // receivers besides public HTTPS
 	API         api.Options
@@ -65,8 +68,9 @@ type QueueNode struct {
 	Handler      http.Handler
 	cfg          QueueConfig
 	backup       *queueBackup
-	claim        *store.Claim
+	standing     *Standing
 	standby      *standby.Node // nil for a queue that keeps to itself
+	members      *members      // nil too
 	pressure     <-chan struct{}
 	cold         *files.ColdTier
 	secondCopies func(context.Context) // drives cold; nil without a NAS
@@ -75,14 +79,21 @@ type QueueNode struct {
 	host         string // this machine, as its worker reports its holdings
 }
 
-// NewQueue opens the queue database and its configured file store.
+// NewQueue opens the queue database and its configured file store, once this
+// machine may run the queue.
 func NewQueue(cfg QueueConfig) (*QueueNode, error) {
-	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}}
-	if err := n.open(); err != nil {
-		if n.claim != nil {
-			err = errors.Join(err, n.release())
-		}
+	s, err := StandBy(context.Background(), cfg)
+	if err != nil {
 		return nil, err
+	}
+	return s.Open(cfg)
+}
+
+// Open opens the queue where this machine runs it. It takes s over.
+func (s *Standing) Open(cfg QueueConfig) (*QueueNode, error) {
+	n := &QueueNode{cfg: cfg, pictures: &api.Watch{}, standing: s, standby: s.node}
+	if err := n.open(); err != nil {
+		return nil, errors.Join(err, s.Release())
 	}
 	return n, nil
 }
@@ -103,16 +114,6 @@ func (n *QueueNode) open() error {
 		watch = (&shadow{planner: beside(), path: filepath.Join(local, "shadow.jsonl")}).watch
 	}
 	if err := cfg.FileStore.validate(local); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(local, 0o700); err != nil {
-		return err
-	}
-	if err := noMember(local); err != nil {
-		return err
-	}
-	var err error
-	if n.claim, err = store.Take(cfg.DB); err != nil { // before anything here changes a file
 		return err
 	}
 	root, floor := local, uint64(0)
@@ -152,7 +153,7 @@ func (n *QueueNode) open() error {
 	}
 	checkInputs := files.CheckInputs(cfg.NASRoot)
 	config := core.Config{
-		DB: cfg.DB, Claim: n.claim, Clock: cfg.Clock, Blobs: blobs,
+		DB: cfg.DB, Claim: n.standing.claim, Clock: cfg.Clock, Blobs: blobs,
 		CheckInputs: func(ctx context.Context, s contract.Spec) []error {
 			findings := checkInputs(ctx, s)
 			refs, err := env.ProjectWheelFiles(s.Environment.LockFile, s.Environment.Files)
@@ -182,12 +183,13 @@ func (n *QueueNode) open() error {
 			}
 			return findings
 		},
-		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
+		Planner: newPlanner(), RebuildFor: cfg.RebuildFor, RebuildOnly: cfg.RebuildOnly, Watch: watch, Show: n.pictures.See, Learn: learn.Build, Variants: env.Variants, Register: env.Register, Portability: env.JobPortability,
 		FileRetention: cfg.Retention,
 		StoreHost:     storeHost, StoreVolume: storeVolume, StoreDemand: blobs.Demand,
 	}
-	if err := n.openStandby(context.Background(), &config); err != nil {
-		return err
+	if n.standby != nil {
+		config.Shipping, config.Confirm = n.standing.shipping, n.standby.Confirm
+		config.TimeIsRight = func() bool { return n.members.group.TimeIsRight() }
 	}
 	q, err := core.Open(config)
 	if err != nil {
@@ -203,12 +205,20 @@ func (n *QueueNode) open() error {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 	}
 	if n.cold != nil {
+		if n.standby != nil && !n.standing.home {
+			n.cold.Visited(func() (map[string]bool, error) { return q.FilesBarredFrom(cfg.Standby.Machine) })
+		}
 		pause := filepath.Join(local, "file-store.pause")
 		n.secondCopies = func(ctx context.Context) {
 			n.cold.Run(ctx, func() bool {
 				_, err := os.Stat(pause)
 				return !errors.Is(err, os.ErrNotExist)
 			})
+		}
+	}
+	if n.standby != nil {
+		if n.members, err = newMembers(n); err != nil {
+			return errors.Join(err, q.Close())
 		}
 	}
 	n.Handler = n.HandlerWith(cfg.API)
@@ -243,6 +253,10 @@ func (n *QueueNode) HandlerWith(o api.Options) http.Handler {
 	o.FeedbackDir = state.InboxDir(n.cfg.DB)
 	o.RecordRetention = n.Queue.RecordRetentionHealth
 	o.Pipeline, o.CheckinHints = n.Queue, n.Queue
+	o.Standbys = seatRoutes(n.members)
+	if n.members != nil {
+		o.Seats, o.Holders = n.members.Seats, n.members.group.Holders
+	}
 	h := api.Handler(n.Queue, n.Blobs, o)
 	if n.standby != nil {
 		return n.standby.Door(h)
@@ -271,7 +285,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	// Shutdown joins delivery and logical retention. Physical cleanup,
 	// legacy repair and the cold tier can block in the kernel on a hung mount.
 	// Joined results have separate slots so cancellation cannot mix them up.
-	failed := make(chan error, 2) // a loop that ended early; never blocks a sender
+	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
 	var deliverErr, sweepErr error
 	loop := func(dst *error, run func() error) {
@@ -297,6 +311,9 @@ func (n *QueueNode) Run(ctx context.Context) error {
 		go n.secondCopies(ctx)
 	}
 	go n.backup.run(ctx)
+	if n.members != nil {
+		go n.members.run(ctx)
+	}
 	// Stop on a corrupt database. The restart checks it all again, and
 	// refuses to open until it is restored.
 	damaged := n.Queue.Damaged()
@@ -348,7 +365,15 @@ func (n *QueueNode) sweep(ctx context.Context) error {
 		case <-soon:
 			soon, retention = nil, 0
 		}
-		if err := files.Sweep(ctx, n.Queue, n.Blobs, retention, n.cfg.Clock); err != nil {
+		var now time.Time
+		var err error
+		if retention > 0 {
+			now, err = n.Queue.DeletionTime()
+		}
+		if err == nil {
+			err = files.Sweep(ctx, n.Queue, n.Blobs, retention, now)
+		}
+		if err != nil {
 			if ctx.Err() == nil {
 				log.Printf("queue: file retention: %v", err)
 			}
@@ -417,7 +442,31 @@ func enclosingJob(hidden []string) string {
 }
 
 // Close closes the queue database.
-func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.release()) }
+// Serving says that the queue answers at its addresses now.
+func (n *QueueNode) Serving() {
+	if n.standby != nil {
+		n.standby.Serving()
+	}
+}
+
+func (n *QueueNode) Close() error { return errors.Join(n.Queue.Close(), n.standing.Release()) }
+
+// HandOver lets another machine run the queue at once, where one can, instead
+// of once it notices that this one stopped.
+func (n *QueueNode) HandOver() {
+	if n.standby == nil || n.standby.Alone() || n.standby.Raft.State() != raft.Leader {
+		return
+	}
+	moved := make(chan error, 1)
+	go func() { moved <- n.standby.Move("") }()
+	select {
+	case err := <-moved:
+		if err != nil {
+			log.Printf("queue: no other computer took the queue: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+	}
+}
 
 func (n *QueueNode) StartServing() { n.Queue.StartServing() }
 
@@ -439,8 +488,9 @@ type WorkerConfig struct {
 	Installed      bool
 	Bound          func()
 	DiskTrim       <-chan os.Signal
-	Off            <-chan os.Signal        // the owner's switch
-	Storage        func() (float64, error) // the installed storage_gb, reread on each disk pass
+	Off            <-chan os.Signal                             // the owner's switch
+	Storage        func() (float64, error)                      // the installed storage_gb, reread on each disk pass
+	Disk           func(string) (free, total uint64, err error) // files.SetDisk, for tests
 
 	BinarySHA256  string
 	WorkerService string
@@ -479,6 +529,9 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 		}
 	}
 	sweeper := files.NewSweeper(files.LentBytes(n.StorageGB))
+	if cfg.Disk != nil {
+		files.SetDisk(sweeper, cfg.Disk)
+	}
 	if err := files.Learn(sweeper, filepath.Join(n.StateRoot, "cache-value.json")); err != nil {
 		log.Printf("worker: cache value history unreadable, learning afresh: %v", err)
 	}

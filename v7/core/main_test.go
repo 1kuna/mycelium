@@ -9,6 +9,6 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	store.NoPowerCuts()
+	store.NoPowerCuts(true)
 	os.Exit(testhost.Main(m))
 }

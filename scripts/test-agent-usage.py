@@ -44,7 +44,10 @@ class AgentUsageTest(unittest.TestCase):
             recent = call("a", now) + call("old", now - datetime.timedelta(days=30))
             (folder / "one.jsonl").write_text("\n".join(recent))
             (folder / "fork.jsonl").write_text("\n".join(recent + call("b", now)))
-            out = subprocess.run([sys.executable, str(SCRIPT), "--root", directory], capture_output=True, text=True, check=True).stdout
+            out = subprocess.run(
+                [sys.executable, str(SCRIPT.resolve()), "--root", "."],
+                cwd=directory, capture_output=True, text=True, check=True,
+            ).stdout
         counts = json.loads(out)["other_projects"]
         self.assertEqual((counts["calls"], counts["jobs_seen"], counts["context_carried_median"]), (2, 1, 1000))
         for private in (job, "private", "someproject"):

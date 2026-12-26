@@ -251,7 +251,7 @@ func (j *job) shape() string {
 
 func (j *job) shaped() string {
 	v := j.v
-	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.LaunchFailures)+len(v.Refused)+len(v.DiskRetries)+len(v.RAMRetries) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
+	if len(v.Inputs) > 0 || v.PlacementCost != nil || v.Opening != nil || len(v.Refusals) > 0 || v.CarryTo != "" || v.CutOff || v.ResumeTargets != nil || len(v.FormSaves) > 0 || v.Frozen || v.NoGuest != "" {
 		return v.ID
 	}
 	var b strings.Builder
@@ -342,7 +342,6 @@ type choice struct {
 	finish time.Duration
 	back   bool // may be put back when the job gathering room there is ready
 	brief  bool // done before the room gathered there is ready
-	lends  bool // the cores it wants are others' there, who don't use them now
 }
 
 // best picks among the routes that can start now: the soonest result, and
@@ -411,7 +410,7 @@ func pick(now []choice) choice {
 
 func prefer(a, b *choice) int {
 	x, y := a.r, b.r
-	busy := func(c *choice) float64 { return -c.r.m.rests(c.r.j) / max(1, c.r.m.cores) }
+	busy := func(c *choice) float64 { return -c.r.m.idle / max(1, c.r.m.cores) }
 	return cmp.Or(
 		falseFirst(a.back, b.back),
 		falseFirst(x.m.v.Role == "interactive", y.m.v.Role == "interactive"), // someone may be using it
@@ -423,7 +422,6 @@ func prefer(a, b *choice) int {
 		cmp.Compare(x.est.MissingBytes, y.est.MissingBytes),
 		falseFirst(x.j.v.Spare && len(x.m.queued) > 0, y.j.v.Spare && len(y.m.queued) > 0),
 		falseFirst(x.width == 0 && len(x.m.cards) > 0, y.width == 0 && len(y.m.cards) > 0), // leave GPU machines to GPU work
-		falseFirst(a.lends, b.lends),
 		cmp.Compare(a.crowd(), b.crowd()),
 		cmp.Compare(busy(a), busy(b)),
 		cmp.Compare(a.finish, b.finish),
@@ -465,7 +463,7 @@ func (p *pass) fits(r *route, g gone) (choice, bool) {
 	if !ok {
 		return choice{}, false
 	}
-	c := choice{r: r, devs: devs, finish: r.finish(devs, g), lends: p.borrows(r, g)}
+	c := choice{r: r, devs: devs, finish: r.finish(devs, g)}
 	if len(m.claims) == 0 {
 		return c, true
 	}
@@ -680,7 +678,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			wait = min(wait, at.Sub(p.now)+r.finish(nil, nil))
 		}
 		outs := p.leavers(j, r)
-		presses := j.v.DiskRetries[r.m.v.ID].Presses(p.now)
+		presses := j.v.Refusals.Press(r.m.v.ID, p.now)
 		if !presses {
 			outs = nil
 		}
@@ -836,6 +834,9 @@ func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 			return l, false
 		}
 		l.to, l.cost = c, max(0, c.finish-h.r.finish(h.devs, func(o *hold) bool { return o == h }))
+		if j.tier > h.tier && (l.cost > p.bearable(h.r) || c.r.m.used() && !h.r.m.used()) {
+			return l, false // what ranks higher is not put off for it
+		}
 		return l, true
 	}
 	switch {
@@ -1116,6 +1117,7 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 	var near *contract.Reason
 	var there *route
 	var never, short []string
+	lacks := map[string][]string{} // the machines without a tool
 	for _, r := range routes {
 		if r.block != nil && r.missing != nil && r.block.Code == contract.ReasonMemoryHeadroom && !slices.Contains(short, r.block.Detail) {
 			short = append(short, r.block.Detail)
@@ -1131,6 +1133,9 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 		if r.never != "" {
 			if !slices.Contains(never, r.never) {
 				never = append(never, r.never)
+			}
+			if id := r.m.v.ID; !slices.Contains(lacks[r.never], id) {
+				lacks[r.never] = append(lacks[r.never], id)
 			}
 			continue
 		}
@@ -1151,6 +1156,12 @@ func (p *pass) gather(j *job, routes []*route) (contract.Reason, *claim) {
 			return *near, nil
 		}
 		slices.Sort(never)
+		for i, why := range never {
+			if strings.HasPrefix(why, "missing tool ") {
+				slices.Sort(lacks[why])
+				never[i] += " on " + strings.Join(lacks[why], ", ")
+			}
+		}
 		return p.reason(contract.ReasonCantRunAnywhere, "", nil, strings.Join(never, "; ")), nil
 	}
 	m := best.r.m
@@ -1225,51 +1236,6 @@ func (p *pass) move() {
 			}
 			if frozen || h.end.Sub(p.now)-p.there(h, c) > h.r.spread+c.r.spread {
 				p.stop(h, contract.StopMove, nil, c)
-			}
-		}
-	}
-}
-
-// relieve takes one attempt off a machine whose memory is at the reserve,
-// if its own work is why: the machine and whatever else runs on it come first.
-func (p *pass) relieve() {
-	for _, m := range p.machines {
-		if !m.short || !m.tight || m.lagged || m.v.AwaitingRAM || m.block != nil && (m.block.Code == contract.ReasonMachineSilent || m.block.Code == contract.ReasonMemoryReading) ||
-			slices.ContainsFunc(m.holds, func(h *hold) bool { return h.leaves || h.stuck && h.a.Stopping }) {
-			continue
-		}
-		building := false
-		for _, e := range m.v.Environments {
-			building = building || e.HeldRAM > 0
-		}
-		if building {
-			continue // its worker has the builds give theirs back first
-		}
-		short := m.free("ram", nil)+m.coming < 0 // what is on its way has taken nothing yet
-		causes := func(h *hold) bool { return short || h.over > 0 }
-		if !slices.ContainsFunc(m.holds, causes) {
-			continue
-		}
-		able := func(h *hold) bool { return !h.a.Launching && !h.a.Exited }
-		other := func(h *hold) bool { return h.a.Class != "production" }
-		others := slices.ContainsFunc(m.holds, func(h *hold) bool { return h.a.Exited || able(h) && other(h) })
-		// Production only when nothing else there can give memory back, and
-		// only past what it was granted: a guess of its growth is no reason.
-		for _, may := range []func(*hold) bool{
-			func(h *hold) bool { return other(h) && causes(h) },
-			func(h *hold) bool { return other(h) && (m.under || short) },
-			func(h *hold) bool { return !others && (h.over > 0 || m.overdrawn()) },
-		} {
-			var worst *hold
-			for _, h := range m.holds {
-				if able(h) && may(h) && (worst == nil || cmp.Or(cmp.Compare(worst.tier, h.tier), cmp.Compare(worst.over, h.over), falseFirst(!h.a.Resumable, !worst.a.Resumable),
-					cmp.Compare(p.now.Sub(h.start), p.now.Sub(worst.start)), strings.Compare(h.id(), worst.id())) < 0) {
-					worst = h
-				}
-			}
-			if worst != nil { // it queues again: nothing that outranks it has its place yet
-				p.stop(worst, contract.StopMemory, nil, choice{})
-				break
 			}
 		}
 	}

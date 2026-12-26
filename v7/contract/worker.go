@@ -250,6 +250,13 @@ const CauseGuestUnsuited = "guest_unsuited"
 // could not run before are tried again.
 const GuestVersion = 6
 
+// GuestUnsuited is the cause with CauseGuestUnsuited. It names this program's
+// version, as the queue's may be another, and so may the worker's: a guest
+// stays on the release it was started with.
+func GuestUnsuited(operation, reason string) Cause {
+	return Cause{Operation: operation, Class: "host", Code: CauseGuestUnsuited, Reason: reason, GuestVersion: GuestVersion}
+}
+
 // CauseContactLost hands back a start whose custody write outlasted the
 // worker's contact with the queue. The command never began.
 const CauseContactLost = "contact_lost"
@@ -260,8 +267,7 @@ type AttemptReport struct {
 	LaunchProofSHA256 string `json:"launch_proof_sha256,omitempty"`
 
 	RefusedSequence uint64             `json:"refused_sequence,omitempty"` // reading that invalidated the reservation
-	RefusedDisk     *DiskRetry         `json:"refused_disk,omitempty"`     // volume reading at the disk refusal
-	RefusedRAM      *RAMRetry          `json:"refused_ram,omitempty"`      // RAM reading at the allocation refusal
+	Refused         *Refusal           `json:"refused,omitempty"`          // the room it read when disk or RAM ran short
 	Ref             AttemptRef         `json:"ref"`
 	LiveTree        bool               `json:"live_tree,omitempty"` // the runtime checked its exact process identity
 	Phase           AttemptPhase       `json:"phase"`
@@ -281,6 +287,7 @@ type AttemptReport struct {
 	PrivateData     bool               `json:"private_data,omitempty"` // this worker staged all data under the attempt root
 	Deletion        *DeletionReceipt   `json:"deletion,omitempty"`
 	FilesStay       bool               `json:"files_stay,omitempty"` // its files can't be deleted, though the worker keeps trying
+	Held            string             `json:"held,omitempty"`       // the error that keeps an attempt whose processes are gone from finishing here
 	EnvironmentView *EnvironmentView   `json:"environment_view,omitempty"`
 	// ApplicationProgress is the job's own progress file, as last read.
 	ApplicationProgress *ProgressReport `json:"application_progress,omitempty"`
@@ -452,6 +459,10 @@ func QueueID(id uint64) string { return fmt.Sprintf("%016x", id) }
 // QueueHeader names a queue in both directions. A moved worker sends the
 // queue it moved to and accepts no answer from another.
 const QueueHeader = "X-Myce-Queue"
+
+// SeatsHeader lists, on every reply, the addresses of the machines that hold
+// the queue. Any of them may run it next.
+const SeatsHeader = "X-Myce-Queue-Seats"
 
 // QueueMoved answers a numbered round after the move. Session is the one the
 // queue holds for this machine: the round it never confirmed either
@@ -632,8 +643,7 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 	if p.RetryRAM != nil {
 		// Uncommitted builder RAM cannot exceed the pool's usable room.
 		// Admission also subtracts the reservations held on that worker.
-		ram := sample.RAMRetry("")
-		if ram.Blocked || p.WaitingForBuildRAM(sample, ram.Usable) {
+		if room := sample.UsableRAM(); room == 0 || p.WaitingForBuildRAM(sample, room) {
 			return true
 		}
 	}
@@ -641,6 +651,13 @@ func (p EnvironmentPreparation) WaitingToRetry(now time.Time, sample Sample) boo
 		return p.RetryDisk.Waiting(sample)
 	}
 	return p.Cause.BuildRepairDetail() != "" || p.RetryAt != nil && now.Before(*p.RetryAt)
+}
+
+// PackagesRefused reports an installer's verdict on the job's own packages,
+// for this platform or for any. Installing them again here can't help.
+func (c *Cause) PackagesRefused() bool {
+	return c != nil && c.Code == CauseEnvironmentBuildFailed &&
+		(c.DetailCode == BuildDiagnosticPlatform || c.DetailCode == BuildDiagnosticUnsolvable)
 }
 
 // BuildRepairDetail describes a background failure requiring repair. Repeating the
@@ -787,6 +804,7 @@ const (
 	BuildDiagnosticLockVersion  = "lock_newer_than_worker_tool"
 	BuildDiagnosticTimeout      = "build_timed_out"
 	BuildDiagnosticPlatform     = "package_platform_unsupported"
+	BuildDiagnosticUnsolvable   = "packages_unsolvable"
 )
 
 // BuildDiagnosticReason is the public description of an environment build finding.
@@ -820,6 +838,8 @@ func BuildDiagnosticReason(code string) string {
 		return "the environment build exceeded its two-hour limit"
 	case BuildDiagnosticPlatform:
 		return "a required package has no build for this machine's platform"
+	case BuildDiagnosticUnsolvable:
+		return "the installer found that the job's packages can't be installed as pinned"
 	default:
 		return "the worker could not complete environment setup"
 	}
@@ -931,6 +951,7 @@ type Launch struct {
 
 	CacheOnly         bool `json:"cache_only,omitempty"`         // this grant cannot build required shared recipes
 	RetainEnvironment bool `json:"retain_environment,omitempty"` // the ephemeral job uses a read-only public recipe
+	KeepEnvironment   bool `json:"keep_environment,omitempty"`   // the machine keeps only its environment, for later jobs
 }
 
 // AttemptResult is POST /api/workers/complete. The queue accepts it only
@@ -950,8 +971,7 @@ type AttemptResult struct {
 	StartedAt       *time.Time          `json:"started_at,omitempty"` // when the command itself began, as in AttemptReport
 	StopKind        StopCause           `json:"stop_kind,omitempty"`
 	MemoryAtStop    *MemoryStopReading  `json:"memory_at_stop,omitempty"`
-	RefusedDisk     *DiskRetry          `json:"refused_disk,omitempty"`
-	RefusedRAM      *RAMRetry           `json:"refused_ram,omitempty"`
+	Refused         *Refusal            `json:"refused,omitempty"`
 	PeakSamples     map[string]uint64   `json:"peak_samples,omitempty"`
 	MemoryStopAt    time.Time           `json:"memory_stop_at,omitzero"` // worker time when the memory-stopped tree was observed exited
 	ExitCode        *int                `json:"exit_code,omitempty"`

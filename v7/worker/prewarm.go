@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -350,7 +351,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Cause, report.RetryAt = failure, nil
 			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
-			report.Cause = environmentFailure(failure, err)
+			report.Cause = environmentFailure(failure, err, p.logs)
 			if report.Cause.DetailCode == contract.BuildDiagnosticLockVersion {
 				report.Cause.BuildRepair = true
 			}
@@ -423,6 +424,14 @@ func (w *worker) readyInventory(inv contract.Inventory, recoverBuilds bool) ([]s
 		return cache.ReadyWithBuilds(inv, builds), builds
 	}
 	return w.cfg.Envs.Ready(inv), nil
+}
+
+// keptEnvironments names what a machine that keeps no job's files can reuse.
+// Its checks belong to the attempts that ran them.
+func (w *worker) keptEnvironments(inv contract.Inventory) []string {
+	return slices.DeleteFunc(slices.Clone(w.cfg.Envs.Ready(inv)), func(key string) bool {
+		return strings.HasPrefix(key, "qualified:") || strings.HasPrefix(key, "check_failed:")
+	})
 }
 
 // The caller holds w.mu. Only the cache volume's physical floor is
@@ -499,8 +508,8 @@ func (w *worker) shareBuild(p *preparation) {
 	tree, share, same := p.tree, p.share, p.treeShare == p.share
 	p.treeShare = share
 	w.mu.Unlock()
-	if weighted, ok := tree.(interface{ SetShare(int, float64) error }); ok && !same {
-		if err := weighted.SetShare(share, 1); err != nil {
+	if weighted, ok := tree.(interface{ SetShare(int) error }); ok && !same {
+		if err := weighted.SetShare(share); err != nil {
 			log.Printf("worker: environment %.12q: share: %v", p.key, err)
 		}
 	}

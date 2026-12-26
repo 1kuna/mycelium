@@ -27,8 +27,10 @@ derived variant is never first choice by default: it has to be shown.
 2. It then repeats a job's work there as a separate internal trial, never the
    work of production, of a job that uses production's results, directly or
    through others, or of one with `worker_data: ephemeral`. Only a job
-   run as written can be the known-good side. The first run of each GPU
-   operation is also redone on the CPU and compared.
+   run as written can be the known-good side. Each kind of GPU operation is
+   also redone on the CPU the first time it runs, and compared with the exact
+   (64-bit) answer. [What that finds and what it can't](#what-the-check-of-each-gpu-operation-promises)
+   is below.
 3. The queue compares the trial's output files with the job's. Text and whole
    numbers must be equal. Other numbers that differ get another trial with
    rounding-sized noise, and must stay within three times the movement it causes.
@@ -77,13 +79,55 @@ say how to run the job again as written. Jobs that took such a result are listed
 Each reply's `rebuilt_by` names the forms behind a result, refused or not. Job records
 expire, and the marks go with them.
 
+#### What the check of each GPU operation promises
+
+Every number of an answer is judged by itself. It may be off by three times what
+right rounding does to that number: rounding the number itself, rounding what it
+was made from, or what the CPU loses on it in the same number format. How much
+its own inputs matter is measured by moving them a tiny bit, so a huge number
+beside it, or an operation that jumps to the next whole number, gives it no
+extra room. Infinity, minus infinity and NaN are three different answers.
+Positions, as from `argmax` or `sort`, are judged by the values found there. The
+GPU measures its own rounding at the start of the trial, for each number format,
+so a new kind of GPU needs no setup.
+
+The smallest error it always caught, measured on GPUs of all three makers
+with lists of 1,000 to 200,000 numbers:
+
+| Operation | Where | 32-bit | float16 | bfloat16 |
+|---|---|---|---|---|
+| Average, matrix product, multiplication, SiLU | every number off | 0.0003% | 0.17% | 1.7% |
+| | only the largest off | 0.005% | 0.5% | 3% |
+| Softmax | every number off | 0.0005% (1,000 numbers), 0.02% (200,000) | 0.17% | 1% |
+| | only the largest off | 0.03% | 3% | 30% |
+| Log-softmax | every number off | 0.001% | 0.1% | 1% |
+| | only the largest off | 0.003% | 0.3% | 3% |
+
+A smaller error passes the check of the operation. It then has to pass the
+comparison of the whole program's answer.
+
+What it doesn't promise:
+
+- **Small differences can grow in long training.** A trial's length counts for
+  the program it ran, and plain numbers such as a step count don't make a new
+  kind of work. A short trial therefore also lets a much longer run through.
+- **A GPU's own random numbers aren't tested.** During a trial they are drawn on
+  the CPU.
+- **Only the first call of each kind is checked:** the same operation, formats,
+  number of dimensions, rough sizes and options such as `dim`. If its answer is
+  all one value, such as zeros, up to eight more are checked.
+- **Some operations have no answer to compare with:** decompositions with
+  several right answers, such as SVD, sparse tables, and what the CPU doesn't have. The trial's
+  report lists them as skipped, and as `blank` those that only ever gave one value.
+  Inputs and outputs over 1 GB are skipped too.
+
 Production never gets a result that was made in a rebuilt form or a trial, or
 from one: submitting it `after` such a job fails with `result_rebuilt`, and the
 message says to run that job again with `--platform` and a new `--key`. Each
 piece of a fan-out is judged alone. Services and other work without an end
 get no trials. All of this needs the [`pour` planner](operations.md#compare-or-switch-the-planner).
 The queue setting `rebuild_for` says which GPUs jobs are rebuilt for: NVIDIA and Apple by default, Intel only
-when added. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
+when added. `rebuild_projects` limits it to the projects it names. The job may be written for any of the three. `torch.compile` is ignored in a rebuilt form, in trials and in real
 runs alike, so both run the same code.
 Production jobs, jobs with a pinned card, a `reference` or
 `verified_only`, runs narrowed with `--platform`, compiled extensions of one maker (Triton
@@ -101,7 +145,8 @@ the kinds in `myce parity list`.
 
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
-have needed, and after one is stopped for memory, by twice what that one had.
+have needed, and after one is stopped for memory, by twice what that one had,
+or by the most a machine has if that is less but more than it ran out at.
 Each later success of the kind halves that raise; for a rebuilt program only
 its own successes do. A rebuilt program gets at least what others of its kind
 needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt
@@ -183,7 +228,8 @@ several jobs or projects use goes only where all of them allow it, and an
 uploaded file goes nowhere until a job names it. A kept copy that isn't allowed,
 or no longer is, is dropped once the one on the NAS was read back, or two others
 count. Without a NAS it is dropped once the queue has one, so **files that must
-stay with the queue then have only that one copy**. The rule doesn't
+stay with the queue then have only that one copy**. If only machines that may
+not keep a file have it, the queue fetches it back first. The rule doesn't
 change where jobs run: use `allowed_machines` for that. A machine that ran a
 job can still have its files in its cache until the cache needs the room.
 An earlier release didn't note whose files are whose. The queue finds that in
@@ -205,8 +251,19 @@ waits, and `myce status` and `myce spec check --resolve` name the rule. A
 machine without a rule takes every class its projects allow. Extension checks
 follow the rule too, by the class they run as.
 
-A release from before `stored_on` or `machines` opens the queue without them:
-it starts jobs and keeps files as it did before, and setting a policy there
+With [a queue that survives its own machine](design-queue-failover.md), other
+machines hold full copies of it. A `queue` rule limits that:
+
+```yaml
+queue:
+  never: [MACHINE]
+```
+
+A machine under `never` holds no copy, and gives up one it has. The queue's
+home always keeps its own.
+
+A release from before `stored_on`, `machines` or `queue` opens the queue
+without them: it starts jobs and keeps files as it did before, and setting a policy there
 drops the rules. The next release that knows them applies them again.
 
 Export policy with `myce policy get --yaml` and apply edits with

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
-	"maps"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,7 +14,6 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
-	"mycelium/v7/room"
 )
 
 // The one move path (spec §2.5): the owner's Off, sleep, leave, preemption,
@@ -36,6 +34,28 @@ type stopReq struct {
 	reading      *contract.MemoryStopReading
 	reason       string // a memory stop's pool, footprint, E, free and reserve, or the wall time that ran out
 	ramAtReserve bool   // the worker's stop was ordered on a measured shortage
+
+	// at is when it was asked to go, or last seen giving memory back: foot is
+	// the least it has held since.
+	at   time.Time
+	foot uint64
+}
+
+// goingLocked says whether a's memory is still on its way back. One that was just
+// asked gets as long as a tree needs to end, and one that keeps shrinking as
+// long as it does. After that nothing says that it will go: an Intel job may
+// ignore a stop, and a save may take minutes.
+func (a *attempt) goingLocked(foot uint64, now time.Time) bool {
+	if a.stop == nil {
+		return false
+	}
+	if a.stop.foot == 0 || foot < a.stop.foot {
+		if a.stop.foot != 0 {
+			a.stop.at = now
+		}
+		a.stop.foot = foot
+	}
+	return now.Sub(a.stop.at) < yieldTime
 }
 
 // outcome attributes an attempt that ended after a stop. Cancellation wins
@@ -74,7 +94,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 			a.stop.keep(a.dirs)
 		}
 		if r.kill && !a.stop.kill {
-			a.stop.kill = true
+			a.stop.kill, a.stop.at, a.stop.foot = true, w.clock.Now(), 0
 			if r.reason != "" && a.stop.cause != contract.StopCancel {
 				a.stop.cause, a.stop.reason, a.stop.ramAtReserve, a.stop.wall = r.cause, r.reason, r.ramAtReserve, false
 				a.stop.reading = r.reading
@@ -86,6 +106,7 @@ func (w *worker) haltLocked(a *attempt, r stopReq) {
 		}
 		return
 	}
+	r.at = w.clock.Now()
 	a.stop = &r
 	defer w.backgroundRule() // it has to save, and others get its cores
 	if a.proc == nil {
@@ -118,7 +139,7 @@ func stopBefore(dirs contract.AttemptDirs) (r stopReq, ok bool) {
 	if err != nil || json.Unmarshal(data, &s) != nil {
 		return r, false
 	}
-	return stopReq{s.Cause, s.Save, s.Kill, s.Grace, s.Wall, s.Reading, s.Reason, s.RAMAtReserve}, true
+	return stopReq{cause: s.Cause, save: s.Save, kill: s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
 }
 
 func stopFile(dirs contract.AttemptDirs) string { return filepath.Join(dirs.Root, "stopping") }
@@ -324,16 +345,9 @@ func (w *worker) killTreeLocked(a *attempt) {
 
 // backgroundRule keeps work out of the way of who comes first: the owner of a
 // personal machine while they use it (MY-72), and on a Mac the jobs that
-// outrank it. Each goes back to normal once they are done. On Linux each job
-// gets its share here. Caller holds w.mu.
+// outrank it. Each goes back to normal once they are done. Caller holds w.mu.
 func (w *worker) backgroundRule() {
-	own := w.ownCoresLocked()
-	for a, n := range own {
-		if a.stop == nil { // one asked to leave already comes first
-			a.shareLocked(a.priority, n)
-		}
-	}
-	outranked := w.outrankedLocked(own)
+	outranked := w.outrankedLocked()
 	for _, a := range w.attempts {
 		keep, want := outranked[a]
 		if w.ownerHere {
@@ -398,54 +412,13 @@ func (a *attempt) observeCores(at time.Time, cpu float64) {
 // rankLocked has a's tree served by priority from now on: on Linux by its
 // share, on a Mac by the next look at who outranks whom.
 func (a *attempt) rankLocked(priority string) {
-	if a.shareLocked(priority, a.claim().Cores) {
-		a.priority = priority
-	} // else the queue sees the old one in the next report
-}
-
-// share is what a job's tree has of the processors: by its rank, for the cores
-// that are its own.
-type share struct {
-	rank int
-	own  float64
-}
-
-func (a *attempt) shareLocked(priority string, own float64) bool {
-	want := share{contract.Share(a.launch.Class, priority), own}
-	p, ok := a.proc.(interface{ SetShare(int, float64) error })
-	if !ok || a.share == want {
-		return true
-	}
-	if err := p.SetShare(want.rank, want.own); err != nil {
-		if a.live() && !a.shareFailed {
+	if p, ok := a.proc.(interface{ SetShare(int) error }); ok {
+		if err := p.SetShare(contract.Share(a.launch.Class, priority)); err != nil {
 			log.Printf("worker: %v: share: %v", a.ref, err)
-		}
-		a.shareFailed = true
-		return false
-	}
-	a.share, a.shareFailed = want, false
-	return true
-}
-
-func (a *attempt) claim() room.Claim {
-	return room.ClaimOf(&a.launch.Variant, a.launch.Cores, contract.JobTier(a.launch.Class, a.priority), len(a.launch.Devices) > 0, a.rec.StartedAt, a.ref.Job)
-}
-
-// ownCoresLocked is how many cores each job here gets whenever it wants them.
-func (w *worker) ownCoresLocked() map[*attempt]float64 {
-	var line []*attempt
-	var claims []room.Claim
-	for _, a := range w.attempts {
-		if a.live() && a.phase == contract.PhaseRunning {
-			line, claims = append(line, a), append(claims, a.claim())
+			return // the queue sees the old one in the next report
 		}
 	}
-	_, cores := room.Cores(&w.inventory, w.sample.OutsideCPUs)
-	own := map[*attempt]float64{}
-	for i, a := range line {
-		own[a] = room.Own(cores, claims[i], claims)
-	}
-	return own
+	a.priority = priority
 }
 
 // outrankedLocked lists the attempts that have to leave the fast cores to
@@ -459,21 +432,19 @@ func (w *worker) ownCoresLocked() map[*attempt]float64 {
 // Four processes in the background get less done than one outside it. So each
 // job comes with the cores that the work ahead of it leaves, and processes that
 // fit those stay. One process can only move as a whole.
-//
-// Work that has no cores of its own here ranks behind the work of its rank
-// that does.
-func (w *worker) outrankedLocked(own map[*attempt]float64) map[*attempt]float64 {
+func (w *worker) outrankedLocked() map[*attempt]float64 {
 	fast := w.cfg.FastCores
 	if fast == 0 {
 		return nil
 	}
-	line := slices.Collect(maps.Keys(own))
-	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
-		n := 2 * max(contract.JobTier(a.launch.Class, a.priority), contract.JobTier("interactive", "low"))
-		if own[a] == 0 {
-			n++
+	var line []*attempt
+	for _, a := range w.attempts {
+		if a.live() && a.phase == contract.PhaseRunning {
+			line = append(line, a)
 		}
-		return n
+	}
+	tier := func(a *attempt) int { // all work that someone waits on is alike, as in the runtime's cpuWeight
+		return max(contract.JobTier(a.launch.Class, a.priority), contract.JobTier("interactive", "low"))
 	}
 	slices.SortFunc(line, func(a, b *attempt) int {
 		return cmp.Or(cmp.Compare(tier(a), tier(b)), a.rec.StartedAt.Compare(b.rec.StartedAt), strings.Compare(a.ref.Job, b.ref.Job))
@@ -558,35 +529,125 @@ func (w *worker) offIdle() bool {
 	return true
 }
 
-// memoryRule applies R4 to complete paired readings at the RAM reserve. Room
-// that builds took comes back first: see buildsGiveWay.
-func (w *worker) memoryRule(s contract.Sample) bool {
-	stopped, waited := false, false
-	for _, p := range s.Pools {
-		if !p.AtReserve() {
+// memoryRule makes room once RAM is at the reserve and more than chance took it
+// there: a job uses more than it counts for, the OS reports trouble, or what is
+// left would be gone before a stop could help. The queue may count a job for
+// less than its grant only because of this, so it acts on every reading and
+// asks nobody.
+//
+// The least important work goes first, and only as much as makes up for the
+// shortage. What someone waits on goes last, and only past its own grant.
+// Room that builds took comes back before any of that: see buildsGiveWay.
+//
+// One reading can call for several stops, as a shortage can be larger than any
+// one job. The next stop waits until those have gone and a reading begun after
+// that still shows too little. It doesn't wait for one that isn't leaving. Then
+// others give their memory in its place. back is what jobs that ended since the
+// reading began held in it.
+func (w *worker) memoryRule(s contract.Sample, back uint64) (stopped bool) {
+	waited := false
+	defer func() {
+		if !waited {
+			w.jobsSpared = time.Time{}
+		}
+	}()
+	i := slices.IndexFunc(s.Pools, contract.Pool.AtReserve)
+	if i < 0 {
+		return false
+	}
+	type use struct {
+		a          *attempt
+		foot       uint64
+		over, past uint64 // its grant, and what it counts for
+		tier       int
+	}
+	ram, short := s.Pools[i], s.Pools[i].ReserveBytes-s.Pools[i].FreeBytes
+	soon := float64(ram.FreeBytes) <= w.ramFalls*yieldTime.Seconds()
+	warned := ram.Pressure || ram.OSWarning
+	now, leaving, freed := w.clock.Now(), back, uint64(0)
+	var lower, waitedOn []use
+	grew, ending := false, false
+	for _, r := range s.Attempts {
+		a := w.attempts[r.Ref]
+		if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil {
 			continue
 		}
-		for _, r := range s.Attempts {
-			a := w.attempts[r.Ref]
-			if r.Incomplete || a == nil || !a.live() || a.mainStarted() == nil || a.stop != nil && a.stop.kill {
-				continue
-			}
-			e, ok := a.launch.Expected[p.Name]
-			fp := r.Footprint[p.Name]
-			if !ok || fp <= e {
-				continue
-			}
-			if waited = w.buildsGiveWay(s); waited {
-				break
-			}
-			stopped = true
-			w.haltLocked(a, stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(r.Ref),
-				reason: fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
-					w.ramPoolName(), gib(fp), gib(e), gib(p.FreeBytes), gib(p.ReserveBytes), p.Pressure || p.OSWarning)})
+		grant, ok := a.launch.Expected["ram"]
+		u := use{a: a, foot: r.Footprint["ram"], tier: contract.JobTier(a.launch.Class, a.priority)}
+		if a.goingLocked(u.foot, now) {
+			leaving = contract.AddBytes(leaving, u.foot)
+			continue
+		}
+		if a.stop != nil && a.stop.kill { // there is no more to ask of it
+			ending = ending || !a.xpu
+			continue
+		}
+		if !ok {
+			continue
+		}
+		counted := grant
+		if n, ok := w.counts[r.Ref]["ram"]; ok {
+			counted = min(grant, n)
+		}
+		u.over, u.past = u.foot-min(u.foot, grant), u.foot-min(u.foot, counted)
+		grew = grew || u.past > 0
+		if u.tier > contract.JobTier("interactive", "low") {
+			lower = append(lower, u)
+		} else if u.over > 0 {
+			waitedOn = append(waitedOn, u)
 		}
 	}
-	if !waited {
-		w.jobsSpared = time.Time{}
+	if !warned && !soon && !grew || leaving > short {
+		return false
+	}
+	// Where all of it together gives less than half of what is missing, others
+	// have taken the room, and stopping it would leave the machine short all
+	// the same. It stays while there is any left.
+	rest := leaving
+	for _, u := range lower {
+		rest = contract.AddBytes(rest, u.foot)
+	}
+	if !soon && rest < short/2 && len(waitedOn) == 0 {
+		lower = slices.DeleteFunc(lower, func(u use) bool { return u.past == 0 })
+	}
+	line := lower
+	// A killed job goes, however long it takes, so it is waited for before
+	// anyone waited on loses a run. Not once there is no time left.
+	if len(lower) == 0 && leaving == 0 && (soon || !ending) {
+		line = waitedOn
+	}
+	slices.SortFunc(line, func(x, y use) int {
+		saves := func(u use) int {
+			if u.a.launch.Resumable {
+				return 0
+			}
+			return 1
+		}
+		return cmp.Or(cmp.Compare(y.tier, x.tier), cmp.Compare(y.past, x.past), cmp.Compare(saves(x), saves(y)), y.a.rec.StartedAt.Compare(x.a.rec.StartedAt), strings.Compare(x.a.ref.Job, y.a.ref.Job))
+	})
+	n := 0
+	for ; n < len(line) && leaving+freed <= short; n++ {
+		freed += line[n].foot
+	}
+	for _, u := range line[:n] {
+		if leaving+freed-u.foot > short {
+			freed -= u.foot // the rest give enough
+			continue
+		}
+		if waited = w.buildsGiveWay(s); waited {
+			return false
+		}
+		stopped = true
+		stop := stopReq{cause: contract.StopMemory, kill: true, ramAtReserve: true, reading: s.MemoryAtStop(u.a.ref)}
+		why := fmt.Sprintf("%s: footprint %s over its expected %s (free %s, reserve %s, OS pressure %t)",
+			w.ramPoolName(), gib(u.foot), gib(u.foot-u.over), gib(ram.FreeBytes), gib(ram.ReserveBytes), ram.Pressure || ram.OSWarning)
+		if u.over > 0 {
+			stop.reason = why // its own fault, which it learns from
+		} else {
+			log.Printf("worker: %v: gives its memory to work that comes first: footprint %s of its %s (free %s, reserve %s, OS pressure %t)",
+				u.a.ref, gib(u.foot), gib(u.a.launch.Expected["ram"]), gib(ram.FreeBytes), gib(ram.ReserveBytes), ram.Pressure || ram.OSWarning)
+		}
+		w.haltLocked(u.a, stop)
 	}
 	return stopped
 }

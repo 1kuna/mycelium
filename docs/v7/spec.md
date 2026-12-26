@@ -230,18 +230,7 @@ the [older scheduling model](scheduling-model.md).
    [memory model](memory-model.md) has the pools and the stop rules.
 5. **Cores are shared.** More work starts while it raises the machine's output.
    Work may slow what it outranks, never what outranks it. A GPU job is worth its
-   cores, because its GPU would sit still without them. A job counts for the
-   cores it uses (MY-61), so quiet work makes room for more. So do the programs
-   that are no job here, for what they used over the last fifteen seconds, which
-   is as long as a job's own use takes to settle. While all of a job waits for a
-   disk it keeps the cores it was given: they look idle, but more work would only
-   make the disk slower. The jobs on a machine may then ask for more cores than
-   it has. By rank, and within a rank GPU work first, then jobs that state their
-   cores, then by age, each gets cores of its own while there are any. A job that
-   states its cores owns that many, whatever it was measured to use. The rest only
-   borrow: on Linux the kernel runs them when no other job wants the processor
-   (`cpu.idle`), and on a Mac they go to the slower cores while the others are
-   busy.
+   cores, because its GPU would sit still without them.
 6. **The soonest result wins.** Among results no evidence tells apart, the route
    that leaves the most room for work with fewer options. A machine someone works
    on comes last. A job waits for a faster machine only if it would clearly
@@ -273,16 +262,20 @@ the [older scheduling model](scheduling-model.md).
     use as it is ([GPU forms](../scheduling.md#gpu-forms)).
 14. **One answer to "is there room?"** Package `room` counts it, for the planner,
     the check that delivers a grant, the worker's check before a launch and its
-    builds. A job counts for its grant or for what it has used, whichever is
-    more, and one whose size was a guess for what it uses plus the growth its
-    rate predicts. Every check-in tells the worker what its jobs count for. The
-    worker still stops a job for memory by its grant alone. Programs that are no
-    job here count for what they hold in RAM and, past the reserve, for what they
-    have compressed or swapped out and, at the pace they take it back, will want
-    while the job runs: only work that someone waits on starts in that room. A
-    grant is weighed once. Free memory wobbles, so until its command starts it
-    is given up only if the other work alone no longer fits, or what the job
-    needs is not there.
+    builds. Production counts for all it was granted, and so does everything on
+    its machine, so nothing there can grow into its room. Elsewhere, a job whose
+    size was a guess counts for what it uses plus the growth its rate predicts.
+    Every launch on its way is charged. A guess that proves too small is the
+    worker's to put right, at once and without the queue
+    ([who makes room](memory-model.md#who-makes-room)). Where a worker can't do
+    that, everything counts in full.
+15. **One record of a refusal.** When a machine can't take a job, or runs out of
+    room under it, the queue keeps why and what the machine showed then
+    (`contract.Refusal`). The job stays away until the machine shows something
+    else, such as more room or another worker, or until its wait is over, which
+    grows each time in a row. The planner, the check at delivery and builds read
+    that one record, and it goes once the job starts there. Only the count of runs
+    stopped as the RAM ran out stays, until a run there ends in another way.
 
 At delivery the queue checks only what may have changed since the plan: memory,
 disk, slots, exclusive use and limits. Busier processors never withdraw a start.
@@ -376,7 +369,9 @@ maintenance:
   the queue's replies take well over what is usual for that machine at rest.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
-  RAM follows the same memory stop rule as other hosts.
+  RAM follows the same memory stop rule as other hosts. It keeps no job's files,
+  only environments, in at most a fifth of the disk room from a quarter above
+  the floor.
 
 ### 2.7 Software
 

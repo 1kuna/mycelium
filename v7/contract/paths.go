@@ -161,6 +161,10 @@ const (
 // the queue has.
 const LogSentFile = "log.sent"
 
+// LogAheadFile, beside it, is there once the log has lost output that the queue
+// has. It says how many bytes.
+const LogAheadFile = "log.ahead"
+
 // LogApartFile, beside it, has a line for each piece of the output counted in
 // LogSpan.Apart: where it begins and its length, -1 for all that follows.
 const LogApartFile = "log.apart"

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/contract"
@@ -144,14 +145,12 @@ func (q *Queue) preflightSubmission(ctx context.Context, a *admission) error {
 	if fileStoreUnavailable(filesErr) {
 		return filesErr
 	}
-	if filesErr == nil {
-		if err := q.protect(ctx, spec, files); err != nil {
-			return err
-		}
+	if filesErr != nil {
+		files = nil
 	}
-	var inputErrs []error
-	if q.cfg.CheckInputs != nil {
-		inputErrs = q.cfg.CheckInputs(ctx, spec)
+	inputErrs, err := q.checkFiles(ctx, spec, files, spec)
+	if err != nil {
+		return err
 	}
 	preflight := contract.ValidationErrors(append([]error{foldErr, keyErr, specErr, extErr, variantsErr, feasibleErr, filesErr}, inputErrs...)...)
 	if notYet(preflight) {
@@ -406,9 +405,11 @@ func notYet(err error) bool {
 	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileCopyPending)
 }
 
+// fileStoreUnavailable reports that the store can't give a file now. It may
+// answer later, or wants the file uploaded again.
 func fileStoreUnavailable(err error) bool {
 	var e *contract.APIError
-	return errors.As(err, &e) && e.Code == contract.CodeFileStoreUnavailable
+	return errors.As(err, &e) && (e.Code == contract.CodeFileStoreUnavailable || e.Code == contract.CodeFileStoreBusy)
 }
 
 // statAll checks that every file is in the store. A file the store never
@@ -438,6 +439,22 @@ func (q *Queue) specOf(id string) contract.Spec {
 // queue's machine. Call without q.mu, before the decision that names them.
 func (q *Queue) protect(ctx context.Context, s contract.Spec, files contract.FileManifest) error {
 	return q.protectFor(ctx, s.FileOwners(), refs(files))
+}
+
+// checkFiles waits for second copies of owner's files while it checks what the
+// specs' inputs need. Those can include wheels, which wait for copies too, and a
+// submission has one time limit for all of it.
+func (q *Queue) checkFiles(ctx context.Context, owner contract.Spec, files contract.FileManifest, specs ...contract.Spec) (findings []error, err error) {
+	all := make([][]error, len(specs))
+	var wg sync.WaitGroup
+	if q.cfg.CheckInputs != nil {
+		for i, s := range specs {
+			wg.Go(func() { all[i] = q.cfg.CheckInputs(ctx, s) })
+		}
+	}
+	err = q.protect(ctx, owner, files)
+	wg.Wait()
+	return slices.Concat(all...), err
 }
 
 func (q *Queue) protectFor(ctx context.Context, owners map[string]int, files []contract.FileRef) error {
@@ -495,12 +512,17 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifest) error {
 	for _, m := range files {
 		for _, ref := range m {
-			if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
+			if q.fileFenced(ref, epoch) {
 				return reupload(field)
 			}
 		}
 	}
 	return nil
+}
+
+// Caller holds q.mu.
+func (q *Queue) fileFenced(ref contract.FileRef, epoch uint64) bool {
+	return q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch
 }
 
 // reupload is the retryable refusal of named bytes retention removed or is
