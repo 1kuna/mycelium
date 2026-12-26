@@ -93,6 +93,10 @@ func (s *Spec) ValidateJob() error {
 	hasRun, hasExec := len(s.Run.Command) > 0, s.Execution != nil && len(s.Execution.Main.Command) > 0
 	if hasRun && hasExec || !hasRun && !hasExec && !extension {
 		findings = append(findings, foldErr("job_execution_invalid", "run", "run or execution must describe one command"))
+	} else if !extension && hasRun && s.Run.Command[0] == "" {
+		findings = append(findings, foldErr("job_execution_invalid", "run.command", "run.command needs a nonempty executable"))
+	} else if !extension && s.Execution != nil && (!hasExec || s.Execution.Main.Command[0] == "") {
+		findings = append(findings, foldErr("job_execution_invalid", "execution.main.command", "execution.main.command needs a nonempty executable"))
 	}
 	workdirs := []string{s.Run.Workdir}
 	if s.Execution != nil {

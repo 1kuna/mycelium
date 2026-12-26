@@ -3491,13 +3491,22 @@ func TestSubmitValidationCodes(t *testing.T) {
 			s.Resumable, s.CheckpointPolicy = true, "local_files"
 			s.ResumeCompatibility = &contract.ResumeCompatibility{Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{Platform: "cpu"}}}}
 		}, contract.CodeCheckpointPolicy},
-		"worker_data": {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
-		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
-		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
-		"execution":   {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
-		"gpu_count":   {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
-		"key":         {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
-		"file":        {func(s *contract.Spec) { s.Files = contract.FileManifest{"x": ref(9)} }, contract.CodeArtifactUnknown},
+		"worker_data":          {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
+		"platform":             {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
+		"pin":                  {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
+		"empty run executable": {func(s *contract.Spec) { s.Run.Command = []string{""} }, "job_execution_invalid"},
+		"empty execution executable": {func(s *contract.Spec) {
+			s.Run.Command = nil
+			s.Execution = &contract.ExecutionSpec{}
+			s.Execution.Main.Command = []string{""}
+		}, "job_execution_invalid"},
+		"empty execution overrides run": {func(s *contract.Spec) {
+			s.Execution = &contract.ExecutionSpec{}
+		}, "job_execution_invalid"},
+		"execution": {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
+		"gpu_count": {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
+		"key":       {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
+		"file":      {func(s *contract.Spec) { s.Files = contract.FileManifest{"x": ref(9)} }, contract.CodeArtifactUnknown},
 	} {
 		s := spec("x")
 		c.mut(&s)
