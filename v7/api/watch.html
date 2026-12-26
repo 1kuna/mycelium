@@ -121,7 +121,7 @@ button:active{transform:scale(.97)}
       <section><h2>What happened</h2><ol id="news" aria-live="polite"></ol></section>
     </div>
   </div>
-  <footer><span id="fresh"></span><button id="names" type="button" aria-pressed="true">Show names</button></footer>
+  <footer><span id="fresh"></span><button id="names" type="button">Show names</button></footer>
 </main>
 <script>
 'use strict';
@@ -161,7 +161,6 @@ function label(){
   tip.className='';
   tip.replaceChildren();
   put($('names'),hide?'Show names':'Hide names');
-  $('names').setAttribute('aria-pressed',hide);
 }
 label();
 
