@@ -825,7 +825,11 @@ func TestFilesThatStayAreNoRoom(t *testing.T) {
 		if err := s.Trim(t.Context(), root, false); err != nil {
 			t.Fatal(err)
 		}
-		return SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0].Idle.ForProduction
+		v := SampleWrites(s, []contract.DiskVolume{{ID: id, Roots: []string{root}}})[0]
+		if v.QuotaRoom == nil || v.QuotaRoom.ForProduction != v.Reach(true) {
+			t.Fatalf("quota on a volume with ample physical space: %+v", v)
+		}
+		return v.Idle.ForProduction
 	}
 	if got := reach(); got != 4*gib {
 		t.Fatalf("%d idle bytes before trying", got)

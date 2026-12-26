@@ -63,6 +63,11 @@ type Store struct {
 // StoreOption configures OpenStore.
 type StoreOption func(*Store)
 
+// WithDiskUsage supplies a volume probe for a simulated disk.
+func WithDiskUsage(usage func(string) (free, total uint64, err error)) StoreOption {
+	return func(s *Store) { s.disk = usage }
+}
+
 // WithPeerToken reads from holders that report no key: workers older than
 // PeerEndpoint.Key, which answer to the fleet token. It goes, with every
 // other use of an empty key, once no such worker is left.

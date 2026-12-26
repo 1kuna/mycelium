@@ -38,6 +38,11 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 
 Leave sizes out unless you measured them. For a GPU that must have a certain amount of memory, use `--needs '{platform: [cuda, xpu], min_device_memory_gb: 16}'`. [GPU recipes, sharding and sizes](references/gpu.md)
 
+For a known scratch minimum, set `advanced.disk.min_scratch_bytes` in the
+job file. On a worker sharing the queue's volume, a job waiting only for
+disk can automatically free space from files already verified on cold
+storage. The worker still leaves its disk floor free.
+
 ## Handle a wait or failure
 
 - **Exit codes.** `myce run` returns the command's own code, 125 if Mycelium failed, and 126 if it stopped waiting while the job goes on. `myce wait` returns 0 for success, 1 for a failure or cancellation, 3 for its timeout and 5 when a job needs you.

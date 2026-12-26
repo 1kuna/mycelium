@@ -442,6 +442,13 @@ func (c *choice) crowd() int {
 
 // canStart says whether r has room now without taking what is claimed.
 func (p *pass) canStart(r *route) (choice, bool) {
+	if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		return choice{}, false
+	}
+	return p.besidesDisk(r)
+}
+
+func (p *pass) besidesDisk(r *route) (choice, bool) {
 	m := r.m
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
@@ -449,7 +456,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if b := m.breaks(r); b != nil && b.trying {
 		return choice{}, false // this pass tries another there
 	}
-	if m.tight || m.noServer(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.noServer(r) || m.setups <= 0 {
 		return choice{}, false
 	}
 	return p.fits(r, nil)

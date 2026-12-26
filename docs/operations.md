@@ -1199,6 +1199,17 @@ flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
 
+Routine cleanup aims for 20% free up to 150 GiB (MY-58), so copies can
+age before writes reach the disk floor. When the queue also runs a worker,
+a job ready except for disk space can raise that target on their shared
+volume. The planner includes outstanding writes and subtracts what the
+worker can free itself. The queue waits for enough verified, aged copies
+to cover the gap, then uses the usual paced pass and rechecks free space
+before each removal. A storage quota still applies. Check the job's disk
+hold and the cold store's health if the share is unavailable or full.
+This makes room for queued work. It does not reserve space for a future
+process outside the queue.
+
 When the queue's local disk needs headroom, maintenance removes the local
 bytes of the oldest files that have a copy. It keeps them for at least 30
 minutes after making or first finding each copy. In a later pass it flushes the cold file by its final

@@ -158,6 +158,15 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 		fillEstimates(&snap, q.estimator)
 	}
 	p := q.decide(snap)
+	if id := p.ColdJob; id != "" && p.Failed == nil {
+		r := p.Reasons[id]
+		if store, ok := q.cfg.Blobs.(interface{ ColdWait() string }); ok && r.Machine == snap.StoreHost && r.Code == contract.ReasonDiskHeadroom {
+			if why := store.ColdWait(); why != "" {
+				r.Detail += "; cold storage: " + why
+				p.Reasons[id] = r
+			}
+		}
+	}
 	at := q.standby(snap, &p)
 
 	publish, err := q.apply(p)
@@ -264,10 +273,24 @@ func gatheredOutput(parent, output string) outputSource {
 	return outputSource{parent, piece}
 }
 
+// ColdTarget follows the current plan, including withdrawals during a long copy.
+func (q *Queue) ColdTarget() uint64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	j := q.jobs[q.plan.ColdJob]
+	if j == nil || j.State != contract.StateQueued || q.plan.Failed != nil || q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})] != nil {
+		return 0
+	}
+	return q.plan.ColdFree
+}
+
 // snapshot builds the planner's input from memory. The caller holds q.mu.
 func (q *Queue) snapshot() contract.Snapshot {
 	now := q.clock.Now()
 	s := contract.Snapshot{Now: now, Policy: q.policy, Usage: map[string]float64{}, BuildTiers: q.recipeTiers(), RebuildFor: q.rebuildFor()}
+	if q.cfg.StoreVolume != nil {
+		s.StoreHost, s.StoreVolume = q.cfg.StoreHost, q.cfg.StoreVolume()
+	}
 	for p, u := range q.usage {
 		s.Usage[p] = decay(u, now).Seconds
 	}
