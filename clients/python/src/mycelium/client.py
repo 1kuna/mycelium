@@ -150,8 +150,8 @@ class QueueStalledError(TimeoutError):
         reason = (f"the queue did not answer progress checks ({cause})" if cause is not None
                   else "the queue held its lock with callers waiting")
         super().__init__(
-            f"queue_stalled: {method} {path} waited {waited:.3f}s; {reason} for {window:.3f}s "
-            "(four measured request periods); the request may still complete. Check the queue with "
+            f"queue_stalled: {method} {path} waited {waited:.3f}s; {reason} for {window:.3f}s; "
+            "the request may still complete. Check the queue with "
             "`myce status` or its service log; read-only calls and keyed submissions are safe to repeat")
         self.method, self.path, self.waited, self.window, self.cause = method, path, waited, window, cause
 

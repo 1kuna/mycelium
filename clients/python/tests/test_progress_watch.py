@@ -68,6 +68,8 @@ class ProgressWatchTests(unittest.TestCase):
             self.run_call(lambda n, now: cause)
         self.assertIs(raised.exception.cause, cause)
         self.assertGreaterEqual(raised.exception.waited, 4)
+        self.assertIn("for 4.000s", str(raised.exception))
+        self.assertNotIn("measured request periods", str(raised.exception))
 
     def test_intermittent_progress_resets_the_window(self):
         reply, waited, _ = self.run_call(lambda n, now: self.progress(int(now // 10), 1, 3), finish_after=90)
