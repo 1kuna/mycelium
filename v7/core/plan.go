@@ -46,7 +46,9 @@ func (q *Queue) kickLocked() {
 			}
 			q.dirty = false
 			q.mu.Unlock()
-			q.planPass()
+			if err := q.planPass(); err != nil {
+				log.Printf("queue: background planning failed: %v", err)
+			}
 		}
 	}()
 }
