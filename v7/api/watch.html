@@ -500,14 +500,19 @@ function heap(P,n,colour,alpha,text,sub){
   for(let i=0;i<shown;i++){const[x,y]=sunflower(i,shown,spread);dot(P.x+x,P.y+y,r)}
   g.globalAlpha=1;g.textAlign='center';
   const y=P.y+Math.max(tall?0:26,spread)+(tall?18:26);
-  if(tall){const left=P.x+P.r+14;g.textAlign='left';write(text,left,P.y-2,15,600,ink.ink);write(sub,left,P.y+15,12.5,400,ink.soft)}
+  if(tall){
+    const left=P.x+P.r+14,maxWidth=Math.max(1,W-left-8);
+    g.textAlign='left';
+    write(text,left,P.y-2,15,600,ink.ink,undefined,maxWidth);
+    write(sub,left,P.y+15,12.5,400,ink.soft,undefined,maxWidth);
+  }
   else{write(text,P.x,y,20,500,ink.ink,ink.say);write(sub,P.x,y+18,13,400,ink.soft)}
 }
 let family='';
-function write(s,x,y,px,weight,colour,halo){
+function write(s,x,y,px,weight,colour,halo,maxWidth=W){
   g.font=weight+' '+px+'px '+family;
   if(halo){g.lineJoin='round';g.strokeStyle=ink.ground;g.globalAlpha=.5;g.lineWidth=px*.16;g.strokeText(s,x,y);g.globalAlpha=1}
-  g.fillStyle=colour;g.fillText(s,x,y);
+  g.fillStyle=colour;g.fillText(s,x,y,maxWidth);
 }
 function fit(s,px,weight,max){g.font=weight+' '+px+'px '+family;if(g.measureText(s).width<=max)return s;while(s.length>2&&g.measureText(s+'…').width>max)s=s.slice(0,-1);return s.trim()+'…'}
 
