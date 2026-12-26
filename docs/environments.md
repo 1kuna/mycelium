@@ -30,9 +30,9 @@ Each file is limited to 1 MiB. Optional
   locked dependencies. Use an exact commit for Git dependencies and a SHA-256
   pin for a source archive. Local path dependencies are refused because the
   builder uses the frozen lock and its companion instead of the job's files.
-- **Pixi:** workers run `pixi install --locked` with Pixi 0.81.0 and never
-  solve. A stale lock, or one from an older Pixi, is refused at submission with
-  `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
+- **Pixi:** workers run `pixi install --frozen` with Pixi 0.81.0 and use
+  the submitted lock. After editing the manifest, run `pixi lock` with a
+  supported Pixi version before submitting.
   For ephemeral jobs, workers can reuse the verified Pixi program archive and
   SHA-256-pinned conda-forge packages and PyPI wheels from a public v7 lock.
   If the shared store is unavailable, Pixi downloads directly in the same install.
