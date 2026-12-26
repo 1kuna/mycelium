@@ -2454,6 +2454,34 @@ func TestCutOffJobsDontBuryAMachine(t *testing.T) {
 
 // What a job waits for on a machine that answers is said, not that the one it
 // was on is silent.
+func TestRemappedQualificationNamesRecovery(t *testing.T) {
+	w := newWorld(box("worker", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	w.machines[0].Inventory.Devices[0].Identity = "replacement"
+	j := onGPU(work("check", time.Hour, 2, 4, "linux"), "cuda", 8)
+	j.v.PinDevice, j.v.CheckIdentity, j.v.Recheck = "cuda:0", "original", true
+	j.v.Variants[0].Extension = strings.Repeat("a", 64)
+	j.v.Variants[0].Exclusive = true
+	w.submit(j)
+	p := New().Plan(w.snapshot())
+	r := p.Reasons[j.v.ID]
+	if len(p.Starts) != 0 || r.Code != contract.ReasonExtensionDeviceHold ||
+		!strings.Contains(r.Next, "physical card") || !strings.Contains(r.Next, "new check window") {
+		t.Fatalf("remapped qualification recovery: %+v", r)
+	}
+	w.machines[0].Inventory.Devices[0].Identity = "original"
+	snapshot := w.snapshot()
+	if p := New().Plan(snapshot); len(p.Starts) != 1 {
+		t.Fatalf("original card did not clear the identity hold: %+v", p.Reasons[j.v.ID])
+	}
+	snapshot.Policy.ExtensionDeviceHolds = []contract.ExtensionDeviceHold{{
+		Machine: "worker", Identity: "original", Digest: j.v.Variants[0].Extension,
+	}}
+	r = New().Plan(snapshot).Reasons[j.v.ID]
+	if r.Code != contract.ReasonExtensionDeviceHold || !strings.Contains(r.Next, "policy set") {
+		t.Fatalf("matching card under a policy hold: %+v", r)
+	}
+}
+
 func TestACutOffJobSaysWhatItWaitsFor(t *testing.T) {
 	t.Parallel()
 	w := newWorld(box("a", 8, 64, "linux"), box("b", 8, 64, "linux"))
