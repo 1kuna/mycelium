@@ -3,7 +3,7 @@ package install
 import (
 	"bufio"
 	"context"
-	"io"
+	"log"
 	"net"
 	"os/exec"
 	"strings"
@@ -92,7 +92,10 @@ func resolvedTarget(line string) (host, port string) {
 }
 
 func dnssd(ctx context.Context, args ...string) (<-chan string, error) {
-	cmd := exec.CommandContext(ctx, "/usr/bin/dns-sd", args...)
+	return dnssdLines(ctx, exec.CommandContext(ctx, "/usr/bin/dns-sd", args...))
+}
+
+func dnssdLines(ctx context.Context, cmd *exec.Cmd) (<-chan string, error) {
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -103,14 +106,22 @@ func dnssd(ctx context.Context, args ...string) (<-chan string, error) {
 	lines := make(chan string)
 	go func() {
 		defer close(lines)
-		defer cmd.Wait()
-		defer io.Copy(io.Discard, pipe)
-		for s := bufio.NewScanner(pipe); s.Scan(); {
+		s := bufio.NewScanner(pipe)
+		defer func() {
+			if err := cmd.Wait(); err != nil && ctx.Err() == nil && s.Err() == nil {
+				log.Printf("queue discovery: DNS-SD helper: %v", err)
+			}
+		}()
+		for s.Scan() {
 			select {
 			case lines <- s.Text():
 			case <-ctx.Done():
 				return
 			}
+		}
+		if err := s.Err(); err != nil && ctx.Err() == nil {
+			log.Printf("queue discovery: read DNS-SD helper: %v", err)
+			_ = cmd.Process.Kill()
 		}
 	}()
 	return lines, nil
