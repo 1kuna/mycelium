@@ -107,7 +107,7 @@ def held_security(packages, match, compare):
         if not current or not match(pkg.name, patterns):
             continue
         if any(compare(v.ver_str, current.ver_str) > 0 and
-               any((f.archive or "").endswith("-security") for f in v.file_list)
+               any((f.archive or "").endswith("-security") for f, _ in v.file_list)
                for v in pkg.version_list):
             held.append(pkg.name)
     return sorted(held)
