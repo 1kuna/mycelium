@@ -80,7 +80,7 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	c := quietsql.Open(sqliteDSN(old, "mode=rw"))
+	c := quietsql.Open(sqliteDSN(nil, old, "mode=rw"))
 	defer c.Close()
 	c.SetMaxOpenConns(1)
 	var size, waste, pageSize int64
@@ -131,10 +131,10 @@ func shrink(ctx context.Context, path string) (done bool, err error) {
 		return false, err
 	}
 	// Without a journal or syncs: this file counts only once it is whole.
-	n := quietsql.Open(sqliteDSN(file, fmt.Sprintf("mode=rw&_pragma=page_size(%d)&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=cache_size(-65536)", pageSize)))
+	n := quietsql.Open(sqliteDSN(nil, file, fmt.Sprintf("mode=rw&_pragma=page_size(%d)&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=cache_size(-65536)", pageSize)))
 	defer n.Close()
 	n.SetMaxOpenConns(1)
-	if _, err := n.ExecContext(ctx, "ATTACH ? AS old", sqliteDSN(old, "mode=rw")); err != nil {
+	if _, err := n.ExecContext(ctx, "ATTACH ? AS old", sqliteDSN(nil, old, "mode=rw")); err != nil {
 		return false, err
 	}
 	if err := copyRows(ctx, n); err != nil {

@@ -190,7 +190,7 @@ func (n *QueueNode) open() error {
 		config.Shipping, config.Confirm = n.standing.shipping, n.standby.Confirm
 		config.TimeIsRight = func() bool { return n.members.group.TimeIsRight() }
 	}
-	q, err := plain(ctx, cfg, n.standing.claim, func() (*core.Queue, error) { return core.Open(config) })
+	q, err := core.Open(config)
 	if err != nil {
 		return err
 	}
@@ -286,7 +286,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	// Joined results have separate slots so cancellation cannot mix them up.
 	failed := make(chan error, 3) // a loop that ended early; never blocks a sender
 	var joined sync.WaitGroup
-	var deliverErr, sweepErr, sealErr error
+	var deliverErr, sweepErr error
 	loop := func(dst *error, run func() error) {
 		joined.Add(1)
 		go func() {
@@ -312,7 +312,6 @@ func (n *QueueNode) Run(ctx context.Context) error {
 	go n.backup.run(ctx)
 	if n.members != nil {
 		go n.members.run(ctx)
-		loop(&sealErr, func() error { return wrapLoop("private work", n.Queue.KeepSealed(ctx)) })
 	}
 	// Stop on a corrupt database. The restart checks it all again, and
 	// refuses to open until it is restored.
@@ -330,7 +329,7 @@ func (n *QueueNode) Run(ctx context.Context) error {
 			return n.standby.Err()
 		case <-ctx.Done():
 			joined.Wait()
-			return errors.Join(deliverErr, sweepErr, sealErr)
+			return errors.Join(deliverErr, sweepErr)
 		case err := <-failed:
 			if ctx.Err() == nil {
 				return err

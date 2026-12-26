@@ -240,7 +240,7 @@ func (d *DB) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c, err := checker(path, "mode=ro&_pragma=query_only(1)")
+	c, err := checker(d.seal, path, "mode=ro&_pragma=query_only(1)")
 	if err != nil {
 		return err
 	}
@@ -265,8 +265,8 @@ func unreadable(err error) error {
 // checker opens a connection for checks alone. One statement of a check can
 // read for minutes, so ending ctx interrupts it: unlike the queue's own
 // connections (see quietsql), this one has no transaction to lose.
-func checker(path, query string) (*sql.DB, error) {
-	c, err := sql.Open("sqlite", sqliteDSN(path, query))
+func checker(seal *Seal, path, query string) (*sql.DB, error) {
+	c, err := sql.Open("sqlite", sqliteDSN(seal, path, query))
 	if err == nil {
 		c.SetMaxOpenConns(1)
 	}

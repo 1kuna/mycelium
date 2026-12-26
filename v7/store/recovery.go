@@ -71,7 +71,7 @@ const checkpointPages = 1000
 // two more syncs.
 func (d *DB) checkpoint(ctx context.Context, path string) {
 	defer d.background.Done()
-	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous("+d.syncs()+")"))
+	c := quietsql.Open(sqliteDSN(d.seal, path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous("+d.syncs()+")"))
 	defer c.Close()
 	c.SetMaxOpenConns(1)
 	run := func(mode string) (left int, err error) {

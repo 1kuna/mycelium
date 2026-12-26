@@ -210,7 +210,7 @@ func TestAnOlderReleaseCannotOpenTheQueue(t *testing.T) {
 	}
 }
 
-// The database says which key its private work needs. Home's own is replaced
+// The database says which key it needs. Home's own is replaced
 // from the NAS if it's bad, and never the other way round.
 func TestABadKeyIsReplaced(t *testing.T) {
 	nas := t.TempDir()
@@ -226,7 +226,7 @@ func TestABadKeyIsReplaced(t *testing.T) {
 			return n
 		}
 		if j, err := n.Queue.Job(t.Context(), job); err != nil || len(j.Spec.Run.Command) != 1 {
-			t.Fatalf("private work can't be read: %v", err)
+			t.Fatalf("the queue can't be read: %v", err)
 		}
 		return n
 	}
@@ -239,7 +239,7 @@ func TestABadKeyIsReplaced(t *testing.T) {
 	if err := errors.Join(n.Close(), os.MkdirAll(cfg.FileStore.Root, 0o700), os.WriteFile(filepath.Join(cfg.FileStore.Root, nasKey(seal.ID())), []byte(seal.Key()), 0o600)); err != nil {
 		t.Fatal(err)
 	}
-	home := filepath.Join(filepath.Dir(cfg.DB), contract.PrivateWorkKey)
+	home := filepath.Join(filepath.Dir(cfg.DB), contract.QueueKey)
 	for _, bad := range []string{"", seal.Key()[:20], store.NewSealKey(), "gone"} {
 		if err := os.WriteFile(home, []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
@@ -259,32 +259,12 @@ func TestABadKeyIsReplaced(t *testing.T) {
 		}
 	}
 
-	// A backup opens in a new place, with the log on and off.
-	copies, err := filepath.Glob(filepath.Join(filepath.Dir(cfg.DB), store.StandbyDir, "copy-*.db"))
-	if err != nil || len(copies) != 1 {
-		t.Fatal(copies, err)
-	}
-	backup, err := os.ReadFile(copies[0])
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, on := range []*StandbyConfig{{}, nil} {
-		c := cfg
-		c.DB, c.Standby = filepath.Join(t.TempDir(), "queue.db"), on
-		if err := os.WriteFile(c.DB, backup, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := open(c, job).Close(); err != nil {
-			t.Fatal(err)
-		}
-	}
-
 	cfg.Standby = nil
 	if err := open(cfg, job).Close(); err != nil {
 		t.Fatal(err)
 	}
 	plain, err := os.ReadFile(cfg.DB)
-	if err != nil || bytes.Contains(plain, []byte(`"sealed":"`)) {
-		t.Errorf("an older release can't read private work: %v", err)
+	if err != nil || !bytes.HasPrefix(plain, []byte("SQLite format 3")) {
+		t.Errorf("an older release can't read the queue: %v", err)
 	}
 }

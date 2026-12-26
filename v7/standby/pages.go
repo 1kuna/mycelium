@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/hashicorp/raft"
-	"github.com/klauspost/compress/s2"
 
 	"mycelium/v7/localfs"
 	"mycelium/v7/store"
@@ -30,7 +29,8 @@ import (
 // and a standby writes none of them before it has the last.
 const entryBytes = 4 << 20
 
-// An entry is a header, page numbers, then pages, compressed together.
+// An entry is a header, page numbers, then pages. They are encrypted (see
+// store.Seal), so compression would gain nothing.
 const (
 	headerSize = 16
 	moreFollow = 1 // flag: the commit goes on in the next entry
@@ -55,18 +55,14 @@ func encode(p store.Pages) iter.Seq[[]byte] {
 			for _, no := range p.No[at:end] {
 				raw = binary.LittleEndian.AppendUint32(raw, no)
 			}
-			if !yield(s2.Encode(nil, append(raw, data...))) {
+			if !yield(append(raw, data...)) {
 				return
 			}
 		}
 	}
 }
 
-func decode(packed []byte) (p store.Pages, more bool, err error) {
-	raw, err := s2.Decode(nil, packed)
-	if err != nil {
-		return p, false, err
-	}
+func decode(raw []byte) (p store.Pages, more bool, err error) {
 	if len(raw) < headerSize {
 		return p, false, io.ErrUnexpectedEOF
 	}

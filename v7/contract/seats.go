@@ -63,7 +63,7 @@ type SeatPackage struct {
 
 // SeatReply answers a member's report.
 type SeatReply struct {
-	Key      string         `json:"key,omitempty"` // to private work, which the member keeps in memory only
+	Key      string         `json:"key,omitempty"` // to the queue's copies: for members only, who keep it in memory
 	Settings *QueueSettings `json:"settings,omitempty"`
 	Lineage  string         `json:"lineage,omitempty"`
 	Copy     string         `json:"copy,omitempty"` // what is known of the member's copy
