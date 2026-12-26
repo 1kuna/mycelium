@@ -460,6 +460,10 @@ func QueueID(id uint64) string { return fmt.Sprintf("%016x", id) }
 // queue it moved to and accepts no answer from another.
 const QueueHeader = "X-Myce-Queue"
 
+// SeatsHeader lists, on every reply, the addresses of the machines that hold
+// the queue. Any of them may run it next.
+const SeatsHeader = "X-Myce-Queue-Seats"
+
 // QueueMoved answers a numbered round after the move. Session is the one the
 // queue holds for this machine: the round it never confirmed either
 // committed there or did not.

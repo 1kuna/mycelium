@@ -1642,6 +1642,7 @@ type Policy struct {
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
 	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
 	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files
+	QueueNever           []string                       `json:",omitempty"` // machines that hold no copy of the queue
 	Warning              string                         `json:"-"`          // what SetPolicy found odd in it
 }
 

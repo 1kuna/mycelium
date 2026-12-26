@@ -89,10 +89,25 @@ func gen(fs *flag.FlagSet, args []string) error {
 
 // sound opens a member's file as a queue and checks every page and row.
 func sound(dir string) error {
-	// The file has taken every entry, so it can be read as a plain queue.
-	db, err := store.Open(copied(dir), contract.SystemClock{})
+	// The file has taken every entry, so it can be read as a plain queue. Only
+	// the log may write to it, and opening a queue writes.
+	raw, err := os.ReadFile(copied(dir))
 	if err != nil {
 		return err
 	}
-	return errors.Join(db.Verify(context.Background()), db.Close())
+	tmp, err := os.MkdirTemp(dir, "sound")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmp)
+	path := filepath.Join(tmp, "queue.db")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		return err
+	}
+	c, err := store.Take(path)
+	if err != nil {
+		return err
+	}
+	_, err = c.Rewrite(path, contract.SystemClock{}, func(db *store.DB) error { return db.Verify(context.Background()) }) // which needs no key
+	return errors.Join(err, c.Close())
 }

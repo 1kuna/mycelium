@@ -1119,9 +1119,15 @@ over.
 - `worker_only` counts files kept only by one worker.
 - `no_copy` counts files the index names that have no good copy anywhere.
 - `unreadable` counts files the queue's disk couldn't read back. They are
-  skipped, logged and tried again every hour.
+  skipped, logged and tried again every minute, except those with wrong bytes.
+  An upload replaces those.
 - `unindexed` counts files on the share that the index doesn't name yet. A
   file whose row the queue refused is tried again every minute.
+
+Beside those, `one_copy_decisions` counts the submissions and results that went
+ahead with one copy of a file since the queue started, and
+`last_one_copy_decision` says when the last one did. Only a queue with
+`"standbys": true` waits for second copies, so only that one counts them.
 
 Copying runs at idle I/O priority on Linux and rests after each MiB for as
 long as that MiB took to reach the share's storage, so it slows down when the
@@ -1577,29 +1583,135 @@ queue is verified, and backups continue. Decisions made
 after the backup are lost: reconcile worker custody and external files before
 exposing the queue to workers.
 
-### Send the queue's commits through a log
+### Run the queue on more than one machine
 
-`"standbys": true` in the queue's `config.json` is the first part of
+`"standbys": true` in the queue's `config.json` turns on
 [a queue that survives its own machine](design-queue-failover.md). It's off by
-default and doesn't add a second machine yet, so it protects nothing by itself.
-Use it on generated data until the other build steps are in.
+default. Use it on generated data until the remaining build steps are done.
+
+After a restart, the queue picks up to two other machines and gives each a full
+copy. Their workers set that up. Members reach each other on the port above the
+one other machines join at. Open both in each member's firewall, which usually
+takes an administrator. `queue_holders` in `myce health --json` lists the
+members, which of them vote, and how far behind each one is. To keep a machine
+out, set a [`queue` rule](scheduling.md). A machine whose clock is more than two
+minutes off most others holds no copy.
+
+If the queue was off for over a day, or a clock is wrong, a start finds this
+computer's clock far past the last time the queue knew. Nothing is then deleted
+for its age by that clock until the queue's home, or most of the computers that
+report, show the same time. Until then only the time that passes counts, so
+clean-up goes on by itself, later.
+
+**Never put a member's disk back to an earlier image and let it rejoin.** Such a
+copy passes its own check, but the machine has forgotten decisions it helped to
+confirm. If the queue already runs on another member, that one notices that the
+copies differ and has this one replaced. If this one gets to run the queue first,
+what it forgot can be lost.
+
+With three members, any one can die and the queue goes on by itself. With two,
+the second machine only holds a copy: the queue stops when its home does, and
+carries on when the home is back. The copy then serves if the home's disk is
+lost.
+
+**If the home is lost with two machines, or two of three members are lost for
+good,** start a new queue from a copy that's left:
+
+1. Make sure that the lost machines stay off. Their queue would go on beside the
+   new one.
+2. On the machine that's left, stop its queue service and run
+   `myce queue copy /ABSOLUTE/PATH/new.db`. It says if the last decision may be
+   one that was never confirmed.
+3. On the machine that will run the queue, put that file into an empty queue
+   folder as `queue.db`, with the key to private work, below, as
+   `private-work.key`. Workers follow it if it also has the old joining identity,
+   which every member keeps in `joining/identity.json`.
+   [A consistent restore](#consistent-copy-and-restore) lists
+   the rest.
+4. If a lost machine comes back, run `myce uninstall --role queue` on it. It
+   won't join the new queue, and members of the old one can't connect to it.
+
+The key to private work is `private-work.key` beside the database at the
+queue's home, and `private-work.key.ID` in the NAS folder of its files. The
+database knows the ID of the key it needs, so a damaged or wrong file at home is
+replaced from the NAS, and the one there is never overwritten by another.
+Without a NAS, keep a copy of that file somewhere safe: if the home's disk is
+lost, only the running members have it, in memory.
+
+A machine that leads has to answer as the queue within 30 seconds of its last
+progress. If its disk hangs, its port is taken or something else holds it up, it
+gives the lead up. For a while it then hands the lead on if it gets it again,
+and the queue doesn't move home while the home has no room for it.
 
 Results, saves, submissions and extension registrations then also wait until
 their files are on the NAS or kept by another machine. Only the NAS keeps a
-second copy of project wheels. If nothing can take a file, nothing waits, and
-`myce health` counts the files with one copy.
+second copy of project wheels. A decision goes ahead with one copy of a file if
+[no other place can take it or its time is up](design-queue-failover.md#how-it-works),
+and `myce health` counts those decisions.
 
-The database then moves into `standby/`, beside where it was. Each commit is
-synced to a log there before any reply leaves, so `standby/queue.db` alone may
-miss recent decisions. Never delete or edit anything in that folder.
+The queue then moves into `standby/`, beside where it was. Each commit is synced
+to a log there before any reply leaves. The log writes a copy of the queue,
+`copy-*.db`, with a checksum for every page. At each start the queue proves every
+page of that copy and makes its working database from it, so the folder needs
+room for the database twice, plus the log. Turning the setting on or off makes a
+changed copy first and swaps it in whole, which needs room for three. If it's
+interrupted, the next start goes on from the one that was whole. Never delete or edit anything there.
+
+To turn it off, remove the setting at the queue's home and restart the queue.
+The other machines give up their copies, and the queue goes back to its plain
+file with nothing encrypted in it. If another machine runs the queue, the home
+first gets it back. Do that before you go back to a version from before this feature's file
+format, which has `queue.db` in `standby/`: that version stops with a panic on
+the new files, and this one refuses its files. Neither harms them.
+
+To look into the queue's data, whether or not this setting is on, use:
+
+```sh
+myce queue read 'SELECT count(*) FROM jobs'
+myce queue copy /ABSOLUTE/PATH/TO/new.db
+```
+
+`read` prints rows as `sqlite3` does, with `|` between columns. `copy` makes a file
+that any SQLite program can open, for longer work. It's refused if it would fill
+the disk. `read` holds its rows in memory and prints them at the end. While a
+query runs, the queue can't reuse its write-ahead log, so use a copy for slow
+ones. Both only read. They work
+while the queue runs on this computer, and while it's off. When it's off, they say
+so, and may show a last decision that was never confirmed. The queue can't start
+until such a command ends. On a computer that only
+holds a copy of a running queue, they say that the queue runs elsewhere. Run them as the
+user the queue runs as. Name a queue that isn't installed with `--db QUEUE_DB`.
+
+Don't open any file in `standby/` with another program. The queue keeps SQLite's
+write lock between decisions, so a program that writes to its working database
+usually gets "database is locked". One that waits can still get in as a decision
+ends, which is likely on a Mac. The queue then ends before it confirms that
+decision. The next start is without the change, and works on a new database in
+another folder, which that program doesn't have open.
+
+If a start says that this machine's copy of the queue is damaged, a file in
+`standby/` isn't what the queue left. It won't run on that, and leaves the folder
+as it is. Look for a failing disk. What to do next depends on who else holds the
+queue. Find out on the other machines, because this one's list of them can be out
+of date:
+
+- **Another machine does.** Don't restore a backup: it's older than what they
+  confirmed. The queue runs there. Once this machine reaches it, it discards the
+  damaged copy and gets a new one by itself. If it keeps saying that its copy is
+  damaged, check that it can reach the queue.
+- **Nobody does, for certain.** Keep the folder, and
+  [restore a backup](#schedule-queue-backups) into an empty directory.
+
+An error about a missing permission, a full disk or a file that is in use isn't
+about damage. Fix what it names and start the queue again.
 
 `queue.db` becomes a link that leads nowhere. Offline commands and releases that
 don't know the log refuse to open it, because a decision written without the log
 would be lost. To go back to such a release, first remove the setting and
-restart the queue. That copies the log into the database, puts it back as
+restart the queue. That brings the copy up to date, proves it, puts it back as
 `queue.db` and removes the folder. Then install the older release.
 
-If the queue refuses to start because `standby/queue.db` holds a queue and
+If the queue refuses to start because `standby/` holds a queue and
 `queue.db` doesn't lead there, someone put another file in its place or removed
 the link. Move away the one that isn't yours. To put the link back, run
 `ln -s standby/needs-a-newer-myce/queue.db queue.db` in the queue's folder.

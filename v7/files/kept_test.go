@@ -36,7 +36,7 @@ func newFleet(t *testing.T) *fleet {
 	f := &fleet{t: t, q: newQueueSide(t), now: time.Now(), workers: map[string]*fleetWorker{}}
 	x := f.q.store.index
 	x.now = func() time.Time { return f.now }
-	x.host = "queue-host"
+	x.host, x.since = "queue-host", f.now.Add(-time.Hour)
 	x.listed(f.q.store.list())
 	close(x.lent)
 	f.q.store.stored = func(ref contract.FileRef) error {

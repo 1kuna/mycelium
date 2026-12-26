@@ -194,7 +194,7 @@ func TestQueueDiskLossRestoresFromBackupAndNAS(t *testing.T) {
 	}
 
 	clock.ahead.Store(int64(core.DefaultFileRetention + time.Hour))
-	require(files.Sweep(ctx, n.Queue, n.Blobs, core.DefaultFileRetention, clock))
+	require(files.Sweep(ctx, n.Queue, n.Blobs, core.DefaultFileRetention, clock.Now()))
 	until("retention of files no job names", func() bool {
 		return !slices.ContainsFunc(unnamed, func(ref contract.FileRef) bool {
 			_, err := os.Stat(filepath.Join(share, "blobs", ref.SHA256[:2], ref.SHA256))

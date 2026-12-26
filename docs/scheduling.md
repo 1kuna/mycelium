@@ -183,7 +183,8 @@ several jobs or projects use goes only where all of them allow it, and an
 uploaded file goes nowhere until a job names it. A kept copy that isn't allowed,
 or no longer is, is dropped once the one on the NAS was read back, or two others
 count. Without a NAS it is dropped once the queue has one, so **files that must
-stay with the queue then have only that one copy**. The rule doesn't
+stay with the queue then have only that one copy**. If only machines that may
+not keep a file have it, the queue fetches it back first. The rule doesn't
 change where jobs run: use `allowed_machines` for that. A machine that ran a
 job can still have its files in its cache until the cache needs the room.
 An earlier release didn't note whose files are whose. The queue finds that in
@@ -205,8 +206,19 @@ waits, and `myce status` and `myce spec check --resolve` name the rule. A
 machine without a rule takes every class its projects allow. Extension checks
 follow the rule too, by the class they run as.
 
-A release from before `stored_on` or `machines` opens the queue without them:
-it starts jobs and keeps files as it did before, and setting a policy there
+With [a queue that survives its own machine](design-queue-failover.md), other
+machines hold full copies of it. A `queue` rule limits that:
+
+```yaml
+queue:
+  never: [MACHINE]
+```
+
+A machine under `never` holds no copy, and gives up one it has. The queue's
+home always keeps its own.
+
+A release from before `stored_on`, `machines` or `queue` opens the queue
+without them: it starts jobs and keeps files as it did before, and setting a policy there
 drops the rules. The next release that knows them applies them again.
 
 Export policy with `myce policy get --yaml` and apply edits with

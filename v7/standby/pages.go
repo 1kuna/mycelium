@@ -1,16 +1,23 @@
 package standby
 
 import (
+	"bytes"
+	"cmp"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"iter"
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/hashicorp/raft"
 	"github.com/klauspost/compress/s2"
@@ -77,48 +84,149 @@ func decode(packed []byte) (p store.Pages, more bool, err error) {
 	return p, more, nil
 }
 
-// pageFile is a standby's queue database: whole pages written in log order.
-// Writing a page twice is harmless, so a restart replays from any earlier
-// point. A standby that can't write its file has nothing to offer and exits.
+// pageFile is this machine's copy of the queue: whole pages, written in log
+// order and by nobody but the log. SQLite never opens it. A leader's SQLite
+// works on another copy, made for that run (see run), so that no program that
+// opens the database can reach this one (#1176).
+//
+// It keeps a checksum of every page. They are saved with the starting point, so
+// a restart can prove that each page is what the log left. Writing a page twice
+// is harmless, so a restart replays from any earlier point. A member that can't
+// write its file has nothing to offer and exits.
 type pageFile struct {
-	path string
+	queue *store.Claim
 
 	mu       sync.Mutex
-	f        *os.File
-	leads    uint64 // while SQLite writes the file: the term whose entries are its own
-	basing   bool
+	f        *os.File // nil until this machine has a copy
+	pageSize int
+	sums     []uint32
+	leads    uint64        // the term in which this machine runs the queue
 	since    int           // bytes written since the last starting point
 	part     []store.Pages // of a commit whose last entry is still to come
 	partTerm uint64
+	digest   uint64 // of all of sums
+	index    uint64 // the entry that digest is as of
+	// What a leader compares the others' digests with: its own, as of each
+	// entry since from. A copy it sends can hold pages of several.
+	marks   []mark
+	from    uint64
+	sending int
+	// Until this entry is applied again, a page can be newer than its checksum:
+	// an earlier run wrote it. The log had every entry before the file did.
+	until uint64
 }
 
-// open creates the file only for a machine that still waits for its copy.
-func (p *pageFile) open(create bool) (err error) {
-	flags := os.O_RDWR
-	if create {
-		flags |= os.O_CREATE
+type mark struct{ index, digest uint64 }
+
+const keptMarks = 4096
+
+// mix is one page's part in the digest: they are combined with exclusive or.
+func mix(at int, sum uint32) uint64 { // splitmix64
+	x := uint64(at)<<32 | uint64(sum)
+	x = (x ^ x>>30) * 0xbf58476d1ce4e5b9
+	x = (x ^ x>>27) * 0x94d049bb133111eb
+	return x ^ x>>31
+}
+
+// size cuts sums, or fills them up with empty pages.
+func (p *pageFile) size(pages int) {
+	for blank := pageSum(make([]byte, p.pageSize)); len(p.sums) < pages; {
+		p.digest ^= mix(len(p.sums), blank)
+		p.sums = append(p.sums, blank)
 	}
-	p.f, err = os.OpenFile(p.path, flags, 0o600)
-	return err
+	for i := pages; i < len(p.sums); i++ {
+		p.digest ^= mix(i, p.sums[i])
+	}
+	p.sums = p.sums[:pages]
 }
 
-func (p *pageFile) close() error         { p.mu.Lock(); defer p.mu.Unlock(); return p.f.Close() }
-func (p *pageFile) lead(term uint64)     { p.mu.Lock(); p.leads, p.part = term, nil; p.mu.Unlock() }
-func (p *pageFile) baseHere(basing bool) { p.mu.Lock(); p.basing = basing; p.mu.Unlock() }
-func (p *pageFile) due() bool {
+func (p *pageFile) mark() {
+	if len(p.marks) >= 2*keptMarks {
+		p.marks = append(p.marks[:0], p.marks[keptMarks:]...)
+	}
+	p.marks = append(p.marks, mark{p.index, p.digest})
+}
+
+// at is how far this copy is, and what it then holds.
+func (p *pageFile) at() mark { p.mu.Lock(); defer p.mu.Unlock(); return mark{p.index, p.digest} }
+
+// same reports whether another machine's copy is what this leader's was at the
+// same entry, if that can be told. A copy that was sent counts from an entry
+// that may not be one with pages.
+func (p *pageFile) same(other mark) (same, known bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.leads == 0 && len(p.part) == 0 && p.since > 32<<20
+	next, exact := slices.BinarySearchFunc(p.marks, other.index, func(m mark, index uint64) int { return cmp.Compare(m.index, index) })
+	if !exact {
+		next--
+	}
+	if next < 0 {
+		return false, false
+	}
+	if p.marks[next].digest == other.digest {
+		return true, true
+	}
+	past := exact || next < len(p.marks)-1 // or this copy may be behind the other
+	return false, past && p.sending == 0 && other.index >= p.from
 }
+
+var castagnoli = crc32.MakeTable(crc32.Castagnoli)
+
+func pageSum(page []byte) uint32 { return crc32.Checksum(page, castagnoli) }
+
+// chunk is how much of the file is read at once.
+const chunk = 1 << 20
+
+// open takes the copy that the starting point names.
+func (p *pageFile) open(b base) error {
+	f, err := os.OpenFile(p.queue.Copy(b.Copy), os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w: this machine's copy of the queue: %w", store.ErrCorrupt, err)
+	}
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.f != nil {
+		p.f.Close()
+	}
+	p.f, p.pageSize, p.sums, p.part, p.since = f, b.PageSize, b.sums, nil, 0
+	p.index, p.digest = b.Index, 0
+	for i, sum := range p.sums {
+		p.digest ^= mix(i, sum)
+	}
+	return nil
+}
+
+func (p *pageFile) close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.f == nil {
+		return nil
+	}
+	return p.f.Close()
+}
+
+// lead follows once every entry that was kept has been applied.
+func (p *pageFile) lead(term uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.leads, p.until, p.from = term, 0, p.index
+	p.mark()
+}
+
+// proven reports whether every page must match its checksum by now.
+func (p *pageFile) proven() bool { p.mu.Lock(); defer p.mu.Unlock(); return p.f != nil && p.until == 0 }
 
 func (p *pageFile) Apply(l *raft.Log) any {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.leads != 0 {
-		if l.Term != p.leads {
-			log.Fatalf("standby: another machine ran the queue meanwhile (term %d after %d)", l.Term, p.leads)
-		}
-		return nil
+	if p.leads != 0 && l.Term != p.leads {
+		log.Fatalf("standby: another machine ran the queue meanwhile (term %d after %d)", l.Term, p.leads)
+	}
+	if p.f == nil {
+		log.Fatalf("standby: entry %d came before a copy of the queue", l.Index)
 	}
 	pages, more, err := decode(l.Data)
 	if err != nil {
@@ -127,164 +235,475 @@ func (p *pageFile) Apply(l *raft.Log) any {
 	if l.Term != p.partTerm { // its leader died before the last entry
 		p.part, p.partTerm = nil, l.Term
 	}
-	p.part = append(p.part, pages)
-	if more {
-		return nil
-	}
-	for _, pages := range p.part {
-		if err := p.write(pages); err != nil {
-			log.Fatalf("standby: %v", err)
+	if p.part = append(p.part, pages); !more {
+		for _, pages := range p.part {
+			if err := p.write(pages); err != nil {
+				log.Fatalf("standby: %v", err)
+			}
+		}
+		p.part, p.index = nil, l.Index
+		if p.leads != 0 {
+			p.mark()
 		}
 	}
-	p.part = nil
+	if l.Index >= p.until {
+		p.until = 0
+	}
 	return nil
 }
 
 func (p *pageFile) write(s store.Pages) error {
-	size := int64(s.PageSize)
+	size := int(s.PageSize)
+	if size != p.pageSize {
+		return fmt.Errorf("a page of %d bytes among those of %d", size, p.pageSize)
+	}
+	p.size(max(len(p.sums), int(s.Size)))
 	for i, no := range s.No {
-		if _, err := p.f.WriteAt(s.Data[int64(i)*size:int64(i+1)*size], int64(no-1)*size); err != nil {
+		page := s.Data[i*size : (i+1)*size]
+		if _, err := p.f.WriteAt(page, int64(no-1)*int64(size)); err != nil {
 			return err
 		}
+		sum := pageSum(page)
+		p.digest ^= mix(int(no-1), p.sums[no-1]) ^ mix(int(no-1), sum)
+		p.sums[no-1] = sum
 	}
 	p.since += len(s.Data)
+	p.size(int(s.Size))
 	info, err := p.f.Stat()
-	if err == nil && info.Size() > int64(s.Size)*size {
-		err = p.f.Truncate(int64(s.Size) * size)
+	if want := int64(s.Size) * int64(size); err == nil && info.Size() != want {
+		err = p.f.Truncate(want)
 	}
 	return err
 }
 
-type noCopy struct{}
+// read fills buf with the pages of f, or of the copy itself without one, from
+// first on, counted from 0, and returns
+// their bytes. None are left at io.EOF. It refuses a page that the log didn't
+// leave there.
+func (p *pageFile) read(f *os.File, first int, buf []byte) ([]byte, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if f == nil {
+		f = p.f
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if want := int64(len(p.sums)) * int64(p.pageSize); info.Size() != want {
+		return nil, fmt.Errorf("%w: %s has %d bytes, and the queue left %d", store.ErrCorrupt, f.Name(), info.Size(), want)
+	}
+	n := min(len(buf)/p.pageSize, len(p.sums)-first)
+	if n <= 0 {
+		return nil, io.EOF
+	}
+	buf = buf[:n*p.pageSize]
+	if _, err := f.ReadAt(buf, int64(first)*int64(p.pageSize)); err != nil {
+		return nil, fmt.Errorf("read %s: %v", f.Name(), err) // no io.EOF: that would mean the end
+	}
+	for i := range n {
+		if pageSum(buf[i*p.pageSize:(i+1)*p.pageSize]) != p.sums[first+i] {
+			return nil, fmt.Errorf("%w: page %d of %s is not what the queue wrote there", store.ErrCorrupt, first+i+1, f.Name())
+		}
+	}
+	return buf, nil
+}
 
-func (noCopy) Persist(raft.SnapshotSink) error { return nil }
-func (noCopy) Release()                        {}
+// copyTo reads and proves the whole file. After each piece it calls rest.
+func (p *pageFile) copyTo(w io.Writer, rest func(time.Time, int) error) error {
+	return p.proveTo(nil, w, rest)
+}
+
+// proveTo does so with f, which should hold the same as the copy.
+func (p *pageFile) proveTo(f *os.File, w io.Writer, rest func(time.Time, int) error) error {
+	buf := make([]byte, chunk)
+	for first := 0; ; {
+		start := time.Now()
+		pages, err := p.read(f, first, buf)
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err == nil {
+			_, err = w.Write(pages)
+		}
+		if err == nil && rest != nil {
+			err = rest(start, len(pages))
+		}
+		if err != nil {
+			return err
+		}
+		first += len(pages) / p.pageSize
+	}
+}
+
+// syncEvery bounds what waits for the disk at once. More would hold up every
+// other sync there, the log's and watchDisk's too.
+const syncEvery = 32 << 20
+
+// run makes the database that SQLite works on while this machine leads.
+// Until it is whole and has the time that store.Shipping asks for, its mode
+// keeps other programs out. It calls gotOn as it goes.
+func (p *pageFile) run(gotOn func()) (file string, made time.Time, err error) {
+	if file, err = p.queue.NewRun(); err != nil {
+		return "", made, err
+	}
+	p.mu.Lock()
+	from, size := p.f.Name(), uint64(len(p.sums))*uint64(p.pageSize)
+	p.mu.Unlock()
+	rest := func(time.Time, int) error { gotOn(); return nil }
+	var f *os.File
+	if localfs.Clone(from, file) == nil {
+		if f, err = os.Open(file); err == nil {
+			err = errors.Join(os.Chmod(file, 0), p.proveTo(f, io.Discard, rest), f.Close())
+		}
+	} else if err = store.RoomFor(size+spareRoom, file); err == nil {
+		if f, err = os.OpenFile(file, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0); err == nil {
+			waits := 0
+			err = errors.Join(p.copyTo(f, func(_ time.Time, n int) error {
+				gotOn()
+				if waits += n; waits < syncEvery {
+					return nil
+				}
+				waits = 0
+				return f.Sync()
+			}), f.Close())
+		}
+	}
+	if err == nil {
+		err = os.Chtimes(file, time.Time{}, time.Unix(1e9, 0))
+	}
+	if err != nil {
+		return "", made, err
+	}
+	info, err := os.Stat(file)
+	if err != nil {
+		return "", made, err
+	}
+	return file, info.ModTime(), os.Chmod(file, 0o600)
+}
+
+// due reports whether a restart would have much to replay. It syncs most of
+// that first: during a snapshot, commits wait for the file.
+func (p *pageFile) due() bool {
+	p.mu.Lock()
+	f, due := p.f, len(p.part) == 0 && p.since > 32<<20
+	p.mu.Unlock()
+	if due {
+		syncOrEnd(f)
+	}
+	return due
+}
+
+// syncOrEnd ends the process if the disk fails: asked again, it could say that
+// all is well although the pages are gone.
+func syncOrEnd(f *os.File) {
+	if err := f.Sync(); err != nil {
+		log.Fatalf("standby: %v", err)
+	}
+}
 
 // Snapshot copies nothing: the file itself is the snapshot once synced.
 func (p *pageFile) Snapshot() (raft.FSMSnapshot, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.leads != 0 && !p.basing {
-		return nil, errors.New("the queue is writing")
+	if p.f == nil {
+		return nil, errors.New("no copy is here yet")
 	}
 	if len(p.part) != 0 {
 		return nil, errors.New("a commit is half here")
 	}
+	if p.until != 0 {
+		return nil, errors.New("what an earlier run wrote is still being replayed")
+	}
 	p.since = 0
-	return noCopy{}, p.f.Sync()
+	syncOrEnd(p.f)
+	return copyState{copyID(p.f.Name()), p.pageSize, slices.Clone(p.sums)}, nil
 }
 
 // Restore follows a received copy, which the store already put in place.
 func (p *pageFile) Restore(in io.ReadCloser) error {
 	in.Close()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.f.Close()
-	p.part = nil
-	return p.open(false)
+	b, err := (&baseStore{queue: p.queue}).load()
+	if err == nil {
+		err = p.open(*b)
+	}
+	if err == nil {
+		p.mu.Lock()
+		p.until = 0
+		p.mu.Unlock()
+		err = removeOthers(p.queue, b.Copy)
+	}
+	return err
 }
 
-const baseName = "base.json"
+// removeOthers removes copies that never became this machine's or no longer
+// are, and starting points that were cut short.
+func removeOthers(q *store.Claim, id string) error {
+	all, err := q.Copies()
+	parts, failed := filepath.Glob(filepath.Join(q.Dir(), baseName+".tmp-*"))
+	all, err = append(all, parts...), errors.Join(err, failed)
+	for _, path := range all {
+		if path != q.Copy(id) {
+			err = errors.Join(err, os.Remove(path))
+		}
+	}
+	return err
+}
 
-// baseStore records from which entry on the log must be replayed. A copy sent
-// to a new or long absent machine is the live file. Pages in it may be newer
-// than the recorded entry, and the entries that follow bring the rest there.
+// copyState is the file at a starting point.
+type copyState struct {
+	Copy     string
+	PageSize int
+	sums     []uint32
+}
+
+func (s copyState) Persist(sink raft.SnapshotSink) error { sink.(*baseSink).copyState = s; return nil }
+func (copyState) Release()                               {}
+
+func copyID(path string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(filepath.Base(path), "copy-"), ".db")
+}
+
+// summing collects the checksums of a database that passes through it.
+type summing struct {
+	copyState
+	rest []byte
+}
+
+func (s *summing) Write(b []byte) (int, error) {
+	s.rest = append(s.rest, b...)
+	if s.PageSize == 0 {
+		if len(s.rest) < 18 {
+			return len(b), nil
+		}
+		// https://www.sqlite.org/fileformat2.html#page_size
+		if s.PageSize = int(binary.BigEndian.Uint16(s.rest[16:])); s.PageSize == 1 {
+			s.PageSize = 1 << 16
+		}
+		if s.PageSize < 512 {
+			return 0, errors.New("standby: this is no database")
+		}
+	}
+	at := 0
+	for ; len(s.rest)-at >= s.PageSize; at += s.PageSize {
+		s.sums = append(s.sums, pageSum(s.rest[at:at+s.PageSize]))
+	}
+	s.rest = append(s.rest[:0], s.rest[at:]...)
+	return len(b), nil
+}
+
+func (s *summing) state() (copyState, error) {
+	if len(s.sums) == 0 || len(s.rest) != 0 {
+		return copyState{}, fmt.Errorf("standby: a database ends within a page: %w", io.ErrUnexpectedEOF)
+	}
+	return s.copyState, nil
+}
+
+const baseName = "base"
+
+// base is the starting point: the entry after which the log must be replayed,
+// the copy that has everything up to there, and that copy's checksums. One
+// rename puts all of it in place.
+type base struct {
+	raft.SnapshotMeta
+	copyState
+}
+
+// baseStore keeps the starting point. A copy sent to a new or long absent
+// machine is the live file. Pages in it may be newer than the recorded entry,
+// and the entries that follow bring the rest there.
 type baseStore struct {
-	dir  string
-	live *pageFile // its descriptor reads the file: closing another would drop SQLite's locks
-	mu   sync.Mutex
+	queue *store.Claim
+	live  *pageFile
+	log   *raftLog
+	mu    sync.Mutex
+	fail  func(error) // ends the member
 }
 
-var errOlder = errors.New("standby: a newer starting point is already here")
+var (
+	errOlder = errors.New("standby: a newer starting point is already here")
+	errHere  = errors.New("standby: what this copy holds is already here")
+	errAgain = errors.New("this computer got a whole new copy of the queue, and starts again with it")
+)
+
+// at is the starting point, or nil before there is one.
+func (b *baseStore) at() (*raft.SnapshotMeta, error) {
+	all, err := b.List()
+	if err != nil || len(all) == 0 {
+		return nil, err
+	}
+	return all[0], nil
+}
 
 // newer refuses to go back: the log is only kept from the last point on.
 // The caller holds mu.
 func (b *baseStore) newer(m raft.SnapshotMeta) error {
-	all, err := b.List()
-	if err == nil && len(all) == 1 && all[0].Index > m.Index {
+	at, err := b.at()
+	if err == nil && at != nil && at.Index > m.Index {
 		err = errOlder
 	}
 	return err
 }
 
-func (b *baseStore) file() string { return filepath.Join(b.dir, "queue.db") }
-
-func (b *baseStore) save(m raft.SnapshotMeta) error {
-	raw, err := json.Marshal(m)
+// take puts a received copy in place of this one and its log. A copy can come
+// late, after its sender gave up on it and sent another. The entries that
+// followed since were confirmed and must stay, so one that brings nothing is
+// refused. The caller holds mu.
+func (b *baseStore) take(received base) error {
+	last, err := b.log.LastIndex()
 	if err != nil {
 		return err
 	}
-	return localfs.WriteDurable(filepath.Join(b.dir, baseName), raw)
+	if here, err := b.log.has(received.Index, received.Term); err != nil {
+		return err
+	} else if here {
+		return errHere
+	}
+	if at, err := b.at(); err != nil {
+		return err
+	} else if at != nil && at.Index == received.Index && last > received.Index {
+		return errHere
+	}
+	// After a crash in between, raftLog.follow does the last step.
+	if err := b.save(received); err != nil {
+		return err
+	}
+	if err := b.log.clear(); err != nil {
+		return err
+	}
+	if last >= received.Index { // raft would go on believing that it has these entries
+		b.fail(errAgain)
+		return errAgain
+	}
+	return nil
 }
 
-func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
-	raw, err := os.ReadFile(filepath.Join(b.dir, baseName))
+// save writes a line of JSON, the checksums, and a checksum of all that.
+func (b *baseStore) save(at base) error {
+	raw, err := json.Marshal(at)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	for _, sum := range at.sums {
+		raw = binary.LittleEndian.AppendUint32(raw, sum)
+	}
+	return localfs.WriteDurable(filepath.Join(b.queue.Dir(), baseName), binary.LittleEndian.AppendUint32(raw, pageSum(raw)))
+}
+
+// load returns nil before there is a starting point.
+func (b *baseStore) load() (*base, error) {
+	path := filepath.Join(b.queue.Dir(), baseName)
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	var m raft.SnapshotMeta
-	return []*raft.SnapshotMeta{&m}, json.Unmarshal(raw, &m)
+	end := len(raw) - 4
+	line := bytes.IndexByte(raw, '\n') + 1
+	if end < line || line == 0 || (end-line)%4 != 0 || pageSum(raw[:end]) != binary.LittleEndian.Uint32(raw[end:]) {
+		return nil, fmt.Errorf("%w: %s is not what the queue wrote there", store.ErrCorrupt, path)
+	}
+	at := &base{}
+	if err := json.Unmarshal(raw[:line], at); err != nil {
+		return nil, err
+	}
+	for raw = raw[line:end]; len(raw) != 0; raw = raw[4:] {
+		at.sums = append(at.sums, binary.LittleEndian.Uint32(raw))
+	}
+	return at, nil
 }
 
+func (b *baseStore) List() ([]*raft.SnapshotMeta, error) {
+	at, err := b.load()
+	if err != nil || at == nil {
+		return nil, err
+	}
+	return []*raft.SnapshotMeta{&at.SnapshotMeta}, nil
+}
+
+// Open has raft send the live file, proven page by page.
 func (b *baseStore) Open(string) (*raft.SnapshotMeta, io.ReadCloser, error) {
-	all, err := b.List()
+	at, err := b.load()
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(all) == 0 {
+	if at == nil {
 		return nil, nil, os.ErrNotExist
 	}
 	b.live.mu.Lock()
-	defer b.live.mu.Unlock()
-	info, err := b.live.f.Stat()
-	if err != nil {
-		return nil, nil, err
-	}
-	all[0].Size = info.Size()
-	return all[0], io.NopCloser(io.NewSectionReader(b.live.f, 0, info.Size())), nil
+	at.Size = int64(len(b.live.sums)) * int64(b.live.pageSize)
+	b.live.sending++
+	b.live.mu.Unlock()
+	r, w := io.Pipe()
+	go func() {
+		err := b.live.copyTo(w, nil)
+		b.live.mu.Lock()
+		b.live.sending--
+		b.live.from = b.live.index
+		b.live.mu.Unlock()
+		w.CloseWithError(err)
+	}()
+	// The file can grow meanwhile. The entries that follow bring the rest.
+	return &at.SnapshotMeta, struct {
+		io.Reader
+		io.Closer
+	}{io.LimitReader(r, at.Size), r}, nil
 }
 
 func (b *baseStore) Create(v raft.SnapshotVersion, index, term uint64, c raft.Configuration, ci uint64, _ raft.Transport) (raft.SnapshotSink, error) {
-	return &baseSink{b: b, m: raft.SnapshotMeta{Version: v, ID: fmt.Sprint(index), Index: index, Term: term, Configuration: c, ConfigurationIndex: ci}}, nil
+	return &baseSink{b: b, base: base{SnapshotMeta: raft.SnapshotMeta{Version: v, ID: fmt.Sprint(index), Index: index, Term: term, Configuration: c, ConfigurationIndex: ci}}}, nil
 }
 
 type baseSink struct {
 	b *baseStore
-	m raft.SnapshotMeta
-	f *os.File // a received copy
+	base
+	f    *os.File // a received copy
+	seen summing
 }
 
-func (s *baseSink) ID() string { return s.m.ID }
+func (s *baseSink) ID() string { return s.SnapshotMeta.ID }
 
 func (s *baseSink) Write(p []byte) (n int, err error) {
 	if s.f == nil {
-		if s.f, err = os.OpenFile(filepath.Join(s.b.dir, "incoming"), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err != nil {
+		s.seen.Copy = rand.Text()
+		if s.f, err = os.OpenFile(s.b.queue.Copy(s.seen.Copy), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err != nil {
 			return 0, err
 		}
+	}
+	if _, err := s.seen.Write(p); err != nil {
+		return 0, err
 	}
 	return s.f.Write(p)
 }
 
-func (s *baseSink) Close() error {
+func (s *baseSink) Close() (err error) {
 	if s.f != nil {
-		if err := errors.Join(s.f.Sync(), s.f.Close()); err != nil {
+		if err := errors.Join(s.f.Sync(), s.f.Close(), localfs.SyncParent(s.f.Name())); err != nil {
+			return err
+		}
+		if s.copyState, err = s.seen.state(); err != nil {
 			return err
 		}
 	}
 	s.b.mu.Lock()
 	defer s.b.mu.Unlock()
-	if err := s.b.newer(s.m); err != nil {
+	err = s.b.newer(s.SnapshotMeta)
+	if s.f == nil {
+		if err == nil {
+			err = s.b.save(s.base)
+		}
 		return err
 	}
-	if s.f != nil {
-		if err := localfs.RenameDurable(s.f.Name(), s.b.file()); err != nil {
-			return err
-		}
+	if err == nil {
+		err = s.b.take(s.base)
 	}
-	return s.b.save(s.m)
+	if errors.Is(err, errOlder) || errors.Is(err, errHere) {
+		err = errors.Join(err, os.Remove(s.f.Name()))
+	}
+	return err
 }
 
 func (s *baseSink) Cancel() error {

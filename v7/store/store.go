@@ -158,16 +158,13 @@ type DB struct {
 	claim *Claim // released by Close, unless the caller holds it
 
 	path     string
+	marks    string    // beside this path are the notes on what checks found
 	shipping *Shipping // nil unless other machines stand by
+	scratch  bool      // it is only on its way to another file
+	seal     *Seal
 	tail     walTail
-	// SQLite folds the WAL into the file when the last connection closes. This
-	// one of a shipped database stays, so that no unsettled commit gets there
-	// and the tail keeps its file when the writer's connection is renewed.
-	keep *sql.Conn
-	// file syncs a shipped database. It stays open as long as SQLite has the
-	// file: closing any descriptor drops SQLite's locks, and another program
-	// that reads the database would then delete the WAL.
-	file *os.File
+	held     *sql.Tx // see hold
+	version  int64
 
 	damage  atomic.Pointer[error]
 	damaged chan struct{}
@@ -208,29 +205,39 @@ func Open(path string, clock contract.Clock) (*DB, error) {
 // Open is the function Open under a claim the caller keeps until the database
 // is closed. A shipped queue needs s, and a plain one takes none.
 func (c *Claim) Open(clock contract.Clock, s *Shipping) (*DB, error) {
-	path := c.path
 	if s != nil {
-		path = c.Data()
-	} else if shipped, err := c.Shipped(); err != nil {
+		return c.openShipped(clock, s)
+	}
+	if shipped, err := c.Shipped(); err != nil {
 		return nil, err
 	} else if shipped {
 		return nil, errShipped
 	}
-	if err := refuseAgain(path); err != nil {
-		return nil, err
+	const next = "%w. Restore it from a backup"
+	if err := refuseAgain(c.path); err != nil {
+		return nil, fmt.Errorf(next, err)
 	}
-	d, err := openLocked(path, clock, s)
-	if err = corrupt(err); err != nil {
+	d, err := openLocked(c.path, c.path, clock, nil, false)
+	if err = Corrupt(err); err != nil {
 		if errors.Is(err, ErrCorrupt) {
-			err = errors.Join(err, recordRefusal(path, err))
+			err = fmt.Errorf(next, errors.Join(err, recordRefusal(c.path, err)))
 		}
 		return nil, err
 	}
 	return d, nil
 }
 
-// openLocked opens the database file at path.
-func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
+func (c *Claim) openShipped(clock contract.Clock, s *Shipping) (*DB, error) {
+	d, err := openLocked(s.File, c.notes(), clock, s, false)
+	if err = Corrupt(err); errors.Is(err, ErrCorrupt) {
+		err = errors.Join(err, recordDamage(c.notes(), err))
+	}
+	return d, err
+}
+
+// openLocked opens the database file at path. What is known about it is beside
+// marks. A crash may cost a scratch one.
+func openLocked(path, marks string, clock contract.Clock, s *Shipping, scratch bool) (*DB, error) {
 	name, err := sqlitePath(path)
 	if err != nil {
 		return nil, err
@@ -242,49 +249,38 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 	ctx, stop := context.WithCancel(context.Background())
 	suspect, err := pendingWAL(path)
 	if err == nil && suspect {
-		err = recordCrash(path)
+		err = recordCrash(marks)
 	} else if err == nil {
-		suspect, err = exists(path + uncleanSuffix) // no check has passed since
+		suspect, err = exists(marks + uncleanSuffix) // no check has passed since
 	}
 	if err != nil {
 		stop()
 		return nil, err
 	}
 	var unproven error
-	if s == nil {
+	if s == nil && !scratch {
 		_, unproven = shrink(ctx, path)
 	}
 	if err := unproven; err != nil {
 		log.Printf("queue: the database keeps its size: %v", err)
 		if errors.Is(err, ErrCorrupt) {
-			if failed := recordDamage(path, err); failed != nil {
+			if failed := recordDamage(marks, err); failed != nil {
 				stop()
 				return nil, errors.Join(err, failed)
 			}
 		}
 	}
-	sync := "FULL"
+	d := &DB{clock: clock, path: path, marks: marks, shipping: s, scratch: scratch,
+		ctx: ctx, stop: stop, committed: make(chan struct{}, 1), damaged: make(chan struct{})}
 	if s != nil {
-		sync = "OFF"
+		d.seal = s.Seal
 	}
-	d, err := openDatabase(name, clock, sync)
-	if err != nil {
-		stop()
+	if err := d.connect(name); err != nil {
+		d.Close()
 		return nil, err
 	}
-	d.path, d.ctx, d.stop, d.committed = path, ctx, stop, make(chan struct{}, 1)
-	if d.shipping = s; s != nil {
-		if d.file, err = os.OpenFile(path, os.O_RDWR, 0); err == nil {
-			d.keep, err = d.r.Conn(ctx)
-		}
-		if err == nil {
-			var n int // SQLite opens the WAL at the first read
-			err = d.keep.QueryRowContext(ctx, "SELECT count(*) FROM meta").Scan(&n)
-		}
-		if err != nil {
-			d.Close()
-			return nil, err
-		}
+	if err := d.hasKey(); err != nil {
+		return nil, errors.Join(err, d.Close())
 	}
 	d.background.Add(1)
 	go d.checkpoint(ctx, name)
@@ -293,14 +289,14 @@ func openLocked(path string, clock contract.Clock, s *Shipping) (*DB, error) {
 		d.Close()
 		return nil, err
 	}
-	replaced, err := exists(path + keptSuffix)
+	replaced, err := exists(marks + keptSuffix)
 	if err != nil {
 		d.Close()
 		return nil, err
 	}
 	if checked {
 		d.markChecked()
-	} else if suspect || replaced || unproven != nil || !d.checkedLately() {
+	} else if !scratch && (suspect || replaced || unproven != nil || !d.checkedLately()) {
 		d.background.Add(1)
 		go d.verify(ctx)
 	}
@@ -320,25 +316,14 @@ func createPrivate(path string) error {
 }
 
 func sqlitePath(path string) (string, error) {
-	if filepath.VolumeName(path) != "" {
-		abs, err := filepath.Abs(path)
-		if err != nil {
-			return "", err
-		}
-		path = filepath.ToSlash(abs)
-		if !strings.HasPrefix(path, "/") {
-			path = "/" + path // SQLite expects file:///C:/..., not file://C:...
-		}
+	path, err := filepath.Abs(path) // SQLite takes file:NAME for a host
+	if path = filepath.ToSlash(path); !strings.HasPrefix(path, "/") {
+		path = "/" + path // SQLite expects file:///C:/..., not file://C:...
 	}
-	return path, nil
+	return path, err
 }
 
-func createSchema(w *sql.DB) error {
-	tx, err := w.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func createSchema(tx *sql.Tx) error {
 	if err := addChecksums(tx); err != nil {
 		return err
 	}
@@ -347,7 +332,7 @@ func createSchema(w *sql.DB) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return nil
 }
 
 func sqliteDSN(path, query string) string {
@@ -355,29 +340,48 @@ func sqliteDSN(path, query string) string {
 	return u.String()
 }
 
-func openDatabase(path string, clock contract.Clock, sync string) (*DB, error) {
+// syncs is SQLite's setting. A shipped database is made anew at each start.
+func (d *DB) syncs() string {
+	if d.shipping != nil || d.scratch {
+		return "OFF"
+	}
+	return "FULL"
+}
+
+// connect opens the database, and brings its tables up to date as the first
+// change of the run.
+func (d *DB) connect(name string) error {
 	// See DB.checkpoint for wal_autocheckpoint.
 	//
 	// Any connection that reads while a commit lands can take SQLite's
 	// writer lock for a moment, to read the WAL's index again. SQLite
 	// waits for it only at the start of a transaction: one that has read
 	// before its first write fails at once. Hence immediate.
-	w := quietsql.Open(sqliteDSN(path, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous("+sync+")&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
-	w.SetMaxOpenConns(1)
+	d.w = quietsql.Open(sqliteDSN(name, "mode=rwc&_pragma=journal_mode(WAL)&_pragma=synchronous("+d.syncs()+")&_pragma=wal_autocheckpoint(0)&_txlock=immediate"))
+	d.w.SetMaxOpenConns(1)
+	d.r = quietsql.Open(sqliteDSN(name, "mode=ro&_pragma=query_only(1)"))
+	if err := d.hold(); err != nil {
+		return err
+	}
+	tx, err := d.begin()
+	if err != nil {
+		return fmt.Errorf("store schema: %w", err)
+	}
 	// One commit, so a fresh database pays one sync rather than one per statement.
-	if err := createSchema(w); err != nil {
-		w.Close()
-		return nil, fmt.Errorf("store schema: %w", err)
+	if err = createSchema(tx); err == nil {
+		if err = tx.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&d.seq); errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
 	}
-	r := quietsql.Open(sqliteDSN(path, "mode=ro&_pragma=query_only(1)"))
-	d := &DB{w: w, r: r, clock: clock, damaged: make(chan struct{})}
-	var seq sql.NullInt64
-	if err := w.QueryRow(`SELECT value FROM meta WHERE key='seq'`).Scan(&seq); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		d.Close()
-		return nil, err
+	if err != nil {
+		tx.Rollback()
+	} else {
+		err = d.commit(tx, 0)
 	}
-	d.seq = uint64(seq.Int64)
-	return d, nil
+	if err != nil {
+		return fmt.Errorf("store schema: %w", err)
+	}
+	return nil
 }
 
 func (d *DB) Close() error {
@@ -387,23 +391,17 @@ func (d *DB) Close() error {
 	d.copying.Lock()
 	defer d.copying.Unlock()
 	d.background.Wait()
-	if d.shipping != nil {
-		// Closing copies the WAL into the file, which may only hold what a
-		// majority has. The next start brings the rest from the log.
+	var err error
+	if d.shipping != nil { // the next start has only what the log has
 		d.wmu.Lock()
 		defer d.wmu.Unlock()
-		if err := d.shipping.Settle()(); err != nil {
-			return err
-		}
+		err = d.shipping.Settle()()
 	}
-	var err error
-	if d.keep != nil {
-		err = d.keep.Close()
+	if d.held != nil {
+		err = errors.Join(err, d.held.Rollback())
+		d.held = nil
 	}
 	err = errors.Join(err, d.r.Close(), d.w.Close())
-	if d.file != nil {
-		err = errors.Join(err, d.file.Close())
-	}
 	if d.tail.f != nil {
 		err = errors.Join(err, d.tail.f.Close())
 	}
@@ -438,7 +436,7 @@ func (d *DB) Read(fn func(*Tx) error) error {
 		return d.check(err)
 	}
 	defer tx.Rollback()
-	return d.check(fn(&Tx{tx: tx}))
+	return d.check(fn(&Tx{tx: tx, seal: d.seal}))
 }
 
 // Write runs fn in one transaction. Its changes become one commit with the
@@ -449,18 +447,22 @@ func (d *DB) Write(fn func(*Tx) error) (uint64, error) {
 	return seq, d.check(err)
 }
 
-func (d *DB) write(fn func(*Tx) error) (uint64, error) {
+func (d *DB) write(fn func(*Tx) error) (seq uint64, err error) {
 	if err := d.usable(); err != nil {
 		return 0, err
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	tx, err := d.w.Begin()
+	tx, err := d.begin()
 	if err != nil {
 		return 0, err
 	}
-	defer d.rollback(tx)
-	t := &Tx{tx: tx, write: true}
+	defer func() {
+		if failed := d.rollback(tx); failed != nil {
+			seq, err = 0, errors.Join(err, failed)
+		}
+	}()
+	t := &Tx{tx: tx, write: true, seal: d.seal}
 	if err := fn(t); err != nil {
 		return 0, err
 	}
@@ -542,6 +544,16 @@ func (t *Tx) Changes(after uint64, limit int) ([]Commit, error) {
 	return readChanges(rows, limit)
 }
 
+// LastAt is when the last recorded decision was, or a time long past without one.
+func (t *Tx) LastAt() (time.Time, error) {
+	var at int64
+	err := t.tx.QueryRow("SELECT at FROM changes ORDER BY seq DESC LIMIT 1").Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return time.Unix(0, at), err
+}
+
 func readChanges(rows *sql.Rows, limit int) ([]Commit, error) {
 	defer rows.Close()
 	var out []Commit
@@ -609,6 +621,9 @@ type Tx struct {
 	changes []Change
 
 	manifests map[string]*contract.SharedFiles
+
+	seal     *Seal           // nil when nothing is sealed
+	privates map[string]bool // job -> whether its rows are sealed
 }
 
 var errReadOnly = errors.New("store: write in a read transaction")
@@ -622,7 +637,7 @@ func (t *Tx) Put(table, id string, v any, cols ...any) error {
 	if !ok || len(cols) != len(names) {
 		return fmt.Errorf("store: put %s with %d columns", table, len(cols))
 	}
-	data, err := json.Marshal(v)
+	data, err := t.stored(table, id, v, cols)
 	if err != nil {
 		return err
 	}
@@ -698,7 +713,7 @@ func (t *Tx) Append(table string, v any, cols ...any) (int64, error) {
 	if !ok || len(cols) != len(names) {
 		return 0, fmt.Errorf("store: append %s with %d columns", table, len(cols))
 	}
-	data, err := json.Marshal(v)
+	data, err := t.stored(table, "", v, cols)
 	if err != nil {
 		return 0, err
 	}
@@ -759,7 +774,10 @@ func (t *Tx) row(table, where string, args ...any) ([]byte, error) {
 	if err == nil && !intact {
 		err = corruptRow(table, id)
 	}
-	return data, err
+	if err != nil {
+		return data, err
+	}
+	return t.seal.unseal(table, data)
 }
 
 // Scan calls fn with the id and data of every row of table matching where
@@ -787,6 +805,9 @@ func (t *Tx) Scan(table, where string, args []any, fn func(id string, data []byt
 		}
 		if !intact {
 			return corruptRow(table, id)
+		}
+		if data, err = t.seal.unseal(table, data); err != nil {
+			return err
 		}
 		if err := fn(id, data); err != nil {
 			return err
@@ -831,4 +852,14 @@ func prefixed(names []string) string {
 		s += ", " + n
 	}
 	return s
+}
+
+// OpenReader opens a queue database for looking only. Another process may run
+// the queue meanwhile.
+func OpenReader(path string) (*sql.DB, error) {
+	name, err := sqlitePath(path)
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", sqliteDSN(name, "mode=ro")) // a look may be interrupted
 }
