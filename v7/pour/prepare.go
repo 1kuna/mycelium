@@ -19,7 +19,7 @@ type build struct {
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var best, full *route
-	var waits *claim // where no machine can build it now, the first that can try it again
+	var waits *claim // where no machine can build it now, the one it gathers on or else the first that can try it again
 	only := j.v.Replica && c != nil && c.r.missing != nil && c.r.m.v.Prewarm && c.r.m.v.Environments[c.r.missing.Key].Cause == nil
 	var short []*route
 	var held *route    // has the disk, but can't build now
@@ -69,8 +69,8 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 				tight = append(tight, r)
 			}
 			if state := r.m.v.Environments[r.missing.Key]; state.ShortRAM > 0 && state.RetryRAM != nil {
-				if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || again.at.Before(waits.at)) {
-					waits = again
+				if again, _ := p.tryAgain(j, r); again != nil && (waits == nil || cmp.Or(falseFirst(!j.gathers(r), !j.gathers(waits.r)), again.at.Compare(waits.at)) < 0) {
+					waits = again // where room was cleared for it, or the same work would start there again
 				}
 			}
 		}
