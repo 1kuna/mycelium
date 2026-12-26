@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -135,8 +136,15 @@ func (r *stopReq) keep(dirs contract.AttemptDirs) {
 // stopBefore is what an earlier worker asked of the tree, if anything.
 func stopBefore(dirs contract.AttemptDirs) (r stopReq, ok bool) {
 	data, err := os.ReadFile(stopFile(dirs))
+	if errors.Is(err, os.ErrNotExist) {
+		return r, false
+	}
 	var s stopping
-	if err != nil || json.Unmarshal(data, &s) != nil {
+	if err == nil {
+		err = json.Unmarshal(data, &s)
+	}
+	if err != nil {
+		log.Printf("worker: %s: could not recover previous stop request: %v", dirs.Root, err)
 		return r, false
 	}
 	return stopReq{cause: s.Cause, save: s.Save, kill: s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
