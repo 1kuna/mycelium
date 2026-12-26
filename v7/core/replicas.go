@@ -66,11 +66,13 @@ func (q *Queue) WithdrawReplica(ctx context.Context, id string) (contract.Cancel
 func (q *Queue) withdrawReplica(j *store.Job, id string) (contract.Cancellation, error) {
 	// A lost reply can be retried after the parent has settled.
 	if j.ID == id && j.Parent != "" && j.Attempt == 0 {
-		if j.State == contract.StateCancelled {
-			return q.cancellation(j), nil
-		}
-		if parent := q.jobs[j.Parent]; j.State == contract.StateQueued && parent != nil && replicaSet(parent) {
-			return q.cancelJob(j)
+		if parent := q.lookup(j.Parent); parent != nil && replicaSet(parent) {
+			switch j.State {
+			case contract.StateCancelled:
+				return q.cancellation(j), nil
+			case contract.StateQueued:
+				return q.cancelJob(j)
+			}
 		}
 	}
 	return contract.Cancellation{}, apiErr(409, "replica_not_queued", "withdrawal requires the full ID of a replica awaiting its first grant")

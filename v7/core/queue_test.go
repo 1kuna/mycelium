@@ -746,6 +746,14 @@ func TestWithdrawReplicaBeforeFirstGrant(t *testing.T) {
 	must(t, err)
 	s := spec("run")
 	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "a"}}}
+	ordinary, err := q.Submit(ctx, contract.SubmitRequest{Spec: s})
+	must(t, err)
+	ordinaryChild := ordinary.FanOut.Children[0]
+	_, err = c.Cancel(ctx, ordinaryChild)
+	must(t, err)
+	if _, err := c.WithdrawReplica(ctx, ordinaryChild); code(err) != "replica_not_queued" {
+		t.Fatalf("withdrawal accepted a cancelled ordinary piece: %v", err)
+	}
 	s.Class, s.Preemptible, s.SubmissionKey = "interactive", true, "waiting"
 	j, err := q.Submit(ctx, contract.SubmitRequest{Spec: s, QueueReplicas: true})
 	must(t, err)
