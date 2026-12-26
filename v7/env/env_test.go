@@ -765,6 +765,32 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	}
 }
 
+func TestExtensionSetupStopsWaitingOnCancellation(t *testing.T) {
+	c, _, _ := newCache(t)
+	target := contract.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}
+	x := contract.Extension{Digest: "fixture", Variants: []contract.ExtensionVariant{{Target: target, Setup: []string{"true"}}}}
+	act := contract.Activation{Key: "fixture", Dir: t.TempDir()}
+	synctest.Test(t, func(t *testing.T) {
+		unlock := c.lockKey(act.Key)
+		defer unlock()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- c.setup(ctx, contract.EnvRequest{Target: target, Extension: &x}, act, io.Discard) }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("setup returned %v, want cancellation", err)
+			}
+		default:
+			t.Error("setup still waits for the first holder")
+		}
+	})
+}
+
 // Found live at the v7 re-cutover: r6.77 ran a variant's setup once per
 // extension cache and ran its check as the variant's execution, with the
 // main env ({cache} and {extension} filled) and the sidecars. A renderer's
