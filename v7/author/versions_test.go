@@ -55,3 +55,20 @@ func TestProjectVersions(t *testing.T) {
 		t.Errorf("folders %q", got)
 	}
 }
+
+func TestNodeCaretBelowOne(t *testing.T) {
+	for _, tc := range []struct {
+		constraint string
+		want       string
+	}{
+		{"^0.2.3", ">=0.2.3,<0.3.0"},
+		{"^0.0.3", ">=0.0.3,<0.0.4"},
+		{"^0.0", ">=0.0.0,<0.1.0"},
+		{"^0", ">=0.0.0,<1.0.0"},
+	} {
+		spans := parseRange("nodejs", tc.constraint)
+		if len(spans) != 1 || spans[0].String() != tc.want {
+			t.Errorf("%s: %v, want %s", tc.constraint, spans, tc.want)
+		}
+	}
+}
