@@ -482,8 +482,8 @@ def install(torch):
                 o += torch.where((u + d - 2 * r).abs() <= by.abs(), by / tiny, 0).nan_to_num(0, 0, 0).square() / tries
         return out
     def own_loss(run, args, kw, first, tries=4):
-        """what the CPU itself loses in the same number format, squared, over the given inputs and some a rounding step or two away"""
-        total = [x.square() for x in first]; n = 1
+        """what the CPU itself loses in the same number format, squared, over the given inputs (first) and some a rounding step or two away"""
+        total = [x.clone() for x in first]; n = 1
         for k in range(tries):
             gen = torch.Generator().manual_seed(k); memo = {}
             def near(x):
