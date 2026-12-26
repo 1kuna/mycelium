@@ -1954,6 +1954,9 @@ func (w *worker) uploadOutputs(a *attempt) (contract.FileManifest, bool, *contra
 		if ok && cause.Class == "host" {
 			return nil, false, &cause, err
 		}
+		if cause.Operation == "output_contract" && cause.Reason != "" {
+			cause.Reason = "the command exited with code 0, but its " + cause.Reason
+		}
 		return nil, false, &contract.Cause{Operation: "outputs", Class: "job", Code: "output_contract", Reason: cause.Reason}, err
 	}
 	out := contract.FileManifest{}

@@ -377,6 +377,9 @@ func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (c
 	out := contract.FileManifest{}
 	names, err := files.Collect(filepath.Join(a.dirs.Root, rel), contract.Launch{Outputs: a.launch.Pipeline.Outputs})
 	if err != nil {
+		if cause, ok := files.CauseOf(err); ok && cause.Reason != "" {
+			return nil, errors.New(cause.Reason)
+		}
 		return nil, errors.New("write the declared outputs under the item output directory")
 	}
 	for _, name := range names {

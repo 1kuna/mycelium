@@ -253,7 +253,7 @@ func nameOutput(decl string, err error) error {
 		if broken.Cause.Class == "missing" {
 			why = "it does not exist"
 		}
-		broken.Cause.Reason = fmt.Sprintf("the command exited with code 0, but its declared output %q can't be kept: %s", decl, why)
+		broken.Cause.Reason = fmt.Sprintf("declared output %q can't be kept: %s", decl, why)
 	}
 	return err
 }
