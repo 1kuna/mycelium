@@ -265,20 +265,28 @@ func (s *Store) servePreflight(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &manifest) {
 		return
 	}
-	var need uint64
+	sizes := make(map[string]int64, len(manifest))
 	for _, ref := range manifest {
 		if !validRef(ref) {
 			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "invalid file identity")
 			return
 		}
-		ok, err := s.present(ref.SHA256, ref.SizeBytes)
+		if size, seen := sizes[ref.SHA256]; seen && size != ref.SizeBytes {
+			writeError(w, http.StatusBadRequest, contract.CodeRequestInvalid, "one file digest has conflicting sizes")
+			return
+		}
+		sizes[ref.SHA256] = ref.SizeBytes
+	}
+	var need uint64
+	for sha, size := range sizes {
+		ok, err := s.present(sha, size)
 		var api *contract.APIError
 		if err != nil && !(errors.As(err, &api) && api.Code == contract.CodeFileStoreUnavailable) {
 			writeFailure(w, err)
 			return
 		}
 		if !ok {
-			need += min(uint64(ref.SizeBytes), ^uint64(0)-need)
+			need = contract.AddBytes(need, uint64(size))
 		}
 	}
 	if err := s.admitRequest(need, "preflight"); err != nil {

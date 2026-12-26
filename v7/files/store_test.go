@@ -539,6 +539,17 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", small, nil); res.StatusCode != 200 {
 		t.Fatalf("preflight within room: %s", res.Status)
 	}
+	shared := refOf(pattern(8))
+	aliases, _ := json.Marshal(contract.FileManifest{"a": shared, "b": shared})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", aliases, nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("preflight counted the same missing blob twice: %s", res.Status)
+	}
+	conflicting := shared
+	conflicting.SizeBytes++
+	invalid, _ := json.Marshal(contract.FileManifest{"a": shared, "b": conflicting})
+	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", invalid, nil); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("preflight accepted conflicting sizes for one digest: %s", res.Status)
+	}
 	big, _ := json.Marshal(contract.FileManifest{"a": refOf(pattern(500))})
 	if res := rawRequest(t, q, http.MethodPost, "/api/files/preflight", big, nil); res.StatusCode != http.StatusInsufficientStorage {
 		t.Fatalf("preflight over the floor: %s", res.Status)
