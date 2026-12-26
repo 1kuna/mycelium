@@ -224,6 +224,26 @@ func TestCachedWheelEvictionKeepsPathsOutOfJobLogs(t *testing.T) {
 	}
 }
 
+func TestDamagedEnvironmentMarkerReportsRebuild(t *testing.T) {
+	c, _, _ := newCache(t)
+	const key = "fixture"
+	dir := c.envDir(key)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if m, err := c.readCheckedWheels(t.Context(), key, &logs); m.Key != "" || err != nil || logs.Len() != 0 {
+		t.Fatalf("unpublished environment: marker=%+v, err=%v, logs=%q", m, err, logs.String())
+	}
+	if err := os.WriteFile(filepath.Join(dir, markerFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.readCheckedWheels(t.Context(), key, &logs)
+	if m.Key != "" || err != nil || logs.String() != "environment fixture: ignoring an invalid build marker\n" {
+		t.Fatalf("damaged environment: marker=%+v, err=%v, logs=%q", m, err, logs.String())
+	}
+}
+
 func TestPublishedUVCacheMigration(t *testing.T) {
 	req := uvRecipe(t)
 	r := &stepRunner{}
