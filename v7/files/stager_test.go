@@ -637,62 +637,73 @@ func TestSnapshotProgress(t *testing.T) {
 func TestStalledSnapshotReleasesDiskForBuild(t *testing.T) {
 	for _, stage := range []string{"headers", "body"} {
 		t.Run(stage, func(t *testing.T) {
-			rev := strings.Repeat("ab", 20)
-			downloading := make(chan struct{})
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if strings.HasPrefix(r.URL.Path, "/api/") {
-					fmt.Fprintf(w, `{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
-					return
+			synctest.Test(t, func(t *testing.T) {
+				rev := strings.Repeat("ab", 20)
+				downloading := make(chan struct{})
+				hc := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
+					if strings.HasPrefix(req.URL.Path, "/api/") {
+						listing := fmt.Sprintf(`{"sha":"%s","siblings":[{"rfilename":"model","size":%d,"blobId":"%s"}]}`, rev, 2*mib, gitBlob("test"))
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(listing))}, nil
+					}
+					if stage == "headers" {
+						close(downloading)
+						<-req.Context().Done()
+						return nil, context.Cause(req.Context())
+					}
+					reader, writer := io.Pipe()
+					go func() {
+						if _, err := io.WriteString(writer, "a"); err != nil {
+							writer.CloseWithError(err)
+							return
+						}
+						close(downloading)
+						<-req.Context().Done()
+						writer.CloseWithError(context.Cause(req.Context()))
+					}()
+					return &http.Response{StatusCode: http.StatusOK, Body: reader}, nil
+				})}
+				root := t.TempDir()
+				dev, err := device(root)
+				if err != nil {
+					t.Fatal(err)
 				}
-				if stage == "body" {
-					w.Write([]byte("a"))
-					w.(http.Flusher).Flush()
+				sweep := NewSweeper(0).(*sweeper)
+				sweep.disk = func(string) (uint64, uint64, error) {
+					return 40*gib + 3*mib, 1000 * gib, nil
 				}
-				close(downloading)
-				<-r.Context().Done()
-			}))
-			defer server.Close()
-			root := t.TempDir()
-			dev, err := device(root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			sweep := NewSweeper(0).(*sweeper)
-			sweep.disk = func(string) (uint64, uint64, error) {
-				return 40*gib + 3*mib, 1000 * gib, nil
-			}
-			stager := NewStager(root, "", nil, sweep, WithHub(server.URL, "", server.Client()))
-			stager.hub.idle = 250 * time.Millisecond
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			result := make(chan error, 1)
-			work := t.TempDir()
-			go func() {
-				_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
-				result <- err
-			}()
-			select {
-			case <-ctx.Done():
-				t.Fatal("download did not start")
-			case <-downloading:
-			case err := <-result:
-				t.Fatalf("download did not reach body: %v", err)
-			}
-			sweep.spaceMu.Lock()
-			pending := sweep.pendingLocked(dev)
-			sweep.spaceMu.Unlock()
-			want := 3*mib - pending
-			if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
-				t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
-			}
-			if err := <-result; err == nil || ctx.Err() != nil {
-				t.Fatalf("stalled transfer did not cancel independently: %v", err)
-			}
-			hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
-			if err != nil {
-				t.Fatalf("build could not retry after cancellation: %v", err)
-			}
-			hold.Release()
+				stager := NewStager(root, "", nil, sweep, WithHub(defaultHub, "", hc))
+				stager.hub.idle = 250 * time.Millisecond
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				result := make(chan error, 1)
+				work := t.TempDir()
+				go func() {
+					_, _, err := stager.model(ctx, contract.ModelSnapshot{Repo: "org/model", Revision: rev}, work, false)
+					result <- err
+				}()
+				select {
+				case <-ctx.Done():
+					t.Fatal("download did not start")
+				case <-downloading:
+				case err := <-result:
+					t.Fatalf("download did not reach body: %v", err)
+				}
+				sweep.spaceMu.Lock()
+				pending := sweep.pendingLocked(dev)
+				sweep.spaceMu.Unlock()
+				want := 3*mib - pending
+				if _, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib}); !errors.Is(err, ErrNoRoom) || ReservationRoom(err, 2*mib) != want {
+					t.Fatalf("expected %d bytes left during the snapshot, got %d: %v", want, ReservationRoom(err, 2*mib), err)
+				}
+				if err := <-result; !errors.Is(err, errStalled) || ctx.Err() != nil {
+					t.Fatalf("stalled transfer did not cancel independently: %v", err)
+				}
+				hold, err := sweep.Reserve(ctx, contract.DiskWrite{Path: filepath.Join(root, "build"), Bytes: 2 * mib})
+				if err != nil {
+					t.Fatalf("build could not retry after cancellation: %v", err)
+				}
+				hold.Release()
+			})
 		})
 	}
 }
