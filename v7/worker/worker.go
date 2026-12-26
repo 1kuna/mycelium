@@ -2334,6 +2334,11 @@ func (w *worker) apply(reply contract.CheckinReply) {
 				if d.Permit != nil && d.Launch.StartBy != nil && w.clock.Now().After(*d.Launch.StartBy) {
 					continue
 				}
+				if version := d.Launch.Pin; version != nil {
+					w.launches.pins = slices.DeleteFunc(w.launches.pins, func(pin launchPin) bool {
+						return pin.version == *version
+					})
+				}
 				w.startLocked(*d.Launch)
 			}
 		case contract.ActStop:
