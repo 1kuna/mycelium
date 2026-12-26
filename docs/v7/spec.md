@@ -587,7 +587,8 @@ status codes and error codes. Specifics a writer can miss:
   attempt was granted its devices whole, so no other attempt shared them,
   false when it could share them, absent when no attempt was granted.
 - `POST /api/wait`: up to 256 IDs; long-polls up to `seconds` and returns as
-  soon as any job's revision passes its `after` value.
+  soon as any job's revision passes its `after` value. The reply's `queue_time`
+  is the queue's RFC3339 clock reading when it read the returned job states.
 - Full job replies follow [job-v2](../schemas/job-v2.schema.json). MY-78
   replaces the project-level `priority_policy` with the job's effective
   scheduling priority in `spec.job_priority`. Cancel and ledger replies use
