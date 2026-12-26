@@ -169,7 +169,9 @@ func (c *Claim) MakeDir() error {
 	}
 	if there, err := os.ReadDir(c.Dir()); err != nil {
 		return err
-	} else if len(there) != 0 {
+	} else if shipped, err := c.Shipped(); err != nil {
+		return err
+	} else if len(there) != 0 && !shipped {
 		return fmt.Errorf("store: %s isn't the queue's: move it away, so that the queue can keep its log there", c.Dir())
 	}
 	f, err := os.OpenFile(c.mark(), os.O_CREATE|os.O_RDWR, 0o600)
@@ -297,8 +299,10 @@ func (c *Claim) Ship(file, id string) error {
 
 // Join prepares Dir for a copy from another machine.
 func (c *Claim) Join() error {
-	if shipped, err := c.Shipped(); err != nil || shipped {
+	if shipped, err := c.Shipped(); err != nil {
 		return err
+	} else if shipped {
+		return c.MakeDir()
 	}
 	copies, err := c.Copies()
 	if err != nil {

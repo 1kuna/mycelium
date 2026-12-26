@@ -321,7 +321,9 @@ func (m *member) seats() (out []string) {
 	m.mu.Unlock()
 	_, port, _ := net.SplitHostPort(m.c.Package.Joining)
 	if node != nil {
-		servers = node.Servers()
+		if now := node.Servers(); len(now) != 0 { // or it has yet to hear from them
+			servers = now
+		}
 	}
 	if at := m.last.Load(); at != nil {
 		out = append(out, *at)
@@ -518,7 +520,9 @@ func (m *member) setNode(n *standby.Node, known []raft.Server) {
 		self := m.node.ID()
 		known = slices.DeleteFunc(slices.Clone(known), func(s raft.Server) bool { return s.ID == self })
 	}
-	m.node, m.known = n, known
+	if m.node = n; len(known) != 0 {
+		m.known = known
+	}
 }
 
 // call sends one request to the machine that runs the queue.

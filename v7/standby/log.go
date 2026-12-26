@@ -137,8 +137,8 @@ func (l *raftLog) GetLog(i uint64, out *raft.Log) error {
 }
 
 // clear drops every entry for the starting point at, but keeps the vote.
-func (l *raftLog) clear(at *raft.SnapshotMeta) error {
-	return l.change(func(tx *sql.Tx) error {
+func (l *raftLog) clear(at *raft.SnapshotMeta) {
+	l.change(func(tx *sql.Tx) error {
 		if _, err := tx.Exec("DELETE FROM log"); err != nil {
 			return err
 		}
@@ -151,8 +151,8 @@ func (l *raftLog) clear(at *raft.SnapshotMeta) error {
 // without that. The entries that follow the noted one are always here.
 var startKey = []byte("Start")
 
-func (l *raftLog) note(at *raft.SnapshotMeta) error {
-	return l.change(func(tx *sql.Tx) error { return note(tx, at) })
+func (l *raftLog) note(at *raft.SnapshotMeta) {
+	l.change(func(tx *sql.Tx) error { return note(tx, at) })
 }
 
 func note(tx *sql.Tx, at *raft.SnapshotMeta) error {
@@ -208,16 +208,17 @@ func (l *raftLog) follow(at *raft.SnapshotMeta) error {
 	if _, old, err := l.old(at); err != nil || !old {
 		return err
 	}
-	return l.clear(at)
+	l.clear(at)
+	return nil
 }
 
 func (l *raftLog) StoreLog(e *raft.Log) error { return l.StoreLogs([]*raft.Log{e}) }
 
 func (l *raftLog) StoreLogs(logs []*raft.Log) error {
-	if slices.ContainsFunc(logs, func(e *raft.Log) bool { return e.Type == baseMark }) {
-		return errors.New("standby: a leader that lost its place sent no real entry")
-	}
-	return l.change(func(tx *sql.Tx) error {
+	l.change(func(tx *sql.Tx) error {
+		if slices.ContainsFunc(logs, func(e *raft.Log) bool { return e.Type == baseMark }) {
+			return errors.New("a leader that lost its place sent no real entry")
+		}
 		put, err := tx.Prepare("INSERT OR REPLACE INTO log VALUES(?,?,?,?,?)")
 		if err != nil {
 			return err
@@ -234,20 +235,23 @@ func (l *raftLog) StoreLogs(logs []*raft.Log) error {
 		}
 		return nil
 	})
+	return nil
 }
 
 func (l *raftLog) DeleteRange(first, last uint64) error {
-	return l.change(func(tx *sql.Tx) error {
+	l.change(func(tx *sql.Tx) error {
 		_, err := tx.Exec("DELETE FROM log WHERE i BETWEEN ? AND ?", first, last)
 		return err
 	})
+	return nil
 }
 
 func (l *raftLog) Set(k, v []byte) error {
-	return l.change(func(tx *sql.Tx) error {
+	l.change(func(tx *sql.Tx) error {
 		_, err := tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", k, v)
 		return err
 	})
+	return nil
 }
 
 // Get answers a missing key with nothing, as raft asks.

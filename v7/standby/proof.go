@@ -141,6 +141,12 @@ func (l *raftLog) proven(path string) (first bool, err error) {
 	if err != nil {
 		return false, err
 	}
+	var sound string
+	if err := l.db.QueryRow("PRAGMA quick_check(1)").Scan(&sound); err != nil {
+		return false, misread(err)
+	} else if sound != "ok" { // or a later change would meet it, at every start again
+		return false, fmt.Errorf("%w: the log: %s", store.ErrCorrupt, sound)
+	}
 	is, err := recordOf(l.db)
 	if err != nil {
 		return false, err
@@ -195,37 +201,32 @@ func (l *raftLog) begin(path, name string) (err error) {
 }
 
 // change makes one change of the log, and returns once it is on disk and proven.
-// If the disk fails while it commits, the process ends: raft would go on without
-// a change that the next start may find here. That start sorts it out, as after
-// any crash.
-func (l *raftLog) change(do func(*sql.Tx) error) error {
+func (l *raftLog) change(do func(*sql.Tx) error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.proof == nil {
-		return errors.New("standby: this log is only open to be read")
+		orEnd(errors.New("this log is only open to be read"))
 	}
 	tx, err := l.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := do(tx); err != nil {
-		return err
-	}
+	orEnd(err)
+	orEnd(do(tx))
 	now, err := recordOf(tx)
-	if err != nil {
-		return err
-	}
+	orEnd(err)
 	now.Count = l.now.Count + 1
-	if _, err := tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", recordKey, now.encode()); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		log.Fatalf("standby: %v", err)
-	}
+	_, err = tx.Exec("INSERT OR REPLACE INTO stable VALUES(?,?)", recordKey, now.encode())
+	orEnd(err)
+	orEnd(tx.Commit())
 	l.now = now
-	if err := l.proof.write(now); err != nil {
+	orEnd(l.proof.write(now))
+}
+
+// orEnd is the one answer to a write that fails while a member takes part: the
+// process ends. Raft doesn't expect that a change fails, so it would go on with
+// what isn't here, or without what the next start finds here. That start sorts
+// it out, as after any crash, and until then the others go on without this
+// machine. Only what nothing relies on may fail and be told.
+func orEnd(err error) {
+	if err != nil {
 		log.Fatalf("standby: %v", err)
 	}
-	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"os/exec"
@@ -12,12 +13,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/hashicorp/raft"
 
 	"mycelium/v7/internal/testhost"
+	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 )
 
@@ -275,38 +278,130 @@ func TestACrashIsNoLoss(t *testing.T) {
 	}
 }
 
-// If the disk refuses the proof after the log has a change, the process ends.
-// Raft would go on without the change, which the next start finds here.
-func TestAFailedProofEndsTheProcess(t *testing.T) {
-	if dir := os.Getenv("FAILED_PROOF"); dir != "" {
+// A write that fails ends the process, with all that was confirmed still here.
+// Raft would go on: with a log that it believes ends elsewhere, or with a copy
+// and no log. In a small TMPDIR of its own the volume gets full too, besides what
+// any disk can show.
+func TestAFailedWriteEndsTheProcess(t *testing.T) {
+	const entries = 10
+	if how := os.Getenv("FAILED_WRITE"); how != "" {
+		dir, what, _ := strings.Cut(how, "\n")
+		what, full := strings.CutPrefix(what, "full: ")
 		c := Config{Queue: take(t, dir)}
-		_, l, _, err := c.files()
+		_, l, b, err := c.files()
 		must(t, err)
-		last, err := l.LastIndex()
-		must(t, err)
-		must(t, l.proof.f.Close()) // no write reaches it
-		err = l.StoreLogs([]*raft.Log{{Index: last + 1, Term: 9, Type: raft.LogNoop}, {Index: last + 2, Term: 9, Type: raft.LogNoop}})
+		b.fail = func(error) {}
+		switch what {
+		case "proof":
+			must(t, l.proof.f.Close()) // no write reaches it
+			err = l.StoreLogs([]*raft.Log{{Index: entries + 1, Term: 9, Type: raft.LogNoop}})
+		case "entry": // after a cut, as a new leader has it
+			if full {
+				fill(t, dir, 256<<10)
+			} else {
+				l.db.SetMaxOpenConns(1)
+				var pages int
+				must(t, l.db.QueryRow("PRAGMA page_count").Scan(&pages))
+				must(t, l.db.QueryRow(fmt.Sprintf("PRAGMA max_page_count=%d", pages)).Scan(&pages))
+			}
+			must(t, l.DeleteRange(6, entries))
+			err = l.StoreLogs([]*raft.Log{{Index: 6, Term: 9, Data: make([]byte, 4<<20)}})
+		case "start": // of a copy that would replace the log
+			s := b.sink(t, 5, 9)
+			_, err = s.Write(blank(1 << 14))
+			must(t, err)
+			if full {
+				fill(t, dir, 0)
+			} else {
+				must(t, os.Chmod(c.Queue.Dir(), 0o500))
+			}
+			err = s.Close()
+		}
 		t.Fatalf("it goes on: %v", err)
 	}
 	t.Parallel()
-	_, l := starts(t)
-	q := l.base.queue
-	last, err := l.LastIndex()
-	must(t, err)
-	must(t, errors.Join(l.Close(), q.Close()))
-	cmd := exec.Command(os.Args[0], "-test.run=^TestAFailedProofEndsTheProcess$")
-	cmd.Env = append(os.Environ(), "FAILED_PROOF="+filepath.Dir(q.Dir()))
-	testhost.InheritSlot(cmd)
-	if said, err := cmd.CombinedOutput(); err == nil || strings.Contains(string(said), "it goes on") || !strings.Contains(string(said), "standby: ") {
-		t.Fatalf("%v: %s", err, said)
+	ways := []string{"proof", "entry", "start"}
+	var disk syscall.Statfs_t
+	must(t, syscall.Statfs(t.TempDir(), &disk))
+	if disk.Blocks*uint64(disk.Bsize) <= 64<<20 {
+		ways = append(ways, "full: entry", "full: start")
 	}
-	again := Config{Queue: take(t, filepath.Dir(q.Dir()))}
-	defer again.Queue.Close()
-	_, l, _, err = again.files()
+	for _, way := range ways {
+		t.Run(way, func(t *testing.T) {
+			if way == "start" && os.Geteuid() == 0 {
+				t.Skip("root may write anywhere")
+			}
+			_, l := starts(t)
+			q := l.base.queue
+			for i := uint64(1); i <= entries; i++ {
+				must(t, l.StoreLog(&raft.Log{Index: i, Term: 1}))
+			}
+			must(t, errors.Join(l.Close(), q.Close()))
+			dir := filepath.Dir(q.Dir())
+			cmd := exec.Command(os.Args[0], "-test.run=^TestAFailedWriteEndsTheProcess$")
+			cmd.Env = append(os.Environ(), "FAILED_WRITE="+dir+"\n"+way)
+			testhost.InheritSlot(cmd)
+			said, err := cmd.CombinedOutput()
+			t.Logf("%s", said)
+			if err == nil || strings.Contains(string(said), "it goes on") || !strings.Contains(string(said), "standby: ") {
+				t.Errorf("%v", err)
+			}
+			must(t, os.Chmod(q.Dir(), 0o700))
+			must(t, os.RemoveAll(filepath.Join(dir, "ballast")))
+			again := Config{Queue: take(t, dir)}
+			defer again.Queue.Close()
+			_, l, b, err := again.files()
+			must(t, err)
+			defer l.Close()
+			want := map[string]uint64{"proof": entries + 1, "entry": 5, "start": entries}[strings.TrimPrefix(way, "full: ")]
+			at, bad := b.load()
+			if now, err := l.LastIndex(); now != want || at != nil || errors.Join(err, bad) != nil {
+				t.Errorf("the log ends at %d and not %d, and begins with a new copy: %t, %v, %v", now, want, at != nil, err, bad)
+			}
+			must(t, l.StoreLog(&raft.Log{Index: want + 1, Term: 9}))
+		})
+	}
+}
+
+// fill takes all room on the volume of dir, and then gives some bytes back.
+func fill(t *testing.T, dir string, free int) {
+	t.Helper()
+	dir = filepath.Join(dir, "ballast")
+	must(t, errors.Join(os.Mkdir(dir, 0o700), os.WriteFile(filepath.Join(dir, "back"), make([]byte, free), 0o600)))
+	for size, i := 1<<20, 0; size >= 512; i++ { // files of their own, as a volume may keep room for the metadata of one
+		if err := localfs.WriteDurable(filepath.Join(dir, fmt.Sprint(i)), make([]byte, size)); errors.Is(err, syscall.ENOSPC) {
+			size /= 2
+		} else {
+			must(t, err)
+		}
+	}
+	must(t, os.Remove(filepath.Join(dir, "back")))
+}
+
+// A machine that lost its log begins anew at its old address, where the others
+// still ask for the old member's vote. One that lacks a confirmed decision would
+// win with it.
+func TestANewMemberHasNoVote(t *testing.T) {
+	t.Parallel()
+	c := Config{ID: "new", Listen: address(t), Queue: take(t, t.TempDir()), Joins: true}
+	n, err := Start(c)
 	must(t, err)
-	defer l.Close()
-	if now, err := l.LastIndex(); now != last+2 || err != nil {
-		t.Errorf("the log ends at %d and not %d: %v", now, last+2, err)
+	defer n.Close()
+	other, err := raft.NewTCPTransport("127.0.0.1:0", nil, 1, 5*time.Second, io.Discard)
+	must(t, err)
+	defer other.Close()
+	head := raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte("b"), Addr: []byte(other.LocalAddr())}
+	var vote raft.RequestVoteResponse
+	if err := other.RequestVote("old", raft.ServerAddress(c.Listen), &raft.RequestVoteRequest{RPCHeader: head, Term: 5, LastLogIndex: 1, LastLogTerm: 1}, &vote); err == nil || vote.Granted {
+		t.Errorf("it votes: %+v", vote)
+	}
+	var pre raft.RequestPreVoteResponse
+	if err := other.RequestPreVote("old", raft.ServerAddress(c.Listen), &raft.RequestPreVoteRequest{RPCHeader: head, Term: 5, LastLogIndex: 1, LastLogTerm: 1}, &pre); err == nil || pre.Granted {
+		t.Errorf("it would vote: %+v", pre)
+	}
+	var next raft.AppendEntriesResponse // which is how a leader finds out what it lacks
+	if err := other.AppendEntries("new", raft.ServerAddress(c.Listen), &raft.AppendEntriesRequest{RPCHeader: head, Term: 5, PrevLogEntry: 3, PrevLogTerm: 1}, &next); err != nil || next.Success {
+		t.Errorf("a leader can't reach it: %+v, %v", next, err)
 	}
 }
 

@@ -74,7 +74,7 @@ func TestHomeKeepsTheOnlyCopy(t *testing.T) {
 	for _, lost := range []struct {
 		names  string
 		starts bool
-	}{{"id", true}, {"lineage", true}, {"log.db", false}, {"../standby.proof", false}, {"base", false}, {"id log.db base", false}} {
+	}{{"id", true}, {"lineage", true}, {"log.db", false}, {"../standby.proof", false}, {"base", false}, {"id log.db base", false}, {".", false}} {
 		t.Run(lost.names, func(t *testing.T) {
 			whole := filepath.Join(t.TempDir(), "whole")
 			if err := os.CopyFS(whole, os.DirFS(dir)); err != nil {
@@ -85,7 +85,7 @@ func TestHomeKeepsTheOnlyCopy(t *testing.T) {
 				t.Fatal(err)
 			}
 			for _, name := range strings.Fields(lost.names) {
-				if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				if err := os.RemoveAll(filepath.Join(dir, name)); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -96,7 +96,7 @@ func TestHomeKeepsTheOnlyCopy(t *testing.T) {
 				ctx = t.Context()
 			}
 			s, err := StandBy(ctx, cfg)
-			if (err == nil) != lost.starts {
+			if (err == nil) != lost.starts || err != nil && !errors.Is(err, store.ErrCorrupt) {
 				t.Errorf("starts: %v", err)
 			}
 			if err == nil {
@@ -104,7 +104,7 @@ func TestHomeKeepsTheOnlyCopy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if all, err := filepath.Glob(filepath.Join(dir, "copy-*.db")); len(all) != 1 {
+			if all, err := filepath.Glob(filepath.Join(dir, "copy-*.db")); len(all) != 1 && lost.names != "." {
 				t.Fatalf("copies: %v %v", all, err)
 			}
 			if lost.starts {

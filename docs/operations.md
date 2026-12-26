@@ -1716,8 +1716,8 @@ another folder, which that program doesn't have open.
 
 If a start says that this machine's copy of the queue is damaged, a file in
 `standby/` isn't what the queue left, or `standby.proof` beside it doesn't show that
-the log there is whole. A damaged, missing or older file is found, so there is
-nothing to delete by hand. The queue won't run on that, and leaves the folder as it
+the log there is whole. A damaged, missing or older file is found, and so is a
+missing folder. So there is nothing to delete by hand. The queue won't run on that, and leaves the folder as it
 is. Look for a failing disk. What to do next depends on who else holds the queue.
 Find out on the other machines, because this one's list of them can be out of date:
 
