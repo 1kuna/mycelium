@@ -76,6 +76,9 @@ func TestMain(m *testing.M) {
 		select {}
 	case "service":
 		serviceRole()
+	case "relay-supervisor-diagnostics":
+		relaySupervisorDiagnostics(os.Stdin)
+		os.Exit(0)
 	case "worker":
 		var s contract.ProcessSpec
 		json.Unmarshal([]byte(os.Getenv("RUNTIME_TEST_SPEC")), &s)
@@ -1135,7 +1138,7 @@ func TestProcessStartErrorDistinguishesCapacityFromUnavailable(t *testing.T) {
 func TestSupervisorPipeExhaustionReleasesPartialAllocation(t *testing.T) {
 	var opened []*os.File
 	openPipe := func() (*os.File, *os.File, error) {
-		if len(opened) == 4 {
+		if len(opened) == 6 {
 			return nil, nil, syscall.EMFILE
 		}
 		r, w, err := os.Pipe()
@@ -1145,14 +1148,14 @@ func TestSupervisorPipeExhaustionReleasesPartialAllocation(t *testing.T) {
 		return r, w, err
 	}
 	cmd := &exec.Cmd{}
-	out, hold, exit, err := startSupervisorCommand(cmd, nil, nil, openPipe)
+	out, hold, exit, diagnostics, err := startSupervisorCommand(cmd, nil, nil, openPipe)
 	var failure *contract.CauseError
-	if out != nil || hold != nil || exit != nil || cmd.Process != nil || !errors.Is(err, syscall.EMFILE) ||
+	if out != nil || hold != nil || exit != nil || diagnostics != nil || cmd.Process != nil || !errors.Is(err, syscall.EMFILE) ||
 		!errors.As(err, &failure) || failure.Cause.Code != contract.CauseDescriptorCapacity {
 		t.Fatalf("partial pipe allocation was not a pre-start descriptor wait: %v", err)
 	}
-	if len(opened) != 4 {
-		t.Fatalf("opened %d file handles before exhaustion, want 4", len(opened))
+	if len(opened) != 6 {
+		t.Fatalf("opened %d file handles before exhaustion, want 6", len(opened))
 	}
 	for _, f := range opened {
 		if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
@@ -1679,5 +1682,60 @@ func TestHideTargetsAndExclusion(t *testing.T) {
 		Config{StateRoot: stateRoot, Hide: []string{token}, Credentials: []string{stateCredential}}, "/bin/true", func(bool) bool { return false })
 	if err != nil || !slices.Equal(p.Policy.Hide, []string{token, stateCredential}) {
 		t.Fatalf("hide %v, %v", p.Policy.Hide, err)
+	}
+}
+
+type refusedSupervisorSpool struct{}
+
+func (refusedSupervisorSpool) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestSupervisorReportsFailedSpoolWithoutDroppingLiveOutput(t *testing.T) {
+	var live, diagnostics bytes.Buffer
+	payload := strings.Repeat("job output\n", 10_000)
+	relaySupervisorOutput(strings.NewReader(payload), refusedSupervisorSpool{}, &live, &diagnostics)
+	if live.String() != payload {
+		t.Fatalf("relayed %d of %d bytes", live.Len(), len(payload))
+	}
+	if n := strings.Count(diagnostics.String(), "could not write the attempt log"); n != 1 {
+		t.Fatalf("expected one log failure diagnostic, got %q", &diagnostics)
+	}
+}
+
+func TestSupervisorReportsEarlyExitAfterDiagnosticReaderCloses(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], childArg, "supervise", filepath.Join(t.TempDir(), "plan"))
+	out, hold, exit, diagnostics, err := startSupervisorCommand(cmd, nil, nil, os.Pipe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	defer exit.Close()
+
+	// Trace an interrupted start, before the worker grants permission to run.
+	diagnostics.Close()
+	hold.Close()
+	err = cmd.Wait()
+	var ended *exec.ExitError
+	if !errors.As(err, &ended) || ended.ExitCode() != 125 {
+		t.Errorf("supervisor exit = %v, want the recorded host fault", err)
+	}
+	var record exitRecord
+	if err := json.NewDecoder(exit).Decode(&record); err != nil || record.Fault != faultSuper || record.At.IsZero() {
+		t.Errorf("early exit receipt = %+v, %v", record, err)
+	}
+}
+
+func TestWorkerSurvivesClosedSupervisorDiagnosticSink(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader.Close()
+	defer writer.Close()
+	cmd := exec.CommandContext(t.Context(), os.Args[0])
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=relay-supervisor-diagnostics")
+	cmd.Stdin = strings.NewReader("mycelium runtime: could not write the attempt log\n")
+	cmd.Stderr = writer
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("worker exited while relaying a diagnostic: %v", err)
 	}
 }
