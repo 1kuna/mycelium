@@ -460,6 +460,9 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
+		if err != nil {
+			err = fail(exitInfra, "%s accepted, but the local receipt update failed: %s; next: myce wait %s", job.ID, oneLine(err.Error()), job.ID)
+		}
 	}
 	unlock()
 	if opts.idOnly {
