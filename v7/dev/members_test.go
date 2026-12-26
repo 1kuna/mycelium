@@ -325,9 +325,13 @@ func TestAMemberWithoutItsFilesFindsTheQueue(t *testing.T) {
 		of    *seat
 		loses func(*store.Claim) error
 	}{
-		{"home has dropped its copy", home, standby.Forget},
+		{"home's log is gone, and its copy is from before the others joined", home, func(q *store.Claim) error {
+			dir := q.Dir()
+			return errors.Join(os.Remove(dir+"/log.db"), os.RemoveAll(dir+"/log.db-wal"), os.RemoveAll(dir+"/log.db-shm"))
+		}},
+		{"home has dropped its copy", home, func(q *store.Claim) error { return standby.Forget(q, 0) }},
 		{"home has begun anew", home, func(q *store.Claim) error {
-			if err := standby.Forget(q); err != nil {
+			if err := standby.Forget(q, 0); err != nil {
 				return err
 			}
 			n, err := standby.Start(standby.Config{Machine: "home", Queue: q, Joins: true})

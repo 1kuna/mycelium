@@ -571,6 +571,7 @@ func (b *baseStore) take(received base) error {
 	// raftLog.follow drops it.
 	orEnd(b.save(received))
 	b.log.clear(&received.SnapshotMeta)
+	orEnd(hint{Servers: received.Configuration.Servers}.keep(b.queue))
 	b.noted.Store(nil)
 	if last >= received.Index { // raft would go on believing that it has these entries
 		b.fail(errAgain)

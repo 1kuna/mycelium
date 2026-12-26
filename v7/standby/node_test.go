@@ -256,6 +256,7 @@ func TestAnotherMachineHoldsNothingReadable(t *testing.T) {
 	must(t, err)
 	next := &queue{Node: n}
 	must(t, old.Raft.AddVoter("home", raft.ServerAddress(through(home.Listen)), 0, 0).Error())
+	next.Admit(1)
 	must(t, old.Raft.AddVoter("other", raft.ServerAddress(through(other.Listen)), 0, 0).Error())
 	write(old, 100, 200)
 
@@ -363,6 +364,7 @@ func TestTakeover(t *testing.T) {
 	old := members[0]
 	old.lead(t)
 	for _, m := range members[1:] {
+		m.Admit(1)
 		must(t, old.Raft.AddVoter(raft.ServerID(m.cfg.ID), raft.ServerAddress(m.cfg.Listen), 0, 0).Error())
 		m.Compared(contract.CopySame) // as the leader's Group tells it
 	}
@@ -444,6 +446,7 @@ func TestTheOneThatIsAheadSendsACopy(t *testing.T) {
 	ahead, away := members[0], members[1]
 	ahead.lead(t)
 	for _, m := range members[1:] {
+		m.Admit(1)
 		must(t, ahead.Raft.AddVoter(raft.ServerID(m.cfg.ID), raft.ServerAddress(m.cfg.Listen), 0, 0).Error())
 	}
 	write := func(from, to int) {
@@ -626,6 +629,7 @@ func TestALateCopyTakesNothingAway(t *testing.T) {
 	other := Config{ID: "1", Listen: address(t), Queue: take(t, t.TempDir()), Joins: true}
 	standby, err := Start(other)
 	must(t, err)
+	standby.Admit(1)
 	must(t, leader.Raft.AddVoter("1", raft.ServerAddress(other.Listen), 0, 0).Error())
 	for i := range 20 {
 		put(t, leader.db, fmt.Sprint(i), "kept")
@@ -938,6 +942,7 @@ func TestAStandbyFindsItsOwnDamage(t *testing.T) {
 	c := Config{ID: "1", Listen: address(t), Queue: take(t, dir), Joins: true}
 	n, err = Start(c)
 	must(t, err)
+	n.Admit(1)
 	must(t, lead.Raft.AddNonvoter("1", raft.ServerAddress(c.Listen), 0, 0).Error())
 	for deadline := time.Now().Add(30 * time.Second); !n.file.proven(); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {

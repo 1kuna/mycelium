@@ -216,9 +216,6 @@ func (l *raftLog) StoreLog(e *raft.Log) error { return l.StoreLogs([]*raft.Log{e
 
 func (l *raftLog) StoreLogs(logs []*raft.Log) error {
 	l.change(func(tx *sql.Tx) error {
-		if slices.ContainsFunc(logs, func(e *raft.Log) bool { return e.Type == baseMark }) {
-			return errors.New("a leader that lost its place sent no real entry")
-		}
 		put, err := tx.Prepare("INSERT OR REPLACE INTO log VALUES(?,?,?,?,?)")
 		if err != nil {
 			return err
@@ -235,6 +232,12 @@ func (l *raftLog) StoreLogs(logs []*raft.Log) error {
 		}
 		return nil
 	})
+	for _, e := range slices.Backward(logs) {
+		if e.Type == raft.LogConfiguration {
+			orEnd(hint{Servers: raft.DecodeConfiguration(e.Data).Servers}.keep(l.base.queue))
+			break
+		}
+	}
 	return nil
 }
 

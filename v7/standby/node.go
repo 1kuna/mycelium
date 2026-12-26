@@ -114,6 +114,7 @@ type Node struct {
 	probing sync.Mutex   // one probe at a time: they share a file
 	probed  atomic.Int64 // when the last one began, in Unix nanoseconds
 
+	floor  atomic.Uint64  // see Admit
 	bad    atomic.Bool    // this copy isn't the queue's: see spoil
 	same   atomic.Bool    // a leader found it to be
 	passed bool           // it handed the lead on once because nobody had compared it
@@ -181,7 +182,7 @@ func Start(c Config) (*Node, error) {
 		if left, err := c.left(); err != nil {
 			return nil, err
 		} else if !left {
-			if err := Forget(c.Queue); err != nil { // it may have been cut short
+			if err := Forget(c.Queue, hinted(c.Queue).Term); err != nil { // it may have been cut short
 				return nil, err
 			}
 			logs, err := newLog(c.Queue, c.newID())
@@ -206,12 +207,12 @@ func Start(c Config) (*Node, error) {
 	}
 	n.cfg.ID = c.ID
 	starts.fail = n.fail
+	n.floor.Store(hinted(c.Queue).Term)
 	if n.file.lost != nil {
 		n.spoil(n.file.lost)
 	}
 	rc := c.raft()
 	var trans raft.Transport
-	var asked chan raft.RPC
 	if c.Listen == "" {
 		_, trans = raft.NewInmemTransport("")
 	} else {
@@ -221,8 +222,7 @@ func Start(c Config) (*Node, error) {
 		} else if n.link, err = newLink(c.Listen, *c.Identity, "", func() (string, error) { return Lineage(c.Queue) }); err == nil {
 			net = raft.NewNetworkTransport(n.link, 3, 5*time.Second, log.Writer())
 		}
-		asked = make(chan raft.RPC)
-		trans = transport{net, asked}
+		trans = transport{net, n, make(chan raft.RPC)}
 	}
 	if err != nil {
 		return nil, errors.Join(err, n.logs.Close(), n.file.close())
@@ -237,7 +237,7 @@ func Start(c Config) (*Node, error) {
 	var ctx context.Context
 	ctx, n.stop = context.WithCancel(context.Background())
 	if t, ok := trans.(transport); ok {
-		go n.hear(ctx, t.NetworkTransport.Consumer(), asked)
+		go t.hear(ctx)
 	}
 	go n.follow(ctx)
 	go n.prove(ctx)
@@ -250,39 +250,85 @@ func Start(c Config) (*Node, error) {
 	return n, nil
 }
 
-// transport gives raft what others ask once hear let it pass.
+// transport gives raft what others ask once it's sure that this machine may answer.
 type transport struct {
 	*raft.NetworkTransport
+	n     *Node
 	asked chan raft.RPC
 }
 
 func (t transport) Consumer() <-chan raft.RPC { return t.asked }
 
-// hear refuses to vote until the log says that this machine is a member. One that
-// lost its log is new, but at an address where the others still ask for the old
-// member's vote. Raft would give it to any of them, also to one that lacks what
-// the old member had confirmed.
-func (n *Node) hear(ctx context.Context, all <-chan raft.RPC, pass chan<- raft.RPC) {
+func (t transport) SetHeartbeatHandler(do func(raft.RPC)) {
+	t.NetworkTransport.SetHeartbeatHandler(func(ask raft.RPC) {
+		if err := t.n.refuses(ask.Command); err != nil {
+			ask.Respond(nil, err)
+			return
+		}
+		do(ask)
+	})
+}
+
+func (t transport) hear(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case ask := <-all:
-			switch ask.Command.(type) {
-			case *raft.RequestVoteRequest, *raft.RequestPreVoteRequest:
-				if n.addressOf(n.ID()) == "" {
-					ask.Respond(nil, errors.New("this machine is no member yet"))
-					continue
+		case ask := <-t.NetworkTransport.Consumer():
+			if err := t.n.refuses(ask.Command); err != nil {
+				if ask.Reader != nil { // or what comes after the copy isn't understood
+					io.Copy(io.Discard, ask.Reader)
 				}
+				ask.Respond(nil, err)
+				continue
 			}
 			select {
-			case pass <- ask:
+			case t.asked <- ask:
 			case <-ctx.Done():
 				return
 			}
 		}
 	}
 }
+
+// refuses says why this machine doesn't answer another member.
+//
+// One that lost its log begins anew, but at an address where the others still ask
+// the member it was. They take each answer for that one's. That is safe under two
+// rules. It votes only once its log names it as a member, since it then has all that
+// the old one had confirmed. And it follows no leader from before its loss: another
+// may have won since with the old one's vote. See Admit.
+func (n *Node) refuses(ask any) error {
+	r := n.logs.part.Load()
+	if r == nil {
+		return errors.New("this machine is only starting")
+	}
+	var term uint64
+	switch ask := ask.(type) {
+	case *raft.AppendEntriesRequest:
+		if slices.ContainsFunc(ask.Entries, func(e *raft.Log) bool { return e.Type == baseMark }) {
+			return errors.New("a leader that lost its place sent no real entry")
+		}
+		term = ask.Term
+	case *raft.InstallSnapshotRequest:
+		term = ask.Term
+	default: // for a vote, or that it leads
+		_, leads := ask.(*raft.TimeoutNowRequest)
+		if !slices.ContainsFunc(n.Servers(), func(s raft.Server) bool { return s.ID == n.ID() && (!leads || s.Suffrage == raft.Voter) }) {
+			return errors.New("this machine is no member yet")
+		}
+		return nil
+	}
+	if floor := n.floor.Load(); r.CurrentTerm() == 0 && (floor == 0 || term < floor) {
+		return errors.New("this machine has yet to hear who leads since it began anew")
+	}
+	return nil
+}
+
+// Admit lets a machine that began anew follow the leader of this term and later
+// ones. A majority must have confirmed that leader after the loss, without this
+// machine. A member that helped a later one to win would have refused.
+func (n *Node) Admit(term uint64) { n.floor.CompareAndSwap(0, term) }
 
 func (c Config) raft() *raft.Config {
 	rc := raft.DefaultConfig()
@@ -469,17 +515,56 @@ func Known(c Config) (servers []raft.Server, self raft.ServerID, err error) {
 	return got.Servers, raft.ServerID(c.ID), err
 }
 
-// membersPath keeps the members that the copy which Forget removed had heard of.
-func membersPath(q *store.Claim) string { return filepath.Join(q.Dir(), "members") }
+// hint is what this machine knows of the group besides its log and its copy.
+type hint struct {
+	// Term is for Admit, if this machine has yet to follow anyone.
+	Term    uint64
+	Servers []raft.Server // the members it last heard of
+}
 
-// heard reads the members from what is left of the files here.
-func (c Config) heard() (servers []raft.Server) {
-	if raw, err := os.ReadFile(membersPath(c.Queue)); err == nil {
-		json.Unmarshal(raw, &servers)
+func hintPath(q *store.Claim) string { return filepath.Join(q.Dir(), "members") }
+
+func hinted(q *store.Claim) (h hint) {
+	raw, err := os.ReadFile(hintPath(q))
+	if err != nil || json.Unmarshal(raw, &h) != nil {
+		return hint{}
 	}
-	at, _ := (&baseStore{queue: c.Queue}).load()
-	if at != nil {
-		servers = at.Configuration.Servers
+	return h
+}
+
+// keep replaces the hint. This machine can do without one, but not with a term
+// from before its last loss.
+func (h hint) keep(q *store.Claim) error {
+	raw, err := json.Marshal(h)
+	if err == nil {
+		err = localfs.WriteDurable(hintPath(q), raw)
+	}
+	if err == nil {
+		return nil
+	}
+	log.Printf("standby: %v", err)
+	if err := os.Remove(hintPath(q)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	return localfs.SyncParent(hintPath(q))
+}
+
+// heard are the members that anything left of the files here names. Some may
+// have left since.
+func (c Config) heard() (servers []raft.Server) {
+	add := func(more []raft.Server) {
+		for _, s := range more {
+			if !slices.ContainsFunc(servers, func(was raft.Server) bool { return was.ID == s.ID && was.Address == s.Address }) {
+				servers = append(servers, s)
+			}
+		}
+	}
+	add(hinted(c.Queue).Servers)
+	if at, _ := (&baseStore{queue: c.Queue}).load(); at != nil {
+		add(at.Configuration.Servers)
 	}
 	logs, err := openLog(c.Queue)
 	if err != nil {
@@ -489,8 +574,8 @@ func (c Config) heard() (servers []raft.Server) {
 	var i uint64
 	var e raft.Log
 	err = logs.db.QueryRow("SELECT i FROM log WHERE kind=? ORDER BY i DESC LIMIT 1", raft.LogConfiguration).Scan(&i)
-	if err == nil && (at == nil || i > at.ConfigurationIndex) && logs.GetLog(i, &e) == nil {
-		servers = raft.DecodeConfiguration(e.Data).Servers
+	if err == nil && logs.GetLog(i, &e) == nil {
+		add(raft.DecodeConfiguration(e.Data).Servers)
 	}
 	return servers
 }
@@ -517,22 +602,18 @@ func SetLineage(q *store.Claim, name string) error {
 // its log goes first: a member that forgot its votes must not vote under its name
 // again. The group's name stays, and so do the members' addresses, so that a home
 // that is cut short here still knows which queue may replace its copy, and where.
-func Forget(q *store.Claim) error {
-	if known := (Config{Queue: q}).heard(); len(known) != 0 {
-		raw, err := json.Marshal(known)
-		if err == nil {
-			err = localfs.WriteDurable(membersPath(q), raw)
-		}
-		if err != nil {
-			return err
-		}
-	}
+// term is for Admit, or 0.
+func Forget(q *store.Claim, term uint64) error {
+	known := (Config{Queue: q}).heard()
 	if err := os.Remove(q.Proof()); err == nil {
 		err = localfs.SyncParent(q.Proof())
 		if err != nil {
 			return err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := (hint{term, known}).keep(q); err != nil {
 		return err
 	}
 	all, err := os.ReadDir(q.Dir())
@@ -549,7 +630,7 @@ func Forget(q *store.Claim) error {
 
 // ForgetGroup does so for a queue that no longer runs.
 func ForgetGroup(q *store.Claim) error {
-	if err := Forget(q); err != nil {
+	if err := Forget(q, 0); err != nil {
 		return err
 	}
 	return SetLineage(q, "") // last: an old copy without it could join another queue

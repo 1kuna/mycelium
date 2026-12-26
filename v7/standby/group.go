@@ -288,24 +288,43 @@ func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 		g.place(servers, g.self(), net.JoinHostPort(here.String(), port))
 	}
 	at := net.JoinHostPort(from.String(), strconv.Itoa(r.Port))
-	if g.place(servers, id, at) {
-		return copy
-	}
-	for _, s := range servers {
-		if s.ID != g.self() && MachineOf(s.ID) == MachineOf(id) { // it lost its copy and begins another
-			if !g.leaves("begins again among", s.ID) {
-				return copy
-			}
+	in, stays := g.place(servers, id, at), false
+	if old := alias(servers, id); old != "" && old != g.self() { // it lost its copy and begins another
+		// The group may need the old name's vote, which this machine gives once it
+		// is a member itself. So it becomes one beside that.
+		stays = !g.leaves("begins again among", old) && g.fit(g.Machines(), id)
+		if servers = g.Node.Servers(); stays {
+			g.place(servers, old, at)
 			servers = g.Node.Servers()
 		}
 	}
-	if !r.Home && !slices.Contains(g.pick(servers), MachineOf(id)) {
+	if in || !stays && !r.Home && !slices.Contains(g.pick(servers), MachineOf(id)) {
 		return copy
 	}
-	if g.did("joins", id, g.Node.Raft.AddNonvoter(id, raft.ServerAddress(at), 0, changeWait)) {
+	if g.did("joins", id, g.Node.Raft.AddNonvoter(id, spelled(servers, id, at), 0, changeWait)) {
 		delete(g.ordered, MachineOf(id))
 	}
 	return copy
+}
+
+// alias is another name that the group still has for a member's machine.
+func alias(servers []raft.Server, id raft.ServerID) raft.ServerID {
+	for _, s := range servers {
+		if s.ID != id && MachineOf(s.ID) == MachineOf(id) {
+			return s.ID
+		}
+	}
+	return ""
+}
+
+// spelled is an address as id can have it. Raft allows no two members at one, so
+// another name of the same machine has it with a zero before the port.
+func spelled(servers []raft.Server, id raft.ServerID, at string) raft.ServerAddress {
+	for slices.ContainsFunc(servers, func(s raft.Server) bool { return s.ID != id && string(s.Address) == at }) {
+		i := strings.LastIndex(at, ":") + 1
+		at = at[:i] + "0" + at[i:]
+	}
+	return raft.ServerAddress(at)
 }
 
 const changeWait = 10 * time.Second
@@ -315,12 +334,18 @@ func (g *Group) heardLately(id raft.ServerID) bool {
 	return id == g.self() || ok && g.Now().Sub(h.at) <= silentFor
 }
 
-// safe reports whether the queue goes on with these voters: most of them were
-// heard lately. Every change of the voters asks it first.
+// answers reports whether raft gets answers in this voter's name: also from a
+// machine that is a member under a new one.
+func (g *Group) answers(id raft.ServerID) bool {
+	return g.heardLately(id) || slices.ContainsFunc(g.Node.Servers(), func(s raft.Server) bool { return MachineOf(s.ID) == MachineOf(id) && g.heardLately(s.ID) })
+}
+
+// safe reports whether the queue goes on with these voters: most of them
+// answer. Every change of the voters asks it first.
 func (g *Group) safe(vote []raft.ServerID) bool {
 	n := 0
 	for _, id := range vote {
-		if g.heardLately(id) {
+		if g.answers(id) {
 			n++
 		}
 	}
@@ -368,14 +393,18 @@ func (g *Group) did(what string, id raft.ServerID, f raft.IndexFuture) bool {
 // whether id is a member.
 func (g *Group) place(servers []raft.Server, id raft.ServerID, at string) bool {
 	i := slices.IndexFunc(servers, func(s raft.Server) bool { return s.ID == id })
-	if i < 0 || string(servers[i].Address) == at {
-		return i >= 0
+	if i < 0 {
+		return false
+	}
+	to := spelled(servers, id, at)
+	if servers[i].Address == to {
+		return true
 	}
 	change := g.Node.Raft.AddNonvoter
 	if servers[i].Suffrage == raft.Voter {
 		change = g.Node.Raft.AddVoter
 	}
-	if err := change(id, raft.ServerAddress(at), 0, changeWait).Error(); err != nil {
+	if err := change(id, to, 0, changeWait).Error(); err != nil {
 		log.Printf("queue: %s is now at %s, not noted: %v", MachineOf(id), at, err)
 	}
 	return true
@@ -403,7 +432,7 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 		case g.gone(s.ID) || !g.fit(fleet, s.ID):
 			g.leaves("leaves", s.ID)
 			return ""
-		case g.upToDate(s.ID):
+		case g.upToDate(s.ID) && alias(servers, s.ID) == "": // or one machine could have two votes
 			wait = append(wait, s.ID)
 		}
 	}
@@ -440,7 +469,7 @@ func (g *Group) Step() (moveTo raft.ServerID) {
 		if len(out) == 0 {
 			break
 		}
-		if i := slices.IndexFunc(out, func(id raft.ServerID) bool { return !g.heardLately(id) }); i >= 0 { // one that died first
+		if i := slices.IndexFunc(out, func(id raft.ServerID) bool { return !g.answers(id) }); i >= 0 { // one that died first
 			out[0] = out[i]
 		}
 		if len(wait) > 0 {

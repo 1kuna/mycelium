@@ -445,7 +445,7 @@ func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error
 	}
 	for {
 		var told contract.SeatReply
-		err := m.call(ctx, reach, contract.RouteSeatReport, standby.Report{}, &told)
+		term, err := m.call(ctx, reach, contract.RouteSeatReport, standby.Report{}, &told)
 		if err == nil && told.Lineage != line {
 			err = errors.New("the queue that runs elsewhere isn't the one this copy is of")
 			if !m.home {
@@ -454,7 +454,7 @@ func (m *member) mend(ctx context.Context, reach http.RoundTripper, damage error
 		}
 		if err == nil {
 			log.Printf("queue: this computer's copy is damaged, so it gets a new one from the computer that runs the queue. Look for a failing disk here. %v", damage)
-			return standby.Forget(m.c.Queue)
+			return standby.Forget(m.c.Queue, term)
 		}
 		select {
 		case <-ctx.Done():
@@ -525,35 +525,37 @@ func (m *member) setNode(n *standby.Node, known []raft.Server) {
 	}
 }
 
-// call sends one request to the machine that runs the queue.
-func (m *member) call(ctx context.Context, reach http.RoundTripper, route string, in, out any) error {
+// call sends one request to the machine that runs the queue. A majority confirmed
+// that one in the term it returns.
+func (m *member) call(ctx context.Context, reach http.RoundTripper, route string, in, out any) (term uint64, err error) {
 	method, path, _ := strings.Cut(route, " ")
 	var body io.Reader
 	if in != nil {
 		data, err := json.Marshal(in)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		body = bytes.NewReader(data)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, "https://"+queueSeat+path, body)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("Authorization", "Bearer "+m.c.Package.Token)
 	resp, err := reach.RoundTrip(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("the queue answered %s", resp.Status)
+		return 0, fmt.Errorf("the queue answered %s", resp.Status)
 	}
+	term, _ = strconv.ParseUint(resp.Header.Get(standby.TermHeader), 10, 64)
 	if out == nil {
 		_, err = io.Copy(io.Discard, resp.Body)
-		return err
+		return term, err
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
+	return term, json.NewDecoder(resp.Body).Decode(out)
 }
 
 const queueSeat = "queue" // stands for whichever machine runs it
@@ -572,15 +574,19 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 			tell, cancel := context.WithTimeout(ctx, 15*time.Second)
 			var told contract.SeatReply
 			line, err := standby.Lineage(m.c.Queue)
+			var term uint64
 			if err == nil {
 				said := node.Report()
 				said.Port, said.Lineage, said.Home = port, line, m.home
-				err = m.call(tell, reach, contract.RouteSeatReport, said, &told)
+				term, err = m.call(tell, reach, contract.RouteSeatReport, said, &told)
 			}
 			cancel()
 			switch {
-			case err != nil || told.Lineage == line:
+			case err != nil:
+			case told.Lineage == line:
+				node.Admit(term)
 			case line == "": // from now on the others can reach it
+				node.Admit(term)
 				if err = standby.SetLineage(m.c.Queue, told.Lineage); err == nil {
 					continue
 				}
@@ -657,7 +663,7 @@ func (m *member) handBackReports(ctx context.Context, reach http.RoundTripper, i
 	for _, g := range groups {
 		for _, r := range g.Reports {
 			ask, cancel := context.WithTimeout(ctx, time.Minute)
-			err := m.call(ask, reach, "POST "+feedback.Path, r.Report, nil)
+			_, err := m.call(ask, reach, "POST "+feedback.Path, r.Report, nil)
 			cancel()
 			if err != nil {
 				return err
