@@ -2538,6 +2538,36 @@ func TestProductionParityOnConcreteKind(t *testing.T) {
 	}
 }
 
+func TestCardMaintenanceRecovery(t *testing.T) {
+	m := node("worker", 8, 32, card{"cuda:0", "cuda", 16})
+	j := cardJob("render", "cuda", 1, 1, 1, 4)
+	s := snapshot([]contract.MachineView{m}, j)
+	host := &s.Machines[0]
+	host.DevicesOff = map[string]string{"cuda:0": "maintenance"}
+	r := planChecked(t, s).Reasons[j.ID]
+	if r.Code != contract.ReasonMachineOff || r.Next != "myce host on worker cuda:0" {
+		t.Errorf("card maintenance recovery: %+v", r)
+	}
+	host.Off = "" // What whole-host on clears.
+	if st := startOf(planChecked(t, s), j.ID); st != nil {
+		t.Fatal("whole-host on unexpectedly cleared card maintenance")
+	}
+	delete(host.DevicesOff, "cuda:0") // What device on clears.
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("job did not start after clearing device maintenance")
+	}
+
+	host.Inventory.Devices[0].Fault = "driver_unavailable"
+	r = planChecked(t, s).Reasons[j.ID]
+	if !strings.Contains(r.Next, "repair") || strings.Contains(r.Next, "myce host on") {
+		t.Errorf("worker quarantine recovery: %+v", r)
+	}
+	host.Inventory.Devices[0].Fault = ""
+	if st := startOf(planChecked(t, s), j.ID); st == nil {
+		t.Fatal("job did not start after a healthy inventory report")
+	}
+}
+
 func TestFailedQualificationOnShardSet(t *testing.T) {
 	m := node("a", 8, 32, card{"cuda:0", "cuda", 16}, card{"cuda:1", "cuda", 16}, card{"cuda:2", "cuda", 16})
 	j := cardJob("shards", "cuda", 1, 1, 1, 24)

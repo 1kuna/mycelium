@@ -452,7 +452,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	var r contract.Reason
 	switch {
 	case mv.Off != "":
-		r = p.reason(contract.ReasonMachineOff, mv.ID, nil, mv.Off)
+		r = mv.MaintenanceReason(nil, mv.Off)
 	case mv.Silent || !mv.Fresh:
 		by := p.soon(m)
 		r = p.reason(contract.ReasonMachineSilent, mv.ID, &by, "")
