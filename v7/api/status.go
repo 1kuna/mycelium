@@ -311,8 +311,10 @@ func alertNext(a contract.Alert) string {
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
 		return "check the webhook receivers"
-	case "host_faults", "device_fault":
-		return "inspect " + a.Machine + " with myce host status " + a.Machine + " --history"
+	case "device_fault":
+		return "check " + a.Machine + " and its device inventory with myce status --sections machines"
+	case "host_faults":
+		return "check " + a.Machine + " and the retained job failures with myce status --history"
 	}
 	return "myce status --sections health"
 }
