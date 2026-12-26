@@ -898,6 +898,14 @@ func Check(path, entry string) error {
 		}
 		return nil
 	}
-	_, err = decodeBatch(data, path)
+	sub, err := decodeBatch(data, path)
+	if err != nil {
+		return err
+	}
+	if sub.Spec.Pipeline != nil {
+		_, _, err = sub.Spec.PreparePipeline()
+	} else {
+		_, err = sub.Spec.PrepareJob()
+	}
 	return err
 }
