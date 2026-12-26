@@ -282,6 +282,28 @@ func TestDarwinRotationPersistsUnusableUIDs(t *testing.T) {
 	}
 }
 
+func TestDarwinRetirementStatusRejectsPartialReport(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "status")
+	if got := readDarwinRetirementStatus(path); got.Retired != 0 || got.Fault != "" {
+		t.Fatalf("missing optional status: %+v", got)
+	}
+	if err := os.WriteFile(path, []byte(`{"retired":4,"known_bytes":"unreadable","fault":"old fault"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readDarwinRetirementStatus(path); got.Retired != 0 || got.Fault != "macOS job retirement status could not be decoded" {
+		t.Fatalf("damaged report looked like a current reading: %+v", got)
+	}
+	if got := readDarwinRetirementStatus(filepath.Dir(path)); got.Fault != "macOS job retirement status could not be read" {
+		t.Fatalf("read error was hidden: %+v", got)
+	}
+	if err := os.WriteFile(path, []byte(`{"retired":4,"known_bytes":42,"fault":"disk floor"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readDarwinRetirementStatus(path); got.Retired != 4 || got.KnownBytes != 42 || got.Fault != "disk floor" {
+		t.Fatalf("replaced report did not recover: %+v", got)
+	}
+}
+
 func TestDarwinRetirementStatus(t *testing.T) {
 	ledger := darwinRotationLedger{Retired: []darwinRetiredAccount{{
 		UID: 1 << 30, Residue: []darwinResidue{

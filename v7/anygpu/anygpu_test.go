@@ -228,6 +228,20 @@ func TestInstallAndReport(t *testing.T) {
 	}
 }
 
+func TestReadReportRejectsNull(t *testing.T) {
+	dir := t.TempDir()
+	reports := filepath.Join(dir, "reports")
+	if err := os.Mkdir(reports, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reports, "1.json"), []byte("null"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadReport(dir); err == nil || got.Loaded {
+		t.Fatalf("null report = %+v, %v; want an error and no loaded evidence", got, err)
+	}
+}
+
 // The layer calls an ordinary operation right on this machine's GPU, and a
 // wrong one wrong, in each number format and in every way one once passed. It
 // needs a GPU and a Python with PyTorch:

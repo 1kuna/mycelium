@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -135,11 +136,49 @@ func (r *stopReq) keep(dirs contract.AttemptDirs) {
 // stopBefore is what an earlier worker asked of the tree, if anything.
 func stopBefore(dirs contract.AttemptDirs) (r stopReq, ok bool) {
 	data, err := os.ReadFile(stopFile(dirs))
-	var s stopping
-	if err != nil || json.Unmarshal(data, &s) != nil {
+	if errors.Is(err, os.ErrNotExist) {
 		return r, false
 	}
-	return stopReq{cause: s.Cause, save: s.Save, kill: s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
+	var s struct {
+		stopping
+		Save, Kill *bool
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &s)
+		if err == nil && (s.Save == nil || s.Kill == nil) {
+			err = errors.New("missing stop flags")
+		}
+	}
+	if err != nil {
+		log.Printf("worker: %s: could not recover previous stop request: %v", dirs.Root, err)
+		return r, false
+	}
+	return stopReq{cause: s.Cause, save: *s.Save, kill: *s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
+}
+
+func (a *attempt) previousStop() (stopReq, bool) {
+	r, ok := stopBefore(a.dirs)
+	if !ok || !a.launch.SavesWhole || !r.save || r.kill || r.wall {
+		return r, ok
+	}
+	switch r.cause {
+	case contract.StopCancel, contract.StopMemory, contract.StopSplit:
+		return r, true
+	}
+	stop, err := os.Stat(stopFile(a.dirs))
+	if err != nil {
+		return r, true
+	}
+	marker, err := os.Lstat(filepath.Join(a.dirs.Checkpoint, contract.CheckpointRefused))
+	if err != nil || !marker.Mode().IsRegular() || !marker.ModTime().After(stop.ModTime()) {
+		return r, true
+	}
+	if why, refused := saveRefused(a.dirs.Checkpoint); refused {
+		// The guest refused this stop before the earlier worker could clear it.
+		a.stays = why
+		return stopReq{}, false
+	}
+	return r, true
 }
 
 func stopFile(dirs contract.AttemptDirs) string { return filepath.Join(dirs.Root, "stopping") }

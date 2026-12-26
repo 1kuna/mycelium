@@ -749,3 +749,23 @@ func TestLaneUsesNewAddressForExistingLoan(t *testing.T) {
 		t.Fatal("the donor did not receive the release at its current address")
 	}
 }
+
+type endedGuestProcess struct {
+	contract.Process
+	done <-chan contract.Exit
+}
+
+func (p endedGuestProcess) Done() <-chan contract.Exit { return p.done }
+
+func TestInvalidGuestReceiptDoesNotConfirmExit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "use")
+	write(t, path, `{"Over":true,"Away":true,"RAM":"invalid"}`)
+	done := make(chan contract.Exit, 1)
+	done <- contract.Exit{}
+	close(done)
+
+	got := <-follow(endedGuestProcess{done: done}, path).Done()
+	if got.Cause == nil || got.Cause.Code != "guest_failed" || got.PutAway {
+		t.Fatalf("invalid guest receipt confirmed exit: %+v", got)
+	}
+}

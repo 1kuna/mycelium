@@ -235,6 +235,9 @@ func closeInheritedFiles(first int) error {
 // which may have restarted meanwhile. Every way it ends records an exit:
 // the launcher's report of the command, or the host's fault.
 func supervise(path string, disposable bool) int {
+	// Handled, not ignored: an ignored disposition would pass to the job at
+	// exec. A write to the worker's stream after it restarts must not end us.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	// fd 3 carries the exit to the worker that started this tree, so a full
 	// or unwritable disk never hides it from that worker. After a worker
 	// restart nobody reads it, and the record file is what the next one reads.
@@ -398,9 +401,6 @@ func supervise(path string, disposable bool) int {
 	}
 	terms := make(chan os.Signal, 1)
 	signal.Notify(terms, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
-	// Handled, not ignored: an ignored disposition would pass to the job at
-	// exec. A write to the worker's stream after it restarts must not end us.
-	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	// A cgroup survives the supervisor. Leave its teardown to the worker,
 	// which can reach even members hidden from a process table scan.
 	if !p.KernelGroup {
@@ -426,17 +426,7 @@ func supervise(path string, disposable bool) int {
 	copied := make(chan struct{})
 	go func() {
 		defer close(copied)
-		buf := make([]byte, 32<<10)
-		for {
-			n, err := outR.Read(buf)
-			if n > 0 {
-				log.Write(buf[:n])
-				os.Stdout.Write(buf[:n]) // the worker's stream; gone after a worker restart
-			}
-			if err != nil {
-				return
-			}
-		}
+		relaySupervisorOutput(outR, log, os.Stdout, os.Stderr)
 	}()
 	go func() {
 		for sig := range terms {
@@ -552,6 +542,24 @@ func supervise(path string, disposable bool) int {
 	outR.SetReadDeadline(time.Now().Add(time.Second))
 	<-copied
 	return finish(rec)
+}
+
+func relaySupervisorOutput(out io.Reader, spool, live, diagnostics io.Writer) {
+	buf := make([]byte, 32<<10)
+	reported := false
+	for {
+		n, err := out.Read(buf)
+		if n > 0 {
+			if _, writeErr := spool.Write(buf[:n]); writeErr != nil && !reported {
+				fmt.Fprintln(diagnostics, "mycelium runtime: could not write the attempt log")
+				reported = true
+			}
+			live.Write(buf[:n]) // the worker's stream; gone after a worker restart
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 type sandboxSetupOutput []byte

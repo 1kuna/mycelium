@@ -740,3 +740,34 @@ func TestQueueOpensTheConfiguredDatabase(t *testing.T) {
 		t.Fatal("opened queue.db instead of the configured database")
 	}
 }
+
+type failedDevListener struct {
+	net.Listener
+	err error
+}
+
+func (l failedDevListener) Accept() (net.Conn, error) { return nil, l.err }
+
+func TestDevReportsListenerFailureAfterBind(t *testing.T) {
+	listenerErr := errors.New("generated listener failure")
+	closed := false
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	code, err := sessionWithListener(ctx, []string{"--", "unused"}, nil, io.Discard, io.Discard,
+		func(Options) (Running, error) {
+			return Running{
+				Handler: http.NotFoundHandler(),
+				Workers: func(ctx context.Context, _ string) error { <-ctx.Done(); return nil },
+				Close:   func() error { closed = true; return nil },
+			}, nil
+		}, func(network, addr string) (net.Listener, error) {
+			l, err := net.Listen(network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return failedDevListener{l, listenerErr}, nil
+		})
+	if code != 1 || !errors.Is(err, listenerErr) || !closed {
+		t.Fatalf("listener failure returned code %d, error %v, queue closed %t", code, err, closed)
+	}
+}
