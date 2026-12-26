@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -568,11 +569,16 @@ func (n *named) places(outputs []string) []string {
 	if len(names) > 0 {
 		cmd := git(n.ctx, n.root, "check-ignore", "-z", "--stdin")
 		cmd.Stdin = strings.NewReader(strings.Join(names, "\x00") + "\x00")
-		out, _ := cmd.Output() // exits 1 when nothing is ignored
+		out, err := cmd.Output()
+		// Git can report some ignored paths before rejecting a later path.
 		found := strings.Split(string(out), "\x00")
 		slices.Sort(found)
 		for _, name := range found {
 			add(name)
+		}
+		var exit *exec.ExitError
+		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 1) {
+			n.notes = append(n.notes, fmt.Sprintf("could not find ignored return paths (%v). Declare outputs explicitly to bring them back", err))
 		}
 	}
 	for _, name := range slices.Sorted(maps.Keys(n.homes())) {

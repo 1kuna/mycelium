@@ -233,7 +233,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
 	sent.Homes = names.homes()
-	cmd.Discovery.Named, cmd.Discovery.Notes = names.sent, names.notes
+	cmd.Discovery.Named = names.sent
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
@@ -246,6 +246,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.Outputs[WrittenFiles] = "results"
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
+	cmd.Discovery.Notes = names.notes
 	cmd.Discovery.Inferred.Supplied = suite.supplied
 	if filed != "" {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, filed)

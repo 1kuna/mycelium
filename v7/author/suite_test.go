@@ -543,6 +543,26 @@ func TestNameFiles(t *testing.T) {
 	}
 }
 
+func TestReturnReportsUnavailableIgnoredPaths(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{".gitignore": "out/\n"})
+	n := named{ctx: t.Context(), root: dir, keep: []string{"out", "tracked"}}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"out", "declared"}) || len(n.notes) != 0 {
+		t.Fatalf("normal discovery: places=%q notes=%q", got, n.notes)
+	}
+	n.keep = []string{"tracked"}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"declared"}) || len(n.notes) != 0 {
+		t.Fatalf("no ignored paths: places=%q notes=%q", got, n.notes)
+	}
+	n.keep = []string{"out"}
+	if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"declared"}) ||
+		len(n.notes) != 1 || !strings.Contains(n.notes[0], "could not find ignored return paths") {
+		t.Fatalf("failed discovery: places=%q notes=%q", got, n.notes)
+	}
+}
+
 func TestTrials(t *testing.T) {
 	commands := trialCommands(t.TempDir(), []string{"python", "try.py", "--out", "r{}.json", "{}"}, []string{"1", "--seed 2", "1"})
 	pieces, err := trialPieces(commands, []string{"1", "--seed 2", "1"})
