@@ -2235,6 +2235,7 @@ await import('https://example.org/private')`,
 }
 
 func TestPortableLockSelection(t *testing.T) {
+	standInPixi(t)
 	files := map[string]string{
 		"requirements.txt": "docker==7.1.0\nruff==0.14.0\npytest[testing]==9.0.0 \\\n    --hash=sha256:" + strings.Repeat("a", 64) + "\ntorch==2.9.0 ; sys_platform == 'linux'\n",
 		"pylock.toml":      "lock-version = '1.0'\ncreated-by = 'uv'\n[[packages]]\nname = 'pytest'\nversion = '9.0.0'\nwheels = [{ url = 'https://files.pythonhosted.org/packages/pytest-9.0.0-py3-none-any.whl', size = 1, hashes = { sha256 = '" + strings.Repeat("a", 64) + "' } }]\n",
