@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/contract"
@@ -606,4 +607,48 @@ func TestMemoryStopWaitsForCommandStart(t *testing.T) {
 	h.clock.Advance(contract.MemoryPeriod)
 	h.w.observe(h.ctx, false)
 	h.until(func() bool { _, kill, _ := p.state(); return kill == 1 }, false)
+}
+
+// A host read can omit RAM without failing the rest of the sample. An idle
+// machine has no periodic memory-only readings to repair that report.
+func TestMissingRAMAtCheckin(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		t.Run(fmt.Sprint("persistent=", persistent), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newHarness(t)
+				defer h.stop()
+				pools := h.prober.sample.Pools
+				h.prober.sample.Pools = nil
+				go h.w.sampleLoop(h.ctx)
+				synctest.Wait()
+				if !persistent {
+					h.prober.sample.Pools = pools
+				}
+				h.w.cycle(h.ctx)
+				synctest.Wait()
+				if len(h.api.last().Sample.Pools) != 0 {
+					t.Fatal("reported unmeasured RAM")
+				}
+				if h.prober.memoryReads != 1 {
+					t.Fatalf("got %d immediate memory reads, want one", h.prober.memoryReads)
+				}
+				if persistent {
+					if len(h.w.wake) != 0 {
+						t.Fatal("missing RAM triggered another check-in")
+					}
+					return
+				}
+				select {
+				case <-h.w.wake:
+				default:
+					t.Fatal("recovered RAM did not wake check-in")
+				}
+				h.w.cycle(h.ctx)
+				synctest.Wait()
+				if s := h.api.last().Sample; s.MemoryStale || !slices.Equal(s.Pools, pools) || h.prober.memoryReads != 1 || len(h.w.wake) != 0 {
+					t.Fatalf("recovery: %+v", s)
+				}
+			})
+		})
+	}
 }
