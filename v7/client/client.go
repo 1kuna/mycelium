@@ -70,9 +70,6 @@ func New(c Config) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	if c.HTTP == nil && c.JoiningFile != "" && pin != "" {
-		c.HTTP = &http.Client{Transport: savedAddress(c.Queue, c.JoiningFile, pin)}
-	}
 	return build(c, pin)
 }
 
@@ -107,7 +104,9 @@ func build(c Config, pin string) (*Client, error) {
 	hc := c.HTTP
 	if hc == nil {
 		hc = &http.Client{Transport: http.DefaultTransport}
-		if pin != "" {
+		if pin != "" && c.JoiningFile != "" {
+			hc.Transport = savedAddress(c.Queue, c.JoiningFile, pin)
+		} else if pin != "" {
 			hc.Transport = contract.PinnedTransport(pin)
 		}
 	}
