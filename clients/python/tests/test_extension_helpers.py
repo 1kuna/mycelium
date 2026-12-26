@@ -50,7 +50,7 @@ class ExtensionClientTests(unittest.TestCase):
                  patch.object(client, "_file_request", side_effect=request):
                 ref = client.upload_file(source, project="demo", class_="experiment")
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
-        self.assertEqual(calls, ["HEAD", "POST", "HEAD", "HEAD", "PATCH"])
+        self.assertEqual(calls, ["HEAD", "POST", "PATCH"])
 
     def test_upload_bodies_share_the_quiet_rate(self):
         with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
@@ -138,6 +138,8 @@ class ExtensionClientTests(unittest.TestCase):
             response = io.BytesIO()
             response.headers = {"Upload-Offset": str(len(body) if method == "PATCH" else 0),
                                 "Upload-Length": str(len(body)), "Content-Length": str(len(body)), "ETag": '"' + sha + '"'}
+            if method == "POST":
+                response.headers = {}  # Older queues require a separate progress lookup.
             return response
 
         with tempfile.TemporaryDirectory() as folder:
@@ -169,6 +171,8 @@ class ExtensionClientTests(unittest.TestCase):
                         reply = io.BytesIO()
                         reply.headers = {"Upload-Offset": str(4 if method == "PATCH" else 0), "Upload-Length": "4",
                                          "Content-Length": "4", "ETag": '"' + digest + '"'}
+                        if method == "POST" and phase == "HEAD":
+                            reply.headers = {}
                         if "/blobs/" in endpoint:
                             if not published:
                                 raise APIError(404, "missing")
@@ -236,7 +240,7 @@ class ExtensionClientTests(unittest.TestCase):
                     if "/blobs/" in endpoint:
                         if not published:
                             raise APIError(404, "missing")
-                    elif method == "HEAD":
+                    elif method == "POST":
                         # Identity was computed before any requests. Change the
                         # opened source before its PATCH body is captured.
                         source.write_bytes(changed)

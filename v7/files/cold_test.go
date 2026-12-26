@@ -576,7 +576,7 @@ func TestUploadRefusalSaysWhatWouldMakeRoom(t *testing.T) {
 			}
 		})(s)
 		var api *contract.APIError
-		if err := s.createUpload(ref); !errors.As(err, &api) || api.Code != contract.CodeFileStoreCapacity || !told {
+		if _, err := s.createUpload(ref); !errors.As(err, &api) || api.Code != contract.CodeFileStoreCapacity || !told {
 			t.Fatalf("upload: %v, told %v", err, told)
 		}
 	}

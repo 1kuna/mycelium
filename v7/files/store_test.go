@@ -76,7 +76,14 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	q := newQueueSide(t)
 	// The retry may land on an older queue that doesn't advertise joining.
 	cut := &cutTransport{base: q.srv.Client().Transport, after: 3 * mib}
+	var sessionHeads int
 	transport := rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodHead && strings.HasPrefix(req.URL.Path, uploadsPath) {
+			sessionHeads++
+			if !cut.cut {
+				t.Error("extra offset lookup after creation")
+			}
+		}
 		if req.Method == http.MethodPatch {
 			wantJoin := !cut.cut
 			if (req.Header.Get(joinUpload) == "1") != wantJoin || (req.Header.Get("Expect") == "100-continue") != wantJoin {
@@ -86,6 +93,8 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 		res, err := cut.RoundTrip(req)
 		if err == nil && req.Method == http.MethodPost && cut.cut {
 			res.Header.Del(joinUpload)
+			res.Header.Del("Upload-Offset")
+			res.Header.Del("Upload-Length")
 		}
 		return res, err
 	})
@@ -100,6 +109,9 @@ func TestUploadCutAtHalfResumesFromServerOffset(t *testing.T) {
 	}
 	if ref != refOf(data) {
 		t.Fatalf("ref %+v", ref)
+	}
+	if sessionHeads != 1 {
+		t.Fatalf("older queue: got %d session lookups, want 1", sessionHeads)
 	}
 	if len(cut.offsets) != 2 || cut.offsets[0] != 0 || cut.offsets[1] <= 0 || cut.offsets[1] > int64(len(data)/2) {
 		t.Fatalf("PATCH offsets %v: the retry must resume from the server's accepted offset", cut.offsets)
@@ -580,10 +592,7 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 	}
 	const body = "accepted after the index commit"
 	ref := refOf([]byte(body))
-	if err := store.createUpload(ref); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.readUpload(ref.SHA256)
+	st, err := store.createUpload(ref)
 	if err != nil {
 		t.Fatal(err)
 	}
