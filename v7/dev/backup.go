@@ -76,6 +76,9 @@ func (b *queueBackup) health() contract.QueueBackupHealth {
 }
 
 func (b *queueBackup) run(ctx context.Context) {
+	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
+		log.Printf("queue backup: %v", err)
+	}
 	cfg, err := readBackupConfig(b.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		b.status.Store(&contract.QueueBackupHealth{State: "disabled"})
@@ -85,9 +88,6 @@ func (b *queueBackup) run(ctx context.Context) {
 		b.status.Store(&contract.QueueBackupHealth{State: "refused", Reason: "invalid queue backup configuration"})
 		log.Printf("queue backup: %v", err)
 		return
-	}
-	if err := store.RemoveCopy(b.stage); err != nil { // left by a killed pass
-		log.Printf("queue backup: %v", err)
 	}
 	interval := time.Duration(cfg.IntervalSeconds) * time.Second
 	var wait time.Duration

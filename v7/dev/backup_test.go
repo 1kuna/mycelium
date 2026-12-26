@@ -343,3 +343,22 @@ func TestKilledBackupKeepsPublishedImage(t *testing.T) {
 		}
 	}
 }
+
+func TestDisabledBackupReclaimsAbandonedStaging(t *testing.T) {
+	dir := t.TempDir()
+	b := &queueBackup{dir: dir, stage: filepath.Join(dir, "queue-backup.staging")}
+	for _, suffix := range []string{"", "-wal"} {
+		if err := os.WriteFile(b.stage+suffix, []byte("interrupted copy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.run(t.Context())
+	if got := b.health(); got.State != "disabled" {
+		t.Fatalf("backup health = %+v, want disabled", got)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		if _, err := os.Stat(b.stage + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("abandoned staging %q remains: %v", suffix, err)
+		}
+	}
+}
