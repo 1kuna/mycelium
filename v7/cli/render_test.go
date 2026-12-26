@@ -219,6 +219,19 @@ func TestAttachedFailureShowsCauseOnceAndKeepsExitCode(t *testing.T) {
 	}
 }
 
+func TestAttachedFailureKeepsR677ExitCode(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.finish = func(j *contract.Job) {
+		j.State, j.Attempt = contract.StateFailed, 1
+		j.ExecutionCause = &contract.Cause{Class: "command_exit", ExitCode: ptr(37)}
+	}
+	_, diagnostic, code := runCLI(t, url, "", "run", "--wait", "--", "false")
+	if code != 37 {
+		t.Fatalf("attached failure exit %d, want 37: %q", code, diagnostic)
+	}
+}
+
 // From a project's folder, plain status is about that project.
 func TestStatusStartsWithTheCallersProject(t *testing.T) {
 	t.Chdir(project(t))
