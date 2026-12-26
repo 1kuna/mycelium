@@ -19,7 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.parse import urlsplit
 
 
@@ -1891,6 +1891,47 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relay_reports_one_outage_and_its_recovery(self):
+        errors = io.StringIO()
+        await self.relay_outage(errors)
+        self.assertEqual(errors.getvalue().splitlines(), [
+            "serving relay: gateway unavailable, retrying",
+            "serving relay: gateway connection restored",
+        ])
+
+    async def test_relay_recovers_when_stderr_is_closed(self):
+        errors = io.StringIO()
+        errors.close()
+        await self.relay_outage(errors)
+
+    async def relay_outage(self, errors):
+        from mycelium import relay
+
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        socket = MagicMock()
+        socket.__aenter__.return_value = Mock(close_code=1000)
+        session.ws_connect.side_effect = [OSError("private address"), OSError("private address"), socket]
+
+        async def stop_relay(session, ws, engine, headers, stopping, *, qualified):
+            stopping.set()
+
+        async def retry(wake, timeout):
+            wake.close()
+            raise asyncio.TimeoutError
+
+        env = {"MYCE_SIDECAR_ENGINE_URL": "http://engine.invalid", "MYCE_JOB_ID": "job", "MYCE_ATTEMPT": "1"}
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(relay, "gateway_identity", return_value=(None, {})),
+              patch.object(relay.signal, "signal"),
+              patch.object(relay, "ClientSession", return_value=session),
+              patch.object(relay.asyncio, "wait_for", retry),
+              patch.object(relay, "relay", stop_relay),
+              contextlib.redirect_stderr(errors)):
+            await relay.main("https://gateway.invalid")
+
+        self.assertEqual(session.ws_connect.call_count, 3)
+
     async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
         from mycelium.serving import Gateway, PoolState, maintain
 

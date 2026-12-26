@@ -1,6 +1,7 @@
 """Attempt main for a project gateway. Only the local engine receives prompts."""
 import asyncio
 from collections import deque
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -439,8 +440,13 @@ async def main(origin, *, qualified=False):
         if connecting:
             main_task.cancel()
 
+    def notice(message):
+        with suppress(OSError, ValueError):  # stderr is advisory
+            print(message, file=sys.stderr)
+
     signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop))
     delay = 0.25
+    disconnected = False
     timeout = ClientTimeout(total=None if qualified else 1800, connect=1800)
     async with ClientSession(timeout=timeout, trust_env=False) as session:
         # A socket loss is not a command failure. Keep the same engine and
@@ -453,6 +459,9 @@ async def main(origin, *, qualified=False):
                     connecting = False
                     if qualified and ws.protocol != QUALIFIED_TURN_PROTOCOL:
                         raise RuntimeError("gateway does not support the qualified turn contract")
+                    if disconnected:
+                        notice("serving relay: gateway connection restored")
+                        disconnected = False
                     delay = 0.25
                     await relay(session, ws, engine, headers, stopping, qualified=qualified)
                     if qualified and ws.close_code == MODEL_MISMATCH_CLOSE:
@@ -467,6 +476,11 @@ async def main(origin, *, qualified=False):
                     raise
             finally:
                 connecting = False
+            if stopping.is_set():
+                break
+            if not disconnected:
+                notice("serving relay: gateway unavailable, retrying")
+                disconnected = True
             try:
                 await asyncio.wait_for(stopping.wait(), timeout=delay)
             except asyncio.TimeoutError:
