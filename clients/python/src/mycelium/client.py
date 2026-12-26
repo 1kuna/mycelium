@@ -304,7 +304,7 @@ def _wait_notice(job: Mapping[str, Any], *, actionable_only: bool = False) -> st
 
     def show(hold):
         return hold.get("code") and (not actionable_only or
-            hold.get("owner") == "consumer" and hold["code"] in {"needs_you", "cant_run_anywhere"})
+            hold.get("owner") == "consumer" and hold["code"] in {"needs_you", "cant_run_anywhere", "parity_required"})
 
     def describe(hold):
         text = f"{hold['code']} (owner {hold['owner']})"

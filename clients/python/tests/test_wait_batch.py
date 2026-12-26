@@ -134,6 +134,29 @@ class BatchWaitTests(unittest.TestCase):
         self.assertEqual(reads, ["/api/jobs/peer?view=wait", "/api/jobs/parent?view=wait"])
         self.assertIn("fan_out", jobs[1])
 
+    def test_wait_reports_parity_required_before_blocking_again(self):
+        client = Client("http://example.invalid", "fixture")
+        hold = {"owner": "consumer", "code": "parity_required",
+                "detail": "missing production approval for linux/arm64/cpu",
+                "next": "compare outputs against the reference, then record the accepted kind with myce parity add"}
+        waiting = {"id": "example", "state": "queued", "revision": 1, "hold": hold}
+        done = dict(waiting, state="succeeded", revision=2)
+
+        for stop in (False, True):
+            with self.subTest(stop=stop), redirect_stderr(io.StringIO()) as notice:
+                with patch.object(client, "_urlopen", side_effect=[
+                    Reply({"jobs": [waiting]}), Reply({"jobs": [done]}), Reply(done),
+                ]) as requests:
+                    if stop:
+                        with self.assertRaises(WaitIntervention) as caught:
+                            client.wait("example", stop_on_intervention=True)
+                        self.assertIn(hold["next"], str(caught.exception))
+                        self.assertEqual(caught.exception.job_ids, ["example"])
+                        self.assertEqual(requests.call_count, 1)
+                    else:
+                        self.assertEqual(client.wait("example"), done)
+                        self.assertIn(hold["next"], notice.getvalue())
+
     def test_download_results_uses_parent_piece_manifests(self):
         client = Client(token="fixture")
         parent = {"id": "parent", "state": "succeeded",
