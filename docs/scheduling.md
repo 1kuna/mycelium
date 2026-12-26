@@ -54,8 +54,8 @@ matched on that kind of GPU, priced from its measured setup and run times. There
 comparisons: whole programs are compared once for each kind of work, because every rebuilt job goes on
 checking drawn operations itself, which meets a rare error far sooner than comparing one job in five would. What only a whole
 comparison shows, such as an operation nothing can judge, belongs to the program and shows in the first. That
-stands until `myce check JOB_ID --withdraw`, or until the program or the
-translation changes; then status names the command again. A kind of work is one
+stands until `myce check JOB_ID --withdraw`, or until the program, the translation, the kind of GPU
+or its driver changes, or on a Mac the macOS version, because Apple's GPU math ships with macOS; then status names the command again. A kind of work is one
 program with its words, option values, precision, settings files, environment
 and models. Plain numbers, such as a seed or a count, and data files may differ.
 Pieces of one run that do different work are different kinds. A job runs under
@@ -100,18 +100,36 @@ expire, and the marks go with them.
 
 #### What the check of each GPU operation promises
 
-Every number of an answer is judged by itself. It may be off by three times what
-right rounding does to that number: rounding the number itself, rounding what it
-was made from, or what the CPU loses on it in the same number format. How much
-its own inputs matter is measured by moving them a tiny bit, so a huge number
-beside it, or an operation that jumps to the next whole number, gives it no
-extra room. A few formulas add up numbers far larger than their answer, such as
+A number counts as judged only if a wrong one would have shown:
+
+- **Room comes from the number's own formula, never from a neighbour.** It may be off by three times what
+  right rounding does to it: rounding the number itself, rounding what it was made from, or what the CPU loses on it in the same
+  number format. How much its inputs matter is measured by moving them a tiny bit, whole numbers included, so a huge number
+  beside it, or an operation that jumps to the next whole number, gives it no extra room.
+- **The answer itself is the measure.** Where an error of more than a tenth of an answer could pass, that answer
+  isn't judged, however large the numbers on the way were.
+- **Where terms cancel, the operation is judged without signs.** The gradient of a bias before a batch norm is zero apart from rounding, so nobody can
+  tell a right one from a wrong one. The same operation is then run on the same tables without their signs, where nothing cancels. If that
+  can't be judged either, the output isn't.
+- **An answer that is one number all over says nothing,** such as only zeros. It doesn't stand in the way by itself. The kind of
+  operation is looked at again, up to eight more times and then each time its calls have doubled. If it gives anything else
+  in between, it counts as unjudged until a check has judged that.
+- **Each output counts by itself.** One that can be judged doesn't speak for one beside it that can't.
+- **All that an operation may change is compared:** what it returns, what it writes in place, also in each table of a
+  list, as optimizers do, up to 64 MB of memory on either side of a part it writes, and its other inputs, which must stay as they were.
+
+A few formulas add up numbers far larger than their answer, such as
 e^x - 1 for a small x. They get the room those numbers need, and then the error
 must look like rounding: one that is too large or too small by the same share all
 over is wrong. Infinity, minus infinity and NaN are three different answers.
 Positions, as from `argmax` or `sort`, are judged by the values found there. The
 GPU measures its own rounding at the start of the run, for each number format,
 so a new kind of GPU needs no setup.
+
+A test plants errors in the ordinary operations, their gradients and the usual optimizers: all numbers 15% or
+100% too large, negated or zero, the smaller half or tenth of them 50% off or zero, the smallest 50% off, the rounding of the largest number added to all, or every number
+moved one place on. The inputs have small numbers beside large ones, zeros, whole numbers and terms that cancel, in each number format. On an Apple and on an NVIDIA
+GPU none of these errors may count as judged. Training is held to the same rule as everything else.
 
 The smallest error it always caught, measured on GPUs of all three makers
 with lists of 1,000 to 200,000 numbers:
@@ -137,25 +155,29 @@ What it doesn't promise:
   the CPU.
 - **Only the first calls of each kind are checked:** the same operation, formats,
   number of dimensions, rough sizes and options such as `dim`. Up to eight more
-  are checked if the answer is all one value, such as zeros, or if a decimal
-  option, the order of the numbers in memory or the start of a slice differs.
+  are checked if a decimal option, the order of the numbers in memory or the start of a slice differs.
+- **What runs outside the check is unproven, not clean.** The check lives in PyTorch, inside Python. A Python started with `-E`, `-I` or `-S`, or without
+  the job's `PYTHONPATH`, runs without it. That is noticed in the job's command, in scripts the command names, and in whatever a checked Python starts, and
+  then the form stays unproven. It isn't noticed when a script starts another script that does it, or when a compiled program uses the GPU by itself.
 - **Later jobs are only sampled.** An error that only other inputs trigger, such as
   larger numbers than the checked job had, can reach the results of later jobs of
   the same kind before a drawn check meets it. They are marked once it does.
 - **A few functions lose very small answers on any GPU:** `expm1`, `erfc`,
   softplus, log-sigmoid, ELU, mish and the far tail of GELU add or subtract 1 on the
   way. Below about 0.000001 their answers aren't judged in 32-bit.
+- **An LSTM's or GRU's gradient on NVIDIA** is only held to 0.0005% of the largest number in the same table, because that library works out
+  tanh and sigmoid to about 0.00001. A small number beside a large one can be further off.
+- **64-bit numbers are held to 32-bit rounding.** Apple's GPU has no 64-bit numbers.
 - **Numbers too small for their format say nothing.** Training in float16 without a loss
   scaler gives gradients below what float16 can hold, and a right GPU then loses
   part or all of them, as the original one would. The check works out how much can be lost in each
-  call. Where that is more than a tenth of an answer, the answer isn't judged. Each output of an operation
-  counts by itself: a gradient that can be judged doesn't speak for one beside it that can't. Up to eight
-  more calls get the chance to show each. For attention over 1,000 positions in float16, with
+  call. Where that is more than a tenth of an answer, the answer isn't judged. Later calls get the chance to
+  show it. For attention over 1,000 positions in float16, with
   gradients of 0.0001, an error of up to 6% in the query's gradient still counts as checked;
   with gradients of 0.00001 on NVIDIA nothing does.
 - **Some operations nothing can judge:** sparse tables, tables with rows of
   different lengths, `lstsq`, eigenvalues of matrices that aren't symmetric, an LSTM
-  that also drops values at random, and in `myce check` anything over 1 GB. A checked job that calls one, or that has an
+  that also drops values at random, and in `myce check` anything over 1 GB. (Of a longer list, as an optimizer has, as many tables are checked as fit.) A checked job that calls one, or that has an
   answer no call could judge, never proves its form, even if its files match: the form
   stays unproven, and the reason a job waits names the operation. Operations that
   only ever gave one value, such as zeros, did agree with the CPU and don't stand in
@@ -164,6 +186,8 @@ What it doesn't promise:
   after the other, so rounding adds up too: by up to 0.05% over a million numbers in 32-bit. The check measures that for the call's own
   length and layout, and leaves unjudged what only such adding explains. In 16 bits NVIDIA's
   long running sums are off by 0.1% to 100% where Apple's are right, so a form that uses them is refused.
+- **Apple gets some operations wrong,** measured on an M4 with PyTorch 2.16: group norm of numbers that are much alike (2.5% off), histograms of
+  16-bit numbers, and fused AdamW in float16. A form that uses them so is refused.
 - **NVIDIA gets some convolutions wrong.** Its library works out some 5 × 5 convolutions of
   small images, as in AlexNet, in a faster way that is typically 0.1% off, and up to 4.5% in single numbers. The
   same card is right without that library. Such a form is refused.
@@ -196,6 +220,8 @@ during 15 minutes of training a small image network or a small transformer:
   bfloat16, one did: one number of a convolution's gradient, on Apple. Its cause is fixed. The job then runs again as written.
 - **The cost** on Apple was 0.3% (give or take 1.2) for the image network and 1.1% (0.2) for the transformer.
   First calls come on top: up to about a minute of checking at the start.
+- **A program told to stop comes first.** Its own handler for the signal runs as soon as the step of the check it met has ended,
+  and for a minute after that nothing is checked. One check takes at most 10 seconds for a first call and 30 later, and a step is a fraction of that.
 - **No check may cost the job its memory or much time.** One takes at most half of the
   memory the job was granted and doesn't hold at that moment, and no longer than 1% of the time the job
   has run so far. Both are estimated before it starts, and a call that would need more is left out. So a job
