@@ -18,6 +18,34 @@ import (
 	"mycelium/v7/files"
 )
 
+func TestSnapshotDistinguishesEmptyFileFromEmptyArchive(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"adapter.yaml": "project: sample\nentries:\n  report:\n    source: {snapshot: source.tar}\n    run: {command: [echo]}\n",
+		"source.tar":   "",
+	})
+	adapter := filepath.Join(dir, "adapter.yaml")
+	ctx := t.Context()
+	if _, release, err := LockEntry(ctx, adapter, "report", contract.Overrides{}); err == nil {
+		release()
+		t.Error("accepted a zero-byte snapshot as a tar archive")
+	} else if !strings.Contains(err.Error(), "snapshot is empty") {
+		t.Errorf("wrong refusal: %v", err)
+	}
+	var archive bytes.Buffer
+	if err := tar.NewWriter(&archive).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "source.tar"), archive.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub, _ := freezeEntry(t, adapter, "report", contract.Overrides{})
+	if err := files.UntarFile(ctx, sub.Source, t.TempDir(), false, int64(archive.Len())); err != nil {
+		t.Fatalf("could not stage valid empty tar: %v", err)
+	}
+}
+
 // A small change to a large project sends only the parts it touches, and the
 // parts unpack to the project as it is on disk.
 func TestSourceInParts(t *testing.T) {
