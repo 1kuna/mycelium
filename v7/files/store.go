@@ -676,6 +676,7 @@ func (s *Store) createUpload(ref contract.FileRef) error {
 var (
 	errUploadConflict    = errors.New("upload conflicts with an open session")
 	errUploadInterrupted = errors.New("upload request interrupted")
+	errUploadMissing     = errors.New("upload session not found")
 )
 
 // saveEvery bounds the bytes a cut connection costs: progress is synced and
@@ -769,7 +770,17 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
+	path := s.uploadPath(st.SHA256)
+	if err := s.place(context.Background(), ref, path, false); err != nil {
+		// A crash after rename can leave the completed session without its
+		// upload file, while an expiry marker still hides the destination.
+		// Discard unusable progress so the sender can open a fresh session.
+		if missing(err) {
+			if present, statErr := exists(path); !present && statErr == nil {
+				s.clearUpload(st.SHA256)
+				return errUploadMissing
+			}
+		}
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))

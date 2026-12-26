@@ -71,6 +71,8 @@ func writeFailure(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "file_upload_integrity", "uploaded bytes do not match the declared SHA-256 and size")
 	case errors.Is(err, errUploadConflict):
 		writeError(w, http.StatusConflict, "file_upload_conflict", "upload conflicts with stored state")
+	case errors.Is(err, errUploadMissing):
+		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
 	case errors.Is(err, errUploadInterrupted), errors.Is(err, context.Canceled):
 		writeError(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
 	default:
@@ -361,8 +363,7 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 
 func uploadReadFailure(w http.ResponseWriter, err error) {
 	if missing(err) {
-		writeError(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the stored file before resuming")
-		return
+		err = errUploadMissing
 	}
 	writeFailure(w, err)
 }
