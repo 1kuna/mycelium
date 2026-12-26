@@ -425,7 +425,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		_ = pipe.SetReadDeadline(time.Now())
 		close(cancelled)
 	})
-	reader := bufio.NewReader(pipe)
+	// Match the launcher's status scanner. Even 1 KiB of captured setup
+	// stderr can exceed the default 4 KiB buffer after JSON escaping.
+	reader := bufio.NewReaderSize(pipe, bufio.MaxScanTokenSize)
 	line, err := reader.ReadSlice('\n')
 	if !stop() {
 		<-cancelled
