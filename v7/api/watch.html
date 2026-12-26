@@ -146,7 +146,15 @@ function pc(id,name,os){
   return hide?a.k+' '+a.n:a.name;
 }
 const work=name=>hide?'job':name;
-function reason(text){if(hide)for(const a of alias.values())if(a.name)text=text.split(a.name).join(a.k+' '+a.n);return text}
+function reason(text){
+  if(!hide)return text;
+  const names=new Map();
+  for(const a of alias.values())if(a.name)names.set(a.name,a.k+' '+a.n);
+  if(!names.size)return text;
+  const pattern=[...names.keys()].sort((a,b)=>b.length-a.length)
+    .map(name=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|');
+  return text.replace(new RegExp(pattern,'g'),name=>names.get(name));
+}
 $('names').onclick=()=>{hide=!hide;label();alerts();if(now)tell(now)};
 function label(){
   const tip=$('tip');
