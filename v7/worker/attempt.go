@@ -602,7 +602,7 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				act.Overlay != nil && act.Overlay.Root == view.ViewRoot && act.Overlay.Image == act.Dir
 			if act.View == nil || !ownsView {
 				act.CloseViews()
-				w.cfg.Envs.Release(act.Key)
+				w.cfg.Envs.Release(act.ReleaseKey())
 				return contract.Activation{}, errors.New("public environment did not return an attempt-owned view")
 			}
 			return act, nil
@@ -843,7 +843,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
 		if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
-			a.envKeys = append(a.envKeys, act.Key)
+			a.envKeys = append(a.envKeys, act.ReleaseKey())
 		}
 		if res, stopped := w.interrupted(a); stopped {
 			return res, nil
@@ -911,6 +911,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		MemoryLimit:     l.MemoryLimit,
 		Isolation:       l.Variant.Isolation,
 		Network:         l.Variant.Network,
+		EnvironmentLoan: act.Loan,
 		ReadRoots:       append(withRoot(w.cfg.Node.ReadRoots, act.Dir), act.SidecarRoots...),
 		ExecRoots:       append(withRoot(w.cfg.Node.ExecRoots, act.Dir), act.SidecarRoots...),
 		EnvOverlay:      act.Overlay,
@@ -1370,7 +1371,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
-	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
+	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDALocked(a) {
 		return nil
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
@@ -1383,6 +1384,12 @@ func (w *worker) admitStart(a *attempt) error {
 }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sharedCUDALocked(a)
+}
+
+func (w *worker) sharedCUDALocked(a *attempt) bool {
 	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})

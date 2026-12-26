@@ -302,8 +302,8 @@ func strictJSON(data []byte, v any) error {
 	if err := d.Decode(v); err != nil {
 		return err
 	}
-	if d.More() {
-		return errors.New("body holds more than one JSON value")
+	if err := d.Decode(new(json.RawMessage)); err != io.EOF {
+		return errors.New("body must contain exactly one JSON value")
 	}
 	return nil
 }

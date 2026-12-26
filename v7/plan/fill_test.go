@@ -30,6 +30,13 @@ func TestReplayRankPreservingFill(t *testing.T) {
 					jobs = append(jobs, j)
 				}
 				p := New().Plan(snapshot(machines, jobs...))
+				hosts, started := map[string]bool{}, map[string]bool{}
+				for _, st := range p.Starts {
+					if hosts[st.Machine] || started[st.Job] {
+						t.Fatalf("eligibility %03b: repeated host or job in starts %+v", masks, p.Starts)
+					}
+					hosts[st.Machine], started[st.Job] = true, true
+				}
 				got := 0
 				for i, j := range jobs {
 					if st := startOf(p, j.ID); st != nil {

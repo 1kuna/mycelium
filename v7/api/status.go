@@ -849,18 +849,40 @@ func (s *server) status(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
 	w.Header().Set("Content-Type", "application/json")
-	for _, enc := range strings.Split(r.Header.Get("Accept-Encoding"), ",") {
-		if strings.EqualFold(strings.TrimSpace(strings.SplitN(enc, ";", 2)[0]), "gzip") {
-			w.Header().Set("Content-Encoding", "gzip")
-			z := statusGzipWriters.Get().(*gzip.Writer)
-			z.Reset(w)
-			_, _ = z.Write(data)
-			_ = z.Close()
-			// Drop the response writer reference even after a failed write.
-			z.Reset(io.Discard)
-			statusGzipWriters.Put(z)
-			return
-		}
+	if acceptsGzip(r.Header.Values("Accept-Encoding")) {
+		w.Header().Set("Content-Encoding", "gzip")
+		z := statusGzipWriters.Get().(*gzip.Writer)
+		z.Reset(w)
+		_, _ = z.Write(data)
+		_ = z.Close()
+		// Drop the response writer reference even after a failed write.
+		z.Reset(io.Discard)
+		statusGzipWriters.Put(z)
+		return
 	}
 	_, _ = w.Write(data)
+}
+
+func acceptsGzip(headers []string) bool {
+	any := false
+	for _, header := range headers {
+		for _, coding := range strings.Split(header, ",") {
+			name, param, _ := strings.Cut(coding, ";")
+			name = strings.ToLower(strings.TrimSpace(name))
+			if name != "gzip" && name != "*" {
+				continue
+			}
+			allowed := true
+			if param != "" {
+				key, value, ok := strings.Cut(strings.TrimSpace(param), "=")
+				q, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+				allowed = ok && strings.EqualFold(strings.TrimSpace(key), "q") && err == nil && q > 0 && q <= 1
+			}
+			if name == "gzip" {
+				return allowed
+			}
+			any = allowed
+		}
+	}
+	return any
 }

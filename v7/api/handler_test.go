@@ -557,6 +557,9 @@ func TestBodyLimitsAndStrictDecoding(t *testing.T) {
 	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"} {}`}); w.Code != 400 {
 		t.Errorf("two JSON values accepted: %d", w.Code)
 	}
+	if w := serve(h, call{method: "POST", path: "/api/jobs/x/pause", body: `{"reason":"r"}]`}); w.Code != 400 {
+		t.Errorf("trailing delimiter accepted: %d", w.Code)
+	}
 }
 
 func TestAdviceAndReceiverRegistration(t *testing.T) {

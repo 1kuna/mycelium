@@ -1237,46 +1237,47 @@ func (s *Stager) Entries() []contract.CacheEntry {
 
 // Remove evicts one entry nobody is using.
 func (s *Stager) Remove(ctx context.Context, key string) error {
-	return s.removeIdle(ctx, key, nil)
+	_, err := s.removeIdle(ctx, key, nil)
+	return err
 }
 
-func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) error {
+func (s *Stager) RemoveIfUnchanged(ctx context.Context, entry contract.CacheEntry) (bool, error) {
 	return s.removeIdle(ctx, entry.Key, &entry)
 }
 
-func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) error {
+func (s *Stager) removeIdle(ctx context.Context, key string, entry *contract.CacheEntry) (bool, error) {
 	kind, name, _ := strings.Cut(key, "/")
 	if kind != "files" && kind != "trees" || !validSHA(name) {
-		return errors.New("not a cache entry")
+		return false, errors.New("not a cache entry")
 	}
 	lock := s.keyLock(key)
 	if !lock.TryAcquire(1) {
-		return errors.New("cache entry is in use")
+		return false, errors.New("cache entry is in use")
 	}
 	defer lock.Release(1)
 	if s.inUse(key) {
-		return errors.New("cache entry is in use")
+		return false, errors.New("cache entry is in use")
 	}
 	if entry != nil {
 		info, err := os.Stat(filepath.Join(s.root, key))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if entry.Volume != s.root || entry.ProtectionKey != "" || entry.InUse || !entry.LastUsed.Equal(info.ModTime()) || !info.IsDir() && entry.Bytes != uint64(info.Size()) {
-			return nil
+			return false, nil
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := os.RemoveAll(filepath.Join(s.root, key)); err != nil {
-		return err
+		return false, err
 	}
 	if kind == "files" && !s.private {
 		s.chunks.remove(name)
 	}
 	s.evictions.Add(1)
-	return os.RemoveAll(s.usesDir(key))
+	return true, os.RemoveAll(s.usesDir(key))
 }
 
 // Evictions invalidates completed prefetch hints even if the queue never

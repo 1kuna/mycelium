@@ -70,6 +70,9 @@ func parseVersion(text string) (v version, parts int) {
 // after is the first version past every one that starts with v's parts.
 func after(v version, parts int) version {
 	v[parts-1]++
+	for i := parts; i < len(v); i++ {
+		v[i] = 0
+	}
 	return v
 }
 

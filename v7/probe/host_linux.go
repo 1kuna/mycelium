@@ -237,8 +237,12 @@ func nvidiaQuery(ctx context.Context, fields string) (map[string][]string, error
 		return nil, fmt.Errorf("probe: nvidia-smi: %w", err)
 	}
 	out := map[string][]string{}
+	columns := strings.Count(fields, ",") + 1
 	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
 		f := strings.Split(line, ",")
+		if len(f) < columns {
+			continue
+		}
 		for i := range f {
 			f[i] = strings.TrimSpace(f[i])
 		}
