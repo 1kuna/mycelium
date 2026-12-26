@@ -674,18 +674,19 @@ def install(torch):
                 given = {a.name: a.default_value for a in s.arguments} | dict(zip([a.name for a in s.arguments], args)) | kw
                 if not any(given.get(n, 1) == 0 for n in ("p", "dropout", "dropout_p", "train", "training")): return self.random(f, args, kw)
             view = any(a.alias_info is not None and not a.alias_info.is_write for a in s.arguments)
-            key = None
+            key = kind = None
             if not view and name.split("::")[1] not in NO_VALUE:
                 (key, more), planted = sig(f, flat), WRONG
-                key = key, planted
+                key = kind = key, planted
                 with lock:
                     known, state = seen.setdefault(key, set()), states.get(key)
                     if state: state.calls += 1
                     if more not in known and len(known) < SAMPLES: known.add(more)
                     elif not (state and state.open() and state.calls >= state.next): key = None
+            if key is None and kind and self.last_chance(state, name, s, flat): key = kind
             if key is None:
                 out = self.go(f, args, kw)
-                if not view and name.split("::")[1] not in NO_VALUE and state and state.blank and not CONSTANT.match(name): self.speaks(state, name, results(out, args, kw, written(s), s))
+                if kind and state and state.blank and not CONSTANT.match(name) and self.speaks(state, name, results(out, args, kw, written(s), s)) and not written(s): return self.judge(f, args, kw, flat, kind, more)
                 return self.jit(name, out, s)
             return self.judge(f, args, kw, flat, key, more)
 
@@ -797,7 +798,7 @@ def install(torch):
                         bad, room, slack = weigh(reach, loss, (own.to_real(), COARSE), far, coarse=True, gone=gone)
             blank = set() if bad else {i for i, r in enumerate(ref) if same(r)}
             lost = {i for i, x in enumerate(slack) if x > LOOSE and i < len(ref) and i not in blank}      # an error that large would have passed
-            if lost and not bad: lost -= self.positive(f, args, kw, key, more)
+            if lost and not bad: lost -= self.positive(f, args, kw, key, more, lost)
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
                 room = [(max(least, min(rel, plain_level(x.dtype))), rel, size) for (rel, size), x in zip(room, got)]
@@ -828,28 +829,39 @@ def install(torch):
                 tell(mismatch=wrong)
             return self.jit(name, out, f._schema)
 
-        def positive(self, f, args, kw, key, more):
+        def positive(self, f, args, kw, key, more, lost):
             """Which outputs this operation gets right on the same tables without their signs. Where the terms of a sum cancel, as in the
             gradient of a bias before a batch norm, a right answer is hardly more than rounding, and nobody can tell it from a wrong one.
             Without signs the same work has an answer that anybody can judge, and the real one was as near as rounding allows."""
             if getattr(probe, "on", False): return set()
-            made = {}
-            def bare(x):
-                if not is_t(x): return x
-                if id(x) not in made: made[id(x)] = once_each(x.detach(), torch.abs) if x.is_floating_point() and x.layout is torch.strided and not x.is_nested else x.detach().clone()
-                return made[id(x)]
-            probe.on, probe.good = True, set()
-            try: a, k = tree_map(bare, args), tree_map(bare, kw); self.judge(f, a, k, tree_flatten((a, k))[0], key, more)
-            except Exception: pass
-            finally: probe.on = False
-            return probe.good
+            names, good = [a.name for a in f._schema.arguments], set()
+            for only in ("", "grad"):                               # where a table came of another, such as an average, it no longer fits that without its signs: then only the gradient
+                made = {}
+                def bare(x):
+                    if not is_t(x): return x
+                    if id(x) not in made: made[id(x)] = once_each(x.detach(), torch.abs) if x.is_floating_point() and x.layout is torch.strided and not x.is_nested else x.detach().clone()
+                    return made[id(x)]
+                of = lambda n, x: tree_map(bare, x) if only in n else tree_map(lambda t: t.detach().clone() if is_t(t) else t, x)
+                probe.on, probe.good = True, set()
+                try: a, k = tuple(map(of, names, args)), {n: of(n, x) for n, x in kw.items()}; self.judge(f, a, k, tree_flatten((a, k))[0], key, more)
+                except Exception: pass
+                finally: probe.on = False
+                good |= probe.good
+                if lost <= good or not any("grad" in n for n in names): break
+            return good
+
+        def last_chance(self, state, name, schema, flat):
+            """whether to look at a call of a kind that gave only one number all over so far, because it writes over what it works on and may give more this time"""
+            return bool(state and state.blank and state.looks < 64 and not CONSTANT.match(name) and written(schema)
+                        and any(on_gpu(x) and x.layout is torch.strided and not x.is_nested and not same(x.detach()) for x in flat))
 
         def speaks(self, state, name, got):
-            """An output that was one number all over whenever it was looked at isn't in this call: so far nothing judged it."""
+            """An output that was one number all over whenever it was looked at isn't in this call: so far nothing judged it. Whether there is one"""
             some = {i for i in state.blank if i < len(got) and got[i].layout is torch.strided and not same(got[i].detach())}
-            if not some: return
+            if not some: return False
             with lock: new = not state.lost; state.blank -= some; state.lost |= some; state.next = 0
             if new: tell(unjudged={state.name: name})
+            return True
 
         def go(self, f, args, kw):
             out = self.run(f, args, kw)
