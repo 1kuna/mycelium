@@ -1,4 +1,5 @@
 import hashlib
+import http.client
 import io
 import json
 import ssl
@@ -181,6 +182,19 @@ class RetryPacingTests(unittest.TestCase):
             client.submit({"name": "once"})
         self.assertEqual(len(calls), 1)
         self.assertEqual(client._clock.sleeps, [])
+
+    def test_unkeyed_submit_names_recovery_after_lost_reply(self):
+        client = Client(token="fixture")
+        calls = []
+
+        def respond(request, **kwargs):
+            calls.append(request)
+            raise http.client.RemoteDisconnected("queue restarted")
+
+        client._urlopen = respond
+        with self.assertRaisesRegex(ConnectionError, "check myce status before submitting again"):
+            client.submit({"name": "once"})
+        self.assertEqual(len(calls), 1)
 
     def test_success_status_without_cancellation_acknowledgement(self):
         client = Client(token="fixture")

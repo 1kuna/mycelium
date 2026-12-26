@@ -514,8 +514,9 @@ func TestKeyedSubmitReplayedAfterDroppedReply(t *testing.T) {
 		t.Fatalf("job %q err %v after %d calls; want job-1 after one replay", job.ID, err, calls.Load())
 	}
 	calls.Store(0)
-	if _, err := c.Submit(context.Background(), contract.Spec{Project: "p"}, ""); err == nil || calls.Load() != 1 {
-		t.Fatalf("unkeyed submit: err %v after %d calls; want one call and an error", err, calls.Load())
+	_, err = c.Submit(context.Background(), contract.Spec{Project: "p"}, "")
+	if !errors.Is(err, io.EOF) || calls.Load() != 1 || !strings.Contains(err.Error(), "check myce status before submitting again") {
+		t.Fatalf("unkeyed submit: err %v after %d calls; want one call and an actionable ambiguous acknowledgement", err, calls.Load())
 	}
 }
 

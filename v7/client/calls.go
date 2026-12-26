@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,6 +38,9 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 		r.path, r.header = "/api/jobs/notify", http.Header{contract.HeaderCompletionTarget: {notify}}
 	}
 	if err := c.do(ctx, r, &job); err != nil {
+		if !r.replay && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return job, fmt.Errorf("submission may have been accepted; check myce status before submitting again: %w", err)
+		}
 		return job, err
 	}
 	if job.ID == "" {

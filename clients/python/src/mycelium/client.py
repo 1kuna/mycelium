@@ -923,8 +923,16 @@ class Client:
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
                 return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
-        reply = self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
-                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        keyed = bool(spec.get("submission_key"))
+        try:
+            reply = self._request(attempt, policy="keyed" if keyed else "none", end=end,
+                                  expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        except (http.client.RemoteDisconnected, IncompleteReplyError) as error:
+            if keyed:
+                raise
+            raise IncompleteReplyError(
+                "submission may have been accepted; check myce status before submitting again"
+            ) from error
         if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
             raise APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
         return reply
