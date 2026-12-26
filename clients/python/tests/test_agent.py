@@ -70,6 +70,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 if len(self.scope_ids) == 1:
                     return web.Response(status=503, headers={"Retry-After": "1", "X-Mycelium-Admission": "waiting"})
             self.calls.append((request.headers.get("X-Mycelium-Resident-Only"), payload))
+            if hasattr(self, "on_chat"):
+                return await self.on_chat(request, payload)
             if self.status in (409, 422) and self.conflict:
                 return web.json_response({"error": self.conflict}, status=self.status)
             if self.status != 200:
@@ -94,6 +96,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.gateway = gateway
         client = TestClient(TestServer(gateway))
         await client.start_server()
+        self.upstream = client
         self.base_url = str(client.make_url("/v1"))
         self.addAsyncCleanup(client.close)
         app = web.Application()
@@ -870,3 +873,74 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
                 self.status = status
                 self.assertEqual((await self.send()).status, 503 if status == 503 else 400)
                 self.assertEqual(len(self.calls), count)
+
+    async def picker(self):
+        from aiohttp.test_utils import TestClient, TestServer
+        from mycelium import picker
+        client = TestClient(TestServer(picker.application(self.upstream, "session"), handler_cancellation=True))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        return client
+
+    async def test_picker_filters_catalog_and_routes_each_model(self):
+        from mycelium import picker
+        self.rows.append(dict(model="second", context=64000, on_demand=True, state="not_loaded",
+                              coverage=[dict(context=64000, features=["chat", "stream"]),
+                                        dict(context=32000, features=["chat", "stream", "tools", "reasoning-medium"])]))
+        self.rows.append(dict(model="chat-only", context=8192, coverage=[]))
+        client = await self.picker()
+        self.assertEqual((await client.get("/v1/models")).status, 401)
+        res = await client.get("/v1/models", headers=self.headers)
+        self.assertEqual([m["id"] for m in (await res.json())["data"]], [self.row["model"], "second"])
+        models = await picker.catalog(self.upstream)
+        self.assertEqual([m["context_window"] for m in models], [272000, 32000])
+        self.assertEqual(models[0]["supported_reasoning_levels"], [])
+        self.assertEqual(models[1]["default_reasoning_level"], "medium")
+        home = self.root / "dedicated"
+        picker.setup(home, 12345, models)
+        self.assertEqual(json.loads((home / "models.json").read_text())["models"], models)
+        with self.assertRaises(ValueError):
+            picker.setup(self.root, 12345, models)
+        self.assertFalse(self.calls)
+        for model, reasoning in [(self.row["model"], None), ("second", dict(effort="medium"))]:
+            chunk = dict(model=model, choices=[dict(delta=dict(content="ok"), finish_reason="stop")])
+            await self.frames.put(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
+            await self.frames.put(None)
+            body = dict(self.body, model=model, stream=True, reasoning=reasoning)
+            reply = await client.post("/v1/responses", headers=self.headers, json=body)
+            self.assertIn("response.completed", await reply.text())
+        self.assertEqual([(p["model"], p["context"], p.get("reasoning_effort")) for _, p in self.calls],
+                         [(self.row["model"], 272000, None), ("second", 32000, "medium")])
+        for model in ("missing", "second"):
+            body = dict(self.body, model=model, stream=True)
+            self.assertEqual((await client.post("/v1/responses", headers=self.headers, json=body)).status, 400)
+        self.assertEqual(len(self.calls), 2)
+
+    async def test_picker_legacy_wait_cancellation_and_no_replay(self):
+        from aiohttp import web
+        from unittest.mock import patch
+
+        self.row.update(state="not_loaded", resident_allocation=None)
+        warming = asyncio.Event()
+
+        async def chat(request, payload):
+            if payload.get("tools"):
+                return web.Response(status=503)  # Ambiguous after dispatch.
+            self.assertEqual(payload["messages"], [dict(role="user", content="Hi")])
+            self.row["state"] = "loading"
+            warming.set()
+            return web.Response(status=503, headers={"Retry-After": "1"})
+
+        self.on_chat = chat
+        client = await self.picker()
+        body = dict(self.body, stream=True, reasoning=None)
+        with patch("mycelium.picker.PROGRESS_SECONDS", 0.05):
+            first = await client.post("/v1/responses", headers=self.headers, json=body)
+            await warming.wait()
+            self.assertIn(b"load the model", await first.content.readuntil(b"response.in_progress"))
+            second = await client.post("/v1/responses", headers=self.headers, json=body)
+            first.close()
+            await second.content.readuntil(b"response.in_progress")
+            self.row.update(state="loaded", resident_allocation="fresh")
+            self.assertIn("response.failed", await second.text())
+        self.assertEqual([pin for pin, _ in self.calls], [None, "fresh"])
