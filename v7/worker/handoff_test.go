@@ -2182,3 +2182,59 @@ func TestDeclinedLaunchPinReclaimedWhenOfferWithdrawn(t *testing.T) {
 		t.Fatalf("withdrawn launch pin remains: %v", err)
 	}
 }
+
+func TestRepeatedPermitKeepsPinOwnedByAttempt(t *testing.T) {
+	root := t.TempDir()
+	w := &worker{
+		cfg:      Config{Node: contract.NodeConfig{Host: "worker", StateRoot: root}},
+		ctx:      t.Context(),
+		session:  "session",
+		ledger:   "ledger",
+		attempts: map[contract.AttemptRef]*attempt{},
+	}
+	d := start(ref1)
+	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
+	version, raw, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := pinPath(root, version)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0400); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Ref: ref1, Session: w.session, Pin: &version, Launch: desc.Launch}
+	name, _ := attemptName(ref1)
+	rec.Dirs = attemptDirs(root, name)
+	if err := os.MkdirAll(custodyDir(root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise a pin present in both staging and custody when a repeated
+	// permit arrives. Losing the offer must leave the journal readable.
+	w.resolveLaunches(contract.Checkin{}, &contract.CheckinReply{Offers: []contract.LaunchVersion{version}})
+	w.wg.Wait()
+	c := contract.Checkin{Staged: w.stagedVersions()}
+	if len(c.Staged) != 1 {
+		t.Fatalf("offer did not stage the pin: %v", c.Staged)
+	}
+	w.attempts[ref1] = &attempt{ref: ref1, rec: rec}
+	d.Permit = &contract.LaunchPermit{Digest: version.Digest}
+	reply := contract.CheckinReply{Directives: []contract.Directive{d}}
+	w.resolveLaunches(c, &reply)
+	if reply.Directives[0].Launch == nil {
+		t.Fatal("repeated permit did not resolve")
+	}
+	w.apply(reply)
+	c.Staged = w.stagedVersions()
+	w.resolveLaunches(c, &contract.CheckinReply{})
+
+	if _, err := readRecords(root); err != nil {
+		t.Fatalf("attempt lost its verified launch on recovery: %v", err)
+	}
+}
