@@ -42,17 +42,17 @@ func (s *Spec) PreparePipeline() (*PipelineSpec, map[string]int, error) {
 		job, foldErr := stage.residentSpec(s, field+".job")
 		findings = append(findings, job.pipelineStartLimits(field+".job"))
 		if err := job.validateStageBindings(field + ".job"); err != nil {
-			findings = append(findings, err)
-			continue
+			findings = append(findings, foldErr, err)
+		} else {
+			job, err := job.PrepareJob()
+			if issue, ok := err.(*APIError); ok && issue.Field != "" {
+				detail := *issue
+				detail.Field = field + ".job." + issue.Field
+				err = &detail
+			}
+			findings = append(findings, foldErr, err)
+			frozen.Stages[i].Job = job
 		}
-		job, err := job.PrepareJob()
-		if issue, ok := err.(*APIError); ok && issue.Field != "" {
-			detail := *issue
-			detail.Field = field + ".job." + issue.Field
-			err = &detail
-		}
-		findings = append(findings, foldErr, err)
-		frozen.Stages[i].Job = job
 		if stage.Batch.Protocol != PipelineProtocol || stage.Batch.MaxItems < 1 || stage.Batch.MaxItems > WaitBatchSize || stage.Batch.MaxUnits < 0 {
 			findings = append(findings, pipelineField(field+".batch", "protocol 1 takes 1 to 256 items and a nonnegative units limit"))
 		}
