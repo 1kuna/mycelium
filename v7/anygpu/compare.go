@@ -271,10 +271,10 @@ func compareFile(name string, reference, candidate opener, noise []opener, masks
 			s = &series{files: map[string]gap{}}
 			masks[key] = s
 		}
-		off := distance(want.values[pixels], got.values[pixels])
+		off := maskDistance(want.values[pixels], got.values[pixels])
 		s.files[name], s.off = off, s.off.add(off)
 		for _, m := range moved {
-			own := distance(got.values[pixels], m.values[pixels])
+			own := maskDistance(got.values[pixels], m.values[pixels])
 			s.own, s.widest = s.own.add(own), max(s.widest, own.share())
 		}
 		return Same, "", nil
@@ -287,8 +287,8 @@ func compareFile(name string, reference, candidate opener, noise []opener, masks
 	}
 	verdict, why := Same, ""
 	for _, key := range slices.Sorted(maps.Keys(want.values)) {
-		d := distance(want.values[key], got.values[key])
-		if d.zero() {
+		d, changed := distance(want.values[key], got.values[key])
+		if !changed {
 			continue
 		}
 		if len(moved) == 0 || len(moved) < leastNoise && max(d.rms, d.most) <= NoiseFactor*chaotic {
@@ -300,7 +300,7 @@ func compareFile(name string, reference, candidate opener, noise []opener, masks
 		var own gap // over the runs, as the root of the mean square
 		var runs [][]float64
 		for _, m := range moved {
-			g := distance(got.values[key], m.values[key])
+			g, _ := distance(got.values[key], m.values[key])
 			own.rms, own.most = own.rms+g.rms*g.rms, own.most+g.most*g.most
 			runs = append(runs, m.values[key])
 		}
@@ -333,6 +333,7 @@ func compareFile(name string, reference, candidate opener, noise []opener, masks
 func smallOnes(want, got []float64, moved [][]float64, share float64) string {
 	type size struct {
 		n              int
+		unit           float64
 		off, own, size float64 // squares
 	}
 	sizes := map[int]*size{}
@@ -343,13 +344,14 @@ func smallOnes(want, got []float64, moved [][]float64, share float64) string {
 		at := int(math.Floor(math.Log10(math.Abs(x))))
 		s := sizes[at]
 		if s == nil {
-			s = &size{}
+			s = &size{unit: math.Abs(x)}
 			sizes[at] = s
 		}
-		off := x - got[i]
+		off := scaledDifference(x, got[i], s.unit)
+		x /= s.unit
 		s.n, s.off, s.size = s.n+1, s.off+off*off, s.size+x*x
 		for _, m := range moved {
-			own := got[i] - m[i]
+			own := scaledDifference(got[i], m[i], s.unit)
 			s.own += own * own / float64(len(moved))
 		}
 	}
@@ -360,7 +362,7 @@ func smallOnes(want, got []float64, moved [][]float64, share float64) string {
 	for _, at := range slices.Sorted(maps.Keys(sizes)) {
 		s := sizes[at]
 		allowed := NoiseFactor * max(math.Sqrt(s.own), share*math.Sqrt(s.size))
-		allowed = max(allowed, min(step*math.Sqrt(float64(s.n)), chaotic*math.Sqrt(s.size)))
+		allowed = max(allowed, min(step/s.unit*math.Sqrt(float64(s.n)), chaotic*math.Sqrt(s.size)))
 		if off := math.Sqrt(s.off); off > allowed {
 			return fmt.Sprintf("is off by %.2g of its size in values near 1e%d; %.2g is what noise explains", off/math.Sqrt(s.size), at, allowed/math.Sqrt(s.size))
 		}
@@ -410,10 +412,8 @@ func (c content) sameShape(o content) bool {
 
 type gap struct {
 	rms, most float64
-	diff, all float64 // the squares behind rms
+	diff, all float64 // unscaled squares for mask comparisons
 }
-
-func (g gap) zero() bool { return g.rms == 0 && g.most == 0 }
 
 func (g gap) add(o gap) gap { return gap{diff: g.diff + o.diff, all: g.all + o.all} }
 
@@ -425,32 +425,58 @@ func (g gap) share() float64 {
 	return g.diff / g.all
 }
 
+// Mask values are bounded pixel intensities. Keep the unscaled squares so
+// they can be summed across images before computing the share.
+func maskDistance(a, b []float64) gap {
+	var g gap
+	for i, x := range a {
+		d := x - b[i]
+		g.diff += d * d
+		g.all += x * x
+	}
+	return g
+}
+
+func scaledDifference(x, y, unit float64) float64 {
+	d := x - y
+	if math.IsInf(d, 0) {
+		return x/unit - y/unit
+	}
+	return d / unit
+}
+
 // distance is relative to the size of a's values. A value that is infinite
 // or not a number must be the same in both.
-func distance(a, b []float64) gap {
-	var dd, aa, most, big float64
+func distance(a, b []float64) (gap, bool) {
+	var unit float64
+	for _, x := range a {
+		if !math.IsInf(x, 0) && !math.IsNaN(x) {
+			unit = max(unit, math.Abs(x))
+		}
+	}
+	var dd, aa, most float64
+	changed := false
 	for i, x := range a {
 		y := b[i]
+		if unit > 0 && !math.IsInf(x, 0) && !math.IsNaN(x) {
+			n := x / unit
+			aa += n * n
+		}
 		if x == y || math.IsNaN(x) && math.IsNaN(y) {
-			if !math.IsInf(x, 0) && !math.IsNaN(x) {
-				aa += x * x
-				big = max(big, math.Abs(x))
-			}
 			continue
 		}
-		d := math.Abs(x - y)
-		if math.IsNaN(d) || math.IsInf(d, 0) {
-			return gap{rms: math.Inf(1), most: math.Inf(1), diff: dd, all: aa}
+		changed = true
+		if unit == 0 || math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+			return gap{rms: math.Inf(1), most: math.Inf(1)}, true
 		}
-		dd, aa, most, big = dd+d*d, aa+x*x, max(most, d), max(big, math.Abs(x))
+		d := math.Abs(scaledDifference(x, y, unit))
+		dd += d * d
+		most = max(most, d)
 	}
-	if dd == 0 {
-		return gap{all: aa}
+	if !changed {
+		return gap{}, false
 	}
-	if big == 0 {
-		return gap{rms: math.Inf(1), most: math.Inf(1), diff: dd, all: aa}
-	}
-	return gap{math.Sqrt(dd / aa), most / big, dd, aa}
+	return gap{rms: math.Sqrt(dd) / math.Sqrt(aa), most: most}, true
 }
 
 func parse(name string, b []byte) (content, bool) {
