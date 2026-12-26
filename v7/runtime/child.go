@@ -829,7 +829,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			return fail(faultSidecar, "sidecar_start_failed", fmt.Errorf("sidecar %s did not start: %w", m.Name, err))
 		}
 		if m.Ready != "" {
-			if detail, cause := awaitReady(m, func() time.Duration { return processWaited(r.cmd.Process.Pid) }, r.done, eof, terms); cause != "" {
+			if detail, cause := awaitReady(http.DefaultClient, m, func() time.Duration { return processWaited(r.cmd.Process.Pid) }, r.done, eof, terms); cause != "" {
 				return fail(faultSidecar, detail, errors.New(cause))
 			}
 		}
@@ -933,7 +933,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 // awaitReady polls a sidecar's readiness URL until it answers 2xx, the
 // sidecar exits, the supervisor goes, or the authored timeout passes. That
 // leaves out the time it waited for a processor that other work had.
-func awaitReady(m member, waited func() time.Duration, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
+func awaitReady(client *http.Client, m member, waited func() time.Duration, exited, eof <-chan struct{}, terms <-chan struct{}) (detail, cause string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	began, limit := time.Now(), time.NewTimer(m.ReadyTimeout)
@@ -945,7 +945,7 @@ func awaitReady(m member, waited func() time.Duration, exited, eof <-chan struct
 	ready := make(chan struct{})
 	go func() {
 		for {
-			resp, err := http.DefaultClient.Do(req)
+			resp, err := client.Do(req)
 			if err == nil {
 				resp.Body.Close()
 				if resp.StatusCode/100 == 2 {
