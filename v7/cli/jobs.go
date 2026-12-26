@@ -656,6 +656,10 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 				}
 				continue
 			}
+			if release := releases[w.ID]; release != nil {
+				release()
+				delete(releases, w.ID)
+			}
 			delete(stalled, w.ID)
 			delete(pending, ids[i])
 			failed = failed || w.State != contract.StateSucceeded
