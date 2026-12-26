@@ -12,7 +12,6 @@ import (
 	"log"
 	"math"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -28,7 +27,7 @@ var (
 	// ErrCorrupt means the database holds bytes the queue never wrote.
 	// Every later read and write returns it: a queue that guessed around a
 	// damaged row could run work twice.
-	ErrCorrupt error = damageError("store: queue database is corrupt; restore it from a backup")
+	ErrCorrupt error = damageError("store: queue database is corrupt")
 	// ErrInUse means another process already runs this queue.
 	ErrInUse = errors.New("store: another process is using this queue database")
 )
@@ -132,11 +131,11 @@ func (d *DB) check(err error) error {
 	if err == nil {
 		return nil
 	}
-	err = corrupt(err)
+	err = Corrupt(err)
 	if (errors.Is(err, ErrCorrupt) || errors.Is(err, errUnsettled)) && d.damage.CompareAndSwap(nil, &err) {
-		if d.path != "" && errors.Is(err, ErrCorrupt) {
+		if d.marks != "" && errors.Is(err, ErrCorrupt) {
 			// A restart must not serve again until it finds the same damage.
-			if err := recordDamage(d.path, err); err != nil {
+			if err := recordDamage(d.marks, err); err != nil {
 				log.Printf("queue: cannot record the damage: %v", err)
 			}
 		}
@@ -145,8 +144,8 @@ func (d *DB) check(err error) error {
 	return err
 }
 
-// corrupt marks damage that SQLite itself reports.
-func corrupt(err error) error {
+// Corrupt marks damage that SQLite itself reports.
+func Corrupt(err error) error {
 	var native *sqlite.Error
 	if errors.As(err, &native) && (native.Code()&0xff == sqlite3.SQLITE_CORRUPT || native.Code()&0xff == sqlite3.SQLITE_NOTADB) && !errors.Is(err, ErrCorrupt) {
 		err = fmt.Errorf("%w: %w", ErrCorrupt, err)
@@ -241,7 +240,7 @@ func (d *DB) Verify(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	c, err := checker(path, "mode=ro&_pragma=query_only(1)")
+	c, err := checker(d.seal, path, "mode=ro&_pragma=query_only(1)")
 	if err != nil {
 		return err
 	}
@@ -266,8 +265,8 @@ func unreadable(err error) error {
 // checker opens a connection for checks alone. One statement of a check can
 // read for minutes, so ending ctx interrupts it: unlike the queue's own
 // connections (see quietsql), this one has no transaction to lose.
-func checker(path, query string) (*sql.DB, error) {
-	c, err := sql.Open("sqlite", sqliteDSN(path, query))
+func checker(seal *Seal, path, query string) (*sql.DB, error) {
+	c, err := sql.Open("sqlite", sqliteDSN(seal, path, query))
 	if err == nil {
 		c.SetMaxOpenConns(1)
 	}
@@ -302,17 +301,17 @@ const checkedSuffix = ".checked"
 const checkEvery = 24 * time.Hour
 
 func (d *DB) checkedLately() bool {
-	info, err := os.Stat(d.path + checkedSuffix)
+	info, err := os.Stat(d.marks + checkedSuffix)
 	return err == nil && diskClock.Now().Sub(info.ModTime()) < checkEvery
 }
 
 // markChecked records that every page and row passed a check. That is what the
 // file from before a rebuild was kept for.
 func (d *DB) markChecked() {
-	if err := os.WriteFile(d.path+checkedSuffix, []byte{'\n'}, 0o600); err != nil {
+	if err := os.WriteFile(d.marks+checkedSuffix, []byte{'\n'}, 0o600); err != nil {
 		log.Printf("queue: cannot record the check: %v", err)
 	}
-	if err := os.Remove(d.path + keptSuffix); err == nil {
+	if err := os.Remove(d.marks + keptSuffix); err == nil {
 		log.Printf("queue: the rebuilt database passed its full check; removed the old one")
 	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Printf("queue: cannot remove the database from before the rebuild: %v", err)
@@ -332,12 +331,12 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 		if err := d.check(unreadable(structure(ctx, d.r, "quick_check(1)"))); err != nil {
 			return false, err
 		}
-		if err := os.Remove(d.path + uncleanSuffix); err != nil {
+		if err := os.Remove(d.marks + uncleanSuffix); err != nil {
 			return false, err
 		}
 		log.Printf("queue: the database passed the check in %s", diskClock.Now().Sub(start).Round(time.Millisecond))
 	}
-	before, err := os.ReadFile(d.path + damagedSuffix)
+	before, err := os.ReadFile(d.marks + damagedSuffix)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -348,7 +347,7 @@ func (d *DB) checkOpened(ctx context.Context, suspect bool) (checked bool, err e
 	if err := d.Verify(ctx); err != nil {
 		return true, err
 	}
-	return true, os.Remove(d.path + damagedSuffix)
+	return true, os.Remove(d.marks + damagedSuffix)
 }
 
 // verify is the full check while the queue runs, at low disk priority.
@@ -491,13 +490,7 @@ func addChecksums(tx *sql.Tx) error {
 // The lock is a file of its own: closing any descriptor of the database
 // would drop SQLite's own locks on it.
 func lockDatabase(path string) (*localfs.HeldLock, error) {
-	real, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, os.ErrNotExist) {
-		real = path
-	} else if err != nil {
-		return nil, err
-	}
-	lock, err := os.OpenFile(real+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}

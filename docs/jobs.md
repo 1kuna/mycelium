@@ -284,10 +284,12 @@ remain terminal.
 ## Production start deadline
 
 Production that sets `start_window` or `start_by` must start within it.
-Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or an active
-shared GPU environment build before the grant doesn't use the relative
-window. The window also pauses while waiting for busy capacity or for a
-host or card an operator turned off, including a withdrawn offer's release.
+Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or for
+Mycelium to prepare the job's environment before the grant doesn't use the
+relative window, whether that environment waits for room, is being built or
+waits to be tried again. Nor does the setup of a grant that still installs its
+environment or repeats its extension's check. The window also pauses while waiting for busy
+capacity, for disk room, or for a host or card an operator turned off, including a withdrawn offer's release.
 An operator withdrawal pauses the window for up to one hour.
 A host or card that returns sooner gives the release a fresh window, and
 one that returns later does not. `start_by` and
@@ -309,7 +311,9 @@ and routes receive generic unknown-command or unknown-route errors.
 
 ## Logs, ledger and waiting
 
-`myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
+`myce logs JOB [--follow]` prints what the job printed, unchanged. When the job
+ran more than once, an `[attempt N]` line comes where the next attempt begins.
+`myce wait JOB...` follows up to 256
 jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only

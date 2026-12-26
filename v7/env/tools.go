@@ -137,6 +137,54 @@ func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 	}
 }
 
+// HideOtherSYCL keeps an installed SYCL compiler from a job whose locked
+// environment has another version of the SYCL runtime and which
+// didn't ask for the compiler. A worker started from an oneAPI shell has it on
+// PATH. PyTorch's compiler takes the first icpx it finds, and what that builds
+// can't share a process with the environment's own runtime. Without it, it
+// builds with the headers and libraries the environment has. own is what the
+// job set itself.
+func HideOtherSYCL(job, own map[string]string, act contract.Activation, tools []string) {
+	var locked string
+	for _, prefix := range []string{act.Env["CONDA_PREFIX"], act.Env["VIRTUAL_ENV"], act.Dir} {
+		if prefix != "" && locked == "" {
+			locked = syclRuntime(filepath.Join(prefix, "lib"))
+		}
+	}
+	if locked == "" || slices.Contains(tools, "icpx") {
+		return
+	}
+	other := func(compiler string) bool {
+		v := syclRuntime(filepath.Join(compiler, "lib"))
+		return v != "" && v != locked
+	}
+	if root := job["ONEAPI_ROOT"]; own["ONEAPI_ROOT"] == "" && other(filepath.Join(root, "compiler/latest")) {
+		delete(job, "ONEAPI_ROOT")
+	}
+	for _, name := range []string{"PATH", "LIBRARY_PATH"} {
+		if own[name] != "" || job[name] == "" {
+			continue
+		}
+		job[name] = joinPath(slices.DeleteFunc(filepath.SplitList(job[name]), func(dir string) bool {
+			compiler := filepath.Dir(dir) // bin or lib
+			_, err := exec.LookPath(filepath.Join(compiler, "bin/icpx"))
+			return err == nil && other(compiler)
+		})...)
+	}
+}
+
+// syclRuntime names the SYCL runtime in a folder by its ABI, as in
+// libsycl.so.8, or is "" when there is none.
+func syclRuntime(dir string) string {
+	files, _ := fs.Glob(os.DirFS(dir), "libsycl.so.*")
+	for _, name := range files {
+		if strings.Trim(strings.TrimPrefix(name, "libsycl.so."), "0123456789") == "" {
+			return name
+		}
+	}
+	return ""
+}
+
 // Host programs looked up by GPU compiler drivers.
 var hostTools = map[string]string{"nvcc": "g++", "icpx": "ld"}
 

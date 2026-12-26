@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ func TestLegacyJobReads(t *testing.T) {
 	s := spec("done")
 	s.Logs = "none"
 	s.ExpectedMinutes = 17
+	s.Environment = contract.Environment{LockFile: "env.lock", Files: map[string][]byte{"env.lock": []byte("v1")}}
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		if err := tx.PutJob(&store.Job{ID: "paused", State: contract.StatePaused, Spec: s, Queued: t0, Revision: 2, PauseRevision: 2, Pause: &contract.JobPause{Reason: "held"}}); err != nil {
 			return err
@@ -35,6 +37,9 @@ func TestLegacyJobReads(t *testing.T) {
 		must(t, err)
 		if job.ResumeFiles == nil || job.ResumeFiles.Generation != 3 || job.ResumeFiles.Files["saved"] != ref(1) || len(job.Spec.Run.Command) == 0 {
 			t.Fatalf("job lost checkpoint or command: %+v", job)
+		}
+		if files := job.Spec.Environment.Files; len(files) != 1 || string(files["env.lock"]) != "v1" {
+			t.Fatalf("job lost its environment's files: %v", files)
 		}
 		heads, _, err := m.CompletionHeads(t.Context(), t0)
 		must(t, err)
@@ -167,39 +172,6 @@ func TestWaitPieces(t *testing.T) {
 	}
 }
 
-func TestWaitBuildProgress(t *testing.T) {
-	t.Parallel()
-	env := newEnv(t)
-	s := spec("build")
-	s.Class = "production"
-	_, err := env.q.db.Write(func(tx *store.Tx) error {
-		for _, id := range []string{"build", "old"} {
-			j := &store.Job{ID: id, State: contract.StateQueued, Spec: s, StartWait: tptr(t0), StartBy: tptr(t0.Add(time.Hour)), StartBuildWait: &store.BuildWait{Machine: "builder", Receipt: id}, Queued: t0, WaitingSince: t0, Revision: 1}
-			if err := tx.PutJob(j); err != nil {
-				return err
-			}
-		}
-		return tx.PutMachine(&store.Machine{ID: "builder", Preparations: []*store.Preparation{{ID: "build", Key: "recipe", ProgressUntil: t0.Add(15 * time.Minute)}}})
-	})
-	must(t, err)
-	env.clock.Advance(20 * time.Minute)
-	env.reopen()
-	reply, err := env.q.Wait(t.Context(), contract.WaitRequest{IDs: []string{"build", "old"}})
-	must(t, err)
-	if len(reply.Jobs) != 2 {
-		t.Fatal(reply)
-	}
-	for _, job := range reply.Jobs {
-		want := t0.Add(time.Hour)
-		if job.ID == "build" {
-			want = want.Add(15 * time.Minute)
-		}
-		if job.Spec.StartBy == nil || !job.Spec.StartBy.Equal(want) {
-			t.Errorf("%s start_by=%v want %v", job.ID, job.Spec.StartBy, want)
-		}
-	}
-}
-
 func TestPruneSubmissionOwnership(t *testing.T) {
 	t.Parallel()
 	env := newEnv(t)
@@ -278,5 +250,71 @@ func TestRetentionWaitsForRelease(t *testing.T) {
 	must(t, env.q.PruneRecords(t.Context()))
 	if _, err := env.q.Job(t.Context(), "held"); err == nil {
 		t.Fatal("the released job's records remain")
+	}
+}
+
+// A machine takes over with its clock days ahead: nothing goes by its age until
+// other machines show the same time, whichever leads next. After a real stop of
+// a week the time that passes since counts, even with nobody to ask.
+func TestAClockThatIsAheadDeletesNothing(t *testing.T) {
+	t.Parallel()
+	env := newEnv(t)
+	right := false
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		done := &store.Job{ID: "done", Spec: spec("done"), State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Outputs: contract.FileManifest{"out": ref(1)}, Revision: 2}
+		return errors.Join(tx.PutJob(done), tx.Put(store.Files, ref(1).SHA256, store.File{OwnedFile: contract.OwnedFile{FileRef: ref(1)}, Seen: t0}, t0.UnixNano()))
+	})
+	must(t, err)
+	env.cfg.TimeIsRight = func() bool { return right }
+	kept := func(want bool) {
+		t.Helper()
+		must(t, env.q.PruneRecords(t.Context()))
+		now, err := env.q.DeletionTime()
+		must(t, err)
+		files, err := env.q.CondemnFiles(t.Context(), now.Add(-DefaultFileRetention))
+		must(t, err)
+		_, missing := env.q.Job(t.Context(), "done")
+		if (missing == nil) != want || (len(files) == 0) != want {
+			t.Fatalf("job: %v, files to delete: %d; want them kept: %v", missing, len(files), want)
+		}
+	}
+	jump := func(d time.Duration) {
+		t.Helper()
+		must(t, env.q.Close())
+		env.clock.Advance(d)
+		env.open()
+	}
+	jump(8 * 24 * time.Hour)
+	kept(true)
+	if env.job("done").FilesExpired {
+		t.Error("a job's files count as expired")
+	}
+	jump(time.Minute) // another machine, as wrong as this one
+	kept(true)
+	right = true
+	kept(false)
+}
+
+func TestAQueueThatWasOffCleansUp(t *testing.T) {
+	t.Parallel()
+	env := newEnv(t)
+	_, err := env.q.db.Write(func(tx *store.Tx) error {
+		return tx.PutJob(&store.Job{ID: "done", Spec: spec("done"), State: contract.StateSucceeded, Queued: t0, FinishedAt: tptr(t0), Revision: 2})
+	})
+	must(t, err)
+	must(t, env.q.Close())
+	env.cfg.TimeIsRight = func() bool { return false }
+	env.clock.Advance(8 * 24 * time.Hour)
+	env.open()
+	for day := range 8 {
+		must(t, env.q.PruneRecords(t.Context()))
+		if _, err := env.q.Job(t.Context(), "done"); err != nil {
+			t.Fatalf("day %d: %v", day, err)
+		}
+		env.clock.Advance(24 * time.Hour)
+	}
+	must(t, env.q.PruneRecords(t.Context()))
+	if _, err := env.q.Job(t.Context(), "done"); err == nil {
+		t.Error("the job is still there")
 	}
 }

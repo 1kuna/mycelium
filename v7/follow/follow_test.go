@@ -46,10 +46,10 @@ func emptyDisk(t *testing.T, dir string) {
 
 func serve(t *testing.T, l Lend) *Donor {
 	t.Helper()
-	return serveFor(t.Context(), l)
+	return serveFor(t.Context(), l, unsaid)
 }
 
-func serveFor(ctx context.Context, l Lend) *Donor {
+func serveFor(ctx context.Context, l Lend, loanDuration time.Duration) *Donor {
 	told := make(chan contract.Body, 1)
 	l.Report = func(_ context.Context, b contract.Body) error {
 		select {
@@ -58,7 +58,7 @@ func serveFor(ctx context.Context, l Lend) *Donor {
 		}
 		return nil
 	}
-	go func() { _ = Serve(ctx, l) }()
+	go func() { _ = serveWithLoanDuration(ctx, l, loanDuration) }()
 	b := <-told
 	b.URL = "127.0.0.1:" + strconv.Itoa(b.Port)
 	return Open(b)
@@ -182,6 +182,41 @@ func TestASilentConnectionIsGivenUp(t *testing.T) {
 	if es, _ := os.ReadDir(p.Cache); hung.Load() < 2 || len(es) != 1 {
 		t.Errorf("%d long answers, %d files", hung.Load(), len(es))
 	}
+}
+
+// A guest that says nothing more is given up. One that speaks now and then isn't, nor is
+// one that nobody listens to, as this machine is busy with what it said last.
+func TestAGuestThatHangsIsNoticed(t *testing.T) {
+	silence = 600 * time.Millisecond
+	defer func() { silence = 2 * time.Minute }()
+	r, w := io.Pipe()
+	defer w.Close()
+	over, lost := make(chan struct{}), make(chan struct{})
+	defer close(over)
+	l := &listener{Reader: r}
+	go l.watch(over, func() { close(lost); r.Close() })
+	go func() {
+		for range 10 {
+			time.Sleep(100 * time.Millisecond)
+			_, _ = w.Write([]byte("x"))
+		}
+	}()
+	b := make([]byte, 1)
+	for i := range 10 {
+		if _, err := l.Read(b); err != nil {
+			t.Fatalf("given up after %d words", i)
+		}
+	}
+	time.Sleep(2 * silence)
+	select {
+	case <-lost:
+		t.Fatal("given up while nobody listened")
+	default:
+	}
+	if _, err := l.Read(b); err == nil {
+		t.Fatal("it said nothing, and that was read")
+	}
+	<-lost
 }
 
 // Project wheels are kept from jobs, but one that borrowed an environment made
@@ -436,13 +471,11 @@ func TestALongFetchKeepsItsLoan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func(was time.Duration) { unsaid = was }(unsaid)
-	unsaid = 5 * time.Second
 	junk := make([]byte, body.Chunk)
 	_, _ = rand.Read(junk)
 	write(t, root+"/envs/a/big", string(junk))
 	envs := &lent{held: map[string]int{}}
-	d := serve(t, Lend{State: root + "/state", Open: []string{root + "/envs"}, Envs: envs})
+	d := serveFor(t.Context(), Lend{State: root + "/state", Open: []string{root + "/envs"}, Envs: envs}, 5*time.Second)
 	way, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

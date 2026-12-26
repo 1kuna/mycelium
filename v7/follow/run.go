@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -514,7 +515,12 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 	k.early = nil
 	k.mu.Unlock()
 	defer func() { k.mu.Lock(); k.send = nil; k.mu.Unlock() }()
-	in := gob.NewDecoder(c)
+	hears := &listener{Reader: c}
+	go hears.watch(over, func() {
+		cancel(cause("guest_failed", fmt.Sprintf("its guest hung: it said nothing for %s", silence)))
+		g.Close()
+	})
+	in := gob.NewDecoder(hears)
 	for {
 		var m said
 		if err := in.Decode(&m); err != nil {
@@ -548,7 +554,7 @@ func (k *keeper) run(thaw []string) (code int, up bool, err error) {
 		case m.Held || m.NoCopy != "":
 			cs.held(disk, m, func() { k.order(order{Go: true}) })
 		case m.End != nil && m.End.Closed:
-			return 0, up, cause(contract.CauseGuestUnsuited, m.End.Why)
+			return 0, up, unsuited(m.End.Why)
 		case m.End != nil && m.End.Why != "":
 			err := errors.New(m.End.Why)
 			if cerr := context.Cause(ctx); cerr != nil {
@@ -601,6 +607,44 @@ func (d *Donor) keep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(2 * contract.BodyPeriod):
+		}
+	}
+}
+
+// silence is how long a guest may say nothing while someone listens. It speaks twice
+// a second whatever its job does, also while that is saved, and only a guest that
+// hangs is silent for long. One that gets little of a busy machine is late by seconds.
+var silence = 2 * time.Minute
+
+// listener hears a guest, and notices one that went silent.
+type listener struct {
+	io.Reader
+	on atomic.Bool  // someone waits for a word
+	n  atomic.Int32 // for how many looks
+}
+
+func (l *listener) Read(b []byte) (int, error) {
+	l.n.Store(0)
+	l.on.Store(true)
+	defer l.on.Store(false)
+	return l.Reader.Read(b)
+}
+
+// watch calls lost once the guest has been silent too long. It counts its own looks,
+// not the time: they stop when this machine sleeps or this process stands still.
+func (l *listener) watch(over <-chan struct{}, lost func()) {
+	const looks = 120
+	t := time.NewTicker(silence / looks)
+	defer t.Stop()
+	for {
+		select {
+		case <-over:
+			return
+		case <-t.C:
+		}
+		if l.on.Load() && l.n.Add(1) > looks {
+			lost()
+			return
 		}
 	}
 }

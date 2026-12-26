@@ -185,7 +185,7 @@ func TestInputDownloadHoldsBytesThroughFailure(t *testing.T) {
 	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 8 * mib}
 	dir := t.TempDir()
 	failure := errors.New("interrupted download")
-	_, _, err := stager.file(t.Context(), ref, dir, func(dest string) error {
+	_, _, err := stager.file(t.Context(), ref, dir, func(_ context.Context, dest string) error {
 		if err := os.WriteFile(dest, []byte("partial"), 0600); err != nil {
 			return err
 		}
@@ -221,7 +221,7 @@ func TestConcurrentBuildLeavesTooLittleForTinyInputAndRestore(t *testing.T) {
 	stager := NewStager(volume, "", nil, s)
 	ref := contract.FileRef{SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", SizeBytes: 1}
 	dir := t.TempDir()
-	_, _, err = stager.file(t.Context(), ref, dir, func(string) error {
+	_, _, err = stager.file(t.Context(), ref, dir, func(context.Context, string) error {
 		t.Fatal("admitted an input whose block and metadata do not fit")
 		return nil
 	})
@@ -457,6 +457,66 @@ func TestTrimWithoutAReservationRestoresHeadroom(t *testing.T) {
 	}
 }
 
+// The shared Mac has about 100 GiB free, less than any other machine would
+// restore, and its owner's files come first.
+func TestSharedMachineKeepsEnvironmentsWithinItsFreeSpace(t *testing.T) {
+	const gb = gib
+	for _, tt := range []struct {
+		free uint64 // once everything here is gone
+		want []string
+	}{
+		{100, []string{"render", "listen", "rare"}},
+		{70, []string{"render", "listen"}},
+		{60, []string{"render"}},
+		{52, nil},
+		{30, nil},
+	} {
+		vol := t.TempDir()
+		var freed uint64
+		cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+			{Key: "input", Volume: vol, Bytes: gb / 2},
+			{Key: "image", Volume: vol, Bytes: gb, Recreate: time.Hour},
+			{Key: "rare", Volume: vol, Bytes: 2 * gb, Recreate: time.Second, Environment: true},
+			{Key: "listen", Volume: vol, Bytes: 2 * gb, Recreate: 20 * time.Second, Environment: true},
+			{Key: "render", Volume: vol, Bytes: 3 * gb / 2, Recreate: 77 * time.Second, Environment: true},
+			{Key: "python", Volume: vol, Bytes: gb / 4, InUse: true, Environment: true},
+		}}
+		s := NewSweeper(0).(*sweeper)
+		s.Register(cache)
+		for _, e := range cache.entries {
+			Read(s, e.Key, e.Recreate, e.Bytes)
+		}
+		s.disk = func(string) (uint64, uint64, error) { return tt.free*gb - 7*gb + freed, 926 * gb, nil }
+		for range 2 { // what one pass leaves, the next leaves too
+			if err := TrimShared(t.Context(), s, vol); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var kept []string
+		for _, e := range cache.entries {
+			if !e.InUse {
+				kept = append(kept, e.Key)
+			}
+		}
+		slices.Sort(kept)
+		slices.Sort(tt.want)
+		if !slices.Equal(kept, tt.want) || SharedOver(s, vol) {
+			t.Errorf("with %d GiB free it keeps %v, not %v", tt.free, kept, tt.want)
+		}
+		if len(kept) == 0 {
+			continue
+		}
+		if left := tt.free*gb - 7*gb + freed; left < 50*gb {
+			t.Errorf("from %d GiB: they leave the machine %d", tt.free, left/gb)
+		}
+		// The owner's files take the rest: the next reading notices.
+		freed -= tt.free*gb - 41*gb
+		if !SharedOver(s, vol) {
+			t.Errorf("from %d GiB: keeps %v beside 1 GiB of room", tt.free, kept)
+		}
+	}
+}
+
 // The acceptance for #3372: once the reservation is full, new work gets
 // room by evicting cache, and the store never outgrows the reservation
 // however much disk is free.
@@ -619,6 +679,52 @@ func TestLearnedValuePersistsAcrossRestart(t *testing.T) {
 	}
 	if _, kept := learned.Keys["gone"]; kept {
 		t.Fatal("kept the faded history of an entry no longer stored")
+	}
+}
+
+// Copies for less urgent jobs once left too little room for what they had still
+// to write. Each check of the floor then evicted, until production's own images
+// were gone too, and its next job had to wait for them (Dec 24).
+func TestRestoringTheFloorKeepsWhatProductionReads(t *testing.T) {
+	vol, freed := t.TempDir(), uint64(0)
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{
+		{Key: "image", ProtectionKey: "registered", Volume: vol, Bytes: 8 * gib},
+		{Key: "queued", Volume: vol, Bytes: 8 * gib},
+		{Key: "idle", Volume: vol, Bytes: 8 * gib},
+	}}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"registered": "production", "queued": "experiment"})
+	free := uint64(40 * gib)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) + free + freed, 1000 * gib, nil }
+	if _, err := s.Need(WithSpare(t.Context()), vol, 40*gib); err != nil {
+		t.Fatal(err)
+	}
+	free = 0 // other programs took it, or the copy counts what it wrote twice
+	if err := CheckHeadroom(t.Context(), s, vol, 0); !errors.Is(err, ErrNoRoom) || !reflect.DeepEqual(cache.removed, []string{"idle", "queued"}) {
+		t.Fatalf("restoring the floor removed %v: %v", cache.removed, err)
+	}
+}
+
+// A production launch whose files are all here asks for no bytes, but the disk
+// must be at its floor. It was refused while another job's image could go.
+func TestProductionLaunchWithNothingToWriteRestoresTheFloor(t *testing.T) {
+	vol, freed := t.TempDir(), uint64(0)
+	cache := &shelf{freed: &freed, entries: []contract.CacheEntry{{Key: "image", Volume: vol, Bytes: 8 * gib}}}
+	s := NewSweeper(0).(*sweeper)
+	s.Register(cache)
+	s.SetNeeded(map[string]string{"image": "production"})
+	short := uint64(30 * gib)
+	s.disk = func(string) (uint64, uint64, error) { return Floor(1000*gib) - short + freed, 1000 * gib, nil }
+	if err := CheckHeadroom(t.Context(), s, vol, 1); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
+		t.Fatalf("removed %v for a launch that still can't fit: %v", cache.removed, err)
+	}
+	short = 5 * gib
+	if err := CheckHeadroom(WithSpare(t.Context()), s, vol, 1); !errors.Is(err, ErrNoRoom) || len(cache.removed) > 0 {
+		t.Fatalf("other work's launch removed %v: %v", cache.removed, err)
+	}
+	if err := CheckHeadroom(t.Context(), s, vol, 1); err != nil || !reflect.DeepEqual(cache.removed, []string{"image"}) {
+		t.Fatalf("production's launch removed %v: %v", cache.removed, err)
 	}
 }
 

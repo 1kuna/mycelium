@@ -685,7 +685,11 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	checks := func() int {
 		n := 0
 		for _, s := range r.started() {
-			if s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+			check := s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh")
+			if s.Check != check {
+				t.Fatalf("%q is a check: %t", s.Command, s.Check) // only a check is watched for hanging
+			}
+			if check {
 				if s.Record == nil || s.Dirs.Root != req.QualificationRoot {
 					t.Fatal("check omitted its attempt-local custody journal")
 				}
@@ -984,11 +988,17 @@ func TestPassCountsForEveryProjectsImage(t *testing.T) {
 	if live == checked || runs != 0 {
 		t.Fatalf("the live project checked %d times after a pass", runs)
 	}
-	if err := os.RemoveAll(checked); err != nil { // evicted with its image
-		t.Fatal(err)
+	for _, checks := range []string{checked, live} {
+		image := filepath.Base(checks)
+		if err := os.MkdirAll(c.project.envDir(image), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.project.Remove(t.Context(), image); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, runs = qualify("live", nil); runs != 0 {
-		t.Fatal("the pass went with the other project's image")
+		t.Fatal("the pass went with the evicted images")
 	}
 	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Recheck = true }); runs != 1 {
 		t.Fatal("an explicit check reused a pass")

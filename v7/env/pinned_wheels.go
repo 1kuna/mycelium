@@ -4,6 +4,8 @@ import (
 	"archive/zip"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/pelletier/go-toml/v2"
 
 	"mycelium/v7/confine"
 	"mycelium/v7/contract"
@@ -37,6 +41,7 @@ type pinnedInstall struct {
 	run     func(env map[string]string, args ...string) error
 	budget  *wheelBudget // reserves an archive, and what it unpacks to before uv gets it
 	partial bool         // leaves out packages with no wheel, which the caller installs
+	built   *sourceWheels
 }
 
 // syncPinnedWheels installs registry pins from archives the worker keeps.
@@ -54,7 +59,7 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	r := in.recipe
 	raw := string(r.Files["requirements.txt"])
 	locked := (in.budget != nil || in.partial) && len(r.Files["uv.lock"]) != 0
-	if !c.keepsWheels(req) || !locked && (len(r.Files) != 1 || !registryRequirements(raw, false)) {
+	if !c.keepsWheels(req) || !locked && (len(r.Files) != 1 || !registryRequirements(raw, false) && (in.budget == nil || !linkedRequirements(raw))) {
 		return false, nil
 	}
 	direct := func(reason string) (bool, error) {
@@ -63,22 +68,43 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	}
 	planFile := filepath.Join(in.dir, wheelPlanFile)
 	defer os.Remove(planFile)
+	links, rest, toPlan, err := planLinks(in.dir, raw)
+	if err != nil {
+		return false, err
+	}
 	compile := []string{"pip", "compile", "--no-build", "--no-deps", "--python", in.python,
-		"--format", wheelPlanFile, "-o", wheelPlanFile, "requirements.txt"}
+		"--format", wheelPlanFile, "-o", wheelPlanFile, toPlan}
 	if locked {
 		compile = []string{"export", "--offline", "--frozen", "--no-dev", "--no-emit-project", "--format", wheelPlanFile, "-o", wheelPlanFile}
 	} else if r.PublicPackages {
 		compile = append(compile, "--no-config")
 	}
-	if err := in.run(in.env, compile...); err != nil {
+	if in.built != nil {
+		if err := os.WriteFile(planFile, in.built.plan, 0600); err != nil {
+			return false, err
+		}
+	} else if err := in.run(in.env, compile...); err != nil {
 		if ctx.Err() != nil || !IsInstallerExit(err) {
 			return false, err
 		}
 		return direct("the pins have no wheel-only plan")
 	}
-	plan, err := readPinnedPlan(in.dir, raw, in.partial)
+	if in.budget != nil {
+		in.budget.planned()
+	}
+	plan, err := readPinnedPlan(in.dir, rest, in.partial || in.built != nil)
 	if err != nil {
 		return direct("the worker cannot verify every planned wheel")
+	}
+	plan.add(links)
+	if in.built != nil {
+		plan.add(in.built.wheels)
+	}
+	for _, link := range links {
+		// A line can also name its package only by its address.
+		if plan.names(link.name) > 1 {
+			return direct("two lines install " + link.name)
+		}
 	}
 	if len(plan.packages) == 0 {
 		return direct("no package has a wheel")
@@ -139,7 +165,188 @@ func (c *Cache) syncPinnedWheels(ctx context.Context, req contract.EnvRequest, i
 	if failure == nil || ctx.Err() != nil || !IsInstallerExit(err) {
 		return false, err
 	}
-	return direct("the worker could not keep a wheel this install needs")
+	reason, _, _ := strings.Cut(failure.Error(), "\n") // each wheel has its own
+	return direct("the worker could not keep a wheel this install needs: " + reason)
+}
+
+// sourceWheels are the packages of a requirements file that have no wheel,
+// built into wheels, and uv's plan for the file.
+type sourceWheels struct {
+	plan     []byte
+	wheels   []namedWheel
+	compiled bool // one holds native code
+}
+
+type namedWheel struct {
+	name, version string
+	wheel         directWheel
+}
+
+// planLinks takes the wheels out of requirements that need no plan: a link with
+// its author's hash says everything the plan would. uv would download each of
+// them, often most of the environment, only to plan it. A package that another
+// line names too is left for uv, which refuses lines that disagree. The other
+// lines are in toPlan, a file in dir.
+func planLinks(dir, requirements string) (links []namedWheel, rest, toPlan string, err error) {
+	named := map[string]int{}
+	for line := range requirementLines(requirements) {
+		named[normalizedPackage(leadingPackage.FindString(line))]++
+	}
+	var lines []string
+	for line := range requirementLines(requirements) {
+		source, digests, linked := linkedWheel(line)
+		name := normalizedPackage(leadingPackage.FindString(line))
+		if linked && len(digests) == 1 && named[name] == 1 && !strings.Contains(line, ";") {
+			wheel, err := publicWheel(source, digests[0])
+			if parts := strings.Split(wheel.filename, "-"); err == nil && len(parts) >= 5 && normalizedPackage(parts[0]) == name {
+				links = append(links, namedWheel{name, parts[1], wheel})
+				continue
+			}
+		}
+		lines = append(lines, line)
+	}
+	if len(links) == 0 {
+		return nil, requirements, "requirements.txt", nil
+	}
+	rest, toPlan = strings.Join(lines, "\n")+"\n", "to-plan.txt"
+	return links, rest, toPlan, os.WriteFile(filepath.Join(dir, toPlan), []byte(rest), 0600)
+}
+
+var leadingPackage = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]*`)
+
+// buildSourceWheels runs the build code of those packages alone, inside the
+// build volume, and copies out the wheels uv made of them. It returns nil when
+// uv should install the whole file on the volume.
+func buildSourceWheels(ctx context.Context, in pinnedInstall) (*sourceWheels, error) {
+	if err := in.run(in.env, "venv", "--no-project", "--python", in.recipe.Python, in.env["UV_PROJECT_ENVIRONMENT"]); err != nil {
+		return nil, err
+	}
+	_, _, toPlan, err := planLinks(in.dir, string(in.recipe.Files["requirements.txt"]))
+	if err != nil {
+		return nil, err
+	}
+	if err := in.run(in.env, "pip", "compile", "--no-deps", "--python", in.python,
+		"--format", wheelPlanFile, "-o", wheelPlanFile, toPlan); err != nil {
+		if ctx.Err() != nil || !IsInstallerExit(err) {
+			return nil, err
+		}
+		return nil, nil
+	}
+	out := &sourceWheels{}
+	if out.plan, err = confine.ReadFile(in.dir, wheelPlanFile, contract.RequestBodyLimit); err != nil {
+		return nil, nil
+	}
+	var planned struct {
+		Packages []map[string]any `toml:"packages"`
+	}
+	if toml.Unmarshal(out.plan, &planned) != nil {
+		return nil, nil
+	}
+	versions := map[string]string{} // of the packages with no wheel
+	for _, pkg := range planned.Packages {
+		if name, _ := pkg["name"].(string); !hasWheel(pkg) {
+			versions[normalizedPackage(name)], _ = pkg["version"].(string)
+		}
+	}
+	if len(versions) == 0 {
+		return nil, nil // something else kept the wheels from installing
+	}
+	var lines []string
+	for line := range requirementLines(string(in.recipe.Files["requirements.txt"])) {
+		if m := requirementName.FindStringSubmatch(withoutHashes(line)); m != nil {
+			if _, build := versions[normalizedPackage(m[1])]; !build {
+				continue
+			}
+		} else if line[0] != '-' {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	const sources = "sources.txt"
+	if err := os.WriteFile(filepath.Join(in.dir, sources), []byte(strings.Join(lines, "\n")+"\n"), 0600); err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(in.logs, "environment %s: building %d packages that have no wheel\n", short(in.recipe.Key), len(versions))
+	if err := in.run(in.env, "pip", "install", "--no-deps", "--python", in.python, "-r", sources); err != nil {
+		return nil, err
+	}
+	cache := in.env["UV_CACHE_DIR"]
+	found, err := wheelsBuiltHere(ctx, cache)
+	if err != nil {
+		return nil, err
+	}
+	out.compiled = compiledHere(found)
+	dir := filepath.Join(in.scratch, "source-wheels")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return nil, err
+	}
+	for _, rel := range found {
+		name, _, _ := strings.Cut(filepath.Base(rel), "-")
+		name = normalizedPackage(name)
+		version, ok := versions[name]
+		if !ok {
+			continue // built to build another
+		}
+		digest, err := copyBuiltWheel(ctx, cache, rel, dir)
+		if err != nil {
+			return nil, err
+		}
+		delete(versions, name)
+		out.wheels = append(out.wheels, namedWheel{name, version, directWheel{filename: filepath.Base(rel), digest: digest,
+			local: filepath.Join(dir, filepath.Base(rel))}})
+	}
+	if len(versions) != 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// wheelsBuiltHere lists the wheels uv built from source, by their paths in its
+// cache. It keeps each beside its source.
+func wheelsBuiltHere(ctx context.Context, cache string) (found []string, err error) {
+	err = filepath.WalkDir(cache, func(path string, entry fs.DirEntry, err error) error {
+		if path == cache && errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil || ctx.Err() != nil {
+			return errors.Join(err, ctx.Err())
+		}
+		rel, err := filepath.Rel(cache, path)
+		if err != nil {
+			return err
+		}
+		top, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
+		if entry.IsDir() && (entry.Name() == "src" || rel != "." && !strings.HasPrefix(top, "sdists-")) {
+			return fs.SkipDir
+		}
+		if entry.Type().IsRegular() && wheelFilename.MatchString(entry.Name()) {
+			found = append(found, rel)
+		}
+		return nil
+	})
+	return found, err
+}
+
+// compiledHere reports whether any of these wheels holds native code. A build
+// can choose it for this machine's processor and C library.
+func compiledHere(wheels []string) bool {
+	return slices.ContainsFunc(wheels, func(name string) bool { return !strings.HasSuffix(name, "-none-any.whl") })
+}
+
+func copyBuiltWheel(ctx context.Context, cache, rel, dir string) (digest string, err error) {
+	from, err := confine.Open(cache, rel)
+	if err != nil {
+		return "", err
+	}
+	defer from.Close()
+	to, err := os.OpenFile(filepath.Join(dir, filepath.Base(rel)), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, to.Close()) }()
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(to, h), contextReader{ctx, from})
+	return hex.EncodeToString(h.Sum(nil)), err
 }
 
 // keepsWheels is false for an attempt-owned cache, which is deleted with its
@@ -162,6 +369,8 @@ type wheelBudget struct {
 	unsized uint64 // for an archive of unknown length
 	held    uint64 // for uv, written or not
 	total   uint64 // the most uv writes for the archives admitted so far
+	charged uint64 // of held, on disk already
+	written func() uint64
 	least   uint64 // the payload of those archives
 	kept    uint64 // archives, which a build without them could evict
 }
@@ -175,6 +384,19 @@ func (b *wheelBudget) cover(ctx context.Context, bytes uint64) error {
 	}
 	b.held = bytes
 	return nil
+}
+
+// planned adds what uv wrote to plan the install: it downloads each direct link
+// to learn its digest. That is no part of any archive, so without this it would
+// use up the room of the archives.
+func (b *wheelBudget) planned() {
+	if b.hold == nil {
+		return
+	}
+	written := b.written()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.total = contract.AddBytes(b.total, max(written, b.charged))
 }
 
 func (b *wheelBudget) room(ctx context.Context, size int64) (contract.DiskReservation, error) {
@@ -235,24 +457,27 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 	if b.hold == nil {
 		return func() {}
 	}
+	b.written = func() (written uint64) {
+		_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err == nil && path == venv {
+				return fs.SkipDir
+			}
+			if err == nil && entry.Type().IsRegular() {
+				if n, err := allocatedBytes(path); err == nil {
+					written += n
+				}
+			}
+			return nil // uv moves files while this looks
+		})
+		return written
+	}
 	quit, done := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(done)
-		var charged, before uint64
+		var before uint64
 		for last := false; ; {
 			began := time.Now()
-			var written uint64
-			_ = filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
-				if err == nil && path == venv {
-					return fs.SkipDir
-				}
-				if err == nil && entry.Type().IsRegular() {
-					if n, err := allocatedBytes(path); err == nil {
-						written += n
-					}
-				}
-				return nil // uv moves files while this looks
-			})
+			written := b.written()
 			// A folder uv renames during the walk can be seen under both names,
 			// so while uv runs only what two walks agree on counts.
 			sure := written
@@ -260,10 +485,12 @@ func (b *wheelBudget) charge(dir, venv string) (stop func()) {
 				sure = min(written, before)
 			}
 			before = written
-			if sure > charged {
-				files.Charge(b.hold, sure-charged)
-				charged = sure
+			b.mu.Lock()
+			if sure > b.charged {
+				files.Charge(b.hold, sure-b.charged)
+				b.charged = sure
 			}
+			b.mu.Unlock()
 			if last {
 				return
 			}
@@ -293,6 +520,13 @@ func readPinnedPlan(dir, requirements string, partial bool) (wheelPlan, error) {
 	}
 	pins := make(map[string][]string)
 	for line := range requirementLines(requirements) {
+		if source, digests, _ := linkedWheel(line); len(digests) != 0 {
+			// uv reports the digest of what the server sent, not the author's.
+			at := slices.IndexFunc(plan.wheels, func(w plannedWheel) bool { return w.wheel.source == source })
+			if at < 0 && !strings.Contains(line, ";") || at >= 0 && slices.ContainsFunc(digests, func(d string) bool { return d != plan.wheels[at].wheel.digest }) {
+				return wheelPlan{}, fmt.Errorf("%w: no wheel matches the hash of its link", contract.ErrPublicEnvironment)
+			}
+		}
 		if match := pinnedRequirement.FindStringSubmatch(line); match != nil {
 			name := normalizedPackage(match[1])
 			for _, hash := range authoredHash.FindAllStringSubmatch(line, -1) {

@@ -217,7 +217,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	r := pourRig(t)
 	w := r.station("worker")
 	w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
-	w.Sample.Pools[0].CapacityBytes = 24 << 30
+	w.Sample.Pools[0].CapacityBytes, w.Sample.Relieves = 24<<30, true
 	w.report(t)
 	exit := 0
 	r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
@@ -228,7 +228,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	s := spec("piece")
 	s.Needs.CPUCores = 4
 	s.FanOut = &contract.FanOut{}
-	for i := range 6 {
+	for i := range 2 {
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
 	}
 	r.queue(t, s)
@@ -258,7 +258,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
 	live = live[1:]
 	big := spec("big") // needs the room the other piece no longer holds
-	big.Class, big.Needs.CPUCores, big.Needs.HostMemoryGB = "production", 1, 18
+	big.Needs.CPUCores, big.Needs.HostMemoryGB = 1, 18
 	id := r.queue(t, big).ID
 	for range 3 {
 		w.report(t, reports()...)
@@ -297,12 +297,18 @@ func TestDeliveryCountsWhatThePlanCounted(t *testing.T) {
 	uses := map[string]uint64{"ram": 1 << 30}
 	w.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: uses, HighWater: uses, Clean: true}}
 	w.Sample.Pools[0].FreeBytes = 23 << 30
+	w.Sample.Relieves = true
+	var counts []contract.Sized
 	for range 4 { // it stays level
 		r.clock.Advance(5 * time.Second)
-		w.report(t, run)
+		counts = w.report(t, run).Counts
+	}
+	// Its worker counts it alike, so that it doesn't refuse what is granted.
+	if len(counts) != 1 || counts[0].Ref != run.Ref || counts[0].Need["ram"] != 1<<30 {
+		t.Errorf("the worker is told to count %+v", counts)
 	}
 	next := spec("next")
-	next.Class, next.Needs.CPUCores, next.Needs.HostMemoryGB = "production", 1, 18
+	next.Needs.CPUCores, next.Needs.HostMemoryGB = 1, 18
 	id := r.queue(t, next).ID
 	live := []contract.AttemptReport{run}
 	for range 3 {

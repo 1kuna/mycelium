@@ -1124,7 +1124,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			mac.report(t)
 			f.plan(t)
 			for _, id := range []string{first, second} {
-				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.LaunchFailures) != 0 || j.Refused["mac0"] != 0 {
+				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.Refusals) != 0 {
 					t.Fatalf("a rebuild's failure was charged to a job: %+v", j)
 				}
 			}
@@ -1997,7 +1997,7 @@ func TestFormSavesAreReleased(t *testing.T) {
 			extra := f.blobs.keep("the other form's save")["out.json"]
 			s.Files, s.Marker = contract.FileManifest{"generation-9/checkpoint": extra}, extra
 			j.FormSaves = map[string]store.FormSave{metalForm: j.FormSaves[metalForm], cudaForm: s}
-			w.see = append(w.see, extra)
+			w.see = append(w.see, contract.OwnedFile{FileRef: extra})
 			return nil
 		}))
 		f.q.mu.Unlock()

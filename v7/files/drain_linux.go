@@ -22,3 +22,12 @@ func writebackRange(f *os.File, off, n int64) error {
 func dropCached(f *os.File, off, n int64) {
 	_ = unix.Fadvise(int(f.Fd()), off, n, unix.FADV_DONTNEED)
 }
+
+// readAhead lets the kernel fetch more than a reader asked for, or not.
+func readAhead(f *os.File, on bool) {
+	advice := unix.FADV_RANDOM
+	if on {
+		advice = unix.FADV_NORMAL
+	}
+	_ = unix.Fadvise(int(f.Fd()), 0, 0, advice)
+}

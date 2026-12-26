@@ -180,7 +180,8 @@ the kinds in `myce parity list`.
 
 Placement learns duration and peak memory from comparable jobs per target.
 The `pour` planner sizes a job nobody has measured by what others of its kind
-have needed, and after one is stopped for memory, by twice what that one had.
+have needed, and after one is stopped for memory, by twice what that one had,
+or by the most a machine has if that is less but more than it ran out at.
 Each later success of the kind halves that raise; for a rebuilt program only
 its own successes do. A rebuilt program gets at least what others of its kind
 needed in that form, even if it used less as written. Production is sized only by its own runs. A rebuilt
@@ -252,6 +253,23 @@ An eligible worker must pass the class list, any nonempty project-wide
 `allowed_machines` list, and the job's authored constraints.
 If these restrictions leave no common host, placement is refused.
 
+Set `projects.PROJECT.stored_on` to a list of machine IDs to say which other
+machines may keep the project's files as second copies. The queue's own file
+store, its disk and its NAS, always keeps them. An empty list, `[]`, leaves only
+that. Leave it out to let any machine that lends storage keep them, except
+files of production jobs: those stay with the queue unless `stored_on` names a
+machine. Files of jobs with `worker_data: ephemeral` always do. A file that
+several jobs or projects use goes only where all of them allow it, and an
+uploaded file goes nowhere until a job names it. A kept copy that isn't allowed,
+or no longer is, is dropped once the one on the NAS was read back, or two others
+count. Without a NAS it is dropped once the queue has one, so **files that must
+stay with the queue then have only that one copy**. If only machines that may
+not keep a file have it, the queue fetches it back first. The rule doesn't
+change where jobs run: use `allowed_machines` for that. A machine that ran a
+job can still have its files in its cache until the cache needs the room.
+An earlier release didn't note whose files are whose. The queue finds that in
+its jobs when it starts, and leaves the rest as uploads that nobody named.
+
 To say which job classes a machine takes, for every project, including one no
 policy names, add a `machines` rule:
 
@@ -267,6 +285,21 @@ job pinned to that machine is refused when it is submitted. One already queued
 waits, and `myce status` and `myce spec check --resolve` name the rule. A
 machine without a rule takes every class its projects allow. Extension checks
 follow the rule too, by the class they run as.
+
+With [a queue that survives its own machine](design-queue-failover.md), other
+machines hold full copies of it. A `queue` rule limits that:
+
+```yaml
+queue:
+  never: [MACHINE]
+```
+
+A machine under `never` holds no copy, and gives up one it has. The queue's
+home always keeps its own.
+
+A release from before `stored_on`, `machines` or `queue` opens the queue
+without them: it starts jobs and keeps files as it did before, and setting a policy there
+drops the rules. The next release that knows them applies them again.
 
 Export policy with `myce policy get --yaml` and apply edits with
 `myce policy set POLICY.yaml --if-revision N`.

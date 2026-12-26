@@ -104,6 +104,9 @@ stood ready while other work had the processors (`waited_seconds`); a failed
 job's status says it in words. Use all three to tell a slow job from a busy machine. The last few seconds before
 exit can be missing, and very short runs omit `beside`.
 
+On a machine that moves jobs, `stays_why` says why a running job can't move to
+another one, for example because it uses the network.
+
 The same hold appears on batch and single-job waits, in health’s `waiting`
 rows and on `give_up_at` completions. A parent’s `piece_holds` pairs each
 distinct hold with its `count`. The job’s own time limit is independent of
@@ -127,6 +130,7 @@ a `reason` it is unknown). Mycelium doesn't predict completion (MY-49).
 percent. `stall` means a running job has shown no sign of work for far longer
 than finished runs of the same project and name took. The job
 keeps running ([how it is judged](../skills/mycelium/references/waiting.md#stalled-or-slow)).
+Before the command starts, `reason` says what the job is setting up and for how long.
 `myce status --project PROJECT --since 24h` counts a project's jobs and lists
 what failed or stalled, and the results whose [rebuilt form](scheduling.md#gpu-forms)
 was found wrong later.

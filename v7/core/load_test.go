@@ -71,6 +71,8 @@ func TestLoadOpensRetainedQueueQuickly(t *testing.T) {
 }
 
 func TestLoadCheckinLatency(t *testing.T) {
+	store.NoPowerCuts(false) // a commit more per check-in has to show in its time
+	defer store.NoPowerCuts(true)
 	e := newEnv(t)
 	e.q.Close()
 	seed(t, e.cfg.DB, 0, 500)
@@ -113,7 +115,7 @@ func TestLoadRetentionBacklogLeavesCheckinsFree(t *testing.T) {
 	const expired = 10 * pruneBatch
 	_, err = db.Write(func(tx *store.Tx) error {
 		for i := range expired {
-			f := store.File{FileRef: ref(10000 + i), Seen: t0}
+			f := store.File{OwnedFile: contract.OwnedFile{FileRef: ref(10000 + i)}, Seen: t0}
 			if err := tx.Put(store.Files, f.SHA256, f, t0.UnixNano()); err != nil {
 				return err
 			}

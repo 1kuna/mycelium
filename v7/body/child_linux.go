@@ -25,6 +25,7 @@ func (v *View) Run(dir string, c Child) (e Ending) {
 	for _, b := range c.Bind {
 		own = append(own, b[1])
 	}
+	v.own = own
 	fd, err := unix.MemfdCreate("busy", unix.MFD_CLOEXEC)
 	if err != nil {
 		return Ending{Why: "here: " + err.Error()}

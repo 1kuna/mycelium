@@ -128,8 +128,9 @@ def verdict(report):
 def next_change(entry, workload, day):
     """The next untested single step from the current settings, or None when nothing is left.
 
-    A first win is repeated in a fresh trial. A pair is never decided twice,
-    so the search always ends.
+    A win or loss on time can be noise, so whichever comes twice in fresh
+    trials decides. Any other loss decides at once. A pair is never decided
+    twice, so the search always ends.
     """
     current = entry["steps"]
     rows = [t for t in entry["trials"] if t["workload"] == workload]
@@ -145,10 +146,11 @@ def next_change(entry, workload, day):
             changed = {name: value for name, value in changed.items() if value}
             if changed in entry["undone"]:
                 continue
-            decided = [t["outcome"] for t in rows if t["outcome"] != "invalid"
+            decided = [t for t in rows if t["outcome"] != "invalid"
                        and (t["from"], t["to"]) in ((current, changed), (changed, current))]
-            forward = [t for t in rows if (t["from"], t["to"], t["outcome"]) == (current, changed, "won")]
-            if not decided or (len(decided) == 1 and forward):
+            wins = [t for t in decided if t["from"] == current and t["outcome"] == "won"]
+            slow = [t for t in decided if t["from"] == current and t["reason"].startswith(("slower", "not_clearly_faster"))]
+            if len(decided) == len(wins) + len(slow) and max(len(wins), len(slow)) < 2:
                 return knob, changed
     return None
 

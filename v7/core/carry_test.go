@@ -11,9 +11,7 @@ import (
 
 func (e *env) viewOf(id string) contract.JobView {
 	e.t.Helper()
-	e.q.mu.Lock()
-	defer e.q.mu.Unlock()
-	for _, j := range e.q.snapshot().Jobs {
+	for _, j := range e.snapshot().Jobs {
 		if j.ID == id {
 			return j
 		}
@@ -49,35 +47,6 @@ func TestAGrantNamesItsReading(t *testing.T) {
 	}
 }
 
-// A launch the worker refuses for want of RAM waits for that much more room than the plan
-// had counted, and only until it starts there.
-func TestARefusedLaunchWaitsForWhatItLacked(t *testing.T) {
-	const gib = 1 << 30
-	for _, tc := range []struct{ short, want uint64 }{{7 * gib, 38 * gib}, {0, 0}} {
-		e := newEnv(t)
-		id := e.submit(movable()).ID
-		e.checkin("a", "s1")
-		e.planner.mu.Lock()
-		e.planner.aside = 12 * gib
-		e.planner.mu.Unlock()
-		e.tick()
-		d := find(e.checkin("a", "s1"), contract.ActStart)
-		if d == nil {
-			t.Fatal("not granted")
-		}
-		e.q.wg.Wait()
-		e.q.mu.Lock()
-		e.q.planning = true // or the plan this refusal asks for may grant it again before the test looks
-		e.q.mu.Unlock()
-		cause := contract.ErrLaunchRAM.Cause
-		e.checkin("a", "s1", contract.AttemptReport{Ref: d.Ref, Phase: contract.PhaseRefused, Cause: &cause, RefusedSequence: 1,
-			RefusedRAM: &contract.RAMRetry{At: e.clock.Now(), Usable: 43 * gib, Short: tc.short}})
-		if v := e.viewOf(id); v.State != contract.StateQueued || v.RAMRetries["a"].Launch != tc.want {
-			t.Fatalf("%d short: %s, %+v", tc.short, v.State, v.RAMRetries)
-		}
-	}
-}
-
 // A move the worker finds impossible is taken back: the attempt runs on, nothing orders it
 // again, and the planner is told why it stays.
 func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
@@ -87,7 +56,7 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	r := running(ref)
 	r.CanMove = contract.MoveProgram
 	e.checkin("a", "s1", r)
-	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, To: "b"}}
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, To: "b"})
 	e.tick()
 	if d := find(e.checkin("a", "s1", r), contract.ActStop); d == nil || !d.Save {
 		t.Fatalf("stop %+v", d)
@@ -102,6 +71,9 @@ func TestAMoveThatCantBeSavedIsWithdrawn(t *testing.T) {
 	v := e.viewOf(id)
 	if v.State != contract.StateRunning || v.CarryTo != "" || v.Running.Stopping || v.Running.Resumable || v.Running.StaysWhy != "it uses io_uring" {
 		t.Fatalf("after: %+v %+v", v, v.Running)
+	}
+	if j := e.job(id); j.StaysWhy != "it uses io_uring" {
+		t.Fatalf("status doesn't say why it stays: %+v", j)
 	}
 	if err := e.complete("a", "s1", ref, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)
@@ -120,7 +92,7 @@ func TestAFrozenProgramIsExpectedSoon(t *testing.T) {
 	r := running(ref)
 	r.CanMove = contract.MoveProgram
 	e.checkin("a", "s1", r)
-	e.planner.stops = []contract.Stop{{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"}}
+	e.planner.stop(contract.Stop{Ref: ref, Cause: contract.StopMove, Save: true, Grace: contract.FirstSaveGrace, To: "b"})
 	e.tick()
 	d := find(e.checkin("a", "s1", r), contract.ActStop)
 	if d == nil || d.Grace != contract.FirstSaveGrace {
@@ -283,14 +255,8 @@ func TestAFailedGuestRestsItsRoute(t *testing.T) {
 	if err := e.q.Complete(e.ctx, exit); err != nil {
 		t.Fatal(err)
 	}
-	holds := e.viewOf(id).LaunchFailures["a"]
-	if len(holds) != 1 {
-		t.Fatalf("holds %+v", holds)
-	}
-	for _, h := range holds {
-		if h.Until == nil || h.Until.Sub(e.clock.Now()) != contract.EnvironmentRetryDelay {
-			t.Fatalf("held until %v", h.Until)
-		}
+	if got := e.viewOf(id).Refusals; len(got) != 1 || got[0].Machine != "a" || !got[0].Until().Equal(e.clock.Now().Add(contract.EnvironmentRetryDelay)) {
+		t.Fatalf("refusals %+v", got)
 	}
 }
 
@@ -396,7 +362,7 @@ func TestAnUnsandboxedJobIsNotSavedWhole(t *testing.T) {
 	if d == nil {
 		t.Fatal("no start")
 	}
-	if l := d.Launch; l.SavesWhole {
+	if l := d.Launch; l.SavesWhole || l.StaysWhy == "" {
 		t.Errorf("isolation %q, and it may be saved whole", l.Variant.Isolation)
 	}
 }

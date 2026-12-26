@@ -268,7 +268,7 @@ func TestFailedRouteRunsElsewhereThenReturns(t *testing.T) {
 		t.Fatalf("start %+v, want a again with no timer", s)
 	}
 	j.Estimates = nil
-	j.Refused = map[string]int{"a": 1}
+	j.Refusals = contract.Refusals{}.Once("a", t0)
 	p = planChecked(t, snapshot([]contract.MachineView{node("a", 8, 32), node("b", 8, 32)}, j))
 	if s := startOf(p, "j"); s == nil || s.Machine != "b" {
 		t.Fatalf("start %+v, want b with only a refusal in history", s)
@@ -484,7 +484,7 @@ func TestSharedPreparationDoesNotSpendRetryOnFailedHost(t *testing.T) {
 	first.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "shared"}
 	retry := cardJob("retry", "cuda", 1, 4, 16, 20)
 	retry.Variants[0].Environment = first.Variants[0].Environment
-	retry.Refused = map[string]int{a.ID: 1}
+	retry.Refusals = contract.Refusals{}.Once(a.ID, t0)
 	p := planChecked(t, snapshot([]contract.MachineView{a, b}, first, retry))
 	if !slices.Equal(jobsOn(p, a.ID), []string{first.ID}) || !slices.Equal(jobsOn(p, b.ID), []string{retry.ID}) {
 		t.Fatalf("shared build overrode retry routing: %+v", p.Builds)
@@ -502,7 +502,7 @@ func TestPreparationRoutesAroundRAMRefusalBeforeYieldingBuilder(t *testing.T) {
 	}
 	j := cardJob("queued", "cuda", 1, 4, 16, 20)
 	j.Class = "production"
-	j.Refused = map[string]int{b.ID: 1}
+	j.Refusals = contract.Refusals{}.Once(b.ID, t0)
 	j.Variants[0].Environment = &contract.EnvironmentRecipe{Key: "wanted"}
 	s := snapshot([]contract.MachineView{a, b}, j)
 	s.Now = a.Sample.At
@@ -511,7 +511,7 @@ func TestPreparationRoutesAroundRAMRefusalBeforeYieldingBuilder(t *testing.T) {
 		t.Fatalf("expected the preferred route to be able to yield its builder: %+v", p.Builds)
 	}
 	a.Environments["wanted"] = contract.EnvironmentPreparation{State: contract.EnvironmentFailed,
-		RetryRAM: &contract.BuildRAMWait{At: t0, Room: a.Sample.RAMRetry("").Usable}}
+		RetryRAM: &contract.BuildRAMWait{At: t0, Room: a.Sample.OutOfRAM("").Room["ram"]}}
 	if p := planChecked(t, s); buildOn(p, a.ID) != nil || buildOn(p, b.ID) == nil {
 		t.Fatalf("expected the healthy cold peer to prepare: %+v", p.Builds)
 	}
@@ -566,7 +566,7 @@ func TestFailedWarmGPURoutePreparesHealthyPeer(t *testing.T) {
 	if st := startOf(p, j.ID); st == nil || !st.Prepare {
 		t.Fatalf("a private install cannot attach the retained job's recipe: %+v", st)
 	}
-	j.Refused = map[string]int{warm.ID: 1}
+	j.Refusals = contract.Refusals{}.Once(warm.ID, t0)
 	p = planChecked(t, snapshot([]contract.MachineView{warm, cold}, j))
 	if st := startOf(p, j.ID); st != nil || buildOn(p, cold.ID) != j.Variants[0].Environment {
 		t.Fatalf("failed warm route prevented preparing the healthy peer: %+v", p)
@@ -1139,7 +1139,7 @@ func TestScarceHostYield(t *testing.T) {
 		t.Errorf("yield prevented concurrent starts: %+v", p.Starts)
 	}
 	blocked := j
-	blocked.RAMRetries = map[string]contract.RAMRetry{free.ID: free.Sample.RAMRetry("allocation refused")}
+	blocked.Refusals = contract.Refusals{outOfRAM(free)}
 	p = planChecked(t, snapshot([]contract.MachineView{free, cpu}, requeued, other, blocked))
 	if st := startOf(p, portable.ID); st == nil || st.Machine != free.ID {
 		t.Errorf("a retry held usable room: %+v", p.Starts)
@@ -1152,7 +1152,7 @@ func TestScarceHostYield(t *testing.T) {
 	if len(p.Stops) != 1 || p.Stops[0].Ref.Job != portable.ID || p.Stops[0].Cause != contract.StopYield {
 		t.Errorf("the only large card stayed blocked: stops %+v, reason %+v", p.Stops, p.Reasons[j.ID])
 	}
-	j.RAMRetries = map[string]contract.RAMRetry{small.ID: small.Sample.RAMRetry("allocation refused")}
+	j.Refusals = contract.Refusals{outOfRAM(small)}
 	p = planChecked(t, snapshot([]contract.MachineView{gpu, small}, portable, j))
 	if len(p.Stops) != 1 || p.Stops[0].Cause != contract.StopYield {
 		t.Errorf("a retry made the undersized card look capable: %+v", p.Reasons[j.ID])
@@ -2745,4 +2745,10 @@ func TestCopyWaitsForTheMachineWithRoomToBuild(t *testing.T) {
 	if p := planChecked(t, snapshot([]contract.MachineView{open, full}, j)); buildOn(p, open.ID) == nil || buildOn(p, full.ID) != nil {
 		t.Fatalf("the build did not resume where the copy fits: %+v", p.Builds)
 	}
+}
+
+func outOfRAM(m contract.MachineView) contract.Refusal {
+	r := m.Sample.OutOfRAM("allocation refused")
+	r.Machine = m.ID
+	return r
 }

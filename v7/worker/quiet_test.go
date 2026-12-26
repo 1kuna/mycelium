@@ -1,8 +1,11 @@
 package worker
 
 import (
+	"context"
 	"testing"
 	"time"
+
+	"mycelium/v7/contract"
 )
 
 // A hung gate kept polling at a trickle of CPU for an hour (#1504). Real
@@ -49,4 +52,80 @@ func TestQuietTellsPollingFromSlowWork(t *testing.T) {
 			}
 		})
 	}
+}
+
+// steps runs the setup steps it is given, each until the next.
+type steps struct {
+	fakeEnvs
+	next chan bool // whether it is a check
+	runs chan struct{}
+	tree contract.Process
+}
+
+func (e steps) Prepare(ctx context.Context, req contract.EnvRequest) (contract.Activation, error) {
+	done := func() {}
+	defer func() { done() }()
+	for {
+		select {
+		case check := <-e.next:
+			done()
+			spec := contract.ProcessSpec{Check: check}
+			done = req.PrepareStep(&spec)
+			spec.Observe(e.tree)
+			e.runs <- struct{}{}
+		case <-ctx.Done():
+			return contract.Activation{}, ctx.Err()
+		}
+	}
+}
+
+// Status says how long a check has been silent. An installer can wait for another
+// job's build, so its silence is never reported, and an older queue would take
+// either for a command's.
+func TestOnlyACheckReportsItsSilence(t *testing.T) {
+	h := newHarness(t)
+	envs := steps{next: make(chan bool), runs: make(chan struct{}), tree: newProc(contract.AttemptRef{Job: "env-step"}, contract.AttemptDirs{}, h.ev)}
+	h.w.cfg.Envs = envs
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "env"}
+	})}})
+	h.cycle()
+	step := func(check bool) {
+		envs.next <- check
+		<-envs.runs
+	}
+	cpu := 0.0
+	minute := func(work float64) {
+		cpu += work
+		h.clock.Advance(time.Minute)
+		h.prober.set(func(s *contract.Sample) {
+			s.At = h.clock.Now()
+			s.Attempts = []contract.AttemptReading{{Ref: ref1, CPUSeconds: cpu, Disk: &contract.DiskUse{}, Metered: true}}
+		})
+		h.cycle()
+	}
+	silent := func(want time.Duration) {
+		t.Helper()
+		if got := h.api.last().Sample.Attempts; len(got) != 1 || got[0].SetupQuiet != want || got[0].Quiet != 0 {
+			t.Fatalf("the queue heard %+v, want %v of silence", got, want)
+		}
+	}
+	step(false)
+	for range 6 {
+		minute(0)
+	}
+	silent(0)
+	step(true)
+	minute(0)
+	minute(8 * 60) // every core
+	minute(6)      // then a tenth of one
+	silent(0)
+	for range 5 {
+		minute(0)
+	}
+	silent(5 * time.Minute)
+	step(true) // the next check starts afresh
+	minute(0)
+	minute(0)
+	silent(time.Minute)
 }

@@ -28,7 +28,7 @@ type apart struct {
 	cause contract.Cause
 }
 
-func newApart(beside, class, code string) (*apart, error) {
+func newApart(beside string, cause contract.Cause) (*apart, error) {
 	at, err := os.MkdirTemp(beside, ".myce-names-")
 	if err != nil {
 		return nil, err
@@ -38,7 +38,7 @@ func newApart(beside, class, code string) (*apart, error) {
 		_ = os.Remove(at)
 		return nil, err
 	}
-	return &apart{r, at, map[string]bool{}, contract.Cause{Operation: "input_staging", Class: class, Code: code}}, nil
+	return &apart{r, at, map[string]bool{}, cause}, nil
 }
 
 // namesFor watches the work folder of a Linux job on a machine that isn't one:
@@ -47,7 +47,7 @@ func namesFor(t contract.ExecutionTarget, beside string) (*apart, error) {
 	if t.OS != "linux" || runtime.GOOS == "linux" {
 		return nil, nil
 	}
-	return newApart(beside, "host", contract.CauseGuestUnsuited)
+	return newApart(beside, contract.GuestUnsuited("input_staging", ""))
 }
 
 // sharedNames watches a shared input, which jobs of every kind find here.
@@ -56,9 +56,9 @@ func sharedNames(guest bool, beside string) (*apart, error) {
 	case runtime.GOOS == "linux":
 		return nil, nil
 	case guest:
-		return newApart(beside, "host", contract.CauseGuestUnsuited)
+		return newApart(beside, contract.GuestUnsuited("input_staging", ""))
 	}
-	return newApart(beside, "invalid", "")
+	return newApart(beside, contract.Cause{Operation: "input_staging", Class: "invalid"})
 }
 
 func (a *apart) Close() {

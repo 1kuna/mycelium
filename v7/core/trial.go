@@ -147,7 +147,7 @@ func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contra
 	v := contract.FormResult{Program: f.Program, Version: version}
 	why := cmp.Or(cause.Reason, causeText(cause))
 	switch {
-	case cause.Code == contract.CauseFormRefused, cause.DetailCode == contract.BuildDiagnosticPlatform:
+	case cause.Code == contract.CauseFormRefused, cause.PackagesRefused():
 		v.Refused = why
 	case rebuildFault(cause), cause.LaunchFaultCode() != "":
 		v.Unsettled = "its environment could not be rebuilt: " + why
@@ -253,7 +253,7 @@ func (w *txn) withdrawForm(r contract.RebuiltBy) {
 // dropFormSave takes from j what it saved in one form.
 func (w *txn) dropFormSave(j *store.Job, form string) {
 	s := j.FormSaves[form]
-	w.see = append(w.see, append(refs(s.Files), s.Marker)...)
+	w.name(j.Spec, append(refs(s.Files), s.Marker)...)
 	j.FormSaves = maps.Clone(j.FormSaves) // memory keeps the original until the write commits
 	delete(j.FormSaves, form)
 }

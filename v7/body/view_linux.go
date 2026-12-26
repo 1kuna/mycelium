@@ -25,6 +25,7 @@ type View struct {
 	mu     sync.Mutex
 	dirs   map[string]*Listing
 	opened map[string]bool
+	own    []string // the job's own folders
 	why    string
 	closed bool // why is something home keeps to itself
 	stop   func()
@@ -292,7 +293,9 @@ func (n *node) Open(context.Context, uint32) (fs.FileHandle, uint32, syscall.Err
 		n.v.Distrust(err.Error())
 		return nil, 0, syscall.EIO
 	}
-	return &opened{n, f}, fuse.FOPEN_KEEP_CACHE, 0
+	// Nothing here is written, so a close has nothing to say. It mustn't ask either:
+	// a program that this process starts closes its copies while this one stands still.
+	return &opened{n, f}, fuse.FOPEN_KEEP_CACHE | fuse.FOPEN_NOFLUSH, 0
 }
 
 func (v *View) open(p, sig string) (*os.File, error) {

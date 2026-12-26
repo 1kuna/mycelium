@@ -229,10 +229,13 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		defer release()
 	}
 	grant := w.privateReplayGrant(a)
-	reset := a.dirs.Root
-	if a.rec.PrivateData {
-		// Keep the private installer journal until Prepare or end settles it.
-		reset = a.dirs.Work
+	reset := func() error {
+		if a.rec.PrivateData {
+			// Keep the private installer journal until Prepare or end settles it.
+			return removeAttemptTree(a.dirs.Work)
+		}
+		// The queue has some of the log, and what comes next follows it.
+		return removeAllBut(a.dirs.Root, "log", contract.LogSentFile, contract.LogAheadFile, contract.LogApartFile)
 	}
 	return w.retryCustody(a, func() error {
 		for _, root := range []string{qualificationRoot(a.dirs), environmentViewsRoot(a.dirs)} {
@@ -243,7 +246,7 @@ func (w *worker) prepareReplay(a *attempt) bool {
 		if err := environmentViewsIdle(w.cfg.Runner, a.dirs.Root); err != nil {
 			return err
 		}
-		if err := removeAttemptTree(reset); err != nil {
+		if err := reset(); err != nil {
 			return err
 		}
 		if a.rec.PrivateData {

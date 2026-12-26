@@ -174,6 +174,15 @@ func TestWorktreeProject(t *testing.T) {
 	if got := project(); got != "default" {
 		t.Errorf("an unknown temporary folder filed under %q", got)
 	}
+
+	// A sender on a share that stalled is left behind.
+	asked, share := make(chan bool, 1), make(chan bool)
+	defer close(share)
+	senders = func() []string { asked <- true; <-share; return nil }
+	if got, _ := projectName(scratch); got != "default" {
+		t.Errorf("beside a stalled share it is filed under %q", got)
+	}
+	<-asked
 }
 
 func TestSuiteTools(t *testing.T) {
@@ -203,7 +212,7 @@ func TestSuiteTools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "")
+		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -218,6 +227,16 @@ func TestSuiteTools(t *testing.T) {
 	s := suiteFor(dir, "bash", "run.sh")
 	if !slices.Equal(s.supplied, []string{"ffmpeg 8", "nodejs 26"}) || s.git || s.environment.LockFile != "pixi.lock" {
 		t.Fatalf("generated: %+v", s)
+	}
+	// A script sent beside the project counts too, and so does one it starts.
+	tree, _, err := worktree(ctx, dir, source{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := t.TempDir()
+	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
+		t.Fatalf("sent scripts: %+v, %v", s, err)
 	}
 	// go.mod decides, even where this machine has an older Go. With no way to
 	// supply it, nothing is sent.
@@ -235,7 +254,7 @@ func TestSuiteTools(t *testing.T) {
 	writeFiles(t, mod, map[string]string{"go.mod": "module x\n\ngo 1.99.0\n"})
 	if tree, _, err := worktree(ctx, mod, source{}, false); err != nil {
 		t.Fatal(err)
-	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
+	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
 		t.Fatalf("impossible version: %v", err)
 	}
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
@@ -244,12 +263,12 @@ func TestSuiteTools(t *testing.T) {
 	// Workers have no launchers, so --lock none and a saved entry get one too.
 	// Any other tool stays the worker's own.
 	bare, _ := checkout(t, map[string]string{"a.py": "print(1)\n"})
-	tree, _, err := worktree(ctx, bare, source{}, false)
+	tree, _, err = worktree(ctx, bare, source{}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ command, supplied string }{{"uv run a.py", "uv 0.9"}, {"ffmpeg -version", ""}} {
-		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "")
+		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "")
 		if err != nil || strings.Join(s.supplied, ",") != tc.supplied || s.note != "" {
 			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
@@ -278,6 +297,38 @@ func TestSuiteTools(t *testing.T) {
 	}
 	if _, err := narrowTargets(s.targets, "linux/arm64"); err == nil {
 		t.Fatal("accepted a system the project's lock doesn't cover")
+	}
+	// What the project's lock installs is never asked of the machine, wherever
+	// the lock is. A launcher it lacks is added to it, another tool is asked for.
+	lock := func(tools string) string {
+		return "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n" + tools + "packages: []\n"
+	}
+	const conda = "      - conda: https://conda.anaconda.org/conda-forge/linux-64/"
+	for _, tc := range []struct{ dir, lock, command, supplied, asked string }{
+		{"ci/", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"ci/", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "uv run --isolated python -c print(1)", "uv 0.9", ""},
+		{"", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "uv run --isolated python -c print(1)", "uv 0.9", ""},
+		{"ci/", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "ffmpeg -version", "", "ffmpeg"},
+		// Another system's packages don't count, and nor do another environment's.
+		{"ci/", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n      osx-arm64: []\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"ci/", strings.Replace(lock(conda+"xz-5.8.5-h82af818_0.conda\n"), "packages: []", "  gpu:\n    channels: []\n    packages:\n      linux-64:\n"+conda+"ffmpeg-8.1-h82af818_0.conda\npackages: []", 1), "ffmpeg -version", "", "ffmpeg"},
+		// Either platform may be the one that is installed.
+		{"ci/", "platforms: [{name: a, subdir: linux-64}, {name: b, subdir: linux-64}]\n" + lock(conda+"xz-5.8.5-h82af818_0.conda\n      a:\n"+conda+"ffmpeg-8.1-h82af818_0.conda\n      b: []\n"), "ffmpeg -version", "", "ffmpeg"},
+		{"ci/", lock(conda + "ffmpeg-8.1-h82af818_0.conda\n"), "ffmpeg -version", "", ""},
+	} {
+		dir, _ := checkout(t, map[string]string{tc.dir + "pixi.lock": tc.lock, tc.dir + "pixi.toml": "[workspace]\nchannels = ['conda-forge']\nplatforms = ['linux-64']\n[dependencies]\nxz = '*'\n"})
+		t.Chdir(dir)
+		d := &Discovery{}
+		sub, _, err := Portable(ctx, PortableOptions{Command: strings.Fields(tc.command), OS: "linux", Project: "p", Discovery: d, Resolve: true}, contract.Overrides{})
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		made := string(sub.Spec.Environment.Files["pixi.toml"])
+		if strings.Join(d.Inferred.Supplied, ",") != tc.supplied || strings.Join(sub.Spec.Needs.Tools, ",") != tc.asked || len(d.Notes) != 0 ||
+			!strings.Contains(made, "xz") || strings.Contains(made, "uv") != (tc.supplied != "") {
+			t.Fatalf("%+v: supplied %v, asked for %v, notes %v, manifest %s", tc, d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes, made)
+		}
 	}
 }
 

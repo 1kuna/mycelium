@@ -320,11 +320,14 @@ type machine struct {
 	othersCache uint64 // file cache the worker can't free
 	ownerCPUs   float64
 	diskFree    uint64
+	volume      func() contract.DiskVolume // set: the disk ledger to report
 	ramPressure bool
 	noGPUServer bool
 	ready       []string
 	cached      []string
+	setups      int             // launches and builds it prepares at once; 0 = the queue's default
 	refuse      *contract.Cause // set: refuse every new start with this cause
+	checks      bool            // set: a new start repeats its extension's check first
 	reply       contract.CheckinReply
 	mu          sync.Mutex
 	attempts    map[contract.AttemptRef]*held
@@ -332,6 +335,7 @@ type machine struct {
 	sessions    int
 
 	environments       map[string]contract.EnvironmentPreparation
+	buildStaging       map[string]uint64 // measured build sizes by recipe key
 	publicEnvironments bool
 }
 
@@ -348,6 +352,7 @@ type held struct {
 	run       time.Duration // run time its result reports; 0 = a minute
 	staged    uint64
 	staging   time.Duration
+	quiet     time.Duration // how long its check has shown no work
 }
 
 func (f *fleet) join(k kind, id string) *machine {
@@ -367,6 +372,9 @@ func (m *machine) sample() contract.Sample {
 	cards := map[string]uint64{}
 	var readings []contract.AttemptReading
 	for _, a := range m.attempts {
+		if a.phase == contract.PhasePreparing {
+			readings = append(readings, contract.AttemptReading{Ref: a.ref, SetupQuiet: a.quiet})
+		}
 		if a.phase != contract.PhaseRunning && a.phase != contract.PhaseSaving && a.phase != contract.PhaseFrozen {
 			continue
 		}
@@ -390,6 +398,9 @@ func (m *machine) sample() contract.Sample {
 	}
 	if m.diskFree > 0 {
 		s.Disk[0].FreeBytes, s.Disk[0].RoomBytes = m.diskFree, m.diskFree-min(m.diskFree, 40*gib)
+	}
+	if m.volume != nil {
+		s.Disk = []contract.DiskVolume{m.volume()}
 	}
 	s.Pools = append(s.Pools, contract.Pool{Name: "ram", CapacityBytes: ram, FreeBytes: ram - min(ram, used),
 		ReserveBytes: m.reserve, Pressure: m.ramPressure, NoGPUServer: m.noGPUServer, ReclaimableBytes: m.othersCache})
@@ -416,7 +427,7 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 	m.mu.Lock()
 	c := contract.Checkin{Machine: m.id, Session: m.session, PreviousSession: m.prev, Version: "v7-scenario",
 		Sample: m.sample(), Ready: m.ready, Prewarm: true, ParallelBuilds: true, PrewarmReceipts: true, PublicEnvironments: m.publicEnvironments,
-		Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
+		SetupPermits: m.setups, BuildStaging: m.buildStaging, Environments: m.environments, Cached: m.cached, Attempts: []contract.AttemptReport{}}
 	if !m.sentInv {
 		inv := m.k.inventory(m.id)
 		inv.Tools = slices.Clone(m.tools)
@@ -464,6 +475,8 @@ func (m *machine) tryCheckin() (contract.CheckinReply, error) {
 				a = &held{ref: d.Ref, launch: *d.Launch, phase: contract.PhaseRunning, foot: min(d.Launch.Expected["ram"], ram-gib)}
 				if m.refuse != nil {
 					a.phase, a.cause = contract.PhaseRefused, m.refuse
+				} else if m.checks && d.Launch.Check {
+					a.phase = contract.PhasePreparing
 				} else {
 					now := m.f.clock.Now()
 					a.began = &now

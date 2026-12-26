@@ -256,7 +256,9 @@ their full retention.
 Interactive workers, workers with a shared profile and workers installed with
 `--storage-role no-retained-data` apply private storage to every grant.
 They stage inputs and build environments inside the attempt, including public
-packages. They skip prewarming and shared image reuse. After process exit,
+packages. They skip prewarming and shared image reuse. Only an ordinary job's
+environment outlives it on a shared machine, as described in
+[environments on shared machines](#environments-on-shared-machines). After process exit,
 the worker keeps pending results until the queue accepts or abandons them.
 Cleanup resumes from the custody record after a restart.
 
@@ -307,6 +309,34 @@ refused) is deleted with a receipt too. Until a receipt arrives,
 method and preparation time. `retained` lists shared cache scopes and
 `retained_artifacts` lists verified image and wheel identities when present.
 The worker unlinks the files. Queue and NAS copies follow their normal retention.
+
+### Environments on shared machines
+
+An interactive worker, or one with a shared profile, keeps the environments it
+builds from a project's `npm`, `pixi` or Python lock, so the next job with the
+same lock starts at once. It still deletes inputs, outputs, models and job
+folders. The rules for private work are those of any other machine, or stricter:
+
+- A job with `worker_data: ephemeral` leaves nothing there. Its environment is
+  built in the attempt and deleted with it, even one made only of public packages.
+- Without that setting, an environment from a private project or with private
+  packages is kept, as it is on other machines. Mark a job whose packages must
+  not stay.
+- A worker installed with `--storage-role no-retained-data` keeps none.
+- Extensions, wheel images and isolated images are still built in the attempt.
+
+Reuse takes the same checks as on other machines. An environment that is
+unfinished, whose record is damaged, or that an older version built is built again.
+The files inside are not read again, so damage to one of them goes unnoticed
+there as on any other machine.
+
+The kept environments, with the Python that `uv` installed for them, take at
+most a fifth of what would be free without them. That is measured from a quarter
+above the disk floor: from 50 GiB on a Mac, whose floor is 40. When there is less,
+those that save the least build time for their size go first, and at that line none
+is left. The worker checks this after each job and with its disk readings, and
+removes them only while it is in contact with the queue. A local cache trim removes
+them all. The deletion receipt lists `project_package_environment` in `retained`.
 
 ## Resumable jobs
 
@@ -376,18 +406,11 @@ A command in another language writes the same layout itself:
 
 ### Older checkpoint formats
 
-New submissions use only `checkpoint: local_files`. A resumable plain command
+Submissions use only `checkpoint: local_files`. A resumable plain command
 without it, or with `checkpoint: local_first`, is refused with
 `checkpoint_policy_unsupported`. `local_files` doesn't cover pieces, `after:`
 stages, extensions or `worker_data` jobs yet; those still declare
-`resumable: true` with no checkpoint policy. Queued and paused work
-accepted in an older format keeps its writer: on its next start on a current
-worker, Mycelium verifies the old save and launches the command with the
-checkpoint layout it expects. A conversion that fits in the queue store
-publishes before launch. If it exceeds the store's available capacity, the
-command starts from verified local staging and the conversion publishes to the
-NAS after startup. The previous NAS save remains the resume point until
-publication is accepted. The next release drops this conversion.
+`resumable: true` with no checkpoint policy.
 
 ### Where a resume runs
 
