@@ -32,7 +32,13 @@ func newEncoder(w io.Writer) (*zstd.Encoder, error) {
 
 // serveFile answers GET and HEAD for f, counting body bytes sent into n.
 func serveFile(w http.ResponseWriter, r *http.Request, f *os.File, size int64, n *atomic.Int64) {
-	want, ok := byteRanges(r.Header.Get("Range"), size)
+	ranges := r.Header.Get("Range")
+	// Blobs have a strong ETag and no modification time. A stale validator
+	// calls for a full download, including on the compressed path.
+	if tag := r.Header.Get("If-Range"); tag != "" && tag != w.Header().Get("ETag") {
+		ranges = ""
+	}
+	want, ok := byteRanges(ranges, size)
 	if r.Method != http.MethodGet || r.Header.Get(acceptHeader) != encodingZstd || !ok {
 		http.ServeContent(counted{w, n}, r, "", time.Time{}, f)
 		return
