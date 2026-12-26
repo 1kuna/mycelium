@@ -2,7 +2,6 @@ package api
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
@@ -45,7 +44,6 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Type", "application/json")
 	report := healthOf(v, project, from, through)
 	report.Reliability = reliability
 	report.Webhooks = webhooks
@@ -64,7 +62,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		state := s.o.FileCopies()
 		report.FileCopies = &state
 	}
-	_ = json.NewEncoder(w).Encode(report)
+	reply(w, report)
 }
 
 // healthPeriod reads since (a duration) and until (a time, now by default).
