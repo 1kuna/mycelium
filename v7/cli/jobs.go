@@ -455,10 +455,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		return &exitError{2, fmt.Errorf("wait: %w", err)}
 	}
 
-	outcome := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
+	verdict := fmt.Sprintf("%d succeeded, %d failed or cancelled", len(succeeded), len(ended))
 	if !*summary && len(succeeded) == 1 && !failed && f.NArg() == 1 {
-		outcome = succeeded[0] + " succeeded"
+		verdict = succeeded[0] + " succeeded"
 	}
+	outcome := verdict
 	if !*summary && !*verbose && *outDir == "" {
 		outcome = withOutput(ctx, c, outcome, succeeded, f.NArg() == 1)
 	}
@@ -512,9 +513,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	switch {
 	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return fail(3, "%s\nwait timed out during output retrieval; repeat the wait with the same IDs", outcome)
+		return fail(3, "%s\nwait timed out during output retrieval; repeat the wait with the same IDs", verdict)
 	case ctx.Err() != nil:
-		return fail(4, "%s\nwait interrupted during output retrieval; repeat the wait with the same IDs", outcome)
+		return fail(4, "%s\nwait interrupted during output retrieval; repeat the wait with the same IDs", verdict)
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":

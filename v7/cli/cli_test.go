@@ -696,6 +696,13 @@ func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 		!strings.Contains(diagnostic, "repeat the wait with the same IDs") || strings.Contains(diagnostic, "jobs continue") {
 		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
 	}
+	destination := filepath.Join(t.TempDir(), "private-output")
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", "--out", destination, jobID)
+	if code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
+		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
+		strings.Contains(diagnostic, "Outputs verified") || strings.Contains(diagnostic, destination) {
+		t.Fatalf("download timeout: exit %d, stdout %q, stderr %q", code, out, diagnostic)
+	}
 	available.Store(true)
 	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
 	if code != 0 || out != jobID+" succeeded\n" || diagnostic != "" {
