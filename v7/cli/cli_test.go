@@ -544,6 +544,27 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 	}
 }
 
+func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
+	var readingOutput atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/wait":
+			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: jobID, State: contract.StateSucceeded}}})
+		case "/api/jobs/" + jobID:
+			readingOutput.Store(true)
+			<-r.Context().Done()
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
+	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, "wait timed out") {
+		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
+	}
+}
+
 func TestWaitAcrossProtocolBatches(t *testing.T) {
 	ids := make([]string, 257)
 	for i := range ids {
