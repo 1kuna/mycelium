@@ -426,7 +426,7 @@ func (s *Stager) stageFile(ctx context.Context, ref contract.FileRef, dir, dest 
 	if ref.Executable {
 		mode = 0o755
 	}
-	return n, placeCopy(path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
+	return n, placeCopy(ctx, path, filepath.Join(dir, filepath.FromSlash(dest)), mode)
 }
 
 // nameInput attaches only submitted identifiers. The underlying error can
@@ -1075,7 +1075,7 @@ func (s *Stager) copyCached(ctx context.Context, ref contract.FileRef, dest stri
 	if s.use(key, reader) != nil {
 		return false
 	}
-	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(path, dest, 0o600) != nil {
+	if ok, err := s.cachedFile(ctx, path, ref); err != nil || !ok || placeCopy(ctx, path, dest, 0o600) != nil {
 		return false
 	}
 	touch(path)

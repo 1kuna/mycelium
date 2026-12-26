@@ -69,6 +69,24 @@ func (s observingSweep) Need(ctx context.Context, root string, bytes uint64) (co
 	return hold, err
 }
 
+func TestStageStopsAfterCancellationAtCopyAdmission(t *testing.T) {
+	cache, work := t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sweep := NewSweeper(0).(*sweeper)
+	sweep.disk = roomy
+	stage := NewStager(cache, "", nil, observingSweep{sweep, cancel})
+	data := []byte("cached input")
+	ref := refOf(data)
+	writeFile(t, filepath.Join(cache, contract.FileKey(ref)), data)
+
+	_, err := stage.Stage(ctx, contract.Launch{Inputs: contract.FileManifest{"input.txt": ref}}, work)
+	_, statErr := os.Stat(filepath.Join(work, "input.txt"))
+	if !errors.Is(err, context.Canceled) || !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("canceled stage returned %v, destination stat %v", err, statErr)
+	}
+}
+
 func TestStageArchiveCountsDownloadedBytesOnce(t *testing.T) {
 	cache, nas := t.TempDir(), t.TempDir()
 	payload := make([]byte, 7*mib)
