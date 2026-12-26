@@ -78,7 +78,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	}
 	started := c != nil && c.r.missing == nil // it will be where that is ready
 	if best == nil && !building && !started {
-		if cleared := p.clearToBuild(j, tight, waits); cleared != nil {
+		if cleared := p.clearToBuild(j, tight); cleared != nil {
 			held, waits = nil, nil
 			if cleared.m.v.Environments[cleared.missing.Key].RetryRAM != nil {
 				waits, _ = p.tryAgain(j, cleared)
@@ -106,7 +106,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	}
 	if best == nil {
 		if len(tight) == 0 && !slices.ContainsFunc(short, func(r *route) bool { return p.yieldDisk(j, r) }) && held == nil && !started {
-			p.clearToBuild(j, short, nil)
+			p.clearToBuild(j, short)
 		}
 		if full != nil {
 			state := full.m.v.Environments[full.missing.Key]
@@ -159,7 +159,7 @@ func (p *pass) holdRAM(j *job, r *route) {
 // lacks only disk or RAM to have its environment built, and returns the route
 // that gets the room. Work that has not begun goes first, then what can
 // begin again.
-func (p *pass) clearToBuild(j *job, routes []*route, waits *claim) *route {
+func (p *pass) clearToBuild(j *job, routes []*route) *route {
 	if j.v.Class != "production" {
 		return nil
 	}
@@ -222,9 +222,10 @@ func (p *pass) clearToBuild(j *job, routes []*route, waits *claim) *route {
 		}) {
 			continue
 		}
-		// Leave running work alone if an opening comes first. A claim
-		// that assumes a running installer will yield is only a forecast.
-		if len(out) > 0 && (p.now.Before(j.v.ReplacementUntil) || waits != nil && !waits.at.After(at) && waits.r.m.heldByBuilds() == 0) {
+		// An estimated opening can slide on every pass, even on a
+		// healthy machine. Only an outstanding replacement can defer
+		// a new stop. Releases already ordered count in enough above.
+		if len(out) > 0 && p.now.Before(j.v.ReplacementUntil) {
 			continue
 		}
 		if best == nil || at.Before(soonest) || at.Equal(soonest) && cost < loss {

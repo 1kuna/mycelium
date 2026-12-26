@@ -341,3 +341,85 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 		})
 	}
 }
+
+// A forecast on a machine with stale disk readings used to prevent a
+// stop on the other one indefinitely. Even a healthy machine's estimated
+// finish can move on every pass while a job runs past its wall time.
+func TestBuildForecastCannotPreventClearance(t *testing.T) {
+	for _, reason := range []string{"stale disk", "awaiting RAM", "no prewarm", "off", "silent", "custody", "wrong target", "missing tool", "full disk", "project", "class", "card fault", "no permit", "sliding finish", "ready"} {
+		t.Run(reason, func(t *testing.T) {
+			machine := func(id string, ram uint64) contract.MachineView {
+				m := box(id, 16, ram, "linux", gpu("cuda:0", "cuda", 24))
+				m.Prewarm = true
+				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: 6 * gb, RetryRAM: &contract.BuildRAMWait{Room: 6 * gb}}}
+				return m
+			}
+			a, b := machine("a", 12), machine("b", 16)
+			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+			next.v.Class = "production"
+			v := &next.v.Variants[0]
+			v.FirstRunHost = gb
+			v.Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+			switch reason {
+			case "stale disk":
+				a.Sample.DiskStale = true
+			case "awaiting RAM":
+				a.AwaitingRAM = true
+			case "no prewarm":
+				a.Prewarm = false
+			case "off":
+				a.Off = "maintenance"
+			case "silent":
+				a.Silent = true
+			case "custody":
+				a.CustodyIncomplete = true
+			case "wrong target":
+				a.Inventory.Kind.OS = "darwin"
+			case "missing tool":
+				v.Tools = []string{"tool"}
+				a.Inventory.ToolsAsked = v.Tools
+				b.Inventory.Tools = v.Tools
+			case "full disk":
+				d := &a.Sample.Disk[0]
+				d.FreeBytes, d.RoomBytes, d.LentBytes = 0, 0, 0
+			case "project":
+				next.v.Allowed = []string{"b"}
+			case "class":
+				next.v.Closed = map[string]string{"a": "draining"}
+			case "card fault":
+				a.Inventory.Devices[0].Fault = "unavailable"
+			case "no permit":
+				a.SetupPermits = 1
+				a.Environments["busy"] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+			}
+			w := newWorld(a, b)
+			run := func(id string, n uint64) *truth {
+				j := work("run-"+id, 24*time.Hour, 1, n, "linux")
+				j.v.Priority, j.v.Preemptible = "low", true
+				j.n, j.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: id, Class: j.v.Class, Cores: 1, Threads: 1, Expected: map[string]uint64{"ram": n * gb}, StartedAt: t0.Add(-time.Minute)}
+				return j
+			}
+			if reason == "sliding finish" {
+				late := run("a", 10)
+				late.v.Preemptible, late.v.WallTime = false, time.Minute
+				w.submit(late)
+			}
+			victim := run("b", 15)
+			w.submit(victim, next)
+			s := w.snapshot()
+			if reason == "no permit" {
+				s.BuildTiers = map[string]int{"busy": 0}
+			}
+			pl := New().Plan(s)
+			if reason == "ready" {
+				if len(pl.Stops) != 0 || pl.Build("a", "env") == nil {
+					t.Fatalf("builds %v, stops %v", pl.Builds, pl.Stops)
+				}
+				return
+			}
+			if len(pl.Stops) != 1 || pl.Stops[0].Ref != victim.on.Ref || pl.Stops[0].For != "next" {
+				t.Fatalf("builds %v, stops %v, reason %+v", pl.Builds, pl.Stops, pl.Reasons["next"])
+			}
+		})
+	}
+}
