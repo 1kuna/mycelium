@@ -397,6 +397,31 @@ func TestStagingOwesNoMoreThanItNeeds(t *testing.T) {
 	}
 }
 
+func TestStagingOwesIncludesUnpackingAKeptSource(t *testing.T) {
+	q := newQueueSide(t)
+	launch := contract.Launch{Source: q.uploadedLaunch(t, nil).Source}
+	s := NewStager(t.TempDir(), "", q.t, NewSweeper(0))
+	keeper := s.Keep(lent)
+	work := t.TempDir()
+	if _, err := s.Stage(t.Context(), launch, t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	written, held, err := s.Owes(t.Context(), launch, work)
+	if err != nil || written == 0 || held == 0 {
+		t.Fatalf("cached source owes %d written and %d held: %v", written, held, err)
+	}
+	if err := keeper.fetch(t.Context(), *launch.Source); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(s.root, contract.FileKey(*launch.Source))); err != nil {
+		t.Fatal(err)
+	}
+	gotWritten, gotHeld, err := s.Owes(t.Context(), launch, work)
+	if err != nil || gotWritten != written || gotHeld != held {
+		t.Fatalf("kept source owes %d written and %d held, want %d and %d: %v", gotWritten, gotHeld, written, held, err)
+	}
+}
+
 func TestStageUploadedInputsAndSourceThenCollectSkipsThem(t *testing.T) {
 	ctx := context.Background()
 	q := newQueueSide(t)
