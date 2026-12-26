@@ -26,10 +26,10 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 | Where a command could run, without running it | `myce run --resolve --summary -- COMMAND` |
 | A look at jobs now | `myce status` in the project's folder for its jobs, `myce status ID1 ID2 ...` for some, `myce status --project NAME --since 24h` for finished ones too |
 
-- **Ask once.** `myce wait` gives the result, so skip `status` and `logs`. Run it in the background without `--timeout`, however long the queue, and carry on or end your turn: its exit wakes you, early if a job needs you. In T3, `t3_background_wait` keeps your thread working. Or use [wakes](t3-binding.md).
+- **Wait once.** Run `myce wait ID...` in a background task that wakes you on exit. Omit `--timeout` for an open-ended wait. Exit 5 means a hold or stall needs attention. Fix the cause and reattach with the same IDs. Or use [completion wakes](t3-binding.md).
 - **Files.** Edits and new files go along. A file Git ignores goes only if the command names it or you add `--input PATH`. Write settings first: `myce run -- PYTHONPATH=src pytest`.
 - **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. For unattended jobs, declare `inputs: {DEST: PATH}` in the entry or call Python’s `client.run_entry(NAME, inputs={"DEST": "PATH"})` with the same mapping. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
-- **Again.** The same key and spec reuse the original job, even after it ends. Project runs derive a key by default. Use a fresh `--key NAME` for new work and the same key after an uncertain submit.
+- **Again.** The same key and spec reuse the retained job, even after it ends. Project runs derive a key by default. Use a fresh `--key NAME` for new work and the same key after an uncertain submit.
 - **Results** stay for 72 hours: `myce result ID --out DIR`.
 
 [Files, tools, trials, job files and pieces](references/submit.md) · [Examples](references/quickstart.md) · [Outputs](references/results.md)

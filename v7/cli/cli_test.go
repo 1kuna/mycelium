@@ -134,7 +134,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "run entry prints receipt", args: []string{"run", "--entry", "report"}, stdout: `~"job_id":"` + jobID + `"`, stderr: "wake: myce wait " + jobID},
 		{name: "run entry bad input", args: []string{"run", "--entry", "e", "--input", "../x=y"}, stderr: "entry_input_invalid", code: 64},
 		{name: "run entry unreadable input", args: []string{"run", "--entry", "e", "--input", "data=missing.txt"}, stderr: "entry_input_invalid: inputs.data", code: 64},
-		{name: "submit", args: []string{"submit", "job.yaml"}, stdout: jobID + "\n"},
+		{name: "submit", args: []string{"submit", "job.yaml"}, stdout: jobID + "\n", stderr: "wake: myce wait " + jobID},
 		{name: "submit usage", args: []string{"submit"}, stderr: "usage: myce submit", code: 1},
 		{name: "spec check", args: []string{"spec", "check", "job.yaml"}, stdout: "job.yaml: valid (static checks only)\n"},
 		{name: "spec resolve no target", args: []string{"spec", "check", "--resolve", "job.yaml"}, stdout: `~"eligible": false`, stderr: "no eligible target", code: 1},

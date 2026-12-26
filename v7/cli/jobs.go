@@ -375,12 +375,13 @@ var errWaitTimeout = errors.New("wait timed out; jobs continue")
 // running whenever wait stops.
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
-	timeout := f.Duration("timeout", 0, "maximum wait (jobs continue)")
+	timeout := f.Duration("timeout", 0, "maximum wait, including downloads (default: no time limit)")
 	summary := f.Bool("summary", false, "print compact outcome counts without command output")
-	verbose := f.Bool("verbose", false, "follow status and retry notices, including through holds")
+	verbose := f.Bool("verbose", false, "show state and retry notices; keep waiting through holds")
 	outDir := f.String("out", "", "fetch verified results from succeeded jobs into DIR")
 	f.Usage = func() {
 		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--out DIR] [--summary | --verbose] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Wait once for results or a hold that needs attention. You can run this in the background.")
 		fmt.Fprintln(s.err, "Exit codes: 0 succeeded, 1 failed or cancelled, 2 usage, API or download error, 3 timeout, 4 interrupted, 5 action needed.")
 		f.PrintDefaults()
 	}
@@ -1189,6 +1190,9 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	}
 	_ = printPortability(s.err, job.Portability)
 	_, err = fmt.Fprintln(s.out, job.ID)
+	if err == nil && *target == "" && !job.State.Terminal() {
+		fmt.Fprintf(s.err, "wake: myce wait %s\n", job.ID)
+	}
 	return err
 }
 
