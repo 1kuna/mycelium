@@ -247,6 +247,27 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["type"] for item in response["output"]], ["reasoning", "message", "function_call"])
         self.assertEqual(response["output"][-1]["arguments"], '{"id": 3}')
 
+    async def test_stream_accepts_large_event_split_across_chunks(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        content = "é" * (300 * 1024)
+        arguments = json.dumps(dict(text=content), ensure_ascii=False)
+        function = dict(name=self.function["name"], arguments=arguments)
+        choice = dict(delta=dict(tool_calls=[dict(index=0, function=function)]), finish_reason="tool_calls")
+        chunk = json.dumps(dict(model=agent.MODEL, choices=[choice]), ensure_ascii=False)
+        frame = f"data: {chunk}\r\n\r\ndata: [DONE]\r\n\r\n".encode()
+        # Split both a UTF-8 code point and an event delimiter.
+        split = frame.index("é".encode()) + 1
+        for part in (frame[:split], frame[split:-3], frame[-3:], None):
+            self.frames.put_nowait(part)
+
+        reply = await self.send()
+        events = [json.loads(line[6:]) for line in (await reply.text()).splitlines() if line.startswith("data: ")]
+        self.assertEqual(events[-1]["type"], "response.completed")
+        call, = events[-1]["response"]["output"]
+        self.assertEqual(call["arguments"], arguments)
+
     async def test_stream_keeps_text_between_and_after_calls(self):
         from mycelium import agent
 
