@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,27 +23,49 @@ import (
 	"mycelium/v7/runtime"
 )
 
+var procMeminfo = "/proc/meminfo"
+
 func meminfo() (map[string]uint64, error) {
-	f, err := os.Open("/proc/meminfo")
+	f, err := os.Open(procMeminfo)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+	return readMeminfo(f)
+}
+
+func readMeminfo(r io.Reader) (map[string]uint64, error) {
 	out := map[string]uint64{}
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), ":")
 		if ok {
-			kb, _ := strconv.ParseUint(strings.TrimSuffix(strings.TrimSpace(v), " kB"), 10, 64)
+			value, inKB := strings.CutSuffix(strings.TrimSpace(v), " kB")
+			if !inKB {
+				continue // kernel counts such as HugePages_Total are not byte readings
+			}
+			kb, err := strconv.ParseUint(value, 10, 54)
+			if err != nil {
+				continue // each caller requires only the counters it uses
+			}
 			out[k] = kb << 10
 		}
 	}
-	return out, sc.Err()
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func totalRAM() (uint64, error) {
 	m, err := meminfo()
-	return m["MemTotal"], err
+	if err != nil {
+		return 0, err
+	}
+	if total := m["MemTotal"]; total != 0 {
+		return total, nil
+	}
+	return 0, errors.New("probe: /proc/meminfo has no usable MemTotal")
 }
 
 func hostMemory() (contract.Pool, error) {
@@ -59,7 +82,9 @@ func hostMemory() (contract.Pool, error) {
 	pool := contract.Pool{CapacityBytes: m["MemTotal"], FreeBytes: avail,
 		ReclaimableBytes: avail - min(avail, m["MemFree"])}
 	if mayDrop() {
-		pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(cleanCache(m), time.Now()))
+		if clean, ok := cleanCache(m); ok {
+			pool.ReleasableBytes = min(pool.ReclaimableBytes, kept.outOf(clean, time.Now()))
+		}
 	} else {
 		pool.CacheAdvice = contract.CacheNeedsPermission
 	}
@@ -71,6 +96,10 @@ func readCPU() (uint64, uint64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
+	return readCPUTicks(data)
+}
+
+func readCPUTicks(data []byte) (uint64, uint64, error) {
 	line, _, _ := strings.Cut(string(data), "\n")
 	f := strings.Fields(line)
 	if len(f) < 9 || f[0] != "cpu" {
@@ -78,7 +107,11 @@ func readCPU() (uint64, uint64, error) {
 	}
 	n := make([]uint64, 8)
 	for i := range n {
-		n[i], _ = strconv.ParseUint(f[i+1], 10, 64)
+		value, err := strconv.ParseUint(f[i+1], 10, 64)
+		if err != nil {
+			return 0, 0, errors.New("probe: malformed /proc/stat CPU counter")
+		}
+		n[i] = value
 	}
 	busy := n[0] + n[1] + n[2] + n[5] + n[6] + n[7] // user nice system irq softirq steal
 	return busy, busy + n[3] + n[4], nil            // + idle iowait
