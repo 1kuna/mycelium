@@ -834,6 +834,14 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			}
 		}
 	}
+	// A sidecar can exit while a later one is still becoming ready.
+	for _, r := range started {
+		select {
+		case <-r.done:
+			return fail(faultSidecar, "", fmt.Errorf("sidecar %s exited before the command", r.name))
+		default:
+		}
+	}
 	if proof != nil {
 		proof.ReadyUS = time.Now().UnixMicro()
 	}
