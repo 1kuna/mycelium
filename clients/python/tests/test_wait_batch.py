@@ -211,6 +211,17 @@ class BatchWaitTests(unittest.TestCase):
         self.assertEqual(len(client.wait_many(["done", "peer"], timeout=30)), 2)
         self.assertEqual(batches, [["done", "peer"], ["peer"]])
 
+    def test_wait_honors_fractional_go_deadline(self):
+        client = Client(token="fixture")
+        client._clock = Clock()
+        running = {"id": "job", "state": "running", "revision": 1,
+                   "spec": {"deadline": "2026-11-05T13:00:02.5+01:00"}}
+        terminal = {"id": "job", "state": "succeeded", "revision": 2}
+        with patch.object(client, "_wait_batch", side_effect=[[running], [terminal]]) as poll, \
+                patch.object(client, "_read_job", return_value=terminal):
+            self.assertEqual(client.wait("job"), terminal)
+        self.assertEqual(poll.call_args.kwargs["deadline"], 2.5)
+
     def test_shed_bootstrap_resolves_prefix_like_queue_and_go_client(self):
         client = Client(token="fixture")
         client._clock = Clock()

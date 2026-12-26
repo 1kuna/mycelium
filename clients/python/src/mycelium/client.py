@@ -281,6 +281,12 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
 
 
+def _queue_timestamp(text: str) -> float:
+    # Go writes up to nine fractional digits. Python 3.10 accepts six.
+    text = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"), text)
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
 class WaitIntervention(RuntimeError):
     """The wait ended early so its caller can act. The jobs remain queued or paused."""
 
@@ -1691,7 +1697,7 @@ class Client:
                 job = jobs.get(job_id, {})
                 deadline = (job.get("spec") or {}).get("deadline")
                 if deadline and job["state"] not in TERMINAL:
-                    until = dt.datetime.fromisoformat(deadline.replace("Z", "+00:00")).timestamp() - self._clock.time()
+                    until = _queue_timestamp(deadline) - self._clock.time()
                     job_end = self._clock.monotonic() + until
                     end = job_end if end is None else min(end, job_end)
 
