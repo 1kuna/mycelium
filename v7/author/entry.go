@@ -570,6 +570,9 @@ func Advice(ctx context.Context, path, entry string, platform *string) (sub cont
 	if err != nil {
 		return sub, err
 	}
+	if err := p.supplyTools(ctx, root); err != nil {
+		return sub, refusal(64, err.Error())
+	}
 	return preview(ctx, root, p, contract.Overrides{Platform: platform})
 }
 
