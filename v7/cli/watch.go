@@ -59,7 +59,9 @@ func watch(ctx context.Context, s stdio, args []string) error {
 	}
 	fmt.Fprintln(s.err, "Press Ctrl-C to stop watching. Nothing else stops.")
 	if !*quiet {
-		openBrowser(local)
+		openBrowser(local, func(err error) {
+			fmt.Fprintln(s.err, "Couldn't open a browser:", err)
+		})
 	}
 	if err := srv.Serve(l); !errors.Is(err, http.ErrServerClosed) {
 		return err
@@ -90,13 +92,19 @@ func networkAddresses() (out []string) {
 	return out
 }
 
-func openBrowser(address string) {
+func openBrowser(address string, report func(error)) {
 	name := map[string]string{"darwin": "open", "windows": "explorer"}[runtime.GOOS]
 	if name == "" {
 		name = "xdg-open"
 	}
 	cmd := exec.Command(name, strings.TrimSpace(address))
-	if cmd.Start() == nil {
-		go cmd.Wait()
+	if err := cmd.Start(); err != nil {
+		report(err)
+		return
 	}
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			report(err)
+		}
+	}()
 }

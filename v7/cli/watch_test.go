@@ -1,11 +1,17 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
+	"time"
 
 	"mycelium/v7/client"
 )
@@ -74,4 +80,81 @@ func TestWatchDoorDoesNotCompleteTruncatedPage(t *testing.T) {
 	if page, err := io.ReadAll(resp.Body); err == nil {
 		t.Fatalf("proxy completed a truncated page: HTTP %d, %q", resp.StatusCode, page)
 	}
+}
+
+type cancelOnWrite struct {
+	io.Writer
+	cancel context.CancelFunc
+}
+
+func (w cancelOnWrite) Write(p []byte) (int, error) {
+	w.cancel()
+	return w.Writer.Write(p)
+}
+
+func TestWatchReportsMissingBrowserOpener(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows looks for executables outside PATH")
+	}
+	t.Setenv("PATH", t.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "{}")
+	}))
+	defer queue.Close()
+	var out, diagnostic strings.Builder
+	err := watch(ctx, stdio{out: cancelOnWrite{&out, cancel}, err: &diagnostic},
+		[]string{"--queue", queue.URL, "--token", "test", "--joining-file", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "Watching at http://") || !strings.Contains(diagnostic.String(), "Couldn't open a browser") {
+		t.Fatalf("stdout %q, stderr %q", out.String(), diagnostic.String())
+	}
+}
+
+func TestWatchReportsBrowserOpenerExit(t *testing.T) {
+	opener := map[string]string{"darwin": "open", "linux": "xdg-open"}[runtime.GOOS]
+	if opener == "" {
+		t.Skip("fixture requires a POSIX opener")
+	}
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	if err := os.WriteFile(filepath.Join(dir, opener), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, "{}")
+	}))
+	defer queue.Close()
+	diagnostic := &browserOpenerDiagnostic{failed: make(chan string, 1), cancel: cancel}
+	err := watch(ctx, stdio{out: io.Discard, err: diagnostic},
+		[]string{"--queue", queue.URL, "--token", "test", "--joining-file", ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case message := <-diagnostic.failed:
+		if !strings.Contains(message, "exit status 1") {
+			t.Fatalf("diagnostic = %q", message)
+		}
+	default:
+		t.Fatal("browser opener exited without a diagnostic")
+	}
+}
+
+type browserOpenerDiagnostic struct {
+	failed chan string
+	cancel context.CancelFunc
+}
+
+func (d *browserOpenerDiagnostic) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "Couldn't open a browser") {
+		d.failed <- string(p)
+		d.cancel()
+	}
+	return len(p), nil
 }
