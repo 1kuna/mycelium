@@ -135,6 +135,7 @@ func TestUnreadableMemoryHealth(t *testing.T) {
 	clock.Advance(time.Second)
 	checkin("linux", contract.Sample{At: clock.Now()})
 	status(true)
+	clock.Advance(time.Second)
 	recovered := contract.Sample{At: clock.Now(), Pools: []contract.Pool{{Name: "ram", CapacityBytes: 8 << 30}}}
 	stale := recovered
 	stale.MemoryStale = true

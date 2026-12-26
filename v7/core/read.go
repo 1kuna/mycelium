@@ -713,9 +713,9 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	v.Alerts = q.moveAlerts()
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
-		if m.rec.MemoryUnreadable {
+		if fault := m.rec.RAMFault; fault.Confirmed {
 			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.AlertMemoryUnreadable, Owner: contract.OwnerOperator,
-				Machine: m.rec.ID, Since: m.rec.MemoryUnreadableSince,
+				Machine: m.rec.ID, Since: fault.Since,
 				Text: m.rec.ID + " cannot read available RAM. New work waits, and the worker cannot act on host memory pressure."})
 		}
 	}
