@@ -375,6 +375,20 @@ def _read_reply(response: Any) -> bytes:
     return body
 
 
+_SUBMIT_UNCERTAIN = "submission may have been accepted; check myce status before submitting again"
+
+
+def _explain_uncertain_submission(error: Exception) -> None:
+    # Preserve the original exception type, errno, and API response fields.
+    message = f"{error}: {_SUBMIT_UNCERTAIN}"
+    if isinstance(error, OSError) and error.strerror is not None:
+        error.strerror += f": {_SUBMIT_UNCERTAIN}"
+    else:
+        if isinstance(error, json.JSONDecodeError):
+            error.msg += f": {_SUBMIT_UNCERTAIN}"
+        error.args = (message,)
+
+
 def _local_name(name: str) -> bool:
     return bool(name) and not name.startswith("/") and "\\" not in name and ":" not in name and all(
         part not in {"", ".", ".."} for part in name.split("/"))
@@ -897,7 +911,11 @@ class Client:
         spec = _submission_spec(job, replicas=replicas, queue_replicas=queue_replicas, notify=notify)
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
+        started = False
+
         def attempt(remaining):
+            nonlocal started
+            started = True
             if queue_replicas:
                 return self._call("POST", _REPLICA_QUEUE_PATH, spec, timeout=remaining, retry=False)
             if replicas is not None:
@@ -923,10 +941,23 @@ class Client:
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
                 return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
-        reply = self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
-                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        keyed = bool(spec.get("submission_key"))
+        try:
+            reply = self._request(attempt, policy="keyed" if keyed else "none", end=end,
+                                  expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"
+                                                               if keyed else "timed out before submitting job"))
+        except (APIError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected,
+                IncompleteReplyError, TimeoutError, json.JSONDecodeError) as error:
+            gateway = (isinstance(error, APIError) and error.code is None
+                       and error.status in {502, 503, 504})
+            if not keyed and started and (gateway or not isinstance(error, (APIError, QueueStalledError))):
+                _explain_uncertain_submission(error)
+            raise
         if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
-            raise APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+            error = APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+            if not keyed:
+                _explain_uncertain_submission(error)
+            raise error
         return reply
 
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
