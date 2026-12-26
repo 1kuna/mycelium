@@ -82,7 +82,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	home := author.CheckoutProject(ctx)
 	mine := func(j contract.CompactJob) bool { return j.Project == home }
 	jobs, own := append(slices.Clone(view.Jobs), view.Paused...), ""
-	if slices.ContainsFunc(jobs, mine) {
+	if home != "" && len(jobs) > 0 {
 		own = projectLines(home, jobs)
 		other := func(j contract.CompactJob) bool { return !mine(j) }
 		jobs = slices.DeleteFunc(jobs, other)

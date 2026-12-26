@@ -252,3 +252,20 @@ func TestStatusStartsWithTheCallersProject(t *testing.T) {
 		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
 	}
 }
+
+func TestStatusHidesOtherProjectsWhenTheCallersProjectHasNoJobs(t *testing.T) {
+	t.Chdir(project(t))
+	f, url := newFake(t)
+	f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{
+		ID: "b1", Name: "secret", Project: "other", State: contract.StateQueued,
+		Hold: &contract.Hold{Kind: contract.ReasonWaitingForRoom, Reason: "private hold"},
+	}}}
+	out, diagnostic, code := runCLI(t, url, "", "status")
+	if code != 0 || diagnostic != "" {
+		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+	}
+	if !strings.Contains(out, "no active jobs. Other projects have 1 jobs here") ||
+		strings.Contains(out, "b1") || strings.Contains(out, "private hold") {
+		t.Fatalf("expected a count for the other project: %s", out)
+	}
+}
