@@ -23,7 +23,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
-	"mycelium/v7/follow"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/runtime"
 )
@@ -842,7 +841,7 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
 			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib, err: tt.err}
-			h.w.cfg.Prober = &follow.Mover{Prober: prober} // as on a machine whose jobs can move
+			h.w.cfg.Prober = cacheDropTestProber(prober)
 			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
 			fill := func() {
 				h.prober.set(func(s *contract.Sample) {
