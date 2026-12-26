@@ -1285,7 +1285,10 @@ func file(ctx context.Context, s stdio, args []string) error {
 		return fail(2, "unknown command %q", "file "+args[0])
 	}
 	f, a := newFlags(s, "file "+args[0])
-	size := f.Int64("size-bytes", -1, "expected file byte count for get")
+	var size int64
+	if args[0] == "get" {
+		f.Int64Var(&size, "size-bytes", -1, "expected file byte count")
+	}
 	project := f.String("project", "", "project the wheel belongs to")
 	wheel := f.Bool("wheel", false, "upload a private Python wheel")
 	if err := f.Parse(args[1:]); err != nil {
@@ -1294,7 +1297,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 	if f.NArg() != map[string]int{"put": 1, "get": 2}[args[0]] {
 		return errors.New(usage)
 	}
-	if args[0] == "get" && *size < 0 {
+	if args[0] == "get" && size < 0 {
 		return errors.New("get requires --size-bytes, SHA256 and a new destination")
 	}
 	if !*wheel {
@@ -1315,7 +1318,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 		if _, err := os.Lstat(f.Arg(1)); err == nil {
 			return errors.New("destination exists")
 		}
-		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
+		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: size}, f.Arg(1))
 	}
 	if *wheel {
 		ref, err := c.PutProjectWheel(ctx, *project, f.Arg(0))

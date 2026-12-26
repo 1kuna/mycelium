@@ -212,6 +212,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "notify usage", args: []string{"notify", "set", "orch"}, stderr: "usage: myce notify set", code: 1},
 		{name: "project file put requires wheel", args: []string{"file", "put", "--project", "example", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
 		{name: "empty project file put requires wheel", args: []string{"file", "put", "--project=", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
+		{name: "file put rejects download size", args: []string{"file", "put", "--size-bytes", "1", filepath.Join(dir, "in.txt")}, stderr: "flag provided but not defined: -size-bytes", code: 1},
 		{name: "file put", args: []string{"file", "put", filepath.Join(dir, "in.txt")}, stdout: `~"size_bytes":11`},
 		{name: "host profile", args: []string{"host", "profile", "m1", "--shared=true", "--interactive-reserve-gb", "8"}, stdout: `~"action":"profile"`},
 		{name: "host clear profile", args: []string{"host", "profile", "m1", "--shared=false"}, stdout: `~"action":"clear_profile"`},
