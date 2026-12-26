@@ -250,6 +250,59 @@ func (b *bundle) link(n, target string) error {
 	return b.tw.WriteHeader(&tar.Header{Name: n, Mode: 0777, Linkname: target, Typeflag: tar.TypeSymlink})
 }
 
+// nextSourceFile checks exactly what will be uploaded, including settings
+// exported by Git. Only settings files need their contents inspected.
+func (pl *plan) nextSourceFile(tr *tar.Reader) (*tar.Header, error) {
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return nil, err
+		}
+		if h.Typeflag == tar.TypeXGlobalHeader {
+			continue // names the parts, not a file
+		}
+		why := "looks like a credential"
+		if !credentialFile(h.Name) {
+			if !settingsFile.MatchString(h.Name) || h.Typeflag != tar.TypeReg {
+				return h, nil
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
+			if err != nil || !secretSetting(data) {
+				return h, err
+			}
+			why = "holds a password or token"
+		}
+		action := "Remove it from the source."
+		if pl.Source.Git != "" && len(pl.Source.Paths) == 0 {
+			action = "Add `/" + h.Name + " export-ignore` to .gitattributes."
+		}
+		if pl.discovery == nil {
+			action += " For a harmless fixture, add it back with --input DEST=PATH."
+		}
+		return nil, fmt.Errorf("nothing was sent: %s %s. %s", h.Name, why, action)
+	}
+}
+
+// Portable commands check files during discovery. Saved entries and
+// pending uploads from older clients need the same check without discovery.
+func (pl *plan) checkSource(stage string, source manifest) error {
+	f, done, err := openSource(stage, source)
+	if err != nil {
+		return err
+	}
+	defer done()
+	tr := tar.NewReader(f)
+	for {
+		_, err := pl.nextSourceFile(tr)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return refusal(64, "entry_source_invalid: "+err.Error())
+		}
+	}
+}
+
 // freezeSource writes the source bundle to stage and returns its parts and
 // exported names. identifySource has resolved pl.Source.
 func (pl *plan) freezeSource(ctx context.Context, stage string) (manifest, map[string]bool, error) {

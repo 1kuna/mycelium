@@ -545,6 +545,12 @@ status codes and error codes. Specifics a writer can miss:
   `X-Myce-Completion-Target`. A new job whose target has no completion
   registration in its project is refused with `completion_target_unregistered`.
   The Python client safely replays keyed submissions after a lost reply.
+- `POST /api/submissions` looks up a pending submission by `project`,
+  `submission_key` and the folded spec's `fingerprint`. It returns the
+  public job, 404 for no bound job or 409 for a different fingerprint.
+  It never creates a job. A client that refuses an older frozen source
+  can recover an accepted job without sending any source or lock files.
+  If lookup is unavailable, retry with the same key.
 - `POST /api/jobs/{id}/notify` takes `{"project":"p","target":"done"}`
   under job control authorization. It binds the parent job to a completion
   receiver in its owning project and returns `{"delivery_id":"job-completion/JOB"}`.

@@ -3277,11 +3277,12 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             }))
             lock = Path(tmp, "requirements.txt")
             lock.write_text("aiohttp==3.14.5")
-            fixtures = Path(__file__).parent / "fixtures"
+            from transfer_tls import transfer_tls
+            cert, key = transfer_tls(self)
             with self.assertRaises(ValueError):
-                prepare(client, path, "https://localhost", fixtures / "transfer-key.pem", "worker")
+                prepare(client, path, "https://localhost", key, "worker")
             client.upload_file.assert_not_called()
-            job = prepare(client, path, "https://localhost", fixtures / "transfer-cert.pem", "worker")
+            job = prepare(client, path, "https://localhost", cert, "worker")
             self.assertEqual(base64.b64decode(job["environment"]["files"][lock.name]), lock.read_bytes())
             self.assertEqual(set(job["files"]), {"relay.py", "relay.crt", "relay.key", "engine_pool.py"})
 

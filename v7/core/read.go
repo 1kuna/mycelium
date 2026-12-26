@@ -80,6 +80,22 @@ func (q *Queue) lookup(id string) *store.Job {
 	return q.storedJob(id)
 }
 
+// SubmissionJob reads the original binding even after a restart. A miss
+// never submits work or binds a reserved key.
+func (q *Queue) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	q.mu.RLock()
+	sub, j, err := q.submission(lookup.Project, lookup.Key)
+	if err == nil {
+		switch {
+		case j == nil:
+			err = apiErr(404, contract.CodeJobUnknown, "no job for this submission")
+		case sub.Fingerprint != lookup.Fingerprint:
+			err = apiErr(409, contract.CodeSubmissionConflict, "the saved submission differs from the job bound to that key")
+		}
+	}
+	return q.replyJob(j, err, q.mu.RUnlock)
+}
+
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
 	q.mu.RLock()

@@ -2,8 +2,6 @@ package store
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -373,17 +371,6 @@ type Submission struct {
 // MadeRebuilt is what rebuilt programs j's result came through, none for one
 // made only by programs run as written. Production takes no other.
 func (j *Job) MadeRebuilt() []contract.RebuiltBy { return j.RebuiltIn(nil, j.RebuiltBy) }
-
-// Fingerprint identifies a submission's content: the folded, normalized spec
-// without its key and authoring origin. An identical repeat under the same
-// key returns the bound job; a different fingerprint is a conflict.
-func Fingerprint(s contract.Spec) string {
-	s.SubmissionKey, s.AuthoringOrigin, s.JobPriority = "", "", ""
-	s.OnlyPlatform = false // its needs already name the platform, and older tools don't send it
-	data, _ := json.Marshal(s)
-	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
-}
 
 // SubmissionID is the row ID of a (project, key) pair.
 func SubmissionID(project, key string) string { return project + "\x00" + key }

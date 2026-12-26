@@ -941,27 +941,12 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 	var sources []string
 	found := false
 	for {
-		h, err := tr.Next()
+		h, err := pl.nextSourceFile(tr)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return err
-		}
-		if h.Typeflag == tar.TypeXGlobalHeader { // names the parts, not a file
-			continue
-		}
-		why := "looks like a credential"
-		stop := credentialFile(h.Name)
-		if !stop && settingsFile.MatchString(h.Name) && h.Typeflag == tar.TypeReg {
-			data, err := io.ReadAll(io.LimitReader(tr, maxDocument))
-			if err != nil {
-				return err
-			}
-			stop, why = secretSetting(data), "holds a password or token"
-		}
-		if stop {
-			return fmt.Errorf("nothing was sent: %s %s, and those stay on this machine. Take it out of Git, or add this line to .gitattributes to leave it out of jobs: /%s export-ignore", h.Name, why, h.Name)
 		}
 		if _, output := s.Reference[h.Name]; output || slices.Contains(d.localReferences, h.Name) {
 			return errors.New("keep reference files and expected output paths outside frozen source, use export-ignore in .gitattributes")

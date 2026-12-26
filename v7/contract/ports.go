@@ -35,6 +35,7 @@ type Queue interface {
 	// Consumer.
 	Submit(ctx context.Context, r SubmitRequest) (Job, error) // idempotent by (project, submission_key)
 	Job(ctx context.Context, id string) (Job, error)          // id or unique prefix
+	SubmissionJob(ctx context.Context, lookup SubmissionLookup) (Job, error)
 	Wait(ctx context.Context, r WaitRequest) (WaitReply, error)
 	Cancel(ctx context.Context, id string) (Cancellation, error)
 	WithdrawReplica(ctx context.Context, id string) (Cancellation, error)

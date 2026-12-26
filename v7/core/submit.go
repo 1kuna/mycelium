@@ -89,7 +89,7 @@ func foldSubmission(r contract.SubmitRequest) *admission {
 			"only replicas and low, preemptible jobs can be limited to spare room"))
 	}
 	keyErr := submitted.ValidateSubmissionKey()
-	fp := submissionFingerprint(r, store.Fingerprint(submitted))
+	fp := submissionFingerprint(r, contract.SubmissionFingerprint(submitted))
 	return &admission{request: r, submitted: submitted, fp: fp, foldErr: foldErr, keyErr: keyErr}
 }
 

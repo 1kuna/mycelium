@@ -122,9 +122,25 @@ func TestEveryPartIsRead(t *testing.T) {
 		if err := freeze(); err == nil || !strings.Contains(err.Error(), "id_rsa looks like a credential") {
 			t.Errorf("in %q a committed key was not refused: %v", name, err)
 		}
+		writeFiles(t, dir, map[string]string{"adapter.yaml": "project: sample\nentries:\n  report:\n    source: {directory: .}\n    run: {command: [echo]}\n"})
+		checkEntry := func(want string) {
+			t.Helper()
+			_, release, err := LockEntry(t.Context(), "adapter.yaml", "report", contract.Overrides{})
+			if err == nil {
+				release()
+			}
+			if err == nil || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "fabricated") {
+				t.Errorf("in %q want %q, got %v", name, want, err)
+			}
+		}
+		checkEntry("id_rsa looks like a credential")
 		if err := os.Remove("id_rsa"); err != nil {
 			t.Fatal(err)
 		}
+		writeFiles(t, dir, map[string]string{"zz/.npmrc": "_authToken=fabricated"})
+		checkEntry("zz/.npmrc holds a password or token")
+		writeFiles(t, dir, map[string]string{"zz/.npmrc": "_authToken=${TOKEN}", "id_rsa.pub": "public"})
+		freezeEntry(t, "adapter.yaml", "report", contract.Overrides{})
 		if err := freeze(); err != nil {
 			t.Errorf("in %q: %v", name, err)
 		}
@@ -168,5 +184,48 @@ func TestMissingPart(t *testing.T) {
 	}
 	if _, _, err := openSource(stage, files); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("read a source without one of its parts: %v", err)
+	}
+}
+
+// A pending receipt can predate the check. Its frozen bytes, not the
+// checkout at retry time, are what the client will send.
+func TestRetryChecksFrozenSource(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"adapter.yaml":   "project: sample\nentries:\n  report:\n    source: {directory: src}\n    run: {command: [echo]}\n",
+		"src/id_rsa.pub": "public",
+		"id_rsa":         "fixture",
+	})
+	o := contract.Overrides{Key: "fixed", Inputs: map[string]string{"fixture": "id_rsa"}}
+	sub, release := freezeEntry(t, "adapter.yaml", "report", o)
+	release()
+	var r receipt
+	if err := readJSON(sub.Receipt, &r); err != nil {
+		t.Fatal(err)
+	}
+	// Recreate an older client's unchecked archive with the same intent.
+	writeFiles(t, dir, map[string]string{"src/id_rsa": "fabricated"})
+	pl := plan{root: dir, selected: selected{Source: source{Directory: "src"}}}
+	if err := os.Remove(sub.Source); err != nil {
+		t.Fatal(err)
+	}
+	parts, _, err := pl.freezeSource(t.Context(), filepath.Dir(sub.Source))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Spec.Files[contract.SourceBundle] = parts.contract()[contract.SourceBundle]
+	if err := writeJSON(sub.Receipt, r); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove("src/id_rsa"); err != nil {
+		t.Fatal(err)
+	}
+	_, done, err := LockEntry(t.Context(), "adapter.yaml", "report", o)
+	if err == nil {
+		done()
+	}
+	if err == nil || !strings.Contains(err.Error(), "id_rsa looks like a credential") {
+		t.Fatalf("retry missed credential in saved source: %v", err)
 	}
 }

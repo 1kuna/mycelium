@@ -382,6 +382,8 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		if err := pl.inspect(ctx, &s, stage, source, names); err != nil {
 			return frozen{}, refusal(64, "portable command: "+err.Error())
 		}
+	} else if err := pl.checkSource(stage, source); err != nil {
+		return frozen{}, err
 	}
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = "adapter"
@@ -538,6 +540,7 @@ func freezeExtension(x extension, stage string, source manifest) (*contract.Exte
 // receipt is .mycelium/receipts/DIGEST/receipt.json, the r6.77 form: a
 // repeat finds it by (project, key) and resumes without refreezing.
 type receipt struct {
+	reusedStage       bool              // read from disk, possibly frozen by an older client
 	dir               string            // where it is kept
 	asked             time.Time         // when this checkout last sent the command
 	PathDiagnostic    json.RawMessage   `json:"path_diagnostic,omitempty"`
@@ -548,6 +551,7 @@ type receipt struct {
 	Key               string            `json:"key"`
 	Project           string            `json:"project"`
 	Intent            string            `json:"intent"`
+	Fingerprint       string            `json:"fingerprint,omitempty"`
 	JobID             string            `json:"job_id,omitempty"`
 	Status            string            `json:"status"`
 	FilesExpired      bool              `json:"files_expired,omitempty"`
