@@ -796,3 +796,65 @@ func TestReadInstalledRebuildSettings(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(b []byte) (int, error) { return f(b) }
+
+func TestWaitRetriesSpreadAfterQueueRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const clients = 200
+		start := time.Now()
+		var buckets [10]atomic.Int64
+		replies := make(chan error, clients)
+		for range clients {
+			go func() {
+				calls := 0
+				send := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/ping" {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					var req contract.WaitRequest
+					if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.After["job"] != 7 {
+						t.Errorf("retry must preserve the wait cursor: %+v, %v", req, err)
+					}
+					calls++
+					if calls == 1 {
+						return &http.Response{StatusCode: http.StatusServiceUnavailable,
+							Header: http.Header{"Retry-After": {"2"}}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					elapsed := time.Since(start)
+					if elapsed < 2*time.Second || elapsed >= 3*time.Second {
+						t.Errorf("retry at %s, want within one recovery period after Retry-After", elapsed)
+					} else {
+						buckets[(elapsed-2*time.Second)/(100*time.Millisecond)].Add(1)
+					}
+					return &http.Response{StatusCode: http.StatusOK,
+						Body: io.NopCloser(strings.NewReader(`{"jobs":[{"id":"job","revision":8,"state":"succeeded"}]}`))}, nil
+				})
+				c, err := New(Config{Queue: "http://127.0.0.1", HTTP: &http.Client{Transport: send}, RetryOutput: io.Discard})
+				if err == nil {
+					var reply contract.WaitReply
+					reply, err = c.Wait(t.Context(), contract.WaitRequest{
+						IDs: []string{"job"}, After: map[string]uint64{"job": 7}, Seconds: WaitSeconds,
+					})
+					if err == nil && (len(reply.Jobs) != 1 || reply.Jobs[0].Revision != 8) {
+						err = fmt.Errorf("unexpected wait reply: %+v", reply)
+					}
+				}
+				replies <- err
+			}()
+		}
+		for range clients {
+			if err := <-replies; err != nil {
+				t.Error(err)
+			}
+		}
+		var counts [10]int64
+		for i := range buckets {
+			counts[i] = buckets[i].Load()
+		}
+		t.Logf("retries per 100ms: %v", counts)
+		for _, n := range counts {
+			if n > clients/2 {
+				t.Fatalf("most waiters reconnected in one 100ms bucket: %v", counts)
+			}
+		}
+	})
+}

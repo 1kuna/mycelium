@@ -14,6 +14,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -367,6 +369,11 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 			pause = max(c.period, retryAfter)
 		} else {
 			delay = min(10*time.Second, 2*delay)
+		}
+		// Wait clients can lose their polls together. Spread the next round
+		// over one recovery period without retrying before Retry-After.
+		if r.method+" "+r.path == contract.RouteWait && c.period > 0 {
+			pause += min(rand.N(c.period), time.Duration(math.MaxInt64)-pause)
 		}
 		select {
 		case <-ctx.Done():
