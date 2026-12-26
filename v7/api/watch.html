@@ -218,11 +218,16 @@ function tell(p){
   const at=Date.parse(p.at),here=p.machines.filter(inBody),n=here.length;
   for(const m of p.machines)pc(m.id,m.name,m.os);
   const running=p.machines.reduce((s,m)=>s+(m.state==='quiet'?0:m.running),0);
-  const cores=here.reduce((s,m)=>s+m.cores,0),mem=here.reduce((s,m)=>s+m.memory,0),used=here.reduce((s,m)=>s+(m.used||0),0),gpus=here.reduce((s,m)=>s+(m.graphics||[]).length,0);
+  const cores=here.reduce((s,m)=>s+m.cores,0),mem=here.reduce((s,m)=>s+m.memory,0),gpus=here.reduce((s,m)=>s+(m.graphics||[]).length,0);
+  const measured=here.filter(m=>m.used!=null),measuredCores=measured.reduce((s,m)=>s+m.cores,0),used=measured.reduce((s,m)=>s+m.used,0);
   const lost=!n&&p.machines.some(m=>m.state==='quiet');
-  put($('say'),n===0?(lost?'No computer is answering.':'No computers here yet.'):count(n)+(n===1?' computer, ':' computers, ')+(running?(n===1?'hard at work.':'working as one.'):cores&&used/cores>.15?'busy with other work.':n===1?'resting.':'resting as one.'));
+  put($('say'),n===0?(lost?'No computer is answering.':'No computers here yet.'):count(n)+(n===1?' computer, ':' computers, ')+(running?(n===1?'hard at work.':'working as one.'):measuredCores&&used/measuredCores>.15?'busy with other work.':n===1?'resting.':'resting as one.'));
   $('power').replaceChildren();
-  if(n){$('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',gb(mem)+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ',make('b','',share(cores?used/cores:0)),' of the processors busy now.')}
+  if(n){
+    $('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',gb(mem)+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ');
+    if(measuredCores)$('power').append(make('b','',share(used/measuredCores)),measuredCores===cores?' of the processors busy now.':' of measured processors busy now.');
+    else $('power').append('Processor use not measured.');
+  }
   else $('power').append(lost?'Its work waits for it to come back, or for another. Attach one with ':'Attach one with ',make('b','','myce attach'),' and it appears here.');
   $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' succeeded in the last day.']:['.']));
   $('c').setAttribute('aria-label',$('say').textContent+' '+$('power').textContent+' '+$('flow').textContent);
