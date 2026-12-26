@@ -694,7 +694,10 @@ func (c *Cache) setup(ctx context.Context, r contract.EnvRequest, act contract.A
 	argv = expand(argv, extDir, cache, map[string]contract.Activation{v.Execution.Main.Environment: act})
 	sum := sha256.Sum256([]byte(x.Digest + "\x00" + strings.Join(argv, "\x00")))
 	done := filepath.Join(cache, ".myce-setup-"+hex.EncodeToString(sum[:8])+".json")
-	unlock := c.lockKey(act.Key)
+	unlock, err := c.lockKeyContext(ctx, act.Key)
+	if err != nil {
+		return err
+	}
 	defer unlock()
 	if _, err := os.Stat(done); err == nil {
 		return nil
