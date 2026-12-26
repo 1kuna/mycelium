@@ -3,6 +3,7 @@ package author
 import (
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -153,13 +154,7 @@ func TestEntryKeysMatchR677(t *testing.T) {
 				w, _ := json.MarshalIndent(old, "", " ")
 				t.Fatalf("wire spec differs\nv7:    %s\nr6.77: %s", g, w)
 			}
-			uploads := slices.Sorted(func(yield func(string) bool) {
-				for k := range r.Uploads {
-					if !yield(k) {
-						return
-					}
-				}
-			})
+			uploads := slices.Sorted(maps.Keys(r.Uploads))
 			if !slices.Equal(uploads, want.Uploads) {
 				t.Fatalf("uploads %v, r6.77 %v", uploads, want.Uploads)
 			}

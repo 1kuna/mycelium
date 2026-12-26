@@ -1,7 +1,6 @@
 package scenario
 
 import (
-	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"io"
@@ -24,31 +23,9 @@ import (
 // raw calls the queue's HTTP API and returns the reply body as sent.
 func (f *fleet) raw(method, path string, body any) []byte {
 	f.t.Helper()
-	var in io.Reader
-	if body != nil {
-		data, err := json.Marshal(body)
-		if err != nil {
-			f.t.Fatal(err)
-		}
-		in = bytes.NewReader(data)
-	}
-	req, err := http.NewRequestWithContext(f.ctx, method, f.srv.URL+path, in)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+f.token)
-	req.Header.Set("Content-Type", "application/json")
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	defer res.Body.Close()
-	data, err := io.ReadAll(res.Body)
-	if err != nil {
-		f.t.Fatal(err)
-	}
-	if res.StatusCode != http.StatusOK {
-		f.t.Fatalf("%s %s: %d %s", method, path, res.StatusCode, data)
+	status, data := f.call(method, path, body)
+	if status != http.StatusOK {
+		f.t.Fatalf("%s %s: %d %s", method, path, status, data)
 	}
 	return data
 }
