@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"syscall"
 	"testing"
 	"time"
@@ -206,7 +207,6 @@ func TestDarwinReclaimGoesOnPastWhatItCannotDelete(t *testing.T) {
 		t.Skip("the undeletable fixture requires a non-root test process")
 	}
 	base := darwinTestRoot(t)
-	t.Chdir(base) // restore the working directory after the helper's fchdir
 	outside := filepath.Join(base, "outside")
 	container := filepath.Join(base, "container")
 	kept := filepath.Join(container, "C", "kept")
@@ -223,6 +223,11 @@ func TestDarwinReclaimGoesOnPastWhatItCannotDelete(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(container, "C", "link")); err != nil {
 		t.Fatal(err)
 	}
+	locked := filepath.Join(container, "C", "clang", "a.pcm")
+	if err := unix.Chflags(locked, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = unix.Chflags(locked, 0) })
 	if err := os.Chmod(kept, 0500); err != nil {
 		t.Fatal(err)
 	}
@@ -252,6 +257,65 @@ func TestDarwinReclaimGoesOnPastWhatItCannotDelete(t *testing.T) {
 	}
 	if _, present := clearDarwinResidue(t.Context(), root, parent, left); present {
 		t.Fatal("a folder that is gone was still recorded")
+	}
+}
+
+// Something can keep swapping folders for links while the helper deletes them.
+func TestDarwinReclaimNeverFollowsASwappedFolder(t *testing.T) {
+	base := darwinTestRoot(t)
+	outside, tree := filepath.Join(base, "outside"), filepath.Join(base, "tree")
+	const files, folders, rounds = 200, 40, 8
+	fill := func(dir string, n int) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for i := range n {
+			if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(i)), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	fill(outside, files)
+	parent, err := os.Open(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	for round := range rounds {
+		for i := range folders {
+			fill(filepath.Join(tree, strconv.Itoa(i)), 40)
+		}
+		link := filepath.Join(base, "link"+strconv.Itoa(round))
+		if err := os.Symlink(outside, link); err != nil {
+			t.Fatal(err)
+		}
+		stop, swaps := make(chan struct{}), make(chan int)
+		go func() {
+			n := 0
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					swaps <- n
+					return
+				default:
+				}
+				folder := filepath.Join(tree, strconv.Itoa(i%folders))
+				if unix.RenamexNp(folder, link, unix.RENAME_SWAP) == nil {
+					n++
+					_ = unix.RenamexNp(folder, link, unix.RENAME_SWAP)
+				}
+			}
+		}()
+		_ = removeDarwinTree(t.Context(), parent, "tree")
+		close(stop)
+		if n := <-swaps; n == 0 {
+			t.Fatal("nothing was swapped during the deletion")
+		}
+		left, err := os.ReadDir(outside)
+		if err != nil || len(left) != files {
+			t.Fatalf("round %d deleted files outside the folder: %d of %d left, %v", round, len(left), files, err)
+		}
 	}
 }
 

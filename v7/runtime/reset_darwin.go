@@ -333,9 +333,18 @@ func verifyDarwinOpaqueResidue(root interface {
 	return nil
 }
 
+// darwinResidueBytes measures name and what is below it on the same volume.
 func darwinResidueBytes(root *os.Root, name string) (bytes uint64, unmeasured int) {
-	info, err := root.Lstat(name)
+	info, err := root.Lstat(".")
 	if err != nil {
+		return 0, 1
+	}
+	return darwinVolumeBytes(root, name, info.Sys().(*syscall.Stat_t).Dev)
+}
+
+func darwinVolumeBytes(root *os.Root, name string, device int32) (bytes uint64, unmeasured int) {
+	info, err := root.Lstat(name)
+	if err != nil || info.Sys().(*syscall.Stat_t).Dev != device {
 		return 0, 1
 	}
 	bytes = uint64(info.Sys().(*syscall.Stat_t).Blocks) * 512
@@ -347,7 +356,7 @@ func darwinResidueBytes(root *os.Root, name string) (bytes uint64, unmeasured in
 		unmeasured++
 	}
 	for _, child := range names {
-		more, missed := darwinResidueBytes(root, filepath.Join(name, child))
+		more, missed := darwinVolumeBytes(root, filepath.Join(name, child), device)
 		bytes, unmeasured = bytes+more, unmeasured+missed
 	}
 	return bytes, unmeasured

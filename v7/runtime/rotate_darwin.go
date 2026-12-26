@@ -245,9 +245,8 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		if err != nil {
 			return err
 		}
-		// The job has ended and only its UID could write here. Delete before
-		// looking at free space, so that a full disk can recover. Whatever
-		// macOS refuses stays behind with the retired UID.
+		// Delete before looking at free space, so that a full disk can recover.
+		// Whatever macOS refuses stays behind with the retired UID.
 		if err := darwinJobIdle(uid); err != nil {
 			return err
 		}
@@ -447,7 +446,7 @@ func reclaimDarwinResidue(ctx context.Context, uid uint32, dir darwinResidue) (d
 }
 
 func clearDarwinResidue(ctx context.Context, root *os.Root, parent *os.File, dir darwinResidue) (darwinResidue, bool) {
-	// rm fails whenever macOS keeps the folder itself, so measure the result.
+	// This fails whenever macOS keeps the folder itself, so measure the result.
 	_ = removeDarwinTree(ctx, parent, dir.Name)
 	if _, err := root.Lstat(dir.Name); errors.Is(err, os.ErrNotExist) {
 		return dir, false
