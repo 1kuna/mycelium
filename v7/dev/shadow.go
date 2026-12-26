@@ -120,13 +120,17 @@ func (s *shadow) compare(snap contract.Snapshot, live contract.Plan) (d shadowDi
 
 func (s *shadow) write(line []byte) bool {
 	// Days of differences fit in this, and it must never fill the queue's disk.
-	if at, err := os.Stat(s.path); err == nil && at.Size() > 64<<20 {
-		_ = os.Rename(s.path, s.path+".1")
+	at, err := os.Stat(s.path)
+	if err == nil && at.Size() > 64<<20 {
+		err = os.Rename(s.path, s.path+".1")
 	}
-	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
-	if err == nil {
-		_, err = f.Write(line)
-		err = errors.Join(err, f.Close())
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		var f *os.File
+		f, err = os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, err = f.Write(line)
+			err = errors.Join(err, f.Close())
+		}
 	}
 	if err != nil {
 		log.Printf("queue: shadow planner: %v", err)
