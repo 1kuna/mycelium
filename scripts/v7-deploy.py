@@ -105,8 +105,11 @@ def publish(cfg, out, version, ledger, target):
     if not archive.exists() and not target.get('published'):
         names = [f'myce-{o}-{a}' for o, a, _ in TARGETS]
         tmp = archive.with_suffix('.tmp')
-        subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
-        tmp.replace(archive)
+        try:
+            subprocess.run(['tar', 'cf', str(tmp), '-C', str(out), *names], check=True)
+            tmp.replace(archive)
+        finally:
+            tmp.unlink(missing_ok=True)
     with (archive if archive.exists() else Path(os.devnull)).open('rb') as stream:
         reply = subprocess.run(shlex.split(cfg['publisher_sh']) + [script], stdin=stream, check=True,
                                stdout=subprocess.PIPE).stdout.decode().split()

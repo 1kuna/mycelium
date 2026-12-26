@@ -45,6 +45,26 @@ class ReleaseTests(unittest.TestCase):
                                      capture_output=True, text=True, timeout=20)
                 self.assertEqual(run.returncode, want, run.stderr)
 
+    def test_failed_archive_build_removes_partial_temporary_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "build"
+            out.mkdir()
+            cfg = dict(publisher_sh="sh -c", publisher_dir=str(root), signing_key="unused",
+                       public_key=str(root / "public.pem"))
+            ledger = root / "ledger"
+            ledger.mkdir()
+
+            def interrupted_tar(args, *, check):
+                self.assertEqual(args[:2], ["tar", "cf"])
+                Path(args[2]).write_bytes(b"partial archive")
+                raise subprocess.CalledProcessError(1, args)
+
+            with patch.object(deploy.subprocess, "run", side_effect=interrupted_tar):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deploy.publish(cfg, out, "v7.0.1", ledger, {})
+            self.assertEqual(list(ledger.iterdir()), [])
+
     def test_resume_after_lost_approval_and_offline_return(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = dict(ledger=tmp, publisher_url="https://example.test")
