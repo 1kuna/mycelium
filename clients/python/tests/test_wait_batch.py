@@ -219,6 +219,56 @@ class BatchWaitTests(unittest.TestCase):
         self.assertEqual(len(client.wait_many(["done", "peer"], timeout=30)), 2)
         self.assertEqual(batches, [["done", "peer"], ["peer"]])
 
+    def test_reopened_job_keeps_its_deadline_when_wait_omits_spec(self):
+        client = Client("http://127.0.0.1:9", "fixture")
+        clock = client._clock = Clock()
+        spec = {"deadline": "2026-11-05T12:00:05Z"}
+        failed = {"id": "job", "state": "failed", "revision": 1, "spec": spec}
+        queued = {**failed, "state": "queued", "revision": 2}
+        holds = []
+
+        def respond(request, **kwargs):
+            if request.get_method() == "GET":
+                return Reply(queued)
+            seconds = json.loads(request.data)["seconds"]
+            holds.append(seconds)
+            if len(holds) == 1:
+                return Reply({"queue_time": "2026-11-05T12:00:00Z", "jobs": [failed]})
+            self.assertEqual(seconds, 5)
+            clock.now += seconds
+            # Reply normally inserts an empty spec for fixtures. This queue omits it.
+            reply = io.BytesIO(b'{"queue_time":"2026-11-05T12:00:05Z","jobs":'
+                               b'[{"id":"job","state":"queued","revision":2}]}')
+            reply.headers = {}
+            return reply
+
+        client._urlopen = respond
+        with self.assertRaisesRegex(TimeoutError, "job is still queued"):
+            client.wait("job")
+        self.assertEqual(holds, [20, 5])
+        self.assertEqual(clock.now, 5)
+
+    def test_replayed_wait_snapshot_cannot_renew_a_job_deadline(self):
+        client = Client("http://127.0.0.1:9", "fixture")
+        clock = client._clock = Clock()
+        running = {"id": "job", "state": "running", "revision": 1,
+                   "spec": {"deadline": "2026-11-05T12:00:22Z"}}
+        holds = []
+
+        def respond(request, **kwargs):
+            seconds = json.loads(request.data)["seconds"]
+            holds.append(seconds)
+            self.assertLessEqual(len(holds), 3, "the same snapshot renewed the deadline")
+            if len(holds) > 1:
+                clock.now += seconds
+            return Reply({"queue_time": "2026-11-05T12:00:00Z", "jobs": [running]})
+
+        client._urlopen = respond
+        with self.assertRaisesRegex(TimeoutError, "job is still running"):
+            client.wait("job")
+        self.assertEqual(holds, [20, 20, 2])
+        self.assertEqual(clock.now, 22)
+
     def test_wait_honors_fractional_go_deadline(self):
         client = Client(token="fixture")
         client._clock = Clock()

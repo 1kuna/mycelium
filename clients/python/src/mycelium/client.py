@@ -1744,8 +1744,19 @@ class Client:
 
         def refresh_deadline():
             nonlocal end
-            earliest = min(owner_end, min(job_ends.values(), default=math.inf))
+            earliest = min(owner_end, min((at for _, _, at in job_ends.values()), default=math.inf))
             end = None if earliest == math.inf else earliest
+
+        def observe_deadline(job_id, row, queue_time, received_at):
+            deadline = (row.get("spec") or {}).get("deadline")
+            if not deadline or row["state"] in TERMINAL:
+                job_ends.pop(job_id, None)
+                return
+            sample = queue_time, deadline
+            previous = job_ends.get(job_id)
+            # A replay of the same clock sample does not replenish its budget.
+            if previous is None or previous[:2] != sample:
+                job_ends[job_id] = (*sample, received_at + (_queue_timestamp(deadline) - queue_time))
 
         def remaining_budget():
             remaining = math.inf if end is None else end - self._clock.monotonic()
@@ -1780,11 +1791,7 @@ class Client:
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
-                    deadline = (row.get("spec") or {}).get("deadline")
-                    if deadline and row["state"] not in TERMINAL:
-                        job_ends[original] = received_at + (_queue_timestamp(deadline) - queue_time)
-                    else:
-                        job_ends.pop(original, None)
+                    observe_deadline(original, row, queue_time, received_at)
                     action = _wait_notice(row, actionable_only=True)
                     if stop_on_intervention and action:
                         interventions[row["id"]] = row
@@ -1823,6 +1830,8 @@ class Client:
                     else:
                         pending[job_id] = None
                         jobs[job_id] = {**row, **observed, "revision": row["revision"]}
+                        if observed is not row:
+                            observe_deadline(original, jobs[job_id], queue_time, received_at)
                     if original != job_id:
                         if original in job_ends:
                             job_ends[job_id] = job_ends.pop(original)
