@@ -153,9 +153,21 @@ what happened in words.
 - **Memory stop** (`memory_over_expected`): the attempt went over its
   reservation while the machine's RAM was at its reserve. The job moves with
   the same ID, spends no retry and requeues with double the reservation.
-  When no machine can hold that, it waits as `cant_run_anywhere`; shrink the
-  working set. Card memory never triggers a stop; an allocation past a card
-  fails inside your program.
+  When no machine has that much, it gets the most one has, if that is more
+  than it ran out at. A job that ran out with all the largest machine can give
+  fails with `memory_exceeds_fleet`; shrink the working set. A job the kernel
+  killed inside its reservation keeps its size and runs again. Each kill in a
+  row doubles the wait before the next try, up to 64 minutes. If the hold says the kernel killed
+  it several times in a row, it probably needs more than it was given: cancel
+  it, then lower its memory use or batch size, or state a larger `memory_gb`.
+  Card memory never triggers a stop; an allocation past a card fails inside
+  your program.
+- **Room for more important work:** On a machine that ran out of RAM, the
+  worker stops the least important job, even one inside its reservation. It
+  spends no retry and starts again where all of it fits. After three such stops
+  in a row there, other programs leave it too little room: it waits longer
+  before each next try, up to 64 minutes, and other work is rarely stopped for
+  it. Allow a machine with more memory, or make the job smaller.
 - **Refused launch:** With logging enabled, `myce logs JOB_ID` shows the build output, then
   `mycelium: launch refused (CODE): ERROR`. A device, tool, storage or
   generic build failure is the machine's: the job runs again elsewhere with no
@@ -271,6 +283,9 @@ the loss in its history. A command failure still ends the job.
   `package_platform_unsupported` means a package has no build for that machine's
   platform. The job goes to another machine, or fails if none can run it. Use a
   version that supports the platform and resubmit.
+  `packages_unsolvable` means the packages can't be installed as pinned on any
+  machine, so the job fails on its first try. Change the pins or the Python
+  version, update the lock and resubmit.
   `build_lock_timeout` means the installer timed out waiting for a cache lock.
   An installer that exhausts its background RAM allocation can retry when a
   fresh reading supports a larger allocation.

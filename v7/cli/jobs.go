@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"mycelium/v7/author"
@@ -136,53 +137,78 @@ func status(ctx context.Context, s stdio, args []string) error {
 func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, asJSON bool) error {
 	var open []string
 	var problems []error
-	for _, id := range ids {
-		var raw []byte
-		if err := c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &raw); err != nil {
-			if len(ids) == 1 || ctx.Err() != nil {
+	// Overlap lookups, keeping replies bounded and rendering in argument order.
+	for batch := range slices.Chunk(ids, 12) {
+		replies := jobStatusReplies(ctx, c, batch)
+		for i, id := range batch {
+			if err := replies[i].err; err != nil {
+				if len(ids) == 1 || ctx.Err() != nil {
+					return err
+				}
+				problems = append(problems, fmt.Errorf("%s: %w", id, err)) // the others still have answers
+				continue
+			}
+			if asJSON {
+				if err := printRaw(s.out, replies[i].raw); err != nil {
+					return err
+				}
+				continue
+			}
+			var j contract.Job
+			if err := json.Unmarshal(replies[i].raw, &j); err != nil {
 				return err
 			}
-			problems = append(problems, fmt.Errorf("%s: %w", id, err)) // the others still have answers
-			continue
-		}
-		if asJSON {
-			if err := printRaw(s.out, raw); err != nil {
+			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
 			}
-			continue
-		}
-		var j contract.Job
-		if err := json.Unmarshal(raw, &j); err != nil {
-			return err
-		}
-		if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
-			return err
-		}
-		if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
-			if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
-				return err
+			if j.State == contract.StateFailed && j.ExitCode != nil && *j.ExitCode > 0 && j.Next == "" {
+				if _, err := fmt.Fprintln(s.out, explain(ctx, c, j, statusBytes/len(ids))); err != nil {
+					return err
+				}
+			} else if guidance := jobGuidance(j); guidance != "" {
+				if _, err := fmt.Fprintln(s.err, guidance); err != nil {
+					return err
+				}
 			}
-		} else if guidance := jobGuidance(j); guidance != "" {
-			if _, err := fmt.Fprintln(s.err, guidance); err != nil {
-				return err
+			if !j.State.Terminal() {
+				open = append(open, j.ID)
 			}
-		}
-		if !j.State.Terminal() {
-			open = append(open, j.ID)
-		}
-		// Placement advice is for a look at one job that has no machine yet, and
-		// statusLine already printed comparisons in the variant advice.
-		if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
-			j.Portability.Comparisons = nil
-			if err := printPortability(s.out, j.Portability); err != nil {
-				return err
+			// Placement advice is for a look at one job that has no machine yet, and
+			// statusLine already printed comparisons in the variant advice.
+			if len(ids) == 1 && j.Portability != nil && (j.State == contract.StateQueued || j.State == contract.StatePaused) {
+				j.Portability.Comparisons = nil
+				if err := printPortability(s.out, j.Portability); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if len(open) > 0 {
-		fmt.Fprintf(s.err, "To hear when it ends, run this once in the background: myce wait %s\n", strings.Join(open, " "))
+		fmt.Fprintln(s.err, waitAdvice(open))
 	}
 	return errors.Join(problems...)
+}
+
+type jobStatusReply struct {
+	raw []byte
+	err error
+}
+
+func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []jobStatusReply {
+	replies := make([]jobStatusReply, len(ids))
+	get := func(i int, id string) {
+		replies[i].err = c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw)
+	}
+	if len(ids) == 1 {
+		get(0, ids[0])
+		return replies
+	}
+	var pending sync.WaitGroup
+	for i, id := range ids {
+		pending.Go(func() { get(i, id) })
+	}
+	pending.Wait()
+	return replies
 }
 
 // projectOutcome is the one lookup for an agent that lost its wait or its
@@ -366,7 +392,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	var succeeded []string
 	var ended []outcome
+	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
+		if open[w.ID] = w; w.State.Terminal() {
+			delete(open, w.ID)
+		}
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
@@ -390,9 +420,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var action *waitIntervention
 	switch {
 	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return &exitError{3, errWaitTimeout}
+		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open)))
 	case ctx.Err() != nil:
-		return fail(4, "wait interrupted; jobs continue")
+		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
@@ -466,7 +496,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	switch {
 	case len(downloadErrors) > 0:
-		return fail(2, "%s\n%s", outcome, strings.Join(append(failures, downloadErrors...), "\n"))
+		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
 		if failed {
 			return fail(1, "%s", strings.Join(failures, "\n"))
@@ -478,7 +508,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 		return fail(1, "%s", strings.Join(failures, "\n"))
 	case failed:
-		return fail(1, "%s\n%s", outcome, strings.Join(failures, "\n"))
+		return fail(1, "%s\n%s", strings.Join(failures, "\n"), outcome)
 	}
 	if _, err := fmt.Fprintln(s.out, outcome); err != nil {
 		return &exitError{2, err}
@@ -569,6 +599,12 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 	shown, ended := map[string]string{}, map[string]bool{}
 	var actions []string
 	stalled := map[string]outcome{}
+	releases := map[string]func(){}
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
 	observeBatch := func(ids []string, reply contract.WaitReply) error {
 		if len(reply.Jobs) != len(ids) {
 			return fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
@@ -591,6 +627,9 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			if !w.State.Terminal() {
 				delete(pending, ids[i])
 				pending[w.ID] = w.Revision
+				if releases[w.ID] == nil {
+					releases[w.ID] = watching(w.ID)
+				}
 				delete(stalled, w.ID)
 				if w.Stall != nil {
 					stalled[w.ID] = outcome{w.ID, w.Stall.String() + "; next: " + w.Stall.Action(w.ID)}
@@ -816,15 +855,25 @@ func logs(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	cursor := *after
+	// The job's text comes out as it was printed. A chunk can end anywhere in
+	// a line, so only a change of attempt puts a line of ours between two.
+	shown, midLine := -1, false
 	print := func(l contract.Log) error {
-		label := fmt.Sprintf("attempt %d", l.Attempt)
-		if l.Attempt == 0 {
-			label = "attempt 0: environment failure"
+		text := l.Text
+		if text == "" {
+			return nil
 		}
-		text := "[" + label + "]\n" + l.Text
-		if !strings.HasSuffix(text, "\n") {
-			text += "\n"
+		if l.Attempt != shown && (shown >= 0 || l.Attempt == 0) {
+			label := fmt.Sprintf("[attempt %d]\n", l.Attempt)
+			if l.Attempt == 0 {
+				label = "[attempt 0: environment failure]\n"
+			}
+			if midLine {
+				label = "\n" + label
+			}
+			text = label + text
 		}
+		shown, midLine = l.Attempt, !strings.HasSuffix(text, "\n")
 		_, err := fmt.Fprint(s.out, text)
 		return err
 	}
@@ -1091,9 +1140,6 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	}
 	c, err := a.client()
 	if err != nil {
-		return err
-	}
-	if err := registerExtension(ctx, c, sub.Extension); err != nil {
 		return err
 	}
 	if _, err := upload(ctx, c, &sub.Spec, sub.LocalInputs, sub.Source); err != nil {

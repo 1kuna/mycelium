@@ -1,13 +1,17 @@
 import hashlib
 import io
+import json
+import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from urllib.error import URLError
-from mycelium import APIError, TransferStalledError
+from mycelium import APIError, TransferStalledError, quiet
+from mycelium.client import _UploadBody
 from test_adaptive import Clock
 
 from mycelium import Client
@@ -49,6 +53,30 @@ class ExtensionClientTests(unittest.TestCase):
                 ref = client.upload_file(source, project="demo", class_="experiment")
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
         self.assertEqual(calls, ["HEAD", "POST", "HEAD", "HEAD", "PATCH"])
+
+    def test_upload_bodies_share_the_quiet_rate(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}):
+            state = Path(home, ".local/share/mycelium")
+            state.mkdir(parents=True)
+            switch = state / "quiet.json"
+
+            def send(_):
+                body = _UploadBody(lambda n: b"x" * n, 150_000, lambda: None)
+                while body.read(16384):
+                    pass
+
+            def timed():
+                quiet._seen = float("-inf"), None
+                started = time.monotonic()
+                with ThreadPoolExecutor(2) as threads:
+                    list(threads.map(send, range(2)))
+                return time.monotonic() - started
+
+            switch.write_text(json.dumps({"until": int(time.time()) + 60, "bytes_per_second": 1_000_000}))
+            self.assertGreater(timed(), 0.27)
+            switch.write_text(json.dumps({"until": int(time.time()) - 1, "bytes_per_second": 1}))
+            self.assertLess(timed(), 5)
+        quiet._seen = float("-inf"), None
 
     def test_concurrent_pinned_uploads_claim_separately_and_send_once(self):
         client = Client(token="fixture", transfer_timeout=10)

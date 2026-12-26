@@ -12,7 +12,7 @@ import (
 )
 
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesWheelImages() && !inv.WheelImages || v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" {
+	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
 		return false
 	}
 	if !v.UsesLockedNPM() {
@@ -148,7 +148,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 			// next placement without consuming an infrastructure retry.
 			w.job(jid).Cause = failure
 			w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
-		case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
+		case failure.PackagesRefused():
 			q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 		case failure.Code == contract.CauseEnvironmentBuildFailed:
 			if detail := failure.BuildRepairDetail(); detail != "" {
@@ -218,6 +218,7 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 		switch {
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
+		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
 		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
 		case receipt != nil && (receipt.Fault != nil || receipt.Ended): // the next plan settles it first

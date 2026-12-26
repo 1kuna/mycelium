@@ -51,6 +51,7 @@ type Config struct {
 	RebuildOnly   []string // the only projects whose jobs may be rebuilt; nil for all, empty for none
 	Portability   contract.JobPortabilityFunc
 	Register      func(contract.Extension) (contract.Extension, error) // validates an extension and computes its digest
+	TimeIsRight   func() bool                                          // whether other machines bear this one's clock out; not under the lock; nil without any
 	FileRetention time.Duration                                        // default 72h; 0 keeps everything
 	StoreHost     string                                               // worker colocated with the queue file store
 	StoreVolume   func() string                                        // cached filesystem identity; no I/O under q.mu
@@ -99,11 +100,12 @@ type Queue struct {
 	condemned                  map[string]bool   // files condemned by the last CondemnFiles call
 	fence                      map[string]uint64 // file -> epoch of its last condemnation change
 	epoch                      uint64            // rises with every CondemnFiles call
-	named                      map[string]bool   // files commits named while CondemnFiles scans the index; nil otherwise
-	sweep                      sync.Mutex        // serializes changes to the active file sweep
-	sweepBefore                time.Time         // index cutoff of the active sweep
-	dropped                    chan struct{}     // FilesDropped
-	olderNamed                 atomic.Bool       // nameOlderFiles is done
+	aged                       agedClock
+	named                      map[string]bool // files commits named while CondemnFiles scans the index; nil otherwise
+	sweep                      sync.Mutex      // serializes changes to the active file sweep
+	sweepBefore                time.Time       // index cutoff of the active sweep
+	dropped                    chan struct{}   // FilesDropped
+	olderNamed                 atomic.Bool     // nameOlderFiles is done
 
 	planPolicyRevision uint64
 	placementVersion   atomic.Uint64 // durable commits and volatile worker samples invalidate idle advice
@@ -215,6 +217,7 @@ type machine struct {
 	unsized []contract.UnsizedRun // see contract.MachineView
 	setUp   map[string]time.Time  // the same
 	written map[contract.AttemptRef]written
+	held    map[contract.AttemptRef]string // see contract.AttemptReport
 
 	custodyIncomplete bool // the worker can report exact custody but cannot accept starts
 	inFlight          bool // the last round planned from carried evidence while its own was in flight
@@ -279,7 +282,7 @@ func Open(cfg Config) (*Queue, error) {
 		db.Close()
 		return nil, err
 	}
-	if err := q.checkImport(); err != nil {
+	if err := errors.Join(q.checkImport(), q.loadAge()); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -375,7 +378,7 @@ func claimStateRoot(dir, dbName string) error {
 		}
 		// The file store (package files) shares the root: blobs, uploads, tmp;
 		// so does the joining identity the installer carries over from r6.77.
-		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != store.StandbyDir && name != contract.FileStoreConfigName {
+		if name != dbName && name != dbName+"-wal" && name != dbName+"-shm" && name != dbName+".lock" && name != dbName+".checked" && name != "blobs" && name != "uploads" && name != "tmp" && name != "joining" && name != store.StandbyDir && name != store.ProofFile && name != contract.FileStoreConfigName && name != contract.QueueKey {
 			message := "state root has no .myce-format marker, and it already holds " + name
 			if name == "queue-backup.json" {
 				message += "; move that file out, start the queue once, then put it back"

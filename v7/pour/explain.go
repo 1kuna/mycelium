@@ -85,18 +85,25 @@ func (p *pass) whyNot(r *route) contract.Reason {
 
 // shortAtOnce says whether r waits for RAM that is wholly free.
 func (m *machine) shortAtOnce(r *route) bool {
-	return m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(nil) < r.ram
+	return m.crowdsLaunch(r, nil) || slices.ContainsFunc(r.cards, func(c *card) bool { return c.d.UnifiedCUDA() && m.peers(c, nil) > 0 }) && m.atOnce(r, nil) < r.ram
 }
 
 // waitsForRoom is the reason r waits, with what a person can do about it where
 // file cache its worker can't free is all that is in the way.
 func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
 	x := p.reason(contract.ReasonWaitingForRoom, r.m.v.ID, at, p.lacks(r))
-	if ram := r.m.pools["ram"]; ram != nil && ram.advice != "" && r.m.free("ram", nil) >= r.ram && r.m.shortAtOnce(r) {
-		x.Next = ram.advice
+	if r.sameOpening() {
+		x.Next = cmp.Or(r.j.v.Refusals.RAM(r.m.v.ID).Next(), x.Next)
+	}
+	if ram := r.m.pools["ram"]; ram != nil && ram.Advice != "" && r.m.freeFor(r, "ram", nil) >= r.ram && r.m.shortAtOnce(r) {
+		x.Next = ram.Advice
 	}
 	return x
 }
+
+// sameOpening says whether the opening on r's machine is still no larger than the
+// one its job ran out of memory in.
+func (r *route) sameOpening() bool { return r.m.freeFor(r, "ram", nil) < min(r.opening, r.m.empty) }
 
 // lacks names what r is short of now.
 func (p *pass) lacks(r *route) string {
@@ -106,12 +113,14 @@ func (p *pass) lacks(r *route) string {
 		return "RAM is short"
 	case m.noServer(r):
 		return contract.NoGPUServerDetail
-	case m.free("ram", nil) < r.ram:
-		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
-	case m.free("ram", nil) < min(r.opening, m.empty):
-		return fmt.Sprintf("it ran out of memory here before, so it waits for %s of RAM: running attempts leave %s%s", gib(min(r.opening, m.empty)), gib(max(0, m.free("ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
-	case r.launch > 0 && m.launchRoom(r, nil) < min(r.launch, m.empty):
-		return fmt.Sprintf("its launch found too little RAM here, so it waits for %s: there is %s now%s", gib(min(r.launch, m.empty)), gib(max(0, m.launchRoom(r, nil))), m.holders("ram"))
+	case r.sameOpening():
+		why := "it ran out of memory here before"
+		if t := r.j.v.Refusals.RAM(m.v.ID); t.Next() != "" {
+			why = t.Reason
+		}
+		return fmt.Sprintf("%s, so it waits for %s of RAM: running attempts leave %s%s", why, gib(min(r.opening, m.empty)), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
+	case m.freeFor(r, "ram", nil) < r.ram:
+		return fmt.Sprintf("needs %s of RAM, running attempts leave %s%s", gib(r.ram), gib(max(0, m.freeFor(r, "ram", nil))), cmp.Or(m.holders("ram"), ", held by programs Mycelium didn't start"))
 	case len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false):
 		return m.disk.waits(r)
 	case m.setups <= 0:
@@ -128,11 +137,13 @@ func (p *pass) lacks(r *route) string {
 		return "a running attempt has exclusive use of the " + r.v.Target.Platform + " device"
 	case m.shortAtOnce(r):
 		return fmt.Sprintf("needs %s of RAM free at once to start beside the work on the cuda device: %s is free or can be freed, and %s more is file cache its worker can't free%s",
-			gib(r.ram), gib(max(0, m.atOnce(nil))), gib(m.pools["ram"].reclaim), m.holders("ram"))
+			gib(r.ram), gib(max(0, m.atOnce(r, nil))), gib(m.pools["ram"].Reclaim), m.holders("ram"))
 	case !m.bears(r, nil):
 		return fmt.Sprintf("needs %s of RAM, which jobs of unknown size there may still grow into%s", gib(r.ram), m.holders("ram"))
 	case r.width > 0 && r.cards[0].pool == nil:
 		return fmt.Sprintf("needs %s of memory and a share of the %s device, which can't take more work beside what is there%s", gib(r.ram), r.v.Target.Platform, m.holders("ram"))
+	case r.width > 0 && !r.rest && slices.ContainsFunc(r.cards, func(c *card) bool { return m.free(c.d.ID, nil) >= r.card }):
+		return fmt.Sprintf("a %s card has the memory it needs, but the work there now may not have this beside it", r.v.Target.Platform)
 	case r.width > 0 && !r.rest:
 		return fmt.Sprintf("needs %s of %s memory: usable device memory remains too low%s", gib(r.card), r.v.Target.Platform, m.holders(r.cards[0].d.ID))
 	case r.width > 0:
@@ -191,7 +202,6 @@ func (m *machine) holders(pool string) string {
 func (p *pass) startOf(h *hold, why string) contract.Start {
 	r := h.r
 	s := contract.Start{Job: h.j.v.ID, Machine: r.m.v.ID, Variant: r.vi, Devices: h.devs, Whole: h.whole, Backfill: h.back, LetInBy: h.beside, Cores: h.cores,
-		Aside:         r.m.aside(h),
 		ForecastStart: h.start, Expected: map[string]uint64{}, MemorySources: map[string]contract.MemorySource{},
 		Prepare: !r.v.Prepared(isPrivate(r.j.v, r.v), r.m.v), AfterPrewarm: r.m.build.key, Why: why}
 	for _, o := range r.m.holds {

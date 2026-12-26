@@ -406,6 +406,33 @@ func TestMemoryWindowDoublingAndRecovery(t *testing.T) {
 	}
 }
 
+// A job that kept to its size and was killed because its machine ran out of
+// memory needs no more than before. One that was read past it does. By the
+// kernel's own count, which has the file cache in it, it only may: the same
+// grant can do.
+func TestAKillInsideTheGrantTeachesNoSize(t *testing.T) {
+	m := machine("a", "fp1") // RAM reach 60 GiB
+	for _, c := range []struct {
+		name             string
+		peak             contract.PoolPeak
+		size, past, kind uint64
+	}{
+		{"inside it", contract.PoolPeak{Bytes: 22 * gb, Expected: 24 * gb, Killed: true}, 9 * gb, 0, 9 * gb},
+		{"past it", contract.PoolPeak{Bytes: 26 * gb, Seen: 25 * gb, Expected: 24 * gb, OverE: true, Killed: true}, 52 * gb, 25 * gb, 52 * gb},
+		{"past it with what it read", contract.PoolPeak{Bytes: 58 * gb, Seen: 10 * gb, Expected: 24 * gb, OverE: true, Killed: true}, 60 * gb, 24*gb - 1, 116 * gb},
+	} {
+		ran, dies := obs(0, "a", contract.OutcomeAccepted, time.Hour), obs(1, "a", contract.OutcomeHostFault, time.Hour)
+		ran.Peaks, dies.Peaks = map[string]contract.PoolPeak{"ram": {Bytes: 9 * gb, Clean: true}}, map[string]contract.PoolPeak{"ram": c.peak}
+		ran.Program, dies.Program = "train", "train"
+		in := workInput("")
+		in.Program = "train"
+		e := Build(nil, []contract.Observation{ran, dies}, t0.Add(time.Hour)).Estimate(in, cpuVariant, m)
+		if e.PeakHost != c.size || e.HostPast != c.past || e.KindHost != c.kind {
+			t.Errorf("%s: next %d GiB after %d, its kind %d; want %d after %d, %d", c.name, e.PeakHost/gb, e.HostPast/gb, e.KindHost/gb, c.size/gb, c.past/gb, c.kind/gb)
+		}
+	}
+}
+
 // What jobs of a kind have needed is told apart from what this work has: it
 // follows the largest of them, and a kill raises it for the next one.
 func TestAKindRemembersWhatItNeeded(t *testing.T) {

@@ -42,6 +42,7 @@ const usage = `Usage: myce COMMAND [options]
   result   Get job outputs
   cancel   Cancel a job
   check    Try a job’s program on another maker’s GPUs, so work like it can use them
+  quiet    Slow submissions from here for a while
   feedback Report private workflow feedback
 
 To add a computer, run myce attach and paste its line there.
@@ -59,7 +60,7 @@ var commands map[string]command
 func init() {
 	commands = map[string]command{
 		"run": run, "submit": submit, "status": status, "watch": watch, "health": health, "wait": wait, "result": result, "logs": logs,
-		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "check": check, "notify": notify, "file": file,
+		"priority": priority, "pause": pause, "resume": resume, "cancel": cancel, "check": check, "notify": notify, "file": file, "quiet": quiet,
 		"host": host, "policy": policy, "parity": parity, "spec": spec, "portability": portability,
 		"feedback": feedbackCmd, "init": initCmd, "version": version, "skill": skill, "extension": extension,
 	}
@@ -166,14 +167,15 @@ var tokenInUse atomic.Value
 // authority is where a queue command connects and with what credential.
 type authority struct {
 	config, queue, token, joining string
-	err                           io.Writer
+	err                           io.Writer // queue notices; quiet options discard it
+	slowed                        io.Writer // why myce quiet slows an upload, whatever the options
 	client                        func() (*client.Client, error)
 }
 
 func newFlags(s stdio, name string) (*flag.FlagSet, *authority) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	f.SetOutput(s.err)
-	a := &authority{err: s.err}
+	a := &authority{err: s.err, slowed: s.err}
 	// Credential checks and every request in one invocation must agree,
 	// even if the caller's joining file changes while freezing inputs.
 	a.client = sync.OnceValues(a.resolve)
@@ -189,7 +191,7 @@ func (a *authority) resolve() (*client.Client, error) {
 	if os.Getenv(contract.EnvDevSessionRoot) != "" && a.config == "" && a.joining == "" && (a.queue == "" || token == "") {
 		return nil, errors.New("incomplete dev session, run the command inside myce dev")
 	}
-	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining, RetryOutput: a.err})
+	c, err := client.Resolve(a.config, client.Config{Queue: a.queue, Token: token, JoiningFile: a.joining, RetryOutput: a.err, SlowedOutput: a.slowed})
 	if err == nil {
 		if token != "" {
 			tokenInUse.Store(token)

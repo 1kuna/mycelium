@@ -192,7 +192,7 @@ func rebuildFault(c *contract.Cause) bool {
 // rebuildFailed records that a form's environment can't be rebuilt there. The
 // jobs it was for keep their tries: they can still run as written.
 func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contract.Cause, version string) {
-	if cause != nil && (cause.Code == contract.CauseFormRefused || cause.DetailCode == contract.BuildDiagnosticPlatform || cause.Class == "job") {
+	if cause != nil && (cause.Code == contract.CauseFormRefused || cause.PackagesRefused() || cause.Class == "job") {
 		w.formVerdict(f.Job, machine, f.Variant, contract.FormResult{Program: f.Program, Version: version, Refused: cmp.Or(cause.Reason, causeText(cause))})
 	}
 }

@@ -755,7 +755,7 @@ func qualificationStart() contract.Directive {
 }
 
 func TestUnifiedCUDARechecksLaunch(t *testing.T) {
-	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
 	w.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 59 << 30, ReclaimableBytes: 54 << 30, ReserveBytes: 4 << 30}}
 	add := func(ref contract.AttemptRef, gb uint64) *attempt {
@@ -775,6 +775,24 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("exact fit including both unobserved commitments: %v", err)
 	}
+	// The queue counts a running guess for less than its grant once it is
+	// measured. What it has used since counts if that is more, and beside
+	// production it counts in full.
+	w.counts = map[contract.AttemptRef]map[string]uint64{peer.ref: {"ram": 2 << 30}}
+	w.sample.Pools[0].ReclaimableBytes = 9 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("beside a guess that uses little: %v", err)
+	}
+	peer.reading.HighWater = map[string]uint64{"ram": 3 << 30}
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("beside a guess that has grown since: %v", err)
+	}
+	peer.reading.HighWater = nil
+	a.launch.Class = "production"
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("production beside a guess that may still take its grant: %v", err)
+	}
+	a.launch.Class = "test"
 	peer.phase = contract.PhaseExited
 	w.sample.Pools[0].ReclaimableBytes = 54 << 30
 	if err := w.admitStart(a); err != nil {
@@ -864,11 +882,6 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
 					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
 				}
-				if tt.name == "would not fit anyway" { // 59 of 72 GiB is cache, 30 of that its own to drop: 43 for 46 and the reserve
-					if r := a.refusedRAM; r == nil || r.Usable != 43*gib || r.Short != 7*gib {
-						t.Errorf("the queue is told %+v", r)
-					}
-				}
 			}
 			if n := prober.drops.Load(); n != tt.drops {
 				t.Errorf("%d drops, want %d", n, tt.drops)
@@ -882,12 +895,7 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			prober.keeps, prober.err = 0, nil
 			fill()
-			next := add("next", 46)
-			h.w.freeRoom(h.ctx, next)
-			if n := prober.drops.Load(); n != tt.drops {
-				t.Error("a launch planned before the last drop caused another")
-			}
-			next.launch.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+			next := add("next", 46) // granted before that drop, and slow to stage
 			more := int32(1)
 			if tt.detail != "" { // drops don't help now, and the planner is told
 				more = 0
@@ -897,7 +905,10 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			h.w.freeRoom(h.ctx, next)
 			if n := prober.drops.Load(); n != tt.drops+more {
-				t.Errorf("%d drops once a new plan came, want %d", n, tt.drops+more)
+				t.Errorf("%d drops once the cache filled up again, want %d", n, tt.drops+more)
+			}
+			if err := h.w.admitStart(next); (err == nil) != (more == 1) {
+				t.Errorf("launch after the cache filled up again: %v", err)
 			}
 			if more == 0 {
 				h.w.noDropsUntil = h.w.clock.Now()

@@ -528,8 +528,11 @@ func (s Setup) writeAuthority() error {
 		return writeFile(s.Node.Credentials, client.CredentialsText(s.Token, s.Node.Queue), 0o600)
 	}
 	j := client.Joining{Version: 1, Fingerprint: s.Pin, Token: s.Token, Address: s.Node.Queue}
-	if old, err := client.ReadJoining(s.Node.JoiningFile); err == nil && old == j {
-		return nil
+	if old, err := client.ReadJoining(s.Node.JoiningFile); err == nil && old.Fingerprint == j.Fingerprint {
+		if old.Token == j.Token && old.Address == j.Address {
+			return nil
+		}
+		j.Others = old.Others
 	}
 	return writeJSON(s.Node.JoiningFile, j)
 }
@@ -719,6 +722,15 @@ func uninstallCmd(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	}
 	if err := l.end(ctx); err != nil {
 		return err
+	}
+	if *role == "worker" { // nobody is left here to end this computer's copy of the queue
+		q := l
+		q.Role = "queue"
+		if own, err := readPrevious(q.Config()); err == nil && own.Member {
+			if err := q.dropQueue(ctx, own.NodeConfig); err != nil {
+				return err
+			}
+		}
 	}
 	if *role == "worker" && *root == "" {
 		forgetCache(ctx, stderr)

@@ -15,6 +15,7 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/plan"
+	"mycelium/v7/room"
 )
 
 const gb = uint64(1) << 30
@@ -81,7 +82,7 @@ func box(id string, cores int, ram uint64, os string, cards ...contract.Device) 
 	m := contract.MachineView{ID: id, Session: id, Role: "node", Fresh: true, Lending: true, Allowance: 5 * time.Second, SetupPermits: 64,
 		Inventory: contract.Inventory{Kind: contract.MachineKind{OS: os, Arch: "arm64", Platforms: []string{"cpu"}, MemoryLayout: "discrete"},
 			LogicalCPUs: cores, RAMBytes: ram * gb, Chassis: "server", Fingerprint: "fp", Devices: cards},
-		Sample: contract.Sample{At: t0, FreeCPUs: float64(cores), Pools: []contract.Pool{{Name: "ram", CapacityBytes: ram * gb, FreeBytes: ram * gb}},
+		Sample: contract.Sample{At: t0, Relieves: true, FreeCPUs: float64(cores), Pools: []contract.Pool{{Name: "ram", CapacityBytes: ram * gb, FreeBytes: ram * gb}},
 			Disk: []contract.DiskVolume{{ID: "root", StateRoot: true, CacheRoot: true, TotalBytes: 900 * gb, FreeBytes: 900 * gb, RoomBytes: 900 * gb, LentBytes: 900 * gb}}}}
 	for _, c := range cards {
 		if !slices.Contains(m.Inventory.Kind.Platforms, c.Platform) {
@@ -324,7 +325,40 @@ func (w *world) step(t *testing.T, d time.Duration) contract.Plan {
 			j.on = nil
 		}
 	}
+	w.relieve()
 	return pl
+}
+
+// relieve does what a worker does many times between two plans: once RAM is
+// gone it ends the least important job, the youngest first, never production.
+func (w *world) relieve() {
+	for i := range w.machines {
+		m := &w.machines[i]
+		ram := m.Sample.Pools[0]
+		for {
+			used, last := uint64(0), (*truth)(nil)
+			for _, id := range w.order {
+				j := w.jobs[id]
+				if j.on == nil || j.on.Machine != m.ID {
+					continue
+				}
+				used += j.foot(w.now.Sub(j.on.StartedAt))
+				if serves(&j.v) || j.v.Class == "production" {
+					continue
+				}
+				if last == nil || cmp.Or(cmp.Compare(contract.JobTier(j.v.Class, j.v.Priority), contract.JobTier(last.v.Class, last.v.Priority)), j.on.StartedAt.Compare(last.on.StartedAt)) >= 0 {
+					last = j
+				}
+			}
+			if last == nil || used+ram.ReserveBytes <= ram.FreeBytes {
+				break
+			}
+			w.stops++
+			w.ran(last, true)
+			w.thrown += w.now.Sub(last.on.StartedAt)
+			last.done, last.on = 0, nil
+		}
+	}
 }
 
 // ran remembers how a job of unknown size that ended did, as the queue does.
@@ -924,6 +958,29 @@ func TestAMachineSomeoneWorksOnIsTheLastChoice(t *testing.T) {
 		if got != c.starts {
 			t.Errorf("%s: started on %q, want %q: %+v", name, got, c.starts, pl.Reasons["job"])
 		}
+	}
+}
+
+// An experiment that was planned after a production job took the room that had
+// just been cleared for it, and sent it to a machine that had to build first.
+func TestLowerWorkDoesNotPutOffAStart(t *testing.T) {
+	t.Parallel()
+	w := newWorld(box("mine", 8, 64, "linux"), box("node", 8, 16, "linux"))
+	w.machines[0].Role = "interactive"
+	first, second := work("first", time.Minute, 4, 12, "linux"), work("second", time.Hour, 4, 12, "linux")
+	first.v.Class, second.v.Excluded = "production", []string{"mine"}
+	for _, j := range []*truth{first, second} {
+		w.submit(j)
+		w.peaks[fmt.Sprint(j.v.Work, "/", contract.VariantKey(j.v.Variants[0]))] = [2]uint64{j.ram, 0}
+		for m, ready := range map[string]time.Duration{"mine": 95 * time.Second, "node": 0} {
+			w.seen[w.key(j, 0, m)] = contract.Estimate{Duration: 10 * time.Minute, Spread: 10 * time.Minute, Setup: ready, Success: 1, Cores: 4, SaveTime: contract.Unknown}
+		}
+	}
+	s := w.snapshot()
+	pl := New().Plan(s)
+	mustHold(t, s, pl)
+	if len(pl.Starts) != 1 || pl.Starts[0].Job != "first" || pl.Starts[0].Machine != "node" {
+		t.Fatalf("starts %+v, want first on node", pl.Starts)
 	}
 }
 
@@ -1607,42 +1664,16 @@ func TestMinimumsHold(t *testing.T) {
 	}
 }
 
-// When memory runs out, customer work is the last to be stopped for it, even
-// when it is what grew.
-func TestMemoryIsTakenFromProductionLast(t *testing.T) {
-	t.Parallel()
-	for _, alone := range []bool{false, true} {
-		w := newWorld(box("a", 8, 16, "linux"))
-		prod, other := work("prod", time.Hour, 1, 6, "linux"), work("other", time.Hour, 1, 6, "linux")
-		prod.v.Class = "production"
-		prod.v.Variants[0].FirstRunHost, other.v.Variants[0].FirstRunHost = prod.ram, other.ram
-		w.submit(prod)
-		want := "prod"
-		if !alone {
-			w.submit(other)
-			want = "other"
-		}
-		w.step(t, time.Minute)
-		prod.ram = 9 * gb // more than it was granted
-		s := w.snapshot()
-		s.Machines[0].Sample.Pools[0].FreeBytes, s.Machines[0].Sample.Pools[0].ReserveBytes = 0, gb
-		if pl := New().Plan(s); len(pl.Stops) != 1 || pl.Stops[0].Ref.Job != want {
-			t.Errorf("alone %t: stops %+v, want %s", alone, pl.Stops, want)
-		}
-	}
-}
-
-// The planner this one replaces is the measure: whatever a machine holds and
-// however its reading looks, production is stopped only where that one would
-// stop it too.
-func TestProductionStopsOnlyWhereItDidBefore(t *testing.T) {
+// Whatever a machine holds and however its reading looks, no plan stops
+// production for memory. Its worker does, and only past what it was granted.
+func TestNoPlanStopsProductionForMemory(t *testing.T) {
 	t.Parallel()
 	stopped := func(s contract.Snapshot, pl contract.Plan) map[string]string { // machine -> production stopped on it
 		out := map[string]string{}
 		for _, x := range pl.Stops {
 			for _, m := range s.Machines {
 				for _, a := range m.Running {
-					if a.Ref == x.Ref && a.Class == "production" {
+					if a.Ref == x.Ref && a.Class == "production" && x.Cause == contract.StopMemory {
 						out[m.ID] = a.Ref.Job
 					}
 				}
@@ -1691,19 +1722,11 @@ func TestProductionStopsOnlyWhereItDidBefore(t *testing.T) {
 		}
 		return s
 	}
-	seen := make([]bool, 2000)
-	for seed := range seen {
-		s := crowd(rand.New(rand.NewPCG(uint64(seed), 7)))
-		before, now := stopped(s, plan.New().Plan(s)), stopped(s, New().Plan(s))
-		for m, job := range now {
-			if before[m] == "" {
-				t.Fatalf("seed %d: production %s stopped on %s, where the planner before stops none", seed, job, m)
-			}
+	for seed := range uint64(2000) {
+		s := crowd(rand.New(rand.NewPCG(seed, 7)))
+		for m, job := range stopped(s, New().Plan(s)) {
+			t.Fatalf("seed %d: production %s stopped on %s", seed, job, m)
 		}
-		seen[seed] = len(now) > 0
-	}
-	if !slices.Contains(seen, true) {
-		t.Error("no production was ever stopped, so this checked nothing")
 	}
 
 	run := func(id, class string, granted, uses uint64) *truth {
@@ -2130,9 +2153,8 @@ func TestABrokenMachineIsTriedWithOneJob(t *testing.T) {
 				elsewhere++
 			case broken:
 				key := contract.VariantKey(j.v.Variants[0])
-				f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
-				f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
-				j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+				f := contract.Refusal{Machine: "a", Variant: key, Kind: contract.RefusedSetup, Reason: "the installer could not start", At: w.now, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}
+				j.v.Refusals = j.v.Refusals.With(f.Again(j.v.Refusals.Launch("a", key)))
 				j.on, j.done, failed = nil, 0, failed+1
 			}
 		}
@@ -2189,9 +2211,8 @@ func TestReadyEnvironmentsDoNotShowThatSetupsWork(t *testing.T) {
 			for _, j := range w.jobs {
 				if j.on != nil && j.on.Prepare {
 					key := contract.VariantKey(j.v.Variants[0])
-					f := contract.LaunchFailure{Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true}
-					f.RetryAfter(j.v.LaunchFailures["a"][key], w.now)
-					j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: f}}
+					f := contract.Refusal{Machine: "a", Variant: key, Kind: contract.RefusedSetup, Reason: "the installer could not start", At: w.now, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}
+					j.v.Refusals = j.v.Refusals.With(f.Again(j.v.Refusals.Launch("a", key)))
 					j.on, j.done, failed = nil, 0, failed+1
 				}
 			}
@@ -2221,8 +2242,8 @@ func TestShortJobsShowThatSetupsWork(t *testing.T) {
 		j.v.Variants[0].FirstRunHost = gb
 		j.v.Variants[0].Environment = &contract.EnvironmentRecipe{Key: fmt.Sprint("env", i)}
 		if i < 12 {
-			j.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {contract.VariantKey(j.v.Variants[0]): {
-				Session: "a", Fingerprint: "fp", Detail: "the installer could not start", Setup: true, Failures: 1, Until: &until}}}
+			j.v.Refusals = contract.Refusals{{Machine: "a", Variant: contract.VariantKey(j.v.Variants[0]), Kind: contract.RefusedSetup, Reason: "the installer could not start",
+				At: until.Add(-time.Minute), After: time.Minute, Times: 1, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
 		}
 		w.submit(j)
 	}
@@ -3262,10 +3283,56 @@ func TestARefusalNeedsALargerOpening(t *testing.T) {
 		}
 		j := work("big", time.Hour, 1, 8, "linux")
 		j.v.Variants[0].FirstRunHost = 8 * gb
-		j.v.RAMRetries = map[string]contract.RAMRetry{"a": {Needs: c.needs * gb}}
+		j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": c.needs * gb}}}
 		w.submit(j)
 		if pl := New().Plan(w.snapshot()); len(pl.Starts) != c.starts {
 			t.Errorf("%s: %d starts, want %d (%+v)", name, len(pl.Starts), c.starts, pl.Reasons["big"])
+		}
+	}
+}
+
+// A job whose runs keep being stopped as the RAM runs out pushes less important
+// work aside a few times, then ever more rarely. Room that is free is another
+// matter: it starts there at once.
+func TestWorkThatKeepsRunningOutStopsPushing(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		times         int
+		ago           time.Duration
+		alone         bool
+		stops, starts int
+		told          bool
+	}{
+		"twice":                 {times: 2, stops: 1},
+		"three times":           {times: 3, told: true},
+		"after its wait":        {times: 3, ago: 31 * time.Minute, told: true},
+		"three times, long ago": {times: 3, ago: 33 * time.Minute, stops: 1},
+		"four times, long ago":  {times: 4, ago: 33 * time.Minute, told: true},
+		"many times, long ago":  {times: 99, ago: 65 * time.Minute, stops: 1},
+		"with the machine free": {times: 3, ago: 2 * time.Minute, alone: true, starts: 1},
+	} {
+		w := newWorld(box("a", 8, 32, "linux"))
+		low := work("low", 10*time.Hour, 1, 20, "linux")
+		low.v.Priority, low.v.Preemptible = "low", true
+		j := work("big", time.Hour, 1, 20, "linux")
+		for _, x := range []*truth{low, j} {
+			w.seen[w.key(x, 0, "a")] = contract.Estimate{Duration: x.run[0], Spread: time.Minute, Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
+			w.peaks[fmt.Sprint(x.v.Work, "/", contract.VariantKey(x.v.Variants[0]))] = [2]uint64{x.ram, 0}
+		}
+		if !c.alone {
+			low.on, low.n = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "low", Attempt: 1}, Machine: "a", Class: "experiment", Cores: 1,
+				Expected: map[string]uint64{"ram": 20 * gb}, StartedAt: t0.Add(-time.Minute)}, 1
+			w.submit(low)
+		}
+		for i := range c.times {
+			r := contract.Refusal{Machine: "a", Kind: contract.RefusedRAM, Reason: "it was stopped", At: w.now.Add(-c.ago - time.Duration(c.times-1-i)*24*time.Hour), Need: map[string]uint64{"ram": 21 * gb}}
+			j.v.Refusals = j.v.Refusals.With(r.StoppedAfter(j.v.Refusals.RAM("a"), 22*gb))
+		}
+		w.submit(j)
+		if pl := New().Plan(w.snapshot()); len(pl.Stops) != c.stops || len(pl.Starts) != c.starts {
+			t.Errorf("%s: %d stops and %d starts, want %d and %d (%+v)", name, len(pl.Stops), len(pl.Starts), c.stops, c.starts, pl.Reasons["big"])
+		} else if why := pl.Reasons["big"]; c.told != (strings.Contains(why.Next, "other programs on that machine") && strings.HasPrefix(why.Detail, "it was stopped")) {
+			t.Errorf("%s: its owner reads %+v", name, why)
 		}
 	}
 }
@@ -3309,8 +3376,8 @@ func TestShortUnknownWorkDoesNotQueueBehindItself(t *testing.T) {
 }
 
 // A launch the worker refused because freeing its cache wasn't enough waits
-// while the worker would refuse it again. The worker sets aside all that
-// running work was granted, not what it uses so far. On a card nobody else uses
+// while the worker would refuse it again. A running guess counts for what it
+// uses, not for all it was granted, for both of them. On a card nobody else uses
 // it frees no cache first, so nothing is left to wait for.
 func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 	t.Parallel()
@@ -3320,7 +3387,7 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 		shared      bool
 		refused     bool // for want of a drop that helped, a moment ago
 		starts      int
-	}{{25, 0, true, true, 0}, {0, 0, true, true, 1}, {90, 0, false, true, 1}, {90, 60, true, false, 0}, {90, 75, true, false, 1}} {
+	}{{75, 0, true, true, 0}, {25, 0, true, true, 1}, {90, 0, false, true, 1}, {90, 20, true, false, 0}, {90, 25, true, false, 1}} {
 		reclaimable, starts := c.reclaimable, c.starts
 		card := gpu("cuda:0", "cuda", 121)
 		card.Unified = true
@@ -3339,10 +3406,9 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 			first.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "first", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
 				Expected: map[string]uint64{"ram": 60 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
 		}
-		until := t0.Add(32 * time.Minute)
 		key := contract.VariantKeyOn(next.v.Variants[0], m.Inventory.KindFor(next.v.Variants[0].Target))
 		if c.refused {
-			next.v.LaunchFailures = map[string]map[string]contract.LaunchFailure{"a": {key: {Session: "a", Fingerprint: "fp", Until: &until, Failures: 6, Cache: true}}}
+			next.v.Refusals = contract.Refusals{{Machine: "a", Variant: key, Kind: contract.RefusedCache, At: t0, After: 32 * time.Minute, Times: 6, Worker: contract.WorkerID{Session: "a", Fingerprint: "fp"}}}
 		}
 		s := w.snapshot()
 		pl := New().Plan(s)
@@ -3352,12 +3418,11 @@ func TestCacheRefusalWaitsWhileTheWorkerWouldRefuse(t *testing.T) {
 		}
 		if starts == 1 {
 			mv := s.Machines[0]
-			mv.Running = append(slices.Clone(mv.Running), contract.RunningAttempt{Ref: contract.AttemptRef{Job: "next", Attempt: 7}, Expected: pl.Starts[0].Expected, Devices: pl.Starts[0].Devices})
+			mv.Sample.Pools = slices.Clone(mv.Sample.Pools)
 			pool := &mv.Sample.Pools[0]
-			if short := plan.LaunchShortfall(&mv, pl.Starts[0].Devices); short > 0 && short <= pool.ReleasableBytes { // it has cache dropped then
-				pool.ReclaimableBytes -= pool.ReleasableBytes
-			}
-			if why := plan.ReservationBlocker(&mv, "", pl.Starts[0].Devices); why != "" {
+			pool.ReclaimableBytes -= pool.ReleasableBytes // it has its cache dropped if it must
+			pool.ReleasableBytes = 0
+			if why := workerRefuses(mv, pl.Starts[0], "experiment", w.now); why != "" {
 				t.Errorf("the worker refuses what was started: %s", why)
 			}
 		}
@@ -3411,9 +3476,77 @@ func TestACardIsNotFreeBeforeItsJobLoads(t *testing.T) {
 	}
 }
 
-// The worker decides about a launch by its own sums (v7/plan), so whatever is
-// started has to pass them, once the worker has dropped the cache it can. The
-// first round is a 3 GiB job that was refused 185 times beside a guessed one.
+// workerRefuses is the worker's own check of a start: running work at what the
+// queue counts it for, and the start at its grant.
+func workerRefuses(mv contract.MachineView, st contract.Start, class string, now time.Time) string {
+	mv.Running = slices.Clone(mv.Running)
+	for i := range mv.Running {
+		a := &mv.Running[i]
+		var rd *contract.AttemptReading
+		if j := slices.IndexFunc(mv.Sample.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.Ref }); j >= 0 {
+			rd = &mv.Sample.Attempts[j]
+		}
+		for _, known := range st.Guesses {
+			if known.Ref == a.Ref {
+				a.Known = known.Need
+			}
+		}
+		known := map[string]uint64{}
+		for pool, n := range room.Of(a, rd, now).Need {
+			known[pool] = uint64(n)
+		}
+		a.Known, a.Guessed = known, false
+	}
+	mv.Running = append(mv.Running, contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: 7}, Class: class, Expected: st.Expected, Devices: st.Devices})
+	return room.Refuses(&mv, "", st.Devices, now)
+}
+
+// Production gets all it was granted whatever else starts, so it counts for
+// that, and so does all that is beside it: a job that has taken little may load
+// at any moment. Elsewhere a guess leaves the room it isn't using, where the
+// worker can take that back by itself.
+func TestNothingCanGrowIntoProductionsRoom(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		there, next string // classes
+		alone       bool   // the worker relieves its memory
+		starts      bool
+		stops       int
+	}{
+		{"production", "production", true, false, 0},
+		{"production", "experiment", true, false, 0},
+		{"experiment", "production", true, false, 1},
+		{"experiment", "experiment", true, true, 0},
+		{"experiment", "experiment", false, false, 0},
+	} {
+		m := box("a", 16, 32, "linux")
+		m.Sample.Relieves = c.alone
+		m.Sample.Pools[0].ReserveBytes = 2 * gb
+		w := newWorld(m)
+		small := work("small", time.Hour, 1, 1, "linux")
+		small.v.Class, small.v.Preemptible, small.n = c.there, true, 1
+		small.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "small", Attempt: 1}, Machine: "a", Class: c.there, Cores: 1, Guessed: true,
+			Expected: map[string]uint64{"ram": 15 * gb}, StartedAt: t0.Add(-10 * time.Minute)}
+		w.submit(small)
+		next := work("next", time.Hour, 1, 20, "linux")
+		next.v.Class, next.v.Variants[0].FirstRunHost = c.next, 20*gb
+		w.submit(next)
+		s := w.snapshot()
+		pl := New().Plan(s)
+		if (len(pl.Starts) == 1) != c.starts || len(pl.Stops) != c.stops {
+			t.Errorf("%s of 20 GiB beside %s that was granted 15 and uses 1, relief %t: starts %+v, stops %+v: %+v", c.next, c.there, c.alone, pl.Starts, pl.Stops, pl.Reasons["next"])
+		}
+		mv := s.Machines[0]
+		st := contract.Start{Job: "next", Expected: map[string]uint64{"ram": 20 * gb}}
+		if why := workerRefuses(mv, st, c.next, w.now); (why == "") != c.starts {
+			t.Errorf("%s beside %s, relief %t: the worker says %q", c.next, c.there, c.alone, why)
+		}
+	}
+}
+
+// The worker checks a launch again on its own reading, so whatever is started
+// has to pass that, once the worker has dropped the cache it can. The first
+// round is a 3 GiB job that was refused 185 times beside a guessed one.
 func TestNoLaunchThatTheWorkerWouldRefuse(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewPCG(24, 12))
@@ -3455,74 +3588,15 @@ func TestNoLaunchThatTheWorkerWouldRefuse(t *testing.T) {
 			started++
 			mv := s.Machines[0]
 			mv.Sample.Pools = slices.Clone(mv.Sample.Pools)
-			mv.Running = append(slices.Clone(mv.Running), contract.RunningAttempt{Ref: contract.AttemptRef{Job: st.Job, Attempt: 7}, Expected: st.Expected, Devices: st.Devices})
 			mv.Sample.Pools[0].ReclaimableBytes -= mv.Sample.Pools[0].ReleasableBytes
-			if why := plan.ReservationBlocker(&mv, "", st.Devices); why != "" {
+			mv.Sample.Pools[0].ReleasableBytes = 0
+			if why := workerRefuses(mv, st, w.jobs[st.Job].v.Class, w.now); why != "" {
 				t.Fatalf("round %d: %d GiB beside %v, %d GiB of cache and %d of it the worker's to free: the worker refuses it: %s", round, needs, beside, cache, own, why)
 			}
 		}
 	}
 	if started < 40 {
 		t.Fatalf("only %d of 400 started, so this proves little", started)
-	}
-}
-
-// A launch that its worker refused is not sent back while there is no more room
-// than the worker found, and is once there is, whatever took that room. Nor does
-// it wait for more than the machine can have.
-func TestARefusedLaunchWaitsForMoreRoom(t *testing.T) {
-	t.Parallel()
-	card := gpu("cuda:0", "cuda", 121)
-	card.Unified = true
-	m := box("a", 20, 121, "linux", card)
-	m.Inventory.Kind.MemoryLayout = "unified"
-	m.Sample.Pools[0].ReserveBytes, m.Sample.Pools[0].ReclaimableBytes, m.Sample.Pools[0].ReleasableBytes = 4*gb, 50*gb, 30*gb
-	w := newWorld(m)
-	guess := onGPU(work("guess", time.Hour, 1, 5, "linux"), "cuda", 0)
-	next := onGPU(work("next", time.Hour, 1, 40, "linux"), "cuda", 0)
-	w.peaks[fmt.Sprint(next.v.Work, "/", contract.VariantKey(next.v.Variants[0]))] = [2]uint64{40 * gb, 0}
-	w.submit(next)
-	w.submit(guess)
-	guess.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "guess", Attempt: 1}, Machine: "a", Devices: []string{"cuda:0"}, Cores: 1,
-		Expected: map[string]uint64{"ram": 20 * gb}, StartedAt: t0.Add(-10 * time.Minute), Class: "experiment", Guessed: true}
-	ram := &w.machines[0].Sample.Pools[0]
-	starts := func(taken uint64) []contract.Start {
-		s := w.snapshot()
-		s.Machines[0].Sample.Pools[0].FreeBytes -= taken * gb
-		pl := New().Plan(s)
-		mustHold(t, s, pl)
-		return pl.Starts
-	}
-	first := starts(0)
-	if len(first) != 1 {
-		t.Fatal("no start")
-	}
-	for _, hidden := range []uint64{0, 40} { // what the worker sets aside and the planner does not know of
-		const taken = 50 // by another program, a moment later
-		seen := w.snapshot().Machines[0]
-		pool := &seen.Sample.Pools[0]
-		pool.FreeBytes -= taken * gb
-		usable, can := pool.Launches(true), pool.ReleasableBytes
-		pool.ReleasableBytes = 0
-		seen.Running = append(slices.Clone(seen.Running), contract.RunningAttempt{Ref: contract.AttemptRef{Job: "next", Attempt: 1}, Expected: first[0].Expected, Devices: first[0].Devices})
-		short, atOnce := plan.Shortfall(&seen, first[0].Devices)
-		if !atOnce || short <= can {
-			t.Fatalf("the worker would start it: %d GiB short, %t", short/gb, atOnce)
-		}
-		short += hidden*gb - can
-		next.v.RAMRetries = map[string]contract.RAMRetry{"a": {Launch: uint64(int64(usable+short) - first[0].Aside)}}
-		if n := len(starts(taken)); n != 0 {
-			t.Errorf("%d hidden: sent back with the room it was refused with", hidden)
-		}
-		if n := len(starts(0)); n != map[uint64]int{0: 1, 40: 0}[hidden] {
-			t.Errorf("%d hidden: %d starts once the other program had ended", hidden, n)
-		}
-	}
-	ram.FreeBytes, ram.ReclaimableBytes, ram.ReleasableBytes = 121*gb, 0, 0
-	guess.on, guess.ended = nil, true
-	next.v.RAMRetries = map[string]contract.RAMRetry{"a": {Launch: 500 * gb}}
-	if len(starts(0)) != 1 {
-		t.Error("it waits for more than there is")
 	}
 }
 
@@ -4102,12 +4176,39 @@ func TestArrivalsKeepNobodyOut(t *testing.T) {
 	}
 }
 
+// Twice what a job ran out at is a guess. Where someone's programs never leave
+// that much, it waits for it as long as it would run, and then tries all there
+// is, if that is more than it had.
+func TestADoubledSizeIsNotWaitedForForEver(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		free, past uint64
+		waited     time.Duration
+		starts     bool
+	}{{26, 24, 0, false}, {26, 24, 100 * time.Hour, true}, {24, 24, 100 * time.Hour, false}, {30, 24, 0, true}} {
+		theirs := box("theirs", 8, 32, "linux")
+		theirs.Role, theirs.Sample.Pools[0].FreeBytes = "interactive", c.free*gb
+		w := newWorld(theirs)
+		w.submit(work("again", time.Minute, 1, 22, "linux"))
+		s := w.snapshot()
+		s.Jobs[0].Queued = t0.Add(-c.waited)
+		for k, e := range s.Jobs[0].Estimates {
+			e.PeakHost, e.HostPast, e.HostSource = 30*gb, c.past*gb, contract.MemoryDoubled
+			s.Jobs[0].Estimates[k] = e
+		}
+		pl := New().Plan(s)
+		if got := len(pl.Starts) == 1 && pl.Starts[0].Expected["ram"] == c.free*gb; got != c.starts {
+			t.Errorf("%d GiB free after it ran out at %d, %v on: starts %+v, %+v", c.free, c.past, c.waited, pl.Starts, pl.Reasons["again"])
+		}
+	}
+}
+
 // Too little room says nothing about what a job needs, so its count stays
 // while other programs take the machine's memory. A job said to need 8.5 GiB
 // was granted 6.9 and then 1.4 on a machine someone works on, and used 9.3.
 func TestTooLittleRoomDoesNotLowerTheCount(t *testing.T) {
 	t.Parallel()
-	for _, source := range []contract.MemorySource{contract.MemoryDeclared, contract.MemoryDoubled, contract.MemoryCapacity, contract.MemoryMedian, "like others there"} {
+	for _, source := range []contract.MemorySource{contract.MemoryDeclared, contract.MemoryCapacity, contract.MemoryMedian, "like others there"} {
 		mac := box("mac", 12, 64, "darwin", gpu("metal:0", "metal", 64))
 		mac.Role, mac.Inventory.Kind.MemoryLayout = "interactive", "unified"
 		mac.Inventory.Devices[0].Unified, mac.Sample.Pools = true, mac.Sample.Pools[:1]
@@ -4125,7 +4226,7 @@ func TestTooLittleRoomDoesNotLowerTheCount(t *testing.T) {
 			s := w.snapshot()
 			for k, e := range s.Jobs[0].Estimates {
 				if e.HostSource = source; source != contract.MemoryCapacity {
-					e.PeakHost, e.HostPast = 85*gb/10, gb
+					e.PeakHost = 85 * gb / 10
 				}
 				s.Jobs[0].Estimates[k] = e
 			}

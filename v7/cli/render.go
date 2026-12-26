@@ -77,7 +77,8 @@ func statusLine(j contract.Job) string {
 		environment = clauses(". ", environment, "Environment: "+oneLine(v.Reason))
 	}
 	if c := j.ExecutionCause; (j.State == contract.StateQueued || j.State == contract.StateFailed) &&
-		c != nil && c.Operation == "environment" && c.DetailCode != "" && !strings.Contains(reason, c.DetailCode) {
+		c != nil && c.Operation == "environment" && c.DetailCode != "" &&
+		!strings.Contains(reason, c.DetailCode) && (c.Reason == "" || !strings.Contains(reason, c.Reason)) {
 		if j.State == contract.StateQueued && c.BuildDiskReservationGrew() {
 			environment = clauses(". ", environment, fmt.Sprintf("Build reservation adjusted%s (%s). %s", c.BuildTiming(), c.DetailCode, contract.BuildReservationReason))
 		} else {
@@ -123,7 +124,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
+	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 

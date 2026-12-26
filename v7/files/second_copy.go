@@ -70,15 +70,13 @@ func (f storedFile) open(root string) (*os.File, os.FileInfo, error) {
 // fileCopies is where one file's bytes are.
 type fileCopies struct {
 	file   storedFile
-	hot    bool
-	bad    bool // the local copy could not be read back
-	tries  int  // failures since the last scan: after two, or a bad local copy, that waits for the next
+	hot    bool // the queue's own copy is good, as far as is known
+	tries  int  // failures since the last scan: after two, that waits for the next
 	cold   *coldCopy
 	rotten fs.FileInfo // the share's file failed its check and needs replacing
 	reread bool        // its copy on the share is to be read back, though it counts
 }
 
-func (f fileCopies) hotGood() bool  { return f.hot && !f.bad }
 func (f fileCopies) coldGood() bool { return f.cold != nil && f.cold.checked }
 
 // copyList follows which files the share still lacks. mu is never held
@@ -132,7 +130,7 @@ func (l *copyList) entry(file storedFile) *fileCopies {
 func (l *copyList) landed(file storedFile) {
 	l.mu.Lock()
 	f := l.entry(file)
-	f.file, f.hot, f.bad, f.tries = file, true, false, 0
+	f.file, f.hot, f.tries = file, true, 0
 	l.mu.Unlock()
 	l.queue(file)
 }
@@ -195,16 +193,21 @@ func (l *copyList) expired(sha string) {
 	}
 }
 
-// readBack reports whether the share's copy of a blob was read back right, and
-// has that done if it wasn't.
-func (l *copyList) readBack(sha string) bool {
+// readAgain is how long a copy that was read back stands in for the last other
+// one.
+const readAgain = 5 * time.Minute
+
+// readBack reports whether the share has a copy, and one that was read back
+// right after since. It has that done if it wasn't.
+func (l *copyList) readBack(sha string, since time.Time) (good, there bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	f := l.files[sha]
 	if f == nil || f.cold == nil {
-		return false
+		return false, false
 	}
-	if !f.cold.read && !f.reread {
+	good = f.cold.read.After(since)
+	if !good && !f.reread {
 		f.reread = true
 		l.unchecked = append(l.unchecked, f.file)
 		select {
@@ -212,7 +215,7 @@ func (l *copyList) readBack(sha string) bool {
 		default:
 		}
 	}
-	return f.cold.read
+	return good, true
 }
 
 func (l *copyList) get(key string) fileCopies {
@@ -237,7 +240,7 @@ func (l *copyList) doubled() iter.Seq[coldCopy] {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		for _, f := range l.files {
-			if f.file.wheel == "" && f.hotGood() && f.cold != nil && !yield(*f.cold) {
+			if f.file.wheel == "" && f.hot && f.cold != nil && !yield(*f.cold) {
 				return
 			}
 		}
@@ -256,7 +259,7 @@ func (l *copyList) distrust(file storedFile, info fs.FileInfo) {
 		}
 		f.cold, f.rotten = nil, info
 		f.tries++
-		again = f.hotGood()
+		again = f.hot
 	})
 	if again {
 		l.queue(file)
@@ -264,15 +267,14 @@ func (l *copyList) distrust(file storedFile, info fs.FileInfo) {
 }
 
 // refuse puts one file off after a failure on either disk: once until next
-// minute, then until the next scan. A local copy that can't be read stops
-// counting as one.
-func (l *copyList) refuse(file storedFile, err error) {
+// minute, then until the next scan.
+func (c *ColdTier) refuse(file storedFile, err error) {
+	c.heard(file, false, err)
+	l := &c.copies
 	if l.refusals++; l.refusals <= loggedRefusals {
 		log.Printf("queue: could not copy %s to the share or make room of it: %v", file.key(), err)
 	}
-	var source sourceError
-	bad := errors.As(err, &source)
-	l.change(file.key(), func(f *fileCopies) { f.tries, f.bad = f.tries+1, f.bad || bad })
+	l.change(file.key(), func(f *fileCopies) { f.tries++ })
 	l.hold(file)
 }
 
@@ -281,7 +283,7 @@ func (l *copyList) unsettled() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, f := range l.files {
-		if f.bad || f.tries > 0 && !f.coldGood() {
+		if f.tries > 0 && !f.coldGood() {
 			return true
 		}
 	}
@@ -378,7 +380,7 @@ func (c *ColdTier) pass(ctx context.Context, paused func() bool) (again bool, er
 		l.report("waiting", trouble)
 	case l.floor != nil:
 		l.report("waiting", l.floor)
-	case l.partial || l.unsettled() || len(l.unindexed)+len(l.rowless) > 0:
+	case l.partial || l.unsettled() || c.hot.spoiled() > 0 || len(l.unindexed)+len(l.rowless) > 0:
 		l.report("waiting", errors.New("some files failed"))
 	case held > 0:
 		l.report("copying", nil) // settles next minute
@@ -405,6 +407,7 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 	}
 	l.nextMinute = now.Add(time.Minute)
 	l.floor, l.indexBusy = nil, false
+	c.hot.lookAgain()
 	var rowless, ready []contract.FileRef
 	for _, ref := range l.rowless {
 		if l.proven.knows(blobFile(ref)) {
@@ -458,14 +461,16 @@ func (c *ColdTier) copyMissing(ctx context.Context, root *os.Root, paused func()
 		var floor *nasFloorError
 		switch {
 		case prepared:
+			c.heard(file, false, nil)
 		case c.ends(ctx, root, err):
 			l.hold(file)
 			return err
 		case errors.As(err, &floor):
 			l.floor = floor
+			c.heard(file, false, err)
 			l.hold(file) // a smaller file may still fit
 		case err != nil:
-			l.refuse(file, err)
+			c.refuse(file, err)
 		default:
 			l.hold(file) // it expired or changed, which next minute settles
 		}
@@ -479,12 +484,23 @@ func (c *ColdTier) saveOne(ctx context.Context, root *os.Root, file storedFile, 
 	}
 	if src == nil {
 		c.copies.hotGone(file.key())
-		return false, nil
+	} else {
+		defer src.Close()
 	}
-	defer src.Close()
 	current, err := c.shared(root, file)
 	if err != nil {
 		return false, err
+	}
+	if src == nil {
+		_, known := c.copies.cold(file.key())
+		removed := false // by retention, which removes the share's copy last
+		if file.wheel == "" {
+			removed, _ = exists(c.hot.gonePath(file.SHA256))
+		}
+		if !known && !removed && current != nil && current.Size() == file.SizeBytes { // no scan has come to it
+			c.copies.copied(file, coldCopy{info: current, ready: c.clock.Now().Add(coldMinAge), checked: c.copies.proven.has(file, current)})
+		}
+		return false, nil
 	}
 	return c.save(ctx, root, src, info, file, current, paused, at)
 }
@@ -540,7 +556,7 @@ func (c *ColdTier) nextMissing() (storedFile, bool) {
 		}
 	}
 	return l.next(func(f *fileCopies) bool {
-		if !f.hotGood() || f.tries >= 2 || f.cold != nil {
+		if !f.hot || f.tries >= 2 || f.cold != nil {
 			return false
 		}
 		if c.hot.errands.has(f.file) {
@@ -622,7 +638,7 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	c.copies.change(file.key(), func(f *fileCopies) {
 		if f.cold != nil && sameCopy(f.cold.info, before) {
 			checked := *f.cold // others may still read the record this replaces
-			checked.checked, checked.read = true, true
+			checked.checked, checked.read = true, c.clock.Now()
 			f.cold, f.tries, f.reread = &checked, 0, false
 		}
 	})
@@ -757,10 +773,10 @@ func (c *ColdTier) scan(ctx context.Context, root *os.Root, paused func() bool) 
 				continue // retention removed it, and its row goes when the sweep ends
 			}
 		}
-		f.hot = here != nil && here.Size() == file.SizeBytes
+		f.hot = here != nil && here.Size() == file.SizeBytes && !c.hot.bad(key)
 		if here == nil && (local == nil || hot.partial) {
 			src, _, err := file.open(c.hot.root)
-			f.hot, f.bad = src != nil || err != nil, err != nil
+			f.hot = (src != nil || err != nil) && !c.hot.bad(key)
 			if src != nil {
 				src.Close()
 			}
@@ -1121,13 +1137,12 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 	l := &c.copies
 	l.mu.Lock()
 	out := contract.FileCopiesHealth{State: l.state, Reason: l.reason, LastCopied: l.lastCopied}
+	c.hot.errands.health(&out)
 	var single []fileCopies
 	counts := contract.FileCopyCounts{Files: len(l.files), Unindexed: len(l.unindexed) + len(l.rowless)}
+	counts.Unreadable = c.hot.spoiled()
 	for _, f := range l.files {
-		if f.bad {
-			counts.Unreadable++
-		}
-		if !f.hotGood() || !f.coldGood() {
+		if !f.hot || !f.coldGood() {
 			single = append(single, *f)
 		}
 	}
@@ -1144,13 +1159,13 @@ func (c *ColdTier) Health() contract.FileCopiesHealth {
 		if f.file.wheel == "" {
 			kept, _ = c.hot.index.elsewhere(f.file.SHA256, f.file.SizeBytes)
 		}
-		if kept && (f.hotGood() || f.coldGood()) {
+		if kept && (f.hot || f.coldGood()) {
 			continue
 		}
 		switch {
 		case f.cold != nil && !f.cold.checked:
 			counts.Unchecked++
-		case f.hotGood():
+		case f.hot:
 			counts.QueueDiskOnly++
 			counts.QueueDiskOnlyBytes += f.file.SizeBytes
 		case f.coldGood():

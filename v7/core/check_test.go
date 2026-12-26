@@ -579,6 +579,8 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 		"no such package":         {contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "its packages have no build for Apple"}, true, false},
 		"told by the next worker": {contract.Cause{Operation: "form", Class: "form", Code: contract.CauseFormRefused, Reason: "its packages have no build for Apple"}, false, true},
 		"no network":              {contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticSetup, Reason: "download failed"}, false, false},
+		"no such build":           {contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticPlatform, Reason: "no wheel for this Mac"}, true, false},
+		"pins that can't be met":  {contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticUnsolvable, Reason: "pin-a needs a newer Python"}, true, false},
 		"an odd lock":             {contract.Cause{Operation: "environment", Class: "job", Code: "job_environment_invalid", Reason: "bad lock"}, true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -629,7 +631,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			mac.report(t)
 			f.plan(t)
 			for _, id := range []string{first, second} {
-				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.LaunchFailures) != 0 || j.Refused["mac0"] != 0 {
+				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.Refusals) != 0 {
 					t.Fatalf("a rebuild's failure was charged to a job: %+v", j)
 				}
 			}
