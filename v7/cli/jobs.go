@@ -778,9 +778,11 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 		return 0, failed("", err)
 	}
 	var verified int
+	var invalid []error
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		if !cleanName(name) || !cleanName(prefix+name) {
-			return verified, failed("result_invalid", errors.New("result names must be clean relative paths"))
+			invalid = append(invalid, fmt.Errorf("result name %q must be a clean relative path", prefix+name))
+			continue
 		}
 		dest := filepath.Join(root, filepath.FromSlash(prefix+name))
 		for p := filepath.Dir(dest); p != root; p = filepath.Dir(p) {
@@ -800,6 +802,9 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			return verified, failed("", err)
 		}
 		verified++
+	}
+	if err := errors.Join(invalid...); err != nil {
+		return verified, failed("result_invalid", err)
 	}
 	return verified, nil
 }

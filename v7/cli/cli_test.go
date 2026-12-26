@@ -64,6 +64,23 @@ func TestResultArchiveCanContainTheOldScratchName(t *testing.T) {
 	}
 }
 
+func TestResultKeepsValidFilesAfterAnInvalidName(t *testing.T) {
+	f, url := newFake(t)
+	j := contract.Job{ID: jobID}
+	const bad = "report/01:bad.txt"
+	succeed(f, map[string]string{bad: "invalid", "report/valid.txt": "kept"})(&j)
+	f.add(j)
+	dir := filepath.Join(t.TempDir(), "results")
+	_, diagnostic, code := runCLI(t, url, "", "result", j.ID, "--out", dir)
+	if code == 0 || !strings.Contains(diagnostic, "result_invalid") || !strings.Contains(diagnostic, bad) {
+		t.Fatalf("result exit %d: %s", code, diagnostic)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "report", "valid.txt"))
+	if err != nil || string(got) != "kept" {
+		t.Fatalf("valid file: %q (%v)", got, err)
+	}
+}
+
 func succeed(f *fakeAPI, out map[string]string) func(*contract.Job) {
 	return func(j *contract.Job) {
 		j.State = contract.StateSucceeded
