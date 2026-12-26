@@ -492,6 +492,9 @@ type DiskVolume struct {
 	// Idle is what evicting unused files would add to RoomBytes, as of the
 	// worker's last count. It is nil before the first.
 	Idle *IdleDisk `json:"idle,omitempty"`
+	// Room after idle eviction if physical free space were unlimited.
+	// Absent on workers without a storage quota or before their first count.
+	QuotaRoom *IdleDisk `json:"quota_room,omitempty"`
 }
 
 // IdleDisk is larger for production, which may also take the files that other
@@ -1268,8 +1271,10 @@ type Opening struct {
 
 // Snapshot contains the in-memory placement inputs for one queue decision.
 type Snapshot struct {
-	RebuildFor []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
-	Checking   map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
+	StoreHost   string          `json:"-"`
+	StoreVolume string          `json:"-"`
+	RebuildFor  []string        `json:"-"` // GPU platforms that jobs written for another maker may run on, rebuilt
+	Checking    map[string]bool `json:"-"` // program and variant key of each form with a check still to be judged
 
 	// During all-or-nothing admission, charge each proposed copy against
 	// the space its set can reclaim before considering the next copy.
@@ -1446,6 +1451,15 @@ type JobView struct {
 
 	CarryTo string `json:",omitempty"` // machine its last stop meant it for: a preference, never a pin
 	CutOff  bool   `json:",omitempty"` // it ran until its machine went silent: its room elsewhere is due now
+
+	Copy *JobCopy `json:",omitempty"` // while it runs: what it goes on from if its machine is lost
+}
+
+// JobCopy is a recent copy of a whole running job, safe outside its machine.
+type JobCopy struct {
+	Missing  map[string]int64 // bytes yet to fetch, by destination
+	Standby  string           // previous destination, retained while it can take over
+	Takeover time.Duration    // time to notice the loss
 }
 
 // Resumes reports whether v could go on from its save on machines of kind k.
@@ -1879,6 +1893,8 @@ type ReplicaLocation struct {
 
 // Plan is the planner's whole answer for one snapshot.
 type Plan struct {
+	ColdJob        string                     `json:"-"`
+	ColdFree       uint64                     `json:"-"` // physical free space needed for ColdJob, including the floor
 	Openings       map[string]*Opening        `json:",omitempty"`
 	ReplicaReasons map[ReplicaLocation]string `json:"-"`
 
@@ -1904,6 +1920,10 @@ type Plan struct {
 	PrewarmTargets map[string]ExecutionTarget        `json:",omitempty"` // approval-gated job -> selected build lane
 	Builds         map[string][]*Build               `json:",omitempty"` // worker -> the environments it should have ready, by the rank of their first jobs
 	Environments   map[string]EnvironmentPreparation // selected placement's recipe state per waiting job
+
+	// Standby is where each running job with a copy would go on if its
+	// machine were lost: job -> machine. Nothing is kept free for it.
+	Standby map[string]string `json:",omitempty"`
 
 	// Paused is a wanted state, not an event: attempt -> the job it makes
 	// room for, "" for pressure. An attempt left out runs.
@@ -2159,6 +2179,51 @@ func itoa(n int) string {
 		b[i] = '-'
 	}
 	return string(b[i:])
+}
+
+// WantCold asks for the smallest physical target that lets one start fit.
+// The worker can evict its idle files once the store covers the remaining gap.
+// Neither another volume nor a storage quota can be helped by a cold copy.
+func (p *Plan) WantCold(job, volume string, sample Sample, production bool, need func(string) uint64) {
+	if sample.DiskStale || volume == "" {
+		return
+	}
+	var target uint64
+	for _, v := range sample.Disk {
+		if v.WritesUnpaired {
+			return
+		}
+		n := need(v.ID)
+		if n <= v.RoomBytes {
+			continue
+		}
+		if v.Idle == nil {
+			return
+		}
+		reach := v.Reach(production)
+		if n <= reach {
+			continue
+		}
+		if v.ID != volume || n > v.LentBytes {
+			return
+		}
+		if v.QuotaRoom != nil {
+			limit := v.QuotaRoom.ForOthers
+			if production {
+				limit = v.QuotaRoom.ForProduction
+			}
+			if n > limit {
+				return
+			}
+		}
+		target = AddBytes(AddBytes(v.FreeBytes, v.OverBytes), n-reach)
+		if target > v.TotalBytes {
+			return
+		}
+	}
+	if target > 0 && (p.ColdFree == 0 || target < p.ColdFree) {
+		p.ColdJob, p.ColdFree = job, target
+	}
 }
 
 // WantDisk asks a worker to make room on a volume for waiting work. A request

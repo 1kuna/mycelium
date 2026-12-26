@@ -59,7 +59,7 @@ type hold struct {
 	a      *contract.RunningAttempt // nil for this pass's starts
 	r      *route                   // nil when its variant is unknown
 	need   map[string]int64         // what it is expected to take
-	full   map[string]int64         // what it was granted; nil for this pass's starts
+	full   map[string]int64         // full charges, nil when identical to need
 	cores  float64
 	devs   []string
 	whole  bool // its cards
@@ -83,6 +83,8 @@ type hold struct {
 	beside string            // the job whose gathering it was let in beside, to stay
 	back   bool              // started to be put back when a bigger job is ready
 	disk   uint64            // what it gives back there once it has gone
+
+	forAdmission bool // stopped by this proposed replica set
 }
 
 func (h *hold) id() string {
@@ -210,7 +212,12 @@ func (p *pass) account(m *machine) {
 		counted := *a
 		counted.Known = h.known
 		counts[i] = room.Of(&counted, rd, p.now)
-		h.need, h.full = counts[i].Need, counts[i].Full
+		h.need = counts[i].Need
+		// Only a difference changes freeFor. Check once per attempt instead
+		// of looking up both charges on every candidate placement.
+		if !maps.Equal(h.need, counts[i].Full) {
+			h.full = counts[i].Full
+		}
 		h.read, h.rate, h.grows, h.over = counts[i].Read, counts[i].Rate, counts[i].Grows, counts[i].Over
 		h.cores = a.Cores
 		settled := rd != nil && !a.Launching && ran > v.Allowance
@@ -636,7 +643,8 @@ func (h *hold) guesses() bool {
 // cores sit unused more work raises the machine's output, up to the point
 // where it would take more from the work already there than it adds. Work it
 // outranks shares its cores with it, which only slows that work. It may never
-// slow work that outranks it. A GPU job is worth its cores: its GPU would
+// slow work that outranks it, so beside that all it wants has to be unused, or
+// used by work it outranks. A GPU job is worth its cores: its GPU would
 // otherwise sit still. A job that lost its machine doesn't wait for a core: it
 // shares those that work of its own rank or lower uses, but not with others
 // that came this way, or one machine could get all that another had.
@@ -661,13 +669,10 @@ func (m *machine) gains(r *route, g gone) bool {
 	if want <= idle+1e-9 {
 		return r.width > 0 || !sated
 	}
-	if outranked {
-		return false
-	}
 	below := m.below(r.j.tier, g)
 	room := m.gets(r.j, m.spare(g)+below, g) // stopping what it outranks would add nothing to this
-	if r.width > 0 || want <= room+1e-9 {
-		return true
+	if outranked || r.width > 0 || want <= room+1e-9 {
+		return !outranked || want <= room+1e-9
 	}
 	busy := m.cores - room
 	return room > 0 && (below > 0 || !sated) && room >= busy*(want-room)/(busy+want)

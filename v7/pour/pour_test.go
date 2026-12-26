@@ -3224,14 +3224,12 @@ func TestOverlappingProductionStopsNothing(t *testing.T) {
 }
 
 // The cores of low work are lent to new work once. As many normal jobs start
-// beside it as if it weren't there, however crowded it is, and whatever the
-// work there used before. Beside production, where they need cores of their
-// own, low work stops only for one that then gets them, not where the normal
-// work there would take them first.
+// beside it as if it weren't there, however crowded it is, whatever the work
+// there used before, and beside production too. None of it stops for that: it
+// would find the cores unused and start again a moment later (#4037).
 func TestLowWorkLendsItsCoresOnce(t *testing.T) {
 	t.Parallel()
 	const cores = 20
-	stops := 0
 	check := func(wants, production, lows, normals int, age time.Duration, before float64) {
 		w := newWorld(box("a", cores, 200, "linux"))
 		share := min(1, float64(cores-production)/float64(max(1, lows+normals)))
@@ -3268,7 +3266,7 @@ func TestLowWorkLendsItsCoresOnce(t *testing.T) {
 		pl := New().Plan(s)
 		room := max(0, cores-production-normals)
 		n := len(pl.Starts) * wants
-		if stops += len(pl.Stops); n > room+wants-1 || n < room-wants+1 && production == 0 || room < wants && len(pl.Stops) > 0 {
+		if n > room+wants-1 || n < room-wants+1 || len(pl.Stops) > 0 {
 			t.Errorf("%d jobs of %d cores started and %d low ones stopped beside %d in production, %d normal and %d low, %v old, %v times as wide before",
 				len(pl.Starts), wants, len(pl.Stops), production, normals, lows, age, before)
 		}
@@ -3284,9 +3282,6 @@ func TestLowWorkLendsItsCoresOnce(t *testing.T) {
 				}
 			}
 		}
-	}
-	if stops == 0 {
-		t.Error("no low work stopped at all")
 	}
 }
 
@@ -4361,4 +4356,40 @@ func TestAJobIsTriedElsewhereWhileSomeonesProgramsStay(t *testing.T) {
 			t.Errorf("%s after %s: starts %+v, %+v", c.class, c.waited, pl.Starts, pl.Reasons["asks"])
 		}
 	}
+}
+
+func TestColdTargetOnlyForAnOtherwiseReadyStart(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "linux"))
+	j := work("job", time.Hour, 1, 1, "linux")
+	j.v.PrivateDisk.MinScratchBytes = 175 * gb
+	w.submit(j)
+	s := w.snapshot()
+	s.StoreHost, s.StoreVolume = "a", "disk"
+	m := &s.Machines[0]
+	v := contract.DiskVolume{ID: "disk", StateRoot: true, CacheRoot: true, TotalBytes: 915 * gb, FreeBytes: 160 * gb, RoomBytes: 120 * gb, LentBytes: 875 * gb, Idle: &contract.IdleDisk{ForProduction: 10 * gb, ForOthers: 10 * gb}}
+	check := func(want uint64) {
+		t.Helper()
+		m.Sample.Disk = []contract.DiskVolume{v}
+		if p := New().Plan(s); p.ColdFree != want {
+			t.Fatalf("target %d, want %d, reasons %+v, requests %+v", p.ColdFree, want, p.Reasons, p.DiskNeed)
+		}
+	}
+	check(205 * gb)
+	v.Writes = []contract.PendingWrite{{Remaining: 9 * gb, Peak: 12 * gb}}
+	check(214 * gb)
+	v.Writes = nil
+	s.StoreVolume = "elsewhere"
+	check(0)
+	s.StoreVolume = "disk"
+	v.QuotaRoom = &contract.IdleDisk{ForOthers: 140 * gb, ForProduction: 140 * gb}
+	check(0)
+	v.QuotaRoom = nil
+	v.WritesUnpaired = true
+	check(0)
+	v.WritesUnpaired = false
+	v.Idle.ForOthers, v.Idle.ForProduction = 60*gb, 60*gb
+	check(0)
+	v.Idle = &contract.IdleDisk{}
+	m.Sample.Pools[0].FreeBytes = 0
+	check(0)
 }

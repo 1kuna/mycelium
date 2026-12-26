@@ -442,6 +442,13 @@ func (c *choice) crowd() int {
 
 // canStart says whether r has room now without taking what is claimed.
 func (p *pass) canStart(r *route) (choice, bool) {
+	if len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) {
+		return choice{}, false
+	}
+	return p.besidesDisk(r)
+}
+
+func (p *pass) besidesDisk(r *route) (choice, bool) {
 	m := r.m
 	if r.j.v.Spare && r.j.v.ReplicaDrain > 0 && m.wanted[r.width > 0] {
 		return choice{}, false // it would still be draining when that work's room comes back
@@ -449,7 +456,7 @@ func (p *pass) canStart(r *route) (choice, bool) {
 	if b := m.breaks(r); b != nil && b.trying {
 		return choice{}, false // this pass tries another there
 	}
-	if m.tight || m.noServer(r) || m.setups <= 0 || len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false) {
+	if m.tight || m.noServer(r) || m.setups <= 0 {
 		return choice{}, false
 	}
 	return p.fits(r, nil)
@@ -646,6 +653,21 @@ type leave struct {
 	free bool   // trials and starts of this pass lose nothing
 }
 
+// afterDepartures checks a start for which room is being made. It must
+// be able to launch and keep the room, even beside outstanding claims.
+func (p *pass) afterDepartures(r *route, removed gone) (choice, bool) {
+	m := r.m
+	if m.launches(removed) <= 0 {
+		return choice{}, false
+	}
+	// Where the files of two jobs stay for good, the next one's would too.
+	if len(m.disk.vols) > 0 && !m.disk.later(r, true) && (m.v.FilesStay > 1 || !m.diskAfter(removed).later(r, true)) {
+		return choice{}, false
+	}
+	c, ok := p.fits(r, removed)
+	return c, ok && !c.back
+}
+
 // clear makes room for j by moving, or putting back, the work that costs
 // least. It only does so when j gains more than that work loses, so every
 // stop pays for itself and none can go back and forth.
@@ -658,6 +680,12 @@ type leave struct {
 func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if p.now.Before(j.v.ReplacementUntil) {
 		return false
+	}
+	// Immediate admission commits only stops ordered for this set. A stop
+	// already in progress can owe its room to an earlier admission.
+	pending := leaving
+	if p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas {
+		pending = func(h *hold) bool { return h.forAdmission }
 	}
 	type option struct {
 		r      *route
@@ -689,24 +717,16 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			outs = slices.DeleteFunc(outs, func(l leave) bool { return l.h.a == nil || !l.h.a.StartedAt.Before(r.m.failing) })
 		}
 		full := len(r.m.disk.vols) > 0 && !r.m.disk.fits(r.writes, false) // but what leaves or is evicted may be enough
-		// Where the files of two jobs stay for good, the next one's would too.
-		stay := r.m.v.FilesStay > 1
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
-			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
+			return pending(h) || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
 		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
-			if r.m.launches(removed) <= 0 {
-				return false
-			}
-			if len(r.m.disk.vols) > 0 && !r.m.disk.later(r, true) && (stay || !r.m.diskAfter(removed).later(r, true)) {
-				return false
-			}
 			if now.r != nil && r.width == 0 && r.m.gets(j, r.m.spare(removed), removed)+1e-9 < min(r.cores, r.m.cores) {
 				return false // j can already share: only cores of its own are worth more
 			}
-			c, ok := p.fits(r, removed)
-			return ok && !c.back
+			_, ok := p.afterDepartures(r, removed)
+			return ok
 		}
 		for i := 0; i < len(outs) && !fits(); i++ {
 			o.out = append(o.out, outs[i])
@@ -730,7 +750,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		var hold time.Duration // until the last of them is gone
 		for _, h := range r.m.holds {
-			if h.leaves {
+			if pending(h) {
 				hold = max(hold, h.end.Sub(p.now))
 			}
 		}
@@ -794,7 +814,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			return false // it would not take the room once it had it
 		}
 	}
-	return p.evict(j, best.r, best.out)
+	return p.evict(j, best.r, best.out, pending)
 }
 
 // leavers lists what could leave r's machine for j: what only borrows the
@@ -814,7 +834,7 @@ func (p *pass) leavers(j *job, r *route) []leave {
 
 func (p *pass) canLeave(j *job, h *hold) (leave, bool) {
 	l := leave{h: h}
-	if h.leaves || h.stuck {
+	if h.leaves || h.stuck || j.v.CutOff && j.v.Frozen && h.tier <= j.tier {
 		return l, false
 	}
 	if h.a != nil && h.a.Trial { // even of a job that has since finished
@@ -972,10 +992,10 @@ func (p *pass) elsewhere(h *hold) choice {
 }
 
 // evict carries out what clear chose, and keeps the room for j.
-func (p *pass) evict(j *job, r *route, outs []leave) bool {
+func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	at := p.now
 	for _, h := range r.m.holds {
-		if h.leaves {
+		if pending(h) {
 			at = later(at, h.end)
 		}
 	}
@@ -1017,7 +1037,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 		}
 		return false
 	}
-	devs, ok := r.m.fit(r, leaving)
+	devs, ok := r.m.fit(r, pending)
 	if !ok {
 		return false
 	}
@@ -1036,6 +1056,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace}
 	if j != nil {
 		s.For = j.v.ID
+		h.forAdmission = p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas
 		s.Replacement = j.v.Class == "production" && (!j.v.ReplacementUntil.IsZero() || p.overdue(j))
 	}
 	if to.r != nil {

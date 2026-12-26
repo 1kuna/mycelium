@@ -29,6 +29,9 @@ func (q *Queue) expireGrant(w *txn, a *store.Attempt) {
 	a.ExpiredAt = tptr(w.now)
 	j = w.job(j.ID)
 	j.CutOff = true
+	if j.Checkpoint.Whole() {
+		j.CarryTo = q.plan.Standby[j.ID] // it has most of the copy
+	}
 	q.requeue(w, j, "worker contact expired")
 }
 

@@ -445,6 +445,14 @@ func (p *pass) wantDisk(r *route) {
 	last := r.j.v.Refusals.Disk(id)
 	production := r.j.v.Class == "production" && last.Presses(p.now)
 	delayed := production && last.OnlyDelayed(r.m.v)
+	if id == p.s.StoreHost && r.missing == nil && (r.block == nil || r.block.Code == contract.ReasonDiskHeadroom) && last.Presses(p.now) {
+		if _, ok := p.besidesDisk(r); ok {
+			p.out.WantCold(r.j.v.ID, p.s.StoreVolume, r.m.v.Sample, production, func(id string) uint64 {
+				d := r.m.disk
+				return contract.AddBytes(d.taken(id, r.writes.spare), d.added(r.writes, id))
+			})
+		}
+	}
 	for _, on := range r.m.v.Sample.Disk {
 		v := r.m.disk.vols[on.ID]
 		added := r.m.disk.added(r.writes, on.ID)

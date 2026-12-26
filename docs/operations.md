@@ -753,8 +753,13 @@ Linux machines take such jobs over, but make no copies themselves yet.
   It runs on while its Mac sends what changed. The next copy waits 50 times as long as that
   pause was, so copies cost about 2% of a job's time, and a lost machine about
   that much work.
-- One machine with room for the job stands by: it fetches each copy as it is made,
-  so little is left to fetch when it takes over.
+- One machine stands by for the job: it fetches each copy as it is made, so little
+  is left to fetch when it takes over. The planner picks it by the rules for a real
+  start: a machine with room, or else one where lower-ranked work can leave in time.
+  It keeps that choice while the machine can still take over, even during a slow
+  transfer. Among equally suitable replacements it prefers the one missing the
+  fewest bytes. No room is kept free. When work of the same rank fills every machine, the
+  job waits its turn like any other.
 - Guests hide what only some processors have. Each machine also measures what its
   guests can do, and a copy goes only where the processor has all that its
   program may have found, and where the files come from the same donor. When no
@@ -1198,6 +1203,17 @@ ext4 with its ordered journal and write barriers, and storage that honors
 flushes. Check those settings before allowing reclamation. On ext4 a rename
 marks the renamed inode dirty in the journal transaction, and a full file
 fsync commits through that transaction. [ext4 rename](https://github.com/torvalds/linux/blob/master/fs/ext4/namei.c) · [ext4 fsync](https://github.com/torvalds/linux/blob/master/fs/ext4/fsync.c)
+
+Routine cleanup aims for 20% free up to 150 GiB (MY-58), so copies can
+age before writes reach the disk floor. When the queue also runs a worker,
+a job ready except for disk space can raise that target on their shared
+volume. The planner includes outstanding writes and subtracts what the
+worker can free itself. The queue waits for enough verified, aged copies
+to cover the gap, then uses the usual paced pass and rechecks free space
+before each removal. A storage quota still applies. Check the job's disk
+hold and the cold store's health if the share is unavailable or full.
+This makes room for queued work. It does not reserve space for a future
+process outside the queue.
 
 When the queue's local disk needs headroom, maintenance removes the local
 bytes of the oldest files that have a copy. It keeps them for at least 30
