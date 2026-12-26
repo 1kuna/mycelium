@@ -33,6 +33,12 @@ Each file is limited to 1 MiB. Optional
 - **Pixi:** workers run `pixi install --locked` with Pixi 0.81.0 and never
   solve. A stale lock, or one from an older Pixi, is refused at submission with
   `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
+  For ephemeral jobs, workers can reuse the verified Pixi program archive and
+  SHA-256-pinned conda-forge packages and PyPI wheels from a public v7 lock.
+  If the shared store is unavailable, Pixi downloads directly in the same install.
+  Each attempt still installs privately because packages can embed the
+  installation path. For public wheels, an explicit Python version and
+  a `uv.lock` or hash-pinned `requirements.txt` allow reuse of the whole image.
 
 An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.
 

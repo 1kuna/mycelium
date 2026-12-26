@@ -526,7 +526,22 @@ func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]
 		}
 		return os.ReadFile(source.path)
 	}
-	body, err := fetchTool(ctx, r.url)
+	var body io.ReadCloser
+	var err error
+	if r.name == "pixi" && c.pixiArchives != nil {
+		cache := c.pixiArchives
+		archive := directWheel{source: r.url, filename: filepath.Base(r.url), digest: r.sha256, pixi: true}
+		key := publicWheelDir + "/" + r.sha256
+		cache.hold(key)
+		defer cache.Release(key)
+		body, err = cache.openDirectWheel(ctx, archive, cache.root, true, cache.wheelRoom(128<<20))
+		if err != nil && pixiBypass(ctx, err) {
+			c.pixiFallback()
+			body, err = fetchTool(ctx, r.url)
+		}
+	} else {
+		body, err = fetchTool(ctx, r.url)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("pinned %s release did not download: %w", r.name, err)
 	}

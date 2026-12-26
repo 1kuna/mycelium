@@ -510,8 +510,10 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	home, _ := os.UserHomeDir()
 	environments := filepath.Join(n.CacheRoot, "environments")
 	projectWheels := env.ProjectWheelCache(environments)
+	// Create the mount point before launching even the first plain job.
+	archives := env.PublicArchiveRoot(environments)
 	if err := startup.Wait(ctx, "the worker's folders", func() error {
-		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700))
+		return errors.Join(os.MkdirAll(n.StateRoot, 0o700), os.MkdirAll(n.CacheRoot, 0o700), os.MkdirAll(projectWheels, 0o700), os.MkdirAll(archives, 0o700))
 	}); err != nil {
 		return err
 	}
@@ -519,6 +521,7 @@ func RunWorker(ctx context.Context, cfg WorkerConfig) error {
 	var native runtime.Config
 	if runner == nil {
 		hidden, credentials := hiddenPaths(home, n)
+		credentials = append(credentials, archives) // no exception for jobs inside the worker state root
 		native = runtime.Config{StateRoot: n.StateRoot, Enclosing: enclosingJob(hidden), Installed: cfg.Installed && !n.Personal, Disposable: cfg.disposable,
 			Slice: n.Slice, SetupPermits: n.SetupPermits, Hide: hidden, Credentials: credentials,
 			PublicImages: env.PublicImageRoot(environments), PrivateWheelCache: projectWheels, EnvironmentCache: environments, BuildDataRoot: n.CacheRoot,

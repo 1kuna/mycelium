@@ -93,6 +93,11 @@ pauses a relative start window. While it runs,
 `installing the environment for this attempt only:` and names what the lock
 lacks. Plain `myce status` shows it on its `Environment:` line.
 
+Pixi installs into each attempt because packages can embed the install path,
+though workers can reuse verified public downloads from conda-forge and PyPI.
+For public wheels, specify a Python version and use `uv.lock` or hash-pinned
+`requirements.txt` to reuse the verified environment even for ephemeral jobs.
+
 Confirm deletion in `worker_data_deletions["ATTEMPT"]` of
 `myce status JOB_ID --json`. Check `verified: true` and the `removed` scopes.
 `spec.worker_data` shows the setting. Every ended attempt gets a receipt,

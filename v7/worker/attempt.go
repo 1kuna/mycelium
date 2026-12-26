@@ -593,6 +593,9 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 			a.rec.PublicEnvironment = key
 			return w.writeRecordLocked(a, a.rec)
 		}
+		if req.Recipe.Backend == "pixi" {
+			req.RecordPublicEnvironment = view.RecordPublicEnvironment
+		}
 		act, err := w.cfg.Envs.Prepare(a.launchCtx, view)
 		if err == nil {
 			if act.View == nil && req.PrivateRoot == "" {
