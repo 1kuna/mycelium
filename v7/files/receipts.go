@@ -80,6 +80,13 @@ func SampleWrites(sweep contract.Sweeper, volumes []contract.DiskVolume) []contr
 					return reach - min(reach, v.RoomBytes)
 				}
 				v.Idle = &contract.IdleDisk{ForProduction: idle(s.idle), ForOthers: idle(s.spare)}
+				v.QuotaRoom = nil
+				if s.lent != 0 {
+					v.QuotaRoom = &contract.IdleDisk{
+						ForProduction: s.reachLocked(dev, total, total, s.idle),
+						ForOthers:     s.reachLocked(dev, total, total, s.spare),
+					}
+				}
 			}
 			v.WritesUnpaired = false
 			for hold := range s.reserved[dev] {

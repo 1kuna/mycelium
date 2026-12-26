@@ -581,3 +581,32 @@ func TestUploadRefusalSaysWhatWouldMakeRoom(t *testing.T) {
 		}
 	}
 }
+
+func TestColdTierOnlyMovesEnoughForReachableWorkerDemand(t *testing.T) {
+	s, c, index, clock := coldFixture(t)
+	a := putHot(t, s, index, "abc")
+	b := putHot(t, s, index, "def")
+	target := uint64(9007)
+	c.WorkerTarget = func() uint64 { return target }
+	if _, err := c.pass(t.Context(), noPause); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	runCold(t, c, 0)
+	assertHot(t, s, a, true)
+	target = 9003
+	s.disk = func(string) (uint64, uint64, error) {
+		if _, err := os.Stat(s.blobPath(a.SHA256)); os.IsNotExist(err) {
+			return 9003, 10000, nil
+		}
+		return 9000, 10000, nil
+	}
+	runCold(t, c, 1)
+	readBlob(t, s, a, "abc")
+	runCold(t, c, 0)
+	assertHot(t, s, a, false)
+	assertHot(t, s, b, true)
+	if s.Demand() != 0 {
+		t.Fatal("job demand bypassed normal copy pacing")
+	}
+}

@@ -249,6 +249,20 @@ func (p *pass) reclaim(r *route) {
 	retry := r.j.v.Refusals.Disk(id)
 	production := r.j.v.Class == "production" && retry.Presses(p.now)
 	kept := production && retry.OnlyDelayed(m.v)
+	if id == p.s.StoreHost && r.diskBlocked && m.setupFree > 0 && r.missing == nil && retry.Presses(p.now) {
+		roomy := *r
+		roomy.block = nil
+		if p.fitRoute(&roomy).startable() {
+			p.out.WantCold(r.j.v.ID, p.s.StoreVolume, m.v.Sample, production, func(id string) uint64 {
+				v := m.volumes.space[id]
+				need := contract.AddBytes(v.committed, m.volumes.additional(r.writes, id))
+				if r.writes.spare && v.reach >= contract.AddBytes(v.committed, v.kept) {
+					need = contract.AddBytes(need, v.kept)
+				}
+				return need
+			})
+		}
+	}
 	for _, on := range m.v.Sample.Disk {
 		v := m.volumes.space[on.ID]
 		added := m.volumes.additional(r.writes, on.ID)

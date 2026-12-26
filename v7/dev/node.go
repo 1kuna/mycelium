@@ -205,6 +205,7 @@ func (n *QueueNode) open() error {
 		n.cold = blobs.WithColdTier(cfg.FileStore.Root, cfg.FileStore.Mount, cfg.FileStore.MinFreeBytes, q, cfg.Clock, budget)
 	}
 	if n.cold != nil {
+		n.cold.WorkerTarget = q.ColdTarget
 		if n.standby != nil && !n.standing.home {
 			n.cold.Visited(func() (map[string]bool, error) { return q.FilesBarredFrom(cfg.Standby.Machine) })
 		}

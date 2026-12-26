@@ -35,6 +35,10 @@ type ColdIndex interface {
 // drops the local one only when the local volume needs headroom. A pass
 // only unlinks local bytes whose copy it verified after an earlier pass.
 type ColdTier struct {
+	// WorkerTarget returns the free bytes a waiting job needs on this volume.
+	// Set before Run. This never changes the pace of copying to the share.
+	WorkerTarget func() uint64
+
 	expiryMu     sync.Mutex
 	expiredCount int
 	expiredBytes int64
@@ -225,7 +229,33 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	}
 }
 
-func (c *ColdTier) shortfall() (uint64, error) {
+// Only count already verified, aged copies towards a job. Ordinary replication
+// continues independently, including when there are not yet enough copies.
+func (c *ColdTier) workerTarget() uint64 {
+	if c.WorkerTarget == nil {
+		return 0
+	}
+	target := c.WorkerTarget()
+	if target == 0 {
+		return 0
+	}
+	free, _, err := c.hot.disk(c.hot.root)
+	if err != nil || free >= target {
+		return 0
+	}
+	now := c.clock.Now()
+	for copy := range c.copies.doubled() {
+		if copy.checked && !now.Before(copy.ready) {
+			free = contract.AddBytes(free, uint64(copy.info.Size()))
+			if free >= target {
+				return target
+			}
+		}
+	}
+	return 0
+}
+
+func (c *ColdTier) shortfall(worker uint64) (uint64, error) {
 	free, total, err := c.hot.disk(c.hot.root)
 	floor := c.hot.floor
 	if floor == 0 {
@@ -234,6 +264,9 @@ func (c *ColdTier) shortfall() (uint64, error) {
 	// Start at the worker cache's established headroom target so copies
 	// can age before admission reaches the hard floor.
 	target := max(min(total/5, 150*gib), floor+min(c.hot.Demand(), ^uint64(0)-floor))
+	if worker != 0 {
+		target = max(target, min(worker, c.WorkerTarget()))
+	}
 	return target - min(target, free), err
 }
 
@@ -254,7 +287,8 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 // demote removes local files whose copies have aged, and copies more to age.
 // A file that fails is set aside. An error means none can make room now.
 func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, error) {
-	need, err := c.shortfall()
+	worker := c.workerTarget()
+	need, err := c.shortfall(worker)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -308,7 +342,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
 		previous, _ := c.copies.cold(ref.SHA256)
-		prepared, removed, err := c.demoteOne(ctx, root, ref, paused)
+		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256])
 		if errors.Is(err, errColdPaused) {
 			break
 		}
@@ -326,7 +360,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		// A large transfer can outlast the shortage that triggered it.
 		copied, _ := c.copies.cold(ref.SHA256)
 		if removed || prepared && previous.ready != copied.ready {
-			need, err = c.shortfall()
+			need, err = c.shortfall(worker)
 			if err != nil {
 				return count, reclaimed, err
 			}
@@ -341,7 +375,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 	return count, reclaimed, ctx.Err()
 }
 
-func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool) (prepared, removed bool, err error) {
+func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.FileRef, paused func() bool, worker uint64, visiting bool) (prepared, removed bool, err error) {
 	if !validRef(ref) {
 		return false, false, sourceError{ErrIntegrity}
 	}
@@ -387,6 +421,15 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			}
 			if err := c.checkVolume(root); err != nil {
 				return false, false, err
+			}
+			if worker != 0 && !visiting {
+				remaining, err := c.shortfall(worker)
+				if err != nil {
+					return false, false, err
+				}
+				if remaining == 0 {
+					return false, false, errColdPaused
+				}
 			}
 			removed, err := c.hot.unlinkVerified(ctx, ref, info, paused)
 			return false, removed, err

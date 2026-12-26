@@ -98,7 +98,7 @@ type copyList struct {
 
 	scanned    bool
 	state      string
-	reason     string
+	reason     atomic.Pointer[string]
 	lastCopied time.Time
 
 	proven provenCopies
@@ -310,10 +310,23 @@ var errShareGone = errors.New("the share is unavailable")
 func (l *copyList) report(state string, err error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.state, l.reason = state, ""
-	if err != nil {
-		l.reason = copyReason(err)
+	l.state = state
+	if err == nil {
+		l.reason.Store(nil)
+	} else {
+		reason := copyReason(err)
+		l.reason.Store(&reason)
 	}
+}
+
+// ColdWait reads only the last published assessment, even during a mount outage.
+func (s *Store) ColdWait() string {
+	if s.cold != nil {
+		if reason := s.cold.copies.reason.Load(); reason != nil {
+			return *reason
+		}
+	}
+	return ""
 }
 
 // copyReason keeps private paths out of health. The log has the cause.
@@ -1136,7 +1149,7 @@ func (c *ColdTier) adopt(ctx context.Context, root *os.Root, ref contract.FileRe
 func (c *ColdTier) Health() contract.FileCopiesHealth {
 	l := &c.copies
 	l.mu.Lock()
-	out := contract.FileCopiesHealth{State: l.state, Reason: l.reason, LastCopied: l.lastCopied}
+	out := contract.FileCopiesHealth{State: l.state, Reason: c.hot.ColdWait(), LastCopied: l.lastCopied}
 	c.hot.errands.health(&out)
 	var single []fileCopies
 	counts := contract.FileCopyCounts{Files: len(l.files), Unindexed: len(l.unindexed) + len(l.rowless)}

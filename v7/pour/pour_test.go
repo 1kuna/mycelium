@@ -4352,3 +4352,36 @@ func TestAJobIsTriedElsewhereWhileSomeonesProgramsStay(t *testing.T) {
 		}
 	}
 }
+
+func TestColdTargetOnlyForAnOtherwiseReadyStart(t *testing.T) {
+	w := newWorld(box("a", 16, 64, "linux"))
+	j := work("job", time.Hour, 1, 1, "linux")
+	j.v.PrivateDisk.MinScratchBytes = 175 * gb
+	w.submit(j)
+	s := w.snapshot()
+	s.StoreHost, s.StoreVolume = "a", "disk"
+	m := &s.Machines[0]
+	v := contract.DiskVolume{ID: "disk", StateRoot: true, CacheRoot: true, TotalBytes: 915 * gb, FreeBytes: 160 * gb, RoomBytes: 120 * gb, LentBytes: 875 * gb, Idle: &contract.IdleDisk{ForProduction: 10 * gb, ForOthers: 10 * gb}}
+	check := func(want uint64) {
+		t.Helper()
+		m.Sample.Disk = []contract.DiskVolume{v}
+		if p := New().Plan(s); p.ColdFree != want {
+			t.Fatalf("target %d, want %d, reasons %+v, requests %+v", p.ColdFree, want, p.Reasons, p.DiskNeed)
+		}
+	}
+	check(205 * gb)
+	s.StoreVolume = "elsewhere"
+	check(0)
+	s.StoreVolume = "disk"
+	v.QuotaRoom = &contract.IdleDisk{ForOthers: 140 * gb, ForProduction: 140 * gb}
+	check(0)
+	v.QuotaRoom = nil
+	v.WritesUnpaired = true
+	check(0)
+	v.WritesUnpaired = false
+	v.Idle.ForOthers, v.Idle.ForProduction = 60*gb, 60*gb
+	check(0)
+	v.Idle = &contract.IdleDisk{}
+	m.Sample.Pools[0].FreeBytes = 0
+	check(0)
+}
