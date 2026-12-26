@@ -58,7 +58,8 @@ type load struct {
 	stop     chan struct{}
 	paused   bool // no new submissions
 	probes   int
-	late     int // results confirmed by a check-in after their own reply was lost
+	checked  atomic.Int64 // when the queue last answered a check, in Unix nanoseconds
+	late     int          // results confirmed by a check-in after their own reply was lost
 	exchange atomic.Uint64
 	wg       sync.WaitGroup
 }
@@ -436,7 +437,11 @@ func (l *load) check() (jobs, results int) {
 				l.say("confirmed job %s: %v", id, err)
 				return
 			}
-			if a, done := accepted[id]; done && (j.State != contract.StateSucceeded || j.Attempt != a || j.Starts > 1) {
+			l.checked.Store(time.Now().UnixNano())
+			// One that ran as an earlier load ended starts again under this one, whose
+			// workers note each start.
+			again := j.Starts > 1 && strings.HasPrefix(key, l.key+"-")
+			if a, done := accepted[id]; done && (j.State != contract.StateSucceeded || j.Attempt != a || again) {
 				l.say("confirmed result of %s attempt %d, now %s attempt %d starts %d", id, a, j.State, j.Attempt, j.Starts)
 			}
 		})
@@ -548,10 +553,10 @@ type seen struct {
 // watch loads members on machines of their own while someone else breaks them.
 // A line on stdin names a fault that begins, and an empty one says that it's
 // over. It then waits until work is confirmed again and checks everything. Once
-// stdin is closed it checks a last time, and ends within limit whatever runs.
+// stdin is closed it checks a last time, and ends if the queue answers none of that for limit.
 func watch(fs *flag.FlagSet, args []string) error {
 	nodes, workers := fs.String("nodes", "", "HTTP addresses"), fs.Int("workers", 20, "")
-	limit := fs.Duration("limit", 3*time.Minute, "how long the last check may take once stdin is closed")
+	limit := fs.Duration("limit", 3*time.Minute, "how long the last check may go without an answer once stdin is closed")
 	submits, file := fs.Duration("submits", 200*time.Millisecond, ""), fs.String("seen", "", "what was confirmed, kept from one watch to the next")
 	fs.Parse(args)
 	l := newLoad(strings.Split(*nodes, ","))
@@ -581,7 +586,10 @@ func watch(fs *flag.FlagSet, args []string) error {
 			lines <- in.Text()
 		}
 		close(lines)
-		time.AfterFunc(*limit, stop)
+		for l.checked.Store(time.Now().UnixNano()); time.Since(time.Unix(0, l.checked.Load())) < *limit; {
+			time.Sleep(time.Second)
+		}
+		stop()
 	}()
 	name := ""
 	for line := range lines {
@@ -607,7 +615,7 @@ func watch(fs *flag.FlagSet, args []string) error {
 	l.wg.Wait()
 	fmt.Printf("%d jobs and %d results confirmed, wrong %d\n", jobs, results, len(l.wrong))
 	if err = nil; cut {
-		err = fmt.Errorf("NOT CHECKED: the queue didn't answer to the end of the last check within %s", *limit)
+		err = fmt.Errorf("NOT CHECKED: the queue gave no answer to the last check for %s", *limit)
 	}
 	raw, bad := json.Marshal(seen{l.jobs, l.accepted})
 	if bad == nil {

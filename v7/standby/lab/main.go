@@ -26,6 +26,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -137,6 +138,10 @@ func node(fs *flag.FlagSet, args []string) error {
 		}
 		part = &dev.StandbyConfig{Config: standby.Config{Machine: *id, Listen: *raftAddr, Joins: !*seed, Silence: *silence, Trailing: *trailing, Identity: &cert},
 			Package: contract.SeatPackage{Token: token, Joining: ":" + port}, Seats: all}
+		if *seed { // a real home has no such list. On one computer it can't do without: the ports differ
+			host, _, _ := net.SplitHostPort(*joining)
+			part.Seats = slices.DeleteFunc(slices.Clone(all), func(at string) bool { other, _, _ := net.SplitHostPort(at); return other != host })
+		}
 		if !*leave {
 			go works(*dir, *id, contract.Fingerprint(cert.Certificate[0]), all)
 		}
