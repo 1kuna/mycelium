@@ -458,6 +458,15 @@ func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
 	}
 	s.unsynced.Store(s.blobPath(sha), true)
 	if err := localfs.RenameDurable(path, s.blobPath(sha)); err != nil {
+		// A crash after rename can leave the completed session without its
+		// upload file, while an expiry marker still hides the destination.
+		// Discard unusable progress so the sender can open a fresh session.
+		if missing(err) && path == s.uploadPath(sha) {
+			if present, statErr := exists(path); !present && statErr == nil {
+				s.clearUpload(sha)
+				return errUploadMissing
+			}
+		}
 		return err
 	}
 	if err := os.Remove(s.gonePath(sha)); missing(err) {
@@ -670,7 +679,15 @@ func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 		if st.Size != ref.SizeBytes {
 			return uploadState{}, errUploadConflict
 		}
-		return st, nil
+		if st.Size != 0 {
+			return st, nil
+		}
+		if present, err := exists(s.uploadPath(ref.SHA256)); present || err != nil {
+			return st, err
+		}
+		// POST finishes empty uploads. If the rename already moved the
+		// payload, restart the session while still holding its writer lock.
+		s.clearUpload(ref.SHA256)
 	} else if !missing(err) {
 		return uploadState{}, err
 	}
@@ -693,6 +710,7 @@ func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 var (
 	errUploadConflict    = errors.New("upload conflicts with an open session")
 	errUploadInterrupted = errors.New("upload request interrupted")
+	errUploadMissing     = errors.New("upload session not found")
 )
 
 // saveEvery bounds the bytes a cut connection costs: progress is synced and
