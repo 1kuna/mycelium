@@ -44,7 +44,7 @@ type Lane struct {
 	donor   *Donor
 	about   about
 	why     string          // why there is no donor
-	held    map[string]held // environments held for jobs here, by key
+	held    map[string]held // environments held for jobs here, by loan name
 	signals chan contract.HostSignal
 	can     []string // what programs in guests here find the processor can do
 	canOf   string   // the kernel and program that said so
@@ -55,7 +55,7 @@ type Lane struct {
 type held struct {
 	Donor contract.Body
 	Dir   string
-	Names []string // one for each time it was borrowed and not yet given back
+	Loan  Loan
 }
 
 // holds shows f what is held, which it may change.
@@ -68,14 +68,23 @@ func (l *Lane) holds(f func(map[string]held)) {
 	f(l.held)
 }
 
+// loanAddress uses the donor's latest route when it still has the same
+// identity. The caller holds l.mu.
+func (l *Lane) loanAddress(saved contract.Body) contract.Body {
+	if l.donor != nil && l.donor.Body.Pin == saved.Pin {
+		return l.donor.Body
+	}
+	return saved
+}
+
 // renew tells every machine that lent something that it is still in use.
 func (l *Lane) renew(ctx context.Context) {
 	loans := map[contract.Body][]Loan{}
 	l.holds(func(all map[string]held) {
-		for k, h := range all {
-			for _, n := range h.Names {
-				loans[h.Donor] = append(loans[h.Donor], Loan{n, k})
-			}
+		for name, h := range all {
+			h.Donor = l.loanAddress(h.Donor)
+			all[name] = h
+			loans[h.Donor] = append(loans[h.Donor], h.Loan)
 		}
 	})
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -450,37 +459,36 @@ func (e *Environments) Prepare(ctx context.Context, r contract.EnvRequest) (cont
 		return contract.Activation{}, errors.New(p.Err)
 	}
 	l.holds(func(all map[string]held) {
-		all[p.Key] = held{d.Body, p.Dir, append(all[p.Key].Names, p.Loan)}
+		all[p.Loan] = held{d.Body, p.Dir, Loan{p.Loan, p.Key}}
 	})
-	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Env: p.Env, Build: time.Since(began)}, nil
+	return contract.Activation{Key: p.Key, Dir: p.Dir, Lent: true, Loan: p.Loan, Env: p.Env, Build: time.Since(began)}, nil
 }
 
 func (e *Environments) Release(keys ...string) {
 	var own []string
 	for _, k := range keys {
 		var from held
-		var name string
 		for _, l := range e.Lanes {
 			l.holds(func(all map[string]held) {
-				b, ok := all[k]
-				if !ok || name != "" {
-					return
-				}
-				from, name = b, b.Names[0]
-				if b.Names = b.Names[1:]; len(b.Names) > 0 {
-					all[k] = b
-				} else {
+				if b, ok := all[k]; ok {
+					from = b
+					from.Donor = l.loanAddress(b.Donor)
 					delete(all, k)
 				}
 			})
+			if from.Loan.Name != "" {
+				break
+			}
 		}
-		if name == "" {
+		if from.Loan.Name == "" {
 			own = append(own, k)
 			continue
 		}
-		go giveBack(Open(from.Donor), []Loan{{Name: name}})
+		go giveBack(Open(from.Donor), []Loan{from.Loan})
 	}
-	e.Cache.Release(own...)
+	if len(own) != 0 {
+		e.Cache.Release(own...)
+	}
 }
 
 // --- running ---
@@ -520,13 +528,17 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if a.Freezer != "" {
 		p.Save, p.Copies, p.LogAt = s.Save, r.Copies && s.Save != "", s.LogAt
 	}
-	l.holds(func(all map[string]held) {
-		for k, b := range all {
-			if b.Dir != "" && slices.Contains(s.ReadRoots, b.Dir) {
-				p.Roots, p.Loans = append(p.Roots, b.Dir), append(p.Loans, Loan{rand.Text(), k})
-			}
+	if s.EnvironmentLoan != "" {
+		var borrowed held
+		l.holds(func(all map[string]held) { borrowed = all[s.EnvironmentLoan] })
+		if borrowed.Loan.Name == "" || borrowed.Donor.Pin != d.Body.Pin {
+			return nil, cause("donor_lost", "the donor changed after preparing this environment")
 		}
-	})
+		if borrowed.Dir != "" {
+			p.Roots = append(p.Roots, borrowed.Dir)
+			p.Loans = append(p.Loans, Loan{rand.Text(), borrowed.Loan.Key})
+		}
+	}
 	for _, o := range []string{s.Dirs.Work, s.Dirs.Tmp, s.Dirs.Scratch, s.Dirs.Checkpoint} {
 		if o == "" {
 			continue

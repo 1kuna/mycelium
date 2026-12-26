@@ -6684,3 +6684,37 @@ func TestAJobsOwnFileIsNoRefusal(t *testing.T) {
 		t.Error("the stop was dropped")
 	}
 }
+
+type lentTestEnvs struct {
+	fakeEnvs
+	released chan []string
+}
+
+func (e lentTestEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan"}, nil
+}
+
+func (e lentTestEnvs) Release(keys ...string) { e.released <- keys }
+
+func TestEphemeralAttemptReturnsEnvironmentLoan(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	released := make(chan []string, 1)
+	h.w.cfg.Envs = lentTestEnvs{released: released}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
+	h.cycle()
+	select {
+	case keys := <-released:
+		if !slices.Equal(keys, []string{"loan"}) {
+			t.Fatalf("released environment keys %v, want [loan]", keys)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the ephemeral attempt did not release its environment")
+	}
+}

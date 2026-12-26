@@ -276,7 +276,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 	})
 	finished := w.clock.Now()
 	if err == nil {
-		w.cfg.Envs.Release(act.Key)
+		w.cfg.Envs.Release(act.ReleaseKey())
 	}
 	var reported *contract.Cause
 	w.mu.Lock()
