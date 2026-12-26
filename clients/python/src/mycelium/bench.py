@@ -223,7 +223,13 @@ def main(config):
                             turn_tokens = engine.tokens(question("size", size)[0]) + OUTPUT_TOKENS + 256
                             if turn_tokens <= engine.window:
                                 break
+                            if size == 0:
+                                report.update(stopped="incumbent_context_too_small",
+                                              detail=f"smallest trial needs {turn_tokens} tokens, engine window is {engine.window}")
+                                break
                             size = size * 3 // 4
+                        if report["stopped"]:
+                            break
                         report.update(prompt_bytes=size, turn_tokens=turn_tokens, output_tokens=OUTPUT_TOKENS)
                         widths = WIDTHS if config["knob"] == "parallel" else [w for w in WIDTHS if w <= engine.parallel]
                     if arm == "candidate" and engine.settings == report["runs"][0]["settings"]:

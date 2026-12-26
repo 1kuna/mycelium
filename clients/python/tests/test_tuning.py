@@ -17,7 +17,7 @@ from unittest.mock import Mock, patch
 if os.name != "posix":
     raise unittest.SkipTest("the qualification store requires POSIX locks")
 
-from mycelium import engine_pool
+from mycelium import bench, engine_pool
 from mycelium.client import Client
 from mycelium.tuning import RECENT_DAYS, Tuner, next_change, blank, regular_use, verdict
 
@@ -52,6 +52,22 @@ def report(before, after, stopped=None):
 
 
 class DecisionTests(unittest.TestCase):
+    def test_benchmark_reports_when_minimum_prompt_does_not_fit(self):
+        engine = Mock(window=256)
+        # Bound the reproduction even if the benchmark keeps tokenizing
+        # the same minimum prompt.
+        engine.tokens.side_effect = [80] * 32
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "report.json"
+            with patch.object(bench, "Engine", return_value=engine), \
+                    patch.object(bench, "Path", return_value=output), \
+                    patch.object(bench.signal, "signal"):
+                bench.main(dict(prompt_bytes=1024, incumbent={}))
+            result = json.loads(output.read_bytes())
+        self.assertEqual(verdict(result), ("invalid", "incumbent_context_too_small"))
+        self.assertEqual(result["runs"], [])
+        engine.stop.assert_called_once()
+
     def test_only_a_clear_and_correct_win_counts(self):
         self.assertEqual(verdict(report([(10, 20), (11, 21)], [(8, 15), (9, 16)]))[0], "won")
         self.assertEqual(verdict(report([(10, 20), (14, 24)], [(8, 15), (12, 20)])), ("lost", "not_clearly_faster"))
