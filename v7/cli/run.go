@@ -432,12 +432,17 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 	c, err := a.client()
 	var job contract.Job
 	if err == nil {
-		job, err = c.SubmissionJob(ctx, blocked.Spec)
+		job, err = c.SubmissionJob(ctx, contract.SubmissionLookup{Project: blocked.Spec.Project, Key: blocked.Spec.SubmissionKey, Fingerprint: blocked.Fingerprint})
 	}
 	if err != nil {
 		var api *contract.APIError
-		if errors.As(err, &api) && api.Code == contract.CodeJobUnknown {
-			return cause
+		if errors.As(err, &api) {
+			switch api.Code {
+			case contract.CodeJobUnknown:
+				return cause
+			case "route_unknown":
+				return fail(exitUsage, "this queue cannot look up saved submissions. Please update the queue, then retry with the same key")
+			}
 		}
 		return fail(exitUsage, "cannot verify the saved submission with the queue. Retry with the same key: %v", err)
 	}

@@ -49,12 +49,8 @@ func (c *Client) Job(ctx context.Context, id, view string) (contract.Job, error)
 
 // SubmissionJob checks whether a previous submit succeeded without
 // uploading anything, even if the queue does not support this route.
-func (c *Client) SubmissionJob(ctx context.Context, spec contract.Spec) (contract.Job, error) {
+func (c *Client) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
 	var job contract.Job
-	if err := spec.FoldAdvanced(nil); err != nil {
-		return job, err
-	}
-	lookup := contract.SubmissionLookup{Project: spec.Project, Key: spec.SubmissionKey, Fingerprint: contract.SubmissionFingerprint(spec)}
 	err := c.Call(ctx, http.MethodPost, "/api/submissions", lookup, &job)
 	if err == nil && (job.ID == "" || job.Spec.Project != lookup.Project || job.Spec.SubmissionKey != lookup.Key) {
 		return contract.Job{}, errors.New("queue returned a different submission")

@@ -551,6 +551,7 @@ type receipt struct {
 	Key               string            `json:"key"`
 	Project           string            `json:"project"`
 	Intent            string            `json:"intent"`
+	Fingerprint       string            `json:"fingerprint,omitempty"`
 	JobID             string            `json:"job_id,omitempty"`
 	Status            string            `json:"status"`
 	FilesExpired      bool              `json:"files_expired,omitempty"`

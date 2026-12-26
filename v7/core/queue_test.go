@@ -272,16 +272,16 @@ func TestKeyedReplayRetriesUnavailableBinding(t *testing.T) {
 		t.Fatalf("replayed %q, want %q after two posts, got %d: %v", replayed.ID, first.ID, posts.Load(), err)
 	}
 	seq := e.q.db.Seq()
-	if got, err := c.SubmissionJob(t.Context(), s); err != nil || got.ID != first.ID {
+	lookup := contract.SubmissionLookup{Project: s.Project, Key: s.SubmissionKey, Fingerprint: contract.SubmissionFingerprint(s)}
+	if got, err := c.SubmissionJob(t.Context(), lookup); err != nil || got.ID != first.ID {
 		t.Fatalf("lost reply lookup: %q, %v", got.ID, err)
 	}
-	changed := s
-	changed.Name += "-other"
-	if _, err := c.SubmissionJob(t.Context(), changed); code(err) != contract.CodeSubmissionConflict {
+	lookup.Fingerprint = strings.Repeat("a", 64)
+	if _, err := c.SubmissionJob(t.Context(), lookup); code(err) != contract.CodeSubmissionConflict {
 		t.Fatalf("different spec under same key: %v", err)
 	}
-	changed.SubmissionKey = "missing"
-	if _, err := c.SubmissionJob(t.Context(), changed); code(err) != contract.CodeJobUnknown {
+	lookup.Key = "missing"
+	if _, err := c.SubmissionJob(t.Context(), lookup); code(err) != contract.CodeJobUnknown {
 		t.Fatalf("absent submission: %v", err)
 	}
 	if e.q.db.Seq() != seq {

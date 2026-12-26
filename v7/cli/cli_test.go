@@ -2601,7 +2601,7 @@ func TestEntryRunInterruptedUploadRetainsSource(t *testing.T) {
 
 func TestLostEntryReplyWithBlockedSource(t *testing.T) {
 	t.Chdir(project(t))
-	o := contract.Overrides{Key: "lost"}
+	o := contract.Overrides{Key: "lost", Preemptible: true}
 	sub, release, err := author.LockEntry(t.Context(), "", "report", o)
 	if err != nil {
 		t.Fatal(err)
@@ -2619,7 +2619,6 @@ func TestLostEntryReplyWithBlockedSource(t *testing.T) {
 	if err := os.WriteFile(sub.Source, buf.Bytes(), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sub.Spec.Files[SourceBundle] = contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(buf.Bytes())), SizeBytes: int64(buf.Len())}
 	var saved map[string]json.RawMessage
 	data, err := os.ReadFile(sub.Receipt)
 	if err != nil {
@@ -2628,7 +2627,15 @@ func TestLostEntryReplyWithBlockedSource(t *testing.T) {
 	if err := json.Unmarshal(data, &saved); err != nil {
 		t.Fatal(err)
 	}
+	original := sub.Spec
+	original.Preemptible = true
+	if string(saved["fingerprint"]) != fmt.Sprintf("%q", contract.SubmissionFingerprint(original)) {
+		t.Error("missing original fingerprint before upload")
+	}
+	sub.Spec.Files[SourceBundle] = contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(buf.Bytes())), SizeBytes: int64(buf.Len())}
+	sub.Spec.Preemptible = true
 	saved["spec"], _ = json.Marshal(sub.Spec)
+	delete(saved, "fingerprint")
 	if err := writeJSON(sub.Receipt, saved); err != nil {
 		t.Fatal(err)
 	}
@@ -2649,15 +2656,35 @@ func TestLostEntryReplyWithBlockedSource(t *testing.T) {
 			refuse(w, 403, "unavailable")
 		case 1:
 			refuse(w, 404, contract.CodeJobUnknown)
+		case 2:
+			refuse(w, 404, "route_unknown")
+		case 3:
+			t.Error("sent a lookup for an unknown legacy field")
+			refuse(w, 409, contract.CodeSubmissionConflict)
 		default:
+			var lookup contract.SubmissionLookup
+			if err := json.NewDecoder(r.Body).Decode(&lookup); err != nil || lookup.Fingerprint != contract.SubmissionFingerprint(sub.Spec) {
+				refuse(w, 409, contract.CodeSubmissionConflict)
+				return
+			}
 			send(w, f.jobs[jobID])
 		}
 	}))
 	defer srv.Close()
-	for i, want := range []string{"same key", "id_rsa", jobID} {
+	for i, want := range []string{"same key", "id_rsa", "update the queue", "newer myce", jobID} {
 		mode.Store(int32(i))
+		if i >= 3 {
+			// A reader that does not recognize a newer spec field drops it.
+			saved["spec"] = bytes.ReplaceAll(saved["spec"], []byte(`"preemptible"`), []byte(`"future_field"`))
+			if i == 4 {
+				saved["fingerprint"], _ = json.Marshal(contract.SubmissionFingerprint(sub.Spec))
+			}
+			if err := writeJSON(sub.Receipt, saved); err != nil {
+				t.Fatal(err)
+			}
+		}
 		out, diag, code := runCLI(t, srv.URL, "", "run", "--entry", "report", "--id-only", "--key", "lost")
-		if (code == 0) != (i == 2) || !strings.Contains(out+diag, want) || strings.Contains(diag, "new --key") {
+		if (code == 0) != (i == 4) || !strings.Contains(out+diag, want) || i == 2 && !strings.Contains(diag, "same key") || strings.Contains(diag, "new --key") {
 			t.Errorf("phase %d exit %d: %s %s", i, code, out, diag)
 		}
 	}
