@@ -223,20 +223,20 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 	clones := s.clones(dir)
 	var fetched, largest uint64
 	seen := map[string]bool{}
-	// fetch counts an entry that is not cached, and reports one that is.
-	fetch := func(key string, bytes uint64) bool {
+	// fetch counts an entry that is not cached, and returns the path of one that is.
+	fetch := func(key string, bytes uint64) string {
 		if seen[key] {
-			return false
+			return ""
 		}
 		seen[key] = true
 		lock := s.keyLock(key)
 		if !lock.TryAcquire(1) {
-			return false
+			return ""
 		}
 		defer lock.Release(1)
 		for _, path := range []string{filepath.Join(root, key), keptPath(root, path.Base(key))} {
 			if _, err := os.Stat(path); err == nil {
-				return true
+				return path
 			}
 		}
 		if private {
@@ -247,7 +247,7 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 		if private || cache == here {
 			written = contract.AddBytes(written, bytes)
 		}
-		return false
+		return ""
 	}
 	file := func(dest string, ref contract.FileRef) error {
 		size := uint64(max(ref.SizeBytes, 0))
@@ -259,10 +259,10 @@ func (s *Stager) Owes(ctx context.Context, l contract.Launch, dir string) (writt
 			}
 			return err
 		}
-		if !cached {
+		if cached == "" {
 			return nil
 		}
-		bytes, content, err := archiveDiskBytes(ctx, filepath.Join(root, contract.FileKey(ref)), dir, false, ref.SizeBytes)
+		bytes, content, err := archiveDiskBytes(ctx, cached, dir, false, ref.SizeBytes)
 		if err != nil {
 			return ctx.Err() // staging says what is wrong with it
 		}
