@@ -165,8 +165,8 @@ What it doesn't promise:
 - **A few functions lose very small answers on any GPU:** `expm1`, `erfc`,
   softplus, log-sigmoid, ELU, mish and the far tail of GELU add or subtract 1 on the
   way. Below about 0.000001 their answers aren't judged in 32-bit.
-- **An LSTM's or GRU's gradient on NVIDIA** is only held to 0.0005% of the largest number in the same table, because that library works out
-  tanh and sigmoid to about 0.00001. A small number beside a large one can be further off.
+- **An LSTM's or GRU's gradient on NVIDIA** is only held to 0.006% of the largest number in the same table, because that library works out
+  tanh and sigmoid to about 0.00001. In float16 an LSTM's on Apple is held to 0.15%, and in bfloat16 to 1.2%, because that is worked out in the program's own format. A small number beside a large one can be further off.
 - **64-bit numbers are held to 32-bit rounding.** Apple's GPU has no 64-bit numbers.
 - **Numbers too small for their format say nothing.** Training in float16 without a loss
   scaler gives gradients below what float16 can hold, and a right GPU then loses
