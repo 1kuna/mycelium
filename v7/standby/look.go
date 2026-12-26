@@ -74,7 +74,7 @@ func replay(ctx context.Context, q *store.Claim, to string) error {
 		return err
 	}
 	defer logs.Close()
-	last, err := logs.prove(*at)
+	last, _, err := logs.prove(*at)
 	if err != nil {
 		return err
 	}

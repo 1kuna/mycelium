@@ -62,7 +62,17 @@ in the last few seconds. So no change stops a queue that a majority could keep
 running. Of two members that are left, the home keeps its vote, and gets it back
 if it lost it while its disk hung. Before a machine gets a vote or the queue
 moves to it, its copy must be the leader's: each tells a checksum of its whole
-copy as of its last entry. A member whose copy differs gets a new one.
+copy as of its last entry.
+
+A member whose copy differs, or that finds a damaged page in it, gets a new one.
+It keeps its vote until the leader has taken that away: of two voters, a leader
+that loses one has no majority, and couldn't send a copy. From the moment it
+knows, also after a restart, it hands the lead on whenever it gets it. If every
+machine has just started, the elected one can't know yet whether its copy is
+right. It hands the lead on once, unless it ran the queue last. So a machine
+whose disk was put back to an older state doesn't win over the one that has
+everything.
+
 A machine whose clock most others disagree with is never a member,
 since deadlines would pass at once if the queue ran there.
 
@@ -94,7 +104,10 @@ since deadlines would pass at once if the queue ran there.
    working database, and a standby reads its copy once a day. A file that isn't
    what the log left stops the start with a message that names it.
 6. A new member, or one away too long, gets a copy of the live file and then
-   the log from there.
+   the log from there. Pages in that file can be newer than where that log
+   begins, and what follows writes them again. So a leader that just restarted
+   sends one too, before it knows how much of its own log is confirmed: the
+   receiver may be the one it needs for that.
 7. A large commit goes through the log in 4 MB pieces. A standby writes none of
    it before it has the last one. If the leader dies halfway, the next leader's
    first entry makes everyone drop the pieces.
@@ -206,7 +219,8 @@ wrong one is never used and never replaces the right one. The other members get 
 over TLS and keep it in memory, so after a takeover private jobs carry on as
 usual. If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
-from the NAS or the home is back. Without a NAS, lose the home and restart both
+from the NAS or the home is back. A home that is up but can't run the queue still
+gives the key to the members, over the link that only they can open. Without a NAS, lose the home and restart both
 others, and the key is gone unless the owner kept a copy.
 
 This follows MY-40: the state lives on several fleet machines and no two can

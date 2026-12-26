@@ -26,12 +26,14 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
 
+	"mycelium/v7/contract"
 	"mycelium/v7/localfs"
 	"mycelium/v7/store"
 )
@@ -56,6 +58,8 @@ type Config struct {
 	// Lacks says what this machine is missing to run the queue in file, if
 	// anything. Another member then leads.
 	Lacks func(file string) error
+	// Key returns the key to the copies, if this machine keeps it on disk.
+	Key func() string
 	// Silence is how long a leader may be unheard before others elect one.
 	Silence time.Duration
 	// Stall is how long the leader's disk may take over one small file.
@@ -104,7 +108,16 @@ type Node struct {
 	link    *link        // nil in the lab
 	step    atomic.Int64 // when this leader last got on, in Unix nanoseconds
 	serving chan struct{}
-	probing sync.Mutex // one probe at a time: they share a file
+	probe   func(path string) error
+	probing sync.Mutex   // one probe at a time: they share a file
+	probed  atomic.Int64 // when the last one began, in Unix nanoseconds
+
+	bad    atomic.Bool    // this copy isn't the queue's: see spoil
+	same   atomic.Bool    // a leader found it to be
+	passed bool           // it handed the lead on once because nobody had compared it
+	lacks  string         // why it last couldn't run the queue
+	gave   time.Time      // when it last handed the lead on for that
+	run    store.Shipping // what this leader works on
 }
 
 // Traffic counts what was shipped.
@@ -175,7 +188,10 @@ func Start(c Config) (*Node, error) {
 	if err := c.fill(); err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), serving: make(chan struct{})}
+	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), serving: make(chan struct{}), probe: probe}
+	if _, err := os.Stat(badPath(c.Queue)); err == nil {
+		n.bad.Store(true)
+	}
 	n.moved.L = &n.mu
 	var starts *baseStore
 	var err error
@@ -208,6 +224,9 @@ func Start(c Config) (*Node, error) {
 	ctx, n.stop = context.WithCancel(context.Background())
 	go n.follow(ctx)
 	go n.prove(ctx)
+	if n.link != nil && c.Key != nil {
+		go n.giveKey()
+	}
 	if c.Started != nil {
 		c.Started(n)
 	}
@@ -260,7 +279,7 @@ func damaged(err error) error {
 
 // resume takes the copy that an earlier run left here.
 func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
-	last, err := logs.prove(at)
+	last, newer, err := logs.prove(at)
 	if err == nil {
 		err = logs.follow(&at.SnapshotMeta)
 	}
@@ -268,7 +287,7 @@ func (c Config) resume(f *pageFile, logs *raftLog, at base) error {
 		return err
 	}
 	if last > at.Index {
-		f.until = last
+		f.until, f.newer = last, newer
 	}
 	if err := f.open(at); err != nil {
 		return err // and leave the folder as it is
@@ -408,12 +427,53 @@ func (n *Node) Ready() bool {
 // Report is what this machine tells the leader of itself.
 func (n *Node) Report() Report {
 	at := n.file.at()
-	return Report{ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest}
+	return Report{ID: string(n.ID()), Applied: n.Raft.AppliedIndex(), Ready: n.Ready(), Now: time.Now(), At: at.index, Digest: at.digest, Bad: n.bad.Load()}
 }
 
-// Differs ends a member whose copy isn't the leader's.
-func (n *Node) Differs() {
-	n.fail(fmt.Errorf("%w: it differs from the one of the computer that runs the queue. Was this computer's disk put back to an earlier state?", store.ErrCorrupt))
+var errDiffers = fmt.Errorf("%w: it differs from the one of the computer that runs the queue. Was this computer's disk put back to an earlier state?", store.ErrCorrupt)
+
+// Compared takes what the leader knows of this copy.
+func (n *Node) Compared(copy string) {
+	switch copy {
+	case contract.CopySame:
+		n.same.Store(true)
+	case contract.CopyDiffers:
+		n.spoil(errDiffers)
+	case contract.CopyReplace:
+		n.spoil(errDiffers)
+		n.fail(errDiffers)
+	}
+}
+
+func badPath(q *store.Claim) string    { return filepath.Join(q.Dir(), "bad") }
+func servedPath(q *store.Claim) string { return filepath.Join(q.Dir(), "served") }
+
+// spoil notes that this copy isn't the queue's. The member goes on: it may have
+// one of two votes, and a leader that lost it couldn't send a new copy. It tells
+// the leader, who takes the vote away first. Until this copy is gone, also after
+// a restart, it hands the lead on whenever it gets it.
+func (n *Node) spoil(err error) {
+	n.same.Store(false)
+	if n.bad.Swap(true) {
+		return
+	}
+	log.Printf("queue: this computer's copy can't be used, so it won't run the queue until it has another: %v", err)
+	if err := localfs.WriteDurable(badPath(n.cfg.Queue), []byte(err.Error())); err != nil {
+		log.Printf("standby: %v", err)
+	}
+}
+
+// vouched reports whether this copy is known to be the queue's: a leader found
+// that, or this machine wrote its newest pages when it ran the queue.
+func (n *Node) vouched() bool {
+	if n.same.Load() {
+		return true
+	}
+	raw, err := os.ReadFile(servedPath(n.cfg.Queue))
+	term, bad := strconv.ParseUint(string(raw), 10, 64)
+	n.file.mu.Lock()
+	defer n.file.mu.Unlock()
+	return err == nil && bad == nil && n.file.last <= term
 }
 
 const spareRoom = 256 << 20 // for the first of the running queue's WAL
@@ -520,26 +580,40 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 	if err := n.Raft.Barrier(0).Error(); errors.Is(err, raft.ErrRaftShutdown) || err != nil && leads() {
 		return false, err
 	}
-	if serves && n.before.rests() && !n.before.Passed && !n.alone() && leads() && n.Move("") == nil {
-		n.before.Passed = true
+	rests := serves && n.before.rests() && !n.before.Passed
+	// If every machine just started, the one whose disk was put back could win.
+	// The one that ran the queue last has the copy that the others' must be like.
+	unknown := !n.passed && !n.vouched()
+	if (rests || unknown) && !n.alone() && leads() && n.Move("") == nil {
+		n.before.Passed, n.passed = n.before.Passed || rests, true
 		return false, nil
 	}
-	for said := false; n.cfg.Lacks != nil; said = true {
+	for {
 		n.gotOn()
-		err := n.cfg.Lacks(n.File())
+		waits, err := n.takes(serves)
+		if corrupt := errors.Is(err, store.ErrCorrupt); corrupt && !n.alone() {
+			n.spoil(err)
+			waits = true
+		} else if corrupt {
+			err = damaged(err)
+		}
 		if !leads() {
 			return false, nil
 		}
 		if err == nil {
 			break
 		}
-		if errors.Is(err, store.ErrCorrupt) {
-			return false, damaged(err)
+		if !waits {
+			return false, err
 		}
-		if !said {
+		if n.lacks != err.Error() {
+			n.lacks = err.Error()
 			log.Printf("queue: this computer leads but can't run the queue, so another one takes it as soon as one can: %v", err)
 		}
-		if n.Move("") == nil { // any of them may have what is missing
+		// Any of them may have what is missing. If none does, the lead mustn't go
+		// round without a pause.
+		if time.Since(n.gave) > ReportEvery && n.Move("") == nil {
+			n.gave = time.Now()
 			return false, nil
 		}
 		select {
@@ -550,11 +624,34 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 		case <-time.After(ReportEvery):
 		}
 	}
+	if serves {
+		if err := localfs.WriteDurable(servedPath(n.cfg.Queue), strconv.AppendUint(nil, term, 10)); err != nil {
+			return false, err
+		}
+	}
 	if !leads() {
 		return false, nil
 	}
 	n.file.lead(term)
 	return true, nil
+}
+
+// takes makes what this leader works on, or only proves its copy. It reports
+// whether an error is one that another machine may not have.
+func (n *Node) takes(serves bool) (waits bool, err error) {
+	if n.bad.Load() && !n.alone() {
+		return true, errors.New("its copy of the queue isn't the right one")
+	}
+	if n.cfg.Lacks != nil {
+		if err := n.cfg.Lacks(n.File()); err != nil {
+			return true, err
+		}
+	}
+	if !serves {
+		return false, n.file.copyTo(io.Discard, func(time.Time, int) error { n.gotOn(); return nil })
+	}
+	n.run.File, n.run.Made, err = n.file.run(n.gotOn)
+	return false, err
 }
 
 // Lead waits until this machine may run the queue, and makes the database that
@@ -563,11 +660,6 @@ func (n *Node) stays(ctx context.Context, serves bool) (bool, error) {
 func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	if err := n.lead(ctx, true); err != nil {
 		return nil, err
-	}
-	n.gotOn()
-	file, made, err := n.file.run(n.gotOn)
-	if err != nil {
-		return nil, damaged(err)
 	}
 	go func() {
 		for leads := range n.Raft.LeaderCh() {
@@ -580,7 +672,7 @@ func (n *Node) Lead(ctx context.Context) (*store.Shipping, error) {
 	pending := make(chan sentCommit, cap(n.queue))
 	go n.append(pending)
 	go n.settle(pending)
-	return &store.Shipping{File: file, Made: made, Begin: n.commit, Settle: n.Settle}, nil
+	return &store.Shipping{File: n.run.File, Made: n.run.Made, Begin: n.commit, Settle: n.Settle}, nil
 }
 
 // commit runs under the queue's lock before each commit, which is then handed
@@ -705,7 +797,7 @@ func (n *Node) prove(ctx context.Context) {
 		}
 		next = proveEvery
 		if err := n.file.copyTo(io.Discard, func(start time.Time, size int) error { return store.Yield(ctx, start, int64(size)) }); err != nil && ctx.Err() == nil {
-			n.fail(damaged(err))
+			n.spoil(err)
 			return
 		}
 	}
@@ -768,10 +860,12 @@ func (n *Node) watchDisk(over <-chan struct{}) {
 		go func() {
 			n.probing.Lock()
 			defer n.probing.Unlock()
-			done <- probe(path)
+			n.probed.Store(time.Now().UnixNano())
+			done <- n.probe(path)
 		}()
 		stalled := time.NewTimer(n.cfg.Stall)
 		var err error
+	wait:
 		select {
 		case <-over:
 			stalled.Stop()
@@ -782,6 +876,11 @@ func (n *Node) watchDisk(over <-chan struct{}) {
 		case err = <-done:
 			stalled.Stop()
 		case <-stalled.C:
+			// One left from this machine's last lead has its own time.
+			if left := n.cfg.Stall - time.Since(time.Unix(0, n.probed.Load())); left > 0 {
+				stalled.Reset(left)
+				goto wait
+			}
 			if n.alone() {
 				err = <-done // waiting is all there is
 			} else {

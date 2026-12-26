@@ -490,10 +490,27 @@ func (m *member) lead(ctx context.Context, c standby.Config) (*standby.Node, *st
 	// it if every machine started anew at once.
 	c.Lacks = func(file string) error {
 		id, err := store.KeyID(file)
-		if err == nil {
+		if err != nil {
+			return err
+		}
+		if seal, err = m.keys.find(id); err == nil || m.home {
+			return err
+		}
+		// The home may be up, but with a copy that can't run the queue.
+		if given, bad := store.NewSeal(m.at().AskKey()); bad == nil {
+			m.keys.set(given)
 			seal, err = m.keys.find(id)
 		}
 		return err
+	}
+	if m.home {
+		c.Key = func() string {
+			seal, err := readKey(m.keys.atHome(), "")
+			if err != nil {
+				return ""
+			}
+			return seal.Key()
+		}
 	}
 	n, err := standby.Start(c)
 	if err != nil {
@@ -602,8 +619,8 @@ func (m *member) report(ctx context.Context, reach http.RoundTripper) {
 				}
 				continue
 			}
-			if err == nil && told.Differs {
-				node.Differs()
+			if err == nil {
+				node.Compared(told.Copy)
 			}
 			if err == nil && told.Key != "" {
 				if seal, err := store.NewSeal(told.Key); err == nil {
