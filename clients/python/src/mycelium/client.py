@@ -375,6 +375,20 @@ def _read_reply(response: Any) -> bytes:
     return body
 
 
+_SUBMIT_UNCERTAIN = "submission may have been accepted; check myce status before submitting again"
+
+
+def _explain_uncertain_submission(error: Exception) -> None:
+    # Preserve the original exception type, errno, and API response fields.
+    message = f"{error}: {_SUBMIT_UNCERTAIN}"
+    if isinstance(error, OSError) and error.strerror is not None:
+        error.strerror += f": {_SUBMIT_UNCERTAIN}"
+    else:
+        if isinstance(error, json.JSONDecodeError):
+            error.msg += f": {_SUBMIT_UNCERTAIN}"
+        error.args = (message,)
+
+
 def _local_name(name: str) -> bool:
     return bool(name) and not name.startswith("/") and "\\" not in name and ":" not in name and all(
         part not in {"", ".", ".."} for part in name.split("/"))
@@ -897,7 +911,11 @@ class Client:
         spec = _submission_spec(job, replicas=replicas, queue_replicas=queue_replicas, notify=notify)
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
+        started = False
+
         def attempt(remaining):
+            nonlocal started
+            started = True
             if queue_replicas:
                 return self._call("POST", _REPLICA_QUEUE_PATH, spec, timeout=remaining, retry=False)
             if replicas is not None:
@@ -923,10 +941,23 @@ class Client:
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
                 return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
-        reply = self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
-                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        keyed = bool(spec.get("submission_key"))
+        try:
+            reply = self._request(attempt, policy="keyed" if keyed else "none", end=end,
+                                  expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"
+                                                               if keyed else "timed out before submitting job"))
+        except (APIError, ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected,
+                IncompleteReplyError, TimeoutError, json.JSONDecodeError) as error:
+            gateway = (isinstance(error, APIError) and error.code is None
+                       and error.status in {502, 503, 504})
+            if not keyed and started and (gateway or not isinstance(error, (APIError, QueueStalledError))):
+                _explain_uncertain_submission(error)
+            raise
         if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
-            raise APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+            error = APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+            if not keyed:
+                _explain_uncertain_submission(error)
+            raise error
         return reply
 
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
@@ -1697,7 +1728,11 @@ class Client:
                        or type(row.get("revision")) is not int or row["revision"] <= 0
                        for job_id, row in zip(job_ids, rows))):
             raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply"}')
-        return [_job_reply(row) for row in rows]
+        try:
+            queue_time = _queue_timestamp(reply["queue_time"]) if "queue_time" in reply else self._clock.time()
+        except (ValueError, TypeError, OverflowError):
+            raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply queue time"}') from None
+        return [_job_reply(row) for row in rows], queue_time
 
     def wait(self, job_id: str | list[str], *, timeout: float | None = None,
              verbose: bool = False, stop_on_intervention: bool = False):
@@ -1724,8 +1759,9 @@ class Client:
             raise ValueError("job IDs must be nonempty strings")
         pending = dict.fromkeys(ids)
         jobs, results, notices = {}, {}, {}
-        owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
-        end = owner_end
+        job_ends = {}
+        owner_end = math.inf if timeout is None else self._clock.monotonic() + timeout
+        end = None if owner_end == math.inf else owner_end
         recovery = _QueueRecovery(self._clock, self._jitter)
 
         def timed_out():
@@ -1739,14 +1775,19 @@ class Client:
 
         def refresh_deadline():
             nonlocal end
-            end = owner_end
-            for job_id in pending:
-                job = jobs.get(job_id, {})
-                deadline = (job.get("spec") or {}).get("deadline")
-                if deadline and job["state"] not in TERMINAL:
-                    until = _queue_timestamp(deadline) - self._clock.time()
-                    job_end = self._clock.monotonic() + until
-                    end = job_end if end is None else min(end, job_end)
+            earliest = min(owner_end, min((at for _, _, at in job_ends.values()), default=math.inf))
+            end = None if earliest == math.inf else earliest
+
+        def observe_deadline(job_id, row, queue_time, received_at):
+            deadline = (row.get("spec") or {}).get("deadline")
+            if not deadline or row["state"] in TERMINAL:
+                job_ends.pop(job_id, None)
+                return
+            sample = queue_time, deadline
+            previous = job_ends.get(job_id)
+            # A replay of the same clock sample does not replenish its budget.
+            if previous is None or previous[:2] != sample:
+                job_ends[job_id] = (*sample, received_at + (_queue_timestamp(deadline) - queue_time))
 
         def remaining_budget():
             remaining = math.inf if end is None else end - self._clock.monotonic()
@@ -1774,12 +1815,14 @@ class Client:
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
-                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                observations, queue_time = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                received_at = self._clock.monotonic()
                 interventions = {}
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
+                    observe_deadline(original, row, queue_time, received_at)
                     action = _wait_notice(row, actionable_only=True)
                     if stop_on_intervention and action:
                         interventions[row["id"]] = row
@@ -1818,7 +1861,11 @@ class Client:
                     else:
                         pending[job_id] = None
                         jobs[job_id] = {**row, **observed, "revision": row["revision"]}
+                        if observed is not row:
+                            observe_deadline(original, jobs[job_id], queue_time, received_at)
                     if original != job_id:
+                        if original in job_ends:
+                            job_ends[job_id] = job_ends.pop(original)
                         ids = [job_id if key == original else key for key in ids]
                     if observed is not row:
                         refresh_deadline()

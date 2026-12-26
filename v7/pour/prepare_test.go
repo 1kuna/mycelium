@@ -188,6 +188,7 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 		name  string
 		held  []string // 16 GiB each of 64
 		short uint64   // GiB its last build ran short with
+		other uint64   // GiB still held by another installer
 		stops []string
 	}{
 		{name: "work that has not begun", held: []string{"runs", "begins", "runs", "begins"}, stops: []string{"job-1"}},
@@ -196,6 +197,7 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 		{name: "nor other production", held: []string{"production", "production", "production", "production"}},
 		{name: "one on its way out is enough", held: []string{"stopping", "begins", "begins", "begins"}},
 		{name: "as many as it takes", held: []string{"runs", "begins", "begins", "begins"}, short: 20, stops: []string{"job-1", "job-2"}},
+		{name: "another installer still has the missing RAM", held: []string{"runs", "firm", "firm"}, short: 24, other: 12},
 		{name: "none while there is room", held: []string{"begins", "begins", "begins"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,6 +205,10 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 			m.Prewarm = true
 			if tc.short > 0 {
 				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: tc.short * gb, RetryRAM: &contract.BuildRAMWait{Room: tc.short * gb}}}
+			}
+			if tc.other > 0 {
+				m.Sample.Pools[0].FreeBytes -= tc.other * gb
+				m.Environments["other"] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, HeldRAM: tc.other * gb}
 			}
 			w := newWorld(m)
 			for i, kind := range tc.held {
@@ -226,7 +232,7 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 				stops = append(stops, s.Ref.Job)
 			}
 			slices.Sort(stops)
-			if !slices.Equal(stops, tc.stops) || (pl.Build("a", "env") != nil) != (len(tc.held) == 3) {
+			if !slices.Equal(stops, tc.stops) || (pl.Build("a", "env") != nil) != (len(tc.held) == 3 && tc.other == 0) {
 				t.Errorf("stops %v, want %v; builds %+v; reason %+v", stops, tc.stops, pl.Builds["a"], pl.Reasons["next"])
 			}
 		})
@@ -245,6 +251,7 @@ func TestGivenUpBuildGoesElsewhere(t *testing.T) {
 		says   string
 	}{
 		{16, 0, true, contract.ReasonPreparing, "its environment is next to be built; " + onA},
+		{4, 3, true, contract.ReasonPreparing, "its environment is next to be built; " + onA},
 		{4, 4, false, contract.ReasonMemoryHeadroom, "no machine can start it now: " + onA + "; b can't build its environment: the build ran short with 4.0 GiB of RAM, and there is no more for it"},
 	} {
 		a, b := box("a", 16, 8, "linux", gpu("cuda:0", "cuda", 24)), box("b", 16, tc.b, "linux", gpu("cuda:0", "cuda", 24))
@@ -330,6 +337,88 @@ func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {
 			pl := New().Plan(w.snapshot())
 			if len(pl.Stops) != tc.stops || len(pl.Starts) != tc.starts || len(pl.Builds["a"]) != tc.builds {
 				t.Errorf("stops %+v, want %d; starts %+v, want %d; builds %+v, want %d; reasons %+v", pl.Stops, tc.stops, pl.Starts, tc.starts, pl.Builds["a"], tc.builds, pl.Reasons)
+			}
+		})
+	}
+}
+
+// A forecast on a machine with stale disk readings used to prevent a
+// stop on the other one indefinitely. Even a healthy machine's estimated
+// finish can move on every pass while a job runs past its wall time.
+func TestBuildForecastCannotPreventClearance(t *testing.T) {
+	for _, reason := range []string{"stale disk", "awaiting RAM", "no prewarm", "off", "silent", "custody", "wrong target", "missing tool", "full disk", "project", "class", "card fault", "no permit", "sliding finish", "ready"} {
+		t.Run(reason, func(t *testing.T) {
+			machine := func(id string, ram uint64) contract.MachineView {
+				m := box(id, 16, ram, "linux", gpu("cuda:0", "cuda", 24))
+				m.Prewarm = true
+				m.Environments = map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: 6 * gb, RetryRAM: &contract.BuildRAMWait{Room: 6 * gb}}}
+				return m
+			}
+			a, b := machine("a", 12), machine("b", 16)
+			next := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+			next.v.Class = "production"
+			v := &next.v.Variants[0]
+			v.FirstRunHost = gb
+			v.Environment = &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+			switch reason {
+			case "stale disk":
+				a.Sample.DiskStale = true
+			case "awaiting RAM":
+				a.AwaitingRAM = true
+			case "no prewarm":
+				a.Prewarm = false
+			case "off":
+				a.Off = "maintenance"
+			case "silent":
+				a.Silent = true
+			case "custody":
+				a.CustodyIncomplete = true
+			case "wrong target":
+				a.Inventory.Kind.OS = "darwin"
+			case "missing tool":
+				v.Tools = []string{"tool"}
+				a.Inventory.ToolsAsked = v.Tools
+				b.Inventory.Tools = v.Tools
+			case "full disk":
+				d := &a.Sample.Disk[0]
+				d.FreeBytes, d.RoomBytes, d.LentBytes = 0, 0, 0
+			case "project":
+				next.v.Allowed = []string{"b"}
+			case "class":
+				next.v.Closed = map[string]string{"a": "draining"}
+			case "card fault":
+				a.Inventory.Devices[0].Fault = "unavailable"
+			case "no permit":
+				a.SetupPermits = 1
+				a.Environments["busy"] = contract.EnvironmentPreparation{State: contract.EnvironmentBuilding}
+			}
+			w := newWorld(a, b)
+			run := func(id string, n uint64) *truth {
+				j := work("run-"+id, 24*time.Hour, 1, n, "linux")
+				j.v.Priority, j.v.Preemptible = "low", true
+				j.n, j.on = 1, &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: id, Class: j.v.Class, Cores: 1, Threads: 1, Expected: map[string]uint64{"ram": n * gb}, StartedAt: t0.Add(-time.Minute)}
+				return j
+			}
+			if reason == "sliding finish" {
+				late := run("a", 10)
+				late.v.Preemptible, late.v.WallTime = false, time.Minute
+				w.submit(late)
+			}
+			victim := run("b", 15)
+			w.submit(victim, next)
+			s := w.snapshot()
+			if reason == "no permit" {
+				s.BuildTiers = map[string]int{"busy": 0}
+			}
+			pl := New().Plan(s)
+			if reason == "ready" {
+				if len(pl.Stops) != 0 || pl.Build("a", "env") == nil {
+					t.Fatalf("builds %v, stops %v", pl.Builds, pl.Stops)
+				}
+				return
+			}
+			if len(pl.Stops) != 1 || pl.Stops[0].Ref != victim.on.Ref || pl.Stops[0].For != "next" {
+				t.Fatalf("builds %v, stops %v, reason %+v", pl.Builds, pl.Stops, pl.Reasons["next"])
 			}
 		})
 	}

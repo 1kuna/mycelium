@@ -955,6 +955,8 @@ func retainedAction(tx *store.Tx, ref contract.AttemptRef) (string, error) {
 
 func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot, bool, error) {
 	var reply waitSnapshot
+	now := q.clock.Now()
+	reply.QueueTime = now
 	reply.Jobs = make([]contract.WaitState, 0, len(ids))
 	moved := false
 	for _, id := range ids {
@@ -969,7 +971,7 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 			}
 			reply.diagnostics[len(reply.Jobs)] = contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
 		}
-		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, q.clock.Now()), ExpectedMinutes: j.Spec.ExpectedMinutes}
+		s.Spec = &contract.WaitSpec{Deadline: j.Spec.Deadline, StartBy: q.startBy(j, now), ExpectedMinutes: j.Spec.ExpectedMinutes}
 		if a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]; a != nil {
 			s.StartedAt = a.StartedAt
 		}

@@ -18,12 +18,14 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -285,6 +287,7 @@ type request struct {
 	header        http.Header
 	replay        bool
 	singleAttempt bool
+	wrote         *atomic.Bool // optional record of the current attempt's completed HTTP write
 	hold          time.Duration
 }
 
@@ -443,6 +446,16 @@ func (c *Client) watchedAttempt(ctx context.Context, r request, read func(*http.
 }
 
 func (c *Client) attempt(ctx context.Context, r request) (*http.Response, error) {
+	if r.wrote != nil {
+		r.wrote.Store(false)
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(info httptrace.WroteRequestInfo) {
+				if info.Err == nil {
+					r.wrote.Store(true)
+				}
+			},
+		})
+	}
 	var body io.Reader
 	if r.body != nil {
 		body = bytes.NewReader(r.body)

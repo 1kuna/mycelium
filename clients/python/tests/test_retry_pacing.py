@@ -1,4 +1,6 @@
+import errno
 import hashlib
+import http.client
 import io
 import json
 import ssl
@@ -7,7 +9,7 @@ import unittest
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 
-from mycelium import APIError, Client
+from mycelium import APIError, Client, IncompleteReplyError
 from mycelium.adaptive import Pace
 from mycelium.client import TransferStalledError
 from test_adaptive import Clock, Reply
@@ -181,6 +183,39 @@ class RetryPacingTests(unittest.TestCase):
             client.submit({"name": "once"})
         self.assertEqual(len(calls), 1)
         self.assertEqual(client._clock.sleeps, [])
+
+    def test_unkeyed_submit_names_recovery_after_lost_reply(self):
+        for error, advice in (
+            (http.client.RemoteDisconnected("queue restarted"), True),
+            (IncompleteReplyError("queue reply ended early"), True),
+            (ConnectionResetError(errno.ECONNRESET, "connection reset"), True),
+            (TimeoutError("timed out"), True),
+            (URLError(ConnectionRefusedError("connection refused")), False),
+            (URLError(ssl.SSLEOFError("TLS closed before HTTP")), False),
+            (HTTPError("http://queue.invalid", 502, "Bad Gateway", {},
+                       io.BytesIO(b"<html>upstream closed</html>")), True),
+            (HTTPError("http://queue.invalid", 503, "Unavailable", {},
+                       io.BytesIO(b'{"code":"custody_pending"}')), False),
+        ):
+            with self.subTest(error=error):
+                client = Client(token="fixture")
+                calls = []
+
+                def respond(request, **kwargs):
+                    calls.append(request)
+                    raise error
+
+                client._urlopen = respond
+                expected = APIError if isinstance(error, HTTPError) else type(error)
+                with self.assertRaises(expected) as caught:
+                    client.submit({"name": "once"})
+                self.assertEqual("submission may have been accepted" in str(caught.exception), advice)
+                if type(error) is ConnectionResetError:
+                    self.assertEqual(caught.exception.errno, errno.ECONNRESET)
+                if isinstance(error, HTTPError):
+                    self.assertEqual(caught.exception.status, error.code)
+                    self.assertEqual(caught.exception.code, "custody_pending" if error.code == 503 else None)
+                self.assertEqual(len(calls), 1)
 
     def test_success_status_without_cancellation_acknowledgement(self):
         client = Client(token="fixture")

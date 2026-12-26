@@ -2316,6 +2316,9 @@ func TestWaitRecordAcrossSurfaces(t *testing.T) {
 			if err != nil || len(batch.Jobs) != len(ids) {
 				t.Fatalf("batch: %+v %v", batch, err)
 			}
+			if !batch.QueueTime.Equal(e.clock.Now()) {
+				t.Fatalf("batch queue time: got %v, want %v", batch.QueueTime, e.clock.Now())
+			}
 			for _, row := range batch.Jobs {
 				check("batch", row.ID, row.Hold, row.PieceHolds)
 			}
