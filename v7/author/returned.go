@@ -252,8 +252,9 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 		}
 		aside := &l.Aside
 		same := false
+		last := landed[home]
 		if agree {
-			agree, same, err = r.replaces(ctx, name, home, target, ref, landed[home])
+			agree, same, err = r.replaces(ctx, name, home, target, ref, last)
 			if errors.Is(err, fs.ErrPermission) {
 				agree, aside = false, &l.Locked
 			} else if err != nil {
@@ -277,7 +278,12 @@ func Land(ctx context.Context, id string, archives map[string]string, again bool
 			}
 			continue
 		}
-		landed[home], done[name] = landing{ref.SHA256, r.asked}, ref.SHA256
+		// An older run with identical output must not lower the timestamp
+		// that protects those bytes from other late results.
+		if !same || last.SHA256 != ref.SHA256 || !r.asked.Before(last.Asked) {
+			landed[home] = landing{ref.SHA256, r.asked}
+		}
+		done[name] = ref.SHA256
 		if !same {
 			keys = keys[1:]
 		}
