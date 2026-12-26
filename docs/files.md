@@ -7,9 +7,11 @@ attempt folders; no shared mount is required. The store is **not a backup**.
 
 ## Inputs
 
-- `inputs: {DEST: local/path}` (or `--input DEST=PATH`) uploads files from the
-  project root. They are frozen with the job and copied into its private
-  folder. Only mapped files are uploaded, never a whole folder.
+- `inputs: {DEST: local/path}` maps individual files. A portable command
+  submitted with `myce run -- COMMAND` can also use `--input DEST=FOLDER`
+  to send the folder's files under DEST. Adapter entries accept individual
+  file inputs. Uploaded inputs are frozen with the job and copied into its
+  private folder.
 - From the API or Python, upload first and declare `files`:
 
   ```yaml
