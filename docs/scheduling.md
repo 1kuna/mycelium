@@ -164,11 +164,11 @@ one host meets can move portable work off that host
 
 Memory is admitted on measured use. A first run starts from its hint or the
 host's measured room; later comparable runs are charged what they used plus
-measured spread and growth (MY-31). A typed `host_memory_gb` (or CPU
-`memory_gb`) is an enforced limit (a cgroup ceiling on Linux, an RSS guard on
-macOS), not a reservation. The worker rechecks physical free memory at launch.
-When a host runs short, the lowest-tier job lending memory yields through the
-normal save path (`memory_overcommit_yield`) before the host runs out. CPU is
+measured spread and growth (MY-31). Use `needs.host_memory_gb` (or
+`needs.memory_gb` for a CPU job) to give the planner a starting estimate.
+For a hard host RAM cap, set `memory_limit_gb`. The worker rechecks physical
+free memory at launch. Under memory pressure, the worker can stop lower-priority
+work through the normal save path to free RAM. CPU is
 admitted the same way: comparable runs are charged their measured average
 cores. Status shows each job's charge, limit and basis
 ([status](status.md)). The [memory model](v7/memory-model.md) has the full rules.
