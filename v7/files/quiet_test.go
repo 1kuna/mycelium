@@ -3,11 +3,15 @@ package files
 import (
 	"bytes"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/localfs"
@@ -30,52 +34,84 @@ func quietHome(t *testing.T) {
 // one speeds up when it ends. A worker's results and saves are never slowed.
 func TestQuietSharesOneRateUntilItEnds(t *testing.T) {
 	quietHome(t)
-	q := newQueueSide(t)
-	send := func(seed byte, size int, say func(string)) {
-		f, err := os.CreateTemp(t.TempDir(), "")
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		defer f.Close()
-		data := pattern(size)
-		data[0] ^= seed
-		f.Write(data)
-		if _, err := Upload(t.Context(), q.srv.URL, "secret-token", q.srv.Client(), f, nil, say); err != nil {
-			t.Error(err)
-		}
-	}
-	if err := SetQuiet(Quiet{Until: time.Now().Add(time.Minute).Unix(), BytesPerSecond: 1e6}); err != nil {
+	store, err := OpenStore(t.TempDir(), 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	var said []string
-	say := func(s string) { mu.Lock(); said = append(said, s); mu.Unlock() }
-	started := time.Now()
-	var all sync.WaitGroup
-	all.Go(func() { send(1, 600_000, say) })
-	all.Go(func() { send(2, 600_000, say) })
-	if _, err := putBytes(t, q, pattern(8_000_000)); err != nil || time.Since(started) > 4*time.Second {
-		t.Errorf("a worker's 8 MB took %v: %v", time.Since(started), err)
-	}
-	all.Wait()
-	if took := time.Since(started); took < 1100*time.Millisecond {
-		t.Errorf("1.2 MB took %v at 1 MB/s", took)
-	}
-	if len(said) != 1 || !strings.Contains(said[0], "share 1 MB/s") {
-		t.Errorf("said %q, want one line with the rate", said)
-	}
+	store.disk = roomy
+	handler := store.Handler()
+	hc := &http.Client{Transport: rivalTransport(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPatch {
+			httptrace.ContextClientTrace(req.Context()).Got1xxResponse(http.StatusContinue, nil)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Result(), nil
+	})}
+	const base = "http://queue.test"
 
-	started = time.Now()
-	all.Go(func() { send(3, 30_000_000, nil) })
-	time.Sleep(300 * time.Millisecond)
-	if err := SetQuiet(Quiet{}); err != nil {
-		t.Fatal(err)
-	}
-	all.Wait()
-	if took := time.Since(started); took > 15*time.Second {
-		t.Errorf("the upload took %v, as if the request had not ended", took)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		send := func(seed byte, size int, say func(string)) {
+			f, err := os.CreateTemp(t.TempDir(), "")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer f.Close()
+			data := pattern(size)
+			data[0] ^= seed
+			if _, err := f.Write(data); err != nil {
+				t.Error(err)
+				return
+			}
+			if _, err := Upload(t.Context(), base, "secret-token", hc, f, nil, say); err != nil {
+				t.Error(err)
+			}
+		}
+		if err := SetQuiet(Quiet{Until: time.Now().Add(time.Minute).Unix(), BytesPerSecond: 1e6}); err != nil {
+			t.Fatal(err)
+		}
+		var mu sync.Mutex
+		var said []string
+		say := func(s string) { mu.Lock(); said = append(said, s); mu.Unlock() }
+		started := time.Now()
+		var all sync.WaitGroup
+		all.Go(func() { send(1, 600_000, say) })
+		all.Go(func() { send(2, 600_000, say) })
+		path := filepath.Join(t.TempDir(), "worker-result")
+		writeFile(t, path, pattern(8_000_000))
+		workerStarted := time.Now()
+		if _, err := putPath(t.Context(), NewTransfer(base, "secret-token", hc), path); err != nil || time.Since(workerStarted) != 0 {
+			t.Errorf("a worker's 8 MB took %v: %v", time.Since(workerStarted), err)
+		}
+		all.Wait()
+		if took := time.Since(started); took < 1100*time.Millisecond {
+			t.Errorf("1.2 MB took %v at 1 MB/s", took)
+		}
+		if len(said) != 1 || !strings.Contains(said[0], "share 1 MB/s") {
+			t.Errorf("said %q, want one line with the rate", said)
+		}
+
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+			send(3, 30_000_000, nil)
+		}()
+		time.Sleep(300 * time.Millisecond)
+		select {
+		case <-finished:
+			t.Fatal("the upload finished while the quiet request was active")
+		default:
+		}
+		if err := SetQuiet(Quiet{}); err != nil {
+			t.Fatal(err)
+		}
+		ended := time.Now()
+		<-finished
+		if took := time.Since(ended); took > quietRecheck+10*time.Millisecond {
+			t.Errorf("the upload took %v after the quiet request ended", took)
+		}
+	})
 }
 
 // Anyone else who has a file serves it before a quiet computer does, which
