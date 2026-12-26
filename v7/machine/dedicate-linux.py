@@ -33,14 +33,16 @@ def publish(path, data):
 if action != "status":
     fcntl.flock(os.open(units, os.O_DIRECTORY), fcntl.LOCK_EX)
 if action == "undo":
-    if not os.path.lexists(apt) and not os.path.lexists(sysctl):
-        sys.exit()
-    print("Restoring system policy. Check whether automatic updates are disabled.", flush=True)
+    found = False
     for target in targets:
         if target.is_symlink() and os.readlink(target) == mask:
             target.unlink()
+            found = True
         elif os.path.lexists(target):
             print("Preserved existing", target.name)
+    if not os.path.lexists(apt) and not os.path.lexists(sysctl) and not found:
+        sys.exit()
+    print("Restoring system policy. Check whether automatic updates are disabled.", flush=True)
     read("systemctl", "daemon-reload")
     sysctl.unlink(missing_ok=True)
     Path("/proc/sys/kernel/panic").write_text("0")
@@ -52,10 +54,11 @@ import apt_pkg
 
 vendor = Path("/etc/dgx-release").exists() or Path("/etc/dgx").exists()
 patterns = (
-    "^linux-(image|signed|unsigned|modules|objects|signatures|headers|generic|virtual|lowlatency|oem|nvidia|firmware|aws|azure|gcp|kvm|raspi)(-|$)",
+    "^linux-(?!.*-(?:cloud-tools|tools|lib-rust|source)-)(image|signed|unsigned|modules|objects|signatures|headers|generic|virtual|lowlatency|oem|nvidia|firmware|aws|azure|gcp|kvm|raspi|ibm|oracle|gke)(-|$)",
     "^(nvidia|libnvidia|xserver-xorg-video-nvidia|cuda|libcuda|libcublas|libcufft|libcurand|libcusolver|libcusparse|libnvrtc|libnvjitlink|libcudnn|libcufile|libcupti|libnvjpeg|libnpp|libnccl|nsight-)",
-    "^intel-(gpu|opencl|level-zero|media|igc|compute|ocloc|oneapi)|^level-zero|^lib(ze[0-9-]|igc[0-9-]|igdfcl|igdgmm|mfx|vpl|intel-)",
-    "^(amdgpu|rocm|rocblas|hip-|hsa-rocr|amd-opencl|amdhip|libamdhip|libhsa-runtime|libroc|libhip|xserver-xorg-video-amdgpu)",
+    "^intel-(gpu-runtime|opencl|level-zero|media|igc|compute|ocloc|oneapi)|^level-zero|^lib(ze[0-9-]|igc[0-9-]|igdfcl|igdgmm|mfx|vpl|intel-)",
+    "^(amdgpu|amd-opencl|amdhip|rocm|hip|hipcc|hsa-rocr|hsakmt|libamdhip64|libhsa-runtime64|libhsa-runtime|rocminfo|rocblas|rocfft|rocsolver|rocsparse|rocrand|rccl|miopen-hip|amd-smi-lib|xserver-xorg-video-amdgpu)(-|$)",
+    "^lib(hsakmt|hip(blas|cub|fft|rand|rtc|solver|sparse)|roc(alution|blas|fft|rand|solver|sparse|prim|thrust|m-smi))([0-9-]|$)",
 )
 policy = 'Unattended-Upgrade::Automatic-Reboot "false";\n'
 policy += "".join(f'Unattended-Upgrade::Package-Blacklist:: "{p}";\n' for p in patterns)
@@ -95,8 +98,23 @@ if action == "install":
     read("systemctl", "daemon-reload")
     sys.exit()
 
+
+def held_security(packages, match, compare):
+    # A newer non-security candidate can hide an intermediate security fix.
+    held = []
+    for pkg in packages:
+        current = pkg.current_ver
+        if not current or not match(pkg.name, patterns):
+            continue
+        if any(compare(v.ver_str, current.ver_str) > 0 and
+               any((f.archive or "").endswith("-security") for f in v.file_list)
+               for v in pkg.version_list):
+            held.append(pkg.name)
+    return sorted(held)
+
+
 if vendor:
-    print("vendor-managed updates")
+    print("fact vendor-managed updates")
 if apt.is_symlink() or not apt.is_file() or apt.read_text() != policy:
     print("update policy missing or changed")
 apt_pkg.init_config()
@@ -112,8 +130,16 @@ if Path("/usr/bin/unattended-upgrade").exists():
     uu = runpy.run_path("/usr/bin/unattended-upgrade")
     origins = uu["get_allowed_origins"]()
     apt_pkg.init_system()
-    security = [f for f in apt_pkg.Cache(None).file_list if (f.archive or "").endswith("-security")]
+    cache = apt_pkg.Cache(None)
+    security = [f for f in cache.file_list if (f.archive or "").endswith("-security")]
     if not origins or (security and not any(uu["match_whitelist_string"](p, f) for p in origins for f in security)):
         print("no security origin allowed")
-    elif not security:
-        print("security sources unknown (no local security index)")
+    if not security:
+        print("held security updates unknown (no local security index)")
+    else:
+        print("refresh=" + config.find("APT::Periodic::Update-Package-Lists", "0"))
+        held = held_security(cache.packages, uu["is_pkgname_in_blacklist"], apt_pkg.version_compare)
+        if held:
+            print(f"{len(held)} security updates held for maintenance: " + ", ".join(held))
+else:
+    print("held security updates unknown (unattended-upgrades unavailable)")

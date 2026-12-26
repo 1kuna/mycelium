@@ -29,15 +29,24 @@ func LinuxSetup(ctx context.Context, action string) *exec.Cmd {
 
 var linuxStatus struct {
 	sync.Mutex
-	started time.Time
-	running bool
-	value   string
+	started, finished time.Time
+	running           bool
+	value             string
 }
 
 func dedicated() bool {
 	_, a := os.Lstat(aptFile)
 	_, b := os.Lstat(panicFile)
-	return !os.IsNotExist(a) || !os.IsNotExist(b)
+	return !os.IsNotExist(a) || !os.IsNotExist(b) || hasSleepMask("/etc/systemd/system")
+}
+
+func hasSleepMask(dir string) bool {
+	for _, name := range sleepTargets {
+		if target, err := os.Readlink(filepath.Join(dir, name)); err == nil && target == "/dev/./null" {
+			return true
+		}
+	}
+	return false
 }
 
 // Care never waits for a system probe on a heartbeat.
@@ -51,22 +60,37 @@ func Care() string {
 		linuxStatus.running = true
 		linuxStatus.started = time.Now()
 		go func() {
-			value := LinuxStatus(context.Background())
+			value := linuxProbe(context.Background(), false)
 			linuxStatus.Lock()
-			linuxStatus.value, linuxStatus.running = value, false
+			linuxStatus.value, linuxStatus.running, linuxStatus.finished = value, false, time.Now()
 			linuxStatus.Unlock()
 		}()
 	}
-	if linuxStatus.value == "" {
+	return careResult(linuxStatus.value, linuxStatus.started, linuxStatus.finished, time.Now())
+}
+
+func careResult(value string, started, finished, now time.Time) string {
+	// Match the four missed checks used by Mac care, including a hung first probe.
+	if finished.IsZero() {
+		finished = started
+	}
+	if now.Sub(finished) >= 4*interval {
+		return "machine checks stopped"
+	}
+	if value == "" {
 		return "machine checks pending"
 	}
-	return linuxStatus.value
+	return value
 }
 
 func LinuxStatus(ctx context.Context) string {
 	if !dedicated() {
 		return ""
 	}
+	return linuxProbe(ctx, true)
+}
+
+func linuxProbe(ctx context.Context, details bool) string {
 	var notes []string
 	add := func(s string) {
 		if s != "" {
@@ -130,17 +154,38 @@ func LinuxStatus(ctx context.Context) string {
 		}
 	}
 	add(history(<-boots))
-	add(watchdog())
-	period := ""
+	if details {
+		add(watchdog())
+	}
+	period, refresh := "", ""
 	for _, line := range strings.Split(<-policy, "\n") {
 		if strings.HasPrefix(line, "interval=") {
 			period = strings.TrimPrefix(line, "interval=")
+		} else if strings.HasPrefix(line, "refresh=") {
+			refresh = strings.TrimPrefix(line, "refresh=")
+		} else if strings.HasPrefix(line, "fact ") {
+			if details {
+				add(strings.TrimPrefix(line, "fact "))
+			}
 		} else {
 			add(line)
 		}
 	}
 	if period == "" {
 		add("update policy unknown")
+	}
+	if refresh != "" {
+		var updated time.Time
+		for _, file := range []string{"update-stamp", "update-success-stamp"} {
+			if st, err := os.Stat("/var/lib/apt/periodic/" + file); err == nil && st.ModTime().After(updated) {
+				updated = st.ModTime()
+			}
+		}
+		var attempted time.Time
+		if st, err := os.Stat("/var/lib/systemd/timers/stamp-apt-daily.timer"); err == nil {
+			attempted = st.ModTime()
+		}
+		add(listFreshness(refresh, updated, attempted, time.Now()))
 	}
 	for i, timer := range []string{"apt-daily.timer", "apt-daily-upgrade.timer"} {
 		state := <-[]<-chan string{daily, upgrade}[i]
@@ -154,8 +199,10 @@ func LinuxStatus(ctx context.Context) string {
 	var success time.Time
 	if err == nil {
 		success = last.ModTime()
-		add("last successful automatic update " + success.UTC().Format(time.RFC3339))
-	} else {
+		if details {
+			add("last successful automatic update " + success.UTC().Format(time.RFC3339))
+		}
+	} else if details {
 		add("last successful automatic update unknown")
 	}
 	trigger, timerErr := os.Stat("/var/lib/systemd/timers/stamp-apt-daily-upgrade.timer")
@@ -178,6 +225,9 @@ func LinuxStatus(ctx context.Context) string {
 			add("update schedule unknown")
 		}
 	}
+	if len(notes) == 0 {
+		return "current"
+	}
 	return strings.Join(notes, "; ")
 }
 
@@ -185,6 +235,18 @@ func LinuxStatus(ctx context.Context) string {
 // A later timer firing alone may also represent a failed upgrade.
 func restartOverdue(pending, trigger, success time.Time) bool {
 	return trigger.After(pending) && !success.Before(trigger)
+}
+
+// Use the configured refresh period even if the timer itself stopped.
+func listFreshness(period string, updated, attempted, now time.Time) string {
+	d := aptPeriod(period)
+	if updated.IsZero() || (period != "always" && d <= 0) || (period == "always" && attempted.IsZero()) {
+		return "package list freshness unknown"
+	}
+	if due(period, updated, attempted) || (d > 0 && now.Sub(updated) > d) {
+		return "package lists stale; held security updates may be missing"
+	}
+	return ""
 }
 
 // apt.systemd.daily compares local midnights and accepts days without a suffix.
@@ -195,16 +257,24 @@ func due(period string, last, trigger time.Time) bool {
 	if period == "always" {
 		return true
 	}
+	midnight := func(t time.Time) time.Time { return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()) }
+	d := aptPeriod(period)
+	return d > 0 && midnight(trigger).Sub(midnight(last)) >= d
+}
+
+func aptPeriod(period string) time.Duration {
 	if period == "" {
-		return false
+		return 0
 	}
 	if period[len(period)-1] >= '0' && period[len(period)-1] <= '9' {
 		period += "d"
 	}
 	unit := map[byte]time.Duration{'s': time.Second, 'm': time.Minute, 'h': time.Hour, 'd': 24 * time.Hour}[period[len(period)-1]]
 	n, err := strconv.Atoi(period[:len(period)-1])
-	midnight := func(t time.Time) time.Time { return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location()) }
-	return err == nil && n > 0 && unit > 0 && midnight(trigger).Sub(midnight(last)) >= time.Duration(n)*unit
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return time.Duration(n) * unit
 }
 
 func history(records string) string {

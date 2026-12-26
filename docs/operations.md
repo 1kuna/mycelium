@@ -491,8 +491,9 @@ firmware and GPU driver packages and forbids automatic update restarts.
 On a vendor-managed image it preserves the existing schedule. Use the
 vendor update procedure when automatic updates are unavailable.
 
-`myce health` and `myce dedicate --status` show the last successful
-unattended run, pending restart and hardware watchdog state. The five-minute
+`myce health` flags pending restarts, stale package lists and security
+updates held for maintenance. `myce dedicate --status` also shows the
+last successful unattended run and hardware watchdog state. The five-minute
 check uses the system's APT upgrade timer. A missed scheduled pass makes
 updates overdue. A pending restart becomes overdue when it survives another
 successful pass. Check the previous journal after an unexpected restart.

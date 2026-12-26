@@ -1,7 +1,9 @@
 package machine
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -43,13 +45,66 @@ func TestLinuxPolicy(t *testing.T) {
 import ast,re,sys
 tree=ast.parse(sys.stdin.read())
 patterns=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign) and n.targets[0].id=="patterns")
-for pkg in "linux-firmware linux-generic-hwe-24.04 linux-image-unsigned-7 linux-headers-generic linux-modules-extra-7 nvidia-driver-580 libnvidia-compute-580 cuda-toolkit intel-opencl-icd intel-media-va-driver libze1 libze-intel-gpu1 libigc1 rocm-core amdgpu-dkms".split():
+for pkg in "librocblas0 libhipblas0 libhsa-runtime64-1 linux-firmware linux-generic-hwe-24.04 linux-image-unsigned-7 linux-headers-generic linux-modules-extra-7 nvidia-driver-580 libnvidia-compute-580 cuda-toolkit intel-opencl-icd intel-media-va-driver libze1 libze-intel-gpu1 libigc1 rocm-core amdgpu-dkms amd-opencl-icd hip-runtime-amd".split():
     assert any(re.match(p,pkg) for p in patterns),pkg
-for pkg in "linux-libc-dev libzephyr libzeitgeist libigraph libgl1-mesa-dri libdrm-amdgpu1 libvulkan1 libglvnd0".split():
+for pkg in "linux-libc-dev libzephyr libzeitgeist libigraph libgl1-mesa-dri libdrm-amdgpu1 libvulkan1 libglvnd0 librocksdb8.9 librocket-dev libhipercontracer1 libhipi-perl libroc0.3 linux-aws-tools-6.8.0-1008 linux-ibm-source-6.8.0 intel-gpu-tools".split():
     assert not any(re.match(p,pkg) for p in patterns),pkg
 `)
 	cmd.Stdin = strings.NewReader(linuxCare)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v: %s", err, out)
+	}
+}
+
+func TestCareStale(t *testing.T) {
+	start := time.Now()
+	deadline := start.Add(4 * interval)
+	if careResult("", start, time.Time{}, start) != "machine checks pending" || careResult("", start, time.Time{}, deadline) != "machine checks stopped" || careResult("current", deadline, start, deadline) != "machine checks stopped" || careResult("current", deadline, deadline, deadline) != "current" {
+		t.Fatal("stale or unfinished check reported as current")
+	}
+}
+
+func TestSleepMaskWithoutPolicies(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink("/dev/null", filepath.Join(dir, "sleep.target")); err != nil {
+		t.Fatal(err)
+	}
+	if hasSleepMask(dir) {
+		t.Fatal("claimed a system mask")
+	}
+	if err := os.Symlink("/dev/./null", filepath.Join(dir, "hibernate.target")); err != nil {
+		t.Fatal(err)
+	}
+	if !hasSleepMask(dir) {
+		t.Fatal("lost our last mask")
+	}
+}
+
+func TestHeldSecurity(t *testing.T) {
+	cmd := exec.Command("python3", "-I", "-c", `
+import ast,sys,re
+from types import SimpleNamespace as Obj
+tree=ast.parse(sys.stdin.read())
+tree.body=[n for n in tree.body if (isinstance(n,ast.FunctionDef) and n.name=="held_security") or
+           (isinstance(n,ast.Assign) and n.targets[0].id=="patterns")]
+exec(compile(tree,"policy","exec"))
+def version(n,source):
+    return Obj(ver_str=n,file_list=[(Obj(archive=source),0)])
+def package(name,installed,fix):
+    return Obj(name=name,current_ver=version(installed,None) if installed else None,
+               version_list=[version(4,"noble-updates"),version(fix,"noble-security")])
+packages=[package("linux-generic",1,2),package("libhipblas0",2,3),package("librocksdb8.9",1,2),
+          package("linux-headers-generic",None,2),package("linux-firmware",3,2),package("libze1",2,2)]
+match=lambda name,patterns:any(re.match(p,name) for p in patterns)
+assert held_security(packages,match,lambda a,b:a-b)==["libhipblas0","linux-generic"]
+`)
+	cmd.Stdin = strings.NewReader(linuxCare)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	now := time.Now()
+	old := now.Add(-48 * time.Hour)
+	if listFreshness("1d", now, old, now) != "" || listFreshness("1d", old, old, now) == "" || listFreshness("always", old, now, now) == "" || listFreshness("1d", time.Time{}, old, now) == "" {
+		t.Fatal("wrong package list freshness")
 	}
 }
