@@ -200,7 +200,7 @@ jobs:
           cd clients/python
           uv sync --locked --all-extras --python 3.11
           MYCE_TEST_CLI="$RUNNER_TEMP/myce" PYTHONPATH="$PWD/src:$PWD/tests" UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never \
-            .venv/bin/python -m unittest discover -s tests
+            .venv/bin/python ci.py
 
   # Release evidence. v7-deploy reads the `release` job for the commit it
   # ships, so nothing is tested again on the signing Mac or through the queue.
