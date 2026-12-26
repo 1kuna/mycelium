@@ -442,6 +442,15 @@ func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
 	}
 	s.unsynced.Store(s.blobPath(sha), true)
 	if err := localfs.RenameDurable(path, s.blobPath(sha)); err != nil {
+		// A crash after rename can leave the completed session without its
+		// upload file, while an expiry marker still hides the destination.
+		// Discard unusable progress so the sender can open a fresh session.
+		if missing(err) && path == s.uploadPath(sha) {
+			if present, statErr := exists(path); !present && statErr == nil {
+				s.clearUpload(sha)
+				return errUploadMissing
+			}
+		}
 		return err
 	}
 	if err := os.Remove(s.gonePath(sha)); missing(err) {
@@ -770,17 +779,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	path := s.uploadPath(st.SHA256)
-	if err := s.place(context.Background(), ref, path, false); err != nil {
-		// A crash after rename can leave the completed session without its
-		// upload file, while an expiry marker still hides the destination.
-		// Discard unusable progress so the sender can open a fresh session.
-		if missing(err) {
-			if present, statErr := exists(path); !present && statErr == nil {
-				s.clearUpload(st.SHA256)
-				return errUploadMissing
-			}
-		}
+	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))
