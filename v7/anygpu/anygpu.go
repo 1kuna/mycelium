@@ -47,7 +47,7 @@ var Version = sync.OnceValue(func() string {
 // alone finds, in a command or a shell script, a Python that starts without the
 // layer, because it is told to ignore its environment (-E, -I) or its
 // sitecustomize (-S), or gets another PYTHONPATH. Both languages read it.
-const alone = `(?:^|[\s;&|()'"/])python[\d.]*(?:\s+(?:-[bBdiOPqRsuvx]+|-[WX]\s*\S+|--\S+))*\s+-[bBdiOPqRsuvx]*[EIS]` +
+const alone = `(?:^|[\s;&|()'"/])python[\d.]*['"]?(?:\s+(?:-[bBdiOPqRsuvx]+|-[WX]\s*\S+|--\S+))*\s+-[bBdiOPqRsuvx]*[EIS]` +
 	`|\benv\s[^;&|\n]*(?:-i|--ignore-environment|-u\s*PYTHONPATH)\s[^;&|\n]*python` +
 	`|\bPYTHONPATH=[^\s$]*(?:[\s;&|]|$)|\bunset\s[^;&|\n]*PYTHONPATH`
 

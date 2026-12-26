@@ -688,15 +688,22 @@ def install(torch):
             """run the operation, and see whether its answer is right"""
             nonlocal chance
             s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
+            whole, some, taken = (args, kw), (lambda x: x), lambda xs: sum(x[kept(x)].numel() * max(x.element_size(), 4) for x in tree_flatten(xs)[0] if is_t(x))
+            if re.search("_foreach_|_fused_", name) and taken(whole) > MAX:      # of a long list, as many as fit
+                n, few, each = len(args[0]), [], [x for x in [*args, *kw.values()] if isinstance(x, (list, tuple)) and len(x) == len(args[0])]
+                for i in torch.randperm(n, generator=torch.Generator().manual_seed(0)).tolist():
+                    if taken([[x[j] for j in [*few, i]] for x in each]) <= MAX: few.append(i)
+                some = lambda x: [x[i] for i in few] if isinstance(x, (list, tuple)) and len(x) == n else x
+                if few: args, kw = tuple(map(some, args)), {k: some(x) for k, x in kw.items()}; flat = tree_flatten((args, kw))[0]
             named = dict(zip([a.name for a in s.arguments], args)) | kw; wrote = written(s)
             parts = {id(x): x for x in tree_flatten([args[i] if i < len(args) else kw.get(s.arguments[i].name) for i in wrote])[0] if on_gpu(x)}
-            if (sparse(flat) or sum(x[kept(x)].numel() * max(x.element_size(), 4) for x in flat if is_t(x)) + sum(y[0].numel() * y[0].element_size() for y in map(beside, parts.values()) if y) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
+            if (sparse(flat) or taken(flat) + sum(y[0].numel() * y[0].element_size() for y in map(beside, parts.values()) if y) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
                     or name == "aten::_unique2" and not named.get("sorted", True)):
                 skipped(name)
-                return self.go(f, args, kw)
+                return self.go(f, *whole)
             apart = PIECES.match(name)
             if apart:
-                whole = cpu(args[0]); out = self.go(f, args, kw); bad, sure = pieces(apart[1], whole, named, tree_flatten(out)[0], name == "aten::svd")
+                whole = cpu(args[0]); out = self.go(f, *whole); bad, sure = pieces(apart[1], whole, named, tree_flatten(out)[0], name == "aten::svd")
                 if not bad and not sure: skipped(name)
                 return self.told(f, flat, key, more, out, bad, {0} if not bad and not sure else (), [(plain_level(x.dtype), 0, 0) for x in tree_flatten(out)[0] if is_t(x)])
             memo = {}
@@ -705,10 +712,10 @@ def install(torch):
                 return memo.setdefault(id(x), cpu(x))
             cargs, ckw = tree_map(once, args), tree_map(once, kw)
             around = [(y, y[0].cpu()) for y in map(beside, parts.values()) if y]
-            out = self.go(f, args, kw)
+            out = self.go(f, *whole)
             if "copy" in name and named.get("non_blocking"): getattr(torch, real).synchronize()
             fit = (lambda *a, **k: plain(s, a, k)) if att else OWN.get(name, f)
-            got = results(out, args, kw, wrote, s)
+            got = results(some(out), args, kw, wrote, s)
             if sparse(got) or not got: skipped(name); return self.jit(name, out, s)      # nothing came out that could be compared
             run = lambda *a, **k: outputs(fit(*a, **k), a, k, wrote, s)
             ref, want = exact(run, cargs, ckw), exact(run, cargs, ckw, to=None)

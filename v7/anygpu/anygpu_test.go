@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -412,6 +413,14 @@ func TestOperations(t *testing.T) {
 			t.Errorf("unjudged = %v, want the pool's lstsq", report.Unchecked)
 		}
 	})
+	// Errors of every size in every operation, beside large numbers, zeros and
+	// terms that cancel: none may count as checked.
+	const parts = 30
+	for part := range parts {
+		t.Run(fmt.Sprintf("sweep %d", part), func(t *testing.T) {
+			run(t, Check, "", "testdata/sweep.py", strconv.Itoa(part), strconv.Itoa(parts))
+		})
+	}
 	// The number format lost most of these, so a wrong one looks no different.
 	t.Run("a gradient too small to judge", func(t *testing.T) { run(t, Check, "", "testdata/lost.py") })
 	t.Run("noise", func(t *testing.T) {
@@ -456,5 +465,74 @@ for env in (None, {"PYTHONPATH": "/own"}, dict(os.environ)):
 	out, err := c.CombinedOutput()
 	if want := strings.Repeat("True xpu True\n", 3); err != nil || string(out) != want {
 		t.Errorf("children = %q, %v; want %q", out, err, want)
+	}
+}
+
+// Work that the layer can't see, or that a process could not write down, must
+// show in the report. It needs no GPU and no PyTorch.
+func TestReportSaysWhatWasNotSeen(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	const start = `import glob, multiprocessing, os, resource, subprocess, sys
+import anygpu_torch as layer
+def fill():
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    try:
+        while True: os.open(os.devnull, os.O_RDONLY)
+    except OSError: pass
+layer.tell(used="aten::add")
+`
+	for name, tc := range map[string]struct {
+		program string
+		unseen  bool
+		cut     bool
+		fails   bool
+		refused string
+	}{
+		"an ordinary child":          {program: `subprocess.run([sys.executable, "-c", "pass"], check=True)`},
+		"a child with -I":            {program: `subprocess.run([sys.executable, "-I", "-c", "pass"], check=True)`, unseen: true},
+		"a child from a shell":       {program: `os.system(f"cd / && '{sys.executable}' -uE -c pass")`, unseen: true},
+		"another program on its way": {program: `os.execve(sys.executable, [sys.executable, "-c", "pass"], {})`, unseen: true},
+		"itself again":               {program: `os.execv(sys.executable, [sys.executable, "-c", "pass"])`},
+		"no file handles left":       {program: `fill(); layer.tell(refused="told all the same")`, refused: "told all the same"},
+		"none for the layer either": {program: `os.closerange(3, 64); fill()
+if not os.fork(): layer.begun = None; layer.tell(refused="lost")
+sys.exit(os.waitstatus_to_exitcode(os.wait()[1]) != 1)`, cut: true},
+		"a report taken away": {program: `for f in glob.glob(layer.LOG + "/*.jsonl"): os.remove(f)`, cut: true},
+		"and the next line":   {program: `for f in glob.glob(layer.LOG + "/*.jsonl"): os.remove(f)` + "\nlayer.tell(refused='x')", cut: true, fails: true},
+		"all of them":         {program: `import shutil; shutil.rmtree(layer.LOG)`, cut: true},
+		// How multiprocessing starts a child, after the program changed its environment.
+		"a child of multiprocessing": {program: `del os.environ["PYTHONPATH"]; from multiprocessing import util, resource_tracker
+code = "import sys; sys.exit('anygpu_torch' in sys.modules or not hasattr(sys.modules.get('sitecustomize'), '_popen'))"
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(util.spawnv_passfds(os.fsencode(sys.executable), [sys.executable, "-c", code], []), 0)[1]))`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			env, err := Install(dir, "cuda", Check, "one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := exec.Command(python, "-c", start+tc.program)
+			c.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+			for k, v := range env {
+				c.Env = append(c.Env, k+"="+v)
+			}
+			out, err := c.CombinedOutput()
+			if (err != nil) != tc.fails {
+				t.Errorf("%v: %s", err, out)
+			}
+			r, err := ReadReport(dir)
+			if errors.Is(err, ErrCut) != tc.cut || !tc.cut && err != nil {
+				t.Errorf("cut = %v, want %v", err, tc.cut)
+			}
+			if unseen := strings.Contains(strings.Join(r.Unchecked, ""), "without the check"); unseen != tc.unseen {
+				t.Errorf("unchecked = %v", r.Unchecked)
+			}
+			if tc.refused != "" && !slices.Contains(r.Refused, tc.refused) {
+				t.Errorf("refused = %v, want %q", r.Refused, tc.refused)
+			}
+		})
 	}
 }
