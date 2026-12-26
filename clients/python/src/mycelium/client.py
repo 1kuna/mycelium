@@ -1522,6 +1522,7 @@ class Client:
         while True:
             snapshot = self.status(jobs="all", project=project, before=before)
             result.extend(snapshot.get("jobs") or [])
+            result.extend(snapshot.get("paused") or [])
             before = (snapshot.get("jobs_page") or {}).get("next_before")
             if not before:
                 return result

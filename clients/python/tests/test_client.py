@@ -1205,6 +1205,17 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
 
 
 class StatusPagingTests(unittest.TestCase):
+    def test_list_keeps_paused_jobs_across_pages(self):
+        client = Client("http://queue.example", "fixture")
+        paused = {"id": "held", "state": "paused"}
+        old = {"id": "old", "state": "succeeded"}
+        with patch.object(client, "_call", side_effect=[
+                {"jobs": None, "paused": [paused], "jobs_page": {"next_before": "held"}},
+                {"jobs": [old], "paused": None, "jobs_page": {}},
+        ]) as call:
+            self.assertEqual(client.list(project="example"), [paused, old])
+            call.assert_called_with("GET", "/api/status?jobs=all&project=example&before=held")
+
     def test_status_default_full_and_paged_list(self):
         client = Client("http://queue.example", "fixture")
         with patch.object(client, "_call", return_value={}) as call:
