@@ -427,8 +427,11 @@ func (d *healthDelivery) alerts(ctx context.Context, v contract.View) error {
 			return err
 		}
 		err := RunHealthHook(ctx, d.hook, rec)
-		if err != nil && ctx.Err() != nil {
-			return ctx.Err()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Printf("api: health hook for %s failed, retrying: %v", rec.ID, err)
 		}
 		due, keep := rec.RecordResult(d.clock.Now(), err == nil)
 		if due.IsZero() {

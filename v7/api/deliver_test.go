@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -347,6 +349,27 @@ func TestHealthHook(t *testing.T) {
 	_ = os.WriteFile(broken, []byte("#!/bin/sh\nexit 3\n"), 0o755)
 	if err := Deliver(context.Background(), f, broken, nil, clock); err == nil || !strings.Contains(err.Error(), "check failed") {
 		t.Errorf("broken hook: %v", err)
+	}
+}
+
+func TestHealthHookFailureIsLoggedAndRetried(t *testing.T) {
+	hook := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	f, clock := newFake(), contract.NewFakeClock(t0)
+	f.view.Machines = []contract.MachineView{{ID: "fixture", Silent: true, Sample: contract.Sample{At: t0.Add(-time.Hour)}}}
+	d := healthDelivery{q: f, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
+	next, err := d.pass(t.Context())
+	if err != nil || !next.After(t0) || d.health["machine_silent/fixture"].Failures != 1 {
+		t.Fatalf("health hook failure did not schedule a retry: %v, %v, %+v", next, err, d.health)
+	}
+	if !strings.Contains(logs.String(), "machine_silent/fixture") || !strings.Contains(logs.String(), "exit status 3") {
+		t.Fatalf("health hook failed without a diagnostic: %q", logs.String())
 	}
 }
 
