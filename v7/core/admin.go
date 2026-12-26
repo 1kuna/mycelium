@@ -387,9 +387,22 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
 	q.mu.RLock()
+	epoch := q.epoch
 	_, known := q.exts[e.Digest]
 	q.mu.RUnlock()
 	if !known {
+		// A sweep that finished before this epoch is only visible in the store.
+		if q.cfg.Blobs != nil {
+			for _, ref := range files {
+				expired, err := q.cfg.Blobs.Expired(ctx, ref)
+				if err != nil {
+					return contract.ExtensionRegistration{}, err
+				}
+				if expired {
+					return contract.ExtensionRegistration{}, reupload("extension.files")
+				}
+			}
+		}
 		if err := q.protectFor(ctx, owners, files); err != nil {
 			return contract.ExtensionRegistration{}, err
 		}
@@ -404,6 +417,11 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	if _, ok := q.exts[e.Digest]; ok {
 		return contract.ExtensionRegistration{OK: true}, nil
+	}
+	for _, ref := range files {
+		if q.fileFenced(ref, epoch) {
+			return contract.ExtensionRegistration{}, reupload("extension.files")
+		}
 	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
@@ -538,7 +556,7 @@ func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
 
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
-// A submit, result or checkpoint that saw a condemned file retries.
+// New references to condemned files are refused as retryable.
 //
 // The index scan runs outside q.mu. Candidates are rechecked under the lock
 // against live holders and files named while the scan ran.

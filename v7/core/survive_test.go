@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"maps"
 	"reflect"
 	"strings"
@@ -9,6 +11,8 @@ import (
 	"time"
 
 	"mycelium/v7/contract"
+	buildenv "mycelium/v7/env"
+	"mycelium/v7/files"
 	"mycelium/v7/store"
 )
 
@@ -28,6 +32,98 @@ func (b *survivingBlobs) Protect(_ context.Context, files []contract.OwnedFile) 
 		return apiErr(503, contract.CodeFileCopyPending, "still being copied")
 	}
 	return nil
+}
+
+type sweepDuringProtection struct {
+	*files.Store
+	afterProtect func()
+}
+
+func (b *sweepDuringProtection) Protect(ctx context.Context, refs []contract.OwnedFile) error {
+	if err := b.Store.Protect(ctx, refs); err != nil {
+		return err
+	}
+	if b.afterProtect != nil {
+		b.afterProtect()
+	}
+	return nil
+}
+
+func TestExtensionRegistrationRacesFileSweep(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		finishEarly bool
+	}{
+		{"condemned", false},
+		{"already removed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			s, err := files.OpenStore(t.TempDir(), 1)
+			must(t, err)
+			blobs := &sweepDuringProtection{Store: s}
+			e.cfg.Blobs, e.cfg.Register = blobs, buildenv.Register
+			e.reopen()
+
+			ctx := t.Context()
+			data := "extension asset"
+			ref := contract.FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(data))), SizeBytes: int64(len(data))}
+			upload := func() {
+				must(t, blobs.Put(ctx, strings.NewReader(data), ref))
+				must(t, e.q.FileStored(ctx, ref))
+			}
+			upload()
+			e.clock.Advance(DefaultFileRetention + time.Hour)
+			x := contract.Extension{Files: map[string][]byte{"extension.yaml": []byte(fmt.Sprintf(`name: tool
+version: "1"
+purpose: use an asset
+platforms: [cpu]
+run: [cat, asset]
+assets:
+  asset: {sha256: %s, size_bytes: %d}
+`, ref.SHA256, ref.SizeBytes))}}
+
+			finish := func() {
+				must(t, blobs.Remove(ctx, ref))
+				must(t, e.q.FinishFileSweep(ctx, []contract.FileRef{ref}))
+			}
+			blobs.afterProtect = func() {
+				refs, err := e.q.CondemnFiles(ctx, e.clock.Now().Add(-DefaultFileRetention))
+				must(t, err)
+				if len(refs) != 1 || refs[0] != ref {
+					t.Fatalf("sweep candidates: %v", refs)
+				}
+				if tc.finishEarly {
+					finish()
+				}
+			}
+			_, err = e.q.AddExtension(ctx, x)
+			blobs.afterProtect = nil
+			if !tc.finishEarly {
+				finish()
+			}
+			present, statErr := blobs.Stat(ctx, ref)
+			must(t, statErr)
+			if code(err) != contract.CodeFileStoreBusy || present {
+				t.Fatalf("registration returned %v, asset present after sweep: %v", err, present)
+			}
+			if _, err := e.q.Extension(ctx, "tool@1"); code(err) != "extension_unknown" {
+				t.Fatalf("extension lookup after refusal: %v", err)
+			}
+			if _, err := e.q.AddExtension(ctx, x); code(err) != contract.CodeFileStoreBusy {
+				t.Fatalf("registration retried without re-uploading: %v", err)
+			}
+			upload()
+			_, err = e.q.AddExtension(ctx, x)
+			must(t, err)
+			e.clock.Advance(DefaultFileRetention + time.Hour)
+			refs, err := e.q.CondemnFiles(ctx, e.clock.Now().Add(-DefaultFileRetention))
+			must(t, err)
+			if len(refs) != 0 {
+				t.Fatalf("sweep condemned a registered extension's asset: %v", refs)
+			}
+		})
+	}
 }
 
 func TestNothingIsDecidedBeforeItsFilesWouldSurvive(t *testing.T) {
