@@ -300,6 +300,32 @@ func TestAWrongOperationFoundPartWay(t *testing.T) {
 	}
 }
 
+// A rebuilt job whose program could not write down all it saw delivers nothing
+// and runs again, and its form stays as it was.
+func TestARunWithACutOffReportRunsAgain(t *testing.T) {
+	t.Parallel()
+	f := newFormRig(t, 1)
+	mac := f.macs[0]
+	earlier := f.rebuiltRun(t)
+	f.succeed(t, mac)
+	id := f.job(t)
+	f.runsOn(t, mac, id)
+	f.end(t, mac, contract.AttemptResult{Outcome: contract.OutcomeHostFault, Form: &contract.FormReport{Version: anygpu.Version(), Checked: 40},
+		Cause: &contract.Cause{Operation: "form", Class: "host", Code: contract.CauseFormReportCut, Reason: "the disk is full"}})
+	if got := f.read(t, id); got.State != contract.StateQueued || len(f.stored(id).Outputs) != 0 {
+		t.Fatalf("after a cut-off report it is %s with %v", got.State, f.stored(id).Outputs)
+	}
+	if by := f.read(t, earlier).RebuiltBy; len(by) != 1 || by[0].Refused != "" {
+		t.Fatalf("the form was refused: %+v", by)
+	}
+	f.succeed(t, f.home) // what kept it busy
+	f.runsOn(t, f.home, id)
+	f.succeed(t, f.home)
+	if got := f.read(t, id); got.State != contract.StateSucceeded {
+		t.Fatalf("run again it is %s", got.State)
+	}
+}
+
 // A wrong operation counts whatever ended the run, and then nothing goes on
 // from what it saved: it may have been wrong since the last check that passed.
 func TestAWrongOperationInARunThatWasEnding(t *testing.T) {
