@@ -1207,11 +1207,13 @@ func TestQualificationRecoversAfterHostFailure(t *testing.T) {
 		return refusedCheck{exit: &contract.Exit{Code: -1, Signaled: true, Cause: &c}}
 	}
 	for code, fail := range map[string]refusedCheck{
-		contract.CauseDiskHeadroom:   refused(contract.CauseDiskHeadroom),
-		contract.CauseMemoryHeadroom: refused(contract.CauseMemoryHeadroom),
-		contract.CauseGPUServerLost:  ended(contract.CauseGPUServerLost),
-		contract.CauseExitUnknown:    ended(contract.CauseExitUnknown),
-		"":                           {err: contract.ErrPublicViewUnavailable},
+		contract.CauseDiskHeadroom:    refused(contract.CauseDiskHeadroom),
+		contract.CauseMemoryHeadroom:  refused(contract.CauseMemoryHeadroom),
+		contract.CauseContactLost:     refused(contract.CauseContactLost),
+		contract.CauseProcessCapacity: refused(contract.CauseProcessCapacity),
+		contract.CauseGPUServerLost:   ended(contract.CauseGPUServerLost),
+		contract.CauseExitUnknown:     ended(contract.CauseExitUnknown),
+		"":                            {err: contract.ErrPublicViewUnavailable},
 	} {
 		t.Run(code, func(t *testing.T) {
 			x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
@@ -1225,6 +1227,9 @@ func TestQualificationRecoversAfterHostFailure(t *testing.T) {
 			if known := errors.As(err, &host) && host.Cause.Class == "host" && host.Cause.Code == code; errors.Is(err, ErrQualification) ||
 				!known && (code != "" || !errors.Is(err, fail.err)) {
 				t.Errorf("the check's failure became a verdict or lost its cause: %v", err)
+			}
+			if host != nil && preparationHeadroom(err) == nil && host.Cause.Operation != "qualification" {
+				t.Errorf("qualification refusal was reported as %q", host.Cause.Operation)
 			}
 			c.run = runner
 			act, err := c.Prepare(t.Context(), req)
