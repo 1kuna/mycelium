@@ -349,14 +349,18 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
-		w.Header().Set("Upload-Length", strconv.FormatInt(st.Size, 10))
+		setUploadProgress(w, st)
 		w.WriteHeader(http.StatusOK)
 	case r.Method == http.MethodPatch:
 		s.patch(w, r, sha)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
 	}
+}
+
+func setUploadProgress(w http.ResponseWriter, st uploadState) {
+	w.Header().Set("Upload-Offset", strconv.FormatInt(st.Offset, 10))
+	w.Header().Set("Upload-Length", strconv.FormatInt(st.Size, 10))
 }
 
 func uploadReadFailure(w http.ResponseWriter, err error) {
@@ -401,12 +405,12 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
-	if err := s.createUpload(ref); err != nil {
+	st, err := s.createUpload(ref)
+	if err != nil {
 		writeFailure(w, err)
 		return
 	}
 	if ref.SizeBytes == 0 {
-		st, _ := s.readUpload(ref.SHA256)
 		if st, err = s.appendUpload(st, http.NoBody); err == nil {
 			err = s.finishUpload(st)
 		}
@@ -415,6 +419,8 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set(verifiedHead, ref.SHA256)
+	} else {
+		setUploadProgress(w, st)
 	}
 	w.WriteHeader(http.StatusCreated)
 }

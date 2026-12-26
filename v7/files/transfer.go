@@ -388,22 +388,26 @@ func (t *transfer) send(ctx context.Context, p *pace, f *os.File, ref contract.F
 		return ref.SizeBytes, nil
 	}
 	tus := map[string]string{"Tus-Resumable": tusVersion}
-	res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
-	if err != nil {
-		return -1, err
-	}
-	if res.StatusCode == http.StatusNotFound {
+	// Older queues omit progress on creation. PATCH still checks the offset
+	// under the session lock if another sender advances it in the meantime.
+	if res.Header.Get("Upload-Offset") == "" || res.Header.Get("Upload-Length") == "" {
+		res, done, err = t.do(ctx, p, http.MethodHead, uploadsPath+ref.SHA256, nil, 0, tus)
+		if err != nil {
+			return -1, err
+		}
+		if res.StatusCode == http.StatusNotFound {
+			done()
+			return t.sessionGone(ctx, p, ref, -1)
+		}
+		if res.StatusCode != http.StatusOK {
+			err := apiError(res)
+			done()
+			return -1, err
+		}
 		done()
-		return t.sessionGone(ctx, p, ref, -1)
-	}
-	if res.StatusCode != http.StatusOK {
-		err := apiError(res)
-		done()
-		return -1, err
 	}
 	offset, err1 := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
 	length, err2 := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
-	done()
 	if err1 != nil || err2 != nil || length != ref.SizeBytes || offset < 0 || offset > length {
 		return -1, fmt.Errorf("invalid upload offset or length: %w", ErrIntegrity)
 	}

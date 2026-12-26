@@ -649,28 +649,29 @@ func (s *Store) savePrefix(next uploadState, _ int64, _ hash.Hash) error {
 
 // createUpload opens a session, or keeps the one already open for the same
 // bytes (a client resuming after a lost reply).
-func (s *Store) createUpload(ref contract.FileRef) error {
+func (s *Store) createUpload(ref contract.FileRef) (uploadState, error) {
 	if st, err := s.readUpload(ref.SHA256); err == nil {
 		if st.Size != ref.SizeBytes {
-			return errUploadConflict
+			return uploadState{}, errUploadConflict
 		}
-		return nil
+		return st, nil
 	} else if !missing(err) {
-		return err
+		return uploadState{}, err
 	}
 	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
 	if err != nil {
-		return err
+		return uploadState{}, err
 	}
 	defer release()
 	f, err := os.OpenFile(s.uploadPath(ref.SHA256), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
-		return err
+		return uploadState{}, err
 	}
 	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return err
+		return uploadState{}, err
 	}
-	return s.writeUpload(uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes})
+	st := uploadState{SHA256: ref.SHA256, Size: ref.SizeBytes}
+	return st, s.writeUpload(st)
 }
 
 var (
