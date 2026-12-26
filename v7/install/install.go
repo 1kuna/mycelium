@@ -888,7 +888,7 @@ func drain(ctx context.Context, c *client.Client, cfg contract.NodeConfig, now b
 	switch {
 	case ended(err):
 		return nil
-	case err != nil && (api == nil || api.Status == 0) && now && ctx.Err() == nil:
+	case err != nil && now && ctx.Err() == nil && (!errors.As(err, &api) || api.Status == 0):
 		return nil // the queue is out of reach: it moves the work itself once this computer is silent
 	case err != nil:
 		return err
