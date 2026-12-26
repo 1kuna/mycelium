@@ -1023,20 +1023,20 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 	// that needs the room, after everything else, and what production
 	// needs goes last of all.
 	var held, production []candidate
-	removeUnchanged := func(c candidate) error {
+	removeUnchanged := func(c candidate) (bool, error) {
 		// Large content-addressed stores can check the original
 		// identity under their own key lock in a single lookup.
 		if owner, ok := c.owner.(interface {
-			RemoveIfUnchanged(context.Context, contract.CacheEntry) error
+			RemoveIfUnchanged(context.Context, contract.CacheEntry) (bool, error)
 		}); ok {
 			return owner.RemoveIfUnchanged(ctx, c.entry)
 		}
 		for _, now := range c.owner.Entries() {
 			if now == c.entry && !now.InUse {
-				return c.owner.Remove(ctx, now.Key)
+				return true, c.owner.Remove(ctx, now.Key)
 			}
 		}
-		return nil
+		return false, nil
 	}
 	evict := func(c candidate, remove func(candidate) (bool, error)) (bool, error) {
 		if !budget && !onDevice(c.entry) {
@@ -1093,8 +1093,9 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			var err error
 			if permit != nil {
 				err = permit(i%contract.DemandBatch, func() error {
-					removed = true
-					return removeUnchanged(c)
+					var err error
+					removed, err = removeUnchanged(c)
+					return err
 				})
 			}
 			switch {
@@ -1118,7 +1119,7 @@ func (s *sweeper) sweepOnce(ctx context.Context, volume string, mode sweepMode, 
 			if err := ctx.Err(); err != nil {
 				return dev, err
 			}
-			ok, err := evict(c, func(c candidate) (bool, error) { return true, removeUnchanged(c) })
+			ok, err := evict(c, removeUnchanged)
 			if err != nil || ok {
 				return dev, err
 			}

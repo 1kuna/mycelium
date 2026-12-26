@@ -857,3 +857,25 @@ func (s *stuckShelf) Remove(ctx context.Context, key string) error {
 	}
 	return s.shelf.Remove(ctx, key)
 }
+
+func TestTrimStillCountsAnEntryThatChangedBeforeEviction(t *testing.T) {
+	root := t.TempDir()
+	var freed uint64
+	entry := contract.CacheEntry{Key: "idle", Volume: root, Bytes: 4 * gib}
+	cache := &shelf{entries: []contract.CacheEntry{entry}, freed: &freed}
+	s := NewSweeper(2 * gib).(*sweeper)
+	s.Register(cache)
+	s.disk = func(string) (uint64, uint64, error) { return 500 * gib, 1000 * gib, nil }
+	s.SetEvictionGuard(func(context.Context, []contract.DemandPair) contract.EvictionPermit {
+		return func(_ int, evict func() error) error {
+			cache.entries[0].LastUsed = time.Unix(1, 0)
+			return evict()
+		}
+	})
+	if err := s.Trim(t.Context(), root, false); err != nil {
+		t.Fatal(err)
+	}
+	if freed != 0 || s.stored != entry.Bytes {
+		t.Fatalf("freed %d bytes, still counted %d, want 0 freed and %d counted", freed, s.stored, entry.Bytes)
+	}
+}
