@@ -31,6 +31,32 @@ type attachQueue struct {
 	left     []string // machines told to leave, then slept
 }
 
+type interruptedAdmissionQueue struct {
+	*attachQueue
+	err error
+}
+
+func (q *interruptedAdmissionQueue) SetSetting(ctx context.Context, key string, value []byte) error {
+	if q.err != nil && strings.HasPrefix(key, "machine-credential/") {
+		return q.err
+	}
+	return q.attachQueue.SetSetting(ctx, key, value)
+}
+
+func TestInterruptedAttachAdmissionCanBeRetried(t *testing.T) {
+	blocked := errors.New("generated settings publication failure")
+	queue := &interruptedAdmissionQueue{attachQueue: &attachQueue{kv: map[string][]byte{}}, err: blocked}
+	desk := attachDesk{q: queue}
+	k := Knock{Machine: "generated-machine", Credential: strings.Repeat("0", 64)}
+	if err := desk.admit(t.Context(), k); !errors.Is(err, blocked) || queue.stored() != 0 {
+		t.Fatal("expected the credential write to fail after the index write")
+	}
+	queue.err = nil
+	if err := desk.admit(t.Context(), k); err != nil {
+		t.Fatalf("the same machine could not finish enrolling after the write failed: %v", err)
+	}
+}
+
 func (q *attachQueue) View(context.Context) (contract.View, error) {
 	return contract.View{Machines: q.machines}, nil
 }
