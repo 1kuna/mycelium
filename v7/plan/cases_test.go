@@ -1428,6 +1428,12 @@ func TestCheckCatchesBrokenPlans(t *testing.T) {
 			p.Stops = append(p.Stops, contract.Stop{Ref: contract.AttemptRef{Job: "prodrun", Attempt: 1}, Cause: contract.StopRank, For: "low"})
 		}},
 		{"idle slot dropped", limited, func(p *contract.Plan) { p.Idle = nil }},
+		{"unknown job started", limited, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "unknown", Machine: "a", Expected: map[string]uint64{"ram": gb}, Cores: 1})
+		}},
+		{"running job started", limited, func(p *contract.Plan) {
+			p.Starts = append(p.Starts, contract.Start{Job: "exp", Machine: "a", Expected: map[string]uint64{"ram": gb}, Cores: 1})
+		}},
 	} {
 		p := New().Plan(c.s)
 		c.mutate(&p)
