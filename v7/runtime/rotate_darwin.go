@@ -56,13 +56,25 @@ type darwinRotationLedger struct {
 }
 
 func (r *Runner) DarwinJobRetirement() contract.DarwinJobRetirement {
-	var status contract.DarwinJobRetirement
-	if r.cfg.Installed {
-		if data, err := os.ReadFile(darwinRotationStatusPath); err == nil {
-			_ = json.Unmarshal(data, &status)
-		}
+	if !r.cfg.Installed {
+		return contract.DarwinJobRetirement{}
 	}
-	return status
+	return readDarwinRetirementStatus(darwinRotationStatusPath)
+}
+
+func readDarwinRetirementStatus(path string) contract.DarwinJobRetirement {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return contract.DarwinJobRetirement{}
+	}
+	if err != nil {
+		return contract.DarwinJobRetirement{Fault: "macOS job retirement status could not be read"}
+	}
+	var status *contract.DarwinJobRetirement
+	if err := json.Unmarshal(data, &status); err != nil || status == nil {
+		return contract.DarwinJobRetirement{Fault: "macOS job retirement status could not be decoded"}
+	}
+	return *status
 }
 
 func (ledger *darwinRotationLedger) status() contract.DarwinJobRetirement {
