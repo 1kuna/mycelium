@@ -355,6 +355,27 @@ func TestBlobHeadExactLengthETagAndRangeResume(t *testing.T) {
 	if part.StatusCode != http.StatusPartialContent || !bytes.Equal(got, data[1000:]) {
 		t.Fatalf("Range: %s, %d bytes", part.Status, len(got))
 	}
+	for _, tc := range []struct {
+		etag   string
+		status int
+		want   []byte
+	}{
+		{head.Header.Get("ETag"), http.StatusPartialContent, data[1000:]},
+		{`"stale"`, http.StatusOK, data},
+	} {
+		res := rawRequest(t, q, http.MethodGet, blobsPath+ref.SHA256, nil, map[string]string{
+			"Range": "bytes=1000-", "If-Range": tc.etag, acceptHeader: encodingZstd,
+		})
+		body, closeBody, err := original(res.Body, res.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		closeBody()
+		if err != nil || res.StatusCode != tc.status || !bytes.Equal(got, tc.want) {
+			t.Errorf("If-Range %s: %s, %d bytes, %v", tc.etag, res.Status, len(got), err)
+		}
+	}
 
 	// A download starts over from a crashed process's part, and resumes
 	// its own after a cut.
