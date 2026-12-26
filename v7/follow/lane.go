@@ -741,8 +741,10 @@ func follow(p contract.Process, file string) contract.Process {
 }
 
 func (f *followed) read() (u use) {
-	b, _ := os.ReadFile(f.file)
-	_ = json.Unmarshal(b, &u)
+	b, err := os.ReadFile(f.file)
+	if err != nil || json.Unmarshal(b, &u) != nil {
+		return use{}
+	}
 	return
 }
 
