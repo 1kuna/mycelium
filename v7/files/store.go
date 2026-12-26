@@ -663,7 +663,15 @@ func (s *Store) createUpload(ref contract.FileRef) error {
 		if st.Size != ref.SizeBytes {
 			return errUploadConflict
 		}
-		return nil
+		if st.Size != 0 {
+			return nil
+		}
+		if present, err := exists(s.uploadPath(ref.SHA256)); present || err != nil {
+			return err
+		}
+		// POST finishes empty uploads. If the rename already moved the
+		// payload, restart the session while still holding its writer lock.
+		s.clearUpload(ref.SHA256)
 	} else if !missing(err) {
 		return err
 	}
