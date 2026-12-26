@@ -156,7 +156,10 @@ fi
 report() {
   printf '%s\n' "$1"
   if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
-    printf '%s\n' "$1" >>"$GITHUB_STEP_SUMMARY"
+    if ! { printf '%s\n' "$1" >>"$GITHUB_STEP_SUMMARY"; } 2>/dev/null; then
+      printf '%s\n' 'Could not write the GitHub step summary. See the job log.' >&2
+      unset GITHUB_STEP_SUMMARY
+    fi
   fi
 }
 
