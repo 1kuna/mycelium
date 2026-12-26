@@ -225,18 +225,6 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 	}
 }
 
-func (c *ColdTier) shortfall() (uint64, error) {
-	free, total, err := c.hot.disk(c.hot.root)
-	floor := c.hot.floor
-	if floor == 0 {
-		floor = Floor(total)
-	}
-	// Start at the worker cache's established headroom target so copies
-	// can age before admission reaches the hard floor.
-	target := max(min(total/5, 150*gib), floor+min(c.hot.Demand(), ^uint64(0)-floor))
-	return target - min(target, free), err
-}
-
 // Visited says which files may not stay on this machine, which only helps the
 // queue out: each goes once its copy on the share has aged. Call it before Run.
 func (c *ColdTier) Visited(by func() (map[string]bool, error)) { c.visitors = by }
@@ -254,7 +242,7 @@ func (c *ColdTier) visiting() (map[string]bool, error) {
 // demote removes local files whose copies have aged, and copies more to age.
 // A file that fails is set aside. An error means none can make room now.
 func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, error) {
-	need, err := c.shortfall()
+	need, err := c.hot.shortfall()
 	if err != nil {
 		return 0, 0, err
 	}
@@ -326,7 +314,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		// A large transfer can outlast the shortage that triggered it.
 		copied, _ := c.copies.cold(ref.SHA256)
 		if removed || prepared && previous.ready != copied.ready {
-			need, err = c.shortfall()
+			need, err = c.hot.shortfall()
 			if err != nil {
 				return count, reclaimed, err
 			}
