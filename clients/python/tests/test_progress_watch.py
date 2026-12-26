@@ -1,5 +1,4 @@
 """#1016: calls wait while the queue progresses and fail when it stalls."""
-import json
 import threading
 import unittest
 from urllib.error import URLError

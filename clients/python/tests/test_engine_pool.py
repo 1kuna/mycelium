@@ -12,17 +12,14 @@ WINDOW = 272000
 
 
 def linear(base=22 * GIB, per_token=11 * 1024, per_sequence=70 << 20):
-    calls = []
-
     def measure(parallel, pool):
-        calls.append((parallel, pool))
         return base + per_token * pool + per_sequence * parallel
-    return measure, calls
+    return measure
 
 
 class SizeTests(unittest.TestCase):
     def test_fills_grant_beside_one_full_window(self):
-        measure, _ = linear()
+        measure = linear()
         budget = 29 * GIB
         parallel, pool = engine.size(measure, budget, WINDOW)
         self.assertGreaterEqual(pool, WINDOW)
@@ -33,18 +30,18 @@ class SizeTests(unittest.TestCase):
         self.assertGreater(measure(parallel, pool), budget - 256 * 11 * 1024 - (70 << 20))
 
     def test_exact_window_runs_one_turn(self):
-        measure, _ = linear()
+        measure = linear()
         parallel, pool = engine.size(measure, measure(1, WINDOW), WINDOW)
         self.assertEqual((parallel, pool), (1, WINDOW))
 
     def test_grant_below_one_window_refuses(self):
-        measure, _ = linear()
+        measure = linear()
         with self.assertRaises(RuntimeError):
             engine.size(measure, measure(1, WINDOW) - 1, WINDOW)
 
     def test_underestimated_slope_shrinks_until_the_projection_fits(self):
-        slopes = linear(per_token=8 * 1024)[0]
-        actual = linear(per_token=14 * 1024)[0]
+        slopes = linear(per_token=8 * 1024)
+        actual = linear(per_token=14 * 1024)
         calls = iter(range(10**6))
 
         def measure(parallel, pool):
