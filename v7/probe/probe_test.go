@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/v7/anygpu"
 	"mycelium/v7/contract"
 )
 
@@ -118,6 +119,25 @@ func TestRestartKeepsTheFingerprint(t *testing.T) {
 	}
 	if torn := read(65702932, "1", 2); torn == "" || read(65702928, "1", 2) != torn {
 		t.Fatal("an unreadable record was not replaced")
+	}
+}
+
+// A proof made before an update of the driver, or of the system that brings it,
+// or on another kind of GPU, says nothing of this machine.
+func TestFormVersionHoldsForOneSystem(t *testing.T) {
+	version := func(systems ...string) string {
+		var devices []contract.Device
+		for i, s := range systems {
+			devices = append(devices, contract.Device{ID: strconv.Itoa(i), System: s, Fingerprint: s + t.Name() + strconv.Itoa(i)})
+		}
+		return formVersion(devices)
+	}
+	mac := version("Apple M4 macOS 27.2 26C1")
+	if mac == version("Apple M4 macOS 27.3 26D1") || mac == version("Apple M5 macOS 27.2 26C1") || mac == anygpu.Version() {
+		t.Error("another system has the same version")
+	}
+	if version("a", "b") != version("b", "a", "a") {
+		t.Error("the same GPUs in another order have another version")
 	}
 }
 

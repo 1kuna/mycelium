@@ -3,6 +3,7 @@ package worker
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,8 @@ func TestFormReportDecides(t *testing.T) {
 		plain   bool
 		refused string
 		again   bool // it shows nothing, and the job runs again
+		command string
+		unseen  bool // the check could not see everything
 	}{
 		"translated":               {report: `{"checked":{"add":3},"random":1}` + "\n"},
 		"refused but exited 0":     {report: `{"refused":"compiled NVIDIA kernels"}` + "\n", refused: "compiled NVIDIA kernels"},
@@ -24,14 +27,19 @@ func TestFormReportDecides(t *testing.T) {
 		"half a report":            {report: `{"checked":{"add":3}}` + "\n" + `{"mismatch":{"op":"at`, again: true},
 		"never reached PyTorch":    {refused: "does not go through PyTorch"},
 		"a job without a new form": {plain: true},
+		"alone from a script":      {report: `{"checked":{"add":3},"random":1}` + "\n", command: "sh run.sh", unseen: true},
+		"alone from the start":     {command: "python3 -Iu train.py", refused: "starts Python without the translation"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := &attempt{dirs: contract.AttemptDirs{Tmp: t.TempDir(), Scratch: t.TempDir()}}
-			a.launch.Trial = contract.TrialCheck
+			a.launch.Trial, a.launch.Command, a.dirs.Work = contract.TrialCheck, strings.Fields(tc.command), t.TempDir()
+			if err := os.WriteFile(filepath.Join(a.dirs.Work, "run.sh"), []byte("set -e\npython prepare.py && python -E train.py\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			if !tc.plain {
 				a.launch.Variant.Form = &contract.Form{Kind: contract.FormGPU, From: "xpu", Check: true}
 			}
-			install, err := installForm(&a.launch, a.dirs)
+			install, err := installForm(&a.launch, a.dirs, "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -45,8 +53,10 @@ func TestFormReportDecides(t *testing.T) {
 				t.Errorf("env = %v", env)
 			}
 			if tc.report != "" {
-				if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], "1.jsonl"), []byte(tc.report), 0o600); err != nil {
-					t.Fatal(err)
+				for name, body := range map[string]string{"1.jsonl": `{"begun": ["check"]}` + "\n" + tc.report, "starts": "1.jsonl\n"} {
+					if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], name), []byte(body), 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			// macOS deletes an ended job's temp folder with its account.
@@ -64,6 +74,9 @@ func TestFormReportDecides(t *testing.T) {
 			if tc.refused == "" {
 				if !res.Success || len(res.Outputs) != 1 || (res.Form == nil) != tc.plain || !tc.plain && !res.Form.Random && res.Form.Mismatch == "" {
 					t.Errorf("result = %+v", res)
+				}
+				if !tc.plain && slices.ContainsFunc(res.Form.Unchecked, func(op string) bool { return strings.Contains(op, "python -E") }) != tc.unseen {
+					t.Errorf("unchecked = %v", res.Form.Unchecked)
 				}
 				return
 			}

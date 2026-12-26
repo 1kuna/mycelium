@@ -217,6 +217,9 @@ func TestInstallAndReport(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasSuffix(name, ".jsonl") {
+			appendTo(t, filepath.Join(env["ANYGPU_LOG"], starts), name+"\n")
+		}
 		return path
 	}
 	write("7-1.jsonl", `{"begun":["check"],"check_skipped":{"aten::x":1}}
@@ -227,23 +230,84 @@ func TestInstallAndReport(t *testing.T) {
 {"checked":{"aten::y":1}}
 {"mismatch":{"op":"aten.x","what":"error 1"}}
 {"checked":{"aten::y":2},"blank":{"aten::eq":1}}
+{"unseen":"python -I x.py"}
 {"random":1}
 `)
 	write("7-2.jsonl", `{"begun":["check"],"refused":"compiled NVIDIA kernels"}
 {"checked":{"aten::y":1,"aten::z":1},"blank":{"aten::eq":3}}
 `)
-	want := Report{Loaded: true, Refused: []string{"compiled NVIDIA kernels"}, Mismatch: []string{"aten.x: error 1"}, Checked: 5, Random: 1, Unchecked: []string{"never", "x"}, Blank: []string{"eq"}}
+	want := Report{Loaded: true, Refused: []string{"compiled NVIDIA kernels"}, Mismatch: []string{"aten.x: error 1"}, Checked: 5, Random: 1, Unchecked: []string{NotSeen("python -I x.py"), "never", "x"}, Blank: []string{"eq"}}
 	if r, err := ReadReport(dir); err != nil || !reflect.DeepEqual(r, want) {
 		t.Errorf("report = %+v, %v; want %+v", r, err, want)
 	}
-	// A disk that filled up in the middle of a line, or before the first.
-	for name, body := range map[string]string{"8-1.jsonl": "{\"checked\":{\"aten::y\":1}}\n{\"mismatch\":{\"op\":\"at", "9.cut": ""} {
+	// A disk that filled up in the middle of a line, or before the first, and a
+	// file whose beginning is gone.
+	for name, body := range map[string]string{"8-1.jsonl": "{\"begun\":[]}\n{\"checked\":{\"aten::y\":1}}\n{\"mismatch\":{\"op\":\"at", "8-2.jsonl": "{\"checked\":{\"aten::y\":1}}\n", "9.cut": ""} {
 		cut := write(name, body)
 		if r, err := ReadReport(dir); !errors.Is(err, ErrCut) || len(r.Mismatch) != 1 || r.Checked < 5 {
 			t.Errorf("%s = %+v, %v; want ErrCut and all it did say", name, r, err)
 		}
 		if err := os.Remove(cut); err != nil {
 			t.Fatal(err)
+		}
+		if strings.HasSuffix(name, ".jsonl") {
+			// The program took away what a process said.
+			if r, err := ReadReport(dir); !errors.Is(err, ErrCut) {
+				t.Errorf("without %s = %+v, %v; want ErrCut", name, r, err)
+			}
+			if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], starts), []byte("7-1.jsonl\n7-2.jsonl\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.RemoveAll(env["ANYGPU_LOG"]); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := ReadReport(dir); !errors.Is(err, ErrCut) {
+		t.Errorf("without any report = %+v, %v; want ErrCut", r, err)
+	}
+}
+
+func appendTo(t *testing.T, path, line string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err == nil {
+		_, err = f.WriteString(line)
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A Python the layer can't get into is noticed in a job's command and in the
+// scripts it names. Others are none of its business.
+func TestUnseen(t *testing.T) {
+	dir := t.TempDir()
+	for command, want := range map[string]bool{
+		"python train.py":                                false,
+		"python -u -W ignore -m train -E":                false,
+		"/env/bin/python3.12 -uE train.py":               true,
+		"python -X dev -I train.py":                      true,
+		"python -S -c pass":                              true,
+		"cpython -E":                                     false,
+		"cd x && python -c 'print(1)' && python3 -I t":   true,
+		"env -i python train.py":                         true,
+		"env -u PYTHONPATH python train.py":              true,
+		"env LANG=C python train.py":                     false,
+		"PYTHONPATH=/x python train.py":                  true,
+		"export PYTHONPATH=$PYTHONPATH:.; python x":      false,
+		"export PYTHONPATH=\"/x:$PYTHONPATH\"; python x": false,
+		"unset PYTHONPATH":                               true,
+	} {
+		if got := Unseen([]string{"sh", "-c", command}, dir); (got != "") != want {
+			t.Errorf("%s = %q, want %v", command, got, want)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte("set -e\n"+command+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Unseen([]string{"bash", "run.sh"}, dir); (got != "") != want {
+			t.Errorf("a script with %s = %q, want %v", command, got, want)
 		}
 	}
 }

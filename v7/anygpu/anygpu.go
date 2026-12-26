@@ -16,10 +16,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 //go:embed shim/*.py
@@ -42,6 +44,38 @@ var Version = sync.OnceValue(func() string {
 	return hex.EncodeToString(h.Sum(nil))[:16]
 })
 
+// alone finds, in a command or a shell script, a Python that starts without the
+// layer, because it is told to ignore its environment (-E, -I) or its
+// sitecustomize (-S), or gets another PYTHONPATH. Both languages read it.
+const alone = `(?:^|[\s;&|()'"/])python[\d.]*(?:\s+(?:-[bBdiOPqRsuvx]+|-[WX]\s*\S+|--\S+))*\s+-[bBdiOPqRsuvx]*[EIS]` +
+	`|\benv\s[^;&|\n]*(?:-i|--ignore-environment|-u\s*PYTHONPATH)\s[^;&|\n]*python` +
+	`|\bPYTHONPATH=[^\s$]*(?:[\s;&|]|$)|\bunset\s[^;&|\n]*PYTHONPATH`
+
+var aloneIn = regexp.MustCompile(alone)
+
+// Unseen returns the part of a job's command, or of a shell script it names,
+// that starts a Python without the layer. The layer itself notices those that
+// a Python starts. dir is where the command runs.
+func Unseen(command []string, dir string) string {
+	if m := aloneIn.FindString(strings.Join(command, " ")); m != "" {
+		return strings.TrimSpace(m)
+	}
+	for _, word := range command {
+		if !filepath.IsAbs(word) {
+			word = filepath.Join(dir, word)
+		}
+		if i, err := os.Stat(word); err != nil || !i.Mode().IsRegular() || i.Size() > 1<<20 || filepath.Ext(word) == ".py" {
+			continue
+		}
+		if b, err := os.ReadFile(word); err == nil && utf8.Valid(b) {
+			if m := aloneIn.Find(b); m != nil {
+				return strings.TrimSpace(string(m))
+			}
+		}
+	}
+	return ""
+}
+
 // Mode says how one run treats the program.
 type Mode string
 
@@ -50,6 +84,10 @@ const (
 	Check Mode = "check" // also redo the first of each operation on the CPU
 	Noise Mode = "noise" // Check, with rounding-sized noise, to see how far the answer moves by itself
 )
+
+// starts, among the reports, has the name of every process's own on a line. One
+// that is gone is missed that way.
+const starts = "starts"
 
 // Install writes the layer under dir and returns the variables that load it
 // into every Python process of a job written for from ("cuda", "xpu" or "metal").
@@ -74,7 +112,10 @@ func Install(dir, from string, mode Mode, run string) (map[string]string, error)
 			return nil, err
 		}
 	}
-	env := map[string]string{"ANYGPU": string(Run), "ANYGPU_FROM": from, "ANYGPU_LOG": reports, "PYTHONPATH": code}
+	if err := os.WriteFile(filepath.Join(reports, starts), nil, 0o644); err != nil {
+		return nil, err
+	}
+	env := map[string]string{"ANYGPU": string(Run), "ANYGPU_FROM": from, "ANYGPU_LOG": reports, "ANYGPU_ALONE": alone, "PYTHONPATH": code}
 	if mode == Check || mode == Noise {
 		env["ANYGPU"] = string(Check)
 	}
@@ -96,15 +137,23 @@ type Report struct {
 	Mismatch []string `json:"mismatch,omitempty"` // operations that disagreed with the CPU
 	Checked  int      `json:"checked,omitempty"`
 	Random   int      `json:"random,omitempty"` // random draws, which differ between makers
-	// Unchecked are operations nothing could judge, at least once.
+	// Unchecked are operations nothing could judge, at least once, and Pythons
+	// that ran without the layer.
 	Unchecked []string `json:"unchecked,omitempty"`
 	// Blank are operations that agreed, but gave the same number all over.
 	Blank []string `json:"blank,omitempty"`
 }
 
-// ErrCut is a report with something missing, as when a disk filled up. The run
+// ErrCut is a report with something missing, as when a disk filled up or the
+// program deleted it. The run
 // shows nothing either way and has to be repeated. What it did say holds.
 var ErrCut = errors.New("translation report: a process could not write all of it")
+
+// NotSeen says, among what nothing could judge, that a command ran without the
+// layer.
+func NotSeen(command string) string {
+	return "a Python that ran without the check (" + command + ")"
+}
 
 // ReadReport collects the reports under the directory given to Install. Each
 // start of a process has a file and adds a line for each thing it saw, at
@@ -116,13 +165,22 @@ func ReadReport(dir string) (Report, error) {
 		return out, err
 	}
 	cut, _ := filepath.Glob(filepath.Join(Reports(dir), "*.cut"))
-	whole := len(cut) == 0
+	begun, err := os.ReadFile(filepath.Join(Reports(dir), starts))
+	whole := len(cut) == 0 && err == nil
+	gone := map[string]bool{}
+	for name := range strings.Lines(string(begun)) {
+		gone[strings.TrimSpace(name)] = true
+	}
 	for _, name := range names {
 		b, err := os.ReadFile(name)
 		if err != nil {
 			return out, err
 		}
 		out.Loaded = true
+		if !gone[filepath.Base(name)] || !bytes.HasPrefix(b, []byte(`{"begun":`)) {
+			whole = false
+		}
+		delete(gone, filepath.Base(name))
 		waits := map[string]string{} // kinds of calls none of which could be judged so far
 		for line := range bytes.Lines(b) {
 			var r struct {
@@ -134,6 +192,7 @@ func ReadReport(dir string) (Report, error) {
 				Blank    map[string]int
 				Unjudged map[string]string
 				Judged   string
+				Unseen   string
 			}
 			if json.Unmarshal(line, &r) != nil || line[len(line)-1] != '\n' {
 				whole = false
@@ -155,6 +214,9 @@ func ReadReport(dir string) (Report, error) {
 			for op := range r.Blank {
 				out.Blank = append(out.Blank, strings.TrimPrefix(op, "aten::"))
 			}
+			if r.Unseen != "" {
+				out.Unchecked = append(out.Unchecked, NotSeen(r.Unseen))
+			}
 			maps.Copy(waits, r.Unjudged)
 			delete(waits, r.Judged)
 		}
@@ -165,7 +227,7 @@ func ReadReport(dir string) (Report, error) {
 	slices.Sort(out.Unchecked)
 	slices.Sort(out.Blank)
 	out.Unchecked, out.Blank = slices.Compact(out.Unchecked), slices.Compact(out.Blank)
-	if !whole {
+	if !whole || len(gone) > 0 {
 		return out, ErrCut
 	}
 	return out, nil

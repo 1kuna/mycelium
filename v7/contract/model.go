@@ -130,7 +130,7 @@ type Inventory struct {
 	MovesJobs bool `json:"moves_jobs,omitempty"` // it is set to (NodeConfig.MovesJobs), ready for it now or not
 
 	Forms       []string `json:"forms,omitempty"`        // derived forms this worker can run (Form.Kind)
-	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation; proofs belong to it
+	FormVersion string   `json:"form_version,omitempty"` // of its GPU translation, and of the GPU and driver it runs on; proofs belong to it
 }
 
 // OOMDAdvice says what it means that systemd-oomd watches unit, and how an
@@ -319,6 +319,7 @@ type Device struct {
 	Unified     bool   `json:"unified,omitempty"`
 	Guest       bool   `json:"guest,omitempty"` // WSL GPU, only global memory readings
 	Fault       string `json:"fault,omitempty"` // worker-quarantined device names its fault
+	System      string `json:"-"`               // what its answers come from beside a program's packages: the kind of GPU, and its driver or the OS that brings one
 }
 
 func (d Device) UnifiedCUDA() bool { return d.Unified && d.Platform == "cuda" }
