@@ -78,7 +78,7 @@ func TestEmptyUploadRecreatedAfterRenameWithExpiryMarker(t *testing.T) {
 	if err := store.Remove(t.Context(), ref); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.createUpload(ref); err != nil {
+	if _, err := store.createUpload(ref); err != nil {
 		t.Fatal(err)
 	}
 	st, err := store.readUpload(ref.SHA256)
