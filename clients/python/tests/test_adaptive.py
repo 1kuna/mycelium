@@ -112,6 +112,42 @@ class AdaptiveTests(unittest.TestCase):
                 self.assertTrue(holds)
                 self.assertGreaterEqual(holds[-1], holds[0])
 
+    def test_wait_deadline_uses_queue_clock_across_new_year(self):
+        from datetime import datetime, timedelta
+        before = datetime.fromisoformat("2026-12-31T23:59:30-05:00")
+        deadline = "2027-01-01T05:00:30.000000000Z"
+        for skew in (-180, 180):
+            for finishes in (True, False):
+                with self.subTest(skew=skew, finishes=finishes):
+                    clock = Clock()
+                    clock.time = lambda: before.timestamp() + skew + clock.now
+                    client = Client(token="fixture")
+                    client._clock = clock
+                    requests = []
+
+                    def respond(request, **kwargs):
+                        if request.get_method() == "GET":
+                            return Reply({"id": "job", "state": "succeeded"})
+                        seconds = json.loads(request.data)["seconds"]
+                        if requests:
+                            clock.now += seconds
+                        requests.append(seconds)
+                        state = "succeeded" if finishes and clock.now >= 40 else "running"
+                        queue_time = (before + timedelta(seconds=clock.now)).isoformat()
+                        return Reply({"queue_time": queue_time, "jobs": [{
+                            "id": "job", "state": state, "revision": 1,
+                            "spec": {"deadline": deadline},
+                        }]})
+
+                    client._urlopen = respond
+                    if finishes:
+                        self.assertEqual(client.wait("job", timeout=80)["state"], "succeeded")
+                        self.assertEqual(clock.now, 40)
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, "job is still running"):
+                            client.wait("job", timeout=80)
+                        self.assertEqual(clock.now, 60)
+
     def test_retry_after_no_retry_count_limit_and_owner_timeout(self):
         for status in (429, 503):
             for signal in ("7", "Thu, 05 Nov 2026 12:00:07 GMT"):

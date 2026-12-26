@@ -1697,7 +1697,11 @@ class Client:
                        or type(row.get("revision")) is not int or row["revision"] <= 0
                        for job_id, row in zip(job_ids, rows))):
             raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply"}')
-        return [_job_reply(row) for row in rows]
+        try:
+            queue_time = _queue_timestamp(reply["queue_time"]) if "queue_time" in reply else self._clock.time()
+        except (ValueError, TypeError, OverflowError):
+            raise APIError(502, '{"code":"job_reply_invalid","error":"invalid wait reply queue time"}') from None
+        return [_job_reply(row) for row in rows], queue_time
 
     def wait(self, job_id: str | list[str], *, timeout: float | None = None,
              verbose: bool = False, stop_on_intervention: bool = False):
@@ -1724,8 +1728,9 @@ class Client:
             raise ValueError("job IDs must be nonempty strings")
         pending = dict.fromkeys(ids)
         jobs, results, notices = {}, {}, {}
-        owner_end = None if timeout is None or timeout == math.inf else self._clock.monotonic() + timeout
-        end = owner_end
+        job_ends = {}
+        owner_end = math.inf if timeout is None else self._clock.monotonic() + timeout
+        end = None if owner_end == math.inf else owner_end
         recovery = _QueueRecovery(self._clock, self._jitter)
 
         def timed_out():
@@ -1739,14 +1744,8 @@ class Client:
 
         def refresh_deadline():
             nonlocal end
-            end = owner_end
-            for job_id in pending:
-                job = jobs.get(job_id, {})
-                deadline = (job.get("spec") or {}).get("deadline")
-                if deadline and job["state"] not in TERMINAL:
-                    until = _queue_timestamp(deadline) - self._clock.time()
-                    job_end = self._clock.monotonic() + until
-                    end = job_end if end is None else min(end, job_end)
+            earliest = min(owner_end, min(job_ends.values(), default=math.inf))
+            end = None if earliest == math.inf else earliest
 
         def remaining_budget():
             remaining = math.inf if end is None else end - self._clock.monotonic()
@@ -1774,12 +1773,18 @@ class Client:
                 after = {key: jobs[key]["revision"] for key in batch if key in jobs}
                 # Allow a transport recovery period for transit beyond the hold.
                 transport_timeout = max(self.timeout or 0, seconds + RECOVERY_PERIOD)
-                observations = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                observations, queue_time = self._wait_batch(batch, after, seconds, transport_timeout, deadline=end)
+                received_at = self._clock.monotonic()
                 interventions = {}
                 for original, row in zip(batch, observations):
                     if "spec" not in row and "spec" in jobs.get(original, {}):
                         row["spec"] = jobs[original]["spec"]
                     jobs[original] = row
+                    deadline = (row.get("spec") or {}).get("deadline")
+                    if deadline and row["state"] not in TERMINAL:
+                        job_ends[original] = received_at + (_queue_timestamp(deadline) - queue_time)
+                    else:
+                        job_ends.pop(original, None)
                     action = _wait_notice(row, actionable_only=True)
                     if stop_on_intervention and action:
                         interventions[row["id"]] = row
@@ -1819,6 +1824,8 @@ class Client:
                         pending[job_id] = None
                         jobs[job_id] = {**row, **observed, "revision": row["revision"]}
                     if original != job_id:
+                        if original in job_ends:
+                            job_ends[job_id] = job_ends.pop(original)
                         ids = [job_id if key == original else key for key in ids]
                     if observed is not row:
                         refresh_deadline()

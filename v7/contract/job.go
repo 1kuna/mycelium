@@ -510,7 +510,8 @@ type WaitRequest struct {
 }
 
 type WaitReply struct {
-	Jobs []WaitState `json:"jobs"`
+	Jobs      []WaitState `json:"jobs"`
+	QueueTime time.Time   `json:"queue_time,omitzero"` // queue clock when these job states were read
 }
 
 type WaitState struct {

@@ -225,7 +225,8 @@ class BatchWaitTests(unittest.TestCase):
         running = {"id": "job", "state": "running", "revision": 1,
                    "spec": {"deadline": "2026-11-05T13:00:02.5+01:00"}}
         terminal = {"id": "job", "state": "succeeded", "revision": 2}
-        with patch.object(client, "_wait_batch", side_effect=[[running], [terminal]]) as poll, \
+        at = client._clock.time()
+        with patch.object(client, "_wait_batch", side_effect=[([running], at), ([terminal], at)]) as poll, \
                 patch.object(client, "_read_job", return_value=terminal):
             self.assertEqual(client.wait("job"), terminal)
         self.assertEqual(poll.call_args.kwargs["deadline"], 2.5)
@@ -293,7 +294,7 @@ class BatchWaitTests(unittest.TestCase):
             clock.now += min(.01, timeout) if timeout is not None else .01
             if len(calls) > 1:
                 raise HTTPError("http://fixture.invalid/api/wait", 503, "busy", {}, Reply({}))
-            return [{"id": "job", "state": "running", "revision": 1, "spec": {"deadline": "2026-11-05T12:00:01Z"}}]
+            return [{"id": "job", "state": "running", "revision": 1, "spec": {"deadline": "2026-11-05T12:00:01Z"}}], clock.time()
         def read(job_id, **kwargs):
             reads.append(job_id)
             return {"id": job_id, "state": "running", "spec": {"deadline": "2026-11-05T12:00:01Z"}}
