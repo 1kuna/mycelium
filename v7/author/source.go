@@ -273,7 +273,12 @@ func (pl *plan) freezeSource(ctx context.Context, dest string) (fileRef, map[str
 		var pipe io.ReadCloser
 		if pipe, err = cmd.StdoutPipe(); err == nil {
 			if err = cmd.Start(); err == nil {
-				err = errors.Join(copyTar(pipe, s, b), cmd.Wait())
+				err = copyTar(pipe, s, b)
+				if err != nil {
+					// Git may still be writing when the tar reader stops.
+					pipe.Close()
+				}
+				err = errors.Join(err, cmd.Wait())
 			}
 		}
 	default:
