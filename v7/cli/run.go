@@ -461,7 +461,14 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
 		if err != nil {
-			err = fail(exitInfra, "%s accepted, but the local receipt update failed: %s; next: myce wait %s", job.ID, oneLine(err.Error()), job.ID)
+			cause := "the local receipt could not be updated"
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				cause = "a local receipt file is missing"
+			case errors.Is(err, os.ErrPermission):
+				cause = "permission denied updating the local receipt"
+			}
+			err = fail(exitInfra, "%s accepted, but %s; next: myce wait %s", job.ID, cause, job.ID)
 		}
 	}
 	unlock()

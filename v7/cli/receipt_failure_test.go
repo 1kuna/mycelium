@@ -39,7 +39,8 @@ func TestEntryRunReportsAcceptedJobWhenReceiptIsLost(t *testing.T) {
 			lines := strings.Split(strings.TrimSpace(diagnostic), "\n")
 			last := lines[len(lines)-1] // The Python wrapper uses the last diagnostic line.
 			if code != 125 || !strings.Contains(last, jobID+" accepted") ||
-				!strings.Contains(last, "myce wait "+jobID) {
+				!strings.Contains(last, "receipt file is missing") || !strings.Contains(last, "myce wait "+jobID) ||
+				strings.Contains(last, ".mycelium/receipts") {
 				t.Fatalf("run exited %d: stdout %q, stderr %q", code, out, diagnostic)
 			}
 			if idOnly && out != jobID+"\n" {
