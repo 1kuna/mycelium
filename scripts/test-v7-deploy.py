@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import DEFAULT, Mock, patch
 
@@ -23,6 +25,26 @@ def fake_publish(cfg, out, version, ledger, target):
 
 
 class ReleaseTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_windows_runtime_check_preserves_first_go_failure(self):
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/main-quick.yml").read_text()
+        step = workflow.split("- name: Test Windows Job Object custody and default subprocess streams\n", 1)[1]
+        body = dedent(step.split("run: |\n", 1)[1].split("\n      - name:", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "step.ps1"
+            script.write_text(
+                "$ErrorActionPreference = 'stop'\n"
+                "function go {\n"
+                "  & $env:FIXTURE_PYTHON -c 'import sys; sys.exit(17 if sys.argv[1] == \"fail\" else 0)' "
+                "$(if ($args -contains './v7/runtime') { $env:RUNTIME_RESULT } else { 'pass' })\n"
+                "}\n" + body + "\nexit $LASTEXITCODE\n"
+            )
+            for result, want in (("pass", 0), ("fail", 17)):
+                run = subprocess.run(["pwsh", "-NoProfile", "-File", script],
+                                     env=dict(os.environ, FIXTURE_PYTHON=sys.executable, RUNTIME_RESULT=result),
+                                     capture_output=True, text=True, timeout=20)
+                self.assertEqual(run.returncode, want, run.stderr)
+
     def test_resume_after_lost_approval_and_offline_return(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = dict(ledger=tmp, publisher_url="https://example.test")
