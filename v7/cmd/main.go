@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -72,6 +73,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return roleExit(stderr, errors.New("usage: myce queue claim [QUEUE_DB]"))
 			}
 			return roleExit(stderr, install.Claim(append(args, "")[2], stdout))
+		case len(args) > 1 && args[0] == "queue" && (args[1] == "read" || args[1] == "copy"):
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			return roleExit(stderr, lookAtQueue(ctx, args[1], args[2:], stdout, stderr))
 		case len(args) > 1 && args[0] == "queue" && args[1] == "check-storage":
 			inventory := len(args) == 3 && args[2] == "--inventory"
 			if len(args) != 2 && !inventory {
@@ -220,26 +225,10 @@ func queueRole(args []string) error {
 			go srv.Serve(l)
 		}
 	}
+	if n.Unknown != "" {
+		fmt.Fprintf(os.Stderr, "queue: config.json has a setting this release doesn't know, %s, so no job is rebuilt for another GPU until that is corrected or removed\n", n.Unknown)
+	}
 	root := filepath.Dir(n.DB)
-	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, Retention: n.FileRetention, NASRoot: n.NASRoot, Hook: hook, NotifyAllow: allow, Planner: n.Planner, RebuildFor: n.RebuildFor, Shadow: n.Shadow,
-		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
-	// Opening can check or rebuild the database first, and can wait for its
-	// disk. A crash at any point of that is safe, so a stop does not wait.
-	opened := context.AfterFunc(ctx, func() { os.Exit(0) })
-	var q *dev.QueueNode
-	err = startup.Wait(ctx, "the queue's database and file store", func() (err error) {
-		if cfg.FileStore, err = dev.ReadFileStoreConfig(n.DB); err == nil {
-			q, err = dev.NewQueue(cfg)
-		}
-		return err
-	})
-	if !opened() {
-		select {} // the stop came first
-	}
-	if err != nil {
-		return err
-	}
-	defer q.Close()
 	var cert tls.Certificate
 	if err = startup.Wait(ctx, "the queue's joining identity", func() (err error) {
 		cert, pin, err = install.LoadIdentity(install.IdentityPath(root))
@@ -252,6 +241,51 @@ func queueRole(args []string) error {
 		return err
 	}
 	replaced := binaryReplaced(exe)
+	cfg := dev.QueueConfig{DB: n.DB, Clock: contract.SystemClock{}, NASRoot: n.NASRoot, Hook: hook,
+		API: api.Options{Token: token, Release: version, Local: &contract.CompactLocal{Queue: n.Queue, Host: n.Host}}}
+	// Opening can check or rebuild the database first, and can wait for its
+	// disk or for another machine that runs the queue. A crash at any point of
+	// that is safe, so a stop does not wait.
+	opened := context.AfterFunc(ctx, func() { os.Exit(0) })
+	runs := make(chan struct{})
+	go whileStandingBy(runs, replaced)
+	var q *dev.QueueNode
+	err = startup.Wait(ctx, "the queue's database and file store", func() (err error) {
+		if cfg.FileStore, err = dev.ReadFileStoreConfig(n.DB); err != nil {
+			return err
+		}
+		member, err := queueMember(n, token, cert, cfg.FileStore.SeatStore())
+		if err != nil {
+			return err
+		}
+		if cfg.Standby, cfg.Leaves = member, nil; !n.Standbys {
+			cfg.Standby, cfg.Leaves = nil, member
+		}
+		at, err := dev.StandBy(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		if n.Member { // as its home was set up when this machine last heard
+			settings, err := homeSettings(n)
+			if err != nil {
+				return errors.Join(err, at.Release())
+			}
+			n.Use(settings)
+			allow, cfg.FileStore = n.NotifyAllow, at.SharedStore(n.NASRoot, settings.Store)
+			member.Package.Settings = settings
+		}
+		cfg.Retention, cfg.NotifyAllow, cfg.Planner, cfg.RebuildFor, cfg.RebuildOnly, cfg.Shadow = n.FileRetention, allow, n.Planner, n.RebuildFor, n.RebuildOnly, n.Shadow
+		q, err = at.Open(cfg)
+		return err
+	})
+	close(runs)
+	if !opened() {
+		select {} // the stop came first
+	}
+	if err != nil {
+		return err
+	}
+	defer q.Close()
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
@@ -301,6 +335,9 @@ func queueRole(args []string) error {
 	go serve(plain)
 	if joining != nil {
 		go serve(tls.NewListener(joining, joiningTLS))
+	}
+	q.Serving()
+	if joining != nil {
 		identity := install.IdentityPath(root)
 		if notice := install.HomeNotice(identity); notice != "" {
 			fmt.Fprintln(os.Stderr, "myce queue:", notice)
@@ -318,6 +355,7 @@ func queueRole(args []string) error {
 	}()
 	select {
 	case <-ctx.Done():
+		q.HandOver()
 		if upgraded.Load() {
 			return errUpgraded
 		}
@@ -327,6 +365,23 @@ func queueRole(args []string) error {
 			return errUpgraded
 		}
 		return err
+	}
+}
+
+// whileStandingBy starts the approved release here once the worker installed
+// it: both run one binary. The members don't all do so at the same moment.
+func whileStandingBy(runs <-chan struct{}, replaced func() bool) {
+	for {
+		select {
+		case <-runs:
+			return
+		case <-time.After(10*time.Second + rand.N(20*time.Second)):
+			if replaced() {
+				if err := reexec(); err != nil {
+					fmt.Fprintln(os.Stderr, "myce queue:", err)
+				}
+			}
+		}
 	}
 }
 
@@ -425,6 +480,7 @@ func workerRole(args []string) (err error) {
 			fmt.Fprintf(os.Stderr, "worker: sound can last until the next machine check: %v\n", err)
 		}
 	}()
+	go install.HoldQueue(ctx, n, c, configPath)
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),

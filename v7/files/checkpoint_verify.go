@@ -35,10 +35,7 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 	corrupt := f != nil
 	var coldErr error
 	if s.cold != nil {
-		cold, info, gone, err := s.cold.find(ref.SHA256, ref.SizeBytes)
-		if gone {
-			return false, err
-		}
+		cold, info, err := s.cold.find(ref.SHA256, ref.SizeBytes)
 		coldErr = err
 		if cold != nil {
 			defer cold.Close()
@@ -145,5 +142,5 @@ func (s *Store) repairCheckpoint(ctx context.Context, ref contract.FileRef, sour
 		return err
 	}
 	defer unlock()
-	return s.placeLocked(ref, tmp, true)
+	return s.placeLocked(ref, tmp, true, false)
 }

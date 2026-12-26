@@ -24,8 +24,8 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/plan"
 	"mycelium/v7/procenv"
+	"mycelium/v7/room"
 )
 
 // attempt is one exact attempt this worker holds. Its goroutine (life) owns
@@ -69,14 +69,14 @@ type attempt struct {
 	proc            contract.Process
 	supervisor      contract.Process // suspended launch or environment step charged to this grant
 	refusedSequence uint64
-	refusedDisk     *contract.DiskRetry
-	refusedRAM      *contract.RAMRetry
+	refused         *contract.Refusal
 	dropped         string // how dropping file cache for this launch went; "" didn't try
 	stop            *stopReq
 	mayMove         bool          // NodeConfig.MovesJobs
 	stays           string        // why its last save failed for good: it can't leave this machine
 	killing         bool          // a stop has an outstanding drain
 	filesStay       bool          // see contract.AttemptReport
+	held            string        // the same
 	background      bool          // the tree yields to the owner, or to what outranks it: see backgroundRule
 	keeps           float64       // cores that its processes may still use as before
 	changing        bool          // it is on its way there, or back
@@ -92,6 +92,8 @@ type attempt struct {
 	saveProgress    contract.SaveProgress
 	saveAdvancedAt  time.Time
 	quiet           quiet
+	check           quiet // of the extension's check that runs now
+	checking        bool
 	checkpoint      *contract.FileCheckpoint
 	cleanupSince    time.Time // private installer still owns this grant after cancellation
 	cleanupPending  *env.BuildCleanupPending
@@ -129,7 +131,7 @@ func (w *worker) newAttempt(l contract.Launch, rec record) *attempt {
 func (a *attempt) report() contract.AttemptReport {
 	at := a.mainStarted()
 	r := contract.AttemptReport{Ref: a.ref, Phase: a.phase, Stopping: a.stop != nil, Started: at != nil, StartedAt: at, Cause: a.cause,
-		RefusedDisk: a.refusedDisk, RefusedRAM: a.refusedRAM, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
+		Refused: a.refused, RefusalLog: a.refusalLog, ApplicationProgress: a.progress}
 	r.CanMove, r.StaysWhy = a.leaving()
 	if a.live() && a.stop == nil {
 		r.Priority = cmp.Or(a.priority, "normal")
@@ -147,6 +149,9 @@ func (a *attempt) report() contract.AttemptReport {
 		r.RefusedSequence = a.refusedSequence
 	}
 	r.PrivateData, r.FilesStay = a.rec.PrivateData, a.filesStay
+	if a.phase == contract.PhaseExited {
+		r.Held = a.held[:min(len(a.held), 300)]
+	}
 	r.LaunchProofSHA256 = a.rec.LaunchProofSHA256
 	r.EnvironmentView = a.rec.EnvironmentView
 	if a.phase == contract.PhaseReleased {
@@ -174,7 +179,10 @@ func (a *attempt) live() bool {
 	return a.proc != nil && !a.letGo && a.phase != contract.PhaseExited && a.phase != contract.PhaseReleased
 }
 
-// inGuest is whether a machine that may save jobs whole runs this one in a guest.
+// inGuest is whether a machine that may save jobs whole runs this one in a
+// guest. A queue from before Spec.Stays set SavesWhole for all of these too, and
+// a job it launched can start again from its record. Go by SavesWhole alone once
+// no such queue is left.
 func inGuest(l *contract.Launch, devices []contract.Device) bool {
 	return l.SavesWhole && !l.Variant.Network && !l.Variant.Sidecars && len(devices)+len(l.Variant.SidecarEnvironments) == 0 && l.Extension == nil && !l.Check
 }
@@ -201,12 +209,8 @@ func (a *attempt) leaving() (move, why string) {
 		return contract.MoveSaves, ""
 	case a.launch.NoRetainedData:
 		return "", "this machine keeps nothing of its jobs"
-	case len(a.launch.Devices) != 0:
-		return "", "a program on a GPU can't be frozen whole, and it keeps no saves"
-	case a.launch.SavesWhole && a.launch.Variant.Network:
-		return "", "it uses the network, and would have another address where it carries on"
 	}
-	return "", "it runs directly on this machine and keeps no saves"
+	return "", cmp.Or(a.launch.StaysWhy, "it runs directly on this machine and keeps no saves")
 }
 
 // stuck reports a killed setup step that only the kernel still holds.
@@ -336,6 +340,12 @@ func privateLaunch(l *contract.Launch) {
 	l.RetainEnvironment, l.CacheOnly = false, false
 }
 
+// keepsEnvironment reports that l's environment goes to this machine's cache
+// although the rest of its files are deleted with it.
+func (w *worker) keepsEnvironment(l *contract.Launch) bool {
+	return l.KeepEnvironment && w.cfg.Node.StorageRole != contract.NoRetainedData
+}
+
 // startLocked takes a start directive. The custody record is written before
 // anything else so a crash at any later point leaves something to clean.
 func (w *worker) startLocked(l contract.Launch) {
@@ -354,7 +364,9 @@ func (w *worker) startLocked(l contract.Launch) {
 	w.wg.Add(1)
 	if !ok {
 		a.cause = &contract.Cause{Operation: "start", Class: "host", Code: "attempt_identity_invalid"}
-	} else if w.setupFreeLocked() < 0 {
+	} else if w.setupUsedLocked() > max(w.setupLimitLocked(), w.setupOffered) {
+		// The queue granted this within the limit it was told. A reading that
+		// went stale since only lowers what the next check-in offers.
 		a.cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseSetupBusy}
 	} else if err := w.writeRecordLocked(a, rec); err != nil {
 		log.Printf("worker: %s: custody record: %v", name, err)
@@ -365,7 +377,7 @@ func (w *worker) startLocked(l contract.Launch) {
 		return
 	}
 	if a.cause.Code == contract.CauseDiskHeadroom {
-		a.refusedDisk = diskRefusal(w.sample, nil)
+		a.refused = diskRefusal(w.sample, nil)
 		w.requestSample()
 	}
 	a.phase = contract.PhaseRefused
@@ -377,6 +389,11 @@ func (w *worker) startLocked(l contract.Launch) {
 func (w *worker) life(a *attempt) {
 	defer w.wg.Done()
 	res := a.rec.Result
+	launched := func() {}
+	if res == nil && a.proc == nil {
+		launched = w.claim(&a.launch)
+	}
+	defer launched()
 	if a.replay && !w.prepareReplay(a) {
 		return
 	}
@@ -388,6 +405,7 @@ func (w *worker) life(a *attempt) {
 			res = w.launch(a)
 		}
 	}
+	launched()
 	if res == nil && a.proc != nil {
 		supervise := w.supervise
 		if a.launch.Pipeline != nil {
@@ -505,7 +523,19 @@ func (w *worker) prepareEnvironment(a *attempt, req contract.EnvRequest) (_ cont
 				return handoff()
 			}
 		}
-		return w.trackSupervisor(a, spec)
+		done := w.trackSupervisor(a, spec)
+		w.mu.Lock()
+		a.check, a.checking, a.reading.SetupQuiet = quiet{}, spec.Check, 0
+		w.mu.Unlock()
+		return func() {
+			w.mu.Lock()
+			a.checking = false
+			w.mu.Unlock()
+			done()
+		}
+	}
+	if w.keepsEnvironment(&a.launch) {
+		return w.cfg.Envs.Prepare(a.launchCtx, req)
 	}
 	if a.launch.NoRetainedData {
 		req.AttemptOnly = true
@@ -763,6 +793,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		job := procenv.Attempt(w.environ, l, a.dirs, act, inputs, devices, w.cfg.Node.Host)
 		form(job)
 		w.tools.Activate(job, l.Variant.Tools)
+		env.HideOtherSYCL(job, l.Env, act, l.Variant.Tools)
 		if tmp := w.shortTemp(a.dirs.Tmp); tmp != a.dirs.Tmp {
 			job["TMPDIR"], job["TMP"], job["TEMP"] = tmp, tmp, tmp
 		}
@@ -794,7 +825,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 			Lent:           inGuest(l, devices), // a frozen job knows it by the name it had when lent
 			NoGPUServer:    l.NoGPUServer,
 			Share:          contract.Share(l.Class, l.Priority)}
-		if a.rec.PrivateData && !l.RetainEnvironment {
+		if a.rec.PrivateData && !l.RetainEnvironment && !w.keepsEnvironment(l) {
 			req.PrivateRoot = privateEnvironmentRoot(a.dirs)
 			if npm != nil {
 				req.PrivateRoot = privateNPMRoot(a.dirs)
@@ -810,7 +841,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		act, err = w.prepareEnvironment(a, req)
 		defer act.CloseViews()
 		shared := req.PrivateRoot == "" || act.View != nil || l.Variant.UsesIsolatedImages() || l.Variant.UsesWheelImages()
-		if !l.NoRetainedData && (act.ViewStartFailed || err == nil && shared) {
+		if (!l.NoRetainedData || w.keepsEnvironment(l)) && (act.ViewStartFailed || err == nil && shared) {
 			a.envKeys = append(a.envKeys, act.SidecarKeys...)
 			a.envKeys = append(a.envKeys, act.Key)
 		}
@@ -848,7 +879,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 					Reason: "the extension qualification check failed on this route. Fix the extension or the machine, then run myce extension check"}, err), nil
 			}
 			cause := causeOf(err, contract.CauseEnvironmentBuildFailed)
-			return w.refuse(a, environmentFailure(cause, err), err), nil
+			return w.refuse(a, environmentFailure(cause, err, l.Logs != "none"), err), nil
 		}
 		if l.CheckOnly {
 			return w.checked(a, began, nil), nil
@@ -856,7 +887,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 	}
 	if npm != nil {
 		if err := linkNPMModules(a.dirs.Work, l.Workdir, npm.LockFile, act.Dir, act.Lent); err != nil {
-			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err), err), nil
+			return w.refuse(a, environmentFailure(causeOf(err, contract.CauseEnvironmentBuildFailed), err, l.Logs != "none"), err), nil
 		}
 	}
 	command, sidecars := l.Command, l.Sidecars
@@ -893,7 +924,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}
-	if l.SavesWhole {
+	if inGuest(l, devices) {
 		spec.Save = a.dirs.Checkpoint
 	}
 	// Only the first executable of a plain, frozen eval can be witnessed
@@ -1188,8 +1219,8 @@ func (w *worker) refreshAfterLaunchFault(cause *contract.Cause) {
 	w.requestSample()
 }
 
-func diskRefusal(sample contract.Sample, err error) *contract.DiskRetry {
-	reading := sample.DiskRetry("")
+func diskRefusal(sample contract.Sample, err error) *contract.Refusal {
+	reading := sample.OutOfDisk("")
 	reading.Need = files.RefusedNeed(err)
 	reading.Content, reading.ContentBytes = files.RefusedContent(err)
 	if !files.KeptRoom(err) { // the sample may be from before others wrote
@@ -1212,19 +1243,18 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 	if pressure != nil {
 		cause = pressure
 	}
-	var refusedDisk *contract.DiskRetry
-	var refusedRAM *contract.RAMRetry
+	var refused *contract.Refusal
 	if cause.Code == contract.CauseDiskHeadroom {
 		w.mu.Lock()
-		refusedDisk = diskRefusal(w.sample, err)
+		refused = diskRefusal(w.sample, err)
 		w.mu.Unlock()
 		w.requestSample()
 	} else if !cause.ReservationSuperseded() {
 		if cause.Code == contract.CauseMemoryHeadroom {
 			w.mu.Lock()
-			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+			reading := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
 			w.mu.Unlock()
-			refusedRAM = &reading
+			refused = &reading
 		}
 		w.refreshAfterLaunchFault(cause)
 	}
@@ -1263,10 +1293,7 @@ func (w *worker) refuse(a *attempt, cause *contract.Cause, err error) *contract.
 		}
 	}
 	w.mu.Lock()
-	a.phase, a.cause, a.refusalLog, a.refusedDisk = contract.PhaseRefused, cause, refusalLog, refusedDisk
-	if refusedRAM != nil {
-		a.refusedRAM = refusedRAM
-	}
+	a.phase, a.cause, a.refusalLog, a.refused = contract.PhaseRefused, cause, refusalLog, refused
 	var miss *env.CacheMiss
 	if errors.As(err, &miss) {
 		// Withdraw the stale publication in the same check-in as its
@@ -1348,18 +1375,8 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
 	mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-	if reason := plan.ReservationBlocker(&mv, lane.RAMPool, a.launch.Devices); reason != "" {
-		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], ramEvidence(&mv))
-		// What dropping cache still gives is no lack: the next launch has it dropped.
-		short, atOnce := plan.Shortfall(&mv, a.launch.Devices)
-		for _, pl := range w.sample.Pools {
-			if pl.Name == "ram" {
-				if atOnce {
-					short -= min(short, pl.ReleasableBytes)
-				}
-				a.refusedRAM = &contract.RAMRetry{At: w.sample.At, Usable: pl.Launches(atOnce), Short: short}
-			}
-		}
+	if reason := room.Refuses(&mv, lane.RAMPool, a.launch.Devices, w.clock.Now()); reason != "" {
+		log.Printf("worker: %v: launch refused: %s; expected_bytes=%d %s", a.ref, reason, a.launch.Expected["ram"], w.ramEvidence(&mv))
 		return w.refuseRAMLocked(a, reason)
 	}
 	return nil
@@ -1422,21 +1439,18 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 			}
 		}
 		mv := w.memoryViewLocked(w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB))
-		return plan.LaunchShortfall(&mv, a.launch.Devices), cache, free
+		return room.Short(&mv, a.launch.Devices, w.clock.Now()), cache, free
 	}
 	helps := func() bool { short, cache, _ := need(); return short > 0 && short <= cache }
 	if !helps() {
 		return
 	}
-	// One drop serves every launch of the plans made before it.
+	// Launches that wait together share one drop: the new reading shows its
+	// room. Cache can fill that again while a launch still stages its files.
 	w.dropping.Lock()
 	defer w.dropping.Unlock()
 	w.readMemory(ctx)
-	planned := a.launch.PlannedOn
-	w.mu.Lock()
-	served := w.droppedAt > 0 && (planned.Session != w.session || planned.Sequence < w.droppedAt)
-	w.mu.Unlock()
-	if served || !helps() || ctx.Err() != nil {
+	if !helps() || ctx.Err() != nil {
 		return
 	}
 	_, promised, before := need()
@@ -1445,7 +1459,6 @@ func (w *worker) freeRoom(ctx context.Context, a *attempt) {
 	w.readMemory(ctx)
 	short, _, after := need()
 	w.mu.Lock()
-	w.droppedAt = w.sample.Sequence
 	a.dropped = " after the worker dropped file cache"
 	if err != nil {
 		a.dropped = " and the worker could not drop file cache"
@@ -1475,36 +1488,42 @@ func (w *worker) readMemory(ctx context.Context) {
 	}
 }
 
-// memoryViewLocked charges a reading with every grant this worker holds, for
-// the planner's accounting. Cache the worker could still drop counts as in
-// use: a launch needs what is free now. The caller holds w.mu.
+// memoryViewLocked charges a reading with every attempt this worker holds, each
+// at what it counts for. Cache the worker could still drop counts as in use: a
+// launch needs what is free now. The caller holds w.mu.
 func (w *worker) memoryViewLocked(s contract.Sample) contract.MachineView {
 	s.Pools = slices.Clone(s.Pools)
 	for i := range s.Pools {
 		s.Pools[i].ReleasableBytes = 0
 	}
+	s.Relieves = true
 	mv := contract.MachineView{Sample: s, Inventory: w.inventory, BuildRAM: w.cleanupRAMLocked()}
+	atLeast := func(peak uint64, need map[string]uint64) map[string]uint64 {
+		if peak > need["ram"] {
+			if need = maps.Clone(need); need == nil {
+				need = map[string]uint64{}
+			}
+			need["ram"] = peak
+		}
+		return need
+	}
 	for ref, held := range w.attempts {
 		if !held.holdsResources() {
 			continue
 		}
-		expected := held.launch.Expected
-		if peak := held.reading.HighWater["ram"]; peak > expected["ram"] {
-			expected = maps.Clone(expected)
-			if expected == nil {
-				expected = map[string]uint64{}
-			}
-			expected["ram"] = peak
+		a, peak := contract.RunningAttempt{Ref: ref, Class: held.launch.Class, Devices: held.launch.Devices}, held.reading.HighWater["ram"]
+		if a.Expected = atLeast(peak, held.launch.Expected); w.counts[ref] != nil {
+			a.Known = atLeast(peak, w.counts[ref])
 		}
-		mv.Running = append(mv.Running, contract.RunningAttempt{Ref: ref, Expected: expected, Devices: held.launch.Devices})
+		mv.Running = append(mv.Running, a)
 	}
 	return mv
 }
 
 // ramEvidence records the reading behind a memory decision and the room it
 // left, so a later review doesn't have to infer either.
-func ramEvidence(mv *contract.MachineView) string {
-	return mv.Sample.RAMEvidence(plan.Room(mv), len(mv.Running))
+func (w *worker) ramEvidence(mv *contract.MachineView) string {
+	return mv.Sample.RAMEvidence(room.RAM(mv, w.clock.Now()), len(mv.Running))
 }
 
 // devicesFor resolves the launch's devices against this machine's inventory
@@ -1645,14 +1664,14 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	w.requestSample()
 	stop := a.rec.Stopped
 	reading, pipelineFault, beside := a.reading, a.pipelineFault, a.beside.load()
-	var ramAtExit *contract.RAMRetry
+	var ramAtExit *contract.Refusal
 	if exit.OOM || exit.Cause != nil && exit.Cause.Code == contract.CauseMemoryHeadroom ||
 		pipelineFault != nil && pipelineFault.Code == contract.CauseMemoryHeadroom {
-		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).RAMRetry("")
+		snapshot := w.sample.WithInteractiveReserve(a.launch.InteractiveReserveGB).OutOfRAM("")
 		ramAtExit = &snapshot
 	}
 	res := w.baseResult(a)
-	res.RefusedDisk = a.refusedDisk
+	res.Refused = a.refused
 	res.Run = w.clock.Now().Sub(a.rec.StartedAt)
 	if a.deviceUse.observed && !a.deviceUse.uncertain && end.After(a.rec.StartedAt) {
 		res.Run = end.Sub(a.rec.StartedAt)
@@ -1671,6 +1690,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 	}
 	if res.Run > 0 && reading.CPUSeconds > 0 {
 		res.CPUCores = reading.CPUSeconds / res.Run.Seconds()
+		res.CPU = &contract.CPUUse{Seconds: reading.CPUSeconds, WaitedSeconds: reading.Waited.Seconds()}
 	}
 	res.Disk, res.Beside = reading.Disk, beside
 	if !exit.Signaled {
@@ -1751,7 +1771,7 @@ func (w *worker) settle(a *attempt, exit contract.Exit) *contract.AttemptResult 
 		}
 	}
 	if res.Cause != nil && res.Cause.Code == contract.CauseMemoryHeadroom {
-		res.RefusedRAM = ramAtExit
+		res.Refused = ramAtExit
 	}
 	if stop == nil {
 		w.formResult(a, &res)
@@ -2081,7 +2101,13 @@ func (w *worker) deliver(a *attempt, res contract.AttemptResult) {
 func (w *worker) retry(a *attempt, op func() error) error {
 	for {
 		err := op()
-		if err == nil || !retryable(err) || a.ctx.Err() != nil {
+		again := err != nil && retryable(err) && a.ctx.Err() == nil
+		w.mu.Lock()
+		if a.held = ""; again {
+			a.held = err.Error()
+		}
+		w.mu.Unlock()
+		if !again {
 			return err
 		}
 		select {
@@ -2113,7 +2139,7 @@ func refused(err error) bool {
 // change by asking again, nor will a local file error or an invalid
 // checkpoint; a lost connection or a 5xx will.
 func retryable(err error) bool {
-	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) {
+	if errors.Is(err, contract.ErrStale) || errors.Is(err, context.Canceled) || errors.Is(err, contract.ErrCheckpointInvalid) || errors.Is(err, errNotWorthSending) || errors.Is(err, errSpool) {
 		return false
 	}
 	var api *contract.APIError
@@ -2340,7 +2366,8 @@ func causeOf(err error, code string) *contract.Cause {
 	return first
 }
 
-func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
+// logs says whether the reason may quote the installer.
+func environmentFailure(cause *contract.Cause, err error, logs bool) *contract.Cause {
 	if cause.LaunchFaultCode() != "" || cause.Code == contract.CauseFormRefused {
 		return cause
 	}
@@ -2367,6 +2394,9 @@ func environmentFailure(cause *contract.Cause, err error) *contract.Cause {
 	}
 	if exit, _ := env.InstallerEvidence(err); exit != "" {
 		cause.Reason += " (" + exit + ")"
+	}
+	if why := env.ResolverReason(err); logs && why != "" {
+		cause.Reason += ": " + why
 	}
 	return cause
 }

@@ -468,7 +468,7 @@ Derive costs from the same committed facts on every member. No per-turn
 writes, model state or new consensus commands. Snapshot under `q.mu`,
 plan and do I/O outside it, recheck custody before publication.
 
-**Weights.** Use [fleet storage](design-fleet-storage.md#what-travels)
+**Weights.** Use [fleet storage](files.md#two-kept-copies-with-or-without-a-nas)
 for target, draft, tokenizer, adapters and processors. Pin repository,
 full revision, complete file selection, sizes and SHA-256. Authorize
 before cache lookup. Elect one downloader per scoped miss, coalesce
@@ -479,7 +479,7 @@ snapshots are evictable. Import unique checkpoints as durable inputs with
 the required independent copies. Keep pinned runtimes in the locked
 environment or verified inputs. Remove per-attempt runtime downloads.
 
-Feed predicted reuse into [base placement](design-fleet-storage.md#placement-without-tuning).
+Feed predicted reuse into [base placement](files.md#two-kept-copies-with-or-without-a-nas).
 Charge the [same ledger](design-fleet-storage.md#one-capacity-ledger)
 for downloads, extraction, private copies, builds, qualification, scratch
 and overlap, once per shared allocation. Preserve disk floors including
@@ -594,13 +594,10 @@ An external engine owner can hand over a pinned manifest and release
 the process before a qualified job starts. Attaching to unmanaged
 processes would bypass admission, isolation and exact resource handback.
 
-## Risks and questions for Zach
+## Risks
 
 Sparse measurements can misrank mixed traffic. Compare predictions with
 real completion times by bucket and remeasure outliers. Quality suites
 can miss regressions. Revoke suspect recipes and extend the failing case.
 One gateway outage interrupts streams even with a healthy replicated
 queue. Journal recovery restores capacity. Callers retry interrupted turns.
-
-- Which model should join the first one for native acceptance? I suggest
-  a smaller vision model so the same run covers OCR and another host class.

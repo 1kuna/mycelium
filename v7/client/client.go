@@ -34,6 +34,9 @@ type Config struct {
 	HTTP                      *http.Client
 	// RetryOutput receives queue restart notices. It defaults to os.Stderr.
 	RetryOutput io.Writer
+	// SlowedOutput is told when myce quiet slows an upload. It defaults to
+	// RetryOutput.
+	SlowedOutput io.Writer
 }
 
 // Joining is the private joining file (mode 0600) in r6.77's format, so the
@@ -44,17 +47,20 @@ type Joining struct {
 	Fingerprint string `json:"fingerprint"` // hex SHA-256 of the queue's certificate (DER)
 	Token       string `json:"token"`
 	Address     string `json:"address,omitempty"`
+
+	Others []string `json:"others,omitempty"` // every address the queue may run at (seats.go)
 }
 
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
-	base        *url.URL
-	token       string
-	pin         string
-	hc          *http.Client
-	retryOutput io.Writer
-	retryMu     sync.Mutex
-	period      time.Duration // transport recovery period (RFC 6298's one second)
+	base         *url.URL
+	token        string
+	pin          string
+	hc           *http.Client
+	retryOutput  io.Writer
+	slowedOutput io.Writer
+	retryMu      sync.Mutex
+	period       time.Duration // transport recovery period (RFC 6298's one second)
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -73,16 +79,15 @@ func New(c Config) (*Client, error) {
 // savedAddress reaches the queue where the joining file says it is now: when
 // the queue's address changes, this machine's worker finds it and saves that,
 // and a command already waiting goes on.
-func savedAddress(queue, file, pin string) *http.Transport {
+func savedAddress(queue, file, pin string) http.RoundTripper {
 	t := contract.PinnedTransport(pin)
-	dial := t.DialContext
-	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue && strings.HasPrefix(j.Address, "https://") {
-			addr = strings.TrimPrefix(j.Address, "https://")
+	ToSeats(t, func(addr string) []string {
+		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue {
+			return j.Seats()
 		}
-		return dial(ctx, network, addr)
-	}
-	return t
+		return nil
+	}, nil)
+	return NoteSeats(file, t)
 }
 
 func joining(c *Config) (pin string, err error) {
@@ -109,7 +114,10 @@ func build(c Config, pin string) (*Client, error) {
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
+	if c.SlowedOutput == nil {
+		c.SlowedOutput = c.RetryOutput
+	}
+	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, slowedOutput: c.SlowedOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An
@@ -173,6 +181,13 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 			err = json.Unmarshal(data, &cfg)
 		}
 		if err == nil {
+			// A setting this release doesn't know may be a misspelled limit
+			// on what is rebuilt, so then nothing is.
+			strict := json.NewDecoder(bytes.NewReader(data))
+			strict.DisallowUnknownFields()
+			if e := strict.Decode(new(contract.NodeConfig)); e != nil {
+				cfg.Unknown, cfg.RebuildFor = strings.TrimPrefix(e.Error(), "json: unknown field "), []string{}
+			}
 			return cfg, nil
 		}
 		last = err
@@ -316,7 +331,7 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 
 // exchange gives each attempt its own progress watch. Only replay-safe
 // requests are resent after an ambiguous failure. A 429 is a refusal and
-// can be retried even for writes.
+// can be retried even for writes, and so can one that waits for file copies.
 func (c *Client) exchange(ctx context.Context, r request, read func(*http.Response) error) error {
 	delay := c.period
 	reported := false
@@ -333,7 +348,7 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		if errors.As(err, &api) {
 			retryAfter = api.RetryAfter
 		}
-		rateLimited := api != nil && api.Status == http.StatusTooManyRequests
+		rateLimited := api != nil && (api.Status == http.StatusTooManyRequests || api.Code == contract.CodeFileCopyPending)
 		if r.singleAttempt {
 			return err
 		}
@@ -346,9 +361,7 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 			if !r.isWait() {
 				notice = "myce: queue appears to be restarting; retrying"
 			}
-			c.retryMu.Lock()
-			fmt.Fprintln(c.retryOutput, notice)
-			c.retryMu.Unlock()
+			c.say(notice)
 		}
 		pause := max(delay, retryAfter)
 		if rateLimited {
@@ -362,6 +375,15 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 		case <-time.After(pause):
 		}
 	}
+}
+
+func (c *Client) say(notice string)       { c.tell(c.retryOutput, notice) }
+func (c *Client) saySlowed(notice string) { c.tell(c.slowedOutput, notice) }
+
+func (c *Client) tell(w io.Writer, notice string) {
+	c.retryMu.Lock()
+	defer c.retryMu.Unlock()
+	fmt.Fprintln(w, notice)
 }
 
 func (r request) queueUnavailable(err error) bool {
@@ -489,10 +511,13 @@ func (e *StalledError) api(r request) error {
 // for four of its own measured request periods (never under four transport
 // recovery periods). A check-in instead uses the measured reply allowance
 // from the start of the exchange. A long-poll is watched only after its hold.
+// While the queue answers others but not this call, it says so, less and less
+// often: the call may be far back in a long line, or its reply lost.
 func (c *Client) watch(ctx context.Context, r request) error {
 	started := time.Now()
 	progressAt, window, wait := started, 4*c.period, c.period+r.hold
 	checkin := r.method+" "+r.path == contract.RouteCheckin
+	var said time.Duration
 	var last *contract.QueueProgress
 	for {
 		select {
@@ -522,6 +547,10 @@ func (c *Client) watch(ctx context.Context, r request) error {
 				progressAt = now
 			}
 			last = &p
+		}
+		if waited := now.Sub(started) - r.hold; progressAt.Equal(now) && waited >= max(window, 2*said) && !strings.HasPrefix(r.path, "/api/workers/") {
+			said = waited
+			c.say(fmt.Sprintf("myce: no answer after %s, still waiting. The queue itself is working", waited.Round(time.Second)))
 		}
 		quiet := now.Sub(progressAt)
 		if quiet >= window {

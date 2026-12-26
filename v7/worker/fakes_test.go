@@ -808,6 +808,18 @@ func (h *harness) cycle() {
 	h.w.cycle(h.ctx)
 }
 
+// recorded waits for the attempt records being written. Their disk is real, so
+// a test that counts steps of a fake clock can't let one pass meanwhile.
+func (h *harness) recorded() {
+	h.w.mu.Lock()
+	attempts := slices.Collect(maps.Values(h.w.attempts))
+	h.w.mu.Unlock()
+	for _, a := range attempts {
+		h.w.lockRecord(a)
+		h.w.mu.Unlock()
+	}
+}
+
 func (h *harness) report(ref contract.AttemptRef) (contract.AttemptReport, bool) {
 	for _, r := range h.api.last().Attempts {
 		if r.Ref == ref {

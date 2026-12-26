@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -53,19 +54,16 @@ type Job struct {
 	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
 	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
-	// Refused counts each machine's host-side launch refusals for this job
-	// since its last start there.
-	Refused        map[string]int                               `json:"refused,omitempty"`
-	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
+	// Refusals are why machines could not take this job, each until it starts there.
+	Refusals contract.Refusals `json:"refusals,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
 	// Thrown is what stops for other work cost it since its last save.
 	Thrown time.Duration `json:"thrown,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
-	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
-	OutputLosses    int                           `json:"output_losses,omitempty"` // attempts whose outputs could not be read
-	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
-	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
+	GPUServerLosses int `json:"gpu_server_losses,omitempty"`
+	OutputLosses    int `json:"output_losses,omitempty"` // attempts whose outputs could not be read
+	MemoryKills     int `json:"memory_kills,omitempty"`  // runs in a row that the kernel killed for memory
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`
@@ -73,14 +71,11 @@ type Job struct {
 	StartBy       *time.Time         `json:"start_by,omitempty"`  // production start deadline, set when the job becomes ready
 	PausedAt      *time.Time         `json:"paused_at,omitempty"` // when the current pause began
 
-	// StartWait pauses the relative production window for capacity or a build.
-	StartWait      *time.Time `json:"start_wait,omitempty"`
-	StartBuildWait *BuildWait `json:"start_build_wait,omitempty"`
+	// StartWait is when the plan's current wait paused the relative production window.
+	StartWait *time.Time `json:"start_wait,omitempty"`
 
 	// ReplacementRelease keeps a reclaim guarded after its attempt leaves the live ledger.
 	ReplacementRelease *ReplacementRelease `json:"replacement_release,omitempty"`
-
-	// Limit immediate placement retries across grants and leader changes.
 
 	FinishedAt  *time.Time `json:"finished_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
@@ -252,8 +247,8 @@ type Attempt struct {
 	PipelineSettledAt  *time.Time `json:"pipeline_settled_at,omitempty"` // when this resident last finished with an item
 
 	DiskRoom      map[string]uint64                `json:"disk_room,omitempty"` // volume -> free room at the grant, after a disk refusal there
+	RAMRoom       uint64                           `json:"ram_room,omitempty"`  // free RAM at the grant
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
-	Aside         int64                            `json:"aside,omitempty"` // contract.Start.Aside
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`
@@ -309,6 +304,7 @@ type Attempt struct {
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
 	Disk              *contract.DiskUse            `json:"disk,omitempty"`
 	Beside            *contract.Load               `json:"beside,omitempty"`
+	CPU               *contract.CPUUse             `json:"cpu,omitempty"`
 	EnvironmentView   *contract.EnvironmentView    `json:"environment_view,omitempty"`
 	LastSave          time.Time                    `json:"last_save,omitzero"`
 	Peaks             map[string]contract.PoolPeak `json:"peaks,omitempty"`
@@ -391,26 +387,20 @@ func SubmissionID(project, key string) string { return project + "\x00" + key }
 // Preparation is the durable receipt of one build on a worker. It
 // describes the build only. The plan joins it to the jobs waiting on it.
 type Preparation struct {
-	Fingerprint   string              `json:"fingerprint,omitempty"`
-	BuildElapsed  time.Duration       `json:"build_elapsed,omitempty"`
-	DiskBytes     uint64              `json:"disk_bytes,omitempty"`
-	ID            string              `json:"id"`
-	Key           string              `json:"key"`
-	Form          *contract.FormBuild `json:"form,omitempty"`          // it is rebuilt for another GPU
-	ProgressUntil time.Time           `json:"progress_until,omitzero"` // end of the latest installer progress
-	Recovering    bool                `json:"recovering,omitempty"`    // waiting for the successor's first complete cache inventory
-	Fault         *BuildFault         `json:"fault,omitempty"`         // the worker's failure report, until the next plan settles it
-	Ended         bool                `json:"ended,omitempty"`         // the build is over; the next plan credits paused start windows, then clears it
+	Fingerprint  string              `json:"fingerprint,omitempty"`
+	BuildElapsed time.Duration       `json:"build_elapsed,omitempty"`
+	DiskBytes    uint64              `json:"disk_bytes,omitempty"`
+	ID           string              `json:"id"`
+	Key          string              `json:"key"`
+	Form         *contract.FormBuild `json:"form,omitempty"`       // it is rebuilt for another GPU
+	Recovering   bool                `json:"recovering,omitempty"` // waiting for the successor's first complete cache inventory
+	Fault        *BuildFault         `json:"fault,omitempty"`      // the worker's failure report, until the next plan settles it
+	Ended        bool                `json:"ended,omitempty"`      // the build is over; the next plan clears it
 }
 
-// End stops the build's progress now. The receipt stays until the next plan
-// pass, which ends the start windows paused on it with credit up to here.
-func (p Preparation) End(now time.Time) *Preparation {
-	if now.Before(p.ProgressUntil) {
-		p.ProgressUntil = now
-	}
-	p.Ended = true
-	p.Recovering = false
+// End marks the build over. The receipt stays until the next plan pass.
+func (p Preparation) End() *Preparation {
+	p.Ended, p.Recovering = true, false
 	return &p
 }
 
@@ -419,23 +409,6 @@ func (p Preparation) End(now time.Time) *Preparation {
 type BuildFault struct {
 	Cause *contract.Cause `json:"cause"`
 	Log   string          `json:"log,omitempty"`
-}
-
-// BuildWait links a paused start window to shared preparation progress.
-type BuildWait struct {
-	Machine string `json:"machine"`
-	Receipt string `json:"receipt"`
-}
-
-// BuildProgress is the last instant covered by this exact preparation
-// receipt. Expiry of progress evidence ends the wait.
-func (j *Job) BuildProgress(receipts []*Preparation) *time.Time {
-	for _, p := range receipts {
-		if j.StartBuildWait != nil && p.ID == j.StartBuildWait.Receipt {
-			return &p.ProgressUntil
-		}
-	}
-	return nil
 }
 
 // RegisteredExtension persists registration order independently of the
@@ -487,11 +460,16 @@ type Machine struct {
 	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
-	// LoadFailures outlives each engine that failed, so its recipe isn't tried here again.
-	LoadFailures map[contract.WorkKey]map[string]contract.LaunchFailure `json:"load_failures,omitempty"`
+	// Refusals outlive each engine that failed to load, so its recipe isn't tried here again.
+	Refusals map[contract.WorkKey]contract.Refusals `json:"refusals,omitempty"`
 }
 
-// UnmarshalJSON also reads the one receipt a machine had room for before.
+func (m *Machine) Worker() contract.WorkerID {
+	return contract.WorkerID{Session: m.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint}
+}
+
+// UnmarshalJSON also reads the one receipt a machine had room for before, and
+// why engines failed to load in its old form.
 func (m *Machine) UnmarshalJSON(data []byte) error {
 	type plain Machine
 	row := struct {
@@ -503,6 +481,13 @@ func (m *Machine) UnmarshalJSON(data []byte) error {
 	}
 	if row.Preparation != nil && len(m.Preparations) == 0 {
 		m.Preparations = []*Preparation{row.Preparation}
+	}
+	if len(m.Refusals) == 0 {
+		old, err := readOldRefusals(data)
+		if err != nil {
+			return err
+		}
+		m.Refusals = old.ofMachine()
 	}
 	return nil
 }
@@ -540,15 +525,21 @@ func (m *Machine) SetBuild(p *Preparation) {
 // File is one entry of the file reference index. Seen is the latest time a
 // holder named the file or a holder finished; retention compares it.
 type File struct {
-	contract.FileRef
+	contract.OwnedFile
 	Seen time.Time `json:"seen"`
 }
 
 // PolicyDoc is the owner policy document and its revision.
 type PolicyDoc struct {
 	Revision uint64 `json:"revision"`
-	YAML     string `json:"yaml"`
+	// Every release so far refuses to open a queue whose YAML has a rule it
+	// doesn't know. YAML leaves the newer rules out and Full has them all.
+	YAML string `json:"yaml"`
+	Full string `json:"full,omitempty"`
 }
+
+// Text is the document as its owner wrote it.
+func (p PolicyDoc) Text() string { return cmp.Or(p.Full, p.YAML) }
 
 // Use is one project's decayed slot-seconds for fair share.
 type Use struct {
@@ -672,17 +663,28 @@ func (t *Tx) Submission(project, key string) (*Submission, error) {
 
 func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
-// SeeFiles records that a holder named refs at time at.
-func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
+// SeeFiles records that holders named refs at time at. A file keeps every
+// owner it was ever named for.
+func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	if !t.write {
 		return errReadOnly
 	}
 	var rows []File
-	named := map[string]bool{"": true}
+	named := map[string]int{}
 	for _, r := range refs {
-		if !named[r.SHA256] {
-			named[r.SHA256] = true
-			rows = append(rows, File{FileRef: r, Seen: at})
+		if r.SHA256 == "" {
+			continue
+		}
+		i, ok := named[r.SHA256]
+		if r.For == nil {
+			r.For = nobody
+		}
+		if !ok {
+			named[r.SHA256] = len(rows)
+			rows = append(rows, File{OwnedFile: r, Seen: at})
+		} else if was := rows[i].For; !maps.Equal(was, r.For) {
+			rows[i].For = maps.Clone(r.For)
+			maps.Copy(rows[i].For, was)
 		}
 	}
 	if len(rows) == 0 {
@@ -692,9 +694,16 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 	if err != nil {
 		return err
 	}
+	// Storing the bytes of a file again names nobody, so it changes nothing
+	// about whose the file is.
+	// A row from an earlier release says that its owners weren't noted.
+	const had = `CASE WHEN json_type(CAST(files.data AS TEXT), '$.for') IS NULL THEN json_set(CAST(files.data AS TEXT), '$.for', json('{"` + contract.OwnersEarlier + `":1}')) ELSE CAST(files.data AS TEXT) END`
+	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
-		ON CONFLICT(id) DO UPDATE SET data=excluded.data, seen=excluded.seen WHERE files.seen < excluded.seen`, at.UnixNano(), string(data))
+		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
+			THEN json_patch(`+had+`, `+sent+`)
+			ELSE json_patch(`+sent+`, `+had+`) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
 }
 
@@ -702,12 +711,26 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.FileRef) error {
 // however recently they were named.
 func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 	for _, r := range refs {
-		if err := t.Put(Files, r.SHA256, File{FileRef: r, Seen: Dropped}, Dropped.UnixNano()); err != nil {
+		var row File
+		ok, err := t.Get(Files, r.SHA256, &row)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			row.For = nobody
+		} else if row.For == nil {
+			row.For = map[string]int{contract.OwnersEarlier: 1}
+		}
+		row.FileRef, row.Seen = r, Dropped // whose it was still counts if something names it again
+		if err := t.Put(Files, r.SHA256, row, Dropped.UnixNano()); err != nil {
 			return err
 		}
 	}
 	return nil
 }
+
+// nobody owns an upload until something names it.
+var nobody = map[string]int{}
 
 // Dropped is when a file nobody will want again was last seen.
 var Dropped = time.Unix(0, 1).UTC()

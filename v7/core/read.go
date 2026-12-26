@@ -3,7 +3,6 @@ package core
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -83,15 +82,21 @@ func (q *Queue) lookup(id string) *store.Job {
 
 // Job answers GET /api/jobs/{id}.
 func (q *Queue) Job(ctx context.Context, id string) (contract.Job, error) {
-	q.mu.Lock()
-	return q.readJob(q.find(id))
+	q.mu.RLock()
+	j, err := q.find(id)
+	return q.replyJob(j, err, q.mu.RUnlock)
 }
 
-// readJob snapshots the detailed reply and releases q.mu before doing
-// eligibility checks or reading retained attempts and pieces.
+// readJob is replyJob for a decision, which holds q.mu.
 func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
+	return q.replyJob(j, err, q.mu.Unlock)
+}
+
+// replyJob snapshots the detailed reply and unlocks q.mu before doing
+// eligibility checks or reading retained attempts and pieces.
+func (q *Queue) replyJob(j *store.Job, err error, unlock func()) (contract.Job, error) {
 	if err != nil {
-		q.mu.Unlock()
+		unlock()
 		return contract.Job{}, err
 	}
 	out, est := q.project(j), q.estimatesAt(q.clock.Now())
@@ -115,7 +120,7 @@ func (q *Queue) readJob(j *store.Job, err error) (contract.Job, error) {
 		}
 		variants, ext = q.variants[j.ID], q.extensionFor(j.Spec)
 	}
-	q.mu.Unlock()
+	unlock()
 	markRefused(&out, est)
 	if q.cfg.Portability != nil {
 		out.Portability = q.cfg.Portability(out, variants, ext, view)
@@ -342,6 +347,9 @@ func (q *Queue) project(j *store.Job) contract.Job {
 			out.Pipeline.ReadyAt = cur.PipelineReadyAt
 		}
 		current(&out, j.NewestSave(), cur)
+		if out.Reason == "" {
+			out.Reason = q.setupStatus(j, cur)
+		}
 		if out.Reason == "" && j.State == contract.StateRunning && len(cur.Devices) > 0 {
 			out.Reason = q.gpuPlacement(cur)
 		}
@@ -521,7 +529,7 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	out.AssignedAt, out.StartedAt = tptr(cur.GrantedAt), cur.StartedAt
 	out.WorkerStartedAt = cur.WorkerStartedAt
 	out.ReleaseConfirmed = !cur.Live()
-	out.WorkerSetup, out.Disk, out.Beside = cur.WorkerSetup, cur.Disk, cur.Beside
+	out.WorkerSetup, out.Disk, out.Beside, out.CPU = cur.WorkerSetup, cur.Disk, cur.Beside, cur.CPU
 	out.EnvironmentView = cur.EnvironmentView
 	if out.EnvironmentView == nil && cur.Deletion != nil {
 		out.EnvironmentView = cur.Deletion.EnvironmentView
@@ -536,6 +544,9 @@ func current(out *contract.Job, ck *store.Checkpoint, cur *store.Attempt) {
 	}
 	if cur.StartedAt != nil {
 		out.StartLatencySeconds = cur.StartedAt.Sub(out.WaitingSince).Seconds()
+	}
+	if cur.EndedAt == nil {
+		out.StaysWhy = cur.StaysWhy
 	}
 	if cur.Live() && cur.EndedAt != nil {
 		out.Copies = append(out.Copies, attemptCopy(ck, cur))
@@ -565,8 +576,11 @@ func (q *Queue) gpuPlacement(a *store.Attempt) string {
 
 // reason is a non-terminal job's one reason: core's own, else the plan's.
 func (q *Queue) reason(j *store.Job) *contract.Reason {
-	if j.State == contract.StateRunning {
-		return nil
+	a := q.attempts[store.AttemptID(contract.AttemptRef{Job: j.ID, Attempt: j.Attempt})]
+	if j.State == contract.StateRunning || j.State == contract.StateStopping {
+		if r := q.late(a); r != nil || j.State == contract.StateRunning {
+			return r
+		}
 	}
 	if r := coreReason(j); r != nil {
 		return r
@@ -580,6 +594,33 @@ func (q *Queue) reason(j *store.Job) *contract.Reason {
 	}
 	if q.planPolicyRevision != q.policy.Revision {
 		r.VariantAdvice = nil
+	}
+	return r
+}
+
+// late says what holds up an attempt that ended, or was told to, and should
+// have given its room back by now.
+func (q *Queue) late(a *store.Attempt) *contract.Reason {
+	if a == nil || !a.Live() {
+		return nil
+	}
+	var held string
+	if m := q.machines[a.Machine]; m != nil {
+		held = m.held[a.Ref]
+	}
+	now, due := q.clock.Now(), a.ReleaseBy
+	if due.IsZero() && held != "" && !a.ExitedAt.IsZero() { // without an error it may be sending large outputs
+		due = a.ExitedAt.Add(q.window(a.Machine))
+	}
+	if due.IsZero() || !now.After(due) {
+		return nil
+	}
+	by := now.Add(q.window(a.Machine))
+	r := &contract.Reason{Code: contract.ReasonReleasing, Owner: contract.OwnerMycelium, Machine: a.Machine, By: &by,
+		Clears: "the worker hands in its result", Detail: "it should have left by " + due.Format(time.RFC3339),
+		Next: "Mycelium keeps trying; if this stays, check the worker log on " + a.Machine}
+	if held != "" {
+		r.Detail += ", but the worker can't finish it: " + held
 	}
 	return r
 }
@@ -723,11 +764,8 @@ func (q *Queue) retainedJobs(cutoff int64, visit func(*store.Job) error) error {
 	if cache.rows == nil || len(dirty) != 0 {
 		err := q.read(func(tx *store.Tx) error {
 			save := func(id string, data []byte) error {
-				j := new(store.Job)
-				err := json.Unmarshal(data, j)
-				// Views read names, projects, classes and checkpoints, never a
-				// finished job's input files, which are most of its bytes.
-				j.Spec.Files = nil
+				// Views read names, projects, classes and checkpoints.
+				j, err := store.DecodeSummary(data)
 				cache.rows[id] = j
 				return err
 			}
@@ -915,9 +953,9 @@ func (q *Queue) waitStates(ids []string, after map[string]uint64) (waitSnapshot,
 
 // Logs returns a job's log chunks after seq.
 func (q *Queue) Logs(ctx context.Context, id string, after int64) ([]contract.Log, error) {
-	q.mu.Lock()
+	q.mu.RLock()
 	j, err := q.find(id)
-	q.mu.Unlock()
+	q.mu.RUnlock()
 	if err != nil {
 		return nil, err
 	}

@@ -841,6 +841,36 @@ func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 	}
 }
 
+// A queue may rebuild the jobs of some projects only. Another project's are
+// neither run rebuilt nor checked.
+func TestRebuiltFormsForSomeProjects(t *testing.T) {
+	t.Parallel()
+	for i, known := range []bool{true, false} {
+		for _, listed := range []bool{true, false} {
+			f := newFormRig(t, 1)
+			if known {
+				f.know(t, metalForm, contract.FormResult{Shown: true})
+			}
+			f.q.cfg.RebuildOnly = [][]string{{}, {"someone-else"}}[i] // [] is no project at all
+			if listed {
+				f.q.cfg.RebuildOnly = append(f.q.cfg.RebuildOnly, spec("python", "a.py").Project)
+			}
+			started := false
+			for range 6 {
+				f.job(t)
+				f.round(t)
+				started = started || f.live[f.macs[0]] != nil
+			}
+			if started != listed {
+				t.Errorf("known good %t, project listed %t: used the other GPU %t", known, listed, started)
+			}
+			if f.live[f.home] == nil {
+				t.Error("nothing runs as written")
+			}
+		}
+	}
+}
+
 type brokenBlobs struct{ contentBlobs }
 
 func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
@@ -922,6 +952,11 @@ func TestAStuckCheckStartsOver(t *testing.T) {
 	d := f.live[f.macs[0]]
 	if d == nil || d.Launch.Trial != contract.TrialCheck || len(f.q.trials) != 1 || f.q.trials[0].Job != d.Ref.Job {
 		t.Fatalf("no new check: %+v, pending %+v", d, f.q.trials)
+	}
+	// A round starts judging in the background. One that runs late would judge
+	// the result below itself.
+	for f.q.judging.Load() {
+		time.Sleep(time.Millisecond)
 	}
 	before := f.q.usage
 	f.succeed(t, f.macs[0])
@@ -1060,7 +1095,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			mac.report(t)
 			f.plan(t)
 			for _, id := range []string{first, second} {
-				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.LaunchFailures) != 0 || j.Refused["mac0"] != 0 {
+				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.Refusals) != 0 {
 					t.Fatalf("a rebuild's failure was charged to a job: %+v", j)
 				}
 			}
@@ -1929,7 +1964,7 @@ func TestFormSavesAreReleased(t *testing.T) {
 			extra := f.blobs.keep("the other form's save")["out.json"]
 			s.Files, s.Marker = contract.FileManifest{"generation-9/checkpoint": extra}, extra
 			j.FormSaves = map[string]store.FormSave{metalForm: j.FormSaves[metalForm], cudaForm: s}
-			w.see = append(w.see, extra)
+			w.see = append(w.see, contract.OwnedFile{FileRef: extra})
 			return nil
 		}))
 		f.q.mu.Unlock()

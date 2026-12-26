@@ -2840,6 +2840,24 @@
           "$ref": "#/$defs/BatchWork",
           "x-contract": "diagnostic"
         },
+        "cpu": {
+          "description": "The processor time the latest measured attempt's command received, and how long it stood ready while other work had the processors.",
+          "properties": {
+            "seconds": {
+              "minimum": 0,
+              "type": "number"
+            },
+            "waited_seconds": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "required": [
+            "seconds"
+          ],
+          "type": "object",
+          "x-contract": "diagnostic"
+        },
         "beside": {
           "description": "What everything else on the machine used while the latest measured attempt's command ran, averaged over the run.",
           "properties": {
@@ -3458,6 +3476,11 @@
           "description": "How much of its run the command was ready to go on while other work had the processors. Its wall_time leaves this out.",
           "minimum": 0,
           "type": "number",
+          "x-contract": "diagnostic"
+        },
+        "stays_why": {
+          "description": "Why the running job can't move to another machine. Only a machine that moves jobs says so.",
+          "type": "string",
           "x-contract": "diagnostic"
         },
         "stall": {
@@ -5592,6 +5615,11 @@
           "type": "string"
         },
         "exit_code": {
+          "type": "integer"
+        },
+        "guest_version": {
+          "description": "With code guest_unsuited: the version of the guests that couldn't run the job.",
+          "minimum": 1,
           "type": "integer"
         },
         "finalization": {

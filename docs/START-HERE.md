@@ -90,7 +90,12 @@ submissions, keep the [job key](jobs.md#keyed-submission-and-cancellation).
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |
+| How each machine is measured before it gets work | [Host observations](host-probes.md) |
+| What the maintainer has decided | [Decisions](DECISIONS.md) |
+| What Mycelium is meant to be | [Product design](design-proposal.md) |
 | Architecture and contracts | [v7 spec](v7/spec.md) |
+| How custody, memory, scheduling and pipelines work inside | [Custody](v7/custody-model.md), [memory](v7/memory-model.md), [scheduling](v7/scheduling-model.md), [pipelines](v7/pipelines.md) |
+| Designs for work still being built | [Queue failover](design-queue-failover.md), [model serving](design-model-serving.md), [storage layout](design-fleet-storage.md) |
 
 For Python, install `./clients/python` into your project's Python 3.10+
 environment. The optional `[yaml]` extra adds YAML job files; submitting a

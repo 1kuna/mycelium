@@ -24,7 +24,8 @@ var (
 
 type directWheel struct {
 	source, filename, digest string
-	size                     int64 // positive for a project wheel
+	size                     int64  // positive for a project wheel
+	local                    string // a wheel built here, already on this disk
 }
 
 // Public package provenance is opt-in by proof. A project lock must name
@@ -186,6 +187,12 @@ func publicWheelFinding(r contract.EnvironmentRecipe) string {
 	default:
 		return "the lock format does not support verified Python wheel images"
 	}
+}
+
+// Keys are the names a recipe's environment can have in the cache, before a
+// build of unpinned requirements names one after the wheels it picked.
+func Keys(r contract.EnvironmentRecipe) []string {
+	return []string{r.Key, r.ImageKey, publicRecipeKey(r)}
 }
 
 func publicRecipeKey(r contract.EnvironmentRecipe) string {

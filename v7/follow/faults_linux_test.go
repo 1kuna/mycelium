@@ -456,7 +456,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 	defer shake(t, real, at, f)()
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	d := serveFor(ctx, Lend{State: base + "/state", Open: []string{at + "/envs"}})
+	d := serveFor(ctx, Lend{State: base + "/state", Open: []string{at + "/envs"}}, unsaid)
 	d.Body.URL = lines(t, f, d.Body.URL)
 	p := Plan{Kind: "k", Roots: []string{at + "/envs/a"}, Dir: at + "/start", Cache: at + "/cache", Known: base + "/known", Folders: []folder{{Path: at + "/work", Seen: at + "/work", Own: true}}}
 	launch := contract.Launch{Outputs: map[string]string{"seen.txt": "", "changed.txt": "", "same.txt": "", "made/": "", "ma*/deep/*": ""}}
@@ -720,7 +720,7 @@ func TestAFailedDiskIsNoticed(t *testing.T) {
 		t.Skip(err)
 	}
 	defer syscall.Unmount(base+"/m", syscall.MNT_DETACH)
-	if why, err := diskTrouble(filepath.Base(loop)); why != "" || err != nil {
+	if why, err := (&kernel{device: filepath.Base(loop)}).trouble(); why != "" || err != nil {
 		t.Fatalf("a disk that works: %q, %v", why, err)
 	}
 	if err := f.turn(true); err != nil {
@@ -729,7 +729,7 @@ func TestAFailedDiskIsNoticed(t *testing.T) {
 	if err := os.WriteFile(base+"/m/f", make([]byte, 32<<20), 0o600); err != nil {
 		t.Logf("the program was told: %v", err)
 	}
-	why, err := diskTrouble(filepath.Base(loop))
+	why, err := (&kernel{device: filepath.Base(loop)}).trouble()
 	if t.Logf("%q", why); why == "" || err != nil {
 		t.Errorf("a disk that lost something passes for one that works: %v, %v", err, f.seen)
 	}

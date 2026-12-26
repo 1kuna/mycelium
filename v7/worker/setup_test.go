@@ -51,8 +51,15 @@ func TestAdaptiveSetupAdmission(t *testing.T) {
 			for i := 0; i < min(first, tc.firstRun); i++ {
 				starts = append(starts, start(contract.AttemptRef{Job: fmt.Sprintf("setup-%d", i), Attempt: 1}))
 			}
-			h.api.push(contract.CheckinReply{Directives: starts})
+			// The last start arrives while the worker replaces its RAM reading,
+			// which lowers the automatic limit to one until that is done.
+			last := len(starts) - 1
+			h.api.push(contract.CheckinReply{Directives: starts[:last]})
 			h.cycle()
+			h.w.mu.Lock()
+			h.w.sample.MemoryStale = true
+			h.w.mu.Unlock()
+			h.w.apply(contract.CheckinReply{Directives: starts[last:]})
 			h.until(func() bool { return len(stager.entered) == len(starts) }, false)
 			if h.runner.count() != 0 {
 				t.Fatal("the commands started before the staging gate opened")

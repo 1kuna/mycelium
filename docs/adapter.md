@@ -78,8 +78,9 @@ Record any hard placement pin as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 
-`needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). If the command uses only installed tools and
+`needs.tools` checks that executables exist. `xcodebuild` and the other tools
+that need a full Xcode count only on a Mac that has one, and the job gets its
+`DEVELOPER_DIR` even where the Command Line Tools are selected. If the command uses only installed tools and
 bundled scripts, omit the environment. For a library, SDK or rendering path,
 give the variant a qualification check and a recorded baseline. A worker
 where the check fails stays unqualified for that variant.
@@ -196,7 +197,9 @@ failures with the same `delivery_id`. See the
 with `myce result JOB_ID --out DIR`.
 An entry uses the adapter's project. For a one-off command, use
 `myce run --project PROJECT -- CMD` to look up the receiver in its registered
-project. Without `--project`, inline commands use `default`.
+project. Without `--project`, a command in a checkout uses
+[the checkout's project](../skills/mycelium/references/submit.md#run-a-project-command),
+and one outside a checkout uses `default`.
 Use `--output NAME` to make a file available to
 `myce result`. When you need to wait in the current shell, `myce run --wait`
 or `myce run --out DIR` takes precedence over the inherited `MYCE_NOTIFY`.

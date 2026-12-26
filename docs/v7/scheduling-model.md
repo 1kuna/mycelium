@@ -1,5 +1,11 @@
 # v7 scheduling and placement
 
+> [Admission](#admission) and the placement half of
+> [Waiting and release](#waiting-and-release) describe `v7/plan`, the planner kept
+> as the way back. The live planner is `v7/pour`, described in
+> [the spec](spec.md#24-placement-never-stuck-one-estimate-one-objective).
+> [Stopping holders](#stopping-holders) covers the queue and worker under both.
+
 The queue evaluates a consistent snapshot with an injected clock. It decides
 rank, memory, placement, release and idle accounting in one pass. Workers
 recheck custody and current memory before launching a grant. [v7 spec](spec.md#24-placement-never-stuck-one-estimate-one-objective)
@@ -120,9 +126,9 @@ control window. [Interactive preemption ruling](../DECISIONS.md#interactive-pree
 Every wait names who can clear it. A registered fleet with no statically
 compatible route returns an actionable submission error. Temporary
 occupancy, lending, health and room produce a wait. If a confirmed RAM stop
-already measured a peak at or above every compatible machine's hardware
-ceiling, the job fails with `memory_exceeds_fleet`. The idle ledger uses the
-same pool, core and device fit as placement, and retains the slots,
+or a kernel kill over its grant already showed a need at or above every
+compatible machine's hardware ceiling, the job fails with
+`memory_exceeds_fleet`. The idle ledger uses the same pool, core and device fit as placement, and retains the slots,
 opportunities and misses consumed by `myce health`.
 
 ## Stopping holders

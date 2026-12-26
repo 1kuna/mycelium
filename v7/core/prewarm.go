@@ -6,60 +6,13 @@ import (
 	"maps"
 
 	"slices"
-	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
 )
 
-// activeBuildWait joins the selected job to its own recipe's live receipt.
-func (q *Queue) activeBuildWait(w *txn, p contract.Plan, j *store.Job) *store.BuildWait {
-	state := p.Environments[j.ID]
-	m := q.machines[state.Machine]
-	if m == nil || state.State != contract.EnvironmentBuilding {
-		return nil
-	}
-	for _, receipt := range m.rec.Preparations {
-		b := p.Build(state.Machine, receipt.Key)
-		if receipt.ID == state.PrepareID && receipt.Fault == nil && !receipt.Ended && w.now.Before(receipt.ProgressUntil) &&
-			b != nil && slices.Contains(b.Jobs, j.ID) {
-			return &store.BuildWait{Machine: m.rec.ID, Receipt: receipt.ID}
-		}
-	}
-	return nil
-}
-
-// recordBuildProgress extends the durable freshness bound. A report
-// without progress ends it now, so a paused
-// start window ends at the plan pass with credit up to this instant.
-func (q *Queue) recordBuildProgress(w *txn, m *store.Machine, c contract.Checkin, allowance time.Duration) {
-	for _, p := range m.Preparations {
-		if p.Fault == nil && !p.Ended && !p.Recovering {
-			q.extendBuild(w, m, p, c, allowance)
-		}
-	}
-}
-
-func (q *Queue) extendBuild(w *txn, m *store.Machine, p *store.Preparation, c contract.Checkin, allowance time.Duration) {
-	report := c.Environments[p.Key]
-	until := p.ProgressUntil
-	if report.State == contract.EnvironmentBuilding && report.PrepareID == p.ID &&
-		!report.RegistryWait && report.BuildElapsed != nil && *report.BuildElapsed >= 0 &&
-		!c.Sample.MemoryStale && !m.Leaving && m.Off == "" && !slices.Contains(c.Ready, p.Key) {
-		until = w.now.Add(allowance)
-	} else if w.now.Before(until) {
-		until = w.now
-	}
-	if until.Equal(p.ProgressUntil) {
-		return
-	}
-	updated := *p
-	updated.ProgressUntil = until
-	w.machine(m.ID).SetBuild(&updated)
-}
-
 func allowsEnvironment(inv *contract.Inventory, v contract.Variant) bool {
-	if v.UsesWheelImages() && !inv.WheelImages || v.UsesIsolatedImages() && inv.IsolatedEnvironmentBuilds != "ready" {
+	if v.UsesWheelImages() && !inv.WheelImages || !inv.BuildsImages(v) {
 		return false
 	}
 	if !v.UsesLockedNPM() {
@@ -83,14 +36,14 @@ func (q *Queue) settlePreparations(w *txn, m *store.Machine, c contract.Checkin)
 
 func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation, c contract.Checkin) {
 	if !m.Inventory.RetainsData(m.InteractiveReserveGB) {
-		w.machine(m.ID).SetBuild(p.End(w.now))
+		w.machine(m.ID).SetBuild(p.End())
 		return
 	}
 	report := c.Environments[p.Key]
 	if p.Recovering || report.State != contract.EnvironmentFailed || report.PrepareID != p.ID {
 		ready := slices.Contains(c.Ready, p.Key)
 		if p.Recovering || ready || m.Leaving || m.Off != "" {
-			ended := p.End(w.now)
+			ended := p.End()
 			if ready && report.State == contract.EnvironmentReady && report.PrepareID == p.ID &&
 				report.BuildElapsed != nil && *report.BuildElapsed > 0 && *report.BuildElapsed != contract.Unknown &&
 				(!p.Recovering || c.Inventory != nil && c.LedgerComplete) &&
@@ -103,7 +56,7 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 	}
 	failure := report.Cause
 	if failure == nil {
-		w.machine(m.ID).SetBuild(p.End(w.now))
+		w.machine(m.ID).SetBuild(p.End())
 		return // resource and cache waits carry a receipt but spend no retry
 	}
 	if report.BuildElapsed != nil && *report.BuildElapsed >= 0 {
@@ -131,8 +84,6 @@ func (q *Queue) settlePreparation(w *txn, m *store.Machine, p *store.Preparation
 // settleBuilds clears each ended or failed receipt and applies a recorded
 // failure to the jobs the last plan had waiting on that build. Spending the
 // retries and clearing the receipt share one write, so a replay is harmless.
-// Start windows paused on a cleared receipt end in this same pass, reading
-// the committed receipt for their credit.
 func (q *Queue) settleBuilds(w *txn) {
 	settled := func(p *store.Preparation) bool { return p.Fault != nil || p.Ended }
 	for _, id := range slices.Sorted(maps.Keys(q.machines)) {
@@ -193,7 +144,7 @@ func (q *Queue) settleBuild(w *txn, id string, p *store.Preparation) {
 			// next placement without consuming an infrastructure retry.
 			w.job(jid).Cause = failure
 			w.note(jid, failure.DetailCode+": "+failure.Reason+failure.BuildTiming())
-		case failure.Code == contract.CauseEnvironmentBuildFailed && failure.DetailCode == contract.BuildDiagnosticPlatform:
+		case failure.PackagesRefused():
 			q.refuseEnvironment(w, w.job(jid), id, q.variantsUsing(jid, id, p.Key), failure)
 		case failure.Code == contract.CauseEnvironmentBuildFailed:
 			if detail := failure.BuildRepairDetail(); detail != "" {
@@ -282,6 +233,7 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 		switch {
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
+		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
 		case r.AllPlatformStagingEstimate != 0 && !m.Inventory.SupportsTargetedStaging(): // its size was worked out for a capable worker
 		case state.State == contract.EnvironmentBuilding || state.WaitingToRetry(w.now, c.Sample):
 		case receipt != nil && (receipt.Fault != nil || receipt.Ended): // the next plan settles it first

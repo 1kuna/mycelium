@@ -31,7 +31,7 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	}
 
 	clock.Advance(71 * time.Hour)
-	if err := Sweep(ctx, q, side.store, 72*time.Hour, clock); err != nil {
+	if err := Sweep(ctx, q, side.store, 72*time.Hour, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := side.store.Stat(ctx, orphan); !ok {
@@ -39,7 +39,7 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	}
 
 	clock.Advance(2 * time.Hour) // 73 hours
-	if err := Sweep(ctx, q, side.store, 72*time.Hour, clock); err != nil {
+	if err := Sweep(ctx, q, side.store, 72*time.Hour, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if ok, _ := side.store.Stat(ctx, orphan); ok {
@@ -66,7 +66,7 @@ func TestRetentionRemovesOldUnreferencedAndKeepsLiveInputs(t *testing.T) {
 	if gone, _ := side.store.Expired(ctx, orphan); gone {
 		t.Fatal("bytes uploaded again still reported expired")
 	}
-	if err := Sweep(ctx, q, side.store, 0, clock); err != nil {
+	if err := Sweep(ctx, q, side.store, 0, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 }

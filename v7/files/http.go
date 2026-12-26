@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -89,14 +91,16 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f, info, gone, err := s.find(sha, -1)
-	var storage *contract.APIError
-	if r.Method == http.MethodHead && errors.As(err, &storage) && storage.Code == contract.CodeFileStoreUnavailable {
+	if f != nil {
+		defer f.Close()
+	}
+	if r.Method == http.MethodHead {
 		// Senders with the bytes can restore a hot copy. GET still
 		// reports the outage to callers who need the queue's copy.
 		err = nil
-	}
-	if f != nil {
-		defer f.Close()
+		if _, doubt := s.damaged.Load(sha); doubt {
+			f = nil
+		}
 	}
 	if f == nil && !gone {
 		// Neither the store nor its cold tier has the bytes. A file the
@@ -105,6 +109,18 @@ func (s *Store) serveBlob(w http.ResponseWriter, r *http.Request) {
 		if present, _ := s.index.elsewhere(sha, -1); present {
 			s.relayBlob(w, r, sha)
 			return
+		}
+	}
+	if f == nil && !gone && r.Method != http.MethodHead {
+		doubt, _ := s.doubted(sha)
+		if at, statErr := os.Lstat(s.blobPath(sha)); statErr == nil && (doubt || err != nil) {
+			s.doubt(blobFile(contract.FileRef{SHA256: sha, SizeBytes: at.Size()}))
+		}
+		if s.lost(sha) { // only wrong bytes stay wrong
+			writeError(w, http.StatusUnprocessableEntity, contract.CodeFileDamaged, "the only copy of this file is damaged; upload it again")
+			return
+		} else if doubt && err == nil {
+			err = unavailable()
 		}
 	}
 	if f != nil && r.Method == http.MethodHead && s.reused != nil {
@@ -158,6 +174,29 @@ func writeBlobExpiry(w http.ResponseWriter, gone bool, err error) {
 	}
 }
 
+// askHolder asks a machine for a file it holds.
+func (s *Store) askHolder(ctx context.Context, h contract.FileHolder, method, sha string, from http.Header) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, h.URL+blobsPath+sha, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
+	for _, name := range []string{"Range", "If-Range", acceptHeader} {
+		if v := from.Get(name); v != "" {
+			req.Header.Set(name, v)
+		}
+	}
+	res, err := (&http.Client{Transport: contract.PinnedTransport(h.Pin)}).Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
+		res.Body.Close()
+		return nil, fmt.Errorf("%s answered %s", h.Machine, res.Status)
+	}
+	return res, nil
+}
+
 // relayBlob answers for a file the store handed to the machines that keep
 // it, by passing the request to one of them.
 // The caller verifies the digest as it does for the store's bytes.
@@ -183,22 +222,8 @@ func (s *Store) relayBlob(w http.ResponseWriter, r *http.Request, sha string) {
 	}
 	if present {
 		for _, h := range s.index.Holders(sha, "") {
-			req, err := http.NewRequestWithContext(r.Context(), r.Method, h.URL+blobsPath+sha, nil)
+			res, err := s.askHolder(r.Context(), h, r.Method, sha, r.Header)
 			if err != nil {
-				continue
-			}
-			req.Header.Set("Authorization", "Bearer "+cmp.Or(h.Key, s.peerToken))
-			for _, name := range []string{"Range", "If-Range", acceptHeader} {
-				if v := r.Header.Get(name); v != "" {
-					req.Header.Set(name, v)
-				}
-			}
-			res, err := (&http.Client{Transport: contract.PinnedTransport(h.Pin)}).Do(req)
-			if err != nil {
-				continue
-			}
-			if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusPartialContent {
-				res.Body.Close()
 				continue
 			}
 			for _, name := range []string{"Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Cache-Control", encodingHeader} {
@@ -318,7 +343,7 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	case !validSHA(sha):
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 	case r.Method == http.MethodHead:
-		st, err := s.uploadOffset(sha)
+		st, err := s.readUpload(sha)
 		if err != nil {
 			uploadReadFailure(w, err)
 			return
@@ -332,38 +357,6 @@ func (s *Store) serveUploads(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
 	}
-}
-
-func (s *Store) uploadOffset(sha string) (uploadState, error) {
-	lock := &s.states[shardNumber(sha)]
-	lock.Lock()
-	defer lock.Unlock()
-	if s.uploadRestoring(sha) {
-		return uploadState{}, unavailable()
-	}
-	return s.readUploadLocked(sha)
-}
-
-func (s *Store) uploadRestoring(sha string) bool {
-	if s.cold == nil {
-		return false
-	}
-	_, pending := s.cold.uploads.Load(sha)
-	return pending
-}
-
-// Recheck after acquiring the writer in case the maintenance pass discovered
-// this legacy digest while the request was waiting for an older writer.
-func (s *Store) acquireUpload(r *http.Request, sha string) (context.Context, func(), error) {
-	if s.uploadRestoring(sha) {
-		return nil, nil, unavailable()
-	}
-	ctx, release, err := s.acquire(r.Context(), sha, r.Header.Get(joinUpload) == "1")
-	if err == nil && s.uploadRestoring(sha) {
-		release()
-		return nil, nil, unavailable()
-	}
-	return ctx, release, err
 }
 
 func uploadReadFailure(w http.ResponseWriter, err error) {
@@ -391,7 +384,7 @@ func (s *Store) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	_, release, err := s.acquireUpload(r, ref.SHA256)
+	_, release, err := s.acquire(r.Context(), ref.SHA256, r.Header.Get(joinUpload) == "1")
 	if err != nil {
 		writeFailure(w, err)
 		return
@@ -432,7 +425,7 @@ func (s *Store) patch(w http.ResponseWriter, r *http.Request, sha string) {
 		writeError(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 		return
 	}
-	ctx, release, err := s.acquireUpload(r, sha)
+	ctx, release, err := s.acquire(r.Context(), sha, r.Header.Get(joinUpload) == "1")
 	if err != nil {
 		writeFailure(w, err)
 		return

@@ -344,18 +344,22 @@ func (b *queueBackup) write(ctx context.Context, open func(context.Context) *buf
 	if seq, err = b.queue.Backup(ctx, b.stage); err != nil {
 		return at, 0, err
 	}
-	in, err := os.Open(b.stage)
+	if err := b.queue.Confirm(); err != nil { // a backup never holds what didn't happen
+		return at, 0, err
+	}
+	h := backupHeader{Magic: backupMagic, Queue: b.queue.ID(), Generation: b.queue.Generation(), Sequence: seq, At: at.UnixNano()}
+	in, err := store.OpenPlain(b.stage) // the backup's own place may hold it readable
 	if err != nil {
 		return at, 0, err
 	}
+	h.Digest, err = h.digest(bufio.NewReaderSize(pacedReader{ctx, in}, 1<<20))
+	if err = errors.Join(err, in.Close()); err != nil {
+		return at, 0, err
+	}
+	if in, err = store.OpenPlain(b.stage); err != nil {
+		return at, 0, err
+	}
 	defer in.Close()
-	h := backupHeader{Magic: backupMagic, Queue: b.queue.ID(), Generation: b.queue.Generation(), Sequence: seq, At: at.UnixNano()}
-	if h.Digest, err = h.digest(bufio.NewReaderSize(pacedReader{ctx, in}, 1<<20)); err != nil {
-		return at, 0, err
-	}
-	if _, err := in.Seek(0, io.SeekStart); err != nil {
-		return at, 0, err
-	}
 	out := open(ctx)
 	if err := binary.Write(out, binary.BigEndian, h); err != nil {
 		return at, 0, err
@@ -391,6 +395,12 @@ func RestoreQueueBackup(ctx context.Context, backup, dir string, out io.Writer) 
 		return err
 	}
 	if err := noMember(dir); err != nil {
+		return err
+	}
+	// A start would replay the log over the restored queue.
+	if _, err := os.Lstat(filepath.Join(dir, store.StandbyDir)); err == nil {
+		return fmt.Errorf("%s holds a queue's log; restore into an empty directory", dir)
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	fmt.Fprintf(out, "Restoring queue backup from %s at sequence %d.\n", time.Unix(0, h.At).UTC().Format(time.RFC3339), h.Sequence)

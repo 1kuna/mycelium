@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -52,6 +53,25 @@ func TestReplicatedRoundRateLimit(t *testing.T) {
 	var api *contract.APIError
 	if !errors.As(err, &api) || api.Status != http.StatusTooManyRequests || calls.Load() != 1 {
 		t.Fatalf("client retried capacity without the worker: %v, calls %d", err, calls.Load())
+	}
+}
+
+// The queue decided nothing yet, so even a call that isn't safe to repeat is
+// sent again.
+func TestACallWaitsForFileCopies(t *testing.T) {
+	var calls atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			fmt.Fprintf(w, `{"code":%q}`, contract.CodeFileCopyPending)
+			return
+		}
+		fmt.Fprint(w, `{"id":"j"}`)
+	})
+	job, err := testClient(t, mux).Submit(t.Context(), contract.Spec{Name: "t"}, "")
+	if err != nil || job.ID != "j" || calls.Load() != 2 {
+		t.Fatalf("job %q after %d calls: %v", job.ID, calls.Load(), err)
 	}
 }
 
@@ -179,6 +199,51 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 			}
 			if pings.Load() == 0 {
 				t.Fatal("the stall rule never read /api/ping")
+			}
+		})
+	}
+}
+
+// The queue works for others while one read or upload gets no answer. The
+// caller hears about it, a few times and not at every probe.
+func TestUnansweredCallSaysSo(t *testing.T) {
+	for _, call := range []string{"read", "upload"} {
+		t.Run(call, func(t *testing.T) {
+			t.Parallel()
+			var pings atomic.Int64
+			silent := func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"queue_progress":{"releases":%d,"waiting":2,"p99_ms":1}}`, pings.Add(1))
+			})
+			mux.HandleFunc("GET /api/jobs/slow", silent)
+			mux.HandleFunc("/api/files/", silent)
+			c := testClient(t, mux)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var err error
+			want, times := "still waiting", 3
+			var notice bytes.Buffer
+			c.retryOutput = writerFunc(func(b []byte) (int, error) {
+				if times--; times == 0 {
+					cancel()
+				}
+				return notice.Write(b)
+			})
+			if call == "read" {
+				_, err = c.Job(ctx, "slow", "")
+			} else {
+				path := filepath.Join(t.TempDir(), "input")
+				if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				want, times = "still trying", 1
+				_, err = c.PutPath(ctx, path)
+			}
+			c.retryMu.Lock()
+			defer c.retryMu.Unlock()
+			if !errors.Is(err, context.Canceled) || !strings.Contains(notice.String(), want) || call == "read" && pings.Load() <= 3 {
+				t.Fatalf("%v after %d probes, said %q", err, pings.Load(), notice.String())
 			}
 		})
 	}
@@ -616,3 +681,41 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		}
 	}
 }
+
+// An empty list means none, also after the file is written again, and a
+// misspelled setting rebuilds nothing rather than everything.
+func TestReadInstalledRebuildSettings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	for text, want := range map[string]struct {
+		platforms, projects []string
+		unknown             string
+	}{
+		`{}`:                          {},
+		`{"rebuild_projects": []}`:    {projects: []string{}},
+		`{"rebuild_projects": ["a"]}`: {projects: []string{"a"}},
+		`{"rebuild_for": ["cuda"], "rebuild_project": ["a"]}`: {platforms: []string{}, unknown: `"rebuild_project"`},
+		`{"rebiuld_for": []}`: {platforms: []string{}, unknown: `"rebiuld_for"`},
+	} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			got, err := ReadInstalled(path)
+			if err != nil || !reflect.DeepEqual(got.RebuildFor, want.platforms) || !reflect.DeepEqual(got.RebuildOnly, want.projects) || got.Unknown != want.unknown {
+				t.Errorf("%s: platforms %#v, projects %#v, unknown %q, %v", text, got.RebuildFor, got.RebuildOnly, got.Unknown, err)
+			}
+			again, err := json.Marshal(got)
+			if err == nil {
+				err = os.WriteFile(path, again, 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.unknown = "" // writing the file leaves it out, and what it switched off stays off
+		}
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(b []byte) (int, error) { return f(b) }

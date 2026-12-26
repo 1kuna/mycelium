@@ -1,6 +1,7 @@
 package contract
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
@@ -117,6 +118,7 @@ type Inventory struct {
 	WheelImageViewFailure     string `json:"wheel_image_view_failure,omitempty"`    // launch failure that withdrew wheel image support
 	IsolatedEnvironmentBuilds string `json:"isolated_environment_builds,omitempty"` // ready, or the reason this worker cannot retain isolated builds
 	TargetedIsolatedStaging   bool   `json:"targeted_isolated_staging,omitempty"`   // can recover from a reduced cold staging estimate
+	UnhashedImages            bool   `json:"unhashed_images,omitempty"`             // builds an image from a lock with pins without hashes
 
 	DarwinJobSlots      int                 `json:"darwin_job_slots,omitempty"` // provisioned plain-job accounts
 	DarwinJobRetirement DarwinJobRetirement `json:"darwin_job_retirement,omitzero"`
@@ -163,6 +165,18 @@ const StorageMachine = "storage"
 // shared profile is independent of the installed role.
 func (inv Inventory) RetainsData(interactiveReserveGB uint64) bool {
 	return inv.StorageRole != NoRetainedData && inv.Role != "interactive" && interactiveReserveGB == 0
+}
+
+// KeepsEnvironments reports that the machine may reuse what it built from a
+// project's lock. A shared one may, though it keeps no job's files: only an
+// operator's no-retained-data means nothing at all.
+func (inv Inventory) KeepsEnvironments() bool { return inv.StorageRole != NoRetainedData }
+
+// KeepsEnvironment reports that a machine that keeps no job's files still
+// keeps the environments v runs in. A job whose data must go never leaves one.
+func (v Variant) KeepsEnvironment(ephemeral bool, inv Inventory) bool {
+	return !inv.RetainsData(0) && inv.KeepsEnvironments() && !ephemeral && !v.LeavesPin() && v.HasEnvironment() && v.Extension == "" &&
+		!v.UsesIsolatedImages() && !v.UsesWheelImages() && !inv.lent(v)
 }
 
 // DarwinRepair is the result of local repair for the currently withheld
@@ -343,15 +357,6 @@ func (p Pool) OthersCache() uint64 {
 	return cache - min(cache, p.ReleasableBytes)
 }
 
-// Launches is the RAM that is there for a launch. Beside others on a unified
-// CUDA device it has to be free at once.
-func (p Pool) Launches(atOnce bool) uint64 {
-	if atOnce {
-		return p.FreeBytes - p.OthersCache()
-	}
-	return p.FreeBytes
-}
-
 // AtReserve reports that the measured RAM is at or below the reserve.
 func (p Pool) AtReserve() bool {
 	return p.Name == "ram" && p.FreeBytes <= p.ReserveBytes
@@ -425,6 +430,7 @@ type Sample struct {
 	At             time.Time       `json:"at"`
 	MemoryStale    bool            `json:"memory_stale,omitempty"` // the sampler missed its check-in period
 	Pools          []Pool          `json:"pools"`
+	Relieves       bool            `json:"relieves,omitempty"`              // the worker makes room by itself once memory runs short, so work there may count for less than its grant
 	FreeCPUs       float64         `json:"free_cpus"`                       // includes BuildCPUs, which builds give up to any job
 	CPUFrom, CPUTo time.Time       `json:"-"`                               // the stretch FreeCPUs is the average of; zero when not measured
 	BuildCPUs      float64         `json:"-"`                               // cores environment builds are using
@@ -566,7 +572,10 @@ type AttemptReading struct {
 	// disk or device activity, output, progress report or save, and under a
 	// twentieth of the CPU it used while working. 0 also means a signal the
 	// worker could not read, so silence is never assumed.
-	Quiet      time.Duration `json:"quiet,omitempty"`
+	Quiet time.Duration `json:"quiet,omitempty"`
+	// SetupQuiet is the same for an extension's check before the command. It
+	// has its own name because older queues would call Quiet a stall there.
+	SetupQuiet time.Duration `json:"setup_quiet,omitempty"`
 	DeviceWork uint64        `json:"-"` // moves while the attempt's devices compute
 	Metered    bool          `json:"-"` // Disk and DeviceWork cover the disk and every device
 
@@ -641,7 +650,7 @@ type Observation struct {
 	Outcome     Outcome             `json:"outcome"`
 	Run         time.Duration       `json:"run"`                // command start to exit
 	Setup       time.Duration       `json:"setup"`              // worker grant receipt to process custody
-	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of GuestVersion couldn't run Program
+	NoGuest     string              `json:"no_guest,omitempty"` // why a guest of version Guest couldn't run Program
 	Guest       int                 `json:"guest,omitempty"`
 	Prepared    bool                `json:"prepared,omitempty"` // grant required no build or qualification
 	Staging     time.Duration       `json:"staging"`            // the staging part of Setup
@@ -727,14 +736,16 @@ func (i Inventory) ComparisonFingerprint(v Variant) string {
 	// installation. Worker capability selects the implementation.
 	// Eviction alone only changes the cost of preparing it again.
 	if r := v.Environment; r != nil && r.ImageKey != "" {
-		key := r.Key
-		if i.IsolatedEnvironmentBuilds == "ready" && !i.lent(v) {
+		key, lent := r.Key, i.lent(v)
+		if i.IsolatedEnvironmentBuilds == "ready" && !lent && !i.withholdsImage(*r, lent) {
 			key = r.ImageKey
 		} else if r.IsolatedImage() {
 			return "" // capability disappeared after delivery
 		}
-		sum := sha256.Sum256([]byte(key))
-		base += "/env-" + hex.EncodeToString(sum[:])
+		if !i.withholdsImage(*r, lent) {
+			sum := sha256.Sum256([]byte(key))
+			base += "/env-" + hex.EncodeToString(sum[:])
+		}
 	}
 	if len(v.Tools) == 0 {
 		return base
@@ -788,6 +799,20 @@ type PoolPeak struct {
 	Clean    bool   `json:"clean"`
 	OverE    bool   `json:"over_e,omitempty"` // high-water exceeded the grant (R5)
 	Killed   bool   `json:"killed,omitempty"` // kernel OOM kill (R5)
+	Seen     uint64 `json:"seen,omitempty"`   // with Killed, the most a reading showed: Bytes is the kernel's count, with file cache in it
+}
+
+// Outgrew is what the run is known to need more than. The kernel's count at a
+// kill holds file cache too. Unless a reading of the job's own memory reached
+// its grant, others may have filled the machine, and the same grant can do.
+func (p PoolPeak) Outgrew() uint64 {
+	switch {
+	case !p.Killed || p.Expected == 0: // an old record has no grant
+		return max(p.Bytes, p.Expected)
+	case p.Seen >= p.Expected:
+		return p.Seen
+	}
+	return p.Expected - 1
 }
 
 // ReadyKey is the Ready entry a machine reports once an extension variant
@@ -828,7 +853,7 @@ func (j *JobView) FailedDevice(v Variant, ready []string, id string) bool {
 // ReusesRecipe is the boundary between an attempt-owned install and a
 // retained recipe. Only the latter can use a Ready key or share build space.
 func (v Variant) ReusesRecipe(r *EnvironmentRecipe, ephemeral bool, m *MachineView) bool {
-	return m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
+	return v.KeepsEnvironment(ephemeral, m.Inventory) || m.Inventory.RetainsData(0) && (!ephemeral || r.IsolatedImage() || r.LockedWheels() || v.RetainsPublicEnvironment(m))
 }
 
 func (v Variant) HasEnvironment() bool {
@@ -878,16 +903,55 @@ func (v Variant) SharedGPUEnvironment() bool {
 	return v.Cards > 0 && (v.Environment != nil && v.Environment.Key != "" || len(v.SidecarEnvironments) > 0)
 }
 
+// SameLocks reports whether v and o install the same frozen packages.
+func (v Variant) SameLocks(o Variant) bool {
+	same := func(a, b EnvironmentRecipe) bool {
+		return a.Key == b.Key || a.Retarget == b.Retarget && a.Backend == b.Backend && a.Environment == b.Environment && a.Python == b.Python &&
+			a.LockFile == b.LockFile && maps.EqualFunc(a.Files, b.Files, bytes.Equal) && a.FilesRef == nil && b.FilesRef == nil
+	}
+	if v.Environment == nil || o.Environment == nil {
+		return v.Environment == o.Environment && slices.EqualFunc(v.SidecarEnvironments, o.SidecarEnvironments, same)
+	}
+	return same(*v.Environment, *o.Environment) && slices.EqualFunc(v.SidecarEnvironments, o.SidecarEnvironments, same)
+}
+
 // ForInventory selects the isolated image and its cold staging estimate
 // only when the worker proved its build and view capabilities.
 func (v Variant) ForInventory(inv Inventory) Variant {
-	if inv.IsolatedEnvironmentBuilds != "ready" || inv.lent(v) {
+	lent := inv.lent(v)
+	withheld := func(r EnvironmentRecipe) bool { return inv.withholdsImage(r, lent) }
+	if v.Environment != nil && withheld(*v.Environment) || slices.ContainsFunc(v.SidecarEnvironments, withheld) {
+		v = v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
+			if withheld(r) {
+				r.ImageKey, r.UnhashedImage = "", false
+			}
+			return r
+		})
+	}
+	if inv.IsolatedEnvironmentBuilds != "ready" || lent {
 		return v
 	}
 	target := v.isolatedBuildTarget(inv)
 	return v.mapRecipes(func(r EnvironmentRecipe) EnvironmentRecipe {
 		return r.SelectImage().withTargetStaging(target)
 	})
+}
+
+// withholdsImage reports that r's image must not be named to this worker. One
+// from before UnhashedImages refuses such a lock for good, which would fail
+// the job. A guest's environment comes from a machine this inventory does not
+// describe, so it installs as before.
+func (inv Inventory) withholdsImage(r EnvironmentRecipe, lent bool) bool {
+	return r.UnhashedImage && (lent || !inv.UnhashedImages)
+}
+
+// BuildsImages reports whether this worker can build every image v selected.
+func (inv Inventory) BuildsImages(v Variant) bool {
+	builds := func(r EnvironmentRecipe) bool {
+		return !r.IsolatedImage() || inv.IsolatedEnvironmentBuilds == "ready" && (inv.UnhashedImages || !r.UnhashedImage)
+	}
+	return (v.Environment == nil || builds(*v.Environment)) &&
+		!slices.ContainsFunc(v.SidecarEnvironments, func(r EnvironmentRecipe) bool { return !builds(r) })
 }
 
 // lent reports that inv's machine runs v in a guest. Its environment then
@@ -1209,9 +1273,9 @@ type Snapshot struct {
 type MachineView struct {
 	Preparing    map[string]uint64 `json:",omitempty"` // builds offered or under way -> the disk each was admitted with
 	ID           string
-	Session      string                               `json:"-"`
-	Version      string                               // the release the machine's worker last checked in with
-	LoadFailures map[WorkKey]map[string]LaunchFailure `json:"-"` // engine recipe -> variant key -> why it can't launch here
+	Session      string               `json:"-"`
+	Version      string               // the release the machine's worker last checked in with
+	Refusals     map[WorkKey]Refusals `json:"-"` // engine recipe -> why an earlier engine of it couldn't launch here
 	Inventory    Inventory
 	Sample       Sample
 	Role         string            // node | services | interactive (MY-45, MY-62)
@@ -1272,9 +1336,9 @@ type RunningAttempt struct {
 	StopAt             time.Time // when the stop began (zero unless Stopping)
 	Inactive           bool      `json:",omitempty"` // execution authority has expired or ended, but the reservation remains
 	UnconfirmedCustody bool      `json:",omitempty"` // the bound worker cannot reconcile this reservation by omission
-	Resumable          bool
-	Backfill           bool   // started as movable backfill behind a higher-ranked fence
-	LetInBy            string `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
+	Resumable          bool      // stopping it keeps what it has done, by its own saves or as CanMove says
+	Backfill           bool      // started as movable backfill behind a higher-ranked fence
+	LetInBy            string    `json:",omitempty"` // the waiting job this was started beside, as work there is room for with it
 	LastSave           time.Time
 	Class              string
 
@@ -1299,62 +1363,6 @@ const (
 )
 
 // JobView is one schedulable job as the planner sees it.
-// LaunchFailure ties a failed launch to the worker evidence it ran against.
-type LaunchFailure struct {
-	Session     string `json:"session"`
-	Version     string `json:"version,omitempty"`
-	Fingerprint string `json:"fingerprint,omitempty"`
-	Detail      string `json:"detail"`
-	// Until is when to try again. Failures counts the launches refused in a row.
-	Until    *time.Time `json:"until,omitempty"`
-	Failures int        `json:"failures,omitempty"`
-	// Unsupported marks an environment that can't be installed on this platform.
-	Unsupported bool `json:"unsupported,omitempty"`
-	// Cache marks a launch that lacked RAM only because file cache held it.
-	Cache bool `json:"cache,omitempty"`
-	// Setup marks an environment that could not be built, for a reason that is not known to be the job's.
-	Setup bool `json:"setup,omitempty"`
-}
-
-// Holds reports whether a machine still shows the evidence the launch failed against.
-func (f LaunchFailure) Holds(session, version, fingerprint string, now time.Time) bool {
-	return f.Session == session && f.Version == version && f.Fingerprint == fingerprint &&
-		(f.Until == nil || now.Before(*f.Until))
-}
-
-const maxLaunchRetryDelay = 32 * EnvironmentRetryDelay
-
-// RetryAfter schedules the next try, later each time in a row it fails.
-func (f *LaunchFailure) RetryAfter(last LaunchFailure, now time.Time) {
-	if !last.Recent(f.Session, f.Version, f.Fingerprint, now) {
-		last.Failures = 0
-	}
-	f.Failures = last.Failures + 1
-	until := now.Add(f.pause())
-	f.Until = &until
-}
-
-func (f LaunchFailure) pause() time.Duration {
-	return min(EnvironmentRetryDelay<<min(max(f.Failures-1, 0), 10), maxLaunchRetryDelay)
-}
-
-// FailedAt is when the launch failed.
-func (f LaunchFailure) FailedAt() time.Time {
-	if f.Until == nil {
-		return time.Time{}
-	}
-	return f.Until.Add(-f.pause())
-}
-
-// SetupDisproves is how long a command that began can still speak against an
-// earlier failure: none before it is Recent after that.
-const SetupDisproves = 2 * maxLaunchRetryDelay
-
-// Recent reports whether another failure would follow this one in a row.
-func (f LaunchFailure) Recent(session, version, fingerprint string, now time.Time) bool {
-	return f.Holds(session, version, fingerprint, now.Add(-maxLaunchRetryDelay))
-}
-
 type JobView struct {
 	PlacementCost *PlacementCost `json:",omitempty"`
 	VerifiedOnly  bool           `json:",omitempty"`
@@ -1363,8 +1371,7 @@ type JobView struct {
 	Entry         string `json:",omitempty"`
 	PortField     string `json:",omitempty"`
 
-	Opening       *Opening       `json:",omitempty"`
-	Refused       map[string]int // recent launch refusals by machine for this job
+	Opening       *Opening `json:",omitempty"`
 	ID            string
 	Project       string
 	Class         string // production | interactive | deadline | experiment | ci | test | batch | rollout | eval
@@ -1392,6 +1399,7 @@ type JobView struct {
 	Spare         bool          `json:",omitempty"` // placed after all other waiting jobs, displacing nothing
 	Allowed       []string      // project and job allow-lists, intersected; nil = any
 	Excluded      []string
+	Closed        map[string]string `json:",omitempty"` // machines the policy closes to its class, with why (Policy.Closed)
 	PinHost       string
 	PinDevice     string
 	CheckIdentity string
@@ -1416,12 +1424,9 @@ type JobView struct {
 	PrivateDisk DiskNeeds  // input manifests and job disk declarations before selecting a host
 	Ephemeral   bool       // job-owned data must stay under its attempt's private root
 
-	DiskRetries map[string]DiskRetry `json:"-"`
-	RAMRetries  map[string]RAMRetry  `json:"-"`
+	Refusals Refusals `json:"-"` // why machines could not take it, until it starts there
 
 	ReplacementUntil time.Time `json:"-"` // a replacement awaiting release or fresh capacity defers further stops for this job
-
-	LaunchFailures map[string]map[string]LaunchFailure `json:"-"`
 
 	AsWritten string `json:"-"` // why this job runs only as written, in no rebuilt form
 
@@ -1443,7 +1448,7 @@ func (j *JobView) Resumes(v *Variant, k MachineKind) bool {
 // PinnedOff reports a placement field that keeps the job off this slot.
 func (j *JobView) PinnedOff(machine, slot string) bool {
 	return j.PinHost != "" && j.PinHost != machine || j.PinDevice != "" && j.PinDevice != slot ||
-		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine)
+		j.Allowed != nil && !slices.Contains(j.Allowed, machine) || slices.Contains(j.Excluded, machine) || j.Closed[machine] != ""
 }
 
 type SetupDisk struct {
@@ -1578,7 +1583,7 @@ func (d DiskNeeds) DiskDemand(v Variant, m *MachineView, launching bool) uint64 
 			if recipe == nil {
 				return
 			}
-			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" {
+			if recipe.ImageKey != "" && m.Inventory.IsolatedEnvironmentBuilds == "ready" && !m.Inventory.withholdsImage(*recipe, false) {
 				selected := recipe.withTargetStaging(target)
 				add(2 * selected.IsolatedStagingBytes(m.BuildStaging[recipe.ImageKey]))
 			} else {
@@ -1636,10 +1641,69 @@ type Policy struct {
 	Allow                map[string][]string
 	Limits               map[string]int
 	ClassAllow           map[string]map[string][]string `json:",omitempty"`
+	MachineClasses       map[string][]string            `json:",omitempty"` // the only job classes a machine takes, for every project
+	StoredOn             map[string][]string            `json:",omitempty"` // the only machines that keep a project's files
+	QueueNever           []string                       `json:",omitempty"` // machines that hold no copy of the queue
+	Warning              string                         `json:"-"`          // what SetPolicy found odd in it
+}
+
+// Stores reports whether machine may keep a file for longer than its own jobs
+// need it, given everyone the file was stored for. The strictest of them
+// decides. Files of production work go only where its project names the
+// machine, so a rule nobody wrote leaves them with the queue. The queue's own
+// file store, its disk and its NAS, keeps every file and isn't asked.
+func (p Policy) Stores(owners map[string]int, machine string) bool {
+	for owner := range owners {
+		if owner == ownerPrivate || owner == OwnersEarlier {
+			return false
+		}
+		project, production := strings.CutPrefix(owner, ownerProduction)
+		if !production {
+			project = strings.TrimPrefix(owner, ownerProject)
+		}
+		if on, ruled := p.StoredOn[project]; (ruled || production) && owner != OwnerFleet && !slices.Contains(on, machine) {
+			return false
+		}
+	}
+	return true
+}
+
+// Whose a stored file is. Names from a project carry its prefix.
+const (
+	ownerProject    = "project:"
+	ownerProduction = "production:" // the project's production work
+	ownerPrivate    = "private"
+	OwnerFleet      = "fleet" // extensions, which every project may use
+
+	// OwnersEarlier marks a file that had owners before they were noted, until
+	// the queue has looked them up. It could be anyone's.
+	OwnersEarlier = "earlier"
+)
+
+// FileOwners says whose this job's files are.
+func (s Spec) FileOwners() map[string]int {
+	owners := map[string]int{ownerProject + s.Project: 1}
+	if s.EffectiveClass() == "production" {
+		owners[ownerProduction+s.Project] = 1
+	}
+	if s.WorkerData == WorkerDataEphemeral {
+		owners[ownerPrivate] = 1
+	}
+	return owners
+}
+
+// OwnedFile is a stored file and everyone it was stored for. For is empty
+// while nothing has named an upload.
+type OwnedFile struct {
+	FileRef
+	For map[string]int `json:"for,omitzero"`
 }
 
 // MachineRestriction explains the first owner policy rule that excludes a host.
 func (p Policy) MachineRestriction(project, class, machine string) string {
+	if why := p.closed(class, machine); why != "" {
+		return why
+	}
 	if allow, ok := p.Allow[project]; ok && !slices.Contains(allow, machine) {
 		return "outside the project's machine allow-list"
 	}
@@ -1649,21 +1713,43 @@ func (p Policy) MachineRestriction(project, class, machine string) string {
 	return ""
 }
 
+// closed says why machine takes no jobs of this class, whatever their project.
+func (p Policy) closed(class, machine string) string {
+	takes, ruled := p.MachineClasses[machine]
+	class = cmp.Or(class, "experiment")
+	if !ruled || slices.Contains(takes, class) {
+		return ""
+	}
+	return "the policy lets " + machine + " take only " + strings.Join(takes, " and ") + " jobs, and this one is " + class
+}
+
+// Closed lists the machines that take no jobs of this class, with why.
+func (p Policy) Closed(class string) map[string]string {
+	var out map[string]string
+	for machine := range p.MachineClasses {
+		if why := p.closed(class, machine); why != "" {
+			if out == nil {
+				out = map[string]string{}
+			}
+			out[machine] = why
+		}
+	}
+	return out
+}
+
 // AllowedMachines intersects owner policy and authored selectors. A nil list
 // means unrestricted. An empty intersection must keep its non-nil slice.
 func (p Policy) AllowedMachines(s Spec) []string {
 	class := s.EffectiveClass()
-	projectMachines, projectRestricted := p.Allow[s.Project]
-	classMachines, classRestricted := p.ClassAllow[s.Project][class]
 	allowed := s.AllowedMachines
-	if !projectRestricted && !classRestricted {
-		return allowed
+	if allowed == nil {
+		allowed = p.Allow[s.Project]
 	}
 	if allowed == nil {
-		if !projectRestricted {
-			return classMachines
-		}
-		allowed = projectMachines
+		allowed = p.ClassAllow[s.Project][class]
+	}
+	if allowed == nil {
+		return nil
 	}
 	return slices.DeleteFunc(slices.Clone(allowed), func(machine string) bool {
 		return p.MachineRestriction(s.Project, class, machine) != ""
@@ -1919,8 +2005,7 @@ const (
 	MemoryGuess     MemorySource = "guess" // tried to learn its size: never a reason to stop it
 )
 
-// Sized is what a running attempt that began as a guess was counted at when
-// a start beside it was decided.
+// Sized is what a running attempt that began as a guess counts for.
 type Sized struct {
 	Ref  AttemptRef        `json:"ref"`
 	Need map[string]uint64 `json:"need"`
@@ -1939,7 +2024,6 @@ type Start struct {
 	LetInBy       string `json:",omitempty"` // the waiting job it fits beside for good
 	Cores         float64
 	Expected      map[string]uint64 // pool -> E reserved
-	Aside         int64             `json:",omitempty"` // usable RAM (Pool.Launches) the planner left out of the room for its launch
 	MemorySources map[string]MemorySource
 	WholePeaks    map[string]uint64 `json:",omitempty"` // required free bytes, distinct from the whole card reservation
 	Guesses       []Sized           `json:",omitempty"` // the guesses running there whose size is known by now

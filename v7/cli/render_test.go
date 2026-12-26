@@ -36,6 +36,10 @@ func TestStatusDistinguishesPauseFromPlacement(t *testing.T) {
 	if got := statusLine(j); !strings.HasPrefix(got, "queued for 1h30m, started 1 time · attempt 3. ") {
 		t.Fatalf("placement wait: %s", got)
 	}
+	j.State, j.CPU = contract.StateFailed, &contract.CPUUse{Seconds: 41, WaitedSeconds: 120}
+	if got := statusLine(j); !strings.Contains(got, "It got 41s of processor time and stood ready for 2m0s while other work") {
+		t.Fatalf("a failed job hides the processor time it got: %s", got)
+	}
 }
 
 // Agents asked status, then logs, then status again. One status names every
@@ -57,8 +61,9 @@ func TestStatusAnswersForSeveralJobs(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, diagnostic)
 	}
 	out, _, code = runCLI(t, url, "", "status", "--json", "going", "broke")
-	if code != 0 || strings.Count(out, "\n") != 2 {
-		t.Fatalf("one document per line, exit %d: %s", code, out)
+	first, second, _ := strings.Cut(out, "\n")
+	if code != 0 || strings.Count(out, "\n") != 2 || !strings.Contains(first, `"id":"going"`) || !strings.Contains(second, `"id":"broke"`) {
+		t.Fatalf("one document per line in argument order, exit %d: %s", code, out)
 	}
 	out, diagnostic, code = runCLI(t, url, "", "status", "gone", "going")
 	if code != 1 || !strings.Contains(out, "going running") || !strings.Contains(diagnostic, "gone: ") {
@@ -161,7 +166,7 @@ func TestFailedJobGuidance(t *testing.T) {
 		t.Fatalf("resume exit %d: %q", code, diagnostic)
 	}
 	f.logs[j.ID] = []contract.Log{{Seq: 1, Attempt: 2, Text: "details"}}
-	if out, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || diagnostic != "" || out != "[attempt 2]\ndetails\n" {
+	if out, diagnostic, code := runCLI(t, url, "", "logs", j.ID); code != 0 || diagnostic != "" || out != "details" {
 		t.Fatalf("logs exit %d: %q %q", code, out, diagnostic)
 	}
 	f.jobs[j.ID].Spec.Logs = "none"

@@ -166,7 +166,7 @@ func TestFollowQueueKeepsAnAddressThatAnswersAgain(t *testing.T) {
 	t.Cleanup(func() { discover = old })
 	var down atomic.Bool
 	down.Store(true)
-	f := &follower{home: at, at: at, moved: func(to string) { t.Errorf("moved to %s", to) }}
+	f := &follower{home: at, at: at, others: func() []string { return nil }, moved: func(to string) { t.Errorf("moved to %s", to) }}
 	f.original = func(context.Context, string) bool { return true }
 	f.probe = func(ctx context.Context, origin string) bool {
 		return !(origin == "https://"+at && down.Swap(false)) && isQueueAt(ctx, origin, pin)

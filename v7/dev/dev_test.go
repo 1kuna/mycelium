@@ -256,6 +256,52 @@ func TestDevShutdownReapsMainAndSidecar(t *testing.T) {
 	}
 }
 
+// A project's own tests can run myce dev inside a Mycelium job. The worker of
+// that job keeps it under the folder that jobs never read, and the dev jobs
+// still see the project and its temporary files.
+func TestDevInsideAJobSeesThatJobsFiles(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	installed := filepath.Join(home, ".local", "share", "mycelium", "worker")
+	job := filepath.Join(installed, "v7", "attempts", "outer-1")
+	for _, dir := range []string{"work", "tmp", "scratch"} {
+		if err := os.MkdirAll(filepath.Join(job, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, text := range map[string]string{filepath.Join(job, "work", "input"): "project file", filepath.Join(installed, "credential"): "secret"} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(filepath.Join(job, "work"))
+	if err := os.Symlink(exe, "myce"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("V7DEV_AS_MYCE", "1")
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", filepath.Join(job, "tmp"))
+	t.Setenv(contract.EnvScratch, filepath.Join(job, "scratch"))
+	script := `cat > job.yaml <<YAML
+name: inner
+project: fixture
+run: {command: [sh, -c, 'cat "$PWD/input" > "$PWD/seen"; cat "` + installed + `/credential" >> "$PWD/seen"; true']}
+YAML
+./myce wait "$(./myce submit job.yaml)"`
+	ctx, cancel := testhost.Context(t)
+	defer cancel()
+	var out, errOut bytes.Buffer
+	if code := Session(ctx, []string{"--workers", "1", "--", "sh", "-ec", script}, nil, &out, &errOut); code != 0 {
+		t.Fatalf("exit %d\nstdout %s\nstderr %s", code, &out, &errOut)
+	}
+	if seen, err := os.ReadFile("seen"); err != nil || string(seen) != "project file" {
+		t.Fatalf("the inner job saw %q, %v", seen, err)
+	}
+}
+
 func testDevShutdown(t *testing.T, cause string) {
 	exe, err := os.Executable()
 	if err != nil {

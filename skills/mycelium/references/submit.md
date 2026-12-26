@@ -35,6 +35,12 @@ new `--key`.
   match such as `token.txt` is harmless, send it with `--input DEST=PATH`. Production jobs
   take code only from commits. The job sees a fresh Git repository with one commit, so
   commands that need the project's history can't run this way yet.
+- **Project.** The work is filed under the project its adapter declares, or
+  else the repository the checkout was cloned from, or else its folder. A
+  worktree or clone needs no flag. A copy made in a temporary folder, with
+  neither, is filed under the project of the session that sent it, or under
+  `default` when that is unknown, and a note says which. `--project NAME`
+  always wins. Use it when you review another project's code from a copy.
 - **Results.** Files the command writes come back to the same places here,
   after a failure too. That includes ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
@@ -50,7 +56,8 @@ new `--key`.
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
-  script you run, supplies its tools. Without one, Mycelium supplies the tools
+  script you run, supplies its tools. If it lacks a `uv` or Node command that
+  yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools
   the command names, itself or in the shell scripts it runs, such as ffmpeg,
   Node, Go or uv. The project's own file sets the version: `go.mod` or
   `go.work`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`,
@@ -62,6 +69,7 @@ new `--key`.
   run names a missing tool and prints the command that declares it. `uv.lock`
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
+- **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
 
@@ -131,14 +139,17 @@ new `--key`.
   on submission (`--id-only` and `--summary` submissions omit the note).
   To choose for one command, add `--lock requirements.txt` or `--lock none`
   before `--`, for example `myce run --lock none --wait -- bash run.sh`.
+  With `none`, Myce still supplies `uv`, `uvx`, `node`, `npm` and `npx` when the
+  command names them, because workers don't carry them.
   Myce asks for this when a shell command could use either a Python or an
   npm lock. Repeat it with `--resolve`, `--qualify` and any retry.
   With `requirements.txt`, `pylock.toml` or `package-lock.json`, the worker
   must also have the command's own tool unless the lock is known to install
   it: a Python or Node interpreter, an npm package's `bin` entry, or a pinned
   `pytest` or `torch` for `pytest` and `torchrun`. For another locked Python
-  tool use `python3 -m TOOL`. With `uv.lock` or `pixi.lock` Myce doesn't
-  check for the tool, so list it with `--needs '{tools: [make]}'`.
+  tool use `python3 -m TOOL`. With `pixi.lock` the worker must have a common
+  tool, such as ffmpeg, that the lock doesn't install. Myce doesn't check for
+  others, or for any with `uv.lock`, so list those with `--needs '{tools: [make]}'`.
   A Python lock other than Pixi needs a version from `.python-version`,
   `requires-python` or a command such as `python3.12`.
   A command such as `python3.12 measure.py` or a `#!/usr/bin/env python3.12`
@@ -172,7 +183,8 @@ new `--key`.
   check their service `PATH` first. They also find `nvcc` under `CUDA_HOME`,
   `CUDA_PATH` or `/usr/local/cuda`, and `icpx` under `ONEAPI_ROOT` or
   `/opt/intel/oneapi`. Only attempts requesting the compiler get its
-  extra paths. If `tool_path_conflict` names a tool, remove the job's
+  extra paths, and a locked environment with another SYCL version than the
+  installed `icpx` only sees that compiler if the job requests it. If `tool_path_conflict` names a tool, remove the job's
   PATH override or the conflicting command in its locked environment.
   The resolve report lists a single recipe under `discovery.inferred.native_build`
   or multiple recipes under `discovery.inferred.native_builds`. A CPU source
@@ -278,7 +290,7 @@ fetch each succeeded job’s verified outputs in the same call.
 
 For a completion wake, pass `--notify TARGET` (or set `MYCE_NOTIFY`) to
 `myce run` or `myce submit`. For an inline command, use `--project PROJECT`
-for the receiver's project. The inline default is `default`. Python's `submit`, `submit_yaml`,
+for the receiver's project. Python's `submit`, `submit_yaml`,
 `submit_and_wait`, `run` and `run_entry` take `notify="TARGET"`; use `submit`
 or `run_entry(..., wait=False)` to hand back with the job ID.
 [Completion wakes](../t3-binding.md)
@@ -329,7 +341,8 @@ have grown.
 ## Environments
 
 Without an environment the command uses the worker's installed tools; list
-them in `needs.tools` so placement skips machines without them. For exact
+them in `needs.tools` so placement skips machines without them. Mycelium supplies
+`uv`, `uvx`, `node`, `npm` and `npx` when an entry names them. For exact
 versions, use a lock. `myce init` picks up `pixi.lock` or `uv.lock`. Name any
 other lock with `--lock`, such as `myce init --lock requirements.txt -- COMMAND`.
 

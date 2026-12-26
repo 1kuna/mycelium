@@ -56,7 +56,7 @@ myce spec check --resolve --entry NAME
 | `name` | Required | Display name, not a key |
 | `project` | Required | Project label |
 | `job_priority` | `normal` | `urgent`, `normal` or `low` across projects within a class band. [Change a live job](scheduling.md#job-priority-and-owner-policy). |
-| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. The legacy `priority` field takes `production`, `deadline` or `experiment`. |
+| `class` | `experiment` | `production`, `interactive`, `deadline`, `experiment`, `ci`, `test`, `batch`, `rollout`, `eval`. What kind of work it is. The band comes first, then `job_priority` ([how they combine](scheduling.md#job-priority-and-owner-policy)). |
 | `deadline` | Required for `deadline` | RFC3339; orders work, not a timeout |
 | `submission_key` | None | 1–128 of `[A-Za-z0-9._:-]`; the same spec under the same key is the same job |
 | `run.command` | Required | Argument array; never a hidden shell |
@@ -110,7 +110,7 @@ Every other setting sits under `advanced:` and has a good default:
 ```yaml
 name: train
 project: example
-priority: experiment
+class: experiment
 run: {command: [python, train.py]}
 needs: {platform: cuda}
 advanced:
@@ -284,10 +284,12 @@ remain terminal.
 ## Production start deadline
 
 Production that sets `start_window` or `start_by` must start within it.
-Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or an active
-shared GPU environment build before the grant doesn't use the relative
-window. The window also pauses while waiting for busy capacity or for a
-host or card an operator turned off, including a withdrawn offer's release.
+Without either, production has no start deadline. Waiting for a parent (`after:`), a pause, or for
+Mycelium to prepare the job's environment before the grant doesn't use the
+relative window, whether that environment waits for room, is being built or
+waits to be tried again. Nor does the setup of a grant that still installs its
+environment or repeats its extension's check. The window also pauses while waiting for busy
+capacity, for disk room, or for a host or card an operator turned off, including a withdrawn offer's release.
 An operator withdrawal pauses the window for up to one hour.
 A host or card that returns sooner gives the release a fresh window, and
 one that returns later does not. `start_by` and
@@ -309,7 +311,9 @@ and routes receive generic unknown-command or unknown-route errors.
 
 ## Logs, ledger and waiting
 
-`myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
+`myce logs JOB [--follow]` prints what the job printed, unchanged. When the job
+ran more than once, an `[attempt N]` line comes where the next attempt begins.
+`myce wait JOB...` follows up to 256
 jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only

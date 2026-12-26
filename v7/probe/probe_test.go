@@ -2,8 +2,11 @@ package probe
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -89,6 +92,35 @@ func TestUsualPause(t *testing.T) {
 	}
 }
 
+// One Linux worker restarted on the same kernel, driver and cards, and read
+// 4 kB less memory. Its new fingerprint voided every extension check.
+func TestRestartKeepsTheFingerprint(t *testing.T) {
+	root := t.TempDir()
+	read := func(kb uint64, driver string, cards int) string {
+		inv := contract.Inventory{LogicalCPUs: 16, RAMBytes: kb << 10, Chassis: "desktop"}
+		for i := range cards {
+			inv.Devices = append(inv.Devices, contract.Device{ID: "cuda:" + strconv.Itoa(i), Platform: "cuda", Identity: strconv.Itoa(i),
+				Fingerprint: "gpu driver " + driver, MemoryBytes: kb << 10, Unified: true})
+		}
+		return keptFingerprint(root, inv, "7.0.0-44")
+	}
+	first := read(65702936, "1", 2)
+	missing := read(65702932, "1", 1) // a card can come up after the worker
+	updated := read(65702932, "2", 2)
+	if missing == first || updated == first || updated == missing {
+		t.Fatal("a missing card or a new driver kept the fingerprint")
+	}
+	if again := read(65702932, "1", 2); again != first {
+		t.Fatalf("after a restart: %s, want %s", again, first)
+	}
+	if err := os.WriteFile(filepath.Join(root, fingerprintsFile), []byte("torn"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if torn := read(65702932, "1", 2); torn == "" || read(65702928, "1", 2) != torn {
+		t.Fatal("an unreadable record was not replaced")
+	}
+}
+
 // The local prober reads this machine.
 func TestLocalReadsThisMachine(t *testing.T) {
 	root := t.TempDir()
@@ -166,8 +198,8 @@ func TestInteractiveInventoryReportsItsSlice(t *testing.T) {
 	if err != nil || inv.Role != "interactive" || inv.SliceGB != 6 || inv.SliceCores != 3 {
 		t.Fatalf("inventory role %q slice %v GB %v cores: %v", inv.Role, inv.SliceGB, inv.SliceCores, err)
 	}
-	if inv.StorageRole != contract.NoRetainedData || inv.RetainsData(0) {
-		t.Fatal("interactive host offered retained storage")
+	if inv.RetainsData(0) || !inv.KeepsEnvironments() {
+		t.Fatalf("interactive host keeps job files %t, environments %t", inv.RetainsData(0), inv.KeepsEnvironments())
 	}
 	s, err := probe.Memory(t.Context(), nil)
 	if err != nil || len(s.Pools) == 0 || s.Pools[0].CapacityBytes != inv.RAMBytes || s.Pools[0].SliceBytes != 6<<30 {

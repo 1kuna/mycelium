@@ -24,6 +24,8 @@ func TestNever(t *testing.T) {
 		{name: "a form its worker does not know", v: Variant{Target: linux, Form: &Form{Kind: FormFiles}}, lasts: "cannot run this form (files)"},
 		{name: "a pin", job: JobView{PinHost: "other"}, v: Variant{Target: linux}, lasts: "pinned it to other"},
 		{name: "a form made to leave the pin", job: JobView{PinHost: "other", Allowed: []string{"other"}}, v: Variant{Target: linux, Form: &Form{Kind: FormAway, Private: true}}},
+		{name: "a class the machine is closed to, for a form that may leave a pin", job: JobView{Closed: Policy{MachineClasses: map[string][]string{"m": {"production"}}}.Closed("test")},
+			v: Variant{Target: linux, Form: &Form{Kind: FormAway, Private: true}}, lasts: "take only production jobs, and this one is test"},
 		{name: "a checkpoint of another system", job: JobView{ResumeTargets: []ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "cpu"}}}, v: Variant{Target: linux}, lasts: "checkpoint cannot resume"},
 		{name: "a tool it lacks", v: Variant{Target: linux, Tools: []string{"git", "ffmpeg"}}, now: "missing tool ffmpeg"},
 		{name: "a tool nobody looked for", v: Variant{Target: linux, Tools: []string{"sox"}}, pendings: "sox"},

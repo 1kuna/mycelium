@@ -13,6 +13,7 @@ import (
 	"unicode/utf8"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/room"
 	"mycelium/v7/store"
 )
 
@@ -473,9 +474,6 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		if changed := w.machines[c.Machine]; changed != nil {
 			rec = changed
 		}
-		if m != nil {
-			q.recordBuildProgress(w, rec, c, m.allowance())
-		}
 		q.settlePreparations(w, rec, c)
 		rec = cmp.Or(w.machines[c.Machine], rec)
 		builds := q.selectedBuilds(w, rec, c, custodyIncomplete)
@@ -539,6 +537,52 @@ func withGrowth(was, now contract.Sample) contract.Sample {
 	return now
 }
 
+// learned gives running guesses the sizes they have turned out to have. Only a
+// plan knows them, from history, so they come from the newest grant on their
+// machine: what was decided last is what everything there is counted by.
+func learned(running []contract.RunningAttempt, granted []*store.Attempt) {
+	if len(granted) == 0 {
+		return
+	}
+	for _, known := range slices.MaxFunc(granted, compareGrants).Guesses {
+		for i := range running {
+			if running[i].Ref == known.Ref {
+				running[i].Known = known.Need
+			}
+		}
+	}
+}
+
+// counts is what the attempts on c's machine count for where that is less than
+// their grant. Its worker goes by the same numbers, so a launch or a build
+// there finds the room the plan found.
+func (q *Queue) counts(c contract.Checkin, now time.Time) (out []contract.Sized) {
+	var running []contract.RunningAttempt
+	var granted []*store.Attempt
+	for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
+		if a := q.attempts[id]; a.Machine == c.Machine && a.Live() {
+			running, granted = append(running, q.attemptView(a)), append(granted, a)
+		}
+	}
+	learned(running, granted)
+	readings := map[contract.AttemptRef]*contract.AttemptReading{}
+	for i := range c.Sample.Attempts {
+		readings[c.Sample.Attempts[i].Ref] = &c.Sample.Attempts[i]
+	}
+	for i := range running {
+		a := &running[i]
+		need, less := map[string]uint64{}, false
+		for pool, n := range room.Of(a, readings[a.Ref], now).Need {
+			need[pool] = uint64(n)
+			less = less || need[pool] < a.Expected[pool]
+		}
+		if less {
+			out = append(out, contract.Sized{Ref: a.Ref, Need: need})
+		}
+	}
+	return out
+}
+
 func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, reply *contract.CheckinReply) {
 	// Heartbeats can change available memory without a durable commit.
 	q.placementVersion.Add(1)
@@ -577,6 +621,12 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 	opened := m.sample.FreeCPUs < 1 && c.Sample.FreeCPUs >= 1
 	fewerAttempts := len(c.Attempts) < m.reported
 	m.noteWritten(c)
+	m.held = map[contract.AttemptRef]string{}
+	for _, r := range c.Attempts {
+		if r.Held != "" {
+			m.held[r.Ref] = r.Held
+		}
+	}
 	m.sample, m.ready, m.cached, m.lastSeen, m.lost, m.reported = c.Sample, c.Ready, c.Cached, now, false, len(c.Attempts)
 	m.setupPermits = c.SetupPermits
 	m.prewarm, m.environments = c.Prewarm, c.Environments
@@ -596,6 +646,7 @@ func (q *Queue) publishContact(c contract.Checkin, now time.Time, changed bool, 
 		reply.Period = busyPeriod
 	}
 	reply.CustodyProofs = true
+	reply.Counts = q.counts(c, now)
 	m.period = reply.Period
 	reply.NoRetainedData = !m.rec.Inventory.RetainsData(m.rec.InteractiveReserveGB)
 	reply.Off, reply.Leaving, reply.Tools = m.rec.Off, m.rec.Leaving, q.tools()
@@ -731,17 +782,16 @@ func (q *Queue) checkinMachine(w *txn, m *machine, c contract.Checkin) *store.Ma
 		switch {
 		case c.Session != rec.Session:
 			rec.RAMFloor = 0
-			// A replacement worker must advertise its own staging recovery.
-			rec.Inventory.TargetedIsolatedStaging = false
+			// A replacement worker must advertise what it can build itself.
+			rec.Inventory.TargetedIsolatedStaging, rec.Inventory.UnhashedImages = false, false
 			rec.Leaving, rec.Previous = false, nil
-			// The installers are gone. Stop start-window credit immediately,
-			// but let a successor deliver a published marker even if its
+			// The installers are gone, but let a successor deliver a published marker even if its
 			// first contact arrives while the cache inventory is uploading.
 			for _, p := range rec.Preparations {
 				if p.Fault != nil {
 					continue
 				}
-				ended := p.End(w.now)
+				ended := p.End()
 				if !p.Ended && p.Fingerprint != "" && m.succeeds(c.PreviousSession) {
 					ended.Ended, ended.Recovering = false, true
 				}
@@ -866,9 +916,9 @@ func (q *Queue) reconcile(w *txn, a *store.Attempt, r contract.AttemptReport) (*
 	}
 	// A draining resident can be replaced before Complete arrives. Fence
 	// that placement after started clears the previous attempt's holds.
-	if r.Stopping && r.RefusedDisk != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
-		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.DiskRetries[a.Machine].At.Before(r.RefusedDisk.At) {
-			w.waitForDisk(w.job(j.ID), a, r.Cause, r.RefusedDisk)
+	if r.Stopping && r.Refused != nil && r.Cause != nil && r.Cause.Code == contract.CauseDiskHeadroom {
+		if j := w.jobOr(a.Ref.Job); pipelineResident(j) && j.Refusals.Disk(a.Machine).At.Before(r.Refused.At) {
+			w.waitForRoom(w.job(j.ID), a, r.Cause, r.Refused, contract.PoolPeak{})
 		}
 	}
 	switch r.Phase {
@@ -1049,7 +1099,7 @@ func (q *Queue) afterRelease(w *txn, job string) {
 // roomChanged reports a change in free room at the granularity jobs ask
 // for: one core or one GiB.
 func roomChanged(a, b contract.Sample, scratch uint64) bool {
-	if a.DiskStale != b.DiskStale || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
+	if a.DiskStale != b.DiskStale || a.Relieves != b.Relieves || a.DarwinRepair != b.DarwinRepair || a.MemoryStale != b.MemoryStale || !slices.Equal(a.DarwinJobsUnavailable, b.DarwinJobsUnavailable) || a.DarwinJobsTaken != b.DarwinJobsTaken || int(a.FreeCPUs) != int(b.FreeCPUs) || len(a.Pools) != len(b.Pools) || len(a.Attempts) != len(b.Attempts) {
 		return true
 	}
 	for i := range a.Pools {
@@ -1094,7 +1144,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 	mv.DevicesOff, mv.Off, mv.Fresh = rec.DevicesOff, rec.Off, true
 	mv.Lending = !(sample.Owner.Personal || inv.Personal) || sample.Owner.LendingOn
 	expired := map[string][]*store.Attempt{}
-	var peers []*store.Attempt
+	var peers, granted []*store.Attempt
 	jobs := make([]contract.JobView, 0, len(q.attempts))
 	index := map[string]int{}
 	peerRunning := map[string][]contract.RunningAttempt{}
@@ -1106,6 +1156,9 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		}
 		if a.ExpiredAt != nil && !a.PeerOffered {
 			expired[a.Ref.Job] = append(expired[a.Ref.Job], a)
+		}
+		if a.Machine == rec.ID {
+			granted = append(granted, a)
 		}
 		held := !pending[a.Ref] || !a.Unsent
 		ra := q.attemptView(a)
@@ -1162,17 +1215,7 @@ func (q *Queue) deliveryRoom(w *txn, rec *store.Machine, c contract.Checkin, inv
 		index[id] = len(jobs)
 		jobs = append(jobs, v)
 	}
-	// The grants count running guesses at what has been learned since. The
-	// recheck has no history of its own, so it takes those sizes from them.
-	for ref := range pending {
-		for _, known := range w.attemptOr(store.AttemptID(ref)).Guesses {
-			for i := range mv.Running {
-				if ra := &mv.Running[i]; ra.Ref == known.Ref {
-					ra.Known = known.Need
-				}
-			}
-		}
-	}
+	learned(mv.Running, granted)
 	room := q.rechecks(w.now, *mv, jobs)
 	for id := range remote {
 		room.IncludePeer(q.machineView(q.machines[id], w.now, peerRunning[id]))
@@ -1395,13 +1438,16 @@ func (q *Queue) publicationFence(ref contract.AttemptRef, machine, session strin
 // outside the lock; the attempt is rechecked before the commit.
 func (q *Queue) Complete(ctx context.Context, r contract.AttemptResult) error {
 	q.mu.Lock()
-	err, epoch := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch
+	err, epoch, spec := q.publicationFence(r.Ref, r.Machine, r.Session), q.epoch, q.specOf(r.Ref.Job)
 	q.mu.Unlock()
 	if err != nil {
 		return err
 	}
 	files := resultFiles(r)
 	statErr := q.statAll(ctx, "outputs", true, files)
+	if statErr == nil {
+		statErr = q.protect(ctx, spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if err := q.publicationFence(r.Ref, r.Machine, r.Session); err != nil {
@@ -1440,8 +1486,8 @@ func (q *Queue) complete(r contract.AttemptResult, epoch uint64, files contract.
 		if r.StartedAt != nil {
 			q.started(w, a, *r.StartedAt, 0) // the command began and ended between two check-ins
 		}
-		w.see = append(w.see, refs(r.Kept)...)
 		j := w.job(r.Ref.Job)
+		w.name(j.Spec, refs(r.Kept)...)
 		a.ResultTransferred = true
 		outcome := r.Outcome
 		if a.StartedAt == nil && j.Attempt == a.Ref.Attempt {
@@ -1548,12 +1594,16 @@ func (q *Queue) PublishCheckpoint(ctx context.Context, p contract.CheckpointPubl
 	q.mu.Lock()
 	ack, ok, err := check()
 	epoch = q.epoch
+	spec := q.specOf(p.Ref.Job)
 	q.mu.Unlock()
 	if !ok {
 		return ack, err
 	}
 	files := checkpointFiles(p)
 	statErr := q.statAll(ctx, "checkpoint", true, files)
+	if statErr == nil {
+		statErr = q.protect(ctx, spec, files)
+	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ack, ok, err := check(); !ok {
@@ -1604,8 +1654,10 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 	}
 	// A job that keeps its own saves may call its files what it likes.
 	program := !s.Resumable && contract.ProgramCheckpoint(p.Checkpoint.Generation, p.Checkpoint.Files)
-	if program && !s.SavesWhole() {
-		return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole")
+	if program {
+		if why := s.Stays(&contract.Launch{WorkerData: s.WorkerData}, ""); why != "" {
+			return contract.CheckpointAck{}, apiErr(409, contract.CodeCheckpointPolicy, "this job may not be saved whole: "+why)
+		}
 	}
 	err := q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
@@ -1632,7 +1684,7 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 				}
 			}
 		}
-		w.see = append(w.see, refs(files)...)
+		w.name(j.Spec, refs(files)...)
 		return nil
 	})
 	if err != nil {
@@ -1763,16 +1815,6 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 		j.Opening = nil
 	}
 	j.Starts++
-	j.Refused = maps.Clone(j.Refused)
-	delete(j.Refused, a.Machine)
-	if _, held := j.DiskRetries[a.Machine]; held {
-		j.DiskRetries = maps.Clone(j.DiskRetries)
-		delete(j.DiskRetries, a.Machine)
-	}
-	if _, held := j.RAMRetries[a.Machine]; held {
-		j.RAMRetries = maps.Clone(j.RAMRetries)
-		delete(j.RAMRetries, a.Machine)
-	}
 	q.launched(w, j, a)
 	w.note(j.ID, "started")
 	if late && j.Attempt == a.Ref.Attempt && !j.State.Terminal() && j.CancelledAt == nil {
@@ -1795,7 +1837,7 @@ func (q *Queue) FetchPrefetch(ctx context.Context, r contract.PrefetchRequest) (
 	q.mu.Lock()
 	id, standing := standbyJob(r.Job)
 	m, j := q.machines[r.Machine], q.jobs[id]
-	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !copied(j)) || !standing && !q.prefetchable(j, r.Machine) {
+	if m == nil || m.lost || !q.prefetchAllowed(r, &m.rec) || standing && (j == nil || !j.Checkpoint.Whole()) || !standing && !q.prefetchable(j, r.Machine) {
 		q.mu.Unlock()
 		return contract.PrefetchInputs{}, contract.ErrStale
 	}
@@ -1859,11 +1901,13 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 	if e := s.Execution; e != nil {
 		l.Command, l.Workdir, l.Env, l.Sidecars = e.Main.Command, e.Main.Workdir, e.Main.Env, e.Sidecars
 	}
-	if j.StartBy != nil && j.Starts == 0 {
+	// A relative window waits for a setup, whose length nobody knows yet.
+	if j.StartBy != nil && j.Starts == 0 && !(a.Prepare && j.Spec.StartBy == nil) {
 		l.StartBy = q.startBy(j, q.clock.Now())
 	}
 	if !mv.Inventory.RetainsData(0) {
 		l.NoRetainedData = true
+		l.KeepEnvironment = v.KeepsEnvironment(s.WorkerData == contract.WorkerDataEphemeral, mv.Inventory)
 		l.Variant.MinScratch = attemptDisk(j).DiskDemand(v, mv, true)
 		l.WorkerData = contract.WorkerDataEphemeral
 	}
@@ -1888,10 +1932,11 @@ func (q *Queue) launch(j *store.Job, a *store.Attempt, v contract.Variant, mv *c
 		}
 		l.SaveTime = time.Duration(c.SaveSeconds * float64(time.Second))
 	}
+	l.StaysWhy = s.Stays(&l, j.NoGuest)
 	if m := q.machines[a.Machine]; m != nil {
 		l.InteractiveReserveGB = m.rec.InteractiveReserveGB
 		if lane, ok := m.rec.Inventory.Lane(a.Target); ok && slices.Contains(lane.Sandbox, contract.SandboxMoves) {
-			l.SavesWhole = s.SavesWhole() && v.Isolation != "unsandboxed" && !ephemeral && j.NoGuest == "" && v.Form == nil
+			l.SavesWhole = l.StaysWhy == ""
 		}
 		if len(m.rec.Inventory.Lanes) != 0 && a.Target.OS != "" {
 			l.Variant.Target = a.Target

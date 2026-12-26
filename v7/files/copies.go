@@ -5,6 +5,7 @@ import (
 	"context"
 	"log"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,9 +28,11 @@ type CopyHolder struct {
 	Keeping   bool     // asked to keep, not yet confirmed
 	Releasing bool     // asked to drop: counts for nothing
 	Going     bool     // about to leave: counts for nothing, and can still be read from
+	Barred    bool     // the file's owner doesn't let it be stored here: counts for nothing
 	Storage   bool     // the operator marked this machine as storage
 	StandsBy  bool     // the job this saves would go on here
 	WantsOut  bool     // a write on it was refused room that kept files occupy
+	Trouble   answer   // what its failures so far say about giving it the file
 	Fixed     bool     // the queue's own store while its disk has room: clients read it without a hop
 	Room      uint64   // bytes it can still keep inside its reservation
 }
@@ -44,7 +47,17 @@ type CopyDecision struct {
 	Wants   bool // a copy is wanted and no machine can take it
 }
 
-func (h CopyHolder) counts() bool { return h.Present && h.Kept && !h.Releasing && !h.Going }
+func (h CopyHolder) counts() bool {
+	return h.Present && h.Kept && !h.Releasing && !h.Going && !h.Barred
+}
+
+// takes reports whether the machine can take a file it doesn't keep.
+func (h CopyHolder) takes(size uint64) answer {
+	if !h.Present || h.Going || h.Barred || h.Room < size {
+		return no
+	}
+	return h.Trouble
+}
 
 func independent(a, b CopyHolder) bool {
 	return !slices.ContainsFunc(a.Hosts, func(host string) bool { return slices.Contains(b.Hosts, host) })
@@ -123,7 +136,7 @@ func PlaceCopies(size uint64, condemned bool, hs []CopyHolder) CopyDecision {
 	}
 
 	for _, target := range hs {
-		if !target.Present || target.Going || target.Kept || target.Room < size {
+		if target.Kept || target.takes(size) != yes {
 			continue
 		}
 		added := target
@@ -175,9 +188,19 @@ const storeName = ""
 // soft state: what machines report after a restart rebuilds it, and nothing
 // here is a promise a machine has to remember.
 type copies struct {
-	host      string                            // the queue's own machine; "" while the store keeps no copies
-	own       map[string]int64                  // the store's own files
-	refs      map[string]int64                  // the files the queue's index references, wherever their bytes are
+	host      string           // the queue's own machine; "" while the store keeps no copies
+	own       map[string]int64 // the store's own files
+	refs      map[string]int64 // the files the queue's index references, wherever their bytes are
+	asks      *errands         // the files decisions wait for
+	doubt     func(storedFile) // has the store's own copy of a file read
+	turn      int
+	owners    map[string]map[string]int // whose each of those files is: empty if nothing named it yet
+	naming    naming                    // what the queue said about that since
+	policy    *contract.Policy          // where owners let their files be stored
+	onShare   shareCheck                // nil without a NAS
+	back      map[string]*fetching      // files the queue has no copy of and needs one
+	backWake  chan struct{}
+	backTurn  int
 	listing   map[string]struct{}               // files removed while own was first listed; nil once it is complete
 	condemned map[string]struct{}               // digests retention removed and nothing stored again
 	dirty     map[string]struct{}               // digests whose holders changed
@@ -185,7 +208,7 @@ type copies struct {
 	reports   uint64                            // listings applied so far
 	standby   atomic.Pointer[map[string]string] // files of running jobs' saves, and the machine each job would go on at
 	waiting   map[string]bool                   // digests no free machine could take; true when under two copies
-	feeding   string                            // the digest a machine is fetching from the store alone
+	feeding   [2]string                         // the digests machines are fetching from the store alone, by slot
 	ownOut    map[string]struct{}               // the store's files to move off so its disk has room
 	ownReview map[string]struct{}               // the store's files it may be able to drop
 	ownGoing  map[string]struct{}               // the store's files being unlinked now
@@ -203,23 +226,53 @@ type keeper struct {
 	disk      string // the lent disk's own ID, the same through every machine that mounts it
 	room      int64
 	short     int64
-	present   bool                        // serving and current at the last look
-	asked     time.Time                   // when it last said it is about to leave
-	going     bool                        // whether that still held at the last look
-	keeping   map[string]contract.FileRef // asked to keep, not yet reported kept
-	fetching  string                      // the one of them it has to fetch
-	failed    map[string]struct{}         // keeps it could not finish; forgotten when a machine arrives or its room grows
-	releasing map[string]struct{}         // asked to drop in its last reply
-	review    map[string]struct{}         // kept files to decide again at its next report
-	listed    uint64                      // copies.reports at its last listing
-	unlisted  bool                        // it reported a version whose list has not arrived
-	suspect   map[string]struct{}         // files a fetcher could not verify from it; they count for nothing
-	leaving   map[string]struct{}         // kept files to move off so its refused writes fit
+	present   bool                // serving and current at the last look
+	asked     time.Time           // when it last said it is about to leave
+	going     bool                // whether that still held at the last look
+	keeping   map[string]asked    // asked to keep, not yet reported kept
+	asking    int64               // the bytes of those
+	fetching  [2]string           // those of them it has to fetch, by slot
+	trouble   trouble             // with keeping files
+	failed    map[string]*trouble // with one file; tried again at once when a machine arrives or its room grows
+	releasing map[string]struct{} // asked to drop in its last reply
+	review    map[string]struct{} // kept files to decide again at its next report
+	listed    uint64              // copies.reports at its last listing
+	unlisted  bool                // it reported a version whose list has not arrived
+	suspect   map[string]struct{} // files a fetcher could not verify from it; they count for nothing
+	leaving   map[string]struct{} // kept files to move off so its refused writes fit
 }
 
+// shareCheck says whether the NAS has a copy of a file (there) that was read
+// back right (good). If that copy will be the only one, it must have been read
+// just now: a share that is gone since would take the file with it.
+type shareCheck func(sha string, only bool) (good, there bool)
+
+type asked struct {
+	contract.FileRef
+	at time.Time
+}
+
+// slot is which of a machine's two fetches a file takes: a small one never
+// waits for a large one.
+func slot(size int64) int {
+	if size > largeFile {
+		return 1
+	}
+	return 0
+}
+
+// fetching is a file the queue's own store fetches from a machine.
+type fetching struct {
+	trouble
+	inLine
+	busy bool
+}
+
+const maxRetry = 10 * time.Minute
+
 func newCopies() copies {
-	return copies{own: map[string]int64{}, listing: map[string]struct{}{}, condemned: map[string]struct{}{},
-		dirty: map[string]struct{}{}, fresh: map[string]uint64{}, waiting: map[string]bool{}, wake: make(chan struct{}, 1), lent: make(chan struct{})}
+	return copies{asks: &errands{files: map[string]*errand{}, wake: make(chan struct{}, 1)}, own: map[string]int64{}, listing: map[string]struct{}{}, condemned: map[string]struct{}{},
+		dirty: map[string]struct{}{}, fresh: map[string]uint64{}, waiting: map[string]bool{}, wake: make(chan struct{}, 1), back: map[string]*fetching{}, backWake: make(chan struct{}, 1), lent: make(chan struct{})}
 }
 
 // starting: the queue can't tell yet which files its machines keep. It reads
@@ -234,6 +287,22 @@ func (x *index) starting() bool {
 		return true
 	default:
 		return x.now().Sub(x.since) <= 2*contract.IdlePeriod
+	}
+}
+
+// unheard: the queue can't tell yet what its machines keep or could take.
+func (x *index) unheard() bool {
+	if x.host == "" {
+		return false
+	}
+	if x.now().Sub(x.since) <= 2*contract.IdlePeriod {
+		return true
+	}
+	select {
+	case <-x.lent:
+		return x.listing != nil
+	default:
+		return false
 	}
 }
 
@@ -265,6 +334,9 @@ func (x *index) landed(ref contract.FileRef) {
 	x.own[ref.SHA256] = ref.SizeBytes
 	delete(x.condemned, ref.SHA256)
 	if x.refs != nil {
+		if _, indexed := x.refs[ref.SHA256]; !indexed && x.owners[ref.SHA256] == nil {
+			x.owners[ref.SHA256] = map[string]int{}
+		}
 		x.refs[ref.SHA256] = ref.SizeBytes // the queue indexes it before the upload is acknowledged
 	}
 	if x.host != "" {
@@ -284,6 +356,7 @@ func (x *index) removed(sha string, condemned bool) {
 	if condemned {
 		x.condemned[sha] = struct{}{}
 		delete(x.refs, sha)
+		delete(x.owners, sha)
 	}
 	x.touch(sha)
 	x.nudge()
@@ -291,13 +364,16 @@ func (x *index) removed(sha string, condemned bool) {
 
 // referenced replaces the files the queue's index references with a later
 // reading of it. A file the store took while the index was read stays.
-func (x *index) referenced(refs []contract.FileRef) {
+func (x *index) referenced(refs []contract.OwnedFile) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
+	x.hear()
+	owners := make(map[string]map[string]int, len(refs))
 	now := make(map[string]int64, len(refs))
 	for _, ref := range refs {
 		if _, condemned := x.condemned[ref.SHA256]; !condemned {
 			now[ref.SHA256] = ref.SizeBytes
+			owners[ref.SHA256] = ref.For
 		}
 	}
 	for sha, size := range x.refs {
@@ -305,7 +381,7 @@ func (x *index) referenced(refs []contract.FileRef) {
 			continue
 		}
 		if _, held := x.own[sha]; held {
-			now[sha] = size
+			now[sha], owners[sha] = size, x.owners[sha]
 		} else {
 			x.touch(sha)
 		}
@@ -315,7 +391,13 @@ func (x *index) referenced(refs []contract.FileRef) {
 			x.touch(sha)
 		}
 	}
-	x.refs = now
+	before := x.owners
+	x.refs, x.owners = now, owners
+	for sha, was := range before { // named while the index was read
+		if _, still := now[sha]; still {
+			x.addOwners(sha, was)
+		}
+	}
 	x.nudge()
 }
 
@@ -438,9 +520,11 @@ func (x *index) keeps(machine string, h *holding, kept []string) {
 			x.touch(sha)
 		}
 		if _, asked := h.keeping[sha]; asked {
-			delete(h.keeping, sha)
+			h.unask(sha)
 			x.fetched(h, sha)
+			h.trouble = trouble{}
 		}
+		delete(h.failed, sha)
 	}
 	for sha := range h.kept {
 		if _, still := now[sha]; !still {
@@ -450,13 +534,36 @@ func (x *index) keeps(machine string, h *holding, kept []string) {
 	h.kept = now
 }
 
-func (x *index) fetched(h *holding, sha string) {
-	if h.fetching == sha {
-		h.fetching = ""
-		if x.feeding == sha {
-			x.feeding = ""
+// refused hears that a machine couldn't keep sha. began is when it was asked,
+// if it simply never finished. The store's own copy may be why.
+func (x *index) refused(h *holding, sha string, began time.Time) {
+	size := h.keeping[sha].SizeBytes
+	h.unask(sha)
+	f := h.failed[sha]
+	if f == nil {
+		if f = (&trouble{}); h.failed == nil {
+			h.failed = map[string]*trouble{}
 		}
-		x.rescan = true
+		h.failed[sha] = f
+	}
+	if _, own := x.own[sha]; own && x.doubt != nil && (f.since.IsZero() || size <= largeFile) {
+		x.doubt(blobFile(contract.FileRef{SHA256: sha, SizeBytes: size}))
+	}
+	f.fail(sha, began, x.now(), maxRetry)
+	h.trouble.fail(sha, time.Time{}, x.now(), maxRetry)
+	x.fetched(h, sha)
+	x.touch(sha)
+}
+
+func (x *index) fetched(h *holding, sha string) {
+	for i := range h.fetching {
+		if h.fetching[i] == sha {
+			h.fetching[i] = ""
+			if x.feeding[i] == sha {
+				x.feeding[i] = ""
+			}
+			x.rescan = true
+		}
 	}
 }
 
@@ -475,11 +582,11 @@ func (x *index) look(now time.Time) {
 			x.touch(sha)
 			x.fetched(h, sha)
 		}
-		h.keeping, h.releasing = nil, nil
+		h.keeping, h.asking, h.releasing = nil, 0, nil
 		if present {
 			x.rescan = true
 			for _, other := range x.machines {
-				other.failed = nil
+				other.again(now)
 			}
 		}
 		if present && h.storage {
@@ -491,6 +598,27 @@ func (x *index) look(now time.Time) {
 				for sha := range other.kept {
 					x.touch(sha)
 				}
+			}
+		}
+	}
+	for _, h := range x.machines {
+		if t := &h.trouble; !t.retry.IsZero() && !now.Before(t.retry) {
+			t.retry, x.rescan = time.Time{}, true
+		}
+		least := takesAtLeast
+		if !h.trouble.since.IsZero() { // it got nothing done since it failed
+			least = time.Minute
+		}
+		for sha, f := range h.failed {
+			if !f.retry.IsZero() && !now.Before(f.retry) {
+				f.retry = time.Time{}
+				x.touch(sha)
+				x.rescan = true
+			}
+		}
+		for sha, a := range h.keeping {
+			if now.Sub(a.at) > takesFor(a.SizeBytes, least) { // the files behind it go on
+				x.refused(h, sha, a.at)
 			}
 		}
 	}
@@ -525,7 +653,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 	x.reports++
 	h.listed, h.storage, h.via, h.disk = x.reports, r.Storage, r.Via, r.Disk
 	if r.Room > h.room {
-		h.failed, x.rescan = nil, true
+		h.again(x.now())
 	}
 	h.room = r.Room
 	if r.Short != h.short {
@@ -534,10 +662,7 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 	}
 	for _, sha := range r.Failed {
 		if _, asked := h.keeping[sha]; asked {
-			delete(h.keeping, sha)
-			h.failed = set(h.failed, sha)
-			x.fetched(h, sha)
-			x.touch(sha)
+			x.refused(h, sha, time.Time{})
 		}
 	}
 	x.look(x.now())
@@ -559,8 +684,8 @@ func (x *index) instruct(machine string, h *holding, r contract.Holdings) (keep 
 		}
 	}
 	h.review = nil
-	for _, ref := range h.keeping {
-		keep = append(keep, ref)
+	for _, a := range h.keeping {
+		keep = append(keep, a.FileRef)
 	}
 	slices.Sort(drop)
 	slices.SortFunc(keep, func(a, b contract.FileRef) int { return cmp.Compare(a.SHA256, b.SHA256) })
@@ -626,26 +751,39 @@ func (x *index) file(sha string) (size int64, covered bool) {
 }
 
 // mayDrop reports whether machine may drop sha now: retention removed the
-// file, or two other machines on different hosts keep it. Only machines
+// file, two other machines on different hosts keep it, or its owner allows no
+// copy there and enough others are left. Only machines
 // whose current list the queue holds count here, so a copy another machine
 // has since dropped never stands in for one.
 func (x *index) mayDrop(sha, machine string) bool {
 	size, _ := x.file(sha)
 	_, condemned := x.condemned[sha]
+	x.hear()
 	hs := x.holdersOf(sha, size, false, false)
 	for i := range hs {
 		if h := x.machines[hs[i].Machine]; h != nil && h.unlisted {
 			hs[i].Present = false
 		}
 	}
+	if slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Machine == machine && h.Barred }) && !condemned {
+		others := slices.ContainsFunc(hs, CopyHolder.counts)
+		if x.onShare == nil || safe(hs) {
+			return others
+		}
+		good, _ := x.onShare(sha, !others)
+		return good
+	}
 	return slices.Contains(PlaceCopies(uint64(size), condemned, hs).Drop, machine)
 }
 
 // holdersOf lists the store and every machine that holds or is fetching
-// sha. With candidates it adds each present machine with room for it;
-// free leaves out the candidates that are busy with another fetch.
+// sha. With candidates it adds the other machines; free leaves out those of
+// them that are busy with another fetch. A file
+// nothing has named yet stays where it is: who may keep it isn't known.
 func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyHolder {
 	var hs []CopyHolder
+	owners := x.owners[sha]
+	unnamed := len(owners) == 0
 	var standby map[string]string
 	if at := x.standby.Load(); at != nil {
 		standby = *at
@@ -660,20 +798,20 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 	for name, h := range x.machines {
 		_, held := h.files[sha]
 		_, keeping := h.keeping[sha]
-		room := h.room
-		for _, ref := range h.keeping {
-			room -= ref.SizeBytes
-		}
-		if _, failed := h.failed[sha]; failed {
+		room := h.room - h.asking
+		if unnamed {
 			room = 0
 		}
+		failed := cmp.Or(h.failed[sha], &trouble{})
 		if _, suspect := h.suspect[sha]; suspect || held && h.files[sha] != size {
 			continue // unverified or short bytes are no copy, and no place to put one
 		}
-		if !held && !keeping && (!candidates || !h.present || room < size || free && h.fetching != "") {
+		barred := x.policy != nil && !unnamed && !x.policy.Stores(owners, name)
+		if !held && !keeping && (!candidates || free && h.fetching[slot(size)] != "") {
 			continue
 		}
-		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Going: h.going, Cached: held, Keeping: keeping,
+		c := CopyHolder{Machine: name, Hosts: h.hosts(name), Disk: h.disk, Present: h.present, Going: h.going, Barred: barred, Cached: held, Keeping: keeping,
+			Trouble: answers(&h.trouble, failed, x.now()),
 			Storage: h.storage, StandsBy: standby[sha] == name, Room: uint64(max(room, 0))}
 		if _, kept := h.kept[sha]; kept {
 			c.Kept, c.Cached = true, false
@@ -687,13 +825,16 @@ func (x *index) holdersOf(sha string, size int64, candidates, free bool) []CopyH
 
 // decide places one file's copies. Machines it names for a drop decide
 // that themselves at their next report (mayDrop). A keep that needs a
-// transfer goes to a machine that is not already fetching; with none free
-// the file waits. One machine at a time fetches a file only the store
-// holds, so repair never multiplies the reads on the queue's disk.
+// transfer goes to a machine that is not already fetching one like it; with none
+// free the file waits. One machine at a time fetches a small file only the store
+// holds, and one a large one, so repair never multiplies the reads on the queue's disk.
 func (x *index) decide(sha string) {
 	size, covered := x.file(sha)
 	if !covered {
 		delete(x.waiting, sha)
+		for _, h := range x.machines {
+			delete(h.failed, sha)
+		}
 		return
 	}
 	_, condemned := x.condemned[sha]
@@ -705,6 +846,26 @@ func (x *index) decide(sha string) {
 		}
 	}
 	all := x.holdersOf(sha, size, true, false)
+	if !condemned && x.stranded(sha, all) {
+		x.fetchBack(contract.FileRef{SHA256: sha, SizeBytes: size})
+	}
+	for i, c := range all {
+		if c.Barred && c.Keeping { // asked before its owner said no
+			h := x.machines[c.Machine]
+			h.unask(sha)
+			x.fetched(h, sha)
+			all[i].Keeping = false
+		}
+		if c.Barred && c.Kept { // mayDrop decides, at each report until then
+			h := x.machines[c.Machine]
+			h.review = set(h.review, sha)
+		}
+	}
+	if safe(all) {
+		for _, h := range x.machines {
+			delete(h.failed, sha)
+		}
+	}
 	d := PlaceCopies(uint64(size), condemned, all)
 	for _, machine := range d.Drop {
 		if h := x.machines[machine]; h != nil {
@@ -722,16 +883,17 @@ func (x *index) decide(sha string) {
 	ref := contract.FileRef{SHA256: sha, SizeBytes: size}
 	target := x.machines[d.Keep]
 	if _, cached := target.files[sha]; cached {
-		target.keeping = keepRef(target.keeping, ref)
+		target.ask(ref, x.now())
 		delete(x.waiting, sha)
 		return
 	}
+	at := slot(size)
 	fromStore := !slices.ContainsFunc(d.Sources, func(machine string) bool { return machine != storeName })
-	if fromStore && x.feeding != "" {
+	if fromStore && x.feeding[at] != "" {
 		x.waiting[sha] = !safe(all)
 		return
 	}
-	if target.fetching != "" {
+	if target.fetching[at] != "" {
 		d = PlaceCopies(uint64(size), false, x.holdersOf(sha, size, true, true))
 		if d.Keep == "" {
 			x.waiting[sha] = !safe(all)
@@ -739,19 +901,110 @@ func (x *index) decide(sha string) {
 		}
 		target = x.machines[d.Keep]
 	}
-	target.keeping, target.fetching = keepRef(target.keeping, ref), sha
+	target.ask(ref, x.now())
+	target.fetching[at] = sha
 	if fromStore {
-		x.feeding = sha
+		x.feeding[at] = sha
 	}
 	delete(x.waiting, sha)
 }
 
-func keepRef(m map[string]contract.FileRef, ref contract.FileRef) map[string]contract.FileRef {
-	if m == nil {
-		m = map[string]contract.FileRef{}
+// stranded reports a file that only machines hold which may not keep it.
+func (x *index) stranded(sha string, hs []CopyHolder) bool {
+	if slices.ContainsFunc(hs, CopyHolder.counts) || !slices.ContainsFunc(hs, func(h CopyHolder) bool { return h.Barred && h.Present && h.Kept }) {
+		return false
 	}
-	m[ref.SHA256] = ref
-	return m
+	if x.onShare == nil {
+		return true
+	}
+	_, there := x.onShare(sha, true)
+	return !there
+}
+
+// comesBack reports a file the queue's own store should fetch: one that is
+// stranded, or one that a decision waits for and that only one machine has.
+func (x *index) comesBack(sha string, hs []CopyHolder) bool {
+	if x.stranded(sha, hs) {
+		return true
+	}
+	if _, held := x.own[sha]; held || !x.asks.wanted(sha, x.now()) || !slices.ContainsFunc(hs, CopyHolder.counts) || safe(hs) {
+		return false
+	}
+	if x.onShare == nil {
+		return true
+	}
+	_, there := x.onShare(sha, false)
+	return !there
+}
+
+// fetchBack has the queue's own store take a file.
+func (x *index) fetchBack(ref contract.FileRef) *fetching {
+	b := x.back[ref.SHA256]
+	if b == nil {
+		b = &fetching{inLine: inLine{x.now(), ref.SizeBytes, ref.SizeBytes}}
+		x.back[ref.SHA256] = b
+	}
+	select {
+	case x.backWake <- struct{}{}:
+	default:
+	}
+	return b
+}
+
+// nextBack picks a file to fetch back now, in the order of the share's errands.
+func (x *index) nextBack() (contract.FileRef, bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	now, large := x.now(), 0
+	for _, b := range x.back {
+		if b.busy && b.size > largeFile {
+			large++
+		}
+	}
+	for {
+		var next string
+		for sha, b := range x.back {
+			if !b.busy && !b.resting(now) && (large < errandRunners/2 || b.size <= largeFile) &&
+				(next == "" || b.before(&x.back[next].inLine, x.backTurn) < 0) {
+				next = sha
+			}
+		}
+		if next == "" {
+			return contract.FileRef{}, false
+		}
+		size, _ := x.file(next)
+		if _, condemned := x.condemned[next]; condemned || !x.comesBack(next, x.holdersOf(next, size, false, false)) {
+			delete(x.back, next)
+			continue
+		}
+		x.backTurn++
+		x.back[next].busy = true
+		return contract.FileRef{SHA256: next, SizeBytes: size}, true
+	}
+}
+
+// again has h's failures tried again at once. They still count.
+func (h *holding) again(now time.Time) {
+	for _, f := range h.failed {
+		f.retry = now
+	}
+	if h.trouble.retry.After(now) {
+		h.trouble.retry = now
+	}
+}
+
+func (h *holding) ask(ref contract.FileRef, now time.Time) {
+	h.unask(ref.SHA256)
+	if h.keeping == nil {
+		h.keeping = map[string]asked{}
+	}
+	h.keeping[ref.SHA256] = asked{ref, now}
+	h.asking += ref.SizeBytes
+}
+
+func (h *holding) unask(sha string) {
+	h.asking -= h.keeping[sha].SizeBytes
+	delete(h.keeping, sha)
 }
 
 // settleBatch decides up to n changed files, then, when a machine came
@@ -764,6 +1017,7 @@ func (x *index) settleBatch(n int) bool {
 		return false
 	}
 	x.look(x.now())
+	x.hear()
 	for sha := range x.dirty {
 		if n--; n < 0 {
 			return true
@@ -775,8 +1029,11 @@ func (x *index) settleBatch(n int) bool {
 		return false
 	}
 	x.rescan = false
+	waiting := slices.Collect(maps.Keys(x.waiting))
+	x.turn++
+	x.asks.inOrder(waiting, x.turn)
 	for _, under := range []bool{true, false} {
-		for _, sha := range slices.Sorted(maps.Keys(x.waiting)) {
+		for _, sha := range waiting {
 			if !x.idle() {
 				return false
 			}
@@ -788,10 +1045,10 @@ func (x *index) settleBatch(n int) bool {
 	return false
 }
 
-// idle reports a present machine that is not fetching.
+// idle reports a present machine that can fetch another file.
 func (x *index) idle() bool {
 	for _, h := range x.machines {
-		if h.present && h.fetching == "" && h.room > 0 {
+		if h.present && slices.Contains(h.fetching[:], "") && h.room > 0 {
 			return true
 		}
 	}
@@ -868,6 +1125,18 @@ func (x *index) keepOwn(sha string) {
 	defer x.mu.Unlock()
 	delete(x.ownGoing, sha)
 	x.touch(sha)
+}
+
+// kept reports whether any machine was last known to keep sha.
+func (x *index) kept(sha string) bool {
+	x.mu.RLock()
+	defer x.mu.RUnlock()
+	for machine := range x.holders[sha] {
+		if _, kept := x.machines[machine].kept[sha]; kept {
+			return true
+		}
+	}
+	return x.starting()
 }
 
 // elsewhere reports whether a present machine keeps sha at size (-1: any
@@ -960,7 +1229,7 @@ func (x *index) protection(now time.Time) contract.Copies {
 	case !room:
 		out.Waiting = "no other machine has room in a storage reservation: set storage_gb on one"
 	default:
-		out.Waiting = "no machine independent of the current holder has room for the remaining files"
+		out.Waiting = "no machine independent of the current holder has room for the remaining files and may keep them"
 	}
 	return out
 }
@@ -984,7 +1253,7 @@ func (s *Store) StandBy(at map[string]string) {
 // until ctx ends. Both are read when the first machine offers room, so a
 // fleet that lends none pays nothing, and nothing is decided before both
 // are complete.
-func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]contract.FileRef, error)) {
+func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]contract.OwnedFile, error)) {
 	s.index.mu.Lock()
 	s.index.host = host
 	s.index.mu.Unlock()
@@ -1009,6 +1278,9 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 		}
 		files, condemned := s.list()
 		s.index.listed(files, condemned)
+		for range errandRunners { // a machine that hangs holds up only its own
+			go s.fetchesBack(ctx)
+		}
 		again := time.NewTicker(refsPeriod)
 		defer again.Stop()
 		for {
@@ -1019,6 +1291,7 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 				if referenced, err := refs(); err == nil {
 					s.index.referenced(referenced)
 				}
+				s.lookAgain()
 			case <-s.index.wake:
 			}
 			s.index.relieveOwn(s.short())
@@ -1030,6 +1303,60 @@ func (s *Store) KeepCopies(ctx context.Context, host string, refs func() ([]cont
 			}
 		}
 	}()
+}
+
+// fetchesBack fetches files back until ctx ends.
+func (s *Store) fetchesBack(ctx context.Context) {
+	again := time.NewTicker(contract.IdlePeriod)
+	defer again.Stop()
+	for {
+		for s.bringBack(ctx) {
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.index.backWake:
+		case <-again.C:
+		}
+	}
+}
+
+// bringBack fetches one file the queue needs a copy of. Machines that may not
+// keep it drop it once the queue or the NAS has it. It reports whether it tried.
+func (s *Store) bringBack(ctx context.Context) bool {
+	ref, ok := s.index.nextBack()
+	if !ok || ctx.Err() != nil {
+		return false
+	}
+	err := s.fetchKept(ctx, ref)
+	if err != nil {
+		log.Printf("queue: could not fetch %s back from the machines that keep it: %v", ref.SHA256, err)
+	}
+	s.index.mu.Lock()
+	defer s.index.mu.Unlock()
+	if f := s.index.back[ref.SHA256]; f != nil && err != nil {
+		f.busy = false
+		f.fail(ref.SHA256, time.Time{}, s.index.now(), maxRetry)
+	} else {
+		delete(s.index.back, ref.SHA256)
+	}
+	return true
+}
+
+func (s *Store) fetchKept(ctx context.Context, ref contract.FileRef) error {
+	err := unavailable()
+	for _, h := range s.index.Holders(ref.SHA256, "") {
+		watched, tick, stop := watchProgress(ctx, refusesFor)
+		var res *http.Response
+		if res, err = s.askHolder(watched, h, http.MethodGet, ref.SHA256, nil); err == nil {
+			err = s.putVerified(watched, &ticker{r: res.Body, tick: tick}, ref, true)
+			res.Body.Close()
+		}
+		if stop(); err == nil {
+			return nil
+		}
+	}
+	return err
 }
 
 // short is how far the store's disk is from the room it should have: the

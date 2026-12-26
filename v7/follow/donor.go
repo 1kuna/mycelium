@@ -71,7 +71,7 @@ type lends struct {
 
 // unsaid is how long a loan lasts without a word. The queue has given up on a
 // machine by then, and its jobs have what they need of the environment.
-var unsaid = 75 * time.Second
+const unsaid = 75 * time.Second
 
 type file struct {
 	path, sha string
@@ -98,6 +98,10 @@ var closed = []string{"/proc", "/sys", "/dev", "/mnt", "/media"}
 
 // Serve answers for this machine's tools and environments until ctx ends.
 func Serve(ctx context.Context, l Lend) error {
+	return serveWithLoanDuration(ctx, l, unsaid)
+}
+
+func serveWithLoanDuration(ctx context.Context, l Lend, loanDuration time.Duration) error {
 	id, err := body.LoadIdentity(filepath.Join(l.State, "donor.json"))
 	if err != nil {
 		return err
@@ -150,7 +154,7 @@ func Serve(ctx context.Context, l Lend) error {
 				log.Printf("follow: not announced: %v", err)
 			}
 			failing = err != nil
-			d.returned(func(_ string, l lends) bool { return time.Since(l.at) > unsaid })
+			d.returned(func(_ string, l lends) bool { return time.Since(l.at) > loanDuration })
 			select {
 			case <-ctx.Done():
 				return
@@ -321,7 +325,7 @@ func (d *donor) prepare(w http.ResponseWriter, r *http.Request) {
 	if err == nil && (act.Overlay != nil || len(act.SidecarOverlays) != 0) {
 		act.CloseViews()
 		d.Envs.Release(act.Key)
-		err = cause(contract.CauseGuestUnsuited, "its environment is a layered image")
+		err = unsuited("its environment is a layered image")
 	}
 	if err == nil {
 		p.Loan = rand.Text()

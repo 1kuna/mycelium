@@ -283,7 +283,7 @@ func TestCommandAgeAtFirstReport(t *testing.T) {
 			if elapsed == 4*time.Second {
 				want = elapsed
 			}
-			active := e.q.snapshot().Machines[0].Running[0]
+			active := e.snapshot().Machines[0].Running[0]
 			if !active.StartedAt.Equal(receipt) || active.RunBeforeReport != want {
 				t.Fatalf("active start %s age %s, want %s age %s", active.StartedAt, active.RunBeforeReport, receipt, want)
 			}
@@ -349,7 +349,7 @@ func checkPreparedRestart(t *testing.T, retained bool) {
 	ready()
 	e.tick()
 	e.reopen()
-	s := e.q.snapshot()
+	s := e.snapshot()
 	if len(s.Machines) != 1 || len(s.Machines[0].Running) != 1 {
 		t.Fatalf("missing launch after restart: %+v", s.Machines)
 	}
@@ -1014,8 +1014,8 @@ func TestBuildsGiveUpDiskToAnUrgentJob(t *testing.T) {
 	}
 }
 
-// The release before this one can't read a build's receipt, so after going back
-// to it a job has only its saved deadline. That must move on during the build.
+// After going back a release, a job has only its saved deadline and the start of
+// its pause. Together they must keep its whole window during a build.
 func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
 	const gib = 1 << 30
 	e := newEnv(t)
@@ -1054,7 +1054,10 @@ func TestBuildWaitIsSavedForAnOlderRelease(t *testing.T) {
 		e.tick()
 	}
 	saved := e.stored(j.ID)
-	if left := saved.StartBy.Sub(e.clock.Now()); saved.State != contract.StateQueued || left < 8*time.Minute || left > 10*time.Minute {
+	if saved.StartWait == nil {
+		t.Fatal("the pause was not saved")
+	}
+	if left := saved.StartBy.Sub(*saved.StartWait); saved.State != contract.StateQueued || left < 8*time.Minute || left > 10*time.Minute {
 		t.Fatalf("after 19 minutes of building the %s job has %s of its 10m window saved", saved.State, left)
 	}
 }

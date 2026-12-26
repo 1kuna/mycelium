@@ -220,28 +220,6 @@ def measured(points, *, mode, replicas, competitor, occupancy, workload):
     raise ValueError("unmeasured workload or sharing level")
 
 
-def screen(trials):
-    """Replay a depth/KV sweep followed by batch tuning, using raw successful cases."""
-    def rate(group, prefix):
-        return sum(t[prefix + "_n"] for t in group) / sum(t[prefix + "_ms"] for t in group)
-
-    scores = []
-    for trial in trials:
-        rows = trial["rows"]
-        if not rows or not all(r["correct"] and r["context_ok"] and r["answer"] == r["expected"] for r in rows):
-            continue
-        short = [r["timings"] for r in rows if r["prompt_tokens"] <= 512]
-        middle = [r["timings"] for r in rows if r["case"] == "prefill"]
-        if not short or not middle:
-            continue
-        scores.append((trial["settings"], rate(short, "predicted"), rate(middle, "prompt")))
-    if not scores:
-        raise ValueError("no passing screening trials")
-    baseline = scores[0][0][2:]
-    decoder = max((r for r in scores if r[0][2:] == baseline), key=lambda r: r[1])[0][:2]
-    return max((r for r in scores if r[0][:2] == decoder), key=lambda r: r[2])[0]
-
-
 def training_samples(recipes):
     """Extract frozen service and length observations from approved records.
 

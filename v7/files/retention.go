@@ -16,18 +16,13 @@ import (
 // file is refused as retryable by the queue, and the client uploads again.
 // Upload sessions idle since the cutoff expire too. retention 0 keeps
 // everything but what the queue has dropped (Tx.DropFiles).
-func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, clock contract.Clock) error {
+func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, now time.Time) error {
 	cutoff := time.Unix(0, 2) // just after store.Dropped
 	if retention > 0 {
-		cutoff = clock.Now().Add(-retention)
+		cutoff = now.Add(-retention)
 		if s, ok := b.(*Store); ok {
 			s.expireUploads(cutoff)
 		}
-	}
-	if ordered, ok := q.(interface {
-		ExpireFiles(context.Context, time.Time) error
-	}); ok {
-		return ordered.ExpireFiles(ctx, cutoff)
 	}
 	local, ok := q.(contract.FileSweep)
 	if !ok {
@@ -35,6 +30,9 @@ func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention ti
 	}
 	refs, err := local.CondemnFiles(ctx, cutoff)
 	if err != nil {
+		return err
+	}
+	if err := contract.Confirm(q); err != nil {
 		return err
 	}
 	var errs []error

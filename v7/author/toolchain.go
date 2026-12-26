@@ -47,9 +47,9 @@ var pythonRequest = regexp.MustCompile(`--python[ =]+["']?(3\.[0-9]+(\.[0-9]+)?)
 
 // namedTools lists the tools the command names, itself or in the scripts it
 // starts. The rest of the source says nothing about this command: a tool in
-// there may belong to another one. files are the job's own, scripts the ones
-// it gets beside them. It also returns the text of the shell scripts.
-func namedTools(root string, files, command, scripts []string) (map[string]bool, string, error) {
+// there may belong to another one. files are the project's, inputs the ones sent
+// beside them. It also returns the text of the shell scripts.
+func namedTools(root string, files, command []string, inputs map[string]string) (map[string]bool, string, error) {
 	found := map[string]bool{}
 	for _, word := range strings.Fields(strings.Join(command, " ")) {
 		if packages[word] != "" || python3Minor.MatchString(word) {
@@ -62,21 +62,26 @@ func namedTools(root string, files, command, scripts []string) (map[string]bool,
 		}
 	}
 	asked(strings.Join(command, " "))
-	read, said := slices.Clone(scripts), ""
+	var read []string
+	said := ""
 	name := func(word string) {
-		if word = path.Clean(filepath.ToSlash(word)); slices.Contains(files, word) && !slices.Contains(read, word) {
+		if word = path.Clean(filepath.ToSlash(word)); (inputs[word] != "" || slices.Contains(files, word)) && !slices.Contains(read, word) {
 			read = append(read, word)
 		}
 	}
 	for _, word := range command {
 		name(word)
+		for _, word := range shellWord.FindAllString(word, -1) { // sh -c "bash run.sh"
+			name(word)
+		}
 	}
 	for i := 0; i < len(read); i++ { // a shell script can start others
-		info, err := os.Stat(under(root, read[i]))
+		file := under(root, cmp.Or(inputs[read[i]], read[i]))
+		info, err := os.Stat(file)
 		if err != nil || !info.Mode().IsRegular() || info.Size() > maxDocument {
 			continue
 		}
-		data, err := os.ReadFile(under(root, read[i]))
+		data, err := os.ReadFile(file)
 		if err != nil {
 			return nil, "", err
 		}
@@ -235,6 +240,9 @@ func (s *suite) generate(ctx context.Context, root string, tools map[string]bool
 		s.note = left
 		return nil
 	}
+	if s.base != nil { // the project's lock already says which machines
+		return err
+	}
 	var some []string // kinds of machine that can still do it
 	for _, platform := range every {
 		if s.solve(ctx, wider, []string{platform}, requests) == nil {
@@ -276,10 +284,13 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 		Workspace    workspace         `toml:"workspace"`
 		Dependencies map[string]string `toml:"dependencies"`
 	}{workspace{"tools", []string{"conda-forge"}, platforms}, want})
+	if s.base != nil {
+		manifest, err = withPackages(s.base["pixi.toml"], want)
+	}
 	if err != nil {
 		return err
 	}
-	lock, err := lockTools(ctx, manifest)
+	lock, err := lockTools(ctx, manifest, s.base["pixi.lock"])
 	if err != nil {
 		return err
 	}
@@ -305,6 +316,23 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 	return nil
 }
 
+// withPackages adds packages to the project's own Pixi manifest.
+func withPackages(manifest []byte, want map[string]string) ([]byte, error) {
+	var m map[string]any
+	if err := toml.Unmarshal(manifest, &m); err != nil {
+		return nil, err
+	}
+	deps, _ := m["dependencies"].(map[string]any)
+	if deps == nil {
+		deps = map[string]any{}
+	}
+	for pkg, version := range want {
+		deps[pkg] = version
+	}
+	m["dependencies"] = deps
+	return toml.Marshal(m)
+}
+
 // series keeps the part of a version within which releases stay compatible.
 func series(version string) string {
 	parts := strings.Split(version, ".")
@@ -320,14 +348,15 @@ func series(version string) string {
 var errNoPixi = errors.New("pixi isn't installed here")
 
 // lockTools solves a manifest once and keeps the answer, so later runs use
-// the same tools and the workers' prepared copy of them.
-func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
+// the same tools and the workers' prepared copy of them. Pixi keeps what the
+// base lock, if any, already chose.
+func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(cache, "myce", "tools")
-	kept := filepath.Join(dir, fmt.Sprintf("%x.lock", sha256.Sum256(manifest)))
+	kept := filepath.Join(dir, fmt.Sprintf("%x.lock", sha256.Sum256(append(slices.Clone(manifest), base...))))
 	if lock, err := os.ReadFile(kept); err == nil {
 		return lock, nil
 	}
@@ -341,6 +370,11 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 	defer os.RemoveAll(work)
 	if err := os.WriteFile(filepath.Join(work, "pixi.toml"), manifest, 0600); err != nil {
 		return nil, err
+	}
+	if base != nil {
+		if err := os.WriteFile(filepath.Join(work, "pixi.lock"), base, 0600); err != nil {
+			return nil, err
+		}
 	}
 	cmd := exec.CommandContext(ctx, "pixi", "lock", "--manifest-path", filepath.Join(work, "pixi.toml"))
 	cmd.Dir = work
@@ -360,6 +394,9 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 	}, os.Rename)
 }
 
+var pixiPlatforms = map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
+	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
+
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []target {
 	var m struct {
@@ -370,8 +407,7 @@ func lockTargets(manifest []byte) []target {
 	}
 	var out []target
 	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
-		if t, ok := map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
-			"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}[p]; ok {
+		if t, ok := pixiPlatforms[p]; ok {
 			out = append(out, t)
 		}
 	}
@@ -387,18 +423,25 @@ type suite struct {
 	targets     []target
 	supplied    []string // generated tools, nil when the project declares its own
 	generated   map[string][]byte
-	note        string // why the tools it names weren't supplied
+	base        map[string][]byte // the project's own Pixi files that tools are added to
+	note        string            // why the tools it names weren't supplied
 	git         bool
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command, scripts []string, chosen, lock string) (suite, error) {
+// supplies reports a tool that Mycelium put in the generated lock.
+func (s *suite) supplies(tool string) bool {
+	pkg := strings.TrimSuffix(packages[tool], "-cgo") + " "
+	return pkg != " " && slices.ContainsFunc(s.supplied, func(name string) bool { return strings.HasPrefix(name, pkg) })
+}
+
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
 		return s, err
 	}
 	files := strings.Split(string(out), "\x00")
-	tools, said, err := namedTools(root, files, command, scripts)
+	tools, said, err := namedTools(root, files, command, inputs)
 	if err != nil {
 		return s, err
 	}
@@ -426,7 +469,14 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 		}
 		return s, nil
 	}
-	if s.lock == "" && chosen != "none" {
+	if s.lock == "" && chosen == "none" {
+		// That leaves the project's locks out. Launchers aren't on the workers.
+		if err := s.generate(ctx, root, onlyLaunched(tools), dirs); err != nil {
+			s.note = "The job uses the worker's own tools. " + err.Error()
+		}
+		return s, nil
+	}
+	if s.lock == "" {
 		if s.lock = toolLock(files, command); s.lock == "" {
 			// The worker may have the tools, or the command may do without.
 			if err := s.generate(ctx, root, tools, dirs); err != nil {
@@ -449,33 +499,109 @@ func suiteEnvironment(ctx context.Context, root, tree string, command, scripts [
 			return s, err
 		}
 		s.targets = lockTargets(manifest)
+		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
+			s.addLaunchers(ctx, root, environment{Backend: "pixi", LockFile: cmp.Or(file, s.lock)}, tools, dirs, on)
+		}
 	}
 	return s, nil
 }
 
-// adapterProject keeps a plain command under the name the project's saved
-// entries use, so its history, share and policy stay together.
+// addLaunchers adds the launchers the command names to the project's Pixi lock
+// if that doesn't install them on the kinds of machine the job can use. Workers
+// don't carry them either.
+func (s *suite) addLaunchers(ctx context.Context, root string, locked environment, tools map[string]bool, dirs []string, on []target) {
+	if attachLock(&locked, root) != nil {
+		return // refused with its remedy when the lock is read
+	}
+	missing := map[string]bool{}
+	for _, tool := range launched {
+		if tools[tool] && !provided(locked, tool, on) {
+			missing[tool] = true
+		}
+	}
+	added := suite{base: locked.Files}
+	if err := added.generate(ctx, root, missing, dirs); err != nil {
+		s.note = fmt.Sprintf("%s can't be added to %s, so the job uses the worker's own if it has it. %s", strings.Join(slices.Sorted(maps.Keys(missing)), ", "), locked.LockFile, err)
+		return
+	}
+	if s.note = added.note; added.generated != nil {
+		s.environment, s.supplied, s.generated, s.lock = added.environment, added.supplied, added.generated, ""
+	}
+}
+
 // CheckoutProject is the project that work sent from the current folder is
-// filed under: the adapter's, else the checkout's own name. It is empty
-// outside a checkout.
+// filed under. It is empty outside a checkout.
 func CheckoutProject(ctx context.Context) string {
 	top, err := git(ctx, ".", "rev-parse", "--show-toplevel").Output()
 	if err != nil {
 		return ""
 	}
 	root := strings.TrimRight(string(top), "\r\n")
-	return cmp.Or(adapterProject(root), inferredProject(root))
+	name, _ := projectName(root)
+	return name
 }
 
+// adapterProject keeps a plain command under the name the project's saved
+// entries use, so its history, share and policy stay together.
 func adapterProject(root string) string {
 	var a struct {
 		Project string `yaml:"project"`
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".mycelium", "adapter.yaml"))
+	name := filepath.Join(".mycelium", "adapter.yaml")
+	data, err := os.ReadFile(filepath.Join(root, name))
+	if errors.Is(err, os.ErrNotExist) { // Git may ignore it, so a worktree has none
+		data, err = os.ReadFile(filepath.Join(mainCheckout(root), name))
+	}
 	if err != nil || yaml.Unmarshal(data, &a) != nil {
 		return ""
 	}
 	return a.Project
+}
+
+// launched are tools that fetch a project's own packages. Workers don't carry
+// them, so a command that names one gets it even without a lock.
+var launched = []string{"uv", "uvx", "node", "npm", "npx"}
+
+// onlyLaunched keeps those of tools, and the Python they were asked for.
+func onlyLaunched(tools map[string]bool) map[string]bool {
+	out := map[string]bool{}
+	for _, tool := range launched {
+		if tools[tool] {
+			out[tool] = true
+		}
+	}
+	if len(out) > 0 {
+		for tool := range tools {
+			if python3Minor.MatchString(tool) || strings.HasPrefix(tool, "python3.") {
+				out[tool] = true
+			}
+		}
+	}
+	return out
+}
+
+// supplyTools gives a saved entry without an environment the launchers it
+// names. Placement would otherwise look for a worker that happens to have one.
+func (s *spec) supplyTools(ctx context.Context, root string) error {
+	if s.Environment.LockFile != "" || s.Environment.Name != "" || s.Extension != "" || len(s.Run.Command) == 0 {
+		return nil
+	}
+	tools, said, err := namedTools(root, s.Run.Command, s.Run.Command, nil)
+	if err != nil {
+		return err
+	}
+	for _, tool := range s.Needs.Tools {
+		tools[tool] = true
+	}
+	var made suite
+	if err := made.generate(ctx, root, onlyLaunched(tools), workDirs(nil, strings.Join(s.Run.Command, " "), said)); err != nil || made.targets != nil {
+		return nil // the worker may still have it
+	}
+	if made.environment.LockFile != "" {
+		s.Environment = made.environment
+		s.Needs.Tools = slices.DeleteFunc(slices.Clone(s.Needs.Tools), func(tool string) bool { return slices.Contains(launched, tool) })
+	}
+	return nil
 }
 
 // uvOwns reports that uv must build the environment inside the job, because

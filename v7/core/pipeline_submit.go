@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"maps"
+	"slices"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/store"
@@ -31,7 +32,28 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	if fileStoreUnavailable(filesErr) {
 		return contract.Job{}, filesErr
 	}
-	preflight := contract.ValidationErrors(findings, filesErr)
+	holder := spec
+	if slices.ContainsFunc(jobs, func(j *store.Job) bool { return j.Spec.WorkerData != "" }) {
+		holder.WorkerData = contract.WorkerDataEphemeral // one private stage keeps them all private
+	}
+	var stages []contract.Spec
+	if len(jobs) != 0 {
+		for _, stage := range jobs[0].Spec.Pipeline.Stages {
+			stages = append(stages, stage.Job)
+		}
+	}
+	safe := files
+	if filesErr != nil {
+		safe = nil
+	}
+	inputErrs, err := q.checkFiles(ctx, holder, safe, stages...)
+	if err != nil {
+		return contract.Job{}, err
+	}
+	preflight := contract.ValidationErrors(append(inputErrs, findings, filesErr)...)
+	if notYet(preflight) {
+		return contract.Job{}, preflight
+	}
 	if preflight != nil && notify == "" {
 		return contract.Job{}, preflight
 	}
@@ -41,7 +63,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 		return q.readJob(j, err)
 	}
 	var parent *store.Job
-	err := q.tx(func(w *txn) error {
+	err = q.tx(func(w *txn) error {
 		if err := contract.ValidationErrors(preflight, q.checkCompletionTarget(spec.Project, notify)); err != nil {
 			return err
 		}
@@ -49,7 +71,7 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 			return err
 		}
 		parent = q.createJobs(w, jobs)
-		w.see = append(w.see, refs(files)...)
+		w.name(holder, refs(files)...)
 		w.extra = append(w.extra, func(tx *store.Tx) error {
 			if err := enqueueSubmissionDeliveries(tx, parent); err != nil {
 				return err
@@ -87,9 +109,6 @@ func (q *Queue) preparePipeline(ctx context.Context, a *admission, id func(int) 
 			q.mu.Lock()
 			findings = append(findings, q.checkPossible(s, variants))
 			q.mu.Unlock()
-		}
-		if q.cfg.CheckInputs != nil {
-			findings = append(findings, q.cfg.CheckInputs(ctx, s)...)
 		}
 		frozen.Stages[i].Job = s
 	}

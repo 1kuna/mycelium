@@ -128,9 +128,11 @@ func discoverCommand(dir string, o InitOptions) (entry, string, error) {
 
 var errPythonVersion = errors.New("init: cannot tell the Python version from .python-version or requires-python; pass --python 3.X")
 
-// inferredProject names a project after its folder.
+// inferredProject names a project after the repository it was cloned from, or
+// else its folder.
 func inferredProject(dir string) string {
-	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(filepath.Base(dir), "-"), "-"), "project")
+	home, name := repository(dir)
+	return cmp.Or(strings.Trim(regexp.MustCompile(`[^a-zA-Z0-9_-]+`).ReplaceAllString(cmp.Or(name, filepath.Base(mainCheckout(home))), "-"), "-"), "project")
 }
 
 // detectLock finds the project's default lock (or the one named), or nil.

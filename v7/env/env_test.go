@@ -466,6 +466,7 @@ esac
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("LD_LIBRARY_PATH", "")
 	c, runner, _ := newCache(t)
 	req := contract.EnvRequest{Recipe: contract.EnvironmentRecipe{Backend: "npm", LockFile: "app/package-lock.json",
 		Files: map[string][]byte{
@@ -486,6 +487,9 @@ esac
 		!slices.Contains(filepath.SplitList(act.Env["PATH"]), filepath.Join(prefix, "bin")) ||
 		act.Env["CONDA_PREFIX"] != prefix {
 		t.Fatalf("build and job did not use the same Node layer: %+v", act.Env)
+	}
+	if libs := act.Env["LD_LIBRARY_PATH"]; libs != "" {
+		t.Fatalf("a worker without library folders gave the job %q", libs)
 	}
 }
 
@@ -681,7 +685,11 @@ func TestQualificationIsDerivedAndRequalifies(t *testing.T) {
 	checks := func() int {
 		n := 0
 		for _, s := range r.started() {
-			if s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh") {
+			check := s.Command[0] == "sh" && strings.HasSuffix(s.Command[len(s.Command)-1], "check.sh")
+			if s.Check != check {
+				t.Fatalf("%q is a check: %t", s.Command, s.Check) // only a check is watched for hanging
+			}
+			if check {
 				if s.Record == nil || s.Dirs.Root != req.QualificationRoot {
 					t.Fatal("check omitted its attempt-local custody journal")
 				}
@@ -941,6 +949,64 @@ func TestFailedCheckDoesNotQualify(t *testing.T) {
 	}
 	if slices.ContainsFunc(c.Ready(contract.Inventory{}), func(k string) bool { return strings.HasPrefix(k, "qualified:") }) {
 		t.Fatal("failed check qualified")
+	}
+}
+
+// An extension check runs under its own project, so its pass was kept with an
+// image the live project never uses, and the first live job checked again.
+func TestPassCountsForEveryProjectsImage(t *testing.T) {
+	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
+	c, runner, _ := newCache(t)
+	c.project = newCacheAt(ProjectWheelCache(c.root), nil, c.run, c.clock)
+	card := contract.Device{ID: "fake:0", Identity: "left", Platform: "fake"}
+	qualify := func(project string, change func(*contract.EnvRequest)) (string, int) {
+		t.Helper()
+		recipe := contract.EnvironmentRecipe{Platform: "fake", LockFile: "requirements.txt", Python: "3.12", Files: map[string][]byte{
+			"requirements.txt": []byte("docopt @ git+https://github.com/docopt/docopt@" + strings.Repeat("a", 40) + "\n")}}
+		selectIsolatedRecipe(&recipe, project)
+		recipe = recipe.SelectImage()
+		if !recipe.IsolatedImage() {
+			t.Fatal("the recipe has no image")
+		}
+		req := contract.EnvRequest{Recipe: recipe, Target: x.Variants[0].Target, Extension: x, Devices: []contract.Device{card},
+			JobEnv: attemptEnv(t, x), ExtensionCache: t.TempDir()}
+		if change != nil {
+			change(&req)
+		}
+		before := len(runner.started())
+		act := contract.Activation{Key: recipe.ImageKey, Dir: t.TempDir(), Env: map[string]string{}}
+		if err := c.qualify(t.Context(), c, req, act, io.Discard); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(c.project.root, imageChecksDir, recipe.ImageKey), len(runner.started()) - before
+	}
+	checked, runs := qualify(contract.ExtensionCheckProject, nil)
+	if runs != 1 {
+		t.Fatalf("first check ran %d times", runs)
+	}
+	live, runs := qualify("live", nil)
+	if live == checked || runs != 0 {
+		t.Fatalf("the live project checked %d times after a pass", runs)
+	}
+	for _, checks := range []string{checked, live} {
+		image := filepath.Base(checks)
+		if err := os.MkdirAll(c.project.envDir(image), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.project.Remove(t.Context(), image); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, runs = qualify("live", nil); runs != 0 {
+		t.Fatal("the pass went with the evicted images")
+	}
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Recheck = true }); runs != 1 {
+		t.Fatal("an explicit check reused a pass")
+	}
+	other := card
+	other.Identity = "right"
+	if _, runs = qualify("live", func(r *contract.EnvRequest) { r.Devices = []contract.Device{other} }); runs != 1 {
+		t.Fatal("another card inherited the pass")
 	}
 }
 

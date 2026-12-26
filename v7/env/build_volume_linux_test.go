@@ -277,3 +277,26 @@ func TestPrepareWithdrawsIsolationWithoutFuseAccess(t *testing.T) {
 		t.Fatalf("expected capability withdrawal with the device prerequisite, got %v", err)
 	}
 }
+
+// Another process can have a file of the volume open for a moment after the
+// installer is gone: a child between its fork and its exec does.
+func TestABusyBuildVolumeIsDetachedOnceItIsFree(t *testing.T) {
+	requireBuildVolume(t)
+	stage := t.TempDir()
+	volume, err := (&Cache{}).mountBuildVolume(t.Context(), stage, 96<<20, 0, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := os.Open(volume.work)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { held.Close(); removeBuildStage(t.Context(), stage) })
+	if err := unmountBuildVolume(t.Context(), volume.work); !errors.Is(err, syscall.EBUSY) {
+		t.Errorf("a volume in use: %v", err)
+	}
+	time.AfterFunc(400*time.Millisecond, func() { held.Close() })
+	if err := removeBuildStage(t.Context(), stage); err != nil {
+		t.Fatal(err)
+	}
+}
