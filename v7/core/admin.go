@@ -37,6 +37,9 @@ type policyDoc struct {
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
+	Queue struct {
+		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
+	} `yaml:"queue,omitempty"`
 	Machines map[string]struct {
 		Classes []string `yaml:"classes"`
 	} `yaml:"machines,omitempty"`
@@ -73,7 +76,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
 		}
 	}
-	p.ExtensionDeviceHolds = d.ExtensionDeviceHolds
+	p.ExtensionDeviceHolds, p.QueueNever = d.ExtensionDeviceHolds, d.Queue.Never
 	for _, name := range slices.Sorted(maps.Keys(d.Projects)) {
 		pp := d.Projects[name]
 		if len(pp.AllowedMachines) > 0 {
@@ -137,8 +140,8 @@ func withoutNewerRules(doc []byte) (string, error) {
 	if err := yaml.Unmarshal(doc, &d); err != nil {
 		return "", err
 	}
-	newer := d.Machines != nil
-	d.Machines = nil
+	newer := d.Machines != nil || len(d.Queue.Never) != 0
+	d.Machines, d.Queue.Never = nil, nil
 	d.Tiers, d.Models, d.Hosts = yaml.Node{}, yaml.Node{}, yaml.Node{} // nothing reads them, and one can refer to what goes
 	for name, p := range d.Projects {
 		newer = newer || p.StoredOn != nil
@@ -551,7 +554,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
 		before = time.Time{} // keep everything that wasn't dropped
-	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
+	} else if kept := q.agedNow().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
 	}
 	if dropped := store.Dropped.Add(1); before.Before(dropped) {

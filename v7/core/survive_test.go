@@ -16,6 +16,7 @@ import (
 type survivingBlobs struct {
 	*fakeBlobs
 	pending bool
+	damaged bool
 	policy  contract.Policy
 	asked   []contract.OwnedFile
 }
@@ -24,6 +25,9 @@ func (b *survivingBlobs) Named([]contract.OwnedFile)  {}
 func (b *survivingBlobs) UsePolicy(p contract.Policy) { b.policy = p }
 func (b *survivingBlobs) Protect(_ context.Context, files []contract.OwnedFile) error {
 	b.asked = files
+	if b.damaged {
+		return apiErr(503, contract.CodeFileStoreBusy, "the only copy is damaged")
+	}
 	if b.pending {
 		return apiErr(503, contract.CodeFileCopyPending, "still being copied")
 	}
@@ -171,6 +175,18 @@ func TestASubmissionWaitsForItsWheels(t *testing.T) {
 	if len(e.q.jobs) != 0 {
 		t.Fatal("the refused job exists")
 	}
+
+	// The time limits of its files and wheels begin at once.
+	b := &survivingBlobs{fakeBlobs: e.blobs, pending: true}
+	e.q.cfg.Blobs = b
+	checked := 0
+	e.q.cfg.CheckInputs = func(context.Context, contract.Spec) []error { checked++; return []error{pending} }
+	e.blobs.add(ref(5))
+	s := spec("true")
+	s.Files = contract.FileManifest{"in": ref(5)}
+	if _, err := e.q.Submit(e.ctx, contract.SubmitRequest{Spec: s}); code(err) != contract.CodeFileCopyPending || checked != 1 || len(b.asked) != 1 {
+		t.Errorf("the wheels waited for the files: %v", err)
+	}
 }
 
 func TestStorageRules(t *testing.T) {
@@ -249,5 +265,28 @@ tiers: [*class]
 	p.Revision, p.StoredOn, p.MachineClasses = 0, nil, nil
 	if !reflect.DeepEqual(got, p) || strings.Contains(older, "stored_on") || strings.Contains(older, "machines: {") || strings.ContainsAny(older, "&*") {
 		t.Fatalf("an earlier release reads %q", older)
+	}
+}
+
+// The worker deletes an item's files before it settles, so nobody can send a
+// damaged result again. The item runs again.
+func TestAPipelineItemWhoseResultIsLostRunsAgain(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t)
+	b := &survivingBlobs{fakeBlobs: e.blobs}
+	e.cfg.Blobs = b
+	e.reopen()
+	f := pipelineOn(e, 1, 0, inventory)
+	first := f.pull(f.worker).Tasks[0].Ref
+	b.damaged = true
+	f.finish(f.worker, first, "")
+	b.damaged = false
+	again := f.pull(f.worker).Tasks
+	if len(again) != 1 || again[0].Ref.Job != first.Job || again[0].Ref.Attempt != first.Attempt+1 {
+		t.Fatalf("leased %+v after %+v", again, first)
+	}
+	f.finish(f.worker, again[0].Ref, "")
+	if got := e.job(first.Job); got.State != contract.StateSucceeded {
+		t.Fatalf("state %s", got.State)
 	}
 }

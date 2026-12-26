@@ -29,7 +29,7 @@ def installed_authority(config=None):
             if index == len(paths) - 1:
                 raise ValueError("cannot read installed config") from None
     address = saved.get("queue")
-    pin = None
+    pin = others = None
     if saved.get("joining_file"):
         invitation = json.loads(_private(saved["joining_file"]))
         pin = invitation.get("fingerprint", "")
@@ -40,6 +40,16 @@ def installed_authority(config=None):
         parsed = urlsplit(address or "")
         if "," in (address or "") or parsed.scheme != "https" or parsed.path not in {"", "/"}:
             raise ValueError("installed joining authority requires an HTTPS queue origin")
+
+        def others():
+            """Where else the queue may run now. The worker here keeps the list."""
+            try:
+                listed = json.loads(_private(saved["joining_file"]))
+            except (OSError, ValueError):
+                listed = invitation
+            seats = [listed.get("address"), *(listed.get("others") or [])]
+            return [(seat.hostname, seat.port or 443) for seat in map(urlsplit, filter(None, seats))
+                    if seat.scheme == "https" and seat.hostname]
     else:
         values = {}
         for line in _private(saved.get("environment_file") or saved.get("credentials", "")).splitlines():
@@ -56,4 +66,4 @@ def installed_authority(config=None):
         address = values.get("MYCE_QUEUE") if saved.get("environment_file") else address
         if not token or not address:
             raise ValueError("installed queue credentials are missing")
-    return address, token, queue_opener(pin)
+    return address, token, queue_opener(pin, others)

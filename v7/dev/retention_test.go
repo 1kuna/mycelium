@@ -79,7 +79,7 @@ func TestFreshUploadDuringSweepIsNeverUnlinkedUnderAnAcceptedJob(t *testing.T) {
 	}
 	var racing error
 	q := &uploadInSweep{Queue: n.Queue, during: func() { upload(); racing = submit() }}
-	if err := files.Sweep(ctx, q, n.Blobs, 72*time.Hour, clock); err != nil {
+	if err := files.Sweep(ctx, q, n.Blobs, 72*time.Hour, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	var api *contract.APIError
@@ -133,7 +133,7 @@ func TestReusedBytesSurviveASweepBeforeTheyAreNamed(t *testing.T) {
 	if again, err := tr.Put(ctx, out); err != nil || again != ref {
 		t.Fatalf("reuse: %v %v", again, err)
 	}
-	if err := files.Sweep(ctx, n.Queue, n.Blobs, 72*time.Hour, clock); err != nil {
+	if err := files.Sweep(ctx, n.Queue, n.Blobs, 72*time.Hour, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	s := contract.Spec{Name: "t", Project: "p", Run: contract.RunSpec{Command: []string{"cat", "in"}},
@@ -172,7 +172,7 @@ func TestExpiredQueueFileIsReclaimedAfterFailedRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(73 * time.Hour)
-	err = files.Sweep(ctx, n.Queue, failingRemoval{n.Blobs}, cfg.Retention, clock)
+	err = files.Sweep(ctx, n.Queue, failingRemoval{n.Blobs}, cfg.Retention, clock.Now())
 	if closeErr := n.Close(); err == nil || closeErr != nil {
 		t.Fatalf("interrupted sweep: %v, close: %v", err, closeErr)
 	}
@@ -181,7 +181,7 @@ func TestExpiredQueueFileIsReclaimedAfterFailedRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer n.Close()
-	if err := files.Sweep(ctx, n.Queue, n.Blobs, cfg.Retention, clock); err != nil {
+	if err := files.Sweep(ctx, n.Queue, n.Blobs, cfg.Retention, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	if ok, err := n.Blobs.Stat(ctx, ref); ok || err != nil {

@@ -57,6 +57,9 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		state := s.o.QueueBackup()
 		report.QueueBackup = &state
 	}
+	if s.o.Holders != nil && project == "" {
+		report.Holders = s.o.Holders()
+	}
 	if s.o.FileCopies != nil && project == "" {
 		state := s.o.FileCopies()
 		report.FileCopies = &state

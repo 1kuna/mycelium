@@ -240,6 +240,9 @@ func (s *suite) generate(ctx context.Context, root string, tools map[string]bool
 		s.note = left
 		return nil
 	}
+	if s.base != nil { // the project's lock already says which machines
+		return err
+	}
 	var some []string // kinds of machine that can still do it
 	for _, platform := range every {
 		if s.solve(ctx, wider, []string{platform}, requests) == nil {
@@ -281,10 +284,13 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 		Workspace    workspace         `toml:"workspace"`
 		Dependencies map[string]string `toml:"dependencies"`
 	}{workspace{"tools", []string{"conda-forge"}, platforms}, want})
+	if s.base != nil {
+		manifest, err = withPackages(s.base["pixi.toml"], want)
+	}
 	if err != nil {
 		return err
 	}
-	lock, err := lockTools(ctx, manifest)
+	lock, err := lockTools(ctx, manifest, s.base["pixi.lock"])
 	if err != nil {
 		return err
 	}
@@ -310,6 +316,23 @@ func (s *suite) solve(ctx context.Context, want map[string]string, platforms []s
 	return nil
 }
 
+// withPackages adds packages to the project's own Pixi manifest.
+func withPackages(manifest []byte, want map[string]string) ([]byte, error) {
+	var m map[string]any
+	if err := toml.Unmarshal(manifest, &m); err != nil {
+		return nil, err
+	}
+	deps, _ := m["dependencies"].(map[string]any)
+	if deps == nil {
+		deps = map[string]any{}
+	}
+	for pkg, version := range want {
+		deps[pkg] = version
+	}
+	m["dependencies"] = deps
+	return toml.Marshal(m)
+}
+
 // series keeps the part of a version within which releases stay compatible.
 func series(version string) string {
 	parts := strings.Split(version, ".")
@@ -325,14 +348,15 @@ func series(version string) string {
 var errNoPixi = errors.New("pixi isn't installed here")
 
 // lockTools solves a manifest once and keeps the answer, so later runs use
-// the same tools and the workers' prepared copy of them.
-func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
+// the same tools and the workers' prepared copy of them. Pixi keeps what the
+// base lock, if any, already chose.
+func lockTools(ctx context.Context, manifest, base []byte) ([]byte, error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return nil, err
 	}
 	dir := filepath.Join(cache, "myce", "tools")
-	kept := filepath.Join(dir, fmt.Sprintf("%x.lock", sha256.Sum256(manifest)))
+	kept := filepath.Join(dir, fmt.Sprintf("%x.lock", sha256.Sum256(append(slices.Clone(manifest), base...))))
 	if lock, err := os.ReadFile(kept); err == nil {
 		return lock, nil
 	}
@@ -346,6 +370,11 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 	defer os.RemoveAll(work)
 	if err := os.WriteFile(filepath.Join(work, "pixi.toml"), manifest, 0600); err != nil {
 		return nil, err
+	}
+	if base != nil {
+		if err := os.WriteFile(filepath.Join(work, "pixi.lock"), base, 0600); err != nil {
+			return nil, err
+		}
 	}
 	cmd := exec.CommandContext(ctx, "pixi", "lock", "--manifest-path", filepath.Join(work, "pixi.toml"))
 	cmd.Dir = work
@@ -365,6 +394,9 @@ func lockTools(ctx context.Context, manifest []byte) ([]byte, error) {
 	}, os.Rename)
 }
 
+var pixiPlatforms = map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
+	"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}
+
 // lockTargets are the machine kinds a Pixi manifest was solved for.
 func lockTargets(manifest []byte) []target {
 	var m struct {
@@ -375,8 +407,7 @@ func lockTargets(manifest []byte) []target {
 	}
 	var out []target
 	for _, p := range append(m.Workspace.Platforms, m.Project.Platforms...) {
-		if t, ok := map[string]target{"linux-64": {OS: "linux", Arch: "amd64"}, "linux-aarch64": {OS: "linux", Arch: "arm64"},
-			"osx-arm64": {OS: "darwin", Arch: "arm64"}, "osx-64": {OS: "darwin", Arch: "amd64"}}[p]; ok {
+		if t, ok := pixiPlatforms[p]; ok {
 			out = append(out, t)
 		}
 	}
@@ -392,11 +423,18 @@ type suite struct {
 	targets     []target
 	supplied    []string // generated tools, nil when the project declares its own
 	generated   map[string][]byte
-	note        string // why the tools it names weren't supplied
+	base        map[string][]byte // the project's own Pixi files that tools are added to
+	note        string            // why the tools it names weren't supplied
 	git         bool
 }
 
-func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock string) (suite, error) {
+// supplies reports a tool that Mycelium put in the generated lock.
+func (s *suite) supplies(tool string) bool {
+	pkg := strings.TrimSuffix(packages[tool], "-cgo") + " "
+	return pkg != " " && slices.ContainsFunc(s.supplied, func(name string) bool { return strings.HasPrefix(name, pkg) })
+}
+
+func suiteEnvironment(ctx context.Context, root, tree string, command []string, inputs map[string]string, chosen, lock, system string) (suite, error) {
 	s := suite{command: command, lock: lock}
 	out, err := git(ctx, root, "ls-tree", "-r", "-z", "--name-only", tree).Output()
 	if err != nil {
@@ -461,8 +499,34 @@ func suiteEnvironment(ctx context.Context, root, tree string, command []string, 
 			return s, err
 		}
 		s.targets = lockTargets(manifest)
+		if on, err := narrowTargets(s.targets, system); err == nil { // else the caller refuses it
+			s.addLaunchers(ctx, root, environment{Backend: "pixi", LockFile: cmp.Or(file, s.lock)}, tools, dirs, on)
+		}
 	}
 	return s, nil
+}
+
+// addLaunchers adds the launchers the command names to the project's Pixi lock
+// if that doesn't install them on the kinds of machine the job can use. Workers
+// don't carry them either.
+func (s *suite) addLaunchers(ctx context.Context, root string, locked environment, tools map[string]bool, dirs []string, on []target) {
+	if attachLock(&locked, root) != nil {
+		return // refused with its remedy when the lock is read
+	}
+	missing := map[string]bool{}
+	for _, tool := range launched {
+		if tools[tool] && !provided(locked, tool, on) {
+			missing[tool] = true
+		}
+	}
+	added := suite{base: locked.Files}
+	if err := added.generate(ctx, root, missing, dirs); err != nil {
+		s.note = fmt.Sprintf("%s can't be added to %s, so the job uses the worker's own if it has it. %s", strings.Join(slices.Sorted(maps.Keys(missing)), ", "), locked.LockFile, err)
+		return
+	}
+	if s.note = added.note; added.generated != nil {
+		s.environment, s.supplied, s.generated, s.lock = added.environment, added.supplied, added.generated, ""
+	}
 }
 
 // CheckoutProject is the project that work sent from the current folder is

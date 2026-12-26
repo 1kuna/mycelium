@@ -164,6 +164,10 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 				}
 			}
 		}
+		if f.OneCopyDecisions > 0 {
+			fmt.Fprintf(&text, ", %d submissions or results went ahead with one copy since the queue started, the last %s ago",
+				f.OneCopyDecisions, max(0, report.Now.Sub(f.LastOneCopyDecision)).Round(time.Second))
+		}
 		if !f.LastCopied.IsZero() {
 			fmt.Fprintf(&text, ", last copied %s ago", max(0, report.Now.Sub(f.LastCopied)).Round(time.Second))
 		}

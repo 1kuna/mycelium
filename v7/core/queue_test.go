@@ -2031,6 +2031,72 @@ func TestUnsupportedPackagesAreTriedOncePerMachine(t *testing.T) {
 	}
 }
 
+// Pins no installer can solve once cost a job seven tries in 27 minutes. One
+// machine's finding answers for every machine that would install that lock.
+func TestUnsolvablePackagesFailOnTheFirstTry(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		otherLock string
+		state     contract.JobState
+	}{
+		"one lock":     {"pins", contract.StateFailed},
+		"another lock": {"others", contract.StateQueued},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.cfg.Planner = pour.New()
+			e.cfg.Variants = func(contract.Spec, *contract.Extension) ([]contract.Variant, error) {
+				on := func(target contract.ExecutionTarget, lock string) contract.Variant {
+					return contract.Variant{Target: target, CPUCores: 1, Environment: &contract.EnvironmentRecipe{Key: target.OS + lock,
+						Backend: "uv", LockFile: "requirements.txt", Files: map[string][]byte{"requirements.txt": []byte(lock)}}}
+				}
+				return []contract.Variant{on(contract.ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}, "pins"),
+					on(contract.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"}, tc.otherLock)}, nil
+			}
+			e.reopen()
+			mac := inventory
+			mac.Kind.OS, mac.Kind.Arch = "darwin", "arm64"
+			check := func(machine string, inv contract.Inventory, reports ...contract.AttemptReport) *contract.Directive {
+				t.Helper()
+				reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: machine, Session: "s", Inventory: &inv, Attempts: reports,
+					Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return find(reply, contract.ActStart)
+			}
+			check("m1", inventory)
+			j := e.submit(spec("x"))
+			e.tick()
+			first := check("m1", inventory)
+			if first == nil {
+				t.Fatal("m1 was not offered the job")
+			}
+			check("m2", inventory)
+			check("mac", mac)
+			check("m1", inventory, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "environment",
+				Class: "host", Code: contract.CauseEnvironmentBuildFailed, DetailCode: contract.BuildDiagnosticUnsolvable, Reason: "pin-a needs a newer Python"}})
+			got := e.job(j.ID)
+			if got.State != tc.state || got.Attempt != 1 {
+				t.Fatalf("after one try the job is %s: %+v", got.State, got)
+			}
+			if tc.state == contract.StateFailed {
+				if got.DiagnosticCode != contract.BuildDiagnosticUnsolvable || !strings.Contains(got.Reason, "pin-a needs a newer Python. Change the pinned packages") {
+					t.Fatalf("the failure doesn't say what to fix: %+v", got)
+				}
+				return
+			}
+			e.tick()
+			if st := check("m2", inventory); st != nil {
+				t.Fatalf("tried the same lock on another machine: %+v", st)
+			}
+			if st := check("mac", mac); st == nil {
+				t.Fatal("the variant with another lock was not tried")
+			}
+		})
+	}
+}
+
 func TestPlannedLaunchRefusalDoesNotChargeTheJob(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
@@ -2949,6 +3015,13 @@ func TestBackgroundUnsupportedPackagesFailTheJob(t *testing.T) {
 	testBackgroundFailureKeepsOutput(t, cause, "no wheels with a matching platform tag")
 }
 
+func TestBackgroundUnsolvablePackagesFailEveryWaitingJob(t *testing.T) {
+	t.Parallel()
+	cause := &contract.Cause{Operation: "environment", Class: "host", Code: contract.CauseEnvironmentBuildFailed,
+		DetailCode: contract.BuildDiagnosticUnsolvable, Reason: contract.BuildDiagnosticReason(contract.BuildDiagnosticUnsolvable)}
+	testBackgroundFailureKeepsOutput(t, cause, "No solution found when resolving dependencies")
+}
+
 func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, output string) {
 	t.Helper()
 	e := newEnv(t)
@@ -2981,6 +3054,10 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 	spec := spec("x")
 	spec.Class = "production"
 	j := e.submit(spec)
+	var sharing contract.Job
+	if cause.PackagesRefused() {
+		sharing = e.submit(spec)
+	}
 	e.tick()
 	build := check()
 	if build.PrepareID == "" || !build.PrepareLogs {
@@ -3009,9 +3086,11 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 		}
 		return
 	}
-	if cause.DetailCode == contract.BuildDiagnosticPlatform {
-		if got.State != contract.StateFailed || got.DiagnosticCode != contract.BuildDiagnosticPlatform {
-			t.Fatalf("job waited for packages its only machine can't install: %+v", got)
+	if cause.PackagesRefused() {
+		for _, got := range []contract.Job{got, e.job(sharing.ID)} {
+			if got.State != contract.StateFailed || got.DiagnosticCode != cause.DetailCode {
+				t.Fatalf("job waited for packages its only machine can't install: %+v", got)
+			}
 		}
 		return
 	}
@@ -4144,6 +4223,37 @@ func (p *rankPlanner) Plan(s contract.Snapshot) contract.Plan {
 	return out
 }
 
+// A job that ended keeps its room until its worker hands in the result. Status
+// says what stops that instead of telling its owner to wait.
+func TestStatusSaysWhatHoldsUpAnEndedJob(t *testing.T) {
+	t.Parallel()
+	for _, cancelled := range []bool{true, false} {
+		e := newEnv(t)
+		j := e.submit(spec("x"))
+		r := e.start("m1", "s1")
+		if cancelled {
+			if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exited := contract.AttemptReport{Ref: r, Phase: contract.PhaseExited, Started: true, StartedAt: &t0}
+		e.checkin("m1", "s1", exited)
+		if h := e.job(j.ID).Hold; h != nil && strings.Contains(h.Detail, "should have left") {
+			t.Fatalf("called late at once: %+v", h)
+		}
+		exited.Held = "log spool: no space"
+		for range 40 {
+			e.clock.Advance(2 * time.Second)
+			e.checkin("m1", "s1", exited)
+		}
+		e.tick()
+		h := e.job(j.ID).Hold
+		if h == nil || !strings.Contains(h.Detail, "should have left") || !strings.Contains(h.Detail, "log spool: no space") || !strings.Contains(h.Next, "m1") {
+			t.Fatalf("cancelled %v: %+v", cancelled, h)
+		}
+	}
+}
+
 // B4: a restarted worker's rebind committed, and it died before custody
 // named its session. Its successors name a session the queue replaced; the
 // queue still hands them the attempt and accepts its held result.
@@ -5174,6 +5284,21 @@ func TestClaimStateRootAfterPowerCut(t *testing.T) {
 	}
 	if err := claimStateRoot(dir, "queue.db"); err == nil {
 		t.Error("claimed a folder that holds something else")
+	}
+}
+
+// A machine that only held a copy has no marker when it first runs the queue. A
+// later release may have left its proof there.
+func TestClaimStateRootOfAStandby(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, store.StandbyDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, store.ProofFile), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := claimStateRoot(dir, "queue.db"); err != nil {
+		t.Error(err)
 	}
 }
 

@@ -83,6 +83,8 @@ type Cache struct {
 	buildTools   *Cache               // worker-owned pinned tools for scoped builds
 	measurements *Cache               // attempt-only builds keep size estimates outside the attempt
 
+	downloadSizes sync.Map // download cache folder -> measuredDownloads
+
 	attemptFailures sync.Map // check ID -> check, negative route evidence for this process only
 
 	viewMu      sync.Mutex // serializes capability proofs
@@ -93,6 +95,7 @@ const (
 	envsDir        = "envs-v2"
 	retiredEnvsDir = "envs"
 	markerFile     = ".myce-env.json"
+	pythonDir      = "python" // the Pythons uv installed, shared by environments
 )
 
 // stepFile, in a build folder, holds the custody of the build step under
@@ -122,7 +125,8 @@ type marker struct {
 	WheelDigests        []string          `json:"wheel_digests,omitempty"` // verified archives installed in this image
 	WheelRecordsChecked bool              `json:"wheel_records_checked,omitempty"`
 	IsolatedBuild       bool              `json:"isolated_build,omitempty"`
-	RecipeKey           string            `json:"recipe_key,omitempty"` // unscoped recipe for registered image protection
+	CompiledHere        bool              `json:"compiled_here,omitempty"` // a package was compiled on this machine and may not run on another
+	RecipeKey           string            `json:"recipe_key,omitempty"`    // unscoped recipe for registered image protection
 }
 
 // check records one passed qualification and what it ran against.
@@ -2094,6 +2098,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 			out = append(out, downloads)
 		}
 	}
+	out = append(out, c.packageDownloads()...)
 	dirs, _ := os.ReadDir(filepath.Join(c.root, envsDir))
 	for _, d := range dirs {
 		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
@@ -2107,6 +2112,7 @@ func (c *Cache) Entries() []contract.CacheEntry {
 				continue
 			}
 			entry.Bytes, entry.LastUsed, entry.Recreate = m.Bytes, info.ModTime(), m.Build
+			entry.Environment = c.public != nil && m.currentBuild() && !m.needsWheelCheck() // not an image cache
 			if m.IsolatedBuild && m.RecipeKey != "" {
 				entry.ProtectionKey = contract.RegisteredImageProtection(m.RecipeKey)
 			}
@@ -2115,10 +2121,14 @@ func (c *Cache) Entries() []contract.CacheEntry {
 		}
 		out = append(out, entry)
 	}
+	if dir := filepath.Join(c.root, pythonDir); c.public != nil && exists(dir) && slices.ContainsFunc(out, func(e contract.CacheEntry) bool { return e.Environment }) {
+		// Environments run on it, so it goes with the last one (TrimIdlePackages).
+		out = append(out, contract.CacheEntry{Key: pythonDir, Volume: c.root, Bytes: c.downloadBytes(dir, false), InUse: true, Environment: true})
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for i := range out {
-		out[i].InUse = c.recovered > 0 || c.inUse[out[i].Key] > 0
+		out[i].InUse = out[i].InUse || c.recovered > 0 || c.inUse[out[i].Key] > 0
 	}
 	return out
 }
@@ -2129,6 +2139,9 @@ func (c *Cache) Entries() []contract.CacheEntry {
 func (c *Cache) Remove(ctx context.Context, key string) error {
 	if key == uvDownloadsKey || key == publicUVDownloadsKey || key == retiredPublicUVDownloadsKey {
 		return c.removeUVDownloads(ctx, key)
+	}
+	if slices.Contains(packageDownloads, key) {
+		return c.removePackageDownloads(key)
 	}
 	if digest, ok := strings.CutPrefix(key, publicWheelDir+"/"); ok && wheelDigest.MatchString(strings.TrimSuffix(digest, partialWheel)) {
 		return c.removePublicWheel(key)
