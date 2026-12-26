@@ -108,12 +108,14 @@ there and take its answers for that member's. Two rules make that safe:
   otherwise take its answers for a majority, after another one had won with the old
   member's vote.
 
-The leader replaces the old name as soon as enough others answer. If another member
-is off, it can't, since the old name's vote is needed. It then adds the new name
-beside the old one, without a vote. The machine's own log now names it, so it votes
-in the old name's place, and the queue also survives a restart of its leader. Raft
-takes each address once, so the second name has it with a zero before the port. Both
-names never vote at once.
+So a member that lost its log counts as off until the others have answered it. If
+one of them is off as well, the queue stops at once, and goes on by itself when that
+one is back. It has to: the member could have helped that one to lead, and no longer
+knows.
+
+A queue confirms that it leads by asking the other voters after each request came
+in. Raft has a call for that, which isn't used: it also counts members without a
+vote, and a late answer to an earlier question.
 
 Each change of the members is also written to the file `members`. A home that loses
 its log finds the others with it, even if its copy is from before they joined.

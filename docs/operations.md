@@ -1620,6 +1620,11 @@ the second machine only holds a copy: the queue stops when its home does, and
 carries on when the home is back. The copy then serves if the home's disk is
 lost.
 
+**A member that loses its log or its disk counts as off** until the queue has given
+it a new copy. If another of the three is off at that moment, the queue stops, and
+goes on by itself once that one is back. So don't clear a member's folder or replace its disk while
+another one is off.
+
 **If the home is lost with two machines, or two of three members are lost for
 good,** start a new queue from a copy that's left:
 

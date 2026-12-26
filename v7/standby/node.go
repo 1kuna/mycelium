@@ -107,6 +107,8 @@ type Node struct {
 	failed  chan struct{}
 	traffic Traffic
 
+	trans   raft.Transport
+	asks    asks
 	link    *link        // nil in the lab
 	step    atomic.Int64 // when this leader last got on, in Unix nanoseconds
 	serving chan struct{}
@@ -233,6 +235,7 @@ func Start(c Config) (*Node, error) {
 		}
 		return nil, errors.Join(err, n.logs.Close(), n.file.close())
 	}
+	n.trans = trans
 	n.logs.part.Store(n.Raft)
 	var ctx context.Context
 	ctx, n.stop = context.WithCancel(context.Background())
@@ -1037,11 +1040,111 @@ func (n *Node) Settle() func() error {
 // agreed during it that this machine still leads. Whatever the queue tells
 // anyone, or does that can't be undone, comes after it.
 func (n *Node) Confirm() error {
-	leads := n.Raft.VerifyLeader()
+	leads := n.ask()
 	if err := n.Settle()(); err != nil {
 		return err
 	}
-	return leads.Error()
+	return leads()
+}
+
+// asks are the questions to the other voters whether this machine still leads.
+// Raft's own VerifyLeader won't do. It counts members without a vote, and takes an
+// answer to an earlier question, which can be as old as this process was frozen.
+type asks struct {
+	term uint64
+	last uint64                    // the newest question
+	of   map[raft.ServerID]*asking // a voter
+}
+
+type asking struct {
+	busy bool
+	yes  uint64 // the newest question it agreed to
+}
+
+// ask returns a wait until a majority agreed after the call. Many calls share a
+// question.
+func (n *Node) ask() func() error {
+	term := n.Raft.CurrentTerm()
+	leads := func() bool { return n.Raft.State() == raft.Leader && n.Raft.CurrentTerm() == term } // the order matters
+	servers := n.Servers()
+	if !leads() { // or it would claim to lead a term that another one does
+		return func() error { return raft.ErrNotLeader }
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	a := &n.asks
+	if a.term != term {
+		*a = asks{term: term, last: a.last, of: map[raft.ServerID]*asking{}}
+	}
+	a.last++
+	this := a.last
+	var of []*asking
+	votes, need := 0, voters(servers)/2+1
+	for _, s := range servers {
+		if s.Suffrage != raft.Voter {
+			continue
+		} else if s.ID == n.ID() {
+			votes++
+			continue
+		}
+		v := a.of[s.ID]
+		if v == nil {
+			v = &asking{}
+			a.of[s.ID] = v
+		}
+		of = append(of, v)
+		if !v.busy {
+			v.busy = true
+			go n.askOne(s, v, term, leads)
+		}
+	}
+	return func() error {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for n.err == nil {
+			yes := votes
+			for _, v := range of {
+				if v.yes >= this {
+					yes++
+				}
+			}
+			if yes >= need {
+				return nil
+			}
+			n.moved.Wait()
+		}
+		return n.err
+	}
+}
+
+// askOne asks a voter until it agreed to the newest question, or this machine no
+// longer leads. It is raft's own heartbeat.
+func (n *Node) askOne(s raft.Server, v *asking, term uint64, leads func() bool) {
+	me := n.trans.EncodePeer(n.ID(), n.trans.LocalAddr())
+	beat := raft.AppendEntriesRequest{RPCHeader: raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte(n.ID()), Addr: me}, Term: term, Leader: me}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for n.err == nil && n.asks.term == term && v.yes < n.asks.last {
+		this := n.asks.last
+		n.mu.Unlock()
+		var said raft.AppendEntriesResponse
+		err := n.trans.AppendEntries(s.ID, s.Address, &beat, &said)
+		yes := err == nil && said.Success
+		if !yes {
+			time.Sleep(20 * time.Millisecond)
+			s.Address = n.addressOf(s.ID) // it may have moved, or left
+		}
+		on := leads()
+		n.mu.Lock()
+		if yes {
+			v.yes = this
+			n.moved.Broadcast()
+		}
+		if !on || s.Address == "" {
+			break
+		}
+	}
+	v.busy = false
 }
 
 // proveEvery is how often a standby reads its whole copy again. A leader's was

@@ -1,7 +1,6 @@
 package standby
 
 import (
-	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -14,7 +13,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,7 +43,6 @@ type fleet struct {
 	leader   string
 	line     string
 	group    *Group
-	silence  time.Duration
 	full     bool                     // no machine has room to run the queue
 	off      map[string]time.Duration // how far a machine's clock is off
 }
@@ -60,7 +57,7 @@ func newFleet(t *testing.T, machines ...string) *fleet {
 
 func (f *fleet) start(machine string, seeds bool) {
 	f.t.Helper()
-	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: cmp.Or(f.silence, time.Second)} // a Mac can take most of that over a few syncs
+	c := Config{Machine: machine, Listen: address(f.t), Identity: f.id, Queue: take(f.t, f.t.TempDir()), Joins: !seeds, Silence: time.Second} // a Mac can take most of that over a few syncs
 	if seeds {
 		seed(f.t, c)
 	}
@@ -159,53 +156,22 @@ func (f *fleet) has() (votes, copies string) {
 	return strings.Join(v, " "), strings.Join(c, " ")
 }
 
-// One member is off, and another begins anew at its old address. The queue goes on
-// as the old one's vote still counts, also after a restart, and the group gets rid of
-// both old names as soon as it can.
-func TestAGroupOutlivesOldNames(t *testing.T) {
+// A member that only holds a copy can't confirm who leads: it had no say in that.
+func TestOnlyVotersConfirm(t *testing.T) {
 	t.Parallel()
-	f := newFleet(t, "home", "b", "c")
-	f.silence = 5 * time.Second // in which b is back
+	f := newFleet(t, "home", "b", "c", "d")
 	f.start("home", true)
 	f.becomes("home b c", "")
-	home, b := f.members["home"], f.members["b"]
-	put(t, home.db, "a", "with b")
+	home := f.members["home"]
+	f.start("d", false)
+	d := f.members["d"]
+	must(t, home.Raft.AddNonvoter(d.ID(), raft.ServerAddress(d.cfg.Listen), 0, 0).Error())
 	must(t, home.Confirm())
-	must(t, f.members["c"].Close())
-	delete(f.members, "c")
-	f.now = f.now.Add(2 * silentFor)
-	f.report()
-
-	term, was := home.Raft.CurrentTerm(), b.ID()
-	must(t, b.Close())
-	c := b.cfg
-	c.ID, c.Queue = "", take(t, filepath.Dir(c.Queue.Dir()))
-	must(t, Forget(c.Queue, term))
-	n, err := Start(c)
-	must(t, err)
-	b.Node = n
-	f.becomes("home b c", "b")
-	put(t, home.db, "a", "with the new b")
-	must(t, home.Confirm())
-
-	must(t, home.db.Close())
-	must(t, home.Close())
-	again := home.cfg
-	again.Queue = take(t, filepath.Dir(again.Queue.Dir()))
-	home.Node, err = Start(again)
-	must(t, err)
-	f.lead("home")
-	if now := get(t, home.db, "a"); now != "with the new b" {
-		t.Errorf("after a restart the queue has %q", now)
+	for _, m := range []string{"b", "c"} {
+		must(t, f.members[m].Close())
 	}
-	f.want("home b c", "b")
-
-	f.machines = append(f.machines[:2], Machine{"d", true, true})
-	f.run()
-	f.later()
-	f.becomes("home b d", "")
-	if slices.ContainsFunc(home.Servers(), func(s raft.Server) bool { return s.ID == was }) {
-		t.Error("b votes under its old name")
+	if err := home.Confirm(); err == nil {
+		t.Error("the queue goes on, although no other voter answers")
 	}
 }
 
