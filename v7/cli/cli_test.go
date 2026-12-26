@@ -2838,6 +2838,49 @@ func TestExtensionPortabilityParity(t *testing.T) {
 	}
 }
 
+// An input can be one of the extension's assets that the queue has since
+// removed. Running the entry again uploads it, so it has to come first.
+func TestRunUploadsBeforeItRegisters(t *testing.T) {
+	queue, _ := newFake(t)
+	data := "weights"
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queue.mu.Lock()
+		_, stored := queue.blobs[sum]
+		queue.mu.Unlock()
+		if r.URL.Path == "/api/extensions" && !stored {
+			refuse(w, http.StatusServiceUnavailable, contract.CodeFileStoreBusy)
+			return
+		}
+		queue.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	t.Chdir(t.TempDir())
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(os.Mkdir("src", 0o700))
+	for name, content := range map[string]string{"src/in.txt": "1", "src/out.txt": "1", "weights.bin": data, "adapter.yaml": fmt.Sprintf(`project: demo
+entries:
+  test:
+    source: {directory: src}
+    assets: {weights.bin: {sha256: %s, size_bytes: %d}}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cpu}
+        execution: {main: {command: ["true"]}}
+        checks: {qualification: ["true"]}
+        baselines: {'extension:test': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
+`, sum, len(data))} {
+		must(os.WriteFile(name, []byte(content), 0o600))
+	}
+	if out, diagnostic, code := runCLI(t, srv.URL, "", "run", "--id-only", "--adapter", "adapter.yaml", "--entry", "test", "--input", "weights.bin=weights.bin"); code != 0 {
+		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
+	}
+}
+
 func TestEntryAdviceLeavesNoStagedReceipt(t *testing.T) {
 	f, url := newFake(t)
 	t.Chdir(project(t))
