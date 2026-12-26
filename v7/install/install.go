@@ -275,7 +275,12 @@ func installCmd(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return errors.New("storage-disk and storage-disk-gb go together")
 	}
 	if isSet(f, "storage-disk") && n.StorageDisk != "" {
-		if err := files.PrepareDisk(n.StorageDisk); err != nil {
+		if dry {
+			info, err := os.Stat(n.StorageDisk)
+			if err != nil || !info.IsDir() {
+				return errors.Join(err, errors.New("storage disk must be an existing folder"))
+			}
+		} else if err := files.PrepareDisk(n.StorageDisk); err != nil {
 			return err
 		}
 	}
