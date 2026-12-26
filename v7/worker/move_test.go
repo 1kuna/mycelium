@@ -21,11 +21,14 @@ func TestDamagedStopReceiptIsReported(t *testing.T) {
 	if _, ok := stopBefore(dirs); ok || logged.Len() != 0 {
 		t.Fatalf("missing stop receipt: ok=%t log=%q", ok, logged.String())
 	}
-	if err := os.WriteFile(stopFile(dirs), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := stopBefore(dirs); ok || !bytes.Contains(logged.Bytes(), []byte("could not recover previous stop request")) {
-		t.Fatalf("damaged stop receipt: ok=%t log=%q", ok, logged.String())
+	for _, data := range []string{"{", "null", "{}", `{"Cause":"move"}`} {
+		logged.Reset()
+		if err := os.WriteFile(stopFile(dirs), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := stopBefore(dirs); ok || !bytes.Contains(logged.Bytes(), []byte("could not recover previous stop request")) {
+			t.Errorf("damaged stop receipt %s: ok=%t log=%q", data, ok, logged.String())
+		}
 	}
 }
 

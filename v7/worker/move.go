@@ -139,15 +139,21 @@ func stopBefore(dirs contract.AttemptDirs) (r stopReq, ok bool) {
 	if errors.Is(err, os.ErrNotExist) {
 		return r, false
 	}
-	var s stopping
+	var s struct {
+		stopping
+		Save, Kill *bool
+	}
 	if err == nil {
 		err = json.Unmarshal(data, &s)
+		if err == nil && (s.Save == nil || s.Kill == nil) {
+			err = errors.New("missing stop flags")
+		}
 	}
 	if err != nil {
 		log.Printf("worker: %s: could not recover previous stop request: %v", dirs.Root, err)
 		return r, false
 	}
-	return stopReq{cause: s.Cause, save: s.Save, kill: s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
+	return stopReq{cause: s.Cause, save: *s.Save, kill: *s.Kill, grace: s.Grace, wall: s.Wall, reading: s.Reading, reason: s.Reason, ramAtReserve: s.RAMAtReserve}, true
 }
 
 func (a *attempt) previousStop() (stopReq, bool) {
