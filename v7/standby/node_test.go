@@ -1101,7 +1101,8 @@ func TestAMemberVotesForOnlyOne(t *testing.T) {
 	}
 	a, b := asks("a", 3), asks("b", 2)
 	at := address(t)
-	defer begin("voter", at, at, 3).Close()
+	voter := begin("voter", at, at, 3)
+	defer func() { voter.Close() }()
 	votes := func(ask *raft.RequestVoteRequest) bool {
 		var said raft.RequestVoteResponse
 		must(t, leader.RequestVote("", raft.ServerAddress(at), ask, &said))
@@ -1114,5 +1115,34 @@ func TestAMemberVotesForOnlyOne(t *testing.T) {
 	}
 	if votes(b) {
 		t.Error("it votes for b too, in the same term, although b lacks an entry")
+	}
+
+	// It gets an entry that a lacks, and ends while it writes a vote for another. It
+	// must not take that for one for a, as its last vote was, and skip a's log.
+	var said raft.AppendEntriesResponse
+	must(t, leader.AppendEntries("", raft.ServerAddress(at), &raft.AppendEntriesRequest{RPCHeader: head, Term: 1001,
+		PrevLogEntry: 3, PrevLogTerm: 1, Entries: []*raft.Log{{Index: 4, Term: 1001, Type: raft.LogNoop}}}, &said))
+	if !said.Success {
+		t.Fatalf("no new entry: %+v", said)
+	}
+	c := voter.cfg
+	dir := filepath.Dir(c.Queue.Dir())
+	must(t, voter.Close())
+	c.Queue = take(t, dir)
+	_, logs, _, err := c.files()
+	must(t, err)
+	must(t, logs.SetUint64([]byte("CurrentTerm"), 1002))
+	must(t, logs.SetUint64([]byte("LastVoteTerm"), 1002)) // and here raft writes for whom
+	must(t, errors.Join(logs.Close(), c.Queue.Close()))
+	c.Queue = take(t, dir)
+	voter, err = Start(c)
+	must(t, err)
+	leader.CloseStreams()
+	a.Term = 1002
+	if votes(a) {
+		t.Error("it votes for a, which lacks an entry, after a crash in another vote")
+	}
+	if b.Term, b.LastLogIndex, b.LastLogTerm = 1002, 4, 1001; !votes(b) {
+		t.Error("it doesn't vote for b, which has everything")
 	}
 }
