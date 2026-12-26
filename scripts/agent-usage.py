@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Count what Mycelium costs the agents on this computer. Needs no model.
 
-    scripts/agent-usage.py [--days 7] [--ended DATE] [--append FILE.jsonl]
+    scripts/agent-usage.py [--days 7] [--ended DATE] [--fresh] [--append FILE.jsonl]
 
 Reads Claude Code and Codex transcripts here and prints counts only: no text,
 name, path or job ID leaves this process. Tokens are characters divided by
@@ -26,10 +26,20 @@ COMMANDS = ("attach cancel dev extension feedback file health host init install 
 START = r"(?:^|[\n;&|({`!]|\$\(|[\[(,:=]\s*[\"'`]|\b(?:do|then|else|if|while|until|time|exec|nohup|command)\s|\btimeout\s+(?:-\S+\s+)*\S+\s)"
 CALL = re.compile(START + r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+(" + "|".join(COMMANDS) + r")\b")
 REMOTE = re.compile(r"\bssh\b[^\n]*?['\"\s/]myce\s+(" + "|".join(COMMANDS) + r")\b")
+STAMP = re.compile(r'"timestamp": ?"([^"]+)"')
+HELP = re.compile(r"\bmyce [\w -]*(?:--help|-h)\b[^;&\n]*")  # asks about a command, not a job
 JOB = re.compile(r"\b[0-9a-f]{16}\b")
+SLEEP = re.compile(r"\bsleep\s+(\d+(?:\.\d+)?)([smh]?)")
+LOOP = re.compile(r"\b(?:while|until)\b")
+ENDED = re.compile(r"\b(?:succeeded|failed|cancelled)\b")
+OPEN = re.compile(r"\b(?:queued|running|preparing|starting|stopping|paused)\b")
+# How the two harnesses say that a command goes on without its caller.
+BEHIND = re.compile(r"(?:background|backgrounded)[^\n]*?\bID:? *([\w-]+)|session ID:? (\d+)|cell ID:? (\w+)", re.I)
+CUT = re.compile(r"timed out after|exceeded|detached; job|wait interrupted|wait timed out")
 
 
 def commands(text):
+    text = HELP.sub("", text)
     return CALL.findall(text) or REMOTE.findall(text)
 
 
@@ -79,15 +89,21 @@ def events(entry):
 
 
 def scan(job):
-    path, begin, end = job
+    path, begin, end, fresh = job
     own, carried = "mycelium" in path.lower(), 0
     rows, waiting = [], {}
     try:
         lines = open(path, errors="replace")
     except OSError:
-        return []
+        return [], []
+    follow = Follow()
     with lines:
         for line in lines:
+            if fresh and (stamp := STAMP.search(line)):
+                if when({"timestamp": stamp[1]}) < begin:
+                    return [], []
+                fresh = False
+            follow.line(line)
             meta = '"session_meta"' in line
             if not meta and not waiting and "myce" not in line and '"usage"' not in line and "last_token_usage" not in line:
                 continue
@@ -120,7 +136,86 @@ def scan(job):
                     rows.append((call, path, found, len(text), len(reply), context, skill, reference,
                                  set(JOB.findall(text)) if "status" in found else set(),
                                  set(JOB.findall(text + "\n" + reply)) if found else set()))
-    return [(own, *r) for r in rows]
+    return [(own, *r) for r in rows], [(own, path, *r) for r in follow.rows if begin <= r[1] < end]
+
+
+class Follow:
+    """How one session follows its jobs: each question about them, and what it already knew.
+
+    A check is a call that asks about jobs: run, submit, status, wait, logs, or a
+    look at a command that waits for them in the background. It repeats when the
+    session had asked about all of those jobs before. `knew` says what the last
+    answer was: "open" (still going), "cut" (its wait ended early), "watched" (a
+    command still waits for them), "held" (needs a fix) or "ended".
+    """
+
+    def __init__(self):
+        self.rows, self.open, self.last, self.known, self.behind, self.active = [], {}, set(), {}, {}, False
+
+    def line(self, line):
+        self.active = self.active or "myce" in line
+        if not self.active:
+            return
+        if "<task-id>" in line:  # Claude Code says that a background command ended
+            for name in re.findall(r"<task-id>([\w-]+)</task-id>", line):
+                for job in self.behind.pop(name, ()):
+                    self.known[job] = "ended"
+        if '"tool_' not in line and "_call" not in line:
+            return
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            return
+        for kind, call, body in events(entry) if isinstance(entry, dict) else ():
+            if kind == "call":
+                self.open[call] = (when(entry), body)
+            elif call in self.open:
+                at, body_in = self.open.pop(call)
+                self.ask(call, at, max(0, when(entry) - at), body_in, text_of(body))
+
+    def ask(self, call, at, took, body, reply):
+        text = shell_text(body)
+        whole = body if isinstance(body, str) else json.dumps(body)
+        verbs = set(commands(text)) & {"status", "wait", "logs", "attach", "run", "submit"}
+        slept = [float(n) * {"m": 60, "h": 3600}.get(unit, 1) for n, unit in SLEEP.findall(text)]
+        pending = {j for j, knew in self.known.items() if knew != "ended"}
+        looked = [name for name in self.behind if re.search(
+            r"(?:session|cell)_?id\W{1,6}%s\b" % name if len(name) < 8 else re.escape(name), whole, re.I)]
+        if not verbs and not looked:
+            if slept and max(slept) >= 5 and pending:
+                self.rows.append((call, at, took, "sleep", "", 0, (), False, len(reply)))
+            return
+        new = bool(verbs & {"run", "submit"})
+        if looked and not verbs:
+            verb, jobs = "look", set().union(*(self.behind[n] for n in looked))
+        else:
+            verb = "run" if new else "wait" if verbs & {"wait", "attach"} else "logs" if "logs" in verbs else "status"
+            jobs = set(JOB.findall(text)) or set(JOB.findall(reply)) & set(self.known) or (set(JOB.findall(reply)) if new else set(self.last))
+        knew = [self.known.get(j, "sent") for j in jobs]
+        repeat = bool(jobs) and "sent" not in knew and not new
+        order = ("watched", "cut", "open", "held", "ended")
+        state = min(filter(None, knew), key=order.index) if repeat else ""
+        self.rows.append((call, at, took, verb, state, sum(slept), tuple(sorted(jobs)), bool(slept and LOOP.search(text)), len(reply)))
+        self.last = jobs or self.last
+        names = [next(filter(None, m)) for m in BEHIND.findall(reply)]
+        if "--id-only" in text and "wait" not in verbs:
+            now = "sent"
+        elif names:
+            for name in names:
+                self.behind[name] = jobs
+            now = "watched"
+        elif "Action needed" in reply:
+            now = "held"
+        elif CUT.search(reply):
+            now = "cut"
+        elif ENDED.search(reply) or verb == "wait":
+            now = "ended" if verb in ("run", "wait") or not OPEN.search(reply) else "open"
+        else:
+            now = "sent" if new else "open"
+        if now == "open" and state == "watched":
+            now = "watched"  # looking doesn't end the command that waits
+        for j in jobs:
+            self.known[j] = now
 
 
 def summary(rows):
@@ -145,10 +240,28 @@ def summary(rows):
     }
 
 
+def following(rows):
+    checks, jobs = [r for r in rows if r[5] != "sleep"], collections.Counter()
+    repeats = [r for r in checks if r[6]]
+    for _, path, _, _, _, _, knew, _, named, _, _ in checks:
+        for j in named:
+            jobs[path, j] += bool(knew)
+    sleeps = [r for r in rows if r[5] == "sleep" or r[7] >= 5]
+    n = max(len(jobs), 1)
+    return {
+        "jobs_followed": len(jobs), "repeated_checks": len(repeats), "repeated_checks_per_job": round(len(repeats) / n, 2),
+        "jobs_never_asked_again": sum(c == 0 for c in jobs.values()), "jobs_asked_again_5_times_or_more": sum(c >= 5 for c in jobs.values()),
+        "repeats_by_what_was_known": dict(collections.Counter(r[6] for r in repeats).most_common()),
+        "repeats_by_question": dict(collections.Counter(r[5] for r in repeats).most_common()),
+        "sleeps": len(sleeps), "sleep_hours": round(sum(r[4] for r in sleeps) / 3600, 1), "hand_made_loops": sum(r[9] for r in checks),
+    }
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--days", type=float, default=7)
     p.add_argument("--ended", help="end of the period, such as 2026-12-24 (default: now)")
+    p.add_argument("--fresh", action="store_true", help="only sessions that began in the period, as older ones keep the skill they loaded")
     p.add_argument("--append", help="also add the counts to this file as one JSON line")
     p.add_argument("--root", action="append", help="transcript folder (default: ~/.claude/projects and ~/.codex/sessions)")
     a = p.parse_args()
@@ -156,14 +269,20 @@ def main():
     begin = end - a.days * 86400
     roots = a.root or [os.path.expanduser("~/.claude/projects"), os.path.expanduser("~/.codex/sessions")]
     files = [f for r in roots for f in glob.glob(r + "/**/*.jsonl", recursive=True) if os.path.getmtime(f) >= begin]
+    files.sort(key=os.path.getsize, reverse=True)  # the longest first, so none is left to run alone
     with ProcessPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
-        found = [r for rows in pool.map(scan, ((f, begin, end) for f in files), chunksize=4) for r in rows]
+        scans = list(pool.map(scan, ((f, begin, end, a.fresh) for f in files)))
+    found = [r for rows, _ in scans for r in rows]
     # A resumed or forked session repeats earlier lines in a new file.
     unique = {r[1]: r for r in found}.values()
+    asked = {r[2]: r for _, rows in scans for r in rows}.values()
     report = {"from": datetime.datetime.fromtimestamp(begin).isoformat(timespec="minutes"),
               "to": datetime.datetime.fromtimestamp(end).isoformat(timespec="minutes"),
               "other_projects": summary([r[1:] for r in unique if not r[0]]),
               "mycelium_itself": summary([r[1:] for r in unique if r[0]])}
+    for name, own in (("other_projects", False), ("mycelium_itself", True)):
+        for harness, codex in (("claude", False), ("codex", True)):
+            report[name]["following_" + harness] = following([r for r in asked if r[0] == own and (".codex" in r[1]) == codex])
     print(json.dumps(report, indent=1))
     if a.append:
         with open(a.append, "a") as f:
