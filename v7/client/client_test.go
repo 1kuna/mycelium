@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -517,6 +519,103 @@ func TestKeyedSubmitReplayedAfterDroppedReply(t *testing.T) {
 	_, err = c.Submit(context.Background(), contract.Spec{Project: "p"}, "")
 	if !errors.Is(err, io.EOF) || calls.Load() != 1 || !strings.Contains(err.Error(), "check myce status before submitting again") {
 		t.Fatalf("unkeyed submit: err %v after %d calls; want one call and an actionable ambiguous acknowledgement", err, calls.Load())
+	}
+}
+
+func TestUnkeyedSubmitReplyUncertainty(t *testing.T) {
+	for _, kind := range []string{"reset", "timeout", "proxy error", "short body", "invalid reply", "queue refusal"} {
+		t.Run(kind, func(t *testing.T) {
+			var calls atomic.Int32
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost {
+					fmt.Fprint(w, "{}")
+					return
+				}
+				if _, err := io.Copy(io.Discard, r.Body); err != nil {
+					t.Error(err)
+					return
+				}
+				calls.Add(1)
+				switch kind {
+				case "reset":
+					conn, _, err := w.(http.Hijacker).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					tcp := conn.(*net.TCPConn)
+					_ = tcp.SetLinger(0)
+					_ = tcp.Close()
+				case "timeout":
+					<-r.Context().Done()
+				case "proxy error":
+					http.Error(w, "<html>upstream closed</html>", http.StatusBadGateway)
+				case "short body":
+					w.Header().Set("Content-Length", "64")
+					fmt.Fprint(w, "{}")
+				case "invalid reply":
+					fmt.Fprint(w, `{"id":`)
+				case "queue refusal":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					fmt.Fprint(w, `{"code":"custody_pending","error":"check-in required"}`)
+				}
+			}))
+			ctx := t.Context()
+			if kind == "timeout" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
+				defer cancel()
+			}
+			_, err := c.Submit(ctx, contract.Spec{Project: "fixture"}, "")
+			wantAdvice := kind != "queue refusal"
+			if err == nil || calls.Load() != 1 ||
+				strings.Contains(err.Error(), "submission may have been accepted") != wantAdvice {
+				t.Fatalf("submit error = %v after %d requests, want advice = %t", err, calls.Load(), wantAdvice)
+			}
+			var api *contract.APIError
+			switch kind {
+			case "reset":
+				if !errors.Is(err, syscall.ECONNRESET) {
+					t.Fatalf("reset cause lost: %v", err)
+				}
+			case "timeout":
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("deadline cause lost: %v", err)
+				}
+			case "short body":
+				if !errors.Is(err, io.ErrUnexpectedEOF) {
+					t.Fatalf("body read cause lost: %v", err)
+				}
+			case "proxy error":
+				if !errors.As(err, &api) || api.Status != http.StatusBadGateway || api.Code != "request_failed" {
+					t.Fatalf("proxy status and code lost: %v", err)
+				}
+			case "queue refusal":
+				if !errors.As(err, &api) || api.Code != "custody_pending" {
+					t.Fatalf("refusal code lost: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnkeyedSubmitBeforeSending(t *testing.T) {
+	for _, cause := range []error{io.EOF, syscall.ECONNREFUSED, context.DeadlineExceeded} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			transport := &http.Transport{
+				DialTLSContext: func(context.Context, string, string) (net.Conn, error) {
+					return nil, cause
+				},
+			}
+			c, err := New(Config{Queue: "https://queue.invalid", HTTP: &http.Client{Transport: transport}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.Submit(t.Context(), contract.Spec{Project: "fixture"}, "")
+			if !errors.Is(err, cause) || strings.Contains(err.Error(), "may have been accepted") {
+				t.Fatalf("pre-send error = %v, want %v without acceptance advice", err, cause)
+			}
+		})
 	}
 }
 

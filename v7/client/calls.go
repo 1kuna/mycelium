@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -24,6 +24,8 @@ func JobPath(id string, rest ...string) string {
 	return p
 }
 
+const submitUncertain = "submission may have been accepted; check myce status before submitting again"
+
 // Submit sends one spec. A keyed submission is replayed after a lost reply:
 // the queue returns the same job for an identical repeat. A notify target
 // goes to /api/jobs/notify in X-Myce-Completion-Target.
@@ -37,16 +39,38 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 	if notify != "" {
 		r.path, r.header = "/api/jobs/notify", http.Header{contract.HeaderCompletionTarget: {notify}}
 	}
-	if err := c.do(ctx, r, &job); err != nil {
-		if !r.replay && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
-			return job, fmt.Errorf("submission may have been accepted; check myce status before submitting again: %w", err)
+	var sent atomic.Bool
+	if !r.replay {
+		r.wrote = &sent
+	}
+	err = c.do(ctx, r, &job)
+	if err == nil {
+		if job.ID != "" {
+			return job, nil
+		}
+		err = errors.New("submission acknowledgement is missing a job ID")
+		if !r.replay {
+			err = fmt.Errorf("%s: %w", submitUncertain, err)
 		}
 		return job, err
 	}
-	if job.ID == "" {
-		return job, errors.New("submission acknowledgement is missing a job ID")
+	if !r.replay && submitReplyUncertain(err, sent.Load()) {
+		err = fmt.Errorf("%s: %w", submitUncertain, err)
 	}
-	return job, nil
+	return job, err
+}
+
+// A generic gateway failure or undecodable acknowledgement can follow a commit.
+// A transport failure before sending the request cannot.
+func submitReplyUncertain(err error, sent bool) bool {
+	var api *contract.APIError
+	if errors.As(err, &api) {
+		return api.Code == "request_failed" && (api.Status == http.StatusBadGateway ||
+			api.Status == http.StatusServiceUnavailable || api.Status == http.StatusGatewayTimeout)
+	}
+	var syntax *json.SyntaxError
+	var shape *json.UnmarshalTypeError
+	return sent || errors.As(err, &syntax) || errors.As(err, &shape)
 }
 
 // Job reads a job by ID or unique prefix; view is "", "status" or "wait".
