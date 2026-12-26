@@ -226,7 +226,7 @@ the [older scheduling model](scheduling-model.md).
    can't resume there. A machine that is off, silent, out of disk or not lending
    is waited for or passed over.
 3. **One estimate per (work, variant, machine)** from package `learn`: duration
-   and spread, success (accepted ÷ attributed ends), setup, memory peaks,
+   and spread, success with one virtual acceptance, setup, memory peaks,
    measured cores and save time. What was measured there comes first, then what
    the same job takes elsewhere, then what jobs usually take, so every route has
    a price. No benchmark, probe or forecast feeds it (MY-49).
@@ -972,8 +972,9 @@ and short transactions.
 **Functionality.** §2.4 entire. `pour` is a pure function: no I/O, no clock reads (time is
 `Snapshot.Now`), deterministic for a given snapshot. `learn` folds
 observations into estimates: decayed mean and spread of accepted run time,
-success over attributed ends, setup from measured build and check seconds and
-staged bytes over the machine's measured staging rate, memory v2 E per pool
+success as (decayed acceptances + 1) ÷ (decayed attributed ends + 1), setup
+from measured build and check seconds and staged bytes over the machine's
+measured staging rate, memory v2 E per pool
 (window of the last 20 clean runs per work and platform family; R5 doubling
 after a stop over E or a kernel kill), measured cores and save time. A
 fingerprint change resets that machine's setup term.
