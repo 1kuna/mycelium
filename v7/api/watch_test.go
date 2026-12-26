@@ -97,6 +97,19 @@ func TestWatchCountsLateReportsAndExplainsTiedJobs(t *testing.T) {
 	}
 }
 
+func TestWatchHistoryCountsOnlyJobsStillWaiting(t *testing.T) {
+	s := contract.Snapshot{Now: t0, Machines: []contract.MachineView{watchedMachineView("tower", 8, 8)}, Jobs: []contract.JobView{
+		{ID: "starting", State: contract.StateQueued},
+		{ID: "waiting", State: contract.StateQueued},
+		{ID: "paused", State: contract.StatePaused},
+	}}
+	plan := contract.Plan{Starts: []contract.Start{{Job: "starting", Machine: "tower"}}}
+	p := seePicture(t, &Watch{}, s, plan, nil)
+	if p.Waiting.Total != 1 || p.History[0].Waiting != p.Waiting.Total {
+		t.Fatalf("history waiting = %d, current waiting = %d, want 1 in both", p.History[0].Waiting, p.Waiting.Total)
+	}
+}
+
 // The saving compares measured runs, and one computer is credited with the
 // most jobs it ever ran at once.
 func TestWatchComparesWithTheQuickestComputerAlone(t *testing.T) {

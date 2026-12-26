@@ -122,6 +122,7 @@ func (w *Watch) note() {
 		}
 	}
 	here := map[string]string{} // job -> the present computer it runs on
+	starting := watchStarting(s.plan)
 	present := map[string]bool{}
 	m := moment{At: now.Unix()}
 	for i := range s.snap.Machines {
@@ -175,7 +176,7 @@ func (w *Watch) note() {
 		}
 	}
 	for i := range s.snap.Jobs {
-		if s.snap.Jobs[i].State == contract.StateQueued && s.snap.Jobs[i].Running == nil {
+		if watchWaits(&s.snap.Jobs[i], starting) {
 			m.Waiting++
 		}
 	}
@@ -299,16 +300,14 @@ func draw(s *seen) picture {
 		jobs[s.snap.Jobs[i].ID] = &s.snap.Jobs[i]
 	}
 	placed := map[string][]contract.Start{}
-	starting := map[string]bool{}
 	for _, st := range s.plan.Starts {
 		placed[st.Machine] = append(placed[st.Machine], st)
-		starting[st.Job] = true
 	}
 	for i := range s.snap.Machines {
 		p.Machines = append(p.Machines, drawMachine(&s.snap.Machines[i], now, names, jobs, placed))
 	}
 	slices.SortFunc(p.Machines, func(a, b watchedMachine) int { return strings.Compare(a.ID, b.ID) })
-	p.Waiting = drawWaiting(s, jobs, starting, names)
+	p.Waiting = drawWaiting(s, jobs, watchStarting(s.plan), names)
 	return p
 }
 
@@ -377,6 +376,18 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 	return out
 }
 
+func watchStarting(plan contract.Plan) map[string]bool {
+	starting := make(map[string]bool, len(plan.Starts))
+	for _, start := range plan.Starts {
+		starting[start.Job] = true
+	}
+	return starting
+}
+
+func watchWaits(j *contract.JobView, starting map[string]bool) bool {
+	return j != nil && j.State == contract.StateQueued && j.Running == nil && !starting[j.ID]
+}
+
 func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string]bool, names map[string]string) watchedWaiting {
 	out := watchedWaiting{Why: []watchedWhy{}, Next: []watchedNext{}}
 	count := map[string]int{}
@@ -393,14 +404,11 @@ func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string
 		}
 		return plainReason(r, names)
 	}
-	waits := func(j *contract.JobView) bool {
-		return j != nil && j.State == contract.StateQueued && j.Running == nil && !starting[j.ID]
-	}
 	for i := range s.snap.Jobs {
 		switch j := &s.snap.Jobs[i]; {
 		case j.State == contract.StatePaused:
 			out.Paused++
-		case waits(j):
+		case watchWaits(j, starting):
 			out.Total++
 			count[why(j)]++
 		}
@@ -410,7 +418,7 @@ func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string
 	}
 	slices.SortFunc(out.Why, func(a, b watchedWhy) int { return cmp.Or(b.Count-a.Count, strings.Compare(a.Text, b.Text)) })
 	for _, id := range s.plan.Ranked {
-		if j := jobs[id]; waits(j) {
+		if j := jobs[id]; watchWaits(j, starting) {
 			if out.Next = append(out.Next, watchedNext{j.ID, watchName(j), why(j), j.Queued}); len(out.Next) == watchNext {
 				break
 			}
