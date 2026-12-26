@@ -553,10 +553,11 @@ type seen struct {
 // watch loads members on machines of their own while someone else breaks them.
 // A line on stdin names a fault that begins, and an empty one says that it's
 // over. It then waits until work is confirmed again and checks everything. Once
-// stdin is closed it checks a last time, and ends if the queue answers none of that for limit.
+// stdin is closed it checks a last time, and ends if the queue answers none of that for limit, or
+// isn't through after ten times that.
 func watch(fs *flag.FlagSet, args []string) error {
 	nodes, workers := fs.String("nodes", "", "HTTP addresses"), fs.Int("workers", 20, "")
-	limit := fs.Duration("limit", 3*time.Minute, "how long the last check may go without an answer once stdin is closed")
+	limit := fs.Duration("limit", 3*time.Minute, "how long the last check may go without an answer once stdin is closed. It has ten times that in all")
 	submits, file := fs.Duration("submits", 200*time.Millisecond, ""), fs.String("seen", "", "what was confirmed, kept from one watch to the next")
 	fs.Parse(args)
 	l := newLoad(strings.Split(*nodes, ","))
@@ -586,7 +587,8 @@ func watch(fs *flag.FlagSet, args []string) error {
 			lines <- in.Text()
 		}
 		close(lines)
-		for l.checked.Store(time.Now().UnixNano()); time.Since(time.Unix(0, l.checked.Load())) < *limit; {
+		closed := time.Now()
+		for l.checked.Store(closed.UnixNano()); time.Since(time.Unix(0, l.checked.Load())) < *limit && time.Since(closed) < 10**limit; {
 			time.Sleep(time.Second)
 		}
 		stop()
@@ -615,7 +617,7 @@ func watch(fs *flag.FlagSet, args []string) error {
 	l.wg.Wait()
 	fmt.Printf("%d jobs and %d results confirmed, wrong %d\n", jobs, results, len(l.wrong))
 	if err = nil; cut {
-		err = fmt.Errorf("NOT CHECKED: the queue gave no answer to the last check for %s", *limit)
+		err = fmt.Errorf("NOT CHECKED: the queue gave no answer to the last check for %s, or took ten times that", *limit)
 	}
 	raw, bad := json.Marshal(seen{l.jobs, l.accepted})
 	if bad == nil {
