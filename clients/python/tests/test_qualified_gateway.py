@@ -1645,7 +1645,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
                 pool.state.activity["child-1"] = pool.clock() - ACTIVE_SECONDS - 1
                 self.client._call.return_value = dict(head="waiting", device_only=True,
                                                       engines=[dict(id="child-1", attempt=1)])
-                self.client._wait_batch.return_value = [dict(id="waiting", state="queued")]
+                self.client._wait_batch.return_value = ([dict(id="waiting", state="queued")], 0)
                 async with gateway.lock:
                     await handoff([pool])
                 self.assertEqual(self.jobs["child-1"]["state"], "cancelled")
@@ -1673,7 +1673,7 @@ class QualifiedGatewayTests(unittest.IsolatedAsyncioTestCase):
             pool, = gateway.pools()
             pool.fence([], dict(head="waiting"))
             await pool.retire("child-1")
-            self.client._wait_batch.return_value = [dict(id="waiting", state="queued")]
+            self.client._wait_batch.return_value = ([dict(id="waiting", state="queued")], 0)
             sibling = self.additional_recipe("Chat", "worker", device="cuda:1")
             self.machines[0]["inventory"]["devices"][1]["fingerprint"] = "card"
             self.fixture.store.approve("team", sibling, self.fixture.store.generation)

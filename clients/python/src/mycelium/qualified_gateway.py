@@ -656,7 +656,7 @@ class QualifiedGateway:
         held = sorted({hold["head"] for pool in self.cards.values() if (hold := pool.handoff())})
         for i in range(0, len(held), _WAIT_BATCH_SIZE):
             with suppress(OSError, APIError):
-                jobs = await asyncio.to_thread(self.client._wait_batch, held[i:i + _WAIT_BATCH_SIZE], {}, 0, 2)
+                jobs, _ = await asyncio.to_thread(self.client._wait_batch, held[i:i + _WAIT_BATCH_SIZE], {}, 0, 2)
                 clear = {j["id"] for j in jobs
                          if j["state"] in TERMINAL or j["state"] in ("running", "stopping", "paused")}
                 for pool in self.cards.values():

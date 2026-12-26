@@ -19,7 +19,7 @@ def pending_long_poll(clock, job):
         if after:
             clock.now = deadline
             raise TimeoutError("queue request timed out")
-        return [dict(job, revision=1)]
+        return [dict(job, revision=1)], clock.time()
 
     return reply
 
@@ -484,7 +484,7 @@ class ExtensionClientTests(unittest.TestCase):
                     next="nothing: it starts when the producer is accepted")
         for fields in (dict(hold=hold), dict(piece_holds=[dict(count=1, hold=hold)])):
             job = dict(id="example", state="failed", next="after recovery, resubmit with --supersedes example", **fields)
-            with patch.object(client, "_wait_batch", return_value=[job]), patch.object(client, "_read_job", return_value=job), \
+            with patch.object(client, "_wait_batch", return_value=([job], 0)), patch.object(client, "_read_job", return_value=job), \
                  patch("sys.stderr", new_callable=io.StringIO) as err:
                 self.assertEqual(client.wait(job["id"]), job)
                 self.assertEqual(err.getvalue(), "")
