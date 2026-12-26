@@ -229,6 +229,27 @@ exit 7
                     self.assertEqual((root / 'go-test-result.txt').read_text(), 'go test: exit=7\n')
                     self.assertFalse((cache / OBJECT).exists(), 'a failed run left its build cache growth')
 
+    def test_missing_profile_log_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('go-test-profile.sh', 'gate-test-home.sh'):
+                shutil.copy(Path(__file__).with_name(name), scripts)
+            (scripts / 'gate-go-cache.py').write_text(
+                'import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n')
+            for name in ('go', 'git', 'uv'):
+                tool = root / name
+                tool.write_text('#!/bin/sh\nprintf "fixture output\\n"\n')
+                tool.chmod(0o755)
+            # tee can still forward Go's output while failing to save it.
+            (root / 'go-test-log.jsonl').mkdir()
+            run = subprocess.run(['bash', 'scripts/go-test-profile.sh', './...'],
+                                 cwd=root, capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']))
+            self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('go-test-log.jsonl', run.stderr)
+
     def test_gate_bounds_build_cache(self):
         """A failing gate trims stale cache before it builds and after it exits."""
         source = Path(__file__).resolve().parent
