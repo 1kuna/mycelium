@@ -234,6 +234,37 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
+type inventoryChangeAPI struct {
+	*fakeAPI
+	change func()
+}
+
+func (f *inventoryChangeAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	if f.change != nil {
+		f.change()
+		f.change = nil
+	}
+	return f.fakeAPI.Checkin(ctx, c)
+}
+
+func TestCheckinResendsInventoryChangedBeforeAcknowledgment(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.API = &inventoryChangeAPI{fakeAPI: h.api, change: func() {
+		h.w.mu.Lock()
+		h.w.inventory.WorkerService, h.w.sentInv = "pending", false
+		h.w.mu.Unlock()
+	}}
+	h.cycle()
+	h.cycle()
+	if got := h.api.last().Inventory; got == nil || got.WorkerService != "pending" {
+		t.Fatalf("check-in omitted the newer worker service inventory: %+v", got)
+	}
+	h.cycle()
+	if h.api.last().Inventory != nil {
+		t.Fatal("resending inventory after the new report was acknowledged")
+	}
+}
+
 type failedInstaller struct {
 	contract.Runner
 	output string

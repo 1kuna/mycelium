@@ -1370,7 +1370,7 @@ func (w *worker) admitStart(a *attempt) error {
 	}
 	planned := a.launch.PlannedOn
 	// A prewarm can enter cleanup without advancing the sample sequence.
-	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDA(a) {
+	if w.cleanupRAMLocked() == 0 && !w.sharedHost(a) && planned.Session == w.session && w.sample.Sequence <= planned.Sequence && !w.sharedCUDALocked(a) {
 		return nil
 	}
 	lane, _ := w.inventory.Lane(a.launch.Variant.Target)
@@ -1383,6 +1383,12 @@ func (w *worker) admitStart(a *attempt) error {
 }
 
 func (w *worker) sharedCUDA(a *attempt) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sharedCUDALocked(a)
+}
+
+func (w *worker) sharedCUDALocked(a *attempt) bool {
 	return !a.launch.WholeDevices && slices.ContainsFunc(w.inventory.Devices, func(d contract.Device) bool {
 		return d.UnifiedCUDA() && slices.Contains(a.launch.Devices, d.ID)
 	})

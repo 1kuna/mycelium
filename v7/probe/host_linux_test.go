@@ -2,6 +2,7 @@ package probe
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -32,5 +33,18 @@ func TestLinuxStallLastsItsWindow(t *testing.T) {
 	pressure := pressureReading{file: f, until: now.Add(pressureWindow)}
 	if !pressure.read(now.Add(pressureWindow/2)) || pressure.read(now.Add(pressureWindow)) {
 		t.Fatal("a stall must stay current for exactly its notification window")
+	}
+}
+
+func TestNVIDIAQuerySkipsIncompleteRows(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	cmd := "#!/bin/sh\nprintf '%s\n' '00000000:12:00.0, incomplete' '00000000:13:00.0, GPU-1, Device, 4096, 1.0'\n"
+	if err := os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte(cmd), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := nvidiaQuery(t.Context(), "pci.bus_id,uuid,name,memory.total,driver_version")
+	if err != nil || len(rows) != 1 || len(rows["0000:13:00.0"]) != 5 {
+		t.Fatalf("NVIDIA inventory rows %v, error %v", rows, err)
 	}
 }
