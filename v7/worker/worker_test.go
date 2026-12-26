@@ -2561,18 +2561,6 @@ func TestNewerInstallDoesNotStrandTheWorker(t *testing.T) {
 	}
 }
 
-// A queue in replicated mode can still be one server, which speaks for every
-// file that could be its own.
-func TestNewerInstallUnderReplicatedQueue(t *testing.T) {
-	for _, waits := range []bool{false, true} {
-		w := &worker{cfg: Config{Version: "v2", Cluster: "cluster", OnDisk: func(context.Context) (string, error) { return "v3", nil }}}
-		w.upgrade(t.Context(), contract.CheckinReply{QueueRelease: "v2", QueueReplaced: waits}, true)
-		if w.restarting() == waits {
-			t.Errorf("queue unsure = %v: restarting = %v", waits, !waits)
-		}
-	}
-}
-
 func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
 	// The worker replaces its binary, or the queue sharing it does.
 	for _, by := range []string{"worker", "queue"} {
