@@ -3491,13 +3491,22 @@ func TestSubmitValidationCodes(t *testing.T) {
 			s.Resumable, s.CheckpointPolicy = true, "local_files"
 			s.ResumeCompatibility = &contract.ResumeCompatibility{Targets: []contract.ResumeTarget{{Target: contract.ExecutionTarget{Platform: "cpu"}}}}
 		}, contract.CodeCheckpointPolicy},
-		"worker_data": {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
-		"platform":    {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
-		"pin":         {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
-		"execution":   {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
-		"gpu_count":   {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
-		"key":         {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
-		"file":        {func(s *contract.Spec) { s.Files = contract.FileManifest{"x": ref(9)} }, contract.CodeArtifactUnknown},
+		"worker_data":          {func(s *contract.Spec) { s.Advanced = &contract.Advanced{WorkerData: "keep"} }, "job_worker_data_unsupported"},
+		"platform":             {func(s *contract.Spec) { s.Needs.Platform.Required = []string{"tpu"} }, "job_platform_invalid"},
+		"pin":                  {func(s *contract.Spec) { s.Advanced = &contract.Advanced{Pin: &contract.Pin{Host: "h"}} }, "job_placement_invalid"},
+		"empty run executable": {func(s *contract.Spec) { s.Run.Command = []string{""} }, "job_execution_invalid"},
+		"empty execution executable": {func(s *contract.Spec) {
+			s.Run.Command = nil
+			s.Execution = &contract.ExecutionSpec{}
+			s.Execution.Main.Command = []string{""}
+		}, "job_execution_invalid"},
+		"empty execution overrides run": {func(s *contract.Spec) {
+			s.Execution = &contract.ExecutionSpec{}
+		}, "job_execution_invalid"},
+		"execution": {func(s *contract.Spec) { s.Run.Command = nil }, "job_execution_invalid"},
+		"gpu_count": {func(s *contract.Spec) { s.Needs.GPU = &contract.GPUSelection{Count: &zero} }, "gpu_selector_invalid"},
+		"key":       {func(s *contract.Spec) { s.SubmissionKey = "bad key" }, contract.CodeSubmissionInvalid},
+		"file":      {func(s *contract.Spec) { s.Files = contract.FileManifest{"x": ref(9)} }, contract.CodeArtifactUnknown},
 	} {
 		s := spec("x")
 		c.mut(&s)
@@ -5704,5 +5713,82 @@ func replacedCheckpointRetention(t *testing.T, rolling bool) {
 		slices.Contains(gone, payload(44)) || !slices.Contains(gone, payload(46)) || slices.Contains(gone, payload(47)) ||
 		!slices.Contains(gone, between) || !slices.Contains(gone, shared) {
 		t.Fatalf("after result retention: %v", gone)
+	}
+}
+func TestHostStatusIncludesRetainedHistoryOnRequest(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("first"))
+	first := e.start("m1", "s")
+	must(t, e.complete("m1", "s", first, true, contract.OutcomeAccepted, nil))
+	_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true})
+	must(t, err)
+	e.submit(spec("other"))
+	other := e.start("m2", "s2")
+	must(t, e.complete("m2", "s2", other, true, contract.OutcomeAccepted, nil))
+	_, err = e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1"})
+	must(t, err)
+	e.submit(spec("current"))
+	e.start("m1", "s")
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+
+	for _, query := range []string{"", "?detail=full"} {
+		r := httptest.NewRequest(http.MethodGet, "/api/hosts/m1/maintenance"+query, nil)
+		r.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var got struct {
+			contract.HostState
+			History []struct {
+				Ref     contract.AttemptRef `json:"ref"`
+				Outcome contract.Outcome    `json:"outcome"`
+			} `json:"history"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.Machine != "m1" {
+			t.Fatalf("host response: %d %s (%v)", w.Code, w.Body, err)
+		}
+		if query == "" {
+			if got.History != nil {
+				t.Fatalf("compact reply included history: %s", w.Body)
+			}
+			continue
+		}
+		if len(got.History) != 1 || got.History[0].Ref != first || got.History[0].Outcome != contract.OutcomeAccepted {
+			t.Fatalf("expected one finished attempt for m1: %s", w.Body)
+		}
+	}
+}
+
+type finishDuringHostStatus struct {
+	contract.Queue
+	finish func()
+}
+
+func (q finishDuringHostStatus) HostState(ctx context.Context, machine string) (contract.HostState, error) {
+	st, err := q.Queue.HostState(ctx, machine)
+	q.finish()
+	return st, err
+}
+
+func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("job"))
+	at := e.start("m1", "s")
+	q := finishDuringHostStatus{e.q, func() {
+		must(t, e.complete("m1", "s", at, true, contract.OutcomeAccepted, nil))
+	}}
+	h := api.Handler(q, e.blobs, api.Options{Token: "fixture"})
+	r := httptest.NewRequest(http.MethodGet, "/api/hosts/m1/maintenance?detail=full", nil)
+	r.Header.Set("Authorization", "Bearer fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var got struct {
+		contract.HostState
+		History []contract.HostAttempt `json:"history"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("host response: %d %s (%v)", w.Code, w.Body, err)
+	}
+	if slices.Contains(got.Running, at) && slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
+		t.Fatal("same attempt reported both running and ended")
 	}
 }

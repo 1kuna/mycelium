@@ -173,6 +173,13 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
+		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcome counts without command output"},
+		{name: "wait includes command output by default", args: []string{"wait", "job4"}, setup: func(f *fakeAPI) {
+			succeed(f, nil)(f.jobs[done.ID])
+		}, stdout: "hi\njob4cccc succeeded\n"},
+		{name: "wait summary skips command output", args: []string{"wait", "job4", "--summary"}, setup: func(f *fakeAPI) {
+			succeed(f, nil)(f.jobs[done.ID])
+		}, stdout: "1 succeeded, 0 failed or cancelled\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed; next: check myce status job5dddd\n1 succeeded, 1 failed or cancelled", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
@@ -708,6 +715,16 @@ func TestWaitAcrossProtocolBatches(t *testing.T) {
 	if code != 0 || polls != 3 || out != "257 succeeded, 0 failed or cancelled\n" || diagnostic != "" {
 		t.Fatalf("exit %d, polls %d: %q %q", code, polls, out, diagnostic)
 	}
+	t.Run("documented batch limit", func(t *testing.T) {
+		guide, err := os.ReadFile("../../docs/jobs.md")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("queue requests of up to %d IDs each", contract.WaitBatchSize)
+		if !strings.Contains(strings.Join(strings.Fields(string(guide)), " "), want) {
+			t.Errorf("the guide should describe the per-request limit as %q", want)
+		}
+	})
 	for _, first := range []int{1, 2} {
 		t.Run(fmt.Sprintf("hold-in-batch-%d", first), func(t *testing.T) {
 			var calls atomic.Int64

@@ -1,20 +1,43 @@
 package install
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func TestFollowReportsDiscoveryStartupFailure(t *testing.T) {
+	old := discover
+	discover = func(context.Context) (<-chan string, error) {
+		return nil, errors.New("generated discovery failure")
+	}
+	t.Cleanup(func() { discover = old })
+	var logs bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(writer) })
+	synctest.Test(t, func(t *testing.T) {
+		f := &follower{at: "queue.example", probe: func(context.Context, string) bool { return false }}
+		f.look(f.at)
+		synctest.Wait()
+	})
+	if !strings.Contains(logs.String(), "queue discovery could not start") {
+		t.Fatal("queue discovery startup failed silently")
+	}
+}
 
 // The hub comes back on another address while a copy of its folder also runs,
 // as in a rehearsal. Its computers pass over the copy and another queue, find

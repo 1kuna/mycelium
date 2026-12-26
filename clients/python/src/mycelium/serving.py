@@ -2017,7 +2017,8 @@ def main():
     parser.add_argument("--extra-job", type=Path, action="append", help="additional qualified backend for the same alias")
     parser.add_argument("--idle-seconds", type=int, default=DEFAULT_IDLE_SECONDS,
                         help="release each idle engine after this many seconds (default 7200)")
-    parser.add_argument("--startup-timeout", type=int, default=600, help="seconds to wait for all engines")
+    parser.add_argument("--startup-timeout", type=int, default=600,
+                        help="time limit in seconds for engine replacement, model deployment, and qualified admission waits")
     parser.add_argument("--origin", required=True)
     parser.add_argument("--cert", type=Path, required=True)
     parser.add_argument("--key", type=Path, required=True)

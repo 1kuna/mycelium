@@ -376,11 +376,11 @@ var errWaitTimeout = errors.New("wait timed out; jobs continue")
 func wait(ctx context.Context, s stdio, args []string) error {
 	f, a := newFlags(s, "wait")
 	timeout := f.Duration("timeout", 0, "maximum wait (jobs continue)")
-	summary := f.Bool("summary", false, "print one compact outcome (the default)")
+	summary := f.Bool("summary", false, "print compact outcome counts without command output")
 	verbose := f.Bool("verbose", false, "follow status and retry notices, including through holds")
 	outDir := f.String("out", "", "fetch verified results from succeeded jobs into DIR")
 	f.Usage = func() {
-		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--out DIR] [--verbose] [--timeout DURATION]")
+		fmt.Fprintln(s.err, "Usage: myce wait JOB_ID [JOB_ID...] [--out DIR] [--summary | --verbose] [--timeout DURATION]")
 		fmt.Fprintln(s.err, "Exit codes: 0 succeeded, 1 failed or cancelled, 2 usage, API or download error, 3 timeout, 4 interrupted, 5 action needed.")
 		f.PrintDefaults()
 	}

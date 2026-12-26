@@ -333,10 +333,12 @@ myce extension check --gpu xpu --device 0 example@1     # --gpu cpu without --de
 ```
 
 `add` registers the frozen folder (identical re-adds are no-ops). `check` runs
-setup and the qualification check through the worker; `--timeout` (default 10
-minutes) bounds each check's execution, and a check gets an hour to start. A
-check that never started leaves the earlier result unchanged. On failure the
-CLI prints the check log path; fix, bump the version, add and check again.
+setup and the qualification check through the worker. Use `--timeout DURATION`
+to limit the check's execution time. By default the check runs until it exits
+or is cancelled. A check that never started leaves the earlier result
+unchanged. On failure the CLI prints the available check output and the queue
+submission key. Fix the failure, bump the version, add the extension and check
+it again.
 
 The check reads the baseline's `input` from the extension folder as
 `MYCE_CHECK_INPUT` and writes `MYCE_CHECK_OUTPUT`. When a job's first attempt

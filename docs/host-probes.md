@@ -14,8 +14,10 @@ again.
 
 ## Memory sources
 
-- **Host RAM:** physical free memory and each attempt's cgroup (Linux) or
-  process-tree RSS (macOS).
+- **Host RAM:** Linux reports `MemAvailable` and measures each attempt through
+  its cgroup. macOS reports free pages plus the file cache and measures each
+  attempt using process-tree RSS. The native Windows probe uses the smaller
+  of available physical memory and remaining commit capacity.
 - **NVIDIA:** live dedicated memory from `nvidia-smi`.
 - **Intel XPU:** live per-card VRAM regions queried through the Xe render node.
 - **Apple and other unified memory:** device memory counts in the host RAM

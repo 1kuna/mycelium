@@ -54,8 +54,13 @@ func (l Layout) holdQueue(ctx context.Context, n contract.NodeConfig, c *client.
 	var answer contract.SeatAnswer
 	if err := c.Call(ask, http.MethodPost, strings.TrimPrefix(contract.RouteSeatAsk, "POST "), contract.SeatAsk{Machine: n.Host, Holds: own.Member, Now: time.Now()}, &answer); err != nil {
 		var api *contract.APIError
-		if own.Member && errors.As(err, &api) && api.Code == contract.CodeMachineRemoved { // its owner took this computer out
-			return l.dropQueue(ctx, own.NodeConfig)
+		if errors.As(err, &api) {
+			if own.Member && api.Code == contract.CodeMachineRemoved { // its owner took this computer out
+				return l.dropQueue(ctx, own.NodeConfig)
+			}
+			if api.Status >= http.StatusInternalServerError {
+				return err
+			}
 		}
 		return nil // it is away, or a release that has no copies
 	}

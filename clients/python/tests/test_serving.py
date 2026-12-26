@@ -1931,6 +1931,18 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(session.ws_connect.call_count, 3)
 
+    def test_startup_timeout_help_describes_what_waits(self):
+        from mycelium.serving import main
+
+        output = io.StringIO()
+        with patch.object(sys, "argv", ["mycelium.serving", "--help"]), contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as exit:
+                main()
+        self.assertEqual(exit.exception.code, 0)
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("engine replacement", help_text)
+        self.assertIn("qualified admission waits", help_text)
+
     async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
         from mycelium.serving import Gateway, PoolState, maintain
 

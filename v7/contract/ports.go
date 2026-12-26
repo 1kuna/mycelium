@@ -71,6 +71,7 @@ type Queue interface {
 	Leave(ctx context.Context, machine string, now bool) (waitingForNonResumable bool, err error)
 	SetHostOff(ctx context.Context, r HostOff) (HostState, error)
 	HostState(ctx context.Context, machine string) (HostState, error)
+	HostHistory(ctx context.Context, machine string) ([]HostAttempt, error)
 
 	// Owner policy (MY-29) and production parity (MY-19, MY-51).
 	Policy(ctx context.Context) (Policy, []byte, error) // parsed and its YAML document
@@ -317,6 +318,14 @@ type HostState struct {
 	DevicesOff map[string]string `json:"devices_off,omitempty"`
 	Quiescent  bool              `json:"quiescent"` // fresh report shows no known work or cleanup
 	Running    []AttemptRef      `json:"running,omitempty"`
+}
+
+// HostAttempt is a finished attempt still retained by the queue.
+type HostAttempt struct {
+	Ref     AttemptRef `json:"ref"`
+	EndedAt time.Time  `json:"ended_at"`
+	Outcome Outcome    `json:"outcome"`
+	Cause   *Cause     `json:"cause,omitempty"`
 }
 
 // BuildCleanupHold belongs to the host even after the requesting job leaves.

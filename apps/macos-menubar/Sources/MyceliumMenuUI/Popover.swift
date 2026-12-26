@@ -73,7 +73,7 @@ public struct PopoverView: View {
             if state.phase == .stopping {
                 Button(state.stoppingNow ? "Stopping…" : "Stop now", action: stopNow)
                     .disabled(state.stoppingNow)
-                    .help("Jobs restart elsewhere from their last save.")
+                    .help("Stops jobs that are still saving.")
                     .padding(.top, 10)
             }
 

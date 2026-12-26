@@ -2,6 +2,7 @@ package install
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,36 @@ import (
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
 )
+
+func TestWorkerReportsFailedStandbyDecision(t *testing.T) {
+	for _, status := range []int{http.StatusNotFound, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+			c, err := client.New(client.Config{Queue: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			l, err := localLayout(t.TempDir(), "queue")
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = l.holdQueue(t.Context(), contract.NodeConfig{Host: "example"}, c)
+			if status == http.StatusNotFound {
+				if err != nil {
+					t.Fatalf("queue without standby support: %v", err)
+				}
+				return
+			}
+			var api *contract.APIError
+			if !errors.As(err, &api) || api.Status != status {
+				t.Fatalf("standby decision returned %v, want HTTP %d", err, status)
+			}
+		})
+	}
+}
 
 // The queue has a computer hold its copy and later give it up. The worker
 // there does both, and never touches a queue that began on that computer.
