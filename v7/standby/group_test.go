@@ -13,7 +13,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -175,6 +177,48 @@ func TestOnlyVotersConfirm(t *testing.T) {
 	}
 }
 
+// A voter that is off isn't asked all the time, and a request that waits for its
+// answer goes on once it has no vote.
+func TestAVoterThatIsOff(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b")
+	f.start("home", true)
+	f.start("b", false)
+	home, b := f.members["home"], f.members["b"]
+	asked := &counting{Transport: home.trans}
+	home.trans = asked
+	must(t, home.Raft.AddVoter(b.ID(), raft.ServerAddress(b.cfg.Listen), 0, 0).Error())
+	must(t, home.Confirm())
+	asked.off.Store(true) // to these questions, while b goes on with the log
+	done := make(chan error, 1)
+	go func() { done <- home.Confirm() }()
+	time.Sleep(time.Second)
+	if n := asked.times.Load(); n == 0 || n > 10 {
+		t.Errorf("b was asked %d times in a second", n)
+	}
+	must(t, home.Raft.DemoteVoter(b.ID(), 0, 0).Error())
+	select {
+	case err := <-done:
+		must(t, err)
+	case <-time.After(10 * time.Second):
+		t.Error("the request waits for one that has no vote any more")
+	}
+}
+
+type counting struct {
+	raft.Transport
+	off   atomic.Bool
+	times atomic.Int64
+}
+
+func (c *counting) AppendEntries(id raft.ServerID, at raft.ServerAddress, ask *raft.AppendEntriesRequest, said *raft.AppendEntriesResponse) error {
+	if c.off.Load() {
+		c.times.Add(1)
+		return errors.New("off")
+	}
+	return c.Transport.AppendEntries(id, at, ask, said)
+}
+
 func TestTheHomeKeepsAnAddressItHas(t *testing.T) {
 	t.Parallel()
 	f := newFleet(t, "home", "b")
@@ -191,6 +235,36 @@ func TestTheHomeKeepsAnAddressItHas(t *testing.T) {
 		if at := home.addressOf(home.ID()); at != raft.ServerAddress(net.JoinHostPort(c.now, port)) {
 			t.Errorf("at %q, and reached at %s, it is noted at %s", c.was, c.here, at)
 		}
+	}
+}
+
+// A home that loses its log knows the others by the file members. An earlier
+// release left none, so a start writes it.
+func TestAStartNotesTheMembers(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b")
+	f.start("home", true)
+	f.becomes("home", "b")
+	home := f.members["home"]
+	c := home.cfg
+	must(t, home.db.Close())
+	home.db = nil
+	off := func(lost ...string) {
+		t.Helper()
+		must(t, home.Close())
+		for _, name := range lost {
+			must(t, os.RemoveAll(filepath.Join(c.Queue.Dir(), name)))
+		}
+		c.Queue = take(t, filepath.Dir(c.Queue.File()))
+	}
+	off("members")
+	n, err := Start(c)
+	must(t, err)
+	home.Node = n
+	off("log.db", "log.db-wal", "log.db-shm", baseName)
+	known, _, err := Known(c)
+	if !errors.Is(err, store.ErrCorrupt) || !slices.ContainsFunc(known, func(s raft.Server) bool { return MachineOf(s.ID) == "b" }) {
+		t.Errorf("home knows %v: %v", known, err)
 	}
 }
 

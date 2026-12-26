@@ -310,11 +310,15 @@ func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 	return copy
 }
 
-// has reports whether this machine has the address.
+// has reports whether this machine has the address, on a port with a network. A
+// port whose cable is out keeps its address on Linux.
 func has(at raft.ServerAddress) bool {
 	host, _, _ := net.SplitHostPort(string(at))
-	all, _ := net.InterfaceAddrs()
-	return slices.ContainsFunc(all, func(a net.Addr) bool { n, ok := a.(*net.IPNet); return ok && n.IP.Equal(net.ParseIP(host)) })
+	ports, _ := net.Interfaces()
+	return slices.ContainsFunc(ports, func(p net.Interface) bool {
+		all, _ := p.Addrs()
+		return p.Flags&net.FlagRunning != 0 && slices.ContainsFunc(all, func(a net.Addr) bool { n, ok := a.(*net.IPNet); return ok && n.IP.Equal(net.ParseIP(host)) })
+	})
 }
 
 const changeWait = 10 * time.Second

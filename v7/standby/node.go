@@ -196,6 +196,12 @@ func Start(c Config) (*Node, error) {
 			}
 		}
 	}
+	// An earlier release noted the members only where a copy was dropped.
+	if known, had := c.heard(), hinted(c.Queue); !slices.Equal(known, had.Servers) {
+		if err := (hint{had.Term, known}).keep(c.Queue); err != nil {
+			return nil, err
+		}
+	}
 	c.fill()
 	n := &Node{cfg: c, queue: make(chan store.Pages, 1024), failed: make(chan struct{}), serving: make(chan struct{}), probe: probe}
 	if _, err := os.Stat(badPath(c.Queue)); err == nil {
@@ -1065,21 +1071,40 @@ type asking struct {
 // question.
 func (n *Node) ask() func() error {
 	term := n.Raft.CurrentTerm()
-	leads := func() bool { return n.Raft.State() == raft.Leader && n.Raft.CurrentTerm() == term } // the order matters
-	servers := n.Servers()
-	if !leads() { // or it would claim to lead a term that another one does
-		return func() error { return raft.ErrNotLeader }
-	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if !n.leads(term) { // before it touches the questions of a newer term
+		return func() error { return raft.ErrNotLeader }
+	}
 	a := &n.asks
 	if a.term != term {
 		*a = asks{term: term, last: a.last, of: map[raft.ServerID]*asking{}}
 	}
 	a.last++
 	this := a.last
-	var of []*asking
-	votes, need := 0, voters(servers)/2+1
+	done, err := n.agreed(this, term) // and so asks
+	return func() error {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		for n.err == nil {
+			if done || err != nil {
+				return err
+			}
+			n.moved.Wait()
+			done, err = n.agreed(this, term)
+		}
+		return n.err
+	}
+}
+
+// agreed reports whether a majority of those who have a vote now agreed to this
+// question, and asks who hasn't. n.mu is held.
+func (n *Node) agreed(this, term uint64) (bool, error) {
+	servers := n.Servers()
+	if !n.leads(term) { // or these are the members of another leader, who may be in this term
+		return false, raft.ErrNotLeader
+	}
+	votes := 0
 	for _, s := range servers {
 		if s.Suffrage != raft.Voter {
 			continue
@@ -1087,62 +1112,54 @@ func (n *Node) ask() func() error {
 			votes++
 			continue
 		}
-		v := a.of[s.ID]
+		v := n.asks.of[s.ID]
 		if v == nil {
 			v = &asking{}
-			a.of[s.ID] = v
+			n.asks.of[s.ID] = v
 		}
-		of = append(of, v)
-		if !v.busy {
+		if v.yes >= this {
+			votes++
+		} else if !v.busy {
 			v.busy = true
-			go n.askOne(s, v, term, leads)
+			go n.askOne(s, v, term)
 		}
 	}
-	return func() error {
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		for n.err == nil {
-			yes := votes
-			for _, v := range of {
-				if v.yes >= this {
-					yes++
-				}
-			}
-			if yes >= need {
-				return nil
-			}
-			n.moved.Wait()
-		}
-		return n.err
-	}
+	return votes > voters(servers)/2, nil
 }
 
-// askOne asks a voter until it agreed to the newest question, or this machine no
-// longer leads. It is raft's own heartbeat.
-func (n *Node) askOne(s raft.Server, v *asking, term uint64, leads func() bool) {
+func (n *Node) leads(term uint64) bool {
+	return n.Raft.State() == raft.Leader && n.Raft.CurrentTerm() == term // the order matters
+}
+
+// askOne asks a voter until it agreed to the newest question, has no vote any more,
+// or this machine no longer leads. It is raft's own heartbeat.
+func (n *Node) askOne(s raft.Server, v *asking, term uint64) {
 	me := n.trans.EncodePeer(n.ID(), n.trans.LocalAddr())
 	beat := raft.AppendEntriesRequest{RPCHeader: raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte(n.ID()), Addr: me}, Term: term, Leader: me}
+	pause := 20 * time.Millisecond
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	for n.err == nil && n.asks.term == term && v.yes < n.asks.last {
+	for on := true; on && n.err == nil && n.asks.term == term && v.yes < n.asks.last; {
 		this := n.asks.last
 		n.mu.Unlock()
 		var said raft.AppendEntriesResponse
 		err := n.trans.AppendEntries(s.ID, s.Address, &beat, &said)
 		yes := err == nil && said.Success
 		if !yes {
-			time.Sleep(20 * time.Millisecond)
-			s.Address = n.addressOf(s.ID) // it may have moved, or left
+			time.Sleep(pause)
+			pause = min(2*pause, time.Second)
+			now := n.Servers() // it may have moved, or left
+			i := slices.IndexFunc(now, func(o raft.Server) bool { return o.ID == s.ID && o.Suffrage == raft.Voter })
+			if on = i >= 0; on {
+				s = now[i]
+			}
 		}
-		on := leads()
+		on = on && n.leads(term)
 		n.mu.Lock()
 		if yes {
 			v.yes = this
-			n.moved.Broadcast()
 		}
-		if !on || s.Address == "" {
-			break
-		}
+		n.moved.Broadcast() // also without a yes: who has a vote may have changed
 	}
 	v.busy = false
 }
