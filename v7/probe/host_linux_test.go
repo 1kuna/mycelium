@@ -1,6 +1,7 @@
 package probe
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -112,5 +113,28 @@ func TestMalformedCacheAccountingKeepsAdmissionMemory(t *testing.T) {
 				t.Fatalf("claimed %d bytes of clean cache with an unavailable Dirty reading", clean)
 			}
 		})
+	}
+}
+
+func TestDamagedMemoryTotalKeepsBothReserves(t *testing.T) {
+	defer func(path string) { procMeminfo = path }(procMeminfo)
+	procMeminfo = filepath.Join(t.TempDir(), "meminfo")
+	p := &local{cfg: contract.NodeConfig{ReserveGB: 4}, inv: &contract.Inventory{RAMBytes: 64 << 30}}
+	for _, test := range []struct {
+		availableGB     uint64
+		worker, desktop bool // at the worker's reserve, at the interactive one
+	}{{1, true, true}, {4, true, true}, {6, false, true}, {8, false, true}, {20, false, false}} {
+		reading := fmt.Sprintf("MemTotal: invalid kB\nMemAvailable: %d kB\nMemFree: 0 kB\n", test.availableGB<<20)
+		if err := os.WriteFile(procMeminfo, []byte(reading), 0600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := p.Memory(t.Context(), nil)
+		if err != nil || len(s.Pools) != 1 {
+			t.Fatalf("%d GB available: %+v, %v", test.availableGB, s.Pools, err)
+		}
+		ram, desktop := s.Pools[0], s.WithInteractiveReserve(8).Pools[0]
+		if ram.CapacityBytes != 64<<30 || ram.AtAdmissionReserve() != test.worker || desktop.AtAdmissionReserve() != test.desktop {
+			t.Fatalf("%d GB available: %+v, interactive %+v", test.availableGB, ram, desktop)
+		}
 	}
 }

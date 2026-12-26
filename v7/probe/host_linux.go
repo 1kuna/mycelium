@@ -23,8 +23,10 @@ import (
 	"mycelium/v7/runtime"
 )
 
+var procMeminfo = "/proc/meminfo"
+
 func meminfo() (map[string]uint64, error) {
-	f, err := os.Open("/proc/meminfo")
+	f, err := os.Open(procMeminfo)
 	if err != nil {
 		return nil, err
 	}

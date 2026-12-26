@@ -280,14 +280,13 @@ func (p *local) Memory(ctx context.Context, attempts []contract.Process) (contra
 		// own limit, so it says nothing about room. A macOS warning is a
 		// sustained level.
 		ram.Pressure = ram.OSWarning && goruntime.GOOS != "linux"
-		// A valid reading at the reserve still calls for protection if
-		// the total is unavailable. The reserve already bars new starts.
-		if ram.CapacityBytes == 0 && ram.AtReserve() {
+		// Installed memory does not change while the worker runs. When this
+		// reading lost the total, the inventory's still applies, so measured
+		// low memory keeps protecting the machine.
+		if ram.CapacityBytes == 0 {
 			ram.CapacityBytes = inv.RAMBytes
 		}
-		if ram.CapacityBytes != 0 {
-			s.Pools = append(s.Pools, ram)
-		}
+		s.Pools = append(s.Pools, ram)
 	}
 	// A missing reading is different from a measured zero. Omit the pool
 	// until the driver answers or a refreshed inventory marks its fault.
