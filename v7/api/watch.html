@@ -157,7 +157,7 @@ async function ask(){
   const began=Date.now();
   try{
     const r=await fetch('api/watch',{headers:tag?{'If-None-Match':tag}:{},cache:'no-store'});
-    if(r.status===200){tag=r.headers.get('ETag')||'';const p=await r.json();heard=Date.now();take(p)}
+    if(r.status===200){const p=await r.json();take(p);tag=r.headers.get('ETag')||'';heard=Date.now()}
     else if(r.status===304)heard=Date.now();
     else throw 0;
     $('lost').hidden=true;
