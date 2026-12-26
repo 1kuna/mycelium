@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"log"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -24,7 +25,7 @@ func (s *server) wait(w http.ResponseWriter, r *http.Request) {
 		fail(w, refusal(http.StatusRequestEntityTooLarge, "wait_capacity_exceeded"))
 		return
 	}
-	if req.Seconds < 0 {
+	if req.Seconds < 0 || int64(req.Seconds) > math.MaxInt64/int64(time.Second) {
 		fail(w, &contract.APIError{Status: http.StatusBadRequest, Code: contract.CodeRequestInvalid, Message: messages[contract.CodeRequestInvalid], Field: "seconds"})
 		return
 	}
