@@ -289,7 +289,7 @@ func TestHostWaitTimeout(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
 					writes.Add(1)
-					send(w, contract.HostState{Machine: "fixture"})
+					send(w, contract.HostState{Machine: "fixture", Off: "maintenance"})
 					return
 				}
 				reads.Add(1)
@@ -3373,6 +3373,46 @@ func TestProjectStatusUsesQueueClockOnOlderQueues(t *testing.T) {
 			out, diagnostic, code := runCLI(t, server.URL, "", "status", "--project", "sample", "--since", "1h")
 			if code != 0 || diagnostic != "" || out != "sample: 1 succeeded, 0 failed\n" {
 				t.Fatalf("exit %d, output %q, diagnostic %q", code, out, diagnostic)
+			}
+		})
+	}
+}
+
+func TestHostOffWaitUsesMaintenanceAcknowledgement(t *testing.T) {
+	for _, tc := range []struct {
+		name, action, post, read, want, diagnostic string
+		exit, writes, reads                        int
+	}{
+		{"legacy reply", "off", `{"machine":"requested","quiescent":false}`,
+			`{"machine":"requested","quiescent":true}`, `{"machine":"requested","quiescent":true}`, "", 0, 1, 1},
+		{"different reply name", "off", `{"machine":"requested","off":"maintenance","quiescent":false}`,
+			`{"machine":"reported","quiescent":true}`, `{"machine":"reported","quiescent":true}`,
+			"myce host off requested --wait", 1, 1, 1},
+		{"status of host never drained", "status", "",
+			`{"machine":"requested","quiescent":true}`, `{"machine":"requested","quiescent":true}`, "", 0, 0, 1},
+		{"already off", "off", `{"machine":"requested","off":"maintenance","quiescent":true}`,
+			"", `{"machine":"requested","off":"maintenance","quiescent":true}`, "", 0, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes, reads atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/hosts/requested/maintenance" {
+					http.NotFound(w, r)
+					return
+				}
+				if r.Method == http.MethodPost {
+					writes.Add(1)
+					fmt.Fprint(w, tc.post)
+					return
+				}
+				reads.Add(1)
+				fmt.Fprint(w, tc.read)
+			}))
+			defer srv.Close()
+			out, diagnostic, exit := runCLI(t, srv.URL, "", "host", tc.action, "requested", "--wait", "--timeout", "5s")
+			if out != tc.want+"\n" || exit != tc.exit || !strings.Contains(diagnostic, tc.diagnostic) ||
+				(tc.diagnostic == "" && diagnostic != "") || int(writes.Load()) != tc.writes || int(reads.Load()) != tc.reads {
+				t.Fatalf("exit %d, %d writes, %d reads, stdout %q, stderr %q", exit, writes.Load(), reads.Load(), out, diagnostic)
 			}
 		})
 	}
