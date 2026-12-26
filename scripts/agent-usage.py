@@ -25,7 +25,7 @@ COMMANDS = ("attach cancel dev extension feedback file health host init install 
 # Codex writes its commands as strings in a script, so a string can start one.
 START = r"(?:^|[\n;&|({`!]|\$\(|[\[(,:=]\s*[\"'`]|\b(?:do|then|else|if|while|until|time|exec|nohup|command)\s|\btimeout\s+(?:-\S+\s+)*\S+\s)"
 CALL = re.compile(START + r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+(" + "|".join(COMMANDS) + r")\b")
-REMOTE = re.compile(r"\bssh\b[^\n]*?['\"\s/]myce\s+(" + "|".join(COMMANDS) + r")\b")
+REMOTE = re.compile(r"\bssh\b[^\n;&|]*?['\"\s/]myce\s+(" + "|".join(COMMANDS) + r")\b")
 STAMP = re.compile(r'"timestamp": ?"([^"]+)"')
 HELP = re.compile(r"\bmyce [\w -]*(?:--help|-h)\b[^;&\n]*")  # asks about a command, not a job
 JOB = re.compile(r"\b[0-9a-f]{16}\b")
@@ -40,7 +40,8 @@ CUT = re.compile(r"timed out after|exceeded|detached; job|wait interrupted|wait 
 
 def commands(text):
     text = HELP.sub("", text)
-    return CALL.findall(text) or REMOTE.findall(text)
+    matches = {(match.start(1), match[1]) for pattern in (CALL, REMOTE) for match in pattern.finditer(text)}
+    return [command for _, command in sorted(matches)]
 
 
 def text_of(content):

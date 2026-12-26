@@ -23,6 +23,11 @@ class AgentUsageTest(unittest.TestCase):
             ("if ! A=1 ~/.local/bin/myce wait a; then", ["wait"]),
             ('x = ["myce logs abc", "ls"]', ["logs"]),
             ('ssh host "~/.local/bin/myce feedback review"', ["feedback"]),
+            ('ssh host "myce logs abc"; myce status abc', ["logs", "status"]),
+            ('myce status abc && ssh host "myce logs abc"', ["status", "logs"]),
+            ('ssh host "myce logs abc"; ssh host "myce status abc"', ["logs", "status"]),
+            ('ssh host "cd x && myce status abc"; myce wait abc', ["status", "wait"]),
+            ('myce wait abc; ssh host true; rg "myce status" docs', ["wait"]),
             ('rg -n "myce status" .', []),
             ("grep 'myce run' docs", []),
         ):
