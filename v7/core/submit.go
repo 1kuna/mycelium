@@ -512,12 +512,17 @@ func statAll(ctx context.Context, blobs contract.Blobs, field string, held bool,
 func (q *Queue) fenced(field string, epoch uint64, files ...contract.FileManifest) error {
 	for _, m := range files {
 		for _, ref := range m {
-			if q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch {
+			if q.fileFenced(ref, epoch) {
 				return reupload(field)
 			}
 		}
 	}
 	return nil
+}
+
+// Caller holds q.mu.
+func (q *Queue) fileFenced(ref contract.FileRef, epoch uint64) bool {
+	return q.condemned[ref.SHA256] || q.fence[ref.SHA256] > epoch
 }
 
 // reupload is the retryable refusal of named bytes retention removed or is
