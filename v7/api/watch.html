@@ -146,7 +146,13 @@ function pc(id,name,os){
 const work=name=>hide?'job':name;
 function reason(text){if(hide)for(const a of alias.values())if(a.name)text=text.split(a.name).join(a.k+' '+a.n);return text}
 $('names').onclick=()=>{hide=!hide;label();alerts();if(now)tell(now)};
-function label(){put($('names'),hide?'Show names':'Hide names');$('names').setAttribute('aria-pressed',hide)}
+function label(){
+  const tip=$('tip');
+  tip.className='';
+  tip.replaceChildren();
+  put($('names'),hide?'Show names':'Hide names');
+  $('names').setAttribute('aria-pressed',hide);
+}
 label();
 
 /* ---- asking ---- */
