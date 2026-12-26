@@ -1082,16 +1082,15 @@ func (n *Node) ask() func() error {
 	}
 	a.last++
 	this := a.last
-	done, err := n.agreed(this, term) // and so asks
+	n.agreed(this, term) // only to ask
 	return func() error {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		for n.err == nil {
-			if done || err != nil {
+			if done, err := n.agreed(this, term); done || err != nil {
 				return err
 			}
 			n.moved.Wait()
-			done, err = n.agreed(this, term)
 		}
 		return n.err
 	}

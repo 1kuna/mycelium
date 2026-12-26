@@ -189,20 +189,28 @@ func TestAVoterThatIsOff(t *testing.T) {
 	home.trans = asked
 	must(t, home.Raft.AddVoter(b.ID(), raft.ServerAddress(b.cfg.Listen), 0, 0).Error())
 	must(t, home.Confirm())
-	asked.off.Store(true) // to these questions, while b goes on with the log
 	done := make(chan error, 1)
+	over := func(what string) {
+		t.Helper()
+		select {
+		case err := <-done:
+			must(t, err)
+		case <-time.After(10 * time.Second):
+			t.Fatal(what)
+		}
+	}
+	agreed := home.ask()
+	time.Sleep(200 * time.Millisecond) // b answers before anyone waits for it
+	go func() { done <- agreed() }()
+	over("the request waits for an answer that is there")
+	asked.off.Store(true) // to these questions, while b goes on with the log
 	go func() { done <- home.Confirm() }()
 	time.Sleep(time.Second)
 	if n := asked.times.Load(); n == 0 || n > 10 {
 		t.Errorf("b was asked %d times in a second", n)
 	}
 	must(t, home.Raft.DemoteVoter(b.ID(), 0, 0).Error())
-	select {
-	case err := <-done:
-		must(t, err)
-	case <-time.After(10 * time.Second):
-		t.Error("the request waits for one that has no vote any more")
-	}
+	over("the request waits for one that has no vote any more")
 }
 
 type counting struct {
