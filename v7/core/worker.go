@@ -376,7 +376,7 @@ func (q *Queue) reconcileCheckin(change func(func(*txn) error) error, c contract
 		}
 		c.Sample = c.Sample.WithInteractiveReserve(rec.InteractiveReserveGB)
 		w.checkinEvidence = c.Sample
-		envMachine := contract.MachineView{Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
+		envMachine := contract.MachineView{ID: c.Machine, Ready: c.Ready, Inventory: admissionInventory(rec), PublicEnvironments: c.PublicEnvironments, BuildStaging: c.BuildStaging}
 		for _, id := range slices.Sorted(maps.Keys(q.attempts)) {
 			old := q.attempts[id]
 			if old.Machine != c.Machine {
@@ -1055,6 +1055,11 @@ func (q *Queue) unreported(w *txn, a *store.Attempt, mv *contract.MachineView, c
 		// custodian's complete inventory and AttemptRef make replay safe.
 		if j := w.jobOr(a.Ref.Job); j != nil && j.Attempt == a.Ref.Attempt {
 			if v, ok := grantedVariant(q.variants[j.ID], a); ok {
+				job := q.jobView(j, nil)
+				if why, _ := job.Never(&v, mv, false); why != "" {
+					q.withdrawGrant(w, a, c, nil, why)
+					return nil
+				}
 				l := q.launch(j, a, v, mv)
 				return &contract.Directive{Ref: a.Ref, Action: contract.ActStart, Launch: &l}
 			}

@@ -3120,15 +3120,19 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 func TestSourcePartsNeedAWorkerThatUnpacksThem(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
 	e.blobs.add(ref(1))
 	e.blobs.add(ref(2))
 	s := spec("true")
 	s.PrepareSource, s.Files = true, contract.FileManifest{contract.SourceBundle: ref(1), contract.FirstSourcePart: ref(2)}
+	complete := true
 	starts := func(session, previous string, inv *contract.Inventory) bool {
 		t.Helper()
 		var started bool
 		for range 2 {
 			r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m", Session: session, PreviousSession: previous, Inventory: inv,
+				Ledger: "original", LedgerComplete: complete,
 				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: inventory.RAMBytes}}}})
 			must(t, err)
 			started = started || find(r, contract.ActStart) != nil
@@ -3139,12 +3143,28 @@ func TestSourcePartsNeedAWorkerThatUnpacksThem(t *testing.T) {
 	old, able := inventory, inventory
 	able.SourceParts = true
 	starts("able", "", &able)
-	e.submit(s)
+	j := e.submit(s)
 	if starts("replaced", "able", nil) || starts("replaced", "", &old) {
 		t.Fatal("a worker that can't unpack parts was given some")
 	}
 	if !starts("updated", "replaced", &able) {
 		t.Fatal("a worker that unpacks parts got none")
+	}
+	// Lose that start reply. An incomplete ledger proves nothing.
+	ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+	complete = false
+	if starts("older", "updated", &old) || !custodyHeld(e, ref) {
+		t.Fatal("replayed or released a start without its original ledger")
+	}
+	complete = true
+	if starts("older", "", &old) || custodyHeld(e, ref) {
+		t.Fatal("did not withdraw the missing start on the incapable worker")
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("withdrawal charged the job: %s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+	if !starts("restored", "older", &able) {
+		t.Fatal("withdrawal did not leave the job runnable")
 	}
 }
 
