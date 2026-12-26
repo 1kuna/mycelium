@@ -38,7 +38,7 @@ func TestSupervisorExecutableRecoversAfterWriterCloses(t *testing.T) {
 	}
 	defer writer.Close()
 	cmd := exec.CommandContext(t.Context(), exe)
-	_, _, _, err = startSupervisorCommand(cmd, nil, nil, os.Pipe)
+	_, _, _, _, err = startSupervisorCommand(cmd, nil, nil, os.Pipe)
 	var failure *contract.CauseError
 	if cmd.Process != nil || !errors.Is(err, syscall.ETXTBSY) || !errors.As(err, &failure) ||
 		failure.Cause.Code != contract.CauseSupervisorExecutableBusy {

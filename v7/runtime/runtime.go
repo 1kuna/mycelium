@@ -268,12 +268,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.SysProcAttr = attr
-	if s.IsolatedBuild {
-		// Supervisor diagnostics use the worker's local log, separate from
-		// installer output and the public exit cause.
-		cmd.Stderr = os.Stderr
-	}
-	out, hold, exitR, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
+	out, hold, exitR, diagnostics, err := startSupervisorCommand(cmd, mounts, leases, os.Pipe)
 	if err != nil {
 		g.close()
 		return nil, err
@@ -287,6 +282,7 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		defer out.Close()
 		relay(out, s.Logs)
 	}()
+	go relaySupervisorDiagnostics(diagnostics)
 	abort := func(err error) (contract.Process, error) {
 		hold.Close()
 		cmd.Process.Kill()
@@ -360,11 +356,25 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	return proc, nil
 }
 
+func relaySupervisorDiagnostics(diagnostics io.ReadCloser) {
+	defer diagnostics.Close()
+	// Go treats EPIPE on fd 2 as a fatal SIGPIPE. Use a close-on-exec
+	// duplicate so a disconnected log reader cannot end the worker.
+	fd, err := unix.FcntlInt(os.Stderr.Fd(), unix.F_DUPFD_CLOEXEC, 3)
+	if err != nil {
+		relay(diagnostics, nil)
+		return
+	}
+	sink := os.NewFile(uintptr(fd), "supervisor diagnostics")
+	defer sink.Close()
+	relay(diagnostics, sink)
+}
+
 // The supervisor receives the authorization on stdin and sends the exit on
 // a separate pipe. Own all ends until Start so a partial allocation can be
 // unwound immediately, without waiting for the file finalizers to free capacity.
-func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe func() (*os.File, *os.File, error)) (out, hold, exit *os.File, err error) {
-	var pipes [3][2]*os.File
+func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe func() (*os.File, *os.File, error)) (out, hold, exit, diagnostics *os.File, err error) {
+	var pipes [4][2]*os.File
 	for i := range pipes {
 		r, w, err := openPipe()
 		if err != nil {
@@ -372,26 +382,31 @@ func startSupervisorCommand(cmd *exec.Cmd, mounts, leases []*os.File, openPipe f
 				earlier[0].Close()
 				earlier[1].Close()
 			}
-			return nil, nil, nil, supervisorDescriptorError(err)
+			return nil, nil, nil, nil, supervisorDescriptorError(err)
 		}
 		pipes[i] = [2]*os.File{r, w}
 	}
 	out, stdout := pipes[0][0], pipes[0][1]
 	stdin, hold := pipes[1][0], pipes[1][1]
 	exit, exitChild := pipes[2][0], pipes[2][1]
-	cmd.Stdout, cmd.Stdin = stdout, stdin
+	diagnostics, stderr := pipes[3][0], pipes[3][1]
+	// A supervisor can outlive the worker. Relay its diagnostics without
+	// passing down the worker's stderr, which its own parent may be draining.
+	cmd.Stdout, cmd.Stdin, cmd.Stderr = stdout, stdin, stderr
 	cmd.ExtraFiles = append(append([]*os.File{exitChild}, mounts...), leases...)
 	err = cmd.Start()
 	stdout.Close()
 	stdin.Close()
 	exitChild.Close()
+	stderr.Close()
 	if err != nil {
 		out.Close()
 		hold.Close()
 		exit.Close()
-		return nil, nil, nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
+		diagnostics.Close()
+		return nil, nil, nil, nil, processStartError(fmt.Errorf("runtime: start supervisor: %w", err))
 	}
-	return out, hold, exit, nil
+	return out, hold, exit, diagnostics, nil
 }
 
 // OverlayViewsIdle checks for mount creators or supervisors in the handoff
