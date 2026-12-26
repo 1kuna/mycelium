@@ -196,14 +196,18 @@ func fingerprint(inv contract.Inventory, osVer string) string {
 
 // Sample takes one live reading of the machine and its attempts.
 func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample)) (contract.Sample, error) {
+	return p.sample(ctx, attempts, memory, readCPU)
+}
+
+func (p *local) sample(ctx context.Context, attempts []contract.Process, memory func(contract.Sample), cpu func() (uint64, uint64, error)) (contract.Sample, error) {
 	s, err := p.Memory(ctx, attempts)
 	if err != nil {
 		return s, err
 	}
 	memory(s)
-	busy, all, err := readCPU()
-	if err != nil {
-		return s, err
+	busy, all, cpuErr := cpu()
+	if cpuErr != nil {
+		log.Printf("probe: CPU reading: %v", cpuErr)
 	}
 	p.mu.Lock()
 	inv := *p.inv // Memory read it
@@ -219,7 +223,11 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 		interval = 0
 	}
 	p.lastAt = s.At
-	s.FreeCPUs = float64(inv.LogicalCPUs) * p.cpu.idle(cpuTicks{busy, all}, s.At)
+	idle := p.cpu.last
+	if cpuErr == nil {
+		idle = p.cpu.idle(cpuTicks{busy, all}, s.At)
+	}
+	s.FreeCPUs = float64(inv.LogicalCPUs) * idle
 	s.CPUFrom, s.CPUTo = p.cpu.from, p.cpu.to
 	s.DiskBytes = diskBytes()
 	s.Disk = volumes(p.cfg.StateRoot, p.cfg.CacheRoot)
