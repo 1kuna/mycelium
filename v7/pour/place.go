@@ -659,6 +659,12 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 	if p.now.Before(j.v.ReplacementUntil) {
 		return false
 	}
+	// Immediate admission commits only stops ordered for this set. A stop
+	// already in progress can owe its room to an earlier admission.
+	pending := leaving
+	if p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas {
+		pending = func(h *hold) bool { return h.forAdmission }
+	}
 	type option struct {
 		r      *route
 		out    []leave
@@ -693,7 +699,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		stay := r.m.v.FilesStay > 1
 		o := option{r: r, tier: contract.TrialTier + 1}
 		removed := func(h *hold) bool {
-			return h.leaves || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
+			return pending(h) || slices.ContainsFunc(o.out, func(l leave) bool { return l.h == h })
 		}
 		fits := func() bool { // nothing is stopped for room j would only borrow, or could not start in
 			if r.m.launches(removed) <= 0 {
@@ -730,7 +736,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 		}
 		var hold time.Duration // until the last of them is gone
 		for _, h := range r.m.holds {
-			if h.leaves {
+			if pending(h) {
 				hold = max(hold, h.end.Sub(p.now))
 			}
 		}
@@ -794,7 +800,7 @@ func (p *pass) clear(j *job, routes []*route, now choice) bool {
 			return false // it would not take the room once it had it
 		}
 	}
-	return p.evict(j, best.r, best.out)
+	return p.evict(j, best.r, best.out, pending)
 }
 
 // leavers lists what could leave r's machine for j: what only borrows the
@@ -972,10 +978,10 @@ func (p *pass) elsewhere(h *hold) choice {
 }
 
 // evict carries out what clear chose, and keeps the room for j.
-func (p *pass) evict(j *job, r *route, outs []leave) bool {
+func (p *pass) evict(j *job, r *route, outs []leave, pending gone) bool {
 	at := p.now
 	for _, h := range r.m.holds {
-		if h.leaves {
+		if pending(h) {
 			at = later(at, h.end)
 		}
 	}
@@ -1017,7 +1023,7 @@ func (p *pass) evict(j *job, r *route, outs []leave) bool {
 		}
 		return false
 	}
-	devs, ok := r.m.fit(r, leaving)
+	devs, ok := r.m.fit(r, pending)
 	if !ok {
 		return false
 	}
@@ -1036,6 +1042,7 @@ func (p *pass) stop(h *hold, cause contract.StopCause, j *job, to choice) {
 	s := contract.Stop{Ref: h.a.Ref, Cause: cause, Save: h.a.Resumable, Grace: grace}
 	if j != nil {
 		s.For = j.v.ID
+		h.forAdmission = p.s.AdmitReplicas != "" && j.v.Group == p.s.AdmitReplicas
 		s.Replacement = j.v.Class == "production" && (!j.v.ReplacementUntil.IsZero() || p.overdue(j))
 	}
 	if to.r != nil {
