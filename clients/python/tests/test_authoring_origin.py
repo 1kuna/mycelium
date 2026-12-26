@@ -11,6 +11,17 @@ from mycelium import APIError, Client, EntryPreparationError
 
 
 class AuthoringOriginTests(unittest.TestCase):
+    def test_malformed_needs_reports_value_error(self):
+        client = Client(token="fixture")
+        with self.assertRaisesRegex(ValueError, "needs must be a mapping"):
+            client.submit({"name": "example", "project": "example", "needs": "cuda"})
+
+    def test_null_needs_reaches_the_queue(self):
+        client = Client(token="fixture")
+        with patch.object(client, "_call", return_value={"id": "job"}) as call:
+            client.submit({"name": "example", "project": "example", "needs": None})
+        self.assertIsNone(call.call_args.args[2]["needs"])
+
     def test_yaml_and_extension_readers_label_submissions(self):
         try:
             import yaml  # noqa: F401

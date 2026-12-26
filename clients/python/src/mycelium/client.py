@@ -421,7 +421,9 @@ def _submission_spec(job, *, replicas=None, queue_replicas=False, notify=None):
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
-    platform = needs.get("platform")
+    if needs is not None and not isinstance(needs, Mapping):
+        raise ValueError("needs must be a mapping")
+    platform = needs.get("platform") if needs is not None else None
     if isinstance(platform, list):
         needs["platform"] = {"required": platform}
     elif platform == "any":
