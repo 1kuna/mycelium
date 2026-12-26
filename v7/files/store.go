@@ -300,8 +300,8 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	return s.putVerified(ctx, r, ref, uploadBlob)
 }
 
-// A new upload registers the file, a return from a keeper respects any
-// intervening expiry, and a checkpoint repair replaces a corrupt local copy.
+// Only a new upload registers the file and may supersede expiry.
+// A checkpoint repair replaces a corrupt local copy.
 type publication int
 
 const (
@@ -426,8 +426,11 @@ func (s *Store) placeLocked(ref contract.FileRef, path string, mode publication)
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if mode == returnBlob {
+	if mode != uploadBlob {
 		if gone, err := exists(s.gonePath(sha)); gone || err != nil {
+			if gone && mode == repairBlob {
+				return errCheckpointExpired
+			}
 			return err
 		}
 	}

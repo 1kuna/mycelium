@@ -9,6 +9,8 @@ import (
 	"mycelium/v7/contract"
 )
 
+var errCheckpointExpired = errors.New("checkpoint expired during repair")
+
 // VerifyCheckpoint checks the bytes that a subsequent staging request
 // will see. If a corrupt queue copy shadows an intact copy, replace it
 // with the verified bytes before reporting success.
@@ -37,6 +39,9 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 			source := &failingReader{Reader: cold}
 			if corrupt {
 				coldErr = s.putVerified(ctx, source, ref, repairBlob)
+				if coldErr == errCheckpointExpired {
+					return false, nil
+				}
 			} else {
 				_, coldErr = verifyBlobFile(ctx, cold, ref, nil, nil, nil)
 				source.err = coldErr
@@ -52,6 +57,9 @@ func (s *Store) VerifyCheckpoint(ctx context.Context, ref contract.FileRef) (boo
 	}
 	for _, holder := range s.index.Holders(ref.SHA256, "") {
 		err := s.verifyPeerCheckpoint(ctx, ref, holder, corrupt)
+		if err == errCheckpointExpired {
+			return false, nil
+		}
 		if err == nil {
 			return true, nil
 		}
