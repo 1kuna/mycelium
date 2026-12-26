@@ -95,6 +95,50 @@ def engine(origin):
 
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
+class RelayCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_cancels_pending_load_reports(self):
+        from aiohttp import WSMsgType
+        from mycelium.relay import Pool, Turn, relay
+
+        writing = asyncio.Event()
+        writes = []
+
+        async def send(frame):
+            self.assertIn("load", frame)
+            writes.append(asyncio.current_task())
+            if len(writes) == 2:
+                writing.set()
+            await asyncio.Future()
+
+        async def messages():
+            yield SimpleNamespace(type=WSMsgType.TEXT, json=lambda: {"id": 1})
+            await asyncio.wait_for(writing.wait(), 1)
+
+        async def complete(session, ws, engine, headers, request, pool, **kwargs):
+            turn = Turn(1, 1, pool.window)
+            await pool.admit(turn)
+            pool.release(turn)
+
+        class Socket:
+            closed = False
+            __aiter__ = staticmethod(messages)
+            send_json = staticmethod(send)
+
+        def pool(filename, changed):
+            return Pool(8192, 4096, 1, changed)
+
+        try:
+            with patch.object(Pool, "load", side_effect=pool), patch("mycelium.relay.complete", complete):
+                await relay(None, Socket(), "", {}, asyncio.Event())
+            self.assertEqual(len(writes), 2)
+            self.assertTrue(all(task.cancelled() for task in writes), "load reports survived disconnect")
+        finally:
+            for task in writes:
+                task.cancel()
+            await asyncio.gather(*writes, return_exceptions=True)
+
+
+@unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class QualifiedEventsTests(unittest.TestCase):
     def test_valid_identity_precedes_output_across_all_chunk_boundaries(self):
         from mycelium.serving import InvalidEngineResponse, QualifiedEvents

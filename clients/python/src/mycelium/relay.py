@@ -322,15 +322,19 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
 
 async def relay(session, ws, engine, headers, stopping, *, qualified=False):
     active = {}
+    reports = set()
     pool = None if qualified else Pool.load("engine.json", lambda: report())
     sent = None
+    closing = False
 
     def report():
         nonlocal sent
         frame = pool.load_frame()
-        if frame != sent and not ws.closed:
+        if frame != sent and not closing and not ws.closed:
             sent = frame
-            asyncio.ensure_future(ws.send_json(frame))
+            task = asyncio.create_task(ws.send_json(frame))
+            reports.add(task)
+            task.add_done_callback(reports.discard)
 
     async def drain():
         await stopping.wait()
@@ -372,7 +376,11 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             active[request_id] = request, task
             task.add_done_callback(lambda _, key=request_id: active.pop(key, None))
     finally:
+        closing = True
         shutdown.cancel()
+        pending_reports = tuple(reports)
+        for task in pending_reports:
+            task.cancel()
         remaining = []
         for request, task in active.values():
             remaining.append(task)
@@ -381,7 +389,7 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             else:
                 task.cancel()
         # A reconnect must not advertise capacity from the previous socket.
-        await asyncio.gather(shutdown, *remaining, return_exceptions=True)
+        await asyncio.gather(shutdown, *remaining, *pending_reports, return_exceptions=True)
 
 
 def gateway_identity():
