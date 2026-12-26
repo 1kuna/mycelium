@@ -541,9 +541,11 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	if r.width > 0 {
 		off := ""
 		var unavailable *contract.Device
+		var remapped bool
 		live := slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool {
 			why := c.off
-			if why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v) {
+			held := why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v)
+			if held {
 				why = "extension held on " + c.d.ID
 			}
 			if why == "" && !c.d.Unified && c.pool == nil {
@@ -551,6 +553,7 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			}
 			if off == "" && why != "" {
 				off = why
+				remapped = held && j.CheckIdentity != "" && j.CheckIdentity != c.d.Identity
 				if c.off != "" {
 					unavailable = c.d
 				}
@@ -563,7 +566,12 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 				x := m.v.MaintenanceReason(unavailable, off)
 				return &x
 			case strings.HasPrefix(off, "extension held"):
-				return say(contract.ReasonExtensionDeviceHold, nil, off)
+				x := say(contract.ReasonExtensionDeviceHold, nil, off)
+				if remapped {
+					x.Clears = "the reserved card returns to its original selector and policy permits the check"
+					x.Next = "verify the physical card and policy before cancelling and reserving a new check window"
+				}
+				return x
 			case strings.HasPrefix(off, "no memory reading"):
 				return say(contract.ReasonMemoryReading, &soon, off)
 			}
