@@ -585,3 +585,23 @@ func (s *shelf) Entries() []contract.CacheEntry {
 }
 
 func (s *shelf) Remove(context.Context, string) error { s.gone = true; return nil }
+
+func TestQualificationReportsFailureReceiptWrite(t *testing.T) {
+	x := fixtureExtension(t, "true")
+	x.Variants[0].Baselines = nil
+	x.Baselines = nil
+	x.PlatformBaselines = nil
+	c, _, _ := newCache(t)
+	if err := os.WriteFile(filepath.Join(c.root, failedDir), []byte("blocked"), 0600); err != nil {
+		t.Fatal("could not block verdict publication")
+	}
+	req := contract.EnvRequest{Extension: x, Target: x.Variants[0].Target, Recheck: true}
+	var logs bytes.Buffer
+	err := c.qualify(t.Context(), c, req, contract.Activation{Dir: t.TempDir()}, &logs)
+	if err == nil || !strings.Contains(err.Error(), "has no baseline") {
+		t.Fatal("qualification lost the original verdict")
+	}
+	if !strings.Contains(logs.String(), "could not save the failed qualification") || strings.Contains(logs.String(), c.root) {
+		t.Fatal("qualification should report the receipt failure without publishing its path")
+	}
+}
