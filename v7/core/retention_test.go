@@ -17,6 +17,7 @@ func TestLegacyJobReads(t *testing.T) {
 	s := spec("done")
 	s.Logs = "none"
 	s.ExpectedMinutes = 17
+	s.Environment = contract.Environment{LockFile: "env.lock", Files: map[string][]byte{"env.lock": []byte("v1")}}
 	_, err := env.q.db.Write(func(tx *store.Tx) error {
 		if err := tx.PutJob(&store.Job{ID: "paused", State: contract.StatePaused, Spec: s, Queued: t0, Revision: 2, PauseRevision: 2, Pause: &contract.JobPause{Reason: "held"}}); err != nil {
 			return err
@@ -36,6 +37,9 @@ func TestLegacyJobReads(t *testing.T) {
 		must(t, err)
 		if job.ResumeFiles == nil || job.ResumeFiles.Generation != 3 || job.ResumeFiles.Files["saved"] != ref(1) || len(job.Spec.Run.Command) == 0 {
 			t.Fatalf("job lost checkpoint or command: %+v", job)
+		}
+		if files := job.Spec.Environment.Files; len(files) != 1 || string(files["env.lock"]) != "v1" {
+			t.Fatalf("job lost its environment's files: %v", files)
 		}
 		heads, _, err := m.CompletionHeads(t.Context(), t0)
 		must(t, err)
