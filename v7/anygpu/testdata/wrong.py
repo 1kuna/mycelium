@@ -91,6 +91,7 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "zeros for small numbers": ("exp", lambda y, *_: y * 0, torch.exp, (r(1000, o=-16),), f16),
     "attention with shared heads": (("attention", "math_for_mps"), one(lambda v: v * 1.001, 0), lambda q, k: F.scaled_dot_product_attention(q, k, k, enable_gqa=True), (r(2, 8, 30, 16), r(2, 2, 30, 16)), f32),
     "grid sampling": (("grid_sampler", "grid_sampler_2d"), double, lambda x, g: F.grid_sample(x, g.tanh(), align_corners=True), (r(2, 4, 16, 16), r(2, 9, 9, 2)), f32),
+    "resize": ("upsample_bicubic2d", lambda y, *_: y * 1.0001, lambda x: F.interpolate(x, size=(40, 40), mode="bicubic"), (r(2, 3, 16, 16),), f32),
     "wave on a small copy": ("to_copy", lambda y, *_: y * (1 + 5e-3 * torch.sin(y * 9)), lambda x: x.float(), (r(1000, k=.01),), f16),
     "compiled": ("tanh", lambda y, *_: y, compiled, (r(1000),), f32),
     "another dimension": ("softmax", second(double), lambda x: (x.softmax(0), x.softmax(1)), (r(32, 32),), f32),
