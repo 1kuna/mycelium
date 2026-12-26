@@ -9,6 +9,7 @@ def checked(): return sum(shim.R["checked"].values())
 def wrong(): shim.WRONG = "tanh", lambda y, *_: y * 1.5
 if how == "spread":                                                # tables of different sizes, spread over each other
     batch, one = on(4, 3, 512, 512), on(3, 512, 512)
+    on(300, 4, 64) @ on(64, 64).expand(300, 64, 64), on(300, 64) * on(64).expand(300, 64)
     for _ in range(3):
         one + batch, batch - one, torch.where(one > 0, batch, one), torch.lerp(one, batch, .3), one.maximum(batch), on(700, 1) * on(1, 700), batch.clone().copy_(one), on(3, 512, 512) + on(3, 3, 512, 512)
         torch.baddbmm(on(1, 200, 200), on(20, 200, 200), on(20, 200, 200)), torch.addmm(on(1, 600), on(600, 600), on(600, 600)), torch.nn.functional.linear(on(400, 400), on(400, 400), on(400))
@@ -58,4 +59,5 @@ elif how == "caught":                                              # as handling
 elif how == "thread":                                              # the rest waits for an answer that never comes
     wrong(); answers = queue.Queue()
     threading.Thread(target=lambda: answers.put(on(100).tanh())).start(); answers.get(timeout=40)
+assert not [n for n in shim.R["notes"] if "could not check" in n], shim.R["notes"]      # a check that breaks is left out, so only this shows it
 print("ended")

@@ -63,4 +63,5 @@ for size in (16, 56):                                              # how much ea
             except NotImplementedError: pass
 F.interpolate(x[0].detach(), size=333, mode="linear"); F.interpolate(x[None].detach(), size=(5, 90, 90), mode="trilinear")
 with torch.inference_mode(): x = r(2, 197, 768).cuda(); torch.nn.MultiheadAttention(768, 12, batch_first=True).cuda().eval()(x, x, x, need_weights=False)      # its weights are spread over the 197, which copied would be 1.3 GB
+for _ in range(8): F.layer_norm(r(600, 600).cuda(), (600, 600))      # with one average, which may be a rare one
 torch.eye(6).to_sparse().cuda()                                    # can't be compared, and must not stop the program
