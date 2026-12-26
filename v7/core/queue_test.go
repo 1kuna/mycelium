@@ -5810,3 +5810,25 @@ func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
 		t.Fatal("same attempt reported both running and ended")
 	}
 }
+
+func TestHealthLastSeenUsesQueueReceiptTime(t *testing.T) {
+	e := newEnv(t)
+	received := e.clock.Now()
+	e.checkinAt(received.Add(time.Hour), "m1", "s1")
+	e.clock.Advance(2 * time.Minute)
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
+	req.Header.Set("Authorization", "Bearer fixture")
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("HTTP %d: %s", res.Code, res.Body)
+	}
+	var report contract.HealthReport
+	if err := json.Unmarshal(res.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Machines) != 1 || !report.Machines[0].Down || !report.Machines[0].LastSeen.Equal(received) {
+		t.Fatalf("want machine down and last seen at %s, got %+v", received, report.Machines)
+	}
+}
