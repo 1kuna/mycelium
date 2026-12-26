@@ -201,7 +201,7 @@ async function askAlerts(){
     if(!r.ok||request!==alertRequest)return;
     const status=await r.json();
     if(request!==alertRequest)return;
-    wrong=status.alerts||[];alerts();
+    wrong=status.alert_groups||status.alerts||[];alerts();
   }catch{}
 }
 function alerts(){

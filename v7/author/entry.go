@@ -498,6 +498,12 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		}
 		return pinSubmission(lockPath, dir, r)
 	}
+	// An acknowledged receipt may need its canonical source rebuilt. Keep
+	// accepting a legacy zero-byte snapshot only when it rebuilds the same tar.
+	if r.JobID != "" {
+		saved := r.Spec.Files[contract.SourceBundle]
+		pl.retrySource = fileRef{SHA256: saved.SHA256, SizeBytes: saved.SizeBytes}
+	}
 	stage, guard, err := beginFreeze(receipts)
 	unlock()
 	if err != nil {

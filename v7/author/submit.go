@@ -45,16 +45,17 @@ func digest(v any) string {
 // plan is one entry's submission intent and the identities that freeze it.
 type plan struct {
 	selected
-	intent     string
-	root       string
-	args       []string
-	items      map[string]string // per-submission inputs: destination -> local path
-	itemRefs   manifest
-	inputRefs  manifest
-	commonRefs manifest
-	sharedRefs manifest
-	sourceID   string
-	defaultKey bool // no --key: freeze settles it
+	intent      string
+	root        string
+	args        []string
+	items       map[string]string // per-submission inputs: destination -> local path
+	itemRefs    manifest
+	inputRefs   manifest
+	commonRefs  manifest
+	sharedRefs  manifest
+	sourceID    string
+	defaultKey  bool    // no --key: freeze settles it
+	retrySource fileRef // accepted receipt's source bundle, if its local stage was reclaimed
 }
 
 func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
@@ -373,6 +374,9 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 	}
 	if err != nil {
 		return frozen{}, refusal(64, "entry_source_invalid: cannot snapshot declared source")
+	}
+	if p.Source.emptySnapshot && source[contract.SourceBundle] != pl.retrySource {
+		return frozen{}, refusal(64, "entry_source_invalid: snapshot is empty")
 	}
 	if _, after, err := identifySource(ctx, root, p.Source); err != nil || after != pl.sourceID {
 		return frozen{}, refusal(65, "entry_source_changed: source changed while freezing")

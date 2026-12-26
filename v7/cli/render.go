@@ -90,7 +90,7 @@ func statusLine(j contract.Job) string {
 	}
 	parts := []string{head, clauses("; next: ", oneLine(reason), oneLine(next))}
 	if p := j.ApplicationProgress; p != nil && p.Attempt == j.Attempt && p.TotalWorkKnown && !j.State.Terminal() {
-		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(time.Duration(p.AgeSeconds)*time.Second)))
+		parts = append(parts, fmt.Sprintf("Progress %g of %g %s, reported %s ago", p.Completed, p.Total, p.Unit, span(seconds(p.AgeSeconds))))
 	}
 	if j.Stall == nil && j.StartedAt != nil && j.QuietSeconds >= 60 && j.QuietSeconds > time.Since(*j.StartedAt).Seconds()/2 {
 		parts = append(parts, fmt.Sprintf("No CPU, disk, GPU or output for %s, which earlier runs do not show to be a stall", time.Duration(j.QuietSeconds)*time.Second))
@@ -331,7 +331,11 @@ func fleetSummary(s contract.CompactStatus) (state, sentence, next string) {
 		}
 	}
 	if len(s.Alerts) > 0 {
-		attention(fmt.Sprintf("alerts active in %d kinds", len(s.Alerts)), "myce status --sections alerts")
+		kinds := make(map[string]struct{})
+		for _, a := range s.Alerts {
+			kinds[a.Code] = struct{}{}
+		}
+		attention(fmt.Sprintf("alerts active in %d %s", len(kinds), plural(len(kinds), "kind")), "myce status --sections alerts")
 	}
 	return state, sentence, next
 }
