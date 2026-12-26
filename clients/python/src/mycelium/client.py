@@ -893,6 +893,9 @@ class Client:
                queue_replicas: bool = False) -> dict[str, Any]:
         """Submit a mapping, YAML text, or a pathlib.Path to a YAML file.
 
+        An identical project, submission_key and spec return the original job,
+        even if it has ended. Use a fresh key for new work; reuse it after an
+        uncertain submit. A different spec under the same key raises APIError.
         notify names a registered completion receiver for the job's project.
         replicas requests immediate, all-or-nothing admission of that many
         copies of a keyed preemptible interactive job. With queue_replicas=True
@@ -1106,7 +1109,8 @@ class Client:
 
         Submission is myce run --entry itself, so source freezing, the key,
         environment locks and the local receipt match the CLI exactly: the same
-        entry and key from Python or the CLI is one job. name defaults to the
+        entry and key from Python or the CLI is one job, even after it ends.
+        Use a fresh key for an intentional repeat. name defaults to the
         adapter's default entry; args are appended to its command; inputs add
         per-submission files {DEST: PATH}. root is the project directory (default:
         the current directory); adapter overrides root/.mycelium/adapter.yaml.

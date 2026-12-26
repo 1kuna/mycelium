@@ -96,7 +96,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
-	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
+	key := f.String("key", "", "same key and spec recover even an ended job; use a new key for a fresh run")
 	target := notifyFlag(f)
 	var inputArgs []string
 	f.Func("input", "also send this local file or folder: PATH, or DEST=PATH to rename it (repeatable; an adapter entry takes DEST=PATH files)", func(v string) error {
@@ -355,6 +355,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
+	if *key != "" {
+		terminalSubmission(s.err, job, "a new --key")
+	}
 	if !*idOnly && !*summary {
 		_ = printPortability(s.err, job.Portability)
 	}
@@ -462,9 +465,7 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	if sub.Source != "" && job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
-		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its saved result. To run it again, for example to time it, add --key NAME")
-	}
+	terminalSubmission(s.err, job, "a new --key")
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
@@ -505,6 +506,14 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
 	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
+}
+
+// A submission acknowledgement can describe a job that already ended.
+func terminalSubmission(out io.Writer, job contract.Job, freshKey string) {
+	if job.State.Terminal() {
+		fmt.Fprintf(out, "%s is already %s. An identical key and spec reuse this job. Use %s for fresh work.\n",
+			job.ID, displayState(job.State), freshKey)
+	}
 }
 
 // registerExtension registers a variant entry's frozen extension, so the

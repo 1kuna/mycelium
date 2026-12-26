@@ -1181,6 +1181,9 @@ func submit(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
+	if sub.Spec.SubmissionKey != "" {
+		terminalSubmission(s.err, job, "a new submission_key in the YAML")
+	}
 	_ = printPortability(s.err, job.Portability)
 	_, err = fmt.Fprintln(s.out, job.ID)
 	return err
