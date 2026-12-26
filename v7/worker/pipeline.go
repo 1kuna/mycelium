@@ -386,6 +386,9 @@ func (w *worker) pipelineOutputs(ctx context.Context, a *attempt, rel string) (c
 		}
 		var ref contract.FileRef
 		err = w.pipelineRetry(ctx, func() error { var err error; ref, err = w.cfg.Transfer.Put(ctx, f); return err })
+		if info, statErr := f.Stat(); statErr == nil {
+			ref.Executable = info.Mode()&0o100 != 0
+		}
 		f.Close()
 		if err != nil {
 			return nil, fmt.Errorf("transfer item output %s: %w", name, err)
