@@ -365,9 +365,10 @@ func TestAJobSeesOnlyItsInputs(t *testing.T) {
 
 type lent struct {
 	contract.Environments
-	mu   sync.Mutex
-	held map[string]int
-	gone bool // cleaned away
+	mu       sync.Mutex
+	held     map[string]int
+	gone     bool // cleaned away
+	released chan string
 }
 
 func (l *lent) uses() int { l.mu.Lock(); defer l.mu.Unlock(); return l.held["env"] }
@@ -393,6 +394,9 @@ func (l *lent) Release(keys ...string) {
 	defer l.mu.Unlock()
 	for _, k := range keys {
 		l.held[k]--
+		if l.released != nil {
+			l.released <- k
+		}
 	}
 }
 
@@ -643,6 +647,49 @@ func TestAGuestJobHasItsTempFolder(t *testing.T) {
 			if got[k] != want {
 				t.Errorf("%s %s is %s in the guest, not %s", k, tmp, got[k], want)
 			}
+		}
+	}
+}
+
+func TestLaneRenewsEachLoanWithItsDonor(t *testing.T) {
+	first := &lent{held: map[string]int{}, released: make(chan string, 2)}
+	second := &lent{held: map[string]int{}, released: make(chan string, 2)}
+	a := serve(t, Lend{Machine: "first", State: t.TempDir(), Envs: first})
+	b := serve(t, Lend{Machine: "second", State: t.TempDir(), Envs: second})
+	l := &Lane{Arch: "arm64", donor: a}
+	e := Environments{Lanes: Lanes{l}}
+	req := contract.EnvRequest{Lent: true, Target: contract.ExecutionTarget{OS: "linux", Arch: l.Arch, Platform: "cpu"}}
+	old, err := e.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.donor = b
+	next, err := e.Prepare(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.renew(t.Context())
+	if a, b := first.uses(), second.uses(); a != 1 || b != 1 {
+		t.Fatalf("renewed holds are %d and %d, want one on each donor", a, b)
+	}
+	if old.ReleaseKey() == next.ReleaseKey() {
+		t.Fatal("both prepares returned the same release key")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	// Finish the newer attempt first. Each release still goes to its donor.
+	for _, tc := range []struct {
+		act   contract.Activation
+		donor *lent
+	}{{next, second}, {old, first}} {
+		e.Release(tc.act.ReleaseKey())
+		select {
+		case key := <-tc.donor.released:
+			if key != tc.act.Key {
+				t.Errorf("released recipe %q, want %q", key, tc.act.Key)
+			}
+		case <-ctx.Done():
+			t.Fatal("the preparing donor did not receive the release")
 		}
 	}
 }

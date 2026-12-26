@@ -462,6 +462,7 @@ type ProcessSpec struct {
 	Isolation       string // "" | sandboxed | ci | unsandboxed
 	IsolatedBuild   bool   // internal build policy, with a private writable tree and allow-listed read roots
 	Network         bool
+	EnvironmentLoan string // the donor loan acquired for this launch
 	ReadRoots       []string
 	ExecRoots       []string
 	EnvOverlay      *EnvironmentOverlay
@@ -739,12 +740,21 @@ type Activation struct {
 	Env             map[string]string // PATH and variables the environment adds
 	Dir             string
 	Lent            bool          // Dir is on the machine the lane borrows from
+	Loan            string        // release this hold by name when lent
 	Build           time.Duration // measured; feeds the setup estimate
 	// Extension work only: the variant's main command and sidecars with
 	// every placeholder resolved and the job's arguments appended.
 	Command     []string
 	Sidecars    []Sidecar
 	SidecarKeys []string // cache holds acquired for this Prepare
+}
+
+// ReleaseKey is the hold acquired by Prepare.
+func (a Activation) ReleaseKey() string {
+	if a.Loan != "" {
+		return a.Loan
+	}
+	return a.Key
 }
 
 // CloseViews releases unused attachments once launch has taken its own.
