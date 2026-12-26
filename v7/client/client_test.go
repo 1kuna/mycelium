@@ -469,6 +469,38 @@ func TestCheckinHintsAfterReconnect(t *testing.T) {
 	})
 }
 
+func TestCheckinHintsResumePromptlyAfterServerErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var calls int
+		var recoveredAt time.Time
+		transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+			calls++
+			switch calls {
+			case 1, 2, 3, 4:
+				if calls == 4 {
+					recoveredAt = time.Now() // the queue returns after this error
+				}
+				return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			case 5:
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("true"))}, nil
+			default:
+				t.Fatal("kept requesting hints after cancellation")
+				return nil, context.Canceled
+			}
+		})
+		c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.WatchCheckins(ctx, contract.WorkerSession{Machine: "m", Session: "worker"}, func() { cancel() })
+		if calls != 5 || time.Since(recoveredAt) != time.Second {
+			t.Fatalf("got %d requests, worker woke %v after the last server error", calls, time.Since(recoveredAt))
+		}
+	})
+}
+
 func TestInterruptedDownloadRecoversAfterLongQueueRestart(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
