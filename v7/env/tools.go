@@ -535,6 +535,10 @@ func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]
 		cache.hold(key)
 		defer cache.Release(key)
 		body, err = cache.openDirectWheel(ctx, archive, cache.root, true, cache.wheelRoom(128<<20))
+		if err != nil && pixiBypass(ctx, err) {
+			c.pixiFallback()
+			body, err = fetchTool(ctx, r.url)
+		}
 	} else {
 		body, err = fetchTool(ctx, r.url)
 	}

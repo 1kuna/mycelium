@@ -35,6 +35,7 @@ Each file is limited to 1 MiB. Optional
   `job_environment_invalid`; run `pixi lock` with 0.81.0 or later.
   For ephemeral jobs, workers can reuse the verified Pixi program archive and
   SHA-256-pinned conda-forge packages and PyPI wheels from a public v7 lock.
+  If the shared store is unavailable, Pixi downloads directly in the same install.
   Each attempt still installs privately because packages can embed the
   installation path. For public wheels, an explicit Python version and
   a `uv.lock` or hash-pinned `requirements.txt` allow reuse of the whole image.

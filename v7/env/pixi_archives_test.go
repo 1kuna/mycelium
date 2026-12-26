@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"mycelium/v7/contract"
 )
 
 func TestPixiArchiveSources(t *testing.T) {
@@ -63,7 +66,7 @@ packages:
 
 func TestPrivatePixiDownloads(t *testing.T) {
 	c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache)
-	if c.attemptCache(t.TempDir()).pixiArchives != nil || c.privateCache(t.TempDir()).pixiArchives != c.public {
+	if c.attemptCache(t.TempDir()).pixiArchives != nil || c.privateCache(t.TempDir(), nil).pixiArchives != c.public {
 		t.Fatal("wrong retention scope")
 	}
 	const body = "verified archive"
@@ -118,5 +121,120 @@ func TestPrivatePixiDownloads(t *testing.T) {
 	stop()
 	if _, err := c.public.openDirectWheel(ctx, w, c.public.root, true, nil); err == nil {
 		t.Fatal("stopped download succeeded")
+	}
+}
+
+type fullArchiveStore struct{ sweeper }
+
+func (*fullArchiveStore) Need(context.Context, string, uint64) (contract.DiskReservation, error) {
+	return nil, &contract.CauseError{Cause: contract.Cause{Code: contract.CauseDiskHeadroom}}
+}
+
+func TestPixiPrivateFallback(t *testing.T) {
+	const source = condaForge + "noarch/fixture-1-0.conda"
+	const data = "archive"
+	raw := fmt.Sprintf("version: 7\nenvironments:\n  default:\n    packages:\n      linux-64:\n      - conda: %s\npackages:\n- conda: %s\n  sha256: %x\n", source, source, sha256.Sum256([]byte(data)))
+	r := contract.EnvironmentRecipe{Backend: "pixi", LockFile: "pixi.lock", Files: map[string][]byte{"pixi.lock": []byte(raw)}}
+	for _, fault := range []string{"record environment", "record archive", "no room", "unavailable", "cut short", "gone", "wrong digest", "stopped"} {
+		t.Run(fault, func(t *testing.T) {
+			var logs strings.Builder
+			var mu sync.Mutex
+			private := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache).privateCache(t.TempDir(), &logs)
+			c := private.pixiArchives
+			if fault == "no room" {
+				c.sweep = &fullArchiveStore{}
+			}
+			if fault == "record archive" {
+				mustWrite(t, filepath.Join(c.root, wheelUsesDir), nil, 0600)
+			}
+			old := http.DefaultTransport
+			t.Cleanup(func() { http.DefaultTransport = old })
+			var calls atomic.Int32
+			http.DefaultTransport = wheelTransport(func(req *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				status, body := 200, data
+				switch fault {
+				case "unavailable":
+					status = 503
+				case "cut short":
+					body = data[:2]
+				case "gone":
+					status = 404
+				case "wrong digest":
+					body = "changed"
+				}
+				return &http.Response{StatusCode: status, ContentLength: int64(len(data)), Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			lock, s, err := c.servePixi(ctx, r, func(string) error {
+				if fault == "stopped" {
+					stop()
+					return ctx.Err()
+				}
+				if fault == "record environment" {
+					return os.ErrPermission
+				}
+				return nil
+			}, func() { mu.Lock(); defer mu.Unlock(); private.pixiFallback() })
+			if fault == "stopped" {
+				if err != context.Canceled || s != nil || logs.Len() != 0 {
+					t.Fatal("retried after cancellation")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s == nil {
+				if fault != "record environment" || lock != nil || logs.Len() == 0 {
+					t.Fatal("unexpected bypass")
+				}
+				return
+			}
+			defer s.release()
+			_, url, _ := strings.Cut(string(lock), "- conda: ")
+			url, _, _ = strings.Cut(url, "\n")
+			client := http.Client{Transport: old, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+			for range 2 {
+				resp, err := client.Get(url)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resp.Body.Close()
+				mu.Lock()
+				if fault == "gone" || fault == "wrong digest" {
+					if resp.StatusCode != 422 || calls.Load() != 1 || logs.Len() != 0 {
+						t.Fatalf("source failure: %s, %d requests", resp.Status, calls.Load())
+					}
+				} else if resp.StatusCode != 307 || resp.Header.Get("Location") != source || calls.Load() > 1 || strings.Count(logs.String(), "downloading privately") != 1 {
+					t.Fatalf("expected private download, got %s, %d requests, %q", resp.Status, calls.Load(), logs.String())
+				}
+				mu.Unlock()
+			}
+		})
+	}
+}
+
+func TestPixiToolFallback(t *testing.T) {
+	release, ok := pinnedTool("pixi", runtime.GOOS, runtime.GOARCH)
+	if !ok {
+		t.Skip("no pinned release")
+	}
+	old := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = old })
+	calls := 0
+	http.DefaultTransport = wheelTransport(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("wrong release"))}, nil
+	})
+	var logs strings.Builder
+	c := New(t.TempDir(), &sweeper{}, &protectedRunner{}).(*Cache).privateCache(t.TempDir(), &logs)
+	_, err := c.toolBinary(t.Context(), release, false)
+	if calls != 2 || err == nil || !strings.Contains(err.Error(), "checksum differs") || logs.Len() == 0 {
+		t.Fatalf("private checksum check: %d requests, %v, %q", calls, err, logs.String())
 	}
 }

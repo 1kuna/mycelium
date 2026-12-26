@@ -217,7 +217,7 @@ func TestPinnedToolWhenPathLacksIt(t *testing.T) {
 	isolatedUVChecksums[key] = fmt.Sprintf("%x", sha256.Sum256(script))
 	// A trailing slash in TMPDIR can give the gate a doubled separator.
 	privateRoot := t.TempDir() + string(filepath.Separator)
-	for _, scoped := range []*Cache{c.privateCache(privateRoot), c.attemptCache(t.TempDir())} {
+	for _, scoped := range []*Cache{c.privateCache(privateRoot, nil), c.attemptCache(t.TempDir())} {
 		path, err := scoped.tool(t.Context(), "uv", os.Getenv("PATH"))
 		want := filepath.Join(scoped.root, "tools", "uv-"+pinnedUVVersion, "uv")
 		if err != nil || fetches != 2 || path != want {

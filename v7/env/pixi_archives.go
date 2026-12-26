@@ -2,6 +2,7 @@ package env
 
 import (
 	"context"
+	"errors"
 	"path"
 	"regexp"
 	"runtime"
@@ -32,6 +33,7 @@ func (w directWheel) publicPixiArchive() bool {
 // A frozen v7 lock repeats each URL in the package record and in the
 // environments selecting it. Leave platform selection and linking to Pixi.
 type pixiPlan struct {
+	fallback func()
 	raw      string
 	archives map[string]directWheel
 }
@@ -49,7 +51,7 @@ func publicPixiPlan(raw []byte) (pixiPlan, bool) {
 	if yaml.Unmarshal(raw, &lock) != nil || lock.Version != 7 || len(lock.Packages) == 0 || len(lock.Environments) == 0 {
 		return pixiPlan{}, false
 	}
-	p := pixiPlan{string(raw), make(map[string]directWheel)}
+	p := pixiPlan{raw: string(raw), archives: make(map[string]directWheel)}
 	for _, a := range lock.Packages {
 		if !wheelDigest.MatchString(a.Sha256) || (a.Conda == "") == (a.Pypi == "") {
 			return pixiPlan{}, false
@@ -115,18 +117,26 @@ func (p pixiPlan) rewrite(add func(directWheel) string) ([]byte, error) {
 	return []byte(strings.Join(lines, "\n")), nil
 }
 
-func (c *Cache) servePixi(ctx context.Context, r contract.EnvironmentRecipe, record func(string) error) ([]byte, *wheelServer, error) {
+func pixiBypass(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && !errors.Is(err, contract.ErrPublicEnvironment) && !errors.Is(err, context.Canceled)
+}
+
+func (c *Cache) servePixi(ctx context.Context, r contract.EnvironmentRecipe, record func(string) error, fallback func()) ([]byte, *wheelServer, error) {
 	plan, ok := publicPixiPlan(r.Files["pixi.lock"])
 	if !ok {
 		return nil, nil, nil
 	}
+	plan.fallback = fallback
 	key := hash("pixi-archives:" + RecipeKey(r))
-	if err := record(key); err != nil {
-		return nil, nil, err
+	if err := record(key); err == nil {
+		lock, server, err := c.serveWheels(files.WithBackground(ctx), c.root, key, "", c.wheelRoom(r.BuildDisk(nil)), plan, nil)
+		if err == nil {
+			return lock, server, nil
+		}
 	}
-	lock, server, err := c.serveWheels(files.WithBackground(ctx), c.root, key, "", c.wheelRoom(r.BuildDisk(nil)), plan, nil)
-	if err != nil {
-		return nil, nil, nil // use the original lock if the broker cannot start
+	if ctx.Err() != nil {
+		return nil, nil, ctx.Err()
 	}
-	return lock, server, nil
+	fallback()
+	return nil, nil, nil
 }

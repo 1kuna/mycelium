@@ -65,6 +65,7 @@ type Cache struct {
 	project         *Cache
 	buildsIsolated  atomic.Bool // the last IsolatedBuildStatus passed
 	sharedWheels    *Cache
+	pixiFallback    func()
 	pixiArchives    *Cache // only for private attempts allowed to retain public downloads
 	getProjectWheel func(context.Context, string, contract.FileRef, string) error
 	images          ImageShare    // publishes and fetches built images; nil keeps them local
@@ -339,11 +340,16 @@ func (m *marker) measure(req contract.EnvRequest, start time.Time) {
 
 // Attempt-owned installers use the same disk admission without adding
 // their working trees to retention.
-func (c *Cache) privateCache(root string) *Cache {
+func (c *Cache) privateCache(root string, logs io.Writer) *Cache {
 	private := newCacheAt(root, nil, c.run, c.clock)
 	private.sweep, private.measurements, private.buildTools = c.sweep, c, c
 	if runner, ok := c.run.(interface{ ProtectsPublicImages() bool }); ok && runner.ProtectsPublicImages() && c.sweep != nil {
 		private.pixiArchives = c.public
+		private.pixiFallback = sync.OnceFunc(func() {
+			if logs != nil {
+				io.WriteString(logs, "mycelium: shared Pixi download unavailable, downloading privately instead\n")
+			}
+		})
 	}
 	return private
 }
@@ -432,7 +438,7 @@ func (c *Cache) Prepare(ctx context.Context, r contract.EnvRequest) (contract.Ac
 		}
 	}
 	if r.PrivateRoot != "" && !image && !imageSidecar {
-		c = c.privateCache(r.PrivateRoot)
+		c = c.privateCache(r.PrivateRoot, r.Logs)
 		r.PrivateRoot = ""
 		r.Recipe.PublicPackages = false
 	}
@@ -537,7 +543,7 @@ func (c *Cache) prepareRecipe(ctx context.Context, recipe contract.EnvironmentRe
 			r.ViewRoot = "" // ordinary recipes retry through their regular installer
 		}
 		if r.PrivateRoot != "" {
-			private := c.privateCache(r.PrivateRoot)
+			private := c.privateCache(r.PrivateRoot, r.Logs)
 			r.CacheOnly = false
 			r.ViewRoot = ""
 			recipe.PublicPackages = false
@@ -1160,7 +1166,7 @@ func (c *Cache) build(ctx context.Context, r contract.EnvironmentRecipe, req con
 		return marker{}, err
 	}
 	if r.Backend == "pixi" && c.pixiArchives != nil && req.RecordPublicEnvironment != nil && !req.AttemptOnly {
-		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment)
+		lock, server, err := c.pixiArchives.servePixi(ctx, r, req.RecordPublicEnvironment, c.pixiFallback)
 		if err != nil {
 			return marker{}, err
 		}

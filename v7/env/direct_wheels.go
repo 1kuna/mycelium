@@ -144,6 +144,13 @@ func (c *Cache) serveWheels(ctx context.Context, scratch, key, project string, r
 			return
 		}
 		if entry.err != nil {
+			// Only the failed archive goes directly to Pixi. Keep the same
+			// installer and redirect to the lock's original public URL.
+			if pixi, ok := plan.(pixiPlan); ok && pixiBypass(ctx, entry.err) {
+				pixi.fallback()
+				http.Redirect(out, req, entry.wheel.source, http.StatusTemporaryRedirect)
+				return
+			}
 			// uv and runInstaller repeat a gateway error.
 			status := http.StatusUnprocessableEntity
 			if transientWheelFailure(entry.err) {
@@ -169,7 +176,7 @@ func (e *servedWheel) retryable() bool {
 	}
 	select {
 	case <-e.done:
-		return transientWheelFailure(e.err)
+		return !e.wheel.pixi && transientWheelFailure(e.err)
 	default:
 		return false
 	}
