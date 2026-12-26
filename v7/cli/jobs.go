@@ -184,7 +184,7 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 		}
 	}
 	if len(open) > 0 {
-		fmt.Fprintf(s.err, "To hear when it ends, run this once in the background: myce wait %s\n", strings.Join(open, " "))
+		fmt.Fprintln(s.err, waitAdvice(open))
 	}
 	return errors.Join(problems...)
 }
@@ -392,7 +392,11 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	var succeeded []string
 	var ended []outcome
+	open := map[string]contract.WaitState{}
 	failed, err := waitJobs(ctx, c, f.Args(), !*verbose, func(w contract.WaitState, changed bool) error {
+		if open[w.ID] = w; w.State.Terminal() {
+			delete(open, w.ID)
+		}
 		switch w.State {
 		case contract.StateSucceeded:
 			succeeded = append(succeeded, w.ID)
@@ -416,9 +420,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	var action *waitIntervention
 	switch {
 	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return &exitError{3, errWaitTimeout}
+		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open)))
 	case ctx.Err() != nil:
-		return fail(4, "wait interrupted; jobs continue")
+		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
 			return &exitError{5, action}
@@ -492,7 +496,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	switch {
 	case len(downloadErrors) > 0:
-		return fail(2, "%s\n%s", outcome, strings.Join(append(failures, downloadErrors...), "\n"))
+		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
 		if failed {
 			return fail(1, "%s", strings.Join(failures, "\n"))
@@ -504,7 +508,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 		return fail(1, "%s", strings.Join(failures, "\n"))
 	case failed:
-		return fail(1, "%s\n%s", outcome, strings.Join(failures, "\n"))
+		return fail(1, "%s\n%s", strings.Join(failures, "\n"), outcome)
 	}
 	if _, err := fmt.Fprintln(s.out, outcome); err != nil {
 		return &exitError{2, err}
@@ -595,6 +599,12 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 	shown, ended := map[string]string{}, map[string]bool{}
 	var actions []string
 	stalled := map[string]outcome{}
+	releases := map[string]func(){}
+	defer func() {
+		for _, release := range releases {
+			release()
+		}
+	}()
 	observeBatch := func(ids []string, reply contract.WaitReply) error {
 		if len(reply.Jobs) != len(ids) {
 			return fmt.Errorf("wait reply names %d jobs for %d IDs", len(reply.Jobs), len(ids))
@@ -617,6 +627,9 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 			if !w.State.Terminal() {
 				delete(pending, ids[i])
 				pending[w.ID] = w.Revision
+				if releases[w.ID] == nil {
+					releases[w.ID] = watching(w.ID)
+				}
 				delete(stalled, w.ID)
 				if w.Stall != nil {
 					stalled[w.ID] = outcome{w.ID, w.Stall.String() + "; next: " + w.Stall.Action(w.ID)}

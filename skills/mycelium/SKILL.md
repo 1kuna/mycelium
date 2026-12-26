@@ -13,7 +13,7 @@ myce run -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run p
 myce run --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
 ```
 
-This one call is the whole job. It sends the files as they are on disk, waits, prints the output and exit code, and puts the files the command wrote back here. A failure comes with its cause. Give it a long tool timeout, or run it in the background and read it once when it ends.
+This one call is the whole job. It sends the files as they are on disk, waits, prints the output and outcome, and puts the files the command wrote back here. A failure comes with its cause. Run it in the background: it ends with the job.
 
 ## Submit and get the result
 
@@ -26,7 +26,7 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 | Where a command could run, without running it | `myce run --resolve --summary -- COMMAND` |
 | A look at jobs now | `myce status` in the project's folder for its jobs, `myce status ID1 ID2 ...` for some, `myce status --project NAME --since 24h` for finished ones too |
 
-- **Ask once.** `myce wait` already gives the result, so don't follow it with `status` or `logs`, and don't poll. Run it in the background and carry on. It returns early if a job needs you. To be woken without a waiting command, use [completion wakes](t3-binding.md).
+- **Ask once.** `myce wait` gives the result, so skip `status` and `logs`. Run it in the background without `--timeout`, however long the queue, and carry on or end your turn: its exit wakes you, early if a job needs you. In T3, `t3_background_wait` keeps your thread working. Or use [wakes](t3-binding.md).
 - **Files.** Edits and new files go along. A file Git ignores goes only if the command names it or you add `--input PATH`. Write settings first: `myce run -- PYTHONPATH=src pytest`.
 - **Again.** Repeating a command with the same files returns the saved result, or rejoins the job if it is still running. Add `--key NAME` to really run it again.
 - **Results** stay for 72 hours: `myce result ID --out DIR`.

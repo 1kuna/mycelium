@@ -121,7 +121,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
+	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 

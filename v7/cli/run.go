@@ -512,6 +512,9 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	var cursor int64
 	var last contract.WaitState
 	began, told := time.Now(), false
+	if summary { // a look at a run in the background finds this, not an empty file
+		fmt.Fprintln(s.err, id+" submitted. This command reports the end, or what needs you")
+	}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if summary {
@@ -574,7 +577,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		}
 		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
 			head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-			return fail(commandExit(j), "%s", clauses("\n", head, detail))
+			return fail(commandExit(j), "%s", clauses("\n", detail, head))
 		}
 		if summary {
 			if last.Next == "" && j.State == contract.StateFailed {
@@ -599,12 +602,15 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	return err
 }
 
-// printOutcome keeps the command's own output on stdout, ready to pipe.
+// printOutcome keeps the command's own output on stdout, ready to pipe. The
+// verdict is last, where a caller that keeps only the tail still sees it.
 func printOutcome(s stdio, head, detail string) error {
-	if _, err := fmt.Fprintln(s.err, head); err != nil || detail == "" {
-		return err
+	if detail != "" {
+		if _, err := fmt.Fprintln(s.out, detail); err != nil {
+			return err
+		}
 	}
-	_, err := fmt.Fprintln(s.out, detail)
+	_, err := fmt.Fprintln(s.err, head)
 	return err
 }
 
@@ -653,7 +659,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	}
 	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
 		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return fail(commandExit(j), "%s", clauses("\n", head, detail))
+		return fail(commandExit(j), "%s", clauses("\n", detail, head))
 	}
 	if last.Next == "" && j.State == contract.StateFailed {
 		last.Next = j.FailureAction()

@@ -28,6 +28,25 @@ class AgentUsageTest(unittest.TestCase):
         ):
             self.assertEqual(usage.commands(text), want, text)
 
+    def test_says_why_an_agent_asked_again(self):
+        job, session = "0123456789abcdef", usage.Follow()
+
+        def call(name, command, reply):
+            for part in ({"type": "tool_use", "id": name, "input": {"command": command}},
+                         {"type": "tool_result", "tool_use_id": name, "content": reply}):
+                session.line(json.dumps({"timestamp": "2026-01-01T00:00:00Z", "message": {"content": [part]}}))
+
+        call("a", "myce run --id-only -- true; myce wait --help", job + "\nExit codes: 0 succeeded")
+        call("b", f"myce wait --timeout 9m {job}", "wait timed out; jobs continue")
+        call("c", f"myce wait {job}", "Command running in background with ID: b1234567x. Output is in b1234567x.output")
+        session.ask("t3", 0, 0, {"taskIds": ["b1234567x"]}, "")
+        call("d", "cat b1234567x.output", "")
+        call("e", f"sleep 60; myce status {job}", f"{job} running for 1m")
+        session.line('{"content": "<task-id>b1234567x</task-id>"}')
+        call("f", f"myce logs {job}", "hello")
+        self.assertEqual([(r[3], r[4], r[5]) for r in session.rows], [
+            ("run", "", 0), ("wait", "", 0), ("wait", "cut", 0), ("look", "watched", 0), ("status", "watched", 60), ("logs", "ended", 0)])
+
     def test_report_holds_counts_only(self):
         job, now = "0123456789abcdef", datetime.datetime.now(datetime.timezone.utc)
 
