@@ -242,5 +242,29 @@ class ReleaseSelectorTests(unittest.TestCase):
                              {"./v7/wsl": ["server_linux_test.go"]})
 
 
+class RevertCheckTests(unittest.TestCase):
+    def test_reports_restored_files_with_quoted_git_paths(self):
+        script = Path(__file__).resolve().with_name("gate-revert-check.py")
+        with tempfile.TemporaryDirectory() as folder:
+            def git(*args):
+                return subprocess.check_output(["git", "-C", folder, *args], text=True)
+
+            paths = [Path(folder, name) for name in ("caf\u00e9.md", "release\nnotes.md", "[release].md")]
+            git("init", "-q")
+            for name, value in (("user.name", "Test"), ("user.email", "test@example.test"),
+                                ("core.quotePath", "true"), ("core.precomposeUnicode", "true")):
+                git("config", name, value)
+            for content in ("first version", "second version", "first version"):
+                for path in paths:
+                    path.write_text(content)
+                git("add", ".")
+                git("commit", "-qm", content)
+            result = subprocess.run(
+                ["python3", str(script), "HEAD^"], cwd=folder, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("3 file(s) restored", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
