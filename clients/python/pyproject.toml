@@ -20,3 +20,4 @@ agent = ["aiohttp>=3.11,<4", "tomli-w>=1", "tomli>=2; python_version < '3.11'"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["mycelium", "mycelium.*"]
