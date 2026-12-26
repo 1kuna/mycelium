@@ -268,6 +268,22 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         call, = events[-1]["response"]["output"]
         self.assertEqual(call["arguments"], arguments)
 
+    async def test_stream_accepts_final_carriage_return(self):
+        from mycelium import agent
+
+        self.body["stream"] = True
+        delta = dict(tool_calls=[dict(index=0, function=self.function)])
+        chunk = dict(model=agent.MODEL, choices=[dict(delta=delta, finish_reason="tool_calls")])
+        self.frames.put_nowait(("data: " + json.dumps(chunk) + "\r\n\r\n").encode())
+        self.frames.put_nowait(b"data: [DONE]\r\n")
+        self.frames.put_nowait(b"\r")
+        self.frames.put_nowait(None)
+        reply = await self.send()
+        events = [json.loads(line[6:]) for line in (await reply.text()).splitlines() if line.startswith("data: ")]
+        self.assertEqual(events[-1]["type"], "response.completed")
+        call, = events[-1]["response"]["output"]
+        self.assertEqual(call["arguments"], self.function["arguments"])
+
     async def test_stream_keeps_text_between_and_after_calls(self):
         from mycelium import agent
 

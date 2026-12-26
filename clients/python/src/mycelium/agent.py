@@ -263,8 +263,14 @@ async def _stream_lines(content):
     # aiohttp's line reader rejects a single SSE line above its buffer limit.
     # An engine can emit the whole argument of a tool call in one event.
     pending = bytearray()
+    previous_cr = False
     async for chunk in content.iter_chunked(65536):
-        *lines, tail = chunk.split(b"\n")
+        # SSE accepts CR, LF and CRLF. A CR already ended the line even
+        # if its matching LF arrives in the next chunk.
+        if previous_cr and chunk.startswith(b"\n"):
+            chunk = chunk[1:]
+        previous_cr = chunk.endswith(b"\r")
+        *lines, tail = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n").split(b"\n")
         for line in lines:
             pending.extend(line)
             yield bytes(pending)
