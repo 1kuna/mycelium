@@ -299,3 +299,12 @@ func TestStatusHidesOtherProjectsWhenTheCallersProjectHasNoJobs(t *testing.T) {
 		t.Fatalf("expected a count for the other project: %s", out)
 	}
 }
+
+func TestStatusRoundsFractionalProgressAge(t *testing.T) {
+	j := contract.Job{State: contract.StateRunning, Attempt: 2, ApplicationProgress: &contract.ApplicationProgress{
+		Attempt: 2, Completed: 1, Total: 2, TotalWorkKnown: true, Unit: "pieces", AgeSeconds: 1.5,
+	}}
+	if line := statusLine(j); !strings.Contains(line, "1 of 2 pieces, reported 2s ago") {
+		t.Fatalf("status line: %s", line)
+	}
+}
