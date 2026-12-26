@@ -116,6 +116,7 @@ type View struct {
 	Commitments func() map[string][]JobView `json:"-"`
 	// Immutable estimates as of the last plan, for read-only resolution.
 	Estimator       Estimator `json:"-"`
+	OpenedAt        time.Time `json:"-"`
 	At              time.Time
 	Seq             uint64
 	Jobs            []Job // non-terminal jobs, plus terminal jobs finished within retention
