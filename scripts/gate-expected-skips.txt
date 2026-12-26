@@ -2,6 +2,8 @@
 any TestOperations a GPU and a Python with PyTorch
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
+darwin TestRunningInstallRetriesFailedReload systemd
+darwin TestWorkerServiceReportsFailedLimitQuery systemd
 linux TestKeepSigningIdentifier macOS code signing
 linux TestMemoryBox a container of its own that it may fill
 linux TestMemoryBoxAnotherProgram a container of its own that it may fill
