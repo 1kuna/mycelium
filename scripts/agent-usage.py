@@ -281,8 +281,8 @@ def main():
     # A resumed or forked session repeats earlier lines in a new file.
     unique = {r[1]: r for r in found}.values()
     asked = {r[2]: r for _, rows in scans for r in rows}.values()
-    report = {"from": datetime.datetime.fromtimestamp(begin).isoformat(timespec="minutes"),
-              "to": datetime.datetime.fromtimestamp(end).isoformat(timespec="minutes"),
+    report = {"from": datetime.datetime.fromtimestamp(begin, datetime.timezone.utc).astimezone().isoformat(timespec="minutes"),
+              "to": datetime.datetime.fromtimestamp(end, datetime.timezone.utc).astimezone().isoformat(timespec="minutes"),
               "other_projects": summary([r[1:] for r in unique if not r[0]]),
               "mycelium_itself": summary([r[1:] for r in unique if r[0]])}
     for name, own in (("other_projects", False), ("mycelium_itself", True)):

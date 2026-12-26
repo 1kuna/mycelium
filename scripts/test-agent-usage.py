@@ -3,6 +3,7 @@
 import datetime
 import importlib.util
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -63,6 +64,17 @@ class AgentUsageTest(unittest.TestCase):
         self.assertIsNone(counts["calls_per_job"])
         self.assertIsNone(counts["output_tokens_per_job"])
         self.assertIsNone(usage.following([])["repeated_checks_per_job"])
+
+    def test_report_window_distinguishes_dst_fold(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = subprocess.run(
+                [sys.executable, str(SCRIPT.resolve()), "--root", ".", "--ended", "2027-11-07T01:30:00-05:00",
+                 "--days", str(1 / 24)],
+                cwd=directory, env=dict(os.environ, TZ="America/New_York"), capture_output=True, text=True, check=True,
+            ).stdout
+        report = json.loads(out)
+        self.assertEqual(report["from"], "2027-11-07T01:30-04:00")
+        self.assertEqual(report["to"], "2027-11-07T01:30-05:00")
 
     def test_report_holds_counts_only(self):
         job, now = "0123456789abcdef", datetime.datetime.now(datetime.timezone.utc)
