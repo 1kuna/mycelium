@@ -40,7 +40,14 @@ func (c *Cache) installing() (idle func(), busy bool) {
 	root := filepath.Join(c.root, envsDir)
 	builds, err := os.ReadDir(root)
 	if held || err != nil && !errors.Is(err, fs.ErrNotExist) || slices.ContainsFunc(builds, func(entry fs.DirEntry) bool {
-		return (entry.IsDir() || entry.Type()&fs.ModeSymlink != 0) && !c.buildInactive(filepath.Join(root, entry.Name()))
+		dir := filepath.Join(root, entry.Name())
+		if entry.Type()&fs.ModeSymlink != 0 {
+			if info, err := os.Stat(dir); err == nil && !info.IsDir() {
+				return false
+			}
+			return !c.buildInactive(dir)
+		}
+		return entry.IsDir() && !c.buildInactive(dir)
 	}) {
 		c.packages.Unlock()
 		return nil, true
