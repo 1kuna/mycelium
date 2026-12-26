@@ -182,17 +182,18 @@ func TestCloseEndsABackup(t *testing.T) {
 	if err := d.Close(); err != nil {
 		t.Fatal(err)
 	}
+	pending, err := pendingWAL(path)
+	if _, stat := os.Stat(stage); err != nil || pending || !errors.Is(stat, os.ErrNotExist) {
+		t.Fatalf("left a WAL (%v) or a copy: %v %v", pending, stat, err)
+	}
+	// Close waits for Backup, whose caller publishes its result afterwards.
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("backup: %v", err)
 		}
-	default:
-		t.Fatal("the backup outlived the database")
-	}
-	pending, err := pendingWAL(path)
-	if _, stat := os.Stat(stage); err != nil || pending || !errors.Is(stat, os.ErrNotExist) {
-		t.Fatalf("left a WAL (%v) or a copy: %v %v", pending, stat, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the backup caller did not report its result")
 	}
 }
 
