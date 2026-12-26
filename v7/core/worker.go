@@ -1365,6 +1365,9 @@ func (q *Queue) admitStarts(w *txn, rec *store.Machine, inv contract.Inventory, 
 			offered := w.attempt(id)
 			offered.Unsent, offered.Ledger = false, c.Ledger
 		}
+		if d.Launch.WorkerData == contract.WorkerDataEphemeral && !a.Ephemeral {
+			w.attempt(id).Ephemeral = true
+		}
 		reply.Directives = append(reply.Directives, d)
 	}
 	offerBuilds(len(builds))

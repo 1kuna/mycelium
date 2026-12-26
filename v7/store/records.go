@@ -300,6 +300,7 @@ type Attempt struct {
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
 	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
+	Ephemeral         bool                         `json:"ephemeral,omitempty"`          // a start offer required private data cleanup
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
 	WorkerSetup       *contract.WorkerSetup        `json:"worker_setup,omitempty"`
 	Disk              *contract.DiskUse            `json:"disk,omitempty"`

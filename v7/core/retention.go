@@ -115,11 +115,24 @@ func pastJobRetention(j *store.Job, cutoff time.Time) bool {
 // expiredAttempt reports whether an attempt's records may go: its release
 // is confirmed and its end and deletion receipt are past cutoff. A
 // consumer can read the receipt for the whole retention after release.
-func expiredAttempt(a *store.Attempt, cutoff time.Time) bool {
+func expiredAttempt(a *store.Attempt, cutoff time.Time, ephemeral bool) bool {
 	if a.Live() || a.EndedAt != nil && !a.EndedAt.Before(cutoff) {
 		return false
 	}
-	return a.Deletion == nil || a.Deletion.At.Before(cutoff)
+	expectsDeletion := (ephemeral || a.Ephemeral) && a.Machine != ""
+	if deletion := attemptDeletion(a, expectsDeletion); deletion != nil {
+		return deletion.At.Before(cutoff) && (!expectsDeletion || deletion.Verified)
+	}
+	return !expectsDeletion
+}
+
+func attemptDeletion(a *store.Attempt, expectsDeletion bool) *contract.DeletionReceipt {
+	if a.Deletion == nil && expectsDeletion && a.Released && a.EndedAt != nil &&
+		(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred) {
+		// No offer reached a worker, so no worker receipt can follow.
+		return &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
+	}
+	return a.Deletion
 }
 
 // namedByLive adds the jobs a live job refers to.
@@ -342,7 +355,7 @@ func expireFamily(db pruningStore, id string, cutoff time.Time) (removed int, er
 				return err
 			}
 			err = tx.Attempts("job=?", []any{j.ID}, func(a *store.Attempt) error {
-				if !expiredAttempt(a, cutoff) {
+				if !expiredAttempt(a, cutoff, j.Spec.WorkerData == contract.WorkerDataEphemeral) {
 					return errFirst
 				}
 				return nil

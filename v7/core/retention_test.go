@@ -253,6 +253,55 @@ func TestRetentionWaitsForRelease(t *testing.T) {
 	}
 }
 
+func TestRetentionWaitsForEphemeralDeletion(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"job", "inventory"} {
+		t.Run(source, func(t *testing.T) {
+			e := newEnv(t)
+			s := spec("ephemeral")
+			inv := inventory
+			if source == "job" {
+				s.WorkerData = contract.WorkerDataEphemeral
+			} else {
+				inv.StorageRole = contract.NoRetainedData
+			}
+			j := e.submit(s)
+			e.checkinInventory(t0, "m1", "s1", inv)
+			e.tick()
+			d := find(e.checkinInventory(t0, "m1", "s1", inv), contract.ActStart)
+			if d == nil || d.Launch.WorkerData != contract.WorkerDataEphemeral {
+				t.Fatalf("expected an ephemeral launch: %+v", d)
+			}
+			a := d.Ref
+			e.checkinInventory(t0, "m1", "s1", inv, running(a))
+			must(t, e.complete("m1", "s1", a, true, contract.OutcomeAccepted, nil))
+			e.clock.Advance(RecordRetention + time.Second)
+			e.reopen()
+			must(t, e.q.PruneRecords(t.Context()))
+			if got := e.job(j.ID); got.WorkerDataPending[a.Attempt] != "m1" || !got.ReleaseConfirmed {
+				t.Fatalf("pending %v released %v", got.WorkerDataPending, got.ReleaseConfirmed)
+			}
+
+			report := contract.AttemptReport{Ref: a, Phase: contract.PhaseReleased, PrivateData: true,
+				Deletion: &contract.DeletionReceipt{Machine: "m1", Verified: true, At: e.clock.Now(), Removed: []string{"attempt_tree", "custody_payload"}}}
+			reply := e.checkinInventory(e.clock.Now(), "m1", "s1", inv, report)
+			if len(reply.DeletionAcks) != 1 || reply.DeletionAcks[0] != a {
+				t.Fatalf("receipt was not acknowledged: %v", reply.DeletionAcks)
+			}
+			must(t, e.q.PruneRecords(t.Context()))
+			if got := e.job(j.ID); !got.WorkerDataDeletions[a.Attempt].Verified || len(got.WorkerDataPending) != 0 {
+				t.Fatalf("deletions %v pending %v", got.WorkerDataDeletions, got.WorkerDataPending)
+			}
+
+			e.clock.Advance(RecordRetention + time.Second)
+			must(t, e.q.PruneRecords(t.Context()))
+			if _, err := e.q.Job(t.Context(), j.ID); err == nil {
+				t.Fatal("job is still present after the deletion receipt aged out")
+			}
+		})
+	}
+}
+
 // A machine takes over with its clock days ahead: nothing goes by its age until
 // other machines show the same time, whichever leads next. After a real stop of
 // a week the time that passes since counts, even with nobody to ask.

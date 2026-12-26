@@ -488,20 +488,14 @@ func (q *Queue) history(out contract.Job, ck *store.Checkpoint, lastGranted int)
 			}
 			out.ReleasedAttempts[a.Ref.Attempt] = a.Machine
 		}
-		deletion := a.Deletion
-		if deletion == nil && ephemeral && a.Machine != "" && a.Released && a.EndedAt != nil &&
-			(a.Unsent || a.ReleaseSource == "custody_ledger" && !a.Reported && a.StartedAt == nil && !a.ResultTransferred) {
-			// Both proofs already survive replay: no offer, or a settled offer
-			// absent from the complete original launch ledger with no evidence
-			// of staging or execution. No worker removal report can follow.
-			deletion = &contract.DeletionReceipt{Machine: a.Machine, At: *a.EndedAt, NothingHeld: true, Verified: true, Removed: []string{}}
-		}
+		expectsDeletion := (ephemeral || a.Ephemeral) && a.Machine != ""
+		deletion := attemptDeletion(a, expectsDeletion)
 		if deletion != nil {
 			if out.WorkerDataDeletions == nil {
 				out.WorkerDataDeletions = map[int]contract.DeletionReceipt{}
 			}
 			out.WorkerDataDeletions[a.Ref.Attempt] = *deletion
-		} else if ephemeral && a.Machine != "" && a.EndedAt != nil {
+		} else if expectsDeletion && a.EndedAt != nil {
 			// Released without proof yet: the host still owes the receipt.
 			if out.WorkerDataPending == nil {
 				out.WorkerDataPending = map[int]string{}
