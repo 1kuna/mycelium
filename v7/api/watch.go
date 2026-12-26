@@ -8,7 +8,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"math"
 	"net/http"
 	"slices"
 	"strings"
@@ -382,7 +381,7 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 		return &used
 	}
 	if live {
-		used := math.Round(coresUsed(m)*10) / 10
+		used := coresUsed(m)
 		out.Used = &used
 	}
 	out.MemUsed = taken("ram")
