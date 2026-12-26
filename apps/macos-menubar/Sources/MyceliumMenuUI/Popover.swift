@@ -107,12 +107,14 @@ public struct PopoverView: View {
     @ViewBuilder private var figure: some View {
         if state.phase == .lending {
             HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(Words.percent(state.usage.share))
+                Text(state.usage.share.map(Words.percent) ?? "—")
                     .font(.system(size: 46, weight: .bold))
                     .monospacedDigit()
-                Text("%")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                if state.usage.share != nil {
+                    Text("%")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
             }
             .accessibilityElement(children: .combine)
             Text(Words.sentence(state.phase))
@@ -206,22 +208,33 @@ struct ShareArea: Shape {
 
     func path(in rect: CGRect) -> Path {
         var path = Path()
-        guard let first = points.first else { return path }
         let start = now.addingTimeInterval(-ShareHistory.window)
         func x(_ date: Date) -> CGFloat {
             rect.minX + rect.width * CGFloat(max(0, min(1, date.timeIntervalSince(start) / ShareHistory.window)))
         }
         func y(_ share: Double) -> CGFloat { rect.maxY - rect.height * CGFloat(max(0, min(1, share))) }
-        path.move(to: CGPoint(x: x(first.at), y: rect.maxY))
-        var last = first
+        var lastShare: Double?
         for point in points {
-            path.addLine(to: CGPoint(x: x(point.at), y: y(last.share)))
-            path.addLine(to: CGPoint(x: x(point.at), y: y(point.share)))
-            last = point
+            let currentX = x(point.at)
+            if let previous = lastShare {
+                path.addLine(to: CGPoint(x: currentX, y: y(previous)))
+            }
+            if let share = point.share {
+                if lastShare == nil {
+                    path.move(to: CGPoint(x: currentX, y: rect.maxY))
+                }
+                path.addLine(to: CGPoint(x: currentX, y: y(share)))
+            } else if lastShare != nil {
+                path.addLine(to: CGPoint(x: currentX, y: rect.maxY))
+                path.closeSubpath()
+            }
+            lastShare = point.share
         }
-        path.addLine(to: CGPoint(x: x(now), y: y(last.share)))
-        path.addLine(to: CGPoint(x: x(now), y: rect.maxY))
-        path.closeSubpath()
+        if let share = lastShare {
+            path.addLine(to: CGPoint(x: x(now), y: y(share)))
+            path.addLine(to: CGPoint(x: x(now), y: rect.maxY))
+            path.closeSubpath()
+        }
         return path
     }
 }
@@ -233,7 +246,11 @@ struct UsageRow: View {
         HStack {
             figure("CPU", Words.cores(usage.cpuCores), "/\(usage.totalCores)")
             Spacer()
-            figure("GPU", Words.percent(usage.gpu), "%")
+            if let gpu = usage.gpu {
+                figure("GPU", Words.percent(gpu), "%")
+            } else {
+                figure("GPU", "—", "").accessibilityLabel("GPU usage unavailable")
+            }
             Spacer()
             figure("Memory", Words.gigabytes(usage.memoryBytes), "/\(Words.gigabytes(usage.totalMemoryBytes)) GB")
         }
