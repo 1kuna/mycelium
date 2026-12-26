@@ -5544,6 +5544,11 @@ func TestStagedCancelPublishesOnlyAfterCommit(t *testing.T) {
 
 func TestReplacedCheckpointRetention(t *testing.T) {
 	t.Parallel()
+	t.Run("distinct", func(t *testing.T) { replacedCheckpointRetention(t, false) })
+	t.Run("rolling", func(t *testing.T) { replacedCheckpointRetention(t, true) })
+}
+
+func replacedCheckpointRetention(t *testing.T, rolling bool) {
 	e := newEnv(t)
 	s := spec("train")
 	s.Resumable, s.CheckpointPolicy = true, "local_files"
@@ -5555,7 +5560,7 @@ func TestReplacedCheckpointRetention(t *testing.T) {
 		r.SizeBytes = bytes
 		return r
 	}
-	save := func(m string, n int, extra ...contract.FileRef) {
+	save := func(at contract.AttemptRef, m string, n int, extra ...contract.FileRef) {
 		t.Helper()
 		p := contract.CheckpointPublication{Ref: at, Machine: m, Session: "s1", Marker: ref(100 + n),
 			Checkpoint: contract.FileCheckpoint{Generation: int64(n), Files: contract.FileManifest{}}}
@@ -5580,17 +5585,32 @@ func TestReplacedCheckpointRetention(t *testing.T) {
 		must(t, e.q.FinishFileSweep(e.ctx, gone))
 	}
 	for n := 1; n <= 42; n++ {
-		save("a", n)
+		var previous []contract.FileRef
+		if rolling && n > 1 {
+			previous = append(previous, payload(n-1))
+		}
+		e.clock.Advance(time.Second)
+		save(at, "a", n, previous...)
 		before, err := e.q.OldestFiles()
 		must(t, err)
-		if n > 1 && len(before) != 5 {
+		want := 5 // two payloads, two markers and the fixed shared file
+		if rolling && n > 2 {
+			want++
+		}
+		if n > 1 && len(before) != want {
 			t.Fatalf("before sweep %d: %v", n, before)
 		}
 		sweep()
 		files, err := e.q.OldestFiles()
 		must(t, err)
-		if len(files) != 3 || !slices.Contains(files, payload(n)) || !slices.Contains(files, ref(200)) || !slices.Contains(files, ref(100+n)) {
+		expected := append(previous, payload(n), ref(200), ref(100+n))
+		if len(files) != len(expected) {
 			t.Fatalf("after generation %d: %v", n, files)
+		}
+		for _, f := range expected {
+			if !slices.Contains(files, f) {
+				t.Fatalf("generation %d lost %v", n, f)
+			}
 		}
 	}
 	e.expire(at)
@@ -5603,7 +5623,7 @@ func TestReplacedCheckpointRetention(t *testing.T) {
 	at = d.Ref
 	// Even if publication beats the worker's start report, keep the launch
 	// files for the entire restore, including across a restart.
-	save("b", 43)
+	save(at, "b", 43)
 	sweep()
 	e.reopen()
 	sweep()
@@ -5631,41 +5651,58 @@ func TestReplacedCheckpointRetention(t *testing.T) {
 	}
 	late := ref(302)
 	must(t, e.q.FileStored(e.ctx, late))
-	save("b", 44, ref(300), reused, late)
+	shared, between := ref(303), ref(304)
+	must(t, e.q.FileStored(e.ctx, shared))
+	must(t, e.q.FileStored(e.ctx, between))
+	save(at, "b", 44, ref(300), reused, late, shared, between)
+	if ok, err := e.q.FileReused(e.ctx, between); !ok || err != nil {
+		t.Fatalf("reuse between saves: %v, %v", ok, err)
+	}
 	other := e.submit(s)
 	sender := e.start("c", "s1")
 	if sender.Job != other.ID {
 		t.Fatal("wrong sender")
 	}
-	_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: sender, Machine: "c", Session: "s1", Checkpoint: contract.FileCheckpoint{Generation: 1}, Sending: []contract.FileRef{payload(44)}})
+	// The other job replaces its own save at the same clock tick.
+	save(sender, "c", 50)
+	save(sender, "c", 51, shared)
+	_, err := e.q.PublishCheckpoint(e.ctx, contract.CheckpointPublication{Ref: sender, Machine: "c", Session: "s1", Checkpoint: contract.FileCheckpoint{Generation: 52}, Sending: []contract.FileRef{payload(44)}})
 	must(t, err)
-	save("b", 45)
+	save(at, "b", 45, between)
 	if ok, err := e.q.FileReused(e.ctx, late); !ok || err != nil {
 		t.Fatalf("reuse after replacement: %v, %v", ok, err)
 	}
 	sweep()
-	for _, r := range []contract.FileRef{ref(300), reused, late, payload(43), payload(44), payload(45)} {
+	for _, r := range []contract.FileRef{ref(300), reused, late, shared, between, payload(43), payload(44), payload(45)} {
 		if !e.blobs.have[r.SHA256] {
 			t.Fatalf("swept a retained result, upload or save: %v", r)
 		}
 	}
-	// Losing the sender releases its unfinished upload. A live job naming
-	// those bytes as input must still keep them past ordinary retention.
+	// Even after both saves move on, the shared file has normal retention.
+	save(sender, "c", 52, payload(44))
+	save(sender, "c", 53)
+	// Only the live job naming these bytes as input keeps them past retention.
 	input := spec("use")
 	input.Files = contract.FileManifest{"weights": payload(44)}
 	e.submit(input)
 	must(t, e.complete("c", "s1", sender, false, contract.OutcomeHostFault, nil))
-	save("b", 46)
+	save(at, "b", 46)
+	sweep()
+	if !e.blobs.have[between.SHA256] || !e.blobs.have[shared.SHA256] {
+		t.Fatal("swept another sender's reuse or another job's save")
+	}
+	save(at, "b", 47)
 	e.reopen() // a committed replacement loses its early sweep on restart
 	sweep()
-	if !e.blobs.have[payload(45).SHA256] || !e.blobs.have[payload(46).SHA256] {
+	if !e.blobs.have[payload(46).SHA256] || !e.blobs.have[payload(47).SHA256] {
 		t.Fatal("restart shortened retention")
 	}
 	e.clock.Advance(DefaultFileRetention + time.Second)
 	gone, err := e.q.CondemnFiles(e.ctx, e.clock.Now())
 	must(t, err)
 	if !slices.Contains(gone, ref(300)) || !slices.Contains(gone, payload(43)) ||
-		slices.Contains(gone, payload(44)) || !slices.Contains(gone, payload(45)) || slices.Contains(gone, payload(46)) {
+		slices.Contains(gone, payload(44)) || !slices.Contains(gone, payload(46)) || slices.Contains(gone, payload(47)) ||
+		!slices.Contains(gone, between) || !slices.Contains(gone, shared) {
 		t.Fatalf("after result retention: %v", gone)
 	}
 }

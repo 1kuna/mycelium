@@ -108,7 +108,7 @@ type Queue struct {
 	dropped                    chan struct{}   // FilesDropped
 	olderNamed                 atomic.Bool     // nameOlderFiles is done
 
-	// Only a first upload followed by a single application save can be
+	// Only a first upload used by one chain of application saves can be
 	// reclaimed early. Any reuse, other owner, restore or restart opts out.
 	fresh    map[string]time.Time // zero until acceptance, then the save's Seen
 	saveOnly map[string]time.Time // replaced saves awaiting a sweep
@@ -872,11 +872,15 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
+	// Only the save being replaced can pass eligibility to its successor.
+	// Unrelated saves may have exactly the same acceptance time.
+	carried := map[string]bool{}
 	if c := w.replaced; c != nil {
 		for _, f := range append(refs(c.Files), c.Marker) {
 			if at, ok := q.fresh[f.SHA256]; ok && at.Equal(c.At) {
 				q.saveOnly[f.SHA256] = at
 				delete(q.fresh, f.SHA256)
+				carried[f.SHA256] = true
 			}
 		}
 	}
@@ -904,7 +908,7 @@ func (w *txn) install() {
 		switch {
 		case w.upload:
 			q.fresh[sha] = time.Time{}
-		case w.save && fresh && at.IsZero():
+		case w.save && (carried[sha] || fresh && at.IsZero()):
 			q.fresh[sha] = w.now
 		default:
 			delete(q.fresh, sha)
