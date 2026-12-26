@@ -117,7 +117,7 @@ func publicUVLock(lock, manifest []byte) bool {
 		if len(p.Source) != 1 {
 			return false
 		}
-		if p.Name == strings.ToLower(strings.NewReplacer("_", "-", ".", "-").Replace(project.Project.Name)) &&
+		if p.Name == normalizedPackage(project.Project.Name) &&
 			(p.Source["virtual"] == "." || p.Source["editable"] == ".") {
 			// uv sync --no-install-project excludes this exact root.
 			continue
