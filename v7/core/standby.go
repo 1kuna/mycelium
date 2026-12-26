@@ -55,7 +55,7 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		best := p.Standby[v.ID]
-		if best == "" {
+		if best == "" || v.Copy == nil {
 			continue
 		}
 		if at == nil {
@@ -77,9 +77,6 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 
 // standbyMark sets a copied job's ID apart from the number of its copy.
 const standbyMark = "@"
-
-// copied reports a job whose last save is the whole running program.
-func copied(j *store.Job) bool { return j.Spec.SavesWhole() && j.Checkpoint.Whole() }
 
 // standbyInputs is what a machine standing by for a copied job fetches.
 func standbyInputs(j *store.Job) contract.PrefetchInputs {
