@@ -1145,7 +1145,11 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		message = "timed out waiting for release"
 	}
-	return fail(exitBusy, "cancel acknowledged but %s (release=%s). Run myce cancel --wait.", message, release)
+	retry := "Repeat the same cancellation with --wait."
+	if ack.JobID != nil && *ack.JobID != "" {
+		retry = "Run myce cancel --wait " + *ack.JobID
+	}
+	return fail(exitBusy, "cancel acknowledged but %s (release=%s). %s", message, release, retry)
 }
 
 func submit(ctx context.Context, s stdio, args []string) error {
