@@ -2313,11 +2313,14 @@ func TestRestartKeepsALaunchInEveryPhase(t *testing.T) {
 	}
 }
 
-// A worker updated while it stages a rebuilt job starts the launch over. Its
-// translation is not the one the job was granted under, so it hands it back.
+// A worker or a driver updated while it stages a rebuilt job starts the launch
+// over. What it runs under is not what the job was granted for, so it hands it back.
 func TestARebuiltJobRunsUnderItsGrantedTranslation(t *testing.T) {
-	for version, runs := range map[string]bool{anygpu.Version(): true, "earlier": false} {
+	for version, runs := range map[string]bool{"now": true, anygpu.Version(): false} {
 		h := newHarness(t)
+		inv, _ := h.prober.Inventory(t.Context())
+		inv.FormVersion = "now"
+		h.prober.inv = &inv
 		h.cycle()
 		l := *start(ref1).Launch
 		l.Variant.Form, l.FormVersion = &contract.Form{Kind: contract.FormGPU, From: "cuda", Check: true}, version

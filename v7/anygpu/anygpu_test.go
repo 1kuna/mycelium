@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -217,6 +218,9 @@ func TestInstallAndReport(t *testing.T) {
 		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasSuffix(name, ".jsonl") {
+			appendTo(t, filepath.Join(env["ANYGPU_LOG"], starts), name+"\n")
+		}
 		return path
 	}
 	write("7-1.jsonl", `{"begun":["check"],"check_skipped":{"aten::x":2}}
@@ -230,18 +234,20 @@ func TestInstallAndReport(t *testing.T) {
 {"checked":{"aten::y":1}}
 {"mismatch":{"op":"aten.x","what":"error 1"}}
 {"checked":{"aten::y":2},"blank":{"aten::eq":1}}
+{"unseen":"python -I x.py"}
 {"random":1}
 `)
 	write("7-2.jsonl", `{"begun":["check"],"refused":"compiled NVIDIA kernels"}
 {"used":"aten::y"}
 {"checked":{"aten::y":1,"aten::z":1},"blank":{"aten::eq":3}}
 `)
-	want := Report{Loaded: true, Refused: []string{"compiled NVIDIA kernels"}, Mismatch: []string{"aten.x: error 1"}, Checked: 5, Random: 1, Unchecked: []string{"never", "x"}, Blank: []string{"eq"}, Skipped: 2, Kinds: 3, Never: []string{"randn", "x"}}
+	want := Report{Loaded: true, Refused: []string{"compiled NVIDIA kernels"}, Mismatch: []string{"aten.x: error 1"}, Checked: 5, Random: 1, Unchecked: []string{NotSeen("python -I x.py"), "never", "x"}, Blank: []string{"eq"}, Skipped: 2, Kinds: 3, Never: []string{"randn", "x"}}
 	if r, err := ReadReport(dir); err != nil || !reflect.DeepEqual(r, want) {
 		t.Errorf("report = %+v, %v; want %+v", r, err, want)
 	}
-	// A disk that filled up in the middle of a line, or before the first.
-	for name, body := range map[string]string{"8-1.jsonl": "{\"checked\":{\"aten::y\":1}}\n{\"mismatch\":{\"op\":\"at", "9.cut": ""} {
+	// A disk that filled up in the middle of a line, or before the first, and a
+	// file whose beginning is gone.
+	for name, body := range map[string]string{"8-1.jsonl": "{\"begun\":[]}\n{\"checked\":{\"aten::y\":1}}\n{\"mismatch\":{\"op\":\"at", "8-2.jsonl": "{\"checked\":{\"aten::y\":1}}\n", "9.cut": ""} {
 		cut := write(name, body)
 		if r, err := ReadReport(dir); !errors.Is(err, ErrCut) || len(r.Mismatch) != 1 || r.Checked < 5 {
 			t.Errorf("%s = %+v, %v; want ErrCut and all it did say", name, r, err)
@@ -249,7 +255,75 @@ func TestInstallAndReport(t *testing.T) {
 		if err := os.Remove(cut); err != nil {
 			t.Fatal(err)
 		}
+		if strings.HasSuffix(name, ".jsonl") {
+			// The program took away what a process said.
+			if r, err := ReadReport(dir); !errors.Is(err, ErrCut) {
+				t.Errorf("without %s = %+v, %v; want ErrCut", name, r, err)
+			}
+			if err := os.WriteFile(filepath.Join(env["ANYGPU_LOG"], starts), []byte("7-1.jsonl\n7-2.jsonl\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
+	if err := os.RemoveAll(env["ANYGPU_LOG"]); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := ReadReport(dir); !errors.Is(err, ErrCut) {
+		t.Errorf("without any report = %+v, %v; want ErrCut", r, err)
+	}
+}
+
+func appendTo(t *testing.T, path, line string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err == nil {
+		_, err = f.WriteString(line)
+		err = errors.Join(err, f.Close())
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A Python the layer can't get into is noticed in a job's command and in the
+// scripts it names. Others are none of its business.
+func TestUnseen(t *testing.T) {
+	dir := t.TempDir()
+	for command, want := range map[string]bool{
+		"python train.py":                                false,
+		"python -u -W ignore -m train -E":                false,
+		"/env/bin/python3.12 -uE train.py":               true,
+		"python -X dev -I train.py":                      true,
+		"python -S -c pass":                              true,
+		"cpython -E":                                     false,
+		"cd x && python -c 'print(1)' && python3 -I t":   true,
+		"env -i python train.py":                         true,
+		"env -u PYTHONPATH python train.py":              true,
+		"env LANG=C python train.py":                     false,
+		"PYTHONPATH=/x python train.py":                  true,
+		"export PYTHONPATH=$PYTHONPATH:.; python x":      false,
+		"export PYTHONPATH=\"/x:$PYTHONPATH\"; python x": false,
+		"unset PYTHONPATH":                               true,
+	} {
+		if got := Unseen([]string{"sh", "-c", command}, dir); (got != "") != want {
+			t.Errorf("%s = %q, want %v", command, got, want)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte("set -e\n"+command+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Unseen([]string{"bash", "run.sh"}, dir); (got != "") != want {
+			t.Errorf("a script with %s = %q, want %v", command, got, want)
+		}
+	}
+}
+
+// elsewhere is a GPU that isn't this computer's: nothing is rebuilt for the one
+// it was written for.
+func elsewhere() string {
+	if _, err := exec.LookPath("nvidia-smi"); err == nil {
+		return "metal"
+	}
+	return "cuda"
 }
 
 // The layer calls an ordinary operation right on this machine's GPU, and a
@@ -265,11 +339,7 @@ func TestOperations(t *testing.T) {
 	run := func(t *testing.T, mode Mode, fault string, args ...string) (Report, []finding) {
 		t.Parallel()
 		dir := t.TempDir()
-		from := "cuda"
-		if _, err := exec.LookPath("nvidia-smi"); err == nil {
-			from = "metal" // nothing is rebuilt for the GPU it was written for
-		}
-		env, err := Install(dir, from, mode, "one")
+		env, err := Install(dir, elsewhere(), mode, "one")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -352,6 +422,14 @@ func TestOperations(t *testing.T) {
 			t.Errorf("unjudged = %v, want the pool's lstsq", report.Unchecked)
 		}
 	})
+	// Errors of every size in every operation, beside large numbers, zeros and
+	// terms that cancel: none may count as checked.
+	const parts = 30
+	for part := range parts {
+		t.Run(fmt.Sprintf("sweep %d", part), func(t *testing.T) {
+			run(t, Check, "", "testdata/sweep.py", strconv.Itoa(part), strconv.Itoa(parts))
+		})
+	}
 	// The number format lost most of these, so a wrong one looks no different.
 	t.Run("a gradient too small to judge", func(t *testing.T) { run(t, Check, "", "testdata/lost.py") })
 	t.Run("noise", func(t *testing.T) {
@@ -381,7 +459,7 @@ func TestRunStopsAtAWrongOperation(t *testing.T) {
 	}
 	for fault, want := range map[string]string{"": "", "log_softmax=0.05": "log_softmax", "sqrt=0.05": "sqrt"} {
 		dir := t.TempDir()
-		env, err := Install(dir, "cuda", Run, "one")
+		env, err := Install(dir, elsewhere(), Run, "one")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -418,7 +496,7 @@ func TestRunNoticesALaterError(t *testing.T) {
 		t.Run(how, func(t *testing.T) {
 			t.Parallel()
 			dir := t.TempDir()
-			env, err := Install(dir, "cuda", Run, "one")
+			env, err := Install(dir, elsewhere(), Run, "one")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -443,10 +521,10 @@ func TestChecksInEveryKindOfProgram(t *testing.T) {
 	if python == "" {
 		t.Skip("ANYGPU_PYTHON names no Python with PyTorch")
 	}
-	for how, wrong := range map[string]bool{"spread": false, "threads": false, "views": false, "room": false, "cpu": false, "rare": false, "caught": true, "thread": true} {
+	for how, wrong := range map[string]bool{"spread": false, "threads": false, "views": false, "room": false, "cpu": false, "rare": false, "lists": false, "stopped": false, "caught": true, "thread": true} {
 		t.Run(how, func(t *testing.T) {
 			dir := t.TempDir()
-			env, err := Install(dir, "cuda", Run, "one")
+			env, err := Install(dir, elsewhere(), Run, "one")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -493,5 +571,74 @@ for env in (None, {"PYTHONPATH": "/own"}, dict(os.environ)):
 	out, err := c.CombinedOutput()
 	if want := strings.Repeat("True xpu True\n", 3); err != nil || string(out) != want {
 		t.Errorf("children = %q, %v; want %q", out, err, want)
+	}
+}
+
+// Work that the layer can't see, or that a process could not write down, must
+// show in the report. It needs no GPU and no PyTorch.
+func TestReportSaysWhatWasNotSeen(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no python3")
+	}
+	const start = `import glob, multiprocessing, os, resource, subprocess, sys
+import anygpu_torch as layer
+def fill():
+    resource.setrlimit(resource.RLIMIT_NOFILE, (64, 64))
+    try:
+        while True: os.open(os.devnull, os.O_RDONLY)
+    except OSError: pass
+layer.tell(used="aten::add")
+`
+	for name, tc := range map[string]struct {
+		program string
+		unseen  bool
+		cut     bool
+		fails   bool
+		refused string
+	}{
+		"an ordinary child":          {program: `subprocess.run([sys.executable, "-c", "pass"], check=True)`},
+		"a child with -I":            {program: `subprocess.run([sys.executable, "-I", "-c", "pass"], check=True)`, unseen: true},
+		"a child from a shell":       {program: `os.system(f"cd / && '{sys.executable}' -uE -c pass")`, unseen: true},
+		"another program on its way": {program: `os.execve(sys.executable, [sys.executable, "-c", "pass"], {})`, unseen: true},
+		"itself again":               {program: `os.execv(sys.executable, [sys.executable, "-c", "pass"])`},
+		"no file handles left":       {program: `fill(); layer.tell(refused="told all the same")`, refused: "told all the same"},
+		"none for the layer either": {program: `os.closerange(3, 64); fill()
+if not os.fork(): layer.begun = None; layer.tell(refused="lost")
+sys.exit(os.waitstatus_to_exitcode(os.wait()[1]) != 1)`, cut: true},
+		"a report taken away": {program: `for f in glob.glob(layer.LOG + "/*.jsonl"): os.remove(f)`, cut: true},
+		"and the next line":   {program: `for f in glob.glob(layer.LOG + "/*.jsonl"): os.remove(f)` + "\nlayer.tell(refused='x')", cut: true, fails: true},
+		"all of them":         {program: `import shutil; shutil.rmtree(layer.LOG)`, cut: true},
+		// How multiprocessing starts a child, after the program changed its environment.
+		"a child of multiprocessing": {program: `del os.environ["PYTHONPATH"]; from multiprocessing import util, resource_tracker
+code = "import sys; sys.exit('anygpu_torch' in sys.modules or not hasattr(sys.modules.get('sitecustomize'), '_popen'))"
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(util.spawnv_passfds(os.fsencode(sys.executable), [sys.executable, "-c", code], []), 0)[1]))`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			env, err := Install(dir, "cuda", Check, "one")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := exec.Command(python, "-c", start+tc.program)
+			c.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+			for k, v := range env {
+				c.Env = append(c.Env, k+"="+v)
+			}
+			out, err := c.CombinedOutput()
+			if (err != nil) != tc.fails {
+				t.Errorf("%v: %s", err, out)
+			}
+			r, err := ReadReport(dir)
+			if errors.Is(err, ErrCut) != tc.cut || !tc.cut && err != nil {
+				t.Errorf("cut = %v, want %v", err, tc.cut)
+			}
+			if unseen := strings.Contains(strings.Join(r.Unchecked, ""), "without the check"); unseen != tc.unseen {
+				t.Errorf("unchecked = %v", r.Unchecked)
+			}
+			if tc.refused != "" && !slices.Contains(r.Refused, tc.refused) {
+				t.Errorf("refused = %v, want %q", r.Refused, tc.refused)
+			}
+		})
 	}
 }

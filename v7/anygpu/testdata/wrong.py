@@ -31,6 +31,19 @@ def packed(x):                                                              # as
 def converted(x): sys.modules["anygpu_torch"].WRONG = ("to", "to_copy"), lambda y, *_: y * 1.01; x.half()
 def tripled(y, x): x[4].mul_(3); return y
 small = lambda f, x, by=1.01: ((lambda y, *_: y * by), f, (x,))                 # a function that must be right however small its answer
+def zeros_in_place(y, x): return x[0].mul_(0)
+def halves(y, x): x[0][0].mul_(.5); return y
+low = lambda by, top: lambda y, *_: torch.where(y.abs() < top, y * by, y)      # only the numbers far smaller than others
+def whole(*s): return torch.randint(0, 20, s)
+def stepped(foreach=None, fused=None):
+    def f(x): p = torch.nn.Parameter(x); p.grad = torch.ones_like(x); torch.optim.AdamW([p], .01, foreach=foreach, fused=fused).step()
+    return f
+def scaled(x): s = torch.amp.GradScaler(x.device.type); p = torch.nn.Parameter(x); o = torch.optim.SGD([p], .1); s.scale((p * p).sum()).backward(); s.step(o); s.update()
+def begins_with_zeros(x):                                                   # as a network does whose weights begin at zero
+    for by in (0., 1.): q, k, v = (x[i].clone().requires_grad_() for i in range(3)); F.scaled_dot_product_attention(q, k, v * by).backward(x[3])
+def no_bias(x, w, b):                                                       # in front of a batch norm nothing is left of the bias's gradient. The last layer has none
+    b.requires_grad_(); (F.batch_norm(F.conv2d(x, w, b), None, None, training=True) ** 2 * x.mean((1, 2, 3))[:, None, None, None]).sum().backward()
+    F.conv2d(x, w, b).square().sum().backward()
 CASES = {  # name: (operation, how it is wrong, the program, its inputs, number format)
     "mask negated": ("add", kept(lambda y: -y), torch.add, (r(8, 8, 32, 32), mask(-3.4e38)), f32),
     "mask 1% off": ("add", kept(lambda y: y * 1.01), torch.add, (r(8, 8, 32, 32), mask(-1e9)), f32),
@@ -70,6 +83,21 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "part of a table": ("sigmoid", second(double), lambda x: (x[:500].sigmoid(), x[500:].sigmoid()), (r(1000),), f32),
     "order in memory": ("sum", lambda y, x: y * 2 if x[0].stride(0) == 1 else y, lambda x: (x.permute(0, 2, 1).sum(-1), x.permute(2, 1, 0).sum(-1)), (r(16, 16, 16),), f32),
     "NaN first": ("sigmoid", second(double), lambda x: ((x * float("nan")).sigmoid(), x.sigmoid()), (r(1000),), f32),
+    "small, of whole numbers": ("exp", low(20, 1e3), torch.exp, (whole(8, 8),), f32),
+    "whole numbers beside a large one": ("to_copy", low(0, 10), lambda x: x.float(), (torch.tensor([*range(1, 8), 10**9]),), f32),
+    "whole by whole": (("div", "true_divide"), low(2, 1), torch.true_divide, (whole(100), whole(100) + 1), f32),
+    "sigmoid of whole numbers": ("sigmoid", low(2, 1e-3), torch.sigmoid, (-whole(100),), f32),
+    "small in 64 bits": ("exp", low(2, 1e-3), lambda x: x.double().exp() if sys.modules["anygpu_torch"].R["target"] == "cuda" else x.exp(), (r(1000, k=9),), f32),
+    "small in a range": (("arange", "arange_out"), low(0, 1e4), lambda x: torch.arange(0, 1e9, 1e3, device=x.device), (r(1),), f32),
+    "gradient after zeros": (("attention_backward", "attention_math_for_mps", "softmax_backward_data"), lambda y, *_: tuple(v if v is None else v * 2 for v in y) if isinstance(y, tuple) else y * 2, begins_with_zeros, (r(4, 2, 4, 20, 16),), f32),
+    "bias's gradient": ("convolution_backward", one(torch.zeros_like, 2), no_bias, (r(8, 4, 10, 10), r(8, 4, 3, 3), r(8)), f32),
+    "beside the part": ("copy_", lambda y, x: (y._base if y._base is not None else y).mul_(3) if y.dim() else y, lambda x, y: torch.zeros_like(x).add_(x)[2:4].copy_(y), (r(8, 50), r(2, 50)), f32),
+    "a changed input": ("sigmoid", lambda y, x: x[0].mul_(2) * 0 + y, torch.sigmoid, (r(100),), f32),
+    "optimizer": ("addcdiv_", zeros_in_place, stepped(foreach=False), (r(100),), f32),
+    "optimizer's lists": ("_foreach_addcdiv_", halves, stepped(foreach=True), (r(100),), f32),
+    "optimizer's one operation": ("_fused_adamw_", halves, stepped(fused=True), (r(100),), f32),
+    "loss scale": ("_amp_update_scale_", lambda y, x: x[0].mul_(1000), scaled, (r(100),), f32),
+    "unscaled": ("_amp_foreach_non_finite_check_and_unscale_", halves, scaled, (r(100),), f32),
     "true for false": ("lt", lambda y, x: y.logical_not(), lambda x: x < 0, (r(1000),), f32),
     "one number": ("_local_scalar_dense", double, lambda x: x.sum().item(), (r(1000),), f32),
     "eigenvalues": ("linalg_eigh", one(lambda v: v * 1.001, 0), lambda x: torch.linalg.eigh(x @ x.T), (r(16, 16),), f32),

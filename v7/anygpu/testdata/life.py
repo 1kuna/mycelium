@@ -1,6 +1,6 @@
 """Programs a check must not break, and wrong ones it must end whatever they do. life.py HOW, in a run that checks itself.
-right: spread, threads, views, room, cpu, rare. wrong: caught, thread."""
-import os, queue, sys, threading, time, torch
+right: spread, threads, views, room, cpu, rare, lists, stopped. wrong: caught, thread."""
+import os, queue, signal, sys, threading, time, torch
 import anygpu_torch as shim
 how, began = sys.argv[1], time.time()
 def on(*shape): return torch.randn(*shape).cuda()
@@ -51,6 +51,28 @@ elif how == "rare":                                                # a few numbe
         return y.float().to(args[0].device)
     shim.WRONG = "mm", lose
     before = checked(); on(512, 64) @ on(64, 512); assert checked() > before
+elif how == "lists":                                               # gradients that lie beside each other in one table, and more of them than a check looks at
+    flat = on(40 * 300); beside = [flat[300 * i:300 * i + 300].view(20, 15) for i in range(40)]; other = [on(20, 15) for _ in beside]
+    before = checked()
+    torch._foreach_mul_(beside, .5); torch._foreach_add_(beside, other, alpha=2); torch._foreach_addcmul_(beside, other, other); torch._foreach_lerp_(beside[::2], other[::2], .1)
+    flat[100:200].mul_(3); flat.view(40, 300)[:, 10:20].add_(1); flat[::2].zero_(); flat[300:600].copy_(other[0].flatten())
+    assert checked() >= before + 7, shim.R
+elif how == "stopped":                                             # what a program does when it is told to stop comes first, and is its own
+    class Stop(Exception): pass
+    def stop(*_): raise Stop
+    x = [on(64, 2**17).to(t) for t in (torch.float32, torch.float16)]; signal.signal(signal.SIGTERM, stop)
+    def send():
+        global sent
+        time.sleep(3); sent = time.time(); os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=send).start(); came = None
+    try:
+        for f in ("cumsum", "sort", "logcumsumexp", "cumprod", "argsort", "std", "var", "sum", "mean", "amax", "logsumexp", "cummax", "norm", "prod", "argmax"):
+            for y in x:
+                for dim in (0, 1): getattr(y, f)(dim=dim)
+        while until(60): time.sleep(.01)
+    except Stop: came = time.time() - sent
+    before = checked(); on(100).erf(); print("waited", came, "after", before, "checks"); assert came is not None and came < 5 and checked() == before
+    assert signal.getsignal(signal.SIGTERM) is stop
 elif how == "caught":                                              # as handling of too little memory often does
     wrong()
     while until(40):

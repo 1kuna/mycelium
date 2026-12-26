@@ -21,15 +21,16 @@ func gpuForm(l *contract.Launch) bool {
 func formDir(d contract.AttemptDirs) string { return filepath.Join(d.Scratch, "anygpu") }
 
 // installForm prepares what a derived form adds to the job's environment.
-func installForm(l *contract.Launch, d contract.AttemptDirs) (func(env map[string]string), error) {
+// version is this machine's, as its inventory says it.
+func installForm(l *contract.Launch, d contract.AttemptDirs, version string) (func(env map[string]string), error) {
 	if !gpuForm(l) {
 		return func(map[string]string) {}, nil
 	}
-	// A worker updated while the job was staging starts it over. What proves
+	// A worker or a system updated while the job was staging starts it over. What proves
 	// a form, and what its result is marked with, is what it was granted under.
-	if l.FormVersion != "" && l.FormVersion != anygpu.Version() {
+	if l.FormVersion != "" && l.FormVersion != version {
 		return nil, &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: contract.CauseImplementationChanged,
-			Reason: "the worker's GPU translation changed after placement"}}
+			Reason: "the machine's GPU translation or driver changed after placement"}}
 	}
 	mode := anygpu.Run
 	switch {
@@ -137,6 +138,13 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 	if err != nil {
 		log.Printf("worker: %v: %v", a.ref, err)
 	}
+	unseen := ""
+	if wd, ok := workdir(a.dirs.Work, a.launch.Workdir); ok {
+		unseen = anygpu.Unseen(a.launch.Command, wd)
+	}
+	if unseen != "" {
+		r.Unchecked = append([]string{anygpu.NotSeen(unseen)}, r.Unchecked...)
+	}
 	res.Form = &contract.FormReport{Random: r.Random > 0, Checked: r.Checked, Skipped: r.Skipped, Kinds: r.Kinds, NeverJudged: len(r.Never),
 		Unchecked: r.Unchecked[:min(len(r.Unchecked), 20)], Blank: r.Blank[:min(len(r.Blank), 20)], Never: r.Never[:min(len(r.Never), 20)]}
 	if len(r.Mismatch) > 0 {
@@ -158,6 +166,9 @@ func (w *worker) formResult(a *attempt, res *contract.AttemptResult) {
 		return
 	case res.Success && !r.Loaded:
 		res.Form.Refused = "its GPU work does not go through PyTorch"
+		if unseen != "" {
+			res.Form.Refused = "it starts Python without the translation: " + unseen
+		}
 	default:
 		return
 	}

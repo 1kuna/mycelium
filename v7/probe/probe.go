@@ -94,7 +94,7 @@ func (p *local) Inventory(ctx context.Context) (contract.Inventory, error) {
 	}
 	inv.Kind = kind(devices)
 	if len(devices) > 0 {
-		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, anygpu.Version()
+		inv.Forms, inv.FormVersion = []string{contract.FormGPU}, formVersion(devices)
 	}
 	inv.Fingerprint = keptFingerprint(p.cfg.StateRoot, inv, osVersion())
 	p.mu.Lock()
@@ -157,6 +157,23 @@ func keptFingerprint(stateRoot string, inv contract.Inventory, osVer string) str
 		log.Printf("probe: keep this machine's fingerprint: %v", err)
 	}
 	return now
+}
+
+// formVersion is what a proof of a rebuilt program holds for: the translation,
+// and the GPUs and drivers here. Apple's GPU math comes with macOS, so a proof
+// from before an update says nothing of the machine after it.
+func formVersion(devices []contract.Device) string {
+	var systems []string
+	for _, d := range devices {
+		systems = append(systems, d.System)
+	}
+	slices.Sort(systems)
+	h := sha256.New()
+	fmt.Fprintln(h, anygpu.Version())
+	for _, s := range slices.Compact(systems) {
+		fmt.Fprintln(h, s)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // fingerprint changes with hardware, drivers or the OS release; a change

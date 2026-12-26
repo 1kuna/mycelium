@@ -201,6 +201,7 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 				d.Fault = "not_seen_by_driver"
 			default:
 				d.Fingerprint = row[2] + " " + row[1] + " driver " + row[4]
+				d.System = row[2] + " driver " + row[4]
 				if mib, err := strconv.ParseUint(row[3], 10, 64); err == nil {
 					d.MemoryBytes = mib << 20
 				} else {
@@ -220,6 +221,7 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		}
 		d := contract.Device{ID: "xpu:" + strconv.Itoa(i), Platform: "xpu", Selector: strconv.Itoa(i), Identity: g.addr, MemoryBytes: total,
 			Fingerprint: readTrim(filepath.Join("/sys/bus/pci/devices", g.addr, "device")) + " xe " + osVersion()}
+		d.System = d.Fingerprint
 		if err != nil {
 			d.Fault = "memory_unreadable"
 		}

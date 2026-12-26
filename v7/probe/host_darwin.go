@@ -251,6 +251,7 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		devs = append(devs, contract.Device{
 			ID: fmt.Sprintf("metal:%d", len(devs)), Platform: "metal", Selector: "mps", Identity: model,
 			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, osVersion()), MemoryBytes: ram, Unified: true,
+			System: strings.Join(strings.Fields(model)[:min(2, len(strings.Fields(model)))], " ") + " macOS " + osVersion(), // M4 and M4 Pro have the same GPU cores
 		})
 	}
 	return devs, nil
