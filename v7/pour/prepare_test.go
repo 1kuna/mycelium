@@ -233,6 +233,85 @@ func TestProductionGetsTheRAMForItsEnvironment(t *testing.T) {
 	}
 }
 
+// ranShort is a machine with a GPU where the build of env ran short with n GiB.
+func ranShort(id string, ram, n uint64) contract.MachineView {
+	m := box(id, 16, ram, "linux", gpu("cuda:0", "cuda", 24))
+	m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"env": {State: contract.EnvironmentFailed, ShortRAM: n * gb, RetryRAM: &contract.BuildRAMWait{Room: n * gb}}}
+	return m
+}
+
+// needsEnv is production that needs env.
+func needsEnv() *truth {
+	j := onGPU(work("next", time.Minute, 1, 1, "linux"), "cuda", 1)
+	j.v.Class, j.v.Variants[0].Environment = "production", &contract.EnvironmentRecipe{Key: "env", StagingEstimate: gb}
+	return j
+}
+
+// runs submits a job that has run on m for ago and is known to take est.
+func (w *world) runs(j *truth, m string, ago, est time.Duration) {
+	j.n, j.done = 1, ago.Seconds()/j.run[0].Seconds()
+	j.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: j.v.ID, Attempt: 1}, Machine: m, Class: j.v.Class, Cores: 1, Threads: 1, Expected: map[string]uint64{"ram": j.ram}, StartedAt: w.now.Add(-ago)}
+	for _, m := range w.machines {
+		w.seen[w.key(j, 0, m.ID)] = contract.Estimate{Duration: est, Success: 1, Samples: 20, Cores: 1, SaveTime: contract.Unknown}
+	}
+	w.submit(j)
+}
+
+// A build stops work only where that gets it room soonest, keeps that room and
+// no other, and leaves the rest alone.
+func TestABuildClearsOneMachine(t *testing.T) {
+	low := func(j *truth) *truth {
+		j.v.Class, j.v.Priority, j.v.Preemptible = "experiment", "low", true
+		return j
+	}
+	for name, c := range map[string]struct {
+		put        func(*world)
+		ram, short uint64 // GiB, of b and that it ran short with there
+		stops      int
+	}{
+		// It kept room on a, so the jobs stopped on b started there again.
+		"a has room in ten minutes, b once work stops": {func(w *world) {
+			for i := range 4 {
+				j := work(fmt.Sprint("a-", i), time.Hour, 1, 16, "linux")
+				j.v.Class = "production"
+				w.runs(j, "a", 50*time.Minute, time.Hour)
+				w.runs(low(work(fmt.Sprint("b-", i), 9*time.Hour, 1, 16, "linux")), "b", 50*time.Minute, 9*time.Hour)
+			}
+		}, 64, 20, 2},
+		"work is on its way out on b": {func(w *world) {
+			for i := range 4 {
+				w.runs(low(work(fmt.Sprint("a-", i), time.Hour, 1, 16, "linux")), "a", 30*time.Minute, time.Hour)
+				j := low(work(fmt.Sprint("b-", i), time.Hour, 1, 16, "linux"))
+				w.runs(j, "b", 30*time.Minute, time.Hour)
+				if i < 2 {
+					j.on.Stopping, j.on.StopFor, j.on.ReleaseBy, j.leaves = true, "next", t0.Add(time.Minute), t0.Add(10*time.Second)
+				}
+			}
+		}, 64, 20, 0},
+		"b is about to have room by itself": {func(w *world) {
+			for i := range 4 {
+				w.runs(low(work(fmt.Sprint("a-", i), 9*time.Hour, 1, 16, "linux")), "a", 30*time.Minute, 9*time.Hour)
+				w.runs(work(fmt.Sprint("b-", i), time.Hour, 1, 16, "linux"), "b", time.Hour-time.Second, time.Hour)
+			}
+		}, 64, 20, 0},
+		// It was tried on a time and again.
+		"b showed that a is too small": {func(w *world) {
+			w.runs(low(work("a-0", 9*time.Hour, 1, 40, "linux")), "a", 30*time.Minute, 9*time.Hour)
+			j := work("b-0", time.Hour, 1, 64, "linux")
+			j.v.Class = "production"
+			w.runs(j, "b", 30*time.Minute, time.Hour)
+		}, 128, 90, 0},
+	} {
+		w := newWorld(ranShort("a", 64, 20), ranShort("b", c.ram, c.short))
+		c.put(w)
+		w.submit(needsEnv())
+		pl := New().Plan(w.snapshot())
+		if o := pl.Openings["next"]; len(pl.Stops) != c.stops || pl.Build("a", "env") != nil || o == nil || o.Machine != "b" {
+			t.Errorf("%s: it stops %+v, builds %+v on a, and keeps room by %+v", name, pl.Stops, pl.Build("a", "env"), o)
+		}
+	}
+}
+
 // A machine that can't give a build more RAM than it ran short with is out of
 // its job's way, and the status says so.
 func TestGivenUpBuildGoesElsewhere(t *testing.T) {
