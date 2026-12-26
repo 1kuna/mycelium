@@ -175,6 +175,25 @@ func TestOnlyVotersConfirm(t *testing.T) {
 	}
 }
 
+func TestTheHomeKeepsAnAddressItHas(t *testing.T) {
+	t.Parallel()
+	f := newFleet(t, "home", "b")
+	f.start("home", true)
+	f.start("b", false)
+	home, r := f.members["home"], f.members["b"].Report()
+	_, port, _ := net.SplitHostPort(home.cfg.Listen)
+	from := net.IPv4(127, 0, 0, 1)
+	for _, c := range []struct{ was, here, now string }{
+		{"", "127.0.0.1", "127.0.0.1"}, {"127.0.0.1", "192.0.2.1", "127.0.0.1"}, {"192.0.2.2", "127.0.0.1", "127.0.0.1"},
+	} {
+		must(t, home.Raft.AddVoter(home.ID(), raft.ServerAddress(net.JoinHostPort(c.was, port)), 0, 0).Error())
+		f.group.Hear(r, from, net.ParseIP(c.here))
+		if at := home.addressOf(home.ID()); at != raft.ServerAddress(net.JoinHostPort(c.now, port)) {
+			t.Errorf("at %q, and reached at %s, it is noted at %s", c.was, c.here, at)
+		}
+	}
+}
+
 // The group finds its members, replaces one that dies, and goes home.
 func TestTheGroupKeepsThreeMembers(t *testing.T) {
 	t.Parallel()

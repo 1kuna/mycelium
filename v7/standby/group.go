@@ -284,7 +284,9 @@ func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 	case now.same:
 		copy = contract.CopySame
 	}
-	if _, port, err := net.SplitHostPort(g.Node.cfg.Listen); err == nil && here != nil {
+	// With several networks, each member can reach this machine at another address.
+	// Any that it still has will do, or they would change it in turn for ever.
+	if _, port, err := net.SplitHostPort(g.Node.cfg.Listen); err == nil && here != nil && !has(g.Node.addressOf(g.self())) {
 		g.place(servers, g.self(), net.JoinHostPort(here.String(), port))
 	}
 	at := net.JoinHostPort(from.String(), strconv.Itoa(r.Port))
@@ -306,6 +308,13 @@ func (g *Group) Hear(r Report, from, here net.IP) (copy string) {
 		delete(g.ordered, MachineOf(id))
 	}
 	return copy
+}
+
+// has reports whether this machine has the address.
+func has(at raft.ServerAddress) bool {
+	host, _, _ := net.SplitHostPort(string(at))
+	all, _ := net.InterfaceAddrs()
+	return slices.ContainsFunc(all, func(a net.Addr) bool { n, ok := a.(*net.IPNet); return ok && n.IP.Equal(net.ParseIP(host)) })
 }
 
 const changeWait = 10 * time.Second
