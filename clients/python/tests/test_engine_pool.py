@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import redirect_stderr
+import io
 import importlib.util
 import unittest
 
@@ -110,6 +112,16 @@ class PoolTests(unittest.IsolatedAsyncioTestCase):
         pool.release(first)
         await asyncio.gather(second, third)
         self.assertIn(limited, pool.turns)
+
+
+class UsageTests(unittest.TestCase):
+    def test_missing_server_reports_usage(self):
+        for remainder in ([], ["--"]):
+            with self.subTest(remainder=remainder), redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit) as raised:
+                    engine.main(["--window", "1024", *remainder])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("the server command", stderr.getvalue())
 
 
 if __name__ == "__main__":

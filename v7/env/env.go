@@ -1755,8 +1755,12 @@ func (c *Cache) qualify(ctx context.Context, routes *Cache, r contract.EnvReques
 			verdict := base
 			verdict.At, verdict.Failed = time.Now().UTC(), reason
 			rec, _ := json.Marshal(verdict)
-			if os.MkdirAll(filepath.Dir(failed), 0700) == nil {
-				_ = writeFile(failed, rec)
+			saveErr := os.MkdirAll(filepath.Dir(failed), 0700)
+			if saveErr == nil {
+				saveErr = writeFile(failed, rec)
+			}
+			if saveErr != nil {
+				fmt.Fprintln(logs, "could not save the failed qualification")
 			}
 		}
 		return err

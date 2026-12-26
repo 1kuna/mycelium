@@ -224,6 +224,26 @@ func TestCachedWheelEvictionKeepsPathsOutOfJobLogs(t *testing.T) {
 	}
 }
 
+func TestDamagedEnvironmentMarkerReportsRebuild(t *testing.T) {
+	c, _, _ := newCache(t)
+	const key = "fixture"
+	dir := c.envDir(key)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	if m, err := c.readCheckedWheels(t.Context(), key, &logs); m.Key != "" || err != nil || logs.Len() != 0 {
+		t.Fatalf("unpublished environment: marker=%+v, err=%v, logs=%q", m, err, logs.String())
+	}
+	if err := os.WriteFile(filepath.Join(dir, markerFile), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := c.readCheckedWheels(t.Context(), key, &logs)
+	if m.Key != "" || err != nil || logs.String() != "environment fixture: ignoring an invalid build marker\n" {
+		t.Fatalf("damaged environment: marker=%+v, err=%v, logs=%q", m, err, logs.String())
+	}
+}
+
 func TestPublishedUVCacheMigration(t *testing.T) {
 	req := uvRecipe(t)
 	r := &stepRunner{}
@@ -565,3 +585,23 @@ func (s *shelf) Entries() []contract.CacheEntry {
 }
 
 func (s *shelf) Remove(context.Context, string) error { s.gone = true; return nil }
+
+func TestQualificationReportsFailureReceiptWrite(t *testing.T) {
+	x := fixtureExtension(t, "true")
+	x.Variants[0].Baselines = nil
+	x.Baselines = nil
+	x.PlatformBaselines = nil
+	c, _, _ := newCache(t)
+	if err := os.WriteFile(filepath.Join(c.root, failedDir), []byte("blocked"), 0600); err != nil {
+		t.Fatal("could not block verdict publication")
+	}
+	req := contract.EnvRequest{Extension: x, Target: x.Variants[0].Target, Recheck: true}
+	var logs bytes.Buffer
+	err := c.qualify(t.Context(), c, req, contract.Activation{Dir: t.TempDir()}, &logs)
+	if err == nil || !strings.Contains(err.Error(), "has no baseline") {
+		t.Fatal("qualification lost the original verdict")
+	}
+	if !strings.Contains(logs.String(), "could not save the failed qualification") || strings.Contains(logs.String(), c.root) {
+		t.Fatal("qualification should report the receipt failure without publishing its path")
+	}
+}

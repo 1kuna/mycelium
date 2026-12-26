@@ -31,7 +31,11 @@ func (m marker) needsWheelCheck() bool {
 func (c *Cache) readCheckedWheels(ctx context.Context, key string, logs io.Writer) (marker, error) {
 	dir := c.envDir(key)
 	m, err := readMarker(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return marker{}, nil
+	}
 	if err != nil || m.Key != key {
+		fmt.Fprintf(logs, "environment %s: ignoring an invalid build marker\n", short(key))
 		return marker{}, nil
 	}
 	if !m.needsWheelCheck() {

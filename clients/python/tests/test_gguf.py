@@ -199,8 +199,24 @@ class GGUFTests(unittest.TestCase):
         with (patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_GPU_COUNT="1"),
               patch.object(llama.platform, "machine", return_value="arm64"),
               patch.object(llama.urllib.request, "urlopen", return_value=BytesIO(b"broken")),
-              patch.object(llama.Path, "open", return_value=BytesIO()),
+              patch.object(llama.tempfile, "TemporaryFile", return_value=BytesIO()),
               patch.object(llama.tarfile, "open") as unpack,
               self.assertRaisesRegex(ValueError, "digest mismatch")):
             llama.install()
         unpack.assert_not_called()
+
+    def test_runtime_archive_is_removed_after_checksum_failure(self):
+        import tempfile
+        from io import BytesIO
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.dict(os.environ, MYCE_PLATFORM="metal", MYCE_GPU_COUNT="1"),
+              patch.object(llama.platform, "machine", return_value="arm64"),
+              patch.object(llama.urllib.request, "urlopen", return_value=BytesIO(b"broken"))):
+            previous = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                    llama.install()
+                self.assertEqual(os.listdir(tmp), [])
+            finally:
+                os.chdir(previous)

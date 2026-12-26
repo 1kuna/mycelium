@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -601,6 +602,42 @@ func TestDevExitCodeAndUsage(t *testing.T) {
 	}
 	if code := Session(context.Background(), []string{"sh"}, strings.NewReader(""), io.Discard, &out); code != 2 {
 		t.Fatalf("missing -- gave exit %d", code)
+	}
+}
+
+func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
+	workerErr := errors.New("fixture worker failed")
+	closed := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard,
+			func(Options) (Running, error) {
+				return Running{
+					Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+						_, _ = io.WriteString(w, `{"machines":[]}`)
+					}),
+					Workers: func(context.Context, string) error { return workerErr },
+					Close:   func() error { close(closed); return nil },
+				}, nil
+			})
+		if code != 1 {
+			done <- fmt.Errorf("startup returned exit %d, want 1: %v", code, err)
+			return
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, workerErr) {
+			t.Fatalf("startup returned %v, want %v", err, workerErr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("startup hung after the worker stopped")
+	}
+	select {
+	case <-closed:
+	default:
+		t.Fatal("test queue did not close")
 	}
 }
 

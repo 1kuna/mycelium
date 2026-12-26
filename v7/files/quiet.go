@@ -60,16 +60,31 @@ func (q Quiet) String() string {
 // ReadQuiet returns the current request, or the zero Quiet. A file that
 // can't be read limits nothing.
 func ReadQuiet() Quiet {
+	q, _ := ReadQuietStatus()
+	return q
+}
+
+// ReadQuietStatus distinguishes unreadable state from an inactive limit.
+func ReadQuietStatus() (Quiet, error) {
 	var q Quiet
 	path, err := quietPath("quiet.json")
 	if err != nil {
-		return Quiet{}
+		return Quiet{}, err
 	}
 	data, err := os.ReadFile(path)
-	if err != nil || json.Unmarshal(data, &q) != nil || !q.Active() {
-		return Quiet{}
+	if errors.Is(err, os.ErrNotExist) {
+		return Quiet{}, nil
 	}
-	return q
+	if err != nil {
+		return Quiet{}, err
+	}
+	if err := json.Unmarshal(data, &q); err != nil {
+		return Quiet{}, err
+	}
+	if !q.Active() {
+		return Quiet{}, nil
+	}
+	return q, nil
 }
 
 // SetQuiet replaces the current request. The zero Quiet ends it.

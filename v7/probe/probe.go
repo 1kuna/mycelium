@@ -26,19 +26,24 @@ import (
 	"mycelium/v7/runtime"
 )
 
-// Local is the prober for this machine.
-func Local(cfg contract.NodeConfig) contract.Prober {
-	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure()}
+// Local is the prober for this machine. The caller closes it when done.
+func Local(cfg contract.NodeConfig) *local {
+	ctx, stop := context.WithCancel(context.Background())
+	p := &local{cfg: cfg, signals: make(chan contract.HostSignal, 16), pressure: openPressure(),
+		stop: stop, done: make(chan struct{})}
 	p.cpu.base.busy, p.cpu.base.total, _ = readCPU() // the first sample's base
-	go p.watch()
+	go p.watch(ctx)
 	return p
 }
 
 type local struct {
 	cfg     contract.NodeConfig
 	signals chan contract.HostSignal
+	stop    context.CancelFunc
+	done    chan struct{}
 
 	mu       sync.Mutex
+	closed   bool
 	inv      *contract.Inventory
 	cpu      cpuMeter
 	lastAt   time.Time
@@ -51,7 +56,18 @@ func (p *local) Signals() <-chan contract.HostSignal { return p.signals }
 
 func (p *local) AllowSleep() { allowSleep() }
 
+// Close stops this probe's watcher and releases its pressure reader.
+func (p *local) Close() {
+	p.stop()
+	<-p.done
+}
+
 func (p *local) emit(s contract.HostSignal) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
 	select {
 	case p.signals <- s:
 	default: // the next sample carries the same state
@@ -61,7 +77,12 @@ func (p *local) emit(s contract.HostSignal) {
 // CurrentInventory takes one local reading without starting a watcher.
 // stateRoot is the installed worker's, whose fingerprint it reports.
 func CurrentInventory(ctx context.Context, stateRoot string) (contract.Inventory, error) {
-	return (&local{cfg: contract.NodeConfig{StateRoot: stateRoot}}).Inventory(ctx)
+	return InventoryFor(ctx, contract.NodeConfig{StateRoot: stateRoot})
+}
+
+// InventoryFor takes one reading using the supplied worker configuration.
+func InventoryFor(ctx context.Context, cfg contract.NodeConfig) (contract.Inventory, error) {
+	return (&local{cfg: cfg}).Inventory(ctx)
 }
 
 // Inventory reads the machine's hardware, devices, tools and isolation.
@@ -206,7 +227,7 @@ func (p *local) Sample(ctx context.Context, attempts []contract.Process, memory 
 	}
 	s.DiskStale = p.cfg.StateRoot != "" && !state || p.cfg.CacheRoot != "" && !cache
 
-	o := ownerSignals()
+	o := ownerSignals(ctx)
 	s.Owner = pres
 	s.Owner.OnExternal, s.Owner.Cool = o.ac, o.cool
 	if pres.Personal {
@@ -312,12 +333,22 @@ func (m *cpuMeter) idle(now cpuTicks, at time.Time) float64 {
 // next sample: the owner's return on a personal machine (MY-65 freezes
 // within a second) and the machine waking. Sleep notices arrive from the
 // platform as they happen.
-func (p *local) watch() {
+func (p *local) watch(ctx context.Context) {
+	defer close(p.done)
+	defer func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.pressure.close()
+		p.closed = true
+		close(p.signals)
+	}()
 	sleepSoon := sleepNotices()
 	awake, asleep := clocks()
 	period := watchPeriod
-	for {
+	for ctx.Err() == nil {
 		select {
+		case <-ctx.Done():
+			return
 		case <-sleepSoon:
 			p.emit(contract.SignalSleepSoon)
 		case <-time.After(period):
@@ -333,7 +364,7 @@ func (p *local) watch() {
 		if inv == nil || !presence(p.cfg, inv.Chassis).Personal {
 			continue
 		}
-		o := ownerSignals()
+		o := ownerSignals(ctx)
 		p.mu.Lock()
 		was := p.here
 		here := p.ownerHere(o.idle, period)

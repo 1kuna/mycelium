@@ -1,6 +1,7 @@
 """Attempt main for a project gateway. Only the local engine receives prompts."""
 import asyncio
 from collections import deque
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -322,15 +323,19 @@ async def complete(session, ws, engine, headers, request, pool, *, qualified, st
 
 async def relay(session, ws, engine, headers, stopping, *, qualified=False):
     active = {}
+    reports = set()
     pool = None if qualified else Pool.load("engine.json", lambda: report())
     sent = None
+    closing = False
 
     def report():
         nonlocal sent
         frame = pool.load_frame()
-        if frame != sent and not ws.closed:
+        if frame != sent and not closing and not ws.closed:
             sent = frame
-            asyncio.ensure_future(ws.send_json(frame))
+            task = asyncio.create_task(ws.send_json(frame))
+            reports.add(task)
+            task.add_done_callback(reports.discard)
 
     async def drain():
         await stopping.wait()
@@ -372,7 +377,11 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             active[request_id] = request, task
             task.add_done_callback(lambda _, key=request_id: active.pop(key, None))
     finally:
+        closing = True
         shutdown.cancel()
+        pending_reports = tuple(reports)
+        for task in pending_reports:
+            task.cancel()
         remaining = []
         for request, task in active.values():
             remaining.append(task)
@@ -381,7 +390,7 @@ async def relay(session, ws, engine, headers, stopping, *, qualified=False):
             else:
                 task.cancel()
         # A reconnect must not advertise capacity from the previous socket.
-        await asyncio.gather(shutdown, *remaining, return_exceptions=True)
+        await asyncio.gather(shutdown, *remaining, *pending_reports, return_exceptions=True)
 
 
 def gateway_identity():
@@ -431,8 +440,13 @@ async def main(origin, *, qualified=False):
         if connecting:
             main_task.cancel()
 
+    def notice(message):
+        with suppress(OSError, ValueError):  # stderr is advisory
+            print(message, file=sys.stderr)
+
     signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(stop))
     delay = 0.25
+    disconnected = False
     timeout = ClientTimeout(total=None if qualified else 1800, connect=1800)
     async with ClientSession(timeout=timeout, trust_env=False) as session:
         # A socket loss is not a command failure. Keep the same engine and
@@ -445,6 +459,9 @@ async def main(origin, *, qualified=False):
                     connecting = False
                     if qualified and ws.protocol != QUALIFIED_TURN_PROTOCOL:
                         raise RuntimeError("gateway does not support the qualified turn contract")
+                    if disconnected:
+                        notice("serving relay: gateway connection restored")
+                        disconnected = False
                     delay = 0.25
                     await relay(session, ws, engine, headers, stopping, qualified=qualified)
                     if qualified and ws.close_code == MODEL_MISMATCH_CLOSE:
@@ -459,6 +476,11 @@ async def main(origin, *, qualified=False):
                     raise
             finally:
                 connecting = False
+            if stopping.is_set():
+                break
+            if not disconnected:
+                notice("serving relay: gateway unavailable, retrying")
+                disconnected = True
             try:
                 await asyncio.wait_for(stopping.wait(), timeout=delay)
             except asyncio.TimeoutError:

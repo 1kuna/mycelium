@@ -1273,6 +1273,7 @@ class Capacity:
         self.full_until = -math.inf
         self.waited = 0
         self.unoffered = []
+        self.unoffered_stale = False
         self.blocked = None  # why the queue last found no room, while chat waits
         for pool in pools:
             pool.capacity = self
@@ -1332,9 +1333,13 @@ class Capacity:
         entry = dict(recipe=pool.job.get("name"), weights=weights(pool.job), at=int(pool.clock()))
         previous = state.served.get(machine, {})
         if machine and (previous.get("weights") != entry["weights"] or entry["at"] - previous["at"] >= OFFER_SECONDS):
-            # Losing this record must not cost the engine its connection.
-            with contextlib.suppress(OSError):
+            # Keep the engine connected and tell the operator its history
+            # could not be saved.
+            try:
                 state.save(served={**state.served, machine: entry})
+            except OSError:
+                with contextlib.suppress(OSError, ValueError):  # stderr is advisory
+                    print("serving: could not save serving history", file=sys.stderr)
 
     async def check_offers(self):
         """Find lent machines that served these weights but fit no recipe now."""
@@ -1369,6 +1374,8 @@ class Capacity:
     def report(self):
         """What an operator needs when requests wait beside a free machine."""
         row = dict(unoffered_machines=self.unoffered)
+        if self.unoffered_stale:
+            row["unoffered_machines_stale"] = True
         waiting = self.full_since is not None or not targets(self.pools) and self.loading()
         if waiting and self.blocked:
             row["blocked"] = self.blocked
@@ -1433,10 +1440,12 @@ async def checking_offers(groups):
             for group in groups():
                 try:
                     await group.check_offers()
-                except (OSError, RuntimeError):
-                    pass
-                except Exception:
-                    traceback.print_exc()
+                except Exception as exc:
+                    group.unoffered_stale = True
+                    if not isinstance(exc, (OSError, RuntimeError)):
+                        traceback.print_exc()
+                else:
+                    group.unoffered_stale = False
             await asyncio.sleep(OFFER_SECONDS)
 
     async with background(run()):
@@ -1538,6 +1547,7 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
         loop = asyncio.get_running_loop()
         period = min(30, pools()[0].idle) if interval is None else interval
         next_check = next_idle = loop.time() + period
+        reported_failure = False
         while True:
             with contextlib.suppress(asyncio.TimeoutError):
                 # On Python 3.10/3.11 wait_for can swallow shutdown when the
@@ -1553,6 +1563,7 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
                 # Already due but busy engines must not spin the event loop.
                 delays = (delay for delay in idle_delays(current) if delay > 0)
                 next_idle = loop.time() + min(delays, default=period)
+                failed = False
                 for pool in current:
                     try:
                         if periodic:
@@ -1561,13 +1572,21 @@ async def maintain(lock, pools, wake, *, interval=None, refresh=None):
                             await pool.expire_idle()
                     except (OSError, RuntimeError, web.HTTPServiceUnavailable):
                         # Retiring children stay fenced until the next pass.
-                        continue
+                        failed = True
                 if periodic:
-                    with contextlib.suppress(OSError, RuntimeError, web.HTTPServiceUnavailable):
+                    try:
                         await handoff(pools())
+                    except (OSError, RuntimeError, web.HTTPServiceUnavailable):
+                        failed = True
                     if refresh:
                         refresh()
                     next_check = loop.time() + period
+                if failed and not reported_failure:
+                    with contextlib.suppress(OSError, ValueError):  # stderr is advisory
+                        print("serving: engine maintenance failed, retrying", file=sys.stderr)
+                    reported_failure = True
+                elif periodic and not failed:
+                    reported_failure = False
 
     task = asyncio.create_task(run())
     wake.set()  # Recover orphaned workflow-only children immediately.

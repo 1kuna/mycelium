@@ -478,10 +478,12 @@ func workerRole(args []string) (err error) {
 		}
 	}()
 	go install.HoldQueue(ctx, n, c, configPath)
+	p := probe.Local(n)
+	defer p.Close()
 	return runPlatformWorker(ctx, dev.WorkerConfig{
 		BinarySHA256: binary.SHA256, WorkerService: service,
 		Node: n, API: c, WorkerTransfer: c, Transfer: files.NewTransfer(n.Queue, token, hc),
-		Prober: probe.Local(n), Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
+		Prober: p, Clock: contract.SystemClock{}, Version: version, Installed: true, Off: off, Upgrade: upgrade, Replaced: replaced, Ends: install.SwitchingOff, Final: func() bool { return n.Here || install.Ending(configPath) }, OnDisk: func(ctx context.Context) (string, error) { return install.ReportedVersion(ctx, exe) }, Restart: reexec,
 		Storage: func() (float64, error) {
 			n, err := client.ReadInstalled(configPath)
 			return n.StorageGB, err

@@ -265,7 +265,7 @@ type owner struct {
 	ac, cool bool
 }
 
-func ownerSignals() owner {
+func ownerSignals(context.Context) owner {
 	var ac, battery C.int
 	C.myce_power(&ac, &battery)
 	o := owner{idle: -1, ac: ac != 0}
@@ -278,6 +278,8 @@ func ownerSignals() owner {
 }
 
 type pressureReading struct{}
+
+func (pressureReading) close() {}
 
 func openPressure() pressureReading { return pressureReading{} }
 

@@ -19,7 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.parse import urlsplit
 
 
@@ -92,6 +92,50 @@ def engine(origin):
     app.router.add_post("/v1/chat/completions", chat)
     web.run_app(app, host=socket.gethostbyname("localhost"), port=int(os.environ["MYCE_SIDECAR_PORT"]),
                 access_log=None, shutdown_timeout=0.1)
+
+
+@unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
+class RelayCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_disconnect_cancels_pending_load_reports(self):
+        from aiohttp import WSMsgType
+        from mycelium.relay import Pool, Turn, relay
+
+        writing = asyncio.Event()
+        writes = []
+
+        async def send(frame):
+            self.assertIn("load", frame)
+            writes.append(asyncio.current_task())
+            if len(writes) == 2:
+                writing.set()
+            await asyncio.Future()
+
+        async def messages():
+            yield SimpleNamespace(type=WSMsgType.TEXT, json=lambda: {"id": 1})
+            await asyncio.wait_for(writing.wait(), 1)
+
+        async def complete(session, ws, engine, headers, request, pool, **kwargs):
+            turn = Turn(1, 1, pool.window)
+            await pool.admit(turn)
+            pool.release(turn)
+
+        class Socket:
+            closed = False
+            __aiter__ = staticmethod(messages)
+            send_json = staticmethod(send)
+
+        def pool(filename, changed):
+            return Pool(8192, 4096, 1, changed)
+
+        try:
+            with patch.object(Pool, "load", side_effect=pool), patch("mycelium.relay.complete", complete):
+                await relay(None, Socket(), "", {}, asyncio.Event())
+            self.assertEqual(len(writes), 2)
+            self.assertTrue(all(task.cancelled() for task in writes), "load reports survived disconnect")
+        finally:
+            for task in writes:
+                task.cancel()
+            await asyncio.gather(*writes, return_exceptions=True)
 
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
@@ -1846,6 +1890,47 @@ class QualificationTests(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec("aiohttp"), "install the serving extra")
 class StartupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relay_reports_one_outage_and_its_recovery(self):
+        errors = io.StringIO()
+        await self.relay_outage(errors)
+        self.assertEqual(errors.getvalue().splitlines(), [
+            "serving relay: gateway unavailable, retrying",
+            "serving relay: gateway connection restored",
+        ])
+
+    async def test_relay_recovers_when_stderr_is_closed(self):
+        errors = io.StringIO()
+        errors.close()
+        await self.relay_outage(errors)
+
+    async def relay_outage(self, errors):
+        from mycelium import relay
+
+        session = MagicMock()
+        session.__aenter__.return_value = session
+        socket = MagicMock()
+        socket.__aenter__.return_value = Mock(close_code=1000)
+        session.ws_connect.side_effect = [OSError("private address"), OSError("private address"), socket]
+
+        async def stop_relay(session, ws, engine, headers, stopping, *, qualified):
+            stopping.set()
+
+        async def retry(wake, timeout):
+            wake.close()
+            raise asyncio.TimeoutError
+
+        env = {"MYCE_SIDECAR_ENGINE_URL": "http://engine.invalid", "MYCE_JOB_ID": "job", "MYCE_ATTEMPT": "1"}
+        with (patch.dict(os.environ, env, clear=True),
+              patch.object(relay, "gateway_identity", return_value=(None, {})),
+              patch.object(relay.signal, "signal"),
+              patch.object(relay, "ClientSession", return_value=session),
+              patch.object(relay.asyncio, "wait_for", retry),
+              patch.object(relay, "relay", stop_relay),
+              contextlib.redirect_stderr(errors)):
+            await relay.main("https://gateway.invalid")
+
+        self.assertEqual(session.ws_connect.call_count, 3)
+
     async def test_idle_deadlines_do_not_wait_for_periodic_maintenance(self):
         from mycelium.serving import Gateway, PoolState, maintain
 
@@ -1876,6 +1961,54 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(released["worker"], now + 0.2)
             client.get.assert_not_called()
             client.status.assert_not_called()
+
+    async def test_engine_maintenance_reports_retrying_after_a_failure(self):
+        from mycelium.serving import maintain
+
+        ran = asyncio.Event()
+        wake = asyncio.Event()
+        errors = io.StringIO()
+
+        async def fail():
+            ran.set()
+            raise OSError("private storage path")
+
+        pool = SimpleNamespace(expire_idle=fail)
+        with patch("mycelium.serving.idle_delays", return_value=()), contextlib.redirect_stderr(errors):
+            async with maintain(asyncio.Lock(), lambda: [pool], wake, interval=30):
+                await asyncio.wait_for(ran.wait(), 2)
+                ran.clear()
+                wake.set()
+                await asyncio.wait_for(ran.wait(), 2)
+        output = errors.getvalue()
+        self.assertEqual(output.splitlines().count("serving: engine maintenance failed, retrying"), 1)
+        self.assertNotIn("private storage path", output)
+
+    async def test_engine_maintenance_retries_with_unwritable_stderr(self):
+        from mycelium.serving import maintain
+
+        for failure in (OSError("closed descriptor"), ValueError("closed stream")):
+            with self.subTest(failure=type(failure).__name__):
+                wake = asyncio.Event()
+                settled = asyncio.Event()
+                expire_idle = AsyncMock(side_effect=[OSError("queue unavailable"), None])
+
+                async def attempt():
+                    try:
+                        await expire_idle()
+                    finally:
+                        if expire_idle.await_count == 1:
+                            wake.set()
+                        else:
+                            settled.set()
+
+                pool = SimpleNamespace(expire_idle=attempt)
+                stderr = Mock()
+                stderr.write.side_effect = failure
+                with patch("mycelium.serving.idle_delays", return_value=()), contextlib.redirect_stderr(stderr):
+                    async with maintain(asyncio.Lock(), lambda: [pool], wake, interval=30):
+                        await asyncio.wait_for(settled.wait(), 0.5)
+                self.assertEqual(expire_idle.await_count, 2)
 
     async def test_shutdown_during_initial_maintenance_wake(self):
         from mycelium.serving import maintain
@@ -2785,6 +2918,61 @@ class StartupTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(grown.wait(), 5)
             calmed.grow.assert_not_called()
             self.assertIn("TypeError: fault", errors.getvalue())
+
+    async def test_failed_offer_refresh_marks_the_last_report_stale(self):
+        from mycelium import serving
+
+        refreshed = asyncio.Event()
+        attempts = 0
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, _ = self.busy_group(tmp, {"only": 40})
+            group.unoffered = [{"machine": "worker"}]
+
+            async def check():
+                nonlocal attempts
+                attempts += 1
+                if attempts == 1:
+                    raise OSError("queue unreachable")
+                group.unoffered = []
+
+            async def wait(_):
+                refreshed.set()
+                await asyncio.Future()
+
+            group.check_offers = check
+            with patch.object(serving.asyncio, "sleep", wait):
+                async with serving.checking_offers(lambda: [group]):
+                    await asyncio.wait_for(refreshed.wait(), 5)
+                    self.assertEqual(group.report()["unoffered_machines"], [{"machine": "worker"}])
+                    self.assertTrue(group.report()["unoffered_machines_stale"])
+                refreshed.clear()
+                async with serving.checking_offers(lambda: [group]):
+                    await asyncio.wait_for(refreshed.wait(), 5)
+                    self.assertEqual(group.report()["unoffered_machines"], [])
+                    self.assertNotIn("unoffered_machines_stale", group.report())
+
+    def test_reports_failed_serving_history_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, _ = self.busy_group(tmp, {"only": 40})
+            pool, = group.pools
+            pool.state.path = Path(tmp)
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                group.record_served(pool, "worker")
+            self.assertEqual(pool.state.served, {})
+            self.assertIn("could not save serving history", errors.getvalue())
+            self.assertNotIn(tmp, errors.getvalue())
+
+    def test_serving_keeps_engine_when_history_and_stderr_are_unwritable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, group, _ = self.busy_group(tmp, {"only": 40})
+            pool, = group.pools
+            pool.state.path = Path(tmp)
+            errors = io.StringIO()
+            errors.close()
+            with contextlib.redirect_stderr(errors):
+                group.record_served(pool, "worker")
+            self.assertEqual(pool.state.served, {})
 
     async def test_reports_a_machine_that_lost_its_recipe(self):
         from mycelium.serving import Capacity, Gateway, PoolState

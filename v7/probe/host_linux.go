@@ -355,13 +355,20 @@ type owner struct {
 	ac, cool bool
 }
 
-func ownerSignals() owner {
-	return owner{idle: loginIdle(), ac: onMains(), cool: cool()}
+func ownerSignals(ctx context.Context) owner {
+	return owner{idle: loginIdle(ctx), ac: onMains(), cool: cool()}
 }
 
 type pressureReading struct {
 	file  *os.File
 	until time.Time
+}
+
+func (p *pressureReading) close() {
+	if p.file != nil {
+		p.file.Close()
+		p.file = nil
+	}
 }
 
 // The kernel notifies at most once per window, so a stall counts as current
@@ -400,19 +407,22 @@ func (p *pressureReading) read(now time.Time) bool {
 
 // loginIdle is the shortest idle time of an active graphical or terminal
 // session (logind's idle hint), or -1 when logind reports none.
-func loginIdle() time.Duration {
-	out, err := exec.Command("loginctl", "list-sessions", "--no-legend").Output()
+func loginIdle(ctx context.Context) time.Duration {
+	out, err := exec.CommandContext(ctx, "loginctl", "list-sessions", "--no-legend").Output()
 	if err != nil {
 		return -1
 	}
 	awake, _ := clocks()
 	best := time.Duration(-1)
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		if ctx.Err() != nil {
+			break
+		}
 		f := strings.Fields(line)
 		if len(f) == 0 {
 			continue
 		}
-		raw, err := exec.Command("loginctl", "show-session", f[0], "-p", "Active", "-p", "Class", "-p", "IdleHint", "-p", "IdleSinceHintMonotonic").Output()
+		raw, err := exec.CommandContext(ctx, "loginctl", "show-session", f[0], "-p", "Active", "-p", "Class", "-p", "IdleHint", "-p", "IdleSinceHintMonotonic").Output()
 		if err != nil {
 			continue
 		}

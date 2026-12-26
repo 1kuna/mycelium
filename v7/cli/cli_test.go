@@ -390,6 +390,28 @@ func TestConcurrentReceipts(t *testing.T) {
 	}
 }
 
+func TestQuietStatusReportsDamagedState(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	dir := filepath.Join(home, ".local", "share", "mycelium")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostic bytes.Buffer
+	s := stdio{out: &out, err: &diagnostic}
+	if err := quiet(t.Context(), s, nil); err != nil || out.String() != "off\n" {
+		t.Fatalf("missing state: %v, stdout %q", err, out.String())
+	}
+	out.Reset()
+	if err := os.WriteFile(filepath.Join(dir, "quiet.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := quiet(t.Context(), s, nil); err == nil || !strings.Contains(err.Error(), "quiet state") || out.Len() != 0 {
+		t.Fatalf("damaged state: %v, stdout %q", err, out.String())
+	}
+}
+
 // The options that keep stderr short still say why an upload is slow.
 func TestQuietNoticeWithIDOnly(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
