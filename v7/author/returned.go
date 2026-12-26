@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bufio"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -145,12 +146,19 @@ func unpackFile(root *os.Root, name string, h *tar.Header, data io.Reader) (err 
 	if err := root.MkdirAll(path.Dir(name), 0755); err != nil {
 		return err
 	}
-	out, err := root.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, fs.FileMode(h.Mode)&0777|0400)
+	// A valid archive digest does not prove that the tar member is complete.
+	// Publish only after copying it, preserving an earlier result on error.
+	tmp := path.Join(path.Dir(name), ".myce-unpack-"+rand.Text())
+	out, err := root.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode)&0777|0400)
 	if err != nil {
 		return err
 	}
+	defer root.Remove(tmp)
 	_, err = io.Copy(out, data)
-	return errors.Join(err, out.Close())
+	if err := errors.Join(err, out.Close()); err != nil {
+		return err
+	}
+	return root.Rename(tmp, name)
 }
 
 // Landed says where a job's files went.
