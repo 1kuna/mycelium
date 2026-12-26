@@ -221,9 +221,22 @@ func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []job
 func projectOutcome(ctx context.Context, out io.Writer, c *client.Client, project string, since time.Duration, asJSON bool) error {
 	q := url.Values{"jobs": {"all"}, "sections": {"jobs"}, "project": {project}}
 	if since > 0 {
-		q.Set("since", time.Now().Add(-since).UTC().Format(time.RFC3339Nano))
+		q.Set("since", since.String())
 	}
 	raw, err := c.Status(ctx, q.Encode())
+	var rejected *contract.APIError
+	if since > 0 && errors.As(err, &rejected) && rejected.Code == "status_query_invalid" {
+		// Older queues only accept an absolute cutoff. Use their own clock.
+		var clock struct{ Now time.Time }
+		if readErr := c.Call(ctx, http.MethodGet, "/api/status?sections=work", nil, &clock); readErr != nil {
+			return readErr
+		}
+		if clock.Now.IsZero() {
+			return err
+		}
+		q.Set("since", clock.Now.Add(-since).UTC().Format(time.RFC3339Nano))
+		raw, err = c.Status(ctx, q.Encode())
+	}
 	if err != nil {
 		return err
 	}
@@ -642,6 +655,10 @@ func waitJobs(ctx context.Context, c *client.Client, ids []string, stopForAction
 					stalled[w.ID] = outcome{w.ID, w.Stall.String() + "; next: " + w.Stall.Action(w.ID)}
 				}
 				continue
+			}
+			if release := releases[w.ID]; release != nil {
+				release()
+				delete(releases, w.ID)
 			}
 			delete(stalled, w.ID)
 			delete(pending, ids[i])

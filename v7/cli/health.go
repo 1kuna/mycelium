@@ -274,7 +274,7 @@ func printReliability(out io.Writer, r *contract.Reliability) {
 	if r == nil || r.Ran == 0 {
 		return
 	}
-	fmt.Fprintf(out, "Mycelium delayed or broke %d of %d jobs that ran (%.1f%%), %d of them after the command had started.\n",
+	fmt.Fprintf(out, "Mycelium delayed or broke %d of %d jobs with an attempt that ended (%.1f%%). For %d of those jobs, the command had already started.\n",
 		r.Affected, r.Ran, 100*float64(r.Affected)/float64(r.Ran), r.Interrupted)
 	for _, t := range r.Faults {
 		fmt.Fprintf(out, "  %s: %d %s, %d %s, %.1f h.\n", strings.ReplaceAll(t.Cause, "_", " "),

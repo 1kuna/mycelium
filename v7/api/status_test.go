@@ -193,7 +193,7 @@ func TestStatusDocument(t *testing.T) {
 	if room.Reason != "waiting_for_room (owner mycelium) on m1: room frees (expected to clear by 2026-12-08T12:10:00Z)" || room.Since == nil || !room.Since.Equal(t0.Add(-3*time.Hour)) {
 		t.Errorf("waiting job = %+v", room)
 	}
-	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: inspect m2 with myce host status m2 --history" {
+	if s.Detail != "attention: m2 ended 2 retained jobs with host faults; next: check m2 and the retained job failures with myce status --history" {
 		t.Errorf("detail = %q", s.Detail)
 	}
 	data, _ := json.Marshal(s)
@@ -216,6 +216,18 @@ func TestIdleAlertNeedsFreshCheckin(t *testing.T) {
 		if a.Code == "idle_while_waiting" {
 			t.Fatalf("alerted before a fresh check-in: %+v", a)
 		}
+	}
+}
+
+func TestQuarantineAlertPointsToDeviceInventory(t *testing.T) {
+	v := contract.View{At: t0, Machines: []contract.MachineView{{
+		ID: "worker", Fresh: true, Sample: contract.Sample{At: t0},
+		Inventory: contract.Inventory{Devices: []contract.Device{{ID: "cuda:0", Fault: "driver_unavailable"}}},
+	}}}
+	doc := (&server{}).document(v, statusQuery{jobs: "active", sections: []string{"machines"}})
+	if !strings.Contains(doc.Detail, "myce status --sections machines") ||
+		doc.Rows[0].ID != "worker" || doc.Rows[0].Devices[0].Reason != "driver_unavailable" {
+		t.Fatalf("quarantine recovery: %q, machine rows: %+v", doc.Detail, doc.Rows)
 	}
 }
 
@@ -459,6 +471,28 @@ func TestStatusAndWatchHonorGzipPreference(t *testing.T) {
 			if got := w.Header().Get("Content-Encoding"); w.Code != http.StatusOK || got != tc.encoding {
 				t.Errorf("%s with %q: status %d, encoding %q, want %q", path, tc.header, w.Code, got, tc.encoding)
 			}
+		}
+	}
+}
+
+func TestStatusRelativeWindowUsesQueueClock(t *testing.T) {
+	f := newFake()
+	now := time.Date(2027, time.January, 1, 0, 30, 0, 0, time.UTC)
+	cutoff := now.Add(-time.Hour)
+	project := contract.Spec{Project: "sample"}
+	f.view = contract.View{At: now, Jobs: []contract.Job{
+		{ID: "in", Spec: project, State: contract.StateSucceeded, Queued: cutoff},
+		{ID: "out", Spec: project, State: contract.StateSucceeded, Queued: cutoff.Add(-time.Nanosecond)},
+	}}
+	h := Handler(f, fakeBlobs{}, Options{Token: token})
+	for _, since := range []string{"1h", cutoff.Format(time.RFC3339Nano)} {
+		r := serve(h, call{method: "GET", path: "/api/status?project=sample&jobs=all&since=" + since})
+		var doc statusDoc
+		if err := json.Unmarshal(r.Body.Bytes(), &doc); err != nil {
+			t.Fatal(err)
+		}
+		if r.Code != 200 || doc.JobsPage == nil || doc.JobsPage.Total != 1 || len(doc.Jobs) != 1 || doc.Jobs[0].ID != "in" {
+			t.Fatalf("since %s: HTTP %d, %s", since, r.Code, r.Body)
 		}
 	}
 }

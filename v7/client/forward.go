@@ -36,5 +36,9 @@ func (c *Client) Forward(w http.ResponseWriter, r *http.Request, path string) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		// The status may already be on the wire. Abort the response so a
+		// truncated upstream body cannot look like a complete page.
+		panic(http.ErrAbortHandler)
+	}
 }

@@ -321,8 +321,17 @@ func unknownField(err error) string {
 }
 
 func reply(w http.ResponseWriter, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		fail(w, err)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		if f, ok := w.(*failure); ok {
+			f.cause = err
+		}
+	}
 }
 
 // messages are the public texts of the codes this package writes itself. A

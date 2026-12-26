@@ -13,7 +13,7 @@
    the last hour, then the same facts as plain lists. */
 :root{
   --ground:#e6edf1; --ink:#10233a; --soft:#4a6079; --line:#c3d0db;
-  --blue:#2f62ad; --deep:#1f4a8a; --grain:#cf4327; --spent:#7f95ad; --quiet:#8a97a5;
+  --blue:#2f62ad; --deep:#1f4a8a; --grain:#cf4327; --alert:#ab3620; --spent:#7f95ad; --quiet:#8a97a5;
   --say:"Iowan Old Style","Palatino Linotype",Palatino,"Book Antiqua",Georgia,serif;
   --text:"Avenir Next",Avenir,"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
   --out:cubic-bezier(.23,1,.32,1);
@@ -21,7 +21,7 @@
 }
 @media (prefers-color-scheme:dark){:root{
   --ground:#070e1a; --ink:#e6eefa; --soft:#93a6be; --line:#1d2c42;
-  --blue:#69a3ff; --deep:#8fbcff; --grain:#ff8a5c; --spent:#5d7594; --quiet:#6d7b8c;
+  --blue:#69a3ff; --deep:#8fbcff; --grain:#ff8a5c; --alert:#ff8a5c; --spent:#5d7594; --quiet:#6d7b8c;
   color-scheme:dark;
 }}
 *{box-sizing:border-box}
@@ -32,7 +32,7 @@ header{padding-top:max(26px,env(safe-area-inset-top,0px))}
 h1{font:400 clamp(27px,4.3vw,46px)/1.1 var(--say);letter-spacing:-.012em;margin:0;text-wrap:balance}
 .sum{margin:8px 0 0;color:var(--soft);font-size:clamp(15px,1.5vw,17px)}
 .sum b{color:var(--ink);font-weight:600}
-.lost{margin:8px 0 0;color:var(--grain);font-weight:600}
+.lost{margin:8px 0 0;color:var(--alert);font-weight:600}
 #stage{position:relative;height:clamp(400px,62vh,700px);margin-top:4px}
 #stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
 #tip{position:absolute;left:0;top:0;max-width:260px;padding:10px 12px;background:var(--ink);color:var(--ground);border-radius:10px;font-size:13px;line-height:1.4;pointer-events:none;opacity:0;transition:opacity 140ms var(--out)}
@@ -49,6 +49,7 @@ h2{font:400 22px/1.2 var(--say);margin:0 0 10px}
 .plot .used{fill:var(--blue);fill-opacity:.62}
 .plot .edge{fill:none;stroke:var(--blue);stroke-width:1.5;vector-effect:non-scaling-stroke}
 .plot .at{stroke:var(--ink);stroke-width:1;vector-effect:non-scaling-stroke;opacity:0}
+#historysample{display:block;width:100%;margin:8px 0 0;accent-color:var(--blue)}
 .ends{display:flex;justify-content:space-between;gap:12px;color:var(--soft);font-size:13px;margin-top:5px}
 .ends #from,.ends :last-child{white-space:nowrap}.ends #read{text-align:center}
 .facts{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(0,1fr);gap:38px 56px;margin-top:38px}
@@ -108,25 +109,26 @@ button:active{transform:scale(.97)}
   <section class="hour" id="hour" hidden>
     <h2 id="hourtitle">The last hour</h2>
     <div class="plot" id="plot"><svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path class="all"/><path class="used"/><path class="edge"/><line class="at" y1="0" y2="100"/></svg></div>
+    <input id="historysample" type="range" min="0" aria-label="History sample">
     <div class="ends"><span id="from"></span><span id="read"></span><span>now</span></div>
   </section>
   <div class="facts">
-    <section id="pcbox"><h2>Computers</h2><div id="pcs"></div></section>
+    <section id="pcbox"><h2 id="computersTitle" tabindex="-1">Computers</h2><div id="pcs"></div></section>
     <div class="side">
       <section id="alertbox" hidden><h2>Needs someone</h2><ul class="why" id="alerts"></ul></section>
       <section id="didbox" hidden><h2>What it did</h2><p id="batch" hidden></p><p id="did"></p></section>
-      <section><h2>Waiting</h2><ul class="why" id="why"></ul><p class="muted" id="next"></p></section>
+      <section><h2 id="waitingTitle" tabindex="-1">Waiting</h2><ul class="why" id="why"></ul><p class="muted" id="next"></p></section>
       <section><h2>What happened</h2><ol id="news" aria-live="polite"></ol></section>
     </div>
   </div>
-  <footer><span id="fresh"></span><button id="names" type="button" aria-pressed="true">Show names</button></footer>
+  <footer><span id="fresh"></span><button id="names" type="button">Show names</button></footer>
 </main>
 <script>
 'use strict';
 const $=id=>document.getElementById(id), still=matchMedia('(prefers-reduced-motion:reduce)'), dark=matchMedia('(prefers-color-scheme:dark)');
 const num=n=>Math.round(n).toLocaleString(), plural=(n,w)=>num(n)+' '+w+(Math.round(n)===1?'':'s');
 const words=['No','One','Two','Three','Four','Five','Six','Seven','Eight','Nine','Ten','Eleven','Twelve'];
-const count=n=>words[n]||num(n), gb=b=>{const g=b/2**30;return g<10?Math.round(g*10)/10:Math.round(g)};
+const count=n=>words[n]||num(n), gb=b=>{const g=b/2**30;return (g<10?Math.round(g*10)/10:Math.round(g)).toLocaleString()};
 const span=s=>s<1?'under a second':s<90?plural(s,'second'):s<5400?plural(s/60,'minute'):s<172800?(Math.round(s/360)/10).toLocaleString()+' hours':plural(s/86400,'day');
 const clock=t=>new Date(t).toLocaleTimeString([],{hour:'numeric',minute:'2-digit'});
 const share=v=>v>0&&v<.01?'<1%':Math.round(v*100)+'%';
@@ -144,24 +146,44 @@ function pc(id,name,os){
   return hide?a.k+' '+a.n:a.name;
 }
 const work=name=>hide?'job':name;
-function reason(text){if(hide)for(const a of alias.values())if(a.name)text=text.split(a.name).join(a.k+' '+a.n);return text}
-$('names').onclick=()=>{hide=!hide;label();alerts();if(now)tell(now)};
-function label(){put($('names'),hide?'Show names':'Hide names');$('names').setAttribute('aria-pressed',hide)}
+function reason(text){
+  if(!hide)return text;
+  const names=new Map();
+  for(const a of alias.values())if(a.name)names.set(a.name,a.k+' '+a.n);
+  if(!names.size)return text;
+  const pattern=[...names.keys()].sort((a,b)=>b.length-a.length)
+    .map(name=>name.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')).join('|');
+  return text.replace(new RegExp(pattern,'g'),name=>names.get(name));
+}
+$('names').onclick=()=>{hide=!hide;label();alerts();if(now){tell(now);wake()}};
+function label(){
+  const tip=$('tip');
+  tip.className='';
+  tip.replaceChildren();
+  put($('names'),hide?'Show names':'Hide names');
+}
 label();
 
 /* ---- asking ---- */
-let now=null,tag='',heard=0,timer=0;
+let now=null,tag='',heard=0,timer=0,watchRequest=0;
 async function ask(){
   clearTimeout(timer);
   if(document.hidden)return;
+  const request=++watchRequest;
   const began=Date.now();
   try{
     const r=await fetch('api/watch',{headers:tag?{'If-None-Match':tag}:{},cache:'no-store'});
-    if(r.status===200){const p=await r.json();take(p);tag=r.headers.get('ETag')||'';heard=Date.now()}
+    if(request!==watchRequest)return;
+    if(r.status===200){
+      const p=await r.json();
+      if(request!==watchRequest)return;
+      take(p);tag=r.headers.get('ETag')||'';heard=Date.now();
+    }
     else if(r.status===304)heard=Date.now();
     else throw 0;
     $('lost').hidden=true;
   }catch{
+    if(request!==watchRequest)return;
     const l=$('lost');l.hidden=false;
     put(l,heard?'The queue isn’t answering. This is how things were '+span((Date.now()-heard)/1000)+' ago.':'The queue isn’t answering yet.');
   }
@@ -170,10 +192,17 @@ async function ask(){
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){ask();askAlerts();wake()}});
 
 /* what the queue wants a person to see, asked for once a minute */
-let wrong=[];
+let wrong=[],alertRequest=0;
 async function askAlerts(){
   if(document.hidden)return;
-  try{const r=await fetch('api/status?sections=alerts',{cache:'no-store'});if(r.ok){wrong=(await r.json()).alerts||[];alerts()}}catch{}
+  const request=++alertRequest;
+  try{
+    const r=await fetch('api/status?sections=alerts',{cache:'no-store'});
+    if(!r.ok||request!==alertRequest)return;
+    const status=await r.json();
+    if(request!==alertRequest)return;
+    wrong=status.alerts||[];alerts();
+  }catch{}
 }
 function alerts(){
   $('alertbox').hidden=!wrong.length;
@@ -189,15 +218,20 @@ function tell(p){
   const at=Date.parse(p.at),here=p.machines.filter(inBody),n=here.length;
   for(const m of p.machines)pc(m.id,m.name,m.os);
   const running=p.machines.reduce((s,m)=>s+(m.state==='quiet'?0:m.running),0);
-  const cores=here.reduce((s,m)=>s+m.cores,0),mem=here.reduce((s,m)=>s+m.memory,0),used=here.reduce((s,m)=>s+(m.used||0),0),gpus=here.reduce((s,m)=>s+(m.graphics||[]).length,0);
+  const cores=here.reduce((s,m)=>s+m.cores,0),mem=here.reduce((s,m)=>s+m.memory,0),gpus=here.reduce((s,m)=>s+(m.graphics||[]).length,0);
+  const measured=here.filter(m=>m.used!=null),measuredCores=measured.reduce((s,m)=>s+m.cores,0),used=measured.reduce((s,m)=>s+m.used,0);
   const lost=!n&&p.machines.some(m=>m.state==='quiet');
-  put($('say'),n===0?(lost?'No computer is answering.':'No computers here yet.'):count(n)+(n===1?' computer, ':' computers, ')+(running?(n===1?'hard at work.':'working as one.'):cores&&used/cores>.15?'busy with other work.':n===1?'resting.':'resting as one.'));
+  put($('say'),n===0?(lost?'No computer is answering.':'No computers here yet.'):count(n)+(n===1?' computer, ':' computers, ')+(running?(n===1?'hard at work.':'working as one.'):measuredCores&&used/measuredCores>.15?'busy with other work.':n===1?'resting.':'resting as one.'));
   $('power').replaceChildren();
-  if(n){$('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',num(gb(mem))+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ',make('b','',share(cores?used/cores:0)),' of the processors busy now.')}
+  if(n){
+    $('power').append(make('b','',plural(cores,'processor core')),' and ',make('b','',gb(mem)+' GB'),' of memory'+(gpus?', with '+plural(gpus,'graphics processor'):'')+'. ');
+    if(measuredCores)$('power').append(make('b','',share(used/measuredCores)),measuredCores===cores?' of the processors busy now.':' of measured processors busy now.');
+    else $('power').append('Processor use not measured.');
+  }
   else $('power').append(lost?'Its work waits for it to come back, or for another. Attach one with ':'Attach one with ',make('b','','myce attach'),' and it appears here.');
-  $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' finished in the last day.']:['.']));
+  $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' succeeded in the last day.']:['.']));
   $('c').setAttribute('aria-label',$('say').textContent+' '+$('power').textContent+' '+$('flow').textContent);
-  $('pcbox').hidden=!p.machines.length;pcs(p,at);side(p,at);hour(p);
+  pcs(p,at);$('pcbox').hidden=!p.machines.length;side(p,at);hour(p);
   put($('fresh'),'As the queue saw it at '+new Date(at).toLocaleTimeString()+'. This page only looks; it can’t change anything. For one job, use myce status.');
 }
 const idle=m=>m.cores&&m.used/m.cores>.3?'no jobs, busy with something else':'no jobs';
@@ -205,8 +239,11 @@ const rows=new Map();
 function meter(){const v=make('span','v'),t=make('span'),b=make('span','bar'),i=make('i'),s=make('small');b.append(i);v.append(t,b,s);return{v,t,b,i,s}}
 function fill(c,head,part,note){put(c.t,head);c.b.hidden=part==null;if(part!=null)c.i.style.transform='scaleX('+Math.max(0,Math.min(1,part))+')';put(c.s,note||'')}
 function pcs(p,at){
+  const listBox=$('pcs'),active=document.activeElement;
+  const focused=listBox.contains(active)?active:null;
   const order=[...p.machines].sort((a,b)=>inBody(b)-inBody(a)||(inBody(a)?b.cores-a.cores:Date.parse(b.seen||0)-Date.parse(a.seen||0))||(a.id<b.id?-1:1));
-  const list=order.filter((m,i)=>!longGone(m,at)||i<order.filter(inBody).length+4),seen=new Set();
+  const keep=order.filter(inBody).length+4;
+  const list=order.filter((m,i)=>!longGone(m,at)||i<keep),seen=new Set();
   list.forEach((m,i)=>{
     seen.add(m.id);let r=rows.get(m.id);
     if(!r){
@@ -219,16 +256,20 @@ function pcs(p,at){
     put(r.k,m.state==='here'?(m.running?plural(m.running,'job'):idle(m)):m.state==='leaving'?'leaving, handing over '+plural(m.running,'job'):m.state==='quiet'?'not answering, '+gone:m.state==='resting'?'its owner is using it':'switched off for work');
     const on=m.state!=='quiet';
     if(m.used!=null&&on)fill(r.c,share(m.cores?m.used/m.cores:0)+' busy',m.cores?m.used/m.cores:0,plural(m.cores,'core'));else fill(r.c,plural(m.cores,'core'),null,'');
-    if(m.memory_used!=null&&on)fill(r.m,num(gb(m.memory_used))+' of '+num(gb(m.memory))+' GB',m.memory_used/m.memory,'memory');else fill(r.m,num(gb(m.memory))+' GB',null,'memory');
+    if(m.memory_used!=null&&on)fill(r.m,gb(m.memory_used)+' of '+gb(m.memory)+' GB',m.memory_used/m.memory,'memory');else fill(r.m,gb(m.memory)+' GB',null,'memory');
     const gs=m.graphics||[],busy=gs.filter(g=>g.busy!=null),card=gs.filter(g=>g.memory_used!=null);
     if(!gs.length)fill(r.g,'',null,'');
     else if(busy.length&&on){const b=busy.reduce((s,g)=>s+g.busy,0)/busy.length;fill(r.g,share(b)+' busy',b,gs.length>1?gs.length+' graphics':'graphics')}
-    else if(card.length&&on){const u=card.reduce((s,g)=>s+g.memory_used,0),t=card.reduce((s,g)=>s+g.memory,0);fill(r.g,num(gb(u))+' of '+num(gb(t))+' GB',u/t,'graphics memory')}
+    else if(card.length&&on){const u=card.reduce((s,g)=>s+g.memory_used,0),t=card.reduce((s,g)=>s+g.memory,0);fill(r.g,gb(u)+' of '+gb(t)+' GB',u/t,'graphics memory')}
     else fill(r.g,gs.length>1?gs.length+' graphics':'Graphics',null,on?'use not measured':'');
     if(r.el.open)listJobs(r);
-    if($('pcs').children[i]!==r.el)$('pcs').insertBefore(r.el,$('pcs').children[i]||null);
+    if(listBox.children[i]!==r.el)listBox.insertBefore(r.el,listBox.children[i]||null);
   });
   for(const[id,r]of rows)if(!seen.has(id)){r.el.remove();rows.delete(id)}
+  if(focused&&document.activeElement!==focused){
+    const target=focused.isConnected?focused:$(listBox.children.length?'computersTitle':'waitingTitle');
+    target.focus();
+  }
 }
 const phases={starting:'starting',paused:'paused for now',stopping:'making way',lost:'no word from it'};
 function listJobs(r){
@@ -236,41 +277,93 @@ function listJobs(r){
   const m=r.last;
   r.jobs.replaceChildren(...(m.jobs.length?m.jobs.map(j=>{const li=make('li');li.append(make('b','',work(j.name)),' '+(phases[j.phase]||'for '+span(Math.max(0,(r.at-Date.parse(j.since))/1000))));return li}):[make('li','','No jobs on it.')]),...(m.running>m.jobs.length?[make('li','','and '+num(m.running-m.jobs.length)+' more')]:[]));
 }
+let newsSignature;
 function side(p,at){
   const w=p.waiting;
   $('why').replaceChildren(...(w.total?w.why.map(r=>{const li=make('li');li.append(make('b','',num(r.count)),make('span','',reason(r.text)));return li}):[make('li','muted','Nothing. Everything sent has a place.')]),...(w.paused?[make('li','muted',num(w.paused)+(w.paused===1?' more is':' more are')+' paused until someone resumes '+(w.paused===1?'it.':'them.'))]:[]));
+  const actions=w.actions||[];
+  if(actions.length){
+    if(hide)$('why').append(make('li','muted','Show names to see what to do next.'));
+    else for(const a of actions){
+      const li=make('li');li.append(make('b','',a.job),make('span','','Next: '+a.next));$('why').append(li);
+    }
+  }
   const next=[];for(const j of w.next)if(!next.includes(work(j.name)))next.push(work(j.name));
   const more=next.length>4;put($('next'),w.total&&!hide?'Next up: '+next.slice(0,4).join(', ')+(more?' and others':'')+'.':'');
   const news=p.notes.map(n=>({at:Date.parse(n.at),text:story(n)})).reverse().slice(0,8);
-  $('news').replaceChildren(...(news.length?news.map(n=>{const li=make('li','',n.text);li.prepend(make('span','when',clock(n.at)));return li}):[make('li','muted','No computer has joined or left since the queue started.')]));
+  const signature=JSON.stringify(news);
+  if(signature!==newsSignature){
+    newsSignature=signature;
+    $('news').replaceChildren(...(news.length?news.map(n=>{const li=make('li','',n.text);li.prepend(make('span','when',clock(n.at)));return li}):[make('li','muted','No computer has joined or left since the queue started.')]));
+  }
   const d=p.done;$('didbox').hidden=!d||!d.today;
   if(d&&d.today){
-    put($('did'),plural(d.today,'job')+' finished in the last day: '+span(d.seconds)+' of running time.');
+    put($('did'),plural(d.today,'successful run')+' in the last day: '+span(d.seconds)+' of running time.');
     const b=d.batch;$('batch').hidden=!b;
-    if(b)put($('batch'),num(b.jobs)+' runs of '+(hide?'one job':b.name)+' took '+span(b.took)+' on '+b.computers+' computers. The quickest of them alone, at the speed it showed here, would have needed at least '+span(b.alone)+'.');
+    if(b)put($('batch'),num(b.jobs)+' runs of '+(hide?'one job':b.name)+' took '+span(b.took)+' on '+b.computers+' computers. At the speeds measured here, the quickest computer would have taken about '+span(b.alone)+' on its own.');
   }
 }
 function story(n){
   const m=now.machines.find(x=>x.id===n.machine),name=pc(n.machine,n.name,m&&m.os);
-  const work=!n.jobs?'':n.moved===0?(n.jobs===1?' The others will pick up its job.':' The others will pick up its '+num(n.jobs)+' jobs.'):n.moved>=n.jobs?(n.jobs===1?' Its job was finished or picked up by the others.':' All '+num(n.jobs)+' of its jobs were finished or picked up by the others.'):' '+num(n.moved)+' of its '+num(n.jobs)+' jobs finished or picked up by the others so far.';
+  const work=!n.jobs?'':!(n.moved>0)?' The queue last saw '+plural(n.jobs,'job')+' on it.':n.moved>=n.jobs?(n.jobs===1?' Its job was finished or picked up by the others.':' All '+num(n.jobs)+' of its jobs were finished or picked up by the others.'):' '+num(n.moved)+' of its '+num(n.jobs)+' jobs finished or picked up by the others so far.';
   return n.kind==='joined'?name+' joined, bringing '+plural(n.cores,'core')+'.':n.kind==='back'?name+' is back.':n.kind==='left'?name+' left.'+work:name+' stopped answering.'+work;
 }
-let hist=[],reading=false;
+let hist=[],sampleAt=null,pointerAt=null;
+const historySample=$('historysample');
+function nearestMoment(at){
+  return hist.reduce((p,q)=>Math.abs(q.t-at)<Math.abs(p.t-at)?q:p);
+}
+function momentText(h){
+  return clock(h.t*1000)+': '+(h.used==null?'processor use not measured, ':num(h.used)+' of '+plural(h.cores,'core')+' busy, ')+plural(h.n,'computer')+', '+num(h.waiting)+' waiting';
+}
+function showMoment(){
+  const h=pointerAt==null?(sampleAt==null?null:nearestMoment(sampleAt)):nearestMoment(pointerAt);
+  const mark=$('plot').firstChild.lastChild;
+  mark.style.opacity=h ? .5 : 0;
+  if(h){
+    const a=hist[0].t,b=hist[hist.length-1].t,x=(h.t-a)/(b-a)*1000;
+    mark.setAttribute('x1',x);mark.setAttribute('x2',x);
+    put($('read'),momentText(h));
+  }else{
+    const top=Math.max(1,...hist.map(h=>h.cores));
+    put($('read'),!hist.some(h=>h.cores)?'no computer yet':'outline: every core here, up to '+num(top)+' · filled: cores busy');
+  }
+}
+function selectMoment(){
+  const h=hist[Number(historySample.value)];
+  if(!h)return;
+  sampleAt=h.t;pointerAt=null;
+  historySample.setAttribute('aria-valuetext',momentText(h));
+  showMoment();
+}
+historySample.onfocus=historySample.oninput=selectMoment;
 function hour(p){
   hist=p.history||[];$('hour').hidden=hist.length<4;if(hist.length<4)return;
   const a=hist[0].t,b=hist[hist.length-1].t,top=Math.max(1,...hist.map(h=>h.cores)),x=t=>(t-a)/(b-a)*1000,y=v=>100-v/top*94;
-  let edge='',used='';
-  hist.forEach((h,i)=>{edge+=(i?'H'+x(h.t).toFixed(1)+'V':'M0 ')+y(h.cores).toFixed(1);used+=(i?'H'+x(h.t).toFixed(1)+'V':'M0 ')+y(h.used).toFixed(1)});
-  const s=$('plot').firstChild;s.children[0].setAttribute('d',edge+'V100H0Z');s.children[1].setAttribute('d',used+'V100H0Z');s.children[2].setAttribute('d',edge);
+  let edge='',used='',start=null;
+  hist.forEach((h,i)=>{
+    const point=x(h.t).toFixed(1);
+    edge+=(i?'H'+point+'V':'M0 ')+y(h.cores).toFixed(1);
+    if(h.used==null){
+      if(start!=null){used+='H'+point+'V100H'+start+'Z';start=null}
+    }else if(start==null){
+      start=point;used+='M'+point+' 100V'+y(h.used).toFixed(1);
+    }else used+='H'+point+'V'+y(h.used).toFixed(1);
+  });
+  if(start!=null)used+='V100H'+start+'Z';
+  const s=$('plot').firstChild;s.children[0].setAttribute('d',edge+'V100H0Z');s.children[1].setAttribute('d',used);s.children[2].setAttribute('d',edge);
   put($('hourtitle'),b-a>3300?'The last hour':'The last '+span(b-a));put($('from'),clock(a*1000));
-  if(!reading)put($('read'),!hist.some(h=>h.cores)?'no computer yet':'outline: every core here, up to '+num(top)+' · filled: cores busy');
+  const selected=sampleAt==null?hist[hist.length-1]:nearestMoment(sampleAt);
+  historySample.max=hist.length-1;
+  historySample.value=hist.indexOf(selected);
+  historySample.setAttribute('aria-valuetext',momentText(selected));
+  showMoment();
 }
 $('plot').onpointermove=e=>{
   if(hist.length<4)return;const r=$('plot').getBoundingClientRect(),f=(e.clientX-r.left)/r.width,a=hist[0].t,b=hist[hist.length-1].t,t=a+f*(b-a);
-  const h=hist.reduce((p,q)=>Math.abs(q.t-t)<Math.abs(p.t-t)?q:p),l=$('plot').firstChild.lastChild,x=(h.t-a)/(b-a)*1000;l.setAttribute('x1',x);l.setAttribute('x2',x);l.style.opacity=.5;reading=true;
-  put($('read'),clock(h.t*1000)+': '+num(h.used)+' of '+plural(h.cores,'core')+' busy, '+plural(h.n,'computer')+', '+num(h.waiting)+' waiting');
+  pointerAt=t;showMoment();
 };
-$('plot').onpointerleave=()=>{$('plot').firstChild.lastChild.style.opacity=0;reading=false;if(now)hour(now)};
+$('plot').onpointerleave=()=>{pointerAt=null;if(hist.length>=4)showMoment()};
 
 /* ---- the body ---- */
 const cv=$('c'),g=cv.getContext('2d');let W=0,H=0,D=1,tall=false,ink={};
@@ -414,14 +507,19 @@ function heap(P,n,colour,alpha,text,sub){
   for(let i=0;i<shown;i++){const[x,y]=sunflower(i,shown,spread);dot(P.x+x,P.y+y,r)}
   g.globalAlpha=1;g.textAlign='center';
   const y=P.y+Math.max(tall?0:26,spread)+(tall?18:26);
-  if(tall){const left=P.x+P.r+14;g.textAlign='left';write(text,left,P.y-2,15,600,ink.ink);write(sub,left,P.y+15,12.5,400,ink.soft)}
+  if(tall){
+    const left=P.x+P.r+14,maxWidth=Math.max(1,W-left-8);
+    g.textAlign='left';
+    write(text,left,P.y-2,15,600,ink.ink,undefined,maxWidth);
+    write(sub,left,P.y+15,12.5,400,ink.soft,undefined,maxWidth);
+  }
   else{write(text,P.x,y,20,500,ink.ink,ink.say);write(sub,P.x,y+18,13,400,ink.soft)}
 }
 let family='';
-function write(s,x,y,px,weight,colour,halo){
+function write(s,x,y,px,weight,colour,halo,maxWidth=W){
   g.font=weight+' '+px+'px '+family;
   if(halo){g.lineJoin='round';g.strokeStyle=ink.ground;g.globalAlpha=.5;g.lineWidth=px*.16;g.strokeText(s,x,y);g.globalAlpha=1}
-  g.fillStyle=colour;g.fillText(s,x,y);
+  g.fillStyle=colour;g.fillText(s,x,y,maxWidth);
 }
 function fit(s,px,weight,max){g.font=weight+' '+px+'px '+family;if(g.measureText(s).width<=max)return s;while(s.length>2&&g.measureText(s+'…').width>max)s=s.slice(0,-1);return s.trim()+'…'}
 
@@ -525,7 +623,7 @@ const tip=$('tip');
 function under(e){const r=cv.getBoundingClientRect(),x=e.clientX-r.left,y=e.clientY-r.top;for(const c of cells.values())if(Math.hypot(c.x-x,c.y-y)<c.r)return c}
 cv.onpointermove=e=>{
   const c=under(e);cv.style.cursor=c?'pointer':'';if(!c){tip.className='';return}
-  const m=c.m,bits=[m.used!=null?m.used.toFixed(1)+' of '+plural(m.cores,'core')+' busy':plural(m.cores,'core'),m.memory_used!=null?num(gb(m.memory_used))+' of '+num(gb(m.memory))+' GB of memory in use':'',m.running?plural(m.running,'job')+(hide?'':': '+[...new Set(m.jobs.map(j=>j.name))].slice(0,4).join(', ')):'no jobs'];
+  const m=c.m,bits=[m.used!=null?m.used.toFixed(1)+' of '+plural(m.cores,'core')+' busy':plural(m.cores,'core'),m.memory_used!=null?gb(m.memory_used)+' of '+gb(m.memory)+' GB of memory in use':'',m.running?plural(m.running,'job')+(hide?'':': '+[...new Set(m.jobs.map(j=>j.name))].slice(0,4).join(', ')):'no jobs'];
   tip.replaceChildren(make('b','',pc(m.id,m.name,m.os)),...bits.filter(Boolean).map(b=>make('div','',b)));
   const w=tip.offsetWidth,h=tip.offsetHeight;tip.style.transform='translate('+Math.max(8,Math.min(W-w-8,c.x-w/2))+'px,'+(c.y-c.r-h-6>0?c.y-c.r-h-6:Math.min(H-h-6,c.y+c.r+8))+'px)';tip.className='on';
 };

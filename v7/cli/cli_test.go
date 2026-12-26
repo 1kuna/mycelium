@@ -1066,7 +1066,7 @@ func TestHealthPrintsReliability(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"Mycelium delayed or broke 3 of 200 jobs that ran (1.5%), 1 of them after the command had started.",
+		"Mycelium delayed or broke 3 of 200 jobs with an attempt that ended (1.5%). For 1 of those jobs, the command had already started.",
 		"contact expired: 1 job, 2 attempts, 1.5 h.",
 		"Policy stops, not faults: 4 jobs gave up a scarce machine in 9 stops, 6.0 h.",
 	} {
@@ -3330,5 +3330,33 @@ func TestResolveBatchInputsBeforeUpload(t *testing.T) {
 		if got := spec.Environment.Files; len(got) != 1 || string(got["requirements.txt"]) != lock {
 			t.Fatalf("did not freeze the job's lock: %q", got)
 		}
+	}
+}
+
+func TestProjectStatusUsesQueueClockOnOlderQueues(t *testing.T) {
+	now := time.Date(2027, time.January, 1, 0, 30, 0, 0, time.UTC)
+	cutoff := now.Add(-time.Hour).Format(time.RFC3339Nano)
+	for _, old := range []bool{false, true} {
+		t.Run(fmt.Sprintf("older queue=%t", old), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch query := r.URL.Query(); {
+				case old && query.Get("since") == "1h0m0s":
+					w.WriteHeader(http.StatusBadRequest)
+					json.NewEncoder(w).Encode(contract.APIError{Code: "status_query_invalid"})
+				case old && query.Get("sections") == "work":
+					json.NewEncoder(w).Encode(contract.CompactStatus{Now: now})
+				case !old && query.Get("since") == "1h0m0s", old && query.Get("since") == cutoff:
+					json.NewEncoder(w).Encode(contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "in", State: contract.StateSucceeded}}})
+				default:
+					t.Errorf("unexpected status query %s", query.Encode())
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			out, diagnostic, code := runCLI(t, server.URL, "", "status", "--project", "sample", "--since", "1h")
+			if code != 0 || diagnostic != "" || out != "sample: 1 succeeded, 0 failed\n" {
+				t.Fatalf("exit %d, output %q, diagnostic %q", code, out, diagnostic)
+			}
+		})
 	}
 }

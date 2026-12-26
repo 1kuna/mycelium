@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"compress/gzip"
+	"crypto/sha256"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -30,19 +31,21 @@ type Watch struct {
 	history  []moment
 	notes    []*note
 	machines map[string]*glimpse
-	followed int // finished runs the notes have been told of
+	followed []contract.Observation // last snapshot the notes have been told of
 	batchLen int
 	batch    *batch
 	built    *seen
 	tag      string
 	plain    []byte
 	zipped   []byte
+
+	batchLast *contract.Observation
 }
 
 type seen struct {
 	snap contract.Snapshot
 	plan contract.Plan
-	runs []contract.Observation // finished attempts, oldest first; only ever appended to
+	runs []contract.Observation // finished attempts in row order, with old rows removed by retention
 }
 
 const (
@@ -59,7 +62,7 @@ const (
 func (w *Watch) See(snap contract.Snapshot, plan contract.Plan, runs []contract.Observation) {
 	w.last.Store(&seen{snap, plan, slices.Clip(runs)})
 	now, before := snap.Now.UnixNano(), w.noted.Load()
-	if now-before >= int64(time.Second) && w.noted.CompareAndSwap(before, now) {
+	if (now < before || now-before >= int64(time.Second)) && w.noted.CompareAndSwap(before, now) {
 		go w.note()
 	}
 }
@@ -68,12 +71,12 @@ func (w *Watch) See(snap contract.Snapshot, plan contract.Plan, runs []contract.
 
 // moment is the whole at one time. The page draws the last hour from these.
 type moment struct {
-	At        int64   `json:"t"` // Unix seconds
-	Computers int     `json:"n"`
-	Cores     float64 `json:"cores"`
-	Used      float64 `json:"used"`
-	Running   int     `json:"running"`
-	Waiting   int     `json:"waiting"`
+	At        int64    `json:"t"` // Unix seconds
+	Computers int      `json:"n"`
+	Cores     float64  `json:"cores"`
+	Used      *float64 `json:"used"`
+	Running   int      `json:"running"`
+	Waiting   int      `json:"waiting"`
 }
 
 // note is one computer coming or going, and what became of its work.
@@ -84,8 +87,8 @@ type note struct {
 	Machine string    `json:"machine"`
 	Name    string    `json:"name"`
 	Cores   int       `json:"cores,omitempty"`
-	Jobs    int       `json:"jobs,omitempty"`  // running there when it went
-	Moved   int       `json:"moved,omitempty"` // of those, finished since or running on another computer
+	Jobs    int       `json:"jobs,omitempty"` // running there when it went
+	Moved   int       `json:"moved"`          // of those, finished since or running on another computer
 
 	jobs map[string]bool // job -> seen elsewhere since
 }
@@ -99,9 +102,9 @@ type glimpse struct {
 }
 
 func (w *Watch) note() {
-	s := w.last.Load()
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	s := w.last.Load()
 	now := s.snap.Now
 	names := watchNames(s.snap.Machines)
 	first := w.machines == nil
@@ -122,11 +125,14 @@ func (w *Watch) note() {
 		}
 	}
 	here := map[string]string{} // job -> the present computer it runs on
+	starting := watchStarting(s.plan)
 	present := map[string]bool{}
 	m := moment{At: now.Unix()}
+	var used float64
+	measured := true
 	for i := range s.snap.Machines {
 		mv := &s.snap.Machines[i]
-		state, _ := watchState(mv, now)
+		state := watchState(mv)
 		g := w.machines[mv.ID]
 		if g == nil {
 			g = &glimpse{}
@@ -162,7 +168,11 @@ func (w *Watch) note() {
 		if state == "here" {
 			m.Computers++
 			m.Cores += float64(g.cores)
-			m.Used += coresUsed(mv)
+			if mv.Sample.At.IsZero() {
+				measured = false
+			} else {
+				used += coresUsed(mv)
+			}
 		}
 		m.Running += len(g.jobs)
 	}
@@ -175,11 +185,17 @@ func (w *Watch) note() {
 		}
 	}
 	for i := range s.snap.Jobs {
-		if s.snap.Jobs[i].State == contract.StateQueued && s.snap.Jobs[i].Running == nil {
+		if watchWaits(&s.snap.Jobs[i], starting) {
 			m.Waiting++
 		}
 	}
+	if measured {
+		m.Used = &used
+	}
 	w.follow(s, here, now)
+	if n := len(w.history); n > 0 && m.At < w.history[n-1].At {
+		w.history = nil
+	}
 	if n := len(w.history); n == 0 || m.At-w.history[n-1].At >= int64(watchMoment/time.Second) {
 		w.history = append(w.history, m)
 	}
@@ -189,10 +205,10 @@ func (w *Watch) note() {
 }
 
 // follow counts the jobs of a computer that went which have since run on
-// another one, or finished. It reads each finished run once.
+// another one, or finished. It only counts runs added since the previous look.
 func (w *Watch) follow(s *seen, here map[string]string, now time.Time) {
-	fresh := s.runs[min(w.followed, len(s.runs)):] // retention may have shortened them
-	w.followed = len(s.runs)
+	fresh := newWatchRuns(w.followed, s.runs)
+	w.followed = s.runs
 	for _, n := range w.notes {
 		if n.Moved == n.Jobs || now.Sub(n.At) > watchHistory {
 			continue
@@ -214,6 +230,36 @@ func (w *Watch) follow(s *seen, here map[string]string, now time.Time) {
 	}
 }
 
+// Observation retention can remove rows from anywhere in the previous
+// snapshot, but new rows are always appended after the ones retained.
+func newWatchRuns(previous, current []contract.Observation) []contract.Observation {
+	if len(previous) == 0 {
+		return current
+	}
+	type runKey struct {
+		job, machine string
+		at           time.Time
+		outcome      contract.Outcome
+	}
+	key := func(o *contract.Observation) runKey {
+		return runKey{o.Job, o.Machine, o.At, o.Outcome}
+	}
+	last := len(previous) - 1
+	if last < len(current) && key(&previous[last]) == key(&current[last]) {
+		return current[last+1:]
+	}
+	known := make(map[runKey]bool, len(previous))
+	for i := range previous {
+		known[key(&previous[i])] = true
+	}
+	for i := len(current) - 1; i >= 0; i-- {
+		if known[key(&current[i])] {
+			return current[i+1:]
+		}
+	}
+	return current
+}
+
 // ---- the picture --------------------------------------------------------------
 
 type picture struct {
@@ -230,7 +276,6 @@ type watchedMachine struct {
 	Name     string       `json:"name"`
 	OS       string       `json:"os"`
 	State    string       `json:"state"` // here | leaving | quiet | resting | off
-	Why      string       `json:"why,omitempty"`
 	Seen     *time.Time   `json:"seen,omitempty"`
 	Cores    int          `json:"cores"`
 	Used     *float64     `json:"used,omitempty"` // cores busy, by everything on it
@@ -257,10 +302,16 @@ type watchedJob struct {
 }
 
 type watchedWaiting struct {
-	Total  int           `json:"total"`
-	Paused int           `json:"paused,omitempty"`
-	Why    []watchedWhy  `json:"why"`
-	Next   []watchedNext `json:"next"` // in the order they will be placed
+	Total   int             `json:"total"`
+	Paused  int             `json:"paused,omitempty"`
+	Why     []watchedWhy    `json:"why"`
+	Next    []watchedNext   `json:"next"` // in the order they will be placed
+	Actions []watchedAction `json:"actions,omitempty"`
+}
+
+type watchedAction struct {
+	Job  string `json:"job"`
+	Next string `json:"next"`
 }
 
 type watchedWhy struct {
@@ -300,22 +351,20 @@ func draw(s *seen) picture {
 		jobs[s.snap.Jobs[i].ID] = &s.snap.Jobs[i]
 	}
 	placed := map[string][]contract.Start{}
-	starting := map[string]bool{}
 	for _, st := range s.plan.Starts {
 		placed[st.Machine] = append(placed[st.Machine], st)
-		starting[st.Job] = true
 	}
 	for i := range s.snap.Machines {
 		p.Machines = append(p.Machines, drawMachine(&s.snap.Machines[i], now, names, jobs, placed))
 	}
 	slices.SortFunc(p.Machines, func(a, b watchedMachine) int { return strings.Compare(a.ID, b.ID) })
-	p.Waiting = drawWaiting(s, jobs, starting, names)
+	p.Waiting = drawWaiting(s, jobs, watchStarting(s.plan), names)
 	return p
 }
 
 func drawMachine(m *contract.MachineView, now time.Time, names map[string]string, jobs map[string]*contract.JobView, placed map[string][]contract.Start) watchedMachine {
 	out := watchedMachine{ID: m.ID, Name: names[m.ID], OS: m.Inventory.Kind.OS, Cores: m.Inventory.LogicalCPUs, Memory: m.Inventory.RAMBytes, Jobs: []watchedJob{}}
-	out.State, out.Why = watchState(m, now)
+	out.State = watchState(m)
 	if at := m.Sample.At; !at.IsZero() {
 		out.Seen = &at
 	}
@@ -378,9 +427,26 @@ func drawMachine(m *contract.MachineView, now time.Time, names map[string]string
 	return out
 }
 
+func watchStarting(plan contract.Plan) map[string]bool {
+	starting := make(map[string]bool, len(plan.Starts))
+	for _, start := range plan.Starts {
+		starting[start.Job] = true
+	}
+	return starting
+}
+
+func watchWaits(j *contract.JobView, starting map[string]bool) bool {
+	return j != nil && j.State == contract.StateQueued && j.Running == nil && !starting[j.ID]
+}
+
 func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string]bool, names map[string]string) watchedWaiting {
 	out := watchedWaiting{Why: []watchedWhy{}, Next: []watchedNext{}}
 	count := map[string]int{}
+	recordAction := func(j *contract.JobView, r contract.Reason) {
+		if len(out.Actions) < watchNext && r.Next != "" && (r.Owner == contract.OwnerYou || r.Owner == contract.OwnerOperator) {
+			out.Actions = append(out.Actions, watchedAction{Job: j.ID, Next: r.Next})
+		}
+	}
 	why := func(j *contract.JobView) string {
 		if len(s.snap.Machines) == 0 {
 			return "no computer has joined yet"
@@ -394,16 +460,21 @@ func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string
 		}
 		return plainReason(r, names)
 	}
-	waits := func(j *contract.JobView) bool {
-		return j != nil && j.State == contract.StateQueued && j.Running == nil && !starting[j.ID]
-	}
 	for i := range s.snap.Jobs {
 		switch j := &s.snap.Jobs[i]; {
 		case j.State == contract.StatePaused:
 			out.Paused++
-		case waits(j):
+			if j.Reason != nil {
+				recordAction(j, *j.Reason)
+			}
+		case watchWaits(j, starting):
 			out.Total++
 			count[why(j)]++
+			if r, ok := s.plan.Reasons[j.ID]; ok {
+				recordAction(j, r)
+			} else if j.Reason != nil {
+				recordAction(j, *j.Reason)
+			}
 		}
 	}
 	for text, n := range count {
@@ -411,7 +482,7 @@ func drawWaiting(s *seen, jobs map[string]*contract.JobView, starting map[string
 	}
 	slices.SortFunc(out.Why, func(a, b watchedWhy) int { return cmp.Or(b.Count-a.Count, strings.Compare(a.Text, b.Text)) })
 	for _, id := range s.plan.Ranked {
-		if j := jobs[id]; waits(j) {
+		if j := jobs[id]; watchWaits(j, starting) {
 			if out.Next = append(out.Next, watchedNext{j.ID, watchName(j), why(j), j.Queued}); len(out.Next) == watchNext {
 				break
 			}
@@ -432,7 +503,7 @@ func drawDone(s *seen, b *batch) *watchedDone {
 	out := &watchedDone{By: map[string]int{}, Recent: []watchedRun{}, Batch: b}
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		o := &s.runs[i]
-		if s.snap.Now.Sub(o.At) > watchToday { // rows are in the order they were reported, not finished
+		if age := s.snap.Now.Sub(o.At); age < 0 || age > watchToday { // rows are in report order, not finish order
 			continue
 		}
 		if o.Outcome != contract.OutcomeAccepted || o.Job == "" {
@@ -534,20 +605,20 @@ func largestBatch(runs []contract.Observation) *batch {
 
 // ---- plain words ----------------------------------------------------------------
 
-func watchState(m *contract.MachineView, now time.Time) (state, why string) {
+func watchState(m *contract.MachineView) string {
 	switch {
 	case m.Off == "leaving":
-		return "leaving", ""
+		return "leaving"
 	case m.Silent:
-		return "quiet", ""
+		return "quiet"
 	case m.Off != "":
-		return "off", m.Off
+		return "off"
 	case !m.Fresh:
-		return "quiet", ""
+		return "quiet"
 	case !m.Lending:
-		return "resting", ""
+		return "resting"
 	}
-	return "here", ""
+	return "here"
 }
 
 func coresUsed(m *contract.MachineView) float64 {
@@ -690,8 +761,14 @@ func (w *Watch) picture() (tag string, plain, zipped []byte, err error) {
 	}
 	p := draw(s)
 	if s.runs != nil {
-		if len(s.runs) != w.batchLen {
-			w.batchLen, w.batch = len(s.runs), largestBatch(s.runs)
+		// Observations are immutable. Retention can replace their backing
+		// slice while a new completion leaves its length unchanged.
+		var last *contract.Observation
+		if len(s.runs) > 0 {
+			last = &s.runs[len(s.runs)-1]
+		}
+		if len(s.runs) != w.batchLen || last != w.batchLast {
+			w.batchLen, w.batchLast, w.batch = len(s.runs), last, largestBatch(s.runs)
 		}
 		p.Done = drawDone(s, w.batch)
 	}
@@ -703,6 +780,6 @@ func (w *Watch) picture() (tag string, plain, zipped []byte, err error) {
 	gz, _ := gzip.NewWriterLevel(&z, gzip.BestSpeed)
 	_, _ = gz.Write(plain)
 	_ = gz.Close()
-	w.built, w.tag, w.plain, w.zipped = s, fmt.Sprintf(`"%x"`, s.snap.Now.UnixNano()), plain, z.Bytes()
+	w.built, w.tag, w.plain, w.zipped = s, fmt.Sprintf(`W/"%x"`, sha256.Sum256(plain)), plain, z.Bytes()
 	return w.tag, w.plain, w.zipped, nil
 }

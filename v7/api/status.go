@@ -23,24 +23,25 @@ import (
 // MY-52's numbers, alerts, one row per machine, current and paused jobs, and
 // one sentence with its next action in Detail ("SENTENCE; next: ACTION").
 func Status(v contract.View, local *contract.CompactLocal) contract.CompactStatus {
-	return compactStatus(v, local, idleSpells(v))
+	return compactStatus(v, local, idleSpells(v), true)
 }
 
-func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell) contract.CompactStatus {
+func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell, includeJobs bool) contract.CompactStatus {
 	out := contract.CompactStatus{Pipelines: pipelineStatus(v, ""), Now: v.At, Counts: map[string]int{}, Numbers: numbers(v, spells), Alerts: alerts(v, spells), Local: local}
 	for i := range v.Jobs {
 		j := &v.Jobs[i]
 		if j.FanOut != nil && j.FanOut.Replicas {
 			out.Replicas = append(out.Replicas, replicaStatus(v, *j)...)
 		}
-		switch {
-		case j.State == contract.StatePaused:
-			out.Paused = append(out.Paused, compactJob(j))
-		case !j.State.Terminal():
-			out.Jobs = append(out.Jobs, compactJob(j))
-		}
 		if !j.State.Terminal() {
 			out.Counts[countKey(j.State)]++
+			if includeJobs {
+				if j.State == contract.StatePaused {
+					out.Paused = append(out.Paused, compactJob(j))
+				} else {
+					out.Jobs = append(out.Jobs, compactJob(j))
+				}
+			}
 		}
 	}
 	for _, m := range v.Machines {
@@ -61,9 +62,11 @@ func compactStatus(v contract.View, local *contract.CompactLocal, spells []spell
 			}
 		}
 	}
-	order := jobOrder(v)
-	sortJobs(out.Jobs, order)
-	sortJobs(out.Paused, order)
+	if includeJobs {
+		order := jobOrder(v)
+		sortJobs(out.Jobs, order)
+		sortJobs(out.Paused, order)
+	}
 	slices.SortFunc(out.Replicas, func(a, b contract.ReplicaDevice) int {
 		return cmp.Or(cmp.Compare(a.Parent, b.Parent), cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Device, b.Device))
 	})
@@ -311,8 +314,10 @@ func alertNext(a contract.Alert) string {
 		return "reconnect the declared NAS root"
 	case "webhook_retrying":
 		return "check the webhook receivers"
-	case "host_faults", "device_fault":
-		return "inspect " + a.Machine + " with myce host status " + a.Machine + " --history"
+	case "device_fault":
+		return "check " + a.Machine + " and its device inventory with myce status --sections machines"
+	case "host_faults":
+		return "check " + a.Machine + " and the retained job failures with myce status --history"
 	}
 	return "myce status --sections health"
 }
@@ -560,6 +565,7 @@ type statusQuery struct {
 	jobs     string   // active | recent | all
 	project  string
 	since    time.Time
+	sinceAge time.Duration
 	limit    int
 	before   string
 	full     bool
@@ -593,11 +599,13 @@ func parseStatusQuery(q url.Values) (statusQuery, error) {
 		o.limit = n
 	}
 	if s := q.Get("since"); s != "" {
-		t, err := time.Parse(time.RFC3339Nano, s)
-		if err != nil {
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			o.since = t
+		} else if age, err := time.ParseDuration(s); err == nil && age > 0 {
+			o.sinceAge = age
+		} else {
 			return o, bad
 		}
-		o.since = t
 	}
 	if s := q.Get("detail"); s != "" {
 		if s != "full" {
@@ -669,14 +677,18 @@ type planDetail struct {
 }
 
 func (s *server) document(v contract.View, o statusQuery) statusDoc {
+	if o.sinceAge > 0 {
+		o.since = v.At.Add(-o.sinceAge)
+	}
 	spells := idleSpells(v)
-	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells)}
+	filtered := o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != ""
+	doc := statusDoc{CompactStatus: compactStatus(v, s.o.Local, spells, !filtered)}
 	doc.Release = s.o.Release
 	if o.project != "" {
 		doc.Pipelines = pipelineStatus(v, o.project)
 	}
 	page := &jobsPage{Mode: o.jobs, Total: len(doc.Jobs) + len(doc.Paused)}
-	if o.jobs != "active" || o.project != "" || !o.since.IsZero() || o.limit > 0 || o.before != "" {
+	if filtered {
 		doc.Jobs, doc.Paused, page = selectJobs(v, o)
 	}
 	if !o.wants("jobs") {

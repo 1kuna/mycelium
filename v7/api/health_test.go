@@ -165,3 +165,16 @@ func TestHealthAndIdleStatusUsePublishedDeviceFit(t *testing.T) {
 		t.Fatalf("project health exposed fleet device diagnoses: %+v", scoped.Machines)
 	}
 }
+
+func TestHealthReportsUnencodableResponse(t *testing.T) {
+	h := Handler(fixtureQueue(), fakeBlobs{}, Options{
+		Token: token,
+		QueueBackup: func() contract.QueueBackupHealth {
+			return contract.QueueBackupHealth{SnapshotAt: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}
+		},
+	})
+	w := serve(h, call{method: "GET", path: "/api/health"})
+	if w.Code != 500 || w.Header().Get("X-Myce-Error-Code") != "request_failed" {
+		t.Fatalf("health status = %d, body = %q", w.Code, w.Body.String())
+	}
+}
