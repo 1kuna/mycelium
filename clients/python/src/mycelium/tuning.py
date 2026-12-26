@@ -23,7 +23,7 @@ import tempfile
 import time
 
 from .checkpoint import _atomic_local
-from .client import APIError, TERMINAL, _normalize
+from .client import APIError, REQUEST_ERRORS, TERMINAL, _normalize
 from .engine_pool import KNOBS
 from .gguf import Refusal, measured
 from .qualification import QualificationStore, _canonical, digest
@@ -238,18 +238,30 @@ class Tuner:
         machines = self.machines()
         wanted = self.wanted(machines)
         reporting = {m["id"] for m in machines if m.get("fresh")}
+        # Report cancellation failures after processing the other devices.
+        cancel_error = None
+        unsettled_machines = set()
         for slot, trial in self.read()["pending"].items():
             if trial["machine"] in reporting:
-                self.settle(slot, trial, wanted.get(slot, ()))
+                error = self.settle(slot, trial, wanted.get(slot, ()))
+                cancel_error = cancel_error or error
+                if error is not None and slot not in wanted:
+                    # A new fingerprint may name the same device. The old
+                    # trial could have been eligible on any device here.
+                    unsettled_machines.add(trial["machine"])
         state = self.read()
         for slot, rows in wanted.items():
             if slot in state["pending"]:
                 continue
             for row in rows:
+                if row["machine"] in unsettled_machines:
+                    continue
                 entry = state["engines"].get(row["identity"]) or blank()
                 if found := next_change(entry, row["workload"], today(self.clock).isoformat()):
                     self.submit(slot, row, entry["steps"], *found)
                     break
+        if cancel_error is not None:
+            raise cancel_error
 
     def settle(self, slot, trial, rows):
         entry = self.read()["engines"].get(trial["identity"]) or blank()
@@ -263,8 +275,11 @@ class Tuner:
                     raise
         if job is None or not current or entry["steps"] != trial["from"]:
             # The driver, engine or settings changed, or the submit was lost.
-            with suppress(APIError):
+            # Keep the slot and its key until the queue has fenced the job.
+            try:
                 self.client.cancel_submission(trial["project"], trial["key"])
+            except REQUEST_ERRORS as error:
+                return error
             self.change(lambda state: state["pending"].pop(slot, None))
         elif job["state"] in TERMINAL:
             self.record(slot, trial, job)

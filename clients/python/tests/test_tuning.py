@@ -18,7 +18,7 @@ if os.name != "posix":
     raise unittest.SkipTest("the qualification store requires POSIX locks")
 
 from mycelium import bench, engine_pool
-from mycelium.client import Client
+from mycelium.client import APIError, Client
 from mycelium.tuning import RECENT_DAYS, Tuner, next_change, blank, regular_use, verdict
 
 DAY = 86400
@@ -155,6 +155,50 @@ class LoopTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_restart_keeps_unconfirmed_submission_until_cancelled(self):
+        client = Mock(url="test")
+        client.status.return_value = {"machines": [{"id": "one", "fresh": True}]}
+        trial = dict(key="lost-reply", job=None, identity="route", project="fixture",
+                     machine="one", workload=4096, **{"from": {}})
+        tuner = Tuner(client, lambda: [], self.root)
+        tuner.change(lambda state: state["pending"].update(slot=trial))
+
+        client.cancel_submission.side_effect = [
+            APIError(503, '{"code":"queue_stopping"}'), {"will_not_run": True},
+        ]
+        restarted = Tuner(client, lambda: [], self.root)
+        with self.assertRaises(APIError):
+            restarted.step()
+        self.assertEqual(restarted.read()["pending"], {"slot": trial})
+        client.submit.assert_not_called()
+
+        restarted.step()
+        self.assertEqual(restarted.read()["pending"], {})
+        self.assertEqual([call.args for call in client.cancel_submission.call_args_list],
+                         [("fixture", "lost-reply")] * 2)
+
+    def test_cancel_error_does_not_block_other_devices(self):
+        client = Mock(url="test")
+        client.status.return_value = {"machines": [
+            {"id": "one", "fresh": True}, {"id": "two", "fresh": True},
+        ]}
+        client.get.return_value = {"id": "finished", "state": "failed"}
+        stale = dict(key="lost-reply", job=None, identity="old", project="fixture",
+                     machine="one", workload=4096, **{"from": {}})
+        finished = dict(job="finished", identity="current", machine="two", workload=4096,
+                        model="fixture", device="device", **{"from": {}, "to": {"ubatch": 1}})
+        tuner = Tuner(client, lambda: [], self.root)
+        tuner.change(lambda state: state["pending"].update(first=stale, second=finished))
+        client.cancel_submission.side_effect = TimeoutError("the reply was lost")
+
+        with patch.object(tuner, "wanted", return_value={"second": [
+            {"identity": "current", "workload": 4096, "machine": "two"},
+        ]}), patch.object(tuner, "submit"), self.assertRaises(TimeoutError):
+            tuner.step()
+
+        self.assertNotIn("second", tuner.read()["pending"])
+        self.assertEqual(tuner.read()["engines"]["current"]["trials"][0]["job"], "finished")
+
     def test_changed_driver_discards_the_waiting_trial_and_its_settings(self):
         device = dict(id="fake:0", selector="0", platform="fake", fingerprint="driver 1", memory_bytes=8 << 30)
         inventory = dict(kind={}, fingerprint="host 1", ram_bytes=8 << 30, devices=[device])
@@ -177,11 +221,20 @@ class LoopTests(unittest.TestCase):
         tuner.change(lambda state: state["engines"].update({engine: dict(blank(), steps={"ubatch": 1})}))
         self.assertIn("ENGINE_SETTINGS", str(tuner.configure(job, job)))
         device["fingerprint"] = "driver 2"
+        client.cancel_submission.side_effect = [
+            APIError(503, '{"code":"queue_stopping"}'), {"will_not_run": True},
+        ]
+        with self.assertRaises(APIError):
+            Tuner(client, lambda: [pool], self.root).step()
+        client.submit.assert_called_once()
+        retained, = tuner.read()["pending"].values()
+        self.assertEqual(retained["job"], "first")
+
         # The old driver's settings stop applying, and its trial can't be counted.
         client.get.return_value = dict(id="first", state="succeeded")
         self.assertEqual(tuner.configure(job, job), job)
         tuner.step()
-        client.cancel_submission.assert_called_once()
+        self.assertEqual(client.cancel_submission.call_count, 2)
         client.download_result.assert_not_called()
         trial, = tuner.read()["pending"].values()
         self.assertEqual((trial["job"], trial["from"]), ("second", {}))
