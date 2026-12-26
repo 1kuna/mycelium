@@ -3,6 +3,7 @@ package install
 import (
 	"cmp"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -70,8 +71,22 @@ func KeepRunning(ctx context.Context, role, config, exe string) error {
 		return nil // nothing installed here starts this process
 	}
 	changed, err := l.writeKeepRunning()
-	if err != nil || !changed {
+	if err != nil {
 		return err
+	}
+	if !changed {
+		// The file can already be on disk after a failed daemon-reload.
+		out, err := exec.CommandContext(ctx, "systemctl", "--user", "show", "--property=NeedDaemonReload", "--value", filepath.Base(l.Unit())).Output()
+		if err != nil {
+			return err
+		}
+		switch strings.TrimSpace(string(out)) {
+		case "no":
+			return nil
+		case "yes":
+		default:
+			return errors.New("systemd did not report whether the service needs a reload")
+		}
 	}
 	return Service(ctx, "systemctl", "--user", "daemon-reload")
 }
