@@ -148,6 +148,10 @@ func Session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 }
 
 func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	return sessionWithStart(ctx, args, stdin, stdout, stderr, start)
+}
+
+func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (int, error) {
 	const usage = "usage: myce dev [--workers N] [--fake-cards N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -201,7 +205,10 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	}
 	workCtx, stopWork := context.WithCancel(context.Background())
 	workDone := make(chan error, 1)
-	go func() { workDone <- running.Workers(workCtx, queue) }()
+	go func() {
+		defer close(workDone)
+		workDone <- running.Workers(workCtx, queue)
+	}()
 	defer func() {
 		stopWork()
 		<-workDone
@@ -236,6 +243,9 @@ func ready(ctx context.Context, queue, token string, workers int, done <-chan er
 		case <-ctx.Done():
 			return ctx.Err()
 		case err := <-done:
+			if err == nil {
+				return errors.New("workers stopped before checking in")
+			}
 			return fmt.Errorf("workers stopped: %w", err)
 		case <-time.After(50 * time.Millisecond):
 		}
