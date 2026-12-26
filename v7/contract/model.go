@@ -1300,6 +1300,7 @@ type MachineView struct {
 	Role         string            // node | services | interactive (MY-45, MY-62)
 	Fresh        bool              // an accepted report from this queue session is still on time
 	Silent       bool              // past the check-in deadline or declared lost
+	Lost         bool              // the queue has declared the machine lost, beyond a late check-in
 	Allowance    time.Duration     // measured check-in allowance: bounds waits on this machine's next report
 	Off          string            // non-empty: operator maintenance reason (whole host)
 	DevicesOff   map[string]string // device ID -> reason
@@ -1950,6 +1951,8 @@ type PlanFailure struct {
 // waiting for it need. A check-in reads this instead of the jobs, so its cost
 // does not grow with their number.
 type Build struct {
+	LostBuilders []LostBuilder `json:"-"` // recheck before offering this fallback
+
 	Recipe *EnvironmentRecipe
 	Jobs   []string   `json:",omitempty"` // in rank order
 	Form   *FormBuild `json:",omitempty"` // it is rebuilt for this form, and its failure is charged to no job
@@ -1960,6 +1963,11 @@ type Build struct {
 	Scratch    uint64   `json:",omitempty"` // the largest scratch a waiting job adds to the build
 	DiskWeight int      `json:",omitempty"` // the lead job's Share
 	Stage      *JobView `json:",omitempty"` // the lead's setup demand, rechecked against volume commitments
+}
+
+// LostBuilder identifies a build the planner discounted because its machine was lost.
+type LostBuilder struct {
+	Machine, Key string
 }
 
 // StillBuilding says whether m has key under way and is blocked only until its

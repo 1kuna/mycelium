@@ -16,6 +16,26 @@ type build struct {
 	key    string   // the last recipe this pass chose
 }
 
+// A late check-in still counts. Remember lost builders so delivery can
+// recheck their exact recipes, even on a different platform.
+type builders struct {
+	active bool
+	lost   []contract.LostBuilder
+}
+
+func (b builders) with(r *route) builders {
+	if r.m.v.Lost {
+		b.lost = append(b.lost, contract.LostBuilder{Machine: r.m.v.ID, Key: r.missing.Key})
+	} else {
+		b.active = true
+	}
+	return b
+}
+
+func (r *route) building() bool {
+	return r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding
+}
+
 // prepare asks for the environment j needs where it would start soonest, so
 // getting ready happens while it waits. It also asks for the disk it lacks.
 func (p *pass) prepare(j *job, routes []*route, c *claim) {
@@ -25,9 +45,12 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	var short []*route
 	var held *route    // has the disk, but can't build now
 	var tight []*route // those of them that lack only RAM
-	building := slices.ContainsFunc(routes, func(r *route) bool {
-		return r.missing != nil && r.m.v.Environments[r.missing.Key].State == contract.EnvironmentBuilding
-	})
+	var building builders
+	for _, r := range routes {
+		if r.building() {
+			building = building.with(r)
+		}
+	}
 	for _, r := range routes {
 		if !r.trial && r.missing != nil && r.m.v.StillBuilding(r.missing.Key, r.m.block) {
 			state := r.m.v.Environments[r.missing.Key]
@@ -52,7 +75,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 			p.wantDisk(r)
 			continue
 		}
-		if r.missing != nil && building && r.m.v.Environments[r.missing.Key].RetryRAM != nil {
+		if r.missing != nil && building.active && r.m.v.Environments[r.missing.Key].RetryRAM != nil {
 			continue // another machine is at it, and this one ran short of RAM
 		}
 		if r.missing == nil || only && r != c.r {
@@ -77,7 +100,7 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 		}
 	}
 	started := c != nil && c.r.missing == nil // it will be where that is ready
-	if best == nil && !building && !started {
+	if best == nil && !building.active && !started {
 		if cleared := p.clearToBuild(j, tight); cleared != nil {
 			held, waits = nil, nil
 			if cleared.m.v.Environments[cleared.missing.Key].RetryRAM != nil {
@@ -129,7 +152,10 @@ func (p *pass) prepare(j *job, routes []*route, c *claim) {
 	} else if state.State != contract.EnvironmentBuilding && j.gathers(best) { // it was cleared for it
 		p.holdRAM(j, best)
 	}
-	p.build(j, best, state)
+	if state.RetryRAM == nil {
+		building.lost = nil
+	}
+	p.build(j, best, state, building.lost)
 	p.holdDisk(j, best)
 }
 
@@ -258,7 +284,7 @@ func (p *pass) claimToBuild(c *claim) {
 
 // build asks r's machine for the environment r lacks. One for a trial is
 // charged to no job, and goes behind every start.
-func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation) {
+func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation, lost []contract.LostBuilder) {
 	m, v, trial := best.m, best.m.v, j.tier == contract.TrialTier
 	replaces := p.replaces(j, best)
 	if p.out.Build(v.ID, best.missing.Key) == nil {
@@ -275,6 +301,9 @@ func (p *pass) build(j *job, best *route, state contract.EnvironmentPreparation)
 		}
 	}
 	b := p.out.AddBuild(v, best.missing, j.v, best.v)
+	if b.Lead == j.v.ID {
+		b.LostBuilders = lost
+	}
 	b.Replaces = cmp.Or(b.Replaces, replaces)
 	if rebuilt(best.v) {
 		b.Form = &contract.FormBuild{Job: j.v.ID, Work: j.v.Work, Program: kind(j), Variant: contract.VariantKeyOn(*best.v, v.Inventory.KindFor(best.v.Target))}

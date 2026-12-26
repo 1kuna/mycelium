@@ -220,6 +220,20 @@ func (q *Queue) shareBuilds(c contract.Checkin, reply *contract.CheckinReply) {
 	}
 }
 
+// A fallback is unnecessary if any builder discounted by this plan has
+// returned with the recipe ready or still under way.
+func (q *Queue) builderReturned(lost []contract.LostBuilder) bool {
+	for _, b := range lost {
+		if m := q.machines[b.Machine]; m != nil && !m.lost {
+			state := m.environments[b.Key].State
+			if state == contract.EnvironmentBuilding || state == contract.EnvironmentReady || slices.Contains(m.ready, b.Key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // selectedBuilds lists the plan's builds this worker could begin now, in
 // rank order. Resource admission follows in grant order.
 func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, custodyIncomplete bool) []*contract.Build {
@@ -231,6 +245,7 @@ func (q *Queue) selectedBuilds(w *txn, m *store.Machine, c contract.Checkin, cus
 	for _, b := range q.plan.Builds[m.ID] {
 		r, state, receipt := b.Recipe, c.Environments[b.Recipe.Key], m.Build(b.Recipe.Key)
 		switch {
+		case q.builderReturned(b.LostBuilders):
 		case r.Key == q.plan.Yields[m.ID]: // a job is waiting for the disk it had
 		case b.Lead == "" || slices.Contains(c.Ready, r.Key) || r.PublicPackages && !c.PublicEnvironments:
 		case r.UnhashedImage && r.IsolatedImage() && !m.Inventory.UnhashedImages: // an older worker replaced the one it was planned for
