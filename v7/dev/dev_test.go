@@ -626,6 +626,20 @@ func TestDevClockAdvancesAndFiresTimers(t *testing.T) {
 	}
 }
 
+func TestDevClockDropsTimersAfterRealTimeExpiry(t *testing.T) {
+	c := &Clock{}
+	select {
+	case <-c.After(time.Millisecond):
+	case <-time.After(time.Second):
+		t.Fatal("timer did not fire")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.timers) != 0 {
+		t.Fatalf("expired timers retained: %d", len(c.timers))
+	}
+}
+
 type recorder struct {
 	header http.Header
 	status int
