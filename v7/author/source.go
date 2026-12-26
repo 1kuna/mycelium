@@ -84,9 +84,7 @@ func identifySource(ctx context.Context, root string, s source) (source, string,
 		return s, "git-paths:" + sourceDigest(entries), err
 	case s.Snapshot != "":
 		ref, err := identifyFile(ctx, under(root, s.Snapshot))
-		if err == nil && ref.SizeBytes == 0 {
-			return s, "", errors.New("snapshot is empty")
-		}
+		s.emptySnapshot = err == nil && ref.SizeBytes == 0
 		return s, "snapshot:" + sourceDigest(ref), err
 	}
 	type file struct {

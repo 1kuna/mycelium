@@ -46,6 +46,62 @@ func TestSnapshotDistinguishesEmptyFileFromEmptyArchive(t *testing.T) {
 	}
 }
 
+func TestSnapshotRecoversLegacyEmptySnapshotReceipt(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	adapter := filepath.Join(dir, "adapter.yaml")
+	snapshot := filepath.Join(dir, "source.tar")
+	writeFiles(t, dir, map[string]string{
+		"adapter.yaml": "project: sample\nentries:\n  report:\n    source: {snapshot: source.tar}\n    run: {command: [echo]}\n",
+		"source.tar":   "",
+	})
+	ctx := t.Context()
+	p, root, err := readEntry(adapter, "report", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pl, err := newPlan(ctx, root, p, contract.Overrides{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := identifyFile(ctx, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The previous client keyed the zero-byte input as-is but froze a
+	// canonical empty tar. Seed the same receipt using that canonical tar.
+	key := "profile-" + digest(struct {
+		Intent, Source string
+		Inputs         manifest
+	}{pl.intent, "snapshot:" + sourceDigest(ref), manifest{}})
+	var archive bytes.Buffer
+	if err := tar.NewWriter(&archive).Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snapshot, archive.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original, release := freezeEntry(t, adapter, "report", contract.Overrides{Key: key})
+	release()
+	if err := os.Truncate(snapshot, 0); err != nil {
+		t.Fatal(err)
+	}
+	retry := func(t *testing.T) {
+		t.Helper()
+		sub, done := freezeEntry(t, adapter, "report", contract.Overrides{})
+		defer done()
+		if sub.Receipt != original.Receipt || sub.Spec.SubmissionKey != key ||
+			contract.SubmissionFingerprint(sub.Spec) != contract.SubmissionFingerprint(original.Spec) {
+			t.Fatalf("retry changed the saved submission: %s", sub.Spec.SubmissionKey)
+		}
+	}
+	t.Run("pending", retry)
+	if err := RecordJob(original.Receipt, contract.Job{ID: "fixture", State: contract.StateSucceeded}); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("acknowledged", retry)
+}
+
 // A small change to a large project sends only the parts it touches, and the
 // parts unpack to the project as it is on disk.
 func TestSourceInParts(t *testing.T) {

@@ -491,11 +491,12 @@ type piece struct {
 }
 
 type source struct {
-	AdapterFile string   `json:"-" yaml:"-"`
-	Paths       []string `json:"paths,omitempty" yaml:"paths,omitempty"`
-	Git         string   `json:"git,omitempty" yaml:"git,omitempty"`
-	Directory   string   `json:"directory,omitempty" yaml:"directory,omitempty"`
-	Snapshot    string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
+	emptySnapshot bool
+	AdapterFile   string   `json:"-" yaml:"-"`
+	Paths         []string `json:"paths,omitempty" yaml:"paths,omitempty"`
+	Git           string   `json:"git,omitempty" yaml:"git,omitempty"`
+	Directory     string   `json:"directory,omitempty" yaml:"directory,omitempty"`
+	Snapshot      string   `json:"snapshot,omitempty" yaml:"snapshot,omitempty"`
 }
 
 func (s source) zero() bool { return reflect.ValueOf(s).IsZero() }
