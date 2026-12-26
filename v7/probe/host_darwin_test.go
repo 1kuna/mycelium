@@ -104,3 +104,25 @@ func TestSleepNoticePipeSurvivesGC(t *testing.T) {
 		t.Fatal("notification did not reach the watcher")
 	}
 }
+
+func TestMetalInventoryRejectsMissingDeviceReading(t *testing.T) {
+	for _, body := range []string{
+		`{}`,
+		`{"SPDisplaysDataType":null}`,
+		`{"SPDisplaysDataType":[null]}`,
+		`{"SPDisplaysDataType":[{}]}`,
+		`{"SPDisplaysDataType":[{"sppci_bus":"spdisplays_builtin","spdisplays_mtlgpufamilysupport":false}]}`,
+	} {
+		if got, err := readMetalDevices([]byte(body), 16<<30, "test"); err == nil {
+			t.Errorf("incomplete profiler result %s was accepted as inventory: %+v", body, got)
+		}
+	}
+	if got, err := readMetalDevices([]byte(`{"SPDisplaysDataType":[]}`), 16<<30, "test"); err != nil || len(got) != 0 {
+		t.Fatalf("valid profiler result with no displays: %+v, %v", got, err)
+	}
+	const complete = `{"SPDisplaysDataType":[{"sppci_bus":"spdisplays_builtin","spdisplays_mtlgpufamilysupport":"metal","sppci_model":"test GPU","sppci_cores":"8"}]}`
+	got, err := readMetalDevices([]byte(complete), 16<<30, "test")
+	if err != nil || len(got) != 1 || got[0].ID != "metal:0" || !got[0].Unified || got[0].MemoryBytes != 16<<30 {
+		t.Fatalf("complete profiler result: %+v, %v", got, err)
+	}
+}
