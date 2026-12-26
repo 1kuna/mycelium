@@ -1816,6 +1816,22 @@ func TestEndedJobLeavesItsCoresAtOnce(t *testing.T) {
 	}
 }
 
+func TestInvalidProcessorWaitReceipt(t *testing.T) {
+	dirs := contract.AttemptDirs{Root: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(dirs.Root, "waited"), []byte("-2h"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := waitedBefore(dirs); got != 0 || !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("negative processor wait: %v, %v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(dirs.Root, "waited"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := waitedBefore(dirs); got != 0 || err == nil {
+		t.Fatalf("malformed processor wait: %v, %v", got, err)
+	}
+}
+
 // The time a job waits for a processor is not its own, also across a restart:
 // the next worker has a limit to set before it has a reading, and a Mac's
 // counts start again. Nor does it know what priority the last one left.
