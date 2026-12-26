@@ -5,12 +5,12 @@ description: "Run a script, trials with different arguments, a test suite or any
 
 # Mycelium
 
-Put `myce run --` in front of the command you would run here, from the project's root. Mycelium picks the machine. No commit, entry or setup.
+From the Git root, use `myce run --os TYPE -- COMMAND` to restrict placement. With no `--os`, any compatible machine can take it. Use `targets` or `variants` for saved entries and `targets` for job YAML.
 
 ```sh
-myce run -- ./scripts/test.sh                                       # whatever runs your tests here
-myce run -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run per value
-myce run --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
+myce run --os linux/arm64 -- ./scripts/test.sh                                       # whatever runs your tests here
+myce run --os macos -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run per value
+myce run --os linux/arm64 --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
 ```
 
 This one call is the whole job. It sends the files as they are on disk, waits, prints the output and outcome, and puts the files the command wrote back here. A failure comes with its cause. Run it in the background: it ends with the job.
