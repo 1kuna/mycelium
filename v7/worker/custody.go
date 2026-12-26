@@ -616,7 +616,7 @@ func (w *worker) recover(ctx context.Context) error {
 		w.attempts[rec.Ref] = a
 		if a.proc != nil {
 			w.beginDeviceUse(a, false)
-			if r, ok := stopBefore(a.dirs); ok {
+			if r, ok := a.previousStop(); ok {
 				w.haltLocked(a, r)
 			}
 		}
