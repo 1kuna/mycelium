@@ -710,7 +710,7 @@ def install(torch):
                 return self.go(f, *whole)
             apart = PIECES.match(name)
             if apart:
-                whole = cpu(args[0]); out = self.go(f, *whole); bad, sure = pieces(apart[1], whole, named, tree_flatten(out)[0], name == "aten::svd")
+                a = cpu(args[0]); out = self.go(f, args, kw); bad, sure = pieces(apart[1], a, named, tree_flatten(out)[0], name == "aten::svd")
                 if not bad and not sure: skipped(name)
                 return self.told(f, flat, key, more, out, bad, {0} if not bad and not sure else (), [(plain_level(x.dtype), 0, 0) for x in tree_flatten(out)[0] if is_t(x)])
             memo = {}
