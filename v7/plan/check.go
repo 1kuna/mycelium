@@ -79,6 +79,10 @@ func Check(s contract.Snapshot, pl contract.Plan) []error {
 	}
 	starts := map[string]contract.Start{}
 	for _, st := range pl.Starts {
+		j := p.jobs[st.Job]
+		if j == nil || j.v.State != contract.StateQueued || j.v.Running != nil {
+			fail("start of %s names no queued job without an attempt", st.Job)
+		}
 		if _, dup := starts[st.Job]; dup {
 			fail("job %s started twice", st.Job)
 		}
