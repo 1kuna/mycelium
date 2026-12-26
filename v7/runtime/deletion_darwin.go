@@ -71,19 +71,27 @@ func removeDarwinAttempt(path string, uid uint32) error {
 		return errors.New("attempt root is not a worker-owned directory on the attempts volume")
 	}
 
-	// Run relative to the opened gate; a rename cannot redirect the
-	// helper to a different parent. rm neither follows links nor crosses
-	// descendant mounts. This runs only in the dedicated helper process.
-	if err := dir.Chdir(); err != nil {
-		return err
-	}
-	cmd := exec.Command("/bin/rm", "-rfx", "--", name)
-	cmd.Env = []string{}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("remove attempt tree: %w: %s", err, strings.TrimSpace(string(out)))
+	if err := removeDarwinTree(context.Background(), dir, name); err != nil {
+		return fmt.Errorf("remove attempt tree: %w", err)
 	}
 	if err := unix.Fstatat(fd, name, &tree, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("attempt tree still present or unreadable after removal: %v", err)
+	}
+	return nil
+}
+
+// removeDarwinTree deletes name from an opened directory, so a rename cannot
+// redirect the helper to a different parent. rm neither follows links nor
+// crosses descendant mounts, and goes on past anything macOS refuses. This
+// runs only in the dedicated helper process.
+func removeDarwinTree(ctx context.Context, dir *os.File, name string) error {
+	if err := dir.Chdir(); err != nil {
+		return err
+	}
+	cmd := exec.CommandContext(ctx, "/bin/rm", "-rfx", "--", name)
+	cmd.Env = []string{}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

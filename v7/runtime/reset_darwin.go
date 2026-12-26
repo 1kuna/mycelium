@@ -147,7 +147,7 @@ func checkDarwinAccountDir(dir string, uid uint32) error {
 }
 
 // The UID owns the whole container, including siblings of 0, T, and C.
-// Anchor the audit and accounting at that container.
+// Anchor the audit and the reclamation at that container.
 func auditDarwinAccountContainer(dir string, uid uint32, probe func(darwinResidueProbe) error) ([]darwinResidue, error) {
 	root, err := os.OpenRoot(dir)
 	if err != nil {
@@ -171,9 +171,7 @@ func auditDarwinAccountContainer(dir string, uid uint32, probe func(darwinResidu
 	}
 	var residue []darwinResidue
 	for _, name := range names {
-		left := darwinResidue{Parent: dir, Name: name, Device: st.Dev, Inode: st.Ino}
-		left.Bytes, left.Unmeasured = darwinResidueBytes(root, left.Name)
-		residue = append(residue, left)
+		residue = append(residue, darwinResidue{Parent: dir, Name: name, Device: st.Dev, Inode: st.Ino})
 	}
 	return residue, nil
 }

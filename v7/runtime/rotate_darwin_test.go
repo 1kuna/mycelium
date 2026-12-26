@@ -166,27 +166,92 @@ func TestDarwinRotationCountsReadableSiblingsOfOpaqueResidue(t *testing.T) {
 	}
 }
 
-func TestDarwinRebootAccountingKeepsRosterAndPendingUIDs(t *testing.T) {
-	const active, pending, clean, busy, replacement = uint32(1 << 30), uint32(1<<30 + 1), uint32(1<<30 + 2), uint32(1<<30 + 3), uint32(1<<30 + 4)
+func TestDarwinReclaimsOnlyRetiredAccounts(t *testing.T) {
+	const active, pending, clean, busy, replacement, empty = uint32(1 << 30), uint32(1<<30 + 1), uint32(1<<30 + 2), uint32(1<<30 + 3), uint32(1<<30 + 4), uint32(1<<30 + 5)
+	held := []darwinResidue{{Name: "C", Bytes: 4096}}
 	ledger := darwinRotationLedger{Pending: &darwinRetiredAccount{UID: pending, Replacement: replacement}, Retired: []darwinRetiredAccount{
-		{UID: active, Residue: []darwinResidue{{}}}, {UID: pending, Residue: []darwinResidue{{}}},
-		{UID: clean, Residue: []darwinResidue{{}}}, {UID: busy, Residue: []darwinResidue{{}}}, {UID: replacement, Residue: []darwinResidue{{}}},
+		{UID: active, Residue: held}, {UID: pending, Residue: held}, {UID: clean, Residue: held},
+		{UID: busy, Residue: held}, {UID: replacement, Residue: held}, {UID: empty, Residue: []darwinResidue{{Name: "C"}}},
 	}}
-	var pruned []uint32
-	ledger.refreshRetiredResidue([]uint32{active}, func(uid uint32) error {
-		if uid == busy {
-			return errors.New("account still has processes")
-		}
-		return nil
-	}, func(uid uint32, dir darwinResidue) (darwinResidue, bool) {
-		pruned = append(pruned, uid)
-		return dir, false
-	})
-	if !slices.Equal(pruned, []uint32{clean}) {
-		t.Fatalf("accounting inspected an active or pending UID: %v", pruned)
+	var reclaimed []uint32
+	full, tried := true, map[uint32]bool{}
+	run := func() (bool, bool) {
+		return ledger.reclaimRetired([]uint32{active}, tried, func() bool { return full }, func(uid uint32) error {
+			if uid == busy {
+				return errors.New("account still has processes")
+			}
+			return nil
+		}, func(uid uint32, _ []darwinResidue) []darwinResidue {
+			reclaimed = append(reclaimed, uid)
+			return nil
+		})
+	}
+	if changed, more := run(); changed || !more || len(reclaimed) != 0 {
+		t.Fatalf("a finished batch went on: changed=%v more=%v %v", changed, more, reclaimed)
+	}
+	full = false
+	if changed, more := run(); !changed || more || !slices.Equal(reclaimed, []uint32{clean}) {
+		t.Fatalf("deleted for the wrong accounts: changed=%v more=%v %v", changed, more, reclaimed)
+	}
+	if len(ledger.Retired) != 6 || len(ledger.Retired[2].Residue) != 0 || len(ledger.Retired[3].Residue) != 1 {
+		t.Fatalf("lost a reserved UID or a busy account's record: %+v", ledger.Retired)
 	}
 	if err := verifyDarwinRetiredUID(uint32(os.Getuid())); err == nil {
-		t.Fatal("accounting accepted a UID that still has an account")
+		t.Fatal("accepted a UID that still has an account")
+	}
+}
+
+func TestDarwinReclaimGoesOnPastWhatItCannotDelete(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("the undeletable fixture requires a non-root test process")
+	}
+	base := darwinTestRoot(t)
+	t.Chdir(base) // restore the working directory after the helper's fchdir
+	outside := filepath.Join(base, "outside")
+	container := filepath.Join(base, "container")
+	kept := filepath.Join(container, "C", "kept")
+	for _, dir := range []string{outside, kept, filepath.Join(container, "C", "clang")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{filepath.Join(outside, "file"), filepath.Join(kept, "file"), filepath.Join(container, "C", "clang", "a.pcm")} {
+		if err := os.WriteFile(path, make([]byte, 64<<10), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(outside, filepath.Join(container, "C", "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(kept, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(kept, 0700) })
+	root, err := os.OpenRoot(container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	parent, err := root.Open(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	left, present := clearDarwinResidue(t.Context(), root, parent, darwinResidue{Name: "C"})
+	if names, err := darwinNames(root, "C"); err != nil || !slices.Equal(names, []string{"kept"}) {
+		t.Fatalf("left %q %v, want only what could not be deleted", names, err)
+	}
+	if !present || left.Bytes < 64<<10 {
+		t.Fatalf("what is left was not measured: %+v %v", left, present)
+	}
+	if _, err := os.Stat(filepath.Join(outside, "file")); err != nil {
+		t.Fatal("deletion followed a link out of the folder:", err)
+	}
+	if err := os.Chmod(kept, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, present := clearDarwinResidue(t.Context(), root, parent, left); present {
+		t.Fatal("a folder that is gone was still recorded")
 	}
 }
 
@@ -368,11 +433,11 @@ func TestDarwinRetirementAuditsPrivateCacheWithoutClearingIt(t *testing.T) {
 		return nil
 	}
 	left, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe)
-	if err != nil || len(left) != 1 || left[0].Bytes == 0 || left[0].Name != "T" {
-		t.Fatalf("private cache was not accounted for: %+v %v", left, err)
+	if err != nil || len(left) != 1 || left[0].Name != "T" {
+		t.Fatalf("private cache was not listed: %+v %v", left, err)
 	}
 	if got, err := os.ReadFile(fixture); err != nil || string(got) != "old data" {
-		t.Fatalf("read-only accounting changed the old cache: %q %v", got, err)
+		t.Fatalf("the audit changed the old cache: %q %v", got, err)
 	}
 	if err := darwinChmodACLContext(t.Context(), cache, false, "+a", "everyone allow search"); err != nil {
 		t.Fatal(err)
@@ -414,8 +479,8 @@ func TestDarwinRetirementAuditsAndAccountsForContainerSiblings(t *testing.T) {
 		t.Fatal(err)
 	}
 	left, err := auditDarwinAccountContainer(parent, uint32(os.Getuid()), probe)
-	if err != nil || !slices.ContainsFunc(left, func(dir darwinResidue) bool { return dir.Name == "X" && dir.Bytes > 0 }) {
-		t.Fatalf("verified sibling data was omitted from accounting: %+v %v", left, err)
+	if err != nil || !slices.ContainsFunc(left, func(dir darwinResidue) bool { return dir.Name == "X" }) {
+		t.Fatalf("verified sibling data was omitted: %+v %v", left, err)
 	}
 	for _, dir := range []string{parent, filepath.Join(parent, "X")} {
 		path := filepath.Join(dir, "visible.txt")
