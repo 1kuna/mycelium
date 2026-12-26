@@ -70,15 +70,22 @@ func (s *Store) serveEnvironmentImage(w http.ResponseWriter, r *http.Request) {
 
 func (s *Store) environmentImage(ctx context.Context, path string) (contract.EnvironmentImage, bool, error) {
 	var image contract.EnvironmentImage
-	data, err := os.ReadFile(path)
+	// Keep the opened identity through the archive check. A rooted open
+	// lets a publisher rename over the record while it is open on Windows.
+	f, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
 	if missing(err) {
 		return image, false, nil
 	}
 	if err != nil {
 		return image, false, err
 	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return image, false, err
+	}
 	if json.Unmarshal(data, &image) != nil {
-		return image, false, os.Remove(path)
+		return image, false, s.removeEnvironmentImage(path, f)
 	}
 	if !image.Published() {
 		return image, true, nil
@@ -87,7 +94,29 @@ func (s *Store) environmentImage(ctx context.Context, path string) (contract.Env
 	if err != nil || ok {
 		return image, ok, err
 	}
-	return image, false, os.Remove(path)
+	return image, false, s.removeEnvironmentImage(path, f)
+}
+
+// Fetching archive status can race a new publication. Remove only the
+// record this lookup opened. Publications always replace it by rename.
+func (s *Store) removeEnvironmentImage(path string, opened *os.File) error {
+	read, err := opened.Stat()
+	if err != nil {
+		return err
+	}
+	s.imageMu.Lock()
+	defer s.imageMu.Unlock()
+	current, err := os.Stat(path)
+	if missing(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(current, read) {
+		return nil
+	}
+	return os.Remove(path)
 }
 
 // putEnvironmentImage records a published image, or adds a want's
