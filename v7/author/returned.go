@@ -60,9 +60,13 @@ const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exe
 //
 // A stop signals the whole process group, so the command gets it too and this
 // shell only has to outlive it.
-const returnScript = findGit + `mkdir -p .%s
-: > .myce-start
-until : > .myce-tick && [ -n "$(find .myce-tick -cnewer .myce-start)" ]; do :; done
+const returnScript = findGit + `mkdir -p .%s || exit
+: > .myce-start || exit
+while :; do
+	: > .myce-tick || exit
+	newer=$(find .myce-tick -cnewer .myce-start) || exit
+	[ -z "$newer" ] || break
+done
 trap : TERM INT HUP
 "$@"
 code=$?

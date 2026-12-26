@@ -527,6 +527,29 @@ func TestTrials(t *testing.T) {
 	}
 }
 
+func TestReturnFilesFailsWhenItCannotWriteStartMarkers(t *testing.T) {
+	for _, name := range []string{".myce-start", ".myce-tick"} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			if err := os.Mkdir(filepath.Join(work, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil)
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Dir = work
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil || err == nil || !strings.Contains(string(out), name) {
+				t.Fatalf("marker failure: %v (context: %v)", err, ctx.Err())
+			}
+			if _, err := os.Stat(filepath.Join(work, "ran")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command ran without its marker: %v", err)
+			}
+		})
+	}
+}
+
 // The files a command writes come back, from a failure too, and never replace
 // a newer copy here.
 func TestReturnFiles(t *testing.T) {
