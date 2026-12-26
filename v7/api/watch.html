@@ -203,7 +203,7 @@ function tell(p){
   else $('power').append(lost?'Its work waits for it to come back, or for another. Attach one with ':'Attach one with ',make('b','','myce attach'),' and it appears here.');
   $('flow').replaceChildren(make('b','',num(running)),' running, ',make('b','',num(p.waiting.total)),' waiting',...(p.waiting.paused?[', ',make('b','',num(p.waiting.paused)),' paused']:[]),...(p.done?[', ',make('b','',num(p.done.today)),' succeeded in the last day.']:['.']));
   $('c').setAttribute('aria-label',$('say').textContent+' '+$('power').textContent+' '+$('flow').textContent);
-  $('pcbox').hidden=!p.machines.length;pcs(p,at);side(p,at);hour(p);
+  pcs(p,at);$('pcbox').hidden=!p.machines.length;side(p,at);hour(p);
   put($('fresh'),'As the queue saw it at '+new Date(at).toLocaleTimeString()+'. This page only looks; it can’t change anything. For one job, use myce status.');
 }
 const idle=m=>m.cores&&m.used/m.cores>.3?'no jobs, busy with something else':'no jobs';
@@ -211,6 +211,8 @@ const rows=new Map();
 function meter(){const v=make('span','v'),t=make('span'),b=make('span','bar'),i=make('i'),s=make('small');b.append(i);v.append(t,b,s);return{v,t,b,i,s}}
 function fill(c,head,part,note){put(c.t,head);c.b.hidden=part==null;if(part!=null)c.i.style.transform='scaleX('+Math.max(0,Math.min(1,part))+')';put(c.s,note||'')}
 function pcs(p,at){
+  const listBox=$('pcs'),active=document.activeElement;
+  const focused=listBox.contains(active)?active:null;
   const order=[...p.machines].sort((a,b)=>inBody(b)-inBody(a)||(inBody(a)?b.cores-a.cores:Date.parse(b.seen||0)-Date.parse(a.seen||0))||(a.id<b.id?-1:1));
   const list=order.filter((m,i)=>!longGone(m,at)||i<order.filter(inBody).length+4),seen=new Set();
   list.forEach((m,i)=>{
@@ -232,9 +234,13 @@ function pcs(p,at){
     else if(card.length&&on){const u=card.reduce((s,g)=>s+g.memory_used,0),t=card.reduce((s,g)=>s+g.memory,0);fill(r.g,gb(u)+' of '+gb(t)+' GB',u/t,'graphics memory')}
     else fill(r.g,gs.length>1?gs.length+' graphics':'Graphics',null,on?'use not measured':'');
     if(r.el.open)listJobs(r);
-    if($('pcs').children[i]!==r.el)$('pcs').insertBefore(r.el,$('pcs').children[i]||null);
+    if(listBox.children[i]!==r.el)listBox.insertBefore(r.el,listBox.children[i]||null);
   });
   for(const[id,r]of rows)if(!seen.has(id)){r.el.remove();rows.delete(id)}
+  if(focused&&document.activeElement!==focused){
+    const target=focused.isConnected?focused:listBox.firstElementChild?.firstElementChild||$('names');
+    target.focus();
+  }
 }
 const phases={starting:'starting',paused:'paused for now',stopping:'making way',lost:'no word from it'};
 function listJobs(r){

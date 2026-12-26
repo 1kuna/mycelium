@@ -10,6 +10,7 @@ test('watch keeps fractional memory in the fleet and machine figures', () => {
   const elements = new Map();
   const element = () => ({
     children: [],
+    contains() { return false; },
     style: {},
     classList: {toggle() {}},
     append(...items) { this.children.push(...items); },
