@@ -627,7 +627,8 @@ type txn struct {
 	usage           map[string]store.Use
 	obs             []contract.Observation
 	observed        []contract.AttemptRef
-	checkpoint      bool // this transaction names a replaceable save
+	applicationSave bool // this transaction only names a live application checkpoint
+	replaced        bool // wake retention after replacing a save
 	see             []contract.OwnedFile
 	drop            []contract.FileRef    // named by nobody from this write on
 	pieces          map[string]accepted   // parent -> its succeeded pieces after this write
@@ -834,7 +835,11 @@ func (w *txn) persist(tx *store.Tx) error {
 			return err
 		}
 	}
-	if err := tx.SeeFiles(w.now, w.checkpoint, w.see...); err != nil {
+	if w.applicationSave {
+		if err := tx.SeeSave(w.see); err != nil {
+			return err
+		}
+	} else if err := tx.SeeFiles(w.now, w.see...); err != nil {
 		return err
 	}
 	if err := tx.DropFiles(w.drop...); err != nil {
@@ -856,7 +861,7 @@ func (w *txn) persist(tx *store.Tx) error {
 // install publishes the private copies under q.mu after durable apply.
 func (w *txn) install() {
 	q := w.q
-	if len(w.drop) > 0 {
+	if w.replaced || len(w.drop) > 0 {
 		select {
 		case q.dropped <- struct{}{}:
 		default:

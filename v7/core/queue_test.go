@@ -1085,6 +1085,7 @@ func TestDependencyReadyOnPieceAcceptance(t *testing.T) {
 		t.Fatalf("children %v", pj.FanOut)
 	}
 	consumer := spec("use")
+	consumer.AllowedMachines = []string{"consumer"} // keep it queued while both pieces finish
 	consumer.After = &contract.PieceDependency{Job: pj.ID, Piece: "a", Outputs: map[string]string{"in.txt": "out.txt"}}
 	cj := e.submit(consumer)
 	if got := e.job(cj.ID); got.Dependency == nil || got.Dependency.State != "blocked" || got.Dependency.ReadyAt != nil {

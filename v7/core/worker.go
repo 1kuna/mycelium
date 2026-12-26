@@ -1693,6 +1693,11 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 		}
 		return contract.CheckpointAck{}, q.tx(func(w *txn) error {
 			a := w.attempt(store.AttemptID(p.Ref))
+			if s.Resumable {
+				// Older queues treat Sending as a deletion order on exit.
+				a.Uploading = p.Sending
+				return nil
+			}
 			w.drop = append(w.drop, slices.DeleteFunc(slices.Clone(a.Sending), func(r contract.FileRef) bool { return slices.Contains(p.Sending, r) })...)
 			a.Sending = p.Sending
 			return nil
@@ -1707,36 +1712,34 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 	}
 	err := q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
-		a.LastSave, a.Sending = w.now, nil
+		a.LastSave, a.Sending, a.Uploading = w.now, nil, nil
 		j := w.job(p.Ref.Job)
 		j.Thrown = 0
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
 		newer := refs(files)
+		w.applicationSave = s.Resumable
 		if !contract.WrittenKey(a.VariantKey) {
-			if old, ok := j.FormSaves[a.VariantKey]; ok {
-				w.dropSave(&old.Checkpoint, newer...)
-			}
-			j.FormSaves = maps.Clone(j.FormSaves)
-			if j.FormSaves == nil {
+			_, w.replaced = j.FormSaves[a.VariantKey]
+			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
 				j.FormSaves = map[string]store.FormSave{}
 			}
 			j.FormSaves[a.VariantKey] = store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
 		} else {
-			if j.Checkpoint != nil {
+			if j.Checkpoint.Whole() {
 				w.dropSave(j.Checkpoint, newer...)
 			}
+			w.replaced = j.Checkpoint != nil
 			j.Checkpoint = &c
 			j.FormSaves = maps.Clone(j.FormSaves)
 			for form, s := range j.FormSaves {
 				if s.Generation <= c.Generation {
-					w.dropSave(&s.Checkpoint, newer...)
+					w.replaced = true
 					delete(j.FormSaves, form)
 				}
 			}
 		}
-		w.checkpoint = true
 		w.name(j.Spec, newer...)
 		return nil
 	})

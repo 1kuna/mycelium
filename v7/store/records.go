@@ -300,7 +300,8 @@ type Attempt struct {
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
-	Restoring         []contract.FileRef           `json:"restoring,omitempty"`          // checkpoint files being restored before start
+	Restoring         []contract.FileRef           `json:"restoring,omitempty"`          // launch files until the command starts
+	Uploading         []contract.FileRef           `json:"uploading,omitempty"`          // application upload, never a whole-program drop order
 	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
@@ -519,9 +520,6 @@ func (m *Machine) SetBuild(p *Preparation) {
 type File struct {
 	contract.OwnedFile
 	Seen time.Time `json:"seen"`
-	// Keep is the last ordinary holder's retention start in Unix nanoseconds,
-	// independent of later uploads and replaceable saves.
-	Keep int64 `json:"keep,omitempty"`
 }
 
 // PolicyDoc is the owner policy document and its revision.
@@ -663,7 +661,7 @@ func (t *Tx) PutMachine(m *Machine) error { return t.Put(Machines, m.ID, m) }
 
 // SeeFiles records that holders named refs at time at. A file keeps every
 // owner it was ever named for.
-func (t *Tx) SeeFiles(at time.Time, checkpoint bool, refs ...contract.OwnedFile) error {
+func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 	if !t.write {
 		return errReadOnly
 	}
@@ -679,11 +677,7 @@ func (t *Tx) SeeFiles(at time.Time, checkpoint bool, refs ...contract.OwnedFile)
 		}
 		if !ok {
 			named[r.SHA256] = len(rows)
-			keep := Dropped.UnixNano()
-			if !checkpoint && len(r.For) != 0 {
-				keep = at.UnixNano()
-			}
-			rows = append(rows, File{OwnedFile: r, Seen: at, Keep: keep})
+			rows = append(rows, File{OwnedFile: r, Seen: at})
 		} else if was := rows[i].For; !maps.Equal(was, r.For) {
 			rows[i].For = maps.Clone(r.For)
 			maps.Copy(rows[i].For, was)
@@ -701,17 +695,35 @@ func (t *Tx) SeeFiles(at time.Time, checkpoint bool, refs ...contract.OwnedFile)
 	// A row from an earlier release says that its owners weren't noted.
 	const had = `CASE WHEN json_type(CAST(files.data AS TEXT), '$.for') IS NULL THEN json_set(CAST(files.data AS TEXT), '$.for', json('{"` + contract.OwnersEarlier + `":1}')) ELSE CAST(files.data AS TEXT) END`
 	const sent = `CASE json_extract(CAST(excluded.data AS TEXT), '$.for') WHEN '{}' THEN json_remove(CAST(excluded.data AS TEXT), '$.for') ELSE CAST(excluded.data AS TEXT) END`
-	// A finished job leaves memory. Preserve its retention even when a
-	// checkpoint later names and then releases the same bytes. An older
-	// row's last name might have been such a job, so keep its full term.
 	_, err = t.affected(`INSERT INTO files(id, data, seen)
 		SELECT json_extract(value, '$.sha256'), CAST(value AS BLOB), ? FROM json_each(?) WHERE true
-		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(json_set(CASE WHEN files.seen <= excluded.seen
+		ON CONFLICT(id) DO UPDATE SET seen=max(files.seen, excluded.seen), data=CAST(CASE WHEN files.seen <= excluded.seen
 			THEN json_patch(`+had+`, `+sent+`)
-			ELSE json_patch(`+sent+`, `+had+`) END,
-			'$.keep', max(coalesce(json_extract(CAST(files.data AS TEXT), '$.keep'), files.seen),
-				json_extract(CAST(excluded.data AS TEXT), '$.keep'))) AS BLOB)`, at.UnixNano(), string(data))
+			ELSE json_patch(`+sent+`, `+had+`) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
+}
+
+// SeeSave records a live application's checkpoint. The live job itself
+// holds the files until replacement. Only an unowned upload may start
+// without ordinary retention. A previous owner (including an unknown one)
+// or any subsequent name, even from an older queue, keeps its full term.
+func (t *Tx) SeeSave(files []contract.OwnedFile) error {
+	var fresh []contract.FileRef
+	for _, f := range files {
+		var row File
+		ok, err := t.Get(Files, f.SHA256, &row)
+		if err != nil {
+			return err
+		}
+		if ok && row.For != nil && len(row.For) == 0 {
+			fresh = append(fresh, f.FileRef)
+		}
+	}
+	if err := t.DropFiles(fresh...); err != nil {
+		return err
+	}
+	// SeeFiles merges ownership and takes the later of both times.
+	return t.SeeFiles(Dropped, files...)
 }
 
 // DropFiles lets the next retention pass remove refs that nothing holds,
@@ -724,12 +736,12 @@ func (t *Tx) DropFiles(refs ...contract.FileRef) error {
 			return err
 		}
 		if !ok {
-			row.FileRef, row.For, row.Keep = r, nobody, Dropped.UnixNano()
-		} else if row.Keep == 0 {
-			continue // an older row with unknown retention
+			row.For = nobody
+		} else if row.For == nil {
+			row.For = map[string]int{contract.OwnersEarlier: 1}
 		}
-		row.Seen = time.Unix(0, row.Keep).UTC()
-		if err := t.Put(Files, r.SHA256, row, row.Keep); err != nil {
+		row.FileRef, row.Seen = r, Dropped // whose it was still counts if something names it again
+		if err := t.Put(Files, r.SHA256, row, Dropped.UnixNano()); err != nil {
 			return err
 		}
 	}

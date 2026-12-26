@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -276,9 +275,6 @@ func TestPublisherSendsAgainWhatTheQueueLost(t *testing.T) {
 	save(1)
 	if err := pub.publish(t.Context(), false); err != nil {
 		t.Fatal(err)
-	}
-	if !slices.Contains(api.sending, same) {
-		t.Fatal("the publisher did not pin the payload before upload")
 	}
 	if err := os.Remove(q.store.blobPath(same.SHA256)); err != nil {
 		t.Fatal(err)

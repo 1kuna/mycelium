@@ -753,6 +753,7 @@ func (q *Queue) held() map[string]bool {
 		hold(refs(a.Kept))
 		if a.EndedAt == nil {
 			hold(a.Restoring)
+			hold(a.Uploading)
 			hold(a.Sending)
 		}
 	}

@@ -198,16 +198,17 @@ func (p *publisher) publish(ctx context.Context, final bool) error {
 		}
 	}
 	want := contract.FileRef{SHA256: sha256Hex(data), SizeBytes: int64(len(data))}
-	// Pin incoming files before another save sharing them can be retired.
-	sending := []contract.FileRef{want}
-	for _, r := range m.Body.Files {
-		if !p.holds[r] {
-			sending = append(sending, r)
+	if contract.ProgramCheckpoint(gen, m.Body.Files) {
+		sending := []contract.FileRef{want}
+		for _, r := range m.Body.Files {
+			if !p.holds[r] {
+				sending = append(sending, r)
+			}
 		}
-	}
-	if _, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{Ref: p.ref, Machine: p.machine, Session: p.session,
-		Checkpoint: contract.FileCheckpoint{Generation: gen}, Sending: sending}); err != nil {
-		return err
+		if _, err := p.api.PublishCheckpoint(ctx, contract.CheckpointPublication{Ref: p.ref, Machine: p.machine, Session: p.session,
+			Checkpoint: contract.FileCheckpoint{Generation: gen}, Sending: sending}); err != nil {
+			return err
+		}
 	}
 	markerRef, err := p.t.Put(ctx, mf)
 	if err != nil {
