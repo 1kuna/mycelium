@@ -987,6 +987,27 @@ func TestLowerWorkDoesNotPutOffAStart(t *testing.T) {
 // Work shares a card unless device faults there cost more than sharing gains.
 // Once a shared run has faulted, production shares only if the record shows
 // sharing as safe as not.
+func TestMaintenanceRecoveryCommands(t *testing.T) {
+	w := newWorld(box("worker", 8, 32, "linux", gpu("cuda:0", "cuda", 16)))
+	j := onGPU(work("render", time.Hour, 2, 4, "linux"), "cuda", 8)
+	w.submit(j)
+	host := &w.machines[0]
+	host.Off = "maintenance"
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; r.Next != "myce host on worker" {
+		t.Errorf("host maintenance recovery: %+v", r)
+	}
+	host.Off = ""
+	host.DevicesOff = map[string]string{"cuda:0": "maintenance"}
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; r.Next != "myce host on worker cuda:0" {
+		t.Errorf("card maintenance recovery: %+v", r)
+	}
+	host.Inventory.Devices[0].Fault = "driver_unavailable"
+	if r := New().Plan(w.snapshot()).Reasons[j.v.ID]; !strings.Contains(r.Next, "repair") ||
+		!strings.Contains(r.Next, "then run myce host on worker cuda:0") {
+		t.Errorf("worker quarantine with card maintenance recovery: %+v", r)
+	}
+}
+
 func TestSharingACardHasToBeWorthItsFaults(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {

@@ -540,6 +540,7 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 	}
 	if r.width > 0 {
 		off := ""
+		var unavailable *contract.Device
 		live := slices.DeleteFunc(slices.Clone(r.cards), func(c *card) bool {
 			why := c.off
 			if why == "" && p.s.Policy.DeviceHeld(m.v.ID, *c.d, j, v) {
@@ -548,17 +549,24 @@ func (p *pass) blocked(r *route, lane contract.ExecutionLane, pending string) *c
 			if why == "" && !c.d.Unified && c.pool == nil {
 				why = "no memory reading of " + c.d.ID
 			}
-			off = cmp.Or(off, why)
+			if off == "" && why != "" {
+				off = why
+				if c.off != "" {
+					unavailable = c.d
+				}
+			}
 			return why != ""
 		})
 		if len(live) < r.width {
 			switch {
+			case unavailable != nil:
+				x := m.v.MaintenanceReason(unavailable, off)
+				return &x
 			case strings.HasPrefix(off, "extension held"):
 				return say(contract.ReasonExtensionDeviceHold, nil, off)
 			case strings.HasPrefix(off, "no memory reading"):
 				return say(contract.ReasonMemoryReading, &soon, off)
 			}
-			return say(contract.ReasonMachineOff, nil, off)
 		}
 		r.cards = live
 	}
@@ -571,7 +579,7 @@ func (p *pass) blockOf(m *machine) *contract.Reason {
 	var r contract.Reason
 	switch {
 	case v.Off != "":
-		r = p.reason(contract.ReasonMachineOff, v.ID, nil, v.Off)
+		r = v.MaintenanceReason(nil, v.Off)
 	case v.Silent || !v.Fresh:
 		r = p.reason(contract.ReasonMachineSilent, v.ID, &soon, "")
 	case v.CustodyIncomplete:
