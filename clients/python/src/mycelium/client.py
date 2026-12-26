@@ -887,8 +887,11 @@ class Client:
                 del spec["authoring_origin"]
                 remaining = None if end is None else max(0, end - self._clock.monotonic())
                 return self._call("POST", "/api/jobs", spec, timeout=remaining, retry=False)
-        return self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
-                             expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        reply = self._request(attempt, policy="keyed" if spec.get("submission_key") else "none", end=end,
+                              expired=lambda: TimeoutError("timed out submitting keyed job; retry the same key"))
+        if not isinstance(reply, dict) or not isinstance(reply.get("id"), str) or not reply["id"]:
+            raise APIError(502, '{"code":"job_reply_invalid","error":"submission acknowledgement is missing a job ID"}')
+        return reply
 
     def submit_yaml(self, source: str | Path, *, timeout: float | None = None,
                     notify: str | None = None, replicas: int | None = None,

@@ -519,6 +519,24 @@ func TestKeyedSubmitReplayedAfterDroppedReply(t *testing.T) {
 	}
 }
 
+func TestSubmitRequiresJobID(t *testing.T) {
+	for _, body := range []string{`{}`, `null`, `{"id":""}`} {
+		t.Run(body, func(t *testing.T) {
+			var calls atomic.Int64
+			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/api/jobs" {
+					calls.Add(1)
+				}
+				fmt.Fprint(w, body)
+			}))
+			_, err := c.Submit(t.Context(), contract.Spec{Project: "sample", SubmissionKey: "same-intent"}, "")
+			if err == nil || !strings.Contains(err.Error(), "missing a job ID") || calls.Load() != 1 {
+				t.Fatalf("submission error = %v after %d requests", err, calls.Load())
+			}
+		})
+	}
+}
+
 func TestErrorEnvelopeAndRetryAfter(t *testing.T) {
 	var calls atomic.Int64
 	mux := http.NewServeMux()

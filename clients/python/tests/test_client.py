@@ -219,6 +219,15 @@ class ClientTests(unittest.TestCase):
                             read("fixture")
                         self.assertEqual(caught.exception.code, "job_reply_invalid")
 
+    def test_submit_requires_job_id(self):
+        client = Client("https://queue.invalid", "test-only")
+        for body in (b"{}", b"null", b'{"id":""}', b'{"id":1}'):
+            with self.subTest(body=body), patch.object(client, "_urlopen", return_value=Reply(body)) as request:
+                with self.assertRaisesRegex(APIError, "missing a job ID") as caught:
+                    client.submit({"project": "sample", "submission_key": "same-intent"})
+                self.assertEqual(caught.exception.code, "job_reply_invalid")
+                request.assert_called_once()
+
     def test_job_reply_truncated(self):
         class Dropped(Reply):
             def read(self, *_):
