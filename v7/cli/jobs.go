@@ -1086,25 +1086,32 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	}
 	// Release is exact: the queue confirms it once the worker reports it. A
 	// waiting cancel follows the job's revisions instead of polling.
-	settle := func(id string) (contract.Cancellation, error) {
+	settle := func(id string) error {
 		j, err := c.Job(ctx, id, "")
-		if err == nil {
-			_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: j.Revision}, Seconds: client.WaitSeconds})
-		}
 		if err != nil {
-			return contract.Cancellation{}, err
+			return err
 		}
-		return send()
+		// The release may already be reflected in this revision. Check
+		// it before waiting for another change, using the acknowledged ID.
+		next, err := c.Cancel(ctx, id)
+		if err != nil {
+			return err
+		}
+		ack = next
+		if released() || ack.Release == nil {
+			return nil
+		}
+		_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{id}, After: map[string]uint64{id: j.Revision}, Seconds: client.WaitSeconds})
+		return err
 	}
 	for *confirm && ack.Release != nil && !released() && ack.JobID != nil {
-		next, err := settle(*ack.JobID)
+		err := settle(*ack.JobID)
 		if err != nil && ctx.Err() != nil {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		ack = next
 	}
 	if ack.WillNotRun {
 		if err := printJSON(s.out, ack); err != nil {
