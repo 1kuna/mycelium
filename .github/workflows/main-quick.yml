@@ -167,7 +167,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           pipx install uv==0.9.27
       - name: Keep disposable test databases in memory
-        if: startsWith(matrix.name, 'core-')
+        if: startsWith(matrix.name, 'core-') || matrix.name == 'integration'
         run: &memory-disk |
           # The hosted disk is slow to sync, and the queue refuses tmpfs.
           truncate -s 7G /dev/shm/tests.img
