@@ -503,6 +503,17 @@ type Runner struct {
 // beside is a file of an attempt that its job can't see and that goes with it.
 func beside(d contract.AttemptDirs, what string) string { return filepath.Join(d.Root, "follow."+what) }
 
+func (p *Plan) prediction(s contract.ProcessSpec, native bool) {
+	// Kind includes command arguments and keys the donor's access history.
+	if s.PrivateData {
+		return
+	}
+	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
+	if !native {
+		p.Known = beside(s.Dirs, "known")
+	}
+}
+
 func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Process, error) {
 	l := r.Lanes.of(s.Target)
 	native := goruntime.GOOS == "linux"
@@ -520,11 +531,8 @@ func (r *Runner) Start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	// here it may use more for a while.
 	p := Plan{Donor: d.Body, About: a, Dir: l.State, Cache: l.Cache, Command: s.Command, Workdir: s.Workdir,
 		Env: translate(s.Env, a.Base, s.Dirs), CPUs: goruntime.NumCPU(), Limit: s.MemoryLimit, Network: s.Network}
-	p.Kind = strings.Join(append([]string{s.Env[contract.EnvEnvironmentDir]}, names(s.Command)...), " ")
+	p.prediction(s, native)
 	p.Collect, p.Notes, p.Disk = s.Collects, p.Env[contract.EnvProgressFile], beside(s.Dirs, "disk")
-	if !native {
-		p.Known = beside(s.Dirs, "known")
-	}
 	if a.Freezer != "" {
 		p.Save, p.Copies, p.LogAt = s.Save, r.Copies && s.Save != "", s.LogAt
 	}

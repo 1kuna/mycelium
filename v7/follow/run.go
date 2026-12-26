@@ -589,7 +589,7 @@ func (k *keeper) ended(s *shelf, d *Donor, m said) {
 	late := s.late
 	s.mu.Unlock()
 	k.tell(func(u *use) { u.OOM, u.Limit, u.Late, u.Over = m.OOM, m.Limit, late, true })
-	if m.End.Code == 0 {
+	if m.End.Code == 0 && s.job.Kind != "" {
 		short, stop := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = d.call(short, routeUsed, s.missed(m.Opened), nil)
 		stop()

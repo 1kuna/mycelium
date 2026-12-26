@@ -924,6 +924,7 @@ func (w *worker) prepareAndStart(a *attempt, st contract.Staged, staged uint64, 
 		Logs:            a.spool,
 		LogAt:           a.spool.length() - a.spool.base,
 
+		PrivateData:  a.rec.PrivateData,
 		PlainPayload: l.Extension == nil,
 		InputPaths:   slices.Sorted(maps.Values(st.Env)),
 	}

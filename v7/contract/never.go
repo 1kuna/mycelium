@@ -26,6 +26,9 @@ func (j *JobView) Never(v *Variant, m *MachineView, lasting bool) (why, pending 
 	case lane.From != "" && j.Class == "production":
 		// Approval for this kind of machine was earned on a real one.
 		return "production needs its tools on the machine itself", ""
+	case lane.From != "" && j.Ephemeral && v.HasEnvironment():
+		// Even a read-only loan sends the recipe to the donor's cache.
+		return "a guest cannot borrow a private environment", ""
 	case lane.From != "" && j.NoGuest != "":
 		return "a guest can't run it: " + j.NoGuest, ""
 	case j.Frozen && v.Form != nil:

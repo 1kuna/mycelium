@@ -477,6 +477,7 @@ type ProcessSpec struct {
 	StreamLogsOnly  bool     // private installer output goes to Logs without a recovery spool
 	Logs            io.Writer
 
+	PrivateData  bool        // do not share command or access history with a lender
 	PlainPayload bool        // native payload, eligible for a dedicated job user on macOS
 	Collects     []string    // what the worker will want from the work folder afterwards
 	InputPaths   []string    // verified local shared inputs and snapshots
