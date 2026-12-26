@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	goruntime "runtime"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -78,6 +79,20 @@ func restrictSelf(pol policy) error {
 		for _, g := range excludeHidden([]string{"/"}, pol.Hide) {
 			rules = append(rules, rule{g, handled})
 		}
+		// A write-only open also reaches the driver. Keep the existing
+		// read-only restrictions on credentials independent of device rules.
+		var devices []string
+		for _, path := range pol.Hide {
+			if strings.HasPrefix(path, "/dev/") {
+				devices = append(devices, path)
+			}
+		}
+		if len(devices) != 0 {
+			handled |= unix.LANDLOCK_ACCESS_FS_WRITE_FILE
+			for _, g := range excludeHidden([]string{"/"}, devices) {
+				rules = append(rules, rule{g, unix.LANDLOCK_ACCESS_FS_WRITE_FILE})
+			}
+		}
 	}
 	attr := unix.LandlockRulesetAttr{Access_fs: handled}
 	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
@@ -98,6 +113,9 @@ func restrictSelf(pol policy) error {
 		beneath := unix.LandlockPathBeneathAttr{Allowed_access: access, Parent_fd: int32(pathFD)}
 		_, _, errno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, fd, unix.LANDLOCK_RULE_PATH_BENEATH, uintptr(unsafe.Pointer(&beneath)), 0, 0, 0)
 		unix.Close(pathFD)
+		if errno == unix.EBADFD {
+			continue // a pipe behind /dev/stderr: Landlock doesn't restrict those
+		}
 		if errno != 0 {
 			return fmt.Errorf("rule for %s: %w", r.path, errno)
 		}

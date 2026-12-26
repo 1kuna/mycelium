@@ -54,6 +54,12 @@ worker explicitly hides. Pass any access a job needs as a declared input.
   Files created during the job directly in a parent of a denied path (such as
   `~/.gitconfig` rewritten by rename) aren't readable by that job.
 
+On Linux, jobs and environment setup without an XPU allocation cannot open
+the Intel `xe` driver's card or render nodes, including integrated graphics.
+They may still see device names in system metadata. This keeps processes
+that can be stopped with SIGKILL off those cards. Jobs that need a discrete
+XPU should request one. The older `i915` driver is unaffected.
+
 Linux workers refuse direct container-runtime commands, including simple
 inline shell invocations, with `job_container_escape`. Plain jobs can use
 Unix sockets in their workspace. When the worker can access a standard local

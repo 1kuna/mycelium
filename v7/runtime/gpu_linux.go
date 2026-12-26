@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,16 +43,29 @@ func deviceNodes(devices []contract.Device) []string {
 				}
 			}
 		case "xpu":
-			nodes, _ := filepath.Glob(filepath.Join("/sys/bus/pci/devices", pci, "drm", "*"))
-			for _, n := range nodes {
-				if b := filepath.Base(n); strings.HasPrefix(b, "card") || strings.HasPrefix(b, "renderD") {
-					out = append(out, "/dev/dri/"+b)
-				}
-			}
+			out = append(out, driNodes(filepath.Join("/sys/bus/pci/devices", pci))...)
 		}
 	}
 	if cuda {
 		out = append(out, "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset")
+	}
+	return out
+}
+
+// Include integrated xe graphics even when probe offers no VRAM for jobs.
+var xpuNodes = func() []string { return driNodes("/sys/bus/pci/drivers/xe/*") }
+
+var driNodeName = regexp.MustCompile(`^(card|renderD)[0-9]+$`)
+
+// driNodes are the /dev/dri entries of the cards at a sysfs path or pattern.
+func driNodes(cards string) []string {
+	var out []string
+	nodes, _ := filepath.Glob(filepath.Join(cards, "drm", "*"))
+	for _, n := range nodes {
+		b := filepath.Base(n)
+		if driNodeName.MatchString(b) {
+			out = append(out, "/dev/dri/"+b)
+		}
 	}
 	return out
 }
