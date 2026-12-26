@@ -230,19 +230,32 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 	if err != nil {
 		return nil, fmt.Errorf("probe: system_profiler: %w", err)
 	}
+	ram, err := totalRAM()
+	if err != nil {
+		return nil, err
+	}
+	return readMetalDevices(out, ram, osVersion())
+}
+
+func readMetalDevices(out []byte, ram uint64, version string) ([]contract.Device, error) {
 	var doc struct {
 		Displays []map[string]any `json:"SPDisplaysDataType"`
 	}
 	if err := json.Unmarshal(out, &doc); err != nil {
 		return nil, fmt.Errorf("probe: system_profiler output: %w", err)
 	}
-	ram, err := totalRAM()
-	if err != nil {
-		return nil, err
+	if doc.Displays == nil {
+		return nil, errors.New("probe: system_profiler output is missing display data")
 	}
 	var devs []contract.Device
 	for _, d := range doc.Displays {
-		family, _ := d["spdisplays_mtlgpufamilysupport"].(string)
+		if len(d) == 0 {
+			return nil, errors.New("probe: system_profiler output has an empty display entry")
+		}
+		family, hasFamily := d["spdisplays_mtlgpufamilysupport"].(string)
+		if _, present := d["spdisplays_mtlgpufamilysupport"]; present && !hasFamily {
+			return nil, errors.New("probe: system_profiler output has invalid Metal support data")
+		}
 		if family == "" || d["sppci_bus"] != "spdisplays_builtin" {
 			continue
 		}
@@ -250,7 +263,7 @@ func devices(ctx context.Context) ([]contract.Device, error) {
 		cores, _ := d["sppci_cores"].(string)
 		devs = append(devs, contract.Device{
 			ID: fmt.Sprintf("metal:%d", len(devs)), Platform: "metal", Selector: "mps", Identity: model,
-			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, osVersion()), MemoryBytes: ram, Unified: true,
+			Fingerprint: fmt.Sprintf("%s %s cores %s macOS %s", model, cores, family, version), MemoryBytes: ram, Unified: true,
 		})
 	}
 	return devs, nil
