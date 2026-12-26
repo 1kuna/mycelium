@@ -585,15 +585,19 @@ owner. The audit follows searchable directories throughout the per-user
 container and checks surviving files, including siblings of the standard
 temp and cache roots. Each file must be private or pass a kernel access
 check under the replacement UID and job group. The slot stays quarantined
-when the helper cannot establish isolation. macOS owns reclamation.
+when the helper cannot establish isolation. After the audit the helper deletes
+everything in the old account's per-user folders. macOS keeps the empty
+folders and a few protected entries, such as the LaunchServices vault; those
+stay with the retired UID.
 
 Keep the root-owned `job-retirements` ledger with the roster across upgrades
 and restore them together. Retired UIDs stay reserved. Machine inventory
 reports their count, measured bytes and counts of unreadable files or
 subtrees by directory class. Retained data counts against filesystem free
-space. Rotation stops only at the 40 GiB free-space floor. After a reboot,
-the helper remeasures recorded residue without changing files in the retired
-per-user directories.
+space. Rotation stops only at the 40 GiB free-space floor. At worker startup
+and every hour, the helper deletes what retired accounts still have on disk,
+including folders left by versions that did not delete them. It only touches
+UIDs in this ledger that have no account and no process.
 
 Replacement accounts start locked and outside the job group. The helper
 checks login, group and secure-token state before publishing the roster.

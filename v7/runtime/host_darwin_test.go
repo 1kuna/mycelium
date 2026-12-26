@@ -157,7 +157,6 @@ func TestDarwinConfirmsWithoutWaitingForExits(t *testing.T) {
 
 func TestRemoveDarwinAttemptConfinesDeletion(t *testing.T) {
 	state := t.TempDir()
-	t.Chdir(state) // restore the working directory after the helper's fchdir
 	uid := uint32(os.Getuid())
 	root := filepath.Join(state, "attempts", "job-1")
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -1373,6 +1372,12 @@ printf private > previous-result
 		t.Fatalf("worker lost access to the retired output: %v", err)
 	}
 
+	// The second job owns its work folder, so tell it to finish from elsewhere.
+	gate := darwinTestRoot(t)
+	if err := os.Chmod(gate, 0755); err != nil {
+		t.Fatal(err)
+	}
+	finished := filepath.Join(gate, "finished")
 	second := darwinTestSpec(t, `
 set -eu
 test ! -e "$HOME/myce-fixture"
@@ -1380,9 +1385,10 @@ test ! -e "$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)/myce-fixture"
 test ! -e "$(/usr/bin/getconf DARWIN_USER_CACHE_DIR)/myce-fixture"
 test ! -r "$MYCE_FIXTURE_OLDRESULT"
 : > started
-while [ ! -f finished ]; do /bin/sleep 0.02; done
+while [ ! -f "$MYCE_FIXTURE_FINISHED" ]; do /bin/sleep 0.02; done
 `)
 	second.PlainPayload = true
+	second.Env["MYCE_FIXTURE_FINISHED"] = finished
 	second.Env["MYCE_FIXTURE_OLDRESULT"] = previousResult
 	newRunner := New(Config{Installed: true})
 	active := start(t, newRunner, second)
@@ -1437,7 +1443,7 @@ while [ ! -f finished ]; do /bin/sleep 0.02; done
 			t.Fatalf("concurrent leased account: %+v", e)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(second.Dirs.Work, "finished"), nil, 0600); err != nil {
+	if err := os.WriteFile(finished, nil, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if e := waitExitOf(t, active); e.Code != 0 {

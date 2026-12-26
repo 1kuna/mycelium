@@ -49,7 +49,6 @@ type darwinRetiredAccount struct {
 // after the OS removes their last files so the allocator never releases them.
 type darwinRotationLedger struct {
 	Next    uint32
-	Boot    int64
 	Fault   string `json:",omitempty"`
 	Pending *darwinRetiredAccount
 	Retired []darwinRetiredAccount
@@ -147,15 +146,40 @@ func withDarwinRotation(ctx context.Context, fn func(*darwinRotationLedger) erro
 // Maintenance can finish a ledger write for a roster already published. An
 // unpublished replacement still needs the old UID's lease lock to proceed.
 func maintainDarwinRotations(ctx context.Context) error {
-	return withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
+	if err := withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
 		if err := ledger.finishPublishedReplacement(ctx); err != nil {
 			return err
 		}
-		if err := ledger.refreshResidueAfterBoot(); err != nil {
+		return writeDarwinRotationStatus(ledger.status())
+	}); err != nil {
+		return err
+	}
+	// Retake the lock for each short batch, so that finished jobs can rotate
+	// their accounts meanwhile. What is left waits for the next maintenance.
+	tried := map[uint32]bool{}
+	for end := time.Now().Add(25 * time.Second); time.Now().Before(end); {
+		var more bool
+		if err := withDarwinRotation(ctx, func(ledger *darwinRotationLedger) error {
+			roster, err := readDarwinRoster(darwinRoster)
+			if err != nil {
+				return err
+			}
+			batch := time.Now().Add(2 * time.Second)
+			var changed bool
+			changed, more = ledger.reclaimRetired(roster, tried, func() bool { return time.Now().After(batch) },
+				verifyDarwinRetiredUID, func(uid uint32, residue []darwinResidue) []darwinResidue {
+					return reclaimDarwinAccount(ctx, uid, residue)
+				})
+			if !changed {
+				return nil
+			}
+			return errors.Join(ledger.save(), writeDarwinRotationStatus(ledger.status()))
+		}); err != nil || !more {
 			return err
 		}
-		return writeDarwinRotationStatus(ledger.status())
-	})
+		time.Sleep(100 * time.Millisecond)
+	}
+	return nil
 }
 
 // An interrupted reset can reach here even when the old directory-service
@@ -220,23 +244,6 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		if err := checkDarwinSchedulerPolicy(name); err != nil {
 			return err
 		}
-		// The disk floor is the only limit on retained data. statfs already
-		// includes every retained directory and vault in actual free bytes,
-		// even when the vault refuses a file-by-file sum.
-		free, total, err := localfs.Usage(darwinUserFolders)
-		if err != nil {
-			return err
-		}
-		if free <= localfs.DiskFloor(total) {
-			return ledger.block("macOS job rotation stopped at the free disk floor")
-		}
-		boot, err := unix.SysctlTimeval("kern.boottime")
-		if err != nil {
-			return err
-		}
-		if ledger.Boot == 0 {
-			ledger.Boot = boot.Sec
-		}
 		next, err := ledger.allocate(roster)
 		if err != nil {
 			return err
@@ -249,6 +256,22 @@ func rotateDarwinJob(ctx context.Context, uid uint32, dir string) error {
 		})
 		if err != nil {
 			return err
+		}
+		// Delete before looking at free space, so that a full disk can recover.
+		// Whatever macOS refuses stays behind with the retired UID.
+		if err := darwinJobIdle(uid); err != nil {
+			return err
+		}
+		residue = reclaimDarwinAccount(ctx, uid, residue)
+		// The disk floor is the only limit on retained data. statfs already
+		// includes every retained directory and vault in actual free bytes,
+		// even when the vault refuses a file-by-file sum.
+		free, total, err := localfs.Usage(darwinUserFolders)
+		if err != nil {
+			return err
+		}
+		if free <= localfs.DiskFloor(total) {
+			return ledger.block("macOS job rotation stopped at the free disk floor")
 		}
 		// Persist the isolation audit and replacement UID before touching the
 		// old account or the roster. A recovered transaction can finish it.
@@ -352,43 +375,46 @@ func darwinRotationIndex(roster []uint32, pending darwinRetiredAccount) (int, er
 	return old, nil
 }
 
-func (ledger *darwinRotationLedger) refreshResidueAfterBoot() error {
-	boot, err := unix.SysctlTimeval("kern.boottime")
-	if err != nil || ledger.Boot == 0 || boot.Sec == ledger.Boot {
-		return err
-	}
-	roster, err := readDarwinRoster(darwinRoster)
-	if err != nil {
-		return err
-	}
-	ledger.refreshRetiredResidue(roster, verifyDarwinRetiredUID, measureDarwinRetiredResidue)
-	ledger.Boot = boot.Sec
-	if err := ledger.save(); err != nil {
-		return err
-	}
-	return writeDarwinRotationStatus(ledger.status())
-}
-
-// Recount residue after macOS has had a chance to reclaim it. Preserve the
-// permanent UID reservation even if the directories have disappeared.
-func (ledger *darwinRotationLedger) refreshRetiredResidue(roster []uint32, verify func(uint32) error, measure func(uint32, darwinResidue) (darwinResidue, bool)) {
+// reclaimRetired deletes what retired accounts still have on disk, including
+// what earlier versions left. It keeps every UID reserved. tried holds the
+// accounts already visited; more reports that it stopped before the last one.
+func (ledger *darwinRotationLedger) reclaimRetired(roster []uint32, tried map[uint32]bool, stop func() bool, verify func(uint32) error, reclaim func(uint32, []darwinResidue) []darwinResidue) (changed, more bool) {
 	for i := range ledger.Retired {
 		account := &ledger.Retired[i]
 		uid := account.UID
-		if slices.Contains(roster, uid) || ledger.Pending != nil && (ledger.Pending.UID == uid || ledger.Pending.Replacement == uid) {
+		if tried[uid] || slices.Contains(roster, uid) || ledger.Pending != nil && (ledger.Pending.UID == uid || ledger.Pending.Replacement == uid) ||
+			!slices.ContainsFunc(account.Residue, func(dir darwinResidue) bool { return dir.Bytes > 0 }) {
 			continue
 		}
+		if stop() {
+			return changed, true
+		}
+		tried[uid] = true
 		if err := verify(uid); err != nil {
 			continue
 		}
-		left := account.Residue[:0]
-		for _, dir := range account.Residue {
-			if measured, present := measure(uid, dir); present {
-				left = append(left, measured)
-			}
-		}
+		left := reclaim(uid, account.Residue)
+		changed = changed || !slices.Equal(left, account.Residue)
 		account.Residue = left
 	}
+	return changed, false
+}
+
+// reclaimDarwinAccount deletes a finished account's data and returns what is
+// still worth recording: data that could not be deleted or measured, but not
+// the empty folders macOS keeps.
+func reclaimDarwinAccount(ctx context.Context, uid uint32, residue []darwinResidue) []darwinResidue {
+	// Leave the rest of a huge account to maintenance, so that the slot is
+	// free again within the helper's own deadline.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var left []darwinResidue
+	for _, dir := range residue {
+		if dir, present := reclaimDarwinResidue(ctx, uid, dir); present && (dir.Bytes > 0 || dir.Unmeasured > 0) {
+			left = append(left, dir)
+		}
+	}
+	return left
 }
 
 func verifyDarwinRetiredUID(uid uint32) error {
@@ -399,26 +425,41 @@ func verifyDarwinRetiredUID(uid uint32) error {
 	return darwinJobIdle(uid)
 }
 
-func measureDarwinRetiredResidue(uid uint32, dir darwinResidue) (darwinResidue, bool) {
-	if dir.Inode == 0 || !filepath.IsLocal(dir.Name) || filepath.Base(dir.Name) != dir.Name {
-		return dir, true
+// reclaimDarwinResidue deletes one entry of a finished account's per-user
+// folder and measures what is left. An entry it cannot identify stays as is.
+func reclaimDarwinResidue(ctx context.Context, uid uint32, dir darwinResidue) (darwinResidue, bool) {
+	unknown := dir
+	unknown.Unmeasured = max(1, dir.Unmeasured)
+	if dir.Inode == 0 || !filepath.IsLocal(dir.Name) || filepath.Base(dir.Name) != dir.Name || dir.Name == "." {
+		return unknown, true
 	}
 	if err := checkDarwinAccountDir(dir.Parent, uid); err != nil {
-		return dir, !errors.Is(err, os.ErrNotExist)
+		return unknown, !errors.Is(err, os.ErrNotExist)
 	}
 	root, err := os.OpenRoot(dir.Parent)
 	if err != nil {
-		return dir, true
+		return unknown, true
 	}
 	defer root.Close()
-	info, err := root.Stat(".")
-	if err != nil || !info.IsDir() {
-		return dir, true
+	parent, err := root.Open(".")
+	if err != nil {
+		return unknown, true
+	}
+	defer parent.Close()
+	info, err := parent.Stat()
+	if err != nil {
+		return unknown, true
 	}
 	st := info.Sys().(*syscall.Stat_t)
 	if st.Uid != uid || st.Dev != dir.Device || st.Ino != dir.Inode {
-		return dir, true
+		return unknown, true
 	}
+	return clearDarwinResidue(ctx, root, parent, dir)
+}
+
+func clearDarwinResidue(ctx context.Context, root *os.Root, parent *os.File, dir darwinResidue) (darwinResidue, bool) {
+	// This fails whenever macOS keeps the folder itself, so measure the result.
+	_ = removeDarwinTree(ctx, parent, dir.Name)
 	if _, err := root.Lstat(dir.Name); errors.Is(err, os.ErrNotExist) {
 		return dir, false
 	}
