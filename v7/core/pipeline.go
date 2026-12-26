@@ -1,9 +1,7 @@
 package core
 
 import (
-	"cmp"
 	"context"
-	"errors"
 	"maps"
 	"math"
 	"slices"
@@ -39,7 +37,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		ready, units, busy, total int
 		queued                    []*store.Job
 		serving                   []*store.Attempt
-		disk                      contract.Refusals
+		disk                      map[string]contract.DiskRetry
 	}
 	stages := map[pipelineStageKey]*demand{}
 	active := map[contract.AttemptRef]bool{}
@@ -75,13 +73,15 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		}
 		// Replicas share the same stage input requirements. A new
 		// physical job ID must not bypass an outstanding volume refusal.
-		for _, r := range j.Refusals {
-			if m := q.machines[r.Machine]; r.Kind != contract.RefusedDisk ||
-				m != nil && !r.Lacks(&contract.MachineView{Sample: m.sample, Ready: m.ready, Cached: m.cached}) {
+		for host, retry := range j.DiskRetries {
+			if m := q.machines[host]; m != nil && !retry.Waiting(&contract.MachineView{Sample: m.sample, Ready: m.ready, Cached: m.cached}) {
 				continue
 			}
-			if d.disk.Disk(r.Machine).At.Before(r.At) {
-				d.disk = d.disk.With(r)
+			if d.disk == nil {
+				d.disk = make(map[string]contract.DiskRetry)
+			}
+			if old, ok := d.disk[host]; !ok || old.At.Before(retry.At) {
+				d.disk[host] = retry
 			}
 		}
 		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
@@ -150,10 +150,10 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 			if j.Priority != parent.Priority {
 				w.setPriority(w.job(j.ID), parent.Priority)
 			}
-			for _, r := range d.disk {
-				if j.Refusals.Disk(r.Machine).At.Before(r.At) {
-					j = w.job(j.ID)
-					j.Refusals = j.Refusals.With(r)
+			for host, retry := range d.disk {
+				if old, ok := j.DiskRetries[host]; !ok || old.At.Before(retry.At) {
+					w.job(j.ID).DiskRetries = d.disk
+					break
 				}
 			}
 		}
@@ -161,7 +161,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 			idle, _ := time.ParseDuration(stage.IdleTimeout)
 			spec := stage.Job
 			spec.JobPriority = parent.Priority
-			resident := &store.Job{ID: nextID(), Spec: spec, Refusals: d.disk, Pipeline: &store.PipelineMember{
+			resident := &store.Job{ID: nextID(), Spec: spec, DiskRetries: d.disk, Pipeline: &store.PipelineMember{
 				PipelineJob: contract.PipelineJob{Pipeline: key.parent, Stage: stage.Name},
 				Index:       key.index,
 				Launch:      &contract.PipelineLaunch{PipelineBatch: stage.Batch, IdleTimeout: idle, Outputs: spec.Outputs},
@@ -446,11 +446,6 @@ func (q *Queue) SettlePipeline(ctx context.Context, r contract.PipelineSettlemen
 		if statErr = q.statAll(ctx, "outputs", true, r.Outputs); statErr == nil {
 			statErr = q.protect(ctx, spec, r.Outputs)
 		}
-		var api *contract.APIError
-		if errors.As(statErr, &api) && api.Code == contract.CodeFileStoreBusy {
-			// The worker has deleted its own copy, so the item runs again.
-			r.Abandoned, r.Error = true, "the stored copy of its result was lost or damaged"
-		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -492,7 +487,7 @@ func (q *Queue) settlePipeline(r contract.PipelineSettlement) error {
 		case j.Pause != nil:
 			q.pause(w, j, *j.Pause)
 		case r.Abandoned:
-			q.requeue(w, j, cmp.Or(r.Error, "resident stopped before accepting the item"))
+			q.requeue(w, j, "resident stopped before accepting the item")
 		case r.Error != "":
 			q.finish(w, j, contract.StateFailed, "pipeline_task_failed", r.Error)
 		default:

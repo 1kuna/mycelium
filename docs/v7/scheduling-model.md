@@ -126,9 +126,9 @@ control window. [Interactive preemption ruling](../DECISIONS.md#interactive-pree
 Every wait names who can clear it. A registered fleet with no statically
 compatible route returns an actionable submission error. Temporary
 occupancy, lending, health and room produce a wait. If a confirmed RAM stop
-or a kernel kill over its grant already showed a need at or above every
-compatible machine's hardware ceiling, the job fails with
-`memory_exceeds_fleet`. The idle ledger uses the same pool, core and device fit as placement, and retains the slots,
+already measured a peak at or above every compatible machine's hardware
+ceiling, the job fails with `memory_exceeds_fleet`. The idle ledger uses the
+same pool, core and device fit as placement, and retains the slots,
 opportunities and misses consumed by `myce health`.
 
 ## Stopping holders

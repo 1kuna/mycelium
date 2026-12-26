@@ -283,7 +283,7 @@ func testPipeline(t *testing.T, r *rig, failures bool) {
 	live[0].Stopping = true
 	live[0].StopKind = contract.StopPipeline
 	live[0].Cause = &contract.Cause{Operation: "staging", Class: "host", Code: contract.CauseDiskHeadroom}
-	live[0].Refused = &contract.Refusal{Kind: contract.RefusedDisk, At: r.clock.Now(), Room: map[string]uint64{"root": 0}}
+	live[0].RefusedDisk = &contract.DiskRetry{At: r.clock.Now(), Room: map[string]uint64{"root": 0}}
 	w.report(t, live...)
 	r.plan(t)
 	w.idle(t, live...) // the draining resident's disk refusal holds its replacement

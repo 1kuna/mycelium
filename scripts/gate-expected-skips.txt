@@ -1,11 +1,8 @@
 # Tests CI may skip: system, test, what it needs. Anything else that skips fails.
-any TestOperations a GPU and a Python with PyTorch
 darwin TestCandidate a release binary and a spare Mac
 darwin TestRunningInstallGainsTheRestartRule systemd
 linux TestKeepSigningIdentifier macOS code signing
 linux TestMemoryBox a container of its own that it may fill
-linux TestMemoryBoxAnotherProgram a container of its own that it may fill
-linux TestMemoryBoxOneWontLeave a container of its own that it may fill
 linux TestAMergedTreeInTheCacheIsNotUsed a disk that takes two names for one file
 linux TestAnOutputHasItsExactName a disk that takes two names for one file
 linux TestACachedTreeNeedsNoNAS a disk that takes two names for one file

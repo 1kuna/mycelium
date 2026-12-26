@@ -7,14 +7,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"testing/synctest"
-
-	"mycelium/v7/contract"
-	"mycelium/v7/store"
 )
 
 func TestQueueListenerWaitsForItsAddress(t *testing.T) {
@@ -99,41 +95,5 @@ func TestQueueUpgradeDryRun(t *testing.T) {
 	files, err := os.ReadDir(dir)
 	if err != nil || len(files) != 0 {
 		t.Fatalf("rehearsal wrote to source: %v %v", files, err)
-	}
-}
-
-func TestLookingAtAQueueThatIsOff(t *testing.T) {
-	db, to := filepath.Join(t.TempDir(), "queue.db"), filepath.Join(t.TempDir(), "copy.db")
-	d, err := store.Open(db, contract.SystemClock{})
-	if err == nil {
-		_, err = d.Write(func(tx *store.Tx) error {
-			return errors.Join(tx.Put(store.Settings, "a", 1), tx.Put(store.Settings, "b", nil))
-		})
-		err = errors.Join(err, d.Close())
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	const query = "SELECT id, data, NULL FROM settings WHERE id IN ('a','b') ORDER BY id"
-	for _, tc := range []struct {
-		args []string
-		code int
-		out  string
-	}{
-		{[]string{"read", "--db", db, query}, 0, "a|1|\nb|null|\n"},
-		{[]string{"copy", "--db", db, to}, 0, ""},
-		{[]string{"copy", "--db", db, to}, 1, ""}, // it is there now
-		{[]string{"read", "--db", to, query}, 0, "a|1|\nb|null|\n"},
-		{[]string{"read", "--db", db, "DELETE FROM settings"}, 1, ""},
-		{[]string{"read", "--db", db + "x", query}, 1, ""},
-		{[]string{"read", "--db", db}, 1, ""},
-	} {
-		var out, errOut bytes.Buffer
-		if code := run(append([]string{"queue"}, tc.args...), nil, &out, &errOut); code != tc.code || out.String() != tc.out {
-			t.Errorf("%v: exit %d, %q, %q", tc.args, code, &out, &errOut)
-		}
-	}
-	if info, err := os.Stat(to); err != nil || info.Mode().Perm() != 0o600 && runtime.GOOS != "windows" {
-		t.Errorf("the copy: %v, %v", info, err)
 	}
 }

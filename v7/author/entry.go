@@ -181,7 +181,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 		}
 	}
-	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock, cmd.OS)
+	suite, err := suiteEnvironment(ctx, root, tree, command, names.inputs, cmd.Lock, lock)
 	if err != nil {
 		return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error())
 	}
@@ -303,7 +303,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		if err := attachLock(&locked, root); err != nil {
 			return contract.Submission{}, nil, refusal(64, "portable command: "+err.Error()+without)
 		}
-		if !suite.supplies(command[0]) && !provided(locked, command[0], e.Targets) {
+		if !provided(locked, command[0]) {
 			requireTool(&e.spec, command[0])
 		}
 	}

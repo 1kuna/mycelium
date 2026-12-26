@@ -34,8 +34,8 @@ func (a *endedAttempt) fault() string {
 		return ""
 	case c == nil:
 		return "no_cause_reported"
-	case c.PackagesRefused():
-		return "" // the job's packages don't suit the machine, or any
+	case c.DetailCode == "package_platform_unsupported":
+		return "" // the job's package doesn't support the machine
 	}
 	return cmp.Or(c.DetailCode, c.Code, c.Operation+"_"+c.Class)
 }

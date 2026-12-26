@@ -142,7 +142,7 @@ func TestStartChecksStructureAfterACrash(t *testing.T) {
 		t.Fatalf("a clean stop looks like a crash: %v", err)
 	}
 	// An index that lost its row: no read of the row notices.
-	c, err := checker(nil, path, "mode=rw&_pragma=writable_schema(1)")
+	c, err := checker(path, "mode=rw&_pragma=writable_schema(1)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,7 +198,7 @@ func TestCloseEndsABackup(t *testing.T) {
 // direct runs statements without the queue and returns the last one's number.
 func direct(t *testing.T, path string, stmts ...string) (n int64) {
 	t.Helper()
-	c, err := checker(nil, path, "mode=rw")
+	c, err := checker(path, "mode=rw")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,7 +380,7 @@ func TestCrashIsRememberedUntilACheckPasses(t *testing.T) {
 	if err := recordCrash(crashed); err != nil {
 		t.Fatal(err)
 	}
-	c, err := checker(nil, crashed, "mode=rw&_pragma=writable_schema(1)")
+	c, err := checker(crashed, "mode=rw&_pragma=writable_schema(1)")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -454,7 +454,7 @@ func TestShrinkKeepsForeignTables(t *testing.T) {
 		`CREATE TRIGGER copied AFTER INSERT ON future BEGIN INSERT INTO added(x) VALUES(99); END`,
 		`PRAGMA user_version=41`)
 	dump := func() (out []string) {
-		c, err := checker(nil, path, "mode=rw")
+		c, err := checker(path, "mode=rw")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -545,7 +545,7 @@ func TestShrinkBehindASymlink(t *testing.T) {
 // SQLite shares the WAL's index with a reader of the old file by its name.
 func TestShrinkLeavesADatabaseThatIsBeingRead(t *testing.T) {
 	path := bloated(t)
-	c, err := checker(nil, path, "mode=ro")
+	c, err := checker(path, "mode=ro")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,45 +1,12 @@
 package probe
 
 import (
-	"errors"
 	"math"
 	"os/exec"
 	"regexp"
 	"strconv"
 	"testing"
-
-	"golang.org/x/sys/unix"
 )
-
-// What a program takes shows in the next reading, however soon that comes.
-// Asked this often, host_statistics64 repeats an old answer in most rounds.
-func TestAvailableMemoryIsNeverAnOldReading(t *testing.T) {
-	const size, rounds = 256 << 20, 12
-	seen := 0
-	for range rounds {
-		before, err := hostMemory()
-		if err != nil {
-			t.Fatal(err)
-		}
-		held, err := unix.Mmap(-1, 0, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := 0; i < size; i += 4096 {
-			held[i] = 1
-		}
-		after, err := hostMemory()
-		if err := errors.Join(err, unix.Munmap(held)); err != nil {
-			t.Fatal(err)
-		}
-		if after.FreeBytes+size/2 < before.FreeBytes { // other programs move it too
-			seen++
-		}
-	}
-	if seen < rounds*3/4 {
-		t.Fatalf("%d of %d readings showed the 256 MiB just taken", seen, rounds)
-	}
-}
 
 // Available memory is free pages plus the file cache. Free plus inactive pages
 // counted idle application memory as available and active file cache as used.

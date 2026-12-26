@@ -16,10 +16,10 @@ import (
 // file is refused as retryable by the queue, and the client uploads again.
 // Upload sessions idle since the cutoff expire too. retention 0 keeps
 // everything but what the queue has dropped (Tx.DropFiles).
-func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, now time.Time) error {
+func Sweep(ctx context.Context, q contract.Queue, b contract.Blobs, retention time.Duration, clock contract.Clock) error {
 	cutoff := time.Unix(0, 2) // just after store.Dropped
 	if retention > 0 {
-		cutoff = now.Add(-retention)
+		cutoff = clock.Now().Add(-retention)
 		if s, ok := b.(*Store); ok {
 			s.expireUploads(cutoff)
 		}

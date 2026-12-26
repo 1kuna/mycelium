@@ -419,27 +419,3 @@ func TestMachinesSectionKeepsR677Shape(t *testing.T) {
 		t.Errorf("phantom detail %q", c.Detail)
 	}
 }
-
-func TestIdleSpellsUseLatestFinishOnEachSlot(t *testing.T) {
-	v := contract.View{At: t0, Plan: contract.Plan{At: t0}}
-	v.Jobs = []contract.Job{
-		{ID: "early", Queued: t0.Add(-8 * time.Hour), WaitingSince: t0.Add(-5 * time.Hour)},
-		{ID: "late", Queued: t0.Add(-time.Hour)},
-		{Machine: "m", AllocatedDevices: []string{"cuda:0", "cuda:1"}, FinishedAt: at(-3 * time.Hour)},
-		{Machine: "m", AllocatedDevices: []string{"cuda:1"}, FinishedAt: at(-2 * time.Hour)},
-		{Machine: "m", FinishedAt: at(-30 * time.Minute)},
-		{Machine: "other", AllocatedDevices: []string{"cuda:0"}, FinishedAt: at(-time.Minute)},
-	}
-	v.Plan.Idle = []contract.IdleSlot{
-		{Machine: "m", Slot: "cuda:0", Job: "late", Legitimate: true},
-		{Machine: "m", Slot: "cuda:1", Job: "early", Legitimate: true},
-		{Machine: "m", Slot: "cpu", Job: "early", Legitimate: true},
-		{Machine: "m", Slot: "cuda:0", Job: "early", Opportunity: true},
-		{Machine: "m", Slot: "cuda:0", Job: "missing"},
-	}
-	spells := idleSpells(v)
-	if len(spells) != 3 || spells[0].hours != 3 || !spells[0].defect || !spells[0].opportunity ||
-		spells[1].hours != 2 || spells[2].hours != 0.5 {
-		t.Fatalf("idle spells = %+v", spells)
-	}
-}

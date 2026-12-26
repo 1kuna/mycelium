@@ -21,7 +21,6 @@ import (
 	"io"
 	"log"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -146,6 +145,7 @@ func Run(ctx context.Context, cfg Config) error {
 type worker struct {
 	stopLogs          context.CancelFunc // ends sendLogs
 	dropping          sync.Mutex         // held while file cache is dropped for a launch
+	droppedAt         uint64             // the reading after the last drop: only a later plan may cause another
 	noDropsUntil      time.Time          // set when a drop didn't let its launch start
 	stopProbes        func()             // cancels and joins the storage probes
 	cfg               Config
@@ -213,7 +213,6 @@ type worker struct {
 	diskBuilds        map[string]contract.EnvironmentPreparation
 	diskCached        []string
 	diskAsked         time.Time         // last sweep for diskNeed
-	sharedAsked       time.Time         // when kept environments last woke the cleaner
 	diskNeed          map[string]uint64 // accepted check-in: volume -> room needed in the storage reservation
 	productionDisk    map[string]uint64 // the same for waiting production
 	prefetchEvictions uint64
@@ -232,8 +231,6 @@ type worker struct {
 	ramFalling        chan struct{} // the next reading has to come before its period
 	ramFree           uint64        // free RAM in the last reading, at ramAt
 	ramAt             time.Time
-	ramEarlier        ramMark // the readings that ramFalls is taken from, a period or more apart
-	ramLater          ramMark
 	ramFalls          float64       // bytes of it lost per second, 0 while it isn't falling
 	memoryWait        time.Duration // how long the next reading can wait
 	memoryFailed      bool          // the last read did not produce paired evidence
@@ -248,10 +245,9 @@ type worker struct {
 	ownerHere         bool          // at the last host reading
 	refreshRAM        bool          // send the first reading taken after a reservation refusal
 	period            time.Duration
-	custodyProofs     bool                                      // learned from a successful queue check-in
-	counts            map[contract.AttemptRef]map[string]uint64 // what the queue last counted attempts for, where less than their grant
-	prevSession       string                                    // the session the queue last bound; reported until a check-in carrying it succeeds
-	saved             bool                                      // this session is on disk for the next worker process
+	custodyProofs     bool   // learned from a successful queue check-in
+	prevSession       string // the session the queue last bound; reported until a check-in carrying it succeeds
+	saved             bool   // this session is on disk for the next worker process
 	refusedRelease    contract.ReleaseTarget
 	fetching          *releaseFetch
 	upgraded          bool
@@ -490,7 +486,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 	next := w.clock.After(0)
 	var repair <-chan time.Time
 	for ctx.Err() == nil {
-		var trim, all, asked bool
+		var trim, all bool
 		select {
 		case <-ctx.Done():
 			return
@@ -529,7 +525,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			trim = true
 		case <-w.cfg.DiskTrim:
 			w.reclaimPreserved(ctx)
-			trim, all, asked = true, true, true
+			trim, all = true, true
 		case <-w.diskWake:
 			trim = true
 		}
@@ -542,7 +538,6 @@ func (w *worker) maintainDisk(ctx context.Context) {
 		if w.noRetainedData {
 			trim, all = true, true
 		}
-		shared := w.noRetainedData && w.inventory.KeepsEnvironments() && !asked
 		w.mu.Unlock()
 		sweep := func(ctx context.Context, path string, bytes uint64) {
 			if err := files.CheckHeadroom(ctx, w.cfg.Sweeper, path, bytes); err != nil && ctx.Err() == nil {
@@ -571,12 +566,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 			}
 		}
 		if trim {
-			var err error
-			if shared {
-				err = files.TrimShared(ctx, w.cfg.Sweeper, w.cfg.Node.CacheRoot)
-			} else {
-				err = w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			}
+			err := w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
 			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
 				err = cache.TrimIdlePackages(ctx)
 			}
@@ -685,11 +675,6 @@ func (w *worker) nextMemory() (time.Duration, bool) {
 	return 0, false
 }
 
-type ramMark struct {
-	free uint64
-	at   time.Time
-}
-
 // watchFreeRAM brings the next memory reading forward while RAM is going fast.
 // At the rate since the last reading it comes when half of what is free is
 // gone. The kernel kills whom it likes once all of it is, and one core can
@@ -700,16 +685,9 @@ func (w *worker) watchFreeRAM(s contract.Sample) {
 		return
 	}
 	free, took := s.Pools[i].FreeBytes, s.At.Sub(w.ramAt)
-	// Free RAM wanders by some MiB between any two readings. A moment apart
-	// that looks like a fast fall, so the rate is taken over a whole period.
-	if s.At.Sub(w.ramLater.at) >= contract.MemoryPeriod {
-		w.ramEarlier, w.ramLater = w.ramLater, ramMark{free, s.At}
-	}
 	w.ramFalls = 0
-	if was := w.ramEarlier; free < was.free {
-		w.ramFalls = float64(was.free-free) / s.At.Sub(was.at).Seconds()
-	}
 	if free < w.ramFree && took > 0 {
+		w.ramFalls = float64(w.ramFree-free) / took.Seconds()
 		w.memoryWait = min(contract.MemoryPeriod, time.Duration(float64(took)*float64(free)/float64(w.ramFree-free)/2))
 	}
 	w.ramFree, w.ramAt = free, s.At
@@ -777,7 +755,7 @@ func (w *worker) start(ctx context.Context) error {
 	buildProbe, probesBuilds := w.cfg.Envs.(interface {
 		IsolatedBuildStatus(context.Context) *contract.Cause
 	})
-	inv.TargetedIsolatedStaging, inv.UnhashedImages = probesBuilds, probesBuilds
+	inv.TargetedIsolatedStaging = probesBuilds
 	if probesBuilds {
 		inv.IsolatedEnvironmentBuilds = contract.IsolatedBuildProbePending
 	}
@@ -1131,10 +1109,6 @@ func (w *worker) cycle(ctx context.Context) {
 	w.blockedSaid = false
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
-	w.counts = map[contract.AttemptRef]map[string]uint64{}
-	for _, c := range reply.Counts {
-		w.counts[c.Ref] = c.Need
-	}
 	if sent := c.PreparationLog; sent != nil {
 		w.prepLogs = slices.DeleteFunc(w.prepLogs, func(l contract.PreparationLog) bool { return l == *sent })
 		if len(w.prepLogs) > 0 {
@@ -1652,20 +1626,7 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if !pairedLocked() {
 			s.MemoryStale = true
 		}
-		// What ended meanwhile has given its memory back, and this reading
-		// can't show that yet.
-		back := uint64(0)
-		for _, a := range live {
-			if a.live() {
-				continue
-			}
-			if i := slices.IndexFunc(s.Attempts, func(r contract.AttemptReading) bool { return r.Ref == a.ref && !r.Incomplete }); i >= 0 {
-				back = contract.AddBytes(back, s.Attempts[i].Footprint["ram"])
-			} else {
-				back = math.MaxUint64 // nobody knows how much
-			}
-		}
-		w.applyLocked(s, back)
+		w.applyLocked(s)
 	}
 	buildCPUs := w.readBuilds(w.clock.Now())
 	var s contract.Sample
@@ -1702,29 +1663,10 @@ func (w *worker) observe(ctx context.Context, full bool) {
 		if retain {
 			ready, builds = w.readyInventory(inv, recoverBuilds)
 			cached = w.cfg.Stager.Cached()
-		} else if inv.KeepsEnvironments() {
-			ready = w.keptEnvironments(inv)
 		}
 		s.Disk = files.SampleWrites(w.cfg.Sweeper, s.Disk)
 		s.DiskAt = w.clock.Now()
 		s.DiskStale = s.DiskStale || slices.ContainsFunc(s.Disk, func(v contract.DiskVolume) bool { return v.WritesUnpaired })
-	}
-	if !retain && files.SharedOver(w.cfg.Sweeper, w.cfg.Node.CacheRoot) {
-		// The cleaner asks for a reading when it is done, and without contact
-		// with the queue it may remove nothing.
-		w.mu.Lock()
-		now := w.clock.Now()
-		due := !now.Before(w.sharedAsked.Add(w.period))
-		if due {
-			w.sharedAsked = now
-		}
-		w.mu.Unlock()
-		if due {
-			select {
-			case w.diskWake <- struct{}{}:
-			default:
-			}
-		}
 	}
 	if s.Owner.Personal {
 		path := filepath.Join(w.cfg.Node.StateRoot, contract.LocalProcessSampleFile)
@@ -1782,16 +1724,15 @@ func (w *worker) markGPUServer(pools []contract.Pool) {
 }
 
 // applyLocked takes a memory reading's pools and attempts and applies the
-// memory rule. It leaves the last host reading in place. back is what jobs that
-// ended since the reading began held in it.
-func (w *worker) applyLocked(s contract.Sample, back uint64) {
+// memory rule. It leaves the last host reading in place.
+func (w *worker) applyLocked(s contract.Sample) {
 	paired := !s.MemoryStale
 	w.memoryFailed = !paired
 	s.Pools, s.Attempts = w.withoutDropsLocked(slices.Clone(s.Pools)), slices.Clone(s.Attempts)
 	w.watchFreeRAM(s)
 	w.markGPUServer(s.Pools)
 	w.checkPreparations(s)
-	if w.memoryRule(s, back) {
+	if w.memoryRule(s) {
 		w.poke()
 	}
 	// A relay can still be draining after its supervisor has exited.
@@ -1997,8 +1938,6 @@ func (w *worker) checkin() contract.Checkin {
 	if retain && !pairedDisk {
 		ready, builds = w.readyInventory(inv, recoverBuilds)
 		cached = w.cfg.Stager.Cached()
-	} else if !pairedDisk && inv.KeepsEnvironments() {
-		ready = w.keptEnvironments(inv)
 	}
 	var buildStaging map[string]uint64
 	if cache, ok := w.cfg.Envs.(interface{ IsolatedStaging() map[string]uint64 }); ok {
@@ -2028,10 +1967,7 @@ func (w *worker) checkin() contract.Checkin {
 		w.inventory.MachineCare, w.sentInv = care, false
 	}
 	if !retain {
-		if w.sample.HasVolumeLedger() && inv.KeepsEnvironments() {
-			ready = w.diskReady
-		}
-		ready = append(w.cfg.Envs.AttemptFailures(w.inventory), ready...)
+		ready = w.cfg.Envs.AttemptFailures(w.inventory)
 	} else if w.sample.HasVolumeLedger() {
 		ready, cached, builds = w.diskReady, w.diskCached, w.diskBuilds
 	}
@@ -2078,7 +2014,6 @@ func (w *worker) checkin() contract.Checkin {
 		Attempts:           []contract.AttemptReport{},
 		NeededVersion:      w.neededVersion,
 	}
-	c.Sample.Relieves = true
 	c.BuildRAM = w.cleanupRAMLocked()
 	c.BuildCleanup = w.stoppingLocked() > 0
 	c.Environments = maps.Clone(w.prepReports)
@@ -2394,7 +2329,7 @@ func (w *worker) refreshInventory(ctx context.Context) {
 	inv.WheelImageProbePending = w.inventory.WheelImageProbePending
 	inv.WheelImageViewFailure = w.inventory.WheelImageViewFailure
 	inv.IsolatedEnvironmentBuilds = w.inventory.IsolatedEnvironmentBuilds
-	inv.TargetedIsolatedStaging, inv.UnhashedImages = w.inventory.TargetedIsolatedStaging, w.inventory.UnhashedImages
+	inv.TargetedIsolatedStaging = w.inventory.TargetedIsolatedStaging
 	for i := range inv.Lanes {
 		for _, old := range w.inventory.Lanes {
 			if old.Kind.OS == inv.Lanes[i].Kind.OS && old.Kind.Arch == inv.Lanes[i].Kind.Arch {

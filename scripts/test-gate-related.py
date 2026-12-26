@@ -135,33 +135,28 @@ class PullRequestSelectorTests(unittest.TestCase):
 
 class PullRequestJobTests(unittest.TestCase):
     def jobs(self, paths, suites):
-        tested = {"darwin": ["./v7/core", "./v7/env", "./v7/plan", "./v7/scenario", "./v7/worker"],
-                  "linux": {"./v7/env": ["view_linux_test.go"], "./v7/worker": ["image_copy_linux_test.go"]}}
+        tested = {"darwin": ["./v7/core", "./v7/plan", "./v7/scenario", "./v7/worker"]}
         with patch.object(selector, "pr_paths", return_value=paths), \
                 patch.object(selector, "pr_packages", return_value=suites), \
                 patch.object(selector, "release_packages", return_value=tested):
             found = selector.pr_jobs("base")
-            return (found["go"], found["python"], [shard["name"] for shard in found["shards"]],
-                    found["linux_covered"], found["linux_needed"])
+            return found["go"], found["python"], [shard["name"] for shard in found["shards"]]
 
     def test_python_change_runs_its_suite_without_platform_jobs(self):
         self.assertEqual(self.jobs(["clients/python/tests/test_tuning.py", "docs/services.md"], ["@python-client"]),
-                         (False, True, [], [], True))
+                         (False, True, []))
         self.assertEqual(self.jobs(["clients/python/src/mycelium/tuning.py"],
                                    ["@python-client", "v7/plan", "v7/scenario"]),
-                         (False, True, ["integration", "packages"], ["./v7/plan", "./v7/scenario"], True))
+                         (False, True, ["integration", "packages"]))
 
     def test_go_change_runs_platform_jobs_and_only_affected_shards(self):
         self.assertEqual(self.jobs(["v7/worker/run.go"], ["v7/scenario", "v7/worker"]),
-                         (True, False, ["integration", "packages"], ["./v7/scenario", "./v7/worker"], True))
+                         (True, False, ["integration", "packages"]))
         core = ["core-1", "core-2", "core-3", "core-4"]
-        self.assertEqual(self.jobs(["v7/core/plan_test.go"], ["v7/core"]),
-                         (True, False, core, ["./v7/core"], True))
+        self.assertEqual(self.jobs(["v7/core/plan_test.go"], ["v7/core"]), (True, False, core))
 
     def test_unknown_change_runs_everything(self):
-        everything = (True, True,
-                      ["core-1", "core-2", "core-3", "core-4", "integration", "environment", "packages"],
-                      ["./v7/core", "./v7/env", "./v7/plan", "./v7/scenario", "./v7/worker"], False)
+        everything = (True, True, ["core-1", "core-2", "core-3", "core-4", "integration", "packages"])
         self.assertEqual(self.jobs(["go.mod"], None), everything)
         self.assertEqual(self.jobs(None, None), everything)
 
@@ -196,13 +191,6 @@ class ReleaseSelectorTests(unittest.TestCase):
         with patch.object(selector, "test_files", return_value={"v7/wsl": set()}):
             with self.assertRaisesRegex(ValueError, "v7/wsl has tests"):
                 selector.release_packages()
-
-    def test_linux_release_excludes_only_packages_already_run_in_pr_shards(self):
-        linux = {"./v7/runtime": ["env_linux_test.go"], "./v7/wsl": ["server_linux_test.go"]}
-        with patch.object(selector, "release_packages", return_value={"linux": linux}):
-            self.assertEqual(dict(selector.linux_only(set())), linux)
-            self.assertEqual(dict(selector.linux_only({"./v7/runtime"})),
-                             {"./v7/wsl": ["server_linux_test.go"]})
 
 
 if __name__ == "__main__":

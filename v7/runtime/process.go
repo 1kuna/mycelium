@@ -91,11 +91,7 @@ func (r exitRecord) cause() *contract.Cause {
 	case faultCommand:
 		return &contract.Cause{Operation: "launch", Class: "job", Code: r.Fault, Reason: r.Cause}
 	case faultLauncher, faultSuper:
-		c := &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault, DetailCode: r.Detail}
-		if r.Errno != 0 {
-			c.Reason = r.Errno.Error()
-		}
-		return c
+		return &contract.Cause{Operation: "launch", Class: "host", Code: r.Fault}
 	}
 	return nil
 }
@@ -573,7 +569,7 @@ func (p *process) recordedExit() contract.Exit {
 		// Keep the diagnostic on the worker. Passing the worker's stderr
 		// to a long-lived supervisor could hold its pipe across a restart.
 		if !p.plan.Policy.IsolatedBuild && rec.Fault != "" && rec.Cause != "" {
-			fmt.Fprintf(os.Stderr, "mycelium runtime: %s/%d: %.64q: %.1024q\n", p.plan.Ref.Job, p.plan.Ref.Attempt, rec.Fault, rec.Cause)
+			fmt.Fprintf(os.Stderr, "mycelium runtime: %.64q: %.1024q\n", rec.Fault, rec.Cause)
 		}
 		if rec.Started != nil {
 			p.mu.Lock()

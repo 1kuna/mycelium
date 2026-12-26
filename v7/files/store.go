@@ -47,11 +47,8 @@ type Store struct {
 	pressure   chan struct{}
 	peerToken  string // what holders answer to that report no key of their own
 	index      *index
-	damaged    sync.Map      // file key → damage: files here to be read, or that couldn't be; an upload replaces them
-	reading    sync.Map      // file key → true: those being read
-	readers    [2]sync.Mutex // one small and one large file at a time
-	surviving  atomic.Bool   // RequireSecondCopies
-	errands    *errands
+	surviving  atomic.Bool // RequireSecondCopies
+	errands    errands
 	imageMu    sync.Mutex // environment image records, never their archives
 
 	mu       sync.Mutex // the upload writer table
@@ -88,8 +85,8 @@ func OnReused(fn func(context.Context, contract.FileRef) (bool, error)) StoreOpt
 // OpenStore opens (creating) the store at root. floor is the free space the
 // volume keeps; 0 uses the volume's measured Floor.
 func OpenStore(root string, floor uint64, opts ...StoreOption) (*Store, error) {
-	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex()}
-	s.errands, s.index.doubt = s.index.asks, s.doubt
+	s := &Store{root: root, floor: floor, disk: usage, writers: map[string]*writer{}, pressure: make(chan struct{}, 1), index: newIndex(),
+		errands: errands{files: map[string]*errand{}, wake: make(chan struct{}, 1)}}
 	for _, o := range opts {
 		o(s)
 	}
@@ -190,9 +187,6 @@ func (s *Store) openLocal(sha string, size int64) (*os.File, os.FileInfo, bool, 
 }
 
 func (s *Store) openStored(sha string, size int64) (*os.File, os.FileInfo, bool, error) {
-	if s.bad(sha) {
-		return nil, nil, false, nil
-	}
 	f, info, gone, err := openBlob(s.root, sha, size)
 	if f != nil {
 		if err := s.syncHotName(s.blobPath(sha)); err != nil {
@@ -214,11 +208,8 @@ func (s *Store) Stat(ctx context.Context, ref contract.FileRef) (bool, error) {
 	if !gone {
 		// The store handed this file to the machines that keep it. A cold
 		// tier that lacks the bytes says nothing about them.
-		present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes)
-		if present {
+		if present, known := s.index.elsewhere(ref.SHA256, ref.SizeBytes); present {
 			return true, nil
-		} else if s.bad(ref.SHA256) {
-			return false, damagedFile()
 		} else if known && err == nil {
 			return false, unavailable()
 		}
@@ -297,12 +288,10 @@ func (s *Store) Put(ctx context.Context, r io.Reader, ref contract.FileRef) erro
 	if err != nil || ok {
 		return err
 	}
-	return s.putVerified(ctx, r, ref, false)
+	return s.putVerified(ctx, r, ref)
 }
 
-// putVerified stores r. back says that the queue has it from a machine that kept
-// it, so it stays removed if retention removed it meanwhile.
-func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef, back bool) error {
+func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileRef) error {
 	release, err := s.reserve(uint64(ref.SizeBytes), "upload")
 	if err != nil {
 		return err
@@ -313,7 +302,7 @@ func (s *Store) putVerified(ctx context.Context, r io.Reader, ref contract.FileR
 	if err := copyVerifiedFile(r, tmp, ref); err != nil {
 		return err
 	}
-	return s.place(ctx, ref, tmp, back)
+	return s.place(ctx, ref, tmp)
 }
 
 // Remove removes bytes for the retention sweep. The tombstone is written
@@ -371,7 +360,6 @@ func (s *Store) removeStored(sha string) error {
 		return err
 	}
 	s.unsynced.Delete(s.blobPath(sha))
-	s.damaged.Delete(sha)
 	s.index.removed(sha, false)
 	if s.cold != nil {
 		s.cold.copies.hotGone(sha)
@@ -379,62 +367,59 @@ func (s *Store) removeStored(sha string) error {
 	return nil
 }
 
-// presentLocal reports whether an upload of a file can be skipped. One that
-// can't be read is replaced.
 func (s *Store) presentLocal(sha string, size int64) (bool, error) {
-	if _, doubt := s.damaged.Load(sha); doubt {
-		return false, nil
-	}
-	if f, _, _, _ := s.openLocal(sha, size); f != nil {
+	f, _, _, err := s.openLocal(sha, size)
+	if f != nil {
 		return true, f.Close()
 	}
-	return false, nil
+	return false, err
 }
 
 // place publishes verified local bytes, then commits their index entry
 // before acknowledgement.
-func (s *Store) place(ctx context.Context, ref contract.FileRef, path string, back bool) error {
+func (s *Store) place(ctx context.Context, ref contract.FileRef, path string) error {
 	release, err := s.lockPublication(ctx, ref.SHA256)
 	if err != nil {
 		return err
 	}
 	defer release()
-	if err := s.placeLocked(ref, path, false, back); err != nil {
+	if err := s.placeLocked(ref, path, false); err != nil {
 		return err
 	}
-	if s.stored != nil && !back {
+	if s.stored != nil {
 		return s.stored(ref)
 	}
 	return nil
 }
 
-func (s *Store) placeLocked(ref contract.FileRef, path string, replace, back bool) error {
+func (s *Store) placeLocked(ref contract.FileRef, path string, replace bool) error {
 	sha := ref.SHA256
 	lock := s.placement(sha)
 	lock.Lock()
 	defer lock.Unlock()
-	if back {
-		if gone, err := exists(s.gonePath(sha)); gone || err != nil {
-			return err
-		}
-	}
 	if err := s.install(ref, path, replace); err != nil {
 		return err
 	}
-	s.damaged.Delete(sha)
-	s.counts(blobFile(ref))
+	s.index.landed(ref)
+	if s.cold != nil {
+		s.cold.copies.landed(blobFile(ref))
+	}
 	return nil
 }
 
 func (s *Store) install(ref contract.FileRef, path string, replace bool) error {
 	sha := ref.SHA256
-	if _, doubt := s.damaged.Load(sha); !replace && !doubt {
-		if f, _, _, _ := openBlob(s.root, sha, ref.SizeBytes); f != nil {
+	if !replace {
+		f, _, _, err := openBlob(s.root, sha, ref.SizeBytes)
+		if f != nil {
 			f.Close()
 			if err := s.syncHotName(s.blobPath(sha)); err != nil {
 				return err
 			}
 			return unlink(path)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	if err := s.makeShard(sha); err != nil {
@@ -769,7 +754,7 @@ func (s *Store) finishUpload(st uploadState) error {
 		return ErrIntegrity
 	}
 	ref := contract.FileRef{SHA256: st.SHA256, SizeBytes: st.Size}
-	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256), false); err != nil {
+	if err := s.place(context.Background(), ref, s.uploadPath(st.SHA256)); err != nil {
 		return err
 	}
 	os.Remove(s.statePath(st.SHA256))

@@ -1,6 +1,6 @@
 //go:build linux
 
-package localfs
+package files
 
 import (
 	"os"
@@ -8,8 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Clone makes dst a copy-on-write clone of src (btrfs, XFS reflink).
-func Clone(src, dst string) error {
+// cloneFile makes dst a copy-on-write clone of src (btrfs, XFS reflink).
+func cloneFile(src, dst string) error {
 	s, err := os.Open(src)
 	if err != nil {
 		return err

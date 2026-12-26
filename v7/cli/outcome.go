@@ -259,7 +259,6 @@ func withOutput(ctx context.Context, c *client.Client, outcome string, ids []str
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var said []string
 	for _, id := range ids {
 		j, err := c.Job(ctx, id, "")
 		if err != nil || j.FanOut != nil || j.State != contract.StateSucceeded {
@@ -268,10 +267,10 @@ func withOutput(ctx context.Context, c *client.Client, outcome string, ids []str
 		head, detail := commandOutcome(ctx, c, j, outcomeBytes/len(ids))
 		switch {
 		case alone:
-			return clauses("\n", detail, head)
+			outcome = clauses("\n", head, detail)
 		case detail != "" || j.FinishedAt != nil:
-			said = append(said, clauses("\n", "== "+head, detail))
+			outcome = clauses("\n", outcome, "== "+head, detail)
 		}
 	}
-	return strings.Join(append(said, outcome), "\n")
+	return outcome
 }

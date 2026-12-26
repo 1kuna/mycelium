@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"os"
@@ -21,7 +20,7 @@ import (
 // queue has it. Offline, nothing is lost and memory doesn't grow; after a
 // worker restart the sent offset carries on from the file beside it.
 type spool struct {
-	path, sentPath, aheadPath string
+	path, sentPath string
 
 	mu   sync.Mutex // appends
 	f    *os.File
@@ -30,13 +29,12 @@ type spool struct {
 	send  sync.Mutex // one sender at a time, so chunks arrive in order
 	sent  int64      // guarded by send
 	base  int64      // bytes of private output excluded from the stream
-	ahead int64      // guarded by send: bytes the queue has that this file lost
 	apart string     // contract.LogApartFile
 	tail  string     // contract.LogTailFile
 }
 
 func openSpool(root string) (*spool, error) {
-	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), aheadPath: filepath.Join(root, contract.LogAheadFile), apart: filepath.Join(root, contract.LogApartFile), tail: filepath.Join(root, contract.LogTailFile)}
+	s := &spool{path: filepath.Join(root, "log"), sentPath: filepath.Join(root, contract.LogSentFile), apart: filepath.Join(root, contract.LogApartFile), tail: filepath.Join(root, contract.LogTailFile)}
 	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return nil, err
@@ -54,9 +52,6 @@ func openSpool(root string) (*spool, error) {
 		if err == nil && n >= 0 && n <= s.size {
 			s.sent = n
 		}
-	}
-	if data, err := os.ReadFile(s.aheadPath); err == nil {
-		s.ahead, _ = strconv.ParseInt(string(data), 10, 64)
 	}
 	return s, nil
 }
@@ -217,9 +212,6 @@ func splitCharacter(b []byte) int {
 	return 0
 }
 
-// errSpool marks a fault of the local log. It never holds up a result.
-var errSpool = errors.New("log spool")
-
 // The durable server cursor corrects a local offset after a lost reply or
 // an interrupted local write. A retry always rereads the spool at that byte.
 // Caller holds s.send.
@@ -245,7 +237,7 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 		if a.launch.SavesWhole {
 			// It is written before what it is about, so it is there by now.
 			if tail, ok, err := s.tailFrom(); err != nil {
-				return fmt.Errorf("%w: %w", errSpool, err)
+				return err
 			} else if span.Tail = ok && tail <= span.Offset; ok && !span.Tail && tail < span.Offset+span.Count {
 				chunk = chunk[:tail-span.Offset]
 				span.Count, span.Data = int64(len(chunk)), chunk
@@ -258,11 +250,9 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 			}
 			w.mu.Unlock()
 			if span.Apart, err = s.apartBefore(began, end); err != nil {
-				return fmt.Errorf("%w: %w", errSpool, err)
+				return err
 			}
-			span.Apart += s.ahead
 		}
-		span.Offset += s.ahead
 		entry := contract.LogChunk{Ref: a.ref, Span: span}
 		batch := contract.LogBatch{Machine: w.cfg.Node.Host, Session: w.session, Chunks: []contract.LogChunk{entry}}
 		next := s.sent + int64(len(chunk))
@@ -272,18 +262,10 @@ func (w *worker) flushAttempt(ctx context.Context, a *attempt, all bool) error {
 				return err
 			}
 			cursor := *refusal.LogOffset
-			if cursor < 0 || cursor == span.Offset {
-				return fmt.Errorf("%w: the queue refuses offset %d and asks for %d", errSpool, span.Offset, cursor)
+			if cursor < 0 || cursor > s.length()-s.base || cursor == span.Offset {
+				return errors.New("log spool: invalid server offset")
 			}
-			if next = s.base + cursor - s.ahead; next < s.base || next > s.length() {
-				// The file lost output that the queue has. What it holds
-				// now was written later, so it follows that.
-				s.ahead = cursor - (s.sent - s.base)
-				if err := replaceFile(s.aheadPath, []byte(strconv.FormatInt(s.ahead, 10)), (*os.File).Sync); err != nil {
-					log.Printf("worker: log spool: lost output: %v", err)
-				}
-				continue
-			}
+			next = s.base + cursor
 		}
 		s.recordCursor(next)
 		if !all {

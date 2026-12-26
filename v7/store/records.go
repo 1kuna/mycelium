@@ -54,16 +54,19 @@ type Job struct {
 	YieldTo         string    `json:"-"`                  // from the last attempt's scarce-host stop, until the next grant
 	NoGuest         string    `json:"no_guest,omitempty"` // why a guest can't run it
 	CutOff          bool      `json:"cut_off,omitempty"`  // its machine went silent under it, and it hasn't run since
-	// Refusals are why machines could not take this job, each until it starts there.
-	Refusals contract.Refusals `json:"refusals,omitempty"`
+	// Refused counts each machine's host-side launch refusals for this job
+	// since its last start there.
+	Refused        map[string]int                               `json:"refused,omitempty"`
+	LaunchFailures map[string]map[string]contract.LaunchFailure `json:"launch_failures,omitempty"`
 	// SidecarFailures counts attempts in a row whose sidecar never got ready.
 	SidecarFailures int `json:"sidecar_failures,omitempty"`
 	// Thrown is what stops for other work cost it since its last save.
 	Thrown time.Duration `json:"thrown,omitempty"`
 	// GPUServerLosses counts attempts that lost their GPU server.
-	GPUServerLosses int `json:"gpu_server_losses,omitempty"`
-	OutputLosses    int `json:"output_losses,omitempty"` // attempts whose outputs could not be read
-	MemoryKills     int `json:"memory_kills,omitempty"`  // runs in a row that the kernel killed for memory
+	GPUServerLosses int                           `json:"gpu_server_losses,omitempty"`
+	OutputLosses    int                           `json:"output_losses,omitempty"` // attempts whose outputs could not be read
+	RAMRetries      map[string]contract.RAMRetry  `json:"ram_retries,omitempty"`
+	DiskRetries     map[string]contract.DiskRetry `json:"disk_retries,omitempty"`
 
 	Pause         *contract.JobPause `json:"pause,omitempty"`
 	PauseRevision uint64             `json:"pause_revision"`
@@ -247,8 +250,8 @@ type Attempt struct {
 	PipelineSettledAt  *time.Time `json:"pipeline_settled_at,omitempty"` // when this resident last finished with an item
 
 	DiskRoom      map[string]uint64                `json:"disk_room,omitempty"` // volume -> free room at the grant, after a disk refusal there
-	RAMRoom       uint64                           `json:"ram_room,omitempty"`  // free RAM at the grant
 	PlannedOn     contract.PlanSample              `json:"planned_on,omitzero"`
+	Aside         int64                            `json:"aside,omitempty"` // contract.Start.Aside
 	Ref           contract.AttemptRef              `json:"ref"`
 	Machine       string                           `json:"machine"`
 	Session       string                           `json:"session"`
@@ -460,16 +463,11 @@ type Machine struct {
 	Preparations   []*Preparation     `json:"preparations,omitempty"`  // one per build, each replaced and never edited
 	MemoryStopAt   time.Time          `json:"memory_stop_at,omitzero"` // worker clock; admit only on a later RAM reading
 	RAMFloor       uint64             `json:"ram_floor,omitempty"`     // superseded reservation in this session
-	// Refusals outlive each engine that failed to load, so its recipe isn't tried here again.
-	Refusals map[contract.WorkKey]contract.Refusals `json:"refusals,omitempty"`
+	// LoadFailures outlives each engine that failed, so its recipe isn't tried here again.
+	LoadFailures map[contract.WorkKey]map[string]contract.LaunchFailure `json:"load_failures,omitempty"`
 }
 
-func (m *Machine) Worker() contract.WorkerID {
-	return contract.WorkerID{Session: m.Session, Version: m.Version, Fingerprint: m.Inventory.Fingerprint}
-}
-
-// UnmarshalJSON also reads the one receipt a machine had room for before, and
-// why engines failed to load in its old form.
+// UnmarshalJSON also reads the one receipt a machine had room for before.
 func (m *Machine) UnmarshalJSON(data []byte) error {
 	type plain Machine
 	row := struct {
@@ -481,13 +479,6 @@ func (m *Machine) UnmarshalJSON(data []byte) error {
 	}
 	if row.Preparation != nil && len(m.Preparations) == 0 {
 		m.Preparations = []*Preparation{row.Preparation}
-	}
-	if len(m.Refusals) == 0 {
-		old, err := readOldRefusals(data)
-		if err != nil {
-			return err
-		}
-		m.Refusals = old.ofMachine()
 	}
 	return nil
 }

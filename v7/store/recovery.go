@@ -48,22 +48,18 @@ func (d *DB) renewWriter() {
 	d.w.SetMaxIdleConns(1)
 }
 
-// rollback ends a decision that commit didn't.
-func (d *DB) rollback(tx *sql.Tx) error {
-	err := tx.Rollback()
-	if errors.Is(err, sql.ErrTxDone) {
-		return nil
-	}
-	if err != nil && d.shipping != nil {
-		return fmt.Errorf("%w: %w", errUnsettled, err)
-	} else if err != nil {
+func (d *DB) rollback(tx *sql.Tx) {
+	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 		d.renewWriter()
 	}
-	return d.hold()
 }
 
 // checkpointPages is SQLite's own default interval.
 const checkpointPages = 1000
+
+// shippedPages is the same for a shipped queue, whose checkpoint also moves
+// the point a restart replays from.
+const shippedPages = 4000
 
 // checkpoint copies committed pages from the WAL into the database on a
 // connection of its own. By default SQLite does this inside whichever commit
@@ -71,7 +67,7 @@ const checkpointPages = 1000
 // two more syncs.
 func (d *DB) checkpoint(ctx context.Context, path string) {
 	defer d.background.Done()
-	c := quietsql.Open(sqliteDSN(d.seal, path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous("+d.syncs()+")"))
+	c := quietsql.Open(sqliteDSN(path, "mode=rw&_pragma=wal_autocheckpoint(0)&_pragma=synchronous(FULL)"))
 	defer c.Close()
 	c.SetMaxOpenConns(1)
 	run := func(mode string) (left int, err error) {
@@ -86,7 +82,11 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 		case <-d.committed:
 		}
 		left, err := run("NOOP")
-		if err == nil && left >= checkpointPages {
+		if d.shipping != nil {
+			if err == nil && left >= shippedPages {
+				err = d.checkpointShipped(run)
+			}
+		} else if err == nil && left >= checkpointPages {
 			// A pass counts the pages written before it began. Ask again for
 			// those that landed meanwhile: SQLite reuses the WAL only once
 			// nothing is left, and steady commits would never allow that, so
@@ -96,14 +96,9 @@ func (d *DB) checkpoint(ctx context.Context, path string) {
 			if _, err = run("PASSIVE"); err == nil {
 				left, err = run("NOOP")
 			}
-			if err == nil && left < checkpointPages && (left > 0 || d.shipping != nil) {
+			if err == nil && left > 0 && left < checkpointPages {
 				d.wmu.Lock()
 				_, err = run("PASSIVE")
-				// SQLite decides when a transaction begins whether it may reuse
-				// the WAL, and the one that is held began before this.
-				if err == nil && d.held != nil {
-					err = d.rollback(d.held)
-				}
 				d.wmu.Unlock()
 			}
 		}

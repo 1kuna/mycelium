@@ -272,6 +272,35 @@ func TestGivenUpBuildGoesElsewhere(t *testing.T) {
 	}
 }
 
+// A build that fills the machine's RAM gives it back, as its worker has it do.
+// No job is stopped for that meanwhile, and a production service once was.
+func TestBuildGivesItsRAMBackBeforeAJobIsStopped(t *testing.T) {
+	for _, tc := range []struct {
+		build uint64 // GiB it holds
+		stops int
+	}{{4, 0}, {0, 1}} {
+		m := box("a", 8, 8, "linux")
+		m.Prewarm = true
+		if tc.build > 0 {
+			m.Environments = map[string]contract.EnvironmentPreparation{"e": {State: contract.EnvironmentBuilding, HeldRAM: tc.build * gb}}
+		}
+		w := newWorld(m)
+		service := work("service", time.Hour, 1, 2, "linux")
+		service.v.Class, service.v.Replica = "production", true
+		service.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "service", Attempt: 1}, Class: "production", Machine: "a", StartedAt: t0, Cores: 1, Expected: map[string]uint64{"ram": 2 * gb}}
+		w.submit(service)
+		s := w.snapshot()
+		for i := range s.Machines[0].Sample.Pools {
+			if pool := &s.Machines[0].Sample.Pools[i]; pool.Name == "ram" {
+				pool.ReserveBytes, pool.FreeBytes = gb, gb/2
+			}
+		}
+		if p := New().Plan(s); len(p.Stops) != tc.stops {
+			t.Errorf("with a build that holds %d GiB: stops %+v, want %d", tc.build, p.Stops, tc.stops)
+		}
+	}
+}
+
 // Production once missed its start twice while seven less urgent jobs copied
 // their inputs: its environment had no disk, and nothing gave way (Dec 24).
 func TestProductionGetsTheDiskForItsEnvironment(t *testing.T) {

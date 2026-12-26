@@ -229,40 +229,11 @@ class _HTTPConnection(http.client.HTTPConnection):
 
 
 class _HTTPSConnection(_HTTPConnection, http.client.HTTPSConnection):
-    def __init__(self, *args, pin, others=None, last=None, **kwargs):
+    def __init__(self, *args, pin, **kwargs):
         self._pin = pin
-        self._others = others
-        self._last = last  # where the queue answered last, shared by its connections
         super().__init__(*args, **kwargs)
-        self._dial_one = self._create_connection
 
     def _connect(self):
-        # The queue can move to another machine, and a process that hangs still
-        # takes connections. The one that shakes hands is the queue.
-        if self._others is None:
-            return self._connect_seat()
-        seats = list(dict.fromkeys([*self._last, (self.host, self.port), *self._others()]))
-        first = None
-        for seat in seats:
-            wait = None if seat == seats[-1] else 3 if self.timeout is None else min(3, self.timeout)
-
-            def dial(_, timeout, source=None):
-                return self._dial_one(seat, timeout if wait is None else wait, source)
-            self._create_connection = dial
-            try:
-                self._connect_seat()
-            except OSError as error:
-                if self.sock is not None:
-                    self.sock.close()
-                    self.sock = None  # Keep HTTPConnection's in-flight request state.
-                first = first or error
-                continue
-            self.sock.settimeout(self._header_budget(self.timeout))
-            self._last[:] = [seat]
-            return
-        raise first
-
-    def _connect_seat(self):
         if self._pin is not None:
             # Learn the leaf without sending HTTP, then recheck the pin on
             # a second handshake that verifies certificate validity.
@@ -299,14 +270,12 @@ class _HTTPHandler(HTTPHandler):
 
 
 class _HTTPSHandler(HTTPSHandler):
-    def __init__(self, pin, others=None):
+    def __init__(self, pin):
         super().__init__()
         self._pin = pin
-        self._others = others
-        self._last = []
 
     def https_open(self, req):
-        return self.do_open(functools.partial(_HTTPSConnection, request=req, pin=self._pin, others=self._others, last=self._last), req)
+        return self.do_open(functools.partial(_HTTPSConnection, request=req, pin=self._pin), req)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -318,6 +287,5 @@ class EndpointConnectError(ConnectionError):
     """The connection failed before any HTTP request could be sent."""
 
 
-def queue_opener(pin=None, others=None):
-    """Open requests to the queue. others() lists every (host, port) it may run at."""
-    return build_opener(_HTTPHandler(), _HTTPSHandler(pin, others), _NoRedirect()).open
+def queue_opener(pin=None):
+    return build_opener(_HTTPHandler(), _HTTPSHandler(pin), _NoRedirect()).open

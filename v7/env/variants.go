@@ -72,7 +72,7 @@ func Variants(s contract.Spec, e *contract.Extension) ([]contract.Variant, error
 		r.PublicPackages = s.WorkerData == contract.WorkerDataEphemeral && publicPythonRecipe(r)
 		r.NodeLayerTargets = npmNodeLayerTargets(r)
 		r.Key = RecipeKey(r)
-		selectImage(&r, s)
+		selectIsolatedRecipe(&r, s.Project)
 		if r.LockedWheels() {
 			refs, err := ProjectWheelFiles(r.LockFile, r.Files)
 			findings = append(findings, err, wheelRecipeFindings(r))
@@ -173,7 +173,7 @@ func gpuForms(s contract.Spec, x *contract.Extension, authored []contract.Varian
 		}
 		rebuilt := make([]contract.EnvironmentRecipe, len(recipes))
 		for i, r := range recipes {
-			r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.UnhashedImage, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", false, 0, ""
+			r.Platform, r.Retarget, r.PublicPackages, r.ImageKey, r.StagingEstimate, r.WheelProject = t.Platform, true, false, "", 0, ""
 			r.TargetStaging = nil
 			r.Key = RecipeKey(r)
 			rebuilt[i] = r
@@ -347,7 +347,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		v.Shardable = v.Cards > 0 && n.GPU != nil && n.GPU.Shardable
 		if r, ok := ev.Environments[ev.Execution.Main.Environment]; ok {
 			r = extensionRecipe(r, e, t.Platform)
-			selectImage(&r, s)
+			selectIsolatedRecipe(&r, s.Project)
 			v.Environment = &r
 			addBuildTools(&v, r)
 		}
@@ -355,7 +355,7 @@ func extensionVariants(s contract.Spec, e *contract.Extension) ([]contract.Varia
 		for _, sc := range ev.Execution.Sidecars {
 			if r, ok := ev.Environments[sc.Environment]; ok && !seen[sc.Environment] {
 				r = extensionRecipe(r, e, t.Platform)
-				selectImage(&r, s)
+				selectIsolatedRecipe(&r, s.Project)
 				v.SidecarEnvironments = append(v.SidecarEnvironments, r)
 				addBuildTools(&v, r)
 				seen[sc.Environment] = true

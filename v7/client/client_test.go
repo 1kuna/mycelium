@@ -13,7 +13,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -678,40 +677,6 @@ func TestJoiningFilePinsTheQueue(t *testing.T) {
 		c, err = FromInstalled(config)
 		if err != nil || c.base.String() != srv.URL || c.pin != pin || c.token != "fleet-token" {
 			t.Fatalf("installed joining authority: %v", err)
-		}
-	}
-}
-
-// An empty list means none, also after the file is written again, and a
-// misspelled setting rebuilds nothing rather than everything.
-func TestReadInstalledRebuildSettings(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	for text, want := range map[string]struct {
-		platforms, projects []string
-		unknown             string
-	}{
-		`{}`:                          {},
-		`{"rebuild_projects": []}`:    {projects: []string{}},
-		`{"rebuild_projects": ["a"]}`: {projects: []string{"a"}},
-		`{"rebuild_for": ["cuda"], "rebuild_project": ["a"]}`: {platforms: []string{}, unknown: `"rebuild_project"`},
-		`{"rebiuld_for": []}`: {platforms: []string{}, unknown: `"rebiuld_for"`},
-	} {
-		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		for range 2 {
-			got, err := ReadInstalled(path)
-			if err != nil || !reflect.DeepEqual(got.RebuildFor, want.platforms) || !reflect.DeepEqual(got.RebuildOnly, want.projects) || got.Unknown != want.unknown {
-				t.Errorf("%s: platforms %#v, projects %#v, unknown %q, %v", text, got.RebuildFor, got.RebuildOnly, got.Unknown, err)
-			}
-			again, err := json.Marshal(got)
-			if err == nil {
-				err = os.WriteFile(path, again, 0o600)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			want.unknown = "" // writing the file leaves it out, and what it switched off stays off
 		}
 	}
 }

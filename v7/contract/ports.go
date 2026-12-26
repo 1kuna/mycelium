@@ -418,7 +418,6 @@ type CacheEntry struct {
 	LastUsed      time.Time
 	Recreate      time.Duration // measured time to produce it again (a build), when the owner knows
 	Failure       bool          // retained failure files
-	Environment   bool          // a finished install of a project's lock, all that a shared machine keeps
 }
 
 // RegisteredImageProtection identifies an extension recipe independently of

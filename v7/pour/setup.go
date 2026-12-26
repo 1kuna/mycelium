@@ -31,19 +31,19 @@ func (p *pass) brokenSetups(m *machine) *broken {
 		v := &p.s.Jobs[i]
 		for k := range v.Variants {
 			x := &v.Variants[k]
-			f := v.Refusals.Launch(m.v.ID, contract.VariantKeyOn(*x, m.v.Inventory.KindFor(x.Target)))
-			if f.Kind != contract.RefusedSetup || !f.Recent(m.v.Worker(), p.now) {
+			f := v.LaunchFailures[m.v.ID][contract.VariantKeyOn(*x, m.v.Inventory.KindFor(x.Target))]
+			if !f.Setup || !f.Recent(m.v.Session, m.v.Version, m.v.Inventory.Fingerprint, p.now) {
 				continue
 			}
-			b := ways[f.Reason]
+			b := ways[f.Detail]
 			if b == nil {
-				b = &broken{detail: f.Reason, recipe: environment(x)}
-				ways[f.Reason] = b
+				b = &broken{detail: f.Detail, recipe: environment(x)}
+				ways[f.Detail] = b
 			}
 			if b.jobs++; b.recipe != environment(x) {
 				b.recipe = ""
 			}
-			b.last = later(b.last, f.At)
+			b.last = later(b.last, f.FailedAt())
 			if worst == nil || b.jobs > worst.jobs {
 				worst = b
 			}

@@ -335,17 +335,3 @@ archive = {url = %q, hashes = {sha256 = %q}}
 		t.Fatal("broker waited for the caller's deadline")
 	}
 }
-
-func TestWheelsBuiltHereSkipsTheRestOfTheCache(t *testing.T) {
-	cache := t.TempDir()
-	const built = "sdists-v9/pypi/pkg/1.0/build/pkg-1.0-py3-none-any.whl"
-	for _, name := range []string{built, "wheels-v5/pypi/other/other-1.0-py3-none-any.whl", "sdists-v9/pypi/pkg/1.0/build/src/vendor-1.0-py3-none-any.whl"} {
-		mustWrite(t, filepath.Join(cache, filepath.FromSlash(name)), nil, 0600)
-	}
-	if found, err := wheelsBuiltHere(t.Context(), cache); err != nil || !slices.Equal(found, []string{filepath.FromSlash(built)}) {
-		t.Fatalf("built wheels %q, %v", found, err)
-	}
-	if found, err := wheelsBuiltHere(t.Context(), filepath.Join(cache, "none")); err != nil || found != nil {
-		t.Fatalf("a build that downloaded nothing: %q, %v", found, err)
-	}
-}

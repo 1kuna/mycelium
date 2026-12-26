@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -38,9 +37,6 @@ type policyDoc struct {
 		MaxConcurrentExperiments int      `yaml:"max_concurrent_experiments"`
 		MaxMemoryShare           float64  `yaml:"max_memory_share"`
 	} `yaml:"projects"`
-	Queue struct {
-		Never []string `yaml:"never,omitempty"` // machines that hold no copy of the queue
-	} `yaml:"queue,omitempty"`
 	Machines map[string]struct {
 		Classes []string `yaml:"classes"`
 	} `yaml:"machines,omitempty"`
@@ -77,7 +73,7 @@ func parsePolicy(doc []byte) (contract.Policy, error) {
 			return contract.Policy{}, fieldErr(contract.CodeRequestInvalid, "policy", "extension_device_holds requires an exact machine, physical identity and lowercase SHA-256 digest")
 		}
 	}
-	p.ExtensionDeviceHolds, p.QueueNever = d.ExtensionDeviceHolds, d.Queue.Never
+	p.ExtensionDeviceHolds = d.ExtensionDeviceHolds
 	for _, name := range slices.Sorted(maps.Keys(d.Projects)) {
 		pp := d.Projects[name]
 		if len(pp.AllowedMachines) > 0 {
@@ -141,8 +137,8 @@ func withoutNewerRules(doc []byte) (string, error) {
 	if err := yaml.Unmarshal(doc, &d); err != nil {
 		return "", err
 	}
-	newer := d.Machines != nil || len(d.Queue.Never) != 0
-	d.Machines, d.Queue.Never = nil, nil
+	newer := d.Machines != nil
+	d.Machines = nil
 	d.Tiers, d.Models, d.Hosts = yaml.Node{}, yaml.Node{}, yaml.Node{} // nothing reads them, and one can refer to what goes
 	for name, p := range d.Projects {
 		newer = newer || p.StoredOn != nil
@@ -391,18 +387,9 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	}
 	owners, files := map[string]int{contract.OwnerFleet: 1}, extensionFiles(e)
 	q.mu.RLock()
-	epoch := q.epoch
 	_, known := q.exts[e.Digest]
 	q.mu.RUnlock()
 	if !known {
-		// A sweep that finished before this epoch is only visible in the store.
-		if q.cfg.Blobs != nil {
-			for _, ref := range files {
-				if err := q.checkAsset(ctx, assetName(e, ref), ref); err != nil {
-					return contract.ExtensionRegistration{}, err
-				}
-			}
-		}
 		if err := q.protectFor(ctx, owners, files); err != nil {
 			return contract.ExtensionRegistration{}, err
 		}
@@ -418,11 +405,6 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	if _, ok := q.exts[e.Digest]; ok {
 		return contract.ExtensionRegistration{OK: true}, nil
 	}
-	for _, ref := range files {
-		if q.fileFenced(ref, epoch) {
-			return contract.ExtensionRegistration{}, reupload("extension.files", assetName(e, ref), ref)
-		}
-	}
 	row := store.RegisteredExtension{Extension: e, RegistrationOrder: q.writerSeq() + 1}
 	err = q.tx(func(w *txn) error {
 		w.nameFor(owners, files...)
@@ -436,46 +418,6 @@ func (q *Queue) AddExtension(ctx context.Context, e contract.Extension) (contrac
 	q.latestExt[e.Name] = e.Digest
 	q.demand.stale = true
 	return contract.ExtensionRegistration{OK: true}, nil
-}
-
-// checkAsset refuses an extension's file that retention removed or that nothing
-// can read now. One that was never stored may still come.
-func (q *Queue) checkAsset(ctx context.Context, name string, ref contract.FileRef) error {
-	ok, err := q.cfg.Blobs.Stat(ctx, ref)
-	var api *contract.APIError
-	if fileStoreUnavailable(err) && errors.As(err, &api) {
-		named := *api
-		named.Field = "extension.files"
-		named.Message = fmt.Sprintf("file %q (%s) can't be read now: %s. If this goes on, upload it with myce file put and register again", name, ref.SHA256, api.Message)
-		return &named
-	}
-	if ok || err != nil {
-		return err
-	}
-	// Stat first: it also asks the machines that keep copies, which Expired doesn't.
-	expired, err := q.cfg.Blobs.Expired(ctx, ref)
-	if expired {
-		return reupload("extension.files", name, ref)
-	}
-	return err
-}
-
-// assetName is what e calls ref.
-func assetName(e contract.Extension, ref contract.FileRef) string {
-	named := []contract.FileManifest{e.Assets}
-	for _, v := range e.Variants {
-		for _, r := range v.Environments {
-			named = append(named, r.Assets)
-		}
-	}
-	for _, assets := range named {
-		for name, asset := range assets {
-			if asset == ref {
-				return name
-			}
-		}
-	}
-	return e.Name // one of its bundles
 }
 
 func extensionFiles(e contract.Extension) []contract.FileRef {
@@ -596,7 +538,7 @@ func (q *Queue) ReclaimPending(string) (bool, error) { return false, nil }
 
 // CondemnFiles fences old files held by no live job, checkpoint, or
 // extension. The index rows stay until FinishFileSweep confirms unlink.
-// New references to condemned files are refused as retryable.
+// A submit, result or checkpoint that saw a condemned file retries.
 //
 // The index scan runs outside q.mu. Candidates are rechecked under the lock
 // against live holders and files named while the scan ran.
@@ -609,7 +551,7 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	// finishing names them again, so their seen time is that recent.
 	if q.cfg.FileRetention == 0 {
 		before = time.Time{} // keep everything that wasn't dropped
-	} else if kept := q.agedNow().Add(-q.cfg.FileRetention); kept.Before(before) {
+	} else if kept := q.clock.Now().Add(-q.cfg.FileRetention); kept.Before(before) {
 		before = kept
 	}
 	if dropped := store.Dropped.Add(1); before.Before(dropped) {

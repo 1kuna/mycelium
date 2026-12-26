@@ -18,7 +18,7 @@ import (
 // checks the copy's structure and every row, which checks the database too.
 // Decisions continue during the copy. The path should be on a local disk: the
 // WAL cannot be reused until the copy ends. Close ends a backup and waits for
-// it. The copy is not synced. It is sealed as the database is (see OpenPlain).
+// it. The copy is not synced.
 func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	d.copying.RLock()
 	defer d.copying.RUnlock()
@@ -53,8 +53,13 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 		FROM pragma_page_count, pragma_page_size`).Scan(&seq, &pages, &pageSize); err != nil {
 		return 0, d.check(err)
 	}
-	if err := RoomFor(pages*pageSize, path); err != nil {
+	// Filling the disk would stop the live queue.
+	free, _, err := localfs.Usage(filepath.Dir(path))
+	if err != nil {
 		return 0, err
+	}
+	if size := pages * pageSize; free <= size {
+		return 0, fmt.Errorf("store: a backup needs %d free bytes beside the queue, and %d are free", size, free)
 	}
 	if err := createPrivate(path); err != nil {
 		return 0, err
@@ -62,7 +67,7 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	err = conn.Raw(func(raw any) error {
 		copier, err := quietsql.Raw(raw).(interface {
 			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(sqliteDSN(d.seal, path, "mode=rwc&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"))
+		}).NewBackup(sqliteDSN(path, "mode=rwc&_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)"))
 		if err != nil {
 			return err
 		}
@@ -77,13 +82,6 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	})
 	if err := errors.Join(err, tx.Rollback()); err != nil {
 		return 0, d.check(err)
-	}
-	// Another program's change ends the run (see hold), and may be in the copy.
-	d.wmu.Lock()
-	err = d.usable()
-	d.wmu.Unlock()
-	if err != nil {
-		return 0, err
 	}
 	copied, err := verifyFile(ctx, path)
 	if err == nil && copied != seq {
@@ -100,20 +98,16 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 
 // verifyFile checks a closed copy and leaves it as one file, without a WAL.
 func verifyFile(ctx context.Context, path string) (seq uint64, err error) {
-	seal, err := sealOf(path)
-	if err != nil {
-		return 0, err
-	}
-	c, err := checker(seal, path, "mode=rw&_pragma=synchronous(OFF)") // the caller syncs a copy it keeps
+	c, err := checker(path, "mode=rw&_pragma=synchronous(OFF)") // the caller syncs a copy it keeps
 	if err != nil {
 		return 0, err
 	}
 	defer func() { err = errors.Join(err, c.Close()) }()
 	var mode string
-	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode=MEMORY").Scan(&mode); err != nil {
+	if err := c.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
 		return 0, err
 	}
-	if mode != "memory" {
+	if mode != "delete" {
 		return 0, fmt.Errorf("store: copy is still in %s mode", mode)
 	}
 	// Nothing writes to a copy, so one statement can check all of it.
@@ -174,7 +168,7 @@ func Restore(ctx context.Context, path string, want uint64, fill func(*os.File) 
 }
 
 func renewGeneration(ctx context.Context, path string) error {
-	c := quietsql.Open(sqliteDSN(nil, path, "mode=rw"))
+	c := quietsql.Open(sqliteDSN(path, "mode=rw"))
 	_, err := c.ExecContext(ctx, "INSERT INTO meta(key,value) VALUES('generation',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", randomID())
 	return errors.Join(err, c.Close())
 }
@@ -188,14 +182,4 @@ func RemoveCopy(path string) (failed error) {
 		}
 	}
 	return failed
-}
-
-// RoomFor refuses a copy of the queue that would fill the disk it goes to,
-// which can be the live queue's.
-func RoomFor(size uint64, path string) error {
-	free, _, err := localfs.Usage(filepath.Dir(path))
-	if err == nil && free <= size {
-		err = fmt.Errorf("a copy of the queue needs %d free bytes at %s, and %d are free", size, filepath.Dir(path), free)
-	}
-	return err
 }

@@ -53,7 +53,7 @@ func parseWheelPlan(data []byte, authored, partial bool) (wheelPlan, error) {
 		return wheelPlan{}, badPlan
 	}
 	if partial {
-		raw.Packages = slices.DeleteFunc(raw.Packages, func(pkg map[string]any) bool { return !hasWheel(pkg) })
+		raw.Packages = slices.DeleteFunc(raw.Packages, func(pkg map[string]any) bool { return len(wheelCandidates(pkg)) == 0 })
 	}
 	plan := wheelPlan{packages: raw.Packages, owners: make(map[string]string)}
 	for _, pkg := range raw.Packages {
@@ -134,35 +134,6 @@ func wheelCandidates(pkg map[string]any) []any {
 	}
 	wheels, _ := pkg["wheels"].([]any)
 	return wheels
-}
-
-// hasWheel is false for a package uv must build from its source.
-func hasWheel(pkg map[string]any) bool {
-	if archive, ok := pkg["archive"].(map[string]any); ok {
-		source, _ := archive["url"].(string)
-		u, err := url.Parse(source)
-		return err == nil && strings.HasSuffix(u.Path, ".whl")
-	}
-	return len(wheelCandidates(pkg)) != 0
-}
-
-// add includes wheels that uv did not plan.
-func (p *wheelPlan) add(wheels []namedWheel) {
-	for _, b := range wheels {
-		artifact := map[string]any{"hashes": map[string]any{"sha256": b.wheel.digest}}
-		p.packages = append(p.packages, map[string]any{"name": b.name, "version": b.version, "wheels": []any{artifact}})
-		p.wheels = append(p.wheels, plannedWheel{artifact, b.wheel})
-	}
-	p.document["packages"] = p.packages
-}
-
-func (p *wheelPlan) names(pkg string) (n int) {
-	for _, planned := range p.packages {
-		if name, _ := planned["name"].(string); normalizedPackage(name) == pkg {
-			n++
-		}
-	}
-	return n
 }
 
 func reportedWheel(candidate any) (directWheel, error) {

@@ -121,9 +121,6 @@ func (p *Peers) serveBlob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "file_blob_unavailable", "file read failed")
 		return
 	}
-	if currentQuiet() != (Quiet{}) {
-		w.Header().Set(quietHeader, "1") // whoever asks has it sent from elsewhere if it can
-	}
 	serveFile(w, r, f, info.Size(), &p.moved.served)
 }
 

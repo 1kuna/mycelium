@@ -42,9 +42,7 @@ type transfer struct {
 	hc        *http.Client
 	writePart func(*os.File, []byte) (int, error)
 	syncPart  func(*os.File) error
-	say       func(string) // tells a waiting person; nil for a worker
-	slowed    func(string) // the same, when myce quiet slows the upload
-	gentle    bool         // a submission, which myce quiet slows
+	slow      func() // Upload
 
 	moved       meter
 	peers       sync.Map // pin → *http.Client trusting only that certificate
@@ -57,8 +55,6 @@ type source struct {
 	base string
 	hc   *http.Client
 	peer *contract.FileHolder
-	// quiet: this peer would rather not send now.
-	quiet bool
 }
 
 func (t *transfer) queue() source { return source{base: t.base, hc: t.hc} }
@@ -156,9 +152,6 @@ func (t *transfer) do(ctx context.Context, p *pace, method, path string, body io
 func (t *transfer) doAt(ctx context.Context, src source, p *pace, method, path string, body io.Reader, size int64, headers map[string]string) (*http.Response, func(), error) {
 	ctx, tick, stop := watchProgress(ctx, p.window())
 	if body != nil {
-		if t.gentle {
-			body = &quietReader{ctx: ctx, r: body, say: t.slowed}
-		}
 		body = &ticker{r: body, tick: tick}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, src.base+path, body)
@@ -294,22 +287,18 @@ func apiError(res *http.Response) error {
 	if s, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && s > 0 {
 		e.RetryAfter = time.Duration(s) * time.Second
 	}
-	if e.Code == contract.CodeFileDamaged {
-		return errors.Join(ErrIntegrity, e)
-	}
 	return e
 }
 
 // ---- Put ------------------------------------------------------------------
 
 // Upload is the foreground form of Put. It returns a capacity refusal so
-// the caller can report the space the queue needs, and keeps to myce quiet. Worker transfers can
+// the caller can report the space the queue needs. Worker transfers can
 // keep waiting for space while they hold completed work.
-// say gets a line for the person waiting when the queue holds the upload up,
-// and slowed gets one when myce quiet does.
-func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, say, slowed func(string)) (contract.FileRef, error) {
+// slow is called when a second try in a row makes no progress.
+func Upload(ctx context.Context, base, token string, hc *http.Client, f *os.File, slow func()) (contract.FileRef, error) {
 	t := newTransfer(base, token, hc)
-	t.gentle, t.say, t.slowed = true, say, slowed
+	t.slow = slow
 	return t.put(ctx, f, false)
 }
 
@@ -347,12 +336,8 @@ func (t *transfer) put(ctx context.Context, f *os.File, waitForCapacity bool) (c
 			accepted, p.failures, p.abandoned = offset, 0, 0 // progress: retry at once
 			continue
 		}
-		if p.failures == 1 && t.say != nil {
-			if q := currentQuiet(); q != (Quiet{}) && t.slowed != nil {
-				sayQuiet(t.slowed, q) // perhaps another process is sending these bytes
-			} else {
-				t.say("myce: the queue hasn't answered about an upload yet, still trying")
-			}
+		if p.failures == 1 && t.slow != nil {
+			t.slow()
 		}
 		if err := p.wait(ctx, err); err != nil {
 			return ref, err
@@ -487,7 +472,6 @@ type sources struct {
 	holders  []contract.FileHolder
 	excluded map[string]bool   // peer URLs this download stopped using, until it looks again
 	corrupt  map[string]bool   // peer URLs whose bytes were wrong
-	failed   bool              // the queue did not serve it
 	used     map[string]string // URL → machine whose bytes are still in the partial file
 }
 
@@ -597,7 +581,6 @@ func (t *transfer) get(ctx context.Context, endpoint string, ref contract.FileRe
 		if !retryable(err) {
 			return err
 		}
-		from.failed = true
 		if got {
 			p.failures, p.abandoned = 0, 0
 			continue
@@ -627,8 +610,7 @@ func (t *transfer) suspect(ctx context.Context, ref contract.FileRef, suspects c
 
 // nearest is the holder that first confirms the exact bytes, or the queue.
 // Every remaining holder is asked at once; the first answer wins, so the
-// closest and least busy machine serves. One whose network is to stay quiet
-// serves only what nobody else has.
+// closest and least busy machine serves.
 func (t *transfer) nearest(ctx context.Context, ref contract.FileRef, from *sources) source {
 	if !from.looked {
 		from.looked, from.holders = true, t.holders(ctx, ref)
@@ -649,27 +631,17 @@ func (t *transfer) nearest(ctx context.Context, ref contract.FileRef, from *sour
 	for _, h := range asked {
 		go func() {
 			src := source{base: h.URL, hc: t.pinned(h.Pin), peer: &h}
-			var ok bool
-			if ok, src.quiet = t.confirms(ctx, src, ref); ok {
+			if t.confirms(ctx, src, ref) {
 				answers <- src
 			} else {
 				answers <- source{}
 			}
 		}()
 	}
-	var quiet source
 	for range asked {
-		if src := <-answers; src.peer != nil && !src.quiet {
+		if src := <-answers; src.peer != nil {
 			return src
-		} else if src.peer != nil {
-			quiet = src
 		}
-	}
-	if quiet.peer != nil {
-		if ok, err := t.stored(ctx, &pace{}, ref); from.failed || err != nil || !ok {
-			return quiet
-		}
-		return t.queue()
 	}
 	for _, h := range asked {
 		from.excluded[h.URL] = true
@@ -684,20 +656,18 @@ func (t *transfer) down(url string) bool {
 	return ok && time.Since(at.(time.Time)) < 2*contract.IdlePeriod
 }
 
-// confirms asks one peer for the exact bytes, and whether its network is to
-// stay quiet.
-func (t *transfer) confirms(ctx context.Context, src source, ref contract.FileRef) (ok, quiet bool) {
+// confirms asks one peer for the exact bytes.
+func (t *transfer) confirms(ctx context.Context, src source, ref contract.FileRef) bool {
 	res, done, err := t.doAt(ctx, src, &pace{}, http.MethodHead, blobsPath+ref.SHA256, nil, 0, nil)
 	if err != nil {
 		var op *net.OpError
 		if errors.As(err, &op) && op.Op == "dial" || errors.Is(err, errStalled) || errors.Is(err, contract.ErrIdentity) {
 			t.unreachable.Store(src.base, time.Now())
 		}
-		return false, false
+		return false
 	}
 	defer done()
-	return res.StatusCode == http.StatusOK && res.ContentLength == ref.SizeBytes && res.Header.Get("ETag") == `"`+ref.SHA256+`"`,
-		res.Header.Get(quietHeader) != ""
+	return res.StatusCode == http.StatusOK && res.ContentLength == ref.SizeBytes && res.Header.Get("ETag") == `"`+ref.SHA256+`"`
 }
 
 // holders asks the queue who holds ref. A queue that cannot say leaves the

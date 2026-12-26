@@ -266,7 +266,7 @@ func TestReopenWhileProcessesStart(t *testing.T) {
 // before is the schema every release up to 600232374 created.
 func before(t *testing.T, path string) *sql.DB {
 	t.Helper()
-	old, err := sql.Open("sqlite", sqliteDSN(nil, path, "mode=rwc&_pragma=journal_mode(WAL)"))
+	old, err := sql.Open("sqlite", sqliteDSN(path, "mode=rwc&_pragma=journal_mode(WAL)"))
 	if err != nil {
 		t.Fatal(err)
 	}

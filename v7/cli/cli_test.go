@@ -139,7 +139,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
-		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed; next: check myce status job5dddd\n1 succeeded, 1 failed or cancelled", code: 1},
+		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "1 succeeded, 1 failed or cancelled\njob5dddd failed; next: check myce status job5dddd", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
 		{name: "result", args: []string{"result", "job4", "--out", filepath.Join(dir, "res")}, setup: func(f *fakeAPI) {
@@ -149,21 +149,8 @@ func TestCLIGolden(t *testing.T) {
 		{name: "result not accepted", args: []string{"result", "job5", "--out", dir}, stderr: "result_not_accepted", code: 1},
 		{name: "result usage", args: []string{"result", "job4"}, stderr: "usage: myce result", code: 1},
 		{name: "logs", args: []string{"logs", "job2"}, setup: func(f *fakeAPI) {
-			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "hello " + token}, {Seq: 2, Attempt: 1, Text: " and\n12 pas"}, {Seq: 3, Attempt: 1, Text: "sed\n"}}
-		}, stdout: "hello [redacted] and\n12 passed\n"},
-		{name: "logs of several attempts", args: []string{"logs", "job2"}, setup: func(f *fakeAPI) {
-			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 0, Text: "no wheel\n"}, {Seq: 2, Attempt: 1, Text: "cut o"}, {Seq: 3, Attempt: 2, Text: "one\n"}, {Seq: 4, Attempt: 2, Text: "two"}}
-		}, stdout: "[attempt 0: environment failure]\nno wheel\n[attempt 1]\ncut o\n[attempt 2]\none\ntwo"},
-		{name: "logs followed", args: []string{"logs", "job2", "--follow"}, setup: func(f *fakeAPI) {
-			chunks := []contract.Log{{Seq: 1, Attempt: 1, Text: "12 pas"}, {Seq: 2, Attempt: 1, Text: "sed\n"}, {Seq: 3, Attempt: 2, Text: "again\n"}}
-			f.logs["job2aaaa"] = chunks[:1]
-			f.finish = func(j *contract.Job) { // each poll finds one more
-				n := len(f.logs[j.ID]) + 1
-				if f.logs[j.ID] = chunks[:n]; n == len(chunks) {
-					j.State = contract.StateSucceeded
-				}
-			}
-		}, stdout: "12 passed\n[attempt 2]\nagain\n"},
+			f.logs["job2aaaa"] = []contract.Log{{Seq: 1, Attempt: 1, Text: "hello " + token}}
+		}, stdout: "[attempt 1]\nhello [redacted]\n"},
 		{name: "pause", args: []string{"pause", "job3", "--reason", "later"}, stdout: `~"route":"pause"`},
 		{name: "pause yield needs confirm only with yield", args: []string{"pause", "job3", "--reason", "x", "--confirm-restart"}, stderr: "requires --yield", code: 1},
 		{name: "resume", args: []string{"resume", "job3"}, stdout: `~"if_revision":0`},
@@ -302,27 +289,6 @@ func TestConcurrentReceipts(t *testing.T) {
 	defer queue.mu.Unlock()
 	if original != retry || retry == other || len(queue.jobs) != 2 {
 		t.Fatalf("receipts %q %q %q, jobs %d", original, retry, other, len(queue.jobs))
-	}
-}
-
-// The options that keep stderr short still say why an upload is slow.
-func TestQuietNoticeWithIDOnly(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", os.Getenv("HOME"))
-	t.Chdir(t.TempDir())
-	if out, err := exec.Command("git", "init", "-q").CombinedOutput(); err != nil {
-		t.Fatalf("git init: %v %s", err, out)
-	}
-	_, url := newFake(t)
-	if err := os.WriteFile("in.bin", make([]byte, 150_000), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if out, stderr, code := runCLI(t, url, "", "quiet", "1m", "--rate", "0.1"); code != 0 || !strings.Contains(out, "0.1 MB/s") {
-		t.Fatalf("quiet: %d %q %q", code, out, stderr)
-	}
-	out, stderr, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--input", "in.bin", "--", "true")
-	if code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(stderr, "share 0.1 MB/s") {
-		t.Fatalf("run: %d %q %q", code, out, stderr)
 	}
 }
 
@@ -2835,49 +2801,6 @@ func TestExtensionPortabilityParity(t *testing.T) {
 	out, diagnostic, code = runCLI(t, server.URL, "", "portability", "--extension", "test@1", "--project", "demo", "--summary")
 	if code != 0 || reads.Load() != 0 || !strings.Contains(out, "parity recorded") || strings.Contains(out, "parity missing") {
 		t.Fatalf("replaced queue snapshot: %d reads, %s %s", reads.Load(), out, diagnostic)
-	}
-}
-
-// An input can be one of the extension's assets that the queue has since
-// removed. Running the entry again uploads it, so it has to come first.
-func TestRunUploadsBeforeItRegisters(t *testing.T) {
-	queue, _ := newFake(t)
-	data := "weights"
-	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		queue.mu.Lock()
-		_, stored := queue.blobs[sum]
-		queue.mu.Unlock()
-		if r.URL.Path == "/api/extensions" && !stored {
-			refuse(w, http.StatusServiceUnavailable, contract.CodeFileStoreBusy)
-			return
-		}
-		queue.ServeHTTP(w, r)
-	}))
-	defer srv.Close()
-	t.Chdir(t.TempDir())
-	must := func(err error) {
-		t.Helper()
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	must(os.Mkdir("src", 0o700))
-	for name, content := range map[string]string{"src/in.txt": "1", "src/out.txt": "1", "weights.bin": data, "adapter.yaml": fmt.Sprintf(`project: demo
-entries:
-  test:
-    source: {directory: src}
-    assets: {weights.bin: {sha256: %s, size_bytes: %d}}
-    variants:
-      - target: {os: linux, arch: amd64, platform: cpu}
-        execution: {main: {command: ["true"]}}
-        checks: {qualification: ["true"]}
-        baselines: {'extension:test': {input: in.txt, output: out.txt, measure: exact, native: n, variation: v}}
-`, sum, len(data))} {
-		must(os.WriteFile(name, []byte(content), 0o600))
-	}
-	if out, diagnostic, code := runCLI(t, srv.URL, "", "run", "--id-only", "--adapter", "adapter.yaml", "--entry", "test", "--input", "weights.bin=weights.bin"); code != 0 {
-		t.Fatalf("exit %d: %s %s", code, out, diagnostic)
 	}
 }
 

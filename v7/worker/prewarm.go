@@ -8,14 +8,13 @@ import (
 	"log"
 	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
 	"mycelium/v7/files"
-	"mycelium/v7/room"
+	"mycelium/v7/plan"
 )
 
 var errPreparationPressure = errors.New("CPU, RAM or disk headroom needed by running work")
@@ -63,7 +62,7 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 		phase = "registry_wait"
 	}
 	mv := w.memoryViewLocked(sample)
-	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, w.ramEvidence(&mv))
+	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, ramEvidence(&mv))
 	p.yielded = map[string]string{"ram": "other work needed its RAM", "disk": "the cache volume was nearly full"}[reason]
 	p.cancel(cause)
 }
@@ -351,7 +350,7 @@ func (w *worker) buildEnvironment(ctx context.Context, p *preparation, recipe co
 			report.Cause, report.RetryAt = failure, nil
 			w.withdrawIsolatedBuildsLocked(failure.Reason)
 		default:
-			report.Cause = environmentFailure(failure, err, p.logs)
+			report.Cause = environmentFailure(failure, err)
 			if report.Cause.DetailCode == contract.BuildDiagnosticLockVersion {
 				report.Cause.BuildRepair = true
 			}
@@ -426,14 +425,6 @@ func (w *worker) readyInventory(inv contract.Inventory, recoverBuilds bool) ([]s
 	return w.cfg.Envs.Ready(inv), nil
 }
 
-// keptEnvironments names what a machine that keeps no job's files can reuse.
-// Its checks belong to the attempts that ran them.
-func (w *worker) keptEnvironments(inv contract.Inventory) []string {
-	return slices.DeleteFunc(slices.Clone(w.cfg.Envs.Ready(inv)), func(key string) bool {
-		return strings.HasPrefix(key, "qualified:") || strings.HasPrefix(key, "check_failed:")
-	})
-}
-
 // The caller holds w.mu. Only the cache volume's physical floor is
 // evidence here. The installer's own reservation can consume all the
 // reported room and disappear when the installer exits.
@@ -489,7 +480,7 @@ func (w *worker) preparationRAM(s contract.Sample) uint64 {
 		return 0
 	}
 	mv := w.memoryViewLocked(s)
-	return room.RAM(&mv, w.clock.Now())
+	return plan.Room(&mv)
 }
 
 // shortOfRAM has p's build wait for more room than it ran short with.
@@ -593,7 +584,7 @@ func (w *worker) checkPreparations(s contract.Sample) {
 			held, reckoned = contract.AddBytes(held, p.usedRAM), contract.AddBytes(reckoned, 2*max(p.usedRAM, p.shortRAM))
 		}
 	}
-	short, room := s.Pools[i].AtAdmissionReserve(), room.RAM(&mv, now)
+	short, room := s.Pools[i].AtAdmissionReserve(), plan.Room(&mv)
 	soon := !short && !s.MemoryStale && room > 0 && running > 1 && float64(room) <= w.ramFalls*yieldTime.Seconds()
 	if !short && !soon && (s.MemoryStale || room > 0) {
 		w.ramYield = time.Time{}

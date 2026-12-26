@@ -260,22 +260,6 @@ the [older scheduling model](scheduling-model.md).
     everything that can start.
 13. **Unproven forms are tried on what is left**, on machines no waiting job can
     use as it is ([GPU forms](../scheduling.md#gpu-forms)).
-14. **One answer to "is there room?"** Package `room` counts it, for the planner,
-    the check that delivers a grant, the worker's check before a launch and its
-    builds. Production counts for all it was granted, and so does everything on
-    its machine, so nothing there can grow into its room. Elsewhere, a job whose
-    size was a guess counts for what it uses plus the growth its rate predicts.
-    Every launch on its way is charged. A guess that proves too small is the
-    worker's to put right, at once and without the queue
-    ([who makes room](memory-model.md#who-makes-room)). Where a worker can't do
-    that, everything counts in full.
-15. **One record of a refusal.** When a machine can't take a job, or runs out of
-    room under it, the queue keeps why and what the machine showed then
-    (`contract.Refusal`). The job stays away until the machine shows something
-    else, such as more room or another worker, or until its wait is over, which
-    grows each time in a row. The planner, the check at delivery and builds read
-    that one record, and it goes once the job starts there. Only the count of runs
-    stopped as the RAM ran out stays, until a run there ends in another way.
 
 At delivery the queue checks only what may have changed since the plan: memory,
 disk, slots, exclusive use and limits. Busier processors never withdraw a start.
@@ -369,9 +353,7 @@ maintenance:
   the queue's replies take well over what is usual for that machine at rest.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
-  RAM follows the same memory stop rule as other hosts. It keeps no job's files,
-  only environments, in at most a fifth of the disk room from a quarter above
-  the floor.
+  RAM follows the same memory stop rule as other hosts.
 
 ### 2.7 Software
 

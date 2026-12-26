@@ -180,28 +180,17 @@ def pr_jobs(base):
     paths = pr_paths(base) or []
     everything = suites is None or not paths
     go = everything or any(path.startswith("docs/schemas/") or not path.startswith(WITHOUT_GO) for path in paths)
-    release = release_packages()
-    tested = [path.removeprefix("./") for path in release["darwin"]]
+    tested = [path.removeprefix("./") for path in release_packages()["darwin"]]
     selected = [name for name in tested if everything or name in suites]
     shards = []
     if "v7/core" in selected:
         shards += [{"name": f"core-{i}", "packages": f"--shard {i}/{CORE_SHARDS} ./v7/core"}
                    for i in range(1, CORE_SHARDS + 1)]
     for name, group in (("integration", [n for n in selected if n in INTEGRATION]),
-                        ("environment", [n for n in selected if n == "v7/env"]),
-                        ("packages", [n for n in selected if n not in INTEGRATION and n not in {"v7/core", "v7/env"}])):
+                        ("packages", [n for n in selected if n not in INTEGRATION and n != "v7/core"])):
         if group:
             shards.append({"name": name, "packages": " ".join("./" + package for package in group)})
-    covered = ["./" + package for package in selected]
-    return {"go": go, "python": everything or "@python-client" in suites, "shards": shards,
-            "linux_covered": covered, "linux_needed": bool(release["linux"].keys() - set(covered))}
-
-
-def linux_only(covered):
-    """Release tests that are not already run by a full Linux PR suite."""
-    for package, files in release_packages()["linux"].items():
-        if package not in covered:
-            yield package, files
+    return {"go": go, "python": everything or "@python-client" in suites, "shards": shards}
 
 
 def select(base):
@@ -236,7 +225,8 @@ if __name__ == "__main__":
         for name, value in pr_jobs(sys.argv[2]).items():
             print(f"{name}={json.dumps(value)}")
     elif sys.argv[1] == "--linux-only":
-        for package, files in linux_only(set(sys.argv[2:])):
+        # Every package's Linux-only tests: CI's release evidence for any base.
+        for package, files in release_packages()["linux"].items():
             print(f"{package}\t{','.join(files)}")
     else:
         for package, pattern in select(sys.argv[1]):

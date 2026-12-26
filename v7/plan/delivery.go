@@ -61,19 +61,19 @@ func (d *Delivery) CanStage(j contract.JobView, recipe string) bool {
 	if m.Sample.DiskStale {
 		return false
 	}
-	if j.Refusals.Disk(m.ID).Lacks(m) {
+	if retry, ok := j.DiskRetries[m.ID]; ok && retry.Waiting(m) {
 		return false
 	}
-	if j.Refusals.RAM(m.ID).Stands(m, d.p.now) {
+	if retry, ok := j.RAMRetries[m.ID]; ok && retry.Waiting(m.Sample) {
 		return false
 	}
 	for _, variant := range j.Variants {
 		v := variant.ForInventory(m.Inventory)
-		if launchFailure(&j, m, v, d.p.now).Kind != "" {
+		if launchFailure(&j, m, v, d.p.now).Detail != "" {
 			continue
 		}
 		if missing := v.MissingBeforeGrant(j.Ephemeral, m, m.Ready); missing != nil && missing.Key == recipe &&
-			d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.Refusals.Disk(m.ID).Missing(m)), false) {
+			d.m.volumes.fits(d.m.volumes.atLeast(setupDemand(&j, v, m, nil, 0), j.DiskRetries[m.ID].Missing(m)), false) {
 			return true
 		}
 	}
@@ -96,7 +96,7 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	m, j := d.m, d.p.jobs[st.Job]
 	r := grantRoute(m, j, &st)
 	v := *r.v
-	if launchFailure(j.v, m.v, v, d.p.now).Kind != "" {
+	if launchFailure(j.v, m.v, v, d.p.now).Detail != "" {
 		return contract.ReasonLaunchFailure, false
 	}
 	if why := ruleOut(j.v, &v, m); why != "" {
@@ -111,10 +111,10 @@ func (d *Delivery) Check(st contract.Start) (deficit string, diskShort bool) {
 	if v.MinDeviceBytes > 0 && r.width > 0 {
 		cardMinimum = 1 + (v.MinDeviceBytes-1)/uint64(r.width)
 	}
-	if j.v.Refusals.Disk(m.v.ID).Lacks(m.v) {
+	if retry, ok := j.v.DiskRetries[m.v.ID]; ok && retry.Waiting(m.v) {
 		return contract.CauseDiskHeadroom, true
 	}
-	if j.v.Refusals.RAM(m.v.ID).Stands(m.v, d.p.now) {
+	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
 		return contract.CauseMemoryHeadroom, false
 	}
 	// Grants written before separate peaks were recorded still have

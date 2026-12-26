@@ -1,21 +1,16 @@
 import base64
 import fcntl
-import hashlib
 import http.client
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import re
 import signal
-import socket
-import ssl
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -221,49 +216,6 @@ class ClientTests(unittest.TestCase):
                 with patch.dict(os.environ, {missing: ""}), self.assertRaisesRegex(ValueError, "dev session"):
                     Client.from_installed()
         self.assertEqual((client.url, client.token, client._authority), ("http://127.0.0.1:9", "dev-session-token", "environment"))
-
-    def test_installed_finds_the_queue_after_it_moved(self):
-        fixtures = Path(__file__).with_name("fixtures")
-        cert = fixtures / "transfer-cert.pem"
-        job = b'{"id":"job","state":"queued"}'
-
-        class Moved(BaseHTTPRequestHandler):
-            def do_GET(self):
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(job)))
-                self.end_headers()
-                self.wfile.write(job)
-
-            def log_message(self, *_):
-                pass
-
-        queue = ThreadingHTTPServer(("127.0.0.1", 0), Moved)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, fixtures / "transfer-key.pem")
-        queue.socket = context.wrap_socket(queue.socket, server_side=True)
-        threading.Thread(target=queue.serve_forever, daemon=True).start()
-        # One machine is off, and the process on another hangs: the system still
-        # takes connections for it.
-        with socket.socket() as off, socket.create_server(("127.0.0.1", 0)) as hangs, tempfile.TemporaryDirectory() as directory:
-            off.bind(("127.0.0.1", 0))  # bound but not listening, so it refuses
-            joining, config = Path(directory, "joining.json"), Path(directory, "config.json")
-            saved = {"version": 1, "token": "fixture", "address": f"https://127.0.0.1:{off.getsockname()[1]}",
-                     "fingerprint": hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()}
-
-            def save(**changes):
-                joining.write_text(json.dumps({**saved, **changes}))
-                joining.chmod(0o600)
-
-            save()
-            config.write_text(json.dumps({"joining_file": str(joining)}))
-            try:
-                client = Client.from_installed(config)
-                # The worker heard of them since.
-                save(others=[f"https://127.0.0.1:{port}" for port in (hangs.getsockname()[1], queue.server_port)])
-                self.assertEqual(client.get("job")["state"], "queued")
-            finally:
-                queue.shutdown()
-                queue.server_close()
 
     def test_job_reply_old_queue(self):
         client = Client(token="fixture")

@@ -390,9 +390,6 @@ func (c *Cache) offerImage(r contract.EnvironmentRecipe, m marker) {
 }
 
 func (c *Cache) offer(ctx context.Context, r contract.EnvironmentRecipe, m marker) error {
-	if m.CompiledHere {
-		return nil // each machine compiles its own
-	}
 	id := sharedImageID(r)
 	record, _, err := c.images.GetEnvironmentImage(ctx, id)
 	peer := func(machine string) bool { return machine != c.images.Machine() }

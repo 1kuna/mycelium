@@ -3,7 +3,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -31,7 +30,6 @@ import (
 type load struct {
 	nodes    []string // HTTP addresses
 	key      string
-	machines string // what their names begin with
 	workers  int
 	every    time.Duration // between a worker's check-ins
 	submits  time.Duration // between submissions
@@ -59,7 +57,7 @@ type load struct {
 }
 
 func newLoad(nodes []string) *load {
-	return &load{nodes: nodes, machines: "w", key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
+	return &load{nodes: nodes, key: strconv.FormatInt(time.Now().UnixNano(), 36), leader: nodes[0], took: map[string][]time.Duration{}, jobs: map[string]string{}, starts: map[string][]string{},
 		accepted: map[string]int{}, stop: make(chan struct{}), lastGood: time.Now(), timeout: 2 * time.Second, runs: 3,
 		client: &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 64, ResponseHeaderTimeout: 30 * time.Second}}}
 }
@@ -159,7 +157,7 @@ func (l *load) once(at, method, path string, raw []byte, out any) (uint64, error
 
 func (l *load) run() {
 	for w := range l.workers {
-		l.wg.Go(func() { l.worker(fmt.Sprintf("%s%02d", l.machines, w)) })
+		l.wg.Go(func() { l.worker(fmt.Sprintf("w%02d", w)) })
 	}
 	l.wg.Go(l.submitter)
 	l.wg.Go(func() {
@@ -365,7 +363,7 @@ func (l *load) check() (jobs, results int) {
 
 // fold turns the log off and looks for everything confirmed in the database.
 func (l *load) fold(dir string) error {
-	q, _, err := openQueue(dir, nil, nil)
+	q, _, err := openQueue(dir, nil)
 	if err != nil {
 		return err
 	}
@@ -406,22 +404,6 @@ func (l *load) reset() {
 	l.mu.Unlock()
 }
 
-// pause is the longest time without a confirmed submission since reset. It
-// waits for the next one, since a longer pause may not be over.
-func (l *load) pause() time.Duration {
-	for asked := time.Now(); ; time.Sleep(20 * time.Millisecond) {
-		l.mu.Lock()
-		gap, last := max(l.gap, time.Since(l.lastGood)), l.lastGood
-		if last.After(asked) {
-			gap = l.gap
-		}
-		l.mu.Unlock()
-		if last.After(asked) || time.Since(asked) > 5*time.Minute {
-			return gap
-		}
-	}
-}
-
 func loadMain(fs *flag.FlagSet, args []string) error {
 	nodes, workers := fs.String("nodes", "", ""), fs.Int("workers", 20, "")
 	d, warm := fs.Duration("for", time.Minute, ""), fs.Duration("warm", 10*time.Second, "")
@@ -455,62 +437,4 @@ func loadMain(fs *flag.FlagSet, args []string) error {
 		os.Exit(1)
 	}
 	return nil
-}
-
-// seen is what an earlier watch had confirmed.
-type seen struct {
-	Jobs     map[string]string
-	Accepted map[string]int
-}
-
-// watch loads members on machines of their own while someone else breaks them.
-// A line on stdin names a fault that begins, and an empty one says that it's
-// over. It then waits until work is confirmed again and checks everything.
-func watch(fs *flag.FlagSet, args []string) error {
-	nodes, workers := fs.String("nodes", "", "HTTP addresses"), fs.Int("workers", 20, "")
-	submits, file := fs.Duration("submits", 200*time.Millisecond, ""), fs.String("seen", "", "what was confirmed, kept from one watch to the next")
-	fs.Parse(args)
-	l := newLoad(strings.Split(*nodes, ","))
-	l.machines = l.key + "-" // the queue knows those of an earlier watch, which end with it
-	l.workers, l.every, l.submits = *workers, time.Second, *submits
-	raw, err := os.ReadFile(*file)
-	if err == nil {
-		s := seen{l.jobs, l.accepted}
-		err = json.Unmarshal(raw, &s)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	for _, at := range l.nodes { // never a real queue
-		if s := get("http://" + at + "/lab/here"); s != "lab" {
-			return fmt.Errorf("%s is not a lab node", at)
-		}
-	}
-	l.run()
-	name := ""
-	for in := bufio.NewScanner(os.Stdin); in.Scan(); {
-		if in.Text() != "" {
-			name = in.Text()
-			l.reset()
-			continue
-		}
-		pause := l.pause()
-		jobs, results := l.check()
-		fmt.Printf("%s %-28s pause %-9s checked %d jobs, %d results, wrong %d\n%s", time.Now().Format(time.TimeOnly), name, pause.Round(time.Millisecond), jobs, results, len(l.wrong), l.report())
-	}
-	l.mu.Lock()
-	l.paused = true
-	l.mu.Unlock()
-	time.Sleep(8 * time.Second)
-	jobs, results := l.check()
-	close(l.stop)
-	l.wg.Wait()
-	fmt.Printf("%d jobs and %d results confirmed, wrong %d\n", jobs, results, len(l.wrong))
-	if raw, err = json.Marshal(seen{l.jobs, l.accepted}); err == nil {
-		err = os.WriteFile(*file, raw, 0o600)
-	}
-	if len(l.wrong) != 0 {
-		err = errors.Join(err, errors.New("something confirmed is lost or contradicted"))
-	}
-	return err
 }

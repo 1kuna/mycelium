@@ -295,7 +295,7 @@ func (s *Stager) clones(dir string) bool {
 	from.Close()
 	to := filepath.Join(dir, "."+filepath.Base(from.Name()))
 	defer os.Remove(to)
-	return localfs.Clone(from.Name(), to) == nil
+	return cloneFile(from.Name(), to) == nil
 }
 
 // Verify the entire launch and locate the optional source before writing

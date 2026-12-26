@@ -56,8 +56,7 @@ new `--key`.
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
-  script you run, supplies its tools. If it lacks a `uv` or Node command that
-  yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools
+  script you run, supplies its tools. Without one, Mycelium supplies the tools
   the command names, itself or in the shell scripts it runs, such as ffmpeg,
   Node, Go or uv. The project's own file sets the version: `go.mod` or
   `go.work`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`,
@@ -147,9 +146,8 @@ new `--key`.
   must also have the command's own tool unless the lock is known to install
   it: a Python or Node interpreter, an npm package's `bin` entry, or a pinned
   `pytest` or `torch` for `pytest` and `torchrun`. For another locked Python
-  tool use `python3 -m TOOL`. With `pixi.lock` the worker must have a common
-  tool, such as ffmpeg, that the lock doesn't install. Myce doesn't check for
-  others, or for any with `uv.lock`, so list those with `--needs '{tools: [make]}'`.
+  tool use `python3 -m TOOL`. With `uv.lock` or `pixi.lock` Myce doesn't
+  check for the tool, so list it with `--needs '{tools: [make]}'`.
   A Python lock other than Pixi needs a version from `.python-version`,
   `requires-python` or a command such as `python3.12`.
   A command such as `python3.12 measure.py` or a `#!/usr/bin/env python3.12`
@@ -183,8 +181,7 @@ new `--key`.
   check their service `PATH` first. They also find `nvcc` under `CUDA_HOME`,
   `CUDA_PATH` or `/usr/local/cuda`, and `icpx` under `ONEAPI_ROOT` or
   `/opt/intel/oneapi`. Only attempts requesting the compiler get its
-  extra paths, and a locked environment with another SYCL version than the
-  installed `icpx` only sees that compiler if the job requests it. If `tool_path_conflict` names a tool, remove the job's
+  extra paths. If `tool_path_conflict` names a tool, remove the job's
   PATH override or the conflicting command in its locked environment.
   The resolve report lists a single recipe under `discovery.inferred.native_build`
   or multiple recipes under `discovery.inferred.native_builds`. A CPU source

@@ -8,7 +8,7 @@ import (
 // Refusals close together double the delay; hours apart they start over.
 func TestDiskDelayFades(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	last := Refusal{Kind: RefusedDisk, At: at}
+	last := DiskRetry{At: at}
 	for i, step := range []struct{ since, want time.Duration }{
 		{time.Minute, time.Minute},
 		{2 * time.Minute, 2 * time.Minute},
@@ -22,11 +22,11 @@ func TestDiskDelayFades(t *testing.T) {
 		{2 * time.Hour, 0},
 	} {
 		at = at.Add(step.since)
-		last = Refusal{Kind: RefusedDisk, At: at}.Following(last, at, false)
+		last = DiskRetry{At: at}.Following(last, at, false)
 		if last.After != step.want {
 			t.Fatalf("refusal %d waits %v, want %v", i+2, last.After, step.want)
 		}
-		if again := (Refusal{Kind: RefusedDisk, At: at}).Following(last, at, false); again.After != step.want {
+		if again := (DiskRetry{At: at}).Following(last, at, false); again.After != step.want {
 			t.Fatalf("the same refusal reported twice waits %v, want %v", again.After, step.want)
 		}
 	}
@@ -40,13 +40,13 @@ func TestDiskDelayEnds(t *testing.T) {
 		return &MachineView{Sample: Sample{At: at.Add(after), DiskAt: at.Add(after), Disk: []DiskVolume{
 			{ID: "state", StateRoot: true, RoomBytes: state << 30}, {ID: "cache", CacheRoot: true, RoomBytes: cache << 30}, {ID: "other", RoomBytes: 100 << 30}}}}
 	}
-	last := Refusal{Kind: RefusedDisk, At: at.Add(-time.Minute), After: 32 * time.Minute}
-	unknown := reading(0, 10, 200).Sample.OutOfDisk("").Following(last, at, false)
+	last := DiskRetry{At: at.Add(-time.Minute), After: 32 * time.Minute}
+	unknown := reading(0, 10, 200).Sample.DiskRetry("").Following(last, at, false)
 	sized := unknown
 	sized.Need = map[string]uint64{"cache": 1 << 30}
 	urgent := sized.Following(last, at, true)
 	for name, c := range map[string]struct {
-		retry Refusal
+		retry DiskRetry
 		on    *MachineView
 		want  bool
 	}{
@@ -59,7 +59,7 @@ func TestDiskDelayEnds(t *testing.T) {
 		"production, at once":        {urgent, reading(time.Minute, 10, 200), true},
 		"production, soon":           {urgent, reading(3*time.Minute, 10, 200), false},
 	} {
-		if got := c.retry.Lacks(c.on); got != c.want {
+		if got := c.retry.Waiting(c.on); got != c.want {
 			t.Errorf("%s: waits %v, want %v", name, got, c.want)
 		}
 	}
@@ -69,7 +69,7 @@ func TestDiskDelayEnds(t *testing.T) {
 // rarely. Refusals in room that was only free by chance change nothing.
 func TestDiskPressEnds(t *testing.T) {
 	at := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	last := Refusal{Kind: RefusedDisk, At: at}
+	last := DiskRetry{At: at}
 	pressed := 0
 	for m := range 24 * 60 {
 		now := at.Add(time.Duration(m+1) * time.Minute)
@@ -78,7 +78,7 @@ func TestDiskPressEnds(t *testing.T) {
 		} else if m%40 != 0 {
 			continue
 		}
-		last = Refusal{Kind: RefusedDisk, At: now}.Following(last, now, true)
+		last = DiskRetry{At: now}.Following(last, now, true)
 	}
 	if pressed < 6 || pressed > 9 {
 		t.Errorf("made room %d times in a day", pressed)

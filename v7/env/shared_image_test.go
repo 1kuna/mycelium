@@ -118,17 +118,6 @@ func TestPeerBuiltImageInstallsWithoutInstaller(t *testing.T) {
 	if record, found, _ := share.GetEnvironmentImage(t.Context(), id); !found || record.Published() || len(record.WantedBy) != 2 {
 		t.Fatalf("miss did not ask for the image: %+v, %v", record, found)
 	}
-	compiled, err := readMarker(builder.public.envDir(recipe.Key))
-	if err != nil {
-		t.Fatal(err)
-	}
-	compiled.CompiledHere = true
-	if err := builder.public.offer(t.Context(), recipe, compiled); err != nil {
-		t.Fatal(err)
-	}
-	if record, _, _ := share.GetEnvironmentImage(t.Context(), id); record.Published() {
-		t.Fatal("published a package compiled for the builder's own processor")
-	}
 	// The builder's next job using the image publishes it in the background.
 	use, err := builder.public.preparePublic(t.Context(), contract.EnvRequest{Recipe: recipe})
 	if err != nil {

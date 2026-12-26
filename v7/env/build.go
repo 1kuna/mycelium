@@ -314,7 +314,7 @@ func buildEnv(root, dir string) map[string]string {
 	downloads := filepath.Join(root, "downloads")
 	return procenv.Base(os.Environ(), map[string]string{
 		"HOME": dir, "TMPDIR": filepath.Join(dir, ".tmp"), "LANG": "C.UTF-8",
-		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, pythonDir),
+		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, "python"),
 		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "UV_LINK_MODE": "copy",
 		"PIXI_CACHE_DIR": filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
 	})

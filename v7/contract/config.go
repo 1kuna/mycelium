@@ -46,12 +46,9 @@ type NodeConfig struct {
 	HealthHook    string        `json:"health_hook,omitempty"`           // queue role: executable that receives health alerts
 	Planner       string        `json:"planner,omitempty"`               // queue role: "plan" for the old planner
 	RebuildFor    []string      `json:"rebuild_for,omitzero"`            // queue role: the GPU platforms jobs written for another maker may run on, rebuilt; default cuda and metal, [] for none
-	RebuildOnly   []string      `json:"rebuild_projects,omitzero"`       // queue role: the only projects whose jobs are rebuilt; default all, [] for none
 	Shadow        string        `json:"shadow,omitempty"`                // queue role: a planner that also decides, acting on nothing, into shadow.jsonl beside the database
 	Standbys      bool          `json:"standbys,omitempty"`              // queue role: send every decision through a log that other machines can hold, to take over (#1176)
-	Member        bool          `json:"member,omitempty"`                // queue role: installed by this machine's worker, to hold a copy of a queue that began elsewhere
 	NotifyAllow   []string      `json:"notify_allow,omitempty"`          // queue role: hosts, addresses and CIDRs completion receivers may use besides public HTTPS
-	Unknown       string        `json:"-"`                               // a setting in the file that this release doesn't know
 }
 
 // StateFormat is the content of .myce-format in a v7 state root. A non-empty
@@ -60,8 +57,3 @@ const StateFormat = "v7"
 
 // FileStoreConfigName is the optional queue file-store configuration beside the database.
 const FileStoreConfigName = "file-store.json"
-
-// QueueKey is the file with the key to the queue's copies (store.Seal). It is
-// kept beside the database on the machine where the queue began, and in the NAS
-// folder of its files. Another member has it only in memory.
-const QueueKey = "queue.key"

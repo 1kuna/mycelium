@@ -46,7 +46,7 @@ func (p *pass) fasterPreparation(cold, other *route) bool {
 	}
 	return cold.open() && cold.fits && cold.fence == nil &&
 		(cold.m.v.Role != "interactive" || other.m.v.Role == "interactive") &&
-		(!other.matched() || cold.matched()) && j.Refusals.Times(cold.m.v.ID) <= j.Refusals.Times(other.m.v.ID) &&
+		(!other.matched() || cold.matched()) && j.Refused[cold.m.v.ID] <= j.Refused[other.m.v.ID] &&
 		p.worthWaiting(cold.j, cold, other)
 }
 
@@ -73,7 +73,7 @@ func (p *pass) prewarm(j *job, cold []*route) *route {
 	r, _ := p.best(available)
 	if r == nil {
 		r, _ = p.best(cold)
-	} else if common, _ := p.best(shared); common != nil && j.v.Refusals.Times(common.m.v.ID) == j.v.Refusals.Times(r.m.v.ID) &&
+	} else if common, _ := p.best(shared); common != nil && j.v.Refused[common.m.v.ID] == j.v.Refused[r.m.v.ID] &&
 		!p.fasterPreparation(r, common) {
 		r = common // share a build when doing so does not repeat a failed route
 	}

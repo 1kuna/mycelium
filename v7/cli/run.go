@@ -393,6 +393,9 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	if err != nil {
 		return err
 	}
+	if err := registerExtension(ctx, c, sub.Extension); err != nil {
+		return err
+	}
 	if sent := author.ReceiptSource(sub.Receipt); sent != nil {
 		if note := sourceNote(sent); note != "" {
 			fmt.Fprintln(s.err, "Sending "+note)
@@ -407,9 +410,6 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 		if err != nil {
 			return err
 		}
-	}
-	if err := registerExtension(ctx, c, sub.Extension); err != nil {
-		return err
 	}
 	job, err := c.Submit(ctx, sub.Spec, opts.target)
 	if err != nil && ctx.Err() != nil {
@@ -454,9 +454,10 @@ func submitEntry(ctx context.Context, s stdio, getClient func() (*client.Client,
 	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
 }
 
+// upload sends local inputs and the source bundle, naming each in
+// spec.Files. A name the spec already holds must keep the same bytes.
 // registerExtension registers a variant entry's frozen extension, so the
-// submit that names its digest finds it. Registering again is harmless. Upload
-// first: an input can be one of its assets, which the queue may have removed.
+// submit that names its digest finds it. Registering again is harmless.
 func registerExtension(ctx context.Context, c *client.Client, x *contract.Extension) error {
 	if x == nil {
 		return nil
@@ -464,8 +465,6 @@ func registerExtension(ctx context.Context, c *client.Client, x *contract.Extens
 	return c.Call(ctx, http.MethodPost, "/api/extensions", x, nil)
 }
 
-// upload sends local inputs and the source bundle, naming each in
-// spec.Files. A name the spec already holds must keep the same bytes.
 func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs map[string]string, source string) (map[string]string, error) {
 	files := maps.Clone(inputs)
 	if source != "" {
@@ -512,9 +511,6 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	var cursor int64
 	var last contract.WaitState
 	began, told := time.Now(), false
-	if summary { // a look at a run in the background finds this, not an empty file
-		fmt.Fprintln(s.err, id+" submitted. This command reports the end, or what needs you")
-	}
 	_, err := waitJobs(ctx, c, []string{id}, summary, func(w contract.WaitState, changed bool) error {
 		last = w
 		if summary {
@@ -577,7 +573,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		}
 		if summary && j.ExitCode != nil && *j.ExitCode > 0 {
 			head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-			return fail(commandExit(j), "%s", clauses("\n", detail, head))
+			return fail(commandExit(j), "%s", clauses("\n", head, detail))
 		}
 		if summary {
 			if last.Next == "" && j.State == contract.StateFailed {
@@ -602,15 +598,12 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 	return err
 }
 
-// printOutcome keeps the command's own output on stdout, ready to pipe. The
-// verdict is last, where a caller that keeps only the tail still sees it.
+// printOutcome keeps the command's own output on stdout, ready to pipe.
 func printOutcome(s stdio, head, detail string) error {
-	if detail != "" {
-		if _, err := fmt.Fprintln(s.out, detail); err != nil {
-			return err
-		}
+	if _, err := fmt.Fprintln(s.err, head); err != nil || detail == "" {
+		return err
 	}
-	_, err := fmt.Fprintln(s.err, head)
+	_, err := fmt.Fprintln(s.out, detail)
 	return err
 }
 
@@ -659,7 +652,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	}
 	if summary && j.ExitCode != nil && *j.ExitCode > 0 {
 		head, detail := commandOutcome(ctx, c, j, outcomeBytes)
-		return fail(commandExit(j), "%s", clauses("\n", detail, head))
+		return fail(commandExit(j), "%s", clauses("\n", head, detail))
 	}
 	if last.Next == "" && j.State == contract.StateFailed {
 		last.Next = j.FailureAction()

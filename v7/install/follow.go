@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -18,20 +19,13 @@ import (
 // this pin counts, so an announcement grants nothing, and only the original,
 // so a copy of its folder can't take its computers. The new address is saved
 // for the next start and for the commands run here.
-func FollowQueue(config, queue, pin string) http.RoundTripper {
+func FollowQueue(config, queue, pin string) *http.Transport {
 	t := contract.PinnedTransport(pin)
 	u, err := url.Parse(queue)
 	if err != nil || u.Scheme != "https" {
 		return t
 	}
-	file := ""
-	if cfg, err := client.ReadInstalled(config); err == nil {
-		file = cfg.JoiningFile
-	}
-	f := &follower{home: u.Host, at: u.Host, others: func() []string {
-		j, _ := client.ReadJoining(file)
-		return j.Seats()
-	}, probe: func(ctx context.Context, origin string) bool {
+	f := &follower{home: u.Host, at: u.Host, dial: t.DialContext, probe: func(ctx context.Context, origin string) bool {
 		return isQueueAt(ctx, origin, pin)
 	}, original: func(ctx context.Context, origin string) bool {
 		return isOriginalAt(ctx, origin, pin)
@@ -41,19 +35,16 @@ func FollowQueue(config, queue, pin string) http.RoundTripper {
 			log.Printf("its new address isn't saved: %v", err)
 		}
 	}}
-	client.ToSeats(t, f.seats, f.reached)
-	if file == "" {
-		return t
-	}
-	return client.NoteSeats(file, t)
+	t.DialContext = f.DialContext
+	return t
 }
 
 type follower struct {
 	home  string // the address requests name
+	dial  func(context.Context, string, string) (net.Conn, error)
 	moved func(origin string)
 	probe func(ctx context.Context, origin string) bool // the queue answers there
 
-	others   func() []string                               // where else it may run
 	original func(ctx context.Context, origin string) bool // and it is no copy
 
 	mu      sync.Mutex
@@ -61,34 +52,18 @@ type follower struct {
 	looking bool
 }
 
-// seats lists where the queue may be when a request names its address.
-func (f *follower) seats(addr string) []string {
+func (f *follower) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	if addr != f.home {
-		return nil
+		return f.dial(ctx, network, addr)
 	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	seats := []string{f.at}
-	for _, seat := range f.others() {
-		if seat != f.at {
-			seats = append(seats, seat)
-		}
-	}
-	return seats
-}
-
-func (f *follower) reached(seat string, err error) {
 	f.mu.Lock()
 	at := f.at
-	if err == nil {
-		f.at = seat
-	}
 	f.mu.Unlock()
+	c, err := f.dial(ctx, network, at)
 	if err != nil {
 		f.look(at)
-	} else if seat != at { // another machine runs it now
-		f.moved("https://" + seat)
 	}
+	return c, err
 }
 
 // look searches beside the request, which may be about to give up.
@@ -174,10 +149,12 @@ func saveQueueAddress(config, origin string) error {
 		return err
 	}
 	if cfg.JoiningFile != "" {
-		if err := client.EditJoining(cfg.JoiningFile, func(j *client.Joining) bool {
-			j.Address = origin
-			return true
-		}); err != nil {
+		j, err := client.ReadJoining(cfg.JoiningFile)
+		if err != nil {
+			return err
+		}
+		j.Address = origin
+		if err := writeJSON(cfg.JoiningFile, j); err != nil {
 			return err
 		}
 	}

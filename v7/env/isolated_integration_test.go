@@ -52,18 +52,13 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 	if reason := c.IsolatedBuildStatus(t.Context()); reason != nil {
 		t.Fatal(reason)
 	}
-	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform", "unhashed pins beside a wheel link"} {
+	for _, kind := range []string{"registry", "git", "direct", "bad hash", "multi-platform"} {
 		t.Run(kind, func(t *testing.T) {
 			fixture := kind
 			if kind == "bad hash" || kind == "multi-platform" {
 				fixture = "registry"
 			}
-			var r contract.EnvironmentRecipe
-			if kind == "unhashed pins beside a wheel link" { // PyPI has no wheel for docopt
-				r = pythonRequirements("docopt==0.6.2\nsix @ https://files.pythonhosted.org/packages/b7/ce/149a00dd41f10bc29e5921b496af8b574d8413afcd5e30dfa0ed46c2cc5e/six-1.17.0-py2.py3-none-any.whl#sha256=4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274\n")
-			} else {
-				r = sourceLockFixture(t, fixture)
-			}
+			r := sourceLockFixture(t, fixture)
 			c.project.fixedStaging = 768 << 20
 			if kind == "bad hash" {
 				digest := []byte("49b3a825280bd66b3aa83585ef59c4a8c82f2c8a522dbe754a8bc8d08c85c491")
@@ -122,44 +117,18 @@ func TestIsolatedUVSourceBuild(t *testing.T) {
 			if out, err := exec.CommandContext(t.Context(), python, "-c", "import docopt").CombinedOutput(); err != nil {
 				t.Fatalf("published interpreter: %v\n%s", err, out)
 			}
-			// The image starts from its builder's bytecode, and a job's edit to
-			// a package still takes effect.
-			python3 := func(script string) string {
-				out, err := exec.CommandContext(t.Context(), python, "-B", "-v", "-c", "import docopt; "+script).CombinedOutput()
-				if err != nil {
-					t.Fatalf("published interpreter: %v\n%s", err, out)
-				}
-				return string(out)
-			}
-			image := c.project.envDir(r.Key)
-			if out := python3("print('ran ' + docopt.docopt.__code__.co_filename)"); !strings.Contains(out, ".pyc matches "+image) ||
-				strings.Contains(out, "bytecode is stale") || !strings.Contains(out, "ran "+image) {
-				t.Fatalf("published image compiled its sources or names another path:\n%s", out)
-			}
-			sources, err := filepath.Glob(filepath.Join(image, "venv", "lib", "python*", "site-packages", "docopt.py"))
-			if err != nil || len(sources) != 1 {
-				t.Fatalf("docopt sources: %v, %v", sources, err)
-			}
-			source, err := os.ReadFile(sources[0])
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(sources[0], append(source, "\nedited = True\n"...), 0600); err != nil {
-				t.Fatal(err)
-			}
-			python3("assert docopt.edited")
 		})
 	}
 }
 
 func nativeIsolatedSourceRecipe(t *testing.T, r contract.EnvironmentRecipe) contract.EnvironmentRecipe {
 	t.Helper()
-	variants, err := Variants(contract.Spec{Project: "fixture", WorkerData: contract.WorkerDataEphemeral,
+	variants, err := Variants(contract.Spec{Project: "fixture",
 		Environment: contract.Environment{Backend: r.Backend, LockFile: r.LockFile, Python: r.Python, Files: r.Files}}, nil)
 	if err != nil || len(variants) != 1 {
 		t.Fatalf("compile native build variant: %v, %v", variants, err)
 	}
-	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true, UnhashedImages: true,
+	inv := contract.Inventory{IsolatedEnvironmentBuilds: "ready", TargetedIsolatedStaging: true,
 		Kind: contract.MachineKind{OS: goruntime.GOOS, Arch: goruntime.GOARCH, Platforms: []string{"cpu"}}}
 	return *variants[0].ForInventory(inv).Environment
 }

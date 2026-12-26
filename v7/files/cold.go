@@ -1,7 +1,6 @@
 package files
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -10,7 +9,6 @@ import (
 	"io"
 	"io/fs"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -45,7 +43,6 @@ type ColdTier struct {
 	index       ColdIndex
 	clock       contract.Clock
 	budget      *NASCopyBudget
-	visitors    func() (map[string]bool, error) // nil where every file may stay
 	space       nasSpace
 	mutations   sync.Map // digests undergoing expiry or final demotion mutations
 	copies      copyList
@@ -58,8 +55,8 @@ type ColdTier struct {
 type coldCopy struct {
 	info    fs.FileInfo
 	ready   time.Time
-	checked bool      // its bytes had the right SHA-256
-	read    time.Time // when it was last seen by reading it back, since the queue started
+	checked bool // its bytes had the right SHA-256
+	read    bool // and that was seen by reading it back, since the queue started
 }
 
 // WithColdTier attaches the configured secondary volume before serving.
@@ -79,14 +76,7 @@ func (s *Store) WithColdTier(path, mount string, floor uint64, index ColdIndex, 
 	s.cold = c
 	s.index.mu.Lock()
 	defer s.index.mu.Unlock()
-	s.index.now = clock.Now
-	s.index.onShare = func(sha string, only bool) (good, there bool) {
-		var since time.Time
-		if now := clock.Now(); only {
-			since = later(now.Add(-readAgain), s.errands.failedAt(now))
-		}
-		return c.copies.readBack(sha, since)
-	}
+	s.index.onShare = c.copies.readBack
 	return c
 }
 
@@ -206,8 +196,8 @@ func (c *ColdTier) Run(ctx context.Context, paused func() bool) {
 		} else {
 			var err error
 			again, err = c.pass(ctx, paused)
+			c.hot.errands.heard(err == nil, c.clock.Now())
 			if err != nil && ctx.Err() == nil {
-				c.heard(storedFile{}, true, err)
 				c.copies.report("waiting", err)
 				log.Printf("queue: cold tier deferred: %v", err)
 				again = false
@@ -237,36 +227,18 @@ func (c *ColdTier) shortfall() (uint64, error) {
 	return target - min(target, free), err
 }
 
-// Visited says which files may not stay on this machine, which only helps the
-// queue out: each goes once its copy on the share has aged. Call it before Run.
-func (c *ColdTier) Visited(by func() (map[string]bool, error)) { c.visitors = by }
-
-// visiting lists those that are here now.
-func (c *ColdTier) visiting() (map[string]bool, error) {
-	if c.visitors == nil {
-		return nil, nil
-	}
-	all, err := c.visitors()
-	maps.DeleteFunc(all, func(sha string, _ bool) bool { return !c.copies.get(sha).hot })
-	return all, err
-}
-
 // demote removes local files whose copies have aged, and copies more to age.
 // A file that fails is set aside. An error means none can make room now.
 func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, error) {
 	need, err := c.shortfall()
-	if err != nil {
-		return 0, 0, err
-	}
-	leave, err := c.visiting()
-	if err != nil || need == 0 && len(leave) == 0 {
+	if err != nil || need == 0 {
 		return 0, 0, err
 	}
 	// No copy can graduate until its age check. If those already waiting
 	// cover proactive headroom, defer another full index and mount walk.
 	// Upload pressure always gets a fresh pass. This estimate can only
 	// defer work, never authorize unlinking a local file.
-	if c.hot.Demand() == 0 && len(leave) == 0 {
+	if c.hot.Demand() == 0 {
 		now := c.clock.Now()
 		var aging uint64
 		for copy := range c.copies.doubled() {
@@ -301,10 +273,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if ctx.Err() != nil || paused() {
 			break
 		}
-		if pending >= need && !leave[ref.SHA256] {
-			continue
-		}
-		if f := c.copies.get(ref.SHA256); c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
+		if f := c.copies.get(ref.SHA256); f.bad || f.tries > 0 && (f.cold == nil || f.cold.checked) {
 			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
 		previous, _ := c.copies.cold(ref.SHA256)
@@ -316,7 +285,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 			return count, reclaimed, fmt.Errorf("blob %s: %w", ref.SHA256, err)
 		}
 		if err != nil && !errors.Is(err, ErrNoRoom) {
-			c.refuse(blobFile(ref), err)
+			c.copies.refuse(blobFile(ref), err)
 			continue // the rest can still make room
 		}
 		if removed {
@@ -334,7 +303,7 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool) (int, int64, 
 		if prepared {
 			pending += uint64(ref.SizeBytes)
 		}
-		if pending >= need && len(leave) == 0 {
+		if pending >= need {
 			break
 		}
 	}
@@ -649,27 +618,4 @@ func (r contextReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	return r.r.Read(p)
-}
-
-// Keep stores a small file beside the blobs, whole or not at all.
-func (c *ColdTier) Keep(name string, data []byte) error {
-	root, err := c.openShare()
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	if have, err := root.ReadFile(name); err == nil && bytes.Equal(have, data) {
-		return nil
-	}
-	tmp := name + "." + randomName()
-	defer root.Remove(tmp)
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
-		err = root.Rename(tmp, name)
-	}
-	return err
 }

@@ -127,9 +127,7 @@ across the fleet from a commit you haven't pushed. Add
 `build-volume` job runs the FUSE tests on a native Linux runner with
 `MYCE_TEST_REQUIRE_FUSE=1` so missing mount prerequisites fail CI. Inside
 Linux jobs with `NoNewPrivs`, the tests report why they cannot mount a
-volume. Pull requests split the core suite across four Linux runners and run
-the environment suite in a separate shard. The Linux release job covers
-Linux-specific tests in packages that the PR shards did not run. Runs on
+volume. Pull requests split the core suite across four Linux runners. Runs on
 `main` split the native macOS tests across five macOS runners. A deploy reads those results instead of
 testing the commit again, and runs only the tests that need a real Mac.
 

@@ -79,11 +79,7 @@ Workers advertising `isolated_environment_builds: ready` prepare frozen
 `uv.lock` and requirements recipes before granting work. Pin registry
 requirements to exact versions with SHA-256 hashes. Use a full commit for
 Git or an explicit URL and SHA-256 for a source archive in
-`requirements.txt`. When the file has such links or index lines, its
-pins and wheel links from PyPI or PyTorch need no hash: the first build decides
-which files an exact version means, and later attempts of an ephemeral job
-reuse that image. A file with a `git+ssh` link installs for each attempt instead,
-because the build sandbox can't see the worker's SSH key. Public wheel images are shared. Private packages and
+`requirements.txt`. Public wheel images are shared. Private packages and
 source builds use a project and recipe identity. Jobs use attempt-owned
 copy-on-write views. The same rule applies to named Python locks used by
 an extension's main command or sidecars. Cache trim protects ordinary recipes
@@ -101,17 +97,6 @@ machine has room for the environment but not for the downloads too, the build
 uses a volume like any other and uv downloads directly. When the environment
 itself can't fit, the build reports `build_disk_limit` and waits for a larger
 reservation, with its downloads kept.
-
-A requirements file whose other packages come from Git or a source archive
-installs the same way, after those few packages are built into wheels on a
-volume of their own.
-
-The build then compiles the image's Python files, so jobs don't compile their
-imports at every start. The installed image is checked first, so running out of
-disk or memory while compiling only leaves files without bytecode. So does a
-busy machine: because a job is waiting, no more files are started after 30
-seconds, and only those already being compiled are finished.
-Images built before this change keep working as they are.
 
 Any other build can run package code, so it gets a private writable volume
 that refuses writes past its reservation. It can use system tools, read-only
@@ -254,9 +239,8 @@ worker unpacks the archive, rewrites the paths for its own cache and
 checks the wheel records. It installs the image only if the result packs
 back to the same digest. A missing, expired or mismatched publication is
 a cache miss, and the worker builds. Images that refer to paths outside
-themselves, such as a system Python, aren't published. Nor are images with a
-package that was compiled during the build, which may not run on another
-processor or system version. Fetched images count against the disk floor and are evicted like built ones.
+themselves, such as a system Python, aren't published. Fetched images
+count against the disk floor and are evicted like built ones.
 
 Images in one cache store identical files once. Before a worker publishes
 an image, it hard-links each file whose path, mode and bytes match a file
@@ -271,18 +255,8 @@ The reason includes the installer exit code when available. If the worker
 recognizes only the exit, it reports `installer_exit`. When a package has no
 build for the machine's platform, it reports `package_platform_unsupported`.
 That machine isn't offered the job again. The job runs on a machine that can
-install the packages, or fails with that code when there is none.
-
-When the installer finds that the packages can't be installed as pinned, the
-job fails on its first try with `packages_unsolvable`. Examples are a pin that
-needs a newer Python, a version that doesn't exist, two pins that conflict, and
-an npm or Pixi lock that doesn't match its manifest. The status gives the
-installer's reason, unless the job sets `logs: none`. Change the packages or the
-Python version, update the lock and resubmit. A job whose other variant has a
-different lock still tries that one. An index that is unreachable, refuses the
-request or returns an error isn't such a finding, so the install is retried.
-
-The worker logs the last 4 KiB of installer output locally. With job logging enabled,
+install the packages, or fails with that code when there is none. The worker logs the
+last 4 KiB of installer output locally. With job logging enabled,
 `myce logs JOB` shows that tail, including preparation failures at attempt
 zero. Anyone with the fleet token can read job logs. Set `logs: none` to
 keep the installer output on the worker.
@@ -302,10 +276,7 @@ own `LD_LIBRARY_PATH`, such as one with a GPU toolkit, `PREFIX/lib`,
 (`PREFIX` is `ROOT/venv` or Pixi's `CONDA_PREFIX`), so the toolkit can't replace
 a library the environment locked. Elsewhere the variable stays unset. A
 `LD_LIBRARY_PATH` set in `run.env` comes first, and one in an extension's `env`
-replaces the whole path. An installed oneAPI compiler (`icpx`) stays off a job's
-`PATH` when the environment locks another version of SYCL, because PyTorch would
-build with it for the wrong one. A job that lists `icpx` under `tools`, or sets
-the paths in `run.env`, still gets it. The job also gets
+replaces the whole path. The job also gets
 `run.env`, device selectors and the `MYCE_*` attempt variables
 ([what a job sees](jobs.md#what-a-job-sees)); activation can't override worker
 controls. Environment builds keep

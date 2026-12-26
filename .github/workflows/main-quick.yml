@@ -109,8 +109,6 @@ jobs:
       go: ${{ steps.select.outputs.go || 'true' }}
       python: ${{ steps.select.outputs.python }}
       shards: ${{ steps.select.outputs.shards }}
-      linux_covered: ${{ steps.select.outputs.linux_covered }}
-      linux_needed: ${{ steps.select.outputs.linux_needed }}
       windows: ${{ steps.windows.outputs.checks }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -159,7 +157,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Give the tests the tools a Linux worker has
-        if: matrix.name == 'packages' || matrix.name == 'integration' || matrix.name == 'environment'
+        if: matrix.name == 'packages' || matrix.name == 'integration'
         run: &worker-tools |
           ubuntu=(-o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=-)
           sudo apt-get "${ubuntu[@]}" update -qq
@@ -253,7 +251,7 @@ jobs:
 
   linux-release:
     needs: affected
-    if: needs.affected.outputs.go == 'true' && (github.event_name != 'pull_request' || needs.affected.outputs.linux_needed != 'false')
+    if: needs.affected.outputs.go == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -267,14 +265,7 @@ jobs:
       - name: Give the tests the tools a Linux worker has
         run: *worker-tools
       - name: Run the Linux-only release tests
-        env:
-          COVERED_PACKAGES: ${{ needs.affected.outputs.linux_covered || '[]' }}
-        run: |
-          # PR shards already run these packages on Linux. Main's shards run on macOS.
-          covered=$(jq -r '.[]' <<< "$COVERED_PACKAGES")
-          packages=()
-          if [[ -n $covered ]]; then mapfile -t packages <<< "$covered"; fi
-          bash scripts/gate-checks.sh release-linux "${packages[@]}"
+        run: bash scripts/gate-checks.sh release-linux
 
   windows:
     name: windows-${{ matrix.check }}

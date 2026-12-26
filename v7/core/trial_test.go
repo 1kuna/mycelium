@@ -841,36 +841,6 @@ func TestRebuiltFormsCanBeTurnedOff(t *testing.T) {
 	}
 }
 
-// A queue may rebuild the jobs of some projects only. Another project's are
-// neither run rebuilt nor checked.
-func TestRebuiltFormsForSomeProjects(t *testing.T) {
-	t.Parallel()
-	for i, known := range []bool{true, false} {
-		for _, listed := range []bool{true, false} {
-			f := newFormRig(t, 1)
-			if known {
-				f.know(t, metalForm, contract.FormResult{Shown: true})
-			}
-			f.q.cfg.RebuildOnly = [][]string{{}, {"someone-else"}}[i] // [] is no project at all
-			if listed {
-				f.q.cfg.RebuildOnly = append(f.q.cfg.RebuildOnly, spec("python", "a.py").Project)
-			}
-			started := false
-			for range 6 {
-				f.job(t)
-				f.round(t)
-				started = started || f.live[f.macs[0]] != nil
-			}
-			if started != listed {
-				t.Errorf("known good %t, project listed %t: used the other GPU %t", known, listed, started)
-			}
-			if f.live[f.home] == nil {
-				t.Error("nothing runs as written")
-			}
-		}
-	}
-}
-
 type brokenBlobs struct{ contentBlobs }
 
 func (brokenBlobs) Open(context.Context, contract.FileRef) (io.ReadCloser, error) {
@@ -1095,7 +1065,7 @@ func TestRebuildsAreNotTheJobsProblem(t *testing.T) {
 			mac.report(t)
 			f.plan(t)
 			for _, id := range []string{first, second} {
-				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.Refusals) != 0 {
+				if j := f.q.jobs[id]; j == nil || j.State.Terminal() || j.Cause != nil || len(j.LaunchFailures) != 0 || j.Refused["mac0"] != 0 {
 					t.Fatalf("a rebuild's failure was charged to a job: %+v", j)
 				}
 			}

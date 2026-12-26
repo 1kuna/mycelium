@@ -36,7 +36,9 @@ func launchError(err error, facility string) error {
 
 func launchErrno(err error) syscall.Errno {
 	var errno syscall.Errno
-	errors.As(err, &errno)
+	if busyResource(err) {
+		errors.As(err, &errno)
+	}
 	return errno
 }
 

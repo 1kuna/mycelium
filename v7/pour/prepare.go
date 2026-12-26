@@ -163,7 +163,7 @@ func (p *pass) clearToBuild(j *job, routes []*route) bool {
 	for _, r := range routes {
 		m := r.m
 		full := len(m.disk.vols) > 0 && !m.disk.fits(r.writes, false)
-		if r.missing == nil || r.block != nil || m.block != nil || full && (m.v.FilesStay > 1 || !j.v.Refusals.Disk(m.v.ID).Presses(p.now)) {
+		if r.missing == nil || r.block != nil || m.block != nil || full && (m.v.FilesStay > 1 || !j.v.DiskRetries[m.v.ID].Presses(p.now)) {
 			continue
 		}
 		var out []*hold
@@ -442,9 +442,9 @@ func (m *machine) keep(on contract.DiskVolume, bytes uint64) {
 // wantDisk tells the machine's sweep how much room a waiting job needs.
 func (p *pass) wantDisk(r *route) {
 	id := r.m.v.ID
-	last := r.j.v.Refusals.Disk(id)
-	production := r.j.v.Class == "production" && last.Presses(p.now)
-	delayed := production && last.OnlyDelayed(r.m.v)
+	retry := r.j.v.DiskRetries[id]
+	production := r.j.v.Class == "production" && retry.Presses(p.now)
+	delayed := production && retry.OnlyDelayed(r.m.v)
 	for _, on := range r.m.v.Sample.Disk {
 		v := r.m.disk.vols[on.ID]
 		added := r.m.disk.added(r.writes, on.ID)
@@ -466,7 +466,7 @@ func (p *pass) wantDisk(r *route) {
 // is all j lacks there.
 func (p *pass) yieldDisk(j *job, r *route) bool {
 	m, id := r.m, r.m.v.ID
-	if _, taken := p.out.Yields[id]; taken || !j.v.Refusals.Disk(id).Presses(p.now) || m.tight || m.noServer(r) || len(m.claims) > 0 {
+	if _, taken := p.out.Yields[id]; taken || !j.v.DiskRetries[id].Presses(p.now) || m.tight || m.noServer(r) || len(m.claims) > 0 {
 		return false
 	}
 	if _, fits := m.fit(r, nil); !fits {

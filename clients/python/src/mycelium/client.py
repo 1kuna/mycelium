@@ -30,7 +30,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
-from . import quiet
 from .adaptive import RECOVERY_PERIOD, Backoff, Pace, retry_after
 from .transfer import EndpointConnectError, UploadTiming, queue_opener
 
@@ -121,16 +120,11 @@ class _UploadBody:
         self._read = read
         self._progress = progress
         self.remaining = length
-        self._waited = 0.0
 
     def read(self, count: int) -> bytes:
         if self.remaining == 0:
             return b""
-        count, waited, notice = quiet.take_turn(min(count, self.remaining))
-        self._waited += waited
-        if notice and self._waited >= 1:
-            quiet.say(notice)
-        value = self._read(count)
+        value = self._read(min(count, self.remaining))
         if not value:
             raise ValueError("upload source size or SHA-256 mismatch")
         self.remaining -= len(value)

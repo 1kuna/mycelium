@@ -79,7 +79,6 @@ func isolatedImageKey(r contract.EnvironmentRecipe, project string) string {
 // only on the recipe and project.
 type isolatedSelection struct {
 	key      string
-	hashed   bool
 	estimate uint64
 	targets  map[contract.ExecutionTarget]uint64
 }
@@ -89,14 +88,14 @@ var (
 	isolatedCache = map[string]isolatedSelection{}
 )
 
-// It reports whether the lock's hashes fix every byte of the image.
-func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) (hashed bool) {
+func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) {
 	raw, err := json.Marshal(struct {
 		R       *contract.EnvironmentRecipe
 		Project string
 	}{r, project})
 	if err != nil {
-		return selectIsolatedRecipeUncached(r, project)
+		selectIsolatedRecipeUncached(r, project)
+		return
 	}
 	sum := sha256.Sum256(raw)
 	id := string(sum[:])
@@ -105,8 +104,8 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) (hashed
 	isolatedMu.Unlock()
 	if !ok {
 		c := *r
-		hashed := selectIsolatedRecipeUncached(&c, project)
-		s = isolatedSelection{c.ImageKey, hashed, c.StagingEstimate, c.TargetStaging}
+		selectIsolatedRecipeUncached(&c, project)
+		s = isolatedSelection{c.ImageKey, c.StagingEstimate, c.TargetStaging}
 		isolatedMu.Lock()
 		if len(isolatedCache) >= 4096 {
 			clear(isolatedCache)
@@ -115,36 +114,21 @@ func selectIsolatedRecipe(r *contract.EnvironmentRecipe, project string) (hashed
 		isolatedMu.Unlock()
 	}
 	r.ImageKey, r.StagingEstimate, r.TargetStaging = s.key, s.estimate, s.targets
-	return s.hashed
 }
 
-// selectImage gives a job's recipe the image it can use. Without hashes, only
-// a job that would otherwise install for itself gets one: any other already
-// has the worker's shared environment of the same recipe, which stays its own.
-func selectImage(r *contract.EnvironmentRecipe, s contract.Spec) {
-	before := *r
-	hashed := selectIsolatedRecipe(r, s.Project)
-	if !hashed && s.WorkerData != contract.WorkerDataEphemeral {
-		*r = before
-	}
-	r.UnhashedImage = !hashed && r.ImageKey != ""
-}
-
-func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) (hashed bool) {
+func selectIsolatedRecipeUncached(r *contract.EnvironmentRecipe, project string) {
 	r.ImageKey = isolatedImageKey(*r, project)
-	_, hashed = frozenRequirements(string(r.Files["requirements.txt"]))
 	if r.ImageKey == "" {
-		return hashed
+		return
 	}
 	var lock uvImageLock
 	if toml.Unmarshal(r.Files["uv.lock"], &lock) != nil {
-		return hashed
+		return
 	}
 	all, targets := uvLockStaging(lock)
 	if all != 0 {
 		r.StagingEstimate, r.TargetStaging = all, targets
 	}
-	return hashed
 }
 
 var uvStagingTargets = [...]contract.ExecutionTarget{
@@ -305,12 +289,10 @@ func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
 	}
 	switch path.Base(r.LockFile) {
 	case "requirements.txt":
-		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 {
-			if frozen, _ := frozenRequirements(string(raw)); frozen {
-				// A public requirements image installs wheels only. Author an
-				// explicit archive URL or uv.lock for source builds.
-				return publicPythonRecipe(r), nil
-			}
+		if raw := r.Files["requirements.txt"]; len(r.Files) == 1 && len(raw) > 0 && frozenRequirements(string(raw)) {
+			// A public requirements image installs wheels only. Author an
+			// explicit archive URL or uv.lock for source builds.
+			return publicPythonRecipe(r), nil
 		}
 	case "uv.lock", "pyproject.toml":
 		if len(r.Files) == 2 {
@@ -320,111 +302,49 @@ func imageRecipeScope(r contract.EnvironmentRecipe) (public bool, err error) {
 	return false, invalid("job_environment_invalid", "environment images require exact Python pins with SHA-256 hashes or full Git commits")
 }
 
-// frozenRequirements reports whether the text alone fixes what it installs,
-// and whether its hashes also fix every byte. PyPI and PyTorch name one
-// release per version, so an exact pin or wheel URL there needs no hash. The
-// first build then decides the bytes, as it does for a shared environment.
-// A file of plain pins alone is left out: its jobs already share a public
-// image, which also belongs to every project.
-func frozenRequirements(requirements string) (frozen, hashed bool) {
-	hashed = true
-	otherIndex, plain := false, true
+func frozenRequirements(requirements string) bool {
 	for line := range requirementLines(requirements) {
 		if line[0] == '-' {
-			plain = false
 			at := strings.IndexAny(line, " =\t")
 			if at < 0 {
-				return false, false
+				return false
 			}
 			switch line[:at] {
 			case "-i", "--index-url", "--extra-index-url", "--index", "--default-index":
-				index := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))
-				if networkArtifact(index) != nil {
-					otherIndex = otherIndex || !publicRegistryURL(index)
+				if networkArtifact(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) != nil {
 					continue
 				}
 			}
-			return false, false
+			return false
 		}
-		if pinnedRequirement.MatchString(line) {
-			hashed = hashed && strings.Contains(line, "--hash=sha256:")
+		if pinnedRequirement.MatchString(line) && strings.Contains(line, "--hash=sha256:") {
 			continue
 		}
-		plain = false
 		m := requirementsDirect.FindStringSubmatch(line)
 		if len(m) == 0 {
-			return false, false
+			return false
 		}
 		if raw, git := strings.CutPrefix(m[1], "git+"); git {
 			u, err := url.Parse(raw)
-			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http") {
-				return false, false // the sandbox has no SSH key
+			if err != nil || u.Host == "" || (u.Scheme != "https" && u.Scheme != "http" && u.Scheme != "ssh") {
+				return false
 			}
 			at := strings.LastIndex(u.Path, "@")
 			if at < 0 || !fullCommit.MatchString(u.Path[at+1:]) {
-				return false, false
+				return false
 			}
 			continue
 		}
 		u := networkArtifact(m[1])
 		if u == nil {
-			return false, false
+			return false
 		}
 		digest, hasDigest := strings.CutPrefix(u.Fragment, "sha256=")
 		if m[2] == "" && !(hasDigest && wheelDigest.MatchString(digest)) {
-			if !publicRegistryURL(m[1]) || !strings.HasSuffix(u.Path, ".whl") {
-				return false, false
-			}
-			hashed = false
-		}
-	}
-	return hashed || !otherIndex && !plain, hashed
-}
-
-var gitRequirement = regexp.MustCompile(`(?m)^[^#\n]*@[ \t]*git\+`)
-
-// linkedRequirements reports whether every wheel a frozen file names is on
-// PyPI or PyTorch, where the worker can fetch and keep it. The other packages
-// are built from Git or a source archive.
-func linkedRequirements(requirements string) bool {
-	any := false
-	for line := range requirementLines(requirements) {
-		any = true
-		if line[0] == '-' {
-			at := strings.IndexAny(line, " =\t")
-			if at < 0 || !publicRegistryURL(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line[at:]), "="))) {
-				return false
-			}
-			continue
-		}
-		if source, _, wheel := linkedWheel(line); wheel && !publicRegistryURL(source) {
 			return false
 		}
 	}
-	return any
-}
-
-// linkedWheel splits a requirement that links to a wheel into the address and
-// the SHA-256 digests its author states, which must all match. Anything else after the # stays in
-// the address, which then names no public registry.
-func linkedWheel(line string) (source string, digests []string, wheel bool) {
-	m := requirementsDirect.FindStringSubmatch(line)
-	if len(m) == 0 {
-		return "", nil, false // a pin
-	}
-	if u := networkArtifact(m[1]); u == nil || !strings.HasSuffix(u.Path, ".whl") {
-		return "", nil, false
-	}
-	source = m[1]
-	if address, digest, ok := strings.Cut(source, "#sha256="); ok && wheelDigest.MatchString(strings.ToLower(digest)) {
-		source, digests = address, append(digests, strings.ToLower(digest))
-	}
-	for _, hash := range authoredHash.FindAllStringSubmatch(m[2], -1) {
-		if digest := strings.ToLower(hash[1]); !slices.Contains(digests, digest) {
-			digests = append(digests, digest)
-		}
-	}
-	return source, digests, true
+	return true
 }
 
 func networkArtifact(raw string) *url.URL {
@@ -716,81 +636,54 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 	}
 	fmt.Fprintf(logs, "environment %s: building in isolation\n", short(r.Key))
 	python := filepath.Join(image, "venv", "bin", "python")
-	mount := func() error {
-		capacity := staging
-		if c.fixedStaging == 0 {
-			var err error
-			if capacity, err = c.buildCapacity(staging); err != nil {
-				return err
-			}
-		}
-		var err error
-		if mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.Share); err != nil {
-			if errors.Is(err, syscall.ENOSPC) {
-				return err
-			}
-			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-		}
-		return prepare()
-	}
-	// again clears the work folder for another way to install. That needs the
-	// whole first reservation, which may evict the archives this way kept.
-	again := func() error {
-		if err := detachBuildVolume(ctx, stage, unmountBuildVolume); err != nil {
-			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-		}
-		mounted = nil
-		if err := errors.Join(os.RemoveAll(volume), os.RemoveAll(backing)); err != nil {
-			return isolationSetupFailure(contract.BuildDiagnosticStaging, err)
-		}
-		release()
-		return reserve()
-	}
 	var installed bool
-	var unpacked uint64 // the most that the archives so far take
-	linked := c.keepsWheels(req) && linkedRequirements(string(r.Files["requirements.txt"]))
-	// Nothing in this install writes more than its archives unpack to, and
-	// uv gets no archive before the machine has reserved that. The worker's
-	// own disk takes it then, many times faster than a volume does, and
-	// the image needs no second copy.
-	installWheels := func(built *sourceWheels) error {
+	if c.keepsWheels(req) && publicPythonRecipe(r) {
+		// Nothing in this install writes more than its archives unpack to, and
+		// uv gets no archive before the machine has reserved that. The worker's
+		// own disk takes it then, many times faster than a volume does, and
+		// the image needs no second copy.
 		if err := prepare(); err != nil {
-			return err
+			return marker{}, err
 		}
 		budget := &wheelBudget{hold: hold, path: publish, write: write, unsized: staging, held: 2 * staging, total: stagingBase,
 			grew: func(held uint64) { c.recordBytes(sizeKey(r), held/2) }} // a build stopped from here on starts at this size
 		stop := budget.charge(volume, filepath.Join(image, "venv"))
-		err := step(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"])
-		if err == nil {
+		if err = step(environ, "venv", "--no-project", "--python", r.Python, environ["UV_PROJECT_ENVIRONMENT"]); err == nil {
 			installed, err = c.syncPinnedWheels(ctx, req, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ,
-				logs: logs, run: step, budget: budget, built: built})
+				logs: logs, run: step, budget: budget})
 		}
 		stop()
-		unpacked = budget.total
+		if errors.Is(err, errNoUnpackRoom) {
+			// The machine had no more room to give. Wait until it does.
+			return marker{}, c.recordDiskOverage(r, staging, max(contract.AddBytes(staging, staging/4), budget.total/2), err)
+		}
 		if err == nil && !installed {
-			return again()
-		}
-		return err
-	}
-	if c.keepsWheels(req) && publicPythonRecipe(r) || linked && !gitRequirement.Match(r.Files["requirements.txt"]) {
-		err = installWheels(nil)
-	}
-	if err == nil && !installed && linked {
-		// Only the packages without a wheel need the volume, which costs far
-		// more for each file. The rest is most of the image.
-		if err = mount(); err != nil {
-			return marker{}, err
-		}
-		built, failure := buildSourceWheels(ctx, pinnedInstall{recipe: r, dir: work, scratch: stage, python: python, env: environ, logs: logs, run: run})
-		if err = failure; err == nil {
-			if err = again(); err == nil && built != nil {
-				m.CompiledHere = built.compiled
-				err = installWheels(built)
+			if err := os.RemoveAll(volume); err != nil {
+				return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+			}
+			// The volume needs the whole first reservation again. It may evict
+			// the archives this try kept.
+			release()
+			if err := reserve(); err != nil {
+				return marker{}, err
 			}
 		}
 	}
 	if err == nil && !installed {
-		if err := mount(); err != nil {
+		capacity := staging
+		if c.fixedStaging == 0 {
+			if capacity, err = c.buildCapacity(staging); err != nil {
+				return marker{}, err
+			}
+		}
+		mounted, err = c.mountBuildVolume(ctx, stage, staging, capacity, hold, req.Share)
+		if err != nil {
+			if errors.Is(err, syscall.ENOSPC) {
+				return marker{}, err
+			}
+			return marker{}, isolationSetupFailure(contract.BuildDiagnosticStaging, err)
+		}
+		if err := prepare(); err != nil {
 			return marker{}, err
 		}
 		switch path.Base(r.LockFile) {
@@ -819,10 +712,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			}
 		}
 	}
-	if errors.Is(err, errNoUnpackRoom) {
-		// The machine had no more room to give. Wait until it does.
-		return marker{}, c.recordDiskOverage(r, staging, max(contract.AddBytes(staging, staging/4), unpacked/2), err)
-	}
 	if err != nil {
 		var failure *contract.CauseError
 		if errors.As(err, &failure) && failure.Cause.DetailCode == contract.BuildDiagnosticDiskLimit {
@@ -835,6 +724,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 		return marker{}, err
 	}
+	phase("verify")
 	var used uint64
 	if mounted != nil {
 		free, _, err := localfs.Usage(volume)
@@ -842,11 +732,6 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 			return marker{}, err
 		}
 		used = staging - min(staging, free)
-		wheels, err := wheelsBuiltHere(ctx, environ["UV_CACHE_DIR"])
-		if err != nil {
-			return marker{}, err
-		}
-		m.CompiledHere = compiledHere(wheels)
 	}
 	if runtime.GOOS == "linux" {
 		// Drop the cache's names after measuring staging. Verification
@@ -856,54 +741,11 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		}
 	}
 	// Check names and file types before any privileged read of a build result.
-	check := func() error {
-		phase("verify")
-		err := validateIsolatedTree(ctx, image)
-		if err == nil {
-			err = checkWheelRecords(ctx, image, m)
-		}
-		if err != nil {
-			return buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
-		}
-		return nil
-	}
-	if err := check(); err != nil {
-		return marker{}, err
-	}
-	phase("compile")
-	// The image is complete. Whatever the compile runs out of, it is published
-	// with the bytecode it has.
-	copies, need := uint64(0), uint64(0) // reserved for the published copy, and what it takes with bytecode
-	if mounted != nil {
-		copies = staging
-		if need, _, err = isolatedPublishBytes(ctx, image, nil); err != nil {
-			return marker{}, err
-		}
-	}
-	if need, err = withBytecode(ctx, image, need); err != nil {
-		return marker{}, err
-	}
-	if need > copies {
-		if err = files.Grow(write, hold, map[string]uint64{publish: need - copies}); err == nil {
-			copies = need
-		}
-	}
-	if err == nil {
-		var reading contract.AttemptReading
-		reading, err = c.runIsolatedBuildStep(ctx, stage, work, uv, []string{python, "-I", "-S", "-c", compileImage, image, imageRoot, compileSeconds}, environ, req, lock)
-		m.PeakBytes = max(m.PeakBytes, reading.HighWater["ram"])
-		m.CPUSeconds += reading.CPUSeconds
+	if err = validateIsolatedTree(ctx, image); err == nil {
+		err = checkWheelRecords(ctx, image, m)
 	}
 	if err != nil {
-		var refused *contract.CauseError
-		if ctx.Err() != nil || errors.Is(err, errBuildStepStillRunning) ||
-			errors.As(err, &refused) && refused.Cause.Code == contract.CauseContactLost {
-			return marker{}, err
-		}
-		fmt.Fprintf(logs, "environment %s: compiling stopped, so some files have no bytecode: %v\n", short(r.Key), err)
-	}
-	if err := check(); err != nil {
-		return marker{}, err
+		return marker{}, buildFailure(contract.CauseEnvironmentBuildFailed, contract.BuildDiagnosticIntegrity, err)
 	}
 	phase("relocate")
 	dst := c.envDir(r.Key)
@@ -948,7 +790,7 @@ func (c *Cache) buildIsolated(ctx context.Context, req contract.EnvRequest, logs
 		c.recordBytes(r.Key, max(measured, copyBytes))
 		return m, nil
 	}
-	if copyBytes > copies && files.Grow(write, hold, map[string]uint64{publish: copyBytes - copies}) != nil {
+	if copyBytes > staging && files.Grow(write, hold, map[string]uint64{publish: copyBytes - staging}) != nil {
 		// The completed image gives the exact copy requirement, regardless
 		// of how the installer obtained its current staging budget.
 		return marker{}, c.recordDiskOverage(r, staging, copyBytes, errIsolatedImageBudget)
@@ -1168,55 +1010,6 @@ func isolatedPublishBytes(ctx context.Context, image string, relocated map[strin
 func allocationBytes(size uint64) uint64 {
 	const block = 16 << 10
 	return contract.AddBytes(contract.AddBytes(size, block-1)/block*block, block)
-}
-
-// Attempts run from views that are thrown away, so an image without bytecode
-// is compiled again at every start. compileImage does the work of python -m
-// compileall, whose own workers either start a fresh Python each, slow while the
-// standard library has no bytecode, or need a socket in a temporary directory
-// too deep for a socket's name. The path it records is neutral: Python replaces
-// it on import, and the files can be shared and moved. A checked hash still
-// notices a source file the attempt edits. Files that arrived compiled carry a
-// source time the published copy won't have, so they are compiled again.
-// Packages ship templates that do not compile, and an image works without
-// bytecode, so only a build that has to stop fails on this. Each worker takes
-// about 45 MiB, and more than eight save little.
-const compileImage = `import compileall, multiprocessing, os, py_compile, sys
-from concurrent.futures import ProcessPoolExecutor, wait
-def compiled(names):
-    return all([compileall.compile_file(name, force=True, quiet=1, stripdir=sys.argv[1], prependdir=sys.argv[2],
-        invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH) for name in names])
-names = sorted((os.path.join(d, f) for d, _, files in os.walk(sys.argv[1]) for f in files if f.endswith(".py")),
-    key=lambda name: ("site-packages" in name, name))
-with ProcessPoolExecutor(min(8, os.cpu_count() or 1), mp_context=multiprocessing.get_context("fork")) as pool:
-    work = [pool.submit(compiled, names[i:i+16]) for i in range(0, len(names), 16)]
-    done, late = wait(work, timeout=float(sys.argv[3]))
-    pool.shutdown(cancel_futures=True)
-    if not all([w.result() for w in done]):
-        print("the files named above have no bytecode")
-    if late:
-        print("compiled", len(done), "of", len(work), "parts in the time a build has for it")`
-
-// The first job waits for the compile. Each start saves about two seconds of
-// processor time, and half of all environments start 14 times within a day, so
-// starting more files after this would not pay off. Those under way still
-// finish. An idle machine needs 2 to 12 seconds. The standard library, which
-// every start imports, comes first.
-const compileSeconds = "30"
-
-// withBytecode adds the room that the image's compiled files can take.
-func withBytecode(ctx context.Context, image string, bytes uint64) (uint64, error) {
-	err := filepath.WalkDir(image, func(name string, entry fs.DirEntry, err error) error {
-		if err := errors.Join(err, ctx.Err()); err != nil || !entry.Type().IsRegular() || filepath.Ext(name) != ".py" {
-			return err
-		}
-		info, err := entry.Info()
-		if err == nil {
-			bytes = contract.AddBytes(bytes, allocationBytes(uint64(info.Size())))
-		}
-		return err
-	})
-	return bytes, err
 }
 
 func validateIsolatedTree(ctx context.Context, image string) error {

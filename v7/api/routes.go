@@ -90,10 +90,6 @@ func (s *server) routes() {
 		m.Handle("GET /attach/myce", s.o.Line)
 		m.Handle("GET /api/attach/door", s.o.Line)
 	}
-	if s.o.Standbys != nil {
-		m.Handle(contract.RouteSeatAsk, s.o.Standbys)
-		m.Handle(contract.RouteSeatReport, s.o.Standbys)
-	}
 	if s.o.Dev != nil {
 		m.Handle("/api/dev/", s.o.Dev)
 	}

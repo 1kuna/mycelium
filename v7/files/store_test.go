@@ -617,7 +617,7 @@ func TestProjectWheelReuploadRepairsSameSizeCorruption(t *testing.T) {
 	defer f.Close()
 	upload := func() {
 		t.Helper()
-		got, err := PutProjectWheel(t.Context(), q.srv.URL, "secret-token", q.srv.Client(), "project", f, nil)
+		got, err := PutProjectWheel(t.Context(), q.srv.URL, "secret-token", q.srv.Client(), "project", f)
 		if err != nil || got != ref {
 			t.Fatalf("upload = %+v, %v", got, err)
 		}

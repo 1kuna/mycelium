@@ -2,7 +2,6 @@ package core
 
 import (
 	"testing"
-	"time"
 
 	"mycelium/v7/contract"
 )
@@ -39,7 +38,6 @@ func TestJobReplyRetainsEveryMemoryAttempt(t *testing.T) {
 		Outcome: contract.OutcomePlanned, Cause: cause, PeakSamples: map[string]uint64{"ram": 2 * gib}}); err != nil {
 		t.Fatal(err)
 	}
-	e.clock.Advance(time.Second) // the next start needs a reading from after the stop
 	ref = e.start("m", "s")
 	if err := e.complete("m", "s", ref, true, contract.OutcomeAccepted, nil); err != nil {
 		t.Fatal(err)

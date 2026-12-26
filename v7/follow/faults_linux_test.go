@@ -456,7 +456,7 @@ func (f *fault) job(t *testing.T) (r ran) {
 	defer shake(t, real, at, f)()
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	d := serveFor(ctx, Lend{State: base + "/state", Open: []string{at + "/envs"}}, unsaid)
+	d := serveFor(ctx, Lend{State: base + "/state", Open: []string{at + "/envs"}})
 	d.Body.URL = lines(t, f, d.Body.URL)
 	p := Plan{Kind: "k", Roots: []string{at + "/envs/a"}, Dir: at + "/start", Cache: at + "/cache", Known: base + "/known", Folders: []folder{{Path: at + "/work", Seen: at + "/work", Own: true}}}
 	launch := contract.Launch{Outputs: map[string]string{"seen.txt": "", "changed.txt": "", "same.txt": "", "made/": "", "ma*/deep/*": ""}}

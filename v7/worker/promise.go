@@ -76,8 +76,6 @@ func (w *worker) claim(l *contract.Launch) (release func()) {
 	}
 	if !l.NoRetainedData { // else it shares nothing
 		keys = append(keys, contract.InputKeys(nil, nil, l.Models)...)
-	}
-	if !l.NoRetainedData || w.keepsEnvironment(l) {
 		if r := l.Variant.Environment; r != nil {
 			keys = append(keys, env.Keys(*r)...)
 		}

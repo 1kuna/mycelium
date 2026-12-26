@@ -24,7 +24,7 @@ const trialsSetting = "core.trials"
 func (q *Queue) startTrial(w *txn, st contract.Start, order int) {
 	src := w.view(st.Job)
 	variants := q.variants[st.Job]
-	if src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || !q.rebuilds(src.Spec.Project) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
+	if src == nil || q.machines[st.Machine] == nil || src.Trial != nil || q.private(src) || st.Variant < 0 || st.Variant >= len(variants) || variants[st.Variant].Form == nil || !slices.Contains(q.rebuildFor(), variants[st.Variant].Target.Platform) {
 		return
 	}
 	v := variants[st.Variant]
@@ -147,7 +147,7 @@ func (w *txn) rebuildFailed(machine string, f *contract.FormBuild, cause *contra
 	v := contract.FormResult{Program: f.Program, Version: version}
 	why := cmp.Or(cause.Reason, causeText(cause))
 	switch {
-	case cause.Code == contract.CauseFormRefused, cause.PackagesRefused():
+	case cause.Code == contract.CauseFormRefused, cause.DetailCode == contract.BuildDiagnosticPlatform:
 		v.Refused = why
 	case rebuildFault(cause), cause.LaunchFaultCode() != "":
 		v.Unsettled = "its environment could not be rebuilt: " + why
@@ -311,11 +311,6 @@ func (q *Queue) rebuildFor() []string {
 	return []string{"cuda", "metal"}
 }
 
-// rebuilds reports whether a project's jobs may run in rebuilt forms at all.
-func (q *Queue) rebuilds(project string) bool {
-	return q.cfg.RebuildOnly == nil || slices.Contains(q.cfg.RebuildOnly, project)
-}
-
 // runsRebuilt reports a job started in a rebuilt form before they were turned
 // off. It keeps that form until it ends, since its attempt names it by index.
 func (q *Queue) runsRebuilt(id string) bool {
@@ -331,9 +326,6 @@ func (q *Queue) runsRebuilt(id string) bool {
 func (q *Queue) asWritten(j *store.Job, fed map[string]bool) string {
 	if why := takenBack(j, fed); why != "" {
 		return why
-	}
-	if !q.rebuilds(j.Spec.Project) {
-		return "its project is not in this queue's rebuild_projects, so it runs as written"
 	}
 	if q.private(j) {
 		return "it is production's, uses its results or keeps no data on workers, so it runs as written"

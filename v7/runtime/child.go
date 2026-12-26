@@ -180,7 +180,7 @@ type launchStatus struct {
 	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
 	Fault    string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
 	Resource string        `json:"resource,omitempty"`
-	Errno    syscall.Errno `json:"errno,omitempty"` // with Detail, all a host's fault says publicly
+	Errno    syscall.Errno `json:"errno,omitempty"`
 }
 
 // Public faults (contract.Exit.Cause).
@@ -527,7 +527,6 @@ func supervise(path string, disposable bool) int {
 		rec.Errno, rec.Detail = st.Errno, st.Detail
 	} else {
 		rec.Code, rec.Cause, rec.Fault = exitCode(waitErr), "the confined launcher ended without a status", faultLauncher
-		rec.Detail = "no_status"
 		if !ready && len(p.Policy.ImageCopies) > 0 {
 			// Bubblewrap exits before invoking the launcher when it cannot
 			// install the private cache mask or a copy's bind mount.
@@ -656,9 +655,9 @@ func (r *launchMember) signal(sig syscall.Signal) error {
 	if err != nil && launchGroupGone(pgid, err) {
 		return nil
 	}
-	if err == syscall.EPERM && r.done != nil && launchGroupExiting(pgid) {
+	if err == syscall.EPERM && r.done != nil && exitingLeader(pgid) {
 		// Finish signalling the other groups before checking the final
-		// state of members caught between exit and becoming waitable.
+		// state of a leader caught between exit and becoming waitable.
 		r.checkExit = true
 		return nil
 	}
@@ -672,13 +671,7 @@ func (r *launchMember) confirmSignals() error {
 	r.checkExit = false
 	// Startup failure and supervisor EOF can skip the normal exit wait.
 	<-r.done
-	if r.observeErr != nil {
-		return syscall.EPERM
-	}
-	// Whatever is still exiting can neither run nor fork, so the command's
-	// result stands. Nothing waits for it here: it may be stuck in the kernel.
-	// The attempt's own clean-up still ends all that could run.
-	if pgid := r.cmd.Process.Pid; !launchGroupGone(pgid, syscall.EPERM) && !launchGroupExiting(pgid) {
+	if r.observeErr != nil || !launchGroupGone(r.cmd.Process.Pid, syscall.EPERM) {
 		return syscall.EPERM
 	}
 	return nil
@@ -738,7 +731,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 			reportEvalRSS(meter, started)
 		}
 		if controlErr != nil {
-			st = launchStatus{Code: 125, Fault: faultLauncher, Detail: "signal_refused", Cause: controlErr.Error(), Errno: launchErrno(controlErr)}
+			st = launchStatus{Code: 125, Fault: faultLauncher, Cause: controlErr.Error()}
 		}
 		data, _ := json.Marshal(st)
 		status.Write(append(data, '\n'))
@@ -875,7 +868,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		case <-eof:
 			endAll()
 			if cooperative {
-				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher, Detail: "supervisor_gone"})
+				return report(launchStatus{Code: 125, Cause: "supervisor gone", Fault: faultLauncher})
 			}
 			return report(launchStatus{Code: 137, Signaled: true, Cause: "supervisor gone"})
 		}
@@ -905,7 +898,7 @@ func launch(path string, jobUID, handshake bool, before *time.Duration) (int, er
 		stopAll(syscall.SIGKILL)
 	}
 	if main.observeErr != nil {
-		return report(launchStatus{Code: 125, Fault: faultLauncher, Detail: "exit_unobserved", Cause: main.observeErr.Error(), Errno: launchErrno(main.observeErr)})
+		return report(launchStatus{Code: 125, Fault: faultLauncher})
 	}
 	controlErr = errors.Join(controlErr, main.confirmSignals())
 	main.cmd.Wait()

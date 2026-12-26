@@ -34,9 +34,6 @@ type Config struct {
 	HTTP                      *http.Client
 	// RetryOutput receives queue restart notices. It defaults to os.Stderr.
 	RetryOutput io.Writer
-	// SlowedOutput is told when myce quiet slows an upload. It defaults to
-	// RetryOutput.
-	SlowedOutput io.Writer
 }
 
 // Joining is the private joining file (mode 0600) in r6.77's format, so the
@@ -47,20 +44,17 @@ type Joining struct {
 	Fingerprint string `json:"fingerprint"` // hex SHA-256 of the queue's certificate (DER)
 	Token       string `json:"token"`
 	Address     string `json:"address,omitempty"`
-
-	Others []string `json:"others,omitempty"` // every address the queue may run at (seats.go)
 }
 
 // Client talks to one queue. It is safe for concurrent use.
 type Client struct {
-	base         *url.URL
-	token        string
-	pin          string
-	hc           *http.Client
-	retryOutput  io.Writer
-	slowedOutput io.Writer
-	retryMu      sync.Mutex
-	period       time.Duration // transport recovery period (RFC 6298's one second)
+	base        *url.URL
+	token       string
+	pin         string
+	hc          *http.Client
+	retryOutput io.Writer
+	retryMu     sync.Mutex
+	period      time.Duration // transport recovery period (RFC 6298's one second)
 }
 
 // New builds a client from explicit values, filling empty ones from the
@@ -79,15 +73,16 @@ func New(c Config) (*Client, error) {
 // savedAddress reaches the queue where the joining file says it is now: when
 // the queue's address changes, this machine's worker finds it and saves that,
 // and a command already waiting goes on.
-func savedAddress(queue, file, pin string) http.RoundTripper {
+func savedAddress(queue, file, pin string) *http.Transport {
 	t := contract.PinnedTransport(pin)
-	ToSeats(t, func(addr string) []string {
-		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue {
-			return j.Seats()
+	dial := t.DialContext
+	t.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if j, err := ReadJoining(file); err == nil && "https://"+addr == queue && strings.HasPrefix(j.Address, "https://") {
+			addr = strings.TrimPrefix(j.Address, "https://")
 		}
-		return nil
-	}, nil)
-	return NoteSeats(file, t)
+		return dial(ctx, network, addr)
+	}
+	return t
 }
 
 func joining(c *Config) (pin string, err error) {
@@ -114,10 +109,7 @@ func build(c Config, pin string) (*Client, error) {
 	if c.RetryOutput == nil {
 		c.RetryOutput = os.Stderr
 	}
-	if c.SlowedOutput == nil {
-		c.SlowedOutput = c.RetryOutput
-	}
-	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, slowedOutput: c.SlowedOutput, period: time.Second}, nil
+	return &Client{base: u, token: c.Token, pin: pin, hc: hc, retryOutput: c.RetryOutput, period: time.Second}, nil
 }
 
 // FromInstalled builds the client this machine's installation uses. An
@@ -181,13 +173,6 @@ func ReadInstalled(path string) (contract.NodeConfig, error) {
 			err = json.Unmarshal(data, &cfg)
 		}
 		if err == nil {
-			// A setting this release doesn't know may be a misspelled limit
-			// on what is rebuilt, so then nothing is.
-			strict := json.NewDecoder(bytes.NewReader(data))
-			strict.DisallowUnknownFields()
-			if e := strict.Decode(new(contract.NodeConfig)); e != nil {
-				cfg.Unknown, cfg.RebuildFor = strings.TrimPrefix(e.Error(), "json: unknown field "), []string{}
-			}
 			return cfg, nil
 		}
 		last = err
@@ -377,13 +362,10 @@ func (c *Client) exchange(ctx context.Context, r request, read func(*http.Respon
 	}
 }
 
-func (c *Client) say(notice string)       { c.tell(c.retryOutput, notice) }
-func (c *Client) saySlowed(notice string) { c.tell(c.slowedOutput, notice) }
-
-func (c *Client) tell(w io.Writer, notice string) {
+func (c *Client) say(notice string) {
 	c.retryMu.Lock()
 	defer c.retryMu.Unlock()
-	fmt.Fprintln(w, notice)
+	fmt.Fprintln(c.retryOutput, notice)
 }
 
 func (r request) queueUnavailable(err error) bool {

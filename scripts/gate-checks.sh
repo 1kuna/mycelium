@@ -5,7 +5,7 @@
 set -euo pipefail
 usage() {
   echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
-  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-real-mac | release-linux [COVERED_PACKAGE...]' >&2
+  echo '       scripts/gate-checks.sh release [--shard I/N PACKAGE | PACKAGE...] | release-real-mac | release-linux' >&2
   exit 2
 }
 mode=${1:-quick}
@@ -22,7 +22,7 @@ case "$mode" in
   full) [[ $# == 1 ]] || usage ;;
   release) shift; [[ $# -gt 0 ]] || usage ;;
   release-real-mac) [[ $# == 1 && $(uname -s) == Darwin ]] || usage ;;
-  release-linux) [[ $(uname -s) == Linux ]] || usage ;;
+  release-linux) [[ $# == 1 && $(uname -s) == Linux ]] || usage ;;
   *) usage ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -91,7 +91,7 @@ if [[ $mode == release-real-mac ]]; then
   exit 0
 fi
 if [[ $mode == release-linux ]]; then
-  python3 scripts/gate-related.py --linux-only "${@:2}" > "$scratch/linux.tsv"
+  python3 scripts/gate-related.py --linux-only > "$scratch/linux.tsv"
   status=0
   while IFS=$'\t' read -r package files; do
     printf '\n== release %s ==\n' "$package"

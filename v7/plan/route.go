@@ -260,7 +260,7 @@ func (r *route) sizeHost() {
 	}
 	r.scratch = clampBytes(r.j.v.DiskDemand(*v, r.m.v, true))
 	if r.m.volumes.space != nil {
-		r.writes = r.m.volumes.atLeast(setupDemand(r.j.v, *v, r.m.v, nil, 0), r.j.v.Refusals.Disk(r.m.v.ID).Missing(r.m.v))
+		r.writes = r.m.volumes.atLeast(setupDemand(r.j.v, *v, r.m.v, nil, 0), r.j.v.DiskRetries[r.m.v.ID].Missing(r.m.v))
 		r.scratch = clampBytes(r.writes.state)
 	}
 	r.wholeHost = v.Exclusive && v.Cards == 0
@@ -287,13 +287,18 @@ func (p *pass) fitRoute(r *route) *route {
 // A failure keeps its route closed until its retry time or new worker
 // evidence, not on another report of the same session, software and
 // execution environment.
-func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) contract.Refusal {
-	for _, r := range j.RefusedBy(m, contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))) {
-		if r.Holds(m.Worker(), now) {
-			return r
+func launchFailure(j *contract.JobView, m *contract.MachineView, v contract.Variant, now time.Time) contract.LaunchFailure {
+	key := contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))
+	failures := []contract.LaunchFailure{j.LaunchFailures[m.ID][key]}
+	if j.Replica { // an earlier load of the same recipe may have failed here
+		failures = append(failures, m.LoadFailures[j.Work][key])
+	}
+	for _, failure := range failures {
+		if failure.Holds(m.Session, m.Version, m.Inventory.Fingerprint, now) {
+			return failure
 		}
 	}
-	return contract.Refusal{}
+	return contract.LaunchFailure{}
 }
 
 // admit applies the checks that change as this pass places work.
@@ -302,13 +307,13 @@ func (p *pass) admit(template route) *route {
 	if r.ruled == "" && !r.diskPossible() {
 		r.ruled, r.staticShortage, r.block, r.missing = "storage reservation too small", true, nil, nil
 	}
-	retry := r.j.v.Refusals.Disk(m.v.ID)
+	retry, refused := r.j.v.DiskRetries[m.v.ID]
 	why := ""
-	if retry.Lacks(m.v) {
+	if refused && retry.Waiting(m.v) {
 		why = retry.Reason
 	}
 	why = cmp.Or(r.diskShort(), why)
-	refused := why != "" && r.ruled == "" && r.block == nil
+	refused = why != "" && r.ruled == "" && r.block == nil
 	if refused {
 		r.missing = nil
 	}
@@ -452,26 +457,26 @@ func (p *pass) routeTemplate(j *job, vi int, m *machine, v *contract.Variant, e 
 		r.block = &reason
 		return r
 	}
-	if failure := launchFailure(j.v, m.v, *v, p.now); failure.Reason != "" {
-		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, failure.Reason)
+	if failure := launchFailure(j.v, m.v, *v, p.now); failure.Detail != "" {
+		reason := p.reason(contract.ReasonLaunchFailure, m.v.ID, nil, failure.Detail)
 		switch {
-		case failure.Kind == contract.RefusedPlatform:
+		case failure.Unsupported:
 			reason.Clears = "another machine that can install the packages has room"
 			reason.Next = "wait for that machine, or resubmit with packages that support this platform"
-		default:
-			detail := failure.Reason
-			if failure.Times > 1 {
-				detail = fmt.Sprintf("failed %d times in a row. %s", failure.Times, detail)
+		case failure.Until != nil:
+			detail := failure.Detail
+			if failure.Failures > 1 {
+				detail = fmt.Sprintf("failed %d times in a row. %s", failure.Failures, detail)
 			}
-			reason = p.reason(contract.ReasonRetrying, m.v.ID, failure.Until(), detail)
+			reason = p.reason(contract.ReasonRetrying, m.v.ID, failure.Until, detail)
 			reason.Clears = "the retry delay passes, or the worker restarts"
 			reason.Next = "Mycelium tries again; if it keeps failing, check the worker log and the storage its inputs come from"
 		}
 		r.block = &reason
 		return r
 	}
-	if j.v.Refusals.RAM(m.v.ID).Stands(m.v, p.now) {
-		reason := p.reason(contract.ReasonMemoryHeadroom, m.v.ID, nil, j.v.Refusals.RAM(m.v.ID).Reason)
+	if retry, ok := j.v.RAMRetries[m.v.ID]; ok && retry.Waiting(m.v.Sample) {
+		reason := p.reason(contract.ReasonMemoryHeadroom, m.v.ID, nil, retry.Reason)
 		reason.Clears = "a fresh worker sample shows more usable RAM or that memory pressure cleared"
 		reason.Next = "free RAM on the worker or wait for its memory pressure to clear"
 		r.block = &reason
@@ -1197,13 +1202,13 @@ func (p *pass) contenders(rs []*route, slower bool) []*route {
 	least := math.MaxInt
 	for i, r := range rs {
 		costs[i] = p.cost(r)
-		least = min(least, r.j.v.Refusals.Times(r.m.v.ID))
+		least = min(least, r.j.v.Refused[r.m.v.ID])
 	}
 	out := make([]*route, 0, len(rs))
 	for i, r := range rs {
-		beaten := r.j.v.Refusals.Times(r.m.v.ID) > least
+		beaten := r.j.v.Refused[r.m.v.ID] > least
 		for k, o := range rs {
-			beaten = beaten || !slower && k != i && o.j.v.Refusals.Times(o.m.v.ID) == least && clearlyBetter(costs[k], costs[i])
+			beaten = beaten || !slower && k != i && o.j.v.Refused[o.m.v.ID] == least && clearlyBetter(costs[k], costs[i])
 		}
 		if !beaten {
 			out = append(out, r)

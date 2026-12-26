@@ -194,11 +194,6 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 		entry.settle(w.openProjectWheel(ctx, scratch, entry.wheel))
 		return
 	}
-	if entry.wheel.local != "" {
-		entry.settle(verifyCachedWheel(ctx, entry.wheel.local, entry.wheel))
-		w.admitWheel(entry)
-		return
-	}
 	c := w.wheelCache()
 	if key != "" {
 		if entry.err = c.recordWheelUse(key, entry.wheel.digest); entry.err != nil {
@@ -210,19 +205,15 @@ func (w *wheelServer) fetch(ctx context.Context, key, scratch string, entry *ser
 	c.inUse[held]++
 	c.mu.Unlock()
 	entry.settle(c.openDirectWheel(ctx, entry.wheel, scratch, key != "", w.room))
-	w.admitWheel(entry)
-	entry.held = entry.err == nil
-	if !entry.held {
-		c.Release(held)
-	}
-}
-
-func (w *wheelServer) admitWheel(entry *servedWheel) {
 	if entry.err == nil && w.admit != nil {
 		if err := w.admit(entry.file, entry.size); err != nil {
 			_ = entry.file.Close()
 			entry.file, entry.err = nil, err
 		}
+	}
+	entry.held = entry.err == nil
+	if !entry.held {
+		c.Release(held)
 	}
 }
 

@@ -186,9 +186,6 @@ func (w *worker) finishDeletion(a *attempt) {
 			(rec.EnvironmentView == nil || rec.EnvironmentView.Method == "") {
 			receipt.Retained = []string{contract.RetainedPublicEnvironment, contract.RetainedPublicDownloads}
 		}
-		if w.keepsEnvironment(&rec.Launch) {
-			receipt.Retained = append(receipt.Retained, contract.RetainedProjectEnvironment)
-		}
 		if len(rec.SharedModels) > 0 {
 			receipt.Retained = append(receipt.Retained, contract.RetainedSharedModels)
 			for _, model := range rec.SharedModels {
@@ -260,9 +257,6 @@ func (w *worker) retryCustody(a *attempt, op func() error) bool {
 		err := op()
 		w.mu.Lock()
 		a.filesStay = err != nil && failed // once can be a file still in use
-		if a.held = ""; a.filesStay {
-			a.held = err.Error()
-		}
 		w.mu.Unlock()
 		if err == nil {
 			return true
@@ -407,25 +401,6 @@ func removeAttemptTree(root string) error {
 	}
 	if _, err := parent.Lstat(name); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("attempt tree still present or unreadable after removal: %v", err)
-	}
-	return nil
-}
-
-// removeAllBut empties an attempt's folder except for the files named.
-func removeAllBut(root string, keep ...string) error {
-	entries, err := os.ReadDir(root)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if !slices.Contains(keep, e.Name()) {
-			if err := removeAttemptTree(filepath.Join(root, e.Name())); err != nil {
-				return err
-			}
-		}
 	}
 	return nil
 }

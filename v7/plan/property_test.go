@@ -164,19 +164,21 @@ func TestSpareReplicaNeverDelaysWaitingWork(t *testing.T) {
 			if len(order) > 0 && r.IntN(6) == 0 {
 				j.Ready, j.Upstream = false, order[r.IntN(len(order))].ID
 			}
+			j.LaunchFailures = map[string]map[string]contract.LaunchFailure{}
 			for _, m := range nodes {
+				j.LaunchFailures[m.ID] = map[string]contract.LaunchFailure{}
 				for _, v := range j.Variants {
-					failure := contract.Refusal{Machine: m.ID, Variant: contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target)), Kind: contract.RefusedLaunch,
-						Reason: "refused", At: t0, Worker: contract.WorkerID{Fingerprint: "fp"}}
+					failure := contract.LaunchFailure{Fingerprint: "fp", Detail: "refused"}
 					switch r.IntN(8) {
 					case 0:
-						failure.Kind = contract.RefusedPlatform
+						failure.Unsupported = true
 					case 1, 2:
-						failure.After = time.Duration(1+r.IntN(4)) * time.Minute
+						until := t0.Add(time.Duration(1+r.IntN(4)) * time.Minute)
+						failure.Until = &until
 					default:
 						continue
 					}
-					j.Refusals = j.Refusals.With(failure)
+					j.LaunchFailures[m.ID][contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))] = failure
 				}
 			}
 			f.jobs = append(f.jobs, j)
@@ -220,8 +222,8 @@ func TestSpareReplicaNeverDelaysWaitingWork(t *testing.T) {
 			loaded++
 		}
 		for _, j := range f.jobs {
-			for _, failure := range j.Refusals {
-				if failure.Machine == f.on[j.ID].Machine && failure.After > 0 {
+			for _, failure := range j.LaunchFailures[f.on[j.ID].Machine] {
+				if failure.Until != nil {
 					retried++
 				}
 			}
@@ -265,7 +267,7 @@ func (f *replay) needsPerson(j contract.JobView, machine string) bool {
 			}
 		}
 		return v.Target.OS == m.Inventory.Kind.OS && (v.Target.Platform != "metal" || m.DevicesOff["metal:0"] == "") && (v.Target.Platform != "cuda" || on >= v.FirstRunDevice) &&
-			j.Refusals.Launch(machine, contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))).Kind != contract.RefusedPlatform
+			!j.LaunchFailures[machine][contract.VariantKeyOn(v, m.Inventory.KindFor(v.Target))].Unsupported
 	})
 }
 

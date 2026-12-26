@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -122,41 +121,9 @@ func (s *Store) putEnvironmentImage(path string, image contract.EnvironmentImage
 
 // GetEnvironmentImage reads the record for id: a published image, whose
 // archive it renews, or a want.
-func (t *transfer) GetEnvironmentImage(ctx context.Context, id string) (image contract.EnvironmentImage, found bool, err error) {
-	err = untilAnswered(ctx, func(p *pace) (err error) {
-		image, found, err = t.getEnvironmentImage(ctx, p, id)
-		return err
-	})
-	return image, found, err
-}
-
-// untilAnswered repeats ask until the queue replies: a slow or restarting
-// queue says nothing about whether an image exists, and a wrong guess costs
-// a full build. A refusal is an answer. A reply that something is wrong for now
-// gets five tries, about 15 seconds unless the queue asks for longer waits, so
-// a queue in trouble cannot hold up a build for good.
-func untilAnswered(ctx context.Context, ask func(*pace) error) error {
-	p := &pace{}
-	for troubled := 0; ; {
-		err := ask(p)
-		if err == nil || !retryable(err) {
-			return err
-		}
-		var reply *contract.APIError
-		if errors.As(err, &reply) {
-			if troubled++; troubled == 5 {
-				return err
-			}
-		}
-		if err := p.wait(ctx, err); err != nil {
-			return err
-		}
-	}
-}
-
-func (t *transfer) getEnvironmentImage(ctx context.Context, p *pace, id string) (contract.EnvironmentImage, bool, error) {
+func (t *transfer) GetEnvironmentImage(ctx context.Context, id string) (contract.EnvironmentImage, bool, error) {
 	var image contract.EnvironmentImage
-	resp, done, err := t.do(ctx, p, http.MethodGet, environmentImagesPath+id, nil, 0, nil)
+	resp, done, err := t.do(ctx, &pace{}, http.MethodGet, environmentImagesPath+id, nil, 0, nil)
 	if err != nil {
 		return image, false, err
 	}
@@ -166,13 +133,13 @@ func (t *transfer) getEnvironmentImage(ctx context.Context, p *pace, id string) 
 		return image, false, nil
 	case http.StatusOK:
 		if err := json.NewDecoder(io.LimitReader(resp.Body, jsonLimit)).Decode(&image); err != nil {
-			return image, false, &contract.APIError{Status: http.StatusBadGateway, Code: "request_failed", Message: "the reply is not an environment image record: " + err.Error()}
+			return image, false, err
 		}
 		if !image.Published() {
 			return image, true, nil
 		}
 		// Renew the archive's retention, and miss if it expired since.
-		ok, err := t.stored(ctx, p, image.Archive)
+		ok, err := t.stored(ctx, &pace{}, image.Archive)
 		return image, ok, err
 	}
 	return image, false, apiError(resp)
@@ -186,15 +153,13 @@ func (t *transfer) PutEnvironmentImage(ctx context.Context, id string, image con
 		return err
 	}
 	header := map[string]string{"Content-Type": "application/json"}
-	return untilAnswered(ctx, func(p *pace) error {
-		resp, done, err := t.do(ctx, p, http.MethodPut, environmentImagesPath+id, bytes.NewReader(data), int64(len(data)), header)
-		if err != nil {
-			return err
-		}
-		defer done()
-		if resp.StatusCode != http.StatusNoContent {
-			return apiError(resp)
-		}
-		return nil
-	})
+	resp, done, err := t.do(ctx, &pace{}, http.MethodPut, environmentImagesPath+id, bytes.NewReader(data), int64(len(data)), header)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if resp.StatusCode != http.StatusNoContent {
+		return apiError(resp)
+	}
+	return nil
 }

@@ -142,5 +142,5 @@ func (s *Store) repairCheckpoint(ctx context.Context, ref contract.FileRef, sour
 		return err
 	}
 	defer unlock()
-	return s.placeLocked(ref, tmp, true, false)
+	return s.placeLocked(ref, tmp, true)
 }
