@@ -702,6 +702,7 @@ def install(torch):
             with open(os.path.join(LOG, "room")) as f: granted, tree = map(int, f.read().split())
         except (OSError, TypeError, ValueError): granted, tree = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"), 0
         return (granted - max(tree, held())) / 2
+    def of_a_list(): return min(MAX, room() / 75)                  # bytes of tables: a number in 32 bits may take up to 120 on the way, and what comes out as much again
     def effort(op, named, x, count, made):
         """(products it adds up, numbers in the table it makes on the way), from the
         numbers count(table) of one that are worked out, and how many it made. x is its largest table"""
@@ -902,7 +903,7 @@ def install(torch):
             whole, some, taken = (args, kw), (lambda x: x), lambda xs: sum(held_in(x) * max(x.element_size(), 4) for x in tree_flatten(xs)[0] if is_t(x))
             wrote = written(s); into = lambda args, kw: {id(x): x for x in tree_flatten([args[i] if i < len(args) else kw.get(s.arguments[i].name) for i in wrote])[0] if on_gpu(x)}
             all_parts = into(args, kw)
-            fit_in = min(MAX, room() / 75) if CHECK else 0                # a number in 32 bits may take up to 120 bytes on the way, and what comes out as much again
+            fit_in = of_a_list() if CHECK else 0
             if re.search("_foreach_|_fused_", name) and (not CHECK or taken(whole) > fit_in):      # of a long list, as many as fit, and in a run some at random
                 n, few, each = len(args[0]), [], [x for x in [*args, *kw.values()] if isinstance(x, (list, tuple)) and len(x) == len(args[0])]
                 if not CHECK: few = dice.sample(range(n), min(n, 8))
