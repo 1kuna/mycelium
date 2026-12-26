@@ -27,6 +27,7 @@ func TestProjectVersions(t *testing.T) {
 		{"nodejs", "26.8.1", map[string]string{".node-version": "26", "web/.node-version": "24"}, []string{"web", "."}, ">=24.0.0,<25.0.0"},
 		{"python", "3.9.6", map[string]string{"pyproject.toml": "[project]\nrequires-python = '>=3.11,<3.14'\n"}, nil, ">=3.11.0,<3.12.0"},
 		{"python", "3.12.4", map[string]string{"pyproject.toml": "[project]\nrequires-python = '~=3.11'\n"}, nil, ">=3.12.0,<3.13.0"},
+		{"python", "3.12.2", map[string]string{"pyproject.toml": "[project]\nrequires-python = '~=3.11.4'\n"}, nil, ">=3.11.4,<3.12.0"},
 		{"python", "3.12.4", map[string]string{".python-version": "3.13.0rc1\n"}, nil, ">=3.13.0,<3.14.0"},
 		{"python", "3.12.4", map[string]string{".tool-versions": "nodejs 22.1.0\npython 3.11.9\n"}, nil, ">=3.11.9,<3.12.0"},
 		{"rust", "1.90.0", map[string]string{"rust-toolchain.toml": "[toolchain]\nchannel = '1.80.1'\n", "Cargo.toml": "[package]\nrust-version = '1.70'\n"}, nil, ">=1.80.1,<1.81.0"},
