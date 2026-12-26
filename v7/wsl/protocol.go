@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/rpc"
 	"time"
 
@@ -94,9 +95,14 @@ func startGuest(ctx context.Context, call guestCall, req Begin, local contract.P
 		translated := *reply.Now + *before - prepared
 		decision.Before = &translated
 	}
-	if err := call(ctx, "Confirm", decision, new(bool)); err != nil && transportError(err) && ctx.Err() == nil {
+	if err := call(ctx, "Confirm", decision, new(bool)); err != nil {
 		// The bridge keeps the result under the original ID.
-		_ = call(ctx, "Confirm", decision, new(bool))
+		if transportError(err) && ctx.Err() == nil {
+			err = call(ctx, "Confirm", decision, new(bool))
+		}
+		if err != nil {
+			log.Printf("wsl: could not confirm WSL launch %s", req.ID)
+		}
 	}
 	// Custody is durable. A lost reply must not discard a running command.
 	return c, nil
