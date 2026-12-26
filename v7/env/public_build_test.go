@@ -650,7 +650,7 @@ func TestColdViewFailureExplainsOrdinaryInstall(t *testing.T) {
 }
 
 func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
-	for _, scope := range []string{"attempt-local", "shared-warm", "shared-cold"} {
+	for _, scope := range []string{"attempt-local", "shared-warm", "shared-cold", "public-evicted"} {
 		t.Run(scope, func(t *testing.T) {
 			req := uvRecipe(t)
 			req.ViewRoot = filepath.Join(t.TempDir(), "view")
@@ -668,13 +668,20 @@ func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
 				return nil
 			}
 			req.RecordPublicEnvironment = func(string) error {
-				if scope != "shared-cold" {
+				if scope == "attempt-local" || scope == "shared-warm" {
 					t.Errorf("unexpected public build in %s", scope)
 				}
 				return nil
 			}
 			cache.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
-			cache.recordBytes(key, 123)
+			if scope == "public-evicted" { // no ordinary build exists
+				if err := os.MkdirAll(cache.public.root, 0700); err != nil {
+					t.Fatal(err)
+				}
+				cache.public.recordBytes(publicRecipeKey(req.Recipe), 123)
+			} else {
+				cache.recordBytes(key, 123)
+			}
 			switch scope {
 			case "attempt-local":
 				req.PrivateRoot = filepath.Join(t.TempDir(), "private")
@@ -697,39 +704,13 @@ func TestColdPublicViewUsesOrdinaryDiskAdmission(t *testing.T) {
 				t.Errorf("ordinary shared activation = %+v", act)
 			}
 			var want []uint64
-			if scope == "shared-cold" {
+			if scope == "shared-cold" || scope == "public-evicted" {
 				want = []uint64{123, 123}
 			}
 			if !slices.Equal(need.needs, want) {
 				t.Fatalf("disk admission = %v, want %v", need.needs, want)
 			}
 		})
-	}
-}
-
-func TestPublicImageSizeCountsForRebuildAdmission(t *testing.T) {
-	req := uvRecipe(t)
-	req.ViewRoot = filepath.Join(t.TempDir(), "view")
-	need := &sweeper{}
-	runner := &stepRunner{}
-	cache := newCacheWithClock(t.TempDir(), need, runner, contract.SystemClock{})
-	runner.install = func(s contract.ProcessSpec) error {
-		if strings.HasPrefix(s.Workdir, filepath.Join(cache.public.root, publicBuilds)+string(os.PathSeparator)) {
-			return errors.New("public installer refused the recipe")
-		}
-		return nil
-	}
-	cache.public.cloneTree = func(context.Context, string, string) string { return "clonefile" }
-	// The image was published and later evicted; no ordinary build exists.
-	if err := os.MkdirAll(cache.public.root, 0700); err != nil {
-		t.Fatal(err)
-	}
-	cache.public.recordBytes(publicRecipeKey(req.Recipe), 32298)
-	if _, err := cache.Prepare(t.Context(), req); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(need.needs, []uint64{32298, 32298}) {
-		t.Fatalf("rebuild admission = %v, want [32298 32298]", need.needs)
 	}
 }
 

@@ -77,8 +77,6 @@ func (p *execProcess) Custody() contract.Custody      { return contract.Custody{
 func (p *execProcess) Done() <-chan contract.Exit     { return p.done }
 func (p *execProcess) Terminate() error               { return p.cmd.Process.Signal(os.Interrupt) }
 func (p *execProcess) Kill() error                    { return p.cmd.Process.Kill() }
-func (p *execProcess) Freeze() error                  { return nil }
-func (p *execProcess) Thaw(bool) error                { return nil }
 func (p *execProcess) Background(bool, float64) error { return nil }
 func (p *execProcess) Started() (time.Time, bool)     { return time.Time{}, false }
 func (p *execProcess) Reading() (contract.AttemptReading, error) {
@@ -1102,65 +1100,42 @@ func (r refusedCheck) Start(ctx context.Context, spec contract.ProcessSpec) (con
 	return r.Runner.Start(ctx, spec)
 }
 
-func TestQualificationRecoversAfterHostRefusal(t *testing.T) {
-	for _, code := range []string{contract.CauseDiskHeadroom, contract.CauseMemoryHeadroom} {
+// A check the machine refused or ended says nothing about the extension there.
+func TestQualificationRecoversAfterHostFailure(t *testing.T) {
+	cause := func(code string) contract.Cause { return contract.Cause{Class: "host", Code: code} }
+	refused := func(code string) refusedCheck { return refusedCheck{err: &contract.CauseError{Cause: cause(code)}} }
+	ended := func(code string) refusedCheck {
+		c := cause(code)
+		return refusedCheck{exit: &contract.Exit{Code: -1, Signaled: true, Cause: &c}}
+	}
+	for code, fail := range map[string]refusedCheck{
+		contract.CauseDiskHeadroom:   refused(contract.CauseDiskHeadroom),
+		contract.CauseMemoryHeadroom: refused(contract.CauseMemoryHeadroom),
+		contract.CauseGPUServerLost:  ended(contract.CauseGPUServerLost),
+		contract.CauseExitUnknown:    ended(contract.CauseExitUnknown),
+		"":                           {err: contract.ErrPublicViewUnavailable},
+	} {
 		t.Run(code, func(t *testing.T) {
 			x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
 			v := x.Variants[0]
 			c, runner, _ := newCache(t)
 			req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-			refusal := &contract.CauseError{Cause: contract.Cause{Operation: "launch", Class: "host", Code: code}}
-			c.run = refusedCheck{Runner: runner, err: refusal}
-			if _, err := c.Prepare(t.Context(), req); !errors.Is(err, refusal) || errors.Is(err, ErrQualification) {
-				t.Errorf("check-only job would receive a verdict for a host refusal: %v", err)
+			fail.Runner = runner
+			c.run = fail
+			_, err := c.Prepare(t.Context(), req)
+			var host *contract.CauseError
+			if known := errors.As(err, &host) && host.Cause.Class == "host" && host.Cause.Code == code; errors.Is(err, ErrQualification) ||
+				!known && (code != "" || !errors.Is(err, fail.err)) {
+				t.Errorf("the check's failure became a verdict or lost its cause: %v", err)
 			}
 			c.run = runner
 			act, err := c.Prepare(t.Context(), req)
 			if err != nil {
-				t.Fatalf("host refusal prevented recovery: %v", err)
+				t.Fatalf("the failure kept the extension off this machine: %v", err)
 			}
 			c.Release(append(act.SidecarKeys, act.Key)...)
 		})
 	}
-}
-
-// A check that the machine ended says nothing about the extension there.
-func TestLostCheckIsNoVerdict(t *testing.T) {
-	for _, code := range []string{contract.CauseGPUServerLost, contract.CauseExitUnknown} {
-		x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
-		v := x.Variants[0]
-		c, runner, _ := newCache(t)
-		req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-		c.run = refusedCheck{Runner: runner, exit: &contract.Exit{Code: -1, Signaled: true, Cause: &contract.Cause{Operation: "run", Class: "host", Code: code}}}
-		_, err := c.Prepare(t.Context(), req)
-		var lost *contract.CauseError
-		if !errors.As(err, &lost) || lost.Cause.Code != code || lost.Cause.Class != "host" || errors.Is(err, ErrQualification) {
-			t.Errorf("%s: %v", code, err)
-		}
-		c.run = runner
-		act, err := c.Prepare(t.Context(), req)
-		if err != nil {
-			t.Fatalf("%s kept the extension off this machine: %v", code, err)
-		}
-		c.Release(append(act.SidecarKeys, act.Key)...)
-	}
-}
-
-func TestQualificationCanRetryAfterViewAttachmentFailure(t *testing.T) {
-	x := fixtureExtension(t, `cp "$MYCE_CHECK_INPUT" "$MYCE_CHECK_OUTPUT"`)
-	v := x.Variants[0]
-	c, runner, _ := newCache(t)
-	req := contract.EnvRequest{Recipe: v.Environments["tools"], Target: v.Target, Extension: x, Check: true, JobEnv: attemptEnv(t, x)}
-	c.run = refusedCheck{Runner: runner, err: contract.ErrPublicViewUnavailable}
-	if _, err := c.Prepare(t.Context(), req); !errors.Is(err, contract.ErrPublicViewUnavailable) {
-		t.Fatalf("lost typed view failure: %v", err)
-	}
-	c.run = runner
-	act, err := c.Prepare(t.Context(), req)
-	if err != nil {
-		t.Fatalf("host view failure prevented the next check: %v", err)
-	}
-	c.Release(append(act.SidecarKeys, act.Key)...)
 }
 
 // r6.77 extension digests are the SHA-256 of the files' JSON: an extension

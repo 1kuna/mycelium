@@ -565,7 +565,7 @@ func (m *machine) honors(n *hold, g gone) bool {
 		at := *c.r
 		at.cards = slices.DeleteFunc(slices.Clone(c.r.cards), func(k *card) bool { return !slices.Contains(c.devs, k.d.ID) })
 		out := func(h *hold) bool {
-			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || h.owes(c.j))
+			return !slices.Contains(kept, h) && (g != nil && g(h) || c.out(h) || !c.r.build && h.owes(c.j))
 		}
 		m.asOf = c.at
 		devs, ok := m.fit(&at, out)

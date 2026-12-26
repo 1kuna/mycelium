@@ -162,9 +162,8 @@ type worker struct {
 	launches          launchCache
 	rebinding         chan bool            // owned by the check-in loop
 	syncFile          func(*os.File) error // custody journals
-	legacyReleases    []contract.LegacyRelease
-	environ           []string // the worker's own environment, read once; jobs get the filtered part
-	shieldsWheelCache bool     // this runner protects project wheels from its new attempts
+	environ           []string             // the worker's own environment, read once; jobs get the filtered part
+	shieldsWheelCache bool                 // this runner protects project wheels from its new attempts
 	wheelViewProbe    func(context.Context, string, func()) error
 
 	ctx context.Context // attempt goroutines live under it; it ends only at shutdown
@@ -741,9 +740,6 @@ func (w *worker) start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if w.legacyReleases, err = readLegacyReleases(dir); err != nil {
-		log.Printf("worker: legacy custody: %v", err)
-	}
 	var inv contract.Inventory
 	if err := startup.WaitAny(ctx, "a reading of this computer's hardware", func() (err error) {
 		inv, err = w.cfg.Prober.Inventory(ctx)
@@ -1106,9 +1102,6 @@ func (w *worker) cycle(ctx context.Context) {
 		w.answered.Store(w.lastCheckin.UnixNano())
 	}
 	w.blockedSaid = false
-	w.legacyReleases = slices.DeleteFunc(w.legacyReleases, func(r contract.LegacyRelease) bool {
-		return slices.Contains(reply.ReleaseAcks, r.Ref)
-	})
 	w.mu.Lock()
 	w.custodyProofs = reply.CustodyProofs
 	if sent := c.PreparationLog; sent != nil {
@@ -1554,8 +1547,8 @@ func (w *worker) leavingLocked() bool {
 
 // observe takes one sample, or with full false only the memory reading, and
 // applies the worker's own rules to it: memory v2 R4's immediate stop as soon
-// as memory is read, and on a full sample the owner freeze and thaw (MY-65,
-// MY-72) once the slower host readings finish.
+// as memory is read, and on a full sample what gives way to the owner (MY-72)
+// once the slower host readings finish.
 func (w *worker) observe(ctx context.Context, full bool) {
 	if full {
 		w.checkRecoveredExits()
@@ -2050,6 +2043,13 @@ func (w *worker) checkin() contract.Checkin {
 			c.Environments = map[string]contract.EnvironmentPreparation{}
 		}
 		report := contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, PrepareID: prep.id, Share: prep.share, HeldRAM: prep.usedRAM, ShortRAM: max(prep.shortRAM, prep.lastShort.Once, prep.lastShort.Most)}
+		if errors.Is(context.Cause(prep.ctx), errBuildRAM) {
+			// Clearing its folder takes a while. What it needs is kept for it meanwhile.
+			report.ShortRAM = max(report.ShortRAM, prep.usedRAM, 1)
+		}
+		if prep.ctx.Err() != nil && w.clock.Now().Sub(prep.stopped) >= buildWait {
+			report.HeldRAM = 0 // nobody waits for it any longer
+		}
 		report.RegistryWait = prep.registryWait
 		if report.RegistryWait {
 			report.Detail = "waiting for the package registry to recover. Last completed step: started the installer"

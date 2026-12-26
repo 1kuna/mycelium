@@ -188,7 +188,7 @@ func envFromDB(t *testing.T, path string) *env {
 	t.Helper()
 	e := &env{t: t, clock: contract.NewFakeClock(t0), blobs: &fakeBlobs{have: map[string]bool{}, gone: map[string]bool{}}, planner: &fakePlanner{}, ctx: context.Background()}
 	e.cfg = Config{DB: path, Clock: e.clock, Blobs: e.blobs, Planner: e.planner,
-		Variants: cpuVariants, Register: register, LegacyFingerprint: legacy, FileRetention: DefaultFileRetention}
+		Variants: cpuVariants, Register: register, FileRetention: DefaultFileRetention}
 	e.open()
 	return e
 }
@@ -315,15 +315,6 @@ func (e *env) stored(id string) store.Job {
 	e.q.mu.Lock()
 	defer e.q.mu.Unlock()
 	return *e.q.lookup(id)
-}
-
-// legacy stands in for author.LegacyFingerprint: a digest of the spec as
-// submitted, under another name than v7's own.
-func legacy(s contract.Spec) string {
-	s.SubmissionKey, s.AuthoringOrigin = "", ""
-	data, _ := json.Marshal(s)
-	sum := sha256.Sum256(append([]byte("r6.77"), data...))
-	return hex.EncodeToString(sum[:])
 }
 
 // register stands in for env.Register: a digest over the extension.

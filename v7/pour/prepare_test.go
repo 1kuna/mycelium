@@ -123,19 +123,21 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 		service  uint64 // GiB
 		job      uint64 // GiB, held by a job
 		stopping bool   // the job is
+		spare    bool   // or it only borrows its room
 		ahead    bool   // a production job waits for a GPU that is busy for hours
 		begins   bool
 		starts   int
 		says     string // of a build behind it
 	}{
-		{"room for twice as much", 8, waits(5 * gb / 2), 0, 0, false, false, true, 1, "its environment is next to be built"},
-		{"under way again", 8, contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, ShortRAM: 5 * gb / 2}, 0, 0, false, false, true, 1, "its environment is next to be built"},
-		{"had all the machine has", 8, waits(8 * gb), 0, 0, false, false, false, 4, "its environment is next to be built"},
-		{"beside a service", 8, waits(7 * gb / 2), 2, 0, false, false, true, 0, behind},
-		{"had all but the service", 8, waits(6 * gb), 2, 0, false, false, false, 3, "its environment is next to be built"},
-		{"more only once a job ends", 8, waits(7 * gb), 0, 1, false, false, false, 0, "its environment is next to be built"},
-		{"behind a claim", 10, waits(5 * gb), 0, 0, false, true, true, 0, behind},
-		{"more now, beside a job on its way out", 10, waits(5 * gb), 0, 4, true, false, true, 0, behind},
+		{"room for twice as much", 8, waits(5 * gb / 2), 0, 0, false, false, false, true, 1, "its environment is next to be built"},
+		{"under way again", 8, contract.EnvironmentPreparation{State: contract.EnvironmentBuilding, ShortRAM: 5 * gb / 2}, 0, 0, false, false, false, true, 1, "its environment is next to be built"},
+		{"had all the machine has", 8, waits(8 * gb), 0, 0, false, false, false, false, 4, "its environment is next to be built"},
+		{"beside a service", 8, waits(7 * gb / 2), 2, 0, false, false, false, true, 0, behind},
+		{"had all but the service", 8, waits(6 * gb), 2, 0, false, false, false, false, 3, "its environment is next to be built"},
+		{"more only once a job ends", 8, waits(7 * gb), 0, 1, false, false, false, false, 0, "its environment is next to be built"},
+		{"behind a claim", 10, waits(5 * gb), 0, 0, false, false, true, true, 0, behind},
+		{"more now, beside a job on its way out", 10, waits(5 * gb), 0, 4, true, false, false, true, 0, behind},
+		{"beside work that only borrows its room", 10, waits(5 * gb), 0, 4, false, true, false, true, 0, behind},
 	} {
 		m := box("a", 16, tc.ram, "linux", gpu("cuda:0", "cuda", 24), gpu("cuda:1", "cuda", 24))
 		m.Prewarm, m.Environments = true, map[string]contract.EnvironmentPreparation{"large": tc.state}
@@ -149,6 +151,9 @@ func TestStoppedBuildClaimsItsRAM(t *testing.T) {
 		if tc.job > 0 {
 			job := work("job", 10*time.Minute, 1, tc.job, "linux")
 			job.on = &contract.RunningAttempt{Ref: contract.AttemptRef{Job: "job", Attempt: 1}, Class: "production", Machine: "a", StartedAt: t0, Stopping: tc.stopping, ReleaseBy: t0.Add(time.Minute), Cores: 1, Expected: map[string]uint64{"ram": tc.job * gb}}
+			if tc.spare {
+				job.v.Priority, job.v.Preemptible, job.v.Spare, job.on.Class = "low", true, true, "experiment"
+			}
 			w.submit(job)
 		}
 		if tc.ahead {

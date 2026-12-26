@@ -185,7 +185,7 @@ when needed and requeues without spending a retry. Production can also
 interrupt ordinary work that loses progress. Running production keeps its
 room regardless of a waiting job's priority. Disjoint work keeps running.
 
-In v8, read the `stopping` entry in `myce status JOB_ID --history` for the
+Read the `stopping` entry in `myce status JOB_ID --history` for the
 requesting class and priority at the time of the stop. A `checkpoint requested`
 entry records the request only. Verify the saved generation before counting
 progress. Repeated `stop: rank` entries with `restart from scratch` mean
@@ -315,3 +315,19 @@ Mycelium itself delayed or broke, by cause.
 variant or a relaxed pin would have opened. Hours summarize recorded spans once per slot within
 the project. Projects can have
 opportunities on the same slot.
+
+## Set priority
+
+Ordinary jobs use `normal`. Set `job_priority` on a job, project entry or whole pipeline in YAML. An explicit `myce run --priority` overrides the entry for a new submission. Use `--priority urgent` when the result is urgent and `--priority low` for spare capacity. Low work needs tested saves or `--preemptible` if starting over is safe. A long suite loses its progress each time, so leave it at `normal`. Change a live job with `myce priority JOB_ID --project PROJECT --priority urgent`. Reserve `--class interactive` for live services.
+
+In Python, pass the same scheduling options to `run_command` or `run_entry` for preview and submission. Use `priority="low", preemptible=True` for safe restarts on spare capacity. Use `class_="deadline", deadline=...` with an owner-set RFC3339 time. A wait timeout only detaches the caller.
+
+## Read what happened
+
+- **Failed.** Follow `next` in the completion event or `myce status JOB_ID`, then use `myce logs JOB_ID` for details. If a background build fails before attempt 1, check `execution_cause.code`, `detail_code` and `build_seconds` in `myce status JOB_ID --json`. An owner-fixable launch refusal fails the job, and the log ends with `mycelium: launch refused (CODE): ERROR` when logging is enabled. Fix all reported causes before resubmitting. Attached runs return the command's failure code when available. `myce wait` exits 1 for failure or cancellation and 5 when the wait stops for a fix or a stall. After fixing a hold, wait again with the same IDs.
+- **Stalled.** The job has shown no CPU, disk, GPU, output or saved progress for far longer than finished runs of the same project and name took. It keeps running. Read `myce logs JOB_ID`. If it hangs, cancel it, fix the cause and resubmit. If it is working, continue with `myce wait --verbose IDS`. Give different commands different `--name` values so each is judged against its own history. Queueing, staging and waiting for room never count.
+- **Timing.** In `myce status ID --json` a physical attempt’s `started_at` is queue receipt and `worker_started_at` uses the worker clock. Use `worker_setup` for elapsed staging and preparation. Clocks can differ.
+- **Queued.** Keep the ID and key. Refresh `myce status JOB_ID` before reporting a delay. Read `hold.next` and `hold.owner` in `--json`. For an `after:` job, `dependency.ready_at` marks when the queue bound the upstream outputs. Compare it with `queued` and `assigned_at` to separate dependency wait from time awaiting a grant. Act on consumer holds, send operator holds to the operator and let Mycelium clear its own holds.
+- **Idle hardware with waiting work.** Run `myce health --summary` for grouped queue waits, individual repairs and device obstacles. Use `myce status --sections idle` for each slot's owner and next action. Only a verified capacity change shows what could start now. Respect project and class restrictions.
+- **Worker launch busy.** The job stays queued. Mycelium prefers another eligible worker and can retry a sole eligible route on a normal placement pass. Operators can see worker launch refusals in `myce health`.
+- **Paused.** Follow the status reason before using `myce resume JOB_ID`. An interrupted wait leaves the job running.

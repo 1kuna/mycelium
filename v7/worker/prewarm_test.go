@@ -1238,8 +1238,21 @@ func TestBuildsGiveRAMBackBeforeAJobIsKilled(t *testing.T) {
 			if oldest.ctx.Err() == nil || killed() {
 				t.Fatalf("beside a stuck build: older stopped %t, oldest %t, job killed %t", older.ctx.Err() != nil, oldest.ctx.Err() != nil, killed())
 			}
+			held := func(want uint64) {
+				t.Helper()
+				for key, r := range w.checkin().Environments {
+					if r.HeldRAM != want {
+						t.Errorf("%s: the planner is told that builds hold %d bytes, want %d", key, r.HeldRAM, want)
+					}
+				}
+			}
+			w.mu.Lock()
+			oldest.usedRAM, older.usedRAM, newer.usedRAM = gib, gib, gib
+			w.mu.Unlock()
+			held(gib)
 			h.clock.Advance(buildWait)
 			read(2)
+			held(0)
 			if !killed() {
 				t.Fatal("a build that won't stop switched the memory rule off")
 			}

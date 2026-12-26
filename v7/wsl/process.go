@@ -103,8 +103,6 @@ func (p *process) control(action string, background bool) error {
 
 func (p *process) Terminate() error                    { return p.control("terminate", false) }
 func (p *process) Kill() error                         { return p.control("kill", false) }
-func (p *process) Freeze() error                       { return p.control("freeze", false) }
-func (p *process) Thaw(background bool) error          { return p.control("thaw", background) }
 func (p *process) Background(on bool, _ float64) error { return p.control("background", on) }
 
 func (p *process) watch(logs io.Writer, from int64) {

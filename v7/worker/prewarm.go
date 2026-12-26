@@ -39,7 +39,8 @@ type preparation struct {
 	usedRAM      uint64                // the most its steps were seen to hold
 	shortRAM     uint64                // the ShortRAM its last try ended with
 	lastShort    contract.BuildRAMWait // of its last try
-	stoppedAt    uint64                // the probeGeneration when it was stopped
+	stopped      time.Time             // when it was told to stop for other work
+	stoppedAt    uint64                // the probeGeneration then
 	cpuTree      contract.Process      // the step cpuSeconds was read from
 	cpuAt        time.Time
 	cpuSeconds   float64
@@ -63,6 +64,7 @@ func (w *worker) interruptPreparation(p *preparation, sample contract.Sample, re
 	}
 	mv := w.memoryViewLocked(sample)
 	p.stopEvidence = fmt.Sprintf("reason=%s phase=%s admitted_bytes=%d %s", reason, phase, p.admittedRAM, ramEvidence(&mv))
+	p.stopped = w.clock.Now()
 	p.yielded = map[string]string{"ram": "other work needed its RAM", "disk": "the cache volume was nearly full"}[reason]
 	p.cancel(cause)
 }
@@ -616,6 +618,7 @@ const yieldTime = time.Second
 
 // buildWait bounds how long builds that are giving their RAM back can spare a
 // job from the memory rule, so one that won't stop doesn't switch the rule off.
+// The planner stops waiting for each of them after as long.
 const buildWait = 5 * time.Second
 
 // buildsGiveWay says whether builds may still give back the RAM that s lacks:

@@ -276,10 +276,8 @@ type fakeProc struct {
 	mu             sync.Mutex
 	terminated     int
 	killed         int
-	frozen         bool
 	background     bool
 	keep           float64
-	thaws          int
 	failBackground int // changes of priority that fail first
 	changes        int // and those that worked
 	treeExit       time.Time
@@ -328,19 +326,6 @@ func (p *fakeProc) Kill() error {
 	p.exit(contract.Exit{Code: -1, Signaled: true})
 	return nil
 }
-func (p *fakeProc) Freeze() error {
-	p.mu.Lock()
-	p.frozen = true
-	p.mu.Unlock()
-	return nil
-}
-func (p *fakeProc) Thaw(background bool) error {
-	p.mu.Lock()
-	p.frozen, p.background = false, background
-	p.thaws++
-	p.mu.Unlock()
-	return nil
-}
 func (p *fakeProc) Background(on bool, keep float64) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -367,10 +352,10 @@ func (p *fakeProc) Started() (time.Time, bool) {
 	return p.started, !p.started.IsZero()
 }
 
-func (p *fakeProc) state() (terminated, killed int, frozen, background bool) {
+func (p *fakeProc) state() (terminated, killed int, background bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.terminated, p.killed, p.frozen, p.background
+	return p.terminated, p.killed, p.background
 }
 
 type fakeRunner struct {
