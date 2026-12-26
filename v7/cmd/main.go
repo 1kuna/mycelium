@@ -353,19 +353,16 @@ func queueRole(args []string) error {
 		stop()
 		<-stopped
 	}()
+	var runErr error
 	select {
 	case <-ctx.Done():
 		q.HandOver()
-		if upgraded.Load() {
-			return errUpgraded
-		}
-		return nil
-	case err := <-errs:
-		if upgraded.Load() {
-			return errUpgraded
-		}
-		return err
+	case runErr = <-errs:
 	}
+	if upgraded.Load() {
+		return errUpgraded
+	}
+	return runErr
 }
 
 // whileStandingBy starts the approved release here once the worker installed
