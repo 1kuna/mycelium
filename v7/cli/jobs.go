@@ -542,7 +542,7 @@ func sourceLines(ids []string, sources map[string]author.JobSourceInfo) []string
 	var rows []outcome
 	for _, id := range ids {
 		if note := sourceNote(sources[id].Source); note != "" {
-			rows = append(rows, outcome{id, "ran " + note})
+			rows = append(rows, outcome{id, "submitted " + note})
 		}
 	}
 	return outcomeLines(rows)
@@ -554,6 +554,9 @@ func failureNext(w contract.WaitState) string {
 
 func waitFailure(w contract.WaitState) string {
 	reason := oneLine(w.Reason)
+	if w.NoStartRecorded {
+		reason = clauses(". ", reason, "No command start recorded")
+	}
 	if w.Hold != nil {
 		reason = clauses(". ", reason, "Last wait: "+oneLine(w.Hold.Summary()))
 	}

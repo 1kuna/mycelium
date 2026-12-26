@@ -144,8 +144,10 @@ Use `myce status JOB_ID --history` to trace repeated grants. A grant
 withdrawn before delivery spent no execution retry. Read its reason before
 attributing time to setup or the command.
 
-`execution_cause` names the operation, class and `code`, and `reason` says
-what happened in words.
+`execution_cause` names the operation, class and `code`; `reason` says
+what happened. “No command start recorded” means the queue saw no
+command start. An attempt can be granted and fail in setup before its
+command starts. For a failed parent, read its pieces or stages.
 
 - **Memory stop** (`memory_over_expected`): the attempt went over its
   reservation while the machine's RAM was at its reserve. The job moves with

@@ -401,6 +401,7 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	if j.State.Terminal() {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
+		s.NoStartRecorded = ended.NoStartRecorded()
 		return s
 	}
 	if len(j.Children) > 0 {

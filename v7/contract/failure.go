@@ -15,6 +15,13 @@ func (ref AttemptRef) KeptFileAction() string {
 	return fmt.Sprintf("fetch retained diagnostics with myce result %s --attempt %d --out DIR", ref.Job, ref.Attempt)
 }
 
+// NoStartRecorded applies to a failed command job. Ending a parent tells
+// us nothing about which pieces or stages actually started.
+func (j Job) NoStartRecorded() bool {
+	return j.State == StateFailed && j.Starts == 0 && j.StartedAt == nil && j.ExitCode == nil &&
+		j.FanOut == nil && j.Pipeline == nil && len(j.PipelineTasks) == 0
+}
+
 // FailureAction is the recovery step shown in the CLI and delivered to the
 // submitting agent. A failure before the first attempt has no launch log.
 func (j Job) FailureAction() string {

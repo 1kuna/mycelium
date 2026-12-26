@@ -57,7 +57,14 @@ func displayState(s contract.JobState) string {
 // statusLine is the state, attempt and machine, then the reason and next
 // action, as one sentence each.
 func statusLine(j contract.Job) string {
+	return statusLineWithStart(j, j.NoStartRecorded())
+}
+
+func statusLineWithStart(j contract.Job, noStartRecorded bool) string {
 	reason, next := jobReason(j)
+	if noStartRecorded {
+		reason = clauses(". ", reason, "No command start recorded")
+	}
 	attempt := ""
 	if j.Attempt > 0 {
 		attempt = fmt.Sprintf("attempt %d", j.Attempt)
@@ -121,7 +128,7 @@ func statusLine(j contract.Job) string {
 }
 
 func waitLine(s contract.WaitState) string {
-	line := statusLine(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall})
+	line := statusLineWithStart(contract.Job{Spec: contract.Spec{JobPriority: s.Priority}, ID: s.ID, State: s.State, StartedAt: s.StartedAt, Reason: s.Reason, Hold: s.Hold, PieceHolds: s.PieceHolds, VariantAdvice: s.VariantAdvice, Stall: s.Stall}, s.NoStartRecorded)
 	return s.ID + " " + clauses("; next: ", line, s.Next)
 }
 

@@ -334,7 +334,12 @@ def _failure_message(job):
     advice = _wait_notice(job) or job.get("next")
     if not advice:
         advice = f"run myce logs {short} for the traceback" if job.get("attempt") else f"check myce status {short} for recovery"
-    return f"job {short} {job['state']}: {job.get('reason', '')}; {advice}"
+    reason = job.get("reason") or ""
+    if (job["state"] == "failed" and job.get("starts") == 0
+            and job.get("started_at") is None and job.get("exit_code") is None
+            and not (job.get("fan_out") or job.get("pipeline") or job.get("pipeline_tasks"))):
+        reason = ". ".join(filter(None, (reason, "No command start recorded")))
+    return f"job {short} {job['state']}: {reason}; {advice}"
 
 
 def _report_wait(job, previous):

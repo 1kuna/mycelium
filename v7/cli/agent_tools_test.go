@@ -1,6 +1,9 @@
 package cli
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -29,5 +32,22 @@ func TestRunWithFinishedKeyReportsExistingOutcome(t *testing.T) {
 	out, diagnostic, code := runCLI(t, url, "", args...)
 	if code != 0 || out != first || !strings.Contains(diagnostic, "cancelled") || !strings.Contains(diagnostic, "new --key") {
 		t.Fatalf("repeated submission: code %d, stdout %q, stderr %q", code, out, diagnostic)
+	}
+}
+
+func TestWaitSummaryDistinguishesFailureBeforeStart(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/wait" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		io.WriteString(w, `{"jobs":[{"id":"before-start","state":"failed","reason":"time limit elapsed","no_start_recorded":true},{"id":"worker-exit","state":"failed","reason":"time limit elapsed"}]}`)
+	}))
+	defer srv.Close()
+	_, diagnostic, code := runCLI(t, srv.URL, "", "wait", "--summary", "before-start", "worker-exit")
+	if code != 1 || !strings.Contains(diagnostic, "before-start failed. time limit elapsed. No command start recorded") ||
+		!strings.Contains(diagnostic, "worker-exit failed. time limit elapsed;") {
+		t.Fatalf("wait summary: code %d, stderr %q", code, diagnostic)
 	}
 }

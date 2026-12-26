@@ -638,7 +638,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return err
 	}
 	if note := sourceNote(author.JobSource(id)); note != "" {
-		fmt.Fprintln(s.err, id+" ran "+note)
+		fmt.Fprintln(s.err, id+" submitted "+note)
 	}
 	if author.JobReturns(id) {
 		return returned(ctx, s, c, id, last, summary, out)
