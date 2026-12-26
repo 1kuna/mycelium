@@ -39,6 +39,7 @@ class AgentUsageTest(unittest.TestCase):
         call("a", "myce run --id-only -- true; myce wait --help", job + "\nExit codes: 0 succeeded")
         call("b", f"myce wait --timeout 9m {job}", "wait timed out; jobs continue")
         call("c", f"myce wait {job}", "Command running in background with ID: b1234567x. Output is in b1234567x.output")
+        session.ask("t3", 0, 0, {"taskIds": ["b1234567x"]}, "")
         call("d", "cat b1234567x.output", "")
         call("e", f"sleep 60; myce status {job}", f"{job} running for 1m")
         session.line('{"content": "<task-id>b1234567x</task-id>"}')

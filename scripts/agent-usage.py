@@ -179,7 +179,8 @@ class Follow:
         verbs = set(commands(text)) & {"status", "wait", "logs", "attach", "run", "submit"}
         slept = [float(n) * {"m": 60, "h": 3600}.get(unit, 1) for n, unit in SLEEP.findall(text)]
         pending = {j for j, knew in self.known.items() if knew != "ended"}
-        looked = [name for name in self.behind if re.search(
+        marks = isinstance(body, dict) and "taskIds" in body  # tells T3 to wait, and shows nothing
+        looked = [] if marks else [name for name in self.behind if re.search(
             r"(?:session|cell)_?id\W{1,6}%s\b" % name if len(name) < 8 else re.escape(name), whole, re.I)]
         if not verbs and not looked:
             if slept and max(slept) >= 5 and pending:
@@ -191,13 +192,14 @@ class Follow:
         else:
             verb = "run" if new else "wait" if verbs & {"wait", "attach"} else "logs" if "logs" in verbs else "status"
             jobs = set(JOB.findall(text)) or set(JOB.findall(reply)) & set(self.known) or (set(JOB.findall(reply)) if new else set(self.last))
+        names = [next(filter(None, m)) for m in BEHIND.findall(reply)]
+        jobs = jobs or set(names)  # a run in the background hasn't said which job it is
         knew = [self.known.get(j, "sent") for j in jobs]
         repeat = bool(jobs) and "sent" not in knew and not new
         order = ("watched", "cut", "open", "held", "ended")
         state = min(filter(None, knew), key=order.index) if repeat else ""
         self.rows.append((call, at, took, verb, state, sum(slept), tuple(sorted(jobs)), bool(slept and LOOP.search(text)), len(reply)))
         self.last = jobs or self.last
-        names = [next(filter(None, m)) for m in BEHIND.findall(reply)]
         if "--id-only" in text and "wait" not in verbs:
             now = "sent"
         elif names:
