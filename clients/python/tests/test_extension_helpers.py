@@ -10,11 +10,9 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 from urllib.error import URLError
-from mycelium import APIError, TransferStalledError, quiet
+from mycelium import APIError, Client, TransferStalledError, quiet
 from mycelium.client import _UploadBody
 from test_adaptive import Clock
-
-from mycelium import Client
 
 
 def pending_long_poll(clock, job):
