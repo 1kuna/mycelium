@@ -63,7 +63,7 @@ func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]st
 		if best == "" && v.Running != nil && v.Running.Exited {
 			previous := q.plan.Standby[v.ID]
 			save := q.jobs[v.ID].Checkpoint
-			if previous != "" && save.Whole() && save.Attempt == v.Running.Ref.Attempt {
+			if previous != "" && save == q.standbySaves[v.ID] && save.Whole() && save.Attempt == v.Running.Ref.Attempt {
 				if p.Standby == nil {
 					p.Standby = map[string]string{}
 				}

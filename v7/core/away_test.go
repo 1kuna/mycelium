@@ -113,6 +113,15 @@ func TestACopiedJobGoesOnElsewhereAtOnce(t *testing.T) {
 // Each copy of a running job is fetched ahead by one machine it could go on at,
 // and that is where it goes on.
 func TestOneMachineStandsByWithTheCopy(t *testing.T) {
+	standbyWithCopy(t, false)
+}
+
+func TestExitedAttemptStandbyDoesNotCarryAcrossCheckpoints(t *testing.T) {
+	standbyWithCopy(t, true)
+}
+
+func standbyWithCopy(t *testing.T, newGeneration bool) {
+	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
 	e.reopen()
@@ -204,15 +213,33 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	r.CanMove, r.Phase = "", contract.PhaseExited // its guest ends just before its worker does
 	in("a", nil, r)
 	e.tick() // Let the queue plan after exit, while the result is still unaccepted.
+	var newer []string
+	if newGeneration {
+		save(2)
+		newer = []string{contract.FileKey(ref(2))}
+		in("b", newer)
+		e.tick()
+	}
 	_, gone := e.q.WatchCheckin(contract.WorkerSession{Machine: "a", Session: "s1"})
 	gone()
 	e.clock.Advance(awayAfter + time.Second)
 	for range 2 {
-		if d := find(in("b", nil), contract.ActStart); d != nil {
-			t.Fatalf("b is offered the job before c: %v", d.Ref)
+		if d := find(in("b", newer), contract.ActStart); d != nil {
+			if !newGeneration || d.Launch.Resume == nil || d.Launch.Resume.Generation != 2 {
+				t.Fatalf("unexpected start on b: %v", d.Ref)
+			}
+			return
 		}
-		in("c", have)
+		if d := find(in("c", have), contract.ActStart); newGeneration && d != nil {
+			t.Fatalf("c is offered the job with an older copy: %v", d.Ref)
+		}
 		e.tick()
+	}
+	if newGeneration {
+		if d := find(in("b", newer), contract.ActStart); d == nil || d.Launch.Resume == nil || d.Launch.Resume.Generation != 2 {
+			t.Fatalf("b does not resume from the newer copy: %+v", d)
+		}
+		return
 	}
 	next := find(in("c", have), contract.ActStart)
 	if next == nil || next.Launch.Resume == nil || next.Launch.Resume.Shown != 4 {
