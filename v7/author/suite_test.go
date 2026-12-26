@@ -291,6 +291,22 @@ func TestSuiteTools(t *testing.T) {
 	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
+	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
+		t.Chdir(bare)
+		const adapter = "adapter.yaml"
+		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [uv, run, a.py]}\n    needs: {tools: [uv, ffmpeg]}\n"})
+		resolved, err := Advice(t.Context(), adapter, "check", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, _ := freezeEntry(t, adapter, "check", contract.Overrides{})
+		if resolved.Spec.Environment.LockFile != sub.Spec.Environment.LockFile ||
+			resolved.Spec.SubmissionKey != sub.Spec.SubmissionKey ||
+			!slices.Equal(resolved.Spec.Needs.Tools, sub.Spec.Needs.Tools) {
+			t.Fatalf("resolve: %q %v; submit: %q %v", resolved.Spec.Environment.LockFile,
+				resolved.Spec.Needs.Tools, sub.Spec.Environment.LockFile, sub.Spec.Needs.Tools)
+		}
+	})
 	// A script without an extension names an exact Python.
 	dir, _ = checkout(t, map[string]string{"tools/run": "#!/bin/sh\nexec uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
 	if s = suiteFor(dir, "tools/run", "pytest"); !slices.Equal(s.supplied, []string{"python 3.12.15", "uv 0.9"}) {
