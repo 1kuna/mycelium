@@ -198,33 +198,31 @@ class AdaptiveTests(unittest.TestCase):
 class BufferedProgressTests(unittest.TestCase):
     def test_buffered_progress_survives_wire_gaps_and_then_stalls(self):
         for owner in (None, .8):
-            with self.subTest(owner=owner):
+            clock = Clock()
+            with self.subTest(owner=owner), patch("mycelium.transfer.time", clock):
                 receiver, sender = socket.socketpair()
-                stop = threading.Event()
-                def produce():
-                    try:
-                        for _ in range(6):
-                            sender.sendall(b"x" * 8192)
-                            if stop.wait(.05):
-                                return
-                        stop.wait()
-                    finally:
-                        sender.close()
-                thread = threading.Thread(target=produce, daemon=True)
-                thread.start()
-                deadline = None if owner is None else time.monotonic() + owner
-                transfer = _ProgressSocket(receiver, deadline=deadline)
-                try:
-                    with transfer.makefile("rb") as stream:
-                        total = 0
-                        while total < 6 * 8192:
-                            total += len(stream.read1(256))
-                        with self.assertRaises(TimeoutError):
+                chunk = b"x" * 8192
+                bursts = iter([chunk] * 6)
+
+                def ready(write, budget):
+                    self.assertFalse(write)
+                    data = next(bursts, b"")
+                    if not data or budget < .05:
+                        clock.now += budget
+                        return False
+                    clock.now += .05
+                    sender.sendall(data)
+                    return True
+
+                with receiver, sender:
+                    transfer = _ProgressSocket(receiver, deadline=owner)
+                    with patch.object(transfer, "_ready", side_effect=ready), transfer.makefile("rb") as stream:
+                        for _ in range(6 * (len(chunk) // 256)):
+                            self.assertEqual(stream.read1(256), b"x" * 256)
+                        self.assertAlmostEqual(clock.now, .3)
+                        with self.assertRaisesRegex(TimeoutError, "file transfer made no network progress"):
                             stream.read1(256)
-                finally:
-                    stop.set()
-                    receiver.close()
-                    thread.join()
+                        self.assertAlmostEqual(clock.now, 1.3 if owner is None else owner)
 
 class LongPollCompletionTests(unittest.TestCase):
     def test_completion_between_long_polls_is_observed_before_owner_timeout(self):
