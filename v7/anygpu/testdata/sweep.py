@@ -110,7 +110,7 @@ def run(program, inputs, do, stirred=0):
         return False
     finally: layer.WRONG = None
 # What a GPU gets wrong by itself, or a format too short for it: Apple's average of the squares less the square of the average, and
-# its edges of a histogram in 16 bits, and lgamma of small numbers (0.0007%); an optimizer for which 0.00000001 is zero; NVIDIA's running
+# its edges of a histogram in 16 bits, lgamma of small numbers (0.0007%) and digamma (0.0000016 off); an optimizer for which 0.00000001 is zero; NVIDIA's running
 # sums and cross products in 16 bits, which end where the format does; and on both the gradient of attention with scores of 10,000,000,000,000, which is NaN there and a number on the CPU;
 # and Apple's of a batch norm of numbers around that, whose variance to the power of 1.5 is more than 32 bits hold.
 REFUSED = "group norm' like", "histogram", "lgamma wide", "digamma like", "cumsum large float16", "cumsum across' large float16", "cross large float16", "attention' large", "attention, causal' large", "conv then batch norm large", *(f"AdamW, one operation {kind} float16" for kind in KINDS)
