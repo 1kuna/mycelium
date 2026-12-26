@@ -173,6 +173,13 @@ func TestCLIGolden(t *testing.T) {
 		{name: "health json", args: []string{"health", "--json"}, setup: capacityFixture, stdout: `~"historical_requests_eligible":1`},
 		{name: "status usage", args: []string{"status", "a", "b", "--history"}, stderr: "usage: myce status", code: 1},
 		{name: "wait succeeded", args: []string{"wait", "job4"}, stdout: "job4cccc succeeded\n"},
+		{name: "wait help describes summary mode", args: []string{"wait", "--help"}, stderr: "print compact outcome counts without command output"},
+		{name: "wait includes command output by default", args: []string{"wait", "job4"}, setup: func(f *fakeAPI) {
+			succeed(f, nil)(f.jobs[done.ID])
+		}, stdout: "hi\njob4cccc succeeded\n"},
+		{name: "wait summary skips command output", args: []string{"wait", "job4", "--summary"}, setup: func(f *fakeAPI) {
+			succeed(f, nil)(f.jobs[done.ID])
+		}, stdout: "1 succeeded, 0 failed or cancelled\n"},
 		{name: "wait failed", args: []string{"wait", "job4", "job5"}, stderr: "job5dddd failed; next: check myce status job5dddd\n1 succeeded, 1 failed or cancelled", code: 1},
 		{name: "wait unknown", args: []string{"wait", "missing", "--timeout", "2s"}, stderr: contract.CodeJobUnknown, code: 2},
 		{name: "wait usage", args: []string{"wait"}, stderr: "wait requires at least one job ID", code: 2},
