@@ -168,6 +168,18 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 		}
 	}
 	at := q.standby(snap, &p)
+	saves := q.standbySaves
+	if p.Failed == nil {
+		saves = nil
+		if len(p.Standby) > 0 {
+			saves = make(map[string]*store.Checkpoint, len(p.Standby))
+			for id := range p.Standby {
+				if j := q.jobs[id]; j != nil {
+					saves[id] = j.Checkpoint
+				}
+			}
+		}
+	}
 
 	publish, err := q.apply(p)
 	if err != nil {
@@ -185,6 +197,7 @@ func (q *Queue) stagePlan() (func(), []contract.WorkerSession, error) {
 	return func() {
 		logRoomHolds(snap, q.plan.Reasons, p.Reasons)
 		publish()
+		q.standbySaves = saves
 		if b, ok := q.cfg.Blobs.(interface{ StandBy(map[string]string) }); ok {
 			b.StandBy(at)
 		}

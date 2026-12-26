@@ -396,28 +396,6 @@ func (f *releaseWorkers) rejectBadSignature(ctx context.Context) {
 	}
 }
 
-func (f *releaseWorkers) approveWithoutReply(ctx context.Context) error {
-	u, err := url.Parse(f.queue)
-	if err != nil {
-		return err
-	}
-	var dropped atomic.Bool
-	proxy := httputil.NewSingleHostReverseProxy(u)
-	proxy.ModifyResponse = func(response *http.Response) error {
-		if response.Request.Method == "POST" && response.Request.URL.Path == "/api/fleet/release" && response.StatusCode == 200 {
-			dropped.Store(true)
-			return fmt.Errorf("lost approval reply")
-		}
-		return nil
-	}
-	server := httptest.NewServer(proxy)
-	defer server.Close()
-	if out, err := f.approvalCmd(ctx, server.URL, "release.json").CombinedOutput(); err == nil || !dropped.Load() {
-		return fmt.Errorf("approval must commit before losing its reply: %v %s", err, out)
-	}
-	return nil
-}
-
 func (f *releaseWorkers) finish(ctx context.Context, version string) {
 	f.t.Helper()
 	if out, err := f.approvalCmd(ctx, f.queue, "release.json").CombinedOutput(); err != nil {

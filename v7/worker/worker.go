@@ -492,7 +492,7 @@ func (w *worker) maintainDisk(ctx context.Context) {
 	next := w.clock.After(0)
 	var repair <-chan time.Time
 	for ctx.Err() == nil {
-		var trim, all, asked bool
+		var all, asked bool
 		select {
 		case <-ctx.Done():
 			return
@@ -528,21 +528,17 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				}
 			}
 			next = w.clock.After(time.Hour)
-			trim = true
 		case <-w.cfg.DiskTrim:
 			w.reclaimPreserved(ctx)
-			trim, all, asked = true, true, true
+			all, asked = true, true
 		case <-w.diskWake:
-			trim = true
 		}
-		if w.lend() {
-			trim = true
-		}
+		w.lend()
 		w.mu.Lock()
 		disk, need, production := w.sample.Disk, w.diskNeed, w.productionDisk
 		idlePackages := w.noRetainedData && len(w.attempts) == 0 && len(w.preparations) == 0 && len(w.buildCleanup) == 0
 		if w.noRetainedData {
-			trim, all = true, true
+			all = true
 		}
 		shared := w.noRetainedData && w.inventory.KeepsEnvironments() && !asked
 		w.mu.Unlock()
@@ -572,22 +568,20 @@ func (w *worker) maintainDisk(ctx context.Context) {
 				sweep(ctx, root, 0)
 			}
 		}
-		if trim {
-			var err error
-			if shared {
-				err = files.TrimShared(ctx, w.cfg.Sweeper, w.cfg.Node.CacheRoot)
-			} else {
-				err = w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
-			}
-			if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
-				err = cache.TrimIdlePackages(ctx)
-			}
-			if ctx.Err() == nil {
-				if err != nil {
-					log.Printf("worker: cache trim: %v", err)
-				} else if all {
-					log.Printf("worker: idle cache trim complete")
-				}
+		var err error
+		if shared {
+			err = files.TrimShared(ctx, w.cfg.Sweeper, w.cfg.Node.CacheRoot)
+		} else {
+			err = w.cfg.Sweeper.Trim(ctx, w.cfg.Node.CacheRoot, all)
+		}
+		if cache, ok := w.cfg.Envs.(interface{ TrimIdlePackages(context.Context) error }); ok && idlePackages && err == nil {
+			err = cache.TrimIdlePackages(ctx)
+		}
+		if ctx.Err() == nil {
+			if err != nil {
+				log.Printf("worker: cache trim: %v", err)
+			} else if all {
+				log.Printf("worker: idle cache trim complete")
 			}
 		}
 		w.requestSample()

@@ -52,12 +52,24 @@ func (q *Queue) viewCopies(s *contract.Snapshot) {
 // as they are made, so that little is left to fetch when it has to. A waiting
 // job's inputs go first. It returns that machine for each file.
 func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]string) {
-	if len(p.Standby) == 0 {
+	if len(p.Standby) == 0 && len(q.plan.Standby) == 0 {
 		return nil
 	}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		best := p.Standby[v.ID]
+		// The result can still be lost after the guest exits. Remember
+		// where its current copy was headed without asking for a fetch.
+		if best == "" && v.Running != nil && v.Running.Exited {
+			previous := q.plan.Standby[v.ID]
+			save := q.jobs[v.ID].Checkpoint
+			if previous != "" && save == q.standbySaves[v.ID] && save.Whole() && save.Attempt == v.Running.Ref.Attempt {
+				if p.Standby == nil {
+					p.Standby = map[string]string{}
+				}
+				p.Standby[v.ID] = previous
+			}
+		}
 		if best == "" || v.Copy == nil {
 			continue
 		}

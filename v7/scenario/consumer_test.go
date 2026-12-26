@@ -627,14 +627,3 @@ func TestCompletionWebhook(t *testing.T) {
 		t.Fatalf("expected only the new completion after restart, got %v and %d more", event, len(deliveries))
 	}
 }
-
-// waitFor polls cond in real time, for work the queue does on its own
-// goroutines.
-func waitFor(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-	}
-}

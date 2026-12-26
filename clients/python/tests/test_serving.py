@@ -637,7 +637,6 @@ class QualificationTests(unittest.TestCase):
         from copy import deepcopy
         import hashlib
         import tarfile
-        import time
         import urllib.request
         from mycelium import Client
         from mycelium.qualification import QualificationStore, digest, sidecar_command
