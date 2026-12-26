@@ -28,7 +28,7 @@ CALL = re.compile(START + r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+
 # Match the start of the remote command after SSH options and destination.
 # A quoted option value may itself contain spaces or shell operators.
 SSH_ARG = r"""(?:[^\s;&|'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.)+"""
-SSH_OPTION = r"-(?:[BbcDEeFIiJLlmOoPpQRSWw]\s*" + SSH_ARG + r"|[46AaCfGgKkMNnqsTtVvXxYy]+|-(?=\s))"
+SSH_OPTION = r"-(?:[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]\s*" + SSH_ARG + r"|[46AaCfGgKkMNnqsTtVvXxYy]+|-(?=\s))"
 SUDO = r"(?:sudo\s+(?:(?:-[ABEHkNnPSis]+|--)\s+|-[gu]\s*" + SSH_ARG + r"\s+)*)?"
 REMOTE = re.compile(r"\bssh\b(?:\s+" + SSH_OPTION + r")*\s+" + SSH_ARG
                     + r"""\s+['"]?\s*""" + SUDO

@@ -34,6 +34,9 @@ class AgentUsageTest(unittest.TestCase):
             ('ssh host sudo -u runner -n myce wait abc', ["wait"]),
             ('ssh host sudo -n echo myce logs abc; myce status abc', ["status"]),
             ('ssh -p 2222 -oUser=fixture -- host myce status abc', ["status"]),
+            ('ssh -4p2222 host myce status abc', ["status"]),
+            ('ssh -vnJ jump host sudo -n myce logs abc', ["logs"]),
+            ('ssh -4p2222 host echo myce logs abc', []),
             ('rg -n "myce status" .', []),
             ("grep 'myce run' docs", []),
         ):

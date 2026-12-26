@@ -383,7 +383,11 @@ func TestInterruptedDownloadHonorsCallerDeadline(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 				defer cancel()
 				ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+				started := time.Now()
 				err = c.Get(ctx, ref, dest)
+				if took := time.Since(started); took != 100*time.Millisecond {
+					t.Fatalf("download took %v, want the caller's 100ms deadline", took)
+				}
 				if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
 					t.Fatalf("download error = %v after %d calls", err, calls.Load())
 				}

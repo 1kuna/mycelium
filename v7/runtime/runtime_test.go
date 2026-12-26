@@ -1372,13 +1372,18 @@ func readinessClient(status func() int) *http.Client {
 func TestSidecarSlowReadinessResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var requests atomic.Int32
-		client := readinessClient(func() int {
-			if requests.Add(1) != 1 {
-				return http.StatusServiceUnavailable
+		client := &http.Client{Transport: readinessTransport(func(req *http.Request) (*http.Response, error) {
+			status := http.StatusServiceUnavailable
+			if requests.Add(1) == 1 {
+				select {
+				case <-time.After(1100 * time.Millisecond):
+					status = http.StatusNoContent
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
 			}
-			time.Sleep(1100 * time.Millisecond)
-			return http.StatusNoContent
-		})
+			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		})}
 		m := member{Name: "web", Ready: "http://sidecar.test", ReadyTimeout: 4 * time.Second}
 		if _, cause := awaitReady(client, m, noWait, nil, nil, nil); cause != "" {
 			t.Fatal(cause)
