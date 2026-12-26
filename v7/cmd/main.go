@@ -222,7 +222,7 @@ func queueRole(args []string) error {
 			return err
 		} else {
 			defer srv.Close()
-			go srv.Serve(l)
+			go serveQueueDebug(srv, l, os.Stderr)
 		}
 	}
 	if n.Unknown != "" {
