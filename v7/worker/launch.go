@@ -175,6 +175,9 @@ func (w *worker) resolveLaunches(c contract.Checkin, reply *contract.CheckinRepl
 		used = append(used, pin.version)
 	}
 	cache.pins = slices.DeleteFunc(cache.pins, func(pin launchPin) bool {
+		if w.ownsLaunchPin(pin.version) {
+			return true // remove the staging entry, leaving the file with custody
+		}
 		if slices.Contains(used, pin.version) {
 			return false // apply transfers ownership only if it accepts the start
 		}
@@ -198,7 +201,7 @@ func (w *worker) resolveLaunches(c contract.Checkin, reply *contract.CheckinRepl
 		return
 	}
 	for _, version := range reply.Offers {
-		if slices.Contains(c.Staged, version) {
+		if slices.Contains(c.Staged, version) || w.ownsLaunchPin(version) {
 			continue
 		}
 		path, ok := pinPath(w.cfg.Node.StateRoot, version)
@@ -219,6 +222,13 @@ func (w *worker) resolveLaunches(c contract.Checkin, reply *contract.CheckinRepl
 		})
 		break
 	}
+}
+
+func (w *worker) ownsLaunchPin(version contract.LaunchVersion) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	a := w.attempts[version.Ref]
+	return a != nil && a.rec.Pin != nil && *a.rec.Pin == version
 }
 
 type limitedWriter struct {
