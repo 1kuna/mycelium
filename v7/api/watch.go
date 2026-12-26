@@ -475,7 +475,7 @@ func drawDone(s *seen, b *batch) *watchedDone {
 	out := &watchedDone{By: map[string]int{}, Recent: []watchedRun{}, Batch: b}
 	for i := len(s.runs) - 1; i >= 0; i-- {
 		o := &s.runs[i]
-		if s.snap.Now.Sub(o.At) > watchToday { // rows are in the order they were reported, not finished
+		if age := s.snap.Now.Sub(o.At); age < 0 || age > watchToday { // rows are in report order, not finish order
 			continue
 		}
 		if o.Outcome != contract.OutcomeAccepted || o.Job == "" {
