@@ -113,11 +113,11 @@ button:active{transform:scale(.97)}
     <div class="ends"><span id="from"></span><span id="read"></span><span>now</span></div>
   </section>
   <div class="facts">
-    <section id="pcbox"><h2>Computers</h2><div id="pcs"></div></section>
+    <section id="pcbox"><h2 id="computersTitle" tabindex="-1">Computers</h2><div id="pcs"></div></section>
     <div class="side">
       <section id="alertbox" hidden><h2>Needs someone</h2><ul class="why" id="alerts"></ul></section>
       <section id="didbox" hidden><h2>What it did</h2><p id="batch" hidden></p><p id="did"></p></section>
-      <section><h2>Waiting</h2><ul class="why" id="why"></ul><p class="muted" id="next"></p></section>
+      <section><h2 id="waitingTitle" tabindex="-1">Waiting</h2><ul class="why" id="why"></ul><p class="muted" id="next"></p></section>
       <section><h2>What happened</h2><ol id="news" aria-live="polite"></ol></section>
     </div>
   </div>
@@ -267,7 +267,7 @@ function pcs(p,at){
   });
   for(const[id,r]of rows)if(!seen.has(id)){r.el.remove();rows.delete(id)}
   if(focused&&document.activeElement!==focused){
-    const target=focused.isConnected?focused:listBox.firstElementChild?.firstElementChild||$('names');
+    const target=focused.isConnected?focused:$(listBox.children.length?'computersTitle':'waitingTitle');
     target.focus();
   }
 }
