@@ -1882,7 +1882,7 @@ func checkGrantTransition(t *testing.T, change string, limit, first int, restart
 	}
 }
 
-func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) contract.CheckinReply) {
+func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64, ...contract.AttemptReport) contract.CheckinReply) {
 	t.Helper()
 	e := newEnv(t)
 	e.cfg.Planner = pour.New()
@@ -1894,9 +1894,9 @@ func wholeDeviceFixture(t *testing.T) (*env, *contract.Inventory, func(uint64) c
 	inv.Kind.Platforms = []string{"cpu", "cuda"}
 	inv.Kind.MemoryLayout = "discrete"
 	inv.Devices = []contract.Device{{ID: "cuda:0", Identity: "original", Platform: "cuda", MemoryBytes: 8 << 30}}
-	check := func(free uint64) contract.CheckinReply {
+	check := func(free uint64, reports ...contract.AttemptReport) contract.CheckinReply {
 		t.Helper()
-		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Sample: contract.Sample{
+		reply, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m1", Session: "s1", Inventory: &inv, Ledger: "original", LedgerComplete: true, Attempts: reports, Sample: contract.Sample{
 			At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inv.RAMBytes, FreeBytes: 30 << 30}, {Name: "cuda:0", CapacityBytes: 8 << 30, FreeBytes: free}},
 		}})
 		if err != nil {
@@ -1919,7 +1919,7 @@ func TestReservedCheckRefusalKeepsPhysicalIdentity(t *testing.T) {
 	if first == nil || first.Launch.DeviceIdentities["cuda:0"] != "original" {
 		t.Fatalf("unbound grant: %+v", first)
 	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
+	check(7<<30, contract.AttemptReport{Ref: first.Ref, Phase: contract.PhaseRefused,
 		Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_unavailable"}})
 	e.reopen()
 	inv.Devices = slices.Clone(inv.Devices)
@@ -1964,6 +1964,13 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	e.tick()
 	inv.Devices = slices.Clone(inv.Devices)
 	inv.Devices[0].Identity = "replacement"
+	if st := find(check(4<<30), contract.ActStart); st != nil {
+		t.Fatalf("first delivery to a replacement GPU: %+v", st)
+	}
+	inv.Devices = slices.Clone(inv.Devices)
+	inv.Devices[0].Identity = "original"
+	check(4 << 30)
+	e.tick()
 	st := find(check(4<<30), contract.ActStart)
 	if st == nil || !st.Launch.WholeDevices || len(st.Launch.Devices) != 1 {
 		t.Fatalf("start %+v", st)
@@ -1972,8 +1979,6 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 		t.Fatalf("first delivery rebound the grant to %q", got)
 	}
 	e.reopen()
-	inv.Devices = slices.Clone(inv.Devices)
-	inv.Devices[0].Identity = "another"
 	if retry := find(check(4<<30), contract.ActStart); retry == nil || retry.Launch.DeviceIdentities["cuda:0"] != "original" {
 		t.Fatalf("lost reply changed the physical grant: %+v", retry)
 	}
@@ -1981,12 +1986,40 @@ func TestWholeDevicesTravelAndDeviceRefusalIsNoHostFault(t *testing.T) {
 	if len(snap.Machines) != 1 || len(snap.Machines[0].Running) != 1 || !snap.Machines[0].Running[0].Whole {
 		t.Fatalf("running %+v", snap.Machines)
 	}
-	e.checkin("m1", "s1", contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}})
+	check(7<<30, contract.AttemptReport{Ref: st.Ref, Phase: contract.PhaseRefused, Cause: &contract.Cause{Operation: "launch", Class: "host", Code: "device_busy"}})
 	if o := e.lastObs(); o.Outcome != contract.OutcomePlanned {
 		t.Fatalf("device refusal learned as %s", o.Outcome)
 	}
 	if got := e.job(j.ID); got.State.Terminal() || got.Losses != 0 || got.InfrastructureRetries != 0 {
 		t.Fatalf("%s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+}
+
+func TestLostDeviceStart(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*contract.Inventory){
+		"fault":       func(inv *contract.Inventory) { inv.Devices[0].Fault = "offline" },
+		"replacement": func(inv *contract.Inventory) { inv.Devices[0].Identity = "other" },
+		"lending off": func(inv *contract.Inventory) { inv.Personal, inv.Chassis = true, "laptop" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e, inv, check := wholeDeviceFixture(t)
+			j := e.submit(spec("x"))
+			check(7 << 30)
+			e.tick()
+			first := find(check(7<<30), contract.ActStart)
+			if first == nil {
+				t.Fatal("missing initial grant")
+			}
+			inv.Devices = slices.Clone(inv.Devices)
+			change(inv)
+			if retry := find(check(7<<30), contract.ActStart); retry != nil || custodyHeld(e, first.Ref) {
+				t.Fatalf("invalid grant replayed or retained: %+v", retry)
+			}
+			if got := e.job(j.ID); got.Losses != 0 || got.InfrastructureRetries != 0 {
+				t.Fatal("withdrawal charged the job")
+			}
+		})
 	}
 }
 
@@ -3120,15 +3153,19 @@ func testBackgroundFailureKeepsOutput(t *testing.T, cause *contract.Cause, outpu
 func TestSourcePartsNeedAWorkerThatUnpacksThem(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t)
+	e.cfg.Planner = pour.New()
+	e.reopen()
 	e.blobs.add(ref(1))
 	e.blobs.add(ref(2))
 	s := spec("true")
 	s.PrepareSource, s.Files = true, contract.FileManifest{contract.SourceBundle: ref(1), contract.FirstSourcePart: ref(2)}
+	complete := true
 	starts := func(session, previous string, inv *contract.Inventory) bool {
 		t.Helper()
 		var started bool
 		for range 2 {
 			r, err := e.q.Checkin(e.ctx, contract.Checkin{Machine: "m", Session: session, PreviousSession: previous, Inventory: inv,
+				Ledger: "original", LedgerComplete: complete,
 				Sample: contract.Sample{At: e.clock.Now(), FreeCPUs: 8, Pools: []contract.Pool{{Name: "ram", CapacityBytes: inventory.RAMBytes, FreeBytes: inventory.RAMBytes}}}})
 			must(t, err)
 			started = started || find(r, contract.ActStart) != nil
@@ -3139,12 +3176,28 @@ func TestSourcePartsNeedAWorkerThatUnpacksThem(t *testing.T) {
 	old, able := inventory, inventory
 	able.SourceParts = true
 	starts("able", "", &able)
-	e.submit(s)
+	j := e.submit(s)
 	if starts("replaced", "able", nil) || starts("replaced", "", &old) {
 		t.Fatal("a worker that can't unpack parts was given some")
 	}
 	if !starts("updated", "replaced", &able) {
 		t.Fatal("a worker that unpacks parts got none")
+	}
+	// Lose that start reply. An incomplete ledger proves nothing.
+	ref := contract.AttemptRef{Job: j.ID, Attempt: 1}
+	complete = false
+	if starts("older", "updated", &old) || !custodyHeld(e, ref) {
+		t.Fatal("replayed or released a start without its original ledger")
+	}
+	complete = true
+	if starts("older", "", &old) || custodyHeld(e, ref) {
+		t.Fatal("did not withdraw the missing start on the incapable worker")
+	}
+	if got := e.job(j.ID); got.State != contract.StateQueued || got.Losses != 0 || got.InfrastructureRetries != 0 {
+		t.Fatalf("withdrawal charged the job: %s losses=%d retries=%d", got.State, got.Losses, got.InfrastructureRetries)
+	}
+	if !starts("restored", "older", &able) {
+		t.Fatal("withdrawal did not leave the job runnable")
 	}
 }
 

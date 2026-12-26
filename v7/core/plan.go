@@ -887,7 +887,7 @@ func (w *txn) grant(st contract.Start, order int, wj *store.Job, v contract.Vari
 	bindResident := pipelineResident(wj)
 	if identity := wj.Spec.CheckIdentity(); identity != "" && len(st.Devices) == 1 {
 		a.DeviceIdentities = map[string]string{st.Devices[0]: identity}
-	} else if len(st.Devices) != 0 && (len(w.q.policy.ExtensionDeviceHolds) != 0 || bindResident) {
+	} else if len(st.Devices) != 0 {
 		a.DeviceIdentities = make(map[string]string, len(st.Devices))
 		if bindResident {
 			a.PipelineFingerprints = make(map[string]string, len(st.Devices))
