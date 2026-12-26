@@ -17,8 +17,9 @@ source "$0/gate-test-home.sh"
 isolate_test_home
 set +e
 go test -json -p 2 -parallel 4 -timeout 15m "$@" 2>&1 | tee go-test-log.jsonl
-status=${PIPESTATUS[0]}
+statuses=("${PIPESTATUS[@]}")
 set -e
-printf "go test: exit=%s\n" "$status" > go-test-result.txt
-exit "$status"
+printf "go test: exit=%s\n" "${statuses[0]}" > go-test-result.txt
+if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
+exit "${statuses[1]}"
 ' "$scripts" "$@"

@@ -222,7 +222,7 @@ func queueRole(args []string) error {
 			return err
 		} else {
 			defer srv.Close()
-			go srv.Serve(l)
+			go serveQueueDebug(srv, l, os.Stderr)
 		}
 	}
 	if n.Unknown != "" {
@@ -285,7 +285,7 @@ func queueRole(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer q.Close()
+	defer closeQueueRole(q.Close, os.Stderr)
 	var upgraded atomic.Bool
 	self := &install.Self{Running: version, Exe: exe, Restart: func() { upgraded.Store(true); stop() }}
 	if restart, err := self.Converge(ctx, q.Queue); restart && err == nil {
@@ -337,6 +337,9 @@ func queueRole(args []string) error {
 		go serve(tls.NewListener(joining, joiningTLS))
 	}
 	q.Serving()
+	if _, port, _ := net.SplitHostPort(n.Listen); port == "0" {
+		fmt.Fprintln(os.Stderr, "myce queue: listening on", plain.Addr())
+	}
 	if joining != nil {
 		identity := install.IdentityPath(root)
 		if notice := install.HomeNotice(identity); notice != "" {
@@ -363,6 +366,12 @@ func queueRole(args []string) error {
 		return errUpgraded
 	}
 	return runErr
+}
+
+func closeQueueRole(close func() error, stderr io.Writer) {
+	if err := close(); err != nil {
+		fmt.Fprintln(stderr, "myce queue: close:", err)
+	}
 }
 
 // whileStandingBy starts the approved release here once the worker installed

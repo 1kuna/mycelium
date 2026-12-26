@@ -8,7 +8,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from unittest import mock
 
@@ -136,13 +135,11 @@ class TimeoutTest(unittest.TestCase):
         self.state.mkdir()
         with (self.state / "lock").open("a") as held:
             fcntl.flock(held, fcntl.LOCK_EX)
-            started = time.monotonic()
             result = subprocess.run(
                 [sys.executable, str(HELPER), "apply", "--nonblocking-lock",
                  "--config", str(self.config), "--sysfs-root", str(self.root),
                  "--state-dir", str(self.state)], capture_output=True, text=True, timeout=3)
             self.assertEqual(result.returncode, 75, result.stderr)
-            self.assertLess(time.monotonic() - started, 3)
             self.assertIn("busy, status=75; no wait", result.stderr)
         self.assertEqual(self.target.read_text(), "640000\n")
         self.invoke()

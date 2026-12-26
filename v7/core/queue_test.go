@@ -3753,23 +3753,33 @@ func TestWaitDistinguishesUnavailableAndInvalidRows(t *testing.T) {
 
 func TestWaitWakesOnRevision(t *testing.T) {
 	t.Parallel()
-	e := newEnv(t)
-	j := e.submit(spec("x"))
-	got := make(chan contract.WaitReply, 1)
-	go func() {
-		r, _ := e.q.Wait(context.Background(), contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: e.job(j.ID).Revision}, Seconds: 60})
-		got <- r
-	}()
-	time.Sleep(20 * time.Millisecond)
-	e.q.Cancel(e.ctx, j.ID)
-	select {
-	case r := <-got:
-		if r.Jobs[0].State != contract.StateCancelled {
-			t.Fatalf("%+v", r)
+	synctest.Test(t, func(t *testing.T) {
+		e := newEnv(t)
+		j := e.submit(spec("x"))
+		r := contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: e.job(j.ID).Revision}, Seconds: 60}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var reply contract.WaitReply
+		var waitErr error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reply, waitErr = e.q.Wait(ctx, r)
+		}()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatalf("wait returned before the revision changed: %+v, %v", reply, waitErr)
+		default:
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("wait did not wake")
-	}
+		if _, err := e.q.Cancel(e.ctx, j.ID); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		if waitErr != nil || len(reply.Jobs) != 1 || reply.Jobs[0].State != contract.StateCancelled {
+			t.Fatalf("wait did not wake on cancellation: %+v, %v", reply, waitErr)
+		}
+	})
 }
 
 func TestEventsReplayFromSequence(t *testing.T) {

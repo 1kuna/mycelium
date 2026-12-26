@@ -151,7 +151,7 @@ func session(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 	return sessionWithStart(ctx, args, stdin, stdout, stderr, start)
 }
 
-func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (int, error) {
+func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, start func(Options) (Running, error)) (code int, returned error) {
 	const usage = "usage: myce dev [--workers N] [--fake-cards N] [--fake-memory-gb GB] [--fake-unified-memory] [--joining] -- COMMAND [ARG...]"
 	f := flag.NewFlagSet("dev", flag.ContinueOnError)
 	f.SetOutput(stderr)
@@ -172,7 +172,14 @@ func sessionWithStart(ctx context.Context, args []string, stdin io.Reader, stdou
 	if err != nil {
 		return 1, err
 	}
-	defer os.RemoveAll(root)
+	defer func() {
+		if err := os.RemoveAll(root); err != nil {
+			returned = errors.Join(returned, fmt.Errorf("remove the temporary dev session: %w", err))
+			if code == 0 {
+				code = 1
+			}
+		}
+	}()
 	o.Root, o.Token, o.Dev = root, rand.Text(), o.Clock.Handler()
 	var cert tls.Certificate
 	if *withJoining {

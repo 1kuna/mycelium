@@ -1357,21 +1357,38 @@ func TestSidecarExitWhileAnotherStartsKeepsMainFromStarting(t *testing.T) {
 	}
 }
 
+type readinessTransport func(*http.Request) (*http.Response, error)
+
+func (rt readinessTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return rt(r)
+}
+
+func readinessClient(status func() int) *http.Client {
+	return &http.Client{Transport: readinessTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status(), Body: http.NoBody}, nil
+	})}
+}
+
 func TestSidecarSlowReadinessResponse(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if requests.Add(1) != 1 {
-			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+	synctest.Test(t, func(t *testing.T) {
+		var requests atomic.Int32
+		client := &http.Client{Transport: readinessTransport(func(req *http.Request) (*http.Response, error) {
+			status := http.StatusServiceUnavailable
+			if requests.Add(1) == 1 {
+				select {
+				case <-time.After(1100 * time.Millisecond):
+					status = http.StatusNoContent
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			}
+			return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+		})}
+		m := member{Name: "web", Ready: "http://sidecar.test", ReadyTimeout: 4 * time.Second}
+		if _, cause := awaitReady(client, m, noWait, nil, nil, nil); cause != "" {
+			t.Fatal(cause)
 		}
-		time.Sleep(1100 * time.Millisecond)
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer server.Close()
-	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}
-	if _, cause := awaitReady(m, noWait, nil, nil, nil); cause != "" {
-		t.Fatal(cause)
-	}
+	})
 }
 
 func noWait() time.Duration { return 0 }
@@ -1379,20 +1396,22 @@ func noWait() time.Duration { return 0 }
 // A sidecar that outranked work kept from a processor gets its time all the
 // same; one that had the processors does not.
 func TestSidecarReadinessLeavesOutWaitingForAProcessor(t *testing.T) {
-	began := time.Now()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if time.Since(began) < 400*time.Millisecond {
-			w.WriteHeader(http.StatusServiceUnavailable)
+	synctest.Test(t, func(t *testing.T) {
+		began := time.Now()
+		client := readinessClient(func() int {
+			if time.Since(began) < 400*time.Millisecond {
+				return http.StatusServiceUnavailable
+			}
+			return http.StatusNoContent
+		})
+		m := member{Name: "web", Ready: "http://sidecar.test", ReadyTimeout: 100 * time.Millisecond}
+		if detail, _ := awaitReady(client, m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
+			t.Fatalf("not ready in time, but got %q", detail)
 		}
-	}))
-	defer server.Close()
-	m := member{Name: "web", Ready: server.URL, ReadyTimeout: 100 * time.Millisecond}
-	if detail, _ := awaitReady(m, noWait, nil, nil, nil); detail != "sidecar_readiness_timeout" {
-		t.Fatalf("not ready in time, but got %q", detail)
-	}
-	if _, cause := awaitReady(m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
-		t.Fatal(cause)
-	}
+		if _, cause := awaitReady(client, m, func() time.Duration { return time.Since(began) }, nil, nil, nil); cause != "" {
+			t.Fatal(cause)
+		}
+	})
 }
 
 func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
@@ -1406,7 +1425,7 @@ func TestSidecarStopCancelsReadinessRequest(t *testing.T) {
 	terms := make(chan struct{})
 	result := make(chan string, 1)
 	go func() {
-		_, cause := awaitReady(member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
+		_, cause := awaitReady(server.Client(), member{Name: "web", Ready: server.URL, ReadyTimeout: 4 * time.Second}, noWait, nil, nil, terms)
 		result <- cause
 	}()
 	<-started

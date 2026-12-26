@@ -45,6 +45,26 @@ class ReleaseTests(unittest.TestCase):
                                      capture_output=True, text=True, timeout=20)
                 self.assertEqual(run.returncode, want, run.stderr)
 
+    def test_failed_archive_build_removes_partial_temporary_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "build"
+            out.mkdir()
+            cfg = dict(publisher_sh="sh -c", publisher_dir=str(root), signing_key="unused",
+                       public_key=str(root / "public.pem"))
+            ledger = root / "ledger"
+            ledger.mkdir()
+
+            def interrupted_tar(args, *, check):
+                self.assertEqual(args[:2], ["tar", "cf"])
+                Path(args[2]).write_bytes(b"partial archive")
+                raise subprocess.CalledProcessError(1, args)
+
+            with patch.object(deploy.subprocess, "run", side_effect=interrupted_tar):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    deploy.publish(cfg, out, "v7.0.1", ledger, {})
+            self.assertEqual(list(ledger.iterdir()), [])
+
     def test_resume_after_lost_approval_and_offline_return(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = dict(ledger=tmp, publisher_url="https://example.test")
@@ -334,6 +354,16 @@ esac
                         self.assertEqual(deploy.deploy(dict(cfg, ledger=ledger), 1), 0)
                     self.assertEqual(calls["check_ci"].call_args.args[3], main)
                     self.assertEqual(approved, [] if error else ["approved"])
+
+    def test_failed_ledger_sync_removes_temporary_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "receipt.json"
+            deploy.save(path, {"version": "previous"})
+            with patch.object(deploy.os, "fsync", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    deploy.save(path, {"version": "next"})
+            self.assertEqual(json.loads(path.read_text()), {"version": "previous"})
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
     def test_convergence_requires_one_complete_snapshot(self):
         def snapshot(*machines):

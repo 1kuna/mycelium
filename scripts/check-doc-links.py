@@ -55,13 +55,13 @@ def check():
         text = prose(path.read_text())
         # Inline code can contain example [indexes][like_this], not links.
         text = re.sub(r"(`+)(.*?)\1", lambda m: " " * len(m[0]), text)
-        definitions = dict((m[1].lower(), m[2]) for m in re.finditer(
-            r"^ {0,3}\[([^]]+)\]:\s*<?([^\s>]+)>?", text, re.M))
-        links = [(m.start(), m[1]) for m in re.finditer(
-            r"!?\[[^\n]*?\]\(<?([^\s)>]+)>?(?:\s+[^)]*)?\)", text)]
+        references = list(re.finditer(
+            r"^ {0,3}\[([^]]+)\]:\s*(?:<([^<>\n]+)>|([^\s<>]+))", text, re.M))
+        definitions = {m[1].lower(): m[2] or m[3] for m in references}
+        links = [(m.start(), m[1] or m[2]) for m in re.finditer(
+            r"!?\[[^\n]*?\]\((?:<([^<>\n]+)>|([^\s)<>]+))(?:\s+[^)]*)?\)", text)]
         links += [(m.start(), m[1]) for m in re.finditer(r'\bhref=[\'"]([^\'"]+)', text)]
-        links += [(m.start(), m[2]) for m in re.finditer(
-            r"^ {0,3}\[([^]]+)\]:\s*<?([^\s>]+)>?", text, re.M)]
+        links += [(m.start(), m[2] or m[3]) for m in references]
         for m in re.finditer(r"\[([^]\n]+)\]\[([^]\n]*)\]", text):
             key = (m[2] or m[1]).lower()
             links.append((m.start(), definitions.get(key, "MISSING-REFERENCE:" + key)))

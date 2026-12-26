@@ -229,6 +229,27 @@ exit 7
                     self.assertEqual((root / 'go-test-result.txt').read_text(), 'go test: exit=7\n')
                     self.assertFalse((cache / OBJECT).exists(), 'a failed run left its build cache growth')
 
+    def test_missing_profile_log_fails_the_run(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            scripts = root / 'scripts'
+            scripts.mkdir()
+            for name in ('go-test-profile.sh', 'gate-test-home.sh'):
+                shutil.copy(Path(__file__).with_name(name), scripts)
+            (scripts / 'gate-go-cache.py').write_text(
+                'import os, sys\nos.execvp(sys.argv[1], sys.argv[1:])\n')
+            for name in ('go', 'git', 'uv'):
+                tool = root / name
+                tool.write_text('#!/bin/sh\nprintf "fixture output\\n"\n')
+                tool.chmod(0o755)
+            # tee can still forward Go's output while failing to save it.
+            (root / 'go-test-log.jsonl').mkdir()
+            run = subprocess.run(['bash', 'scripts/go-test-profile.sh', './...'],
+                                 cwd=root, capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH']))
+            self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('go-test-log.jsonl', run.stderr)
+
     def test_gate_bounds_build_cache(self):
         """A failing gate trims stale cache before it builds and after it exits."""
         source = Path(__file__).resolve().parent
@@ -393,6 +414,24 @@ func TestSlow(t *testing.T) { time.Sleep(300 * time.Millisecond) }
 
 
 class GateTestCostTests(unittest.TestCase):
+    def test_unwritable_step_summary_keeps_test_verdict_and_failure_report(self):
+        parser = Path(__file__).with_name('gate-test-output.py')
+        with tempfile.TemporaryDirectory() as folder:
+            report = Path(folder) / 'failures.txt'
+            env = dict(os.environ, GATE_FAILURE_REPORT=str(report), GITHUB_STEP_SUMMARY=folder)
+            for action in ('pass', 'fail'):
+                with self.subTest(action=action):
+                    events = (
+                        f'{{"Action":"{action}","Package":"mycelium/example","Test":"TestExample","Elapsed":0.1}}\n'
+                        f'{{"Action":"{action}","Package":"mycelium/example","Elapsed":0.1}}\n'
+                    )
+                    proof = subprocess.run([sys.executable, parser, './example'], input=events,
+                                           env=env, capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proof.returncode, int(action == 'fail'), proof.stderr)
+                    self.assertIn('could not write the step summary', proof.stderr)
+                    self.assertEqual(report.read_text(),
+                                     'mycelium/example: failed (TestExample)\n' if action == 'fail' else '')
+
     def test_real_go_run_reports_slowest_tests_and_package_writes(self):
         scripts = Path(__file__).resolve().parent
         linux = Path('/proc/self/io').exists()

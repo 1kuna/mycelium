@@ -25,7 +25,15 @@ COMMANDS = ("attach cancel dev extension feedback file health host init install 
 # Codex writes its commands as strings in a script, so a string can start one.
 START = r"(?:^|[\n;&|({`!]|\$\(|[\[(,:=]\s*[\"'`]|\b(?:do|then|else|if|while|until|time|exec|nohup|command)\s|\btimeout\s+(?:-\S+\s+)*\S+\s)"
 CALL = re.compile(START + r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+(" + "|".join(COMMANDS) + r")\b")
-REMOTE = re.compile(r"\bssh\b[^\n]*?['\"\s/]myce\s+(" + "|".join(COMMANDS) + r")\b")
+# Match the start of the remote command after SSH options and destination.
+# A quoted option value may itself contain spaces or shell operators.
+SSH_ARG = r"""(?:[^\s;&|'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.)+"""
+SSH_OPTION = r"-(?:[46AaCfGgKkMNnqsTtVvXxYy]*[BbcDEeFIiJLlmOoPpQRSWw]\s*" + SSH_ARG + r"|[46AaCfGgKkMNnqsTtVvXxYy]+|-(?=\s))"
+SUDO = r"(?:sudo\s+(?:(?:-[ABEHkNnPSis]+|--)\s+|-[gu]\s*" + SSH_ARG + r"\s+)*)?"
+REMOTE = re.compile(r"\bssh\b(?:\s+" + SSH_OPTION + r")*\s+" + SSH_ARG
+                    + r"""\s+['"]?\s*""" + SUDO
+                    + r"(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+("
+                    + "|".join(COMMANDS) + r")\b")
 STAMP = re.compile(r'"timestamp": ?"([^"]+)"')
 HELP = re.compile(r"\bmyce [\w -]*(?:--help|-h)\b[^;&\n]*")  # asks about a command, not a job
 JOB = re.compile(r"\b[0-9a-f]{16}\b")
@@ -40,7 +48,8 @@ CUT = re.compile(r"timed out after|exceeded|detached; job|wait interrupted|wait 
 
 def commands(text):
     text = HELP.sub("", text)
-    return CALL.findall(text) or REMOTE.findall(text)
+    matches = {(match.start(1), match[1]) for pattern in (CALL, REMOTE) for match in pattern.finditer(text)}
+    return [command for _, command in sorted(matches)]
 
 
 def text_of(content):
@@ -229,11 +238,11 @@ def summary(rows):
         asked.update((path, j) for j in named)
         jobs |= seen
     carried = [r[5] for r in calls if r[5]]
-    n = max(len(jobs), 1)
+    n = len(jobs)
     return {
-        "sessions": len({r[1] for r in calls}), "calls": len(calls), "jobs_seen": len(jobs),
-        "calls_per_job": round(len(calls) / n, 2), "output_tokens": sum(output.values()),
-        "output_tokens_per_job": round(sum(output.values()) / n), "input_tokens": sum(r[3] for r in calls) // 4,
+        "sessions": len({r[1] for r in calls}), "calls": len(calls), "jobs_seen": n,
+        "calls_per_job": round(len(calls) / n, 2) if n else None, "output_tokens": sum(output.values()),
+        "output_tokens_per_job": round(sum(output.values()) / n) if n else None, "input_tokens": sum(r[3] for r in calls) // 4,
         "context_carried_median": round(statistics.median(carried)) if carried else 0,
         "status_calls": by["status"],
         "jobs_asked_5_times_or_more": sum(c >= 5 for c in asked.values()),
@@ -249,9 +258,9 @@ def following(rows):
         for j in named:
             jobs[path, j] += bool(knew)
     sleeps = [r for r in rows if r[5] == "sleep" or r[7] >= 5]
-    n = max(len(jobs), 1)
+    n = len(jobs)
     return {
-        "jobs_followed": len(jobs), "repeated_checks": len(repeats), "repeated_checks_per_job": round(len(repeats) / n, 2),
+        "jobs_followed": n, "repeated_checks": len(repeats), "repeated_checks_per_job": round(len(repeats) / n, 2) if n else None,
         "jobs_never_asked_again": sum(c == 0 for c in jobs.values()), "jobs_asked_again_5_times_or_more": sum(c >= 5 for c in jobs.values()),
         "repeats_by_what_was_known": dict(collections.Counter(r[6] for r in repeats).most_common()),
         "repeats_by_question": dict(collections.Counter(r[5] for r in repeats).most_common()),
@@ -278,8 +287,8 @@ def main():
     # A resumed or forked session repeats earlier lines in a new file.
     unique = {r[1]: r for r in found}.values()
     asked = {r[2]: r for _, rows in scans for r in rows}.values()
-    report = {"from": datetime.datetime.fromtimestamp(begin).isoformat(timespec="minutes"),
-              "to": datetime.datetime.fromtimestamp(end).isoformat(timespec="minutes"),
+    report = {"from": datetime.datetime.fromtimestamp(begin, datetime.timezone.utc).astimezone().isoformat(timespec="minutes"),
+              "to": datetime.datetime.fromtimestamp(end, datetime.timezone.utc).astimezone().isoformat(timespec="minutes"),
               "other_projects": summary([r[1:] for r in unique if not r[0]]),
               "mycelium_itself": summary([r[1:] for r in unique if r[0]])}
     for name, own in (("other_projects", False), ("mycelium_itself", True)):

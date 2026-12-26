@@ -181,27 +181,47 @@ func TestQueueStalledOnlyWhenProgressStops(t *testing.T) {
 		{"nobody waiting", func(int64) map[string]float64 { return map[string]float64{"releases": 7, "waiting": 0, "p99_ms": 1} }, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var pings atomic.Int64
-			mux := http.NewServeMux()
-			mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
-				json.NewEncoder(w).Encode(map[string]any{"version": 1, "queue_progress": tc.ping(pings.Add(1))})
-			})
-			mux.HandleFunc("GET /api/jobs/slow", func(w http.ResponseWriter, r *http.Request) {
-				select { // answers after 400ms unless the client gave up
-				case <-r.Context().Done():
-				case <-time.After(400 * time.Millisecond):
-					json.NewEncoder(w).Encode(contract.Job{ID: "slow", State: contract.StateRunning})
+			synctest.Test(t, func(t *testing.T) {
+				var pings atomic.Int64
+				transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					var payload any
+					switch r.URL.Path {
+					case "/api/ping":
+						payload = map[string]any{"version": 1, "queue_progress": tc.ping(pings.Add(1))}
+					case "/api/jobs/slow":
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-time.After(400 * time.Millisecond):
+							payload = contract.Job{ID: "slow", State: contract.StateRunning}
+						}
+					default:
+						return nil, fmt.Errorf("unexpected request %s", r.URL.Path)
+					}
+					body, err := json.Marshal(payload)
+					if err != nil {
+						return nil, err
+					}
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+				})
+				c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.period = 20 * time.Millisecond
+				job, err := c.Job(t.Context(), "slow", "")
+				if tc.stalled {
+					var api *contract.APIError
+					if !errors.As(err, &api) || api.Code != contract.CodeQueueStalled {
+						t.Fatalf("expected queue stall, got %v", err)
+					}
+				} else if err != nil || job.State != contract.StateRunning {
+					t.Fatalf("expected running job, got %+v, %v", job, err)
+				}
+				if pings.Load() == 0 {
+					t.Fatal("the stall rule never read /api/ping")
 				}
 			})
-			c := testClient(t, mux)
-			_, err := c.Job(context.Background(), "slow", "")
-			var api *contract.APIError
-			if got := errors.As(err, &api) && api.Code == contract.CodeQueueStalled; got != tc.stalled {
-				t.Fatalf("stalled=%v, want %v (err %v)", got, tc.stalled, err)
-			}
-			if pings.Load() == 0 {
-				t.Fatal("the stall rule never read /api/ping")
-			}
 		})
 	}
 }
@@ -338,41 +358,50 @@ func TestUnreachableQueueHonorsCallerDeadline(t *testing.T) {
 func TestInterruptedDownloadHonorsCallerDeadline(t *testing.T) {
 	for _, status := range []int{502, 503, 504} {
 		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			var calls atomic.Int64
-			c := testClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/ping" {
-					fmt.Fprint(w, "{}")
-					return
-				}
-				if calls.Add(1) != 1 {
-					http.Error(w, "queue restarting", status)
-					return
-				}
-				w.Header().Set("Content-Length", "6")
-				w.Write([]byte("abc"))
-			}))
-			var notice bytes.Buffer
-			c.retryOutput = &notice
 			dir := t.TempDir()
 			dest := filepath.Join(dir, "result")
 			if err := os.WriteFile(dest, []byte("previous"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-			defer cancel()
-			ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
-			err := c.Get(ctx, ref, dest)
-			if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
-				t.Fatalf("download error = %v after %d calls", err, calls.Load())
-			}
-			got, err := os.ReadFile(dest)
-			entries, dirErr := os.ReadDir(dir)
-			if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
-				t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
-			}
-			if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
-				t.Fatalf("notice = %q", got)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				var calls atomic.Int64
+				transport := recoveryTransport(func(r *http.Request) (*http.Response, error) {
+					if r.URL.Path == "/api/ping" {
+						return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					if calls.Add(1) == 1 {
+						body := io.MultiReader(strings.NewReader("abc"), iotest.ErrReader(io.ErrUnexpectedEOF))
+						return &http.Response{StatusCode: http.StatusOK, ContentLength: 6, Body: io.NopCloser(body)}, nil
+					}
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("queue restarting"))}, nil
+				})
+				c, err := New(Config{Queue: "http://queue.invalid", HTTP: &http.Client{Transport: transport}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				c.period = 20 * time.Millisecond
+				var notice bytes.Buffer
+				c.retryOutput = &notice
+				ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+				ref := contract.FileRef{SizeBytes: 6, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))}
+				started := time.Now()
+				err = c.Get(ctx, ref, dest)
+				if took := time.Since(started); took != 100*time.Millisecond {
+					t.Fatalf("download took %v, want the caller's 100ms deadline", took)
+				}
+				if !errors.Is(err, context.DeadlineExceeded) || calls.Load() < 2 {
+					t.Fatalf("download error = %v after %d calls", err, calls.Load())
+				}
+				got, err := os.ReadFile(dest)
+				entries, dirErr := os.ReadDir(dir)
+				if err != nil || string(got) != "previous" || dirErr != nil || len(entries) != 1 {
+					t.Fatalf("destination = %q, %v; directory = %v, %v", got, err, entries, dirErr)
+				}
+				if got := notice.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "restarting; retrying") {
+					t.Fatalf("notice = %q", got)
+				}
+			})
 		})
 	}
 }

@@ -4,6 +4,7 @@ import json
 import os
 from contextlib import redirect_stderr
 from pathlib import Path
+import selectors
 import socket
 import tempfile
 import threading
@@ -13,7 +14,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from mycelium import Client, TransferStalledError
 from mycelium.adaptive import retry_after
-from mycelium.transfer import _ProgressSocket
+from mycelium.transfer import _Poll, _ProgressSocket
 
 
 class Clock:
@@ -234,33 +235,34 @@ class AdaptiveTests(unittest.TestCase):
 class BufferedProgressTests(unittest.TestCase):
     def test_buffered_progress_survives_wire_gaps_and_then_stalls(self):
         for owner in (None, .8):
-            with self.subTest(owner=owner):
+            clock = Clock()
+            with self.subTest(owner=owner), patch("mycelium.transfer.time", clock):
                 receiver, sender = socket.socketpair()
-                stop = threading.Event()
-                def produce():
-                    try:
-                        for _ in range(6):
-                            sender.sendall(b"x" * 8192)
-                            if stop.wait(.05):
-                                return
-                        stop.wait()
-                    finally:
-                        sender.close()
-                thread = threading.Thread(target=produce, daemon=True)
-                thread.start()
-                deadline = None if owner is None else time.monotonic() + owner
-                transfer = _ProgressSocket(receiver, deadline=deadline)
-                try:
+                chunk = b"x" * 8192
+                bursts = iter([chunk] * 6)
+
+                check_events = self.assertEqual
+
+                class ScheduledSelector(_Poll):
+                    def select(self, budget):
+                        check_events(self.get_key(receiver).events, selectors.EVENT_READ)
+                        data = next(bursts, b"")
+                        if data and budget >= .05:
+                            clock.now += .05
+                            sender.sendall(data)
+                        else:
+                            clock.now += budget
+                        return super().select(0)
+
+                with receiver, sender, patch("mycelium.transfer._Poll", ScheduledSelector):
+                    transfer = _ProgressSocket(receiver, deadline=owner)
                     with transfer.makefile("rb") as stream:
-                        total = 0
-                        while total < 6 * 8192:
-                            total += len(stream.read1(256))
-                        with self.assertRaises(TimeoutError):
+                        for _ in range(6 * (len(chunk) // 256)):
+                            self.assertEqual(stream.read1(256), b"x" * 256)
+                        self.assertAlmostEqual(clock.now, .3)
+                        with self.assertRaisesRegex(TimeoutError, "file transfer made no network progress"):
                             stream.read1(256)
-                finally:
-                    stop.set()
-                    receiver.close()
-                    thread.join()
+                        self.assertAlmostEqual(clock.now, 1.3 if owner is None else owner)
 
 class LongPollCompletionTests(unittest.TestCase):
     def test_completion_between_long_polls_is_observed_before_owner_timeout(self):

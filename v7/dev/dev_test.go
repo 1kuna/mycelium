@@ -13,10 +13,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -52,21 +54,10 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		n.Close()
 		t.Fatal(err)
 	}
-	listen := func(addr string) net.Listener {
-		t.Helper()
-		l, err := net.Listen("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { l.Close() })
-		return l
-	}
-	listener := listen("127.0.0.1:0")
-	addr := listener.Addr().String()
 	const prefix = 8
 	path := "/api/files/blobs/" + ref.SHA256
 	stream := make(chan net.Conn, 1)
-	first := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	first := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/jobs/fixture" {
 			json.NewEncoder(w).Encode(contract.Job{ID: "fixture", State: contract.StateSucceeded,
 				OutputRefs: contract.FileManifest{"result": ref}})
@@ -87,9 +78,14 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 			t.Error(err)
 		}
 		stream <- conn
-	})}
-	go first.Serve(listener)
-	t.Cleanup(func() { first.Close() })
+	})
+	var current atomic.Value
+	current.Store(first)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		current.Load().(http.HandlerFunc).ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	addr := server.Listener.Addr().String()
 	queueClosed := false
 	t.Cleanup(func() {
 		if !queueClosed {
@@ -105,7 +101,15 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}()
 	select {
 	case conn := <-stream:
-		first.Close()
+		current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Keep ownership of the address, but drop every request while the queue is down.
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			conn.Close()
+		}))
 		conn.Close()
 	case <-ctx.Done():
 		t.Fatal("download never started")
@@ -114,7 +118,11 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	queueClosed = true
-	// Leave the listener down longer than the four-second stall window.
+	if other, err := net.Listen("tcp", addr); err == nil {
+		other.Close()
+		t.Fatal("another listener could claim the queue address during its outage")
+	}
+	// Leave the queue down longer than the four-second stall window.
 	select {
 	case code := <-done:
 		t.Fatalf("download exited %d while the queue was down: %s", code, &notice)
@@ -122,14 +130,12 @@ func TestResultTransferResumesAfterQueueRestart(t *testing.T) {
 	}
 	reopened := openQueue()
 	t.Cleanup(func() { reopened.Close() })
-	restarted := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	current.Store(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == path && r.Header.Get("Range") != "bytes=8-" {
 			t.Errorf("download did not resume: Range = %q", r.Header.Get("Range"))
 		}
 		reopened.Handler.ServeHTTP(w, r)
-	})}
-	go restarted.Serve(listen(addr))
-	t.Cleanup(func() { restarted.Close() })
+	}))
 	select {
 	case code := <-done:
 		if code != 0 {
@@ -638,6 +644,37 @@ func TestDevWorkerFailureBeforeReadinessReturnsAndCleansUp(t *testing.T) {
 	case <-closed:
 	default:
 		t.Fatal("test queue did not close")
+	}
+}
+
+func TestDevReportsFailureToRemoveItsTemporaryRoot(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses the generated directory permission failure")
+	}
+	startErr := errors.New("generated startup failure")
+	code, err := sessionWithStart(t.Context(), []string{"--", "unused"}, nil, io.Discard, io.Discard, func(o Options) (Running, error) {
+		dir := filepath.Join(o.Root, "blocked")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return Running{}, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, "generated"), nil, 0o600); err != nil {
+			return Running{}, err
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Error(err)
+			}
+			if err := os.RemoveAll(o.Root); err != nil {
+				t.Error(err)
+			}
+		})
+		if err := os.Chmod(dir, 0o500); err != nil {
+			return Running{}, err
+		}
+		return Running{}, startErr
+	})
+	if code != 1 || !errors.Is(err, startErr) || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("temporary-root failure returned code %d and error %v", code, err)
 	}
 }
 
