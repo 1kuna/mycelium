@@ -461,12 +461,6 @@ func wait(ctx context.Context, s stdio, args []string) error {
 				break
 			}
 		}
-		switch {
-		case errors.Is(context.Cause(ctx), errWaitTimeout):
-			return &exitError{3, errWaitTimeout}
-		case ctx.Err() != nil:
-			return fail(4, "wait interrupted during output retrieval; repeat the wait with the same IDs")
-		}
 		if f.NArg() > 1 && !*summary && !*verbose && !failed && len(downloadErrors) == 0 {
 			outcome = fmt.Sprintf("%d succeeded. Verified %d %s.", len(succeeded), files, plural(files, "file"))
 		} else {
@@ -477,6 +471,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
+		if ctx.Err() != nil {
+			break
+		}
 		if *outDir != "" || !author.JobReturns(id) {
 			continue
 		}
@@ -495,6 +492,10 @@ func wait(ctx context.Context, s stdio, args []string) error {
 		}
 	}
 	switch {
+	case errors.Is(context.Cause(ctx), errWaitTimeout):
+		return &exitError{3, errWaitTimeout}
+	case ctx.Err() != nil:
+		return fail(4, "wait interrupted during output retrieval; repeat the wait with the same IDs")
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":
