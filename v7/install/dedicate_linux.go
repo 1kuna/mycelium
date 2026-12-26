@@ -3,7 +3,6 @@ package install
 import (
 	"bufio"
 	"context"
-	_ "embed"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,9 +17,6 @@ import (
 	"mycelium/v7/contract"
 	"mycelium/v7/machine"
 )
-
-//go:embed dedicate-linux.py
-var linuxCare string
 
 func linuxEligible(n contract.NodeConfig, st contract.HostState, portable bool) error {
 	if portable || n.Personal || n.PersonalApp || n.Here || n.WSLDistro != "" || (n.Role != "" && n.Role != "node" && n.Role != "services") || (st.Role != "node" && st.Role != "services") || st.InteractiveReserveGB != 0 || st.Machine != n.Host || n.Host == "" {
@@ -41,7 +37,7 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 			fmt.Fprintln(stdout, usage)
 			return flag.ErrHelp
 		case "--status":
-			s := machine.Care()
+			s := machine.LinuxStatus(ctx)
 			if s == "" {
 				return errors.New("this machine is not dedicated")
 			}
@@ -84,6 +80,9 @@ func dedicateCmd(ctx context.Context, args []string, stdout, stderr io.Writer) e
 		if err := check(); err != nil {
 			return err
 		}
+		if err := checkBootServices(ctx); err != nil {
+			return err
+		}
 		name, err := os.Hostname()
 		if err != nil || name == "" {
 			return errors.New("cannot identify this computer")
@@ -105,7 +104,23 @@ Type the computer name to continue: `, name)
 			return err
 		}
 	}
-	cmd := exec.CommandContext(ctx, "/usr/bin/sudo", "/usr/bin/python3", "-I", "-c", "import sys; exec(sys.argv[2])", action, linuxCare)
+	cmd := machine.LinuxSetup(ctx, action)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, stdout, stderr
-	return cmd.Run()
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	if action == "install" {
+		fmt.Fprintln(stdout, machine.LinuxStatus(ctx))
+	}
+	return nil
+}
+
+func checkBootServices(ctx context.Context) error {
+	ok := func(args ...string) bool { return exec.CommandContext(ctx, "/usr/bin/systemctl", args...).Run() == nil }
+	ssh := func(unit string) bool { return ok("is-enabled", unit) && ok("is-active", unit) }
+	linger, err := exec.CommandContext(ctx, "/usr/bin/loginctl", "show-user", fmt.Sprint(os.Getuid()), "-p", "Linger", "--value").Output()
+	if err != nil || strings.TrimSpace(string(linger)) != "yes" || !(ssh("ssh.service") || ssh("ssh.socket")) || !ok("--user", "is-enabled", "myce-worker.service") || !ok("--user", "is-active", "myce-worker.service") {
+		return errors.New("enable SSH, the worker service and user lingering first")
+	}
+	return nil
 }

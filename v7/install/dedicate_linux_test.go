@@ -1,8 +1,6 @@
 package install
 
 import (
-	"os/exec"
-	"strings"
 	"testing"
 
 	"mycelium/v7/contract"
@@ -35,13 +33,5 @@ func TestLinuxDedication(t *testing.T) {
 	node.Role, st.Role = "services", "services"
 	if err := linuxEligible(node, st, false); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestLinuxHelperParses(t *testing.T) {
-	cmd := exec.Command("python3", "-I", "-c", "import ast,sys; ast.parse(sys.stdin.read())")
-	cmd.Stdin = strings.NewReader(linuxCare)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("check embedded helper: %v: %s", err, out)
 	}
 }
