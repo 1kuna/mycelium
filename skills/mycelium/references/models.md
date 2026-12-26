@@ -2,6 +2,12 @@
 
 Detail for [the guide](../SKILL.md). Requests from many agents share one loaded model.
 
+With the [picker service](https://github.com/1kuna/mycelium/blob/main/docs/services.md#pick-a-fleet-model-in-t3-code)
+configured, choose Mycelium and an alias in a new T3 Code thread, or pass
+`--provider mycelium --model ALIAS` to `t3 thread start`. A cold model
+loads on demand. Leave the turn open while it waits. An interrupted
+stream fails without replay. Check tool effects before resubmitting.
+
 With [caller access](https://github.com/1kuna/mycelium/blob/main/docs/services.md#configure-a-caller-once) configured, run `python -m mycelium.agent` for the default model and 262144 tokens. Use `--model NAME` for another alias and its qualified streaming tool window. Add `--context TOKENS` for a specific size. In Python use `async with Workflow.from_installed(model) as scope`. Keep `~/.config/myce/caller.json` and `caller.token` outside the project and job inputs.
 
 On fleets with the [agent gateway](https://github.com/1kuna/mycelium/blob/main/docs/services.md#shared-agent-chat), use the gateway HTTPS origin plus `/v1` as your OpenAI base URL and the caller bearer as your API key. Discover aliases with `GET /v1/models`. Send independent prompts as separate `POST /v1/chat/completions` requests. They can arrive together and share a model load. Retry HTTP 503 `not_ready` after `Retry-After` seconds.
