@@ -29,8 +29,10 @@ CALL = re.compile(START + r"\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+
 # A quoted option value may itself contain spaces or shell operators.
 SSH_ARG = r"""(?:[^\s;&|'"\\]|'[^'\n]*'|"(?:[^"\\\n]|\\.)*"|\\.)+"""
 SSH_OPTION = r"-(?:[BbcDEeFIiJLlmOoPpQRSWw]\s*" + SSH_ARG + r"|[46AaCfGgKkMNnqsTtVvXxYy]+|-(?=\s))"
+SUDO = r"(?:sudo\s+(?:(?:-[ABEHkNnPSis]+|--)\s+|-[gu]\s*" + SSH_ARG + r"\s+)*)?"
 REMOTE = re.compile(r"\bssh\b(?:\s+" + SSH_OPTION + r")*\s+" + SSH_ARG
-                    + r"""\s+['"]?\s*(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+("""
+                    + r"""\s+['"]?\s*""" + SUDO
+                    + r"(?:[A-Za-z_]\w*=\S*\s+)*(?:[~$/\w.{}-]*/)?myce\s+("
                     + "|".join(COMMANDS) + r")\b")
 STAMP = re.compile(r'"timestamp": ?"([^"]+)"')
 HELP = re.compile(r"\bmyce [\w -]*(?:--help|-h)\b[^;&\n]*")  # asks about a command, not a job
