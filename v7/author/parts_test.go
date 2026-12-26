@@ -34,7 +34,8 @@ func TestSourceInParts(t *testing.T) {
 	for i := range 400 {
 		write(fmt.Sprintf("src/%03d.py", i), 100<<10)
 	}
-	write("src/model.bin", 12<<20)
+	write("src/m.py", 9<<10)
+	write("src/model.bin", 20<<20)
 	if err := os.WriteFile("adapter.yaml", []byte("project: sample\nentries:\n  report:\n    source: {directory: src}\n    run: {command: [echo]}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -85,9 +86,9 @@ func TestSourceInParts(t *testing.T) {
 	for _, change := range []struct {
 		name string
 		size int64
-	}{{"src/200.py", 101 << 10}, {"src/200b.py", 5 << 10}} {
+	}{{"src/200.py", 101 << 10}, {"src/200b.py", 5 << 10}, {"src/m.py", 10 << 10}} { // the last comes just before a large file
 		write(change.name, change.size)
-		if total, sent := send(); sent > total/3 {
+		if total, sent := send(); sent > 2*maxPart {
 			t.Errorf("changing %s sent %d of %d bytes again", change.name, sent, total)
 		} else {
 			t.Logf("changing %s sent %d of %d bytes", change.name, sent, total)

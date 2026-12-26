@@ -54,6 +54,7 @@ type plan struct {
 	commonRefs manifest
 	sharedRefs manifest
 	sourceID   string
+	defaultKey bool // no --key: freeze settles it
 }
 
 func identifyInput(ctx context.Context, root, dest, local string) (fileRef, error) {
@@ -338,6 +339,7 @@ func (pl *plan) identify(ctx context.Context, key string) (string, error) {
 	if key != "" {
 		return key, nil
 	}
+	pl.defaultKey = true
 	// "profile-" is historical; existing default keys depend on it.
 	key = "profile-" + digest(struct {
 		Intent, Source string
@@ -457,6 +459,12 @@ func (pl *plan) freeze(ctx context.Context, stage, key string) (frozen, error) {
 		s.Execution = &e
 	default:
 		s.Run.Command = checkedCommand(append(slices.Clone(s.Run.Command), pl.args...), p.Check)
+	}
+	if _, inParts := source[contract.FirstSourcePart]; pl.defaultKey && inParts {
+		// The spec names the parts, and another version may cut them
+		// differently. The key then differs too, so that repeating a command
+		// after an update runs it instead of conflicting with the earlier job.
+		key = "profile-" + digest([]string{key, source[contract.SourceBundle].SHA256})
 	}
 	s.SubmissionKey = key
 	out.spec = s

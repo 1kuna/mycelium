@@ -16,6 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"mycelium/v7/author"
 	"mycelium/v7/client"
 	"mycelium/v7/contract"
@@ -475,11 +477,25 @@ func upload(ctx context.Context, c *client.Client, spec *contract.Spec, inputs m
 		files[SourceBundle] = source
 	}
 	uploads := map[string]string{}
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		ref, err := c.PutPath(ctx, files[name])
-		if err != nil {
-			return nil, fmt.Errorf("upload %s: %w", name, err)
-		}
+	names := slices.Sorted(maps.Keys(files))
+	refs := make([]contract.FileRef, len(names))
+	// Each file costs several round trips and disk syncs, however small.
+	// Several at once keep the network busy meanwhile.
+	sending, sendCtx := errgroup.WithContext(ctx)
+	sending.SetLimit(4)
+	for i, name := range names {
+		sending.Go(func() (err error) {
+			if refs[i], err = c.PutPath(sendCtx, files[name]); err != nil {
+				return fmt.Errorf("upload %s: %w", name, err)
+			}
+			return nil
+		})
+	}
+	if err := sending.Wait(); err != nil {
+		return nil, err
+	}
+	for i, name := range names {
+		ref := refs[i]
 		if old, ok := spec.Files[name]; ok && old != ref {
 			return nil, fmt.Errorf("upload %s: the file changed after the entry was read", name)
 		}

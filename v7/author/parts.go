@@ -20,8 +20,10 @@ import (
 // A source travels as several tars of about partSize, cut between files. Where
 // to cut depends only on the names and sizes of nearby files, so after an edit
 // every other part has the bytes it had, and nobody sends or stores it again.
+// A file of partSize or more travels alone, and no other part exceeds maxPart.
 const (
-	partSize = 8 << 20
+	partSize = 4 << 20
+	maxPart  = 8 << 20
 	minPart  = 1 << 20
 	tarBlock = 512
 
@@ -78,7 +80,7 @@ func (p *parts) next(tw *tar.Writer, name string, size int64) error {
 	if err := tw.Flush(); err != nil { // the padding belongs to the file before
 		return err
 	}
-	if p.full || size >= partSize && p.size >= minPart {
+	if p.full || p.size > 0 && (size >= partSize || p.size+size+tarBlock > maxPart) {
 		if err := p.cut(); err != nil {
 			return err
 		}

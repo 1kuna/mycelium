@@ -478,7 +478,8 @@ func (pl *plan) stageEntry(ctx context.Context, receipts, key string, beforePubl
 		return "", receipt{}, nil, err
 	}
 	defer unlock()
-	current, ready, err := pl.existingStage(dir, key)
+	dir = dirFor(r.Key)
+	current, ready, err := pl.existingStage(dir, r.Key)
 	if err != nil {
 		return "", receipt{}, nil, err
 	}
@@ -641,7 +642,7 @@ func (pl *plan) prepare(ctx context.Context, stage, key string) (receipt, error)
 			return receipt{}, err
 		}
 	}
-	r := receipt{Key: key, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
+	r := receipt{Key: f.spec.SubmissionKey, Nonce: rand.Text(), Project: pl.Project, Intent: pl.intent, Status: "intent", Source: pl.sent, Spec: f.spec.contract(), Uploads: f.uploads}
 	if err = writeJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 		return receipt{}, err
 	}

@@ -1411,6 +1411,7 @@ type JobView struct {
 	FormSaves     map[string][]ExecutionTarget `json:",omitempty"` // by variant key: a rebuilt form with a save of its own goes on from that instead, on these
 	Frozen        bool                         `json:",omitempty"` // its save is the whole job, which only a guest can wake
 	Needs         []string                     `json:",omitempty"` // and only where a lane has these Features
+	SourceInParts bool                         `json:",omitempty"` // only a worker that knows parts can unpack it (firstWithParts)
 	NoGuest       string                       `json:",omitempty"` // why a guest can't run it (CauseGuestUnsuited)
 	YieldTo       string                       `json:"-"`          // job this attempt yielded to, until the next grant
 	Running       *RunningAttempt
