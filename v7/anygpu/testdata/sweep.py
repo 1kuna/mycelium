@@ -15,7 +15,8 @@ def zeros(*s): x = n(*s); x[..., ::2] = 0; x[0] = 0; return x
 def whole(*s): x = torch.randint(-20, 20, s).float(); x[..., -1] = 3000; return x
 def cancels(*s): x = n(*s); h = s[-1] // 2; x[..., h:2 * h] = -x[..., :h] * (1 + 1e-6 * n(*x[..., :h].shape)); return x
 def like(*s): return 3 + 1e-3 * n(*s)                                        # much alike: what is left after their average is taken away is small
-KINDS = dict(plain=n, wide=wide, zeros=zeros, whole=whole, cancels=cancels, like=like)
+def large(*s): return 3e6 * n(*s)                                             # whose rounding alone is more than 1
+KINDS = dict(plain=n, large=large, wide=wide, zeros=zeros, whole=whole, cancels=cancels, like=like)
 
 # ---- the operations: a program, and the shapes of its tables. back also runs its gradients
 stir = [False]                                                                 # moves the inputs by some rounding steps
@@ -90,13 +91,16 @@ def tables(f, out, args):
     if isinstance(out, (int, float)) and not isinstance(out, bool): return [torch.tensor(float(out))]
     flat = [x for x in (out if isinstance(out, (tuple, list)) else [out]) if isinstance(x, torch.Tensor)]
     return flat or [x for a, v in zip(f._schema.arguments, args) if a.alias_info is not None and a.alias_info.is_write for x in (v if isinstance(v, (tuple, list)) else [v])]
+again = [False]
 def run(program, inputs, do, stirred=0):
     """the program, with do(number of the operation, its name, out, args) for every operation. Whether it ran"""
     global told
-    told, n = [], [0]; stir[0] = bool(stirred)
+    told, n, again[0] = [], [0], do.__name__ == "wrong"; stir[0] = bool(stirred)
     def each(out, args):
         if sys._getframe(1).f_code.co_name != "go": return out       # the layer, measuring the GPU
-        n[0] += 1; call = sys._getframe(2).f_locals                  # only a call that the layer looks at counts
+        call = sys._getframe(2).f_locals
+        if sys._getframe(3).f_code.co_name == "positive": return do(n[0], call["f"], out, args, True) if again[0] else out      # the same operation once more, on other numbers: a GPU gets that wrong too
+        n[0] += 1                  # only a call that the layer looks at counts
         return do(n[0], call["f"], out, args) if "cargs" in call or call.get("apart") else out
     layer.WRONG = "", each; torch.manual_seed(1 + stirred)
     try: program(*map(moved, inputs)); return True
@@ -106,8 +110,9 @@ def run(program, inputs, do, stirred=0):
         return False
     finally: layer.WRONG = None
 # What a GPU gets wrong by itself, or a format too short for it: Apple's average of the squares less the square of the average, and
-# its edges of a histogram in 16 bits; and an optimizer for which 0.00000001 is zero.
-REFUSED = "group norm' like", "histogram", *(f"AdamW, one operation {kind} float16" for kind in KINDS)
+# its edges of a histogram in 16 bits, and lgamma of small numbers (0.0007%); an optimizer for which 0.00000001 is zero; NVIDIA's running
+# sums in 16 bits; and on both the gradient of attention with scores of 10,000,000,000,000, which is NaN there and a number on the CPU.
+REFUSED = "group norm' like", "histogram", "lgamma wide", "cumsum large float16", "attention' large", "attention, causal' large", *(f"AdamW, one operation {kind} float16" for kind in KINDS)
 def allowed(name):
     """rounding steps that one number may be off by: nine times what this GPU's own long sums, or convolutions, came to at worst"""
     known = layer.R.get("rounding", {}); return 9 * max(6, known.get("float32", [0, 0])[1], known.get("float32 convolutions", [0, 0])[1] if "conv" in name else 0)
@@ -119,6 +124,7 @@ def formula(name, x):
     if name in ("aten::arange", "aten::linspace"): return EPS[f32] * (y[0].abs() + (y - y[0]).abs())      # each number is the start and the way from there
     if "log_softmax" in name or "attention" in name and "backward" in name: return 20 * EPS.get(x.dtype, 0) * y.abs().max()      # less a sum over the row
     if re.search("expm1|erf|softplus|log_sigmoid|elu|mish", name): return EPS.get(x.dtype, 0) * y.abs().max().clamp(1, 100)      # beside a 1
+    if "lstm_mps" in name: return 5e-7 * y.abs().max()                                                     # what it keeps for the gradient, by which that is judged
     if "cudnn_rnn" in name: return 5e-7 * y.abs().max()                                                    # its sigmoid is right to about 0.00001
     if "upsample" in name: return EPS[f32] * y.abs().max() * max(x.shape) * (6 if "backward" in name else 1)                                 # a neighbour's share follows from a position
     return 0
@@ -154,11 +160,11 @@ def sweep(label, program, inputs):
                 if not x.dtype.is_floating_point and not x.is_complex() and x.dtype is not torch.bool and how not in ("all x0", "the next one's"): continue      # it may be a position: one out of range ends the program
                 bad = ~x if x.dtype is torch.bool else spoil(x).to(x.dtype)
                 if torch.equal(x.nan_to_num(7), bad.nan_to_num(7)): continue
-                def wrong(m, op, out, args):
+                def wrong(m, op, out, args, probe=False):
                     if m != n: return out
                     flat = tables(op, out, args)
                     if isinstance(out, (int, float)): return bad.item()
-                    y = bad.to(flat[i].device)
+                    y = (~flat[i] if x.dtype is torch.bool else spoil(flat[i].clone()).to(x.dtype)) if probe else bad.to(flat[i].device)
                     if any(flat[i] is a for a in args) or not isinstance(out, (torch.Tensor, tuple, list)): flat[i].detach().copy_(y); return out
                     return type(out)(y if v is flat[i] else v for v in out) if isinstance(out, (tuple, list)) else y
                 ran = run(program, inputs, wrong); what = verdict(); what = what if ran or what != "passed" else "stopped the program"; totals[what] += 1
@@ -169,7 +175,7 @@ def sweep(label, program, inputs):
                 k = (off / fair.clamp(min=1e-300) * lost).argmax()
                 passed.append(f"{label}: {name} output {i}, {how}: {b[k]:.4g} for {a[k]:.4g} beside {a.abs().max():.3g}, {off[k] / fair[k]:.3g} times what rounding explains; {int(lost.sum())} of {a.numel()} numbers")
 
-work = [(f"{name} {kind} {str(form)[6:]}", f, [(KINDS[kind](*s) / (300 if kind in ("whole", "wide") and form is not f32 else 1)).to(form) for s in shapes]) for name, (f, shapes) in P.items() for kind in KINDS for form in (f32, f16, bf16)
+work = [(f"{name} {kind} {str(form)[6:]}", f, [(KINDS[kind](*s) / (300 if kind in ("whole", "wide", "large") and form is not f32 else 1)).to(form) for s in shapes]) for name, (f, shapes) in P.items() for kind in KINDS for form in (f32, f16, bf16)
         if not (name.startswith("cumprod") and form is f16)]                 # on the way a number may be larger than the format can hold
 work += [(f"{name} whole numbers {make.__name__} {str(form)[6:]}", f, [make(*s).to(form) for s in shapes]) for name, (f, shapes) in WHOLE.items() for make in (ints, far) for form in (i64, torch.int32)]
 work += [(name, f, []) for name, f in RANGES.items()]

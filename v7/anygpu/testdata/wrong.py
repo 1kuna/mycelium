@@ -91,6 +91,7 @@ CASES = {  # name: (operation, how it is wrong, the program, its inputs, number 
     "small in a range": (("arange", "arange_out"), low(0, 1e4), lambda x: torch.arange(0, 1e9, 1e3, device=x.device), (r(1),), f32),
     "gradient after zeros": (("attention_backward", "attention_math_for_mps", "softmax_backward_data"), lambda y, *_: tuple(v if v is None else v * 2 for v in y) if isinstance(y, tuple) else y * 2, begins_with_zeros, (r(4, 2, 4, 20, 16),), f32),
     "bias's gradient": ("convolution_backward", one(torch.zeros_like, 2), no_bias, (r(8, 4, 10, 10), r(8, 4, 3, 3), r(8)), f32),
+    "products of large numbers": ("prod", zeros, lambda x: x.prod(-1), (r(16, 24, k=20),), f32),
     "beside a list": ("_foreach_mul_", lambda y, x: (x[0][0].new_empty(0).set_(x[0][0].untyped_storage(), 200, (40,), (1,)).zero_(), y)[1], lambda x: (lambda t: torch._foreach_mul_([t[:10], t[10:20], t[40:]], 2))(x + 0), (r(50, 8),), f32),
     "beside the part": ("copy_", lambda y, x: (y._base if y._base is not None else y).mul_(3) if y.dim() else y, lambda x, y: torch.zeros_like(x).add_(x)[2:4].copy_(y), (r(8, 50), r(2, 50)), f32),
     "a changed input": ("sigmoid", lambda y, x: x[0].mul_(2) * 0 + y, torch.sigmoid, (r(100),), f32),
