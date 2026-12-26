@@ -7,8 +7,8 @@ import (
 
 // standby names the machine where each copied job would go on if its own were
 // lost now: one with room, or else one where lower-ranked work can leave
-// before the loss could be made good anyway. Among those it is the one that
-// lacks least of the copy, so it stays the same as long as it will do. The
+// before the loss could be made good anyway. Keep a destination that still
+// fits: a worker reports a large file only once it has all of it. The
 // jobs of one machine would come together, so each leaves the next its room
 // taken; two machines are not expected to go at once. This keeps no room and
 // stops nothing: the job queues like any other when the time comes.
@@ -16,9 +16,12 @@ func (p *pass) standby() {
 	for _, lost := range p.machines {
 		var hs []*hold
 		for _, h := range lost.holds {
-			if h.a != nil && h.j != nil && h.j.v.Copy != nil && !h.leaves && !h.a.Exited {
+			if h.j != nil && h.j.on == h && h.j.v.Copy != nil && !h.leaves && !h.a.Exited {
 				hs = append(hs, h)
 			}
+		}
+		if len(hs) == 0 {
+			continue
 		}
 		slices.SortFunc(hs, func(a, b *hold) int { return compareRank(a.j, b.j) })
 		var came []*hold
@@ -40,6 +43,10 @@ func (p *pass) standby() {
 				c, out, ok := p.takesOver(&j, r, removed)
 				if !ok {
 					continue
+				}
+				if r.m.v.ID == v.Copy.Standby {
+					best, outs = c, out
+					break
 				}
 				if best.r == nil || cmp.Or(falseFirst(len(out) > 0, len(outs) > 0), cmp.Compare(lacks, h.j.v.Copy.Missing[best.r.m.v.ID]), prefer(&c, &best)) < 0 {
 					best, outs = c, out

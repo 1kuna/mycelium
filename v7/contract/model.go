@@ -1439,6 +1439,7 @@ type JobView struct {
 // JobCopy is a recent copy of a whole running job, safe outside its machine.
 type JobCopy struct {
 	Missing  map[string]int64 // bytes yet to fetch, by destination
+	Standby  string           // previous destination, retained while it can take over
 	Takeover time.Duration    // time to notice the loss
 }
 

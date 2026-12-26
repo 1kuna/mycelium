@@ -31,7 +31,7 @@ func (q *Queue) viewCopies(s *contract.Snapshot) {
 				}
 			}
 		}
-		v.Copy = &contract.JobCopy{Missing: map[string]int64{}, Takeover: q.checkinHints.notices(a.Machine)}
+		v.Copy = &contract.JobCopy{Standby: q.plan.Standby[v.ID], Missing: map[string]int64{}, Takeover: q.checkinHints.notices(a.Machine)}
 		for i := range s.Machines {
 			m := &s.Machines[i]
 			if m.ID == a.Machine {
@@ -52,6 +52,9 @@ func (q *Queue) viewCopies(s *contract.Snapshot) {
 // as they are made, so that little is left to fetch when it has to. A waiting
 // job's inputs go first. It returns that machine for each file.
 func (q *Queue) standby(s contract.Snapshot, p *contract.Plan) (at map[string]string) {
+	if len(p.Standby) == 0 {
+		return nil
+	}
 	for i := range s.Jobs {
 		v := &s.Jobs[i]
 		best := p.Standby[v.ID]

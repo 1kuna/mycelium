@@ -756,7 +756,9 @@ Linux machines take such jobs over, but make no copies themselves yet.
 - One machine stands by for the job: it fetches each copy as it is made, so little
   is left to fetch when it takes over. The planner picks it by the rules for a real
   start: a machine with room, or else one where lower-ranked work can leave in time.
-  No room is kept free for it. When work of the same rank fills every machine, the
+  It keeps that choice while the machine can still take over, even during a slow
+  transfer. Among equally suitable replacements it prefers the one missing the
+  fewest bytes. No room is kept free. When work of the same rank fills every machine, the
   job waits its turn like any other.
 - Guests hide what only some processors have. Each machine also measures what its
   guests can do, and a copy goes only where the processor has all that its

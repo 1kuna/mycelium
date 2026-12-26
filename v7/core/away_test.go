@@ -162,9 +162,25 @@ func TestOneMachineStandsByWithTheCopy(t *testing.T) {
 	have := []string{contract.FileKey(ref(1))}
 	in("c", have)
 	e.tick()
+	// A better cache elsewhere doesn't interrupt a fetch that can still finish here.
+	if b, c := in("b", nil).Prefetch, in("c", have).Prefetch; b != id+"@1" || c != "" {
+		t.Fatalf("changed a usable destination: b fetches %q, c %q", b, c)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "b", Off: true, Reason: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
 	if b, c := in("b", nil).Prefetch, in("c", have).Prefetch; b != "" || c != "" {
 		t.Fatalf("one has it all, yet b fetches %q, c %q", b, c)
 	}
+
+	if got := e.viewOf(id).Copy; got == nil || got.Standby != "c" {
+		t.Fatalf("c did not take over the copy: %+v", got)
+	}
+	if _, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "b", Off: false}); err != nil {
+		t.Fatal(err)
+	}
+	e.tick()
 
 	// Whoever goes on learns how much of the output is shown.
 	e.q.checkinHints.now = e.clock.Now
