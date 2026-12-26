@@ -352,11 +352,16 @@ def install(torch):
         return x.new_empty(0).set_(x.untyped_storage(), low, (n,), (1,)), (x.shape, x.stride(), first - low)
     def bits(x): return (torch.view_as_real(x.resolve_conj()) if x.is_complex() else x).reshape(-1).clone(memory_format=torch.contiguous_format).view(torch.uint8)
     def same_place(x): return x.untyped_storage().data_ptr()
-    def spilled(around):
+    def spilled(around, wrote):
         """how many bytes an operation changed beside the parts it was to write. around: each one's memory, the part, and what was there"""
         n = 0
-        for (memory, part), was in around:
-            now = memory.cpu(); was.as_strided(*part).copy_(now.as_strided(*part)); n += (bits(was) != bits(now)).sum().item()
+        for (memory, (shape, stride, at)), was in around:
+            now = memory.cpu(); was.as_strided(shape, stride, at).copy_(now.as_strided(shape, stride, at))
+            for x in wrote.values():                                # others of a list may lie beside it
+                if x.numel() and x.dtype == memory.dtype and same_place(x) == same_place(memory):
+                    low = x.storage_offset() - memory.storage_offset(); high = low + sum((n - 1) * step for n, step in zip(x.shape, x.stride())) + 1
+                    if low != at: low, high = max(low, 0), max(high, 0); was[low:high] = now[low:high]
+            n += (bits(was) != bits(now)).sum().item()
         return n
 
     LOOSE = .1                                                      # an answer that could be off by this share and pass is not judged
@@ -688,6 +693,8 @@ def install(torch):
             """run the operation, and see whether its answer is right"""
             nonlocal chance
             s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
+            wrote = written(s); into = lambda args, kw: {id(x): x for x in tree_flatten([args[i] if i < len(args) else kw.get(s.arguments[i].name) for i in wrote])[0] if on_gpu(x)}
+            all_parts = into(args, kw)
             whole, some, taken = (args, kw), (lambda x: x), lambda xs: sum(x[kept(x)].numel() * max(x.element_size(), 4) for x in tree_flatten(xs)[0] if is_t(x))
             if re.search("_foreach_|_fused_", name) and taken(whole) > MAX:      # of a long list, as many as fit
                 n, few, each = len(args[0]), [], [x for x in [*args, *kw.values()] if isinstance(x, (list, tuple)) and len(x) == len(args[0])]
@@ -695,8 +702,8 @@ def install(torch):
                     if taken([[x[j] for j in [*few, i]] for x in each]) <= MAX: few.append(i)
                 some = lambda x: [x[i] for i in few] if isinstance(x, (list, tuple)) and len(x) == n else x
                 if few: args, kw = tuple(map(some, args)), {k: some(x) for k, x in kw.items()}; flat = tree_flatten((args, kw))[0]
-            named = dict(zip([a.name for a in s.arguments], args)) | kw; wrote = written(s)
-            parts = {id(x): x for x in tree_flatten([args[i] if i < len(args) else kw.get(s.arguments[i].name) for i in wrote])[0] if on_gpu(x)}
+            named = dict(zip([a.name for a in s.arguments], args)) | kw
+            parts = into(args, kw)
             if (sparse(flat) or taken(flat) + sum(y[0].numel() * y[0].element_size() for y in map(beside, parts.values()) if y) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
                     or name == "aten::_unique2" and not named.get("sorted", True)):
                 skipped(name)
@@ -726,8 +733,8 @@ def install(torch):
             got, want, ref = list(got), list(want), list(ref)
             all_named = dict(zip([a.name for a in s.arguments], cargs)) | ckw
             bad = positions(name[6:], all_named, got, want, ref)
-            if not bad and (n := spilled(around)): bad = f"{n} bytes beside the part it was to write changed"
-            if not bad and any(on_gpu(x) and id(x) not in parts and same_place(x) not in map(same_place, parts.values()) and x is not named.get("reserve") and not torch.equal(bits(cpu(x)), bits(memo[id(x)])) for x in flat if is_t(x)): bad = "it changed one of its inputs"
+            if not bad and (n := spilled(around, all_parts)): bad = f"{n} bytes beside the part it was to write changed"
+            if not bad and any(on_gpu(x) and id(x) not in all_parts and same_place(x) not in set(map(same_place, all_parts.values())) and x is not named.get("reserve") and not torch.equal(bits(cpu(x)), bits(memo[id(x)])) for x in flat if is_t(x)): bad = "it changed one of its inputs"
             if "copy" in name and got and not got[0].is_floating_point() and not got[0].is_complex():        # infinity, or more than a whole number can be, has no right answer as one
                 x = next((x for x in tree_flatten(cargs)[0][::-1] if is_t(x)), None)
                 if x is not None and x.is_floating_point() and got[0].dtype is not torch.bool and x.shape == want[0].shape:
