@@ -437,9 +437,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	failures := outcomeLines(ended)
 	var action *waitIntervention
 	switch {
-	case errors.Is(context.Cause(ctx), errWaitTimeout):
+	case err != nil && errors.Is(context.Cause(ctx), errWaitTimeout):
 		return fail(3, "%s", clauses("\n", errWaitTimeout.Error(), cutShort(succeeded, ended, open)))
-	case ctx.Err() != nil:
+	case err != nil && ctx.Err() != nil:
 		return fail(4, "%s", clauses("\n", "wait interrupted; jobs continue", cutShort(succeeded, ended, open)))
 	case errors.As(err, &action):
 		if len(succeeded)+len(ended)+action.stalled == 0 {
@@ -512,9 +512,9 @@ func wait(ctx context.Context, s stdio, args []string) error {
 	}
 	switch {
 	case errors.Is(context.Cause(ctx), errWaitTimeout):
-		return &exitError{3, errWaitTimeout}
+		return fail(3, "%s\nwait timed out during output retrieval; repeat the wait with the same IDs", outcome)
 	case ctx.Err() != nil:
-		return fail(4, "wait interrupted during output retrieval; repeat the wait with the same IDs")
+		return fail(4, "%s\nwait interrupted during output retrieval; repeat the wait with the same IDs", outcome)
 	case len(downloadErrors) > 0:
 		return fail(2, "%s\n%s", strings.Join(append(failures, downloadErrors...), "\n"), outcome)
 	case *verbose && *outDir == "":

@@ -670,13 +670,20 @@ func TestWaitExpiryReportsRecoveryOnlyOnce(t *testing.T) {
 
 func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	var readingOutput atomic.Bool
+	var available atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/wait":
 			send(w, contract.WaitReply{Jobs: []contract.WaitState{{ID: jobID, State: contract.StateSucceeded}}})
 		case "/api/jobs/" + jobID:
+			if available.Load() {
+				send(w, contract.Job{ID: jobID, State: contract.StateSucceeded})
+				return
+			}
 			readingOutput.Store(true)
 			<-r.Context().Done()
+		case "/api/jobs/" + jobID + "/logs":
+			send(w, []contract.Log{})
 		default:
 			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 			http.NotFound(w, r)
@@ -684,8 +691,15 @@ func TestWaitTimeoutWhileReadingOutput(t *testing.T) {
 	}))
 	defer server.Close()
 	out, diagnostic, code := runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
-	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, "wait timed out") {
+	if !readingOutput.Load() || code != 3 || !strings.Contains(diagnostic, jobID+" succeeded") ||
+		!strings.Contains(diagnostic, "wait timed out during output retrieval") ||
+		!strings.Contains(diagnostic, "repeat the wait with the same IDs") || strings.Contains(diagnostic, "jobs continue") {
 		t.Fatalf("wait output read %t, code %d, stdout %q, stderr %q", readingOutput.Load(), code, out, diagnostic)
+	}
+	available.Store(true)
+	out, diagnostic, code = runCLI(t, server.URL, "", "wait", "--timeout", "500ms", jobID)
+	if code != 0 || out != jobID+" succeeded\n" || diagnostic != "" {
+		t.Fatalf("repeat wait: exit %d, stdout %q, stderr %q", code, out, diagnostic)
 	}
 }
 
