@@ -1,6 +1,10 @@
 package cli
 
 import (
+	"bytes"
+	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -27,4 +31,16 @@ func TestSkillHelpAndFlagScope(t *testing.T) {
 			t.Fatalf("exit %d: %q %q", code, out, diagnostic)
 		}
 	})
+}
+
+func TestSkillStatusReportsUnreadablePath(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "regular-file")
+	if err := os.WriteFile(parent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err := skill(t.Context(), stdio{out: &out, err: io.Discard}, []string{"status", "--json", filepath.Join(parent, "mycelium")})
+	if err == nil || out.Len() != 0 {
+		t.Fatalf("skill status = %q, %v; want a path error and no report", out.String(), err)
+	}
 }
