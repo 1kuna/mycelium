@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -116,6 +117,16 @@ type lossyFile struct {
 	path string
 }
 
+// uncached keeps the kernel from caching a file here. Its cache gave back an old
+// page right after a write, once in 3 million writes, which no real disk does.
+// SQLite shares its index as mapped memory, and that needs the cache.
+func uncached(name string) uint32 {
+	if strings.HasSuffix(name, "-shm") {
+		return 0
+	}
+	return fuse.FOPEN_DIRECT_IO
+}
+
 func (n *lossyNode) at() string { return n.RootData.Path + "/" + n.Path(n.Root()) }
 
 func (n *lossyNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -123,7 +134,7 @@ func (n *lossyNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 	if err != 0 {
 		return f, fl, err
 	}
-	return &lossyFile{f.(*fs.LoopbackFile), n.at()}, fl, 0
+	return &lossyFile{f.(*fs.LoopbackFile), n.at()}, fl | uncached(n.at()), 0
 }
 
 func (n *lossyNode) Create(ctx context.Context, name string, flags, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
@@ -131,7 +142,7 @@ func (n *lossyNode) Create(ctx context.Context, name string, flags, mode uint32,
 	if err != 0 {
 		return i, f, fl, err
 	}
-	return i, &lossyFile{f.(*fs.LoopbackFile), n.at() + "/" + name}, fl, 0
+	return i, &lossyFile{f.(*fs.LoopbackFile), n.at() + "/" + name}, fl | uncached(name), 0
 }
 
 func (n *lossyNode) Rename(ctx context.Context, name string, to fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {

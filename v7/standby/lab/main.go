@@ -152,12 +152,13 @@ func node(fs *flag.FlagSet, args []string) error {
 			mux.HandleFunc("/lab/move", func(w http.ResponseWriter, r *http.Request) {
 				start := time.Now()
 				var to raft.ServerID
+				name := r.URL.Query().Get("to") // any member if it's empty
 				for _, s := range n.Servers() {
-					if standby.MachineOf(s.ID) == r.URL.Query().Get("to") && s.Suffrage == raft.Voter {
+					if standby.MachineOf(s.ID) == name && s.Suffrage == raft.Voter {
 						to = s.ID
 					}
 				}
-				if to == "" { // Move would pick another one
+				if to == "" && name != "" { // Move would pick another one
 					fmt.Fprintln(w, "it has no vote yet")
 					return
 				}

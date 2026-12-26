@@ -270,7 +270,11 @@ func (l *load) never(names ...string) {
 // wants the home to have its vote after do.
 func (c *cluster) twoLeft(l *load, lead, a, b *machine, do func(away, home *machine)) {
 	home, away := c.m[0], lead
-	for ; away == home; away = c.leader() {
+	for start := time.Now(); away == home; away = c.leader() {
+		if time.Since(start) > 3*time.Minute {
+			c.tell()
+			log.Fatal("WRONG the queue can't be moved")
+		}
 		get("http://" + home.http() + "/lab/move")
 		time.Sleep(3 * time.Second)
 		c.serving()
