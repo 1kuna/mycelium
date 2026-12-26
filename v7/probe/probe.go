@@ -161,7 +161,10 @@ func keptFingerprint(stateRoot string, inv contract.Inventory, osVer string) str
 	path := filepath.Join(stateRoot, fingerprintsFile)
 	kept := map[string]string{}
 	if b, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(b, &kept)
+		if err := json.Unmarshal(b, &kept); err != nil {
+			log.Printf("probe: decode %s: %v", path, err)
+			kept = nil
+		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("probe: read %s: %v", path, err)
 		return now
