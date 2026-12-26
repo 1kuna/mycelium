@@ -1,9 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -16,6 +19,38 @@ import (
 	"mycelium/v7/pour"
 	"mycelium/v7/store"
 )
+
+type unpersistablePlan struct{ contract.Planner }
+
+func (unpersistablePlan) Plan(s contract.Snapshot) contract.Plan {
+	return contract.Plan{
+		At: s.Now,
+		Openings: map[string]*contract.Opening{
+			s.Jobs[0].ID: {Cores: math.NaN()},
+		},
+	}
+}
+
+func TestBackgroundPlanReportsFailedCommit(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("true"))
+	q := e.q
+	q.wg.Wait()
+	var logged bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(previous)
+
+	q.mu.Lock()
+	q.cfg.Planner = unpersistablePlan{q.cfg.Planner}
+	q.kickLocked()
+	q.mu.Unlock()
+	q.wg.Wait()
+	if !bytes.Contains(logged.Bytes(), []byte("queue: background planning failed:")) ||
+		!bytes.Contains(logged.Bytes(), []byte("unsupported value: NaN")) {
+		t.Fatalf("failed planning commit was not reported: %q", logged.String())
+	}
+}
 
 func TestPortableReferencePlacement(t *testing.T) {
 	t.Parallel()
