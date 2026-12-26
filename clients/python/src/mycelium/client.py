@@ -1597,9 +1597,26 @@ class Client:
         seen_cursors = set()
         while True:
             snapshot = self.status(jobs="all", project=project, before=before)
-            result.extend(snapshot.get("jobs") or [])
-            result.extend(snapshot.get("paused") or [])
-            before = (snapshot.get("jobs_page") or {}).get("next_before")
+            for field in ("jobs", "paused"):
+                rows = snapshot.get(field)
+                if rows is None:
+                    continue
+                if not isinstance(rows, list) or any(
+                    not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+                    for row in rows
+                ):
+                    raise APIError(502, json.dumps({
+                        "code": "status_reply_invalid",
+                        "error": f"queue returned invalid {field} in a status page",
+                    }))
+                result.extend(rows)
+            page = snapshot.get("jobs_page")
+            if page is not None and not isinstance(page, dict):
+                raise APIError(502, json.dumps({
+                    "code": "status_reply_invalid",
+                    "error": "queue returned invalid jobs_page in a status page",
+                }))
+            before = page.get("next_before") if page is not None else None
             if before is None or before == "":
                 return result
             if not isinstance(before, str) or before in seen_cursors:
