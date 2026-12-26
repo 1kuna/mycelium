@@ -236,6 +236,11 @@ func (l *load) sleep(d time.Duration) bool {
 	}
 }
 
+func spec(key string) map[string]any {
+	return map[string]any{"name": "lab", "project": "lab", "submission_key": key,
+		"run": map[string]any{"command": []string{"true", key}}, "needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}, "memory_gb": 0.1}}
+}
+
 func (l *load) submitter() {
 	for i := 0; l.sleep(l.submits); i++ {
 		l.mu.Lock()
@@ -245,13 +250,11 @@ func (l *load) submitter() {
 			continue
 		}
 		key := fmt.Sprintf("%s-%d", l.key, i)
-		s := map[string]any{"name": "lab", "project": "lab", "submission_key": key,
-			"run": map[string]any{"command": []string{"true", key}}, "needs": map[string]any{"platform": map[string]any{"required": []string{"cpu"}}, "memory_gb": 0.1}}
 		l.mu.Lock()
 		l.sending = key
 		l.mu.Unlock()
 		var j contract.Job
-		if err := l.call("submit", contract.RouteSubmit, s, &j); err != nil {
+		if err := l.call("submit", contract.RouteSubmit, spec(key), &j); err != nil {
 			if !errors.Is(err, errStopped) {
 				l.say("submit: %v", err)
 				return
@@ -448,6 +451,82 @@ func (l *load) check() (jobs, results int) {
 	}
 	wg.Wait()
 	return len(ids), len(accepted)
+}
+
+// repeat submits every confirmed job again, which must find that very job.
+func (l *load) repeat() {
+	l.mu.Lock()
+	jobs := maps.Clone(l.jobs)
+	l.mu.Unlock()
+	var wg sync.WaitGroup
+	room := make(chan struct{}, 16)
+	for key, id := range jobs {
+		room <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-room }()
+			var j contract.Job
+			if err := l.call("submit", contract.RouteSubmit, spec(key), &j); err != nil || j.ID != id {
+				l.say("submission %s was told of job %s, and now of %q: %v", key, id, j.ID, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// onceMain does so for all that watch noted, once no load runs any more.
+func onceMain(fs *flag.FlagSet, args []string) error {
+	nodes, file := fs.String("nodes", "", "HTTP addresses"), fs.String("seen", "", "watch's")
+	fs.Parse(args)
+	l := newLoad(strings.Split(*nodes, ","))
+	raw, err := os.ReadFile(*file)
+	if err == nil {
+		err = json.Unmarshal(raw, &seen{l.jobs, l.accepted})
+	}
+	if err != nil {
+		return err
+	}
+	jobs, results := l.check()
+	l.repeat()
+	if len(l.wrong) != 0 || jobs == 0 {
+		return fmt.Errorf("WRONG: of %d confirmed jobs and %d results, %d are lost or contradicted", jobs, results, len(l.wrong))
+	}
+	fmt.Printf("each of the %d confirmed jobs is in the queue once, and so are %d results, wrong 0\n", jobs, results)
+	return nil
+}
+
+// led counts the terms that members won, by their logs. Two in one term could both
+// confirm work, however briefly.
+func led(logs []string) (won int, err error) {
+	by := map[string]string{} // group and term to member
+	for _, path := range logs {
+		raw, bad := os.ReadFile(path)
+		err = errors.Join(err, bad)
+		for line := range strings.Lines(string(raw)) {
+			_, line, ok := strings.Cut(line, " LEADS term ")
+			if !ok {
+				continue
+			}
+			term, name, ok := strings.Cut(strings.TrimSpace(line), " as ")
+			if !ok { // the power went as it was written
+				continue
+			}
+			if was := by[term]; was != "" && was != name {
+				err = errors.Join(err, fmt.Errorf("%s and %s both won term %s", was, name, term))
+			}
+			by[term] = name
+		}
+	}
+	return len(by), err
+}
+
+// terms does so for logs that were fetched.
+func terms(_ *flag.FlagSet, logs []string) error {
+	won, err := led(logs)
+	if err != nil {
+		return fmt.Errorf("WRONG: %w", err)
+	}
+	fmt.Printf("%d terms were won, each by one member, wrong 0\n", won)
+	return nil
 }
 
 // fold turns the log off and looks for everything confirmed in the database.

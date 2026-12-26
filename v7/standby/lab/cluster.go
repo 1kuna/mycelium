@@ -111,8 +111,8 @@ func (m *machine) power() {
 }
 
 func (m *machine) boot() {
-	args := []string{"node", "-dir", m.dir(), "-http", m.http(), "-raft", m.ip() + ":7400", "-id", fmt.Sprintf("n%d", m.i), "-silence", m.c.silence, "-trailing", m.c.trailing,
-		"-joining", m.ip() + ":7332", "-seats", strings.ReplaceAll(strings.Join(m.c.addresses(), ","), ":7331", ":7332"), "-identity", filepath.Join(m.c.root, "identity")}
+	args := []string{"node", "-dir", m.dir(), "-http", m.http(), "-id", fmt.Sprintf("n%d", m.i), "-silence", m.c.silence, "-trailing", m.c.trailing,
+		"-joining", ":7332", "-seats", strings.ReplaceAll(strings.Join(m.c.addresses(), ","), ":7331", ":7332"), "-identity", filepath.Join(m.c.root, "identity")}
 	if m.i == 0 {
 		args = append(args, "-seed")
 	}
@@ -203,6 +203,13 @@ func (c *cluster) leader() *machine {
 func (c *cluster) addresses() (out []string) {
 	for _, m := range c.m {
 		out = append(out, m.http())
+	}
+	return out
+}
+
+func (c *cluster) logs() (out []string) {
+	for _, m := range c.m {
+		out = append(out, m.log())
 	}
 	return out
 }
@@ -519,6 +526,16 @@ func cuts(fs *flag.FlagSet, args []string) error {
 			b.power()
 			lead.power()
 		}},
+		{"restart-all", func(lead, a, b *machine) { // so that several want the lead at once
+			for range 10 {
+				for _, m := range []*machine{lead, a, b} {
+					m.mu.Lock()
+					m.node.Process.Kill()
+					m.mu.Unlock()
+				}
+				pause(3000, 6000)
+			}
+		}},
 		{"split-leader-still-seen", func(lead, a, b *machine) {
 			for _, o := range []*machine{a, b} {
 				c.block(lead, o)
@@ -710,6 +727,11 @@ func cuts(fs *flag.FlagSet, args []string) error {
 		}
 		pause(300, 3000)
 		jobs, results := l.check()
+		if won, err := led(c.logs()); err != nil {
+			l.say("%v", err)
+		} else {
+			log.Printf("%d terms were won, each by one member", won)
+		}
 		l.mu.Lock()
 		gap, wrong, term := l.gap, len(l.wrong), l.topTerm
 		l.mu.Unlock()
@@ -722,6 +744,7 @@ func cuts(fs *flag.FlagSet, args []string) error {
 	l.mu.Unlock()
 	time.Sleep(8 * time.Second)
 	jobs, results := l.check()
+	l.repeat()
 	close(l.stop)
 	l.wg.Wait()
 	l.stop = make(chan struct{})
