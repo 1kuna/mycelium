@@ -300,8 +300,6 @@ type Attempt struct {
 	Released          bool                         `json:"released,omitempty"`
 	ReleaseSource     string                       `json:"release_source,omitempty"`
 	Kept              contract.FileManifest        `json:"kept,omitempty"`
-	Restoring         []contract.FileRef           `json:"restoring,omitempty"`          // launch files until the command starts
-	Uploading         []contract.FileRef           `json:"uploading,omitempty"`          // application upload, never a whole-program drop order
 	Sending           []contract.FileRef           `json:"sending,omitempty"`            // contract.CheckpointPublication.Sending, until that save is accepted
 	ResultTransferred bool                         `json:"result_transferred,omitempty"` // the queue committed Complete, including its output references, or a private attempt's refusal
 	Deletion          *contract.DeletionReceipt    `json:"deletion,omitempty"`
@@ -701,29 +699,6 @@ func (t *Tx) SeeFiles(at time.Time, refs ...contract.OwnedFile) error {
 			THEN json_patch(`+had+`, `+sent+`)
 			ELSE json_patch(`+sent+`, `+had+`) END AS BLOB)`, at.UnixNano(), string(data))
 	return err
-}
-
-// SeeSave records a live application's checkpoint. The live job itself
-// holds the files until replacement. Only an unowned upload may start
-// without ordinary retention. A previous owner (including an unknown one)
-// or any subsequent name, even from an older queue, keeps its full term.
-func (t *Tx) SeeSave(files []contract.OwnedFile) error {
-	var fresh []contract.FileRef
-	for _, f := range files {
-		var row File
-		ok, err := t.Get(Files, f.SHA256, &row)
-		if err != nil {
-			return err
-		}
-		if ok && row.For != nil && len(row.For) == 0 {
-			fresh = append(fresh, f.FileRef)
-		}
-	}
-	if err := t.DropFiles(fresh...); err != nil {
-		return err
-	}
-	// SeeFiles merges ownership and takes the later of both times.
-	return t.SeeFiles(Dropped, files...)
 }
 
 // DropFiles lets the next retention pass remove refs that nothing holds,

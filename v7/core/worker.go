@@ -256,6 +256,15 @@ func (q *Queue) Checkin(ctx context.Context, c contract.Checkin) (contract.Check
 	if q.machines[c.Machine] == nil {
 		return contract.CheckinReply{}, errorf("machine %s vanished", c.Machine)
 	}
+	// A start can be replayed with a different save. Leave every file
+	// handed to a worker to ordinary retention in case it is still restoring.
+	for _, d := range reply.Directives {
+		if d.Launch != nil && d.Launch.Resume != nil {
+			for _, f := range d.Launch.Resume.Files {
+				delete(q.fresh, f.SHA256)
+			}
+		}
+	}
 	q.publishCheckin(c, now, changed, &reply)
 	return reply, nil
 }
@@ -1681,23 +1690,16 @@ func (q *Queue) checkpointGeneration(p contract.CheckpointPublication) (contract
 func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contract.FileManifest) (contract.CheckpointAck, error) {
 	s := q.jobs[p.Ref.Job].Spec
 	if p.Sending != nil {
-		// The sweep may already have taken its snapshot of live holders.
-		// An upload can join before condemnation, or retry after removal.
-		for _, r := range p.Sending {
-			if q.condemned[r.SHA256] {
-				return contract.CheckpointAck{}, reupload("checkpoint", "sending", r)
+		for _, f := range p.Sending {
+			if q.condemned[f.SHA256] {
+				return contract.CheckpointAck{}, reupload("checkpoint", "sending", f)
 			}
 			if q.named != nil {
-				q.named[r.SHA256] = true
+				q.named[f.SHA256] = true
 			}
 		}
 		return contract.CheckpointAck{}, q.tx(func(w *txn) error {
 			a := w.attempt(store.AttemptID(p.Ref))
-			if s.Resumable {
-				// Older queues treat Sending as a deletion order on exit.
-				a.Uploading = p.Sending
-				return nil
-			}
 			w.drop = append(w.drop, slices.DeleteFunc(slices.Clone(a.Sending), func(r contract.FileRef) bool { return slices.Contains(p.Sending, r) })...)
 			a.Sending = p.Sending
 			return nil
@@ -1712,35 +1714,38 @@ func (q *Queue) acceptCheckpoint(p contract.CheckpointPublication, files contrac
 	}
 	err := q.tx(func(w *txn) error {
 		a := w.attempt(store.AttemptID(p.Ref))
-		a.LastSave, a.Sending, a.Uploading = w.now, nil, nil
+		a.LastSave, a.Sending = w.now, nil
 		j := w.job(p.Ref.Job)
 		j.Thrown = 0
 		c := store.Checkpoint{Generation: p.Checkpoint.Generation, Files: p.Checkpoint.Files, Marker: p.Marker, Target: a.Target,
 			Program: program, Needs: p.Checkpoint.Needs,
 			SaveSeconds: p.SaveSeconds, Attempt: a.Ref.Attempt, Machine: a.Machine, At: w.now}
-		newer := refs(files)
-		w.applicationSave = s.Resumable
+		w.save = s.Resumable
+		if w.save {
+			if contract.WrittenKey(a.VariantKey) {
+				w.replaced = j.Checkpoint
+			} else if old, ok := j.FormSaves[a.VariantKey]; ok {
+				w.replaced = &old.Checkpoint
+			}
+		}
+		if j.Checkpoint.Whole() {
+			w.dropSave(j.Checkpoint, refs(files)...)
+		}
 		if !contract.WrittenKey(a.VariantKey) {
-			_, w.replaced = j.FormSaves[a.VariantKey]
+			s := store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
 			if j.FormSaves = maps.Clone(j.FormSaves); j.FormSaves == nil {
 				j.FormSaves = map[string]store.FormSave{}
 			}
-			j.FormSaves[a.VariantKey] = store.FormSave{Checkpoint: c, RebuiltBy: a.RebuiltBy}
+			j.FormSaves[a.VariantKey] = s
 		} else {
-			if j.Checkpoint.Whole() {
-				w.dropSave(j.Checkpoint, newer...)
-			}
-			w.replaced = j.Checkpoint != nil
 			j.Checkpoint = &c
-			j.FormSaves = maps.Clone(j.FormSaves)
 			for form, s := range j.FormSaves {
 				if s.Generation <= c.Generation {
-					w.replaced = true
-					delete(j.FormSaves, form)
+					w.dropFormSave(j, form)
 				}
 			}
 		}
-		w.name(j.Spec, newer...)
+		w.name(j.Spec, refs(files)...)
 		return nil
 	})
 	if err != nil {
@@ -1857,7 +1862,6 @@ func (q *Queue) started(w *txn, a *store.Attempt, at time.Time, elapsed time.Dur
 	if a.StartedAt != nil {
 		return
 	}
-	a.Restoring = nil
 	a.StartedAt = tptr(w.now)
 	a.WorkerStartedAt = tptr(at)
 	// Compare durations, never absolute times from different machines.

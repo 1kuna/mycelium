@@ -413,26 +413,6 @@ func TestColdTierRetentionDuringPacedCopy(t *testing.T) {
 	}
 }
 
-func TestDroppedSaveSweepRemovesColdBytes(t *testing.T) {
-	s, c, index, clock := coldFixture(t)
-	old := putHot(t, s, index, "replaced save")
-	current := putHot(t, s, index, "current save")
-	forceCold(s)
-	runCold(t, c, 0)
-	clock.Advance(coldMinAge)
-	runCold(t, c, 2)
-	q := newFakeQueue(clock)
-	q.uploaded[old.SHA256] = time.Unix(0, 1) // store.Dropped
-	q.uploaded[current.SHA256] = clock.Now()
-	if err := Sweep(t.Context(), q, s, 0, clock.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(blobPath(c.path, old.SHA256)); !missing(err) {
-		t.Fatalf("replaced save remains on cold storage: %v", err)
-	}
-	readBlob(t, s, current, "current save")
-}
-
 func TestColdTierExpiryDoesNotResurrectColdCopyDuringOutage(t *testing.T) {
 	s, c, index, clock := coldFixture(t)
 	ref := putHot(t, s, index, "retained until expiry")

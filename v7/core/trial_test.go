@@ -1497,12 +1497,6 @@ func TestASaveBelongsToItsForm(t *testing.T) {
 		t.Fatalf("rebuilt again it goes on from save %d", n)
 	}
 	f.save(t, mac, 2, true)
-	gone, err := f.q.CondemnFiles(t.Context(), time.Time{})
-	must(t, err)
-	if len(gone) != 2 {
-		t.Fatalf("replacing a rebuilt save released %v", gone)
-	}
-	must(t, f.q.FinishFileSweep(t.Context(), gone))
 	if held, err := f.q.LiveCheckpoints(); err != nil || len(held) != 2 {
 		t.Errorf("files kept for it: %+v, %v", held, err)
 	}

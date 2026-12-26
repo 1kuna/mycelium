@@ -615,12 +615,26 @@ func (q *Queue) CondemnFiles(ctx context.Context, before time.Time) ([]contract.
 	if dropped := store.Dropped.Add(1); before.Before(dropped) {
 		before = dropped
 	}
+	early := maps.Clone(q.saveOnly)
 	q.sweepBefore = before
 	q.named = map[string]bool{}
 	q.mu.Unlock()
 
 	var found []contract.FileRef
 	err := q.db.Read(func(tx *store.Tx) error {
+		for sha, at := range early {
+			if at.Before(before) {
+				continue // already in the ordinary scan
+			}
+			var row store.File
+			ok, err := tx.Get(store.Files, sha, &row)
+			if err != nil {
+				return err
+			}
+			if ok && row.Seen.Equal(at) {
+				found = append(found, row.FileRef)
+			}
+		}
 		return tx.Scan(store.Files, "seen < ?", []any{before.UnixNano()}, func(id string, data []byte) error {
 			var f store.File
 			if err := json.Unmarshal(data, &f); err != nil {
@@ -708,7 +722,7 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 				if err != nil {
 					return err
 				}
-				if ok && sweepExpired(row, q.sweepBefore) {
+				if ok && (sweepExpired(row, q.sweepBefore) || row.Seen.Equal(q.saveOnly[f.SHA256])) {
 					if err := tx.Delete(store.Files, f.SHA256); err != nil {
 						return err
 					}
@@ -719,6 +733,12 @@ func (q *Queue) FinishFileSweep(_ context.Context, removed []contract.FileRef) e
 		if err != nil {
 			return err
 		}
+		q.mu.Lock()
+		for _, f := range rows {
+			delete(q.saveOnly, f.SHA256)
+			delete(q.fresh, f.SHA256)
+		}
+		q.mu.Unlock()
 	}
 	return nil
 }
@@ -752,8 +772,6 @@ func (q *Queue) held() map[string]bool {
 	for _, a := range q.attempts {
 		hold(refs(a.Kept))
 		if a.EndedAt == nil {
-			hold(a.Restoring)
-			hold(a.Uploading)
 			hold(a.Sending)
 		}
 	}
@@ -849,8 +867,9 @@ func atoi64(s string) int64 {
 
 func unmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
 
-func (q *Queue) seeFile(ref contract.FileRef) error {
+func (q *Queue) seeFile(ref contract.FileRef, upload bool) error {
 	return q.tx(func(w *txn) error {
+		w.upload = upload
 		w.nameFor(nil, ref)
 		return nil
 	})
@@ -884,7 +903,7 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 	if err := q.fenced("file", epoch, contract.FileManifest{"file": ref}); err != nil {
 		return false, err
 	}
-	return true, q.seeFile(ref)
+	return true, q.seeFile(ref, false)
 }
 
 // FileStored indexes bytes the store just placed, so an upload no job ever
@@ -896,5 +915,5 @@ func (q *Queue) FileReused(ctx context.Context, ref contract.FileRef) (bool, err
 func (q *Queue) FileStored(ctx context.Context, ref contract.FileRef) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return q.seeFile(ref)
+	return q.seeFile(ref, true)
 }
