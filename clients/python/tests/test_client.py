@@ -1241,6 +1241,14 @@ class StatusPagingTests(unittest.TestCase):
         with patch.object(client, "_call", return_value={"jobs": [{"id": "old-queue"}]}):
             self.assertEqual(client.list(), [{"id": "old-queue"}])
 
+    def test_status_rejects_non_object_replies(self):
+        client = Client("http://queue.example", "fixture")
+        for body in (b"null", b"[]", b"42"):
+            with self.subTest(body=body), patch.object(client, "_open_request", return_value=Reply(body)):
+                with self.assertRaises(APIError) as refused:
+                    client.status()
+                self.assertEqual(refused.exception.code, "status_reply_invalid")
+
 
 if __name__ == "__main__":
     unittest.main()

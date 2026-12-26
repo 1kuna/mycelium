@@ -1551,7 +1551,13 @@ class Client:
             "since": since, "limit": limit, "before": before, "sections": sections,
             "view": "snapshot" if snapshot else None,
         }.items() if value is not None}
-        return self._call("GET", "/api/status" + ("?" + urlencode(query) if query else ""))
+        reply = self._call("GET", "/api/status" + ("?" + urlencode(query) if query else ""))
+        if not isinstance(reply, dict):
+            raise APIError(502, json.dumps({
+                "code": "status_reply_invalid",
+                "error": "queue returned an invalid status reply: an object is required",
+            }))
+        return reply
 
     def list(self, *, project: str | None = None) -> list[dict[str, Any]]:
         """Return all jobs, including terminal history, using bounded pages."""
