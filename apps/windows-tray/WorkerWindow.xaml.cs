@@ -295,7 +295,8 @@ public partial class WorkerWindow : Window
         try
         {
             Qualification.Text = await Call("qualify", retry: retry);
-            checks?.Apply(new StepEvent("checks", "done", Qualification.Text, 0, 0));
+            var passed = !Qualification.Text.StartsWith("Some checks did not pass.", StringComparison.Ordinal);
+            checks?.Apply(new StepEvent("checks", passed ? "done" : "failed", Qualification.Text, 0, 0));
         }
         catch (Exception err)
         {
