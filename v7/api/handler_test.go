@@ -86,6 +86,7 @@ func TestRouteTable(t *testing.T) {
 		{call: call{method: "POST", path: "/api/jobs/cancel", body: `{"project":"example","submission_key":""}`}, status: 400, code: "submission_key_invalid"},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"]}`}, status: 200},
 		{call: call{method: "POST", path: "/api/wait", body: `{"ids":[]}`}, status: 413, code: "wait_capacity_exceeded"},
+		{call: call{method: "POST", path: "/api/wait", body: `{"ids":["example-job-id"],"seconds":9223372037}`}, status: 400, code: "request_invalid"},
 		{call: call{method: "GET", path: "/api/status"}, status: 200},
 		{call: call{method: "GET", path: "/api/status?sections=nonsense"}, status: 400, code: "status_query_invalid"},
 		{call: call{method: "GET", path: "/"}, status: 200},

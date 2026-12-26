@@ -351,6 +351,15 @@ func (k *keepFile) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode {
 		return n.Decode(&k.Path)
 	}
+	var fields map[string]yaml.Node
+	if err := n.Decode(&fields); err != nil {
+		return err
+	}
+	for field := range fields {
+		if field != "path" && field != "format" {
+			return fmt.Errorf("unknown keep_on_failure field %q", field)
+		}
+	}
 	type plain keepFile
 	return n.Decode((*plain)(k))
 }

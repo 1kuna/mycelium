@@ -42,6 +42,10 @@ func skill(ctx context.Context, s stdio, args []string) error {
 		return err
 	}
 	if args[0] == "show" {
+		if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
+			_, err := fmt.Fprintln(s.out, "usage: myce skill show [FILE]")
+			return err
+		}
 		if len(args) > 2 {
 			return fail(2, skillUsage)
 		}
@@ -61,9 +65,13 @@ func skill(ctx context.Context, s stdio, args []string) error {
 	}
 	f := flag.NewFlagSet("skill "+args[0], flag.ContinueOnError)
 	f.SetOutput(s.err)
-	replace := f.Bool("replace", false, "replace an edited or unmanaged copy (the old one is moved aside)")
-	dry := f.Bool("dry-run", false, "print what would change")
-	asJSON := f.Bool("json", false, "status as JSON")
+	var replace, dry, asJSON bool
+	if args[0] == "status" {
+		f.BoolVar(&asJSON, "json", false, "status as JSON")
+	} else {
+		f.BoolVar(&replace, "replace", false, "replace an edited or unmanaged copy (the old one is moved aside)")
+		f.BoolVar(&dry, "dry-run", false, "print what would change")
+	}
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -80,7 +88,7 @@ func skill(ctx context.Context, s stdio, args []string) error {
 		state := skillState(dir, want)
 		report[dir] = state
 		if args[0] == "status" {
-			if !*asJSON {
+			if !asJSON {
 				fmt.Fprintf(s.out, "%s: %s (binary %s)\n", dir, state, Version)
 			}
 			continue
@@ -88,11 +96,11 @@ func skill(ctx context.Context, s stdio, args []string) error {
 		if state == "current" {
 			continue
 		}
-		if (state == "edited" || state == "unmanaged") && !*replace {
+		if (state == "edited" || state == "unmanaged") && !replace {
 			return fmt.Errorf("%s is %s; rerun with --replace to move it aside and install %s", dir, state, Version)
 		}
 		fmt.Fprintf(s.out, "%s: install %s (was %s)\n", dir, Version, state)
-		if *dry {
+		if dry {
 			continue
 		}
 		if state == "edited" || state == "unmanaged" {
@@ -104,7 +112,7 @@ func skill(ctx context.Context, s stdio, args []string) error {
 			return err
 		}
 	}
-	if args[0] == "status" && *asJSON {
+	if args[0] == "status" && asJSON {
 		return printJSON(s.out, report)
 	}
 	return nil

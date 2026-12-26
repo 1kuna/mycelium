@@ -156,6 +156,21 @@ func JobReturns(id string) bool {
 	return r != nil && r.Spec.Outputs[WrittenFiles] != ""
 }
 
+// JobSourceInfo is the local source and return policy for a submitted job.
+type JobSourceInfo struct {
+	Source  *Sent
+	Returns bool
+}
+
+// JobSources reads the checkout's source information for a batch of job IDs.
+func JobSources(ids []string) map[string]JobSourceInfo {
+	found := make(map[string]JobSourceInfo, len(ids))
+	for id, r := range jobReceipts(ids) {
+		found[id] = JobSourceInfo{Source: r.Source, Returns: r.Spec.Outputs[WrittenFiles] != ""}
+	}
+	return found
+}
+
 // ReceiptSource is what a submission about to be uploaded sends.
 func ReceiptSource(receiptPath string) *Sent {
 	var r receipt
@@ -166,18 +181,40 @@ func ReceiptSource(receiptPath string) *Sent {
 }
 
 func jobReceipt(id string) *receipt {
+	return jobReceipts([]string{id})[id]
+}
+
+func jobReceipts(ids []string) map[string]*receipt {
+	found := make(map[string]*receipt, len(ids))
+	for _, id := range ids {
+		found[id] = nil
+	}
+	remaining := len(found)
 	names, _ := filepath.Glob(filepath.Join(".mycelium", "receipts", "*", "receipt.json"))
 	for _, name := range names {
 		var r receipt
-		if readJSON(name, &r) == nil && r.JobID == id && r.Source != nil {
-			if info, err := os.Stat(name); err == nil {
-				r.asked = info.ModTime()
-			}
-			r.dir = filepath.Dir(name)
-			return &r
+		if readJSON(name, &r) != nil || r.Source == nil {
+			continue
+		}
+		if current, wanted := found[r.JobID]; !wanted || current != nil {
+			continue
+		}
+		if info, err := os.Stat(name); err == nil {
+			r.asked = info.ModTime()
+		}
+		r.dir = filepath.Dir(name)
+		found[r.JobID] = &r
+		remaining--
+		if remaining == 0 {
+			break
 		}
 	}
-	return nil
+	for id, r := range found {
+		if r == nil {
+			delete(found, id)
+		}
+	}
+	return found
 }
 
 // privateKey reports a new file that opens with a PEM private key, whatever

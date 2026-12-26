@@ -82,7 +82,7 @@ func status(ctx context.Context, s stdio, args []string) error {
 	home := author.CheckoutProject(ctx)
 	mine := func(j contract.CompactJob) bool { return j.Project == home }
 	jobs, own := append(slices.Clone(view.Jobs), view.Paused...), ""
-	if slices.ContainsFunc(jobs, mine) {
+	if home != "" && len(jobs) > 0 {
 		own = projectLines(home, jobs)
 		other := func(j contract.CompactJob) bool { return !mine(j) }
 		jobs = slices.DeleteFunc(jobs, other)
@@ -141,7 +141,12 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 	for batch := range slices.Chunk(ids, 12) {
 		replies := jobStatusReplies(ctx, c, batch)
 		for i, id := range batch {
-			if err := replies[i].err; err != nil {
+			var j contract.Job
+			err := replies[i].err
+			if err == nil && !asJSON {
+				err = json.Unmarshal(replies[i].raw, &j)
+			}
+			if err != nil {
 				if len(ids) == 1 || ctx.Err() != nil {
 					return err
 				}
@@ -153,10 +158,6 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 					return err
 				}
 				continue
-			}
-			var j contract.Job
-			if err := json.Unmarshal(replies[i].raw, &j); err != nil {
-				return err
 			}
 			if _, err := fmt.Fprintln(s.out, j.ID, statusLine(j)); err != nil {
 				return err
@@ -190,14 +191,18 @@ func statusJobs(ctx context.Context, s stdio, c *client.Client, ids []string, as
 }
 
 type jobStatusReply struct {
-	raw []byte
+	raw json.RawMessage
 	err error
 }
 
 func jobStatusReplies(ctx context.Context, c *client.Client, ids []string) []jobStatusReply {
 	replies := make([]jobStatusReply, len(ids))
 	get := func(i int, id string) {
-		replies[i].err = c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw)
+		if err := c.Call(ctx, http.MethodGet, client.JobPath(id)+"?view=status", nil, &replies[i].raw); err != nil {
+			replies[i].err = err
+		} else if len(replies[i].raw) == 0 || replies[i].raw[0] != '{' {
+			replies[i].err = errors.New("job status reply is not a JSON object")
+		}
 	}
 	if len(ids) == 1 {
 		get(0, ids[0])
@@ -467,14 +472,15 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			outcome += fmt.Sprintf(". Outputs verified: %d file(s) in %s", files, *outDir)
 		}
 	}
-	for _, line := range sourceLines(f.Args()) {
+	sources := author.JobSources(f.Args())
+	for _, line := range sourceLines(f.Args(), sources) {
 		fmt.Fprintln(s.err, line)
 	}
 	for _, id := range f.Args() {
 		if ctx.Err() != nil {
 			break
 		}
-		if *outDir != "" || !author.JobReturns(id) {
+		if *outDir != "" || !sources[id].Returns {
 			continue
 		}
 		var note string
@@ -518,10 +524,10 @@ func wait(ctx context.Context, s stdio, args []string) error {
 }
 
 // sourceLines says which edits the jobs ran with, once for jobs sent together.
-func sourceLines(ids []string) []string {
+func sourceLines(ids []string, sources map[string]author.JobSourceInfo) []string {
 	var rows []outcome
 	for _, id := range ids {
-		if note := sourceNote(author.JobSource(id)); note != "" {
+		if note := sourceNote(sources[id].Source); note != "" {
 			rows = append(rows, outcome{id, "ran " + note})
 		}
 	}
@@ -1080,25 +1086,32 @@ func cancel(ctx context.Context, s stdio, args []string) error {
 	}
 	// Release is exact: the queue confirms it once the worker reports it. A
 	// waiting cancel follows the job's revisions instead of polling.
-	settle := func(id string) (contract.Cancellation, error) {
+	settle := func(id string) error {
 		j, err := c.Job(ctx, id, "")
-		if err == nil {
-			_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{j.ID}, After: map[string]uint64{j.ID: j.Revision}, Seconds: client.WaitSeconds})
-		}
 		if err != nil {
-			return contract.Cancellation{}, err
+			return err
 		}
-		return send()
+		// The release may already be reflected in this revision. Check
+		// it before waiting for another change, using the acknowledged ID.
+		next, err := c.Cancel(ctx, id)
+		if err != nil {
+			return err
+		}
+		ack = next
+		if released() || ack.Release == nil {
+			return nil
+		}
+		_, err = c.Wait(ctx, contract.WaitRequest{IDs: []string{id}, After: map[string]uint64{id: j.Revision}, Seconds: client.WaitSeconds})
+		return err
 	}
 	for *confirm && ack.Release != nil && !released() && ack.JobID != nil {
-		next, err := settle(*ack.JobID)
+		err := settle(*ack.JobID)
 		if err != nil && ctx.Err() != nil {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		ack = next
 	}
 	if ack.WillNotRun {
 		if err := printJSON(s.out, ack); err != nil {
@@ -1279,7 +1292,10 @@ func file(ctx context.Context, s stdio, args []string) error {
 		return fail(2, "unknown command %q", "file "+args[0])
 	}
 	f, a := newFlags(s, "file "+args[0])
-	size := f.Int64("size-bytes", -1, "expected file byte count for get")
+	var size int64
+	if args[0] == "get" {
+		f.Int64Var(&size, "size-bytes", -1, "expected file byte count")
+	}
 	project := f.String("project", "", "project the wheel belongs to")
 	wheel := f.Bool("wheel", false, "upload a private Python wheel")
 	if err := f.Parse(args[1:]); err != nil {
@@ -1288,7 +1304,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 	if f.NArg() != map[string]int{"put": 1, "get": 2}[args[0]] {
 		return errors.New(usage)
 	}
-	if args[0] == "get" && *size < 0 {
+	if args[0] == "get" && size < 0 {
 		return errors.New("get requires --size-bytes, SHA256 and a new destination")
 	}
 	if !*wheel {
@@ -1309,7 +1325,7 @@ func file(ctx context.Context, s stdio, args []string) error {
 		if _, err := os.Lstat(f.Arg(1)); err == nil {
 			return errors.New("destination exists")
 		}
-		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
+		return c.Get(ctx, contract.FileRef{SHA256: f.Arg(0), SizeBytes: size}, f.Arg(1))
 	}
 	if *wheel {
 		ref, err := c.PutProjectWheel(ctx, *project, f.Arg(0))

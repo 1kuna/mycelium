@@ -1,6 +1,7 @@
 import io
 import hashlib
 import json
+import os
 from contextlib import redirect_stderr
 from pathlib import Path
 import socket
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from mycelium import Client, TransferStalledError
+from mycelium.adaptive import retry_after
 from mycelium.transfer import _ProgressSocket
 
 
@@ -37,6 +39,15 @@ class Reply(io.BytesIO):
 
 
 class AdaptiveTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires time.tzset")
+    def test_retry_after_uses_utc_for_legacy_http_dates(self):
+        try:
+            with patch.dict(os.environ, {"TZ": "EST5"}):
+                time.tzset()
+                self.assertEqual(retry_after("Thu Nov  5 12:00:07 2026", Clock().time()), 7)
+        finally:
+            time.tzset()
+
     def test_interrupted_download_resumes_or_exhausts_one_window(self):
         body = b"accepted artifact"
         ref = {"sha256": hashlib.sha256(body).hexdigest(), "size_bytes": len(body)}

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -119,7 +120,13 @@ func (c *Client) Status(ctx context.Context, query string) ([]byte, error) {
 	if query != "" {
 		path += "?" + query
 	}
-	return raw, c.Call(ctx, http.MethodGet, path, nil, &raw)
+	if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		return nil, err
+	}
+	if document := bytes.TrimSpace(raw); len(document) == 0 || document[0] != '{' || !json.Valid(document) {
+		return nil, errors.New("status document is not a JSON object")
+	}
+	return raw, nil
 }
 
 // Leave stops new work on a machine and moves its running work; now stops

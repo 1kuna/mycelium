@@ -30,7 +30,10 @@ func readEntry(adapterPath, name string, narrow *string) (selected, string, erro
 	if adapterPath == "" {
 		adapterPath = filepath.Join(".mycelium", "adapter.yaml")
 	}
-	data, err := os.ReadFile(adapterPath)
+	data, err := readDocument(adapterPath)
+	if errors.Is(err, errDocumentTooLarge) {
+		return selected{}, "", refusal(64, "adapter_invalid: "+err.Error())
+	}
 	if err != nil {
 		return selected{}, "", refusal(64, "adapter_invalid: cannot read adapter")
 	}
@@ -230,7 +233,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	cmd.Discovery.tool, cmd.Discovery.suite = tool, suite
 	cmd.Discovery.Observed.Sent = *sent
 	sent.Homes = names.homes()
-	cmd.Discovery.Named, cmd.Discovery.Notes = names.sent, names.notes
+	cmd.Discovery.Named = names.sent
 	if len(pieces) > 0 {
 		cmd.Discovery.trial = pieces[0].Args
 	}
@@ -243,6 +246,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 		e.Outputs[WrittenFiles] = "results"
 		e.KeepOnFailure = append(e.KeepOnFailure, keepFile{Path: WrittenFiles})
 	}
+	cmd.Discovery.Notes = names.notes
 	cmd.Discovery.Inferred.Supplied = suite.supplied
 	if filed != "" {
 		cmd.Discovery.Notes = append(cmd.Discovery.Notes, filed)
@@ -590,7 +594,7 @@ func stagedSubmission(dir string, r receipt) (contract.Submission, error) {
 
 // AdapterEntries lists entries in stable order without requiring a default.
 func AdapterEntries(path string) ([]string, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, err
 	}
@@ -788,7 +792,7 @@ func lockCheckout(ctx context.Context, path string, deadline *time.Time, name, k
 // Batch reads a `myce submit` job file: one strict YAML job, advanced
 // folded. Its inputs stay local paths for the caller to upload.
 func Batch(path string) (contract.Submission, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return contract.Submission{}, err
 	}
@@ -865,7 +869,7 @@ func Command(o contract.Overrides, cmd []string, gpu string, cpu int, project, c
 // Both static and live checks recognize an adapter by its entries, regardless
 // of filename. Each path still decodes the entire document strictly.
 func readSpec(path, entry string) ([]byte, bool, error) {
-	data, err := os.ReadFile(path)
+	data, err := readDocument(path)
 	if err != nil {
 		return nil, false, err
 	}

@@ -150,8 +150,8 @@ class QueueStalledError(TimeoutError):
         reason = (f"the queue did not answer progress checks ({cause})" if cause is not None
                   else "the queue held its lock with callers waiting")
         super().__init__(
-            f"queue_stalled: {method} {path} waited {waited:.3f}s; {reason} for {window:.3f}s "
-            "(four measured request periods); the request may still complete. Check the queue with "
+            f"queue_stalled: {method} {path} waited {waited:.3f}s; {reason} for {window:.3f}s; "
+            "the request may still complete. Check the queue with "
             "`myce status` or its service log; read-only calls and keyed submissions are safe to repeat")
         self.method, self.path, self.waited, self.window, self.cause = method, path, waited, window, cause
 
@@ -281,6 +281,12 @@ def _json_default(value: Any) -> str:
     raise TypeError(f"cannot encode {type(value).__name__} as JSON")
 
 
+def _queue_timestamp(text: str) -> float:
+    # Go writes up to nine fractional digits. Python 3.10 accepts six.
+    text = re.sub(r"\.(\d+)", lambda match: "." + match[1][:6].ljust(6, "0"), text)
+    return dt.datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
 class WaitIntervention(RuntimeError):
     """The wait ended early so its caller can act. The jobs remain queued or paused."""
 
@@ -345,6 +351,15 @@ def _job_reply(reply: Any) -> dict[str, Any]:
         raise APIError(502, json.dumps({
             "code": "job_reply_invalid",
             "error": "queue returned an invalid Job reply: nonempty id and state are required",
+        }))
+    return reply
+
+
+def _cancellation_reply(reply: Any) -> dict[str, Any]:
+    if not isinstance(reply, dict) or reply.get("will_not_run") is not True:
+        raise APIError(502, json.dumps({
+            "code": "cancel_reply_invalid",
+            "error": "queue did not acknowledge cancellation; retry the same cancellation",
         }))
     return reply
 
@@ -421,7 +436,9 @@ def _submission_spec(job, *, replicas=None, queue_replicas=False, notify=None):
 def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(dict(spec))
     needs = result.get("needs", {})
-    platform = needs.get("platform")
+    if needs is not None and not isinstance(needs, Mapping):
+        raise ValueError("needs must be a mapping")
+    platform = needs.get("platform") if needs is not None else None
     if isinstance(platform, list):
         needs["platform"] = {"required": platform}
     elif platform == "any":
@@ -433,7 +450,7 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(pipeline, dict):
         if result.get("inputs"):
             raise ValueError("pipeline inputs need uploaded file references on tasks or stage files")
-        for stage in pipeline.get("stages", []):
+        for stage in _pipeline_stages(pipeline):
             if isinstance(stage, dict) and isinstance(job := stage.get("job"), Mapping):
                 if job.get("inputs"):
                     raise ValueError("stage inputs need uploaded file references on tasks or stage files")
@@ -443,6 +460,15 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
                     raise ValueError("set job_priority on the pipeline")
                 stage["job"] = _normalize(job)
     return result
+
+
+def _pipeline_stages(pipeline):
+    stages = pipeline.get("stages")
+    if stages is None:
+        return ()
+    if not isinstance(stages, (list, tuple)):
+        raise ValueError("pipeline.stages must be a list")
+    return stages
 
 
 _PIN_LEGACY = {"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
@@ -791,22 +817,32 @@ class Client:
             probe_started = self._clock.monotonic()
             try:
                 with self._open_request(request, timeout=window) as response:
-                    progress = json.load(response).get("queue_progress")
+                    reply = json.loads(_read_reply(response))
+                if not isinstance(reply, dict):
+                    raise ValueError("invalid ping reply")
+                if "queue_progress" not in reply:
+                    return True  # Legacy queue with no progress evidence.
+                progress = reply["queue_progress"]
+                if not isinstance(progress, dict):
+                    raise ValueError("invalid queue progress")
+                for field in ("releases", "waiting"):
+                    value = progress.get(field)
+                    if type(value) is not int or value < 0:
+                        raise ValueError("invalid queue progress counter")
+                p99 = float(progress.get("p99_ms", 0)) / 1000
+                if not math.isfinite(p99) or p99 < 0:
+                    raise ValueError("invalid queue latency")
             except APIError as error:
                 if error.status == 404:
                     return True  # No evidence from this queue: the caller's timeout applies.
                 progress, cause = None, error
-            except (ValueError, AttributeError):
-                return True
+            except (ValueError, TypeError, OverflowError):
+                progress, cause = None, ConnectionError("queue returned invalid progress evidence")
             except REQUEST_ERRORS as error:
                 progress, cause = None, error
-            else:
-                if not isinstance(progress, dict):
-                    return True
             now = self._clock.monotonic()
             if progress is not None:
                 cause = None
-                p99 = float(progress.get("p99_ms") or 0) / 1000
                 window = max(4 * RECOVERY_PERIOD, 4 * (p99 + now - probe_started))
                 if not seen or progress.get("releases") != releases or not progress.get("waiting"):
                     progress_at = now
@@ -907,7 +943,7 @@ class Client:
             raise ValueError("job YAML must contain one mapping")
         if isinstance(source, Path):
             if isinstance(pipeline := job.get("pipeline"), dict):
-                for stage in pipeline.get("stages", []):
+                for stage in _pipeline_stages(pipeline):
                     if isinstance(stage, dict) and isinstance(stage.get("job"), dict):
                         environment_files(stage["job"].get("environment"), source.parent)
             else:
@@ -1054,6 +1090,8 @@ class Client:
         """
         if mode not in ("run", "resolve"):
             raise ValueError("mode must be run or resolve")
+        if isinstance(args, (str, bytes)):
+            raise ValueError("args must be a sequence of arguments, such as ['--count=2']")
         if mode == "run" and wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
         root = Path.cwd() if root is None else Path(root).absolute()
@@ -1513,18 +1551,32 @@ class Client:
             "since": since, "limit": limit, "before": before, "sections": sections,
             "view": "snapshot" if snapshot else None,
         }.items() if value is not None}
-        return self._call("GET", "/api/status" + ("?" + urlencode(query) if query else ""))
+        reply = self._call("GET", "/api/status" + ("?" + urlencode(query) if query else ""))
+        if not isinstance(reply, dict):
+            raise APIError(502, json.dumps({
+                "code": "status_reply_invalid",
+                "error": "queue returned an invalid status reply: an object is required",
+            }))
+        return reply
 
     def list(self, *, project: str | None = None) -> list[dict[str, Any]]:
         """Return all jobs, including terminal history, using bounded pages."""
         result = []
         before = None
+        seen_cursors = set()
         while True:
             snapshot = self.status(jobs="all", project=project, before=before)
             result.extend(snapshot.get("jobs") or [])
+            result.extend(snapshot.get("paused") or [])
             before = (snapshot.get("jobs_page") or {}).get("next_before")
-            if not before:
+            if before is None or before == "":
                 return result
+            if not isinstance(before, str) or before in seen_cursors:
+                raise APIError(502, json.dumps({
+                    "code": "status_reply_invalid",
+                    "error": "queue returned an invalid or repeated status page cursor",
+                }))
+            seen_cursors.add(before)
 
     def _read_job(self, job_id: str, *, timeout: float | None = None, wait: bool = False,
                   retry: bool = True, deadline: float | None = None) -> dict[str, Any]:
@@ -1609,7 +1661,8 @@ class Client:
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         """Acknowledge no future execution with an idempotent cancellation."""
-        return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+        reply = self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/cancel", {}, replay_safe=True)
+        return _cancellation_reply(reply)
 
     def withdraw_replica(self, job_id: str) -> dict[str, Any]:
         """Withdraw an exact queued replica only if the queue has never granted it."""
@@ -1617,9 +1670,10 @@ class Client:
 
     def cancel_submission(self, project: str, submission_key: str) -> dict[str, Any]:
         """Cancel a project/key, reserving an unseen key against future execution."""
-        return self._call("POST", "/api/jobs/cancel", {
+        reply = self._call("POST", "/api/jobs/cancel", {
             "project": project, "submission_key": submission_key,
         }, replay_safe=True)
+        return _cancellation_reply(reply)
 
     def _wait_batch(self, job_ids, after, seconds, timeout, *, deadline=None):
         try:
@@ -1662,6 +1716,8 @@ class Client:
         the holds instead raise WaitIntervention with the affected Jobs and original
         IDs to wait on after repair. A timeout or interrupted wait leaves jobs alive.
         """
+        if isinstance(job_ids, (str, bytes)):
+            raise ValueError("pass an iterable of job IDs, such as [job_id], or call wait(job_id)")
         ids = list(job_ids)
         original_ids = ids
         if any(not isinstance(job_id, str) or not job_id for job_id in ids):
@@ -1688,7 +1744,7 @@ class Client:
                 job = jobs.get(job_id, {})
                 deadline = (job.get("spec") or {}).get("deadline")
                 if deadline and job["state"] not in TERMINAL:
-                    until = dt.datetime.fromisoformat(deadline.replace("Z", "+00:00")).timestamp() - self._clock.time()
+                    until = _queue_timestamp(deadline) - self._clock.time()
                     job_end = self._clock.monotonic() + until
                     end = job_end if end is None else min(end, job_end)
 

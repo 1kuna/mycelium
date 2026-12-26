@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -45,8 +46,10 @@ func (c *Client) SendFeedback(ctx context.Context, report feedback.Report) error
 		return err
 	}
 	defer resp.Body.Close()
+	const receiptLimit = 1024
+	body, err := io.ReadAll(io.LimitReader(resp.Body, receiptLimit+1))
 	var receipt feedback.Receipt
-	if err := feedback.Decode(io.LimitReader(resp.Body, 1024), &receipt); err != nil ||
+	if err != nil || len(body) > receiptLimit || feedback.Decode(bytes.NewReader(body), &receipt) != nil ||
 		receipt.ID != report.ID() || receipt.State != "received" {
 		return errors.New("feedback receipt was not confirmed")
 	}

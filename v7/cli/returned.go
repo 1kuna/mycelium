@@ -107,7 +107,7 @@ func bringBack(ctx context.Context, c *client.Client, id string, jobs []ran, out
 		parts = append(parts, fmt.Sprintf("%s came back before, so nothing was changed now. For another copy, add --out DIR", shortList(l.Earlier)))
 	}
 	if len(l.Left) > 0 {
-		parts = append(parts, fmt.Sprintf("Stayed on the worker because Git ignores them: %s. To get them, run again with --output %s", shortList(l.Left), strings.TrimSuffix(l.Left[0], "/")))
+		parts = append(parts, fmt.Sprintf("Stayed on the worker because Git ignores them: %s. To return them on the next run, add --output for each file or folder you want back. Keep the trailing slash for folders", shortList(l.Left)))
 	}
 	return strings.Join(parts, "\n"), nil
 }

@@ -209,7 +209,7 @@ func projectLines(project string, jobs []contract.CompactJob) string {
 	if len(running) > named {
 		running = append(running[:named], fmt.Sprintf("%d more running", len(running)-named))
 	}
-	head := project + ": " + strings.Join(parts, ", ")
+	head := project + ": " + cmpOr(strings.Join(parts, ", "), "no active jobs")
 	if others > 0 {
 		head += fmt.Sprintf(". Other projects have %d jobs here (all of them: myce status --sections jobs)", others)
 	}

@@ -1204,6 +1204,27 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
 
 
 class StatusPagingTests(unittest.TestCase):
+    def test_list_keeps_paused_jobs_across_pages(self):
+        client = Client("http://queue.example", "fixture")
+        paused = {"id": "held", "state": "paused"}
+        old = {"id": "old", "state": "succeeded"}
+        with patch.object(client, "_call", side_effect=[
+                {"jobs": None, "paused": [paused], "jobs_page": {"next_before": "held"}},
+                {"jobs": [old], "paused": None, "jobs_page": {}},
+        ]) as call:
+            self.assertEqual(client.list(project="example"), [paused, old])
+            call.assert_called_with("GET", "/api/status?jobs=all&project=example&before=held")
+
+    def test_list_rejects_a_repeated_status_cursor(self):
+        client = Client("http://queue.example", "fixture")
+        pages = [{"jobs": [{"id": cursor}], "jobs_page": {"next_before": cursor}}
+                 for cursor in ("first", "second", "first")]
+        with patch.object(client, "_call", side_effect=pages) as call:
+            with self.assertRaises(APIError) as refused:
+                client.list(project="example")
+        self.assertEqual(refused.exception.code, "status_reply_invalid")
+        self.assertEqual(call.call_count, 3)
+
     def test_status_default_full_and_paged_list(self):
         client = Client("http://queue.example", "fixture")
         with patch.object(client, "_call", return_value={}) as call:
@@ -1228,6 +1249,14 @@ class StatusPagingTests(unittest.TestCase):
         # Older queues ignore the filter but return their complete legacy list.
         with patch.object(client, "_call", return_value={"jobs": [{"id": "old-queue"}]}):
             self.assertEqual(client.list(), [{"id": "old-queue"}])
+
+    def test_status_rejects_non_object_replies(self):
+        client = Client("http://queue.example", "fixture")
+        for body in (b"null", b"[]", b"42"):
+            with self.subTest(body=body), patch.object(client, "_open_request", return_value=Reply(body)):
+                with self.assertRaises(APIError) as refused:
+                    client.status()
+                self.assertEqual(refused.exception.code, "status_reply_invalid")
 
 
 if __name__ == "__main__":

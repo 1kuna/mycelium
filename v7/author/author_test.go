@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -456,5 +457,28 @@ func TestConcurrentFreezeReconcilesKey(t *testing.T) {
 	stages, err := filepath.Glob(filepath.Join(".mycelium", "receipts", ".freeze-*"))
 	if err != nil || len(stages) != 0 {
 		t.Fatalf("unpublished freezes remain: %v %v", stages, err)
+	}
+}
+
+func TestCheckRefusesMisspelledFailureReportFields(t *testing.T) {
+	documents := []string{
+		"project: fixture\nrun: {command: [true]}\nadvanced:\n  keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n",
+		"project: fixture\nentries:\n  test:\n    run: {command: [true]}\n    advanced:\n      keep_on_failure: [run.log, {path: junit.xml, %s: pytest-junit}]\n",
+	}
+	for i, doc := range documents {
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("spec-%d.yaml", i))
+		for _, field := range []string{"formatt", "format"} {
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(doc, field)), 0600); err != nil {
+				t.Fatal(err)
+			}
+			err := Check(path, "")
+			if field == "formatt" {
+				if err == nil || !strings.Contains(err.Error(), field) {
+					t.Errorf("spec %d accepted %q: %v", i, field, err)
+				}
+			} else if err != nil {
+				t.Errorf("spec %d rejected %q: %v", i, field, err)
+			}
+		}
 	}
 }

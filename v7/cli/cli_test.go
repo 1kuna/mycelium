@@ -151,8 +151,8 @@ func TestCLIGolden(t *testing.T) {
 			}
 		}, stdout: "~service chat (j) m/cuda:0: loaded\nservice chat (j) m/cuda:1: not loaded (production holds device)"},
 		{name: "status attention", args: []string{"status"}, setup: func(f *fakeAPI) {
-			f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "j1", State: contract.StateQueued, Reason: "needs a lock", Next: "fix uv.lock"}}}
-		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\n"},
+			f.status = contract.CompactStatus{Jobs: []contract.CompactJob{{ID: "j1", Project: "example", State: contract.StateQueued, Reason: "needs a lock", Next: "fix uv.lock"}}}
+		}, stdout: "attention: 0 running, 0 waiting, 0 paused; 0 of 0 hyphae available; job j1 queued: needs a lock.\nnext: fix uv.lock\nexample: 1 queued\n"},
 		{name: "status json adds local", args: []string{"status", "--json"}, stdout: `~"local":{"queue":"http://`},
 		{name: "status job running", args: []string{"status", "job2"}, stdout: "job2aaaa running · attempt 2 on m1. the worker has not reported the command's start yet\n"},
 		{name: "status job quiet", args: []string{"status", "job2"}, setup: func(f *fakeAPI) {
@@ -212,6 +212,7 @@ func TestCLIGolden(t *testing.T) {
 		{name: "notify usage", args: []string{"notify", "set", "orch"}, stderr: "usage: myce notify set", code: 1},
 		{name: "project file put requires wheel", args: []string{"file", "put", "--project", "example", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
 		{name: "empty project file put requires wheel", args: []string{"file", "put", "--project=", filepath.Join(dir, "in.txt")}, stderr: "--project requires --wheel", code: 1},
+		{name: "file put rejects download size", args: []string{"file", "put", "--size-bytes", "1", filepath.Join(dir, "in.txt")}, stderr: "flag provided but not defined: -size-bytes", code: 1},
 		{name: "file put", args: []string{"file", "put", filepath.Join(dir, "in.txt")}, stdout: `~"size_bytes":11`},
 		{name: "host profile", args: []string{"host", "profile", "m1", "--shared=true", "--interactive-reserve-gb", "8"}, stdout: `~"action":"profile"`},
 		{name: "host clear profile", args: []string{"host", "profile", "m1", "--shared=false"}, stdout: `~"action":"clear_profile"`},

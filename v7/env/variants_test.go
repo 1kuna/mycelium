@@ -170,3 +170,13 @@ sdist = {url = "https://files.pythonhosted.org/fixture-1.0.tar.gz", hash = "sha2
 		t.Fatal("an sdist-only project lock qualified for a retained environment")
 	}
 }
+
+func TestVariantCompilerKeepsPersistedJobWithOverflowingSizeHint(t *testing.T) {
+	// Queue restore recompiles variants from the saved spec. An older queue
+	// could accept this hint, so it must still produce the saved route.
+	spec := contract.Spec{SizeHint: contract.SizeHint{HostMemoryGB: 1 << 34}}
+	variants, err := Variants(spec, nil)
+	if err != nil || len(variants) != 1 || variants[0].Target.Platform != "cpu" {
+		t.Fatalf("saved CPU route unavailable: %+v, %v", variants, err)
+	}
+}
