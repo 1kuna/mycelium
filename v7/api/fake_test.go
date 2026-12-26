@@ -258,6 +258,10 @@ func (f *fakeQueue) HostState(ctx context.Context, machine string) (contract.Hos
 	return contract.HostState{Machine: machine, Quiescent: true}, f.enter("HostState")
 }
 
+func (f *fakeQueue) HostHistory(ctx context.Context, machine string) ([]contract.HostAttempt, error) {
+	return []contract.HostAttempt{}, f.enter("HostHistory")
+}
+
 func (f *fakeQueue) Policy(ctx context.Context) (contract.Policy, []byte, error) {
 	if err := f.enter("Policy"); err != nil {
 		return contract.Policy{}, nil, err

@@ -5715,3 +5715,80 @@ func replacedCheckpointRetention(t *testing.T, rolling bool) {
 		t.Fatalf("after result retention: %v", gone)
 	}
 }
+func TestHostStatusIncludesRetainedHistoryOnRequest(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("first"))
+	first := e.start("m1", "s")
+	must(t, e.complete("m1", "s", first, true, contract.OutcomeAccepted, nil))
+	_, err := e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1", Off: true})
+	must(t, err)
+	e.submit(spec("other"))
+	other := e.start("m2", "s2")
+	must(t, e.complete("m2", "s2", other, true, contract.OutcomeAccepted, nil))
+	_, err = e.q.SetHostOff(e.ctx, contract.HostOff{Machine: "m1"})
+	must(t, err)
+	e.submit(spec("current"))
+	e.start("m1", "s")
+	h := api.Handler(e.q, e.blobs, api.Options{Token: "fixture"})
+
+	for _, query := range []string{"", "?detail=full"} {
+		r := httptest.NewRequest(http.MethodGet, "/api/hosts/m1/maintenance"+query, nil)
+		r.Header.Set("Authorization", "Bearer fixture")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		var got struct {
+			contract.HostState
+			History []struct {
+				Ref     contract.AttemptRef `json:"ref"`
+				Outcome contract.Outcome    `json:"outcome"`
+			} `json:"history"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || got.Machine != "m1" {
+			t.Fatalf("host response: %d %s (%v)", w.Code, w.Body, err)
+		}
+		if query == "" {
+			if got.History != nil {
+				t.Fatalf("compact reply included history: %s", w.Body)
+			}
+			continue
+		}
+		if len(got.History) != 1 || got.History[0].Ref != first || got.History[0].Outcome != contract.OutcomeAccepted {
+			t.Fatalf("expected one finished attempt for m1: %s", w.Body)
+		}
+	}
+}
+
+type finishDuringHostStatus struct {
+	contract.Queue
+	finish func()
+}
+
+func (q finishDuringHostStatus) HostState(ctx context.Context, machine string) (contract.HostState, error) {
+	st, err := q.Queue.HostState(ctx, machine)
+	q.finish()
+	return st, err
+}
+
+func TestHostHistoryDoesNotAlsoListFinishedAttemptAsRunning(t *testing.T) {
+	e := newEnv(t)
+	e.submit(spec("job"))
+	at := e.start("m1", "s")
+	q := finishDuringHostStatus{e.q, func() {
+		must(t, e.complete("m1", "s", at, true, contract.OutcomeAccepted, nil))
+	}}
+	h := api.Handler(q, e.blobs, api.Options{Token: "fixture"})
+	r := httptest.NewRequest(http.MethodGet, "/api/hosts/m1/maintenance?detail=full", nil)
+	r.Header.Set("Authorization", "Bearer fixture")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var got struct {
+		contract.HostState
+		History []contract.HostAttempt `json:"history"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("host response: %d %s (%v)", w.Code, w.Body, err)
+	}
+	if slices.Contains(got.Running, at) && slices.ContainsFunc(got.History, func(a contract.HostAttempt) bool { return a.Ref == at }) {
+		t.Fatal("same attempt reported both running and ended")
+	}
+}

@@ -662,12 +662,32 @@ func (s *server) hostOff(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) hostState(w http.ResponseWriter, r *http.Request) {
-	st, err := s.q.HostState(r.Context(), r.PathValue("id"))
+	machine := r.PathValue("id")
+	st, err := s.q.HostState(r.Context(), machine)
 	if err != nil {
 		fail(w, err)
 		return
 	}
-	reply(w, st)
+	if r.URL.Query().Get("detail") != "full" {
+		reply(w, st)
+		return
+	}
+	history, err := s.q.HostHistory(r.Context(), machine)
+	if err != nil {
+		fail(w, err)
+		return
+	}
+	// A completion may commit after the current-state read. Keep that
+	// attempt in the running snapshot and show its ending on the next read.
+	running := make(map[contract.AttemptRef]bool, len(st.Running))
+	for _, ref := range st.Running {
+		running[ref] = true
+	}
+	history = slices.DeleteFunc(history, func(a contract.HostAttempt) bool { return running[a.Ref] })
+	reply(w, struct {
+		contract.HostState
+		History []contract.HostAttempt `json:"history"`
+	}{HostState: st, History: history})
 }
 
 func (s *server) policy(w http.ResponseWriter, r *http.Request) {
