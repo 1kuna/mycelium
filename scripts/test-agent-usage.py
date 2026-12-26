@@ -77,7 +77,9 @@ class AgentUsageTest(unittest.TestCase):
         self.assertEqual(report["to"], "2027-11-07T01:30-05:00")
 
     def test_report_holds_counts_only(self):
-        job, now = "0123456789abcdef", datetime.datetime.now(datetime.timezone.utc)
+        job = "0123456789abcdef"
+        end = datetime.datetime(2027, 1, 1, tzinfo=datetime.timezone.utc)
+        recent_at = end - datetime.timedelta(seconds=1)
 
         def line(at, content, **message):
             return json.dumps({"timestamp": at.isoformat(), "message": {"content": content, **message}})
@@ -89,11 +91,13 @@ class AgentUsageTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             folder = pathlib.Path(directory, "someproject")
             folder.mkdir()
-            recent = call("a", now) + call("old", now - datetime.timedelta(days=30))
-            (folder / "one.jsonl").write_text("\n".join(recent))
-            (folder / "fork.jsonl").write_text("\n".join(recent + call("b", now)))
+            recent = call("a", recent_at) + call("old", end - datetime.timedelta(days=30))
+            for name, lines in (("one.jsonl", recent), ("fork.jsonl", recent + call("b", recent_at))):
+                transcript = folder / name
+                transcript.write_text("\n".join(lines))
+                os.utime(transcript, (recent_at.timestamp(), recent_at.timestamp()))
             out = subprocess.run(
-                [sys.executable, str(SCRIPT.resolve()), "--root", "."],
+                [sys.executable, str(SCRIPT.resolve()), "--root", ".", "--ended", end.isoformat()],
                 cwd=directory, capture_output=True, text=True, check=True,
             ).stdout
         counts = json.loads(out)["other_projects"]
