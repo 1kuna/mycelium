@@ -165,18 +165,25 @@ function label(){
 label();
 
 /* ---- asking ---- */
-let now=null,tag='',heard=0,timer=0;
+let now=null,tag='',heard=0,timer=0,watchRequest=0;
 async function ask(){
   clearTimeout(timer);
   if(document.hidden)return;
+  const request=++watchRequest;
   const began=Date.now();
   try{
     const r=await fetch('api/watch',{headers:tag?{'If-None-Match':tag}:{},cache:'no-store'});
-    if(r.status===200){const p=await r.json();take(p);tag=r.headers.get('ETag')||'';heard=Date.now()}
+    if(request!==watchRequest)return;
+    if(r.status===200){
+      const p=await r.json();
+      if(request!==watchRequest)return;
+      take(p);tag=r.headers.get('ETag')||'';heard=Date.now();
+    }
     else if(r.status===304)heard=Date.now();
     else throw 0;
     $('lost').hidden=true;
   }catch{
+    if(request!==watchRequest)return;
     const l=$('lost');l.hidden=false;
     put(l,heard?'The queue isn’t answering. This is how things were '+span((Date.now()-heard)/1000)+' ago.':'The queue isn’t answering yet.');
   }
@@ -185,10 +192,17 @@ async function ask(){
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){ask();askAlerts();wake()}});
 
 /* what the queue wants a person to see, asked for once a minute */
-let wrong=[];
+let wrong=[],alertRequest=0;
 async function askAlerts(){
   if(document.hidden)return;
-  try{const r=await fetch('api/status?sections=alerts',{cache:'no-store'});if(r.ok){wrong=(await r.json()).alerts||[];alerts()}}catch{}
+  const request=++alertRequest;
+  try{
+    const r=await fetch('api/status?sections=alerts',{cache:'no-store'});
+    if(!r.ok||request!==alertRequest)return;
+    const status=await r.json();
+    if(request!==alertRequest)return;
+    wrong=status.alerts||[];alerts();
+  }catch{}
 }
 function alerts(){
   $('alertbox').hidden=!wrong.length;
