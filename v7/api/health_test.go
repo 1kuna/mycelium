@@ -12,6 +12,7 @@ import (
 
 func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	v := statusFixture()
+	v.Machines[0].Inventory.MachineCare = "restart pending"
 	v.Machines[1].Fresh, v.Machines[1].Silent = true, false
 	v.Jobs = append(v.Jobs, contract.Job{ID: "another", State: contract.StateQueued})
 	v.Plan.Capacity = []contract.CapacityAction{
@@ -31,7 +32,7 @@ func TestHealthCountsUniqueJobsAndWindowedStorageRefusals(t *testing.T) {
 	}
 	out := healthOf(v, "", v.At.Add(-contract.HealthWindow), v.At)
 	m := out.Machines[0]
-	if m.ID != "m1" || m.Missed["storage_floor"] != 3 ||
+	if m.MachineCare != "restart pending" || m.ID != "m1" || m.Missed["storage_floor"] != 3 ||
 		m.Refusals["preflight"] != 1 || m.Refusals["upload"] != 1 || len(m.Refusals) != 2 || m.LaunchRefusals["too many open files"] != 2 ||
 		!slices.ContainsFunc(m.Actions, func(a contract.HealthAction) bool { return a.Cause == "storage_floor" && a.Bytes == 30 && a.Jobs == 2 }) {
 		t.Fatalf("unexpected health %+v", m)
