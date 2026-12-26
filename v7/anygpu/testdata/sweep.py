@@ -3,7 +3,7 @@ whole numbers, and terms that cancel. An error must be called one, or the operat
 
 It works out for itself which errors nobody could tell from rounding: those no larger than what the answer moves by when the
 program's inputs do by some steps of it. sweep.py [PART OF]; prints what passed, and ends with 1 if anything did."""
-import collections, re, sys, torch, torch.nn.functional as F
+import collections, re, sys, traceback, torch, torch.nn.functional as F
 torch.manual_seed(0); layer = sys.modules["anygpu_torch"]; part, parts = map(int, sys.argv[1:3] or (0, 1))
 f32, f16, bf16, i64 = torch.float32, torch.float16, torch.bfloat16, torch.int64
 EPS = {f32: 2**-24, f16: 2**-11, bf16: 2**-8}
@@ -62,7 +62,7 @@ def adam(form, **how):
     def f(x, y): p = torch.nn.Parameter(x.clone()); p.grad = y; torch.optim.AdamW([p], .01, **how).step()
     return f
 P |= {"AdamW, lists": (adam(f32, foreach=True), two), "AdamW, one operation": (adam(f32, fused=True), two), "AdamW": (adam(f32, foreach=False), two)}
-def scaler(x): x = x.float(); s = torch.amp.GradScaler("cuda"); p = torch.nn.Parameter(x.clone()); s.scale(p.sum()).backward(); o = torch.optim.SGD([p], .1); s.unscale_(o); s.step(o); s.update()
+def scaler(x): x = x.float(); s = torch.amp.GradScaler(x.device.type); p = torch.nn.Parameter(x.clone()); s.scale(p.sum()).backward(); o = torch.optim.SGD([p], .1); s.unscale_(o); s.step(o); s.update()
 P["loss scale"] = scaler, one
 WHOLE = {name: P[name] for name in "exp sigmoid sqrt sin log1p tanh erf reciprocal rsqrt atan square abs add mul div sub atan2 fmod remainder maximum floor_divide eq cumsum sort argmax index gather cat where flip".split() if name in P} | {
     "to 32 bits": (lambda x: x.float(), one), "to 16 bits": (lambda x: x.half(), one), "to brain float": (lambda x: x.bfloat16(), one), "average": (lambda x: x.mean(-1, dtype=f32), one), "sum in 32 bits": (lambda x: x.sum(-1, dtype=f32), one), "times .1": (lambda x: x * .1, one), "power": (lambda x: x ** 1.5, one)}
@@ -100,7 +100,10 @@ def run(program, inputs, do, stirred=0):
         return do(n[0], call["f"], out, args) if "cargs" in call or call.get("apart") else out
     layer.WRONG = "", each; torch.manual_seed(1 + stirred)
     try: program(*map(moved, inputs)); return True
-    except (RuntimeError, TypeError, ValueError, IndexError, AttributeError) as e: failed[0] = f"{type(e).__name__}: {e}"[:200]; return False
+    except (RuntimeError, TypeError, ValueError, IndexError, AttributeError) as e:
+        last = traceback.extract_tb(e.__traceback__); failed[0] = f"{type(e).__name__}: {e}"[:200]
+        if any(x.name == "judge" for x in last) and not any(x.name == "go" for x in last): passed.append(f"the check itself failed: {last[-1].name} line {last[-1].lineno}: {failed[0]}")
+        return False
     finally: layer.WRONG = None
 # What a GPU gets wrong by itself, or a format too short for it: Apple's average of the squares less the square of the average, and
 # its edges of a histogram in 16 bits; and an optimizer for which 0.00000001 is zero.

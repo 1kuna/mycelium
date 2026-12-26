@@ -228,6 +228,9 @@ def install(torch):
     def outputs(out, args, kw, wrote, schema):                      # what an operation gave: its results, and what it wrote in place
         put = [args[i] if i < len(args) else kw.get(schema.arguments[i].name) for i in wrote]
         if isinstance(out, (bool, int, float)): out = torch.tensor(out, dtype=args[0].dtype if type(out) is float else None)      # .item(): a number for the program itself
+        at = next((i for i, a in enumerate(schema.arguments) if a.name == "output_mask"), None) if schema and "_rnn" not in schema.name else None
+        mask = None if at is None else args[at] if at < len(args) else kw.get("output_mask")
+        if mask and len(mask) == len(out): out = [x for x, wanted in zip(out, mask) if wanted]      # some processors work out more than that
         given = [x for x in tree_flatten(out)[0] if is_t(x)]; had = {id(x) for x in given}
         return given + [x for x in {id(x): x for x in tree_flatten(put)[0] if is_t(x)}.values() if id(x) not in had]
     def written(schema): return [i for i, a in enumerate(schema.arguments) if a.alias_info is not None and a.alias_info.is_write
@@ -347,7 +350,7 @@ def install(torch):
         if x.numel() >= all_: return None
         low = max(0, first - near); n = min(all_, last + near) - low
         return x.new_empty(0).set_(x.untyped_storage(), low, (n,), (1,)), (x.shape, x.stride(), first - low)
-    def bits(x): return (torch.view_as_real(x.resolve_conj()) if x.is_complex() else x).reshape(-1).contiguous().view(torch.uint8)
+    def bits(x): return (torch.view_as_real(x.resolve_conj()) if x.is_complex() else x).reshape(-1).clone(memory_format=torch.contiguous_format).view(torch.uint8)
     def same_place(x): return x.untyped_storage().data_ptr()
     def spilled(around):
         """how many bytes an operation changed beside the parts it was to write. around: each one's memory, the part, and what was there"""
@@ -565,7 +568,11 @@ def install(torch):
         streak.add_(1)
         if streak.item() == every: streak.zero_(); scale.mul_(up if (scale * up).float().isfinite() else 1)
         return scale
-    OWN = {"aten::_amp_update_scale_": amp_update_scale, "aten::_cudnn_rnn_flatten_weight": cudnn_flat, "aten::linear_backward": linear_backward, "aten::histc": histc, "aten::cudnn_grid_sampler": grid_sampler, "aten::cudnn_grid_sampler_backward": grid_sampler_backward, "aten::_grouped_mm": grouped_mm, "aten::max_pool2d_backward": pool_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward, "aten::_lstm_mps": lstm_mps,
+    def amp_unscale(grads, bad, by):
+        for x in grads:
+            if not x.isfinite().all(): bad.fill_(1)
+            x.mul_(by)
+    OWN = {"aten::_amp_update_scale_": amp_update_scale, "aten::_amp_foreach_non_finite_check_and_unscale_": amp_unscale, "aten::_cudnn_rnn_flatten_weight": cudnn_flat, "aten::linear_backward": linear_backward, "aten::histc": histc, "aten::cudnn_grid_sampler": grid_sampler, "aten::cudnn_grid_sampler_backward": grid_sampler_backward, "aten::_grouped_mm": grouped_mm, "aten::max_pool2d_backward": pool_backward, "aten::cudnn_batch_norm": batch_norm, "aten::cudnn_batch_norm_backward": batch_norm_backward, "aten::_lstm_mps": lstm_mps,
            "aten::lstm_mps_backward": lstm_mps_backward, "aten::_cudnn_rnn": cudnn_rnn, "aten::_cudnn_rnn_backward": cudnn_rnn_backward}           # one maker's own, and what is the same
     def pieces(op, a, given, out, old):
         """A matrix taken apart has many right answers, of other signs or in another order, but the pieces of each make the matrix again,
@@ -635,7 +642,8 @@ def install(torch):
     def own_noise(x, draw): return draw(x.shape, dtype=torch.float32, device=x.device, generator=noise)
 
     def sparse(xs): return any(is_t(x) and (x.layout is not torch.strided or x.is_nested) for x in xs)       # tables that list only what isn't zero, or have rows of different lengths
-    def skipped(name): count("check_skipped", name)
+    probe = threading.local()                                       # what a check of a call with made-up numbers found, while there is one
+    def skipped(name): getattr(probe, "on", False) or count("check_skipped", name)
 
     class State:                                                    # of a kind of call: its outputs that were judged, and that could not be, or were one number, so far
         def __init__(self, name): self.name, self.good, self.lost, self.blank, self.looks, self.calls, self.next = name, set(), set(), set(), 0, 1, 0
@@ -647,7 +655,6 @@ def install(torch):
                 return self.each(f, args, kw or {})
 
         def each(self, f, args, kw):
-            nonlocal chance
             flat = tree_flatten((args, kw))[0]
             gpu = any(on_gpu(x) for x in flat) or any(type(x) is Device and x.type == real for x in flat)
             if not gpu: return f(*args, **kw)
@@ -657,7 +664,7 @@ def install(torch):
             if CHECK and R["gpu_ops"] == 1: tell()
             name = f._schema.name
             if not CHECK: return self.go(f, args, kw)
-            s = f._schema; att = "scaled_dot_product" in name
+            s = f._schema
             if torch.Tag.nondeterministic_seeded in f.tags:         # many only because they can take dropout
                 given = {a.name: a.default_value for a in s.arguments} | dict(zip([a.name for a in s.arguments], args)) | kw
                 if not any(given.get(n, 1) == 0 for n in ("p", "dropout", "dropout_p", "train", "training")): return self.random(f, args, kw)
@@ -675,6 +682,12 @@ def install(torch):
                 out = self.go(f, args, kw)
                 if not view and name.split("::")[1] not in NO_VALUE and state and state.blank and not CONSTANT.match(name): self.speaks(state, name, results(out, args, kw, written(s), s))
                 return self.jit(name, out, s)
+            return self.judge(f, args, kw, flat, key, more)
+
+        def judge(self, f, args, kw, flat, key, more):
+            """run the operation, and see whether its answer is right"""
+            nonlocal chance
+            s, name = f._schema, f._schema.name; att = "scaled_dot_product" in name
             named = dict(zip([a.name for a in s.arguments], args)) | kw; wrote = written(s)
             parts = {id(x): x for x in tree_flatten([args[i] if i < len(args) else kw.get(s.arguments[i].name) for i in wrote])[0] if on_gpu(x)}
             if (sparse(flat) or sum(x[kept(x)].numel() * max(x.element_size(), 4) for x in flat if is_t(x)) + sum(y[0].numel() * y[0].element_size() for y in map(beside, parts.values()) if y) > MAX or any(n in name for n in NOT_UNIQUE) and not PIECES.match(name)
@@ -708,7 +721,7 @@ def install(torch):
             bad = positions(name[6:], all_named, got, want, ref)
             if not bad and (n := spilled(around)): bad = f"{n} bytes beside the part it was to write changed"
             if not bad and any(on_gpu(x) and id(x) not in parts and same_place(x) not in map(same_place, parts.values()) and x is not named.get("reserve") and not torch.equal(bits(cpu(x)), bits(memo[id(x)])) for x in flat if is_t(x)): bad = "it changed one of its inputs"
-            if "copy" in name and got and got[0].dtype not in EPS and not got[0].is_complex():        # infinity, or more than a whole number can be, has no right answer as one
+            if "copy" in name and got and not got[0].is_floating_point() and not got[0].is_complex():        # infinity, or more than a whole number can be, has no right answer as one
                 x = next((x for x in tree_flatten(cargs)[0][::-1] if is_t(x)), None)
                 if x is not None and x.is_floating_point() and got[0].dtype is not torch.bool and x.shape == want[0].shape:
                     most = torch.iinfo(got[0].dtype); undefined = ~((x >= most.min) & (x < float(most.max + 1))); got[0] = torch.where(undefined, want[0], got[0].detach().cpu())
@@ -742,7 +755,7 @@ def install(torch):
                     if tries == 8: loss = [torch.maximum(x, y) if "cudnn_rnn" in name else x for x, y in zip(own_loss(run, cargs, ckw, loss), loss)]
                     many, op = "_foreach_" in name, name[6:].removeprefix("_foreach_").rstrip("_")                  # the same for each of a list
                     single = torch.Tag.pointwise in f.tags and "backward" not in name
-                    size = [terms(op, {k: v[i] if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]
+                    size = [terms(op, {k: (v[i] if i < len(v) else None) if many and type(v) in (list, tuple) else v for k, v in all_named.items()}, x) if many or i == 0 else None for i, x in enumerate(ref)]
                     if any(x is not None for x in size): hidden = size
                     gone = too_small(s, run, cargs, ckw, all_named, ref, own.to_real())
                     if single and short and re.search("addc|lerp|gelu", name):      # these round what they add up to that format first, which shows where the sum nearly cancels
@@ -759,12 +772,17 @@ def install(torch):
                         bad, room, slack = weigh(long_sum, loss, (torch.float32, long(n, x, d)), hidden, gone=gone)
                         # Numbers much alike drift further, always to one side. Adding them up one by one explains that much, so nobody can tell.
                         if bad and bool(((flat64(got[0]) - ref[0]).abs() <= n * 2**-24 * flat64(x).abs().cumsum(d)).all()): bad, slack = "", [math.inf]
+                    # A sum passes through larger numbers than it ends with, up to that of all its terms without their signs.
+                    if bad and tries == 64 and re.search("mm$|mv$|linear|conv|embedding|index_add|scatter|cumsum|sum$|mean$|dot$", op.removesuffix("_backward")):
+                        whole = exact(run, *tree_map(lambda x: x.abs() if is_t(x) and x.is_floating_point() else x, (cargs, ckw)))
+                        if whole and [x.shape for x in whole] == [x.shape for x in ref]: bad, room, slack = weigh(reach, loss, inner, [flat64(x).abs() for x in whole], gone=gone)
                     if bad and short and not single and all(x.dtype not in EPS or EPS[x.dtype] == EPS[own] for x in got):     # some GPUs also add up in the program's own format
                         far = hidden if "upsample" in op else None      # a position is worked out in 32 bits all the same
                         if hidden and not far: reach = [x if h is None else torch.maximum(x, h.square()) for x, h in zip(reach, hidden)]
                         bad, room, slack = weigh(reach, loss, (own.to_real(), COARSE), far, coarse=True, gone=gone)
             blank = set() if bad else {i for i, r in enumerate(ref) if same(r)}
             lost = {i for i, x in enumerate(slack) if x > LOOSE and i < len(ref) and i not in blank}      # an error that large would have passed
+            if lost and not bad: lost -= self.positive(f, args, kw, key, more)
             if JITTER:
                 least = home_error(f, name, cargs, ckw, want)
                 room = [(max(least, min(rel, plain_level(x.dtype))), rel, size) for (rel, size), x in zip(room, got)]
@@ -774,6 +792,7 @@ def install(torch):
             """Write down what a check found. Each output of a kind of call has to be judged by one of its calls. One that could not be, or
             was one number all over, is looked at again: at the next calls, and then each time there have been twice as many."""
             name = f._schema.name; good = set(range(n)) - set(lost) - set(blank)
+            if getattr(probe, "on", False): probe.good = good if not bad else set(); return out
             with lock:
                 state = states.get(key) or State(str(hash(key))); was = bool(state.lost)
                 state.good |= good; state.lost = (state.lost | set(lost)) - state.good; state.blank = (state.blank | set(blank)) - state.good - state.lost
@@ -793,6 +812,22 @@ def install(torch):
                 sys.stderr.write(f"any-gpu: {f} gave a different answer from the CPU: {bad}\n")
                 tell(mismatch=wrong)
             return self.jit(name, out, f._schema)
+
+        def positive(self, f, args, kw, key, more):
+            """Which outputs this operation gets right on the same tables without their signs. Where the terms of a sum cancel, as in the
+            gradient of a bias before a batch norm, a right answer is hardly more than rounding, and nobody can tell it from a wrong one.
+            Without signs the same work has an answer that anybody can judge, and the real one was as near as rounding allows."""
+            if getattr(probe, "on", False): return set()
+            made = {}
+            def bare(x):
+                if not is_t(x): return x
+                if id(x) not in made: made[id(x)] = once_each(x.detach(), torch.abs) if x.is_floating_point() and x.layout is torch.strided and not x.is_nested else x.detach().clone()
+                return made[id(x)]
+            probe.on, probe.good = True, set()
+            try: a, k = tree_map(bare, args), tree_map(bare, kw); self.judge(f, a, k, tree_flatten((a, k))[0], key, more)
+            except Exception: pass
+            finally: probe.on = False
+            return probe.good
 
         def speaks(self, state, name, got):
             """An output that was one number all over whenever it was looked at isn't in this call: so far nothing judged it."""
