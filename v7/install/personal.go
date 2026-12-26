@@ -102,7 +102,9 @@ func personalCmd(ctx context.Context, args []string, stdin io.Reader, stdout, st
 			if err != nil {
 				return err
 			}
-			return worker.RegisterOff(ctx, c, probe.Local(n), n, Version)
+			p := probe.Local(n)
+			defer p.Close()
+			return worker.RegisterOff(ctx, c, p, n, Version)
 		}); err != nil {
 			return err
 		}

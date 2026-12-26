@@ -212,7 +212,9 @@ func registerWindowsOff(ctx context.Context, config string, n contract.NodeConfi
 		return err
 	}
 	err = runStep(step, "register", "Registering this PC with the fleet, Off", func() error {
-		return worker.RegisterOff(ctx, c, &wsl.Probe{Prober: probe.Local(n), Guest: guest}, n, Version)
+		p := probe.Local(n)
+		defer p.Close()
+		return worker.RegisterOff(ctx, c, &wsl.Probe{Prober: p, Guest: guest}, n, Version)
 	})
 	return errors.Join(err, guest.Close(), wsl.Terminate(ctx, n.WSLDistro))
 }

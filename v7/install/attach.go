@@ -711,7 +711,7 @@ func attachThis(ctx context.Context, at, code string, here, personal bool, stora
 	if err != nil {
 		return err
 	}
-	inv, err := probe.Local(s.Node).Inventory(ctx)
+	inv, err := probe.InventoryFor(ctx, s.Node)
 	if err != nil {
 		return err
 	}

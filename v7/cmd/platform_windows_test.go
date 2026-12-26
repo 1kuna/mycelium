@@ -296,8 +296,10 @@ func startWindowsTrial(t *testing.T, tray io.Reader) (*client.Client, *windowsTr
 		t.Skip("install a test Windows runner and set MYCE_TEST_BOOTSTRAP to its installed myce.exe")
 	}
 	node := windowsTrialNode(root)
+	p := probe.Local(node)
+	t.Cleanup(p.Close)
 	c, cfg, closeTrial, err := windowsTrial(root, node,
-		runtime.New(runtime.Config{StateRoot: node.StateRoot, Launcher: launcher}), probe.Local(node))
+		runtime.New(runtime.Config{StateRoot: node.StateRoot, Launcher: launcher}), p)
 	if err != nil {
 		t.Fatal(err)
 	}
