@@ -577,6 +577,18 @@ type shelf struct {
 	gone  bool
 }
 
+func TestInstallerCustodyWithLiteralCacheRoot(t *testing.T) {
+	c, _, _ := newCache(t)
+	c.root = filepath.Join(c.root, "cache[1]")
+	step := filepath.Join(c.envDir("old"), stepFile)
+	mustWrite(t, step, []byte("{}"), 0600)
+	idle, busy := c.installing()
+	if !busy {
+		idle()
+		t.Fatal("failed to find an outstanding installer in a literal cache path")
+	}
+}
+
 func (s *shelf) Entries() []contract.CacheEntry {
 	if s.gone {
 		return nil
