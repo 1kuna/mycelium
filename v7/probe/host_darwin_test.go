@@ -111,6 +111,9 @@ func TestMetalInventoryRejectsMissingDeviceReading(t *testing.T) {
 		`{"SPDisplaysDataType":null}`,
 		`{"SPDisplaysDataType":[null]}`,
 		`{"SPDisplaysDataType":[{}]}`,
+		`{"SPDisplaysDataType":[{"sppci_bus":"spdisplays_builtin","sppci_model":"test GPU"}]}`,
+		`{"SPDisplaysDataType":[{"spdisplays_mtlgpufamilysupport":"metal","sppci_model":"test GPU"}]}`,
+		`{"SPDisplaysDataType":[{"sppci_bus":false,"spdisplays_mtlgpufamilysupport":"metal"}]}`,
 		`{"SPDisplaysDataType":[{"sppci_bus":"spdisplays_builtin","spdisplays_mtlgpufamilysupport":false}]}`,
 	} {
 		if got, err := readMetalDevices([]byte(body), 16<<30, "test"); err == nil {
