@@ -108,6 +108,10 @@ type Job struct {
 	Inputs    string                `json:"inputs,omitempty"`
 	Common    *contract.SharedFiles `json:"-"`
 	OwnInputs contract.FileManifest `json:"-"`
+
+	// EnvironmentID names Spec.Environment.Files where they are stored, once
+	// for every job that has the same. It is empty until something asked.
+	EnvironmentID string `json:"-"`
 }
 
 // PipelineMember links a stage's ordinary resident jobs and logical item jobs.
@@ -574,6 +578,9 @@ func live(b bool) int {
 }
 
 func (t *Tx) PutJob(j *Job) error {
+	if err := t.putEnvironment(j); err != nil {
+		return err
+	}
 	if err := t.Put(Jobs, j.ID, storedRow(j), j.Spec.Project, live(!j.State.Terminal()), nanos(j.FinishedAt)); err != nil {
 		return err
 	}
