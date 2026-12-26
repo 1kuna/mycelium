@@ -427,15 +427,26 @@ func TestQuietNoticeWithIDOnly(t *testing.T) {
 	if out, err := exec.Command("git", "init", "-q").CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v %s", err, out)
 	}
-	_, url := newFake(t)
-	if err := os.WriteFile("in.bin", make([]byte, 400_000), 0o600); err != nil {
+	f, _ := newFake(t)
+	var attempts atomic.Int32
+	queue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Make the upload wait while quiet so the notice is independent of
+		// how much time the scheduler leaves between upload body reads.
+		if r.Method == http.MethodPost && r.URL.Path == "/api/files/uploads/" && attempts.Add(1) <= 2 {
+			refuse(w, http.StatusServiceUnavailable, "queue_unavailable")
+			return
+		}
+		f.ServeHTTP(w, r)
+	}))
+	defer queue.Close()
+	if err := os.WriteFile("in.bin", []byte("input"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, stderr, code := runCLI(t, url, "", "quiet", "1m", "--rate", "0.1"); code != 0 || !strings.Contains(out, "0.1 MB/s") {
+	if out, stderr, code := runCLI(t, queue.URL, "", "quiet", "1m", "--rate", "0.1"); code != 0 || !strings.Contains(out, "0.1 MB/s") {
 		t.Fatalf("quiet: %d %q %q", code, out, stderr)
 	}
-	out, stderr, code := runCLI(t, url, "", "run", "--portable", "--id-only", "--input", "in.bin", "--", "true")
-	if code != 0 || strings.Count(out, "\n") != 1 || !strings.Contains(stderr, "share 0.1 MB/s") {
+	out, stderr, code := runCLI(t, queue.URL, "", "run", "--portable", "--id-only", "--input", "in.bin", "--", "true")
+	if code != 0 || out != jobID+"\n" || strings.Count(stderr, "share 0.1 MB/s") != 1 {
 		t.Fatalf("run: %d %q %q", code, out, stderr)
 	}
 }
