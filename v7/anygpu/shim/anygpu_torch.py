@@ -841,7 +841,7 @@ def install(torch):
                     if not is_t(x): return x
                     if id(x) not in made: made[id(x)] = once_each(x.detach(), torch.abs) if x.is_floating_point() and x.layout is torch.strided and not x.is_nested else x.detach().clone()
                     return made[id(x)]
-                of = lambda n, x: tree_map(bare, x) if only in n else tree_map(lambda t: t.detach().clone() if is_t(t) else t, x)
+                of = lambda n, x: tree_map(bare, x) if only in n else tree_map(lambda t: once_each(t.detach(), torch.clone) if is_t(t) else t, x)
                 probe.on, probe.good = True, set()
                 try: a, k = tuple(map(of, names, args)), {n: of(n, x) for n, x in kw.items()}; self.judge(f, a, k, tree_flatten((a, k))[0], key, more)
                 except Exception: pass
