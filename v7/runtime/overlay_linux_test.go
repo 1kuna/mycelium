@@ -314,6 +314,24 @@ func TestVolatileAttemptLaunchFailureCleansUpper(t *testing.T) {
 	}
 }
 
+func TestCleanupVolatileTreeRepairsKernelMarker(t *testing.T) {
+	root := filepath.Join(t.TempDir(), ".myce-volatile")
+	marker := filepath.Join(root, "scratch", "work", "incompat", "volatile")
+	if err := os.MkdirAll(marker, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(marker), 0); err != nil {
+		t.Fatal(err)
+	}
+	cleanupVolatileOverlays(&plan{
+		Dirs:             contract.AttemptDirs{Root: filepath.Dir(root)},
+		VolatileOverlays: []contract.EnvironmentOverlay{{Root: filepath.Join(root, "scratch")}},
+	})
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("volatile tree remains after marker cleanup: %v", err)
+	}
+}
+
 func TestVolatileAttemptTwentyGBDoesNotStallPeer(t *testing.T) {
 	if os.Getenv("MYCE_TEST_VOLATILE_LARGE") != "1" {
 		t.Skip("set MYCE_TEST_VOLATILE_LARGE=1 for the 20 GiB dirty-memory trial")

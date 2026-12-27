@@ -80,7 +80,14 @@ func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.Atte
 
 func cleanupVolatileOverlays(p *plan) {
 	for _, view := range p.VolatileOverlays {
-		_ = filepath.WalkDir(view.Root, func(path string, entry os.DirEntry, err error) error {
+		removeVolatileTree(view.Root)
+	}
+	removeVolatileTree(filepath.Join(p.Dirs.Root, ".myce-volatile"))
+}
+
+func removeVolatileTree(root string) {
+	for range 3 {
+		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 			if entry != nil && entry.IsDir() {
 				_ = os.Chmod(path, 0700)
 			}
@@ -89,9 +96,10 @@ func cleanupVolatileOverlays(p *plan) {
 			}
 			return nil
 		})
-		_ = os.RemoveAll(view.Root)
+		if err := os.RemoveAll(root); err == nil || os.IsNotExist(err) {
+			return
+		}
 	}
-	_ = os.Remove(filepath.Join(p.Dirs.Root, ".myce-volatile"))
 }
 
 func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string, stages int, helper string) (err error) {
