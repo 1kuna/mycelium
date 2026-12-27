@@ -722,8 +722,9 @@ ordinary folders and records that reason in the environment status when it
 cannot mount the view. The working directory stays on ordinary storage for
 source, outputs and restart or adoption state. Use `MYCE_WORK_DIR` for tools
 that require an ordinary filesystem.
-Resident pipeline jobs keep their `scratch/pipeline` protocol on ordinary
-storage so the worker and command continue to see the same live files.
+Resident pipelines and translated GPU jobs keep scratch on ordinary storage
+so workers can read live pipeline messages and post-exit translation reports.
+Their temporary directories still use the volatile view.
 
 ### 3.7 Deliberate changes consumers can see
 

@@ -479,8 +479,7 @@ type ProcessSpec struct {
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	OverlayStage    OverlayStage
-	// PreserveScratch keeps the worker's resident protocol visible for jobs
-	// whose command exchanges live files under scratch with the worker.
+	// PreserveScratch keeps worker protocols and post-exit reports on disk.
 	PreserveScratch bool
 	Check           bool     `json:"-"` // an extension's check, before the command
 	ImageCopies     []string // grant only these launch copies from the otherwise masked cache

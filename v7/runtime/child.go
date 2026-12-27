@@ -72,8 +72,9 @@ func parseDeadline(text string) (*time.Duration, error) {
 // Environment mounts attach in confinement before the worker records custody.
 // The launcher still waits for goAhead before starting any payload.
 const (
-	attachAhead     = "attach\n"
-	attachmentReady = "attached\n"
+	attachAhead        = "attach\n"
+	attachmentReady    = "attached\n"
+	attachmentOrdinary = "attached-ordinary\n"
 )
 
 // RunChild runs this process as an attempt child when it was started as
@@ -173,16 +174,17 @@ func readPlan(path string) (*plan, error) {
 // launchStatus is what the launcher reports to the supervisor on fd 3, one
 // JSON line each: the moment main began (Started), then how it ended.
 type launchStatus struct {
-	Detail   string        `json:"detail,omitempty"`
-	Eval     *evalProof    `json:"eval,omitempty"`
-	Ready    bool          `json:"ready,omitempty"`
-	Started  *time.Time    `json:"started,omitempty"`
-	Code     int           `json:"code"`
-	Signaled bool          `json:"signaled,omitempty"`
-	Cause    string        `json:"cause,omitempty"` // private diagnostic for the supervisor
-	Fault    string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
-	Resource string        `json:"resource,omitempty"`
-	Errno    syscall.Errno `json:"errno,omitempty"` // with Detail, all a host's fault says publicly
+	TemporaryFallback bool          `json:"temporary_fallback,omitempty"`
+	Detail            string        `json:"detail,omitempty"`
+	Eval              *evalProof    `json:"eval,omitempty"`
+	Ready             bool          `json:"ready,omitempty"`
+	Started           *time.Time    `json:"started,omitempty"`
+	Code              int           `json:"code"`
+	Signaled          bool          `json:"signaled,omitempty"`
+	Cause             string        `json:"cause,omitempty"` // private diagnostic for the supervisor
+	Fault             string        `json:"fault,omitempty"` // public code when Mycelium, not the command, ended the attempt
+	Resource          string        `json:"resource,omitempty"`
+	Errno             syscall.Errno `json:"errno,omitempty"` // with Detail, all a host's fault says publicly
 }
 
 // Public faults (contract.Exit.Cause).
@@ -472,15 +474,18 @@ func supervise(path string, disposable bool) int {
 	} else {
 		watchHarness()
 	}
+	attachment := attachmentReady
 	lines := bufio.NewScanner(statusR)
 	for lines.Scan() {
 		var line launchStatus
 		switch {
 		case json.Unmarshal(lines.Bytes(), &line) != nil:
+		case line.TemporaryFallback && !ready:
+			attachment = attachmentOrdinary
 		case line.Ready && !ready:
 			ready = true
 			if p.needsAttachment() {
-				if _, err := io.WriteString(exits, attachmentReady); err != nil {
+				if _, err := io.WriteString(exits, attachment); err != nil {
 					ctl.Close()
 					continue
 				}

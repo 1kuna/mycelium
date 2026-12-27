@@ -700,9 +700,31 @@ func TestCommandBeginsOnlyBeforeItsDeadline(t *testing.T) {
 			if late {
 				limit = 200 * time.Millisecond
 			}
-			before := contract.SinceBoot(contract.SystemClock{}) + limit
-			s.StartBefore = func() *time.Duration { return &before }
-			s.Record = func(c contract.Custody) error { return syscall.Kill(c.Leader, syscall.SIGSTOP) }
+			s.StartBefore = func() *time.Duration {
+				before := contract.SinceBoot(contract.SystemClock{}) + limit
+				return &before
+			}
+			s.Record = func(c contract.Custody) error {
+				// kill only queues the stop. An already attached launcher can
+				// receive permission before the supervisor actually stops.
+				if err := syscall.Kill(c.Leader, syscall.SIGSTOP); err != nil {
+					return err
+				}
+				var status syscall.WaitStatus
+				for {
+					_, err := syscall.Wait4(c.Leader, &status, syscall.WUNTRACED, nil)
+					if err == syscall.EINTR {
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					if !status.Stopped() || status.StopSignal() != syscall.SIGSTOP {
+						return fmt.Errorf("supervisor did not stop: %v", status)
+					}
+					return nil
+				}
+			}
 			proc := start(t, New(Config{}), s)
 			if late {
 				time.Sleep(limit)
@@ -1059,7 +1081,7 @@ func TestSlowEnvironmentAttachmentPreservesReadinessAndExit(t *testing.T) {
 			time.Sleep(overlaySetupTimeout + time.Second)
 			_, _ = io.WriteString(supervisor, "exit record\n")
 		}()
-		stream, err := waitForEnvironmentAttachment(t.Context(), exits)
+		stream, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1076,7 +1098,7 @@ func TestStalledEnvironmentAttachmentRefusesRoute(t *testing.T) {
 		exits, supervisor := net.Pipe()
 		defer exits.Close()
 		defer supervisor.Close()
-		_, err := waitForEnvironmentAttachment(t.Context(), exits)
+		_, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 		var refusal *contract.CauseError
 		if !errors.Is(err, os.ErrDeadlineExceeded) || !errors.As(err, &refusal) || refusal.Cause.Code != "launch_unavailable" {
 			t.Fatalf("stalled attachment did not refuse the worker route: %v", err)
@@ -1092,7 +1114,7 @@ func TestEnvironmentAttachmentHonorsLaunchCancellation(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		result := make(chan error, 1)
 		go func() {
-			_, err := waitForEnvironmentAttachment(ctx, exits)
+			_, err := waitForEnvironmentAttachment(ctx, exits, nil)
 			result <- err
 		}()
 		synctest.Wait()
@@ -1116,7 +1138,7 @@ func TestOverlayStartupPreservesSupervisorDiskFull(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits, nil)
 			if err == nil || errors.Is(err, syscall.ENOSPC) != diskFull || errors.Is(err, contract.ErrPublicViewUnavailable) {
 				t.Fatalf("overlay setup error %v, want typed ENOSPC %t", err, diskFull)
 			}
@@ -1199,7 +1221,7 @@ func TestOverlayResourcePrecedesViewFailure(t *testing.T) {
 			if err := json.NewEncoder(supervisor).Encode(rec); err != nil {
 				t.Fatal(err)
 			}
-			_, err = waitForEnvironmentAttachment(t.Context(), exits)
+			_, err = waitForEnvironmentAttachment(t.Context(), exits, nil)
 			var failure *contract.CauseError
 			if !errors.As(err, &failure) || failure.Cause.Code != tc.code || failure.Cause.Class != "host" ||
 				strings.Contains(failure.Cause.Reason, rec.Cause) || errors.Is(err, contract.ErrPublicViewUnavailable) {
@@ -1224,7 +1246,7 @@ func TestEnvironmentAttachmentPreservesEscapedSetupDiagnostic(t *testing.T) {
 		defer supervisor.Close()
 		wrote <- json.NewEncoder(supervisor).Encode(exitRecord{Fault: faultCopy, Cause: diagnostic})
 	}()
-	_, err := waitForEnvironmentAttachment(t.Context(), exits)
+	_, err := waitForEnvironmentAttachment(t.Context(), exits, nil)
 	if !errors.Is(err, contract.ErrImageCopyUnavailable) || !strings.Contains(err.Error(), diagnostic) {
 		t.Fatalf("lost the copy attachment refusal or its diagnostic: %v", err)
 	}

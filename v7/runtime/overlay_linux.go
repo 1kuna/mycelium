@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -16,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"mycelium/v7/contract"
+	"mycelium/v7/localfs"
 	"mycelium/v7/procenv"
 )
 
@@ -25,80 +28,56 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	return r.prepareOverlay(ctx, view, leaseRoot, isolation, int(contract.OverlayStageCount), "overlay-open")
 }
 
-func (r *Runner) prepareVolatileOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot string) error {
-	return r.prepareOverlay(ctx, view, leaseRoot, "unsandboxed", 1, "overlay-open-volatile")
-}
-
 func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.AttemptDirs, preserveScratch bool) ([]contract.EnvironmentOverlay, error) {
-	h, ok := r.host.(linuxHost)
-	if !ok || h.enforcer != "bwrap" {
-		return nil, errors.New("volatile temporary storage requires bubblewrap")
+	base := filepath.Join(dirs.Root, ".myce-volatile")
+	paths := []string{dirs.Tmp}
+	if !preserveScratch && dirs.Scratch != dirs.Tmp {
+		paths = append(paths, dirs.Scratch)
 	}
-	var kernel unix.Utsname
-	if err := unix.Uname(&kernel); err != nil {
+	if err := os.MkdirAll(base, 0700); err != nil {
 		return nil, err
 	}
-	if !supportsRootlessVolatileOverlay(unix.ByteSliceToString(kernel.Release[:])) {
-		return nil, fmt.Errorf("volatile temporary storage requires Linux 5.11 or later")
-	}
-	base := filepath.Join(dirs.Root, ".myce-volatile")
-	seen := map[string]bool{}
 	var views []contract.EnvironmentOverlay
-	for _, item := range []struct{ name, path string }{{name: "tmp", path: dirs.Tmp}} {
-		image := canonical(item.path)
-		if image == "." || image == canonical(dirs.Work) || seen[image] {
+	for _, path := range paths {
+		image := canonical(path)
+		if image == canonical(dirs.Work) {
 			continue
 		}
-		seen[image] = true
-		view := contract.EnvironmentOverlay{Image: image, Root: filepath.Join(base, item.name)}
-		if err := r.prepareVolatileOverlay(ctx, &view, dirs.Root); err != nil {
-			for _, prepared := range views {
-				prepared.Close()
-			}
-			_ = os.RemoveAll(base)
-			return nil, err
-		}
-		views = append(views, view)
-	}
-	if !preserveScratch {
-		image := canonical(dirs.Scratch)
-		if image != "." && image != canonical(dirs.Work) && !seen[image] {
-			seen[image] = true
-			view := contract.EnvironmentOverlay{Image: image, Root: filepath.Join(base, "scratch")}
-			if err := r.prepareVolatileOverlay(ctx, &view, dirs.Root); err != nil {
-				for _, prepared := range views {
-					prepared.Close()
-				}
-				_ = os.RemoveAll(base)
-				return nil, err
-			}
+		// A previous launch's watcher may still be draining in this attempt.
+		// Never reuse its upper, or let its cleanup delete the next one.
+		root, err := os.MkdirTemp(base, "view-")
+		if err == nil {
+			view := contract.EnvironmentOverlay{Image: image, Root: root}
+			err = r.prepareOverlay(ctx, &view, dirs.Root, "unsandboxed", 1, "overlay-open-volatile")
 			views = append(views, view)
+		}
+		if err != nil {
+			for _, view := range views {
+				view.Close()
+			}
+			cleanupVolatileOverlays(&plan{Dirs: dirs, VolatileOverlays: views})
+			return nil, err
 		}
 	}
 	return views, nil
 }
 
 func cleanupVolatileOverlays(p *plan) {
-	for _, view := range p.VolatileOverlays {
-		removeVolatileTree(view.Root)
+	if len(p.VolatileOverlays) == 0 {
+		return
 	}
-	removeVolatileTree(filepath.Join(p.Dirs.Root, ".myce-volatile"))
-}
-
-func removeVolatileTree(root string) {
-	for range 3 {
-		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-			if entry != nil && entry.IsDir() {
-				_ = os.Chmod(path, 0700)
-			}
-			if err != nil {
-				_ = os.Chmod(path, 0700)
-			}
-			return nil
-		})
-		if err := os.RemoveAll(root); err == nil || os.IsNotExist(err) {
-			return
+	base := filepath.Join(p.Dirs.Root, ".myce-volatile")
+	for _, view := range p.VolatileOverlays {
+		if filepath.Dir(view.Root) != base {
+			continue
 		}
+		if err := localfs.RemoveTree(view.Root); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("runtime: discard temporary view: %v", err)
+		}
+	}
+	// Other launches in this attempt own their own subdirectories.
+	if err := os.Remove(base); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTEMPTY) {
+		log.Printf("runtime: discard temporary view directory: %v", err)
 	}
 }
 
@@ -106,8 +85,8 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	if err := r.init(); err != nil {
 		return err
 	}
-	h := r.host.(linuxHost)
-	if h.enforcer != "bwrap" {
+	h, ok := r.host.(linuxHost)
+	if !ok || h.enforcer != "bwrap" {
 		return errors.New("runtime: environment overlay requires bubblewrap")
 	}
 	var kernel unix.Utsname
@@ -168,7 +147,7 @@ func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	}
 
 	// The extra attachment tests the actual sandbox and attach path with
-	// no job code. The other three still refer to this same superblock.
+	// no job code. Every attachment refers to the same superblock.
 	fdsReceived, err := receiveOverlays(fds[0], stages+1)
 	if err != nil {
 		return err
@@ -231,8 +210,6 @@ func supportsRootlessVolatileOverlay(release string) bool {
 	minor, err := strconv.Atoi(parts[1])
 	return err == nil && (major > 5 || major == 5 && minor >= 11)
 }
-
-const overlayAttachments = int(contract.OverlayStageCount) + 1 // includes the mount proof
 
 func receiveOverlays(socket, attachments int) ([]int, error) {
 	var payload [1]byte
@@ -303,6 +280,32 @@ func mountOverlay(image, root string, volatile bool) error {
 	return nil
 }
 
+// The environment attachments are one-use. Retain them on a temporary
+// mount failure and undo only this helper's optional mounts. The same
+// launcher can then proceed on its ordinary directories before custody.
+func attachTemporary(first int, paths []string) error {
+	for i, path := range paths {
+		fd := first + i
+		err := unix.MoveMount(fd, "", unix.AT_FDCWD, path, unix.MOVE_MOUNT_F_EMPTY_PATH)
+		unix.Close(fd)
+		if err == nil {
+			continue
+		}
+		for j := i + 1; j < len(paths); j++ {
+			unix.Close(first + j)
+		}
+		for j := i - 1; j >= 0; j-- {
+			if err := unix.Unmount(paths[j], unix.MNT_DETACH); err != nil {
+				return fmt.Errorf("detach temporary view: %w", err)
+			}
+		}
+		status, _ := json.Marshal(launchStatus{TemporaryFallback: true})
+		_, err = unix.Write(3, append(status, '\n'))
+		return err
+	}
+	return nil
+}
+
 // Executed only inside bubblewrap. Preserve the published path so absolute
 // venv launchers and package paths reach the same overlay for every member.
 func mountEnvironment(args []string, attach bool) error {
@@ -312,6 +315,17 @@ func mountEnvironment(args []string, attach bool) error {
 	// Capabilities are per thread. Exec from the same thread that drops them.
 	goruntime.LockOSThread()
 	for fd := 4; len(args) > 1 && args[0] != "--"; fd++ {
+		if attach && args[0] == "--temporary" {
+			end := slices.Index(args, "--")
+			if end < 2 {
+				return errors.New("runtime: missing temporary overlay paths or command")
+			}
+			if err := attachTemporary(fd, args[1:end]); err != nil {
+				return err
+			}
+			args = args[end:]
+			break
+		}
 		image := args[0]
 		if attach {
 			if err := unix.MoveMount(fd, "", unix.AT_FDCWD, image, unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {

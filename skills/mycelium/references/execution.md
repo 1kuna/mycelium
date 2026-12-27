@@ -27,8 +27,9 @@ ends. The worker falls back to ordinary folders when the view cannot be
 mounted and records that reason in the job environment status. `work/` stays
 on ordinary storage because it contains source, outputs and restart state.
 Tools that require an ordinary filesystem can use `MYCE_WORK_DIR`.
-Resident pipeline jobs keep `scratch/pipeline` on ordinary storage so their
-worker protocol remains visible while the command runs.
+Resident pipelines and translated GPU jobs keep scratch on ordinary storage
+so workers can read live pipeline messages and post-exit translation reports.
+Their temporary directories still use the volatile view.
 
 ## Checkpoints
 

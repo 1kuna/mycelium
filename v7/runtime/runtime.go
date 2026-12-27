@@ -199,25 +199,28 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	// Temporary and scratch files are disposable by contract. Prepare their
 	// volatile views before custody is recorded, so a mount refusal can fall
 	// back to the existing directories without turning into a job failure.
-	if views, err := r.prepareVolatileOverlays(ctx, s.Dirs, s.PreserveScratch); err == nil {
+	temporary := contract.EnvironmentView{Method: "filesystem"}
+	if s.IsolatedBuild {
+		// Its temporary files must stay within the installer volume's
+		// reservation. An upper beside its control records would escape it.
+		temporary.Reason = "temporary files stay on the reserved build volume"
+	} else if views, err := r.prepareVolatileOverlays(ctx, s.Dirs, s.PreserveScratch); err == nil {
 		p.VolatileOverlays = views
-		p.PreparedOverlays = len(views) > 0
-		if s.EnvironmentStatus != nil {
-			method := "filesystem"
-			if len(views) > 0 {
-				method = "overlayfs_volatile"
+		if len(views) > 0 {
+			temporary.Method = "overlayfs_volatile"
+			if s.PreserveScratch {
+				temporary.Reason = "scratch stays on ordinary storage for worker messages and reports"
 			}
-			status := contract.EnvironmentView{Method: method}
-			if s.PreserveScratch && len(views) > 0 {
-				status.Reason = "scratch stays on ordinary storage for the resident pipeline protocol"
-			}
-			s.EnvironmentStatus(status)
 		}
-	} else if s.EnvironmentStatus != nil {
-		s.EnvironmentStatus(contract.EnvironmentView{Method: "filesystem", Reason: "volatile temporary storage is unavailable on this worker"})
+	} else {
+		temporary.Reason = "volatile temporary storage is unavailable on this worker"
 	}
 	cleanupVolatile := len(p.VolatileOverlays) > 0
 	defer func() {
+		// Leases for shared environments remain with their owner across stages.
+		for _, view := range p.VolatileOverlays {
+			view.Close()
+		}
 		if cleanupVolatile {
 			cleanupVolatileOverlays(p)
 		}
@@ -271,9 +274,6 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		err = grantLaunchPlan(p)
 	}
 	if err != nil {
-		for _, lease := range leases {
-			_ = lease.Close()
-		}
 		g.close()
 		return nil, err
 	}
@@ -311,9 +311,6 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
-	}
-	for _, lease := range leases {
-		_ = lease.Close()
 	}
 	relayed := make(chan struct{})
 	go func() {
@@ -361,11 +358,14 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		if _, err := io.WriteString(hold, attachAhead); err != nil {
 			return abort(fmt.Errorf("runtime: begin environment attachment: %w", err))
 		}
-		stream, err := waitForEnvironmentAttachment(ctx, exitR)
+		stream, err := waitForEnvironmentAttachment(ctx, exitR, &temporary)
 		if err != nil {
 			return abort(err)
 		}
 		proc.exits = stream
+	}
+	if s.EnvironmentStatus != nil {
+		s.EnvironmentStatus(temporary)
 	}
 	if err := s.ReleaseSupervisor(proc.Custody(), func() error {
 		// A launch refused before this leaves the server for the next job.
@@ -471,7 +471,7 @@ func (r *Runner) OverlayViewsIdle(root string) error {
 func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 	io.ReadCloser
 	SetReadDeadline(time.Time) error
-}) (io.ReadCloser, error) {
+}, temporary *contract.EnvironmentView) (io.ReadCloser, error) {
 	if err := pipe.SetReadDeadline(time.Now().Add(overlaySetupTimeout)); err != nil {
 		return nil, err
 	}
@@ -499,7 +499,9 @@ func waitForEnvironmentAttachment(ctx context.Context, pipe interface {
 		}
 		return nil, fmt.Errorf("runtime: wait for environment attachment: %w", err)
 	}
-	if string(line) != attachmentReady {
+	if string(line) == attachmentOrdinary && temporary != nil {
+		*temporary = contract.EnvironmentView{Method: "filesystem", Reason: "temporary views could not be attached on this worker"}
+	} else if string(line) != attachmentReady {
 		var rec exitRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			return nil, fmt.Errorf("runtime: read environment attachment status: %w", err)

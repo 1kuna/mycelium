@@ -326,16 +326,6 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 	}
 	for _, h := range pol.Hide {
-		// Volatile overlay upper/work directories are consumed by the
-		// mount helper before a sandboxed launcher enters its namespace.
-		// Hiding them in an unsandboxed launch would replace the real upper
-		// with a tmpfs and defeat disk accounting.
-		if slices.ContainsFunc(p.VolatileOverlays, func(view contract.EnvironmentOverlay) bool {
-			return canonical(h) == canonical(view.Root) ||
-				within(view.Root, canonical(h)) || within(canonical(h), view.Root)
-		}) {
-			continue
-		}
 		info, err := os.Stat(h)
 		if err != nil || !containedIn(bound, h) {
 			continue
@@ -353,7 +343,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	if p.Overlay == nil && pol.PrivateWheelCache != "" {
 		a = append(a, "--tmpfs", pol.PrivateWheelCache)
 	}
-	if p.Overlay == nil || pol.Sandbox {
+	if len(p.launchOverlays()) == 0 || pol.Sandbox {
 		a = append(a, copyBinds...)
 	}
 	if len(p.launchOverlays()) > 0 {
@@ -372,11 +362,18 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			entry = "overlay-attach"
 		}
 		overlay := []string{p.Exe, childArg, entry}
-		for _, view := range p.launchOverlays() {
+		for _, view := range p.overlays() {
 			a = append(a, "--ro-bind", view.Image, view.Image)
 			overlay = append(overlay, view.Image)
 			if !p.PreparedOverlays {
 				overlay = append(overlay, view.Root)
+			}
+		}
+		if len(p.VolatileOverlays) > 0 {
+			// The underlying job directories must stay writable on fallback.
+			overlay = append(overlay, "--temporary")
+			for _, view := range p.VolatileOverlays {
+				overlay = append(overlay, view.Image)
 			}
 		}
 		a = appendOverlayCaps(a)

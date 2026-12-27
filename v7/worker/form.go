@@ -8,6 +8,13 @@ import (
 	"mycelium/v7/contract"
 )
 
+// The pipeline exchanges live messages in scratch/pipeline. GPU forms
+// leave reports in scratch/anygpu for formResult, including after adoption.
+// Keep the established paths visible to workers on either side of an upgrade.
+func workerUsesScratch(l *contract.Launch) bool {
+	return l.Pipeline != nil || gpuForm(l)
+}
+
 func gpuForm(l *contract.Launch) bool {
 	return l.Variant.Form != nil && l.Variant.Form.Kind == contract.FormGPU
 }

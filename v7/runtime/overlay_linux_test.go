@@ -46,6 +46,10 @@ import subprocess
 import sys
 
 tmp, scratch, work = sys.argv[1:]
+mounts = [line.split() for line in open("/proc/self/mountinfo")]
+for directory in (tmp, scratch):
+    assert any(m[4] == directory and "overlay" in m and {"volatile", "fsync=volatile"}.intersection(m[-1].split(","))
+               for m in mounts), [m for m in mounts if m[4] == directory]
 path = os.path.join(tmp, "file")
 with open(path, "w+b") as f:
     f.write(b"volatile")
@@ -60,20 +64,21 @@ os.chdir(tmp)
 sock.bind("socket")
 sock.close()
 with open(os.path.join(scratch, "sparse"), "wb") as f:
-    f.seek(4 << 20)
+    f.seek(5 << 30)
     f.write(b"x")
     f.flush()
     os.fsync(f.fileno())
-direct = os.path.join(tmp, "direct")
-try:
-    fd = os.open(direct, os.O_CREAT | os.O_WRONLY | getattr(os, "O_DIRECT", 0), 0o600)
+    assert os.fstat(f.fileno()).st_size == (5 << 30) + 1
+    assert os.fstat(f.fileno()).st_blocks * 512 < 1 << 20
+def direct_write(directory):
+    fd = os.open(os.path.join(directory, "direct"), os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o600)
     try:
-        os.write(fd, b"x" * 4096)
+        with mmap.mmap(-1, 4096) as aligned:
+            assert os.write(fd, aligned) == 4096
     finally:
         os.close(fd)
-except OSError:
-    with open(os.path.join(work, "direct-fallback"), "wb") as f:
-        f.write(b"direct fallback")
+direct_write(tmp)
+direct_write(scratch)
 source = os.path.join(scratch, "moved")
 dest = os.path.join(work, "moved")
 with open(source, "wb") as f:
@@ -82,6 +87,7 @@ with open(source, "wb") as f:
     os.fsync(f.fileno())
 try:
     os.rename(source, dest)
+    raise AssertionError("expected cross-mount rename")
 except OSError as e:
     if e.errno != errno.EXDEV:
         raise
@@ -95,32 +101,12 @@ try:
     os.fsync(dirfd)
 finally:
     os.close(dirfd)
-nested = os.path.join(scratch, "nested")
-upper = os.path.join(scratch, "nested-upper")
-nested_work = os.path.join(scratch, "nested-work")
-os.makedirs(nested)
-os.makedirs(upper)
-os.makedirs(nested_work)
-mounted = False
-try:
-    subprocess.run(["mount", "-t", "overlay", "overlay", "-o",
-                    "lowerdir=" + work + ",upperdir=" + upper + ",workdir=" + nested_work, nested],
-                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    mounted = True
-except (OSError, subprocess.CalledProcessError):
-    pass
-finally:
-    if mounted:
-        subprocess.run(["umount", nested], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-with open(os.path.join(work, "nested-overlay-fallback"), "wb") as f:
-    f.write(b"nested overlay path")
 if shutil.which("qemu-img") and shutil.which("qemu-io"):
-    image = os.path.join(work, "qemu-direct.qcow2")
-    subprocess.run(["qemu-img", "create", "-f", "qcow2", image, "16M"],
-                   check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(["qemu-io", "-c", "open -o cache.direct=on " + image,
-                    "-c", "write 0 4096"], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    image = os.path.join(scratch, "qemu-direct.qcow2")
+    subprocess.run(["qemu-img", "create", "-f", "qcow2", image, "16M"], check=True)
+    subprocess.run(["qemu-io", "-t", "none", "-f", "qcow2", "-c", "write -P 0x42 0 4096",
+                    "-c", "read -P 0x42 0 4096", image], check=True)
+    print("verified direct QEMU I/O")
 with open(os.path.join(work, "result"), "wb") as f:
     f.write(b"durable output")
     f.flush()
@@ -137,8 +123,14 @@ PY`)
 	if exit := waitExitOf(t, p); exit.Code != 0 {
 		t.Fatalf("volatile attempt failed: %+v\n%s", exit, logs.String())
 	}
+	if _, err := exec.LookPath("qemu-io"); err == nil && !strings.Contains(logs.String(), "verified direct QEMU I/O") {
+		t.Fatal("QEMU did not verify the image in scratch")
+	}
 	if status.Method != "overlayfs_volatile" {
 		t.Fatalf("temporary storage status = %+v", status)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.Dirs.Work, "moved")); err != nil || string(got) != "moved from volatile scratch" {
+		t.Fatalf("moved output = %q, %v", got, err)
 	}
 	if got, err := os.ReadFile(filepath.Join(s.Dirs.Work, "result")); err != nil || string(got) != "durable output" {
 		t.Fatalf("durable output = %q, %v", got, err)
@@ -154,6 +146,29 @@ PY`)
 	}
 }
 
+func startInDepartedWorker(t *testing.T, s contract.ProcessSpec) contract.Custody {
+	t.Helper()
+	data, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), self)
+	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("worker: %v: %s", err, out)
+	}
+	var custody contract.Custody
+	if err := json.Unmarshal(out, &custody); err != nil {
+		t.Fatal(err)
+	}
+	return custody
+}
+
 func TestVolatileAttemptSurvivesWorkerAdoption(t *testing.T) {
 	if sandboxMode().enforcer != "bwrap" {
 		t.Skip("bubblewrap is required for volatile attempt directories")
@@ -166,31 +181,23 @@ while [ ! -e release ]; do
     sleep 0.01
 done
 test "$(cat "$TMPDIR/live")" = live
+printf more >> "$TMPDIR/live"
+test "$(cat "$TMPDIR/live")" = livemore
 printf adopted > result`)
 	s.Isolation = "sandboxed"
 	s.Env[contract.EnvScratch] = s.Dirs.Scratch
 	s.Env["TMPDIR"] = s.Dirs.Tmp
-	var custody contract.Custody
-	s.Record = func(c contract.Custody) error {
-		custody = c
-		return nil
-	}
-	r1 := New(Config{}).(*Runner)
-	p1, err := r1.Start(t.Context(), s)
+	custody := startInDepartedWorker(t, s)
+	var logs logBuf
+	p2, err := New(Config{}).Adopt(t.Context(), custody, &logs, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p1.Kill()
+	defer p2.Kill()
 	waitFor(t, "adoptable command", func() bool {
 		_, err := os.Stat(filepath.Join(s.Dirs.Work, "ready"))
 		return err == nil
 	})
-	r2 := New(Config{}).(*Runner)
-	var logs logBuf
-	p2, err := r2.Adopt(t.Context(), custody, &logs, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if err := os.WriteFile(filepath.Join(s.Dirs.Work, "release"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -214,24 +221,7 @@ while true; do sleep 0.05; done`)
 	s.Env[contract.EnvScratch] = s.Dirs.Scratch
 	s.Env["TMPDIR"] = s.Dirs.Tmp
 	r := New(Config{}).(*Runner)
-	data, err := json.Marshal(s)
-	if err != nil {
-		t.Fatal(err)
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.CommandContext(t.Context(), self)
-	cmd.Env = append(os.Environ(), "RUNTIME_TEST_ROLE=worker", "RUNTIME_TEST_SPEC="+string(data))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("worker: %v: %s", err, out)
-	}
-	var custody contract.Custody
-	if err := json.Unmarshal(out, &custody); err != nil {
-		t.Fatal(err)
-	}
+	custody := startInDepartedWorker(t, s)
 	proc, err := r.Adopt(t.Context(), custody, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -332,6 +322,20 @@ func TestCleanupVolatileTreeRepairsKernelMarker(t *testing.T) {
 	}
 }
 
+func TestLateCleanupKeepsNextLaunch(t *testing.T) {
+	root := t.TempDir()
+	base := filepath.Join(root, ".myce-volatile")
+	next := filepath.Join(base, "next")
+	if err := os.MkdirAll(next, 0700); err != nil {
+		t.Fatal(err)
+	}
+	cleanupVolatileOverlays(&plan{Dirs: contract.AttemptDirs{Root: root},
+		VolatileOverlays: []contract.EnvironmentOverlay{{Root: filepath.Join(base, "old")}}})
+	if _, err := os.Stat(next); err != nil {
+		t.Fatalf("old launch removed the new view: %v", err)
+	}
+}
+
 func TestVolatileAttemptTwentyGBDoesNotStallPeer(t *testing.T) {
 	if os.Getenv("MYCE_TEST_VOLATILE_LARGE") != "1" {
 		t.Skip("set MYCE_TEST_VOLATILE_LARGE=1 for the 20 GiB dirty-memory trial")
@@ -356,7 +360,10 @@ with open("peer", "wb", buffering=0) as f:
 samples.sort()
 print("peer fsync: n=%d p50=%.3fms p99=%.3fms max=%.3fms" %
       (len(samples), samples[len(samples)//2], samples[len(samples)*99//100], samples[-1]))
-assert len(samples) > 1
+assert len(samples) >= 10
+# The opt-in trial runs on a local SSD. Fail on prolonged stalls, even
+# when the peer eventually completes and the writer exits successfully.
+assert samples[len(samples)*99//100] < 250 and samples[-1] < 1000, samples[-10:]
 PY`)
 	peer.Isolation = "sandboxed"
 	var logs logBuf
@@ -373,7 +380,9 @@ PY`)
 	})
 	writer := spec(t, `exec python3 - <<'PY'
 import os
-path = os.path.join(os.environ["TMPDIR"], "twenty-gib")
+tmp = os.environ["TMPDIR"]
+assert any(m[4] == tmp and "overlay" in m and {"volatile", "fsync=volatile"}.intersection(m[-1].split(",")) for m in map(str.split, open("/proc/self/mountinfo")))
+path = os.path.join(tmp, "twenty-gib")
 block = b"x" * (4 << 20)
 with open(path, "wb", buffering=0) as f:
     for i in range(5120):
@@ -388,6 +397,7 @@ PY`)
 	var writerLogs logBuf
 	writer.Logs = &writerLogs
 	started := time.Now()
+	writer.Env["TMPDIR"] = writer.Dirs.Tmp
 	wp := start(t, r, writer)
 	if exit := waitExitOf(t, wp); exit.Code != 0 {
 		t.Fatalf("20 GiB writer failed: %+v, %s", exit, writerLogs.String())
@@ -986,4 +996,109 @@ func TestLegacySupervisorOverlayInvocation(t *testing.T) {
 	if err != nil || string(out) != "upgraded\n" {
 		t.Fatalf("legacy supervisor lost its launch during upgrade: %v, %s", err, out)
 	}
+}
+
+func TestTemporaryAttachRefusal(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("needs bubblewrap")
+	}
+	for _, withImage := range []bool{false, true} {
+		for _, index := range []int{-1, 0, 1} {
+			t.Run(fmt.Sprintf("image=%t/mount=%d", withImage, index), func(t *testing.T) {
+				r := New(Config{}).(*Runner)
+				if err := r.init(); err != nil {
+					t.Fatal(err)
+				}
+				s := spec(t, `set -eu
+echo retained > "$TMPDIR/file"
+echo retained > "$MYCE_SCRATCH_DIR/file"
+if [ -n "${IMAGE:-}" ]; then echo changed > "$IMAGE/test"; fi`)
+				s.Isolation = "sandboxed"
+				s.Env["TMPDIR"] = s.Dirs.Tmp
+				s.Env[contract.EnvScratch] = s.Dirs.Scratch
+				fd := 4 + index
+				if withImage {
+					view := &contract.EnvironmentOverlay{Image: t.TempDir(), Root: filepath.Join(s.Dirs.Scratch, "view")}
+					requireOverlay(t, r, view, s.Dirs.Root, s.Isolation)
+					s.EnvOverlay = view
+					s.Env["IMAGE"] = view.Image
+					s.ReadRoots = []string{view.Image}
+					fd++
+				}
+				// Spoil exactly one launch descriptor after the standalone
+				// proofs. Exercise the real move_mount and rollback.
+				h := r.host.(linuxHost)
+				script := fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *' --temporary '*) exec %d</dev/null;; esac\nexec %q \"$@\"\n", fd, h.tool)
+				wantReason := "attached"
+				if index < 0 {
+					// A kernel or policy refusal during preparation must
+					// have the same ordinary-directory behavior.
+					script = fmt.Sprintf("#!/bin/sh\ncase \" $* \" in *' overlay-open-volatile '*) exit 1;; esac\nexec %q \"$@\"\n", h.tool)
+					wantReason = "unavailable"
+				}
+				h.tool = filepath.Join(t.TempDir(), "bwrap")
+				if err := os.WriteFile(h.tool, []byte(script), 0700); err != nil {
+					t.Fatal(err)
+				}
+				r.host = h
+				var status contract.EnvironmentView
+				s.EnvironmentStatus = func(v contract.EnvironmentView) { status = v }
+				s.Record = func(contract.Custody) error {
+					if status.Method != "filesystem" || !strings.Contains(status.Reason, wantReason) {
+						return fmt.Errorf("no fallback before custody: %+v", status)
+					}
+					return nil
+				}
+				if exit := waitExitOf(t, start(t, r, s)); exit.Code != 0 {
+					t.Fatalf("late fallback: %+v", exit)
+				}
+				for _, dir := range []string{s.Dirs.Tmp, s.Dirs.Scratch} {
+					if b, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(b) != "retained\n" {
+						t.Fatalf("ordinary directory: %q, %v", b, err)
+					}
+				}
+				if withImage {
+					if _, err := os.Stat(filepath.Join(s.EnvOverlay.Root, "upper", "test")); err != nil {
+						t.Fatalf("lost environment overlay: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestNestedOverlayUsesWorkWhenScratchUpperRefused(t *testing.T) {
+	if sandboxMode().enforcer != "bwrap" {
+		t.Skip("needs bubblewrap")
+	}
+	s := spec(t, `set -eu
+exec bwrap --unshare-user --uid 0 --gid 0 --cap-add ALL --dev-bind / / sh -ec '
+    grep -F " $MYCE_SCRATCH_DIR " /proc/self/mountinfo | grep " - overlay " | grep -Eq "(,|=)volatile(,|$)"
+    mkdir lower merged
+    echo lower > lower/source
+    nested() {
+        mkdir "$1/upper" "$1/work"
+        mount -t overlay overlay -o "lowerdir=$PWD/lower,upperdir=$1/upper,workdir=$1/work,userxattr" merged
+    }
+    root="$MYCE_SCRATCH_DIR"
+    if ! nested "$root"; then
+        root="$MYCE_WORK_DIR"
+        nested "$root"
+    fi
+    test "$(stat -f -c %T merged)" = overlayfs
+    test "$(cat merged/source)" = lower
+    echo nested > merged/source
+    test "$(cat "$root/upper/source")" = nested
+    test "$(cat lower/source)" = lower
+    umount merged
+    chmod -R u+rwx "$root/work"
+'`)
+	s.Env[contract.EnvScratch] = s.Dirs.Scratch
+	s.Env["MYCE_WORK_DIR"] = s.Dirs.Work
+	var logs logBuf
+	s.Logs = &logs
+	if e := waitExitOf(t, start(t, New(Config{}), s)); e.Code != 0 {
+		t.Fatalf("nested mount failed: %+v\n%s", e, logs.String())
+	}
+	t.Log(logs.String())
 }
