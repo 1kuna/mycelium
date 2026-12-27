@@ -4494,3 +4494,18 @@ func TestColdTargetOnlyForAnOtherwiseReadyStart(t *testing.T) {
 	m.Sample.Pools[0].FreeBytes = 0
 	check(0)
 }
+
+func TestOverbookedRAMReason(t *testing.T) {
+	m := &machine{v: &contract.MachineView{ID: "a"}, empty: 32 << 30,
+		pools: map[string]*room.Pool{"ram": {Free: -1}}}
+	r := &route{m: m, j: &job{v: &contract.JobView{}}, ram: 8 << 30}
+	p := &pass{now: t0}
+	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "needs 8.0 GiB of RAM,") {
+		t.Fatal(got)
+	}
+	r.j.v.Refusals = contract.Refusals{{Machine: "a", Kind: contract.RefusedRAM, Need: map[string]uint64{"ram": 12 * gb}}}
+	r.opening = 12 << 30
+	if got := p.waitsForRoom(r, &t0).Detail; !strings.HasPrefix(got, "it ran out of memory here before, so it waits for 12.0 GiB of RAM:") {
+		t.Fatal(got)
+	}
+}
