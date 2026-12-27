@@ -325,9 +325,13 @@ func TestAMemberWithoutItsFilesFindsTheQueue(t *testing.T) {
 		of    *seat
 		loses func(*store.Claim) error
 	}{
-		{"home has dropped its copy", home, standby.Forget},
+		{"home's log is gone, and its copy is from before the others joined", home, func(q *store.Claim) error {
+			dir := q.Dir()
+			return errors.Join(os.Remove(dir+"/log.db"), os.RemoveAll(dir+"/log.db-wal"), os.RemoveAll(dir+"/log.db-shm"))
+		}},
+		{"home has dropped its copy", home, func(q *store.Claim) error { return standby.Forget(q, 0) }},
 		{"home has begun anew", home, func(q *store.Claim) error {
-			if err := standby.Forget(q); err != nil {
+			if err := standby.Forget(q, 0); err != nil {
 				return err
 			}
 			n, err := standby.Start(standby.Config{Machine: "home", Queue: q, Joins: true})
@@ -352,6 +356,36 @@ func TestAMemberWithoutItsFilesFindsTheQueue(t *testing.T) {
 		lost.of.start()
 	}
 	f.holds("home", "b", "c")
+
+	// b could have helped c to lead, and no longer knows. So with c off as well,
+	// nothing goes on until c is back.
+	c.stop(syscall.SIGKILL)
+	submit := func(within time.Duration) (id string, err error) {
+		var j contract.Job
+		for start := time.Now(); time.Since(start) < within; time.Sleep(100 * time.Millisecond) {
+			if err = f.call("https://queue", contract.RouteSubmit, contract.Spec{Name: "one", Project: "p", SubmissionKey: "one", Run: contract.RunSpec{Command: []string{"true"}}}, &j); err == nil {
+				break
+			}
+		}
+		return j.ID, err
+	}
+	job, err := submit(time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.stop(syscall.SIGKILL)
+	if err := os.RemoveAll(filepath.Join(filepath.Dir(b.is.DB), store.StandbyDir)); err != nil {
+		t.Fatal(err)
+	}
+	b.start()
+	if _, err := submit(5 * time.Second); err == nil {
+		t.Error("the queue goes on with a member that forgot its votes")
+	}
+	c.start()
+	f.holds("home", "b", "c")
+	if now, err := submit(time.Minute); err != nil || now != job {
+		t.Errorf("job %s is now %q: %v", job, now, err)
+	}
 }
 
 func TestTheQueueMovesBetweenMachines(t *testing.T) {

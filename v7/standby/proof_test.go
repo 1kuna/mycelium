@@ -391,6 +391,21 @@ func TestANewMemberHasNoVote(t *testing.T) {
 	must(t, err)
 	defer other.Close()
 	head := raft.RPCHeader{ProtocolVersion: raft.ProtocolVersionMax, ID: []byte("b"), Addr: []byte(other.LocalAddr())}
+	// A leader from before the loss may have lost to one that the old member voted
+	// for. Its heartbeats go another way than its entries.
+	follows := func(term uint64) {
+		t.Helper()
+		for _, last := range []uint64{0, 3} {
+			var next raft.AppendEntriesResponse
+			err := other.AppendEntries("old", raft.ServerAddress(c.Listen), &raft.AppendEntriesRequest{RPCHeader: head, Term: term, PrevLogEntry: last, PrevLogTerm: min(last, 1)}, &next)
+			if (err == nil) != (term == 5) || next.Success && last != 0 {
+				t.Errorf("a leader of term %d hears %+v, %v", term, next, err)
+			}
+		}
+	}
+	follows(4)
+	n.Admit(5)
+	follows(4)
 	var vote raft.RequestVoteResponse
 	if err := other.RequestVote("old", raft.ServerAddress(c.Listen), &raft.RequestVoteRequest{RPCHeader: head, Term: 5, LastLogIndex: 1, LastLogTerm: 1}, &vote); err == nil || vote.Granted {
 		t.Errorf("it votes: %+v", vote)
@@ -399,10 +414,7 @@ func TestANewMemberHasNoVote(t *testing.T) {
 	if err := other.RequestPreVote("old", raft.ServerAddress(c.Listen), &raft.RequestPreVoteRequest{RPCHeader: head, Term: 5, LastLogIndex: 1, LastLogTerm: 1}, &pre); err == nil || pre.Granted {
 		t.Errorf("it would vote: %+v", pre)
 	}
-	var next raft.AppendEntriesResponse // which is how a leader finds out what it lacks
-	if err := other.AppendEntries("new", raft.ServerAddress(c.Listen), &raft.AppendEntriesRequest{RPCHeader: head, Term: 5, PrevLogEntry: 3, PrevLogTerm: 1}, &next); err != nil || next.Success {
-		t.Errorf("a leader can't reach it: %+v, %v", next, err)
-	}
+	follows(5) // and tells what it lacks
 }
 
 // What a vote from an old log would do: b wins with it, and lacks what home and

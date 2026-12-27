@@ -486,12 +486,16 @@ func cuts(fs *flag.FlagSet, args []string) error {
 	if *alone {
 		size = 1
 	}
-	c := newCluster(*root, size, cmp.Or(os.Getenv("LAB_DELAY"), "0.2ms"))
+	delay := cmp.Or(os.Getenv("LAB_DELAY"), "0.2ms")
+	c := newCluster(*root, size, delay)
 	c.lossy, c.trailing = true, cmp.Or(os.Getenv("LAB_TRAILING"), "300")
 	must(sh("mkdir -p %[1]s/d0/queue && cp %[2]s %[1]s/d0/queue/queue.db", *root, *db))
 	c.start()
 	l := newLoad(c.addresses())
 	l.workers, l.every, l.submits, l.timeout = 8, 100*time.Millisecond, 50*time.Millisecond, 500*time.Millisecond
+	if far, err := time.ParseDuration(delay); err == nil {
+		l.timeout += 20 * far // a submission takes some ways there and back
+	}
 	l.run()
 	for _, at := range l.nodes {
 		probers, _ := strconv.Atoi(cmp.Or(os.Getenv("LAB_PROBERS"), "2"))
