@@ -21,6 +21,7 @@ var completionRetry = webhookTime("json_extract(data, '$.retry_at')")
 func completionDeliveryIndexes() []string {
 	indexes := []string{
 		"CREATE INDEX IF NOT EXISTS jobs_supersedes ON jobs(" + supersedesJob + ") WHERE " + supersedesJob + " IS NOT NULL",
+		"CREATE INDEX IF NOT EXISTS completion_delivery_expiry ON " + CompletionDeliveries + "(finished, id) WHERE finished IS NOT NULL",
 		"CREATE INDEX IF NOT EXISTS completion_delivery_failed ON " + CompletionDeliveries + "(finished) WHERE " + completionPending + " AND " + completionFailed,
 	}
 	return append(indexes, webhookIndexes(CompletionDeliveries, "completion_delivery", "target", completionRetry, "finished", ", id",
@@ -173,18 +174,18 @@ func (t *Tx) RetainsCompletion(id string, cutoff time.Time) (bool, error) {
 
 // ExpireCompletions prunes the durable receipts after the full webhook
 // window, even when configured result retention is shorter.
-func (t *Tx) ExpireCompletions(cutoff time.Time, limit int) error {
+func (t *Tx) ExpireCompletions(cutoff time.Time, limit int) (int, error) {
 	var ids []string
 	if err := t.Scan(CompletionDeliveries, "finished <= ? ORDER BY finished,id LIMIT ?", []any{webhookTimeKey(cutoff), limit}, func(id string, _ []byte) error {
 		ids = append(ids, id)
 		return nil
 	}); err != nil {
-		return err
+		return 0, err
 	}
 	for _, id := range ids {
 		if err := t.Delete(CompletionDeliveries, id); err != nil {
-			return err
+			return 0, err
 		}
 	}
-	return nil
+	return len(ids), nil
 }

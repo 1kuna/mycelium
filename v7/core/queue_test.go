@@ -1060,6 +1060,10 @@ func TestGiveUpAtAndStartByFailVisibly(t *testing.T) {
 	if got := e.job(prod.ID); got.State != contract.StateFailed || got.DiagnosticCode != "start_deadline_exceeded" {
 		t.Fatalf("start window: %s %s", got.State, got.DiagnosticCode)
 	}
+	reply, err := e.q.Wait(e.ctx, contract.WaitRequest{IDs: []string{g.ID}})
+	if err != nil || len(reply.Jobs) != 1 || !reply.Jobs[0].NoStartRecorded {
+		t.Fatalf("expired before start: %+v, %v", reply.Jobs, err)
+	}
 }
 
 // Production with no start_window or start_by has no deadline: it waits for

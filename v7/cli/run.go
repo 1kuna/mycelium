@@ -61,7 +61,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	resumable := f.Bool("resumable", false, "use local file checkpoints for a portable command that saves and restores progress")
 	needs := f.String("needs", "", "project command requirements as a YAML map, for example {platform: [cuda, xpu], host_memory_gb: 8}")
 	lock := f.String("lock", "", "project lock for this command, such as requirements.txt, or none (default: detect; implies --portable)")
-	system := f.String("os", "", "operating system the command needs: macos or linux, optionally with /arm64 or /amd64 (default: detect; implies --portable)")
+	system := f.String("os", "", "restrict a project command to macos or linux[/arm64|/amd64]; omitted allows any compatible target")
 	resolve := f.Bool("resolve", false, "check a project command or entry against live targets without submitting")
 	verified := f.Bool("verified", false, "use only routes that already matched this reference on these inputs")
 	qualify := f.Bool("qualify", false, "repeat a safe command on unverified live targets and compare with --reference; add --verified or --out for a final verified run")
@@ -96,7 +96,7 @@ func run(ctx context.Context, s stdio, args []string) error {
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
-	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
+	key := f.String("key", "", "same key and spec recover even an ended job; use a new key for a fresh run")
 	target := notifyFlag(f)
 	var inputArgs []string
 	f.Func("input", "also send this local file or folder: PATH, or DEST=PATH to rename it (repeatable; an adapter entry takes DEST=PATH files)", func(v string) error {
@@ -196,7 +196,16 @@ func run(ctx context.Context, s stdio, args []string) error {
 		}
 		*portable = true
 	}
-	if len(references) != 0 || *verified || *system != "" {
+	if isSet(f, "os") {
+		if *system == "" {
+			return fail(exitUsage, "--os needs a target, such as macos or linux/arm64")
+		}
+		if useEntry {
+			return fail(exitUsage, "--os is for project commands; set targets or variants in the adapter entry")
+		}
+		*portable = true
+	}
+	if len(references) != 0 || *verified {
 		*portable = true
 	}
 	if *resumable && !*portable {
@@ -349,6 +358,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return fmt.Errorf("submit failed (project %s, submission key %s): %w", spec.Project, spec.SubmissionKey, err)
 	}
+	if *key != "" {
+		terminalSubmission(s.err, job, "a new --key")
+	}
 	if !*idOnly && !*summary {
 		_ = printPortability(s.err, job.Portability)
 	}
@@ -456,13 +468,21 @@ func recoverEntry(ctx context.Context, s stdio, a *authority, o contract.Overrid
 func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Submission, unlock func(), opts entryOptions, uploads map[string]string, job contract.Job) error {
 	var err error
 	sub.Spec.JobPriority = job.Spec.JobPriority
-	if sub.Source != "" && job.State.Terminal() && sub.Spec.Outputs[author.WrittenFiles] != "" {
-		fmt.Fprintln(s.err, job.ID+" already ran exactly this, so here is its saved result. To run it again, for example to time it, add --key NAME")
-	}
+	terminalSubmission(s.err, job, "a new --key")
 	r := receipt{Key: sub.Spec.SubmissionKey, Project: sub.Spec.Project, JobID: job.ID, Status: job.State,
 		FilesExpired: job.FilesExpired, ResultReference: job.OutputRefs, Portability: job.Portability, Spec: sub.Spec, Uploads: uploads}
 	if sub.Receipt != "" {
 		err = author.RecordJob(sub.Receipt, job)
+		if err != nil {
+			cause := "the local receipt could not be updated"
+			switch {
+			case errors.Is(err, os.ErrNotExist):
+				cause = "a local receipt file is missing"
+			case errors.Is(err, os.ErrPermission):
+				cause = "permission denied updating the local receipt"
+			}
+			err = fail(exitInfra, "%s accepted, but %s; next: myce wait %s", job.ID, cause, job.ID)
+		}
 	}
 	unlock()
 	if opts.idOnly {
@@ -489,6 +509,14 @@ func finishEntry(ctx context.Context, s stdio, c *client.Client, sub contract.Su
 		fmt.Fprintf(s.err, "%s submitted: project %s, key %s\n", job.ID, r.Project, r.Key)
 	}
 	return follow(ctx, s, c, job.ID, r.Project, r.Key, true, opts.summary, opts.out)
+}
+
+// A submission acknowledgement can describe a job that already ended.
+func terminalSubmission(out io.Writer, job contract.Job, freshKey string) {
+	if job.State.Terminal() {
+		fmt.Fprintf(out, "%s is already %s. An identical key and spec reuse this job. Use %s for fresh work.\n",
+			job.ID, displayState(job.State), freshKey)
+	}
 }
 
 // registerExtension registers a variant entry's frozen extension, so the
@@ -585,7 +613,12 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		})
 	})
 	if ctx.Err() != nil {
-		return detached(id, project, key)
+		if !last.State.Terminal() {
+			return detached(id, project, key)
+		}
+		if err != nil {
+			return interruptedResult(last, out, "log retrieval")
+		}
 	}
 	if err != nil {
 		var action *waitIntervention
@@ -608,7 +641,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return err
 	}
 	if note := sourceNote(author.JobSource(id)); note != "" {
-		fmt.Fprintln(s.err, id+" ran "+note)
+		fmt.Fprintln(s.err, id+" submitted "+note)
 	}
 	if author.JobReturns(id) {
 		return returned(ctx, s, c, id, last, summary, out)
@@ -643,8 +676,8 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		return err
 	}
 	n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
-	if ctx.Err() != nil {
-		return detached(id, project, key)
+	if err != nil && ctx.Err() != nil {
+		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
 		return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
@@ -678,8 +711,8 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 	}
 	if out != "" && last.State == contract.StateSucceeded {
 		n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
-		if ctx.Err() != nil {
-			return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+		if err != nil && ctx.Err() != nil {
+			return interruptedResult(last, out, "output retrieval")
 		}
 		if err != nil {
 			return fail(exitInfra, "%s succeeded. %s", id, resultRecovery(id, err))
@@ -688,8 +721,8 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return err
 	}
 	note, err := bringBack(ctx, c, id, jobs, out, true)
-	if ctx.Err() != nil {
-		return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
+	if err != nil && ctx.Err() != nil {
+		return interruptedResult(last, out, "output retrieval")
 	}
 	if err != nil {
 		return fail(exitInfra, "%s %s, but its files are not here: %s\nTry again with myce wait %s", id, displayState(j.State), err, id)
@@ -754,6 +787,17 @@ func commandExit(j contract.Job) int {
 		return *cause.ExitCode
 	}
 	return 1
+}
+
+func interruptedResult(last contract.WaitState, out, phase string) error {
+	wait := "myce wait " + last.ID
+	if out != "" && last.State == contract.StateSucceeded {
+		wait += " --out DIR"
+	}
+	if phase == "log retrieval" {
+		wait = "myce logs " + last.ID + " for logs or " + wait
+	}
+	return fail(exitDetached, "%s %s. %s interrupted. Run %s.", last.ID, displayState(last.State), phase, wait)
 }
 
 // detached changes nothing in the queue, even after an uncertain submit.

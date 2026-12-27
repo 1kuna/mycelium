@@ -401,6 +401,7 @@ func (q *Queue) waitState(j *store.Job) contract.WaitState {
 	if j.State.Terminal() {
 		ended := q.record(j)
 		s.Hold, s.PieceHolds, s.Next = ended.Hold, ended.PieceHolds, ended.Next
+		s.NoStartRecorded = ended.NoStartRecorded()
 		return s
 	}
 	if len(j.Children) > 0 {
@@ -710,13 +711,18 @@ func (q *Queue) liveView(now time.Time, seq uint64) (contract.View, map[string]b
 	for _, a := range q.attempts {
 		running[a.Machine] = append(running[a.Machine], q.attemptView(a))
 	}
+	v.Alerts = q.moveAlerts()
 	for _, m := range q.machines {
 		v.Machines = append(v.Machines, q.machineView(m, now, running[m.rec.ID]))
+		if fault := m.rec.RAMFault; fault.Confirmed {
+			v.Alerts = append(v.Alerts, contract.Alert{Code: contract.AlertMemoryUnreadable, Owner: contract.OwnerOperator,
+				Machine: m.rec.ID, Since: fault.Since,
+				Text: m.rec.ID + " cannot read available RAM. New work waits, and the worker cannot act on host memory pressure."})
+		}
 	}
 	for _, e := range q.exts {
 		v.Extensions = append(v.Extensions, e)
 	}
-	v.Alerts = q.moveAlerts()
 	return v, live
 }
 

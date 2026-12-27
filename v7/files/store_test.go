@@ -617,7 +617,9 @@ func TestCapacityRefusesOnlyBelowTheFloor(t *testing.T) {
 }
 
 func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
-	failure := errors.New("index unavailable")
+	// The callback can report a missing index file after the payload rename
+	// succeeds. That error must not be mistaken for a missing upload.
+	var failure error = &os.PathError{Op: "open", Path: "index", Err: os.ErrNotExist}
 	store, err := OpenStore(t.TempDir(), 1, OnStored(func(contract.FileRef) error { return failure }))
 	if err != nil {
 		t.Fatal(err)
@@ -633,9 +635,12 @@ func TestCompletedUploadCanRetryIndexCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.finishUpload(st); !errors.Is(err, failure) {
-		t.Fatalf("completion acknowledged without an indexed blob: %v", err)
+		t.Fatalf("finishing upload returned %v, want index error %v", err, failure)
 	}
 	assertHot(t, store, ref, true)
+	if saved, err := store.readUpload(ref.SHA256); err != nil || saved.Offset != ref.SizeBytes {
+		t.Fatalf("failed index commit lost the completed session: offset %d, error %v", saved.Offset, err)
+	}
 	failure = nil
 	if err := store.finishUpload(st); err != nil {
 		t.Fatal(err)

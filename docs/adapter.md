@@ -63,8 +63,9 @@ platform, Pixi lock and `needs.tools` fit. The first failure on a type where
 the recipe (command, checks, inputs, environment, lock, tools, platform) never
 succeeded is a **coverage finding**: the queue skips that type for the entry
 and requeues elsewhere, and `entry_coverage.findings` in status names the type
-and fix. Any recipe change clears the skips. Targets that are listed must
-name the OS and architecture. Production entries keep explicit targets until each machine kind has accepted
+and fix. Any recipe change clears the skips. Each target names an OS and architecture, for example
+`targets: [{os: linux, arch: arm64, platform: cpu}]`. Use `darwin` for macOS.
+The `myce run --os` flag applies to project commands; entries use their own targets. Production entries keep explicit targets until each machine kind has accepted
 output parity (MY-19, MY-51).
 
 Before submitting, run `myce portability --entry NAME` for coverage and
