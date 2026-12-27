@@ -119,6 +119,16 @@ func TestAttemptBytesCountsAFileOnce(t *testing.T) {
 	if got := attemptBytes(d); got != want {
 		t.Fatalf("a second name for the file made %d bytes into %d", want, got)
 	}
+	upper := filepath.Join(d.Root, ".myce-volatile", "scratch", "upper")
+	if err := os.MkdirAll(upper, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upper, "spill"), make([]byte, 1<<20), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := attemptBytes(d); got < want+1<<20 {
+		t.Fatalf("volatile upper was not counted: %d, want at least %d", got, want+1<<20)
+	}
 }
 
 // What an accepted launch will use stays until its stores hold it. Clearing the

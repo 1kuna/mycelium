@@ -708,12 +708,22 @@ The job side is the Python helper
 defaults (`OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS
 VECLIB_MAXIMUM_THREADS NUMEXPR_NUM_THREADS RAYON_NUM_THREADS GOMAXPROCS`,
 unless `run.env` sets them), `TMPDIR` in its scratch, `MYCE_SCRATCH_DIR`,
+`MYCE_WORK_DIR`,
 `MYCE_PROGRESS_FILE`, `MYCE_INPUT_*`, `MYCE_MODEL_*`,
 `MYCE_SIDECAR_NAME_PORT`, `MYCE_MEMORY_LIMIT_BYTES` when capped, and
 `run.env`. CUDA jobs get `CUDA_VISIBLE_DEVICES` as integer ordinals of the
 job's own device view with `CUDA_DEVICE_ORDER=PCI_BUS_ID` (a single GPU under
 device-node isolation is `0`); XPU and Metal get their platform selectors.
 The command runs in a private attempt folder.
+
+On Linux, `TMPDIR` and `MYCE_SCRATCH_DIR` use a volatile overlay by default
+when the worker's kernel and policy allow it. A worker falls back to the
+ordinary folders and records that reason in the environment status when it
+cannot mount the view. The working directory stays on ordinary storage for
+source, outputs and restart or adoption state. Use `MYCE_WORK_DIR` for tools
+that require an ordinary filesystem.
+Resident pipeline jobs keep their `scratch/pipeline` protocol on ordinary
+storage so the worker and command continue to see the same live files.
 
 ### 3.7 Deliberate changes consumers can see
 

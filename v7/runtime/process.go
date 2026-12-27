@@ -514,6 +514,10 @@ func (p *process) watch(wait func() error) {
 		exit.At = time.Now()
 	}
 	p.g.close()
+	// A killed supervisor cannot run its own deferred cleanup. Once the
+	// process group is proven empty, discard its volatile upper layers before
+	// publishing completion so a worker restart never adopts stale scratch.
+	cleanupVolatileOverlays(p.plan)
 	if p.plan.GPUServer != "" {
 		os.RemoveAll(p.plan.GPUServer) // the server went with the tree
 	}

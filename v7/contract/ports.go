@@ -479,6 +479,9 @@ type ProcessSpec struct {
 	EnvOverlay      *EnvironmentOverlay
 	SidecarOverlays []EnvironmentOverlay
 	OverlayStage    OverlayStage
+	// PreserveScratch keeps the worker's resident protocol visible for jobs
+	// whose command exchanges live files under scratch with the worker.
+	PreserveScratch bool
 	Check           bool     `json:"-"` // an extension's check, before the command
 	ImageCopies     []string // grant only these launch copies from the otherwise masked cache
 	OverlayRoot     string   // extra trusted upper-directory root for extension preparation
@@ -510,6 +513,9 @@ type ProcessSpec struct {
 	// Observe makes a suspended local supervisor available to the memory
 	// sampler before Record. It conveys no authority to run the command.
 	Observe func(Process) `json:"-"`
+	// EnvironmentStatus lets the runner record whether disposable temporary
+	// storage used a volatile view or the ordinary directories on this host.
+	EnvironmentStatus func(EnvironmentView) `json:"-"`
 }
 
 // ReleaseSupervisor makes custody durable before giving the supervisor

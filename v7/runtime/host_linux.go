@@ -112,7 +112,7 @@ const shm = "/dev/shm"
 // while the worker runs, so each launch tries it, in a few milliseconds.
 func (h linuxHost) ownShm(p *plan) []string {
 	uses := slices.Concat([]string{p.Exe, p.Dirs.Root}, p.Policy.Write, p.Policy.Read, p.Policy.ReadOnly, p.Policy.InputPaths, p.Policy.ImageCopies)
-	for _, view := range p.overlays() {
+	for _, view := range p.launchOverlays() {
 		uses = append(uses, view.Image, view.Root)
 	}
 	if slices.ContainsFunc(canonicalAll(uses), func(path string) bool { return within(canonical(shm), path) }) {
@@ -326,6 +326,16 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 		}
 	}
 	for _, h := range pol.Hide {
+		// Volatile overlay upper/work directories are consumed by the
+		// mount helper before a sandboxed launcher enters its namespace.
+		// Hiding them in an unsandboxed launch would replace the real upper
+		// with a tmpfs and defeat disk accounting.
+		if slices.ContainsFunc(p.VolatileOverlays, func(view contract.EnvironmentOverlay) bool {
+			return canonical(h) == canonical(view.Root) ||
+				within(view.Root, canonical(h)) || within(canonical(h), view.Root)
+		}) {
+			continue
+		}
 		info, err := os.Stat(h)
 		if err != nil || !containedIn(bound, h) {
 			continue
@@ -346,7 +356,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 	if p.Overlay == nil || pol.Sandbox {
 		a = append(a, copyBinds...)
 	}
-	if p.Overlay != nil {
+	if len(p.launchOverlays()) > 0 {
 		if pol.Sandbox {
 			// Mount before the PID sandbox enters its descendant user
 			// namespace. Its regular launcher then binds the merged view.
@@ -362,7 +372,7 @@ func confineArgv(p *plan, launcher []string) ([]string, error) {
 			entry = "overlay-attach"
 		}
 		overlay := []string{p.Exe, childArg, entry}
-		for _, view := range p.overlays() {
+		for _, view := range p.launchOverlays() {
 			a = append(a, "--ro-bind", view.Image, view.Image)
 			overlay = append(overlay, view.Image)
 			if !p.PreparedOverlays {

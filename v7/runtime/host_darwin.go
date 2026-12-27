@@ -132,7 +132,7 @@ func mountEnvironment([]string, bool) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 
-func openEnvironmentOverlay([]string) error {
+func openEnvironmentOverlay([]string, int, bool) error {
 	return fmt.Errorf("runtime: environment overlays require Linux")
 }
 

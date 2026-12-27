@@ -21,7 +21,80 @@ import (
 
 // PrepareOverlay creates one mount and keeps detached attachments for setup,
 // qualification and execution. A failed mount still carries its diagnostic.
-func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string) (err error) {
+func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string) error {
+	return r.prepareOverlay(ctx, view, leaseRoot, isolation, int(contract.OverlayStageCount), "overlay-open")
+}
+
+func (r *Runner) prepareVolatileOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot string) error {
+	return r.prepareOverlay(ctx, view, leaseRoot, "unsandboxed", 1, "overlay-open-volatile")
+}
+
+func (r *Runner) prepareVolatileOverlays(ctx context.Context, dirs contract.AttemptDirs, preserveScratch bool) ([]contract.EnvironmentOverlay, error) {
+	h, ok := r.host.(linuxHost)
+	if !ok || h.enforcer != "bwrap" {
+		return nil, errors.New("volatile temporary storage requires bubblewrap")
+	}
+	var kernel unix.Utsname
+	if err := unix.Uname(&kernel); err != nil {
+		return nil, err
+	}
+	if !supportsRootlessVolatileOverlay(unix.ByteSliceToString(kernel.Release[:])) {
+		return nil, fmt.Errorf("volatile temporary storage requires Linux 5.11 or later")
+	}
+	base := filepath.Join(dirs.Root, ".myce-volatile")
+	seen := map[string]bool{}
+	var views []contract.EnvironmentOverlay
+	for _, item := range []struct{ name, path string }{{name: "tmp", path: dirs.Tmp}} {
+		image := canonical(item.path)
+		if image == "." || image == canonical(dirs.Work) || seen[image] {
+			continue
+		}
+		seen[image] = true
+		view := contract.EnvironmentOverlay{Image: image, Root: filepath.Join(base, item.name)}
+		if err := r.prepareVolatileOverlay(ctx, &view, dirs.Root); err != nil {
+			for _, prepared := range views {
+				prepared.Close()
+			}
+			_ = os.RemoveAll(base)
+			return nil, err
+		}
+		views = append(views, view)
+	}
+	if !preserveScratch {
+		image := canonical(dirs.Scratch)
+		if image != "." && image != canonical(dirs.Work) && !seen[image] {
+			seen[image] = true
+			view := contract.EnvironmentOverlay{Image: image, Root: filepath.Join(base, "scratch")}
+			if err := r.prepareVolatileOverlay(ctx, &view, dirs.Root); err != nil {
+				for _, prepared := range views {
+					prepared.Close()
+				}
+				_ = os.RemoveAll(base)
+				return nil, err
+			}
+			views = append(views, view)
+		}
+	}
+	return views, nil
+}
+
+func cleanupVolatileOverlays(p *plan) {
+	for _, view := range p.VolatileOverlays {
+		_ = filepath.WalkDir(view.Root, func(path string, entry os.DirEntry, err error) error {
+			if entry != nil && entry.IsDir() {
+				_ = os.Chmod(path, 0700)
+			}
+			if err != nil {
+				_ = os.Chmod(path, 0700)
+			}
+			return nil
+		})
+		_ = os.RemoveAll(view.Root)
+	}
+	_ = os.Remove(filepath.Join(p.Dirs.Root, ".myce-volatile"))
+}
+
+func (r *Runner) prepareOverlay(ctx context.Context, view *contract.EnvironmentOverlay, leaseRoot, isolation string, stages int, helper string) (err error) {
 	if err := r.init(); err != nil {
 		return err
 	}
@@ -75,7 +148,7 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 	sender := os.NewFile(uintptr(fds[1]), "environment overlay sender")
 	argv := []string{h.tool, "--die-with-parent", "--unshare-user", "--dev-bind", "/", "/", "--ro-bind", image, image}
 	argv = appendOverlayCaps(argv)
-	cmd := procenv.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, "overlay-open", image, root)...)
+	cmd := procenv.CommandContext(ctx, argv[0], append(argv[1:], "--", r.exe, childArg, helper, image, root)...)
 	cmd.Env, cmd.Dir = []string{}, "/"
 	// The helper's copy of the lease survives a worker crash until the
 	// helper closes its mounts and socket. A replay can then remove the view.
@@ -88,14 +161,14 @@ func (r *Runner) PrepareOverlay(ctx context.Context, view *contract.EnvironmentO
 
 	// The extra attachment tests the actual sandbox and attach path with
 	// no job code. The other three still refer to this same superblock.
-	fdsReceived, err := receiveOverlays(fds[0])
+	fdsReceived, err := receiveOverlays(fds[0], stages+1)
 	if err != nil {
 		return err
 	}
-	for i := range prepared.Mounts {
+	for i := 0; i < stages; i++ {
 		prepared.Mounts[i] = os.NewFile(uintptr(fdsReceived[i]), "environment mount")
 	}
-	proof := os.NewFile(uintptr(fdsReceived[len(fdsReceived)-1]), "environment mount proof")
+	proof := os.NewFile(uintptr(fdsReceived[stages]), "environment mount proof")
 	defer proof.Close()
 	probeView := contract.EnvironmentOverlay{Image: image, Root: root}
 	p := &plan{Exe: r.exe, Overlay: &probeView, PreparedOverlays: true, Policy: policy{
@@ -153,9 +226,9 @@ func supportsRootlessVolatileOverlay(release string) bool {
 
 const overlayAttachments = int(contract.OverlayStageCount) + 1 // includes the mount proof
 
-func receiveOverlays(socket int) ([]int, error) {
+func receiveOverlays(socket, attachments int) ([]int, error) {
 	var payload [1]byte
-	control := make([]byte, unix.CmsgSpace(4*overlayAttachments))
+	control := make([]byte, unix.CmsgSpace(4*attachments))
 	n, size, flags, _, err := unix.Recvmsg(socket, payload[:], control, unix.MSG_CMSG_CLOEXEC)
 	if err != nil {
 		return nil, err
@@ -168,7 +241,7 @@ func receiveOverlays(socket int) ([]int, error) {
 	if err != nil {
 		return nil, err
 	}
-	if n != 1 || payload[0] != 1 || flags&unix.MSG_CTRUNC != 0 || len(mounts) != overlayAttachments {
+	if n != 1 || payload[0] != 1 || flags&unix.MSG_CTRUNC != 0 || len(mounts) != attachments {
 		for _, fd := range mounts {
 			unix.Close(fd)
 		}
@@ -180,13 +253,13 @@ func receiveOverlays(socket int) ([]int, error) {
 // openEnvironmentOverlay runs only inside the privileged, rootless mount
 // helper. Moving each detached attachment into a launch namespace consumes
 // that attachment. All attachments share one volatile overlay superblock.
-func openEnvironmentOverlay(args []string) error {
+func openEnvironmentOverlay(args []string, stages int, volatile bool) error {
 	if len(args) != 2 {
 		return errors.New("runtime: overlay open needs an image and an attempt directory")
 	}
 	image, root := args[0], args[1]
 	goruntime.LockOSThread()
-	if err := mountOverlay(image, root, true); err != nil {
+	if err := mountOverlay(image, root, volatile); err != nil {
 		return err
 	}
 	var mounts []int
@@ -195,7 +268,7 @@ func openEnvironmentOverlay(args []string) error {
 			unix.Close(fd)
 		}
 	}()
-	for range overlayAttachments {
+	for range stages + 1 {
 		fd, err := unix.OpenTree(unix.AT_FDCWD, image, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
 		if err != nil {
 			return fmt.Errorf("open environment mount: %w", err)

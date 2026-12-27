@@ -138,7 +138,9 @@ func RunChild() {
 			err = mountEnvironment(args, false)
 		}
 	case "overlay-open":
-		err = openEnvironmentOverlay(os.Args[3:])
+		err = openEnvironmentOverlay(os.Args[3:], int(contract.OverlayStageCount), true)
+	case "overlay-open-volatile":
+		err = openEnvironmentOverlay(os.Args[3:], 1, true)
 	case "overlay-set", "overlay-attach":
 		err = mountEnvironment(os.Args[3:], os.Args[2] == "overlay-attach")
 	default:
@@ -287,15 +289,17 @@ func supervise(path string, disposable bool) int {
 	if err != nil {
 		return fault(err)
 	}
+	defer cleanupVolatileOverlays(p)
 	if p.needsAttachment() != (line == attachAhead) {
 		return fault(errors.New("the worker and supervisor disagree on environment attachment"))
 	}
 	// Keep worker control, output, diagnostics and exit (0–3), then one
-	// mount and one lease per prepared overlay, and the attempt lease.
+	// mount and one lease per prepared environment or volatile overlay, and
+	// the attempt lease.
 	// Only mounts go to the launcher.
 	first := 4
 	if p.PreparedOverlays {
-		first += 2 * len(p.overlays())
+		first += 2 * len(p.launchOverlays())
 	}
 	if p.needsAttachment() {
 		syscall.CloseOnExec(first)
@@ -350,7 +354,7 @@ func supervise(path string, disposable bool) int {
 	}
 	var mounts, leases []*os.File
 	if p.PreparedOverlays {
-		n := len(p.overlays())
+		n := len(p.launchOverlays())
 		for i := range n {
 			fd := 4 + i
 			syscall.CloseOnExec(fd)

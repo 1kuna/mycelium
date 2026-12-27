@@ -196,6 +196,26 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	if err := r.host.admit(p); err != nil {
 		return nil, launchError(err, launchUnavailable)
 	}
+	// Temporary and scratch files are disposable by contract. Prepare their
+	// volatile views before custody is recorded, so a mount refusal can fall
+	// back to the existing directories without turning into a job failure.
+	if views, err := r.prepareVolatileOverlays(ctx, s.Dirs, s.PreserveScratch); err == nil {
+		p.VolatileOverlays = views
+		p.PreparedOverlays = len(views) > 0
+		if s.EnvironmentStatus != nil {
+			method := "filesystem"
+			if len(views) > 0 {
+				method = "overlayfs_volatile"
+			}
+			status := contract.EnvironmentView{Method: method}
+			if s.PreserveScratch && len(views) > 0 {
+				status.Reason = "scratch stays on ordinary storage for the resident pipeline protocol"
+			}
+			s.EnvironmentStatus(status)
+		}
+	} else if s.EnvironmentStatus != nil {
+		s.EnvironmentStatus(contract.EnvironmentView{Method: "filesystem", Reason: "volatile temporary storage is unavailable on this worker"})
+	}
 	views := (&plan{Overlay: s.EnvOverlay, SidecarOverlays: s.SidecarOverlays}).overlays()
 	var mounts, leases []*os.File
 	for _, view := range views {
@@ -203,6 +223,13 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 			return nil, fmt.Errorf("%w: prepared overlay attachment missing", contract.ErrPublicViewUnavailable)
 		}
 		mounts = append(mounts, view.Mounts[s.OverlayStage])
+		leases = append(leases, view.Lease)
+	}
+	for _, view := range p.VolatileOverlays {
+		if view.Mounts[contract.OverlayMain] == nil || view.Lease == nil {
+			return nil, fmt.Errorf("runtime: volatile overlay attachment missing")
+		}
+		mounts = append(mounts, view.Mounts[contract.OverlayMain])
 		leases = append(leases, view.Lease)
 	}
 	p.PreparedOverlays = len(mounts) > 0
@@ -238,6 +265,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 		err = grantLaunchPlan(p)
 	}
 	if err != nil {
+		for _, lease := range leases {
+			_ = lease.Close()
+		}
 		g.close()
 		return nil, err
 	}
@@ -275,6 +305,9 @@ func (r *Runner) start(ctx context.Context, s contract.ProcessSpec) (contract.Pr
 	}
 	for _, mount := range mounts {
 		_ = mount.Close()
+	}
+	for _, lease := range leases {
+		_ = lease.Close()
 	}
 	relayed := make(chan struct{})
 	go func() {

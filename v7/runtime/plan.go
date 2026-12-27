@@ -35,11 +35,15 @@ type plan struct {
 	// LogStart is where this tree's output begins in the root's log, which
 	// earlier trees started in the same root (an environment build's steps)
 	// appended to first.
-	LogStart         int64                         `json:"log_start,omitempty"`
-	StreamLogsOnly   bool                          `json:"stream_logs_only,omitempty"`
-	Policy           policy                        `json:"policy"`
-	Overlay          *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
-	SidecarOverlays  []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
+	LogStart        int64                         `json:"log_start,omitempty"`
+	StreamLogsOnly  bool                          `json:"stream_logs_only,omitempty"`
+	Policy          policy                        `json:"policy"`
+	Overlay         *contract.EnvironmentOverlay  `json:"environment_overlay,omitempty"`
+	SidecarOverlays []contract.EnvironmentOverlay `json:"sidecar_overlays,omitempty"`
+	// VolatileOverlays are the attempt's TMPDIR and MYCE_SCRATCH_DIR. They
+	// use a detached volatile mount in the launch namespace and are omitted
+	// when the host cannot prepare one.
+	VolatileOverlays []contract.EnvironmentOverlay `json:"volatile_overlays,omitempty"`
 	Exe              string                        `json:"exe"`
 	PreparedOverlays bool                          `json:"prepared_overlays,omitempty"` // supervisor inherits mount and lease FDs
 	GPUServer        string                        `json:"gpu_server,omitempty"`        // the folder of the GPU server in this tree
@@ -54,6 +58,10 @@ func (p *plan) overlays() []contract.EnvironmentOverlay {
 		return p.SidecarOverlays
 	}
 	return append([]contract.EnvironmentOverlay{*p.Overlay}, p.SidecarOverlays...)
+}
+
+func (p *plan) launchOverlays() []contract.EnvironmentOverlay {
+	return append(p.overlays(), p.VolatileOverlays...)
 }
 
 type member struct {
