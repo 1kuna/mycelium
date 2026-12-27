@@ -166,6 +166,16 @@ since deadlines would pass at once if the queue ran there.
    new database must still be exactly as the leader made it.
    A leader that loses its place exits, drops what was never confirmed, and
    comes back as a standby.
+
+   Where the filesystem can clone the database, the new leader does that
+   on demand. Elsewhere a follower prepares the working file in the background.
+   It writes a hot page once per batch, when the distinct changes reach
+   about one second of repairs on the slow disk in the trial (10 MB).
+   At election it checks the authoritative pages and compares every byte
+   of the prepared file, replacing stale or missing pages and truncating
+   any excess. Nothing depends on the hints surviving a crash. A prepared
+   file has never been open to SQLite. The next start discards it.
+
 5. A member keeps a checksum of every page and saves them with its synced point.
    Log entries carry one too. A leader proves every page while it makes its
    working database, and a standby reads its copy once a day. A file that isn't
@@ -175,6 +185,14 @@ since deadlines would pass at once if the queue ran there.
    begins, and what follows writes them again. So a leader that just restarted
    sends one too, before it knows how much of its own log is confirmed: the
    receiver may be the one it needs for that.
+
+   While a copy is in flight the sender keeps its starting point, even
+   after the last byte leaves, until the receiver has installed the file
+   and acknowledged enough entries to fit in the ordinary retained log.
+   A failed RPC releases the hold. The sender shortens the log as usual
+   if retaining it would eat into the disk floor or growth reserve.
+   If new entries arrive faster than the receiver can store them, it
+   will need more bandwidth or a quieter period to catch up.
 7. A large commit goes through the log in 4 MB pieces. A standby writes none of
    it before it has the last one. If the leader dies halfway, the next leader's
    first entry makes everyone drop the pieces.
@@ -320,6 +338,10 @@ The key is stored in two places only: beside the database at the queue's home,
 and in the NAS folder of its files. The database names the key it needs, so a
 wrong one is never used and never replaces the right one. The other members get
 it from the queue over TLS while they belong to the group, and keep it in memory.
+A newly elected member that missed the key asks its peers concurrently
+over their authenticated link. Another member can supply the key it still
+has in memory while the home is frozen. The recipient checks the key ID
+against its own file before accepting it.
 If all members restart at once, one without the key can win the vote. It
 hands the queue to a member that has the key, or waits until it can read it
 from the NAS or the home is back. A home that is up but can't run the queue still

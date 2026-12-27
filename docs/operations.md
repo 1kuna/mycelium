@@ -1659,12 +1659,19 @@ default. Use it on generated data until the remaining build steps are done.
 has #4178, and turn it off before you install an earlier one.**
 In earlier releases two members can win the same vote, and both then confirm work
 that the other never sees. One such member in a group does no harm. Two do.
+The leader checks the voting addresses in replication replies before
+granting votes. It refuses a second shared address. That safeguard cannot
+stop two voters replaced in place by old binaries from talking to each other.
 
 After a restart, the queue picks up to two other machines and gives each a full
 copy. Their workers set that up. Members reach each other on the port above the
 one other machines join at. Open both in each member's firewall, which usually
 takes an administrator. `queue_holders` in `myce health --json` lists the
-members, which of them vote, and how far behind each one is. To keep a machine
+members, which of them vote, and how far behind each one is. A follower's
+`preparation` reads `ready` when it can clone the working database or has
+prepared one, `preparing` while copying or refreshing, and `no room` or
+`unavailable` when the full copy may have to wait until election. A planned
+restart prefers a ready, up-to-date voter. To keep a machine
 out, set a [`queue` rule](scheduling.md). A machine whose clock is more than two
 minutes off most others holds no copy.
 
