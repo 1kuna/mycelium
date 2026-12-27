@@ -441,11 +441,20 @@ func (c *ColdTier) eachMinute(ctx context.Context, root *os.Root, paused func() 
 func (c *ColdTier) makeRoom(ctx context.Context, root *os.Root, paused func() bool, readyOnly bool) error {
 	l := &c.copies
 	now := c.clock.Now()
-	if readyOnly && now.Before(l.nextRoom) {
+	if now.Before(l.nextRoom) {
 		return nil
 	}
-	l.nextRoom = now.Add(time.Minute)
+	if !readyOnly {
+		// This pass may itself start a long copy. Its transfer time
+		// must not be charged as time spent checking for room.
+		l.nextRoom = now.Add(time.Minute)
+	}
 	count, bytes, err := c.demote(ctx, paused, readyOnly)
+	if readyOnly {
+		// Leave the transfer at least as much time as this check took.
+		end := c.clock.Now()
+		l.nextRoom = end.Add(max(time.Minute, end.Sub(now)))
+	}
 	if count > 0 {
 		log.Printf("queue: cold tier demoted %d verified blobs (%d content bytes)", count, bytes)
 	}

@@ -2,6 +2,7 @@ package files
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -317,6 +319,18 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, readyOnly boo
 	if err != nil {
 		return 0, 0, err
 	}
+	if readyOnly {
+		// Short reads first so a single large verification cannot delay
+		// every smaller one. Keep oldest first among equal sizes.
+		now := c.clock.Now()
+		refs = slices.DeleteFunc(refs, func(ref contract.FileRef) bool {
+			f := c.copies.get(ref.SHA256)
+			return !f.hot || f.cold == nil || now.Before(f.cold.ready)
+		})
+		slices.SortStableFunc(refs, func(a, b contract.FileRef) int {
+			return cmp.Compare(a.SizeBytes, b.SizeBytes)
+		})
+	}
 	root, err := c.openShare()
 	if err != nil {
 		return 0, 0, err
@@ -335,9 +349,11 @@ func (c *ColdTier) demote(ctx context.Context, paused func() bool, readyOnly boo
 		if f := c.copies.get(ref.SHA256); c.hot.bad(ref.SHA256) || f.tries > 0 && (f.cold == nil || f.cold.checked) {
 			continue // it failed: copying it again comes first, and removing it waits for the next scan
 		}
-		previous, known := c.copies.cold(ref.SHA256)
-		if readyOnly && (!known || c.clock.Now().Before(previous.ready)) {
-			continue
+		previous, _ := c.copies.cold(ref.SHA256)
+		if readyOnly {
+			if _, busy := c.mutations.Load(ref.SHA256); busy {
+				continue // checked again after reading, before unlinking
+			}
 		}
 		prepared, removed, err := c.demoteOne(ctx, root, ref, paused, worker, leave[ref.SHA256], readyOnly)
 		if errors.Is(err, errColdPaused) {
@@ -433,6 +449,9 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 		}
 		if c.ends(ctx, root, err) {
 			return false, false, err
+		}
+		if readyOnly {
+			return false, false, nil // distrust already queued the repair
 		}
 		current = nil // the share works and this copy doesn't: make it again
 	}

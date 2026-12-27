@@ -1016,4 +1016,52 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 			}
 		})
 	}
+	t.Run("slow and busy candidates", func(t *testing.T) {
+		s, c, _, clock := secondCopies(t)
+		s.disk = roomy
+		busy := store(t, s, "in use")
+		slow := store(t, s, strings.Repeat("s", 1024))
+		small := store(t, s, "x")
+		copyAll(t, c)
+		clock.Advance(coldMinAge - time.Minute)
+		large := store(t, s, strings.Repeat("x", 4*mib))
+		c.mutations.Store(busy.SHA256, struct{}{})
+		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
+		c.disk = func(*os.Root) (uint64, uint64, error) {
+			forceCold(s)
+			return roomy("")
+		}
+		var checks []time.Time
+		c.Visited(func() (map[string]bool, error) {
+			if _, done := c.copies.cold(large.SHA256); !done {
+				checks = append(checks, clock.Now())
+			}
+			return nil, nil
+		})
+		const cost = 2 * time.Minute
+		var finished time.Time
+		verify := c.verify
+		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
+			if _, done := c.copies.cold(large.SHA256); !done {
+				switch ref {
+				case busy:
+					t.Error("read a visibly busy copy")
+				case slow:
+					assertHot(t, s, small, false)
+					clock.Advance(cost)
+					finished = clock.Now()
+					// Became busy during read-back. The final check must still win.
+					c.mutations.Store(slow.SHA256, struct{}{})
+				}
+			}
+			return verify(root, path, ref, ctx, turn)
+		}
+		copyAll(t, c)
+		assertHot(t, s, busy, true)
+		assertHot(t, s, slow, true)
+		assertHot(t, s, small, false)
+		if finished.IsZero() || len(checks) < 3 || checks[2].Sub(finished) < cost {
+			t.Fatalf("checks %v did not give the transfer %v after %v", checks, cost, finished)
+		}
+	})
 }
