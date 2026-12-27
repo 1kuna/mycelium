@@ -28,11 +28,6 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, RemoveCopy(path))
-		}
-	}()
 	defer localfs.BackgroundIO()()
 	if err := d.usable(); err != nil {
 		return 0, err
@@ -56,7 +51,16 @@ func (d *DB) Backup(ctx context.Context, path string) (seq uint64, err error) {
 	if err := RoomFor(pages*pageSize, path); err != nil {
 		return 0, err
 	}
-	if err := createPrivate(path); err != nil {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, RemoveCopy(path))
+		}
+	}()
+	if err := f.Close(); err != nil {
 		return 0, err
 	}
 	err = conn.Raw(func(raw any) error {

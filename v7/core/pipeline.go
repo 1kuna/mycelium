@@ -39,7 +39,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		ready, units, busy, total int
 		queued                    []*store.Job
 		serving                   []*store.Attempt
-		disk                      map[string]contract.DiskRetry
+		disk                      contract.Refusals
 	}
 	stages := map[pipelineStageKey]*demand{}
 	active := map[contract.AttemptRef]bool{}
@@ -75,15 +75,13 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 		}
 		// Replicas share the same stage input requirements. A new
 		// physical job ID must not bypass an outstanding volume refusal.
-		for host, retry := range j.DiskRetries {
-			if m := q.machines[host]; m != nil && !retry.Waiting(&contract.MachineView{Sample: m.sample, Ready: m.ready, Cached: m.cached}) {
+		for _, r := range j.Refusals {
+			if m := q.machines[r.Machine]; r.Kind != contract.RefusedDisk ||
+				m != nil && !r.Lacks(&contract.MachineView{Sample: m.sample, Ready: m.ready, Cached: m.cached}) {
 				continue
 			}
-			if d.disk == nil {
-				d.disk = make(map[string]contract.DiskRetry)
-			}
-			if old, ok := d.disk[host]; !ok || old.At.Before(retry.At) {
-				d.disk[host] = retry
+			if d.disk.Disk(r.Machine).At.Before(r.At) {
+				d.disk = d.disk.With(r)
 			}
 		}
 		ref := contract.AttemptRef{Job: j.ID, Attempt: j.Attempt}
@@ -152,10 +150,10 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 			if j.Priority != parent.Priority {
 				w.setPriority(w.job(j.ID), parent.Priority)
 			}
-			for host, retry := range d.disk {
-				if old, ok := j.DiskRetries[host]; !ok || old.At.Before(retry.At) {
-					w.job(j.ID).DiskRetries = d.disk
-					break
+			for _, r := range d.disk {
+				if j.Refusals.Disk(r.Machine).At.Before(r.At) {
+					j = w.job(j.ID)
+					j.Refusals = j.Refusals.With(r)
 				}
 			}
 		}
@@ -163,7 +161,7 @@ func (q *Queue) stagePipelineResidents(w *txn, nextID func() string) error {
 			idle, _ := time.ParseDuration(stage.IdleTimeout)
 			spec := stage.Job
 			spec.JobPriority = parent.Priority
-			resident := &store.Job{ID: nextID(), Spec: spec, DiskRetries: d.disk, Pipeline: &store.PipelineMember{
+			resident := &store.Job{ID: nextID(), Spec: spec, Refusals: d.disk, Pipeline: &store.PipelineMember{
 				PipelineJob: contract.PipelineJob{Pipeline: key.parent, Stage: stage.Name},
 				Index:       key.index,
 				Launch:      &contract.PipelineLaunch{PipelineBatch: stage.Batch, IdleTimeout: idle, Outputs: spec.Outputs},

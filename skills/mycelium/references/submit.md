@@ -56,7 +56,8 @@ new `--key`.
   several arguments. The runs share one upload, can use several machines at
   once and don't stop each other.
 - **Tools.** A `pixi.lock` in the root, or the only one in the folder of the
-  script you run, supplies its tools. Without one, Mycelium supplies the tools
+  script you run, supplies its tools. If it lacks a `uv` or Node command that
+  yours names, Mycelium adds it for this job. Without a lock, Mycelium supplies the tools
   the command names, itself or in the shell scripts it runs, such as ffmpeg,
   Node, Go or uv. The project's own file sets the version: `go.mod` or
   `go.work`, `.nvmrc`, `.node-version`, `.python-version`, `.tool-versions`,
@@ -69,6 +70,7 @@ new `--key`.
   projects run through `uv run` with their development groups.
 - **System.** Use `--os macos` or `--os linux` if the suite only works there.
 - **Xcode.** `myce run --os macos -- xcodebuild ...` goes to a Mac with a full Xcode. If a script calls `xcodebuild`, add `--needs '{tools: [xcodebuild]}'`. Builds there are unsigned, so pass `CODE_SIGNING_ALLOWED=NO`.
+- **iOS Simulator.** On a plain Mac job account with an installed runtime, use `myce run --os macos -- xcodebuild test -scheme Sample -destination 'platform=iOS Simulator,name=iPhone 17'` with a supported device name. The job creates the device. Direct `xcrun simctl` also requests full Xcode. If a script calls either tool, declare `--needs '{tools: [xcodebuild]}'` and use the names on `PATH`. Keep create, boot and test together. The device set goes away with the job.
 - **Services.** Databases, containers and installed apps aren't supplied. Tests
   that need them behave as they would on a machine without them.
 
@@ -146,8 +148,9 @@ new `--key`.
   must also have the command's own tool unless the lock is known to install
   it: a Python or Node interpreter, an npm package's `bin` entry, or a pinned
   `pytest` or `torch` for `pytest` and `torchrun`. For another locked Python
-  tool use `python3 -m TOOL`. With `uv.lock` or `pixi.lock` Myce doesn't
-  check for the tool, so list it with `--needs '{tools: [make]}'`.
+  tool use `python3 -m TOOL`. With `pixi.lock` the worker must have a common
+  tool, such as ffmpeg, that the lock doesn't install. Myce doesn't check for
+  others, or for any with `uv.lock`, so list those with `--needs '{tools: [make]}'`.
   A Python lock other than Pixi needs a version from `.python-version`,
   `requires-python` or a command such as `python3.12`.
   A command such as `python3.12 measure.py` or a `#!/usr/bin/env python3.12`
@@ -181,7 +184,8 @@ new `--key`.
   check their service `PATH` first. They also find `nvcc` under `CUDA_HOME`,
   `CUDA_PATH` or `/usr/local/cuda`, and `icpx` under `ONEAPI_ROOT` or
   `/opt/intel/oneapi`. Only attempts requesting the compiler get its
-  extra paths. If `tool_path_conflict` names a tool, remove the job's
+  extra paths, and a locked environment with another SYCL version than the
+  installed `icpx` only sees that compiler if the job requests it. If `tool_path_conflict` names a tool, remove the job's
   PATH override or the conflicting command in its locked environment.
   The resolve report lists a single recipe under `discovery.inferred.native_build`
   or multiple recipes under `discovery.inferred.native_builds`. A CPU source
@@ -365,9 +369,9 @@ YAML
 myce run --entry pixi-task
 ```
 
-Workers install with Pixi 0.81.0 (`pixi install --locked`) and never solve.
-A stale lock, or one from an older Pixi, is refused with
-`job_environment_invalid`: run `pixi lock` with 0.81.0 or later and commit.
+Workers run `pixi install --frozen` with Pixi 0.81.0 and use the submitted
+lock as written. After editing the manifest, run `pixi lock` and commit the
+updated files. Use a lock format the worker supports.
 npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 
 An npm recipe freezes `package-lock.json` and the adjacent `package.json`. If both `pixi.toml` and `pixi.lock` are present beside them, Mycelium installs the default Pixi environment first and uses its tools before the worker’s tools. Without that Pixi layer, only machines with `node` and `npm` on their worker’s `PATH` can take the job. The default environment’s locked platforms determine eligible operating systems and architectures when the lock declares them. It runs `npm ci` from the frozen recipe and links the read-only package tree as `node_modules` in the package directory inside the attempt’s staged work tree. A different `run.workdir` inside that tree also gets the link for commands that use `./node_modules`. For a lock from outside the staged tree, the worker links the packages at the in-tree workdir or work root. Existing `node_modules` entries take precedence. Node’s ESM imports and CommonJS `require` resolve packages through normal directory lookup, and package executables are on `PATH`. Keep runtime writes in the attempt’s writable directories.

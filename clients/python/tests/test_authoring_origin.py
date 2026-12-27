@@ -11,6 +11,17 @@ from mycelium import APIError, Client, EntryPreparationError
 
 
 class AuthoringOriginTests(unittest.TestCase):
+    def test_malformed_needs_reports_value_error(self):
+        client = Client(token="fixture")
+        with self.assertRaisesRegex(ValueError, "needs must be a mapping"):
+            client.submit({"name": "example", "project": "example", "needs": "cuda"})
+
+    def test_null_needs_reaches_the_queue(self):
+        client = Client(token="fixture")
+        with patch.object(client, "_call", return_value={"id": "job"}) as call:
+            client.submit({"name": "example", "project": "example", "needs": None})
+        self.assertIsNone(call.call_args.args[2]["needs"])
+
     def test_yaml_and_extension_readers_label_submissions(self):
         try:
             import yaml  # noqa: F401
@@ -73,6 +84,16 @@ class AuthoringOriginTests(unittest.TestCase):
         self.assertEqual(receipt["job_id"], "job")
         command = run.call_args.args[0]
         self.assertEqual(command[command.index("--notify") + 1], "orch")
+
+    def test_run_entry_rejects_string_arguments_before_submission(self):
+        prepared = subprocess.CompletedProcess([], 0, stdout='{"job_id":"job"}', stderr="")
+        with patch.dict(os.environ, {"MYCE_TOKEN": "fixture"}, clear=True), \
+                patch("mycelium.client.subprocess.run", return_value=prepared) as run:
+            client = Client("http://example.invalid")
+            for args in ("--count=2", b"--count=2"):
+                with self.subTest(args=args), self.assertRaisesRegex(ValueError, "args must be a sequence"):
+                    client.run_entry("demo", args=args, wait=False, myce="myce")
+            self.assertEqual(run.call_count, 0)
 
     def test_run_command_uses_argv_and_keeps_resolve_diagnostics(self):
         with patch.dict(os.environ, {"MYCE_TOKEN": "fixture", "MYCE_NOTIFY": "ambient",
@@ -139,6 +160,26 @@ class AuthoringOriginTests(unittest.TestCase):
             self.assertNotIn("--queue", flags)  # An explicit queue drops the installed certificate pin.
             self.assertNotIn("MYCE_TOKEN", run.call_args.kwargs["env"])
             self.assertNotIn("installed-secret", command)
+
+    def test_malformed_pipeline_stages_name_the_field(self):
+        client = Client(token="fixture")
+        with patch.object(client, "_call") as call:
+            with self.assertRaisesRegex(ValueError, r"pipeline\.stages must be a list"):
+                client.submit({"pipeline": {"stages": 2}})
+            call.assert_not_called()
+
+    def test_yaml_path_checks_stage_shape_before_freezing_locks(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("install yaml extra")
+        client = Client(token="fixture")
+        with tempfile.TemporaryDirectory() as folder, patch.object(client, "_call") as call:
+            path = Path(folder, "job.yaml")
+            path.write_text("pipeline:\n  stages: 2\n")
+            with self.assertRaisesRegex(ValueError, r"pipeline\.stages must be a list"):
+                client.submit(path)
+            call.assert_not_called()
 
     def test_pipeline_inputs_are_file_references(self):
         client = Client(token="fixture")

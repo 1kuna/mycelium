@@ -59,9 +59,16 @@ func openSlot() (*os.File, error) {
 		return nil, err
 	}
 	dir := filepath.Join(account.HomeDir, "Library", "Caches")
-	// A Mycelium job's account has no home to write to.
-	if scratch := os.Getenv(contract.EnvScratch); scratch != "" && account.HomeDir == "/var/empty" {
-		dir = scratch
+	if account.HomeDir == "/var/empty" {
+		// The gate clears Mycelium's variables and gives the job a private HOME.
+		dir = os.Getenv(contract.EnvScratch)
+		if dir == "" {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return nil, err
+			}
+			dir = filepath.Join(home, "Library", "Caches")
+		}
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err

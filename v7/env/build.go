@@ -204,7 +204,9 @@ func (c *Cache) pixiActivation(ctx context.Context, pixi, name, dir string, envi
 	}
 	lines := strings.Split(string(output.tail), "\n")
 	for i := len(lines) - 1; i >= 0 && hook.Variables == nil; i-- {
-		_ = json.Unmarshal([]byte(strings.TrimSpace(lines[i])), &hook)
+		if err := json.Unmarshal([]byte(lines[i]), &hook); err != nil {
+			hook.Variables = nil
+		}
 	}
 	if hook.Variables == nil {
 		return nil, nil, fmt.Errorf("pixi shell-hook printed no activation: %.1024s", output.tail)
@@ -314,7 +316,7 @@ func buildEnv(root, dir string) map[string]string {
 	downloads := filepath.Join(root, "downloads")
 	return procenv.Base(os.Environ(), map[string]string{
 		"HOME": dir, "TMPDIR": filepath.Join(dir, ".tmp"), "LANG": "C.UTF-8",
-		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, "python"),
+		"UV_CACHE_DIR": filepath.Join(downloads, "uv"), "UV_PYTHON_INSTALL_DIR": filepath.Join(root, pythonDir),
 		"UV_PROJECT_ENVIRONMENT": filepath.Join(dir, "venv"), "UV_LINK_MODE": "copy",
 		"PIXI_CACHE_DIR": filepath.Join(downloads, "pixi"), "PIXI_NO_PROGRESS": "true", "npm_config_update_notifier": "false",
 	})

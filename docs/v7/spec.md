@@ -163,6 +163,13 @@ scenario suite (`internal/scenario`, `TestScenario*` in `internal/myce` and
   it to `spec.files[".myce-source.tar"].sha256` in the receipt printed by
   `myce run --entry NAME`. The archive itself is not copied into the work
   directory. This digest covers the archive bytes before input overlays.
+  A source over 1 MiB can travel in parts of about 4 MiB, named
+  `.myce-source.tar.NNNNNN`, so an edit resends and stores only the parts it
+  touches. A file of 4 MiB or more travels alone, and no other part exceeds
+  8 MiB. `.myce-source.tar` then only records a digest of the parts, so its
+  digest still changes with any file. The default submission key covers the
+  parts too. A worker that does not report `source_parts` is never given
+  such a job.
   Git sources are frozen from a resolved tree, with no commit ID in the
   archive's file reference. The environment variable is absent when there
   is no source archive. Job and activation environment settings cannot set it.
@@ -219,7 +226,7 @@ the [older scheduling model](scheduling-model.md).
    can't resume there. A machine that is off, silent, out of disk or not lending
    is waited for or passed over.
 3. **One estimate per (work, variant, machine)** from package `learn`: duration
-   and spread, success (accepted ÷ attributed ends), setup, memory peaks,
+   and spread, success with one virtual acceptance, setup, memory peaks,
    measured cores and save time. What was measured there comes first, then what
    the same job takes elsewhere, then what jobs usually take, so every route has
    a price. No benchmark, probe or forecast feeds it (MY-49).
@@ -260,6 +267,22 @@ the [older scheduling model](scheduling-model.md).
     everything that can start.
 13. **Unproven forms are tried on what is left**, on machines no waiting job can
     use as it is ([GPU forms](../scheduling.md#gpu-forms)).
+14. **One answer to "is there room?"** Package `room` counts it, for the planner,
+    the check that delivers a grant, the worker's check before a launch and its
+    builds. Production counts for all it was granted, and so does everything on
+    its machine, so nothing there can grow into its room. Elsewhere, a job whose
+    size was a guess counts for what it uses plus the growth its rate predicts.
+    Every launch on its way is charged. A guess that proves too small is the
+    worker's to put right, at once and without the queue
+    ([who makes room](memory-model.md#who-makes-room)). Where a worker can't do
+    that, everything counts in full.
+15. **One record of a refusal.** When a machine can't take a job, or runs out of
+    room under it, the queue keeps why and what the machine showed then
+    (`contract.Refusal`). The job stays away until the machine shows something
+    else, such as more room or another worker, or until its wait is over, which
+    grows each time in a row. The planner, the check at delivery and builds read
+    that one record, and it goes once the job starts there. Only the count of runs
+    stopped as the RAM ran out stays, until a run there ends in another way.
 
 At delivery the queue checks only what may have changed since the plan: memory,
 disk, slots, exclusive use and limits. Busier processors never withdraw a start.
@@ -353,7 +376,9 @@ maintenance:
   the queue's replies take well over what is usual for that machine at rest.
 - **Shared interactive host** (MY-62, MY-45): lends a small measured slice at
   background priority only when ordinary hosts can't take the work. Its
-  RAM follows the same memory stop rule as other hosts.
+  RAM follows the same memory stop rule as other hosts. It keeps no job's files,
+  only environments, in at most a fifth of the disk room from a quarter above
+  the floor.
 
 ### 2.7 Software
 
@@ -520,6 +545,12 @@ status codes and error codes. Specifics a writer can miss:
   `X-Myce-Completion-Target`. A new job whose target has no completion
   registration in its project is refused with `completion_target_unregistered`.
   The Python client safely replays keyed submissions after a lost reply.
+- `POST /api/submissions` looks up a pending submission by `project`,
+  `submission_key` and the folded spec's `fingerprint`. It returns the
+  public job, 404 for no bound job or 409 for a different fingerprint.
+  It never creates a job. A client that refuses an older frozen source
+  can recover an accepted job without sending any source or lock files.
+  If lookup is unavailable, retry with the same key.
 - `POST /api/jobs/{id}/notify` takes `{"project":"p","target":"done"}`
   under job control authorization. It binds the parent job to a completion
   receiver in its owning project and returns `{"delivery_id":"job-completion/JOB"}`.
@@ -556,7 +587,8 @@ status codes and error codes. Specifics a writer can miss:
   attempt was granted its devices whole, so no other attempt shared them,
   false when it could share them, absent when no attempt was granted.
 - `POST /api/wait`: up to 256 IDs; long-polls up to `seconds` and returns as
-  soon as any job's revision passes its `after` value.
+  soon as any job's revision passes its `after` value. The reply's `queue_time`
+  is the queue's RFC3339 clock reading when it read the returned job states.
 - Full job replies follow [job-v2](../schemas/job-v2.schema.json). MY-78
   replaces the project-level `priority_policy` with the job's effective
   scheduling priority in `spec.job_priority`. Cancel and ledger replies use
@@ -941,8 +973,9 @@ and short transactions.
 **Functionality.** §2.4 entire. `pour` is a pure function: no I/O, no clock reads (time is
 `Snapshot.Now`), deterministic for a given snapshot. `learn` folds
 observations into estimates: decayed mean and spread of accepted run time,
-success over attributed ends, setup from measured build and check seconds and
-staged bytes over the machine's measured staging rate, memory v2 E per pool
+success as (decayed acceptances + 1) ÷ (decayed attributed ends + 1), setup
+from measured build and check seconds and staged bytes over the machine's
+measured staging rate, memory v2 E per pool
 (window of the last 20 clean runs per work and platform family; R5 doubling
 after a stop over E or a kernel kill), measured cores and save time. A
 fingerprint change resets that machine's setup term.

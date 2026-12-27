@@ -104,7 +104,7 @@ func ReadReport(dir string) (Report, error) {
 		if err != nil {
 			return out, err
 		}
-		var r struct {
+		var r *struct {
 			Refused  []string `json:"refused"`
 			Checked  int      `json:"checked"`
 			Random   int      `json:"random_ops"`
@@ -112,6 +112,9 @@ func ReadReport(dir string) (Report, error) {
 		}
 		if err := json.Unmarshal(b, &r); err != nil {
 			return out, fmt.Errorf("translation report: %w", err)
+		}
+		if r == nil {
+			return out, fmt.Errorf("translation report: expected a JSON object")
 		}
 		out.Loaded = true
 		out.Checked, out.Random = out.Checked+r.Checked, out.Random+r.Random

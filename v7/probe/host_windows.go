@@ -64,9 +64,11 @@ type owner struct {
 	ac, cool bool
 }
 
-func ownerSignals() owner { return owner{ac: true, cool: true} }
+func ownerSignals(context.Context) owner { return owner{ac: true, cool: true} }
 
 type pressureReading struct{}
+
+func (pressureReading) close() {}
 
 func openPressure() pressureReading          { return pressureReading{} }
 func (pressureReading) read(time.Time) bool  { return false }

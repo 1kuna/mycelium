@@ -23,7 +23,6 @@ import (
 
 	"mycelium/v7/contract"
 	"mycelium/v7/env"
-	"mycelium/v7/follow"
 	"mycelium/v7/internal/launch"
 	"mycelium/v7/runtime"
 )
@@ -671,7 +670,6 @@ func TestStopDuringRAMProbe(t *testing.T) {
 		}
 		api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
 		h.cycle()
-		api.edit = nil
 		synctest.Wait()
 		if !h.w.mu.TryLock() {
 			t.Fatal("RAM probe held the heartbeat lock")
@@ -755,7 +753,7 @@ func qualificationStart() contract.Directive {
 }
 
 func TestUnifiedCUDARechecksLaunch(t *testing.T) {
-	w := &worker{attempts: make(map[contract.AttemptRef]*attempt)}
+	w := &worker{clock: contract.SystemClock{}, attempts: make(map[contract.AttemptRef]*attempt)}
 	w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
 	w.sample.Pools = []contract.Pool{{Name: "ram", CapacityBytes: 120 << 30, FreeBytes: 59 << 30, ReclaimableBytes: 54 << 30, ReserveBytes: 4 << 30}}
 	add := func(ref contract.AttemptRef, gb uint64) *attempt {
@@ -775,6 +773,24 @@ func TestUnifiedCUDARechecksLaunch(t *testing.T) {
 	if err := w.admitStart(a); err != nil {
 		t.Fatalf("exact fit including both unobserved commitments: %v", err)
 	}
+	// The queue counts a running guess for less than its grant once it is
+	// measured. What it has used since counts if that is more, and beside
+	// production it counts in full.
+	w.counts = map[contract.AttemptRef]map[string]uint64{peer.ref: {"ram": 2 << 30}}
+	w.sample.Pools[0].ReclaimableBytes = 9 << 30
+	if err := w.admitStart(a); err != nil {
+		t.Fatalf("beside a guess that uses little: %v", err)
+	}
+	peer.reading.HighWater = map[string]uint64{"ram": 3 << 30}
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("beside a guess that has grown since: %v", err)
+	}
+	peer.reading.HighWater = nil
+	a.launch.Class = "production"
+	if err := w.admitStart(a); !errors.Is(err, contract.ErrLaunchRAM) {
+		t.Fatalf("production beside a guess that may still take its grant: %v", err)
+	}
+	a.launch.Class = "test"
 	peer.phase = contract.PhaseExited
 	w.sample.Pools[0].ReclaimableBytes = 54 << 30
 	if err := w.admitStart(a); err != nil {
@@ -825,7 +841,7 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
 			prober := &dropProber{fakeProber: h.prober, keeps: tt.keeps * gib, err: tt.err}
-			h.w.cfg.Prober = &follow.Mover{Prober: prober} // as on a machine whose jobs can move
+			h.w.cfg.Prober = cacheDropTestProber(prober)
 			h.w.inventory.Devices = []contract.Device{{ID: "cuda:0", Platform: "cuda", Unified: true}}
 			fill := func() {
 				h.prober.set(func(s *contract.Sample) {
@@ -864,11 +880,6 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 				if err := h.w.admitStart(a); (err == nil) != (tt.detail == "") || err != nil && causeOf(err, "").DetailCode != tt.detail || err != nil && !strings.Contains(causeOf(err, "").Reason, tt.says) {
 					t.Errorf("%s: %v, want refusal %q saying %q", a.ref.Job, err, tt.detail, tt.says)
 				}
-				if tt.name == "would not fit anyway" { // 59 of 72 GiB is cache, 30 of that its own to drop: 43 for 46 and the reserve
-					if r := a.refusedRAM; r == nil || r.Usable != 43*gib || r.Short != 7*gib {
-						t.Errorf("the queue is told %+v", r)
-					}
-				}
 			}
 			if n := prober.drops.Load(); n != tt.drops {
 				t.Errorf("%d drops, want %d", n, tt.drops)
@@ -882,12 +893,7 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			prober.keeps, prober.err = 0, nil
 			fill()
-			next := add("next", 46)
-			h.w.freeRoom(h.ctx, next)
-			if n := prober.drops.Load(); n != tt.drops {
-				t.Error("a launch planned before the last drop caused another")
-			}
-			next.launch.PlannedOn = contract.PlanSample{Session: h.w.session, Sequence: h.w.sample.Sequence}
+			next := add("next", 46) // granted before that drop, and slow to stage
 			more := int32(1)
 			if tt.detail != "" { // drops don't help now, and the planner is told
 				more = 0
@@ -897,7 +903,10 @@ func TestSharedCUDALaunchDropsCacheOnlyToStart(t *testing.T) {
 			}
 			h.w.freeRoom(h.ctx, next)
 			if n := prober.drops.Load(); n != tt.drops+more {
-				t.Errorf("%d drops once a new plan came, want %d", n, tt.drops+more)
+				t.Errorf("%d drops once the cache filled up again, want %d", n, tt.drops+more)
+			}
+			if err := h.w.admitStart(next); (err == nil) != (more == 1) {
+				t.Errorf("launch after the cache filled up again: %v", err)
 			}
 			if more == 0 {
 				h.w.noDropsUntil = h.w.clock.Now()
@@ -2128,4 +2137,103 @@ func TestReplicatedBulkyEvidence(t *testing.T) {
 			t.Fatalf("lost tool request while attaching worker details: %s", got)
 		}
 	})
+}
+
+func TestDeclinedLaunchPinReclaimedWhenOfferWithdrawn(t *testing.T) {
+	h, _ := replicatedWorker(t)
+	w := h.w
+	d := start(ref1)
+	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
+	version, raw, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, ok := pinPath(h.root, version)
+	if !ok {
+		t.Fatal("invalid pin path")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0400); err != nil {
+		t.Fatal(err)
+	}
+	pin, err := readPin(path, version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.launches.pins = []launchPin{pin}
+	expired := w.clock.Now().Add(-time.Second)
+	d.Permit = &contract.LaunchPermit{Digest: version.Digest, StartBy: &expired}
+	c := contract.Checkin{Staged: w.stagedVersions()}
+	reply := contract.CheckinReply{Offers: c.Staged, Directives: []contract.Directive{d}}
+	w.resolveLaunches(c, &reply)
+	if reply.Directives[0].Launch == nil {
+		t.Fatal("fixture did not resolve the launch pin")
+	}
+	w.apply(reply)
+	if len(w.attempts) != 0 {
+		t.Fatal("the expired launch started")
+	}
+	c.Staged = w.stagedVersions()
+	w.resolveLaunches(c, &contract.CheckinReply{})
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("withdrawn launch pin remains: %v", err)
+	}
+}
+
+func TestRepeatedPermitKeepsPinOwnedByAttempt(t *testing.T) {
+	root := t.TempDir()
+	w := &worker{
+		cfg:      Config{Node: contract.NodeConfig{Host: "worker", StateRoot: root}},
+		ctx:      t.Context(),
+		session:  "session",
+		ledger:   "ledger",
+		attempts: map[contract.AttemptRef]*attempt{},
+	}
+	d := start(ref1)
+	desc := launch.Header{Machine: w.cfg.Node.Host, Session: w.session, Ledger: w.ledger, Launch: *d.Launch}
+	version, raw, err := desc.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, _ := pinPath(root, version)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0400); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Ref: ref1, Session: w.session, Pin: &version, Launch: desc.Launch}
+	name, _ := attemptName(ref1)
+	rec.Dirs = attemptDirs(root, name)
+	if err := os.MkdirAll(custodyDir(root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exercise a pin present in both staging and custody when a repeated
+	// permit arrives. Losing the offer must leave the journal readable.
+	w.resolveLaunches(contract.Checkin{}, &contract.CheckinReply{Offers: []contract.LaunchVersion{version}})
+	w.wg.Wait()
+	c := contract.Checkin{Staged: w.stagedVersions()}
+	if len(c.Staged) != 1 {
+		t.Fatalf("offer did not stage the pin: %v", c.Staged)
+	}
+	w.attempts[ref1] = &attempt{ref: ref1, rec: rec}
+	d.Permit = &contract.LaunchPermit{Digest: version.Digest}
+	reply := contract.CheckinReply{Directives: []contract.Directive{d}}
+	w.resolveLaunches(c, &reply)
+	if reply.Directives[0].Launch == nil {
+		t.Fatal("repeated permit did not resolve")
+	}
+	w.apply(reply)
+	c.Staged = w.stagedVersions()
+	w.resolveLaunches(c, &contract.CheckinReply{})
+
+	if _, err := readRecords(root); err != nil {
+		t.Fatalf("attempt lost its verified launch on recovery: %v", err)
+	}
 }

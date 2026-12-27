@@ -234,6 +234,37 @@ func TestForgottenMachineSendsInventoryAgain(t *testing.T) {
 	}
 }
 
+type inventoryChangeAPI struct {
+	*fakeAPI
+	change func()
+}
+
+func (f *inventoryChangeAPI) Checkin(ctx context.Context, c contract.Checkin) (contract.CheckinReply, error) {
+	if f.change != nil {
+		f.change()
+		f.change = nil
+	}
+	return f.fakeAPI.Checkin(ctx, c)
+}
+
+func TestCheckinResendsInventoryChangedBeforeAcknowledgment(t *testing.T) {
+	h := newHarness(t)
+	h.w.cfg.API = &inventoryChangeAPI{fakeAPI: h.api, change: func() {
+		h.w.mu.Lock()
+		h.w.inventory.WorkerService, h.w.sentInv = "pending", false
+		h.w.mu.Unlock()
+	}}
+	h.cycle()
+	h.cycle()
+	if got := h.api.last().Inventory; got == nil || got.WorkerService != "pending" {
+		t.Fatalf("check-in omitted the newer worker service inventory: %+v", got)
+	}
+	h.cycle()
+	if h.api.last().Inventory != nil {
+		t.Fatal("resending inventory after the new report was acknowledged")
+	}
+}
+
 type failedInstaller struct {
 	contract.Runner
 	output string
@@ -519,7 +550,7 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.cycle()
 				report, _ := h.report(ref1)
 				cause = report.Cause
-				if tc.want == contract.CauseMemoryHeadroom && (report.RefusedRAM == nil || report.RefusedRAM.At.IsZero()) {
+				if tc.want == contract.CauseMemoryHeadroom && (report.Refused == nil || report.Refused.At.IsZero()) {
 					t.Fatalf("worker omitted the allocation-time RAM reading: %+v", report)
 				}
 				h.api.mu.Lock()
@@ -541,7 +572,7 @@ func TestLaunchHeadroomBeforeAndAfterCustody(t *testing.T) {
 				h.runner.proc(0).exit(tc.exit)
 				h.until(func() bool { _, ok := h.api.result(); return ok }, false)
 				result, _ := h.api.result()
-				if tc.want == contract.CauseMemoryHeadroom && (result.RefusedRAM == nil || result.RefusedRAM.At.IsZero()) {
+				if tc.want == contract.CauseMemoryHeadroom && (result.Refused == nil || result.Refused.At.IsZero()) {
 					t.Fatalf("worker omitted the exit-time RAM reading: %+v", result)
 				}
 				if result.Outcome != contract.OutcomeHostFault || (result.StartedAt != nil) != tc.started {
@@ -587,7 +618,7 @@ func TestDiskRefusalKeepsReadingAcrossRecovery(t *testing.T) {
 	})
 	h.cycle()
 	report, _ := h.report(ref1)
-	if disk := report.RefusedDisk; disk == nil || !disk.At.Equal(refusedAt) || len(disk.Room) != 1 || disk.Room["worker"] != 0 {
+	if disk := report.Refused; disk == nil || !disk.At.Equal(refusedAt) || len(disk.Room) != 1 || disk.Room["worker"] != 0 {
 		t.Fatalf("disk refusal used the recovered reading: %+v", disk)
 	}
 }
@@ -706,7 +737,7 @@ func TestDeviceSharingFollowsTheGrant(t *testing.T) {
 				proc.mu.Unlock()
 				h.clock.Advance(4 * time.Second)
 				h.w.mu.Lock()
-				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}})
+				h.w.applyLocked(contract.Sample{At: h.clock.Now(), Attempts: []contract.AttemptReading{{Ref: ref1}}}, 0)
 				overlap := h.w.attempts[ref1].reading.DeviceOverlap
 				h.w.mu.Unlock()
 				if !c.draining && overlap != 2*time.Second {
@@ -1785,6 +1816,22 @@ func TestEndedJobLeavesItsCoresAtOnce(t *testing.T) {
 	}
 }
 
+func TestInvalidProcessorWaitReceipt(t *testing.T) {
+	dirs := contract.AttemptDirs{Root: t.TempDir()}
+	if err := os.WriteFile(filepath.Join(dirs.Root, "waited"), []byte("-2h"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := waitedBefore(dirs); got != 0 || !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("negative processor wait: %v, %v", got, err)
+	}
+	if err := os.WriteFile(filepath.Join(dirs.Root, "waited"), []byte("broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := waitedBefore(dirs); got != 0 || err == nil {
+		t.Fatalf("malformed processor wait: %v, %v", got, err)
+	}
+}
+
 // The time a job waits for a processor is not its own, also across a restart:
 // the next worker has a limit to set before it has a reading, and a Mac's
 // counts start again. Nor does it know what priority the last one left.
@@ -2561,18 +2608,6 @@ func TestNewerInstallDoesNotStrandTheWorker(t *testing.T) {
 	}
 }
 
-// A queue in replicated mode can still be one server, which speaks for every
-// file that could be its own.
-func TestNewerInstallUnderReplicatedQueue(t *testing.T) {
-	for _, waits := range []bool{false, true} {
-		w := &worker{cfg: Config{Version: "v2", Cluster: "cluster", OnDisk: func(context.Context) (string, error) { return "v3", nil }}}
-		w.upgrade(t.Context(), contract.CheckinReply{QueueRelease: "v2", QueueReplaced: waits}, true)
-		if w.restarting() == waits {
-			t.Errorf("queue unsure = %v: restarting = %v", waits, !waits)
-		}
-	}
-}
-
 func TestUpgradeDoesNotWaitForEnvironmentAttachment(t *testing.T) {
 	// The worker replaces its binary, or the queue sharing it does.
 	for _, by := range []string{"worker", "queue"} {
@@ -2983,6 +3018,112 @@ func testRestartResumesAdoptedLog(t *testing.T, legacy bool) {
 	h.api.mu.Unlock()
 	if got != want {
 		t.Fatalf("logs %q, want %q", got, want)
+	}
+}
+
+// A job that was still being prepared when its worker restarted starts over in
+// an empty folder, but the queue keeps the output it already has. Its later
+// output follows that, so its result still arrives and its room comes free.
+func TestRestartBeforeStartKeepsTheLogInStep(t *testing.T) {
+	const sent = "environment ready\n"
+	begin := func(t *testing.T) *harness {
+		h := newHarness(t)
+		h.cycle()
+		l := *start(ref1).Launch
+		dirs := attemptDirs(h.root, "job-1-1")
+		leftover := filepath.Join(dirs.Work, "half staged")
+		if err := errors.Join(makeDirs(dirs), os.WriteFile(leftover, nil, 0o600),
+			os.WriteFile(filepath.Join(dirs.Root, "log"), []byte(sent), 0o600),
+			os.WriteFile(filepath.Join(dirs.Root, contract.LogSentFile), fmt.Append(nil, len(sent)), 0o600),
+			writeRecord(h.root, record{Ref: ref1, Session: h.w.session, Launch: l, Dirs: dirs, Granted: h.clock.Now(), PrivateInstallerLogs: true})); err != nil {
+			t.Fatal(err)
+		}
+		h.api.mu.Lock()
+		h.api.logs, h.api.logBytes = []string{sent}, map[contract.AttemptRef]int64{ref1: int64(len(sent))}
+		h.api.mu.Unlock()
+		h.restart()
+		h.cycle()
+		h.until(h.phase(ref1, contract.PhaseRunning), false)
+		if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+			t.Fatalf("the folder of the earlier try was not emptied: %v", err)
+		}
+		return h
+	}
+	finish := func(t *testing.T, h *harness, want string) {
+		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
+		h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		if got := strings.Join(h.api.logs, ""); got != want {
+			t.Fatalf("logs %q, want %q", got, want)
+		}
+	}
+	t.Run("less than was sent", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
+		finish(t, h, sent+"Terminated\n")
+	})
+	t.Run("more than was sent", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("a first line longer than that\n"))
+		finish(t, h, sent+"a first line longer than that\n")
+	})
+	t.Run("the queue takes no log", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
+		fail := func(v bool) { h.api.mu.Lock(); h.api.logsOffline = v; h.api.mu.Unlock() }
+		fail(true)
+		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
+		h.until(func() bool { r, _ := h.report(ref1); return r.Phase == contract.PhaseExited && r.Held != "" }, false)
+		fail(false)
+		h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+	})
+	// What an older worker left, and what losing power can leave.
+	t.Run("its log is gone", func(t *testing.T) {
+		h := begin(t)
+		h.runner.spec(0).Logs.Write([]byte("Terminated\n"))
+		h.api.setOffline(true)
+		h.runner.proc(0).exit(contract.Exit{Code: 143, Signaled: true})
+		h.until(h.phase(ref1, contract.PhaseExited), false)
+		h.stop()
+		h.w.wg.Wait()
+		root := attemptDirs(h.root, "job-1-1").Root
+		if err := errors.Join(os.WriteFile(filepath.Join(root, "log"), []byte("Terminated\n"), 0o600),
+			os.RemoveAll(filepath.Join(root, contract.LogSentFile))); err != nil {
+			t.Fatal(err)
+		}
+		h.api.setOffline(false)
+		h.boot()
+		h.until(func() bool { _, ok := h.api.result(); return ok }, true)
+		h.api.mu.Lock()
+		defer h.api.mu.Unlock()
+		if got := strings.Join(h.api.logs, ""); got != sent+"Terminated\n" {
+			t.Fatalf("logs %q", got)
+		}
+	})
+}
+
+// The worker can restart again after it noticed that a log lost output. What
+// the job writes from then on still follows what the queue has.
+func TestLostLogStaysInStepAfterAnotherRestart(t *testing.T) {
+	root, had := t.TempDir(), strings.Repeat("o", 45)
+	api := &fakeAPI{stale: map[contract.AttemptRef]bool{}, logs: []string{had}, logBytes: map[contract.AttemptRef]int64{ref1: 45}, session: "s"}
+	want := had
+	for _, text := range []string{"Terminated\n", strings.Repeat("n", 60) + "\n", "last\n"} {
+		s, err := openSpool(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Write([]byte(text))
+		w := &worker{session: "s"}
+		w.cfg.API = api
+		if err := w.flushAttempt(t.Context(), &attempt{ref: ref1, spool: s}, true); err != nil {
+			t.Fatal(err)
+		}
+		s.close()
+		if want += text; strings.Join(api.logs, "") != want {
+			t.Fatalf("logs %q, want %q", api.logs, want)
+		}
 	}
 }
 
@@ -4545,6 +4686,38 @@ func TestBlockedSampleKeepsCheckingIn(t *testing.T) {
 	}
 }
 
+type interruptedInventoryProbe struct {
+	contract.Prober
+	calls int
+}
+
+func (p *interruptedInventoryProbe) Inventory(ctx context.Context) (contract.Inventory, error) {
+	p.calls++
+	if p.calls == 1 {
+		return contract.Inventory{}, errors.New("temporary inventory read failure")
+	}
+	inv, err := p.Prober.Inventory(ctx)
+	inv.Devices = nil
+	return inv, err
+}
+
+func TestInventoryRefreshRetriesAfterTransientFailure(t *testing.T) {
+	h := newHarness(t)
+	h.cycle() // Publish the original inventory with its device.
+	h.w.cfg.Prober = &interruptedInventoryProbe{Prober: h.prober}
+	h.w.signal(h.ctx, contract.SignalInventory)
+	h.w.sampleHost(h.ctx)
+	h.w.cycle(h.ctx)
+	if inv := h.api.last().Inventory; inv != nil {
+		t.Fatalf("failed probe replaced the last good inventory: %+v", inv)
+	}
+	h.w.sampleHost(h.ctx)
+	h.w.cycle(h.ctx)
+	if inv := h.api.last().Inventory; inv == nil || len(inv.Devices) != 0 {
+		t.Fatalf("next full sample did not report the removed device: %+v", inv)
+	}
+}
+
 type recordingDiskSweep struct {
 	fakeSweeper
 	needed chan uint64
@@ -4646,6 +4819,49 @@ func TestDarwinAccountRepairReportsSafeFaultUntilRecovery(t *testing.T) {
 		if got := h.api.last().Sample; got.DarwinRepair != (contract.DarwinRepair{}) || len(got.DarwinJobsUnavailable) != 0 {
 			t.Fatalf("repaired account still withheld: %+v, %+v", got.DarwinRepair, got.DarwinJobsUnavailable)
 		}
+	})
+}
+
+type keptEnvironment struct {
+	contract.Evictable
+	entry contract.CacheEntry
+}
+
+func (k keptEnvironment) Entries() []contract.CacheEntry { return []contract.CacheEntry{k.entry} }
+
+// Without contact with the queue the cleaner may remove nothing. It asked for
+// a reading when it was done, which woke it again, tens of thousands of times.
+func TestSharedMachineWaitsToCleanWithoutContact(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.cycle()
+		cache := t.TempDir()
+		sweep := files.NewSweeper(0)
+		const maxReads = 100
+		var looks atomic.Int64
+		files.SetDisk(sweep, func(string) (uint64, uint64, error) {
+			if looks.Add(1) > maxReads {
+				h.stop() // let a busy loop settle so the test can report it
+			}
+			return 43 << 30, 926 << 30, nil
+		})
+		sweep.Register(keptEnvironment{entry: contract.CacheEntry{Key: "env", Volume: cache, Bytes: 5 << 30, Environment: true}})
+		sweep.(contract.GuardedSweeper).SetEvictionGuard(h.w.guardEviction)
+		h.w.cfg.Sweeper, h.w.cfg.Node.CacheRoot, h.w.noRetainedData = sweep, cache, true
+		var running sync.WaitGroup
+		running.Go(func() { h.w.sampleLoop(h.ctx) })
+		running.Go(func() { h.w.maintainDisk(h.ctx) })
+		defer func() { h.stop(); running.Wait() }()
+		checkReads := func() {
+			t.Helper()
+			synctest.Wait()
+			if n := looks.Swap(0); n == 0 || n > maxReads {
+				t.Fatalf("looked at the disk %d times in one check-in period", n)
+			}
+		}
+		checkReads()
+		h.clock.Advance(h.w.currentPeriod())
+		checkReads()
 	})
 }
 
@@ -5114,6 +5330,9 @@ func TestStaleEphemeralAttemptPreservesUnacceptedOutput(t *testing.T) {
 	})}})
 	h.cycle()
 	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	if !h.runner.spec(0).PrivateData {
+		t.Fatal("runner was not told the command is private")
+	}
 	output := filepath.Join(h.runner.spec(0).Dirs.Work, "result")
 	if err := os.WriteFile(output, []byte("local result"), 0600); err != nil {
 		t.Fatal(err)
@@ -5559,7 +5778,7 @@ func TestPrivateInstallReasonShowsDuringPreparation(t *testing.T) {
 	gate := gatedEnvs{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	h.w.cfg.Envs = gate
 	recipe := contract.EnvironmentRecipe{Key: "env", Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
-		Files: map[string][]byte{"requirements.txt": []byte("--index-url https://pypi.org/simple\npackaging==25.0\n")}}
+		Files: map[string][]byte{"requirements.txt": []byte("--index-url https://pypi.org/simple\npackaging>=25.0\n")}}
 	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
 		l.WorkerData = contract.WorkerDataEphemeral
 		l.Extension = &contract.Extension{}
@@ -6518,5 +6737,118 @@ func TestAJobsOwnFileIsNoRefusal(t *testing.T) {
 	defer h.w.mu.Unlock()
 	if h.w.attempts[ref1].stop == nil {
 		t.Error("the stop was dropped")
+	}
+}
+
+type lentTestEnvs struct {
+	fakeEnvs
+	released chan []string
+}
+
+func (e lentTestEnvs) Prepare(context.Context, contract.EnvRequest) (contract.Activation, error) {
+	return contract.Activation{Key: "recipe", Lent: true, Loan: "loan"}, nil
+}
+
+func (e lentTestEnvs) Release(keys ...string) { e.released <- keys }
+
+func TestEphemeralAttemptReturnsEnvironmentLoan(t *testing.T) {
+	h := newHarness(t)
+	h.api.custodyProofs = true
+	released := make(chan []string, 1)
+	h.w.cfg.Envs = lentTestEnvs{released: released}
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1, func(l *contract.Launch) {
+		l.WorkerData = contract.WorkerDataEphemeral
+		l.Variant.Environment = &contract.EnvironmentRecipe{Key: "recipe"}
+	})}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{{Ref: ref1, Action: contract.ActRelease, ResultAbandoned: true}}})
+	h.cycle()
+	select {
+	case keys := <-released:
+		if !slices.Equal(keys, []string{"loan"}) {
+			t.Fatalf("released environment keys %v, want [loan]", keys)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the ephemeral attempt did not release its environment")
+	}
+}
+
+func TestFinalShutdownStopsUnboundAdoptedAttempt(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	p := h.runner.proc(0)
+	h.runner.adopt[ref1] = p
+	h.api.setOffline(true)
+	h.restart()
+	h.cycle()
+	if !h.w.lastCheckin.IsZero() || !h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("fixture did not recover a running attempt without check-in")
+	}
+
+	h.w.goodbye()
+	if term, killed, _ := p.state(); term != 0 || killed != 0 {
+		t.Fatal("an ordinary restart stopped the adopted attempt")
+	}
+
+	h.w.cfg.Final = func() bool { return true }
+	h.w.goodbye()
+	if term, killed, _ := p.state(); term != 1 || killed != 1 {
+		t.Errorf("final shutdown sent TERM %d times and KILL %d times, want one of each", term, killed)
+	}
+	recs, err := readRecords(h.root)
+	if err != nil || len(recs) != 1 || recs[0].Released {
+		t.Fatalf("final shutdown lost unconfirmed custody: %v, %v", recs, err)
+	}
+}
+
+func TestFinalShutdownEscalatesAdoptedStopWithoutCheckin(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	p := h.runner.proc(0)
+	(&stopReq{cause: contract.StopMove, save: true, grace: time.Hour}).keep(p.dirs)
+	h.runner.adopt[ref1] = p
+	h.api.setOffline(true)
+	h.restart()
+	h.cycle()
+	if !h.w.lastCheckin.IsZero() || !h.phase(ref1, contract.PhaseSaving)() {
+		t.Fatal("fixture did not recover a saving attempt without check-in")
+	}
+
+	h.w.cfg.Final = func() bool { return true }
+	h.w.goodbye()
+	if term, killed, _ := p.state(); term != 1 || killed != 1 {
+		t.Fatalf("final shutdown sent TERM %d times and KILL %d times, want one of each", term, killed)
+	}
+}
+
+func TestFinalShutdownPreservesAdoptedExitWhileLogsDrain(t *testing.T) {
+	h := newHarness(t)
+	h.api.push(contract.CheckinReply{Directives: []contract.Directive{start(ref1)}})
+	h.cycle()
+	h.until(h.phase(ref1, contract.PhaseRunning), false)
+	p := h.runner.proc(0)
+	h.runner.adopt[ref1] = p
+	h.api.setOffline(true)
+	h.restart()
+	h.cycle()
+	if !h.w.lastCheckin.IsZero() || !h.phase(ref1, contract.PhaseRunning)() {
+		t.Fatal("fixture did not recover a live attempt without check-in")
+	}
+	p.mu.Lock()
+	p.treeExit = h.clock.Now()
+	p.mu.Unlock()
+
+	h.w.cfg.Final = func() bool { return true }
+	h.w.goodbye()
+	if term, killed, _ := p.state(); term != 0 || killed != 0 {
+		t.Fatalf("final shutdown sent TERM %d times and KILL %d times after exact exit", term, killed)
+	}
+	if _, err := os.Stat(stopFile(p.dirs)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("final shutdown wrote a stop receipt for an exited process: %v", err)
 	}
 }

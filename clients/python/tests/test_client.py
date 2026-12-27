@@ -101,6 +101,34 @@ class FileTransferTimeoutTests(unittest.TestCase):
             self.assertIn("result_download_failed", str(caught.exception))
             self.assertEqual(os.listdir(directory), [])
 
+    def test_download_verifies_all_bytes_when_response_ends_early(self):
+        requests = []
+        ref = {"sha256": hashlib.sha256(b"result").hexdigest(), "size_bytes": 6}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                requests.append(self.headers.get("Range"))
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"6\r\nresult\r\n")
+                self.close_connection = True
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        client = Client(f"http://127.0.0.1:{server.server_address[1]}", "fixture", transfer_timeout=5)
+        with tempfile.TemporaryDirectory() as directory:
+            job = {"state": "succeeded", "output_refs": {"result": ref}}
+            self.assertEqual(client.download_results(job, directory)["result"].read_bytes(), b"result")
+        self.assertEqual(requests, [None])
+
     def test_progressing_chunked_upload_succeeds(self):
         import hashlib
         import socket
@@ -154,6 +182,26 @@ class FileTransferTimeoutTests(unittest.TestCase):
 
 
 class ClientTests(unittest.TestCase):
+    def test_download_results_reads_pieces_from_legacy_fan_out(self):
+        payload = b"accepted output"
+        ref = {"sha256": hashlib.sha256(payload).hexdigest(), "size_bytes": len(payload)}
+        jobs = {
+            "parent": {"id": "parent", "state": "succeeded", "fan_out": {"children": ["child"]}},
+            "child": {"id": "child", "state": "succeeded", "output_refs": {"out.txt": ref},
+                      "batch": {"parent": "parent", "pieces": [{"key": "part"}]}},
+        }
+        client = Client(url="http://127.0.0.1:1", token="test-only")
+
+        def response(request, **_):
+            body = json.dumps(jobs[request.full_url.rsplit("/", 1)[1]]).encode()
+            return Reply(body, len(body))
+
+        with tempfile.TemporaryDirectory() as root, patch.object(client, "_urlopen", side_effect=response), patch.object(
+                client, "_file_request", side_effect=lambda *_, **__: Reply(payload, len(payload))):
+            downloaded = client.download_results("parent", root)
+            self.assertEqual(list(downloaded), ["part/out.txt"])
+            self.assertEqual(downloaded["part/out.txt"].read_bytes(), payload)
+
     def test_job_reply_invalid(self):
         client = Client(token="test-only")
         for body in (b'{"jobs":[{"id":"fixture","state":"succeeded"}]}',
@@ -170,6 +218,15 @@ class ClientTests(unittest.TestCase):
                         with self.assertRaises(APIError) as caught:
                             read("fixture")
                         self.assertEqual(caught.exception.code, "job_reply_invalid")
+
+    def test_submit_requires_job_id(self):
+        client = Client("https://queue.invalid", "test-only")
+        for body in (b"{}", b"null", b'{"id":""}', b'{"id":1}'):
+            with self.subTest(body=body), patch.object(client, "_urlopen", return_value=Reply(body)) as request:
+                with self.assertRaisesRegex(APIError, "missing a job ID") as caught:
+                    client.submit({"project": "sample", "submission_key": "same-intent"})
+                self.assertEqual(caught.exception.code, "job_reply_invalid")
+                request.assert_called_once()
 
     def test_job_reply_truncated(self):
         class Dropped(Reply):
@@ -223,8 +280,8 @@ class ClientTests(unittest.TestCase):
         self.assertEqual((client.url, client.token, client._authority), ("http://127.0.0.1:9", "dev-session-token", "environment"))
 
     def test_installed_finds_the_queue_after_it_moved(self):
-        fixtures = Path(__file__).with_name("fixtures")
-        cert = fixtures / "transfer-cert.pem"
+        from transfer_tls import transfer_tls
+        cert, key = transfer_tls(self)
         job = b'{"id":"job","state":"queued"}'
 
         class Moved(BaseHTTPRequestHandler):
@@ -239,7 +296,7 @@ class ClientTests(unittest.TestCase):
 
         queue = ThreadingHTTPServer(("127.0.0.1", 0), Moved)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, fixtures / "transfer-key.pem")
+        context.load_cert_chain(cert, key)
         queue.socket = context.wrap_socket(queue.socket, server_side=True)
         threading.Thread(target=queue.serve_forever, daemon=True).start()
         # One machine is off, and the process on another hangs: the system still
@@ -360,6 +417,16 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(chunks[-1]["text"], "final")
         self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=256")
 
+    def test_logs_drains_large_queue_pages_without_follow(self):
+        client = Client(token="test-only")
+        page = [{"seq": n, "attempt": 1, "text": str(n)} for n in range(1, 1001)]
+        final = {"seq": 1001, "attempt": 1, "text": "final"}
+        with patch.object(client, "_call", side_effect=[page, [final]]) as call:
+            chunks = list(client.logs("test"))
+        self.assertEqual(len(chunks), 1001)
+        self.assertEqual(chunks[-1], final)
+        self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=1000")
+
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")
         with patch.dict(sys.modules, {"yaml": None}):
@@ -404,7 +471,6 @@ class LocalFirstCheckpointTests(unittest.TestCase):
                 self.assertEqual(refused.exception.code, "checkpoint_protocol_unsupported")
 
     def test_concurrent_local_writer_refuses(self):
-        import fcntl
         from mycelium import CheckpointError
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-first-v1"}):
             checkpoint = Checkpoint(folder)
@@ -1138,6 +1204,45 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
 
 
 class StatusPagingTests(unittest.TestCase):
+    def test_list_keeps_paused_jobs_across_pages(self):
+        client = Client("http://queue.example", "fixture")
+        paused = {"id": "held", "state": "paused"}
+        old = {"id": "old", "state": "succeeded"}
+        with patch.object(client, "_call", side_effect=[
+                {"jobs": None, "paused": [paused], "jobs_page": {"next_before": "held"}},
+                {"jobs": [old], "paused": None, "jobs_page": {}},
+        ]) as call:
+            self.assertEqual(client.list(project="example"), [paused, old])
+            call.assert_called_with("GET", "/api/status?jobs=all&project=example&before=held")
+
+    def test_list_rejects_a_repeated_status_cursor(self):
+        client = Client("http://queue.example", "fixture")
+        pages = [{"jobs": [{"id": cursor}], "jobs_page": {"next_before": cursor}}
+                 for cursor in ("first", "second", "first")]
+        with patch.object(client, "_call", side_effect=pages) as call:
+            with self.assertRaises(APIError) as refused:
+                client.list(project="example")
+        self.assertEqual(refused.exception.code, "status_reply_invalid")
+        self.assertEqual(call.call_count, 3)
+
+    def test_list_rejects_malformed_status_page_fields(self):
+        client = Client("http://queue.example", "fixture")
+        for invalid in (
+            {"jobs": {"id": "not-a-row-list"}},
+            {"paused": "paused-job"},
+            {"jobs": [{"id": "valid"}, None]},
+            {"paused": [{}]},
+            {"jobs_page": ["next"]},
+            {"jobs_page": False},
+        ):
+            with self.subTest(invalid=invalid), patch.object(client, "_call", side_effect=[
+                    {"jobs": [{"id": "first"}], "jobs_page": {"next_before": "first"}},
+                    invalid,
+            ]):
+                with self.assertRaises(APIError) as refused:
+                    client.list()
+                self.assertEqual(refused.exception.code, "status_reply_invalid")
+
     def test_status_default_full_and_paged_list(self):
         client = Client("http://queue.example", "fixture")
         with patch.object(client, "_call", return_value={}) as call:
@@ -1162,6 +1267,14 @@ class StatusPagingTests(unittest.TestCase):
         # Older queues ignore the filter but return their complete legacy list.
         with patch.object(client, "_call", return_value={"jobs": [{"id": "old-queue"}]}):
             self.assertEqual(client.list(), [{"id": "old-queue"}])
+
+    def test_status_rejects_non_object_replies(self):
+        client = Client("http://queue.example", "fixture")
+        for body in (b"null", b"[]", b"42"):
+            with self.subTest(body=body), patch.object(client, "_open_request", return_value=Reply(body)):
+                with self.assertRaises(APIError) as refused:
+                    client.status()
+                self.assertEqual(refused.exception.code, "status_reply_invalid")
 
 
 if __name__ == "__main__":

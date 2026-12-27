@@ -60,6 +60,20 @@ func TestWorktreeWithoutCommit(t *testing.T) {
 	}
 }
 
+func TestGitArchiveRejectsInvalidSourceWithoutWaitingForMoreOutput(t *testing.T) {
+	dir, run := checkout(t, map[string]string{
+		".myce-source.tar": "reserved name",
+		"data.txt":         strings.Repeat("data", 512<<10),
+	})
+	pl := plan{root: dir, selected: selected{Source: source{Git: strings.TrimSpace(run("rev-parse", "HEAD^{tree}"))}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, _, err := pl.freezeSource(ctx, t.TempDir())
+	if ctx.Err() != nil || err == nil || !strings.Contains(err.Error(), "clean relative file names") {
+		t.Fatalf("rejected archive: %v (context: %v)", err, ctx.Err())
+	}
+}
+
 // A job gets the files on disk, whatever is staged, and never an ignored
 // file, a credential or a nested repository. The checkout stays as it was.
 func TestSnapshotWorktree(t *testing.T) {
@@ -212,7 +226,7 @@ func TestSuiteTools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "")
+		s, err := suiteEnvironment(ctx, dir, tree, command, nil, "", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -235,7 +249,7 @@ func TestSuiteTools(t *testing.T) {
 	}
 	sent := t.TempDir()
 	writeFiles(t, sent, map[string]string{"a": "bash part.sh\n", "b": "ffmpeg -version\n", "c": "npm test\n"})
-	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
+	if s, err = suiteEnvironment(ctx, dir, tree, []string{"sh", "-c", "bash all.sh"}, map[string]string{"all.sh": sent + "/a", "part.sh": sent + "/b", "other.sh": sent + "/c"}, "", "", ""); err != nil || !slices.Equal(s.supplied, []string{"ffmpeg 8"}) {
 		t.Fatalf("sent scripts: %+v, %v", s, err)
 	}
 	// go.mod decides, even where this machine has an older Go. With no way to
@@ -254,7 +268,7 @@ func TestSuiteTools(t *testing.T) {
 	writeFiles(t, mod, map[string]string{"go.mod": "module x\n\ngo 1.99.0\n"})
 	if tree, _, err := worktree(ctx, mod, source{}, false); err != nil {
 		t.Fatal(err)
-	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
+	} else if _, err = suiteEnvironment(ctx, mod, tree, []string{"go", "test"}, nil, "", "", ""); err == nil || !strings.Contains(err.Error(), "nothing was sent: go.mod asks for go >=1.99.0") {
 		t.Fatalf("impossible version: %v", err)
 	}
 	if err := os.Rename(filepath.Join(bin, "pixi-ok"), filepath.Join(bin, "pixi")); err != nil {
@@ -268,7 +282,7 @@ func TestSuiteTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct{ command, supplied string }{{"uv run a.py", "uv 0.9"}, {"ffmpeg -version", ""}} {
-		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "")
+		s, err := suiteEnvironment(ctx, bare, tree, strings.Fields(tc.command), nil, "none", "", "")
 		if err != nil || strings.Join(s.supplied, ",") != tc.supplied || s.note != "" {
 			t.Fatalf("--lock none %s: %+v %v", tc.command, s, err)
 		}
@@ -277,6 +291,22 @@ func TestSuiteTools(t *testing.T) {
 	if err := e.supplyTools(ctx, bare); err != nil || e.Environment.LockFile != "pixi.lock" || !slices.Equal(e.Needs.Tools, []string{"ffmpeg"}) {
 		t.Fatalf("entry: %+v %v", e, err)
 	}
+	t.Run("entry advice shares the launcher lock", func(t *testing.T) {
+		t.Chdir(bare)
+		const adapter = "adapter.yaml"
+		writeFiles(t, bare, map[string]string{adapter: "project: fixture\nentries:\n  check:\n    run: {command: [uv, run, a.py]}\n    needs: {tools: [uv, ffmpeg]}\n"})
+		resolved, err := Advice(t.Context(), adapter, "check", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sub, _ := freezeEntry(t, adapter, "check", contract.Overrides{})
+		if resolved.Spec.Environment.LockFile != sub.Spec.Environment.LockFile ||
+			resolved.Spec.SubmissionKey != sub.Spec.SubmissionKey ||
+			!slices.Equal(resolved.Spec.Needs.Tools, sub.Spec.Needs.Tools) {
+			t.Fatalf("resolve: %q %v; submit: %q %v", resolved.Spec.Environment.LockFile,
+				resolved.Spec.Needs.Tools, sub.Spec.Environment.LockFile, sub.Spec.Needs.Tools)
+		}
+	})
 	// A script without an extension names an exact Python.
 	dir, _ = checkout(t, map[string]string{"tools/run": "#!/bin/sh\nexec uv run --python 3.12.15 pytest\n", "a.py": "'python'"})
 	if s = suiteFor(dir, "tools/run", "pytest"); !slices.Equal(s.supplied, []string{"python 3.12.15", "uv 0.9"}) {
@@ -297,6 +327,38 @@ func TestSuiteTools(t *testing.T) {
 	}
 	if _, err := narrowTargets(s.targets, "linux/arm64"); err == nil {
 		t.Fatal("accepted a system the project's lock doesn't cover")
+	}
+	// What the project's lock installs is never asked of the machine, wherever
+	// the lock is. A launcher it lacks is added to it, another tool is asked for.
+	lock := func(tools string) string {
+		return "version: 6\nenvironments:\n  default:\n    channels: []\n    packages:\n      linux-64:\n" + tools + "packages: []\n"
+	}
+	const conda = "      - conda: https://conda.anaconda.org/conda-forge/linux-64/"
+	for _, tc := range []struct{ dir, lock, command, supplied, asked string }{
+		{"ci/", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"ci/", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "uv run --isolated python -c print(1)", "uv 0.9", ""},
+		{"", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "uv run --isolated python -c print(1)", "uv 0.9", ""},
+		{"ci/", lock(conda + "xz-5.8.5-h82af818_0.conda\n"), "ffmpeg -version", "", "ffmpeg"},
+		// Another system's packages don't count, and nor do another environment's.
+		{"ci/", lock(conda + "uv-0.9.30-h6dd6661_0.conda\n      osx-arm64: []\n"), "uv run --isolated python -c print(1)", "", ""},
+		{"ci/", strings.Replace(lock(conda+"xz-5.8.5-h82af818_0.conda\n"), "packages: []", "  gpu:\n    channels: []\n    packages:\n      linux-64:\n"+conda+"ffmpeg-8.1-h82af818_0.conda\npackages: []", 1), "ffmpeg -version", "", "ffmpeg"},
+		// Either platform may be the one that is installed.
+		{"ci/", "platforms: [{name: a, subdir: linux-64}, {name: b, subdir: linux-64}]\n" + lock(conda+"xz-5.8.5-h82af818_0.conda\n      a:\n"+conda+"ffmpeg-8.1-h82af818_0.conda\n      b: []\n"), "ffmpeg -version", "", "ffmpeg"},
+		{"ci/", lock(conda + "ffmpeg-8.1-h82af818_0.conda\n"), "ffmpeg -version", "", ""},
+	} {
+		dir, _ := checkout(t, map[string]string{tc.dir + "pixi.lock": tc.lock, tc.dir + "pixi.toml": "[workspace]\nchannels = ['conda-forge']\nplatforms = ['linux-64']\n[dependencies]\nxz = '*'\n"})
+		t.Chdir(dir)
+		d := &Discovery{}
+		sub, _, err := Portable(ctx, PortableOptions{Command: strings.Fields(tc.command), OS: "linux", Project: "p", Discovery: d, Resolve: true}, contract.Overrides{})
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		made := string(sub.Spec.Environment.Files["pixi.toml"])
+		if strings.Join(d.Inferred.Supplied, ",") != tc.supplied || strings.Join(sub.Spec.Needs.Tools, ",") != tc.asked || len(d.Notes) != 0 ||
+			!strings.Contains(made, "xz") || strings.Contains(made, "uv") != (tc.supplied != "") {
+			t.Fatalf("%+v: supplied %v, asked for %v, notes %v, manifest %s", tc, d.Inferred.Supplied, sub.Spec.Needs.Tools, d.Notes, made)
+		}
 	}
 }
 
@@ -481,6 +543,26 @@ func TestNameFiles(t *testing.T) {
 	}
 }
 
+func TestReturnReportsUnavailableIgnoredPaths(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{".gitignore": "out/\n"})
+	n := named{ctx: t.Context(), root: dir, keep: []string{"out", "tracked"}}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"out", "declared"}) || len(n.notes) != 0 {
+		t.Fatalf("normal discovery: places=%q notes=%q", got, n.notes)
+	}
+	n.keep = []string{"tracked"}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"declared"}) || len(n.notes) != 0 {
+		t.Fatalf("no ignored paths: places=%q notes=%q", got, n.notes)
+	}
+	n.keep = []string{"out"}
+	if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if got := n.places([]string{"declared"}); !slices.Equal(got, []string{"declared"}) ||
+		len(n.notes) != 1 || !strings.Contains(n.notes[0], "could not find ignored return paths") {
+		t.Fatalf("failed discovery: places=%q notes=%q", got, n.notes)
+	}
+}
+
 func TestTrials(t *testing.T) {
 	commands := trialCommands(t.TempDir(), []string{"python", "try.py", "--out", "r{}.json", "{}"}, []string{"1", "--seed 2", "1"})
 	pieces, err := trialPieces(commands, []string{"1", "--seed 2", "1"})
@@ -492,6 +574,29 @@ func TestTrials(t *testing.T) {
 	}
 	if _, err := trialPieces([][]string{{"a"}, {"b"}}, []string{"a", "b"}); err == nil {
 		t.Fatal("trials with no shared program")
+	}
+}
+
+func TestReturnFilesFailsWhenItCannotWriteStartMarkers(t *testing.T) {
+	for _, name := range []string{".myce-start", ".myce-tick"} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			if err := os.Mkdir(filepath.Join(work, name), 0700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil)
+			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+			cmd.Dir = work
+			out, err := cmd.CombinedOutput()
+			if ctx.Err() != nil || err == nil || !strings.Contains(string(out), name) {
+				t.Fatalf("marker failure: %v (context: %v)", err, ctx.Err())
+			}
+			if _, err := os.Stat(filepath.Join(work, "ran")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("command ran without its marker: %v", err)
+			}
+		})
 	}
 }
 
@@ -624,5 +729,59 @@ func TestLandAgain(t *testing.T) {
 	again = false
 	if l := run("four", "best"); read() != " better" || len(l.Earlier) != 2 || len(l.Files)+len(l.Aside) != 0 {
 		t.Fatalf("second wait: %q %+v", read(), l)
+	}
+}
+
+func TestLandSameBytesKeepsNewerReceipt(t *testing.T) {
+	t.Chdir(t.TempDir())
+	work := t.TempDir()
+	archive := filepath.Join(work, "result.tar")
+	first := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
+	for i, id := range []string{"early", "middle", "late"} {
+		name := filepath.Join(".mycelium", "receipts", id, "receipt.json")
+		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeJSON(name, receipt{JobID: id, Source: &Sent{}}); err != nil {
+			t.Fatal(err)
+		}
+		when := first.Add(time.Duration(i) * time.Hour)
+		if err := os.Chtimes(name, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	land := func(id, content string) Landed {
+		t.Helper()
+		writeFiles(t, work, map[string]string{"answer": content})
+		if out, err := exec.Command("tar", "-C", work, "-cf", archive, "answer").CombinedOutput(); err != nil {
+			t.Fatalf("tar: %s: %v", out, err)
+		}
+		got, err := Land(t.Context(), id, map[string]string{"": archive}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	land("late", "newest")
+	land("early", "newest")
+	got := land("middle", "older")
+	if data, err := os.ReadFile("answer"); err != nil || string(data) != "newest" || !slices.Equal(got.Aside, []string{"answer"}) {
+		t.Fatalf("the middle job displaced the newest result: answer=%q, aside=%v, error=%v", data, got.Aside, err)
+	}
+}
+
+func TestPortableSimctlRequiresFullXcode(t *testing.T) {
+	dir, _ := checkout(t, map[string]string{"sample": "fixture"})
+	t.Chdir(dir)
+	for arg, want := range map[string]string{"simctl": "xcrun,xcodebuild", "clang": "xcrun"} {
+		sub, _, err := Portable(t.Context(), PortableOptions{Command: []string{"xcrun", arg, "list"}, OS: "macos", Project: "p", Discovery: &Discovery{}, Resolve: true}, contract.Overrides{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(sub.Spec.Needs.Tools, ","); got != want {
+			t.Fatalf("xcrun %s requires %s, want %s", arg, got, want)
+		}
 	}
 }

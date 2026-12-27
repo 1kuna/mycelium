@@ -137,3 +137,16 @@ func TestLookingAtAQueueThatIsOff(t *testing.T) {
 		t.Errorf("the copy: %v, %v", info, err)
 	}
 }
+
+func TestQueueRoleReportsCloseFailure(t *testing.T) {
+	var diagnostics bytes.Buffer
+	closeQueueRole(func() error { return errors.New("standby close failed") }, &diagnostics)
+	if !strings.Contains(diagnostics.String(), "standby close failed") {
+		t.Fatalf("missing shutdown diagnostic: %q", &diagnostics)
+	}
+	diagnostics.Reset()
+	closeQueueRole(func() error { return nil }, &diagnostics)
+	if diagnostics.Len() != 0 {
+		t.Fatalf("normal shutdown logged a failure: %q", &diagnostics)
+	}
+}

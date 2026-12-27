@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -123,6 +125,22 @@ func TestWebhookWaitsForPiecesAndRetries(t *testing.T) {
 	}
 }
 
+type observeRecordFailure struct {
+	*fakeQueue
+	failed chan<- error
+}
+
+func (q observeRecordFailure) RecordCompletionDelivery(ctx context.Context, id string, outcome contract.WebhookOutcome) error {
+	err := q.fakeQueue.RecordCompletionDelivery(ctx, id, outcome)
+	if err != nil {
+		select {
+		case q.failed <- err:
+		default:
+		}
+	}
+	return err
+}
+
 // Delivery never stops the queue: an ended event stream resumes from the
 // last sequence delivered, and a pass whose record can't be saved is logged
 // and run again until the record is saved.
@@ -135,15 +153,17 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Deliver(ctx, f, "", []string{"127.0.0.0/8", "::1"}, clock) }()
+	failed := make(chan error, 1)
+	observed := observeRecordFailure{f, failed}
+	go func() { done <- Deliver(ctx, observed, "", []string{"127.0.0.0/8", "::1"}, clock) }()
 	eventually(t, "Deliver to subscribe", func() bool { return f.subscribers() == 1 })
 	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateRunning})
-	time.Sleep(20 * time.Millisecond)
 
+	writeErr := errors.New("database is locked")
 	f.mu.Lock()
 	close(f.subs[0]) // the stream ends without ctx ending
 	f.subs = nil
-	f.errs["RecordCompletionDelivery"] = errors.New("database is locked")
+	f.errs["RecordCompletionDelivery"] = writeErr
 	f.mu.Unlock()
 	eventually(t, "Deliver to resubscribe", func() bool { return f.subscribers() == 1 })
 	f.mu.Lock()
@@ -157,7 +177,16 @@ func TestDeliveryOutlivesEndedStreamAndFailedPass(t *testing.T) {
 	f.setView(j)
 	f.publish(contract.Event{Kind: "job", Job: "a", State: contract.StateSucceeded})
 	eventually(t, "the completion", func() bool { return len(rcv.events()) == 1 })
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case err := <-failed:
+		if !errors.Is(err, writeErr) {
+			t.Fatalf("saving the completion: %v", err)
+		}
+	case err := <-done:
+		t.Fatalf("Deliver returned before saving the completion: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("delivery never attempted to save the completion")
+	}
 	select {
 	case err := <-done:
 		t.Fatalf("Deliver returned: %v", err)
@@ -350,6 +379,27 @@ func TestHealthHook(t *testing.T) {
 	}
 }
 
+func TestHealthHookFailureIsLoggedAndRetried(t *testing.T) {
+	hook := filepath.Join(t.TempDir(), "hook")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 3\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	f, clock := newFake(), contract.NewFakeClock(t0)
+	f.view.Machines = []contract.MachineView{{ID: "fixture", Silent: true, Sample: contract.Sample{At: t0.Add(-time.Hour)}}}
+	d := healthDelivery{q: f, clock: clock, hook: hook, due: map[string]time.Time{}, health: map[string]healthRecord{}}
+	next, err := d.pass(t.Context())
+	if err != nil || !next.After(t0) || d.health["machine_silent/fixture"].Failures != 1 {
+		t.Fatalf("health hook failure did not schedule a retry: %v, %v, %+v", next, err, d.health)
+	}
+	if !strings.Contains(logs.String(), "machine_silent/fixture") || !strings.Contains(logs.String(), "exit status 3") {
+		t.Fatalf("health hook failed without a diagnostic: %q", logs.String())
+	}
+}
+
 type observedWait struct {
 	*fakeQueue
 	read chan struct{}
@@ -379,9 +429,14 @@ func TestWaitLongPoll(t *testing.T) {
 	}
 	reply := make(chan map[string]any, 1)
 	go func() { reply <- post(`{"ids":["example"],"after":{"example":3},"seconds":30}`) }()
-	eventually(t, "the waiter to subscribe", func() bool { return f.subscribers() == 1 })
+
 	select {
 	case <-read:
+		// The fake retains canceled subscriptions. The immediate reply
+		// opened the first one. This poll must subscribe before reading.
+		if got := f.subscribers(); got != 2 {
+			t.Fatalf("got %d subscriptions, want one per poll", got)
+		}
 	case <-t.Context().Done():
 		t.Fatal(t.Context().Err())
 	}

@@ -119,6 +119,21 @@ struct UsageTests {
         #expect(usage.share == 0.5) // GPU is the busiest resource.
     }
 
+    @Test func unavailableGPUDoesNotLookIdleOrInflateRecovery() {
+        let processes: [Int32: ProcessCounters] = [
+            7: .init(cpuNanoseconds: 0, gpuNanoseconds: 5_000_000_000, memoryBytes: gb)
+        ]
+        let first = UsageReader.snapshot(roots: [7], at: 1, descendants: { _ in [7] },
+                                         gpuCounters: { _ in nil }, processCounters: { processes[$0] })
+        let recovered = CounterSnapshot(at: 2, processes: processes)
+        let next = CounterSnapshot(at: 3, processes: processes)
+        let duringRecovery = Usage.between(first, recovered, totalCores: 4, totalMemoryBytes: gb)
+        #expect(duringRecovery.gpu == nil)
+        #expect(duringRecovery.share == nil)
+        #expect(duringRecovery.memoryBytes == gb)
+        #expect(Usage.between(recovered, next, totalCores: 4, totalMemoryBytes: gb).gpu == 0)
+    }
+
     @Test func countersNeverRunBackwards() {
         let earlier = CounterSnapshot(at: 0, processes: [7: .init(cpuNanoseconds: 50, gpuNanoseconds: 50, memoryBytes: 0)])
         let later = CounterSnapshot(at: 1, processes: [7: .init(cpuNanoseconds: 10, gpuNanoseconds: 10, memoryBytes: 0)])

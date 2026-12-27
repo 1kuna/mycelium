@@ -159,7 +159,7 @@ func (c *Cache) TrimIdlePackages(ctx context.Context) error {
 			}
 		}
 	}
-	for _, name := range []string{"python", "ext", "downloads/npm", "downloads/pixi"} {
+	for _, name := range append([]string{pythonDir, "ext"}, packageDownloads...) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

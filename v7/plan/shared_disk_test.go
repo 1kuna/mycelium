@@ -99,6 +99,21 @@ func TestVolumeAdmission(t *testing.T) {
 		j.SetupDisk = &contract.SetupDisk{Copies: gb, Cache: map[string]uint64{"tree": 11 * gb}}
 		return j
 	}
+	t.Run("only one disk can be relieved by the store", func(t *testing.T) {
+		m := volumeWorker("a", 2*gb, gb)
+		for i := range m.Sample.Disk {
+			m.Sample.Disk[i].Idle = &contract.IdleDisk{}
+		}
+		s := snapshot([]contract.MachineView{m}, job("j"))
+		s.StoreHost, s.StoreVolume = "a", "cache"
+		if p := planChecked(t, s); p.ColdFree != 51*gb {
+			t.Fatalf("cache alone: %d, %+v", p.ColdFree, p.Reasons)
+		}
+		s.Machines[0].Sample.Disk[0].RoomBytes = 0
+		if p := planChecked(t, s); p.ColdFree != 0 {
+			t.Fatalf("state is also full: %d", p.ColdFree)
+		}
+	})
 	t.Run("reclaim every eligible peer", func(t *testing.T) {
 		a, b, off := volumeWorker("a", 2*gb, gb), volumeWorker("b", 2*gb, 5*gb), volumeWorker("off", 2*gb, gb)
 		off.Off = "maintenance"

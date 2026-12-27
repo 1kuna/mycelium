@@ -207,8 +207,7 @@ func fleetHandler(q contract.Queue, self *Self) http.Handler {
 		status, code, reason := 502, "release_refused", "the queue cannot install this release: "
 		commit := func() error {
 			if !same {
-				value, _ := json.Marshal(r)
-				if err := q.SetSetting(req.Context(), contract.SettingRelease, value); err != nil {
+				if err := storeRelease(req.Context(), q, r); err != nil {
 					status, code, reason = 500, "request_failed", "release not stored: "
 					return err
 				}

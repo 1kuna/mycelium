@@ -1,16 +1,17 @@
 import hashlib
 import io
+import json
+import os
 from pathlib import Path
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import URLError
-from mycelium import APIError, TransferStalledError
+from mycelium import APIError, Client, TransferStalledError, quiet
+from mycelium.client import _UploadBody
 from test_adaptive import Clock
-
-from mycelium import Client
 
 
 def pending_long_poll(clock, job):
@@ -18,7 +19,7 @@ def pending_long_poll(clock, job):
         if after:
             clock.now = deadline
             raise TimeoutError("queue request timed out")
-        return [dict(job, revision=1)]
+        return [dict(job, revision=1)], clock.time()
 
     return reply
 
@@ -48,7 +49,42 @@ class ExtensionClientTests(unittest.TestCase):
                  patch.object(client, "_file_request", side_effect=request):
                 ref = client.upload_file(source, project="demo", class_="experiment")
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
-        self.assertEqual(calls, ["HEAD", "POST", "HEAD", "HEAD", "PATCH"])
+        self.assertEqual(calls, ["HEAD", "POST", "PATCH"])
+
+    @unittest.skipUnless(os.name == "posix", "requires the shared file-lock rate limiter")
+    def test_upload_bodies_share_the_quiet_rate(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(quiet, "_path", side_effect=Path(folder).joinpath), \
+             patch.object(quiet, "_seen", (float("-inf"), None)), \
+             patch.object(quiet, "time") as clock:
+            year_end = 1798761599  # 2026-12-31 23:59:59 UTC
+            clock.time.return_value = year_end
+            clock.time_ns.return_value = year_end * 1_000_000_000
+            clock.monotonic.return_value = 0
+            Path(folder, "quiet.json").write_text(json.dumps({
+                "until": year_end + 1, "bytes_per_second": 1_000_000,
+            }))
+
+            first = _UploadBody(lambda n: b"x" * n, 20_000, lambda: None)
+            second = _UploadBody(lambda n: b"y" * n, 20_000, lambda: None)
+
+            def read_body(body):
+                return [body.read(20_000) for _ in range(3)]
+
+            with ThreadPoolExecutor(2) as threads:
+                self.assertEqual(list(threads.map(read_body, (first, second))), [
+                    [b"x" * 10_000, b"x" * 10_000, b""],
+                    [b"y" * 10_000, b"y" * 10_000, b""],
+                ])
+            clock.sleep.assert_has_calls([call(0), call(.01), call(.02), call(.03)], any_order=True)
+
+            clock.time.return_value = year_end + 1
+            clock.time_ns.return_value += 1_000_000_000
+            clock.monotonic.return_value = 1
+            clock.sleep.reset_mock()
+            body = _UploadBody(lambda n: b"x" * n, 20_000, lambda: None)
+            self.assertEqual(body.read(20_000), b"x" * 20_000)
+            clock.sleep.assert_not_called()
 
     def test_concurrent_pinned_uploads_claim_separately_and_send_once(self):
         client = Client(token="fixture", transfer_timeout=10)
@@ -112,6 +148,8 @@ class ExtensionClientTests(unittest.TestCase):
             response = io.BytesIO()
             response.headers = {"Upload-Offset": str(len(body) if method == "PATCH" else 0),
                                 "Upload-Length": str(len(body)), "Content-Length": str(len(body)), "ETag": '"' + sha + '"'}
+            if method == "POST":
+                response.headers = {}  # Older queues require a separate progress lookup.
             return response
 
         with tempfile.TemporaryDirectory() as folder:
@@ -143,6 +181,8 @@ class ExtensionClientTests(unittest.TestCase):
                         reply = io.BytesIO()
                         reply.headers = {"Upload-Offset": str(4 if method == "PATCH" else 0), "Upload-Length": "4",
                                          "Content-Length": "4", "ETag": '"' + digest + '"'}
+                        if method == "POST" and phase == "HEAD":
+                            reply.headers = {}
                         if "/blobs/" in endpoint:
                             if not published:
                                 raise APIError(404, "missing")
@@ -210,7 +250,7 @@ class ExtensionClientTests(unittest.TestCase):
                     if "/blobs/" in endpoint:
                         if not published:
                             raise APIError(404, "missing")
-                    elif method == "HEAD":
+                    elif method == "POST":
                         # Identity was computed before any requests. Change the
                         # opened source before its PATCH body is captured.
                         source.write_bytes(changed)
@@ -243,20 +283,20 @@ class ExtensionClientTests(unittest.TestCase):
 
     def test_keyed_submit_wait_and_terminal_failure(self):
         client = Client(token="fixture")
+        clock = client._clock = Clock()
         with self.assertRaisesRegex(ValueError, "submission_key"):
             client.submit_and_wait({"project": "demo"})
         spec = {"project": "demo", "submission_key": "stable"}
-        with patch.object(client, "submit", return_value={"id": "original"}) as submit:
-            with patch.object(client, "wait", return_value={"id": "original", "state": "failed"}) as wait:
-                self.assertEqual(client.submit_and_wait(spec, timeout=5)["state"], "failed")
-                self.assertEqual(submit.call_count, 1)
-                self.assertEqual(submit.call_args.args, (spec,))
-                self.assertGreater(submit.call_args.kwargs["timeout"], 0)
-                self.assertLessEqual(submit.call_args.kwargs["timeout"], 5)
-                self.assertEqual(wait.call_count, 1)
-                self.assertEqual(wait.call_args.args, ("original",))
-                self.assertGreater(wait.call_args.kwargs["timeout"], 0)
-                self.assertLessEqual(wait.call_args.kwargs["timeout"], submit.call_args.kwargs["timeout"])
+
+        def accept(*args, **kwargs):
+            clock.now += 2
+            return {"id": "original"}
+
+        with patch.object(client, "submit", side_effect=accept) as submit, \
+             patch.object(client, "wait", return_value={"id": "original", "state": "failed"}) as wait:
+            self.assertEqual(client.submit_and_wait(spec, timeout=5)["state"], "failed")
+        submit.assert_called_once_with(spec, timeout=5, notify=None)
+        wait.assert_called_once_with("original", timeout=3)
 
     def test_lost_response_retries_same_key_but_conflict_does_not(self):
         client = Client(token="fixture")
@@ -444,7 +484,7 @@ class ExtensionClientTests(unittest.TestCase):
                     next="nothing: it starts when the producer is accepted")
         for fields in (dict(hold=hold), dict(piece_holds=[dict(count=1, hold=hold)])):
             job = dict(id="example", state="failed", next="after recovery, resubmit with --supersedes example", **fields)
-            with patch.object(client, "_wait_batch", return_value=[job]), patch.object(client, "_read_job", return_value=job), \
+            with patch.object(client, "_wait_batch", return_value=([job], 0)), patch.object(client, "_read_job", return_value=job), \
                  patch("sys.stderr", new_callable=io.StringIO) as err:
                 self.assertEqual(client.wait(job["id"]), job)
                 self.assertEqual(err.getvalue(), "")
@@ -463,3 +503,22 @@ class ExtensionClientTests(unittest.TestCase):
         message = str(caught.exception)
         self.assertIn("still running", message)
         self.assertNotIn("waiting for a hypha", message)
+
+    def test_upload_ignores_out_of_range_quiet_state(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(quiet, "_path", side_effect=Path(folder).joinpath), \
+             patch.object(quiet, "time") as clock:
+            clock.time.return_value = 1_800_000_000
+            clock.time_ns.return_value = 1_800_000_000_000_000_000
+            clock.monotonic.return_value = 0
+            state = Path(folder)
+            for rate in ("1e309", str(2**63)):
+                with self.subTest(rate=rate), patch.object(quiet, "_seen", (float("-inf"), None)):
+                    (state / "quiet.next").unlink(missing_ok=True)
+                    (state / "quiet.json").write_text(
+                        f'{{"until": 1800000060, "bytes_per_second": {rate}}}'
+                    )
+                    body = _UploadBody(io.BytesIO(b"payload").read, 7, lambda: None)
+                    self.assertEqual(body.read(3), b"pay")
+                    self.assertEqual(body.read(4), b"load")
+                    self.assertFalse((state / "quiet.next").exists())

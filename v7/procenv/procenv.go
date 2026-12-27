@@ -90,11 +90,9 @@ func Base(environ []string, layers ...map[string]string) map[string]string {
 	return env
 }
 
-// Attempt is the environment of one attempt's processes: its command and
-// the extension check that runs before it, which r6.77 ran as the job's own
-// command with the same variables. run.env and the environment's activation
-// layer over the worker's allow-list, then the MYCE_* job variables, which
-// neither may override.
+// Attempt builds the environment shared by the command and extension check.
+// run.env and activation overlay the worker allow-list, followed by the
+// MYCE_* job variables that neither may override.
 func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act contract.Activation, inputs map[string]string, devices []contract.Device, machine string) map[string]string {
 	platform := l.Variant.Target.Platform
 	if l.Variant.Cards == 0 {
@@ -151,9 +149,8 @@ func Attempt(environ []string, l *contract.Launch, d contract.AttemptDirs, act c
 		job[contract.EnvEnvironmentDir] = act.Dir
 	}
 	if x := l.Extension; x != nil {
-		// r6.77's extension stage variables. MYCE_EXTENSION_DIR and the
-		// extension's cache come with the activation (env.extensionCache);
-		// without one, the main environment is the cache.
+		// Activation supplies MYCE_EXTENSION_DIR and the extension cache.
+		// Without a separate cache, use the main environment.
 		job[contract.EnvExtensionName], job[contract.EnvExtensionVersion] = x.Name, x.Version
 		job[contract.EnvWork] = ExtensionWork(x)
 		job[contract.EnvExtensionCache] = cmp.Or(act.Env[contract.EnvExtensionCache], act.Dir)

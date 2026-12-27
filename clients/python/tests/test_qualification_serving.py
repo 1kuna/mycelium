@@ -11,6 +11,7 @@ if not importlib.util.find_spec("aiohttp"):
 import test_serving
 from mycelium.client import Client, _normalize
 from mycelium.gguf import Refusal
+from mycelium.performance import TurnProfile
 from mycelium.qualification import digest, sidecar_command
 from mycelium.qualification_run import _aggregate, _stage
 from mycelium.qualified_gateway import resident_choice, turn_profile
@@ -263,8 +264,6 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertIs(choose("short"), wide)
 
     def test_estimate_between_prompt_sizes_uses_only_matching_measurements(self):
-        from mycelium.performance import TurnProfile
-
         def sample(size, first, **options):
             return dict(dict(input_bytes=size, prompt_tokens=size // 4, output_tokens=100,
                              occupancy=2, features=["chat"], first_us=first, decode_us=1000,
@@ -301,8 +300,6 @@ class ApprovedServingTests(unittest.TestCase):
         self.assertEqual(estimate(mid), estimate(32768))
 
     def test_long_agent_turn_keeps_tool_decode_and_prices_the_longer_prefill(self):
-        from mycelium.performance import TurnProfile
-
         # This engine proved tool use on short prompts and long context on
         # retrieval. Include first-event delay exactly once, keep the tool's
         # output distribution and ignore the much faster single-user rate.

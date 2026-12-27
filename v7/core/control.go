@@ -353,6 +353,8 @@ func (q *Queue) resumeJob(id string, r contract.ResumeJobRequest) (*store.Job, e
 	switch {
 	case j.PauseRevision != r.IfRevision:
 		return nil, apiErr(409, "job_pause_revision_conflict", "resume requires the current revision")
+	case reopen && q.expired(j):
+		return nil, apiErr(410, contract.CodeResultExpired, "the checkpoint retention window has expired; resubmit the job")
 	case reopen && q.release(j) == "pending":
 		return nil, apiErr(409, "job_pause_conflict", "resume requires the failed attempt to release first")
 	case !reopen && (j.State != contract.StatePaused || j.Pause == nil || j.Pause.Parent != ""):

@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -71,6 +72,45 @@ func TestPipelineRestartAfterItemDeletion(t *testing.T) {
 	}
 	if _, err := root.Lstat(pipelineJournal + name); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("journal after acknowledgement: %v", err)
+	}
+}
+
+func TestPipelineSettlementNamesMissingOutput(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	ref := contract.AttemptRef{Job: "item", Attempt: 1}
+	name, _ := attemptName(ref)
+	item := pipelineDir + "/" + name
+	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	if err := pipelineWrite(root, pipelineJournal+name, pipelineItemJournal{Ref: ref, StagedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipelineWrite(root, item+"/result.json", contract.PipelineTaskResult{Ref: ref, Reset: true}); err != nil {
+		t.Fatal(err)
+	}
+	w := &worker{session: "successor", clock: contract.NewFakeClock(now)}
+	replica := &attempt{
+		ref:  contract.AttemptRef{Job: "resident", Attempt: 1},
+		dirs: contract.AttemptDirs{Root: dir},
+		launch: contract.Launch{Pipeline: &contract.PipelineLaunch{
+			Outputs: map[string]string{"summary.json": ""},
+		}},
+	}
+	api := new(pipelineReceiver)
+	finished, retire, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+	if err != nil || !finished || retire {
+		t.Fatalf("item did not settle: finished=%t retire=%t err=%v", finished, retire, err)
+	}
+	const want = `declared output "summary.json" can't be kept: it does not exist`
+	if api.got.Error != want {
+		t.Fatalf("settlement error = %q, want %q", api.got.Error, want)
 	}
 }
 
@@ -154,7 +194,7 @@ func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
 	}
 	h.cycle()
 	report, ok := h.report(ref1)
-	if !ok || report.Phase != contract.PhaseExited || report.RefusedDisk == nil || report.Cause == nil || report.Cause.Code != contract.CauseDiskHeadroom {
+	if !ok || report.Phase != contract.PhaseExited || report.Refused == nil || report.Cause == nil || report.Cause.Code != contract.CauseDiskHeadroom {
 		t.Errorf("missing exit or disk hold during blocked settlement: %+v", report)
 	}
 	close(api.resume)
@@ -162,5 +202,70 @@ func TestPipelineDiskPressureReleasesComputeBeforeSettlement(t *testing.T) {
 	result, _ := h.api.result()
 	if result.Outcome != contract.OutcomeHostFault || result.Cause == nil || result.Cause.Code != contract.CauseDiskHeadroom {
 		t.Fatalf("disk pressure should retry on fresh capacity: %+v", result)
+	}
+}
+
+func TestPipelineSettlementPreservesOutputExecutability(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires Unix executable permission bits")
+	}
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	ref := contract.AttemptRef{Job: "item", Attempt: 1}
+	name, _ := attemptName(ref)
+	item := pipelineDir + "/" + name
+	if err := root.MkdirAll(item+"/outputs", 0700); err != nil {
+		t.Fatal(err)
+	}
+	for file, mode := range map[string]fs.FileMode{"helper.sh": 0700, "data.txt": 0600} {
+		if err := root.WriteFile(item+"/outputs/"+file, []byte("#!/bin/sh\nexit 0\n"), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.Unix(100, 0)
+	if err := pipelineWrite(root, pipelineJournal+name, pipelineItemJournal{Ref: ref, StagedAt: &now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipelineWrite(root, item+"/result.json", contract.PipelineTaskResult{Ref: ref, Reset: true}); err != nil {
+		t.Fatal(err)
+	}
+	h := makeHarness(t)
+	w := &worker{session: "successor", clock: h.clock, cfg: h.config()}
+	replica := &attempt{
+		ref:  contract.AttemptRef{Job: "resident", Attempt: 1},
+		dirs: contract.AttemptDirs{Root: dir},
+		launch: contract.Launch{Pipeline: &contract.PipelineLaunch{
+			Outputs: map[string]string{"helper.sh": "", "data.txt": ""},
+		}},
+	}
+	api := new(pipelineReceiver)
+	finished, retire, err := w.finishPipelineItem(t.Context(), replica, api, root, ref, false, false)
+	if err != nil || !finished || retire || api.got.Error != "" {
+		t.Fatalf("item did not settle: finished=%t retire=%t err=%v settlement=%+v", finished, retire, err, api.got)
+	}
+	helper, data := api.got.Outputs["helper.sh"], api.got.Outputs["data.txt"]
+	if helper.SHA256 == "" || helper.SHA256 != data.SHA256 || !helper.Executable || data.Executable {
+		t.Fatalf("output metadata lost file mode: helper=%+v data=%+v", helper, data)
+	}
+}
+
+func TestPipelineWriteRemovesTempWhenPublishFails(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.Mkdir("request", 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := pipelineWrite(root, "request", "new request"); err == nil {
+		t.Fatal("published file over a directory")
+	}
+	if _, err := root.Stat("request.tmp"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("staged file after failed publication: %v", err)
 	}
 }

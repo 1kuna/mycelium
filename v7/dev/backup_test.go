@@ -60,14 +60,38 @@ func TestRestartKeepsARecentBackup(t *testing.T) {
 	}
 	defer root.Close()
 	n.backup.status.Store(nil) // as after a restart
-	if wait := n.backup.recent(root, time.Hour); wait <= 59*time.Minute || wait > time.Hour {
+	if wait := n.backup.recent(t.Context(), root, time.Hour); wait <= 59*time.Minute || wait > time.Hour {
 		t.Fatalf("next backup in %s", wait)
 	}
 	if got := n.backup.health(); got.State != "ready" || got.SnapshotAt.After(info.ModTime()) || got.SnapshotAt.IsZero() {
 		t.Fatalf("health %+v", got)
 	}
-	if wait := n.backup.recent(root, time.Nanosecond); wait != 0 {
+	if wait := n.backup.recent(t.Context(), root, time.Nanosecond); wait != 0 {
 		t.Fatalf("an old backup postponed the next one by %s", wait)
+	}
+}
+
+func TestTruncatedQueueBackupIsNotReady(t *testing.T) {
+	n, mount := plainNode(t, t.TempDir()), t.TempDir()
+	defer n.Close()
+	if err := publishPlain(t.Context(), n, mount); err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(mount, backupName)
+	if err := os.Truncate(image, int64(binary.Size(backupHeader{}))); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(mount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	n.backup.status.Store(nil)
+	if wait := n.backup.recent(t.Context(), root, time.Hour); wait != 0 || n.backup.health().State == "ready" {
+		t.Errorf("recent truncated backup reported ready and postponed repair by %s", wait)
+	}
+	if err := publishPlain(t.Context(), n, mount); !errors.Is(err, errDamagedBackup) {
+		t.Errorf("unchanged queue accepted a truncated backup: %v", err)
 	}
 }
 
@@ -316,6 +340,25 @@ func TestKilledBackupKeepsPublishedImage(t *testing.T) {
 		}
 		if err := r.Close(); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestDisabledBackupReclaimsAbandonedStaging(t *testing.T) {
+	dir := t.TempDir()
+	b := &queueBackup{dir: dir, stage: filepath.Join(dir, "queue-backup.staging")}
+	for _, suffix := range []string{"", "-wal"} {
+		if err := os.WriteFile(b.stage+suffix, []byte("interrupted copy"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b.run(t.Context())
+	if got := b.health(); got.State != "disabled" {
+		t.Fatalf("backup health = %+v, want disabled", got)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		if _, err := os.Stat(b.stage + suffix); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("abandoned staging %q remains: %v", suffix, err)
 		}
 	}
 }

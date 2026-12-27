@@ -112,9 +112,15 @@ func curlKey(public []byte) string {
 // Installing can replace exe while this runs, so its sum isn't remembered.
 func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler {
 	here := runtime.GOOS + "/" + runtime.GOARCH
-	release := func(ctx context.Context) (r Release, ok bool) {
+	release := func(ctx context.Context) (r Release, err error) {
 		raw, err := q.Setting(ctx, contract.SettingRelease)
-		return r, err == nil && len(raw) > 0 && json.Unmarshal(raw, &r) == nil && len(r.Targets) > 0
+		if err != nil || len(raw) == 0 {
+			return r, err
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return r, err
+		}
+		return r, nil
 	}
 	m := http.NewServeMux()
 	m.HandleFunc("GET "+RouteDoor, func(w http.ResponseWriter, _ *http.Request) {
@@ -133,7 +139,8 @@ func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler
 			return
 		}
 		programs := map[string]string{here: sum}
-		if rel, ok := release(r.Context()); ok {
+		rel, err := release(r.Context())
+		if err == nil && len(rel.Targets) > 0 {
 			for _, a := range rel.Manifest.Artifacts {
 				if kind := a.OS + "/" + a.Arch; kind != here && a.OS != "windows" {
 					programs[kind] = a.SHA256
@@ -141,7 +148,7 @@ func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler
 			}
 		}
 		w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
-		io.WriteString(w, attachScript("https://"+r.Host, programs))
+		io.WriteString(w, attachScript("https://"+r.Host, programs, err != nil))
 	})
 	m.HandleFunc("GET "+RouteProgram, func(w http.ResponseWriter, r *http.Request) {
 		goos, arch := r.URL.Query().Get("os"), r.URL.Query().Get("arch")
@@ -153,7 +160,12 @@ func LineHandler(q contract.Queue, door Door, exe, identity string) http.Handler
 			http.ServeFile(w, r, exe)
 			return
 		}
-		if rel, ok := release(r.Context()); ok {
+		rel, err := release(r.Context())
+		if err != nil {
+			apiError(w, 500, "request_failed", "the queue could not read its release")
+			return
+		}
+		if len(rel.Targets) > 0 {
 			if a, ok := rel.Manifest.Artifact(goos, arch); ok {
 				serveArtifact(w, r, rel, a)
 				return
@@ -168,7 +180,11 @@ var plainHost = regexp.MustCompile(`^[A-Za-z0-9.:\[\]-]{1,255}$`)
 
 // attachScript gets the right myce for the computer it runs on and starts
 // attaching. It is one function, so a cut-off download runs nothing.
-func attachScript(origin string, programs map[string]string) string {
+func attachScript(origin string, programs map[string]string, releaseUnreadable bool) string {
+	unavailable := "Your hub has no program for this kind of computer ($os/$arch)."
+	if releaseUnreadable {
+		unavailable = "Your hub could not read its release. Try the attach line again or build Mycelium here."
+	}
 	cases := ""
 	kinds := make([]string, 0, len(programs))
 	for kind := range programs {
@@ -193,7 +209,7 @@ os=$(uname -s | tr A-Z a-z); arch=$(uname -m)
 case $arch in x86_64) arch=amd64 ;; aarch64) arch=arm64 ;; esac
 case $os/$arch in
 ` + cases + `  darwin/amd64) echo "Intel Macs can't attach. It needs a Mac with Apple silicon, or a Linux computer." >&2; exit 1 ;;
-  linux/amd64|linux/arm64|darwin/arm64) echo "Your hub has no program for this kind of computer ($os/$arch)." >&2; build "$@" ;;
+  linux/amd64|linux/arm64|darwin/arm64) echo "` + unavailable + `" >&2; build "$@" ;;
   *) echo "Mycelium doesn't run on $os/$arch. It needs Linux or a Mac with Apple silicon." >&2; exit 1 ;;
 esac
 dir=$(mktemp -d "$HOME/.myce.XXXXXX"); trap 'rm -rf "$dir"' EXIT; trap 'exit 130' INT TERM

@@ -1,10 +1,12 @@
 package contract
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path"
 	"slices"
 	"time"
@@ -308,12 +310,44 @@ func (n ResourceNeeds) RequiresDevice(allowCPUFallback bool) bool {
 	return n.MinDeviceMemoryGB > 0 || n.GPU != nil && (!allowCPUFallback || len(n.GPU.Devices) > 0)
 }
 
-// Platform accepts the YAML shorthands cuda|xpu|metal|cpu|fake|any in
-// package author; on the wire it is always this object.
+// Platform is encoded as an object. Queue requests also accept the
+// shorthand string or list used by older clients and authored files.
 type Platform struct {
 	Required  []string `json:"required,omitempty" yaml:"required,omitempty"`
 	Preferred []string `json:"preferred,omitempty" yaml:"preferred,omitempty"`
 	Any       bool     `json:"any,omitempty" yaml:"any,omitempty"`
+}
+
+// UnmarshalJSON accepts legacy shorthands without weakening strict object
+// decoding for requests.
+func (p *Platform) UnmarshalJSON(data []byte) error {
+	switch data[0] {
+	case '"':
+		var name string
+		if err := json.Unmarshal(data, &name); err != nil {
+			return err
+		}
+		if name == "any" {
+			*p = Platform{Any: true}
+		} else {
+			*p = Platform{Required: []string{name}}
+		}
+	case '[':
+		var names []string
+		if err := json.Unmarshal(data, &names); err != nil {
+			return err
+		}
+		if len(names) == 0 {
+			return fmt.Errorf("needs.platform must name at least one platform")
+		}
+		*p = Platform{Required: names}
+	default:
+		type object Platform
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode((*object)(p))
+	}
+	return nil
 }
 
 type GPUSelection struct {
@@ -531,6 +565,7 @@ type ExtensionVariant struct {
 type EnvironmentRecipe struct {
 	Key              string            `json:"key" yaml:"-"`
 	ImageKey         string            `json:"image_key,omitempty" yaml:"-"`        // identity of the isolated image
+	UnhashedImage    bool              `json:"unhashed_image,omitempty" yaml:"-"`   // its lock has pins without hashes: only a worker with UnhashedImages builds that image
 	StagingEstimate  uint64            `json:"staging_estimate,omitempty" yaml:"-"` // estimated isolated build volume bytes from the lock
 	WheelProject     string            `json:"wheel_project,omitempty" yaml:"-"`    // scope of uploaded wheel artifacts
 	PublicPackages   bool              `json:"public_packages,omitempty" yaml:"-"`  // verified public lock, isolated from ordinary package caches

@@ -87,6 +87,26 @@ type Reason struct {
 	VariantAdvice []string   `json:"variant_advice,omitempty"`
 }
 
+// MaintenanceReason tells the operator which switch clears maintenance, or
+// which device needs repair before the worker can report it as usable.
+func (m *MachineView) MaintenanceReason(device *Device, detail string) Reason {
+	r := Reason{Code: ReasonMachineOff, Owner: OwnerOperator, Machine: m.ID, Detail: detail,
+		Clears: "the operator turns the machine or device back on", Next: "myce host on " + m.ID}
+	if device == nil {
+		return r
+	}
+	r.Next += " " + device.ID
+	if device.Fault != "" {
+		r.Clears = "the worker reports the device healthy and the device is enabled"
+		repair := "repair the device fault on " + m.ID + " " + device.ID + " and wait for a healthy worker inventory report"
+		if m.DevicesOff[device.ID] != "" {
+			repair += ", then run " + r.Next
+		}
+		r.Next = repair
+	}
+	return r
+}
+
 // PlacementReason returns the plan's reason for waiting. Pauses come
 // from the live job because a resume can precede the next plan.
 func (p *Plan) PlacementReason(id string) *Reason {

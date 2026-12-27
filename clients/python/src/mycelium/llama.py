@@ -7,6 +7,7 @@ import platform
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 
 
@@ -24,18 +25,19 @@ def install():
     backend = os.environ["MYCE_PLATFORM"]
     dist, expected = BUILDS[backend, platform.machine()]
     url = f"https://github.com/ggml-org/llama.cpp/releases/download/b13171/llama-b13171-bin-{dist}.tar.gz"
-    archive = Path("runtime.tar.gz")
     digest = hashlib.sha256()
-    with urllib.request.urlopen(url, timeout=90) as source, archive.open("xb") as output:
-        while chunk := source.read(1 << 20):
-            if output.tell() + len(chunk) > 256 << 20:
-                raise ValueError("unexpected runtime size")
-            digest.update(chunk)
-            output.write(chunk)
-    if digest.hexdigest() != expected:
-        raise ValueError("runtime digest mismatch")
-    with tarfile.open(archive, "r:gz") as bundle:
-        bundle.extractall(filter="data")
+    with tempfile.TemporaryFile(dir=".") as archive:
+        with urllib.request.urlopen(url, timeout=90) as source:
+            while chunk := source.read(1 << 20):
+                if archive.tell() + len(chunk) > 256 << 20:
+                    raise ValueError("unexpected runtime size")
+                digest.update(chunk)
+                archive.write(chunk)
+        if digest.hexdigest() != expected:
+            raise ValueError("runtime digest mismatch")
+        archive.seek(0)
+        with tarfile.open(fileobj=archive, mode="r:gz") as bundle:
+            bundle.extractall(filter="data")
     if backend == "metal":
         return
     libs = [str(Path("llama-b13171").resolve())]

@@ -217,7 +217,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	r := pourRig(t)
 	w := r.station("worker")
 	w.Sample.Pools[0].FreeBytes, w.Inventory.RAMBytes = 24<<30, 24<<30
-	w.Sample.Pools[0].CapacityBytes = 24 << 30
+	w.Sample.Pools[0].CapacityBytes, w.Sample.Relieves = 24<<30, true
 	w.report(t)
 	exit := 0
 	r.queue(t, spec("before")) // what it uses is what a job nobody knows is given
@@ -228,7 +228,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 	s := spec("piece")
 	s.Needs.CPUCores = 4
 	s.FanOut = &contract.FanOut{}
-	for i := range 6 {
+	for i := range 2 {
 		s.FanOut.Pieces = append(s.FanOut.Pieces, contract.FanOutPiece{Key: fmt.Sprint(i)})
 	}
 	r.queue(t, s)
@@ -258,7 +258,7 @@ func TestPourDeliversWhatItLearned(t *testing.T) {
 		Peaks: map[string]contract.PoolPeak{"ram": {Bytes: 1 << 30, Clean: true}}})
 	live = live[1:]
 	big := spec("big") // needs the room the other piece no longer holds
-	big.Class, big.Needs.CPUCores, big.Needs.HostMemoryGB = "production", 1, 18
+	big.Needs.CPUCores, big.Needs.HostMemoryGB = 1, 18
 	id := r.queue(t, big).ID
 	for range 3 {
 		w.report(t, reports()...)
@@ -297,12 +297,18 @@ func TestDeliveryCountsWhatThePlanCounted(t *testing.T) {
 	uses := map[string]uint64{"ram": 1 << 30}
 	w.Sample.Attempts = []contract.AttemptReading{{Ref: run.Ref, Footprint: uses, HighWater: uses, Clean: true}}
 	w.Sample.Pools[0].FreeBytes = 23 << 30
+	w.Sample.Relieves = true
+	var counts []contract.Sized
 	for range 4 { // it stays level
 		r.clock.Advance(5 * time.Second)
-		w.report(t, run)
+		counts = w.report(t, run).Counts
+	}
+	// Its worker counts it alike, so that it doesn't refuse what is granted.
+	if len(counts) != 1 || counts[0].Ref != run.Ref || counts[0].Need["ram"] != 1<<30 {
+		t.Errorf("the worker is told to count %+v", counts)
 	}
 	next := spec("next")
-	next.Class, next.Needs.CPUCores, next.Needs.HostMemoryGB = "production", 1, 18
+	next.Needs.CPUCores, next.Needs.HostMemoryGB = 1, 18
 	id := r.queue(t, next).ID
 	live := []contract.AttemptReport{run}
 	for range 3 {
@@ -666,4 +672,100 @@ func stopsForDisk(t *testing.T, stay int) (stops int, began bool) {
 		step()
 	}
 	return stops, began
+}
+
+// The background pass normally saves the first set's openings. A second
+// admission can arrive before then, with both sets queued at the same time.
+// Force every child ID tie-break and competitors that outrank the first set.
+func TestReplicaReleaseOrder(t *testing.T) {
+	t.Parallel()
+	for _, order := range []string{"AABB", "ABAB", "ABBA", "BAAB", "BABA", "BBAA", "urgent", "other-project", "CBA"} {
+		for _, plan := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/plan=%t", order, plan), func(t *testing.T) {
+				testReplicaRelease(t, order, plan)
+			})
+		}
+	}
+}
+
+func testReplicaRelease(t *testing.T, order string, plan bool) {
+	r := pourRig(t)
+	w := r.station("worker")
+	w.Inventory.Kind.Platforms = []string{"cpu", "xpu"}
+	w.Inventory.Kind.MemoryLayout = "discrete"
+	for _, id := range []string{"xpu:0", "xpu:1"} {
+		w.Inventory.Devices = append(w.Inventory.Devices, contract.Device{ID: id, Platform: "xpu", Fingerprint: id, MemoryBytes: 24 << 30})
+		w.Sample.Pools = append(w.Sample.Pools, contract.Pool{Name: id, CapacityBytes: 24 << 30, FreeBytes: 24 << 30})
+	}
+	w.report(t)
+	job := spec("train")
+	job.Needs.Platform.Required = []string{"xpu"}
+	job.Needs.MemoryGB, job.Needs.HostMemoryGB = 16, 8
+	job.Class, job.Resumable, job.CheckpointPolicy = "experiment", true, "local_files"
+	r.queue(t, job)
+	r.queue(t, job)
+	r.plan(t)
+	var live []contract.AttemptReport
+	for _, d := range w.report(t).Directives {
+		if d.Action == contract.ActStart {
+			live = append(live, running(d.Ref))
+		}
+	}
+	if len(live) != 2 {
+		t.Fatalf("%d starts", len(live))
+	}
+	w.report(t, live...)
+	r.plan(t)
+	s := spec("serve")
+	s.Needs = job.Needs
+	s.Class, s.Preemptible = "interactive", true
+	s.FanOut = &contract.FanOut{Pieces: []contract.FanOutPiece{{Key: "first"}, {Key: "second"}}}
+	if order == "CBA" {
+		s.FanOut.Pieces = s.FanOut.Pieces[:1]
+	}
+	submit := func(set byte) error {
+		t.Helper()
+		s.SubmissionKey = string(set)
+		req := contract.SubmitRequest{Spec: s, Replicas: true}
+		if order == "urgent" || order == "other-project" {
+			_, err := r.Submit(t.Context(), req)
+			return err
+		}
+		// Use the same admission transaction with deterministic child IDs.
+		q := r.env.q
+		a := foldSubmission(req)
+		must(t, q.preflightSubmission(t.Context(), a))
+		must(t, a.preflight)
+		ids := []string{newID()}
+		for i := range order {
+			if order[i] == set {
+				ids = append(ids, fmt.Sprintf("%016x", i+1))
+			}
+		}
+		a.jobs = prepareJobsWithIDs(a.spec, a.fp, "", func(i int) string { return ids[i] })
+		q.lockForPlan()
+		defer q.mu.Unlock()
+		_, err := q.admit(a, nil)
+		return err
+	}
+	must(t, submit('A'))
+	if plan {
+		r.react(t)
+	}
+	switch order {
+	case "urgent":
+		s.JobPriority = "urgent"
+	case "other-project":
+		s.Project = "a"
+	case "CBA":
+		// The second set may order a different save, even on the same host.
+		must(t, submit('B'))
+		if err := submit('C'); code(err) != "model_not_loaded" {
+			t.Fatalf("third admission: %v", err)
+		}
+		return
+	}
+	if err := submit('B'); code(err) != "model_not_loaded" {
+		t.Fatalf("competing admission: %v", err)
+	}
 }

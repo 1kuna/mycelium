@@ -1,12 +1,15 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"mycelium/v7/contract"
@@ -21,6 +24,8 @@ func JobPath(id string, rest ...string) string {
 	return p
 }
 
+const submitUncertain = "submission may have been accepted; check myce status before submitting again"
+
 // Submit sends one spec. A keyed submission is replayed after a lost reply:
 // the queue returns the same job for an identical repeat. A notify target
 // goes to /api/jobs/notify in X-Myce-Completion-Target.
@@ -34,7 +39,38 @@ func (c *Client) Submit(ctx context.Context, spec contract.Spec, notify string) 
 	if notify != "" {
 		r.path, r.header = "/api/jobs/notify", http.Header{contract.HeaderCompletionTarget: {notify}}
 	}
-	return job, c.do(ctx, r, &job)
+	var sent atomic.Bool
+	if !r.replay {
+		r.wrote = &sent
+	}
+	err = c.do(ctx, r, &job)
+	if err == nil {
+		if job.ID != "" {
+			return job, nil
+		}
+		err = errors.New("submission acknowledgement is missing a job ID")
+		if !r.replay {
+			err = fmt.Errorf("%s: %w", submitUncertain, err)
+		}
+		return job, err
+	}
+	if !r.replay && submitReplyUncertain(err, sent.Load()) {
+		err = fmt.Errorf("%s: %w", submitUncertain, err)
+	}
+	return job, err
+}
+
+// A generic gateway failure or undecodable acknowledgement can follow a commit.
+// A transport failure before sending the request cannot.
+func submitReplyUncertain(err error, sent bool) bool {
+	var api *contract.APIError
+	if errors.As(err, &api) {
+		return api.Code == "request_failed" && (api.Status == http.StatusBadGateway ||
+			api.Status == http.StatusServiceUnavailable || api.Status == http.StatusGatewayTimeout)
+	}
+	var syntax *json.SyntaxError
+	var shape *json.UnmarshalTypeError
+	return sent || errors.As(err, &syntax) || errors.As(err, &shape)
 }
 
 // Job reads a job by ID or unique prefix; view is "", "status" or "wait".
@@ -45,6 +81,17 @@ func (c *Client) Job(ctx context.Context, id, view string) (contract.Job, error)
 		path += "?view=" + view
 	}
 	return job, c.Call(ctx, http.MethodGet, path, nil, &job)
+}
+
+// SubmissionJob checks whether a previous submit succeeded without
+// uploading anything, even if the queue does not support this route.
+func (c *Client) SubmissionJob(ctx context.Context, lookup contract.SubmissionLookup) (contract.Job, error) {
+	var job contract.Job
+	err := c.Call(ctx, http.MethodPost, "/api/submissions", lookup, &job)
+	if err == nil && (job.ID == "" || job.Spec.Project != lookup.Project || job.Spec.SubmissionKey != lookup.Key) {
+		return contract.Job{}, errors.New("queue returned a different submission")
+	}
+	return job, err
 }
 
 // WaitSeconds is how long one POST /api/wait is held by the queue.
@@ -102,7 +149,13 @@ func (c *Client) Status(ctx context.Context, query string) ([]byte, error) {
 	if query != "" {
 		path += "?" + query
 	}
-	return raw, c.Call(ctx, http.MethodGet, path, nil, &raw)
+	if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
+		return nil, err
+	}
+	if document := bytes.TrimSpace(raw); len(document) == 0 || document[0] != '{' || !json.Valid(document) {
+		return nil, errors.New("status document is not a JSON object")
+	}
+	return raw, nil
 }
 
 // Leave stops new work on a machine and moves its running work; now stops
@@ -165,7 +218,7 @@ func (c *Client) WatchCheckins(ctx context.Context, id contract.WorkerSession, w
 				return
 			case <-time.After(pause):
 			}
-			if r.queueUnavailable(err) {
+			if r.queueUnavailable(err) || api != nil && api.Status == http.StatusInternalServerError {
 				pause = time.Second
 			} else { // a queue without hints isn't asked every second
 				pause = min(2*pause, 30*time.Second)

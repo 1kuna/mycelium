@@ -21,6 +21,16 @@ import (
 // symlinks must point inside the tree, and only folders, regular files and
 // such symlinks are accepted.
 func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) error {
+	return untarFile(ctx, archive, dest, gz, limit, unpackTime())
+}
+
+// unpackTime is the time for files packed without one, just before now. A
+// command then never sees a file as newer than itself, or one source file as
+// newer than another, and earlier build output still counts as older. All
+// archives of one tree share it.
+func unpackTime() time.Time { return time.Now().Add(-2 * time.Second).Truncate(time.Second) }
+
+func untarFile(ctx context.Context, archive, dest string, gz bool, limit int64, unpacked time.Time) error {
 	tr, closeArchive, err := openArchive(archive, gz)
 	if err != nil {
 		return err
@@ -32,10 +42,6 @@ func UntarFile(ctx context.Context, archive, dest string, gz bool, limit int64) 
 	}
 	defer root.Close()
 	var written int64
-	// Files packed without a time share one, just before now. A command then
-	// never sees a file as newer than itself, or one source file as newer
-	// than another, and earlier build output still counts as older.
-	unpacked := time.Now().Add(-2 * time.Second).Truncate(time.Second)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -166,7 +172,10 @@ func archiveDiskBytes(ctx context.Context, archive, volume string, gz bool, limi
 // placeCopy gives dst its own copy of the cached file src: a copy-on-write
 // clone where the filesystem offers one, else a byte copy. The job may
 // change its copy; the cache stays as verified.
-func placeCopy(src, dst string, mode os.FileMode) error {
+func placeCopy(ctx context.Context, src, dst string, mode os.FileMode) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
@@ -174,6 +183,10 @@ func placeCopy(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	if localfs.Clone(src, dst) == nil {
+		if err := ctx.Err(); err != nil {
+			_ = os.Remove(dst)
+			return err
+		}
 		return os.Chmod(dst, mode)
 	}
 	in, err := os.Open(src)
@@ -185,9 +198,24 @@ func placeCopy(src, dst string, mode os.FileMode) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(out, in)
+	// Bound each copy so cancellation can stop a large cached input while
+	// keeping the file-to-file fast path available.
+	for err = ctx.Err(); err == nil; err = ctx.Err() {
+		var copyErr error
+		_, copyErr = io.CopyN(out, in, 8*mib)
+		if copyErr == io.EOF {
+			break
+		}
+		if copyErr != nil {
+			err = copyErr
+			break
+		}
+	}
 	if cerr := out.Close(); err == nil {
 		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
 	}
 	return err
 }

@@ -133,7 +133,7 @@ var (
 func (s Spec) settings() string {
 	var out []string
 	for name, ref := range s.Files {
-		if name != ".myce-source.tar" && !strings.HasPrefix(name, PiecePrefix) && settingsFile.MatchString(name) {
+		if !SourcePart(name) && !strings.HasPrefix(name, PiecePrefix) && settingsFile.MatchString(name) {
 			out = append(out, name+"\x00"+ref.SHA256)
 		}
 	}

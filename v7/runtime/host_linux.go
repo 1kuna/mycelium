@@ -28,7 +28,7 @@ type linuxHost struct {
 
 func grantLaunchPlan(*plan) error { return nil }
 
-func checkDarwinJobIdentity(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
+func prepareDarwinJobLaunch(*plan) error { return fmt.Errorf("Darwin job identities require macOS") }
 
 func armDarwinJobLease(*plan) error { return fmt.Errorf("Darwin job accounts require macOS") }
 

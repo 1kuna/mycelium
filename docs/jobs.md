@@ -311,8 +311,10 @@ and routes receive generic unknown-command or unknown-route errors.
 
 ## Logs, ledger and waiting
 
-`myce logs JOB [--follow]` prints output. `myce wait JOB...` follows up to 256
-jobs through queue stalls and restarts. It exits 0 on success, 1 on failure
+`myce logs JOB [--follow]` prints what the job printed, unchanged. When the job
+ran more than once, an `[attempt N]` line comes where the next attempt begins.
+`myce wait JOB...` follows the named jobs through queue stalls and restarts.
+It sends queue requests of up to 256 IDs each. It exits 0 on success, 1 on failure
 or cancellation, 2 on a usage or API error, 3 on `--timeout`, 4 on
 interruption and 5 for a hold you need to fix or when only
 [stalled jobs](../skills/mycelium/references/waiting.md#stalled-or-slow) remain. A timeout or interruption leaves the jobs running. Resume the

@@ -124,17 +124,63 @@ func (p *ToolProbe) xcodeLauncher(name, path string) bool {
 // the worker's explicit paths first and other attempts independent.
 func (p *ToolProbe) Activate(job map[string]string, tools []string) {
 	for _, name := range tools {
-		if path, _ := p.lookup(name); p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
+		path, sdk := p.lookup(name)
+		if p.xcodeLauncher(name, path) && job["DEVELOPER_DIR"] == "" {
 			job["DEVELOPER_DIR"] = p.developer()
 		}
-		if _, ok := p.sdks[name]; !ok {
-			continue
-		}
-		if _, sdk := p.lookup(name); sdk.bin != "" {
+		if sdk.bin != "" {
 			job["PATH"] = joinPath(job["PATH"], sdk.bin)
 			job["LD_LIBRARY_PATH"] = joinPath(job["LD_LIBRARY_PATH"], sdk.libraries)
 		}
 	}
+}
+
+// HideOtherSYCL keeps an installed SYCL compiler from a job whose locked
+// environment has another version of the SYCL runtime and which
+// didn't ask for the compiler. A worker started from an oneAPI shell has it on
+// PATH. PyTorch's compiler takes the first icpx it finds, and what that builds
+// can't share a process with the environment's own runtime. Without it, it
+// builds with the headers and libraries the environment has. own is what the
+// job set itself.
+func HideOtherSYCL(job, own map[string]string, act contract.Activation, tools []string) {
+	var locked string
+	for _, prefix := range []string{act.Env["CONDA_PREFIX"], act.Env["VIRTUAL_ENV"], act.Dir} {
+		if prefix != "" && locked == "" {
+			locked = syclRuntime(filepath.Join(prefix, "lib"))
+		}
+	}
+	if locked == "" || slices.Contains(tools, "icpx") {
+		return
+	}
+	other := func(compiler string) bool {
+		v := syclRuntime(filepath.Join(compiler, "lib"))
+		return v != "" && v != locked
+	}
+	if root := job["ONEAPI_ROOT"]; own["ONEAPI_ROOT"] == "" && other(filepath.Join(root, "compiler/latest")) {
+		delete(job, "ONEAPI_ROOT")
+	}
+	for _, name := range []string{"PATH", "LIBRARY_PATH"} {
+		if own[name] != "" || job[name] == "" {
+			continue
+		}
+		job[name] = joinPath(slices.DeleteFunc(filepath.SplitList(job[name]), func(dir string) bool {
+			compiler := filepath.Dir(dir) // bin or lib
+			_, err := exec.LookPath(filepath.Join(compiler, "bin/icpx"))
+			return err == nil && other(compiler)
+		})...)
+	}
+}
+
+// syclRuntime names the SYCL runtime in a folder by its ABI, as in
+// libsycl.so.8, or is "" when there is none.
+func syclRuntime(dir string) string {
+	files, _ := fs.Glob(os.DirFS(dir), "libsycl.so.*")
+	for _, name := range files {
+		if strings.Trim(strings.TrimPrefix(name, "libsycl.so."), "0123456789") == "" {
+			return name
+		}
+	}
+	return ""
 }
 
 // Host programs looked up by GPU compiler drivers.
@@ -478,7 +524,22 @@ func (c *Cache) toolBinary(ctx context.Context, r toolRelease, noEvict bool) ([]
 		}
 		return os.ReadFile(source.path)
 	}
-	body, err := fetchTool(ctx, r.url)
+	var body io.ReadCloser
+	var err error
+	if r.name == "pixi" && c.pixiArchives != nil {
+		cache := c.pixiArchives
+		archive := directWheel{source: r.url, filename: filepath.Base(r.url), digest: r.sha256, pixi: true}
+		key := publicWheelDir + "/" + r.sha256
+		cache.hold(key)
+		defer cache.Release(key)
+		body, err = cache.openDirectWheel(ctx, archive, cache.root, true, cache.wheelRoom(128<<20))
+		if err != nil && pixiBypass(ctx, err) {
+			c.pixiFallback()
+			body, err = fetchTool(ctx, r.url)
+		}
+	} else {
+		body, err = fetchTool(ctx, r.url)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("pinned %s release did not download: %w", r.name, err)
 	}

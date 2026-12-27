@@ -1,7 +1,12 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -128,4 +133,19 @@ func TestOnlyACheckReportsItsSilence(t *testing.T) {
 	minute(0)
 	minute(0)
 	silent(time.Minute)
+}
+
+func TestWaitedReceiptWriteFailureIsLogged(t *testing.T) {
+	dirs := contract.AttemptDirs{Root: t.TempDir()}
+	if err := os.Mkdir(filepath.Join(dirs.Root, "waited"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(previous) })
+	keepWaited(dirs, time.Minute)
+	if !strings.Contains(logs.String(), "could not record processor wait") {
+		t.Fatalf("failed wait receipt write left no diagnostic: %q", logs.String())
+	}
 }
