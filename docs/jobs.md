@@ -135,7 +135,7 @@ advanced:
 | `preemptible` | `false` | Allow restarting from scratch to free room for higher-priority work or a scarce route |
 | `isolation` | Credential protection for plain commands | `ci`, `sandboxed`, or `unsandboxed` with a reason ([native isolation](native-isolation.md)) |
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
-| `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum. `memory_backed_scratch` opts disposable scratch into a bounded Linux tmpfs and charges its declared size to host memory |
+| `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
 | `keep_on_failure` | None | Files a failed attempt publishes |
 | `logs` | `keep` | `none` discards stdout and stderr |
 

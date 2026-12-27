@@ -46,12 +46,6 @@ job file. On a worker sharing the queue's volume, a job waiting only for
 disk can automatically free space from files already verified on cold
 storage. The worker still leaves its disk floor free.
 
-For throwaway scratch that truly fits in host memory, set
-`advanced.disk.memory_backed_scratch: true` beside `scratch_bytes`. Mycelium
-charges the declared size to host-memory placement and uses a bounded private
-tmpfs on Linux sandboxed workers. Keep results, checkpoints and retained
-inputs outside this scratch. The ordinary disk reservation remains active.
-
 ## Handle a wait or failure
 
 - **Exit codes.** `myce run` returns the command's own code, 125 if Mycelium failed, and 126 if it stopped waiting while the job goes on. `myce wait` returns 0 for success, 1 for a failure or cancellation, 3 for its timeout and 5 when a job needs you.
