@@ -196,6 +196,9 @@ func printHealth(out io.Writer, report contract.HealthReport, summary bool) erro
 	for _, m := range report.Machines {
 		if report.Project == "" {
 			fmt.Fprintf(&text, "\n%s\n", m.ID)
+			if m.MachineCare != "" && m.MachineCare != "current" {
+				fmt.Fprintf(&text, "  Machine care: %s\n", m.MachineCare)
+			}
 			if m.Down {
 				seen := "since the queue started"
 				if !m.LastSeen.IsZero() {
