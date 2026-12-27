@@ -28,13 +28,16 @@ func (q *Queue) submitPipeline(ctx context.Context, a *admission) (contract.Job,
 	q.mu.Unlock()
 
 	jobs, files, findings := q.preparePipeline(ctx, a, func(int) string { return newID() })
-	filesErr := q.statAll(ctx, "pipeline.files", false, files)
-	if fileStoreUnavailable(filesErr) {
-		return contract.Job{}, filesErr
-	}
 	holder := spec
 	if slices.ContainsFunc(jobs, func(j *store.Job) bool { return j.Spec.WorkerData != "" }) {
 		holder.WorkerData = contract.WorkerDataEphemeral // one private stage keeps them all private
+	}
+	if err := q.mayKeep(holder, files); err != nil {
+		return contract.Job{}, err
+	}
+	filesErr := q.statAll(ctx, "pipeline.files", false, files)
+	if fileStoreUnavailable(filesErr) {
+		return contract.Job{}, filesErr
 	}
 	var stages []contract.Spec
 	if len(jobs) != 0 {

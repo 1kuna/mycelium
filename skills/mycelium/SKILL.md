@@ -13,7 +13,7 @@ myce run -- python3 try.py --seed {} --out out/{}.json ::: 1 2 3     # one run p
 myce run --gpu cuda -- python3 train.py                             # or xpu, metal. Default: CPU
 ```
 
-This one call is the whole job. It sends the files as they are on disk, waits, prints the output and outcome, and puts the files the command wrote back here. A failure comes with its cause. Run it in the background: it ends with the job.
+This one call is the whole job. It sends the files as they are on disk, waits, prints the output and outcome, and brings back edits and new files. A failure comes with its cause. Run it in the background: it ends with the job.
 
 ## Submit and get the result
 
@@ -30,7 +30,8 @@ This one call is the whole job. It sends the files as they are on disk, waits, p
 - **Files.** Edits and new files go along. A file Git ignores goes only if the command names it or you add `--input PATH`. Write settings first: `myce run -- PYTHONPATH=src pytest`.
 - **Credentials.** Commands and saved entries refuse likely credentials in source, including test fixtures. For a harmless fixture in a saved entry, exclude it from source first, then use `myce run --entry NAME --input DEST=PATH`. For unattended jobs, declare `inputs: {DEST: PATH}` in the entry or call Python’s `client.run_entry(NAME, inputs={"DEST": "PATH"})` with the same mapping. Whole Git archives respect `export-ignore` in `.gitattributes`. For selected Git paths, directories or tar snapshots, leave the fixture outside the selected files.
 - **Again.** Repeating a command with the same files returns the saved result, or rejoins the job if it is still running. Add `--key NAME` to really run it again.
-- **Results** stay for 72 hours: `myce result ID --out DIR`.
+- **Large results.** Name every large file you need with `--output PATH`. With named outputs, new unnamed files over 100 MiB combined stay behind, largest first. Sizes are measured once when the command ends, so a file still growing can go over. Edits and paths inferred from the command still return. Without named outputs, large returns get a warning and come back in full.
+- **Results** stay for 72 hours. `myce wait JOB_ID` lists left-out files only when this computer has the submission receipt. For failed results, use `myce result JOB_ID --attempt N --out DIR`.
 
 [Files, tools, trials, job files and pieces](references/submit.md) · [Examples](references/quickstart.md) · [Outputs](references/results.md)
 

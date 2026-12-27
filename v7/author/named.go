@@ -552,6 +552,23 @@ func (n *named) folder(name string) {
 	}
 }
 
+// protected keeps inferred paths out of the extra-file budget without
+// turning them into required outputs. Without --output everything returns.
+func (n *named) protected(outputs []string) []string {
+	if len(outputs) == 0 {
+		return nil
+	}
+	// Only explicit declarations are globs. A shell argument such as "*"
+	// must not make every temporary file a named result.
+	literal := strings.NewReplacer("[", "[[]", "*", "[*]", "?", "[?]")
+	paths := slices.Clone(outputs)
+	for _, name := range slices.Concat(n.keep, slices.Collect(maps.Keys(n.homes()))) {
+		paths = append(paths, literal.Replace(name))
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths)
+}
+
 // places are the ignored ones of the paths the command and its scripts name,
 // and every declared output. New files there are results.
 func (n *named) places(outputs []string) []string {

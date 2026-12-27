@@ -42,7 +42,12 @@ new `--key`.
   `default` when that is unknown, and a note says which. `--project NAME`
   always wins. Use it when you review another project's code from a copy.
 - **Results.** Files the command writes come back to the same places here,
-  after a failure too. That includes ignored folders the command or its script
+  after a failure too. With `--output`, name each large result you need.
+  Named outputs, paths inferred from the command and edits to submitted
+  files still return, even when replaced. When other new
+  files exceed 100 MiB combined, the largest stay behind until the rest fit.
+  Without `--output`, you get a size warning above 100 MiB and all the usual
+  files come back. The usual files include ignored folders the command or its script
   names, such as `out/`. Others are listed, and `--output PATH` brings them
   back. A path outside the project works too, such as `--out /tmp/r.json`. A
   rerun replaces the result of an earlier run. A replaced file keeps its
