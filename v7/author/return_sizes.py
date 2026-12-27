@@ -29,11 +29,14 @@ def declared(name):
     return False
 
 
-def notice(text):
-    # The wrapper publishes notices only after selection succeeds.
-    print(text)
+def omission(name, size, prefix=""):
+    if "\n" in name or "\r" in name:
+        return f"Left out {prefix}{name!r} ({size} bytes). Rerun without --output to return all."
+    path = shlex.quote(name)
+    return f"Left out {prefix}{path} ({size} bytes). Rerun with --output {path}"
 
 
+notes = []
 files = paths("list")
 before = set(paths("before")) if outputs else set()
 extras = []
@@ -45,12 +48,12 @@ for file in files:
 
 total = sum(size for size, _ in extras)
 if total > limit and not outputs:
-    notice(f"Returning {total} bytes of project files (over {limit >> 20} MiB). Name outputs with --output PATH to limit extra files.")
+    notes.append(f"Returning {total} bytes of project files (over {limit >> 20} MiB). Name outputs with --output PATH to limit extra files.")
 elif total > limit:
     if code != "0":
         job, attempt = os.getenv("MYCE_JOB_ID"), os.getenv("MYCE_ATTEMPT")
         where = f"attempts/{job}-{attempt}/work/" if job and attempt else "the failed attempt's work directory"
-        notice(f"On the worker, check {where} if retained. Disk pressure or private storage can remove it early.")
+        notes.append(f"On the worker, check {where} if retained. Disk pressure or private storage can remove it early.")
     omit = set()
     folders = {}
     remaining = remaining_bytes = 0
@@ -62,8 +65,7 @@ elif total > limit:
         total -= size
         name = os.fsdecode(file[2:])
         if len(omit) <= show:
-            path = shlex.quote(name)
-            notice(f"Left out {path} ({size} bytes). To get it, rerun with --output {path}")
+            notes.append(omission(name, size))
             continue
         # Bound the archive even if each file has its own directory.
         folder, slash, _ = name.partition("/")
@@ -74,11 +76,16 @@ elif total > limit:
             remaining += 1
             remaining_bytes += size
     for folder, (count, size_sum) in folders.items():
-        path = shlex.quote(folder + "/")
-        notice(f"Left out {count} more files in {path} ({size_sum} bytes). Rerun with --output {path}")
+        notes.append(omission(folder + "/", size_sum, f"{count} more files in "))
     if remaining:
-        notice(f"Left out {remaining} other files ({remaining_bytes} bytes). Rerun without --output to return all.")
+        notes.append(f"Left out {remaining} other files ({remaining_bytes} bytes). Rerun without --output to return all.")
     with open(os.path.join(repo, "selected"), "wb") as dst:
         for file in files:
             if file not in omit:
                 dst.write(file + b"\0")
+
+# Publish the notices last. Even an empty file proves selection finished.
+pending = os.path.join(repo, "notes")
+with open(pending, "w", encoding="utf-8", errors="backslashreplace") as dst:
+    dst.write("\n".join(notes))
+os.replace(pending, os.path.join(repo, "complete"))

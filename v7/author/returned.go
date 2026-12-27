@@ -94,38 +94,40 @@ myce_collect() {
 	{
 		myce_list --exclude-standard | xargs -0 sh -c '[ $# = 0 ] && exit; for f; do set -- "$@" "./$f"; shift; done; find "$@" -prune -type f -cnewer .myce-start -print0' sh
 		%s
-	} 2>/dev/null | LC_ALL=C sort -zu > "$myce_repo/list"
+	} 2>/dev/null | LC_ALL=C sort -zu > "$myce_repo/list" || return 1
 	GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o -i --exclude-standard --directory | xargs -0 sh -c 'for f; do
 		case "/$f" in /.myce-*|*/__pycache__/|*/node_modules/|*.pyc|*/.DS_Store) continue ;; esac
 		[ -z "$(find "./${f%%/}"%s ` + returnCaches + ` -prune -o -type f -cnewer .myce-start -print | head -n 1)" ] || printf "%%s\n" "$f"
 	done' sh > .myce-left 2>/dev/null
 	# A launcher may be present without a working interpreter. Probe each
 	# PATH entry in isolation and publish only a completed selection.
-	myce_sizes() (
+	(
 		[ "$myce_measure" = yes ] || exit 1
 		set -f
 		IFS=:
 		for dir in $PATH; do
 			py="$dir/python3"
 			[ -x "$py" ] && "$py" -I -S -c 'import fnmatch, shlex, sys; sys.exit(sys.version_info < (3, 6))' >/dev/null || continue
-			"$py" -I -S - "$myce_repo" "$code" %d %d%s <<'MYCE_SIZES' || exit 1
+			exec "$py" -I -S - "$myce_repo" "$code" %d %d%s <<'MYCE_SIZES'
 %s
 MYCE_SIZES
-			[ ! -f "$myce_repo/selected" ] || mv "$myce_repo/selected" "$myce_repo/list"
-			exit $?
 		done
-		exit 1
-	)
-	notes=$(myce_sizes 2>/dev/null) || notes='Could not check result sizes. Returning all project files.'
+	) >/dev/null 2>&1
+	list="$myce_repo/list"
+	if notes=$(cat "$myce_repo/complete" 2>/dev/null); then
+		[ ! -f "$myce_repo/selected" ] || list="$myce_repo/selected"
+	else
+		notes='Could not check result sizes. Returning all project files.'
+	fi
 	if [ -n "$notes" ]; then
 		while IFS= read -r note; do
 			printf 'myce: %%s\n' "$note" >&2
-			printf '/myce/%%s\n' "$note" >> .myce-left
+			printf '/myce/%%s\n' "$note" >> .myce-left || return 1
 		done <<MYCE_NOTES
 $notes
 MYCE_NOTES
 	fi
-	COPYFILE_DISABLE=1 tar -cf ` + WrittenFiles + ` --null -T "$myce_repo/list" .myce-left
+	COPYFILE_DISABLE=1 tar -cf ` + WrittenFiles + ` --null -T "$list" .myce-left
 }
 myce_collect || { echo 'myce: could not collect the files the command wrote' >&2; [ "$code" != 0 ] || code=1; }
 trap - TERM INT HUP

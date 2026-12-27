@@ -61,6 +61,8 @@ a folder too large for the store (`limit_exceeded`).
 From a project folder, `myce run -- COMMAND` also returns edits and new files,
 including after failure. Without `--output`, it returns the usual files and
 reports their total size before packing if they exceed 100 MiB.
+Sizes are measured once when the command ends. Files still growing during
+packing can take the result over that amount.
 
 With `--output`, declared results, paths inferred from the command and
 edits to submitted files still come back, even above 100 MiB. For example,
@@ -72,8 +74,10 @@ rest fit. For example, `myce run --output summary.txt -- sh analyze.sh`
 can return a small log alongside the summary and leave out a large temporary
 file. Name every large result you need before starting an expensive run.
 
-The job log, `myce wait` and `myce result JOB_ID --out DIR` list the five
-largest omissions with sizes and rerun flags. The rest are grouped by
+The job log and `myce result JOB_ID --out DIR` list the five largest omissions
+with sizes and rerun instructions. For a failed job, add `--attempt N`.
+`myce wait JOB_ID` lists omissions only when this computer has the submission
+receipt. The rest of the omissions are grouped by
 top-level folder with a count, size and `--output DIR/`. After five folders,
 remaining files and files at the project root share a total. Omitted files aren't
 stored in the queue. A successful attempt can disappear immediately.

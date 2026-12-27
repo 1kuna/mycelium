@@ -71,12 +71,13 @@ func TestProjectReturnSizes(t *testing.T) {
 		{"aggregate", []string{"out/", "*.json"}, "mkdir out; for f in out/data report.json edit lock a b; do printf 12345678 > \"$f\"; done; echo 123456789 > c; echo x > log",
 			[]string{"a", "b", "edit", "lock", "log", "out/data", "report.json"}, []string{"--output c"}, 0},
 		{"unnamed", nil, "printf 1234567890123456789 > result", []string{"result"}, []string{"Returning 19 bytes"}, 0},
+		{"newline", []string{"log"}, "echo ok > log; echo 12345678901234567890 > 'a\nb'", []string{"log"}, []string{`'a\nb'`}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			work := t.TempDir()
 			writeFiles(t, work, map[string]string{"edit": "before", "lock": "before"})
 			argv := returnFiles([]string{"sh", "-c", tc.script}, tc.outputs, nil, tc.outputs)
-			if tc.name == "aggregate" || tc.name == "unnamed" {
+			if tc.name == "aggregate" || tc.name == "unnamed" || tc.name == "newline" {
 				argv[2] = strings.Replace(argv[2], fmt.Sprint(ExtraMiB<<20), "18", 1)
 			}
 			cmd := exec.Command(argv[0], argv[1:]...)
@@ -93,6 +94,9 @@ func TestProjectReturnSizes(t *testing.T) {
 			names, left, err := Unpack(archive, t.TempDir())
 			if err != nil || !slices.Equal(names, tc.want) {
 				t.Fatalf("returned %q, want %q: %v", names, tc.want, err)
+			}
+			if tc.name == "newline" && (len(left) != 1 || bytes.Count(log, []byte("\n")) != 1 || bytes.Contains(log, []byte("with --output"))) {
+				t.Fatalf("broken rerun hint: %q, %q", log, left)
 			}
 			for _, notice := range tc.notices {
 				if !strings.Contains(string(log), notice) || !strings.Contains(strings.Join(left, "\n"), notice) {
@@ -134,20 +138,31 @@ func TestReturnSizeCheckIsOptional(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	const interrupt = `if [ "$3" = -c ]; then exec "$REAL" "$@"; fi
+sed '/dst.write(file/a\
+                open(os.environ["INTERRUPTED"], "w").close(); raise SystemExit(1)
+' | "$REAL" "$@"`
 	for _, tc := range []struct {
 		name, launcher string
 		another        bool
 	}{
 		{"broken launcher", "exit 1", false},
 		{"later interpreter", "exit 1", true},
-		{"interrupted selection", `if [ "$3" = -c ]; then exec "$REAL" "$@"; fi
-sed '/dst.write/a\
-                open(os.environ["INTERRUPTED"], "w").close(); raise SystemExit(1)
-' | "$REAL" "$@"`, false},
+		{"interrupted selection", interrupt, false},
+		{"masked interruption", interrupt + " | cat", false},
+		{"discarded stdout", `exec "$REAL" "$@" >/dev/null`, false},
+		{"empty launcher", "exit 0", false},
+		{"partial sort", `exec "$REAL" "$@"`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bin := t.TempDir()
-			for _, tool := range strings.Fields("mkdir git mktemp find xargs sh sort head tar sed mv") {
+			for _, tool := range strings.Fields("mkdir git mktemp find xargs sh sort head tar sed cat") {
+				if tool == "sort" && tc.name == "partial sort" {
+					if err := os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\ncat >/dev/null; printf './log\\0'; exit 1\n"), 0755); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
 				path, err := exec.LookPath(tool)
 				if err != nil {
 					t.Fatal(err)
@@ -171,18 +186,24 @@ sed '/dst.write/a\
 			marker := filepath.Join(bin, "interrupted")
 			cmd.Env = append(os.Environ(), "PATH="+path, "REAL="+real, "INTERRUPTED="+marker)
 			log, err := cmd.CombinedOutput()
+			if tc.name == "partial sort" {
+				if _, statErr := os.Stat(filepath.Join(work, WrittenFiles)); err == nil || !os.IsNotExist(statErr) || !strings.Contains(string(log), "could not collect") {
+					t.Fatalf("partial list used or failure hidden: %v, archive: %v, log: %s", err, statErr, log)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("%v: %s", err, log)
 			}
 			names, left, err := Unpack(filepath.Join(work, WrittenFiles), t.TempDir())
-			if tc.name == "interrupted selection" {
+			if strings.HasPrefix(tc.launcher, interrupt) {
 				if _, err := os.Stat(marker); err != nil {
 					t.Fatal("the selector never reached its first write")
 				}
 			}
 			want := []string{"extra", "large", "log"}
 			note := "Returning all project files"
-			if tc.another {
+			if tc.another || tc.name == "discarded stdout" {
 				want = []string{"extra", "log"}
 				note = "--output large"
 			}

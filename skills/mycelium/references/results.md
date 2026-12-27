@@ -16,9 +16,12 @@ after exit 0; `execution_cause` explains it.
 
 For a project command with named outputs, the log and result list the
 five largest omissions, then summarize up to five folders and total the
-rest. Paths inferred from the command and edits to submitted files stay
-outside the 100 MiB allowance for new unnamed files. Rerun with
-the suggested `--output PATH` for each one you need. The queue never got
+rest. `myce wait JOB_ID` shows omissions only on a computer with the submission
+receipt. For failed jobs use `myce result JOB_ID --attempt N --out DIR`.
+Paths inferred from the command and edits to submitted files stay
+outside the 100 MiB allowance for new unnamed files. Sizes are measured once
+when the command ends, so growing files can push the result over that amount.
+Rerun with `--output PATH` for each file you need. The queue never got
 those bytes. After a failed command, the worker may still have them under
 `attempts/JOB_ID-N/work/` in its state directory until retention ends or
 disk pressure clears them. Private workers can clear them immediately.
