@@ -804,13 +804,21 @@ func TestTheDiskIsTriedOnceAtATime(t *testing.T) {
 
 	// A slow disk is no hung one: each try has its own time, also behind one that
 	// is left. This would end the process.
-	n.cfg.Stall, n.probe = 400*time.Millisecond, func(string) error { time.Sleep(300 * time.Millisecond); return nil }
+	// The leader still watches its real disk. Give the slow probes their own
+	// watcher state and the same voters, without changing the running leader.
+	slow := &Node{
+		Raft:   n.Raft,
+		cfg:    Config{Queue: n.cfg.Queue, Stall: 400 * time.Millisecond},
+		probe:  func(string) error { time.Sleep(300 * time.Millisecond); return nil },
+		failed: make(chan struct{}),
+	}
+	slow.moved.L = &slow.mu
 	last, over := make(chan struct{}), make(chan struct{})
-	go n.watchDisk(last)
+	go slow.watchDisk(last)
 	time.Sleep(20 * time.Millisecond)
 	close(last)
-	go n.watchDisk(over)
+	go slow.watchDisk(over)
 	time.Sleep(700 * time.Millisecond)
 	close(over)
-	must(t, n.Err())
+	must(t, slow.Err())
 }

@@ -110,8 +110,13 @@ func (l *link) accept(protocol string) (net.Conn, error) {
 func (l *link) Accept() (net.Conn, error) { return l.accept(linkProtocol) }
 
 func (l *link) Close() error {
-	l.end.Do(func() { close(l.over) })
-	return l.Listener.Close()
+	// GiveKey returns as soon as over closes. Its caller needs the port back.
+	var err error
+	l.end.Do(func() {
+		err = l.Listener.Close()
+		close(l.over)
+	})
+	return err
 }
 
 func (l *link) Dial(to raft.ServerAddress, timeout time.Duration) (net.Conn, error) {
