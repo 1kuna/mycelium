@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -19,22 +20,33 @@ import (
 	"time"
 )
 
-// WrittenFiles is the output that holds every file a project command wrote,
+// WrittenFiles holds the files returned by a project command,
 // whether it passed or failed.
 const WrittenFiles = ".mycelium-files.tar"
 
 const leftFile = ".myce-left"
 
+// In 5,000 jobs, 44 of 2,639 runs with named outputs (1.7%) returned
+// over 100 MiB extra, accounting for 98% of extra bytes (45.7 of 46.7 GiB).
+// The 99th percentile was 149 MiB. Without names, 15 of 612 crossed 100 MiB.
+const ExtraMiB = 100
+
+//go:embed return_sizes.py
+var returnSizes string
+
 var notPlain = regexp.MustCompile(`[^A-Za-z0-9_./-]`)
 var plainGlob = regexp.MustCompile(`^[A-Za-z0-9_./*?\[\]-]+$`)
 
-// returnFiles wraps a command so the files it writes come back as if it had
-// run here: those Git doesn't ignore, and the ignored places in keep. The
+// returnFiles gathers edits and new files outside ignored paths, plus the
+// ignored places in keep. Only explicit outputs bypass size selection. The
 // job's own repository may hold the caller's sources, so this one is separate.
 //
 // makes are folders that are empty for the job, as Git leaves them out.
-func returnFiles(command, keep, makes []string) []string {
-	var places, prune, folders strings.Builder
+func returnFiles(command, keep, makes, outputs []string) []string {
+	var places, prune, folders, declared strings.Builder
+	for _, name := range outputs {
+		declared.WriteString(" '" + strings.ReplaceAll(name, "'", `'\''`) + "'")
+	}
 	for _, name := range makes {
 		folders.WriteString(" ./'" + strings.ReplaceAll(name, "'", `'\''`) + "'")
 	}
@@ -51,7 +63,7 @@ func returnFiles(command, keep, makes []string) []string {
 	if places.Len() > 0 {
 		collect = "find" + places.String() + " " + returnCaches + " -prune -o -type f -cnewer .myce-start -print0"
 	}
-	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), collect, prune.String()), "myce-files"}, command...)
+	return append([]string{"sh", "-c", fmt.Sprintf(returnScript, folders.String(), len(outputs), collect, prune.String(), ExtraMiB<<20, declared.String(), returnSizes), "myce-files"}, command...)
 }
 
 const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exec test -e {}/CACHEDIR.TAG \; -o -exec test -e {}/pyvenv.cfg \; \)`
@@ -62,6 +74,10 @@ const returnCaches = `-type d \( -name __pycache__ -o -name node_modules -o -exe
 // A stop signals the whole process group, so the command gets it too and this
 // shell only has to outlive it.
 const returnScript = findGit + `mkdir -p .%s || exit
+myce_list() { GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o "$@" -x '.myce-*' -x ` + WrittenFiles + ` -x __pycache__ -x node_modules -x .DS_Store; }
+myce_repo=$(mktemp -d "${TMPDIR:-/tmp}/myce-files.XXXXXX") && "$myce_git" init -q "$myce_repo" || exit
+: > "$myce_repo/before" || exit
+if [ %d -gt 0 ]; then myce_list > "$myce_repo/before" || exit; fi
 : > .myce-start || exit
 while :; do
 	: > .myce-tick || exit
@@ -71,9 +87,7 @@ done
 trap : TERM INT HUP
 "$@"
 code=$?
-myce_list() { GIT_DIR="$myce_repo/.git" GIT_WORK_TREE=. "$myce_git" ls-files -z -o "$@" -x '.myce-*' -x ` + WrittenFiles + ` -x __pycache__ -x node_modules -x .DS_Store; }
 myce_collect() {
-	myce_repo=$(mktemp -d "${TMPDIR:-/tmp}/myce-files.XXXXXX") && "$myce_git" init -q "$myce_repo" || return
 	{
 		myce_list --exclude-standard | xargs -0 sh -c '[ $# = 0 ] && exit; for f; do set -- "$@" "./$f"; shift; done; find "$@" -prune -type f -cnewer .myce-start -print0' sh
 		%s
@@ -82,6 +96,15 @@ myce_collect() {
 		case "/$f" in /.myce-*|*/__pycache__/|*/node_modules/|*.pyc|*/.DS_Store) continue ;; esac
 		[ -z "$(find "./${f%%/}"%s ` + returnCaches + ` -prune -o -type f -cnewer .myce-start -print | head -n 1)" ] || printf "%%s\n" "$f"
 	done' sh > .myce-left 2>/dev/null
+	if command -v python3 >/dev/null; then
+		python3 -I -S - "$myce_repo" "$code" %d%s >> .myce-left <<'MYCE_SIZES' || return
+%s
+MYCE_SIZES
+	else
+		note='No python3 on this worker to check sizes. Returning all project files.'
+		echo "myce: $note" >&2
+		echo "/myce/$note" >> .myce-left
+	fi
 	COPYFILE_DISABLE=1 tar -cf ` + WrittenFiles + ` --null -T "$myce_repo/list" .myce-left
 }
 myce_collect || { echo 'myce: could not collect the files the command wrote' >&2; [ "$code" != 0 ] || code=1; }
@@ -89,8 +112,8 @@ trap - TERM INT HUP
 [ "$code" -le 128 ] || kill -"$((code - 128))" $$ 2>/dev/null
 exit "$code"`
 
-// Unpack writes the files a command left into dir. left names ignored files
-// that stayed on the worker.
+// Unpack writes the files a command left into dir. left contains ignored
+// paths and size notices tagged with /myce/ for newer clients.
 func Unpack(archive, dir string) (names, left []string, err error) {
 	f, err := os.Open(archive)
 	if err != nil {
@@ -169,7 +192,7 @@ type Landed struct {
 	Locked  []string
 	Earlier []string // put back by an earlier call, and left as they are now
 	Dir     string
-	Left    []string // ignored files that stayed on the worker
+	Left    []string // ignored paths and size notices from Unpack
 }
 
 // landing is the last file put in one place. A later run may replace it, as

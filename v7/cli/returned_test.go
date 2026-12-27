@@ -14,7 +14,8 @@ import (
 func TestReturnedFilesExplainGitIgnoredOutputs(t *testing.T) {
 	var archive bytes.Buffer
 	writer := tar.NewWriter(&archive)
-	content := "reports/\nrun notes.txt\n"
+	const omitted = "Left out data.bin (123456789 bytes). To get it, rerun with --output data.bin"
+	content := "reports/\nrun notes.txt\n/myce/" + omitted + "\n"
 	if err := writer.WriteHeader(&tar.Header{Name: ".myce-left", Size: int64(len(content)), Mode: 0600}); err != nil {
 		t.Fatal(err)
 	}
@@ -36,9 +37,16 @@ func TestReturnedFilesExplainGitIgnoredOutputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"Git ignores them", "reports/", "run notes.txt", "add --output for each file or folder you want back", "Keep the trailing slash for folders"} {
+	for _, want := range []string{omitted, "Git ignores them", "reports/", "run notes.txt", "add --output for each file or folder you want back", "Keep the trailing slash for folders"} {
 		if !strings.Contains(note, want) {
 			t.Errorf("note %q does not contain %q", note, want)
 		}
+	}
+	j := contract.Job{ID: jobID}
+	succeed(f, map[string]string{author.WrittenFiles: archive.String()})(&j)
+	f.add(j)
+	_, diagnostic, code := runCLI(t, url, "", "result", j.ID, "--out", t.TempDir())
+	if code != 0 || strings.TrimSpace(diagnostic) != omitted {
+		t.Fatalf("result exited %d with %q", code, diagnostic)
 	}
 }

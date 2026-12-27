@@ -56,6 +56,26 @@ downloads and verifies them, recreating subfolders. An empty folder, an
 unmatched glob or a symlink inside a folder fails the output contract, as does
 a folder too large for the store (`limit_exceeded`).
 
+### Files written by project commands
+
+From a project folder, `myce run -- COMMAND` also returns edits and new files,
+including after failure. Without `--output`, it returns the usual files and
+reports their total size before packing if they exceed 100 MiB.
+
+With `--output`, named files and edits to submitted files still come back.
+If other new files exceed 100 MiB combined, the largest stay behind until the
+rest fit. For example, `myce run --output summary.txt -- sh analyze.sh`
+can return a small log alongside the summary and leave out a large temporary
+file. Name every large result you need before starting an expensive run.
+
+The job log, `myce wait` and `myce result JOB_ID --out DIR` report each
+omitted path, its size and the flag to add on a rerun. Omitted files aren't
+stored in the queue. A successful attempt can disappear immediately.
+For a failed command, the worker may still have
+`attempts/JOB_ID-N/work/` under its state directory. See
+[retention](#how-long-files-stay). An omission never fails a job or excuses
+a missing declared output.
+
 ### Folder and glob outputs
 
 The worker tracks inputs in the launch record. If your program needs a list

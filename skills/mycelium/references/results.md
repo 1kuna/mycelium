@@ -14,6 +14,13 @@ To return a staged input, name it as a single-file output. An empty folder or
 unmatched glob, counted after those skips, fails the output contract even
 after exit 0; `execution_cause` explains it.
 
+For a project command with named outputs, the log and result list any
+extra files omitted to keep new unnamed files within 100 MiB. Rerun with
+the suggested `--output PATH` for each one you need. The queue never got
+those bytes. After a failed command, the worker may still have them under
+`attempts/JOB_ID-N/work/` in its state directory until retention ends or
+disk pressure clears them. Private workers can clear them immediately.
+
 ## Keep files on failure
 
 Don't exit 0 just to return logs. Declare

@@ -77,6 +77,7 @@ type Discovery struct {
 	trial            []string // the first trial's arguments, inspected with the shared command
 	returns          bool
 	keep, makes      []string
+	outputs          []string // explicit declarations, separate from inferred ignored paths
 	Named            []string `json:"-"` // sent because the command names them
 	Notes            []string `json:"-"`
 	Observed         struct {
@@ -1082,7 +1083,7 @@ func (pl *plan) inspect(ctx context.Context, s *spec, stage string, source manif
 		s.Run.Command = slices.Clone(s.Run.Command[:shared])
 	}
 	if d.returns {
-		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes)
+		s.Run.Command = returnFiles(s.Run.Command, d.keep, d.makes, d.outputs)
 	}
 	if d.suite.git {
 		s.Run.Command = gitCheckout(s.Run.Command, slices.Sorted(maps.Keys(s.Inputs)))

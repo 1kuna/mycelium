@@ -286,6 +286,9 @@ func run(ctx context.Context, s stdio, args []string) error {
 			fmt.Fprintln(a.err, "note: "+note)
 		}
 		if !*resolve {
+			if cmd.Return && len(outputs) > 0 {
+				fmt.Fprintf(s.err, "With --output, new unnamed files over %d MiB combined stay behind, largest first. Edits still return.\n", author.ExtraMiB)
+			}
 			if named := cmd.Discovery.Named; len(named) > 0 {
 				fmt.Fprintln(s.err, "Also sending "+shortList(named))
 			}
@@ -639,7 +642,7 @@ func follow(ctx context.Context, s stdio, c *client.Client, id, project, key str
 		_, err := fmt.Fprintln(s.err, waitLine(last))
 		return err
 	}
-	n, err := fetchResult(ctx, c, id, out, 0, true)
+	n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
 	if ctx.Err() != nil {
 		return detached(id, project, key)
 	}
@@ -674,7 +677,7 @@ func returned(ctx context.Context, s stdio, c *client.Client, id string, last co
 		return fail(exitInfra, "%s\n%s", waitLine(last), err)
 	}
 	if out != "" && last.State == contract.StateSucceeded {
-		n, err := fetchResult(ctx, c, id, out, 0, true)
+		n, err := fetchResult(ctx, s.err, c, id, out, 0, true)
 		if ctx.Err() != nil {
 			return detached(id, j.Spec.Project, j.Spec.SubmissionKey)
 		}

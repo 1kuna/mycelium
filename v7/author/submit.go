@@ -143,7 +143,7 @@ func newPlan(ctx context.Context, root string, p selected, o contract.Overrides)
 		pl.intent = digest([]string{pl.intent, gitCheckoutScript})
 	}
 	if p.discovery != nil && p.discovery.returns {
-		pl.intent = digest(append([]string{pl.intent, returnScript}, append(slices.Clone(p.discovery.keep), p.discovery.makes...)...))
+		pl.intent = digest(append([]string{pl.intent, returnScript, returnSizes, fmt.Sprint(ExtraMiB)}, append(slices.Clone(p.discovery.keep), p.discovery.makes...)...))
 	}
 	// Uploaded lock bytes are intent: an edited lock is a new submission.
 	lockErr := attachLock(&p.Environment, root)

@@ -586,7 +586,7 @@ func TestReturnFilesFailsWhenItCannotWriteStartMarkers(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil)
+			argv := returnFiles([]string{"sh", "-c", "touch ran"}, nil, nil, nil)
 			cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 			cmd.Dir = work
 			out, err := cmd.CombinedOutput()
@@ -616,7 +616,7 @@ func TestReturnFiles(t *testing.T) {
 		writeFiles(t, work, files)
 		writeFiles(t, work, map[string]string{"out/before.txt": "1", "cache/CACHEDIR.TAG": ""})
 		time.Sleep(20 * time.Millisecond) // a job's files are in place well before it starts
-		argv := returnFiles([]string{"sh", "-c", script}, []string{"it's", "new dir", "out"}, []string{"empty dir"})
+		argv := returnFiles([]string{"sh", "-c", script}, []string{"it's", "new dir", "out"}, []string{"empty dir"}, nil)
 		cmd := exec.Command(argv[0], argv[1:]...)
 		cmd.Dir = work
 		if out, err := cmd.CombinedOutput(); cmd.ProcessState.ExitCode() != 3 || len(out) > 0 {

@@ -239,6 +239,7 @@ func Portable(ctx context.Context, cmd PortableOptions, o contract.Overrides) (c
 	}
 	if cmd.Return {
 		cmd.Discovery.returns, cmd.Discovery.keep = true, names.places(cmd.Outputs)
+		cmd.Discovery.outputs = cmd.Outputs
 		cmd.Discovery.makes = slices.Sorted(maps.Keys(names.makes))
 		if e.Outputs == nil {
 			e.Outputs = map[string]string{}

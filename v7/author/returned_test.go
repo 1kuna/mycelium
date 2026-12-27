@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -51,5 +53,52 @@ func TestUnpackManyHardLinks(t *testing.T) {
 	cmd.Env = append(os.Environ(), child+"="+archive)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
+	}
+}
+
+func TestProjectReturnSizes(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		outputs       []string
+		script        string
+		want, notices []string
+		exit          int
+	}{
+		{"named", []string{"summary"}, "echo ok > summary; echo log > log; python3 -c 'open(\"huge file\", \"wb\").truncate(3<<30)'",
+			[]string{"log", "summary"}, []string{"3221225472 bytes", "--output 'huge file'"}, 0},
+		{"failure", []string{"summary"}, "echo ok > summary; python3 -c 'open(\"extra\", \"wb\").truncate(3<<30)'; exit 3",
+			[]string{"summary"}, []string{"attempts/example-2/work/", "--output extra"}, 3},
+		{"aggregate", []string{"out/", "*.json"}, "mkdir out; for f in out/data report.json edit lock a b; do printf 12345678 > \"$f\"; done; echo 123456789 > c; echo x > log",
+			[]string{"a", "b", "edit", "lock", "log", "out/data", "report.json"}, []string{"--output c"}, 0},
+		{"unnamed", nil, "printf 1234567890123456789 > result", []string{"result"}, []string{"Returning 19 bytes"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			writeFiles(t, work, map[string]string{"edit": "before", "lock": "before"})
+			argv := returnFiles([]string{"sh", "-c", tc.script}, tc.outputs, nil, tc.outputs)
+			if tc.name == "aggregate" || tc.name == "unnamed" {
+				argv[2] = strings.Replace(argv[2], fmt.Sprint(ExtraMiB<<20), "18", 1)
+			}
+			cmd := exec.Command(argv[0], argv[1:]...)
+			cmd.Dir = work
+			cmd.Env = append(os.Environ(), "MYCE_JOB_ID=example", "MYCE_ATTEMPT=2")
+			log, err := cmd.CombinedOutput()
+			if cmd.ProcessState.ExitCode() != tc.exit {
+				t.Fatalf("%v: %s", err, log)
+			}
+			archive := filepath.Join(work, WrittenFiles)
+			if info, err := os.Stat(archive); err != nil || info.Size() > 1<<20 {
+				t.Fatalf("unexpected archive %v: %v", info, err)
+			}
+			names, left, err := Unpack(archive, t.TempDir())
+			if err != nil || !slices.Equal(names, tc.want) {
+				t.Fatalf("returned %q, want %q: %v", names, tc.want, err)
+			}
+			for _, notice := range tc.notices {
+				if !strings.Contains(string(log), notice) || !strings.Contains(strings.Join(left, "\n"), notice) {
+					t.Errorf("missing %q in log %q or result %q", notice, log, left)
+				}
+			}
+		})
 	}
 }

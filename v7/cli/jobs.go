@@ -470,7 +470,7 @@ func wait(ctx context.Context, s stdio, args []string) error {
 			if f.NArg() > 1 {
 				prefix = id + "/"
 			}
-			n, err := fetchResultFiles(ctx, c, id, *outDir, prefix, 0, true)
+			n, err := fetchResultFiles(ctx, s.err, c, id, *outDir, prefix, 0, true)
 			if err != nil {
 				downloadErrors = append(downloadErrors, resultRecovery(id, err))
 			}
@@ -730,7 +730,7 @@ func result(ctx context.Context, s stdio, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, err = fetchResult(ctx, c, f.Arg(0), *out, *attempt, false)
+	_, err = fetchResult(ctx, s.err, c, f.Arg(0), *out, *attempt, false)
 	return err
 }
 
@@ -746,11 +746,11 @@ func (e *resultError) Unwrap() error { return e.err }
 // fetchResult downloads a job's accepted outputs (a fan-out parent's as
 // KEY/NAME), or a failed attempt's kept files, verifying each file's size
 // and SHA-256 before it appears in out.
-func fetchResult(ctx context.Context, c *client.Client, id, out string, attempt int, allowEmpty bool) (int, error) {
-	return fetchResultFiles(ctx, c, id, out, "", attempt, allowEmpty)
+func fetchResult(ctx context.Context, notices io.Writer, c *client.Client, id, out string, attempt int, allowEmpty bool) (int, error) {
+	return fetchResultFiles(ctx, notices, c, id, out, "", attempt, allowEmpty)
 }
 
-func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix string, attempt int, allowEmpty bool) (int, error) {
+func fetchResultFiles(ctx context.Context, notices io.Writer, c *client.Client, id, out, prefix string, attempt int, allowEmpty bool) (int, error) {
 	failed := func(code string, err error) error {
 		var api *contract.APIError
 		if errors.As(err, &api) {
@@ -791,7 +791,7 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 			}
 		}
 		if path.Base(name) == author.WrittenFiles {
-			count, err := unpackResult(ctx, c, files[name], filepath.Dir(dest))
+			count, err := unpackResult(ctx, notices, c, files[name], filepath.Dir(dest))
 			if err != nil {
 				return verified, failed("", err)
 			}
@@ -809,7 +809,7 @@ func fetchResultFiles(ctx context.Context, c *client.Client, id, out, prefix str
 	return verified, nil
 }
 
-func unpackResult(ctx context.Context, c *client.Client, ref contract.FileRef, out string) (int, error) {
+func unpackResult(ctx context.Context, notices io.Writer, c *client.Client, ref contract.FileRef, out string) (int, error) {
 	if err := os.MkdirAll(out, 0o700); err != nil {
 		return 0, err
 	}
@@ -832,7 +832,11 @@ func unpackResult(ctx context.Context, c *client.Client, ref contract.FileRef, o
 	if err := c.Get(ctx, ref, archive); err != nil {
 		return 0, err
 	}
-	names, _, err := author.Unpack(archive, out)
+	names, left, err := author.Unpack(archive, out)
+	_, notes := returnNotes(left)
+	for _, note := range notes {
+		fmt.Fprintln(notices, note)
+	}
 	return len(names), err
 }
 
