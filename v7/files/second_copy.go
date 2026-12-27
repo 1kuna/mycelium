@@ -247,13 +247,14 @@ func (l *copyList) doubled() iter.Seq[coldCopy] {
 	}
 }
 
-// recheck invalidates a copy that changed under us. The replacement
-// hasn't failed a read, so let the driver verify it before repairing it.
-func (l *copyList) recheck(file storedFile) {
+// recheck schedules repair of this exact replacement on the next try.
+// Checking bad bytes first would spend the second try without repairing it.
+func (c *ColdTier) recheck(file storedFile, replacement fs.FileInfo, lookupErr error) {
+	l := &c.copies
 	l.proven.drop(file)
-	l.coldGone(file.key())
-	if l.get(file.key()).hot {
-		l.queue(file)
+	l.change(file.key(), func(f *fileCopies) { f.cold, f.rotten = nil, replacement })
+	if lookupErr == nil && l.get(file.key()).hot { // demote counts lookup errors itself
+		c.refuse(file, errCopyChanged)
 	}
 }
 
@@ -281,9 +282,11 @@ func (l *copyList) distrust(file storedFile, info fs.FileInfo) {
 func (c *ColdTier) refuse(file storedFile, err error) {
 	c.heard(file, false, err)
 	l := &c.copies
+	l.mu.Lock()
 	if l.refusals++; l.refusals <= loggedRefusals {
 		log.Printf("queue: could not copy %s to the share or make room of it: %v", file.key(), err)
 	}
+	l.mu.Unlock()
 	l.change(file.key(), func(f *fileCopies) { f.tries++ })
 	l.hold(file)
 }
@@ -655,7 +658,7 @@ func (c *ColdTier) readCopy(ctx context.Context, root *os.Root, file storedFile,
 	if err == nil {
 		var after fs.FileInfo
 		if after, err = c.shared(root, file); err == nil && (after == nil || !sameCopy(before, after)) {
-			c.copies.recheck(file)
+			c.recheck(file, after, nil)
 			return nil, errCopyChanged
 		}
 	}

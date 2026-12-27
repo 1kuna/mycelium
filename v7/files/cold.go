@@ -422,7 +422,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 			// Recheck the namespace after reading through the fresh handle.
 			after, err := root.Lstat(path)
 			if err != nil || !sameCopy(current, after) {
-				c.copies.recheck(file)
+				c.recheck(file, after, err)
 				return false, false, err
 			}
 			if err := c.checkVolume(root); err != nil {
@@ -451,7 +451,7 @@ func (c *ColdTier) demoteOne(ctx context.Context, root *os.Root, ref contract.Fi
 
 	if readyOnly {
 		// Leave repairs to the outer loop. Never start a nested copy.
-		c.copies.recheck(file)
+		c.recheck(file, current, nil)
 		return false, false, nil
 	}
 	c.copies.coldGone(ref.SHA256)

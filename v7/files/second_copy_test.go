@@ -1107,7 +1107,7 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 		copyAll(t, c)
 		assertHot(t, s, last, false)
 	})
-	t.Run("replacement during read-back", func(t *testing.T) {
+	replacement := func(t *testing.T, repeat bool) {
 		s, c, _, clock := secondCopies(t)
 		s.disk = roomy
 		old := store(t, s, "good")
@@ -1117,12 +1117,15 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 		c.disk = func(*os.Root) (uint64, uint64, error) { return roomy("") }
 		c.budget = NewNASCopyBudget(mib/64, advancingCopyClock{clock})
 		forceCold(s)
-		replaced := false
+		replacements := 0
 		verify := c.verify
 		c.verify = func(root *os.Root, path string, ref contract.FileRef, ctx context.Context, turn *turn) error {
 			err := verify(root, path, ref, ctx, turn)
-			if ref == old && !replaced {
-				replaced = true
+			if ref == old && (repeat || replacements == 0) {
+				replacements++
+				if replacements > 2 {
+					t.Fatal("kept retrying a changing file before the next scan")
+				}
 				writeFile(t, filepath.Join(c.path, "replacement"), []byte("bad!"))
 				if err := root.Rename("replacement", path); err != nil {
 					t.Fatal(err)
@@ -1140,8 +1143,20 @@ func TestMakeRoomDuringLongCopy(t *testing.T) {
 		}
 		copyAll(t, c)
 		assertHot(t, s, old, true)
-		if got, err := os.ReadFile(blobPath(c.path, old.SHA256)); !replaced || err != nil || string(got) != "good" || !c.copies.get(old.SHA256).coldGood() {
+		if repeat {
+			clock.Advance(time.Minute)
+			copyAll(t, c)
+			if replacements != 2 || c.copies.get(old.SHA256).coldGood() {
+				t.Fatalf("got %d replacements, want two before the next scan and no proof", replacements)
+			}
+			repeat = false
+			clock.Advance(scanEvery)
+			copyAll(t, c)
+		}
+		if got, err := os.ReadFile(blobPath(c.path, old.SHA256)); replacements == 0 || err != nil || string(got) != "good" || !c.copies.get(old.SHA256).coldGood() {
 			t.Fatalf("replacement not repaired: %q %v", got, err)
 		}
-	})
+	}
+	t.Run("replacement during read-back", func(t *testing.T) { replacement(t, false) })
+	t.Run("replacement on every read-back", func(t *testing.T) { replacement(t, true) })
 }
