@@ -104,7 +104,9 @@ func (p *pass) waitsForRoom(r *route, at *time.Time) contract.Reason {
 
 // sameOpening says whether the opening on r's machine is still no larger than the
 // one its job ran out of memory in.
-func (r *route) sameOpening() bool { return r.m.freeFor(r, "ram", nil) < min(r.opening, r.m.empty) }
+func (r *route) sameOpening() bool {
+	return r.opening > 0 && r.m.freeFor(r, "ram", nil) < min(r.opening, r.m.empty)
+}
 
 // lacks names what r is short of now.
 func (p *pass) lacks(r *route) string {

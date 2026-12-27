@@ -362,3 +362,42 @@ func TestDisabledBackupReclaimsAbandonedStaging(t *testing.T) {
 		}
 	}
 }
+
+type backupClock struct {
+	*contract.FakeClock
+	onWait func(time.Duration)
+}
+
+func (c backupClock) After(d time.Duration) <-chan time.Time {
+	timer := c.FakeClock.After(d)
+	c.onWait(d)
+	c.Advance(d)
+	return timer
+}
+
+func TestBackupRetriesBeforeNextInterval(t *testing.T) {
+	n := plainNode(t, t.TempDir())
+	defer n.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	dir := filepath.Join(t.TempDir(), "offline")
+	var waits []time.Duration
+	n.backup.clock = backupClock{contract.NewFakeClock(time.Now()), func(d time.Duration) {
+		waits = append(waits, d)
+		switch len(waits) {
+		case 1:
+			if n.backup.health().State != "refused" {
+				t.Fatal("expected a failed pass")
+			}
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		default:
+			cancel()
+		}
+	}}
+	n.backup.runPasses(ctx, backupConfig{Directory: dir, IntervalSeconds: 3600})
+	if len(waits) != 2 || waits[0] != time.Minute || waits[1] != time.Hour || n.backup.health().State != "ready" {
+		t.Fatalf("waits %v, health %+v", waits, n.backup.health())
+	}
+}
